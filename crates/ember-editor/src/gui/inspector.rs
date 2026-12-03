@@ -469,6 +469,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 | InspectorAction::NewScript
                 | InspectorAction::LookThrough
                 | InspectorAction::Particles(_)
+                | InspectorAction::LodPreview(_)
         ) {
             continue;
         }
@@ -614,6 +615,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 let r = core.particle_control(id, a);
                 ui.report(r.map(|_| ()), |_| String::new());
             }
+            InspectorAction::LodPreview(level) => {
+                let r = core.set_lod_preview(id, level);
+                ui.report(r, |_| String::new());
+            }
             _ => {}
         }
     }
@@ -717,6 +722,8 @@ enum InspectorAction {
     LookThrough,
     /// A particle preview control (not an edit).
     Particles(crate::core::ParticleAction),
+    /// A level-of-detail preview in the editor (not an edit; `None` = automatic).
+    LodPreview(Option<u32>),
 }
 
 /// The collider shape that matches an entity's primitive mesh.
@@ -1219,7 +1226,9 @@ fn component_body(
         }
         "lod" => {
             if let Some(j) = json.get_mut(&kind) {
-                c |= super::inspector_vfx::lod_ui(u, core, id, j, ctx);
+                let (changed, preview) = super::inspector_vfx::lod_ui(u, core, id, j, ctx);
+                c |= changed;
+                actions.extend(preview.map(InspectorAction::LodPreview));
             }
         }
         _ => {

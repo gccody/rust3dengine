@@ -143,12 +143,15 @@ Particle emitters (`particle_emitter`) and LOD setups (`lod`) are components, so
 `entity.create` / `component.patch` author them. In edit mode the editor plays
 every emitter live (a preview that never reaches the scene file or the undo
 history); `particles.preview` turns it on or off and steps it deterministically
-(`{"step": 0.5}` simulates half a second in 1/60 s frames), so automated
-screenshots of effects are reproducible. `particles.control` plays, stops,
-restarts, clears or bursts one emitter: the preview in edit mode, the running
-game in play mode. `lod.info` reports an entity's levels, culling settings and
-distance from the editor camera; `lod.preview` forces one level (undoable) or
-returns to automatic selection with `null`.
+(`{"step": 0.5}` simulates half a second in 1/60 s frames). A step pauses the
+real-time preview until `{"enabled": true}`, so automated screenshots of effects
+are reproducible. `particles.control` plays, stops, restarts, clears or bursts
+one emitter: the preview in edit mode, the running game in play mode.
+`lod.info` reports an entity's levels, culling settings and distance from the
+editor camera; `lod.preview` draws one level in the editor's views and
+screenshots (a transient override that is never saved; the component's
+authored `force_level` is untouched) or returns to automatic selection with
+`null`.
 
 ## Game UI
 
@@ -281,9 +284,9 @@ screenshots from the game camera include the UI.
 | `nav.info` | — | `{surface, baked_path, asset_exists, loaded, source ("asset"\|"play"), status, polys, tiles, links, bounds, stale, bake_at_runtime, settings, agents}`; `stale` is true when the scene's geometry or settings changed since the bake (edit mode). |
 | `nav.clear` | — | Delete the baked asset; returns `{path, deleted}`. |
 | `nav.path` | `from: [x,y,z], to: [x,y,z], agent?: int` | Debug path query without play mode (in play mode on the running game's navmesh); `agent` uses that entity's `nav_agent.area_mask`. Returns `{found, partial, length, points, kinds, polygons}`. |
-| `particles.info` | — | Particle emitters of the active world (edit or play) in entity order: `{preview, playing, total_particles, emitters: [{id, name, active, playing, stopped, particles, max_particles}]}`. |
-| `particles.control` | `id: int, action: "play"\|"stop"\|"clear"\|"restart"\|"burst", count?: int (burst size, 10, at most 10000)` | Drive an emitter: in edit mode its live preview, in play mode the running game. Returns the emitter's `particles.info` entry (plus `emitted` for bursts). |
-| `particles.preview` | `enabled?: bool, step?: float (seconds, at most 10)` | Edit-mode preview: turn the real-time preview on or off (off removes previewed particles) and/or advance it by `step` seconds in 1/60 s frames. Returns `{frames}` plus the `particles.info` fields. |
-| `lod.info` | `id: int` | `{id, levels: [{level, mesh, screen_size}] (level 0 is the mesh renderer's mesh), cull_screen_size, cull_distance, hysteresis, force_level, camera_distance}`. |
-| `lod.preview` | `id: int, level: int\|null` | Always draw one level (0 = the mesh renderer's mesh), or `null` for automatic selection (sets `lod.force_level`; undoable). Returns `lod.info`. |
 | `nav.debug` | `max_lines?: int (50000), max_triangles?: int (50000)` | Debug geometry for overlays: `{lines: [[ax,ay,az, bx,by,bz, r,g,b,a]], triangles: [[ax,ay,az, bx,by,bz, cx,cy,cz, r,g,b,a]], total_lines, total_triangles}` (polygon edges, links, obstacles; detail triangles colored by area). |
+| `particles.info` | — | Particle emitters of the active world (edit or play) in entity order: `{preview, playing, total_particles, emitters: [{id, name, active, playing, stopped, particles, max_particles}]}` (`preview`: the real-time edit preview runs). |
+| `particles.control` | `id: int, action: "play"\|"stop"\|"clear"\|"restart"\|"burst", count?: int (burst size, 10, at most 10000)` | Drive an emitter: in edit mode its live preview, in play mode the running game. `play` does nothing while the emitter plays; `restart` stops, clears and plays. Returns the emitter's `particles.info` entry (plus `emitted` for bursts). |
+| `particles.preview` | `enabled?: bool, step?: float (seconds, at most 10)` | Edit-mode preview: turn the real-time preview on or off (off removes previewed particles) and/or advance it by `step` seconds in 1/60 s frames. A step pauses the real-time preview until `enabled: true`, so consecutive steps are reproducible. Returns `{frames}` plus the `particles.info` fields. |
+| `lod.info` | `id: int` | `{id, levels: [{level, mesh, screen_size}] (level 0 is the mesh renderer's mesh), cull_screen_size, cull_distance, hysteresis, force_level (authored), preview_level (editor override), camera_distance}`. |
+| `lod.preview` | `id: int, level: int\|null` | Draw one level (0 = the mesh renderer's mesh) in the editor's views and screenshots, or `null` for automatic selection. A transient editor override: `force_level` is untouched, nothing is saved or undoable, and opening another scene clears it. Returns `lod.info`. |

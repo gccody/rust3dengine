@@ -21,6 +21,8 @@ struct ParticleOut {
     // Corner position in -0.5..0.5 (the soft dot's distance field).
     @location(3) local: vec2<f32>,
     @location(4) @interpolate(flat) textured: f32,
+    // The flipbook frame's rectangle in the texture (offset, scale).
+    @location(5) @interpolate(flat) rect: vec4<f32>,
 };
 
 @group(1) @binding(7) var t_particle: texture_2d<f32>;
@@ -51,13 +53,26 @@ fn vs_particle(in: ParticleIn) -> ParticleOut {
     out.world_pos = world;
     out.local = corner;
     out.textured = in.misc.y;
+    out.rect = in.uv_rect;
     return out;
 }
 
 // Color and coverage of a particle fragment. The texture is always sampled (uniform control
 // flow); untextured particles use a smooth radial falloff instead.
+//
+// Flipbook frames share one texture, so the filter must not reach into the neighbouring
+// frame: the lookup is clamped to the frame inset by half a texel of the coarsest mip level
+// the sampler may blend (the screen-space footprint in texels bounds it), and the gradients
+// of the unclamped coordinates keep the mip choice smooth at the clamp. Once a frame is only
+// a few texels wide in the chosen mip, its own mip texels already mix frames.
 fn particle_color(in: ParticleOut) -> vec4<f32> {
-    let tex = textureSample(t_particle, s_particle, in.uv);
+    let dims = vec2<f32>(textureDimensions(t_particle, 0));
+    let ddx = dpdx(in.uv);
+    let ddy = dpdy(in.uv);
+    let footprint = max(length(ddx * dims), length(ddy * dims));
+    let inset = min(vec2<f32>(max(footprint, 0.5)) / dims, in.rect.zw * 0.5);
+    let uv = clamp(in.uv, in.rect.xy + inset, in.rect.xy + in.rect.zw - inset);
+    let tex = textureSampleGrad(t_particle, s_particle, uv, ddx, ddy);
     let d = clamp(1.0 - length(in.local) * 2.0, 0.0, 1.0);
     let dot_alpha = d * d * (3.0 - 2.0 * d);
     let shape = select(vec4<f32>(1.0, 1.0, 1.0, dot_alpha), tex, in.textured > 0.5);

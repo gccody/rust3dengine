@@ -5,16 +5,17 @@
 //! list needs mesh pickers. The sections edit a typed copy of the component's JSON (the
 //! inspector stores it back, so undo, multi-selection and prefab overrides work as for any
 //! other component). The preview controls are not edits: they act on the live particle
-//! preview (or the running game) through [`EditorCore::particle_control`], so the caller
+//! preview (or the running game) through [`EditorCore::particle_control`], and the LOD
+//! preview is a transient editor override ([`EditorCore::set_lod_preview`]), so the caller
 //! applies them after the edit. The small decisions (where a new key goes, what a new LOD
-//! level starts with, status texts) are plain functions with unit tests.
+//! level starts with, status texts, level choices) are plain functions with unit tests.
 
 use egui::{Color32, RichText, Sense, Ui};
 use ember_runtime::core::glam::{Vec3, Vec4};
 use ember_runtime::core::lod::{MAX_LOD_LEVELS, default_screen_size};
 use ember_runtime::core::particles::{
-    CurveKey, GradientKey, MAX_BURST_COUNT, MAX_BURSTS, MAX_CURVE_KEYS, MAX_FLIPBOOK_EDGE,
-    MAX_LIFETIME, MAX_PARTICLES, MAX_RATE,
+    CurveKey, GradientKey, MAX_BURST_COUNT, MAX_BURST_CYCLES, MAX_BURSTS, MAX_CURVE_KEYS,
+    MAX_FLIPBOOK_EDGE, MAX_LIFETIME, MAX_PARTICLES, MAX_RATE,
 };
 use ember_runtime::core::{
     EmitterShape, EntityId, FloatRange, Lod, LodChoice, LodLevel, MeshRenderer, MeshSource,
@@ -29,6 +30,25 @@ use super::reflect::{self, FieldCtx};
 use super::theme::PALETTE;
 use super::widgets::{self, row, row_with_tip};
 use crate::core::{EditorCore, ParticleAction};
+
+/// Choices of a level combo: "Automatic", then one entry per level (0 = the mesh
+/// renderer's mesh) labelled with `prefix`.
+pub fn level_options(levels: usize, prefix: &str) -> Vec<String> {
+    let mut options = vec!["Automatic".to_string()];
+    options.extend((0..=levels).map(|i| format!("{prefix} LOD {i}")));
+    options
+}
+
+/// Combo index of an optional level ([`level_options`]); out-of-range levels show the
+/// coarsest.
+pub fn level_index(level: Option<u32>, levels: usize) -> usize {
+    level.map_or(0, |l| (l as usize).min(levels) + 1)
+}
+
+/// The optional level of a combo index ([`level_options`]).
+pub fn index_level(index: usize) -> Option<u32> {
+    index.checked_sub(1).and_then(|l| u32::try_from(l).ok())
+}
 
 /// The egui temp-data key under which the viewport stores `(entity, LOD drawn)` for the
 /// primary selection after each frame (the inspector shows it).
@@ -275,14 +295,18 @@ fn gradient_bar(u: &mut Ui, gradient: &ParticleGradient) {
 /// Key rows of a curve: time, value, remove; plus an add button.
 fn curve_editor(u: &mut Ui, salt: (&str, u64), curve: &mut ParticleCurve) -> bool {
     let mut c = false;
+    // Keys are re-sorted when a time edit ends, not while dragging: a key dragged past its
+    // neighbour would otherwise swap rows under the pointer.
+    let mut resort = false;
     curve_plot(u, curve);
     let mut remove = None;
     for (i, k) in curve.keys.iter_mut().enumerate() {
         u.push_id((salt, i), |u| {
             row(u, &format!("Key {}", i + 1), |u| {
-                c |= widgets::drag_f32(u, &mut k.t, 0.01, 0.0..=1.0)
-                    .on_hover_text("Particle age (0 = born, 1 = dies)")
-                    .changed();
+                let r = widgets::drag_f32(u, &mut k.t, 0.01, 0.0..=1.0)
+                    .on_hover_text("Particle age (0 = born, 1 = dies)");
+                c |= r.changed();
+                resort |= r.drag_stopped() || r.lost_focus();
                 c |= widgets::drag_f32(u, &mut k.value, 0.01, 0.0..=100.0)
                     .on_hover_text("Multiplier at that age")
                     .changed();
@@ -295,6 +319,7 @@ fn curve_editor(u: &mut Ui, salt: (&str, u64), curve: &mut ParticleCurve) -> boo
     if let Some(i) = remove {
         curve.keys.remove(i);
         c = true;
+        resort = true;
     }
     let full = curve.keys.len() >= MAX_CURVE_KEYS;
     if u.add_enabled(
@@ -305,8 +330,9 @@ fn curve_editor(u: &mut Ui, salt: (&str, u64), curve: &mut ParticleCurve) -> boo
     {
         c |= add_curve_key(curve);
     }
-    if c {
+    if resort && !curve.keys.is_sorted_by(|a, b| a.t <= b.t) {
         sort_curve(curve);
+        c = true;
     }
     c
 }
@@ -314,14 +340,16 @@ fn curve_editor(u: &mut Ui, salt: (&str, u64), curve: &mut ParticleCurve) -> boo
 /// Key rows of a gradient: time, colour, remove; plus an add button.
 fn gradient_editor(u: &mut Ui, salt: (&str, u64), gradient: &mut ParticleGradient) -> bool {
     let mut c = false;
+    let mut resort = false;
     gradient_bar(u, gradient);
     let mut remove = None;
     for (i, k) in gradient.keys.iter_mut().enumerate() {
         u.push_id((salt, i), |u| {
             row(u, &format!("Key {}", i + 1), |u| {
-                c |= widgets::drag_f32(u, &mut k.t, 0.01, 0.0..=1.0)
-                    .on_hover_text("Particle age (0 = born, 1 = dies)")
-                    .changed();
+                let r = widgets::drag_f32(u, &mut k.t, 0.01, 0.0..=1.0)
+                    .on_hover_text("Particle age (0 = born, 1 = dies)");
+                c |= r.changed();
+                resort |= r.drag_stopped() || r.lost_focus();
                 let mut rgba =
                     egui::Rgba::from_rgba_unmultiplied(k.color.x, k.color.y, k.color.z, k.color.w);
                 if egui::color_picker::color_edit_button_rgba(
@@ -347,6 +375,7 @@ fn gradient_editor(u: &mut Ui, salt: (&str, u64), gradient: &mut ParticleGradien
     if let Some(i) = remove {
         gradient.keys.remove(i);
         c = true;
+        resort = true;
     }
     let full = gradient.keys.len() >= MAX_CURVE_KEYS;
     if u.add_enabled(
@@ -357,8 +386,9 @@ fn gradient_editor(u: &mut Ui, salt: (&str, u64), gradient: &mut ParticleGradien
     {
         c |= add_gradient_key(gradient);
     }
-    if c {
+    if resort && !gradient.keys.is_sorted_by(|a, b| a.t <= b.t) {
         sort_gradient(gradient);
+        c = true;
     }
     c
 }
@@ -706,7 +736,7 @@ fn bursts_editor(u: &mut Ui, id: EntityId, bursts: &mut Vec<ParticleBurst>) -> b
             row_with_tip(
                 u,
                 &format!("Burst {}", i + 1),
-                Some("Time in the cycle (s), particle count, repeats (0 = every cycle forever) and seconds between repeats."),
+                Some("Time in the cycle (s), particle count, repeats per cycle (1 to 1000) and seconds between repeats."),
                 |u| {
                     c |= widgets::drag_f32(u, &mut b.time, 0.01, 0.0..=MAX_LIFETIME)
                         .on_hover_text("Time in the cycle (s)")
@@ -716,10 +746,14 @@ fn bursts_editor(u: &mut Ui, id: EntityId, bursts: &mut Vec<ParticleBurst>) -> b
                         .on_hover_text("Particles")
                         .changed();
                     c |= u
-                        .add(egui::DragValue::new(&mut b.cycles).range(0..=10_000).prefix("×"))
-                        .on_hover_text("Repeats (0 = forever)")
+                        .add(
+                            egui::DragValue::new(&mut b.cycles)
+                                .range(1..=MAX_BURST_CYCLES)
+                                .prefix("×"),
+                        )
+                        .on_hover_text("Repeats per cycle")
                         .changed();
-                    c |= widgets::drag_f32(u, &mut b.interval, 0.01, 0.01..=MAX_LIFETIME)
+                    c |= widgets::drag_f32(u, &mut b.interval, 0.01, 0.0..=MAX_LIFETIME)
                         .on_hover_text("Seconds between repeats")
                         .changed();
                     if widgets::icon_button(u, icons::X, "Remove burst").clicked() {
@@ -806,16 +840,18 @@ fn mesh_source_ui(
     c
 }
 
-/// The LOD section. `json` is the component's JSON (written back when changed).
+/// The LOD section. `json` is the component's JSON (written back when changed). Returns
+/// whether it changed, and a new editor preview level when the user picked one (`Some(None)`
+/// for automatic).
 pub(super) fn lod_ui(
     u: &mut Ui,
     core: &EditorCore,
     id: EntityId,
     json: &mut Json,
     ctx: &mut FieldCtx<'_>,
-) -> bool {
+) -> (bool, Option<Option<u32>>) {
     let Ok(mut lod) = serde_json::from_value::<Lod>(json.clone()) else {
-        return reflect::edit_object(u, "lod", json, ctx);
+        return (reflect::edit_object(u, "lod", json, ctx), None);
     };
     let world = core.active_world();
     let lod0 = world.get::<MeshRenderer>(id).map(|m| m.mesh.clone());
@@ -823,11 +859,7 @@ pub(super) fn lod_ui(
         .data(|d| d.get_temp::<(EntityId, Option<LodChoice>)>(lod_drawn_key()))
         .filter(|(e, _)| *e == id)
         .and_then(|(_, c)| c);
-    let distance = core
-        .lod_info(id)
-        .ok()
-        .and_then(|v| v.get("camera_distance").and_then(Json::as_f64))
-        .unwrap_or(0.0);
+    let distance = core.lod_camera_distance(id);
     u.label(
         RichText::new(format!(
             "Viewport draws {} · {distance:.1} m from the camera",
@@ -841,8 +873,20 @@ pub(super) fn lod_ui(
             u,
             "Add a Mesh Renderer: its mesh is LOD 0 and its material applies to every level.",
         );
-        return false;
+        return (false, None);
     };
+    let mut preview = None;
+    let options = level_options(lod.level_count(), "Show");
+    let refs: Vec<&str> = options.iter().map(String::as_str).collect();
+    let mut pi = level_index(core.lod_preview(id), lod.level_count());
+    if row_with_tip(
+        u,
+        "Preview",
+        Some("Show one level in the editor regardless of distance (not saved, not undoable)."),
+        |u| widgets::combo(u, ("lod_preview", id.0), &mut pi, &refs),
+    ) {
+        preview = Some(index_level(pi));
+    }
     let mut c = false;
     row(u, "LOD 0", |u| {
         u.label(
@@ -923,27 +967,24 @@ pub(super) fn lod_ui(
                 .changed()
         },
     );
-    let mut options = vec!["Automatic".to_string()];
-    options.extend((0..=lod.level_count()).map(|i| format!("Always LOD {i}")));
+    let options = level_options(lod.level_count(), "Always");
     let refs: Vec<&str> = options.iter().map(String::as_str).collect();
-    let mut fi = lod
-        .force_level
-        .map_or(0, |l| (l as usize).min(lod.level_count()) + 1);
+    let mut fi = level_index(lod.force_level, lod.level_count());
     if row_with_tip(
         u,
-        "Show",
+        "Force level",
         Some(
-            "Inspect one level regardless of distance (saved with the scene; set back to Automatic).",
+            "Always draw this level in the game too (saved with the scene). Use Preview to inspect levels.",
         ),
         |u| widgets::combo(u, ("lod_force", id.0), &mut fi, &refs),
     ) {
-        lod.force_level = (fi > 0).then(|| (fi - 1) as u32);
+        lod.force_level = index_level(fi);
         c = true;
     }
     if c && let Ok(v) = serde_json::to_value(&lod) {
         *json = v;
     }
-    c
+    (c, preview)
 }
 
 #[cfg(test)]
@@ -1063,5 +1104,25 @@ mod tests {
         assert_eq!(lod_choice_text(Some(LodChoice::Level(2))), "LOD 2");
         assert_eq!(lod_choice_text(Some(LodChoice::Culled)), "culled");
         assert_eq!(lod_choice_text(None), "not drawn yet");
+    }
+
+    #[test]
+    fn level_combos_map_levels_and_indices() {
+        assert_eq!(
+            level_options(2, "Show"),
+            vec!["Automatic", "Show LOD 0", "Show LOD 1", "Show LOD 2"]
+        );
+        assert_eq!(level_index(None, 2), 0);
+        assert_eq!(level_index(Some(0), 2), 1);
+        assert_eq!(
+            level_index(Some(9), 2),
+            3,
+            "out of range shows the coarsest"
+        );
+        assert_eq!(index_level(0), None);
+        assert_eq!(index_level(3), Some(2));
+        for l in 0..=2 {
+            assert_eq!(index_level(level_index(Some(l), 2)), Some(l));
+        }
     }
 }

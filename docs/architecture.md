@@ -228,16 +228,23 @@ know, so saves never capture particles, play mode starts clean from the
 scene snapshot, and the `SceneRenderer` finds them during extraction without
 any extra plumbing. Randomness is a seeded xorshift per emitter (the seed
 defaults to the entity id), and emitters advance in entity-id order, so runs
-are reproducible. Each emitter reserves `max_particles` slots when it starts
-and reuses them, so the steady-state update and extraction do not allocate
-(a counting-allocator test enforces it). The editor owns a second,
-preview `ParticleSystem` that plays every emitter in the edited world.
+are reproducible for the same sequence of frame times (fixed stepping such as
+`play.step` or the editor's preview step; real-time frames vary). Each
+emitter's pool grows on demand up to `max_particles` and keeps its capacity,
+so the steady-state update and extraction do not allocate (a
+counting-allocator test enforces it), and the work of one update is bounded
+whatever the settings or the step (births older than the longest lifetime are
+skipped, at most `max_particles` spawns are attempted per step). The editor
+owns a second, preview `ParticleSystem` that plays every emitter in the
+edited world.
 
 Level of detail is selected in `SceneRenderer::extract` from the view's
 camera (`ember-runtime/src/lod.rs` measures screen size; `ember_core::Lod::select`
-decides with hysteresis), so the renderer only ever sees the chosen mesh.
-glTF models with `<name>_LOD<n>` siblings become one entity with a `lod`
-component at import. Status of the parity checklist items "particles/VFX" and
+decides with hysteresis remembered per entity and view), so the renderer only
+ever sees the chosen mesh. The editor's level preview is a transient override
+handed to `SceneRenderer::set_lod_overrides`, never component data. glTF models
+with `<name>_LOD<n>` siblings become one entity with a `lod` component at
+import. Status of the parity checklist items "particles/VFX" and
 "LOD": done (see `renderer.md` for the component fields and limitations).
 
 ## Navigation

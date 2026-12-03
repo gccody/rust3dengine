@@ -4,8 +4,8 @@
 //!
 //! The selection itself is plain data logic in `ember-core`; the render bridge
 //! ([`crate::render::SceneRenderer`]) measures each object with [`screen_size`] from the
-//! view's camera, remembers the previous choice per entity (hysteresis) and draws the chosen
-//! mesh. Keeping the measurement here (not in the renderer) respects the crate boundary:
+//! view's camera, remembers the previous choice per entity and view (hysteresis) and draws
+//! the chosen mesh. Keeping the measurement here (not in the renderer) respects the crate boundary:
 //! the renderer only ever sees the mesh that was picked.
 
 use std::collections::{BTreeMap, BTreeSet};

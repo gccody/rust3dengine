@@ -226,6 +226,14 @@ fn textures_and_flipbook_frames() {
         // Textured particles fill their whole quad (no soft dot).
         let (ex, ey) = project(&camera(), 64, 64, Vec3::new(0.9, 0.9, 0.0));
         assert!(img.luma(ex, ey) > 50.0, "corner of a textured quad");
+        // The neighbouring frame does not bleed in at either edge (magnified 4-texel frames
+        // sample right next to the frame boundary there).
+        for x in [-0.95, 0.95] {
+            let (px, py) = project(&camera(), 64, 64, Vec3::new(x, 0.0, 0.0));
+            let p = img.pixel(px, py);
+            let other = if expect_red { p[1] } else { p[0] };
+            assert!(other < 5, "frame {frame_index} edge at x {x}: {p:?}");
+        }
     }
     // A destroyed texture falls back to the soft dot instead of a white square.
     renderer.destroy_texture(texture);

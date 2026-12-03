@@ -7,6 +7,10 @@
 //! ([`Time::unscaled_delta`], [`Time::unscaled_elapsed`]) advances with the
 //! same hitch clamping but ignores the scale.
 
+/// Largest [`Time::time_scale`]: faster-than-real-time play is useful for testing, but a
+/// huge scale would turn one frame into minutes of simulation for every system.
+pub const MAX_TIME_SCALE: f64 = 100.0;
+
 /// Timing information for the current frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Time {
@@ -23,7 +27,7 @@ pub struct Time {
     pub frame: u64,
     /// Fixed simulation step in seconds.
     pub fixed_delta: f64,
-    /// Multiplier applied to real time (0 pauses gameplay).
+    /// Multiplier applied to real time (0 pauses gameplay; at most [`MAX_TIME_SCALE`]).
     pub time_scale: f64,
     /// Largest real delta accepted per frame; longer hitches are clamped to
     /// avoid huge simulation jumps after a breakpoint or window drag.
@@ -62,7 +66,12 @@ impl Time {
         };
         self.unscaled_delta = real;
         self.unscaled_elapsed += real;
-        self.delta = real * self.time_scale.max(0.0);
+        let scale = if self.time_scale.is_finite() {
+            self.time_scale.clamp(0.0, MAX_TIME_SCALE)
+        } else {
+            0.0
+        };
+        self.delta = real * scale;
         self.elapsed += self.delta;
         self.frame += 1;
     }
@@ -162,6 +171,13 @@ mod tests {
         assert_eq!(t.unscaled_delta, 0.0);
         t.advance(100.0);
         assert_eq!(t.unscaled_delta, t.max_delta, "hitches are clamped too");
+        // A scale set past the bound (Rust code can write the field) is capped.
+        t.time_scale = 1e9;
+        t.advance(0.1);
+        assert!((t.delta - 0.1 * MAX_TIME_SCALE).abs() < 1e-9);
+        t.time_scale = f64::NAN;
+        t.advance(0.1);
+        assert_eq!(t.delta, 0.0);
     }
 
     #[test]

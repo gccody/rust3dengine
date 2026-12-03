@@ -76,6 +76,29 @@ fn edit_mode_previews_emitters_without_touching_the_scene() {
 }
 
 #[test]
+fn a_step_holds_the_real_time_preview_until_reenabled() {
+    let (_dir, mut core) = project();
+    let id = emitter(&mut core, true);
+    assert!(core.particle_preview_enabled());
+    core.step_particle_preview(0.5).unwrap();
+    assert_eq!(count(&core, id), 30);
+    assert!(!core.particle_preview_enabled(), "held after a step");
+    assert_eq!(core.particles_info()["preview"], false);
+    // Editor frames do not add wall-clock time between steps.
+    for _ in 0..10 {
+        core.tick(1.0 / 60.0);
+    }
+    assert_eq!(count(&core, id), 30);
+    core.step_particle_preview(0.5).unwrap();
+    assert_eq!(count(&core, id), 60);
+    // Turning it on resumes real time without removing particles.
+    core.set_particle_preview(true);
+    assert!(core.particle_preview_enabled());
+    core.tick(0.1);
+    assert!(count(&core, id) > 60);
+}
+
+#[test]
 fn preview_steps_deterministically() {
     let (_dir, mut core) = project();
     let id = emitter(&mut core, true);
@@ -192,17 +215,36 @@ fn lod_info_and_preview() {
     assert!(info["force_level"].is_null());
     assert!(info["camera_distance"].as_f64().unwrap() > 0.0);
 
+    // The preview is a transient editor override: no edit, no undo step, not saved.
+    let history = core.history.undo_len();
+    core.dirty = false;
     core.set_lod_preview(id, Some(1)).unwrap();
-    assert_eq!(core.world.get::<Lod>(id).unwrap().force_level, Some(1));
+    assert_eq!(core.lod_preview(id), Some(1));
+    assert_eq!(core.lod_info(id).unwrap()["preview_level"], 1);
+    assert_eq!(core.lod_previews().get(&id), Some(&1));
+    assert_eq!(core.world.get::<Lod>(id).unwrap().force_level, None);
+    assert_eq!(core.history.undo_len(), history);
+    assert!(!core.dirty);
     assert!(
         core.set_lod_preview(id, Some(2)).is_err(),
         "only levels 0..=1 exist"
     );
-    assert_eq!(core.undo().unwrap().as_deref(), Some("Show LOD 1"));
-    assert_eq!(core.world.get::<Lod>(id).unwrap().force_level, None);
-    core.set_lod_preview(id, Some(0)).unwrap();
+    assert_eq!(
+        core.lod_preview(id),
+        Some(1),
+        "a rejected level keeps the preview"
+    );
+    core.save_scene(None).unwrap();
+    let text = std::fs::read_to_string(core.project_dir.join(&core.scene_path)).unwrap();
+    assert!(!text.contains("force_level: Some"), "{text}");
     core.set_lod_preview(id, None).unwrap();
-    assert_eq!(core.world.get::<Lod>(id).unwrap().force_level, None);
+    assert_eq!(core.lod_preview(id), None);
+    assert!(core.lod_info(id).unwrap()["preview_level"].is_null());
+    // Opening another scene forgets previews.
+    core.set_lod_preview(id, Some(0)).unwrap();
+    let path = core.scene_path.clone();
+    core.open_scene(&path).unwrap();
+    assert!(core.lod_previews().is_empty());
 
     let plain = core.create_entity("Plain", None, None).unwrap();
     assert!(core.lod_info(plain).is_err());

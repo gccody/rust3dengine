@@ -6,10 +6,15 @@
 //! state is a runtime-only ECS component, so it never reaches the scene file, the undo
 //! history or play mode (which starts from a snapshot of the scene data). The controls
 //! (play, stop, burst, ...) act on the running game in play mode, like scripts do.
+//! Stepping the preview by a fixed time (automation, tests) pauses the real-time preview
+//! until it is turned on again, so stepped results do not depend on wall-clock frames.
 //!
 //! Level of detail needs no simulation: the editor reports a component's levels and the
-//! editor camera's distance, and previews one level by forcing it (an undoable component
-//! edit, so the choice is visible in the scene file until it is set back to automatic).
+//! editor camera's distance, and previews one level with a transient editor override (the
+//! render bridge draws it; the component's authored `force_level`, which ships with the
+//! game, is untouched, and nothing enters the undo history or the scene file).
+
+use std::collections::BTreeMap;
 
 use ember_runtime::core::particles::MAX_BURST_COUNT;
 use ember_runtime::core::{EntityId, Lod, MeshRenderer, ParticleEmitter, World};
@@ -25,11 +30,16 @@ pub const MAX_PREVIEW_STEP: f64 = 10.0;
 /// effects jump ahead.
 const MAX_PREVIEW_DT: f64 = 0.1;
 
-/// Edit-mode particle preview (see the module docs).
+/// Edit-mode effect previews (see the module docs): the particle simulation and the
+/// level-of-detail overrides.
 #[derive(Debug)]
 pub(crate) struct ParticlePreview {
     system: ParticleSystem,
     enabled: bool,
+    /// A fixed-time step paused the real-time preview (until it is enabled again).
+    held: bool,
+    /// Entities drawn at one level of detail (editor only, never saved).
+    lod: BTreeMap<EntityId, u32>,
 }
 
 impl Default for ParticlePreview {
@@ -37,6 +47,8 @@ impl Default for ParticlePreview {
         Self {
             system: ParticleSystem::preview(),
             enabled: true,
+            held: false,
+            lod: BTreeMap::new(),
         }
     }
 }
@@ -44,13 +56,13 @@ impl Default for ParticlePreview {
 /// A control applied to one emitter by [`EditorCore::particle_control`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParticleAction {
-    /// (Re)start emitting from the beginning of the cycle.
+    /// Start emitting from the beginning of the cycle (nothing while already playing).
     Play,
     /// Stop emitting; live particles finish.
     Stop,
     /// Remove the live particles.
     Clear,
-    /// Clear, then play: the effect from its first frame.
+    /// Stop, clear, then play: the effect from its first frame.
     Restart,
     /// Emit this many particles at once.
     Burst(u32),
@@ -117,23 +129,27 @@ fn emitter_json(world: &World, id: EntityId) -> Value {
 }
 
 impl EditorCore {
-    /// Whether edit mode previews particle effects.
+    /// Whether edit mode previews particle effects in real time (off, or paused by
+    /// [`EditorCore::step_particle_preview`] until turned on again).
     pub fn particle_preview_enabled(&self) -> bool {
-        self.particle_preview.enabled
+        self.particle_preview.enabled && !self.particle_preview.held
     }
 
-    /// Turns the edit-mode particle preview on or off (off removes the previewed particles).
+    /// Turns the real-time edit-mode particle preview on (also resuming it after a step) or
+    /// off (off removes the previewed particles).
     pub fn set_particle_preview(&mut self, enabled: bool) {
         self.particle_preview.enabled = enabled;
+        self.particle_preview.held = false;
         if !enabled {
             clear_states(&mut self.world);
         }
     }
 
     /// Advances the edit-mode preview by `real_dt` seconds of wall-clock time (called by
-    /// [`EditorCore::tick`]; nothing happens in play mode or with the preview off).
+    /// [`EditorCore::tick`]; nothing happens in play mode, with the preview off or while a
+    /// step holds it).
     pub(crate) fn tick_particle_preview(&mut self, real_dt: f64) {
-        if self.play.is_some() || !self.particle_preview.enabled {
+        if self.play.is_some() || !self.particle_preview_enabled() {
             return;
         }
         let dt = if real_dt.is_finite() {
@@ -145,8 +161,10 @@ impl EditorCore {
     }
 
     /// Advances the edit-mode particle preview by `seconds` in 1/60 s frames (deterministic
-    /// stepping for automation and tests; works with the real-time preview off too).
-    /// Returns the number of frames simulated.
+    /// stepping for automation and tests; works with the real-time preview off too). The
+    /// real-time preview then pauses until [`EditorCore::set_particle_preview`] turns it on,
+    /// so editor frames cannot add wall-clock time between steps. Returns the number of
+    /// frames simulated.
     pub fn step_particle_preview(&mut self, seconds: f64) -> EditorResult<u32> {
         if self.play.is_some() {
             return Err(EditorError::State(
@@ -158,6 +176,7 @@ impl EditorCore {
                 "`seconds` must be in (0, {MAX_PREVIEW_STEP}]"
             )));
         }
+        self.particle_preview.held = true;
         let frames = (seconds * 60.0).ceil().max(1.0) as u32;
         let dt = seconds / f64::from(frames);
         for _ in 0..frames {
@@ -168,7 +187,7 @@ impl EditorCore {
 
     /// The particle emitters of the active world (edit or play) in entity order:
     /// `{preview, playing, total_particles, emitters: [{id, name, active, playing, stopped,
-    /// particles, max_particles}]}`.
+    /// particles, max_particles}]}` (`preview`: the real-time preview runs).
     pub fn particles_info(&self) -> Value {
         let world = self.active_world();
         let mut ids: Vec<EntityId> = world
@@ -180,7 +199,7 @@ impl EditorCore {
         let emitters: Vec<Value> = ids.iter().map(|&id| emitter_json(world, id)).collect();
         let total: usize = ids.iter().map(|&id| particles::status(world, id).1).sum();
         json!({
-            "preview": self.particle_preview.enabled,
+            "preview": self.particle_preview_enabled(),
             "playing": self.is_playing(),
             "total_particles": total,
             "emitters": emitters,
@@ -208,9 +227,9 @@ impl EditorCore {
             ParticleAction::Play => particles::play(world, id),
             ParticleAction::Stop => particles::stop(world, id),
             ParticleAction::Clear => particles::clear(world, id),
-            ParticleAction::Restart => {
-                particles::clear(world, id).and_then(|()| particles::play(world, id))
-            }
+            ParticleAction::Restart => particles::stop(world, id)
+                .and_then(|()| particles::clear(world, id))
+                .and_then(|()| particles::play(world, id)),
             ParticleAction::Burst(n) => particles::burst(world, id, n).map(|e| {
                 emitted = Some(e);
             }),
@@ -225,8 +244,9 @@ impl EditorCore {
 
     /// The level-of-detail setup of `id` in the active world: `{id, levels: [{level, mesh,
     /// screen_size}], cull_screen_size, cull_distance, hysteresis, force_level,
-    /// camera_distance}` (level 0 is the mesh renderer's own mesh; `camera_distance` is
-    /// measured from the editor camera).
+    /// preview_level, camera_distance}` (level 0 is the mesh renderer's own mesh;
+    /// `preview_level` is the editor override of [`EditorCore::set_lod_preview`];
+    /// `camera_distance` is measured from the editor camera).
     pub fn lod_info(&self, id: EntityId) -> EditorResult<Value> {
         let world = self.active_world();
         if !world.contains(id) {
@@ -252,8 +272,6 @@ impl EditorCore {
                     })
                 }),
         );
-        let position = world.global_transform(id).translation();
-        let camera = self.editor_camera.desc().position;
         Ok(json!({
             "id": id.0,
             "levels": levels,
@@ -261,34 +279,60 @@ impl EditorCore {
             "cull_distance": lod.cull_distance,
             "hysteresis": lod.hysteresis,
             "force_level": lod.force_level,
-            "camera_distance": position.distance(camera),
+            "preview_level": self.lod_preview(id),
+            "camera_distance": self.lod_camera_distance(id),
         }))
     }
 
-    /// Forces `id` to draw one level of detail (`None`: automatic selection again). An
-    /// undoable edit in edit mode.
+    /// Distance from the editor camera to `id`'s origin in the active world (m).
+    pub fn lod_camera_distance(&self, id: EntityId) -> f32 {
+        let position = self.active_world().global_transform(id).translation();
+        position.distance(self.editor_camera.desc().position)
+    }
+
+    /// The level `id` is previewed at ([`EditorCore::set_lod_preview`]), if any.
+    pub fn lod_preview(&self, id: EntityId) -> Option<u32> {
+        self.particle_preview.lod.get(&id).copied()
+    }
+
+    /// Every level-of-detail preview, for the render bridge
+    /// (`SceneRenderer::set_lod_overrides`).
+    pub fn lod_previews(&self) -> &BTreeMap<EntityId, u32> {
+        &self.particle_preview.lod
+    }
+
+    /// Forgets every level-of-detail preview (a different world is being edited).
+    pub(crate) fn reset_lod_previews(&mut self) {
+        self.particle_preview.lod.clear();
+    }
+
+    /// Previews one level of detail of `id` in the editor's views (`None`: automatic
+    /// selection again). A transient editor override: the component (and its authored
+    /// `force_level`) is unchanged, nothing is undoable or saved, and opening another scene
+    /// forgets it.
     pub fn set_lod_preview(&mut self, id: EntityId, level: Option<u32>) -> EditorResult<()> {
-        let label = match level {
-            Some(l) => format!("Show LOD {l}"),
-            None => "Automatic LOD".to_string(),
-        };
-        self.edit(&label, |w, _| {
-            if !w.contains(id) {
-                return Err(invalid(format!("entity {id} does not exist")));
+        let world = self.active_world();
+        if !world.contains(id) {
+            return Err(invalid(format!("entity {id} does not exist")));
+        }
+        let lod = world
+            .get::<Lod>(id)
+            .ok_or_else(|| invalid(format!("entity {id} has no lod component")))?;
+        match level {
+            Some(l) if l as usize > lod.level_count() => Err(invalid(format!(
+                "level {l} does not exist (0..={})",
+                lod.level_count()
+            ))),
+            Some(l) => {
+                drop(lod);
+                self.particle_preview.lod.insert(id, l);
+                Ok(())
             }
-            let mut lod = w
-                .get_mut::<Lod>(id)
-                .ok_or_else(|| invalid(format!("entity {id} has no lod component")))?;
-            if let Some(l) = level
-                && l as usize > lod.level_count()
-            {
-                return Err(invalid(format!(
-                    "level {l} does not exist (0..={})",
-                    lod.level_count()
-                )));
+            None => {
+                drop(lod);
+                self.particle_preview.lod.remove(&id);
+                Ok(())
             }
-            lod.force_level = level;
-            Ok(())
-        })
+        }
     }
 }

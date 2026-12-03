@@ -1203,7 +1203,7 @@ fn agent_previews_particles_and_levels_of_detail() {
         // Deterministic preview stepping (the real-time preview runs from the host's tick).
         let info = call(&mut c, "particles.preview", json!({"step": 0.5}));
         assert_eq!(info["frames"], 30);
-        assert_eq!(info["preview"], true);
+        assert_eq!(info["preview"], false, "a step holds the real-time preview");
         assert_eq!(info["emitters"][0]["id"], fire);
         assert_eq!(info["total_particles"], 60);
         let burst = call(
@@ -1268,8 +1268,12 @@ fn agent_previews_particles_and_levels_of_detail() {
         let lod = call(&mut c, "lod.info", json!({"id": rock}));
         assert_eq!(lod["levels"].as_array().unwrap().len(), 2);
         assert_eq!(lod["cull_distance"], 80.0);
-        let forced = call(&mut c, "lod.preview", json!({"id": rock, "level": 1}));
-        assert_eq!(forced["force_level"], 1);
+        let previewed = call(&mut c, "lod.preview", json!({"id": rock, "level": 1}));
+        assert_eq!(previewed["preview_level"], 1);
+        assert!(
+            previewed["force_level"].is_null(),
+            "authored data untouched"
+        );
         let bad = c
             .call("lod.preview", json!({"id": rock, "level": 5}))
             .unwrap()
@@ -1280,8 +1284,9 @@ fn agent_previews_particles_and_levels_of_detail() {
             .unwrap()
             .unwrap_err();
         assert_eq!(missing.code, codes::INVALID_PARAMS);
-        call(&mut c, "history.undo", json!({}));
-        assert!(call(&mut c, "lod.info", json!({"id": rock}))["force_level"].is_null());
+        let auto = call(&mut c, "lod.preview", json!({"id": rock, "level": null}));
+        assert!(auto["preview_level"].is_null());
+        assert!(auto["force_level"].is_null());
 
         // Play mode: controls reach the running game's emitter.
         call(&mut c, "play.start", json!({}));

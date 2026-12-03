@@ -269,6 +269,10 @@ procedural soft round dot), a flipbook grid and a `ParticleBlendMode`.
   so separate effects layer correctly in the common case.
 - **Textures.** A batch texture is any `TextureHandle` (sRGB colour); a destroyed handle falls
   back to the soft dot. Bind groups are cached per texture and dropped when the texture is.
+  Flipbook lookups are clamped to their frame, inset by half a texel of the coarsest mip the
+  sampler may blend, so neighbouring frames do not bleed in under bilinear filtering or
+  mipmapping (until a frame is only a few texels wide in the sampled mip, where the mip
+  texels themselves mix frames); the sampler clamps at the sheet's outer edges.
   Pipelines are created on first use per blend mode and MSAA sample count. Particles are not
   lit, cast no shadows and are skipped by the data debug views (normals, roughness, ...); the
   overdraw view ignores them.
@@ -366,8 +370,9 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   by the drawn transform, textures loaded like material textures) in ascending entity order,
   one batch per emitter; inactive entities are skipped. Component fields
   (`particle_emitter`): `play_on_start`, `looping`, `duration` (s, one cycle), `prewarm`,
-  `start_delay`, `rate` (per second), `bursts` (`time`, `count`, `cycles`: 0 = every cycle,
-  `interval`), `max_particles` (hard cap, memory reserved up front; at most 100 000),
+  `start_delay`, `rate` (per second), `bursts` (`time`, `count`, `cycles`: repetitions per
+  cycle, 1–1000 with 0 counting as 1, `interval`: seconds between them, 0 fires them
+  together), `max_particles` (hard cap, the pool grows on demand; at most 100 000),
   `lifetime`, `speed`, `size`, `rotation` (degrees) and `angular_velocity` (degrees/s) as
   `{min, max}` ranges, `shape` (`Point`, `Sphere {radius, surface}`, `Cone {angle, radius}`
   around local +Y, `Box {half_extents}`), `direction_randomness` (0–1), `color` and optional
@@ -376,9 +381,16 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   `color_over_lifetime` (gradient keys `{t, color}`, empty = white), `texture`, `flipbook`
   (`columns`, `rows`, `fps`: 0 = once over the life, `random_start`), `blend` (`Additive` or
   `Alpha`), `space` (`World`: particles stay where emitted; `Local`: they move with the
-  entity), `seed` (0 derives one from the entity id) and `unscaled_time`. Every value is
-  clamped or replaced when non-finite, so a broken scene cannot make the simulation
-  unbounded. The update does not allocate once each emitter's pool exists
+  entity), `seed` (0 derives one from the entity id) and `unscaled_time`. The entity's scale
+  stretches the emission shape; speeds and gravity stay in world units in both spaces, and
+  `size` ignores the scale. World-space particles spawn at the drawn (physics-interpolated)
+  pose. `prewarm` simulates the longest particle lifetime, so a looping effect starts with
+  every particle a steady effect shows. Every value is clamped or replaced when non-finite,
+  and one update's work is bounded whatever the settings and the step: births older than
+  the longest lifetime are skipped without simulating them, burst repetitions before the
+  step are not walked and at most `max_particles` spawns are attempted per emitter and step.
+  Looping emitters wrap their cycle clock, so they keep their rate however long they run.
+  The update does not allocate once each emitter's pool has grown
   (`tests/particles_alloc.rs` enforces it).
 - Level of detail: a `lod` component lists coarser meshes for an entity's mesh renderer
   (`levels: [{mesh, screen_size}]`, at most 8; the mesh renderer's own mesh is LOD 0 and its
@@ -389,14 +401,20 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   `r / half_height` for orthographic cameras). Level `i` is used while the size is below
   `levels[i-1].screen_size` (thresholds are made non-increasing), nothing is drawn below
   `cull_screen_size` or beyond `cull_distance`. To stop popping at a boundary the previous
-  frame's choice is kept per entity and per renderer: a finer level only returns once the
+  frame's choice is kept per entity and per view (the live view of `render` and the
+  offscreen captures of `render_to_rgba` remember separately, so a screenshot from another
+  camera does not disturb the viewport): a finer level only returns once the
   size exceeds its threshold by `hysteresis` (default 10 %), and a distance-culled object only
   reappears inside `cull_distance / (1 + hysteresis)`. Shadows use the chosen mesh too. A
   coarser glTF level is skinned only when it uses the same skin as LOD 0. Model import groups
   sibling nodes named `<name>_LOD0`, `<name>_LOD1`, ... (case-insensitive; a plain `<name>`
   sibling counts as LOD 0) into one entity with a `lod` component (thresholds 0.5, 0.25, ...);
   the coarser nodes get no entities unless they have children, are skin joints or the model
-  is animated. `SceneRenderer::lod_choice(id)` reports what the last frame drew.
+  is animated. Coarser levels are drawn with LOD 0's transform (the entity's), so their
+  nodes should share LOD 0's placement in the model. `SceneRenderer::lod_choice(id)` reports
+  what the last frame drew. `force_level` is authored data that ships with the game; the
+  editor previews a level with `SceneRenderer::set_lod_overrides` instead (transient, never
+  saved).
 - `SceneRenderer::set_debug_view` selects the debug view of the following frames (the editor
   RPC `render.screenshot {view}` uses it). `render` passes the real time between frames as
   `delta_time`; `render_to_rgba` adapts instantly.

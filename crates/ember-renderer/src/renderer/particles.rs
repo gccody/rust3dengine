@@ -92,7 +92,9 @@ impl ParticleRenderer {
                 sampler_entry(8, fs, wgpu::SamplerBindingType::Filtering),
             ],
         });
-        // Clamped so flipbook frames at the sheet's edges do not bleed into the opposite one.
+        // Clamped so sampling at the sheet's outer edges does not wrap around to the
+        // opposite side; the shader keeps the filter inside each flipbook frame (inner
+        // frame boundaries).
         let sampler = gpu_util::linear_sampler(
             device,
             "particle sampler",
@@ -347,8 +349,10 @@ fn build_into(
             depth: (centre - eye).dot(forward),
         });
     }
-    // Back to front; equal depths keep submission order (stable sort).
-    t.draws.sort_by(|a, b| b.depth.total_cmp(&a.depth));
+    // Back to front; equal depths keep submission order (`first` grows with it). Unstable
+    // sorting with that tiebreak gives the same order without a scratch allocation.
+    t.draws
+        .sort_unstable_by(|a, b| b.depth.total_cmp(&a.depth).then(a.first.cmp(&b.first)));
 }
 
 impl Renderer {

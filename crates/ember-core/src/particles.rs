@@ -21,6 +21,8 @@ pub const MAX_CURVE_KEYS: usize = 16;
 pub const MAX_BURSTS: usize = 32;
 /// Largest particle count of one burst.
 pub const MAX_BURST_COUNT: u32 = 10_000;
+/// Most repetitions of one burst per cycle.
+pub const MAX_BURST_CYCLES: u32 = 1000;
 /// Longest particle lifetime and emitter duration (seconds).
 pub const MAX_LIFETIME: f32 = 600.0;
 /// Largest emission rate (particles per second).
@@ -150,7 +152,7 @@ pub struct ParticleBurst {
     pub time: f32,
     /// Particles emitted (at most [`MAX_BURST_COUNT`]).
     pub count: u32,
-    /// How many times the burst fires per cycle (at least 1).
+    /// How many times the burst fires per cycle, `1..=MAX_BURST_CYCLES` (0 counts as 1).
     pub cycles: u32,
     /// Seconds between repetitions.
     pub interval: f32,
@@ -168,15 +170,31 @@ impl Default for ParticleBurst {
 }
 
 impl ParticleBurst {
+    /// Repetitions per cycle, `cycles` clamped to `1..=MAX_BURST_CYCLES`.
+    #[must_use]
+    pub fn cycles_clamped(&self) -> u32 {
+        self.cycles.clamp(1, MAX_BURST_CYCLES)
+    }
+
+    /// Time of the first repetition in the cycle (s, non-negative and finite).
+    #[must_use]
+    pub fn time_clamped(&self) -> f32 {
+        finite_or(self.time, 0.0).max(0.0)
+    }
+
+    /// Seconds between repetitions (non-negative and finite; 0 fires them all at once).
+    #[must_use]
+    pub fn interval_clamped(&self) -> f32 {
+        finite_or(self.interval, 0.0).max(0.0)
+    }
+
     /// The time of repetition `i` (sanitized), or `None` past the last repetition.
     #[must_use]
     pub fn fire_time(&self, i: u32) -> Option<f32> {
-        if i >= self.cycles.clamp(1, 1000) {
+        if i >= self.cycles_clamped() {
             return None;
         }
-        let start = finite_or(self.time, 0.0).max(0.0);
-        let interval = finite_or(self.interval, 0.0).max(0.0);
-        Some(start + interval * i as f32)
+        Some(self.time_clamped() + self.interval_clamped() * i as f32)
     }
 
     /// Particle count, capped at [`MAX_BURST_COUNT`].
@@ -367,8 +385,8 @@ impl Flipbook {
 /// `bursts` of each cycle. A looping emitter repeats cycles forever, otherwise it stops
 /// emitting after one cycle (live particles finish their life). Each particle gets a
 /// lifetime, speed, size, rotation and color picked from the ranges by a random generator
-/// seeded from `seed` (or the entity id when it is 0), so a run is reproducible. Size and
-/// color then follow the curves over the particle's life.
+/// seeded from `seed` (or the entity id when it is 0), so a run is reproducible for the same
+/// sequence of frame times. Size and color then follow the curves over the particle's life.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ParticleEmitter {
@@ -379,7 +397,8 @@ pub struct ParticleEmitter {
     pub looping: bool,
     /// Length of one cycle (s).
     pub duration: f32,
-    /// A looping emitter starts as if it had already run for one cycle (no build-up).
+    /// A looping emitter starts as if it had already run for the longest particle lifetime
+    /// (fully developed, no build-up).
     pub prewarm: bool,
     /// Seconds before the first particle after the emitter starts playing.
     pub start_delay: f32,
@@ -397,7 +416,8 @@ pub struct ParticleEmitter {
     pub shape: EmitterShape,
     /// 0 = directions follow the shape, 1 = completely random directions.
     pub direction_randomness: f32,
-    /// Initial width and height of each billboard (m).
+    /// Initial width and height of each billboard (m; the entity's scale does not change
+    /// it).
     pub size: FloatRange,
     /// Initial rotation of each billboard (degrees).
     pub rotation: FloatRange,
@@ -423,7 +443,9 @@ pub struct ParticleEmitter {
     pub flipbook: Flipbook,
     /// Additive (glows) or alpha blending (smoke).
     pub blend: ParticleBlend,
-    /// Whether particles stay in the world or move with the emitter.
+    /// Whether particles stay in the world or move with the emitter. The entity's scale
+    /// stretches the emission shape in both spaces; speeds and gravity stay in world units
+    /// (a scaled local-space emitter does not make particles fly or fall faster).
     pub space: SimulationSpace,
     /// Random seed; 0 derives one from the entity id.
     pub seed: u64,
@@ -641,6 +663,13 @@ mod tests {
         assert_eq!(b.count_clamped(), MAX_BURST_COUNT);
         let zero = ParticleBurst { cycles: 0, ..b };
         assert_eq!(zero.fire_time(0), Some(1.0), "at least one cycle");
+        assert_eq!(zero.fire_time(1), None);
+        let many = ParticleBurst {
+            cycles: u32::MAX,
+            ..b
+        };
+        assert_eq!(many.cycles_clamped(), MAX_BURST_CYCLES);
+        assert!(many.fire_time(MAX_BURST_CYCLES).is_none());
         let garbage = ParticleBurst {
             time: f32::NAN,
             interval: -3.0,

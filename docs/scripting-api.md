@@ -446,7 +446,7 @@ over UI.
 
 `time.delta()`, `time.elapsed()`, `time.frame() -> int`,
 `time.fixed_delta()`, `time.scale()`, `time.set_scale(s: float)` (0 pauses
-gameplay time).
+gameplay time; at most 100, larger values are an error).
 
 `time.unscaled_delta()` and `time.unscaled_elapsed()` are real seconds that
 ignore the time scale (with the same clamping of long hitches as `delta`):
@@ -1069,7 +1069,7 @@ These methods require a live entity with a `particle_emitter`:
 
 | Method / property | Returns | Description |
 |-------------------|---------|-------------|
-| `play_particles()` | | Start (or restart) emitting from the beginning of the cycle; live particles stay. Prewarmed looping emitters start fully developed. |
+| `play_particles()` | | Start emitting from the beginning of the cycle; live particles stay. Does nothing while the emitter is already playing (safe to call every frame; `stop_particles()` first to restart). A prewarmed looping emitter without live particles starts fully developed. |
 | `stop_particles()` | | Stop emitting; live particles finish their lives. |
 | `clear_particles()` | | Remove every live particle (emission continues if playing). |
 | `burst_particles(count: int)` | `int` | Emit `count` (0–10000) particles at once, even while stopped; returns how many fit under `max_particles`. |
@@ -1090,9 +1090,7 @@ fn on_update(dt: float) {
     // Thrusters: emission follows the throttle.
     if input.key_down("Space") {
         self.particle_rate = 200.0
-        if not self.particles_playing() {
-            self.play_particles()
-        }
+        self.play_particles() // no effect while already playing
     } else {
         self.stop_particles()
     }

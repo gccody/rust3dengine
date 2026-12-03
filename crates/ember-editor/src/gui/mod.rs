@@ -910,6 +910,7 @@ impl App {
                     .unwrap_or_default()
             };
             gpu.scene.set_debug_view(view);
+            gpu.scene.set_lod_overrides(self.core.lod_previews());
             gpu.scene.render(
                 &gpu.ctx,
                 world,

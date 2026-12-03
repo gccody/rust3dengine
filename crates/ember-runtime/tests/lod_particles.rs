@@ -111,7 +111,7 @@ fn scene_renderer_switches_levels_with_distance() {
     let settings = dark_settings();
     let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
     let (w, h) = (64u32, 64u32);
-    let mut shoot = |world: &World, distance: f32| {
+    let shoot = |renderer: &mut SceneRenderer, world: &World, distance: f32| {
         let camera = CameraDesc::look_at(
             Vec3::new(0.0, 0.5, distance),
             Vec3::new(0.0, 0.5, 0.0),
@@ -137,43 +137,134 @@ fn scene_renderer_switches_levels_with_distance() {
     };
     let dominant = |p: [u8; 3]| (0..3).max_by_key(|&c| p[c]).unwrap();
 
-    let (near, choice) = shoot(&world, 3.0);
+    let (near, choice) = shoot(&mut renderer, &world, 3.0);
     assert_eq!(choice, Some(LodChoice::Level(0)));
     assert_eq!(dominant(near), 0, "LOD0 is red: {near:?}");
-    let (mid, choice) = shoot(&world, 9.0);
+    let (mid, choice) = shoot(&mut renderer, &world, 9.0);
     assert_eq!(choice, Some(LodChoice::Level(1)));
     assert_eq!(dominant(mid), 1, "LOD1 is green: {mid:?}");
-    let (far, choice) = shoot(&world, 30.0);
+    let (far, choice) = shoot(&mut renderer, &world, 30.0);
     assert_eq!(choice, Some(LodChoice::Level(2)));
     assert_eq!(dominant(far), 2, "LOD2 is blue: {far:?}");
 
     // Hysteresis: just inside the LOD1 threshold coming from farther away stays coarse.
-    let (_, from_far) = shoot(&world, 13.0);
+    let (_, from_far) = shoot(&mut renderer, &world, 13.0);
     assert_eq!(from_far, Some(LodChoice::Level(2)));
-    let (_, back) = shoot(&world, 11.9);
+    let (_, back) = shoot(&mut renderer, &world, 11.9);
     assert_eq!(
         back,
         Some(LodChoice::Level(2)),
         "within the hysteresis band"
     );
-    let (_, closer) = shoot(&world, 10.0);
+    let (_, closer) = shoot(&mut renderer, &world, 10.0);
     assert_eq!(closer, Some(LodChoice::Level(1)));
 
     // A cull distance hides the object entirely.
     world.get_mut::<Lod>(rock).unwrap().cull_distance = 50.0;
-    let (culled, choice) = shoot(&world, 60.0);
+    let (culled, choice) = shoot(&mut renderer, &world, 60.0);
     assert_eq!(choice, Some(LodChoice::Culled));
     assert_eq!(culled, [0, 0, 0]);
 
-    // A forced level ignores distance (the editor's preview).
+    // A forced level ignores distance (authored data, shipped with the game).
     world.get_mut::<Lod>(rock).unwrap().force_level = Some(2);
-    let (forced, choice) = shoot(&world, 3.0);
+    let (forced, choice) = shoot(&mut renderer, &world, 3.0);
     assert_eq!(choice, Some(LodChoice::Level(2)));
     assert_eq!(dominant(forced), 2);
+    world.get_mut::<Lod>(rock).unwrap().force_level = None;
+
+    // The editor's preview override wins without touching the component.
+    let mut overrides = std::collections::BTreeMap::new();
+    overrides.insert(rock, 1);
+    renderer.set_lod_overrides(&overrides);
+    let (previewed, choice) = shoot(&mut renderer, &world, 3.0);
+    assert_eq!(choice, Some(LodChoice::Level(1)));
+    assert_eq!(dominant(previewed), 1);
+    overrides.insert(rock, 99);
+    renderer.set_lod_overrides(&overrides);
+    assert_eq!(
+        shoot(&mut renderer, &world, 3.0).1,
+        Some(LodChoice::Level(2)),
+        "clamped"
+    );
+    renderer.set_lod_overrides(&Default::default());
+    assert_eq!(
+        shoot(&mut renderer, &world, 3.0).1,
+        Some(LodChoice::Level(0))
+    );
+    assert_eq!(world.get::<Lod>(rock).unwrap().force_level, None);
 
     // Entities without a Lod report none.
     let other = world.spawn_named("Plain");
     assert_eq!(renderer.lod_choice(other), None);
+}
+
+#[test]
+fn level_hysteresis_is_remembered_per_view() {
+    let Some(ctx) = gpu() else { return };
+    let assets = assets();
+    let (world, rock) = rock_world(assets.as_ref());
+    let settings = dark_settings();
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut renderer = SceneRenderer::new(&ctx, format).unwrap();
+    let (w, h) = (64u32, 64u32);
+    let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("live view"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let camera = |distance: f32| {
+        CameraDesc::look_at(
+            Vec3::new(0.0, 0.5, distance),
+            Vec3::new(0.0, 0.5, 0.0),
+            0.6,
+            0.1,
+            500.0,
+        )
+    };
+    let live = |renderer: &mut SceneRenderer, distance: f32| {
+        renderer.render(
+            &ctx,
+            &world,
+            &settings,
+            assets.as_ref(),
+            camera(distance),
+            &[],
+            &[],
+            &[],
+            &view,
+            w,
+            h,
+        );
+        renderer.lod_choice(rock)
+    };
+    assert_eq!(live(&mut renderer, 30.0), Some(LodChoice::Level(2)));
+    // A close-up screenshot from another camera ...
+    renderer
+        .render_to_rgba(
+            &ctx,
+            &world,
+            &settings,
+            assets.as_ref(),
+            camera(3.0),
+            &[],
+            &[],
+            w,
+            h,
+        )
+        .unwrap();
+    assert_eq!(renderer.lod_choice(rock), Some(LodChoice::Level(0)));
+    // ... does not reset the live view's memory: within the band it stays coarse.
+    assert_eq!(live(&mut renderer, 11.9), Some(LodChoice::Level(2)));
 }
 
 fn emitter() -> ParticleEmitter {

@@ -243,6 +243,7 @@ impl EditorCore {
             self.log.warn("editor", format!("{path}: {w}"));
         }
         self.world = world;
+        self.reset_lod_previews();
         self.settings = scene.settings.clone();
         self.scene_name = scene.name.clone();
         self.scene_header = scene.header.clone();
@@ -262,6 +263,7 @@ impl EditorCore {
         self.leave_prefab_mode()?;
         self.stop_play();
         self.world = World::new();
+        self.reset_lod_previews();
         self.settings = SceneSettings::default();
         self.scene_name = name.to_string();
         self.scene_header.clear();

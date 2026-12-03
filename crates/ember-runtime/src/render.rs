@@ -34,7 +34,7 @@
 //! not grow across scene changes.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -339,10 +339,33 @@ pub struct SceneRenderer {
     morph_weights: Vec<f32>,
     /// This frame's particle billboards.
     particles: crate::particles::ParticleExtraction,
-    /// Level of detail drawn per entity last frame (hysteresis), and this frame's.
-    lod_choices: HashMap<EntityId, LodChoice>,
-    lod_next: HashMap<EntityId, LodChoice>,
+    /// Level-of-detail hysteresis memory per view: the live view ([`Self::render`]) and
+    /// offscreen captures ([`Self::render_to_rgba`]) remember separately, so a screenshot
+    /// from another camera does not leave the viewport on a wrong level.
+    lod_views: [LodMemory; 2],
+    /// The view of the last extraction (the one [`Self::lod_choice`] reports).
+    lod_view: LodView,
+    /// Editor previews: entities that always draw one level (see
+    /// [`Self::set_lod_overrides`]).
+    lod_overrides: BTreeMap<EntityId, u32>,
+    /// Particle texture handles by path, so a textured emitter costs no key allocation per
+    /// frame; cleared whenever a cached texture is dropped.
+    particle_textures: HashMap<String, Option<TextureHandle>>,
     hud: HudRenderer,
+}
+
+/// Level of detail drawn per entity by a view's last frame (hysteresis), and this frame's.
+#[derive(Debug, Default)]
+struct LodMemory {
+    choices: HashMap<EntityId, LodChoice>,
+    next: HashMap<EntityId, LodChoice>,
+}
+
+/// Which hysteresis memory an extraction uses (see `SceneRenderer::lod_views`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LodView {
+    Live = 0,
+    Offscreen = 1,
 }
 
 impl std::fmt::Debug for SceneRenderer {
@@ -395,8 +418,10 @@ impl SceneRenderer {
             joint_matrices: Vec::new(),
             morph_weights: Vec::new(),
             particles: crate::particles::ParticleExtraction::default(),
-            lod_choices: HashMap::new(),
-            lod_next: HashMap::new(),
+            lod_views: Default::default(),
+            lod_view: LodView::Live,
+            lod_overrides: BTreeMap::new(),
+            particle_textures: HashMap::new(),
             hud: HudRenderer::new(),
         })
     }
@@ -439,8 +464,34 @@ impl SceneRenderer {
     }
 
     fn drop_texture(&mut self, key: &(String, bool)) {
+        self.particle_textures.clear();
         if let Some(t) = self.textures.remove(key).and_then(|c| c.texture) {
             self.renderer.destroy_texture(t);
+        }
+    }
+
+    /// The texture of a particle emitter (sRGB), through a cache keyed by the path alone so
+    /// the per-frame lookup does not allocate.
+    fn particle_texture(
+        &mut self,
+        ctx: &GpuContext,
+        assets: &dyn AssetSource,
+        path: &str,
+    ) -> Option<TextureHandle> {
+        if let Some(t) = self.particle_textures.get(path) {
+            return *t;
+        }
+        let t = self.texture(ctx, assets, path, true);
+        self.particle_textures.insert(path.to_string(), t);
+        t
+    }
+
+    /// Editor level-of-detail previews: each entity in `overrides` draws that level
+    /// (clamped to its levels) instead of the automatic choice, without touching its
+    /// [`Lod`] component. Replaces the previous set; an empty map turns previews off.
+    pub fn set_lod_overrides(&mut self, overrides: &BTreeMap<EntityId, u32>) {
+        if self.lod_overrides != *overrides {
+            self.lod_overrides.clone_from(overrides);
         }
     }
 
@@ -892,6 +943,7 @@ impl SceneRenderer {
         assets: &dyn AssetSource,
         camera: &CameraDesc,
         extra_lines: &[DebugLine],
+        view: LodView,
     ) -> Option<DirectionalLightDesc> {
         self.maintain(world, assets);
         let scene = SceneContents::gather(world);
@@ -911,22 +963,25 @@ impl SceneRenderer {
                 *transform = render_transform(world, *id).matrix();
             }
         }
-        self.lod_next.clear();
+        self.lod_view = view;
+        self.lod_views[view as usize].next.clear();
         for (id, mr, transform) in renderables {
             let lod = world.get::<Lod>(id);
             let mesh = match &lod {
-                Some(lod) => match self.select_lod(ctx, assets, world, camera, id, lod, &transform)
-                {
-                    LodChoice::Level(i) => lod.mesh(i, &mr.mesh),
-                    LodChoice::Culled => None,
-                },
+                Some(lod) => {
+                    match self.select_lod(ctx, assets, camera, id, lod, &mr.mesh, &transform) {
+                        LodChoice::Level(i) => lod.mesh(i, &mr.mesh),
+                        LodChoice::Culled => None,
+                    }
+                }
                 None => Some(&mr.mesh),
             };
             if let Some(mesh) = mesh {
                 self.push_mesh(ctx, world, assets, id, &mr, mesh, transform);
             }
         }
-        std::mem::swap(&mut self.lod_choices, &mut self.lod_next);
+        let memory = &mut self.lod_views[view as usize];
+        std::mem::swap(&mut memory.choices, &mut memory.next);
 
         let suns = scene.suns;
         let drawn = |id: EntityId| {
@@ -987,7 +1042,7 @@ impl SceneRenderer {
             world,
             &mut particles,
             &|id| drawn(id).matrix(),
-            &mut |path| self.texture(ctx, assets, path, true),
+            &mut |path| self.particle_texture(ctx, assets, path),
         );
         self.particles = particles;
         sun
@@ -1070,34 +1125,44 @@ impl SceneRenderer {
     }
 
     /// What a [`Lod`] draws this frame for `camera`, with hysteresis against the previous
-    /// frame's choice. The bounds of the mesh renderer's own mesh (LOD 0) measure it; an
-    /// entity whose mesh is not loaded yet keeps full detail.
+    /// frame's choice of the same view (an editor preview override wins). The bounds of the
+    /// mesh renderer's own mesh `lod0` measure it; an entity whose mesh is not loaded yet
+    /// keeps full detail.
     #[allow(clippy::too_many_arguments)]
     fn select_lod(
         &mut self,
         ctx: &GpuContext,
         assets: &dyn AssetSource,
-        world: &World,
         camera: &CameraDesc,
         id: EntityId,
         lod: &Lod,
+        lod0: &MeshSource,
         transform: &Mat4,
     ) -> LodChoice {
-        let (size, distance) = match self.local_bounds(ctx, assets, world, id) {
-            Some(bounds) => {
-                let (centre, radius) = crate::lod::bounding_sphere(&bounds, transform);
-                crate::lod::screen_size(camera, centre, radius)
-            }
-            None => (f32::INFINITY, 0.0),
+        let memory = self.lod_view as usize;
+        let choice = if let Some(&level) = self.lod_overrides.get(&id) {
+            LodChoice::Level((level as usize).min(lod.level_count()))
+        } else {
+            let (size, distance) = match self.mesh_bounds(ctx, assets, lod0) {
+                Some(bounds) => {
+                    let (centre, radius) = crate::lod::bounding_sphere(&bounds, transform);
+                    crate::lod::screen_size(camera, centre, radius)
+                }
+                None => (f32::INFINITY, 0.0),
+            };
+            let previous = self.lod_views[memory].choices.get(&id).copied();
+            lod.select(size, distance, previous)
         };
-        let choice = lod.select(size, distance, self.lod_choices.get(&id).copied());
-        self.lod_next.insert(id, choice);
+        self.lod_views[memory].next.insert(id, choice);
         choice
     }
 
     /// The level of detail drawn for `id` by the last frame (`None` without a [`Lod`]).
     pub fn lod_choice(&self, id: EntityId) -> Option<LodChoice> {
-        self.lod_choices.get(&id).copied()
+        self.lod_views[self.lod_view as usize]
+            .choices
+            .get(&id)
+            .copied()
     }
 
     /// Particles drawn by the last frame (after culling).
@@ -1174,7 +1239,7 @@ impl SceneRenderer {
         width: u32,
         height: u32,
     ) {
-        let sun = self.extract(ctx, world, settings, assets, &camera, lines);
+        let sun = self.extract(ctx, world, settings, assets, &camera, lines, LodView::Live);
         self.sync_lut(ctx, assets, settings.environment.color_lut.as_ref());
         self.lines.extend_from_slice(overlay);
         let render_settings = render_settings(&settings.environment);
@@ -1218,7 +1283,15 @@ impl SceneRenderer {
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, RenderError> {
-        let sun = self.extract(ctx, world, settings, assets, &camera, lines);
+        let sun = self.extract(
+            ctx,
+            world,
+            settings,
+            assets,
+            &camera,
+            lines,
+            LodView::Offscreen,
+        );
         self.sync_lut(ctx, assets, settings.environment.color_lut.as_ref());
         let render_settings = render_settings(&settings.environment);
         // Screenshots adapt instantly (no eye-adaptation history).
@@ -1258,8 +1331,18 @@ impl SceneRenderer {
         world: &World,
         id: EntityId,
     ) -> Option<Aabb> {
-        let mr = world.get::<MeshRenderer>(id)?.clone();
-        match &mr.mesh {
+        let mesh = world.get::<MeshRenderer>(id)?.mesh.clone();
+        self.mesh_bounds(ctx, assets, &mesh)
+    }
+
+    /// Local-space bounds of a mesh, if it is loaded.
+    fn mesh_bounds(
+        &mut self,
+        ctx: &GpuContext,
+        assets: &dyn AssetSource,
+        mesh: &MeshSource,
+    ) -> Option<Aabb> {
+        match mesh {
             MeshSource::Primitive(p) => {
                 let h = self.primitive(ctx, *p);
                 self.renderer.mesh_bounds(h)
@@ -1526,7 +1609,8 @@ pub fn load_model_nodes(assets: &dyn AssetSource, path: &str) -> Result<ModelLay
 /// mesh renderer and a [`Lod`] listing the others. The coarser levels' nodes get no
 /// entity of their own unless something needs it (children, skin joints, or the
 /// animator's node bindings in animated models), in which case they stay as empty
-/// entities.
+/// entities. Every level is drawn with the finest level's transform, so the levels'
+/// nodes should share its placement (their own node transforms are not applied).
 pub fn instantiate_model(
     world: &mut World,
     layout: &ModelLayout,

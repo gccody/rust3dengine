@@ -102,4 +102,9 @@ tap, chords), display settings helper.
 * Intermittent hang seen once in `crates/ember-runtime/tests/ui_render.rs`
   (`custom_fonts_render` spinning on the CPU while `clip_rects_cut_children`
   waited on a driver mutex) during a full workspace run under heavy load;
-  passes alone and in repeated parallel runs.
+  passes alone and in repeated parallel runs. A process-wide lock around GPU
+  device *creation* alone was tried (NVIDIA RTX 3080) and made
+  `rpc_workflow` segfault in 2 of 5 parallel runs (0 of 8 without it), so it
+  was not kept: creation and teardown would both have to be serialized, and
+  teardown happens wherever the last `GpuContext` clone drops (public fields,
+  no single owner).

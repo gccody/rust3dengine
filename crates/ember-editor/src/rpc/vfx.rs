@@ -21,22 +21,22 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "particles.control",
         params: "id: int, action: \"play\"|\"stop\"|\"clear\"|\"restart\"|\"burst\", count?: int (burst size, 10, at most 10000)",
-        doc: "Drive an emitter: in edit mode its live preview, in play mode the running game (like the Spark particle methods). Returns the emitter's particles.info entry (plus emitted for bursts).",
+        doc: "Drive an emitter: in edit mode its live preview, in play mode the running game (like the Spark particle methods). `play` does nothing while the emitter plays; `restart` stops, clears and plays. Returns the emitter's particles.info entry (plus emitted for bursts).",
     },
     MethodDoc {
         name: "particles.preview",
         params: "enabled?: bool, step?: float (seconds, at most 10)",
-        doc: "Edit-mode particle preview: turn the real-time preview on or off (off removes previewed particles), and/or advance it deterministically by `step` seconds in 1/60 s frames. Returns {preview, frames} and the particles.info fields.",
+        doc: "Edit-mode particle preview: turn the real-time preview on or off (off removes previewed particles), and/or advance it deterministically by `step` seconds in 1/60 s frames. A step pauses the real-time preview (preview: false) until `enabled: true`, so consecutive steps are reproducible. Returns {preview, frames} and the particles.info fields.",
     },
     MethodDoc {
         name: "lod.info",
         params: "id: int",
-        doc: "Level-of-detail setup of an entity: {id, levels: [{level, mesh, screen_size}] (level 0 is the mesh renderer's mesh), cull_screen_size, cull_distance, hysteresis, force_level, camera_distance (from the editor camera)}.",
+        doc: "Level-of-detail setup of an entity: {id, levels: [{level, mesh, screen_size}] (level 0 is the mesh renderer's mesh), cull_screen_size, cull_distance, hysteresis, force_level (authored), preview_level (editor override), camera_distance (from the editor camera)}.",
     },
     MethodDoc {
         name: "lod.preview",
         params: "id: int, level: int|null",
-        doc: "Always draw one level (0 = the mesh renderer's mesh) to inspect it, or null for automatic selection (sets lod.force_level; undoable). Returns lod.info.",
+        doc: "Draw one level (0 = the mesh renderer's mesh) in the editor's views and screenshots to inspect it, or null for automatic selection. A transient editor override: the component's force_level is untouched, nothing is saved or undoable, and opening another scene clears it. Returns lod.info.",
     },
 ];
 

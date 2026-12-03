@@ -23,20 +23,27 @@
 //! Emitters are visited in ascending entity id; inactive entities are skipped (their
 //! particles freeze and are not drawn) and resume when reactivated.
 //!
-//! **Allocation free.** A state reserves `max_particles` slots when it is created (and again
-//! when the limit is raised); dead particles are removed in place. Once warmed up, an update
-//! does not allocate (`tests/particles_alloc.rs` enforces it).
+//! **Allocation free.** A state's particle list grows on demand (so an emitter that never
+//! fills its `max_particles` never pays for them) and keeps its capacity; dead particles are
+//! removed in place. Once warmed up, an update does not allocate
+//! (`tests/particles_alloc.rs` enforces it).
+//!
+//! **Bounded work.** Settings and time steps come from users and scripts, so one update must
+//! stay cheap whatever they are: births older than the longest lifetime are skipped
+//! analytically, burst repetitions before the step are not walked, and at most
+//! `max_particles` spawns are attempted per emitter and step.
 
-use ember_core::glam::{Affine3A, Mat4, Quat, Vec3, Vec4};
+use ember_core::glam::{Affine3A, Mat3A, Mat4, Quat, Vec3, Vec4};
 use ember_core::particles::{
     EmitterShape, MAX_BURST_COUNT, ParticleBlend, ParticleEmitter, SimulationSpace,
 };
-use ember_core::{EntityId, World, world::Uid};
+use ember_core::physics::render_transform;
+use ember_core::{EntityId, GlobalTransform, World, world::Uid};
 use ember_renderer::{ParticleBatch, ParticleBlendMode, ParticleInstance, TextureHandle};
 
 /// Largest number of whole emitter cycles one update walks through for bursts.
 const MAX_CYCLES_PER_UPDATE: u64 = 64;
-/// Steps used to prewarm a looping emitter.
+/// Steps used to prewarm a looping emitter (over its longest particle lifetime).
 const PREWARM_STEPS: u32 = 120;
 
 /// One live particle (positions and velocities in world space, or in the emitter's local
@@ -116,19 +123,53 @@ impl ParticleRng {
 struct EmitterPose {
     affine: Affine3A,
     rotation: Quat,
+    /// Maps world-space vectors into the emitter's local space (the inverse of the linear
+    /// part, scale included), so local-space particles keep world-unit speeds and gravity.
+    to_local: Mat3A,
 }
 
 impl EmitterPose {
+    /// The pose `id` is drawn at: physics bodies use their interpolated pose, like meshes.
     fn of(world: &World, id: EntityId) -> Self {
-        let g = world.global_transform(id);
-        let rotation = g.to_transform().rotation;
+        Self::from_affine(render_transform(world, id).0)
+    }
+
+    fn from_affine(affine: Affine3A) -> Self {
+        let rotation = GlobalTransform(affine).to_transform().rotation;
+        let rotation = if rotation.is_finite() {
+            rotation.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        let det = affine.matrix3.determinant();
+        let to_local = if det.is_finite() && det.abs() > 1e-12 {
+            affine.matrix3.inverse()
+        } else {
+            Mat3A::from_quat(rotation.inverse())
+        };
         Self {
-            affine: g.0,
-            rotation: if rotation.is_finite() {
-                rotation.normalize()
-            } else {
-                Quat::IDENTITY
-            },
+            affine,
+            rotation,
+            to_local,
+        }
+    }
+}
+
+/// The emitter settings a state was created with that decide where its particles are; the
+/// edit-mode preview starts over when one changes (see [`ParticleSystem::update`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StateOrigin {
+    space: SimulationSpace,
+    seed: u64,
+    shape: EmitterShape,
+}
+
+impl StateOrigin {
+    fn of(e: &ParticleEmitter) -> Self {
+        Self {
+            space: e.space,
+            seed: e.seed,
+            shape: e.shape,
         }
     }
 }
@@ -140,13 +181,15 @@ pub struct ParticleState {
     rng: ParticleRng,
     /// Emitting (the cycle advances and new particles appear).
     playing: bool,
-    /// Seconds since playback started, the start delay included.
-    time: f32,
+    /// Playback position (s): the start delay plus the time into the current cycle. Looping
+    /// emitters wrap it every cycle, so it keeps its precision however long they run.
+    time: f64,
     /// Fractional particles carried to the next frame.
-    accumulator: f32,
+    accumulator: f64,
     /// Stopped explicitly ([`Self::stop`]) rather than by reaching the end of a cycle; the
     /// edit-mode preview restarts finished effects but leaves stopped ones alone.
     stopped: bool,
+    origin: StateOrigin,
 }
 
 impl ParticleState {
@@ -159,12 +202,13 @@ impl ParticleState {
             emitter.seed
         };
         Self {
-            particles: Vec::with_capacity(emitter.max_particles_clamped() as usize),
+            particles: Vec::new(),
             rng: ParticleRng::new(seed),
             playing: play,
             time: 0.0,
             accumulator: 0.0,
             stopped: false,
+            origin: StateOrigin::of(emitter),
         }
     }
 
@@ -192,20 +236,26 @@ impl ParticleState {
         self.stopped
     }
 
-    /// Seconds since playback started (the start delay included).
+    /// Playback position in seconds: the start delay plus the time into the current cycle
+    /// (looping emitters wrap it at the end of each cycle).
     #[must_use]
-    pub fn time(&self) -> f32 {
+    pub fn time(&self) -> f64 {
         self.time
     }
 
-    /// (Re)starts emitting from the beginning of the cycle; live particles stay. A looping
-    /// emitter with `prewarm` jumps to the state it would have after a full cycle.
+    /// Starts emitting from the beginning of the cycle; live particles stay. Does nothing
+    /// while the emitter is already playing (scripts may call it every frame; stop first to
+    /// restart). A looping emitter with `prewarm` that has no live particles jumps to the
+    /// state it would reach after running for the longest particle lifetime.
     pub fn play(&mut self, emitter: &ParticleEmitter, world: &World, id: EntityId) {
+        if self.playing {
+            return;
+        }
         self.playing = true;
         self.stopped = false;
         self.time = 0.0;
         self.accumulator = 0.0;
-        if emitter.prewarm && emitter.looping {
+        if emitter.prewarm && emitter.looping && self.particles.is_empty() {
             self.prewarm(emitter, EmitterPose::of(world, id));
         }
     }
@@ -231,7 +281,6 @@ impl ParticleState {
         id: EntityId,
         count: u32,
     ) -> u32 {
-        self.reserve(emitter);
         let pose = EmitterPose::of(world, id);
         let gravity = self.gravity(emitter, &pose);
         let n = count.min(MAX_BURST_COUNT);
@@ -245,41 +294,43 @@ impl ParticleState {
         emitted
     }
 
-    /// Makes room for `max_particles` without reallocating during updates.
-    fn reserve(&mut self, emitter: &ParticleEmitter) {
-        let max = emitter.max_particles_clamped() as usize;
-        if self.particles.capacity() < max {
-            self.particles.reserve_exact(max - self.particles.len());
-        }
-    }
-
     /// Gravity in the space particles are stored in.
     fn gravity(&self, emitter: &ParticleEmitter, pose: &EmitterPose) -> Vec3 {
         let g = emitter.gravity_clamped();
         match emitter.space {
             SimulationSpace::World => g,
-            SimulationSpace::Local => pose.rotation.inverse() * g,
+            SimulationSpace::Local => pose.to_local * g,
         }
     }
 
-    /// Simulates one cycle (bounded by the longest lifetime) so a looping effect starts
-    /// fully developed.
+    /// Simulates the longest particle lifetime so a looping effect starts fully developed
+    /// (every particle a steady effect would show is alive), ending at the start of a cycle.
     fn prewarm(&mut self, emitter: &ParticleEmitter, pose: EmitterPose) {
-        let duration = emitter.duration_clamped();
-        let span = duration.min(emitter.max_lifetime());
-        self.time = emitter.start_delay_clamped() + duration - span;
-        let dt = span / PREWARM_STEPS as f32;
+        let duration = f64::from(emitter.duration_clamped());
+        let span = f64::from(emitter.max_lifetime());
+        let into_cycle = span % duration;
+        let lead = if into_cycle > 0.0 {
+            duration - into_cycle
+        } else {
+            0.0
+        };
+        self.time = f64::from(emitter.start_delay_clamped()) + lead;
+        let dt = (span / f64::from(PREWARM_STEPS)) as f32;
         for _ in 0..PREWARM_STEPS {
             self.step(emitter, &pose, dt);
         }
     }
 
     /// Advances the emitter by `dt` seconds at `pose`.
+    ///
+    /// The work is bounded whatever `dt` and the settings are: births older than the
+    /// longest lifetime at the end of the step are skipped without drawing random numbers,
+    /// and at most `max_particles` spawns are attempted per step (particles born and dead
+    /// within the step count as attempts without occupying a slot).
     fn step(&mut self, emitter: &ParticleEmitter, pose: &EmitterPose, dt: f32) {
         if !(dt.is_finite() && dt > 0.0) {
             return;
         }
-        self.reserve(emitter);
         let gravity = self.gravity(emitter, pose);
         // Age and move the live particles first: particles born this step are integrated
         // for their own part of the step when they spawn.
@@ -295,77 +346,114 @@ impl ParticleState {
             p.position.is_finite() && p.velocity.is_finite()
         });
         if !self.playing {
-            self.time += dt;
             return;
         }
+        let delay = f64::from(emitter.start_delay_clamped());
+        let duration = f64::from(emitter.duration_clamped());
         let t0 = self.time;
-        let t1 = t0 + dt;
+        let t1 = t0 + f64::from(dt);
         self.time = t1;
-        let delay = emitter.start_delay_clamped();
-        let duration = emitter.duration_clamped();
         // Emission window of this step, in cycle-relative time (after the delay).
         let (a, b) = ((t0 - delay).max(0.0), (t1 - delay).max(0.0));
         let end = if emitter.looping { b } else { b.min(duration) };
+        // Births before this are dead by the end of the step.
+        let horizon = b - f64::from(emitter.max_lifetime());
+        let mut budget = emitter.max_particles_clamped();
         if end > a {
-            self.accumulator += emitter.rate_clamped() * (end - a);
+            self.accumulator += f64::from(emitter.rate_clamped()) * (end - a);
         }
         // The epsilon absorbs float error in the accumulated time (30/s for 1 s is 30).
-        let continuous = (self.accumulator + 1e-3)
-            .floor()
-            .clamp(0.0, u32::MAX as f32) as u32;
-        self.accumulator -= continuous as f32;
-        // Spread the step's particles over it so a low frame rate does not clump them.
-        for k in 0..continuous {
-            let birth = a + (end - a) * (k as f32 + 0.5) / continuous as f32;
-            if !self.spawn(emitter, pose, (b - birth).max(0.0), gravity) {
-                self.accumulator = 0.0;
-                break;
+        let continuous = (self.accumulator + 1e-6).floor().max(0.0);
+        self.accumulator -= continuous;
+        if continuous >= 1.0 {
+            // Births are spread over the window (a low frame rate does not clump them) at
+            // a + span·(k + ½)/n; the first one that is still alive at the end:
+            let span = (end - a).max(0.0);
+            let first = if horizon > a && span > 0.0 {
+                ((horizon - a) / span * continuous - 0.5).ceil().max(0.0)
+            } else {
+                0.0
+            };
+            let mut k = first;
+            while k < continuous {
+                let birth = a + span * (k + 0.5) / continuous;
+                k += 1.0;
+                if budget == 0 || !self.spawn(emitter, pose, (b - birth).max(0.0) as f32, gravity) {
+                    self.accumulator = 0.0;
+                    break;
+                }
+                budget -= 1;
             }
         }
-        self.fire_bursts(emitter, pose, (a, b), gravity);
-        if !emitter.looping && b >= duration {
+        self.fire_bursts(emitter, pose, (a, b), horizon, gravity, &mut budget);
+        if emitter.looping {
+            let into = self.time - delay;
+            if into >= duration {
+                self.time =
+                    delay + (into - (into / duration).floor() * duration).clamp(0.0, duration);
+            }
+        } else if b >= duration {
             self.playing = false;
             self.accumulator = 0.0;
         }
     }
 
-    /// Emits the bursts whose time falls in `[a, b)` (cycle-relative seconds).
+    /// Emits the bursts whose time falls in `[a, b)` (cycle-relative seconds) and after
+    /// `horizon` (older bursts are already dead), spending at most `budget` spawns.
     fn fire_bursts(
         &mut self,
         emitter: &ParticleEmitter,
         pose: &EmitterPose,
-        (a, b): (f32, f32),
+        (a, b): (f64, f64),
+        horizon: f64,
         gravity: Vec3,
+        budget: &mut u32,
     ) {
         let bursts = emitter.active_bursts();
-        if bursts.is_empty() || b <= a {
+        let duration = f64::from(emitter.duration_clamped());
+        if bursts.is_empty() || b <= a || (!emitter.looping && a >= duration) {
             return;
         }
-        let duration = emitter.duration_clamped();
-        let first_cycle = (a / duration).floor() as u64;
+        let lo = a.max(horizon);
+        let first_cycle = (lo / duration).floor() as u64;
         let last_cycle = if emitter.looping {
             ((b / duration).floor() as u64).min(first_cycle + MAX_CYCLES_PER_UPDATE)
         } else {
             0
         };
-        if !emitter.looping && a >= duration {
-            return;
-        }
         for cycle in first_cycle..=last_cycle {
-            let start = cycle as f32 * duration;
+            let start = cycle as f64 * duration;
             for burst in bursts {
-                let mut i = 0;
-                while let Some(offset) = burst.fire_time(i) {
-                    i += 1;
-                    if offset >= duration {
+                let time = f64::from(burst.time_clamped());
+                let interval = f64::from(burst.interval_clamped());
+                let cycles = burst.cycles_clamped();
+                // Skip the repetitions before the window without walking them.
+                let first = if interval > 0.0 {
+                    ((lo - start - time) / interval)
+                        .ceil()
+                        .clamp(0.0, f64::from(cycles)) as u32
+                } else {
+                    0
+                };
+                for i in first..cycles {
+                    let offset = time + interval * f64::from(i);
+                    let at = start + offset;
+                    if offset >= duration || at >= b {
                         break;
                     }
-                    let at = start + offset;
-                    if at < a || at >= b {
-                        continue;
+                    if at < lo {
+                        if interval > 0.0 {
+                            continue;
+                        }
+                        // Every repetition is at the same time.
+                        break;
                     }
                     for _ in 0..burst.count_clamped() {
-                        if !self.spawn(emitter, pose, (b - at).max(0.0), gravity) {
+                        if *budget == 0 {
+                            return;
+                        }
+                        *budget -= 1;
+                        if !self.spawn(emitter, pose, (b - at).max(0.0) as f32, gravity) {
                             return;
                         }
                     }
@@ -399,11 +487,12 @@ impl ParticleState {
             .try_normalize()
             .unwrap_or(random_dir);
         let speed = e.speed.sample(rng.next_f32());
-        let (mut position, mut velocity) = (position, direction * speed);
-        if e.space == SimulationSpace::World {
-            position = pose.affine.transform_point3(position);
-            velocity = pose.rotation * velocity;
-        }
+        // The shape is stretched by the entity's scale; the speed is in world units.
+        let world_velocity = pose.rotation * (direction * speed);
+        let (position, velocity) = match e.space {
+            SimulationSpace::World => (pose.affine.transform_point3(position), world_velocity),
+            SimulationSpace::Local => (position, pose.to_local * world_velocity),
+        };
         let lifetime = e.lifetime_at(rng.next_f32());
         let size = e.size.sample(rng.next_f32()).max(0.0);
         let rotation = e.rotation.sample(rng.next_f32()).to_radians();
@@ -556,10 +645,19 @@ impl ParticleSystem {
             } else {
                 dt
             };
-            // The preview loops non-looping effects so they stay visible while edited (an
-            // emitter the user stopped stays stopped).
-            if self.preview && !state.is_alive() && !state.stopped {
-                state.play(&emitter, world, id);
+            if self.preview {
+                // Editing the space, seed or shape starts the effect over: particles would
+                // otherwise jump (world ↔ local) or keep the old pattern.
+                if state.origin != StateOrigin::of(&emitter) {
+                    let play = !state.stopped;
+                    *state = initial_state(&emitter, world, id, play);
+                    state.stopped = !play;
+                }
+                // Non-looping effects loop so they stay visible while edited (an emitter the
+                // user stopped stays stopped).
+                if !state.is_alive() && !state.stopped {
+                    state.play(&emitter, world, id);
+                }
             }
             if state.is_alive() {
                 state.step(&emitter, &EmitterPose::of(world, id), step as f32);
@@ -588,7 +686,7 @@ fn initial_state(
     id: EntityId,
     play: bool,
 ) -> ParticleState {
-    let mut state = ParticleState::new(emitter, id, play);
+    let mut state = ParticleState::new(emitter, id, false);
     if play {
         state.play(emitter, world, id);
     }
@@ -731,7 +829,9 @@ pub fn extract(
 
 #[cfg(test)]
 mod tests {
-    use ember_core::particles::{FloatRange, ParticleBurst, ParticleCurve};
+    use ember_core::particles::{
+        FloatRange, MAX_LIFETIME, MAX_PARTICLES, ParticleBurst, ParticleCurve,
+    };
     use ember_core::{Inactive, Transform};
 
     use super::*;
@@ -1160,6 +1260,244 @@ mod tests {
         assert!(make(false) <= 1);
         let warm = make(true);
         assert!((35..=41).contains(&warm), "{warm}");
+    }
+
+    #[test]
+    fn hostile_settings_and_huge_steps_stay_cheap() {
+        // Bursts born and dead within a step used to bypass the max_particles exit: 4 bursts
+        // of 10 000 × 1000 repeats every 10 ms cost seconds per frame.
+        let bursts = vec![
+            ParticleBurst {
+                time: 0.0,
+                count: 10_000,
+                cycles: 1000,
+                interval: 0.0,
+            };
+            32
+        ];
+        let started = std::time::Instant::now();
+        let (mut w, id) = world_with(ParticleEmitter {
+            duration: 0.01,
+            lifetime: FloatRange::constant(0.01),
+            bursts,
+            max_particles: u32::MAX,
+            ..ParticleEmitter::default()
+        });
+        let mut sys = ParticleSystem::new();
+        run(&mut sys, &mut w, 3, 1.0 / 60.0);
+        assert!(count(&w, id) <= MAX_PARTICLES as usize);
+        // A huge step at the highest rate only simulates the births still alive.
+        let (mut w, id) = world_with(ParticleEmitter {
+            rate: 100_000.0,
+            lifetime: FloatRange::constant(0.01),
+            max_particles: u32::MAX,
+            ..ParticleEmitter::default()
+        });
+        sys.update(&mut w, 100.0, 100.0);
+        assert!((900..=1000).contains(&count(&w, id)), "{}", count(&w, id));
+        // Spaced repeats far in the past are not walked one by one.
+        let (mut w, _) = world_with(ParticleEmitter {
+            duration: MAX_LIFETIME,
+            lifetime: FloatRange::constant(0.01),
+            bursts: vec![
+                ParticleBurst {
+                    time: 0.0,
+                    count: 10_000,
+                    cycles: 1000,
+                    interval: 0.001,
+                };
+                32
+            ],
+            max_particles: u32::MAX,
+            ..ParticleEmitter::default()
+        });
+        run(&mut sys, &mut w, 3, 1.0 / 60.0);
+        sys.update(&mut w, 100.0, 100.0);
+        let elapsed = started.elapsed();
+        // Generous for unoptimized builds on a loaded machine; the old code took minutes.
+        assert!(elapsed.as_secs_f32() < 10.0, "{elapsed:?}");
+    }
+
+    #[test]
+    fn spawns_per_step_are_bounded_by_max_particles() {
+        // Every repetition fires at once 0.99 s before the end of the step, and lifetimes
+        // between 0.01 and 1 s: nearly every particle is born and dead within the step, so
+        // the emitter never fills and only the attempt budget stops the loop.
+        let (mut w, id) = world_with(ParticleEmitter {
+            rate: 0.0,
+            duration: 2.0,
+            lifetime: FloatRange::new(0.01, 1.0),
+            bursts: vec![ParticleBurst {
+                time: 0.01,
+                count: 10_000,
+                cycles: 1000,
+                interval: 0.0,
+            }],
+            max_particles: 10,
+            ..ParticleEmitter::default()
+        });
+        let mut sys = ParticleSystem::new();
+        sys.update(&mut w, 0.0, 0.0);
+        let rng = w.get::<ParticleState>(id).unwrap().rng;
+        sys.update(&mut w, 1.0, 1.0);
+        assert!(count(&w, id) < 10, "{}", count(&w, id));
+        // Each attempt draws a fixed number of random values; count the draws.
+        let after = w.get::<ParticleState>(id).unwrap().rng;
+        let mut probe = rng;
+        let mut draws = 0;
+        while probe != after && draws < 10_000_000 {
+            probe.next_u64();
+            draws += 1;
+        }
+        assert!(draws > 0 && draws <= 10 * 16, "{draws} random draws");
+    }
+
+    #[test]
+    fn long_running_loops_keep_their_rate() {
+        // An f32 clock lost precision after hours and stopped emitting after a week.
+        let (mut w, id) = world_with(ParticleEmitter {
+            rate: 30.0,
+            duration: 5.0,
+            lifetime: FloatRange::constant(10.0),
+            ..ParticleEmitter::default()
+        });
+        let mut sys = ParticleSystem::new();
+        run(&mut sys, &mut w, 6000, 100.0);
+        let time = w.get::<ParticleState>(id).unwrap().time();
+        assert!(time < 5.0, "the cycle clock wraps: {time}");
+        clear(&mut w, id).unwrap();
+        run(&mut sys, &mut w, 60, 1.0 / 60.0);
+        assert_eq!(count(&w, id), 30);
+    }
+
+    #[test]
+    fn prewarm_covers_lifetimes_longer_than_a_cycle() {
+        let (mut w, id) = world_with(ParticleEmitter {
+            prewarm: true,
+            rate: 20.0,
+            duration: 1.0,
+            lifetime: FloatRange::constant(5.0),
+            ..ParticleEmitter::default()
+        });
+        let mut sys = ParticleSystem::new();
+        sys.update(&mut w, 1.0 / 60.0, 1.0 / 60.0);
+        let warm = count(&w, id);
+        assert!(
+            (98..=101).contains(&warm),
+            "steady state is 100, got {warm}"
+        );
+        // Playing again while playing changes nothing (no fast-forward, no extra cost).
+        let before = w.get::<ParticleState>(id).unwrap().particles.clone();
+        play(&mut w, id).unwrap();
+        assert_eq!(w.get::<ParticleState>(id).unwrap().particles, before);
+        // Restarting a prewarmed emitter that still has particles does not fast-forward them.
+        stop(&mut w, id).unwrap();
+        play(&mut w, id).unwrap();
+        assert_eq!(w.get::<ParticleState>(id).unwrap().particles, before);
+        assert!(status(&w, id).0);
+    }
+
+    #[test]
+    fn scaled_local_emitters_keep_world_units() {
+        let emitter = ParticleEmitter {
+            rate: 0.0,
+            speed: FloatRange::constant(1.0),
+            shape: EmitterShape::Box {
+                half_extents: Vec3::ZERO,
+            },
+            gravity: Vec3::new(0.0, -9.0, 0.0),
+            lifetime: FloatRange::constant(10.0),
+            ..ParticleEmitter::default()
+        };
+        let drawn_after_one_second = |space| {
+            let (mut w, id) = world_with(ParticleEmitter {
+                space,
+                ..emitter.clone()
+            });
+            w.insert(
+                id,
+                Transform {
+                    scale: Vec3::new(3.0, 3.0, 2.0),
+                    rotation: Quat::from_rotation_z(0.5),
+                    ..Transform::default()
+                },
+            )
+            .unwrap();
+            w.update_global_transforms();
+            let mut sys = ParticleSystem::new();
+            sys.update(&mut w, 0.0, 0.0);
+            burst(&mut w, id, 1).unwrap();
+            run(&mut sys, &mut w, 100, 0.01);
+            let mut out = ParticleExtraction::default();
+            extract(
+                &w,
+                &mut out,
+                &|e| w.global_transform(e).matrix(),
+                &mut |_| None,
+            );
+            out.instances[0].position
+        };
+        let world = drawn_after_one_second(SimulationSpace::World);
+        let local = drawn_after_one_second(SimulationSpace::Local);
+        assert!(world.abs_diff_eq(local, 1e-3), "{world} vs {local}");
+        // Speed 1 along the rotated +Y plus the fall under 9 m/s² (semi-implicit Euler).
+        let up = Quat::from_rotation_z(0.5) * Vec3::Y;
+        assert!((world - up).y < -4.0 && (world - up).y > -5.0, "{world}");
+    }
+
+    #[test]
+    fn world_particles_spawn_at_the_interpolated_pose() {
+        let (mut w, id) = world_with(ParticleEmitter {
+            rate: 0.0,
+            speed: FloatRange::constant(0.0),
+            shape: EmitterShape::Point,
+            lifetime: FloatRange::constant(10.0),
+            ..ParticleEmitter::default()
+        });
+        let simulated = w.global_transform(id).0;
+        w.insert(
+            id,
+            ember_core::InterpolatedPose {
+                simulated,
+                rendered: Affine3A::from_translation(Vec3::new(2.0, 0.0, 0.0)),
+            },
+        )
+        .unwrap();
+        burst(&mut w, id, 1).unwrap();
+        let p = w.get::<ParticleState>(id).unwrap().particles[0];
+        assert!((p.position.x - 2.0).abs() < 1e-5, "{:?}", p.position);
+    }
+
+    #[test]
+    fn the_preview_restarts_when_space_seed_or_shape_change() {
+        let (mut w, id) = world_with(ParticleEmitter {
+            rate: 50.0,
+            lifetime: FloatRange::constant(10.0),
+            ..ParticleEmitter::default()
+        });
+        let mut preview = ParticleSystem::preview();
+        run(&mut preview, &mut w, 60, 1.0 / 60.0);
+        assert!(count(&w, id) >= 49);
+        w.get_mut::<ParticleEmitter>(id).unwrap().space = SimulationSpace::Local;
+        preview.update(&mut w, 1.0 / 60.0, 1.0 / 60.0);
+        assert!(count(&w, id) <= 1, "started over: {}", count(&w, id));
+        run(&mut preview, &mut w, 30, 1.0 / 60.0);
+        w.get_mut::<ParticleEmitter>(id).unwrap().seed = 99;
+        preview.update(&mut w, 1.0 / 60.0, 1.0 / 60.0);
+        assert!(count(&w, id) <= 1);
+        // A stopped effect stays stopped when restarted by an edit.
+        stop(&mut w, id).unwrap();
+        w.get_mut::<ParticleEmitter>(id).unwrap().shape = EmitterShape::Point;
+        run(&mut preview, &mut w, 30, 1.0 / 60.0);
+        assert_eq!(status(&w, id), (false, 0));
+        // The game does not reset a running effect.
+        let (mut w, id) = world_with(ParticleEmitter::default());
+        let mut game = ParticleSystem::new();
+        run(&mut game, &mut w, 30, 1.0 / 60.0);
+        let n = count(&w, id);
+        w.get_mut::<ParticleEmitter>(id).unwrap().seed = 5;
+        game.update(&mut w, 1.0 / 60.0, 1.0 / 60.0);
+        assert!(count(&w, id) >= n);
     }
 
     #[test]
