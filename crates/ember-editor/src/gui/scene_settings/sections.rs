@@ -9,8 +9,8 @@
 
 use super::section::Section;
 use super::{
-    ambient_occlusion, anti_aliasing, bloom, exposure, fog, grading, physics, shadows, sky, sun,
-    tonemapping,
+    ambient_occlusion, anti_aliasing, baked_lighting, bloom, exposure, fog, grading, physics,
+    reflections, shadows, sky, sun, tonemapping, volumetric_fog,
 };
 
 /// Every section, top to bottom.
@@ -18,11 +18,14 @@ pub const SECTIONS: &[Section] = &[
     sky::SECTION,
     sun::SECTION,
     fog::SECTION,
+    volumetric_fog::SECTION,
     exposure::SECTION,
     tonemapping::SECTION,
     grading::SECTION,
     bloom::SECTION,
     ambient_occlusion::SECTION,
+    reflections::SECTION,
+    baked_lighting::SECTION,
     anti_aliasing::SECTION,
     shadows::SECTION,
     physics::SECTION,

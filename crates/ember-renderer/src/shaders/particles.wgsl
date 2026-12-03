@@ -96,7 +96,10 @@ fn soft_fade(in: ParticleOut) -> f32 {
 fn particle_light(world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
     let n = normalize(normal);
     let tint = lights.env_tint.rgb * lights.env_params.x;
-    var light = textureSampleLevel(t_irradiance, s_ibl, env_dir(n), 0.0).rgb * tint;
+    let sky = textureSampleLevel(t_irradiance, s_ibl, env_dir(n), 0.0).rgb * tint;
+    // Inside irradiance volumes their baked light replaces the sky's.
+    let gi_light = gi_irradiance(world_pos, n);
+    var light = gi_light.rgb + (1.0 - gi_light.w) * sky;
     let wrap = 0.5;
     if lights.sun_direction.w > 0.5 {
         let l = lights.sun_direction.xyz;
@@ -163,7 +166,9 @@ fn particle_color(in: ParticleOut) -> vec4<f32> {
 @fragment
 fn fs_particle_alpha(in: ParticleOut) -> @location(0) vec4<f32> {
     let c = particle_shaded(in);
-    let rgb = min(apply_fog(c.rgb, in.world_pos), vec3<f32>(PARTICLE_MAX_HALF));
+    let depth = particle_view_depth(in.clip.z);
+    let fogged = vfog_apply(apply_fog(c.rgb, in.world_pos), in.clip.xy, depth);
+    let rgb = min(fogged, vec3<f32>(PARTICLE_MAX_HALF));
     return vec4<f32>(rgb * c.a, c.a);
 }
 
@@ -175,5 +180,6 @@ fn fs_particle_add(in: ParticleOut) -> @location(0) vec4<f32> {
     if fog.extra.x > 0.5 {
         visible = 1.0 - fog_opacity(in.world_pos);
     }
+    visible *= vfog_sample(in.clip.xy, particle_view_depth(in.clip.z)).a;
     return vec4<f32>(min(c.rgb * c.a * visible, vec3<f32>(PARTICLE_MAX_HALF)), 0.0);
 }

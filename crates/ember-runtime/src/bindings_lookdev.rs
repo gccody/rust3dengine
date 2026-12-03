@@ -10,6 +10,7 @@
 
 use ember_core::assets::{extension, normalize_path};
 use ember_core::glam::Vec3;
+use ember_core::lighting::AreaLight;
 use ember_core::lookdev::{self, SpotLight};
 use ember_core::{Camera, DirectionalLight, EntityId, MeshRenderer, PointLight};
 use spark::{HostRegistry, Type, Value};
@@ -77,6 +78,19 @@ fn edit_light(
     }
 }
 
+/// `(use_temperature, temperature)` of the entity's light, area lights included (they
+/// have a temperature but no shadows, so [`light_flags`] does not see them).
+fn light_temperature(s: &GameState, id: EntityId) -> Result<(bool, f32), String> {
+    match light_flags(s, id) {
+        Ok((enabled, kelvin, _)) => Ok((enabled, kelvin)),
+        Err(e) => s
+            .world
+            .get::<AreaLight>(id)
+            .map(|l| (l.use_temperature, l.temperature))
+            .ok_or(e),
+    }
+}
+
 /// `(use_temperature, temperature, cast_shadows)` of the entity's light.
 fn light_flags(s: &GameState, id: EntityId) -> Result<(bool, f32, bool), String> {
     alive(s, id)?;
@@ -117,8 +131,12 @@ fn register_lights(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         "light_temperature",
         Type::Float,
         |s: &mut GameState, a: &[Value]| {
-            let (enabled, kelvin, _) = light_flags(s, entity(a, 0)?)?;
-            Ok(f(if enabled { kelvin } else { 0.0 }))
+            let (enabled, kelvin) = light_temperature(s, entity(a, 0)?)?;
+            Ok(f(if enabled {
+                kelvin.clamp(MIN_KELVIN, MAX_KELVIN)
+            } else {
+                0.0
+            }))
         },
         |s: &mut GameState, a: &[Value]| {
             let k = finite(a, 1, "light_temperature")?;
@@ -127,13 +145,25 @@ fn register_lights(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             } else {
                 (true, k.clamp(MIN_KELVIN, MAX_KELVIN))
             };
-            edit_light(
+            let id = entity(a, 0)?;
+            let area = match s.world.get_mut::<AreaLight>(id) {
+                Some(mut l) => {
+                    (l.use_temperature, l.temperature) = (enabled, kelvin);
+                    true
+                }
+                None => false,
+            };
+            match edit_light(
                 s,
-                entity(a, 0)?,
+                id,
                 |l| (l.use_temperature, l.temperature) = (enabled, kelvin),
                 |l| (l.use_temperature, l.temperature) = (enabled, kelvin),
                 |l| (l.use_temperature, l.temperature) = (enabled, kelvin),
-            )
+            ) {
+                Err(_) if area => unit(),
+                Err(_) => Err(format!("entity {id} has no light")),
+                ok => ok,
+            }
         }
     ));
     reg!(r.property(

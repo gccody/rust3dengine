@@ -40,6 +40,8 @@
 //! * [`lod`] — the level-of-detail component and its selection rule.
 //! * [`render_features`] — stylised shading, depth of field, reflection probes,
 //!   post-process volumes and color grading presets/profiles.
+//! * [`lighting`] — baked irradiance volumes, area lights, volumetric fog and
+//!   screen-space reflection settings.
 
 pub mod actions;
 pub mod activation;
@@ -55,6 +57,7 @@ pub mod hierarchy;
 pub mod id;
 pub mod input;
 pub mod input_labels;
+pub mod lighting;
 pub mod lod;
 pub mod lookdev;
 pub mod navigation;

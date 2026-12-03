@@ -369,7 +369,12 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 }
             });
             m.menu_button(format!("{}  Rendering", icons::SPHERE), |m| {
-                for c in [Command::BakeReflectionProbes, Command::ToggleParticlePreview] {
+                for c in [
+                    Command::BakeReflectionProbes,
+                    Command::BakeLighting,
+                    Command::CancelLightingBake,
+                    Command::ToggleParticlePreview,
+                ] {
                     commands::menu_item(m, c, core, ui);
                 }
             });

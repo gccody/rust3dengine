@@ -200,20 +200,14 @@ impl ParticleRenderer {
         }
         let msaa = samples > 1;
         let module = self.modules.entry(msaa).or_insert_with(|| {
-            gpu_util::shader(
-                device,
-                "particle shader",
-                &[
-                    src::COMMON,
-                    src::MESH,
-                    if msaa {
-                        SCENE_DEPTH_MSAA
-                    } else {
-                        SCENE_DEPTH_SINGLE
-                    },
-                    src::PARTICLES,
-                ],
-            )
+            let mut parts = src::LIT.to_vec();
+            parts.push(if msaa {
+                SCENE_DEPTH_MSAA
+            } else {
+                SCENE_DEPTH_SINGLE
+            });
+            parts.push(src::PARTICLES);
+            gpu_util::shader(device, "particle shader", &parts)
         });
         let layout = self.layouts.entry(msaa).or_insert_with(|| {
             gpu_util::layout(
@@ -517,6 +511,32 @@ mod tests {
     use glam::Vec4;
 
     use super::*;
+
+    /// The particle pipelines share the forward shader's view and lighting groups (0 and
+    /// 2) and add their own texture (group 1) and the scene depth (group 3); the mesh
+    /// material textures in the shared source are in a group they do not bind. Pinned
+    /// like the forward count (see `gpu_util::FORWARD_SAMPLED_TEXTURES`): a texture
+    /// added to the lighting group counts here too.
+    #[test]
+    fn particle_shaders_fit_the_sampled_texture_limit() {
+        let lit = src::LIT.join("\n");
+        let forward_material = gpu_util::sampled_textures(&lit, &[1]);
+        let shared = gpu_util::sampled_textures(&lit, &[0, 2]);
+        assert_eq!(
+            shared + forward_material,
+            gpu_util::FORWARD_SAMPLED_TEXTURES
+        );
+        for depth in [SCENE_DEPTH_SINGLE, SCENE_DEPTH_MSAA] {
+            let own = gpu_util::sampled_textures(&format!("{depth}\n{}", src::PARTICLES), &[1, 3]);
+            assert_eq!(own, 2, "the particle texture and the scene depth");
+            let total = shared + own;
+            assert_eq!(
+                total,
+                gpu_util::FORWARD_SAMPLED_TEXTURES - forward_material + 2
+            );
+            assert!(total <= gpu_util::MAX_SAMPLED_TEXTURES, "{total}");
+        }
+    }
 
     fn frustum() -> Frustum {
         let camera = crate::frame::CameraDesc::look_at(

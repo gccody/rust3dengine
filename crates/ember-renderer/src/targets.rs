@@ -109,6 +109,37 @@ pub(crate) struct Targets {
     /// The scene depth for soft particles (group 3 of the particle pipelines): the
     /// multisampled depth with MSAA, so the fade can use each pixel's farthest sample.
     pub particle_depth_group: wgpu::BindGroup,
+    /// Screen-effect targets (reflections, volumetric fog), created the first time a
+    /// frame uses one of them.
+    pub fx: Option<FxTargets>,
+}
+
+/// Size-dependent targets of the screen effects (see `renderer/screen_fx.rs`).
+#[derive(Debug)]
+pub(crate) struct FxTargets {
+    /// Linear view depth of the frame: a storage buffer of one `f32` per pixel, row by row
+    /// (the forward pass reads it without using a sampled-texture slot).
+    pub linear_depth: wgpu::Buffer,
+    /// Reads the single-sample depth and writes `linear_depth` (the linear depth pass).
+    pub linear_group: wgpu::BindGroup,
+    /// The previous frame's HDR image (reflections only).
+    pub history: Option<HistoryChain>,
+    /// The fog composite's group and the serial of the fog volume it binds.
+    pub composite: Option<(u64, wgpu::BindGroup)>,
+}
+
+/// The reflection history: a mip chain blitted from the HDR target every frame.
+#[derive(Debug)]
+pub(crate) struct HistoryChain {
+    /// All mips (bound in the lighting group).
+    pub view: wgpu::TextureView,
+    /// One view per mip (blit targets).
+    pub mip_views: Vec<wgpu::TextureView>,
+    /// Reads the HDR target (mip 0's source).
+    pub source_group: wgpu::BindGroup,
+    /// `mip_groups[i]` reads mip `i` (mip `i + 1`'s source).
+    pub mip_groups: Vec<wgpu::BindGroup>,
+    pub mips: u32,
 }
 
 /// Shared buffers and views referenced by size-dependent bind groups.
@@ -353,6 +384,7 @@ impl Targets {
             height,
             samples,
             dof: None,
+            fx: None,
             particle_depth_group,
             depth_view: depth,
             normal_view: normal,

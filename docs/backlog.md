@@ -89,6 +89,18 @@ file.
   fallback for devices without timestamps inside encoders (Metal) is
   exercised on Vulkan by forcing it; it has not been run on a Mac.
 
+## Lighting (r6 review)
+
+* Screen-space reflections read a history captured after the volumetric fog
+  composite, so reflections seen through fog are fogged twice (slightly too
+  hazy). Capturing before the fog needs the forward pass split into an
+  opaque pass and a fog composite.
+* An irradiance bake re-renders the shadow maps for every cube face (the
+  sun's cascades are fitted to each face's view). Steps now end between
+  faces, so the editor stays within its budget per face, but scenes with
+  many shadowed lights still bake slowly; one set of view-independent
+  shadow maps per bake (or per probe) would make the faces cheap.
+
 ## Gameplay services (independent review)
 
 Remaining after the r4-gameplay fixes:
@@ -151,10 +163,12 @@ Remaining after the r4-gameplay fixes:
 * Game UI: no dropdown, no right-to-left text, world-space canvases have no
   depth test.
 * Rendering: equal-size shadow atlas tiles, no HDR LUTs, glTF samplers not
-  imported. No screen-space reflections (r5 shipped reflection probes, which
-  are static captures: they refresh on load, when moved and on *Bake
-  Reflection Probes*, not when their surroundings change; at most 4 per
-  frame; captures use the main camera's culling and LOD). Lit particles take
+  imported. Reflection probes are static captures (they refresh on load,
+  when moved and on *Bake Reflection Probes*, not when their surroundings
+  change; at most 4 per frame; captures use the main camera's culling and
+  LOD); screen-space reflections only cover what is on screen. Irradiance
+  volumes are static bakes (no dynamic GI); area lights cast no shadows and
+  use representative-point specular, not LTC. Lit particles take
   no local-light shadows. Outlines need closed, opaque meshes. Depth of field
   assumes metres.
 * Particles: CPU simulation only (no collisions, trails, sub-emitters). LOD:

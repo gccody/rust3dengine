@@ -20,17 +20,20 @@
 
 pub mod ambient_occlusion;
 pub mod anti_aliasing;
+pub mod baked_lighting;
 pub mod bloom;
 pub mod exposure;
 pub mod fog;
 pub mod grading;
 pub mod physics;
+pub mod reflections;
 pub mod section;
 pub mod sections;
 pub mod shadows;
 pub mod sky;
 pub mod sun;
 pub mod tonemapping;
+pub mod volumetric_fog;
 
 use egui::{Align, Id, Layout, RichText, Sense, Ui, UiBuilder};
 use ember_runtime::core::scene::SceneSettings;
@@ -379,6 +382,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let sun_before = sun::sun_edit(core.active_world());
     let mut sun = sun_before.clone();
     let mut actions: Vec<PanelAction> = Vec::new();
+    let bake = super::lighting_ui::bake_view(core);
     let mut errors: Vec<String> = Vec::new();
     let clipboard: Option<String> = egui_ctx.data(|d| d.get_temp(clipboard_id()));
     let entities: Vec<(ember_runtime::core::EntityId, String)> = Vec::new();
@@ -409,6 +413,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     sun: sun.as_mut(),
                     actions: &mut actions,
                     playing,
+                    bake: &bake,
                     section_enabled: true,
                 };
                 section_card(u, s, &mut ctx, searching, clipboard.as_deref(), &mut errors);

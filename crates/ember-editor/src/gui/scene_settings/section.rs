@@ -80,6 +80,8 @@ pub struct SectionCtx<'a, 'f> {
     pub actions: &'a mut Vec<PanelAction>,
     /// The game is running: edits affect it only and are discarded on Stop.
     pub playing: bool,
+    /// The irradiance bake queue (the Baked Lighting section's progress).
+    pub bake: &'a super::super::lighting_ui::BakeView,
     /// Whether the section's header checkbox is on (rows are disabled when
     /// off).
     pub section_enabled: bool,

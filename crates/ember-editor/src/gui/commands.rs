@@ -161,6 +161,10 @@ pub enum Command {
     ToggleParticlePreview,
     /// Recapture every reflection probe (after their surroundings changed).
     BakeReflectionProbes,
+    /// Bake every active irradiance volume of the scene.
+    BakeLighting,
+    /// Stop the running lighting bake.
+    CancelLightingBake,
     /// Show the scene viewport.
     ShowScene,
     /// Show the hierarchy.
@@ -309,6 +313,8 @@ impl Command {
         Command::UiNativeSize,
         Command::ToggleParticlePreview,
         Command::BakeReflectionProbes,
+        Command::BakeLighting,
+        Command::CancelLightingBake,
         Command::ShowScene,
         Command::ShowHierarchy,
         Command::ShowInspector,
@@ -401,6 +407,8 @@ impl Command {
             Command::UiAnchorPreset(..) => "Apply Anchor Preset",
             Command::ToggleParticlePreview => "Toggle Particle Preview",
             Command::BakeReflectionProbes => "Bake Reflection Probes",
+            Command::BakeLighting => "Bake Lighting",
+            Command::CancelLightingBake => "Cancel Lighting Bake",
             Command::ShowScene => "Show Scene View",
             Command::ShowHierarchy => "Show Hierarchy",
             Command::ShowInspector => "Show Inspector",
@@ -486,6 +494,8 @@ impl Command {
             Command::UiAnchorPreset(..) => icons::ANCHOR,
             Command::ToggleParticlePreview => icons::FIRE,
             Command::BakeReflectionProbes => icons::SPHERE,
+            Command::BakeLighting => icons::LIGHTBULB,
+            Command::CancelLightingBake => icons::STOP,
             Command::ShowScene => icons::CUBE,
             Command::ShowHierarchy => icons::TREE_STRUCTURE,
             Command::ShowInspector => icons::SLIDERS_HORIZONTAL,
@@ -755,6 +765,10 @@ impl Command {
             Command::DebugPause => playing && !core.is_debug_paused(),
             Command::NavBake | Command::NavClear => super::nav_tools::can_bake(core),
             Command::BakeReflectionProbes => crate::core::probe_count(core.active_world()) > 0,
+            Command::BakeLighting => {
+                super::lighting_ui::bake_blocked_reason(playing, &core.world).is_none()
+            }
+            Command::CancelLightingBake => core.irradiance_bake_state().is_active(),
             Command::UiNativeSize => super::ui_tools::can_set_native_size(core),
             Command::UiAnchorPreset(..) => super::ui_tools::can_apply_anchor_preset(core),
             Command::View(v) => v.enabled(core),
@@ -919,6 +933,17 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::BakeReflectionProbes => {
             let count = core.bake_reflection_probes();
             ui.status(format!("Baking {count} reflection probe(s)"));
+        }
+        Command::BakeLighting => {
+            let r = core.bake_irradiance_volumes(None);
+            ui.report(r, |ids| {
+                format!("Baking {} irradiance volume(s)", ids.len())
+            });
+        }
+        Command::CancelLightingBake => {
+            if core.cancel_irradiance_bake() {
+                ui.status("Lighting bake cancelled");
+            }
         }
         Command::ToggleParticlePreview => {
             let on = !core.particle_preview_enabled();
@@ -2807,6 +2832,34 @@ mod tests {
         let before = core.probe_bake_generation();
         run(Command::BakeReflectionProbes, &ctx, &mut core, &mut ui);
         assert_eq!(core.probe_bake_generation(), before + 1);
+    }
+
+    #[test]
+    fn lighting_bakes_start_and_cancel_through_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        let ctx = egui::Context::default();
+        for c in [Command::BakeLighting, Command::CancelLightingBake] {
+            assert!(Command::ALL.contains(&c));
+            assert!(!c.enabled(&core), "{c:?}: nothing to bake yet");
+        }
+        let id = core.world.spawn_named("GI");
+        core.world
+            .insert(
+                id,
+                ember_runtime::core::lighting::IrradianceVolume::default(),
+            )
+            .unwrap();
+        assert!(Command::BakeLighting.enabled(&core));
+        run(Command::BakeLighting, &ctx, &mut core, &mut ui);
+        assert_eq!(
+            core.irradiance_bake_state(),
+            &crate::core::BakeState::Queued { entity: id }
+        );
+        assert!(Command::CancelLightingBake.enabled(&core));
+        run(Command::CancelLightingBake, &ctx, &mut core, &mut ui);
+        assert!(!core.irradiance_bake_state().is_active());
     }
 
     #[test]

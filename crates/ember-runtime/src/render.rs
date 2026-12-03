@@ -50,10 +50,11 @@ use ember_core::{
 };
 use ember_renderer::color::kelvin_to_linear_rgb;
 use ember_renderer::{
-    Aabb, CameraDesc, ColorLut, DebugLine as RDebugLine, DebugView, Deform, DirectionalLightDesc,
-    DrawItem, EnvironmentOptions, FrameDesc, GpuContext, ImportedModel, MaterialParams, MeshData,
-    MeshHandle, PointLightDesc, RenderError, RenderSettings, Renderer, SamplerOptions,
-    SpotLightDesc, TextureHandle, Tonemapper, UvTransform,
+    Aabb, BakeProgress, BakeStatus, CameraDesc, ColorLut, DebugLine as RDebugLine, DebugView,
+    Deform, DirectionalLightDesc, DrawItem, EnvironmentOptions, FrameDesc, GpuContext,
+    ImportedModel, MaterialParams, MeshData, MeshHandle, PointLightDesc, RenderError,
+    RenderSettings, Renderer, SamplerOptions, SpotLightDesc, TextureHandle, Tonemapper,
+    UvTransform,
 };
 
 use crate::hud::{HudRenderer, UiCommand};
@@ -163,6 +164,8 @@ pub fn render_settings(env: &EnvironmentSettings) -> RenderSettings {
     s.auto_exposure.max_ev = a.max_ev;
     s.auto_exposure.speed_up = a.speed_up;
     s.auto_exposure.speed_down = a.speed_down;
+    s.volumetric_fog = crate::render_lighting::volumetric_fog(&env.volumetric_fog);
+    s.ssr = crate::render_lighting::screen_space_reflections(&env.ssr);
     s
 }
 
@@ -375,6 +378,11 @@ pub struct SceneRenderer {
     hud: HudRenderer,
     /// Reflection probe captures (see [`crate::render_effects::ProbeCache`]).
     probes: crate::render_effects::ProbeCache,
+    /// Baked irradiance volumes and area lights (see
+    /// [`crate::render_lighting::LightingCache`]).
+    lighting: crate::render_lighting::LightingCache,
+    /// The irradiance bake in progress (see [`Self::step_irradiance_bake`]).
+    baker: crate::render_lighting::IrradianceBaker,
 }
 
 /// Level of detail drawn per entity by a view's last frame (hysteresis), and this frame's.
@@ -447,6 +455,8 @@ impl SceneRenderer {
             particle_textures: HashMap::new(),
             hud: HudRenderer::new(),
             probes: crate::render_effects::ProbeCache::default(),
+            lighting: crate::render_lighting::LightingCache::default(),
+            baker: crate::render_lighting::IrradianceBaker::default(),
         })
     }
 
@@ -474,6 +484,7 @@ impl SceneRenderer {
         self.environment = None;
         self.material_assets.clear();
         self.lut = None;
+        self.lighting.clear(&mut self.renderer);
     }
 
     fn drop_model(&mut self, path: &str) {
@@ -664,6 +675,7 @@ impl SceneRenderer {
             self.lut = None;
             changed.extend(self.lut_files.iter().map(|(p, _)| p.clone()));
         }
+        changed.extend(self.lighting.reload_changed(&mut self.renderer, assets));
         changed.sort();
         changed.dedup();
         changed
@@ -1100,6 +1112,11 @@ impl SceneRenderer {
             color: l.color,
             depth_test: true,
         }));
+        self.lighting
+            .update(ctx, &mut self.renderer, world, assets, &|id| {
+                drawn(id).matrix()
+            });
+        self.errors.extend(self.lighting.take_errors());
         // Particles of active emitters; local-space ones follow the drawn transform.
         let mut particles = std::mem::take(&mut self.particles);
         crate::particles::extract(
@@ -1347,6 +1364,8 @@ impl SceneRenderer {
             particle_batches: &self.particles.batches,
             particles: &self.particles.instances,
             reflection_probes: self.probes.descs(),
+            irradiance_volumes: self.lighting.volume_descs(),
+            area_lights: self.lighting.area_lights(),
         };
         self.renderer.render(ctx, &frame, target, width, height);
         let format = self.renderer.output_format();
@@ -1399,6 +1418,8 @@ impl SceneRenderer {
             particle_batches: &self.particles.batches,
             particles: &self.particles.instances,
             reflection_probes: self.probes.descs(),
+            irradiance_volumes: self.lighting.volume_descs(),
+            area_lights: self.lighting.area_lights(),
         };
         let hud = &mut self.hud;
         self.renderer.render_to_rgba_with_overlay(
@@ -1430,6 +1451,9 @@ impl SceneRenderer {
             draws: &self.draws,
             joint_matrices: &self.joint_matrices,
             morph_weights: &self.morph_weights,
+            area_lights: self.lighting.area_lights(),
+            // A probe inside a baked room sees its walls lit by the bake, not the sky.
+            irradiance_volumes: self.lighting.volume_descs(),
             ..FrameDesc::new(camera, settings)
         };
         self.probes
@@ -1466,6 +1490,135 @@ impl SceneRenderer {
     /// Number of reflection probes with a capture.
     pub fn reflection_probe_count(&self) -> usize {
         self.probes.captured_count()
+    }
+
+    /// Number of baked irradiance volume files uploaded.
+    pub fn irradiance_volume_count(&self) -> usize {
+        self.lighting.loaded_volume_count()
+    }
+
+    /// Starts baking irradiance volume entity `id` of `world` (replacing a running bake);
+    /// [`Self::step_irradiance_bake`] advances it.
+    pub fn start_irradiance_bake(
+        &mut self,
+        ctx: &GpuContext,
+        world: &World,
+        settings: &SceneSettings,
+        id: EntityId,
+    ) -> Result<BakeProgress, String> {
+        let render_settings = render_settings(&settings.environment);
+        self.baker
+            .start(ctx, &mut self.renderer, world, &render_settings, id)
+    }
+
+    /// The volume entity whose bake is running.
+    pub fn irradiance_bake_entity(&self) -> Option<EntityId> {
+        self.baker.entity()
+    }
+
+    /// Abandons the running bake. Returns the entity it was baking.
+    pub fn cancel_irradiance_bake(&mut self) -> Option<EntityId> {
+        self.baker.cancel(&mut self.renderer)
+    }
+
+    /// Advances the running bake by as many cube face captures of `world` as fit in
+    /// `budget` (judged by the captures so far, at least one face; see
+    /// [`crate::render_lighting::IrradianceBaker::faces_within`]). Like
+    /// [`Self::step_irradiance_bake`] otherwise.
+    pub fn step_irradiance_bake_within(
+        &mut self,
+        ctx: &GpuContext,
+        world: &World,
+        settings: &SceneSettings,
+        assets: &dyn AssetSource,
+        budget: Duration,
+    ) -> Result<BakeStatus, String> {
+        let faces = self.baker.faces_within(budget);
+        self.step_bake(ctx, world, settings, assets, faces)
+    }
+
+    /// Advances the running bake by up to `max_probes` probe captures of `world` as it is
+    /// now; never waits for the GPU. Returns [`BakeStatus::Finished`] with the probes once
+    /// done (the bake is then over), [`BakeStatus::Idle`] when no bake runs. An error ends
+    /// the bake.
+    pub fn step_irradiance_bake(
+        &mut self,
+        ctx: &GpuContext,
+        world: &World,
+        settings: &SceneSettings,
+        assets: &dyn AssetSource,
+        max_probes: u32,
+    ) -> Result<BakeStatus, String> {
+        self.step_bake(
+            ctx,
+            world,
+            settings,
+            assets,
+            max_probes.max(1).saturating_mul(6),
+        )
+    }
+
+    /// Advances the running bake by up to `max_faces` cube face captures (six per probe).
+    fn step_bake(
+        &mut self,
+        ctx: &GpuContext,
+        world: &World,
+        settings: &SceneSettings,
+        assets: &dyn AssetSource,
+        max_faces: u32,
+    ) -> Result<BakeStatus, String> {
+        let Some(id) = self.baker.entity() else {
+            return Ok(BakeStatus::Idle);
+        };
+        // The probes see what a camera at the volume would: its level-of-detail choices,
+        // and everything up to the game camera's far plane.
+        let center = crate::render_lighting::volume_entity(world, id)
+            .map_or(Vec3::ZERO, |v| v.world.w_axis.truncate());
+        let far = game_camera(world).far.max(100.0);
+        let camera = CameraDesc::look_at(center, center + Vec3::NEG_Z, 1.0, 0.05, far);
+        let sun = self.extract(
+            ctx,
+            world,
+            settings,
+            assets,
+            &camera,
+            &[],
+            LodView::Offscreen,
+        );
+        let render_settings = render_settings(&settings.environment);
+        let frame = FrameDesc {
+            sun,
+            directional_lights: &self.directional_lights,
+            point_lights: &self.point_lights,
+            spot_lights: &self.spot_lights,
+            draws: &self.draws,
+            joint_matrices: &self.joint_matrices,
+            morph_weights: &self.morph_weights,
+            reflection_probes: self.probes.descs(),
+            area_lights: self.lighting.area_lights(),
+            ..FrameDesc::new(camera, &render_settings)
+        };
+        let before = self.renderer.irradiance_bake_faces_done().unwrap_or(0);
+        let started = Instant::now();
+        let status = self
+            .renderer
+            .step_irradiance_bake_faces(ctx, &frame, max_faces.max(1));
+        match status {
+            Ok(BakeStatus::Running(p)) => {
+                let after = self.renderer.irradiance_bake_faces_done().unwrap_or(before);
+                let faces = u32::try_from(after.saturating_sub(before)).unwrap_or(u32::MAX);
+                self.baker.record_step(faces, started.elapsed());
+                Ok(BakeStatus::Running(p))
+            }
+            Ok(other) => {
+                self.baker.finish();
+                Ok(other)
+            }
+            Err(e) => {
+                self.baker.finish();
+                Err(e.to_string())
+            }
+        }
     }
 
     /// Local-space bounds of an entity's mesh, if it has one loaded.

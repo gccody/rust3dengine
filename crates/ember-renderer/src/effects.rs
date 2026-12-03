@@ -176,17 +176,34 @@ pub fn select_probes(
     eye: Vec3,
     visible: &dyn Fn(&crate::Aabb) -> bool,
 ) -> Vec<usize> {
-    let mut ranked: Vec<(i32, f32, f32, usize)> = probes
-        .iter()
+    rank_boxes(
+        probes
+            .iter()
+            .map(|p| (p.priority, p.world_bounds(), p.half_extents())),
+        eye,
+        visible,
+        MAX_FRAME_PROBES,
+    )
+}
+
+/// Ranks boxes `(priority, world bounds, half extents)` for a frame (see
+/// [`select_probes`]) and returns at most `max` indices in blend order. Boxes without
+/// bounds (degenerate transforms) or failing `visible` are skipped.
+pub(crate) fn rank_boxes(
+    boxes: impl Iterator<Item = (i32, Option<crate::Aabb>, Vec3)>,
+    eye: Vec3,
+    visible: &dyn Fn(&crate::Aabb) -> bool,
+    max: usize,
+) -> Vec<usize> {
+    let mut ranked: Vec<(i32, f32, f32, usize)> = boxes
         .enumerate()
-        .filter_map(|(i, p)| {
-            let bounds = p.world_bounds()?;
+        .filter_map(|(i, (priority, bounds, h))| {
+            let bounds = bounds?;
             if !visible(&bounds) {
                 return None;
             }
             let closest = eye.clamp(bounds.min, bounds.max);
-            let h = p.half_extents();
-            Some((p.priority, (closest - eye).length(), h.x * h.y * h.z, i))
+            Some((priority, (closest - eye).length(), h.x * h.y * h.z, i))
         })
         .collect();
     ranked.sort_by(|a, b| {
@@ -195,7 +212,7 @@ pub fn select_probes(
             .then(a.2.total_cmp(&b.2))
             .then(a.3.cmp(&b.3))
     });
-    ranked.truncate(MAX_FRAME_PROBES);
+    ranked.truncate(max);
     ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.2.total_cmp(&b.2)).then(a.3.cmp(&b.3)));
     ranked.into_iter().map(|r| r.3).collect()
 }

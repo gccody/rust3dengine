@@ -54,6 +54,10 @@ fn serve_inner<T: Send + 'static>(
             &server,
             capture.as_mut().map(|c| c as &mut dyn FrameCapture),
         );
+        // Like the headless editor's loop: lighting bakes advance between requests.
+        if let Some(c) = capture.as_mut() {
+            c.drive_bake(core, ember_editor::lighting_bake::HEADLESS_STEP_BUDGET);
+        }
         std::thread::sleep(Duration::from_millis(1));
     }
     pump_requests(core, &server, None);
@@ -454,6 +458,40 @@ fn agent_builds_and_plays_a_game() {
             json!({"path": "data/bin.dat", "base64": "AAEC"}),
         );
         assert!(project.join("data/bin.dat").is_file());
+
+        // With a GPU, an irradiance volume bakes over the host's frames.
+        if screenshot_ok {
+            let volume = call(
+                &mut c,
+                "entity.create",
+                json!({"name": "Room GI", "components": {
+                    "transform": {"translation": [0.0, 2.0, 0.0]},
+                    "irradiance_volume": {"size": [6.0, 3.0, 6.0], "probe_counts": [3, 2, 3], "resolution": 8},
+                }}),
+            )["id"]
+                .as_u64()
+                .unwrap();
+            let queued = call(&mut c, "lighting.bake", json!({}));
+            assert_eq!(queued["queued"], json!([volume]));
+            let mut status = queued;
+            for _ in 0..10_000 {
+                if !matches!(status["state"].as_str(), Some("queued" | "running")) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+                status = call(&mut c, "lighting.bake_status", json!({}));
+            }
+            assert_eq!(status["state"], "finished", "{status}");
+            let path = format!("scenes/main.{volume}.irradiance");
+            assert_eq!(status["path"], path.as_str());
+            assert!(project.join(&path).is_file());
+            let component = call(
+                &mut c,
+                "component.get",
+                json!({"id": volume, "component": "irradiance_volume"}),
+            );
+            assert_eq!(component["data"], path.as_str());
+        }
         screenshot_ok
     });
     // The scene on disk contains the paddle with its script.
@@ -2449,6 +2487,102 @@ fn agent_authors_stylized_rendering_probes_and_grading() {
             .unwrap()
             .unwrap_err();
         assert_eq!(err.code, codes::APP_ERROR);
+    });
+}
+
+#[test]
+fn agent_sets_up_lighting_features() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        // Off by default.
+        let env = call(&mut c, "lighting.environment", json!({}));
+        assert_eq!(env["volumetric_fog"]["enabled"], false);
+        assert_eq!(env["ssr"]["enabled"], false);
+        let env = call(
+            &mut c,
+            "lighting.set_environment",
+            json!({"volumetric_fog": {"enabled": true, "density": 50.0}, "ssr": {"enabled": true, "quality": "High"}}),
+        );
+        assert_eq!(env["volumetric_fog"]["enabled"], true);
+        assert_eq!(env["volumetric_fog"]["density"], 10.0, "clamped");
+        assert_eq!(env["volumetric_fog"]["distance"], 64.0, "kept");
+        assert_eq!(env["ssr"]["quality"], "High");
+        let scene = call(&mut c, "scene.get", json!({}));
+        assert_eq!(
+            scene["settings"]["environment"]["volumetric_fog"]["enabled"],
+            true
+        );
+        for bad in [
+            json!({}),
+            json!({"ssr": {"sharpness": 1.0}}),
+            json!({"ssr": {"quality": "Ultra"}}),
+            json!({"volumetric_fog": 3}),
+        ] {
+            let e = c
+                .call("lighting.set_environment", bad.clone())
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(e.code, codes::INVALID_PARAMS, "{bad}");
+        }
+        call(&mut c, "history.undo", json!({}));
+        assert_eq!(
+            call(&mut c, "lighting.environment", json!({}))["ssr"]["enabled"],
+            false,
+            "one undo step"
+        );
+
+        // Area lights and volumes are components.
+        let panel = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Panel", "components": {"transform": {}, "area_light": {"shape": "Disc", "width": 1.5, "height": 1.5}}}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let light = call(
+            &mut c,
+            "component.get",
+            json!({"id": panel, "component": "area_light"}),
+        );
+        assert_eq!(light["shape"], "Disc");
+        assert_eq!(light["intensity"], 10.0);
+
+        // Bakes need a volume; without a renderer in this host they stay queued until
+        // cancelled.
+        let none = c.call("lighting.bake", json!({})).unwrap().unwrap_err();
+        assert_eq!(none.code, codes::INVALID_PARAMS);
+        let not_volume = c
+            .call("lighting.bake", json!({"id": panel}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(not_volume.code, codes::INVALID_PARAMS);
+        let volume = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "GI", "components": {"transform": {}, "irradiance_volume": {}}}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let queued = call(&mut c, "lighting.bake", json!({"id": volume}));
+        assert_eq!(queued["state"], "queued");
+        assert_eq!(queued["entity"], volume);
+        assert_eq!(queued["fraction"], 0.0);
+        let cancelled = call(&mut c, "lighting.cancel_bake", json!({}));
+        assert_eq!(cancelled["cancelled"], true);
+        assert_eq!(cancelled["state"], "cancelled");
+        assert_eq!(
+            call(&mut c, "lighting.cancel_bake", json!({}))["cancelled"],
+            false
+        );
+        // Not while playing.
+        call(&mut c, "play.start", json!({}));
+        let playing = c.call("lighting.bake", json!({})).unwrap().unwrap_err();
+        assert_eq!(playing.code, codes::INVALID_PARAMS);
+        call(&mut c, "play.stop", json!({}));
     });
 }
 

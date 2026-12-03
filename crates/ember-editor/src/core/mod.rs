@@ -207,6 +207,8 @@ pub struct EditorCore {
     model_materials: std::cell::RefCell<materials::ModelMaterialCache>,
     /// Reflection probe bake requests (see [`EditorCore::probe_bake_generation`]).
     probe_bakes: u64,
+    /// The irradiance bake queue (see [`lighting`]).
+    light_bake: lighting::LightBake,
     /// Entity names and tags of the project's scenes, prefabs and scripts,
     /// for the script checks and the trigger checks (see [`find_lint`]).
     find_names: find_lint::NameIndex,
@@ -288,6 +290,7 @@ impl EditorCore {
             viewport: viewport::ViewportState::default(),
             model_materials: Default::default(),
             probe_bakes: 0,
+            light_bake: lighting::LightBake::default(),
             find_names: find_lint::NameIndex::default(),
             sound_watch: sound_log::SoundWatch::default(),
         };
@@ -1498,6 +1501,8 @@ impl EditorCore {
                 .map_err(EditorError::State)?;
         }
         self.log.info("editor", "play mode started");
+        // A bake captures and saves the edited scene; the game's world must not receive it.
+        self.cancel_irradiance_bake_for("play mode started");
         self.warn_about_triggers();
         sim.configure_audio(&self.manifest.audio);
         sim.set_save_backend(self.play_save_backend()?);
@@ -1783,6 +1788,8 @@ pub use materials::{
 };
 mod rendering;
 pub use rendering::{GradingTarget, probe_count, profile_path};
+pub mod lighting;
+pub use lighting::{BakeState, BakeStep};
 mod vfx;
 pub use vfx::{MAX_PREVIEW_STEP, ParticleAction};
 #[cfg(test)]

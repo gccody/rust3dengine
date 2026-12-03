@@ -39,6 +39,20 @@ pub(crate) mod src {
     pub const IBL_IRRADIANCE: &str = include_str!("shaders/ibl_irradiance.wgsl");
     pub const IBL_PREFILTER: &str = include_str!("shaders/ibl_prefilter.wgsl");
     pub const IBL_BRDF: &str = include_str!("shaders/ibl_brdf.wgsl");
+    pub const GI: &str = include_str!("shaders/gi.wgsl");
+    pub const AREA: &str = include_str!("shaders/area.wgsl");
+    pub const FX_COMMON: &str = include_str!("shaders/fx_common.wgsl");
+    pub const SCREEN_FX: &str = include_str!("shaders/screen_fx.wgsl");
+    pub const SCREEN_PASSES: &str = include_str!("shaders/screen_passes.wgsl");
+    pub const VFOG_COMMON: &str = include_str!("shaders/vfog_common.wgsl");
+    pub const VFOG_INJECT: &str = include_str!("shaders/vfog_inject.wgsl");
+    pub const VFOG_INTEGRATE: &str = include_str!("shaders/vfog_integrate.wgsl");
+    pub const SH_PROJECT: &str = include_str!("shaders/sh_project.wgsl");
+
+    /// The forward shading sources (mesh pipelines, particles and the fog injection
+    /// append to these): view bindings, irradiance volumes, screen effects, area lights
+    /// and the PBR shader itself.
+    pub const LIT: [&str; 6] = [COMMON, GI, FX_COMMON, SCREEN_FX, AREA, MESH];
 }
 
 /// Creates a shader module from concatenated WGSL sources (WGSL has no includes).
@@ -325,6 +339,38 @@ impl MipGenerator {
             .clone()
     }
 
+    /// The filtered blit pipeline for render targets of `format` (created on first use).
+    pub(crate) fn blit_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
+        self.pipeline(device, format)
+    }
+
+    /// A bind group making `source` the input of [`Self::blit_pipeline`] (for chains that
+    /// are blitted every frame and keep their groups).
+    pub(crate) fn source_group(
+        &self,
+        device: &wgpu::Device,
+        source: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("blit source bind group"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(source),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        })
+    }
+
     /// Records commands filling mips `1..` of `texture` from mip 0.
     pub(crate) fn generate(
         &mut self,
@@ -457,9 +503,53 @@ pub(crate) fn upload_rgba8(
     Ok(GpuTexture { texture, view })
 }
 
+/// WebGPU guarantees 16 sampled textures per shader stage.
+#[cfg(test)]
+pub(crate) const MAX_SAMPLED_TEXTURES: usize = 16;
+
+/// Sampled textures the forward (mesh) pipelines' layouts give the fragment stage:
+/// material group 1 and lighting group 2 (view group 0 and morph group 3 have none).
+/// Pinned, so a feature that adds one says so here: bump it when merging a branch that
+/// adds a forward texture (the decal array of r6-materials-vfx makes it 16, the limit).
+#[cfg(test)]
+pub(crate) const FORWARD_SAMPLED_TEXTURES: usize = 15;
+
+/// Sampled textures declared in `groups` by the WGSL `source` (bind group layouts are
+/// built from these declarations, so this is what a pipeline layout over those groups
+/// counts against the per-stage limit).
+#[cfg(test)]
+pub(crate) fn sampled_textures(source: &str, groups: &[u32]) -> usize {
+    source
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.contains(": texture_") && !l.contains("texture_storage"))
+        .filter(|l| {
+            groups
+                .iter()
+                .any(|g| l.starts_with(&format!("@group({g})")))
+        })
+        .count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The forward shader is the one close to the limit (the screen-space reflections'
+    /// linear depth and the irradiance probes are storage buffers for this reason). The
+    /// particle pipelines append to it with their own groups 1 and 3: see
+    /// `renderer::particles::tests`.
+    #[test]
+    fn forward_shader_uses_the_expected_sampled_textures() {
+        let source = src::LIT.join("\n");
+        let sampled = sampled_textures(&source, &[0, 1, 2, 3]);
+        assert_eq!(
+            sampled, FORWARD_SAMPLED_TEXTURES,
+            "the forward shader declares {sampled} sampled textures: update \
+             FORWARD_SAMPLED_TEXTURES if that is intended"
+        );
+        const { assert!(FORWARD_SAMPLED_TEXTURES <= MAX_SAMPLED_TEXTURES) };
+    }
 
     #[test]
     fn mip_counts() {

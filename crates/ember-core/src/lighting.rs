@@ -1,0 +1,628 @@
+//! Scene-side data of the indirect, area and volumetric lighting features: baked
+//! irradiance volumes, rectangle and disc area lights, volumetric fog and screen-space
+//! reflections.
+//!
+//! These live apart from `components.rs` and `scene.rs` because each comes with its own
+//! clamping rules (probe budgets, bake limits, quality presets) that are tested here,
+//! without a GPU. The runtime maps them onto the renderer's types; the renderer itself never
+//! sees the ECS.
+//!
+//! * An [`IrradianceVolume`] entity is a box of light probes. The editor bakes it (every
+//!   probe renders the scene around it, over several bounces) into a `.irradiance` file
+//!   saved next to the scene; at run time the probes replace the sky's ambient light inside
+//!   the box, so a room lit through a window is brightened by the light bouncing off its
+//!   floor, and a closed room stays dark.
+//! * An [`AreaLight`] entity is a rectangle or disc emitting light from its front face
+//!   (the entity's −Z, like spot lights): window light, panels, screens.
+//! * [`VolumetricFogSettings`] and [`ScreenSpaceReflectionSettings`] are part of the
+//!   scene's environment ([`crate::scene::EnvironmentSettings`]); both are expensive and
+//!   off by default.
+
+use glam::Vec3;
+use serde::{Deserialize, Serialize};
+
+use crate::lookdev::DEFAULT_TEMPERATURE;
+
+/// File suffix of baked irradiance volumes.
+pub const IRRADIANCE_EXTENSION: &str = ".irradiance";
+/// Largest probe count along one axis of a volume.
+pub const MAX_PROBES_PER_AXIS: u32 = 64;
+/// Largest probe count of one volume.
+pub const MAX_VOLUME_PROBES: u32 = 65_536;
+/// Smallest and largest cube face size of a probe capture while baking.
+pub const BAKE_RESOLUTION_RANGE: (u32, u32) = (8, 64);
+/// Largest number of light bounces of a bake.
+pub const MAX_BAKE_BOUNCES: u32 = 4;
+/// Largest `.irradiance` file read (the largest volume is about 3.4 MB).
+pub const MAX_IRRADIANCE_FILE_BYTES: u64 = 4 << 20;
+/// Largest extent of a volume box or an area light (world units).
+pub const MAX_LIGHT_SIZE: f32 = 100_000.0;
+/// Largest light intensity accepted.
+pub const MAX_LIGHT_INTENSITY: f32 = 1.0e7;
+
+fn finite_or(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
+fn finite_vec(v: Vec3, fallback: Vec3) -> Vec3 {
+    if v.is_finite() { v } else { fallback }
+}
+
+/// A box of baked light probes (see the module docs).
+///
+/// The box is centred on the entity and follows its rotation and scale. The probes sit at
+/// the centres of the `probe_counts` cells the box is divided into, so keep the box just
+/// inside the room it lights: probes that end up inside walls are detected while baking
+/// and skipped.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IrradianceVolume {
+    /// Full size of the box in local units.
+    pub size: Vec3,
+    /// Probes along the box's x, y and z axes (each `1..=MAX_PROBES_PER_AXIS`, at most
+    /// [`MAX_VOLUME_PROBES`] in total). Takes effect with the next bake.
+    pub probe_counts: [u32; 3],
+    /// Light bounces of the bake: 1 is direct light bounced once; every further bounce
+    /// carries light one more surface into a room (`1..=MAX_BAKE_BOUNCES`).
+    pub bounces: u32,
+    /// Cube face size of each probe capture while baking (see [`BAKE_RESOLUTION_RANGE`]).
+    pub resolution: u32,
+    /// Distance outside the box over which the volume's light fades out (world units,
+    /// 0 = hard edge). The box itself gets the full baked light.
+    pub blend_distance: f32,
+    /// Brightness multiplier of the baked light.
+    pub intensity: f32,
+    /// Overlapping volumes: higher priority wins (then the smaller box).
+    pub priority: i32,
+    /// Derive the normal bias from the probe spacing (a quarter of it) instead of
+    /// [`Self::normal_bias`].
+    pub auto_normal_bias: bool,
+    /// Shading points move this far along their normal before the probes are interpolated
+    /// (world units): larger values stop dark probes behind a wall from leaking onto it.
+    pub normal_bias: f32,
+    /// The baked probes: a project path of an `.irradiance` file (written by the editor's
+    /// bake). `None` until the volume is baked; an unbaked volume has no effect.
+    pub data: Option<String>,
+}
+
+impl Default for IrradianceVolume {
+    fn default() -> Self {
+        Self {
+            size: Vec3::new(10.0, 4.0, 10.0),
+            probe_counts: [4, 2, 4],
+            bounces: 2,
+            resolution: 32,
+            blend_distance: 0.5,
+            intensity: 1.0,
+            priority: 0,
+            auto_normal_bias: true,
+            normal_bias: 0.25,
+            data: None,
+        }
+    }
+}
+
+impl IrradianceVolume {
+    /// The box size with non-finite or negative components replaced, clamped to
+    /// `0.01..=MAX_LIGHT_SIZE`.
+    #[must_use]
+    pub fn size_clamped(&self) -> Vec3 {
+        Vec3::from_array(self.size.to_array().map(|c| finite_or(c, 10.0)))
+            .abs()
+            .clamp(Vec3::splat(0.01), Vec3::splat(MAX_LIGHT_SIZE))
+    }
+
+    /// The probe counts clamped to `1..=MAX_PROBES_PER_AXIS` per axis, with the largest
+    /// axis reduced until the total fits [`MAX_VOLUME_PROBES`].
+    #[must_use]
+    pub fn probe_counts_clamped(&self) -> [u32; 3] {
+        let mut c = self.probe_counts.map(|n| n.clamp(1, MAX_PROBES_PER_AXIS));
+        while c.iter().product::<u32>() > MAX_VOLUME_PROBES {
+            let (i, _) = c
+                .iter()
+                .enumerate()
+                .max_by_key(|(i, n)| (**n, std::cmp::Reverse(*i)))
+                .unwrap_or((0, &1));
+            c[i] -= 1;
+        }
+        c
+    }
+
+    /// Number of probes of the next bake.
+    #[must_use]
+    pub fn probe_count(&self) -> u32 {
+        self.probe_counts_clamped().iter().product()
+    }
+
+    /// Bounces clamped to `1..=MAX_BAKE_BOUNCES`.
+    #[must_use]
+    pub fn bounces_clamped(&self) -> u32 {
+        self.bounces.clamp(1, MAX_BAKE_BOUNCES)
+    }
+
+    /// Capture resolution clamped to [`BAKE_RESOLUTION_RANGE`].
+    #[must_use]
+    pub fn resolution_clamped(&self) -> u32 {
+        self.resolution
+            .clamp(BAKE_RESOLUTION_RANGE.0, BAKE_RESOLUTION_RANGE.1)
+    }
+
+    /// Blend distance, finite and within `0..=MAX_LIGHT_SIZE`.
+    #[must_use]
+    pub fn blend_distance_clamped(&self) -> f32 {
+        finite_or(self.blend_distance, 0.0).clamp(0.0, MAX_LIGHT_SIZE)
+    }
+
+    /// Intensity, finite and within `0..=64`.
+    #[must_use]
+    pub fn intensity_clamped(&self) -> f32 {
+        finite_or(self.intensity, 1.0).clamp(0.0, 64.0)
+    }
+
+    /// The normal bias for a box with world half extents `half_extents` holding
+    /// `counts` probes: a quarter of the smallest probe spacing when automatic, else the
+    /// set value (finite, `0..=1000`).
+    #[must_use]
+    pub fn normal_bias_for(&self, half_extents: Vec3, counts: [u32; 3]) -> f32 {
+        if self.auto_normal_bias {
+            let spacing = (half_extents * 2.0)
+                / Vec3::new(
+                    counts[0].max(1) as f32,
+                    counts[1].max(1) as f32,
+                    counts[2].max(1) as f32,
+                );
+            let bias = 0.25 * spacing.min_element();
+            if bias.is_finite() { bias.max(0.0) } else { 0.0 }
+        } else {
+            finite_or(self.normal_bias, 0.0).clamp(0.0, 1000.0)
+        }
+    }
+}
+
+/// The project path a bake of volume entity `entity` writes to when the volume has no
+/// [`IrradianceVolume::data`] path yet: next to the scene (`scenes/level.scene.ron` →
+/// `scenes/level.<entity>.irradiance`), or under `lighting/` for an unsaved scene.
+#[must_use]
+pub fn default_irradiance_path(scene_path: Option<&str>, entity: u64) -> String {
+    let stem = scene_path
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            p.strip_suffix(".scene.ron")
+                .or_else(|| p.strip_suffix(".ron"))
+                .unwrap_or(p)
+                .to_string()
+        })
+        .unwrap_or_else(|| "lighting/untitled".to_string());
+    format!("{stem}.{entity}{IRRADIANCE_EXTENSION}")
+}
+
+/// Shape of an [`AreaLight`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AreaLightShape {
+    /// A `width × height` rectangle.
+    #[default]
+    Rectangle,
+    /// An ellipse inscribed in the `width × height` rectangle (a disc when they match).
+    Disc,
+}
+
+impl AreaLightShape {
+    /// Every shape, in menu order.
+    pub const ALL: [Self; 2] = [Self::Rectangle, Self::Disc];
+
+    /// Display name.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rectangle => "Rectangle",
+            Self::Disc => "Disc",
+        }
+    }
+
+    /// Script and RPC name (`"rectangle"`, `"disc"`).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Rectangle => "rectangle",
+            Self::Disc => "disc",
+        }
+    }
+
+    /// The shape called `name` (see [`Self::name`]).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.name() == name)
+    }
+}
+
+/// A rectangle or disc light: soft light from a surface instead of a point (windows,
+/// light panels, screens). It lies in the entity's local XY plane, centred on the entity,
+/// and emits towards the entity's −Z (both ways when `two_sided`); the entity's scale
+/// scales its size. Area lights cast no shadows.
+///
+/// `intensity` is the luminous intensity straight in front of the light, in the same
+/// units as a point light's: far away, an area light and a point light of the same
+/// intensity light a surface equally, and resizing the light keeps its total output.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AreaLight {
+    /// Rectangle or disc.
+    pub shape: AreaLightShape,
+    /// Width along the entity's x axis (local units).
+    pub width: f32,
+    /// Height along the entity's y axis (local units).
+    pub height: f32,
+    /// Linear RGB color.
+    pub color: Vec3,
+    /// Intensity (see the type docs).
+    pub intensity: f32,
+    /// Distance at which the light fades to zero (world units).
+    pub range: f32,
+    /// Emit from both faces.
+    pub two_sided: bool,
+    /// Tint the light by the black-body color of `temperature`.
+    pub use_temperature: bool,
+    /// Color temperature in Kelvin (1000–40000).
+    pub temperature: f32,
+}
+
+impl Default for AreaLight {
+    fn default() -> Self {
+        Self {
+            shape: AreaLightShape::Rectangle,
+            width: 2.0,
+            height: 1.0,
+            color: Vec3::ONE,
+            intensity: 10.0,
+            range: 15.0,
+            two_sided: false,
+            use_temperature: false,
+            temperature: DEFAULT_TEMPERATURE,
+        }
+    }
+}
+
+impl AreaLight {
+    /// A copy with every value finite and inside its range.
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        Self {
+            shape: self.shape,
+            width: finite_or(self.width, 1.0).abs().clamp(1e-3, MAX_LIGHT_SIZE),
+            height: finite_or(self.height, 1.0)
+                .abs()
+                .clamp(1e-3, MAX_LIGHT_SIZE),
+            color: finite_vec(self.color, Vec3::ONE).clamp(Vec3::ZERO, Vec3::splat(64.0)),
+            intensity: finite_or(self.intensity, 0.0).clamp(0.0, MAX_LIGHT_INTENSITY),
+            range: finite_or(self.range, 15.0).clamp(0.0, MAX_LIGHT_SIZE),
+            two_sided: self.two_sided,
+            use_temperature: self.use_temperature,
+            temperature: finite_or(self.temperature, DEFAULT_TEMPERATURE).clamp(1000.0, 40000.0),
+        }
+    }
+}
+
+/// Quality preset of the screen-space and volumetric effects.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LightingQuality {
+    /// Fastest: coarse fog froxels, short reflection traces.
+    Low,
+    /// The default balance.
+    #[default]
+    Medium,
+    /// Fine froxels and long reflection traces for hero shots.
+    High,
+}
+
+impl LightingQuality {
+    /// Every preset, lowest first.
+    pub const ALL: [Self; 3] = [Self::Low, Self::Medium, Self::High];
+
+    /// Display name.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+        }
+    }
+
+    /// Script and RPC name (`"low"`, `"medium"`, `"high"`).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    /// The preset called `name` (see [`Self::name`]).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|q| q.name() == name)
+    }
+}
+
+/// Volumetric fog: fog in a camera-aligned 3D grid lit by the sun with its shadows (light
+/// shafts), the point and spot lights with theirs, and the ambient light. Off by default;
+/// see `docs/renderer.md` for its cost. It replaces nothing: the distance fog
+/// ([`crate::lookdev::FogSettings`]) still applies beyond `distance`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VolumetricFogSettings {
+    /// Enables the effect.
+    pub enabled: bool,
+    /// Extinction per world unit at `base_height` (0.01 is a light haze, 0.1 thick fog).
+    pub density: f32,
+    /// How fast the density falls with height above `base_height` (per world unit,
+    /// 0 = uniform).
+    pub height_falloff: f32,
+    /// Height where the density is `density` (and below which it stays so).
+    pub base_height: f32,
+    /// Scattering color (0..1 per channel).
+    pub albedo: Vec3,
+    /// Forward scattering: 0 scatters evenly, towards 1 the fog glows around lights seen
+    /// through it, negative values scatter back towards the lights.
+    pub anisotropy: f32,
+    /// Fog is computed up to this distance from the camera (world units).
+    pub distance: f32,
+    /// Scale of the sunlight the fog scatters.
+    pub sun_intensity: f32,
+    /// Scale of the point and spot light the fog scatters.
+    pub local_light_intensity: f32,
+    /// Scale of the ambient (sky or irradiance volume) light the fog scatters.
+    pub ambient_intensity: f32,
+    /// Grid resolution.
+    pub quality: LightingQuality,
+    /// Blend with previous frames for smooth, noise-free shafts (a fast-moving light
+    /// trails slightly).
+    pub temporal: bool,
+}
+
+impl Default for VolumetricFogSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            density: 0.02,
+            height_falloff: 0.0,
+            base_height: 0.0,
+            albedo: Vec3::ONE,
+            anisotropy: 0.6,
+            distance: 64.0,
+            sun_intensity: 1.0,
+            local_light_intensity: 1.0,
+            ambient_intensity: 1.0,
+            quality: LightingQuality::Medium,
+            temporal: true,
+        }
+    }
+}
+
+impl VolumetricFogSettings {
+    /// A copy with every value finite and inside its range.
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            density: finite_or(self.density, 0.02).clamp(0.0, 10.0),
+            height_falloff: finite_or(self.height_falloff, 0.0).clamp(0.0, 10.0),
+            base_height: finite_or(self.base_height, 0.0).clamp(-1e5, 1e5),
+            albedo: finite_vec(self.albedo, Vec3::ONE).clamp(Vec3::ZERO, Vec3::ONE),
+            anisotropy: finite_or(self.anisotropy, 0.6).clamp(-0.95, 0.95),
+            distance: finite_or(self.distance, 64.0).clamp(1.0, 10_000.0),
+            sun_intensity: finite_or(self.sun_intensity, 1.0).clamp(0.0, 1000.0),
+            local_light_intensity: finite_or(self.local_light_intensity, 1.0).clamp(0.0, 1000.0),
+            ambient_intensity: finite_or(self.ambient_intensity, 1.0).clamp(0.0, 1000.0),
+            quality: self.quality,
+            temporal: self.temporal,
+        }
+    }
+}
+
+/// Screen-space reflections: smooth surfaces reflect what is on screen (moving objects
+/// included), traced against the depth buffer; where a reflection ray leaves the screen or
+/// passes behind an object, the reflection probes or the sky remain. Off by default.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScreenSpaceReflectionSettings {
+    /// Enables the effect.
+    pub enabled: bool,
+    /// Trace length in steps.
+    pub quality: LightingQuality,
+    /// Strength of the traced reflections over the probe/sky fallback (0..1).
+    pub intensity: f32,
+    /// Surfaces rougher than this (0..1) keep only the fallback; reflections fade out
+    /// approaching it.
+    pub max_roughness: f32,
+    /// Longest reflection ray (world units).
+    pub max_distance: f32,
+    /// How far a ray may pass behind a surface and still hit it (world units).
+    pub thickness: f32,
+}
+
+impl Default for ScreenSpaceReflectionSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            quality: LightingQuality::Medium,
+            intensity: 1.0,
+            max_roughness: 0.5,
+            max_distance: 50.0,
+            thickness: 0.5,
+        }
+    }
+}
+
+impl ScreenSpaceReflectionSettings {
+    /// A copy with every value finite and inside its range.
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            quality: self.quality,
+            intensity: finite_or(self.intensity, 1.0).clamp(0.0, 1.0),
+            max_roughness: finite_or(self.max_roughness, 0.5).clamp(0.0, 1.0),
+            max_distance: finite_or(self.max_distance, 50.0).clamp(0.1, 10_000.0),
+            thickness: finite_or(self.thickness, 0.5).clamp(0.001, 1000.0),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn components_read_partial_documents_with_defaults() {
+        let v: IrradianceVolume = ron::from_str("(probe_counts: (8, 3, 8))").unwrap();
+        assert_eq!(v.probe_counts, [8, 3, 8]);
+        assert_eq!(v.size, IrradianceVolume::default().size);
+        assert_eq!(v.data, None);
+        let v: IrradianceVolume = ron::from_str("(data: Some(\"scenes/a.1.irradiance\"))").unwrap();
+        assert_eq!(v.data.as_deref(), Some("scenes/a.1.irradiance"));
+        let a: AreaLight = ron::from_str("(shape: Disc, width: 3.0)").unwrap();
+        assert_eq!(a.shape, AreaLightShape::Disc);
+        assert_eq!(a.height, AreaLight::default().height);
+        let f: VolumetricFogSettings = ron::from_str("(enabled: true)").unwrap();
+        assert!(f.enabled);
+        assert_eq!(f.density, 0.02);
+        let s: ScreenSpaceReflectionSettings = ron::from_str("(quality: High)").unwrap();
+        assert_eq!(s.quality, LightingQuality::High);
+        assert!(!s.enabled);
+    }
+
+    #[test]
+    fn probe_counts_stay_within_the_budget() {
+        let mut v = IrradianceVolume {
+            probe_counts: [0, 100, 3],
+            ..IrradianceVolume::default()
+        };
+        assert_eq!(v.probe_counts_clamped(), [1, 64, 3]);
+        v.probe_counts = [64, 64, 64];
+        let c = v.probe_counts_clamped();
+        assert!(c.iter().product::<u32>() <= MAX_VOLUME_PROBES);
+        assert!(c.iter().all(|n| (1..=MAX_PROBES_PER_AXIS).contains(n)));
+        // The largest axes shrink first, evenly.
+        assert!(c.iter().max().unwrap() - c.iter().min().unwrap() <= 1);
+        assert_eq!(v.probe_count(), c.iter().product::<u32>());
+    }
+
+    #[test]
+    fn bake_values_are_clamped() {
+        let v = IrradianceVolume {
+            size: Vec3::new(f32::NAN, -4.0, 1e9),
+            bounces: 0,
+            resolution: 1000,
+            blend_distance: f32::INFINITY,
+            intensity: -1.0,
+            ..IrradianceVolume::default()
+        };
+        assert_eq!(v.size_clamped(), Vec3::new(10.0, 4.0, MAX_LIGHT_SIZE));
+        assert_eq!(v.bounces_clamped(), 1);
+        assert_eq!(v.resolution_clamped(), BAKE_RESOLUTION_RANGE.1);
+        assert_eq!(v.blend_distance_clamped(), 0.0);
+        assert_eq!(v.intensity_clamped(), 0.0);
+    }
+
+    #[test]
+    fn normal_bias_follows_the_probe_spacing_unless_set() {
+        let mut v = IrradianceVolume::default();
+        // 8 × 4 × 8 box with 4 × 2 × 4 probes: spacing 2 everywhere.
+        let bias = v.normal_bias_for(Vec3::new(4.0, 2.0, 4.0), [4, 2, 4]);
+        assert!((bias - 0.5).abs() < 1e-6);
+        v.auto_normal_bias = false;
+        v.normal_bias = 0.1;
+        assert_eq!(v.normal_bias_for(Vec3::splat(4.0), [4, 2, 4]), 0.1);
+        v.normal_bias = f32::NAN;
+        assert_eq!(v.normal_bias_for(Vec3::splat(4.0), [4, 2, 4]), 0.0);
+    }
+
+    #[test]
+    fn bake_files_go_next_to_the_scene() {
+        assert_eq!(
+            default_irradiance_path(Some("scenes/level.scene.ron"), 7),
+            "scenes/level.7.irradiance"
+        );
+        assert_eq!(
+            default_irradiance_path(None, 3),
+            "lighting/untitled.3.irradiance"
+        );
+        assert_eq!(
+            default_irradiance_path(Some(""), 3),
+            "lighting/untitled.3.irradiance"
+        );
+    }
+
+    #[test]
+    fn area_lights_and_settings_sanitize() {
+        let a = AreaLight {
+            width: -3.0,
+            height: f32::NAN,
+            intensity: f32::INFINITY,
+            color: Vec3::new(f32::NAN, 1.0, 1.0),
+            range: -1.0,
+            temperature: 1e9,
+            ..AreaLight::default()
+        }
+        .sanitized();
+        assert_eq!(a.width, 3.0);
+        assert_eq!(a.height, 1.0);
+        assert_eq!(a.intensity, 0.0);
+        assert_eq!(a.color, Vec3::ONE);
+        assert_eq!(a.range, 0.0);
+        assert_eq!(a.temperature, 40000.0);
+        let f = VolumetricFogSettings {
+            density: f32::NAN,
+            anisotropy: 5.0,
+            distance: 0.0,
+            albedo: Vec3::splat(3.0),
+            ..VolumetricFogSettings::default()
+        }
+        .sanitized();
+        assert_eq!(f.density, 0.02);
+        assert_eq!(f.anisotropy, 0.95);
+        assert_eq!(f.distance, 1.0);
+        assert_eq!(f.albedo, Vec3::ONE);
+        let s = ScreenSpaceReflectionSettings {
+            max_roughness: 2.0,
+            thickness: -1.0,
+            ..ScreenSpaceReflectionSettings::default()
+        }
+        .sanitized();
+        assert_eq!(s.max_roughness, 1.0);
+        assert_eq!(s.thickness, 0.001);
+    }
+
+    #[test]
+    fn the_environment_keeps_the_lighting_settings() {
+        let mut env = crate::scene::EnvironmentSettings::default();
+        assert!(
+            !env.volumetric_fog.enabled && !env.ssr.enabled,
+            "off by default"
+        );
+        env.volumetric_fog.enabled = true;
+        env.volumetric_fog.density = 0.05;
+        env.ssr.enabled = true;
+        env.ssr.quality = LightingQuality::High;
+        let text = ron::to_string(&env).unwrap();
+        let back: crate::scene::EnvironmentSettings = ron::from_str(&text).unwrap();
+        assert_eq!(back.volumetric_fog, env.volumetric_fog);
+        assert_eq!(back.ssr, env.ssr);
+        // Older scenes without the fields read the defaults.
+        let old: crate::scene::EnvironmentSettings = ron::from_str("(fxaa: false)").unwrap();
+        assert_eq!(old.ssr, ScreenSpaceReflectionSettings::default());
+    }
+
+    #[test]
+    fn names_round_trip() {
+        for s in AreaLightShape::ALL {
+            assert_eq!(AreaLightShape::from_name(s.name()), Some(s));
+        }
+        for q in LightingQuality::ALL {
+            assert_eq!(LightingQuality::from_name(q.name()), Some(q));
+        }
+        assert_eq!(LightingQuality::from_name("ultra"), None);
+    }
+}

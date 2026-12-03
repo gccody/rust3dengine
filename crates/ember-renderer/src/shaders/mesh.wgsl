@@ -418,11 +418,25 @@ fn ambient_light(world_pos: vec3<f32>, n: vec3<f32>, r: vec3<f32>, perceptual_ro
             remaining -= w;
         }
     }
+    // Baked irradiance volumes replace the diffuse light of probes and sky inside them.
+    let gi_light = gi_irradiance(world_pos, n);
     if remaining > 0.0 {
         let lod = perceptual_roughness * lights.env_params.y;
-        radiance += remaining * textureSampleLevel(t_prefiltered, s_ibl, env_dir(r), lod).rgb * tint;
-        irradiance += remaining * textureSampleLevel(t_irradiance, s_ibl, env_dir(n), 0.0).rgb * tint;
+        let sky_irradiance = textureSampleLevel(t_irradiance, s_ibl, env_dir(n), 0.0).rgb * tint;
+        var sky_radiance = textureSampleLevel(t_prefiltered, s_ibl, env_dir(r), lod).rgb * tint;
+        if gi_light.w > 0.0 {
+            // Where the volume says little light arrives (indoors) the sky cannot be seen
+            // in reflections either: scale the sky's specular by the same ratio.
+            // gi_light.rgb is already weighted by w (the blend below applies w once).
+            let lum = vec3<f32>(0.2126, 0.7152, 0.0722);
+            let volume_light = gi_light.rgb / max(gi_light.w, 1e-4);
+            let ratio = clamp(dot(volume_light, lum) / max(dot(sky_irradiance, lum), 1e-4), 0.0, 1.0);
+            sky_radiance *= mix(1.0, ratio, gi_light.w);
+        }
+        radiance += remaining * sky_radiance;
+        irradiance += remaining * sky_irradiance;
     }
+    irradiance = gi_light.rgb + (1.0 - gi_light.w) * irradiance;
     return Ambient(radiance, irradiance);
 }
 
@@ -478,7 +492,13 @@ fn env_dir(d: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(c * d.x - s * d.z, d.y, s * d.x + c * d.z);
 }
 
+// Shadow of the sun at a point from one cascade, filtered with `taps` Poisson samples (1:
+// a single bilinear comparison, as volumetric fog uses).
 fn shadow_cascade(world_pos: vec3<f32>, geo_normal: vec3<f32>, n_dot_l: f32, cascade: u32) -> f32 {
+    return shadow_cascade_taps(world_pos, geo_normal, n_dot_l, cascade, 16u);
+}
+
+fn shadow_cascade_taps(world_pos: vec3<f32>, geo_normal: vec3<f32>, n_dot_l: f32, cascade: u32, taps: u32) -> f32 {
     let texel = lights.cascade_texel[cascade];
     // Normal offset grows at grazing angles where acne is worst.
     let offset_scale = lights.shadow_params.x * texel * (1.0 + 2.0 * (1.0 - n_dot_l));
@@ -490,13 +510,17 @@ fn shadow_cascade(world_pos: vec3<f32>, geo_normal: vec3<f32>, n_dot_l: f32, cas
     if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) || depth > 1.0 {
         return 1.0;
     }
+    if taps <= 1u {
+        return textureSampleCompareLevel(t_shadow, s_shadow, uv, i32(cascade), depth);
+    }
     let radius = lights.shadow_params.y * lights.shadow_params.w;
+    let n = min(taps, 16u);
     var sum = 0.0;
-    for (var i = 0u; i < 16u; i++) {
+    for (var i = 0u; i < n; i++) {
         let o = POISSON[i] * radius;
         sum += textureSampleCompareLevel(t_shadow, s_shadow, uv + o, i32(cascade), depth);
     }
-    return sum / 16.0;
+    return sum / f32(n);
 }
 
 fn sun_shadow(world_pos: vec3<f32>, geo_normal: vec3<f32>, n_dot_l: f32, view_depth: f32) -> f32 {
@@ -529,6 +553,11 @@ fn sun_shadow(world_pos: vec3<f32>, geo_normal: vec3<f32>, n_dot_l: f32, view_de
 // Shadow of a point or spot light from its atlas tile(s). Point lights pick the cube face by
 // the major axis of the light-to-fragment vector.
 fn local_shadow(light: LocalLight, world_pos: vec3<f32>, geo_n: vec3<f32>, l: vec3<f32>) -> f32 {
+    return local_shadow_taps(light, world_pos, geo_n, l, 16u);
+}
+
+// `local_shadow` with `taps` Poisson samples (1: a single bilinear comparison).
+fn local_shadow_taps(light: LocalLight, world_pos: vec3<f32>, geo_n: vec3<f32>, l: vec3<f32>, taps: u32) -> f32 {
     let first = light.color_shadow.w;
     if first < 0.0 {
         return 1.0;
@@ -569,13 +598,17 @@ fn local_shadow(light: LocalLight, world_pos: vec3<f32>, geo_n: vec3<f32>, l: ve
     let half_texel = vec2<f32>(lights.local_shadow.y * 0.5);
     let lo = tile.rect.xy + half_texel;
     let hi = tile.rect.xy + vec2<f32>(tile.rect.z) - half_texel;
+    if taps <= 1u {
+        return textureSampleCompareLevel(t_local_shadow, s_shadow, clamp(uv, lo, hi), ndc.z);
+    }
     let radius = lights.local_shadow.x * lights.local_shadow.y;
+    let n = min(taps, 16u);
     var sum = 0.0;
-    for (var i = 0u; i < 16u; i++) {
+    for (var i = 0u; i < n; i++) {
         let suv = clamp(uv + POISSON[i] * radius, lo, hi);
         sum += textureSampleCompareLevel(t_local_shadow, s_shadow, suv, ndc.z);
     }
-    return sum / 16.0;
+    return sum / f32(n);
 }
 
 // Banded light ramp of toon materials: `bands` lit steps above the dark tone with edges
@@ -716,16 +749,23 @@ fn fs_shadow_mask(in: VertexOut) {
 // Opaque and masked materials.
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let c = shade(in, facing(in, front), true);
+    let is_front = facing(in, front);
+    let c = shade(in, is_front, true);
     let d = draws[in.draw];
     if d.alpha.y > 0.5 && c.a < d.alpha.x {
         discard;
+    }
+    // Irradiance bakes render without culling and flag the back faces of one-sided
+    // surfaces (alpha 0): probes that mostly see them are inside geometry.
+    if gi.count.y == 1u && !is_front && d.alpha.w < 0.5 {
+        return vec4<f32>(0.0);
     }
     return vec4<f32>(c.rgb, 1.0);
 }
 
 // Alpha-blended materials: premultiplied output, blended with One / OneMinusSrcAlpha. SSAO
-// is skipped because the AO target describes the opaque surface behind the fragment.
+// is skipped because the AO target describes the opaque surface behind the fragment, and
+// the volumetric fog is applied here (the opaque scene gets it from the composite pass).
 @fragment
 fn fs_blend(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let c = shade(in, facing(in, front), false);
@@ -775,6 +815,8 @@ fn heat(count: f32) -> vec3<f32> {
 }
 
 // Full PBR shading, fog and debug views. Returns linear HDR radiance and the material alpha.
+// `use_ssao` is set for opaque surfaces, which also get the volumetric fog from the composite
+// pass; transparent ones skip SSAO and apply the volumetric fog themselves.
 fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     let debug_view = u32(lights.env_rotation.z);
     let d = draws[in.draw];
@@ -897,6 +939,8 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
             }
         }
     }
+    // Rectangle and disc lights.
+    direct += area_lighting(in.world_pos, n, v, diffuse_color, f0, a, toon, highlight, &reaching);
     if debug_view == VIEW_LIGHT_COMPLEXITY {
         return vec4<f32>(srgb_decode(heat(reaching)), alpha);
     }
@@ -904,10 +948,15 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     direct *= mix(1.0, ssao, clamp(lights.env_params.w, 0.0, 1.0));
 
     // Image based lighting (split sum with multiple-scattering compensation).
-    // Reflection probes replace the sky inside their volumes.
+    // Reflection probes replace the sky inside their volumes; screen-space reflections
+    // replace both where their trace hits.
     let r = reflect(-v, n);
     let ambient = ambient_light(in.world_pos, n, r, perceptual_roughness);
-    let radiance = ambient.radiance;
+    var radiance = ambient.radiance;
+    let traced = ssr_trace(in.world_pos, r, perceptual_roughness, in.clip.xy);
+    if traced.a > 0.0 {
+        radiance = mix(radiance, traced.rgb, traced.a);
+    }
     let irradiance = ambient.irradiance;
     let f_ab = textureSampleLevel(t_brdf_lut, s_ibl, vec2<f32>(n_dot_v, perceptual_roughness), 0.0).rg;
     let fr = max(vec3<f32>(1.0 - perceptual_roughness), f0) - f0;
@@ -931,6 +980,9 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
         color += d.rim.rgb * pow(1.0 - clamp(dot(n, v), 0.0, 1.0), d.rim.w);
     }
     color = apply_fog(color, in.world_pos);
+    if !use_ssao {
+        color = vfog_apply(color, in.clip.xy, view_depth);
+    }
     // Keep the HDR target (half float) finite: inf would poison bloom and tonemapping.
     return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(MAX_HDR)), alpha);
 }

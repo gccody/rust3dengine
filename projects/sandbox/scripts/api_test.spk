@@ -416,6 +416,7 @@ fn on_start() {
     motor_lab_setup()
     animation_checks_start()
     lookdev_checks()
+    lighting_checks()
     audio_mixer_start()
     gameplay_services_checks()
     nav_checks_start()
@@ -1326,6 +1327,78 @@ fn lookdev_checks() {
     env.set_msaa_samples(1)
     check(env.msaa_samples() == 1, "env.set_msaa_samples")
     env.set_msaa_samples(4)
+}
+
+// ---- lighting: the "Light Lab" around x = 50 (a room with a red and a
+// green wall, a "Light Panel" area light on its ceiling and a baked
+// "Bounce Volume" irradiance volume), and the scene's volumetric fog and
+// screen-space reflections. Values are restored afterwards.
+// ======================================================================
+
+fn lighting_checks() {
+    let panel = world.find("Light Panel")
+    check(panel.valid() and panel.has_component("area_light"), "area light in the scene")
+    check(near(panel.light_intensity, 12.0), "area light_intensity")
+    panel.light_intensity = 20.0
+    check(near(panel.light_intensity, 20.0), "area light_intensity set")
+    panel.light_intensity = 12.0
+    panel.light_color = vec3(1.0, 0.8, 0.6)
+    check(near3(panel.light_color, vec3(1.0, 0.8, 0.6)), "area light_color")
+    panel.light_color = vec3(1.0, 0.92, 0.8)
+    panel.light_range = 9.0
+    check(near(panel.light_range, 9.0), "area light_range")
+    panel.light_range = 12.0
+    let panel_kelvin = panel.light_temperature
+    panel.light_temperature = 2700.0
+    check(near(panel.light_temperature, 2700.0), "area light_temperature")
+    panel.light_temperature = panel_kelvin
+    check(near(panel.light_temperature, panel_kelvin), "area light_temperature restored")
+    let size = panel.area_light_size
+    check(near(size.x, 2.4) and near(size.y, 0.8), "area_light_size")
+    panel.area_light_size = vec2(-3.0, 1.0)
+    check(near(panel.area_light_size.x, 3.0), "area_light_size is positive")
+    panel.area_light_size = size
+    check(panel.area_light_shape == "rectangle", "area_light_shape")
+    panel.area_light_shape = "disc"
+    check(panel.area_light_shape == "disc", "area_light_shape set")
+    panel.area_light_shape = "rectangle"
+    check(not panel.area_light_two_sided, "area_light_two_sided")
+    panel.area_light_two_sided = true
+    check(panel.area_light_two_sided, "area_light_two_sided set")
+    panel.area_light_two_sided = false
+
+    let volume = world.find("Bounce Volume")
+    check(volume.valid() and volume.has_component("irradiance_volume"), "irradiance volume in the scene")
+    check(near(volume.irradiance_intensity, 1.0), "irradiance_intensity")
+    volume.irradiance_intensity = 0.25
+    check(near(volume.irradiance_intensity, 0.25), "irradiance_intensity set (lights out)")
+    volume.irradiance_intensity = 100.0
+    check(near(volume.irradiance_intensity, 64.0), "irradiance_intensity is clamped")
+    volume.irradiance_intensity = 1.0
+
+    check(not env.volumetric_fog_enabled(), "volumetric fog off by default")
+    env.set_volumetric_fog_enabled(true)
+    check(env.volumetric_fog_enabled(), "env.set_volumetric_fog_enabled")
+    env.set_volumetric_fog_density(0.05)
+    check(near(env.volumetric_fog_density(), 0.05), "env.volumetric_fog_density")
+    env.set_volumetric_fog_density(-1.0)
+    check(near(env.volumetric_fog_density(), 0.0), "volumetric fog density is clamped")
+    env.set_volumetric_fog_density(0.02)
+    env.set_volumetric_fog_color(vec3(0.9, 0.8, 0.7))
+    check(near3(env.volumetric_fog_color(), vec3(0.9, 0.8, 0.7)), "env.volumetric_fog_color")
+    env.set_volumetric_fog_color(vec3(1, 1, 1))
+    check(env.volumetric_fog_quality() == "medium", "env.volumetric_fog_quality")
+    env.set_volumetric_fog_quality("low")
+    check(env.volumetric_fog_quality() == "low", "env.set_volumetric_fog_quality")
+    env.set_volumetric_fog_quality("medium")
+    env.set_volumetric_fog_enabled(false)
+    check(not env.ssr_enabled(), "reflections off by default")
+    env.set_ssr_enabled(true)
+    check(env.ssr_enabled(), "env.set_ssr_enabled")
+    env.set_ssr_quality("high")
+    check(env.ssr_quality() == "high", "env.ssr_quality")
+    env.set_ssr_quality("medium")
+    env.set_ssr_enabled(false)
 }
 
 // ---- scenes and prefabs: additive loading and unloading, load state,

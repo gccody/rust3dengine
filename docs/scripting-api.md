@@ -200,9 +200,9 @@ nothing matches; check with `e.valid()`.
 | `metallic`, `roughness` | `float` | PBR parameters in [0, 1]. |
 | `emissive` | `vec3` | Emissive color (HDR, values > 1 bloom). |
 | `visible` | `bool` | Mesh visibility. |
-| `light_color` | `vec3` | Point, spot or directional light color. |
-| `light_intensity` | `float` | Point, spot or directional light intensity in Ember units (point/spot: luminous intensity, illuminance `I / d²`; directional: illuminance). 1 unit = 39,321.6 cd or lux (`docs/renderer.md`, light units). |
-| `light_temperature` | `float` | Black-body color temperature in Kelvin multiplied into the light color (clamped to 1000–40000); `0` turns it off (reads `0` when off). Any light type. |
+| `light_color` | `vec3` | Point, spot, directional or area light color. |
+| `light_intensity` | `float` | Point, spot, directional or area light intensity in Ember units (point/spot: luminous intensity, illuminance `I / d²`; directional: illuminance; area: luminous intensity straight in front of the panel, spread over its surface). 1 unit = 39,321.6 cd or lux (`docs/renderer.md`, light units). |
+| `light_temperature` | `float` | Black-body color temperature in Kelvin multiplied into the light color (clamped to 1000–40000); `0` turns it off (reads `0` when off). Any light type, area lights included. |
 | `light_shadows` | `bool` | Whether the light casts shadows. Point and spot shadows are budgeted per frame (`shadows.max_local_shadows`, the most important lights win); only the first shadow-casting directional light casts shadows. |
 | `spot_inner_angle` / `spot_outer_angle` | `float` | Spot cone angles in degrees from the axis (outer clamped to 0.1–89). Widening the inner angle past the outer widens the cone; narrowing the outer below the inner narrows the core. Errors without a `spot_light`. |
 | `material_asset` | `str` | `.material.ron` asset the mesh renders with (`""` = none, use the inline material). Must be an existing material asset path. The inline material's color tints it and its emissive adds. |
@@ -214,7 +214,11 @@ nothing matches; check with `e.valid()`.
 | `camera_f_stop` | `float` | Depth-of-field aperture as an f-number (clamped to 0.7–64; smaller blurs more). |
 | `fov` | `float` | Vertical field of view of the entity's camera in degrees, clamped to 1..170 (e.g. widen it with speed). Errors if the entity has no camera. |
 | `cast_shadows` | `bool` | Whether the mesh casts shadows (turn it off for flat ground pieces built at run time). |
-| `light_range` | `float` | Point or spot light range (distance at which it fades to zero). |
+| `light_range` | `float` | Point, spot or area light range (distance at which it fades to zero). |
+| `area_light_size` | `vec2` | Width and height of an area light's surface in world units (a disc uses them as its two diameters); negative values are made positive, clamped to 0.001–100000. The entity's scale multiplies them. Errors without an `area_light`. |
+| `area_light_shape` | `str` | `"rectangle"` or `"disc"`. Unknown names are an error. |
+| `area_light_two_sided` | `bool` | Whether the area light also emits from its back (it faces the entity's −Z axis). |
+| `irradiance_intensity` | `float` | Brightness of an irradiance volume's baked bounce light (clamped to 0–64; 0 turns it off without rebaking, e.g. when the room's lights go out). Errors without an `irradiance_volume`. |
 | `active` | `bool` | The entity's own activation flag (the `inactive` component). `false` switches the entity *and its whole subtree* off: not drawn, no physics body or collider (no contacts, no ray hits), no script hooks. Setting it back to `true` resumes everything: bodies are rebuilt at the current transform with the stored `velocity`, scripts continue without a second `on_start`; animators pause. Sounds already playing are not stopped. Inactive entities can still be found with `world.find`. |
 | `active_in_hierarchy` | `bool` | Read-only: the entity and all its ancestors are active. |
 | `collision_layers` | `int` | Layer bits of the entity's collider (bit `i` is the project's layer `i`, see `physics.layer`). Errors without a collider; must fit 32 bits. |
@@ -994,6 +998,12 @@ any reload cost.
 | `env.lut_strength()` / `env.set_lut_strength(v: float)` | `float` | LUT blend (0–1). |
 | `env.auto_exposure()` / `env.set_auto_exposure(on: bool)` | `bool` | Eye adaptation (range and speeds are scene settings). |
 | `env.msaa_samples()` / `env.set_msaa_samples(n: int)` | `int` | Multisample anti-aliasing: 1, 2, 4 or 8 (other values are an error; counts the GPU lacks fall back). |
+| `env.volumetric_fog_enabled()` / `env.set_volumetric_fog_enabled(on: bool)` | `bool` | Volumetric fog: fog lit by the sun and the point and spot lights with their shadows (light shafts). Off by default; costs GPU time (`docs/renderer.md`). |
+| `env.volumetric_fog_density()` / `env.set_volumetric_fog_density(v: float)` | `float` | Volumetric fog extinction per world unit (0–10). |
+| `env.volumetric_fog_color()` / `env.set_volumetric_fog_color(c: vec3)` | `vec3` | Scattering albedo of the volumetric fog (0–1 per channel). |
+| `env.volumetric_fog_quality()` / `env.set_volumetric_fog_quality(q: str)` | `str` | `"low"`, `"medium"` or `"high"`: froxel grid resolution. Unknown names are an error. |
+| `env.ssr_enabled()` / `env.set_ssr_enabled(on: bool)` | `bool` | Screen-space reflections on smooth surfaces (reflection probes and the sky fill in what the screen does not show). Off by default. |
+| `env.ssr_quality()` / `env.set_ssr_quality(q: str)` | `str` | `"low"`, `"medium"` or `"high"`: ray-march steps per reflection (16, 32, 64). Unknown names are an error. |
 
 Values must be finite and are clamped to the documented ranges (negative
 values to 0 unless a range says otherwise).

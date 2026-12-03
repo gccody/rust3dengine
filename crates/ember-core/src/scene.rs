@@ -453,6 +453,10 @@ pub struct EnvironmentSettings {
     pub msaa_samples: u32,
     /// Fast approximate anti-aliasing.
     pub fxaa: bool,
+    /// Volumetric fog with light shafts (off by default).
+    pub volumetric_fog: crate::lighting::VolumetricFogSettings,
+    /// Screen-space reflections (off by default).
+    pub ssr: crate::lighting::ScreenSpaceReflectionSettings,
 }
 
 impl Default for EnvironmentSettings {
@@ -477,6 +481,8 @@ impl Default for EnvironmentSettings {
             auto_exposure: AutoExposureSettings::default(),
             msaa_samples: 1,
             fxaa: true,
+            volumetric_fog: crate::lighting::VolumetricFogSettings::default(),
+            ssr: crate::lighting::ScreenSpaceReflectionSettings::default(),
         }
     }
 }

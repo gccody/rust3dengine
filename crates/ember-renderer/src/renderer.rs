@@ -8,9 +8,11 @@
 //! This file owns the GPU resources (meshes, textures, environment, color LUT, targets and
 //! bind groups); the per-frame CPU preparation and pass encoding live in [`passes`].
 
+mod gi;
 mod particles;
 mod passes;
 mod probes;
+mod screen_fx;
 mod stats;
 mod wire;
 
@@ -409,6 +411,10 @@ pub struct Renderer {
     probe_atlas: probes::ProbeAtlas,
     /// Set while a reflection probe is captured: the tonemap pass writes raw radiance.
     capturing: bool,
+    /// Irradiance volumes and the irradiance bake.
+    gi: gi::GiState,
+    /// Screen-space reflections, volumetric fog and area lights.
+    fx: screen_fx::ScreenFxState,
     /// Draw calls and triangles of the frame being encoded.
     draw_counter: stats::DrawCounter,
     /// Draw calls and triangles of the last finished frame.
@@ -605,6 +611,8 @@ impl Renderer {
             probe_envs: Pool::default(),
             probe_atlas: probes::ProbeAtlas::placeholder(device),
             capturing: false,
+            gi: gi::GiState::new(device),
+            fx: screen_fx::ScreenFxState::new(device),
             draw_counter: stats::DrawCounter::default(),
             last_counts: (0, 0),
             gpu_timer: None,
@@ -1251,6 +1259,25 @@ impl Renderer {
             self.readback = Some(Readback::new(&ctx.device, width, height));
         }
         let readback = self.readback.take().expect("readback target created above");
+        if self.ssr_needs_history(frame, width, height) {
+            // Screen-space reflections read the previous frame: a single image renders
+            // one first so they are in it.
+            let mut encoder = ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("ember readback history frame"),
+                });
+            self.encode_frame(
+                ctx,
+                &mut encoder,
+                frame,
+                &readback.view,
+                Readback::FORMAT,
+                width,
+                height,
+            );
+            ctx.queue.submit([encoder.finish()]);
+        }
         let mut encoder = ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1491,6 +1518,23 @@ impl Renderer {
                     self.probes_buffer.as_entire_binding(),
                     wgpu::BindingResource::TextureView(&self.probe_atlas.specular_view),
                     wgpu::BindingResource::TextureView(&self.probe_atlas.irradiance_view),
+                    self.gi.uniform.as_entire_binding(),
+                    self.gi.probe_binding().as_entire_binding(),
+                    self.fx.uniform.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(self.fx.volume_view()),
+                    targets
+                        .fx
+                        .as_ref()
+                        .map_or(&self.fx.placeholder_depth, |f| &f.linear_depth)
+                        .as_entire_binding(),
+                    wgpu::BindingResource::TextureView(
+                        targets
+                            .fx
+                            .as_ref()
+                            .and_then(|f| f.history.as_ref())
+                            .map_or(&self.black_view, |h| &h.view),
+                    ),
+                    self.fx.area.as_entire_binding(),
                 ],
             ));
         }

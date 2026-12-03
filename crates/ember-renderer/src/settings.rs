@@ -4,6 +4,8 @@
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
+use crate::lighting::{ScreenSpaceReflectionSettings, VolumetricFogSettings};
+
 /// Tonemapping operator applied when converting the HDR scene to display range.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Tonemapper {
@@ -492,6 +494,10 @@ pub struct RenderSettings {
     pub auto_exposure: AutoExposureSettings,
     /// Depth of field (cameras can override it, see `CameraDesc::depth_of_field`).
     pub depth_of_field: DepthOfFieldSettings,
+    /// Volumetric fog with light shafts (off by default).
+    pub volumetric_fog: VolumetricFogSettings,
+    /// Screen-space reflections (off by default).
+    pub ssr: ScreenSpaceReflectionSettings,
 }
 
 impl Default for RenderSettings {
@@ -514,6 +520,8 @@ impl Default for RenderSettings {
             grading: ColorGradingSettings::default(),
             auto_exposure: AutoExposureSettings::default(),
             depth_of_field: DepthOfFieldSettings::default(),
+            volumetric_fog: VolumetricFogSettings::default(),
+            ssr: ScreenSpaceReflectionSettings::default(),
         }
     }
 }
@@ -623,6 +631,28 @@ mod tests {
                 f_stop: 1.8,
                 max_blur: 20.0,
                 quality: DofQuality::High,
+            },
+            volumetric_fog: VolumetricFogSettings {
+                enabled: true,
+                density: 0.05,
+                height_falloff: 0.2,
+                base_height: 1.0,
+                albedo: Vec3::new(0.9, 0.8, 0.7),
+                anisotropy: -0.2,
+                distance: 32.0,
+                sun_intensity: 2.0,
+                local_light_intensity: 0.5,
+                ambient_intensity: 0.25,
+                quality: crate::lighting::LightingQuality::High,
+                temporal: false,
+            },
+            ssr: ScreenSpaceReflectionSettings {
+                enabled: true,
+                quality: crate::lighting::LightingQuality::Low,
+                intensity: 0.5,
+                max_roughness: 0.3,
+                max_distance: 12.0,
+                thickness: 0.2,
             },
         };
         let json = serde_json_like(&settings);

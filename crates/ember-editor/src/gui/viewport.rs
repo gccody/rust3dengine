@@ -1813,7 +1813,10 @@ pub fn overlay_lines(
             );
         }
         let scale = g.to_transform().scale;
-        for b in super::render_tools::volume_boxes(world, id, scale) {
+        for b in super::render_tools::volume_boxes(world, id, scale)
+            .into_iter()
+            .chain(super::lighting_ui::helper_boxes(world, id, scale))
+        {
             for (p, q) in super::render_tools::box_segments(m, b.min, b.max, b.dashed) {
                 lines.push(line(p, q, b.color));
             }
