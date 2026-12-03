@@ -48,6 +48,11 @@ cargo run --release -p ember-runtime --bin ember-player -- --project projects/sa
 # Export a standalone game
 cargo run --release -p ember-editor -- export --project projects/sandbox --out dist/sandbox
 ./dist/sandbox/ember-sandbox
+
+# For games you ship: a release build without the build machine's paths
+# (source paths remapped), then export with that editor
+python3 tools/build_dist.py
+target/dist/release/ember-editor export --project projects/sandbox --out dist/sandbox
 ```
 
 No environment setup is needed: when the editor or player is started from

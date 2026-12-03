@@ -4,7 +4,7 @@
 //! background commits, hot reload of the action map, contexts and
 //! interactions from scripts, and the settings helper.
 
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime};
 
 use ember_runtime::audio::Audio;
@@ -12,7 +12,9 @@ use ember_runtime::core::assets::{AssetSource, FsAssetSource};
 use ember_runtime::core::input::Key;
 use ember_runtime::core::pak::{PakAssetSource, PakWriter};
 use ember_runtime::core::project::SimulationSettings;
-use ember_runtime::core::save::{MemorySaveBackend, SaveData, SaveValue};
+use ember_runtime::core::save::{
+    MemorySaveBackend, SaveBackend, SaveData, SaveError, SaveValue, StoreKind,
+};
 use ember_runtime::core::scene::{SceneFile, SceneSettings};
 use ember_runtime::core::{EntityId, Script, World};
 use ember_runtime::spark::Value;
@@ -200,6 +202,39 @@ fn scripts_request_text_input_with_an_area() {
 }
 
 #[test]
+fn text_input_ends_with_its_entity_and_its_scene() {
+    let src = r#"
+        export var frame: int = 0
+        fn on_update(dt: float) {
+            frame += 1
+            if frame == 1 { input.begin_text_input(0.0, 0.0, 100.0, 20.0) }
+            if frame == 2 { world.destroy(self) }
+        }
+    "#;
+    let empty = SceneFile::from_world(&World::new(), "Empty", SceneSettings::default())
+        .to_ron()
+        .unwrap();
+    let (mut s, _) = game(src, &[("empty.scene.ron", &empty)]);
+    s.frame(DT);
+    assert!(ime_request(&s.state).allowed);
+    s.state.input.set_composition("にほ", Some(3));
+    // The text field's entity is destroyed: the input method closes.
+    s.frame(DT);
+    assert!(!ime_request(&s.state).allowed, "outlived its entity");
+    assert_eq!(s.state.input.composition(), "");
+    no_errors(&s);
+
+    // A scene change ends text input even when no entity owns it.
+    let (mut s, _) = game(src, &[("empty.scene.ron", &empty)]);
+    s.frame(DT);
+    assert!(ime_request(&s.state).allowed);
+    s.state.requested_scene = Some("empty.scene.ron".into());
+    s.frame(DT);
+    assert!(!ime_request(&s.state).allowed, "outlived its scene");
+    no_errors(&s);
+}
+
+#[test]
 fn a_save_key_whose_type_changed_reads_as_the_default() {
     // Version 1 of a game stored the score as an int; version 2 reads a
     // float. Loading the old save must not abort the hook.
@@ -221,9 +256,9 @@ fn a_save_key_whose_type_changed_reads_as_the_default() {
     let mut old = SaveData::new();
     old.set("score", SaveValue::Int(1200)).unwrap();
     old.set_schema_version(1).unwrap();
-    ember_runtime::core::save::SaveBackend::write(
+    SaveBackend::write(
         backend.as_ref(),
-        ember_runtime::core::save::StoreKind::Saves,
+        StoreKind::Saves,
         "slot1",
         &old.encode().unwrap(),
     )
@@ -297,6 +332,100 @@ fn slot_metadata_and_background_commits() {
     assert_eq!(int(&s, id, "none_version"), -1);
     assert_eq!(export(&s, id, "error"), Value::str(""));
     assert_eq!(s.state.saves.list().unwrap(), vec!["slot1".to_string()]);
+}
+
+/// A full disk: every write fails; writes of slot `bg` wait until released
+/// (at most 5 s, so a regression fails instead of hanging).
+#[derive(Debug, Default)]
+struct FullDisk {
+    released: Mutex<bool>,
+    signal: Condvar,
+}
+
+impl FullDisk {
+    fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.signal.notify_all();
+    }
+}
+
+impl SaveBackend for FullDisk {
+    fn read(&self, _: StoreKind, _: &str) -> Result<Option<Vec<u8>>, SaveError> {
+        Ok(None)
+    }
+    fn write(&self, _: StoreKind, slot: &str, _: &[u8]) -> Result<(), SaveError> {
+        if slot == "bg" {
+            let mut released = self.released.lock().unwrap();
+            while !*released {
+                let (guard, wait) = self
+                    .signal
+                    .wait_timeout(released, Duration::from_secs(5))
+                    .unwrap();
+                released = guard;
+                if wait.timed_out() {
+                    break;
+                }
+            }
+        }
+        Err(SaveError::Io("disk full".into()))
+    }
+    fn delete(&self, _: StoreKind, _: &str) -> Result<bool, SaveError> {
+        Ok(false)
+    }
+    fn list(&self, _: StoreKind) -> Result<Vec<String>, SaveError> {
+        Ok(Vec::new())
+    }
+    fn location(&self) -> String {
+        "full disk".into()
+    }
+}
+
+#[test]
+fn save_errors_are_visible_when_saving_ends() {
+    let src = r#"
+        var frame: int = 0
+        export var sync_ok: bool = true
+        export var sync_error: str = ""
+        export var done: bool = false
+        export var error_when_done: str = ""
+        fn on_update(dt: float) {
+            frame += 1
+            if frame == 1 {
+                sync_ok = save.commit("fg")
+                sync_error = save.last_error()
+                save.commit_async("bg")
+                return
+            }
+            if not done and not save.is_saving() {
+                done = true
+                error_when_done = save.last_error()
+            }
+        }
+    "#;
+    let (mut s, id) = game(src, &[]);
+    let disk = Arc::new(FullDisk::default());
+    s.set_save_backend(disk.clone());
+    s.frame(DT);
+    assert_eq!(export(&s, id, "sync_ok"), Value::Bool(false));
+    let sync_error = export(&s, id, "sync_error");
+    assert!(
+        sync_error
+            .as_str()
+            .is_some_and(|e| e.contains("fg") && e.contains("disk full")),
+        "a failed synchronous commit sets last_error: {sync_error:?}"
+    );
+    // The background write fails after the frame ended.
+    disk.release();
+    s.state.saves.flush_commits();
+    s.step_frames(3, DT);
+    assert_eq!(export(&s, id, "done"), Value::Bool(true));
+    let error = export(&s, id, "error_when_done");
+    assert!(
+        error
+            .as_str()
+            .is_some_and(|e| e.contains("bg") && e.contains("disk full")),
+        "is_saving() turned false before last_error() reported the failure: {error:?}"
+    );
 }
 
 #[test]
@@ -399,12 +528,9 @@ fn contexts_interactions_and_rebinding_from_scripts() {
     assert!(export(&s, id, "held").as_float().unwrap() > 0.5);
     s.state.input.release_key(Key::C);
     s.frame(DT);
-    // The menu opens (frame 10): Space now confirms, and the higher
-    // priority menu context consumes it, so it does not also jump.
-    s.state.input.press_key(Key::Space);
-    s.frame(DT);
-    s.state.input.release_key(Key::Space);
-    s.frame(DT);
+    // The menu opens (frame 10): Space, pressed on the very next frame,
+    // confirms, and the higher priority menu context consumes it, so it
+    // does not also jump.
     s.state.input.press_key(Key::Space);
     s.frame(DT);
     assert_eq!(int(&s, id, "confirms"), 1);

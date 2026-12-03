@@ -432,7 +432,7 @@ fn register_text(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             if v[2] < 0.0 || v[3] < 0.0 {
                 return Err("text input area size must not be negative".into());
             }
-            s.text_input = Some(TextInputArea {
+            s.begin_text_input(TextInputArea {
                 position: Vec2::new(v[0], v[1]),
                 size: Vec2::new(v[2], v[3]),
             });
@@ -445,8 +445,7 @@ fn register_text(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         &[],
         Type::Unit,
         |s: &mut GameState, _a: &[Value]| {
-            s.text_input = None;
-            s.input.set_composition("", None);
+            s.end_text_input();
             unit()
         }
     ));

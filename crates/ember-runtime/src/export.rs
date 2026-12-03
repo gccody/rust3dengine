@@ -44,7 +44,7 @@ pub enum ExportError {
     Validation(Vec<String>),
     /// The player binary could not be found.
     #[error(
-        "player binary not found at {0} (build it with `cargo build --release -p ember-runtime`)"
+        "player binary not found at {0} (build it with `python3 tools/build_dist.py`, or `cargo build --release -p ember-runtime`)"
     )]
     MissingPlayer(PathBuf),
     /// Filesystem failure.

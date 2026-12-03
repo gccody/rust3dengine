@@ -410,7 +410,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                             if debug {
                                 u.label(
                                 RichText::new(format!(
-                                    "{}  This is a debug build of the player: the game will be much larger and slower. Build a release player with `cargo build --release -p ember-runtime` and export from the release editor for distribution.",
+                                    "{}  This is a debug build of the player: the game will be much larger and slower. For distribution, build with `python3 tools/build_dist.py` (a release build without the build machine's paths) and export from target/dist/release/ember-editor.",
                                     icons::WARNING
                                 ))
                                 .color(PALETTE.warning)

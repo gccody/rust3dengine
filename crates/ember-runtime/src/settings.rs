@@ -1,6 +1,7 @@
 //! The player's settings as one unit: display mode, frame caps, bus
 //! volumes and input rebinding, stored in the preferences
-//! (`settings.save()` / `settings.apply()` in scripts).
+//! (`prefs.save_settings()` / `prefs.apply_settings()` /
+//! `prefs.forget_settings()` in scripts).
 //!
 //! Every game with an options menu needs the same plumbing: read each value
 //! from the preferences at startup, validate it, apply it to the window,
@@ -14,7 +15,10 @@
 //! Values are stored under the [`PREFIX`] in the preferences document, so
 //! they coexist with the game's own preferences. The preference file is
 //! player-editable data: [`apply`] validates every value, skips (and
-//! reports) the ones that do not fit, and applies the rest.
+//! reports) the ones that do not fit, and applies the rest. Storing is
+//! all-or-nothing: if one value cannot be stored (a rebinding document over
+//! the preference size limit), none is, so the file never holds half of
+//! one settings change.
 
 use ember_core::save::{SaveError, SaveValue};
 
@@ -36,7 +40,7 @@ const VOLUME: &str = "settings.volume.";
 const MAX_VOLUME: f64 = 4.0;
 
 /// Copies the current settings into the preferences (not yet written to
-/// disk; see [`save`]).
+/// disk; see [`save`]). On error the preferences are unchanged.
 pub fn store(state: &mut GameState) -> Result<(), SaveError> {
     let window = &state.window;
     let mut values = vec![
@@ -73,9 +77,12 @@ pub fn store(state: &mut GameState) -> Result<(), SaveError> {
             ));
         }
     }
+    let mut prefs = state.saves.prefs.clone();
     for (key, value) in values {
-        state.saves.set_pref(&key, value)?;
+        prefs.set(&key, value)?;
     }
+    state.saves.prefs = prefs;
+    state.saves.mark_prefs_dirty();
     Ok(())
 }
 
@@ -285,6 +292,56 @@ mod tests {
         assert!(forget(&mut next) > 5);
         assert_eq!(next.saves.prefs.get("difficulty"), Some(&SaveValue::Int(2)));
         assert_eq!(apply(&mut next).applied, 0);
+    }
+
+    #[test]
+    fn storing_is_all_or_nothing() {
+        // A rebinding document over the preference value limit: nothing of
+        // the settings change is stored.
+        let mut defaults = ActionMap::new();
+        for i in 0..ember_core::actions::MAX_ACTIONS {
+            defaults
+                .insert(
+                    &format!("an_action_with_a_long_name_{i:03}"),
+                    ActionDef::default(),
+                )
+                .unwrap();
+        }
+        let mut s = state();
+        s.actions = ActionSet::new(defaults);
+        let bindings: Vec<String> = ('A'..='Z')
+            .map(|c| format!("\"key:{c}\""))
+            .chain(
+                [
+                    "mouse:Left",
+                    "mouse:Right",
+                    "mouse:Middle",
+                    "button:South",
+                    "button:East",
+                    "button:North",
+                ]
+                .iter()
+                .map(|b| format!("\"{b}\"")),
+            )
+            .collect();
+        let doc = format!(
+            "{{{}}}",
+            s.actions
+                .map()
+                .names()
+                .iter()
+                .map(|n| format!("\"{n}\":[{}]", bindings.join(",")))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let warnings = s.actions.import_overrides(&doc).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(s.actions.export_overrides().len() > ember_core::save::MAX_STRING_VALUE);
+        s.window.request_vsync(false);
+        assert!(store(&mut s).is_err());
+        assert_eq!(s.saves.prefs.get(VSYNC), None, "no partial settings");
+        assert_eq!(s.saves.prefs.get(FULLSCREEN), None);
+        assert!(!s.saves.prefs_dirty());
     }
 
     #[test]

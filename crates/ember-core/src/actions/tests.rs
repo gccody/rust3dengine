@@ -503,11 +503,156 @@ fn binding_the_held_key_does_not_fire_a_press() {
     input.press_key(Key::J);
     assert!(frame(&mut a, &mut input, "jump").pressed);
     // Resetting while held re-baselines too.
-    a.reset_bindings();
     input.press_key(Key::Space);
     a.update(&input, DT);
     input.end_frame();
-    assert!(!frame(&mut a, &mut input, "jump").pressed);
+    a.reset_bindings();
+    let s = frame(&mut a, &mut input, "jump");
+    assert!(s.down && !s.pressed, "{s:?}");
+    // But a key first pressed after a change is an ordinary press, in both
+    // layers.
+    input.release_key(Key::Space);
+    input.release_key(Key::J);
+    frame(&mut a, &mut input, "jump");
+    a.clear_bindings("jump").unwrap();
+    a.add_binding("jump", Binding::Key(Key::K)).unwrap();
+    input.press_key(Key::K);
+    let s = frame(&mut a, &mut input, "jump");
+    assert!(s.down && s.pressed, "{s:?}");
+    input.release_key(Key::K);
+    frame(&mut a, &mut input, "jump");
+    input.set_fixed_context(true);
+    a.update(&input, DT);
+    input.end_fixed_step();
+    a.reset_bindings();
+    input.press_key(Key::Space);
+    a.update(&input, DT);
+    let s = a.sample("jump", true).unwrap();
+    assert!(s.down && s.pressed, "fixed layer: {s:?}");
+    input.end_fixed_step();
+    input.set_fixed_context(false);
+}
+
+#[test]
+fn context_changes_only_suppress_controls_held_before_them() {
+    let mut a = set(CONTEXTS);
+    let mut input = InputState::new();
+    frame(&mut a, &mut input, "jump");
+    // Opening the menu, then pressing Space (which the menu does not use):
+    // `jump` fires.
+    a.set_context_enabled("menu", true).unwrap();
+    input.press_key(Key::Space);
+    let s = frame(&mut a, &mut input, "jump");
+    assert!(s.down && s.pressed, "{s:?}");
+    // The same on the fixed layer.
+    input.release_key(Key::Space);
+    frame(&mut a, &mut input, "jump");
+    input.set_fixed_context(true);
+    a.update(&input, DT);
+    input.end_fixed_step();
+    a.set_context_enabled("menu", false).unwrap();
+    input.press_key(Key::Space);
+    a.update(&input, DT);
+    let s = a.sample("jump", true).unwrap();
+    assert!(s.down && s.pressed, "fixed layer: {s:?}");
+    input.end_fixed_step();
+    input.set_fixed_context(false);
+    frame(&mut a, &mut input, "peek");
+    // Actions whose inputs the change does not touch keep their edges: a
+    // bounce of Space while the menu (Escape, Enter) opens re-presses `peek`.
+    a.set_context_enabled("menu", true).unwrap();
+    input.release_key(Key::Space);
+    input.press_key(Key::Space);
+    let s = frame(&mut a, &mut input, "peek");
+    assert!(s.down && s.pressed && s.released, "{s:?}");
+    // An action of the context that is enabled while its key is held does
+    // not fire; one pressed afterwards does.
+    a.set_context_enabled("menu", false).unwrap();
+    input.press_key(Key::Escape);
+    frame(&mut a, &mut input, "pause");
+    a.set_context_enabled("menu", true).unwrap();
+    input.press_key(Key::Enter);
+    a.update(&input, DT);
+    assert!(!a.sample("back", false).unwrap().pressed);
+    assert!(a.sample("confirm", false).unwrap().pressed);
+    input.end_frame();
+}
+
+#[test]
+fn a_bounce_suppressed_by_a_rebaseline_is_no_release() {
+    let mut a = set(SAMPLE);
+    let mut input = InputState::new();
+    input.press_key(Key::Space);
+    assert!(frame(&mut a, &mut input, "jump").pressed);
+    // A rebinding while Space is held, then Space bounces before the next
+    // evaluation: the action stays down without any edge.
+    a.add_binding("jump", Binding::Key(Key::K)).unwrap();
+    input.release_key(Key::Space);
+    input.press_key(Key::Space);
+    let s = frame(&mut a, &mut input, "jump");
+    assert!(s.down && !s.pressed && !s.released, "{s:?}");
+    let s = frame(&mut a, &mut input, "jump");
+    assert!(s.down && !s.pressed && !s.released, "{s:?}");
+}
+
+#[test]
+fn releases_caused_by_changes_are_no_taps() {
+    let mut a = set(r#"(
+        contexts: {"menu": (priority: 10, enabled: false)},
+        actions: {
+            "dash": (bindings: [Key(Q)], interaction: Tap(max_time: 0.5)),
+            "close": (context: "menu", bindings: [Key(Q)]),
+        },
+    )"#);
+    let mut input = InputState::new();
+    input.press_key(Key::Q);
+    assert!(frame(&mut a, &mut input, "dash").pressed);
+    // The menu takes Q: `dash` is released, but that is not a tap.
+    a.set_context_enabled("menu", true).unwrap();
+    let s = frame(&mut a, &mut input, "dash");
+    assert!(s.released && !s.triggered, "{s:?}");
+    // Unbinding the held key is no tap either.
+    a.set_context_enabled("menu", false).unwrap();
+    input.release_key(Key::Q);
+    frame(&mut a, &mut input, "dash");
+    input.press_key(Key::Q);
+    frame(&mut a, &mut input, "dash");
+    a.clear_bindings("dash").unwrap();
+    let s = frame(&mut a, &mut input, "dash");
+    assert!(s.released && !s.triggered, "{s:?}");
+    // A genuine release in the evaluation after a change is still a tap.
+    a.reset_bindings();
+    input.release_key(Key::Q);
+    frame(&mut a, &mut input, "dash");
+    input.press_key(Key::Q);
+    frame(&mut a, &mut input, "dash");
+    a.add_binding("dash", Binding::Key(Key::E)).unwrap();
+    input.release_key(Key::Q);
+    let s = frame(&mut a, &mut input, "dash");
+    assert!(s.released && s.triggered, "{s:?}");
+    // So is a tap within one frame right after a change.
+    a.reset_bindings();
+    input.press_key(Key::Q);
+    input.release_key(Key::Q);
+    let s = frame(&mut a, &mut input, "dash");
+    assert!(s.pressed && s.released && s.triggered, "{s:?}");
+}
+
+#[test]
+fn tap_time_counts_from_the_press_evaluation() {
+    // One frame (1/60 s) between press and release is longer than 0.01 s.
+    let mut a =
+        set(r#"(actions: {"dash": (bindings: [Key(Q)], interaction: Tap(max_time: 0.01))})"#);
+    let mut input = InputState::new();
+    input.press_key(Key::Q);
+    frame(&mut a, &mut input, "dash");
+    input.release_key(Key::Q);
+    let s = frame(&mut a, &mut input, "dash");
+    assert!(s.released && !s.triggered, "{s:?}");
+    // Within one evaluation it is a tap.
+    input.press_key(Key::Q);
+    input.release_key(Key::Q);
+    assert!(frame(&mut a, &mut input, "dash").triggered);
 }
 
 #[test]
@@ -584,15 +729,28 @@ fn chords_need_the_modifier_first() {
     let mut input = InputState::new();
     input.press_key(Key::S);
     assert!(!frame(&mut a, &mut input, "save").down, "S alone");
-    input.release_key(Key::S);
-    frame(&mut a, &mut input, "save");
+    // Control pressed while S is held: wrong order, nothing fires.
     input.press_key(Key::Control);
+    let s = frame(&mut a, &mut input, "save");
+    assert!(!s.down && !s.pressed, "S then Control: {s:?}");
+    assert!(!frame(&mut a, &mut input, "save").down);
+    // Pressing S again while Control is held fires, and stays down.
+    input.release_key(Key::S);
     assert!(!frame(&mut a, &mut input, "save").down, "Control alone");
     input.press_key(Key::S);
     let s = frame(&mut a, &mut input, "save");
     assert!(s.down && s.pressed);
+    let s = frame(&mut a, &mut input, "save");
+    assert!(s.down && !s.pressed, "latched: {s:?}");
     input.release_key(Key::Control);
     assert!(frame(&mut a, &mut input, "save").released);
+    // Both held again (Control back while S is still down): no press.
+    input.press_key(Key::Control);
+    assert!(!frame(&mut a, &mut input, "save").down);
+    // A bounce of S within one frame while Control is down counts.
+    input.release_key(Key::S);
+    input.press_key(Key::S);
+    assert!(frame(&mut a, &mut input, "save").pressed);
     assert!(Binding::parse("chord:A+A").is_err());
     assert!(Binding::parse("chord:A").is_err());
 }

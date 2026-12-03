@@ -1243,6 +1243,7 @@ fn gameplay_services_checks() {
     input.set_context_priority("menu", 10)
     let conflicts = input.binding_conflicts("button:South")
     check(conflicts.contains("jump") and conflicts.contains("confirm"), "input.binding_conflicts")
+    check(input.action_context("confirm") == "menu" and input.action_context("jump") == "", "input.action_context")
     check(input.pressed_binding_except(["key:Escape"]) == "", "input.pressed_binding_except")
     input.clear_bindings("jump")
     input.add_binding("jump", "chord:Control+J")
@@ -1305,7 +1306,8 @@ fn gameplay_services_checks() {
     check(save.slot_time("api_meta") > 0, "save.slot_time")
     check(save.slot_size("api_meta") > 0, "save.slot_size")
     check(save.slot_version("api_meta") == 2 and save.slot_version("never") == -1, "save.slot_version")
-    check(not save.is_saving() and save.last_error() == "", "save.is_saving / last_error")
+    // Pending until its outcome is reported at the end of the frame.
+    check(save.is_saving() and save.last_error() == "", "save.is_saving / last_error")
     check(save.remove_meta("title") and not save.remove_meta("title"), "save.remove_meta")
     check(save.delete("API_META"), "slot names are case-insensitive")
     save.clear()

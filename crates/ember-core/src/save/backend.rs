@@ -13,6 +13,12 @@
 //! writing: orphans of crashed writes are removed once, when the backend is
 //! created, and only when they are older than
 //! [`crate::fsutil::STALE_TEMP_AGE`].
+//!
+//! A legacy file whose name differs only by case is never simply deleted:
+//! on a case-sensitive filesystem it may be a distinct old save, and on a
+//! case-insensitive one it may be the very file just written under its old
+//! spelling. It is kept as a backup (`<name>.sav.bak`) unless it is the
+//! same file as the canonical one.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -61,6 +67,20 @@ impl StoreKind {
     }
 }
 
+/// Identifies one stored version of a slot, so summaries can be cached
+/// until the slot changes on disk (also when another process rewrites it).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlotVersion {
+    /// Size in bytes.
+    pub size: u64,
+    /// Modification time in nanoseconds since the Unix epoch (or a write
+    /// counter for in-memory stores).
+    pub modified: u128,
+    /// A file identity that changes with every atomic replacement where the
+    /// platform has one (the inode on Unix), else 0.
+    pub file_id: u64,
+}
+
 /// Where save files are kept. Implementations validate slot names
 /// themselves, so callers cannot bypass [`validate_slot_name`], and treat
 /// them case-insensitively (see the module docs).
@@ -82,6 +102,58 @@ pub trait SaveBackend: Send + Sync + fmt::Debug {
         let _ = store;
         Ok(None)
     }
+    /// Replaces a slot atomically without replacing its backup: used when
+    /// the current version is known to be damaged, so the intact backup it
+    /// was recovered from is not overwritten by it. The default is
+    /// [`SaveBackend::write`] (for backends without backups).
+    fn write_keeping_backup(
+        &self,
+        store: StoreKind,
+        slot: &str,
+        bytes: &[u8],
+    ) -> Result<(), SaveError> {
+        self.write(store, slot, bytes)
+    }
+    /// The stored version of a slot (`None` if it does not exist or the
+    /// backend cannot tell; callers then must not cache what they read).
+    fn version(&self, store: StoreKind, slot: &str) -> Result<Option<SlotVersion>, SaveError> {
+        validate_slot_name(slot)?;
+        let _ = store;
+        Ok(None)
+    }
+}
+
+/// Are `a` and `b` the same file (also through another spelling on a
+/// case-insensitive filesystem)? Unknown counts as the same, so callers
+/// never remove a file they cannot tell apart.
+fn same_file(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return true;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ma.dev() == mb.dev() && ma.ino() == mb.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        // Without a portable file identity, two names in one directory
+        // that differ only by case are assumed to be one file (the
+        // default on Windows and macOS).
+        let _ = (ma, mb);
+        true
+    }
+}
+
+#[cfg(unix)]
+fn file_id(meta: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.ino()
+}
+
+#[cfg(not(unix))]
+fn file_id(_meta: &std::fs::Metadata) -> u64 {
+    0
 }
 
 /// Saves as files under a directory: `<root>/saves/<slot>.sav` and
@@ -129,23 +201,73 @@ impl FsSaveBackend {
     /// Save files of `slot` whose name differs from the canonical one only
     /// by case (written on a case-sensitive filesystem by an older engine).
     fn case_variants(&self, store: StoreKind, slot: &str) -> Vec<PathBuf> {
+        self.case_variants_with(store, slot, &format!(".{SAVE_EXTENSION}"))
+    }
+
+    /// Files named `<slot><suffix>` with the slot spelled in another case.
+    fn case_variants_with(&self, store: StoreKind, slot: &str, suffix: &str) -> Vec<PathBuf> {
         let Ok(canonical) = canonical_slot_name(slot) else {
             return Vec::new();
         };
         let Ok(entries) = std::fs::read_dir(self.dir(store)) else {
             return Vec::new();
         };
-        let suffix = format!(".{SAVE_EXTENSION}");
         let mut out: Vec<PathBuf> = entries
             .flatten()
             .filter_map(|e| {
                 let name = e.file_name().to_str()?.to_string();
-                let stem = name.strip_suffix(&suffix)?;
+                let stem = name.strip_suffix(suffix)?;
                 (stem != canonical && stem.eq_ignore_ascii_case(&canonical)).then(|| e.path())
             })
             .collect();
         out.sort();
         out
+    }
+}
+
+impl FsSaveBackend {
+    /// Writes a slot, replacing its backup with the current version when
+    /// `keep_backup` is set (see [`SaveBackend::write_keeping_backup`]).
+    fn write_impl(
+        &self,
+        store: StoreKind,
+        slot: &str,
+        bytes: &[u8],
+        keep_backup: bool,
+    ) -> Result<(), SaveError> {
+        let path = self.path(store, slot)?;
+        if bytes.len() > MAX_SAVE_BYTES + 128 {
+            return Err(SaveError::TooLarge);
+        }
+        let dir = self.dir(store);
+        std::fs::create_dir_all(&dir).map_err(|e| io_err(&dir, e))?;
+        let variants = self.case_variants(store, slot);
+        if !path.exists() && variants.is_empty() && self.list(store)?.len() >= MAX_SLOTS {
+            return Err(SaveError::TooManySlots);
+        }
+        // A file of another case would shadow or duplicate the slot: its
+        // content becomes the backup of the first canonical write.
+        if keep_backup
+            && !path.exists()
+            && let Some(legacy) = variants.first()
+        {
+            let _ = std::fs::rename(legacy, Self::backup_path(&path));
+        }
+        if keep_backup {
+            crate::fsutil::atomic_write_with_backup(&path, &Self::backup_path(&path), bytes)
+        } else {
+            crate::fsutil::atomic_write(&path, bytes)
+        }
+        .map_err(|e| io_err(&path, e))?;
+        // Other spellings left over: keep each as its own backup so no data
+        // is lost, unless it is the file just written (a case-insensitive
+        // filesystem that kept the old spelling).
+        for v in self.case_variants(store, slot) {
+            if !same_file(&v, &path) {
+                let _ = std::fs::rename(&v, Self::backup_path(&v));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -185,31 +307,43 @@ impl SaveBackend for FsSaveBackend {
     }
 
     fn write(&self, store: StoreKind, slot: &str, bytes: &[u8]) -> Result<(), SaveError> {
-        let path = self.path(store, slot)?;
-        if bytes.len() > MAX_SAVE_BYTES + 128 {
-            return Err(SaveError::TooLarge);
-        }
-        let dir = self.dir(store);
-        std::fs::create_dir_all(&dir).map_err(|e| io_err(&dir, e))?;
-        let variants = self.case_variants(store, slot);
-        if !path.exists() && variants.is_empty() && self.list(store)?.len() >= MAX_SLOTS {
-            return Err(SaveError::TooManySlots);
-        }
-        // A file of another case would shadow or duplicate the slot: its
-        // content becomes the backup of the first canonical write.
-        if !path.exists()
-            && let Some(legacy) = variants.first()
-        {
-            let _ = std::fs::rename(legacy, Self::backup_path(&path));
-        }
-        crate::fsutil::atomic_write_with_backup(&path, &Self::backup_path(&path), bytes)
-            .map_err(|e| io_err(&path, e))?;
-        for v in self.case_variants(store, slot) {
-            let _ = std::fs::remove_file(v);
-        }
-        Ok(())
+        self.write_impl(store, slot, bytes, true)
     }
 
+    fn write_keeping_backup(
+        &self,
+        store: StoreKind,
+        slot: &str,
+        bytes: &[u8],
+    ) -> Result<(), SaveError> {
+        self.write_impl(store, slot, bytes, false)
+    }
+
+    fn version(&self, store: StoreKind, slot: &str) -> Result<Option<SlotVersion>, SaveError> {
+        let path = self.path(store, slot)?;
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match self.case_variants(store, slot).first() {
+                    Some(legacy) => std::fs::metadata(legacy).map_err(|e| io_err(legacy, e))?,
+                    None => return Ok(None),
+                }
+            }
+            Err(e) => return Err(io_err(&path, e)),
+        };
+        let Some(modified) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        else {
+            return Ok(None);
+        };
+        Ok(Some(SlotVersion {
+            size: meta.len(),
+            modified: modified.as_nanos(),
+            file_id: file_id(&meta),
+        }))
+    }
     fn delete(&self, store: StoreKind, slot: &str) -> Result<bool, SaveError> {
         let path = self.path(store, slot)?;
         let mut existed = false;
@@ -220,11 +354,18 @@ impl SaveBackend for FsSaveBackend {
                 Err(e) => return Err(io_err(&p, e)),
             }
         }
-        let backup = Self::backup_path(&path);
-        match std::fs::remove_file(&backup) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io_err(&backup, e)),
+        let backup_suffix = format!(".{SAVE_EXTENSION}.{BACKUP_EXTENSION}");
+        let backups = std::iter::once(Self::backup_path(&path)).chain(self.case_variants_with(
+            store,
+            slot,
+            &backup_suffix,
+        ));
+        for backup in backups {
+            match std::fs::remove_file(&backup) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_err(&backup, e)),
+            }
         }
         Ok(existed)
     }
@@ -267,7 +408,16 @@ impl SaveBackend for FsSaveBackend {
 /// storage, so a store outlives the simulation that wrote it.
 #[derive(Debug, Clone, Default)]
 pub struct MemorySaveBackend {
-    files: Arc<Mutex<BTreeMap<(StoreKind, String), Vec<u8>>>>,
+    files: Arc<Mutex<MemoryFiles>>,
+}
+
+/// The contents of a [`MemorySaveBackend`].
+#[derive(Debug, Default)]
+struct MemoryFiles {
+    /// Bytes and write number per slot.
+    slots: BTreeMap<(StoreKind, String), (Vec<u8>, u64)>,
+    /// Writes so far (versions slots for [`SaveBackend::version`]).
+    writes: u64,
 }
 
 impl MemorySaveBackend {
@@ -276,7 +426,7 @@ impl MemorySaveBackend {
         Self::default()
     }
 
-    fn files(&self) -> std::sync::MutexGuard<'_, BTreeMap<(StoreKind, String), Vec<u8>>> {
+    fn files(&self) -> std::sync::MutexGuard<'_, MemoryFiles> {
         // A panic while holding the lock cannot leave the map half-updated
         // (every operation is a single insert/remove), so poisoning is
         // safe to ignore.
@@ -285,14 +435,18 @@ impl MemorySaveBackend {
 
     /// Removes every slot of every store.
     pub fn clear(&self) {
-        self.files().clear();
+        self.files().slots.clear();
     }
 }
 
 impl SaveBackend for MemorySaveBackend {
     fn read(&self, store: StoreKind, slot: &str) -> Result<Option<Vec<u8>>, SaveError> {
         let slot = canonical_slot_name(slot)?;
-        Ok(self.files().get(&(store, slot)).cloned())
+        Ok(self
+            .files()
+            .slots
+            .get(&(store, slot))
+            .map(|(bytes, _)| bytes.clone()))
     }
 
     fn write(&self, store: StoreKind, slot: &str, bytes: &[u8]) -> Result<(), SaveError> {
@@ -302,23 +456,39 @@ impl SaveBackend for MemorySaveBackend {
         }
         let mut files = self.files();
         let key = (store, slot);
-        if !files.contains_key(&key)
-            && files.keys().filter(|(s, _)| *s == store).count() >= MAX_SLOTS
+        if !files.slots.contains_key(&key)
+            && files.slots.keys().filter(|(s, _)| *s == store).count() >= MAX_SLOTS
         {
             return Err(SaveError::TooManySlots);
         }
-        files.insert(key, bytes.to_vec());
+        files.writes += 1;
+        let n = files.writes;
+        files.slots.insert(key, (bytes.to_vec(), n));
         Ok(())
     }
 
     fn delete(&self, store: StoreKind, slot: &str) -> Result<bool, SaveError> {
         let slot = canonical_slot_name(slot)?;
-        Ok(self.files().remove(&(store, slot)).is_some())
+        Ok(self.files().slots.remove(&(store, slot)).is_some())
+    }
+
+    fn version(&self, store: StoreKind, slot: &str) -> Result<Option<SlotVersion>, SaveError> {
+        let slot = canonical_slot_name(slot)?;
+        Ok(self
+            .files()
+            .slots
+            .get(&(store, slot))
+            .map(|(bytes, n)| SlotVersion {
+                size: bytes.len() as u64,
+                modified: u128::from(*n),
+                file_id: 0,
+            }))
     }
 
     fn list(&self, store: StoreKind) -> Result<Vec<String>, SaveError> {
         Ok(self
             .files()
+            .slots
             .keys()
             .filter(|(s, _)| *s == store)
             .map(|(_, n)| n.clone())
@@ -449,5 +619,78 @@ mod tests {
         );
         assert!(backend.delete(StoreKind::Saves, "hero").unwrap());
         assert_eq!(backend.read_backup(StoreKind::Saves, "hero").unwrap(), None);
+    }
+
+    #[test]
+    fn writing_never_deletes_another_spelling() {
+        // A case-sensitive filesystem with a distinct old save under
+        // another spelling next to the canonical file: it is kept as a
+        // backup, not deleted.
+        let dir = tempfile::tempdir().unwrap();
+        let backend = FsSaveBackend::new(dir.path());
+        let saves = dir.path().join("saves");
+        std::fs::create_dir_all(&saves).unwrap();
+        std::fs::write(saves.join("slot1.sav"), b"current").unwrap();
+        std::fs::write(saves.join("Slot1.sav"), b"distinct old save").unwrap();
+        backend.write(StoreKind::Saves, "slot1", b"new").unwrap();
+        assert_eq!(std::fs::read(saves.join("slot1.sav")).unwrap(), b"new");
+        assert_eq!(
+            std::fs::read(saves.join("Slot1.sav.bak")).unwrap(),
+            b"distinct old save"
+        );
+        assert_eq!(backend.list(StoreKind::Saves).unwrap(), vec!["slot1"]);
+        // Deleting the slot removes those backups too.
+        assert!(backend.delete(StoreKind::Saves, "slot1").unwrap());
+        assert!(saves.read_dir().unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writing_keeps_the_old_spelling_of_the_same_file() {
+        // A case-insensitive filesystem that kept the old spelling: the
+        // directory entry `Slot1.sav` names the file just written (modelled
+        // with a symbolic link). It must not be removed.
+        let dir = tempfile::tempdir().unwrap();
+        let backend = FsSaveBackend::new(dir.path());
+        let saves = dir.path().join("saves");
+        backend.write(StoreKind::Saves, "slot1", b"v1").unwrap();
+        std::os::unix::fs::symlink(saves.join("slot1.sav"), saves.join("Slot1.sav")).unwrap();
+        backend.write(StoreKind::Saves, "slot1", b"v2").unwrap();
+        assert_eq!(std::fs::read(saves.join("Slot1.sav")).unwrap(), b"v2");
+    }
+
+    #[test]
+    fn versions_change_with_every_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = FsSaveBackend::new(dir.path());
+        let mem = MemorySaveBackend::new();
+        for backend in [&fs as &dyn SaveBackend, &mem] {
+            assert_eq!(backend.version(StoreKind::Saves, "a").unwrap(), None);
+            backend.write(StoreKind::Saves, "a", b"same").unwrap();
+            let v1 = backend.version(StoreKind::Saves, "A").unwrap().unwrap();
+            assert_eq!(v1.size, 4);
+            backend.write(StoreKind::Saves, "a", b"same").unwrap();
+            let v2 = backend.version(StoreKind::Saves, "a").unwrap().unwrap();
+            assert_ne!(v1, v2, "same size and content, new version");
+        }
+    }
+
+    #[test]
+    fn writing_a_damaged_slot_can_keep_its_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = FsSaveBackend::new(dir.path());
+        backend.write(StoreKind::Saves, "a", b"good").unwrap();
+        backend.write(StoreKind::Saves, "a", b"damaged").unwrap();
+        backend
+            .write_keeping_backup(StoreKind::Saves, "a", b"fixed")
+            .unwrap();
+        assert_eq!(
+            backend.read_backup(StoreKind::Saves, "a").unwrap(),
+            Some(b"good".to_vec())
+        );
+        assert_eq!(
+            backend.read(StoreKind::Saves, "a").unwrap(),
+            Some(b"fixed".to_vec())
+        );
     }
 }

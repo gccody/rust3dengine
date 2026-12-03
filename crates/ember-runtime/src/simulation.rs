@@ -194,6 +194,23 @@ impl Simulation {
         self.apply_audio_pause();
     }
 
+    /// While the host keeps the game paused (no [`Simulation::frame`]
+    /// runs), absorbs the input it forwarded: actions track what is held
+    /// without edges, and per-frame edges, typed text and mouse motion are
+    /// dropped, so nothing given to a paused game arrives as presses or text
+    /// when it resumes. Call once per host frame while paused, from
+    /// interactive hosts only (a scripted client that queues input and then
+    /// steps a paused game wants that input delivered).
+    pub fn absorb_paused_input(&mut self) {
+        let state = &mut self.state;
+        state.input.set_fixed_context(true);
+        state.actions.settle(&state.input);
+        state.input.set_fixed_context(false);
+        state.actions.settle(&state.input);
+        state.input.end_frame();
+        state.input.end_fixed_step();
+    }
+
     /// Paused by the host?
     pub fn is_paused(&self) -> bool {
         self.host_paused
@@ -307,6 +324,7 @@ impl Simulation {
         self.sync_audio(real_dt);
         // The UI is laid out and drawn from the frame's final state.
         crate::ui::end_frame(&mut self.state);
+        self.state.release_orphaned_text_input();
         self.state.input.end_frame();
         self.report_saves();
         if let Some(path) = self.state.requested_scene.take() {
@@ -821,6 +839,9 @@ impl Simulation {
         for &id in &doomed {
             self.scripts.call(&mut self.state, id, Hook::Destroy, &[]);
         }
+        // Text input belongs to the scene that asked for it; the new scene
+        // asks again (in `on_start`) if it wants it.
+        self.state.end_text_input();
         let doomed_set: std::collections::HashSet<EntityId> = doomed.iter().copied().collect();
         for id in doomed {
             self.state.instances.remove(&id);

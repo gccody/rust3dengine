@@ -14,10 +14,13 @@
 //! or who plays it: panic locations and backtraces embed absolute source
 //! paths of the build machine (`/home/<developer>/...`, the engine checkout,
 //! the cargo registry), and messages can contain the player's home
-//! directory. Exported games reuse a prebuilt player binary, so compile-time
-//! path remapping cannot be relied on; [`scrub_paths`] rewrites every
-//! report instead: the engine checkout becomes `<ember>` and any user's home
-//! directory becomes `~`.
+//! directory. Exported games reuse a prebuilt player binary that may or may
+//! not have been built with compile-time path remapping
+//! (`tools/build_dist.py` builds one that is), so [`scrub_paths`] rewrites
+//! every report as well: the engine checkout becomes `<ember>`, any cargo
+//! home (wherever `CARGO_HOME` points: `registry/src` and `git/checkouts`
+//! trees) becomes `<cargo>`, any target directory's build-script output
+//! becomes `<target>`, and any user's home directory becomes `~`.
 
 use std::fmt::Write as _;
 use std::io;
@@ -89,6 +92,11 @@ pub fn unix_now() -> u64 {
 
 /// Where this engine was built (the workspace root), for [`scrub_paths`].
 fn build_root() -> &'static str {
+    // A path-remapped distribution build (`tools/build_dist.py`) has no
+    // build paths left to scrub and must not embed one here either.
+    if option_env!("EMBER_REMAPPED_BUILD").is_some() {
+        return "";
+    }
     let manifest = env!("CARGO_MANIFEST_DIR");
     // `<root>/crates/ember-runtime`
     manifest
@@ -136,6 +144,65 @@ fn scrub_homes(text: &str, marker: &str, windows: bool) -> String {
     }
 }
 
+/// Directory layouts below a cargo home or target directory, and what the
+/// directory in front of them is replaced with (see [`scrub_layouts`]).
+const CARGO_LAYOUTS: [(&str, &str); 4] = [
+    ("registry/src/", "<cargo>"),
+    ("git/checkouts/", "<cargo>"),
+    ("release/build/", "<target>"),
+    ("debug/build/", "<target>"),
+];
+
+/// Characters that end a path when scanning backwards from a layout marker.
+fn ends_path(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '\'' | '(' | '[' | '<' | '>' | '=' | ',' | ';' | '`'
+        )
+}
+
+/// Replaces the directory in front of each [`CARGO_LAYOUTS`] marker with
+/// its placeholder, wherever that directory is (a custom `CARGO_HOME` or
+/// `CARGO_TARGET_DIR`, a CI runner's layout).
+fn scrub_layouts(text: &str) -> String {
+    let mut text = text.to_string();
+    for (marker, placeholder) in CARGO_LAYOUTS {
+        for sep in ['/', '\\'] {
+            let marker = marker.replace('/', &sep.to_string());
+            let mut out = String::with_capacity(text.len());
+            let mut rest = text.as_str();
+            while let Some(at) = rest.find(&marker) {
+                // The marker must start a path segment, after a directory.
+                let before = &rest[..at];
+                if !before.ends_with(sep) || before.len() < 2 {
+                    out.push_str(&rest[..at + marker.len()]);
+                    rest = &rest[at + marker.len()..];
+                    continue;
+                }
+                let dir = &before[..before.len() - 1];
+                let start = dir
+                    .char_indices()
+                    .rev()
+                    .find(|(_, c)| ends_path(*c))
+                    .map_or(0, |(i, c)| i + c.len_utf8());
+                if start == dir.len() || dir[start..].starts_with(placeholder) {
+                    out.push_str(&rest[..at + marker.len()]);
+                } else {
+                    out.push_str(&rest[..start]);
+                    out.push_str(placeholder);
+                    out.push(sep);
+                    out.push_str(&marker);
+                }
+                rest = &rest[at + marker.len()..];
+            }
+            out.push_str(rest);
+            text = out;
+        }
+    }
+    text
+}
+
 /// Removes build-machine and user paths from crash-report text (see the
 /// module docs).
 pub fn scrub_paths(text: &str) -> String {
@@ -146,7 +213,8 @@ pub fn scrub_paths(text: &str) -> String {
     }
     text = scrub_homes(&text, "/home/", false);
     text = scrub_homes(&text, "/Users/", false);
-    scrub_homes(&text, "\\Users\\", true)
+    text = scrub_homes(&text, "\\Users\\", true);
+    scrub_layouts(&text)
 }
 
 impl CrashReport {
@@ -324,10 +392,41 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("~/.local/share/game/save.sav"), "{text}");
-        assert!(text.contains("~/.cargo/registry/src/x/gilrs"), "{text}");
+        assert!(text.contains("<cargo>/registry/src/x/gilrs"), "{text}");
         assert!(text.contains("/rustc/abc123/library/core"), "{text}");
         // Text without paths is unchanged; a bare marker is left alone.
         assert_eq!(scrub_paths("no paths here /home/"), "no paths here /home/");
+    }
+
+    #[test]
+    fn custom_cargo_and_target_layouts_do_not_leak() {
+        let text = scrub_paths(
+            "0: gilrs at /opt/acme-builds/cargo/registry/src/index-1/gilrs-0.11/src/lib.rs:3\n\
+             1: dep at (D:\\ci\\cargo-home\\git\\checkouts\\dep-123\\src\\x.rs:4)\n\
+             2: gen at /srv/jenkins/ws/tgt/release/build/ember-abc/out/gen.rs:1\n\
+             3: plain registry/src/ and release/build/ without a directory",
+        );
+        for leak in ["acme-builds", "ci\\cargo-home", "jenkins"] {
+            assert!(!text.contains(leak), "{leak:?} leaked in\n{text}");
+        }
+        assert!(
+            text.contains("<cargo>/registry/src/index-1/gilrs-0.11/src/lib.rs:3"),
+            "{text}"
+        );
+        assert!(
+            text.contains("(<cargo>\\git\\checkouts\\dep-123\\src\\x.rs:4)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("<target>/release/build/ember-abc/out/gen.rs:1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("plain registry/src/ and release/build/ without"),
+            "{text}"
+        );
+        // Scrubbing is idempotent.
+        assert_eq!(scrub_paths(&text), text);
     }
 
     #[test]

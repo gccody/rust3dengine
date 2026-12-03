@@ -245,7 +245,7 @@ screenshots from the game camera include the UI.
 | `input.gamepad_disconnect` | `pad: int` | Unplug a gamepad; buttons it held are released (scripts see the release). |
 | `input.gamepad_button` | `pad: int, button: string, down: bool` | Press/release a gamepad button (`South`/`A`, `East`/`B`, `West`/`X`, `North`/`Y`, `LeftBumper`, `RightBumper`, `LeftTrigger`, `RightTrigger`, `Select`, `Start`, `Guide`, `LeftStick`, `RightStick`, `DPadUp`/`Down`/`Left`/`Right`). |
 | `input.gamepad_axis` | `pad: int, axis: string, value: float` | Set a gamepad axis (`LeftX`, `LeftY`, `RightX`, `RightY`: -1..1, +Y up; `LeftTrigger`, `RightTrigger`: 0..1). Values are clamped. |
-| `input.text` | `text: string` | Type text into the running game (seen by `input.text()` / `input.edit_text()` next frame, or by the focused UI text field, which then keeps it from scripts; `"\b"` is Backspace). At most 4096 bytes. |
+| `input.text` | `text: string` | Type text into the running game (seen by `input.text()` / `input.edit_text()` next frame, or by the focused UI text field, which then keeps it from scripts; `"\b"` is Backspace). At most 1024 bytes per frame (the game's per-frame text buffer). Returns `{typed}`: characters accepted (fewer if earlier text this frame filled the buffer; control characters are dropped). |
 | `input.action` | `name: string` | State of an input action at the last frame: {down, pressed, released, value, vector, bindings}. |
 | `save.mode` | `mode?: "memory"\|"project"\|"user"` | Where play mode keeps saves and prefs (see above). Sets it when given; applies from the next `play.start`. Returns {mode}. |
 | `save.list` | `store?: "saves"\|"prefs" (saves)` | Slot names in the play-mode store. Returns {slots}. |

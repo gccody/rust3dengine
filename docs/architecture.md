@@ -139,13 +139,18 @@ hooks and resume without a second `on_start`.
   to stderr and to a rotating `logs/player.log` (last 5 runs, 16 MiB per
   run, then errors only); a panic hook writes
   `crashes/crash-<time>-<pid>.txt` with the message, location, backtrace and
-  versions, with build-machine and home-directory paths scrubbed;
+  versions, with build-machine, cargo-home, target-directory and
+  home-directory paths scrubbed (`tools/build_dist.py` additionally builds
+  distribution binaries with `--remap-path-prefix`);
   `surface_recovery::SurfaceRecovery` escalates on wall-clock time with
   exponential backoff from reconfiguring a lost swapchain to recreating the
   surface and the GPU device (retried while the window stays open) and gives
-  up only after 20 s without a presented frame; wgpu errors are logged
+  up only after 20 s spent actually retrying (gaps such as sleep or a
+  minimized window do not count) and enough recovery steps; device losses
+  are limited per 10 minutes; wgpu errors are logged
   instead of panicking. Frames are paced (`frame_pacing`: the game's frame
-  cap, a background rate while unfocused, 10 fps while minimized) by
+  cap, a background rate while unfocused, 10 fps while minimized, occluded
+  or after several acquires in a row without a frame) by
   sleeping until the next deadline, and the input method (IME) is enabled
   only while text is typed (`text_input`). Exporting writes a missing
   save `identifier` into the manifest so renaming the game keeps saves.

@@ -51,12 +51,21 @@
 //!   frames and fixed steps (see [`crate::input`]): [`ActionSet::update`] is
 //!   called once per frame in the frame context and once per fixed step in
 //!   the fixed context, and reads the matching layer.
-//! * When an action's bindings change, or contexts are enabled, disabled or
-//!   re-prioritized, the next evaluation of every affected action is
-//!   *re-baselined*: an input that is already held makes the action down
-//!   but does not fire a press (binding the key the player is holding on a
-//!   "press a key" screen, or closing a menu with the key that also opens
-//!   it, never fires the action by accident). Releases are still reported.
+//! * When what an action depends on changes — its definition (bindings,
+//!   threshold, ...), or the inputs its context may use among those it is
+//!   bound to (a context enabled, disabled or re-prioritized above it) —
+//!   its next evaluation is *re-baselined*: controls that were already held
+//!   at the last evaluation before the change make the action down but do
+//!   not fire a press (binding the key the player is holding on a "press a
+//!   key" screen, or closing a menu with the key that also opens it, never
+//!   fires the action by accident). Controls first pressed after the change
+//!   are ordinary presses (analog inputs, whose history is not tracked,
+//!   count as held in that evaluation), and actions whose definition and
+//!   relevant mask did not change are not affected at all. Releases are
+//!   still reported, but a release caused by the change is not a `Tap`.
+//! * A `Chord` fires only when its key goes down while the modifier is
+//!   already held; holding the key and then pressing the modifier does not
+//!   fire it.
 //!
 //! ## Interactions
 //!
@@ -966,7 +975,7 @@ enum Component {
 
 /// Inputs an evaluation treats as released: those consumed by
 /// higher-priority contexts (or everything, for a disabled context).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Mask {
     all: bool,
     keys: BTreeSet<Key>,
@@ -1003,17 +1012,65 @@ impl Mask {
             }
         }
     }
+
+    /// The part of this mask that can affect an action with `bindings`
+    /// (changes elsewhere do not concern it).
+    fn restricted_to(&self, bindings: &[Binding]) -> Mask {
+        if self.all {
+            return if bindings.is_empty() {
+                Mask::default()
+            } else {
+                Mask::everything()
+            };
+        }
+        let mut own = Mask::default();
+        for b in bindings {
+            own.add(b);
+        }
+        Mask {
+            all: false,
+            keys: self.keys.intersection(&own.keys).copied().collect(),
+            mouse: self.mouse.intersection(&own.mouse).copied().collect(),
+            buttons: self.buttons.intersection(&own.buttons).copied().collect(),
+            axes: self.axes.intersection(&own.axes).copied().collect(),
+        }
+    }
 }
 
 /// The input as one action sees it: masked by contexts, and optionally with
-/// some held controls treated as released (`lifted`).
+/// some controls treated as released (`lifted`: neither down nor pressed)
+/// and analog axes ignored (`analog_off`). `latched` lists the chords that
+/// fired earlier and are still held; `None` evaluates chords without
+/// regard to order (stateless evaluation).
 struct View<'a> {
     input: &'a InputState,
     mask: &'a Mask,
     lifted: &'a [Component],
+    analog_off: bool,
+    latched: Option<&'a [(Key, Key)]>,
 }
 
-impl View<'_> {
+impl<'a> View<'a> {
+    fn new(input: &'a InputState, mask: &'a Mask) -> Self {
+        View {
+            input,
+            mask,
+            lifted: &[],
+            analog_off: false,
+            latched: None,
+        }
+    }
+
+    /// Is the chord down: both keys held and, when order is tracked, the
+    /// key went down while the modifier was held (now or earlier)?
+    fn chord_down(&self, modifier: Key, key: Key) -> bool {
+        self.key_down(modifier)
+            && self.key_down(key)
+            && self
+                .latched
+                .is_none_or(|l| l.contains(&(modifier, key)) || self.key_pressed(key))
+    }
+
     fn key_down(&self, k: Key) -> bool {
         !self.mask.all
             && !self.mask.keys.contains(&k)
@@ -1022,7 +1079,10 @@ impl View<'_> {
     }
 
     fn key_pressed(&self, k: Key) -> bool {
-        !self.mask.all && !self.mask.keys.contains(&k) && self.input.key_pressed(k)
+        !self.mask.all
+            && !self.mask.keys.contains(&k)
+            && self.input.key_pressed(k)
+            && !self.lifted.contains(&Component::Key(k))
     }
 
     fn mouse_down(&self, m: MouseButton) -> bool {
@@ -1033,7 +1093,10 @@ impl View<'_> {
     }
 
     fn mouse_pressed(&self, m: MouseButton) -> bool {
-        !self.mask.all && !self.mask.mouse.contains(&m) && self.input.mouse_pressed(m)
+        !self.mask.all
+            && !self.mask.mouse.contains(&m)
+            && self.input.mouse_pressed(m)
+            && !self.lifted.contains(&Component::Mouse(m))
     }
 
     fn button_masked(&self, b: GamepadButton) -> bool {
@@ -1047,7 +1110,9 @@ impl View<'_> {
     }
 
     fn pad_pressed(&self, pad: u32, b: GamepadButton) -> bool {
-        !self.button_masked(b) && self.input.gamepad_button_pressed(pad, b)
+        !self.button_masked(b)
+            && self.input.gamepad_button_pressed(pad, b)
+            && !self.lifted.contains(&Component::Pad(pad, b))
     }
 
     fn any_pad_down(&self, b: GamepadButton) -> bool {
@@ -1059,7 +1124,7 @@ impl View<'_> {
     }
 
     fn axis(&self, pad: u32, a: GamepadAxis) -> f32 {
-        if self.mask.all || self.mask.axes.contains(&a) {
+        if self.analog_off || self.mask.all || self.mask.axes.contains(&a) {
             0.0
         } else {
             self.input.gamepad_axis(pad, a)
@@ -1070,6 +1135,14 @@ impl View<'_> {
         digital(self.key_down(positive)) - digital(self.key_down(negative))
     }
 
+    fn component_down(&self, c: Component) -> bool {
+        match c {
+            Component::Key(k) => self.key_down(k),
+            Component::Mouse(m) => self.mouse_down(m),
+            Component::Pad(p, b) => self.pad_down(p, b),
+        }
+    }
+
     fn component_pressed(&self, c: Component) -> bool {
         match c {
             Component::Key(k) => self.key_pressed(k),
@@ -1077,6 +1150,39 @@ impl View<'_> {
             Component::Pad(p, b) => self.pad_pressed(p, b),
         }
     }
+
+    /// A copy with other lifted controls and analog setting.
+    fn with(&self, lifted: &'a [Component], analog_off: bool) -> View<'a> {
+        View {
+            input: self.input,
+            mask: self.mask,
+            lifted,
+            analog_off,
+            latched: self.latched,
+        }
+    }
+}
+
+/// Every digital control that is down in `input`, sorted (the snapshot that
+/// re-baselining compares against).
+fn all_held(input: &InputState, out: &mut Vec<Component>) {
+    out.clear();
+    out.extend(input.keys_down().into_iter().map(Component::Key));
+    out.extend(
+        MouseButton::ALL
+            .iter()
+            .filter(|m| input.mouse_down(**m))
+            .map(|m| Component::Mouse(*m)),
+    );
+    for pad in input.gamepad_ids() {
+        out.extend(
+            GamepadButton::ALL
+                .iter()
+                .filter(|b| input.gamepad_button_down(pad, **b))
+                .map(|b| Component::Pad(pad, *b)),
+        );
+    }
+    out.sort_unstable();
 }
 
 enum BindingValue {
@@ -1094,7 +1200,7 @@ fn evaluate_binding(b: &Binding, view: &View<'_>) -> BindingValue {
         Binding::Mouse(m) => BindingValue::Scalar(digital(view.mouse_down(m))),
         Binding::Button(button) => BindingValue::Scalar(digital(view.any_pad_down(button))),
         Binding::Chord { modifier, key } => {
-            BindingValue::Scalar(digital(view.key_down(modifier) && view.key_down(key)))
+            BindingValue::Scalar(digital(view.chord_down(modifier, key)))
         }
         Binding::Axis {
             axis,
@@ -1214,7 +1320,7 @@ fn held_components(b: &Binding, view: &View<'_>, out: &mut Vec<Component>) {
             }
         }
         Binding::Chord { modifier, key: k } => {
-            if view.key_down(modifier) && view.key_down(k) {
+            if view.chord_down(modifier, k) {
                 out.push(Component::Key(k));
             }
         }
@@ -1315,11 +1421,7 @@ pub struct ActionSample {
 /// a held binding, contexts and interactions need an [`ActionSet`].
 pub fn evaluate(def: &ActionDef, input: &InputState, was_down: bool) -> ActionSample {
     let mask = Mask::default();
-    let view = View {
-        input,
-        mask: &mask,
-        lifted: &[],
-    };
+    let view = View::new(input, &mask);
     let raw = evaluate_raw(def, &view);
     let down = raw.value.abs() >= def.threshold;
     let pressed = !was_down && (down || raw.tapped);
@@ -1367,9 +1469,13 @@ struct ActionState {
     sample: ActionSample,
     /// Digital controls held at the last evaluation.
     held: Vec<Component>,
-    /// The next evaluation must not report a press (bindings or contexts
-    /// changed).
+    /// The next evaluation must not report presses of controls in `stale`
+    /// (bindings or the context mask changed).
     rebaseline: bool,
+    /// Digital controls held at the last evaluation before the change.
+    stale: Vec<Component>,
+    /// Chords that fired and are still held (see [`View::chord_down`]).
+    latched: Vec<(Key, Key)>,
     /// A `Hold` interaction already fired for the current hold.
     hold_fired: bool,
     /// Layer clock of the last press not yet paired by a `DoubleTap`.
@@ -1424,7 +1530,14 @@ pub struct ActionSet {
     /// Consumption masks per context (`""` included), rebuilt when bindings
     /// or contexts change.
     masks: Option<BTreeMap<String, Mask>>,
+    /// Digital controls down at the last evaluation of either layer.
+    seen_down: Vec<Component>,
 }
+
+/// What each action's evaluation depends on: its definition (bindings,
+/// threshold, ...) and the part of its context's mask that touches its
+/// bindings (see [`ActionSet::rebaseline_changed`]).
+type Dependencies = BTreeMap<String, (ActionDef, Mask)>;
 
 impl ActionSet {
     /// A set for `map` (also kept as the defaults for
@@ -1442,6 +1555,7 @@ impl ActionSet {
             frame: Layer::default(),
             fixed: Layer::default(),
             masks: None,
+            seen_down: Vec::new(),
         }
     }
 
@@ -1496,6 +1610,7 @@ impl ActionSet {
                 step_action(def, input, mask, state, dt as f32, clock, mode);
             }
         }
+        all_held(input, &mut self.seen_down);
     }
 
     fn build_masks(&self) -> BTreeMap<String, Mask> {
@@ -1540,24 +1655,42 @@ impl ActionSet {
         Ok(layer.states.get(name).map(|s| s.sample).unwrap_or_default())
     }
 
-    /// Marks actions for re-baselining in both layers (see the module docs)
-    /// and invalidates the consumption masks.
-    fn touch(&mut self, name: Option<&str>) {
+    /// The current [`Dependencies`] of every action.
+    fn dependencies(&mut self) -> Dependencies {
+        if self.masks.is_none() {
+            self.masks = Some(self.build_masks());
+        }
+        let masks = self.masks.as_ref();
+        self.map
+            .actions
+            .iter()
+            .map(|(name, def)| {
+                let mask = masks
+                    .and_then(|m| m.get(&def.context))
+                    .map(|m| m.restricted_to(&def.bindings))
+                    .unwrap_or_default();
+                (name.clone(), (def.clone(), mask))
+            })
+            .collect()
+    }
+
+    /// After a change: re-baselines (in both layers, see the module docs)
+    /// every action whose definition or context mask differs from
+    /// `before`, and only those.
+    fn rebaseline_changed(&mut self, before: Dependencies) {
         self.masks = None;
-        let names: Vec<&String> = match name {
-            Some(n) => self
-                .map
-                .actions
-                .keys()
-                .filter(|k| k.as_str() == n)
-                .collect(),
-            None => self.map.actions.keys().collect(),
-        };
-        for layer in [&mut self.frame, &mut self.fixed] {
-            // States are created here if needed: a layer that never
-            // evaluated the action yet must not see a held key as a press.
-            for n in &names {
-                layer.states.entry((*n).clone()).or_default().rebaseline = true;
+        let after = self.dependencies();
+        for (name, deps) in &after {
+            if before.get(name) == Some(deps) {
+                continue;
+            }
+            for layer in [&mut self.frame, &mut self.fixed] {
+                // States are created here if needed: a layer that never
+                // evaluated the action yet must not see a held key as a
+                // press.
+                let state = layer.states.entry(name.clone()).or_default();
+                state.rebaseline = true;
+                state.stale.clone_from(&self.seen_down);
             }
         }
     }
@@ -1590,15 +1723,18 @@ impl ActionSet {
         if def.bindings.len() >= MAX_BINDINGS {
             return Err(invalid(format!("at most {MAX_BINDINGS} bindings")));
         }
-        if !def.bindings.contains(&binding) {
-            def.bindings.push(binding);
+        if def.bindings.contains(&binding) {
+            return Ok(());
         }
-        self.touch(Some(name));
+        let before = self.dependencies();
+        self.def_mut(name)?.bindings.push(binding);
+        self.rebaseline_changed(before);
         Ok(())
     }
 
     /// Removes the binding at `index`, returning it.
     pub fn remove_binding(&mut self, name: &str, index: usize) -> Result<Binding, ActionsError> {
+        let before = self.dependencies();
         let def = self.def_mut(name)?;
         if index >= def.bindings.len() {
             return Err(ActionsError::Invalid {
@@ -1610,21 +1746,23 @@ impl ActionSet {
             });
         }
         let removed = def.bindings.remove(index);
-        self.touch(Some(name));
+        self.rebaseline_changed(before);
         Ok(removed)
     }
 
     /// Removes every binding of an action.
     pub fn clear_bindings(&mut self, name: &str) -> Result<(), ActionsError> {
+        let before = self.dependencies();
         self.def_mut(name)?.bindings.clear();
-        self.touch(Some(name));
+        self.rebaseline_changed(before);
         Ok(())
     }
 
     /// Restores every action's bindings from the loaded asset.
     pub fn reset_bindings(&mut self) {
+        let before = self.dependencies();
         self.map = self.defaults.clone();
-        self.touch(None);
+        self.rebaseline_changed(before);
     }
 
     /// Every `(action, binding)` pair whose binding shares a physical input
@@ -1676,6 +1814,16 @@ impl ActionSet {
     /// a new version. A document that is not an override map at all is an
     /// error and changes nothing.
     pub fn import_overrides(&mut self, text: &str) -> Result<Vec<String>, ActionsError> {
+        let (map, warnings) = self.overridden_defaults(text)?;
+        let before = self.dependencies();
+        self.map = map;
+        self.rebaseline_changed(before);
+        Ok(warnings)
+    }
+
+    /// The defaults with an override document applied (see
+    /// [`ActionSet::import_overrides`]).
+    fn overridden_defaults(&self, text: &str) -> Result<(ActionMap, Vec<String>), ActionsError> {
         if text.len() > MAX_ACTIONS_FILE {
             return Err(ActionsError::TooLarge);
         }
@@ -1716,9 +1864,7 @@ impl ActionSet {
                 Err(e) => warnings.push(format!("action `{name}`: {e}; kept the defaults")),
             }
         }
-        self.map = map;
-        self.touch(None);
-        Ok(warnings)
+        Ok((map, warnings))
     }
 
     /// Replaces the loaded asset (hot reload of `input.ron`): the new map
@@ -1727,6 +1873,7 @@ impl ActionSet {
     /// contexts start in their declared state and existing ones keep their
     /// runtime state. Returns the warnings of re-applying the rebinding.
     pub fn replace_defaults(&mut self, map: ActionMap) -> Vec<String> {
+        let before = self.dependencies();
         let overrides = self.export_overrides();
         let contexts = map
             .contexts
@@ -1749,7 +1896,15 @@ impl ActionSet {
                 .retain(|name, _| self.defaults.actions.contains_key(name));
         }
         // The document was produced by `export_overrides`, so it parses.
-        self.import_overrides(&overrides).unwrap_or_default()
+        let warnings = match self.overridden_defaults(&overrides) {
+            Ok((map, warnings)) => {
+                self.map = map;
+                warnings
+            }
+            Err(e) => vec![e.to_string()],
+        };
+        self.rebaseline_changed(before);
+        warnings
     }
 
     fn context_mut(&mut self, name: &str) -> Result<&mut ContextState, ActionsError> {
@@ -1759,13 +1914,15 @@ impl ActionSet {
     }
 
     /// Enables or disables a context. Actions of a disabled context read as
-    /// up; every action is re-baselined, so inputs that are held across the
-    /// switch do not fire presses.
+    /// up; actions whose inputs change hands are re-baselined, so inputs
+    /// held across the switch do not fire presses (see the module docs).
     pub fn set_context_enabled(&mut self, name: &str, enabled: bool) -> Result<(), ActionsError> {
+        self.context_mut(name)?;
+        let before = self.dependencies();
         let ctx = self.context_mut(name)?;
         if ctx.enabled != enabled {
             ctx.enabled = enabled;
-            self.touch(None);
+            self.rebaseline_changed(before);
         }
         Ok(())
     }
@@ -1791,10 +1948,12 @@ impl ActionSet {
                 ),
             });
         }
+        self.context_mut(name)?;
+        let before = self.dependencies();
         let ctx = self.context_mut(name)?;
         if ctx.priority != priority {
             ctx.priority = priority;
-            self.touch(None);
+            self.rebaseline_changed(before);
         }
         Ok(())
     }
@@ -1821,10 +1980,10 @@ fn step_action(
     clock: f64,
     mode: Mode,
 ) {
+    let latched = std::mem::take(&mut state.latched);
     let view = View {
-        input,
-        mask,
-        lifted: &[],
+        latched: Some(&latched),
+        ..View::new(input, mask)
     };
     let raw = evaluate_raw(def, &view);
     let down = raw.value.abs() >= def.threshold;
@@ -1840,45 +1999,76 @@ fn step_action(
             .filter(|c| view.component_pressed(*c))
             .collect();
         let bounced = !retapped.is_empty() && {
-            let lifted = View {
-                input,
-                mask,
-                lifted: &retapped,
-            };
+            let lifted = view.with(&retapped, false);
             evaluate_raw(def, &lifted).value.abs() < def.threshold
         };
         (bounced, !down || bounced)
     } else {
         (down || raw.tapped, !down && raw.tapped)
     };
-    state.held.clear();
+    let previously_held = std::mem::take(&mut state.held);
     for b in &def.bindings {
         held_components(b, &view, &mut state.held);
     }
     state.held.sort_unstable();
     state.held.dedup();
+    for b in &def.bindings {
+        if let Binding::Chord { modifier, key } = *b
+            && view.chord_down(modifier, key)
+            && !state.latched.contains(&(modifier, key))
+        {
+            state.latched.push((modifier, key));
+        }
+    }
 
     let silent = mode == Mode::Silent;
+    let rebased = state.rebaseline && !silent;
+    // A release in a re-baselined evaluation while the controls that held
+    // the action are still physically down was caused by the change (a
+    // rebinding or a context taking the input), not by the player. Analog
+    // holds have no tracked controls and count as caused by it.
+    let forced_release = rebased && released && was_down && {
+        let unmasked = Mask::default();
+        let physical = View::new(input, &unmasked);
+        previously_held.is_empty() || previously_held.iter().any(|c| physical.component_down(*c))
+    };
     if silent {
         pressed = false;
         released = false;
-    } else if state.rebaseline {
-        pressed = false;
+    } else if rebased && pressed {
+        // Only controls first pressed after the change press the action:
+        // evaluate without the controls held before it (and without analog
+        // inputs, whose history is unknown).
+        let stale = std::mem::take(&mut state.stale);
+        let fresh = evaluate_raw(def, &view.with(&stale, true));
+        let genuine = fresh.value.abs() >= def.threshold || fresh.tapped;
+        if !genuine {
+            pressed = false;
+            // A suppressed re-press of a held action is no release either.
+            if down {
+                released = false;
+            }
+        }
     }
     if silent || state.rebaseline {
         state.rebaseline = false;
-        // A hold that started before the re-baseline is not a new hold.
-        state.hold_fired = down;
-        state.last_press = None;
+        state.stale.clear();
+        if !pressed {
+            // A hold that started before the re-baseline is not a new hold.
+            state.hold_fired = down;
+            state.last_press = None;
+        }
     }
 
     let mut triggered = false;
     match def.interaction {
         Interaction::Press => triggered = pressed,
         Interaction::Tap { max_time } => {
-            if released {
+            // A release caused by a binding or context change is no tap.
+            if released && !forced_release {
+                // Time from the press's evaluation to this one.
                 let held_for = if was_down {
-                    state.sample.hold_time
+                    state.sample.hold_time + dt
                 } else {
                     0.0
                 };

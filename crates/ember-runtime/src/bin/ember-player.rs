@@ -45,7 +45,7 @@ use ember_runtime::core::userdata;
 use ember_runtime::crash::{self, CrashInfo};
 use ember_runtime::display;
 use ember_runtime::export::bundle_for_executable;
-use ember_runtime::frame_pacing::WindowSituation;
+use ember_runtime::frame_pacing::{PresentTracker, WindowSituation};
 use ember_runtime::gamepad::GamepadBackend;
 use ember_runtime::hud::{UiCommand, scale_commands};
 use ember_runtime::input_map::{map_key, map_mouse_button};
@@ -89,6 +89,8 @@ struct Player {
     /// Was the last frame presented (not minimized, failed or without a GPU
     /// device)?
     presenting: bool,
+    /// Consecutive acquires without a frame (see `PresentTracker`).
+    present_misses: PresentTracker,
     /// The window system reported the window as hidden.
     occluded: bool,
     /// When a redraw was requested and has not been delivered yet.
@@ -328,7 +330,9 @@ impl Player {
             Ok(None) => (AcquireOutcome::Skipped, None),
             Err(e) => (AcquireOutcome::Failed(e.to_string()), None),
         };
-        self.presenting = outcome == AcquireOutcome::Frame;
+        // One outdated or timed-out acquire (after every resize) must not
+        // drop to the idle frame rate; several in a row do.
+        self.presenting = self.present_misses.record(outcome == AcquireOutcome::Frame);
         let (action, msg) = self.recovery.on_acquire(&outcome, Instant::now());
         match (action, frame) {
             (RecoveryAction::Render, Some(frame)) => {
@@ -459,6 +463,7 @@ impl Player {
             Ok(gfx) => {
                 self.gfx = Some(gfx);
                 self.presenting = true;
+                self.present_misses.reset();
                 self.recovery.on_recreated();
                 log::info!("GPU device recreated");
             }
@@ -829,6 +834,7 @@ fn run(
         cursor_applied: (false, true),
         focused: true,
         presenting: true,
+        present_misses: PresentTracker::default(),
         occluded: false,
         redraw_requested: None,
         ime: ImeApplier::new(),

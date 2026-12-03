@@ -14,10 +14,20 @@
 //! fails (or no device can be created at all), and a fast display would
 //! burn through a frame budget in a fraction of that. Steps are spaced with
 //! exponential backoff (from [`INITIAL_BACKOFF`] up to [`MAX_BACKOFF`]);
-//! frames in between are skipped, and the policy gives up only after
-//! [`GIVE_UP_AFTER`] without a single presented frame. A presented frame
-//! resets everything. Log messages are emitted per escalation step, never
-//! per frame.
+//! frames in between are skipped. The policy gives up only after it has
+//! spent [`GIVE_UP_AFTER`] actually *retrying* and taken at least
+//! [`MIN_ATTEMPTS_BEFORE_GIVE_UP`] recovery steps. Retry time is the sum of
+//! the gaps between failed attempts, each capped at [`MAX_BACKOFF`]: a
+//! machine that sleeps for an hour between two failures, or a window that
+//! stays minimized, has not been retrying for an hour. A skipped frame (the
+//! window is minimized or occluded, or the surface was reconfigured
+//! internally) restarts the retry clock without dropping back down the
+//! escalation ladder, and a presented frame resets everything. Log messages
+//! are emitted per escalation step, never per frame.
+//!
+//! Device losses are limited to [`MAX_DEVICE_RECREATIONS`] within
+//! [`DEVICE_LOSS_WINDOW`]: a GPU that keeps dying is not going to work, but
+//! a game left running for days may see the odd driver update.
 //!
 //! The policy is a pure state machine over [`Instant`]s so it can be tested
 //! on a simulated time axis without a GPU or a window.
@@ -62,36 +72,52 @@ const SURFACE_ATTEMPTS: u32 = 2;
 pub const INITIAL_BACKOFF: Duration = Duration::from_millis(50);
 /// Longest wait between two escalation steps.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(2);
-/// Time without a presented frame after which the player gives up.
+/// Retry time without a presented frame after which the player gives up.
 pub const GIVE_UP_AFTER: Duration = Duration::from_secs(20);
-/// Device losses allowed per run (a GPU that keeps dying after recovering
-/// is not going to work reliably).
+/// Recovery steps (escalations and device recreation attempts) the policy
+/// takes at least before it gives up, however long they took.
+pub const MIN_ATTEMPTS_BEFORE_GIVE_UP: u32 = 8;
+/// Device losses allowed within [`DEVICE_LOSS_WINDOW`] (a GPU that keeps
+/// dying after recovering is not going to work reliably).
 pub const MAX_DEVICE_RECREATIONS: u32 = 5;
+/// Window in which [`MAX_DEVICE_RECREATIONS`] device losses end the run;
+/// older losses are forgotten.
+pub const DEVICE_LOSS_WINDOW: Duration = Duration::from_secs(600);
 
 /// The escalation state machine (see the module docs).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SurfaceRecovery {
-    /// When the current failure streak began.
-    streak_start: Option<Instant>,
+    /// Is a failure streak (or a device rebuild) in progress?
+    failing: bool,
+    /// The last failed attempt since the retry clock (re)started.
+    last_attempt: Option<Instant>,
+    /// Time spent retrying in the streak (see the module docs).
+    retry_time: Duration,
+    /// Recovery steps taken in the streak (not reset by recreation).
+    attempts: u32,
     /// Failed acquisitions in the streak.
     consecutive_failures: u32,
-    /// Escalation steps taken in the streak.
+    /// Escalation steps since the last recreation.
     steps: u32,
     /// No escalation step before this time.
     next_step: Option<Instant>,
     backoff: Duration,
-    device_losses: u32,
+    /// When recent device losses happened (within [`DEVICE_LOSS_WINDOW`]).
+    device_losses: Vec<Instant>,
 }
 
 impl Default for SurfaceRecovery {
     fn default() -> Self {
         Self {
-            streak_start: None,
+            failing: false,
+            last_attempt: None,
+            retry_time: Duration::ZERO,
+            attempts: 0,
             consecutive_failures: 0,
             steps: 0,
             next_step: None,
             backoff: INITIAL_BACKOFF,
-            device_losses: 0,
+            device_losses: Vec::new(),
         }
     }
 }
@@ -110,20 +136,35 @@ impl SurfaceRecovery {
     /// When the player should wake up for the next recovery step, while a
     /// failure streak is waiting for its backoff.
     pub fn next_step_at(&self) -> Option<Instant> {
-        self.streak_start.and(self.next_step)
+        if self.failing { self.next_step } else { None }
     }
 
-    fn start_streak(&mut self, now: Instant) -> Instant {
-        *self.streak_start.get_or_insert(now)
+    /// Records a failed attempt at `now`: adds the gap since the previous
+    /// one (capped at [`MAX_BACKOFF`]) to the retry time.
+    fn record_failure(&mut self, now: Instant) {
+        self.failing = true;
+        if let Some(last) = self.last_attempt {
+            self.retry_time += now.saturating_duration_since(last).min(MAX_BACKOFF);
+        }
+        self.last_attempt = Some(now);
+    }
+
+    /// Retry time including the wait since the last attempt (capped).
+    fn retried_for(&self, now: Instant) -> Duration {
+        self.retry_time
+            + self
+                .last_attempt
+                .map(|last| now.saturating_duration_since(last).min(MAX_BACKOFF))
+                .unwrap_or_default()
     }
 
     fn give_up_reason(&self, now: Instant, reason: &str) -> Option<String> {
-        let start = self.streak_start?;
-        let elapsed = now.saturating_duration_since(start);
-        (elapsed >= GIVE_UP_AFTER).then(|| {
+        let retried = self.retried_for(now);
+        (retried >= GIVE_UP_AFTER && self.attempts >= MIN_ATTEMPTS_BEFORE_GIVE_UP).then(|| {
             format!(
-                "cannot present frames: nothing worked for {:.0} s ({} failed attempts): {reason}",
-                elapsed.as_secs_f64(),
+                "cannot present frames: nothing worked for {:.0} s of retrying ({} recovery attempts, {} failed frames): {reason}",
+                retried.as_secs_f64(),
+                self.attempts,
                 self.consecutive_failures
             )
         })
@@ -135,6 +176,7 @@ impl SurfaceRecovery {
             return false;
         }
         self.steps += 1;
+        self.attempts += 1;
         self.next_step = Some(now + self.backoff);
         self.backoff = (self.backoff * 2).min(MAX_BACKOFF);
         true
@@ -155,16 +197,22 @@ impl SurfaceRecovery {
                         self.consecutive_failures
                     )
                 });
-                let losses = self.device_losses;
+                let losses = std::mem::take(&mut self.device_losses);
                 *self = Self {
                     device_losses: losses,
                     ..Self::default()
                 };
                 (RecoveryAction::Render, msg)
             }
-            AcquireOutcome::Skipped => (RecoveryAction::Skip, None),
+            AcquireOutcome::Skipped => {
+                // Nothing was tried: the retry clock starts over (the
+                // escalation ladder keeps its place).
+                self.last_attempt = None;
+                self.retry_time = Duration::ZERO;
+                (RecoveryAction::Skip, None)
+            }
             AcquireOutcome::Failed(reason) => {
-                self.start_streak(now);
+                self.record_failure(now);
                 self.consecutive_failures += 1;
                 if let Some(msg) = self.give_up_reason(now, reason) {
                     return (RecoveryAction::GiveUp(msg.clone()), Some(msg));
@@ -201,34 +249,40 @@ impl SurfaceRecovery {
         reason: &str,
         now: Instant,
     ) -> (RecoveryAction, Option<String>) {
-        if self.device_losses >= MAX_DEVICE_RECREATIONS {
+        self.device_losses
+            .retain(|t| now.saturating_duration_since(*t) < DEVICE_LOSS_WINDOW);
+        let recent = u32::try_from(self.device_losses.len()).unwrap_or(u32::MAX);
+        if recent >= MAX_DEVICE_RECREATIONS {
             let msg = format!(
-                "the GPU device was lost {} times; giving up ({reason})",
-                self.device_losses
+                "the GPU device was lost {recent} times within {} minutes; giving up ({reason})",
+                DEVICE_LOSS_WINDOW.as_secs() / 60
             );
             return (RecoveryAction::GiveUp(msg.clone()), Some(msg));
         }
-        self.device_losses += 1;
-        self.start_streak(now);
+        self.device_losses.push(now);
+        self.record_failure(now);
+        self.attempts += 1;
         (
             RecoveryAction::RecreateDevice,
             Some(format!(
-                "GPU device unusable ({reason}); recreating it (loss {} of at most {MAX_DEVICE_RECREATIONS})",
-                self.device_losses
+                "GPU device unusable ({reason}); recreating it (loss {} of at most {MAX_DEVICE_RECREATIONS} in {} minutes)",
+                recent + 1,
+                DEVICE_LOSS_WINDOW.as_secs() / 60
             )),
         )
     }
 
     /// Call when recreating the device (or surface) failed at `now`. The
     /// player keeps its window, skips frames and asks
-    /// [`SurfaceRecovery::poll_rebuild`] when to try again, until
-    /// [`GIVE_UP_AFTER`] has passed without a presented frame.
+    /// [`SurfaceRecovery::poll_rebuild`] when to try again, until it has
+    /// been retrying for [`GIVE_UP_AFTER`] (see the module docs).
     pub fn on_recreate_failed(
         &mut self,
         reason: &str,
         now: Instant,
     ) -> (RecoveryAction, Option<String>) {
-        self.start_streak(now);
+        self.record_failure(now);
+        self.attempts += 1;
         self.consecutive_failures += 1;
         if let Some(msg) = self.give_up_reason(now, reason) {
             return (RecoveryAction::GiveUp(msg.clone()), Some(msg));
@@ -260,9 +314,9 @@ impl SurfaceRecovery {
     }
 
     /// Call after graphics were recreated successfully: the escalation
-    /// ladder starts over at reconfiguring (the time limit keeps running
-    /// until a frame is presented; device losses still count toward the run
-    /// limit).
+    /// ladder starts over at reconfiguring (retry time and attempts keep
+    /// counting until a frame is presented; device losses still count
+    /// toward their limit).
     pub fn on_recreated(&mut self) {
         self.steps = 0;
         self.next_step = None;
@@ -407,18 +461,92 @@ mod tests {
             r.on_acquire(&AcquireOutcome::Frame, ms(t0, 8100)).0,
             RecoveryAction::Render
         );
-        // Without a device for longer than the limit: give up.
+        // Retrying without a device for longer than the limit: give up.
         let mut r = SurfaceRecovery::new();
         r.on_device_lost("lost", t0);
         r.on_recreate_failed("no adapter", t0);
-        assert!(matches!(
-            r.poll_rebuild(ms(t0, 20_001)),
-            RecoveryAction::GiveUp(_)
-        ));
+        let mut gave_up = None;
+        for i in 1..3000 {
+            let now = ms(t0, i * 16);
+            match r.poll_rebuild(now) {
+                RecoveryAction::GiveUp(_) => {
+                    gave_up = Some(now.duration_since(t0));
+                    break;
+                }
+                RecoveryAction::RecreateDevice => {
+                    r.on_recreate_failed("no adapter", now);
+                }
+                _ => {}
+            }
+        }
+        let at = gave_up.expect("gives up");
+        assert!(at >= GIVE_UP_AFTER && at < GIVE_UP_AFTER + MAX_BACKOFF);
     }
 
     #[test]
-    fn device_loss_is_bounded_per_run() {
+    fn sleeping_between_failures_is_not_retry_time() {
+        // One failure, then the machine sleeps for an hour; the next
+        // failure after resume escalates instead of giving up.
+        let mut r = SurfaceRecovery::new();
+        let t0 = Instant::now();
+        assert_eq!(r.on_acquire(&lost(), t0).0, RecoveryAction::Reconfigure);
+        let resumed = t0 + Duration::from_secs(3600);
+        let (a, _) = r.on_acquire(&lost(), resumed);
+        assert!(!matches!(a, RecoveryAction::GiveUp(_)), "{a:?}");
+        // Same while the device is being rebuilt: an hour between two
+        // recreation attempts is one attempt, not an hour of retrying.
+        let mut r = SurfaceRecovery::new();
+        r.on_device_lost("lost", t0);
+        r.on_recreate_failed("no adapter", t0);
+        assert_eq!(r.poll_rebuild(resumed), RecoveryAction::RecreateDevice);
+        assert_eq!(
+            r.on_recreate_failed("no adapter", resumed).0,
+            RecoveryAction::Skip
+        );
+    }
+
+    #[test]
+    fn skipped_frames_restart_the_retry_clock() {
+        // Fifteen seconds of failures, a minimized stretch (skipped frames),
+        // then fifteen more: no single retry run reached the limit.
+        let mut r = SurfaceRecovery::new();
+        let t0 = Instant::now();
+        for i in 0..(15_000 / 16) {
+            let (a, _) = r.on_acquire(&lost(), ms(t0, i * 16));
+            assert!(!matches!(a, RecoveryAction::GiveUp(_)));
+        }
+        for i in 0..100 {
+            r.on_acquire(&AcquireOutcome::Skipped, ms(t0, 15_000 + i * 100));
+        }
+        let t1 = ms(t0, 30_000);
+        for i in 0..(15_000 / 16) {
+            let (a, _) = r.on_acquire(&lost(), ms(t1, i * 16));
+            assert!(!matches!(a, RecoveryAction::GiveUp(_)), "gave up at {i}");
+        }
+        // The escalation ladder kept its place: no second "reconfiguring".
+        assert!(r.steps > RECONFIGURE_ATTEMPTS + SURFACE_ATTEMPTS);
+    }
+
+    #[test]
+    fn giving_up_needs_enough_attempts() {
+        // Retry time alone is not enough: the ladder must have been tried.
+        let mut r = SurfaceRecovery::new();
+        let t0 = Instant::now();
+        r.on_acquire(&lost(), t0);
+        r.retry_time = GIVE_UP_AFTER * 2;
+        let mut at = None;
+        for i in 1..200 {
+            let (a, _) = r.on_acquire(&lost(), t0 + MAX_BACKOFF * i);
+            if matches!(a, RecoveryAction::GiveUp(_)) {
+                at = Some(i);
+                break;
+            }
+        }
+        assert_eq!(at, Some(MIN_ATTEMPTS_BEFORE_GIVE_UP), "one attempt per 2 s");
+    }
+
+    #[test]
+    fn device_loss_is_bounded_within_a_window() {
         let mut r = SurfaceRecovery::new();
         let t0 = Instant::now();
         for i in 0..u64::from(MAX_DEVICE_RECREATIONS) {
@@ -429,10 +557,18 @@ mod tests {
             r.on_recreated();
             r.on_acquire(&AcquireOutcome::Frame, ms(t0, i * 1000 + 16));
         }
+        let mut late = r.clone();
         assert!(matches!(
             r.on_device_lost("driver reset", ms(t0, 60_000)).0,
             RecoveryAction::GiveUp(_)
         ));
+        // Losses older than the window are forgotten: a game running for
+        // days survives the odd driver reset.
+        let much_later = t0 + DEVICE_LOSS_WINDOW + Duration::from_secs(1);
+        assert_eq!(
+            late.on_device_lost("driver reset", much_later).0,
+            RecoveryAction::RecreateDevice
+        );
     }
 
     #[test]

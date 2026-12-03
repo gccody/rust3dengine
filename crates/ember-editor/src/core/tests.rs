@@ -319,6 +319,62 @@ fn play_mode_delete_runs_lifecycle() {
 }
 
 #[test]
+fn input_given_to_a_paused_game_does_not_pile_up() {
+    let (_dir, mut core) = project();
+    core.set_audio_enabled(false);
+    core.write_script(
+        "scripts/keys.spk",
+        "export var presses: int = 0\nexport var typed: str = \"\"\n\
+         fn on_update(dt: float) {\n\
+             if input.key_pressed(\"Space\") { presses += 1 }\n\
+             typed += input.text()\n\
+         }",
+        false,
+    )
+    .unwrap();
+    let cube = core.world.find_by_name("Cube").unwrap();
+    core.edit("script", |w, _| {
+        w.insert(cube, ember_runtime::core::Script::new("scripts/keys.spk"))
+            .map_err(|e| EditorError::Invalid(e.to_string()))
+    })
+    .unwrap();
+    core.start_play().unwrap();
+    core.step(1, 1.0 / 60.0).unwrap();
+    core.set_paused(true).unwrap();
+    // The viewport forwards keys and text while the game is paused.
+    for _ in 0..3 {
+        let input = &mut core.play.as_mut().unwrap().sim.state.input;
+        input.press_key(ember_runtime::core::input::Key::Space);
+        input.push_text("a");
+        input.release_key(ember_runtime::core::input::Key::Space);
+        core.absorb_paused_input();
+        core.tick(1.0 / 60.0);
+    }
+    core.set_paused(false).unwrap();
+    core.tick(1.0 / 60.0);
+    assert_eq!(
+        core.script_field(cube, "presses").unwrap(),
+        spark::Value::Int(0)
+    );
+    assert_eq!(
+        core.script_field(cube, "typed").unwrap(),
+        spark::Value::str("")
+    );
+    // A scripted client that queues input and steps the paused game still
+    // gets it delivered.
+    core.set_paused(true).unwrap();
+    let input = &mut core.play.as_mut().unwrap().sim.state.input;
+    input.press_key(ember_runtime::core::input::Key::Space);
+    core.tick(1.0 / 60.0);
+    core.step(1, 1.0 / 60.0).unwrap();
+    assert_eq!(
+        core.script_field(cube, "presses").unwrap(),
+        spark::Value::Int(1)
+    );
+    core.stop_play();
+}
+
+#[test]
 fn hidden_asset_paths_are_refused() {
     let (_dir, mut core) = project();
     assert!(core.write_asset_text(".git/hooks/pre-commit", "x").is_err());

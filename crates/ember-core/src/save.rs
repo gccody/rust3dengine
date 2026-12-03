@@ -59,7 +59,8 @@ pub mod backend;
 pub mod system;
 
 pub use backend::{
-    BACKUP_EXTENSION, FsSaveBackend, MemorySaveBackend, SaveBackend, StoreKind, canonical_slot_name,
+    BACKUP_EXTENSION, FsSaveBackend, MemorySaveBackend, SaveBackend, SlotVersion, StoreKind,
+    canonical_slot_name,
 };
 pub use system::{SaveSystem, SlotInfo};
 
@@ -812,13 +813,24 @@ mod tests {
         let before = saves.data.clone();
         assert!(matches!(saves.load("broken"), Err(SaveError::Corrupt(_))));
         assert_eq!(saves.data, before);
-        // Corrupt prefs: defaults plus a warning.
+        // Corrupt prefs: the previous version from the backup if the
+        // backend keeps one, else defaults plus an error.
         backend
             .write(StoreKind::Prefs, PREFS_SLOT, b"nonsense")
             .unwrap();
-        let (fresh, warning) = SaveSystem::new(backend);
-        assert!(warning.is_some());
-        assert!(fresh.prefs.is_empty());
+        let has_backup = backend
+            .read_backup(StoreKind::Prefs, PREFS_SLOT)
+            .unwrap()
+            .is_some();
+        let (mut fresh, warning) = SaveSystem::new(backend);
+        if has_backup {
+            assert!(warning.is_none(), "{warning:?}");
+            assert_eq!(fresh.prefs.get("volume"), Some(&SaveValue::Float(0.5)));
+            assert_eq!(fresh.take_warnings().len(), 1);
+        } else {
+            assert!(warning.is_some());
+            assert!(fresh.prefs.is_empty());
+        }
     }
 
     #[test]

@@ -66,6 +66,21 @@ fn register_interactions(r: &mut HostRegistry<GameState>) -> Result<(), String> 
     ));
     reg!(r.function(
         "input",
+        "action_context",
+        &[Type::Str],
+        Type::Str,
+        |s: &mut GameState, a: &[Value]| {
+            let name = string(a, 0)?;
+            let def = s
+                .actions
+                .map()
+                .get(name)
+                .ok_or_else(|| format!("unknown action `{name}`"))?;
+            Ok(Value::str(&def.context))
+        }
+    ));
+    reg!(r.function(
+        "input",
         "action_triggered",
         &[Type::Str],
         Type::Bool,

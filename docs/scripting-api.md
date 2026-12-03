@@ -316,7 +316,7 @@ Key names: `A`–`Z`, `0`–`9`, `F1`–`F12`, `Space`, `Enter`, `Escape`, `Tab`
 | `input.cursor_locked()` | `bool` |
 | `input.text()` | `str` — characters typed this frame (keyboard layout and IME applied; control keys excluded). |
 | `input.edit_text(current: str, max_chars: int)` | `str` — `current` with this frame's typing applied (Backspace deletes a whole character: an emoji sequence, a flag or a letter with its accents), at most `max_chars` characters (0-4096). One line makes a name-entry field: `name = input.edit_text(name, 16)`. |
-| `input.begin_text_input(x: float, y: float, w: float, h: float)` | Start typing into a field drawn by the script at this rectangle (logical pixels): turns on the platform input method (IME) for Chinese, Japanese and Korean and places its candidate window next to the field. Retained-UI text fields do this by themselves. |
+| `input.begin_text_input(x: float, y: float, w: float, h: float)` | Start typing into a field drawn by the script at this rectangle (logical pixels): turns on the platform input method (IME) for Chinese, Japanese and Korean and places its candidate window next to the field. Retained-UI text fields do this by themselves. Text input ends with `input.end_text_input()`, when the calling script's entity is destroyed or deactivated, and on a scene change. |
 | `input.end_text_input()` | Stop typing (the input method goes off, so letter keys reach gameplay unfiltered again). |
 | `input.text_input_active()` | `bool` — an input method is enabled (a script asked for it or a UI text field is edited). |
 | `input.composition()` | `str` — the text the input method is composing (shown underlined at the caret, not yet committed; `""` when none). Committed text arrives through `input.text()`. |
@@ -414,9 +414,13 @@ vehicle). An action without `context` is always enabled. Actions of a
 disabled context read as up. When several enabled contexts use the same
 physical input, the highest priority context takes it (with
 `consume: false` it shares it instead), so the menu's `confirm` on South
-does not also jump. Enabling, disabling or re-prioritising a context
-re-baselines every action: an input held across the switch does not fire a
-press. Contexts are switched from scripts:
+does not also jump. When enabling, disabling or re-prioritising a context
+(or rebinding) changes which inputs an action may use, that action is
+re-baselined: a control already held before the change does not fire a
+press (closing the menu with the Escape that also pauses does not pause
+again), and a release the change causes is not a `Tap`. Controls pressed
+after the change work normally, and actions the change does not touch keep
+their edges. Contexts are switched from scripts:
 
 | Function | Returns |
 |----------|---------|
@@ -434,9 +438,10 @@ press. Contexts are switched from scripts:
 | `input.action_triggered(name: str)` | `bool` — the action's interaction fired (see above). |
 | `input.action_hold_time(name: str)` | `float` — seconds the action has been down (0 while up); for charge meters. |
 | `input.contexts()` | `[str]` — declared context names. |
+| `input.action_context(name: str)` | `str` — the action's context (`""` for an always-enabled action). |
 | `input.set_context_enabled(name: str, on: bool)` / `input.context_enabled(name: str)` | Enable or disable a context / `bool`. |
 | `input.set_context_priority(name: str, priority: int)` / `input.context_priority(name: str)` | Change a context's priority (-1000..1000) / `int`. |
-| `input.binding_conflicts(binding: str)` | `[str]` — actions that already use any physical input of `binding` (keys inside composites and chords count), to warn or swap in a rebinding screen. |
+| `input.binding_conflicts(binding: str)` | `[str]` — actions that already use any physical input of `binding` (keys inside composites and chords count), to warn or swap in a rebinding screen. Every context is searched, including ones that can never be enabled together with the rebound action (a menu's `confirm` on South is listed for gameplay `jump`); compare `input.action_context` to keep only the conflicts that matter. |
 | `input.pressed_binding_except(exclude: [str])` | `str` — like `pressed_binding`, ignoring the listed bindings (at most 64), e.g. `["key:Escape"]` when Escape cancels the capture. |
 | `input.export_bindings()` | `str` — the player's rebinding (only the actions that differ from `input.ron`) as a compact document; `"{}"` without changes. |
 | `input.import_bindings(doc: str)` | `bool` — restore an exported document. Actions that no longer exist or bindings that no longer fit are skipped with a warning (old preferences never break a new version); a malformed document logs an error, returns `false` and changes nothing. |
@@ -465,6 +470,8 @@ fn on_update(dt: float) {
     if pressed == "" { return }
     let taken = input.binding_conflicts(pressed)
     for i in 0..taken.len() {
+        // The menu may keep using the same button.
+        if input.action_context(taken[i]) != input.action_context("jump") { continue }
         let list = input.action_bindings(taken[i])
         for j in 0..list.len() {
             if list[list.len() - 1 - j] == pressed { input.remove_binding(taken[i], list.len() - 1 - j) }
@@ -1166,7 +1173,9 @@ the game exits). Exported games store both in the per-user data directory
 the manifest so renaming the game later keeps players' saves); writes are
 atomic, so a crash mid-save keeps the previous save, and every commit keeps
 the slot's previous version as a backup that `save.load` falls back to
-(with a logged warning) if the slot is ever found damaged. In the editor,
+(with a logged warning) if the slot is ever found damaged; the next commit
+then keeps that intact backup instead of the damaged file. Damaged
+preferences fall back to their backup the same way. In the editor,
 play mode uses an in-memory store unless configured otherwise (see
 `save.mode` in [rpc.md](rpc.md)).
 
@@ -1179,14 +1188,14 @@ Both modules have the same typed key/value functions for `int`, `float`,
 | `save.get_int(key: str, default: int) -> int` (`get_float`, ...) | The value, or `default` if the key is missing or holds another type (a save from an older version of the game; logged once per key). |
 | `save.has(key: str) -> bool` / `save.type_of(key: str) -> str` | Presence / stored type name (`""` if missing). |
 | `save.remove(key: str) -> bool` / `save.keys() -> [str]` / `save.clear()` | |
-| `save.commit(slot: str) -> bool` | Write the working save to a slot (waits for the disk). |
-| `save.commit_async(slot: str) -> bool` | Snapshot the working save and write it on a background thread; returns at once (`false` only for errors found before writing). Writes happen in order; every other slot call waits for queued writes first, and the game waits for them when it exits. |
-| `save.is_saving() -> bool` / `save.last_error() -> str` | A background write is still running (show a "saving" icon) / the last failed background write (`""` once a later one succeeded). |
+| `save.commit(slot: str) -> bool` | Write the working save to a slot (waits for the disk). Sets or clears `save.last_error()`. |
+| `save.commit_async(slot: str) -> bool` | Snapshot the working save and write it on a background thread; returns at once (`false` only for errors found before writing). Writes happen in order; loads, deletes and synchronous commits wait for queued writes first, and the game waits for them when it exits. |
+| `save.is_saving() -> bool` / `save.last_error() -> str` | A background write has not been reported yet (show a "saving" icon; it stays `true` until the frame after the write finished, so once it is `false`, `last_error` already tells the outcome) / the last failed commit (`""` once a later one succeeded). |
 | `save.set_meta(key: str, value: str)` / `save.get_meta(key: str, default: str) -> str` / `save.remove_meta(key: str) -> bool` | Metadata stored with the slot for load screens (display name, level, play time): at most 32 entries, keys up to 64 and values up to 1024 bytes. |
-| `save.slot_meta(slot: str, key: str, default: str) -> str` / `save.slot_time(slot: str) -> int` / `save.slot_size(slot: str) -> int` / `save.slot_version(slot: str) -> int` | A slot's metadata, commit time (Unix seconds; 0 if missing), file size in bytes and schema version (-1 if missing) without loading it. Summaries are cached until the slot changes or `save.list()` runs. |
+| `save.slot_meta(slot: str, key: str, default: str) -> str` / `save.slot_time(slot: str) -> int` / `save.slot_size(slot: str) -> int` / `save.slot_version(slot: str) -> int` | A slot's metadata, commit time (Unix seconds; 0 if missing), file size in bytes and schema version (-1 if missing) without loading it, and without waiting for background writes (a slot being written reports the snapshot being written). Summaries are cached until the slot's file changes, so a load screen may call these and `save.list()` every frame. |
 | `save.schema_version() -> int` / `save.set_schema_version(version: int)` (also `prefs.*`) | The game's data-format version stored with the document (0 by default; not negative). |
 | `save.load(slot: str) -> bool` | Replace the working save with a slot; `false` if it does not exist or is damaged. |
-| `save.exists(slot: str) -> bool` / `save.delete(slot: str) -> bool` / `save.list() -> [str]` | Slot management. |
+| `save.exists(slot: str) -> bool` / `save.delete(slot: str) -> bool` / `save.list() -> [str]` | Slot management. A slot whose first background commit is still queued exists (and is listed); if that write fails, it stops existing. |
 | `prefs.set_*` / `prefs.get_*` / `prefs.has` / `prefs.type_of` / `prefs.remove` / `prefs.keys` / `prefs.clear` | Same as above, on the preferences. |
 | `prefs.save() -> bool` / `prefs.reload() -> bool` | Write the preferences / discard unsaved changes. |
 
@@ -1250,7 +1259,7 @@ call (see below).
 | `display.refresh_rates()` | `[int]` | Refresh rates of the current monitor in Hz, highest first (empty without a window). |
 | `display.max_fps()` / `display.set_max_fps(fps: int)` | `int` | Frame cap while the window is focused: 0 (default, no cap; vsync may still limit) or 10-1000. |
 | `display.background_fps()` / `display.set_background_fps(fps: int)` | `int` | Frame cap while the window is unfocused (default 30; 0 = same as focused). While minimized or hidden the player always runs at 10 fps instead of spinning. |
-| `prefs.save_settings()` | `bool` | Store the display mode, window size (not a borderless window's monitor size), vsync, frame caps, every audio bus's volume and the player's input rebinding in the preferences and write them. |
+| `prefs.save_settings()` | `bool` | Store the display mode, window size (not a borderless window's monitor size), vsync, frame caps, every audio bus's volume and the player's input rebinding in the preferences and write them. All or nothing: if one value cannot be stored (a rebinding document over 64 KiB), nothing is stored and it returns `false`. |
 | `prefs.apply_settings()` | `int` | Re-apply stored settings (call it in `on_start`); returns how many were applied. Values from a hand-edited or outdated preference file that do not fit are skipped with a warning. |
 | `prefs.forget_settings()` | `int` | Remove the stored settings (keys under `settings.` in the preferences); returns how many. |
 

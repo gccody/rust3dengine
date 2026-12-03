@@ -336,6 +336,11 @@ fn register_slots(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |s: &mut GameState, a: &[Value]| {
             let slot = slot(a)?.to_string();
             let result = s.saves.commit(&slot).map(|()| true);
+            // `save.last_error` covers synchronous commits too.
+            match &result {
+                Ok(_) => s.save_error.clear(),
+                Err(e) => s.save_error = format!("{slot}: {e}"),
+            }
             Ok(reported(s, &format!("save.commit(\"{slot}\")"), result))
         }
     ));

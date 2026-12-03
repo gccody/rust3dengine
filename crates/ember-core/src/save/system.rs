@@ -6,14 +6,22 @@
 //! takes longer than a frame. [`SaveSystem::commit_async`] therefore
 //! encodes a snapshot on the calling thread (so later edits of the working
 //! document do not leak into it) and hands the bytes to one background
-//! writer thread, which writes jobs in submission order. Every other slot
-//! operation first waits for queued writes of the same system, so reads,
-//! deletes and synchronous commits always observe the order the game asked
-//! for, and dropping the system waits for queued writes to finish.
+//! writer thread, which writes jobs in submission order. Loads, deletes and
+//! synchronous commits first wait for queued writes of the same system, so
+//! they always observe the order the game asked for, and dropping the
+//! system waits for queued writes to finish. Summaries for load screens
+//! ([`SaveSystem::slot_info`]) never wait: a slot with a queued commit is
+//! summarized from the snapshot being written, other slots from disk,
+//! cached until the file changes. A background commit counts as pending
+//! ([`SaveSystem::pending_commits`]) until its result has been taken, so a
+//! game never sees "not saving any more" before it can see the outcome.
 //!
-//! When a slot turns out to be damaged on load, the backup the backend kept
-//! of its previous version (see [`super::SaveBackend::read_backup`]) is
-//! loaded instead and a warning is queued ([`SaveSystem::take_warnings`]).
+//! When a slot (or the preferences) turns out to be damaged on load, the
+//! backup the backend kept of its previous version (see
+//! [`super::SaveBackend::read_backup`]) is loaded instead and a warning is
+//! queued ([`SaveSystem::take_warnings`]). The next write of that slot then
+//! leaves the backup alone, so the damaged version never replaces the
+//! intact one.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc;
@@ -21,7 +29,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use super::{
-    MemorySaveBackend, PREFS_SLOT, SaveBackend, SaveData, SaveError, StoreKind, canonical_slot_name,
+    MemorySaveBackend, PREFS_SLOT, SaveBackend, SaveData, SaveError, SlotVersion, StoreKind,
+    canonical_slot_name,
 };
 
 /// What a load screen shows about a slot without loading it.
@@ -45,6 +54,8 @@ enum Job {
         store: StoreKind,
         slot: String,
         bytes: Vec<u8>,
+        /// Leave the backup alone (the current version is damaged).
+        keep_backup: bool,
     },
     Flush(mpsc::Sender<()>),
 }
@@ -81,8 +92,17 @@ impl AsyncWriter {
             .spawn(move || {
                 for job in rx {
                     match job {
-                        Job::Write { store, slot, bytes } => {
-                            let result = backend.write(store, &slot, &bytes);
+                        Job::Write {
+                            store,
+                            slot,
+                            bytes,
+                            keep_backup,
+                        } => {
+                            let result = if keep_backup {
+                                backend.write_keeping_backup(store, &slot, &bytes)
+                            } else {
+                                backend.write(store, &slot, &bytes)
+                            };
                             let mut s = lock(&worker_shared);
                             if let Some(n) = s.in_flight.get_mut(&slot) {
                                 *n -= 1;
@@ -105,7 +125,13 @@ impl AsyncWriter {
         })
     }
 
-    fn submit(&self, store: StoreKind, slot: String, bytes: Vec<u8>) -> Result<(), SaveError> {
+    fn submit(
+        &self,
+        store: StoreKind,
+        slot: String,
+        bytes: Vec<u8>,
+        keep_backup: bool,
+    ) -> Result<(), SaveError> {
         let Some(jobs) = &self.jobs else {
             return Err(SaveError::Io("the save writer has stopped".into()));
         };
@@ -117,6 +143,7 @@ impl AsyncWriter {
             store,
             slot: slot.clone(),
             bytes,
+            keep_backup,
         })
         .map_err(|_| {
             let mut s = lock(&self.shared);
@@ -161,7 +188,13 @@ pub struct SaveSystem {
     pub prefs: SaveData,
     prefs_dirty: bool,
     writer: Option<AsyncWriter>,
-    info_cache: BTreeMap<String, SlotInfo>,
+    /// Summaries read from disk, with the version they were read from.
+    info_cache: BTreeMap<String, (SlotVersion, SlotInfo)>,
+    /// Summaries of the latest commit per slot (used while it is queued).
+    committed_info: BTreeMap<String, SlotInfo>,
+    /// Slots loaded from their backup because the current version is
+    /// damaged: their next write keeps the backup.
+    damaged: BTreeSet<(StoreKind, String)>,
     warnings: Vec<String>,
     warned: BTreeSet<(StoreKind, String)>,
 }
@@ -195,6 +228,8 @@ impl SaveSystem {
             prefs_dirty: false,
             writer: None,
             info_cache: BTreeMap::new(),
+            committed_info: BTreeMap::new(),
+            damaged: BTreeSet::new(),
             warnings: Vec::new(),
             warned: BTreeSet::new(),
         };
@@ -214,20 +249,38 @@ impl SaveSystem {
         }
     }
 
-    /// Encodes the working document for `slot`, stamping the commit time.
+    /// Encodes the working document for `slot`, stamping the commit time,
+    /// and remembers its summary.
     fn encode_for(&mut self, slot: &str) -> Result<(String, Vec<u8>), SaveError> {
         let slot = canonical_slot_name(slot)?;
         self.data.set_saved_at(super::unix_now());
         let bytes = self.data.encode()?;
         self.info_cache.remove(&slot);
+        let info = summary(&slot, &self.data, bytes.len());
+        self.committed_info.insert(slot.clone(), info);
         Ok((slot, bytes))
+    }
+
+    /// Does the next write of `slot` have to keep its backup? (Clears the
+    /// mark: one write replaces the damaged version.)
+    fn take_damaged(&mut self, store: StoreKind, slot: &str) -> bool {
+        self.damaged.remove(&(store, slot.to_string()))
+    }
+
+    /// Writes synchronously, keeping the backup of a damaged slot.
+    fn write_now(&mut self, store: StoreKind, slot: &str, bytes: &[u8]) -> Result<(), SaveError> {
+        if self.take_damaged(store, slot) {
+            self.backend.write_keeping_backup(store, slot, bytes)
+        } else {
+            self.backend.write(store, slot, bytes)
+        }
     }
 
     /// Writes the working save document to `slot` and waits for the disk.
     pub fn commit(&mut self, slot: &str) -> Result<(), SaveError> {
         let (slot, bytes) = self.encode_for(slot)?;
         self.flush_commits();
-        self.backend.write(StoreKind::Saves, &slot, &bytes)
+        self.write_now(StoreKind::Saves, &slot, &bytes)
     }
 
     /// Queues a write of the working save document to `slot` and returns
@@ -244,21 +297,31 @@ impl SaveSystem {
                     self.warnings.push(format!(
                         "cannot start the background save writer ({e}); saving synchronously"
                     ));
-                    return self.backend.write(StoreKind::Saves, &slot, &bytes);
+                    return self.write_now(StoreKind::Saves, &slot, &bytes);
                 }
             }
         }
+        let keep_backup = self.take_damaged(StoreKind::Saves, &slot);
         match &self.writer {
-            Some(w) => w.submit(StoreKind::Saves, slot, bytes),
+            Some(w) => w.submit(StoreKind::Saves, slot, bytes, keep_backup),
             None => Ok(()),
         }
     }
 
-    /// Background commits not finished yet.
+    /// Background commits whose outcome has not been taken yet with
+    /// [`SaveSystem::take_commit_results`] (queued, running or finished).
     pub fn pending_commits(&self) -> usize {
+        self.writer.as_ref().map_or(0, |w| {
+            let s = lock(&w.shared);
+            s.in_flight.values().sum::<usize>() + s.finished.len()
+        })
+    }
+
+    /// Is a background commit of `slot` queued or running?
+    fn commit_queued(&self, slot: &str) -> bool {
         self.writer
             .as_ref()
-            .map_or(0, |w| lock(&w.shared).in_flight.values().sum())
+            .is_some_and(|w| lock(&w.shared).in_flight.contains_key(slot))
     }
 
     /// Outcomes of finished background commits since the last call, in
@@ -282,12 +345,15 @@ impl SaveSystem {
         self.warned.insert((store, key.to_string()))
     }
 
-    /// Reads and decodes a slot, falling back to its backup when it is
-    /// damaged. `None` if it does not exist.
-    fn read_slot(&mut self, slot: &str) -> Result<Option<(SaveData, usize)>, SaveError> {
-        let slot = canonical_slot_name(slot)?;
-        self.flush_commits();
-        let primary = match self.backend.read(StoreKind::Saves, &slot)? {
+    /// Reads and decodes a stored document, falling back to its backup
+    /// when it is damaged (and marking it so its next write keeps the
+    /// backup). `None` if it does not exist.
+    fn read_document(
+        &mut self,
+        store: StoreKind,
+        slot: &str,
+    ) -> Result<Option<(SaveData, usize)>, SaveError> {
+        let primary = match self.backend.read(store, slot)? {
             None => return Ok(None),
             Some(bytes) => SaveData::decode(&bytes).map(|d| (d, bytes.len())),
         };
@@ -296,15 +362,20 @@ impl SaveSystem {
             Err(e @ (SaveError::Corrupt(_) | SaveError::TooLarge)) => {
                 let backup = self
                     .backend
-                    .read_backup(StoreKind::Saves, &slot)
+                    .read_backup(store, slot)
                     .ok()
                     .flatten()
                     .and_then(|b| SaveData::decode(&b).ok().map(|d| (d, b.len())));
                 match backup {
                     Some(found) => {
+                        let what = match store {
+                            StoreKind::Saves => format!("save slot `{slot}`"),
+                            StoreKind::Prefs => "the preferences file".to_string(),
+                        };
                         self.warnings.push(format!(
-                            "save slot `{slot}` is damaged ({e}); loaded the previous version from its backup"
+                            "{what} is damaged ({e}); loaded the previous version from its backup"
                         ));
+                        self.damaged.insert((store, slot.to_string()));
                         Ok(Some(found))
                     }
                     None => Err(e),
@@ -312,6 +383,14 @@ impl SaveSystem {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Reads a save slot after the queued commits (see
+    /// [`SaveSystem::read_document`]).
+    fn read_slot(&mut self, slot: &str) -> Result<Option<(SaveData, usize)>, SaveError> {
+        let slot = canonical_slot_name(slot)?;
+        self.flush_commits();
+        self.read_document(StoreKind::Saves, &slot)
     }
 
     /// Replaces the working document with `slot`. Returns `Ok(false)` if the
@@ -329,32 +408,43 @@ impl SaveSystem {
     }
 
     /// A summary of `slot` (commit time, size, schema version, metadata)
-    /// without touching the working document. Summaries are cached until
-    /// the slot is committed or deleted through this system, or
-    /// [`SaveSystem::list`] is called.
+    /// without touching the working document and without waiting for
+    /// queued commits: a slot being written is summarized from the queued
+    /// snapshot. Summaries read from disk are cached until the stored file
+    /// changes (by this system or another process).
     pub fn slot_info(&mut self, slot: &str) -> Result<Option<SlotInfo>, SaveError> {
         let slot = canonical_slot_name(slot)?;
-        if let Some(info) = self.info_cache.get(&slot) {
+        if self.commit_queued(&slot)
+            && let Some(info) = self.committed_info.get(&slot)
+        {
             return Ok(Some(info.clone()));
         }
-        let Some((data, size)) = self.read_slot(&slot)? else {
+        let version = self.backend.version(StoreKind::Saves, &slot)?;
+        if let (Some(v), Some((cached, info))) = (version, self.info_cache.get(&slot))
+            && v == *cached
+        {
+            return Ok(Some(info.clone()));
+        }
+        let Some((data, size)) = self.read_document(StoreKind::Saves, &slot)? else {
+            self.info_cache.remove(&slot);
             return Ok(None);
         };
-        let info = SlotInfo {
-            slot: slot.clone(),
-            saved_at: data.saved_at(),
-            size,
-            schema_version: data.schema_version(),
-            meta: data
-                .meta_entries()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect(),
-        };
-        self.info_cache.insert(slot, info.clone());
+        let info = summary(&slot, &data, size);
+        match version {
+            Some(v) => {
+                self.info_cache.insert(slot, (v, info.clone()));
+            }
+            None => {
+                self.info_cache.remove(&slot);
+            }
+        }
         Ok(Some(info))
     }
 
-    /// Does the slot exist (queued background commits included)?
+    /// Does the slot exist? A slot whose first background commit is still
+    /// queued counts as existing; if that commit fails, the slot stops
+    /// existing (and the failure is reported by
+    /// [`SaveSystem::take_commit_results`]).
     pub fn exists(&self, slot: &str) -> Result<bool, SaveError> {
         let slot = canonical_slot_name(slot)?;
         Ok(self.list_uncached()?.contains(&slot))
@@ -365,6 +455,8 @@ impl SaveSystem {
         let slot = canonical_slot_name(slot)?;
         self.flush_commits();
         self.info_cache.remove(&slot);
+        self.committed_info.remove(&slot);
+        self.damaged.remove(&(StoreKind::Saves, slot.clone()));
         self.backend.delete(StoreKind::Saves, &slot)
     }
 
@@ -379,11 +471,14 @@ impl SaveSystem {
     }
 
     /// Existing slot names (lowercase, sorted), including slots whose first
-    /// background commit is still queued. Clears the summary cache, so a
-    /// load screen that lists slots when it opens sees fresh summaries.
+    /// background commit is still queued. Cheap enough to call every frame:
+    /// summaries stay cached until their files change.
     pub fn list(&mut self) -> Result<Vec<String>, SaveError> {
-        self.info_cache.clear();
-        self.list_uncached()
+        let slots = self.list_uncached()?;
+        // Forget summaries of slots that disappeared.
+        self.info_cache
+            .retain(|k, _| slots.binary_search(k).is_ok());
+        Ok(slots)
     }
 
     /// Sets a preference (persisted by [`SaveSystem::save_prefs`]).
@@ -414,7 +509,7 @@ impl SaveSystem {
     /// Writes the preferences.
     pub fn save_prefs(&mut self) -> Result<(), SaveError> {
         let bytes = self.prefs.encode()?;
-        self.backend.write(StoreKind::Prefs, PREFS_SLOT, &bytes)?;
+        self.write_now(StoreKind::Prefs, PREFS_SLOT, &bytes)?;
         self.prefs_dirty = false;
         Ok(())
     }
@@ -428,14 +523,14 @@ impl SaveSystem {
         }
     }
 
-    /// Re-reads the preferences, discarding unsaved changes. On error the
-    /// preferences are reset to empty defaults.
+    /// Re-reads the preferences, discarding unsaved changes. A damaged file
+    /// falls back to its backup (with a warning); if that fails too the
+    /// preferences are reset to empty defaults and the error is returned.
     pub fn reload_prefs(&mut self) -> Result<(), SaveError> {
         self.prefs_dirty = false;
         let result = self
-            .backend
-            .read(StoreKind::Prefs, PREFS_SLOT)
-            .and_then(|bytes| bytes.map(|b| SaveData::decode(&b)).transpose());
+            .read_document(StoreKind::Prefs, PREFS_SLOT)
+            .map(|found| found.map(|(prefs, _)| prefs));
         match result {
             Ok(Some(prefs)) => {
                 self.prefs = prefs;
@@ -453,10 +548,26 @@ impl SaveSystem {
     }
 }
 
+/// The summary of a decoded save.
+fn summary(slot: &str, data: &SaveData, size: usize) -> SlotInfo {
+    SlotInfo {
+        slot: slot.to_string(),
+        saved_at: data.saved_at(),
+        size,
+        schema_version: data.schema_version(),
+        meta: data
+            .meta_entries()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{FsSaveBackend, SaveValue};
     use super::*;
+    use std::sync::Condvar;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn system(dir: &std::path::Path) -> SaveSystem {
         SaveSystem::new(Arc::new(FsSaveBackend::new(dir))).0
@@ -474,8 +585,10 @@ mod tests {
         s.data.set("i", SaveValue::Int(-1)).unwrap();
         assert!(s.exists("slot").unwrap(), "queued slots are listed");
         s.flush_commits();
-        assert_eq!(s.pending_commits(), 0);
+        // Written, but pending until the outcome has been taken.
+        assert_eq!(s.pending_commits(), 20);
         let results = s.take_commit_results();
+        assert_eq!(s.pending_commits(), 0);
         assert_eq!(results.len(), 20);
         assert!(results.iter().all(|(slot, r)| slot == "slot" && r.is_ok()));
         assert!(s.take_commit_results().is_empty());
@@ -535,6 +648,29 @@ mod tests {
         s.data.set("keep", SaveValue::Bool(true)).unwrap();
         assert!(matches!(s.load("slot"), Err(SaveError::Corrupt(_))));
         assert_eq!(s.data.get("keep"), Some(&SaveValue::Bool(true)));
+        // Damaged again with an intact backup, then saved.
+        s.commit("slot").unwrap();
+        s.data.set("level", SaveValue::Int(1)).unwrap();
+        s.commit("slot").unwrap();
+        std::fs::write(&path, b"junk").unwrap();
+        assert!(s.load("slot").unwrap());
+        assert_eq!(s.data.get("level"), Some(&SaveValue::Int(1)));
+        // Saving again replaces the damaged version but keeps the intact
+        // backup (the damaged file must not become the backup).
+        s.data.set("level", SaveValue::Int(3)).unwrap();
+        s.commit("slot").unwrap();
+        let backup = std::fs::read(dir.path().join("saves/slot.sav.bak")).unwrap();
+        assert_eq!(
+            SaveData::decode(&backup).unwrap().get("level"),
+            Some(&SaveValue::Int(1))
+        );
+        // Later writes rotate the backup as usual.
+        s.commit("slot").unwrap();
+        let backup = std::fs::read(dir.path().join("saves/slot.sav.bak")).unwrap();
+        assert_eq!(
+            SaveData::decode(&backup).unwrap().get("level"),
+            Some(&SaveValue::Int(3))
+        );
     }
 
     #[test]
@@ -572,5 +708,146 @@ mod tests {
         );
         assert!(s.delete("a").unwrap());
         assert_eq!(s.slot_info("a").unwrap(), None);
+    }
+
+    /// A backend that counts reads and can hold writes back.
+    #[derive(Debug, Default)]
+    struct Probe {
+        inner: MemorySaveBackend,
+        reads: AtomicUsize,
+        writes_done: AtomicUsize,
+        /// Writes wait while this is `true` (at most 5 s, so a regression
+        /// fails instead of hanging).
+        held: Mutex<bool>,
+        released: Condvar,
+    }
+
+    impl Probe {
+        fn hold(&self, on: bool) {
+            *self.held.lock().unwrap() = on;
+            self.released.notify_all();
+        }
+    }
+
+    impl SaveBackend for Probe {
+        fn read(&self, store: StoreKind, slot: &str) -> Result<Option<Vec<u8>>, SaveError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.read(store, slot)
+        }
+        fn write(&self, store: StoreKind, slot: &str, bytes: &[u8]) -> Result<(), SaveError> {
+            let mut held = self.held.lock().unwrap();
+            while *held {
+                let (guard, wait) = self
+                    .released
+                    .wait_timeout(held, std::time::Duration::from_secs(5))
+                    .unwrap();
+                held = guard;
+                if wait.timed_out() {
+                    break;
+                }
+            }
+            drop(held);
+            let result = self.inner.write(store, slot, bytes);
+            self.writes_done.fetch_add(1, Ordering::SeqCst);
+            result
+        }
+        fn delete(&self, store: StoreKind, slot: &str) -> Result<bool, SaveError> {
+            self.inner.delete(store, slot)
+        }
+        fn list(&self, store: StoreKind) -> Result<Vec<String>, SaveError> {
+            self.inner.list(store)
+        }
+        fn location(&self) -> String {
+            "probe".into()
+        }
+        fn version(&self, store: StoreKind, slot: &str) -> Result<Option<SlotVersion>, SaveError> {
+            self.inner.version(store, slot)
+        }
+    }
+
+    #[test]
+    fn summaries_never_wait_for_commits_and_stay_cached() {
+        let probe = Arc::new(Probe::default());
+        let (mut s, _) = SaveSystem::new(probe.clone());
+        s.data.set_meta("name", "Forest").unwrap();
+        s.commit("a").unwrap();
+        // A slow background commit is running: the load screen still gets
+        // the summary at once, from the snapshot being written.
+        probe.hold(true);
+        s.data.set_meta("name", "Cave").unwrap();
+        s.commit_async("a").unwrap();
+        let info = s.slot_info("a").unwrap().unwrap();
+        assert_eq!(
+            probe.writes_done.load(Ordering::SeqCst),
+            1,
+            "slot_info waited for the commit"
+        );
+        assert_eq!(info.meta.get("name").map(String::as_str), Some("Cave"));
+        assert!(s.pending_commits() > 0);
+        probe.hold(false);
+        s.flush_commits();
+        assert!(s.take_commit_results().iter().all(|(_, r)| r.is_ok()));
+        // A menu calling list() and slot_info() every frame decodes the
+        // slot once.
+        let before = probe.reads.load(Ordering::SeqCst);
+        for _ in 0..10 {
+            assert_eq!(s.list().unwrap(), vec!["a"]);
+            assert_eq!(
+                s.slot_info("a")
+                    .unwrap()
+                    .unwrap()
+                    .meta
+                    .get("name")
+                    .map(String::as_str),
+                Some("Cave")
+            );
+        }
+        assert_eq!(probe.reads.load(Ordering::SeqCst) - before, 1);
+        // Another process rewriting the slot invalidates the summary.
+        let mut other = SaveData::new();
+        other.set_meta("name", "Peak").unwrap();
+        probe
+            .inner
+            .write(StoreKind::Saves, "a", &other.encode().unwrap())
+            .unwrap();
+        assert_eq!(
+            s.slot_info("a")
+                .unwrap()
+                .unwrap()
+                .meta
+                .get("name")
+                .map(String::as_str),
+            Some("Peak")
+        );
+    }
+
+    #[test]
+    fn damaged_prefs_load_their_backup_and_keep_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = system(dir.path());
+        s.set_pref("volume", SaveValue::Float(0.5)).unwrap();
+        s.save_prefs().unwrap();
+        s.set_pref("volume", SaveValue::Float(0.7)).unwrap();
+        s.save_prefs().unwrap();
+        let path = dir.path().join("prefs/prefs.sav");
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 3;
+        bytes[last] ^= 0x20;
+        std::fs::write(&path, &bytes).unwrap();
+        // Restarting the game: the previous preferences, not the defaults.
+        let (mut s, err) = SaveSystem::new(Arc::new(FsSaveBackend::new(dir.path())));
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!(s.prefs.get("volume"), Some(&SaveValue::Float(0.5)));
+        assert!(s.take_warnings()[0].contains("preferences"));
+        // Saving does not turn the damaged file into the backup.
+        s.set_pref("volume", SaveValue::Float(0.9)).unwrap();
+        s.save_prefs().unwrap();
+        let backup = std::fs::read(dir.path().join("prefs/prefs.sav.bak")).unwrap();
+        assert_eq!(
+            SaveData::decode(&backup).unwrap().get("volume"),
+            Some(&SaveValue::Float(0.5))
+        );
+        s.reload_prefs().unwrap();
+        assert_eq!(s.prefs.get("volume"), Some(&SaveValue::Float(0.9)));
     }
 }

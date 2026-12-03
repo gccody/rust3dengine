@@ -8,6 +8,14 @@
 //! `display.set_background_fps`) and the window's situation, and the host
 //! sleeps until the next deadline (winit's `ControlFlow::WaitUntil`) instead
 //! of polling. The policy is pure so it can be tested without a window.
+//!
+//! Whether the window is "presenting" is decided by [`PresentTracker`]: a
+//! single skipped acquire is normal (the swapchain is outdated after every
+//! resize and gets reconfigured, or one acquire times out) and must not
+//! drop the game to [`IDLE_FPS`] for a frame — that is a visible ~100 ms
+//! hitch after each resize. Only [`MISSES_BEFORE_IDLE`] misses in a row (or
+//! the window being minimized or occluded, which the host knows directly)
+//! slow it down.
 
 use std::time::{Duration, Instant};
 
@@ -31,6 +39,39 @@ pub fn validate_fps(fps: i64) -> Result<u32, String> {
         Err(format!(
             "frame rate must be 0 (unlimited) or {MIN_FPS}-{MAX_FPS}, got {fps}"
         ))
+    }
+}
+
+/// Consecutive frames without a presented image after which the window
+/// counts as not presenting.
+pub const MISSES_BEFORE_IDLE: u32 = 3;
+
+/// Counts consecutive presentation misses (see the module docs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PresentTracker {
+    misses: u32,
+}
+
+impl PresentTracker {
+    /// Records one presentation attempt and returns whether the window
+    /// still counts as presenting.
+    pub fn record(&mut self, presented: bool) -> bool {
+        self.misses = if presented {
+            0
+        } else {
+            self.misses.saturating_add(1)
+        };
+        self.presenting()
+    }
+
+    /// Fewer than [`MISSES_BEFORE_IDLE`] misses in a row?
+    pub fn presenting(&self) -> bool {
+        self.misses < MISSES_BEFORE_IDLE
+    }
+
+    /// Forgets earlier misses (graphics were recreated).
+    pub fn reset(&mut self) {
+        self.misses = 0;
     }
 }
 
@@ -103,6 +144,28 @@ mod tests {
         focused: true,
         presenting: true,
     };
+
+    #[test]
+    fn one_skipped_acquire_does_not_idle() {
+        // A resize: the next acquire reports an outdated swapchain once.
+        let mut t = PresentTracker::default();
+        assert!(t.record(true));
+        assert!(t.record(false), "one skip keeps the frame rate");
+        assert!(t.record(true));
+        // Several misses in a row (an occluded window without an event):
+        // slow down until a frame is presented again.
+        for i in 1..MISSES_BEFORE_IDLE {
+            assert!(t.record(false), "miss {i}");
+        }
+        assert!(!t.record(false));
+        assert!(!t.presenting());
+        assert!(t.record(true));
+        for _ in 0..10 {
+            t.record(false);
+        }
+        t.reset();
+        assert!(t.presenting());
+    }
 
     #[test]
     fn caps_combine() {

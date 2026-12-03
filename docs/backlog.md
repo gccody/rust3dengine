@@ -68,6 +68,17 @@ Remaining after the r4-gameplay fixes:
   info in crash reports.
 * A real IME test (an input method under `vdesk`); the player's IME policy
   is unit-tested through `text_input::ImeApplier` only.
+* Re-baselining lifts every control that was held before the change, so a
+  bounce of such a control within the very frame of the change is not a
+  press (no release is reported either).
+* A rebinding document over 64 KiB (hundreds of actions with many bindings
+  each) cannot be stored by `prefs.save_settings` (it fails and stores
+  nothing); it would need splitting over several preference keys.
+* `save.exists()` is optimistic while a slot's first background commit is
+  queued (true until the failure is reported).
+* Plain `cargo build --release` binaries still embed build-machine paths
+  (crash reports scrub them at run time); `tools/build_dist.py` remaps them,
+  stable cargo has no per-profile path trimming.
 
 ## Engine (from merged branches' own notes)
 
