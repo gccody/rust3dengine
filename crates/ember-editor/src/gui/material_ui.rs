@@ -703,7 +703,7 @@ pub fn material_fields(u: &mut Ui, salt: u64, m: &mut Material, ctx: &mut FieldC
             "Lower the alpha of Base color to make the surface see-through.",
         );
     }
-     c |= super::inspector_render::stylized_ui(u, salt, &mut m.stylized);
+    c |= super::inspector_render::stylized_ui(u, salt, &mut m.stylized);
     c
 }
 
