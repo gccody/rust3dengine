@@ -1,4 +1,4 @@
-//! Grouping of identical log messages for the console's "collapse" mode.
+//! Grouping of repeated log messages for the console's "collapse" mode.
 //!
 //! A script error in a prefab used by 200 entities is one problem, but the
 //! runtime reports it once per entity (`entity #12: …`, `entity #13: …`),
@@ -8,6 +8,13 @@
 //! log, not only consecutive runs, and ordered by their *latest* entry, so
 //! an error that keeps repeating stays at the bottom where new output
 //! appears instead of hiding at its first occurrence.
+//!
+//! Warnings and errors are grouped by *kind*, not exact text: the numbers in
+//! them are masked (see [`ember_runtime::log::message_kind`]), keeping
+//! source locations. A loop failing with `index 178 out of bounds`, `index
+//! 179 …` is one line with a count at the failing script line, showing the
+//! latest values. Info messages (script `print`s) are grouped only when
+//! identical, because their values are what the user is reading.
 
 use ember_runtime::core::EntityId;
 use ember_runtime::{LogEntry, LogLevel};
@@ -25,8 +32,11 @@ pub struct LogGroup {
     pub level: LogLevel,
     /// Origin (script path or subsystem).
     pub source: String,
-    /// The message without its `entity #N:` prefix.
+    /// The latest message of the group without its `entity #N:` prefix.
     pub message: String,
+    /// Whether the group's messages differ (only their numbers can: a
+    /// warning or error repeated with other values).
+    pub varies: bool,
     /// Number of entries in the group.
     pub count: usize,
     /// Distinct entities that reported it, ascending (capped at
@@ -36,6 +46,9 @@ pub struct LogGroup {
     pub first_seq: u64,
     /// Sequence number of the latest entry.
     pub last_seq: u64,
+    /// The grouping key (the message kind), stable while the group grows.
+    #[serde(skip)]
+    pub key: String,
 }
 
 /// Splits `entity #12: message` into the entity and the message.
@@ -45,6 +58,17 @@ pub fn entity_prefix(message: &str) -> Option<(EntityId, &str)> {
     let id: u64 = rest[..digits].parse().ok()?;
     let text = rest[digits..].strip_prefix(": ")?;
     Some((EntityId(id), text))
+}
+
+/// The grouping key of an entry: [`normalized`], with numbers masked for
+/// warnings and errors.
+fn group_text(level: LogLevel, message: &str) -> (Option<EntityId>, String) {
+    let (id, text) = normalized(message);
+    if level == LogLevel::Info {
+        (id, text)
+    } else {
+        (id, ember_runtime::log::message_kind(&text))
+    }
 }
 
 /// The grouping key of a message: without the entity prefix, and with
@@ -77,13 +101,23 @@ pub fn group_entries<'a>(entries: impl IntoIterator<Item = &'a LogEntry>) -> Vec
     let mut index: std::collections::HashMap<(LogLevel, String, String), usize> =
         std::collections::HashMap::new();
     for e in entries {
-        let (entity, key_text) = normalized(&e.message);
+        let (entity, key_text) = group_text(e.level, &e.message);
         let key = (e.level, e.source.clone(), key_text);
+        let text = || {
+            entity_prefix(&e.message)
+                .map_or(e.message.as_str(), |(_, t)| t)
+                .to_string()
+        };
         match index.get(&key) {
             Some(&i) => {
                 let g = &mut groups[i];
                 g.count += 1;
                 g.last_seq = e.seq;
+                let latest = text();
+                if latest != g.message {
+                    g.varies = true;
+                    g.message = latest;
+                }
                 if let Some(id) = entity
                     && g.entities.len() < MAX_GROUP_ENTITIES
                     && let Err(pos) = g.entities.binary_search(&id)
@@ -92,18 +126,19 @@ pub fn group_entries<'a>(entries: impl IntoIterator<Item = &'a LogEntry>) -> Vec
                 }
             }
             None => {
-                let message = entity_prefix(&e.message)
-                    .map_or(e.message.as_str(), |(_, t)| t)
-                    .to_string();
+                let message = text();
+                let group_key = key.2.clone();
                 index.insert(key, groups.len());
                 groups.push(LogGroup {
                     level: e.level,
                     source: e.source.clone(),
                     message,
+                    varies: false,
                     count: 1,
                     entities: entity.into_iter().collect(),
                     first_seq: e.seq,
                     last_seq: e.seq,
+                    key: group_key,
                 });
             }
         }
@@ -216,6 +251,44 @@ mod tests {
             "index 3 out of range\n  at scripts/a.spk:4:9 (#12)"
         );
         assert_eq!((g[0].first_seq, g[0].last_seq), (1, 4));
+    }
+
+    #[test]
+    fn errors_with_other_values_group_by_location_and_kind() {
+        let msg = |i: u32, line: u32| {
+            format!(
+                "entity #{}: runtime error: index {i} out of bounds for array of length 2 \
+                 at scripts/p.spk:{line}:9",
+                i % 2 + 1
+            )
+        };
+        let mut e: Vec<LogEntry> = (0..50)
+            .map(|i| {
+                entry(
+                    u64::from(i) + 1,
+                    LogLevel::Error,
+                    "scripts/p.spk",
+                    &msg(i + 100, 11),
+                )
+            })
+            .collect();
+        // Another line is another problem.
+        e.push(entry(51, LogLevel::Error, "scripts/p.spk", &msg(7, 12)));
+        // Prints are grouped only when identical.
+        e.push(entry(52, LogLevel::Info, "scripts/p.spk", "score 1"));
+        e.push(entry(53, LogLevel::Info, "scripts/p.spk", "score 2"));
+        let g = group_entries(&e);
+        assert_eq!(g.len(), 4, "{g:#?}");
+        assert_eq!(g[0].count, 50);
+        assert!(g[0].varies);
+        assert_eq!(g[0].entities, vec![EntityId(1), EntityId(2)]);
+        assert!(g[0].message.contains("index 149"), "latest values shown");
+        assert_eq!(g[1].count, 1);
+        assert!(!g[1].varies);
+        assert_eq!(g[2].message, "score 1");
+        // The key does not change as the group grows.
+        let fewer = group_entries(&e[..10]);
+        assert_eq!(fewer[0].key, g[0].key);
     }
 
     #[test]

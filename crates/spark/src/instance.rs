@@ -5,7 +5,7 @@
 //! only in their global variables and `self` entity.
 
 use crate::bytecode::{ExportSlot, GlobalInit, Module};
-use crate::debug::{self, CallOutcome, Resume, StackFrame, Variable};
+use crate::debug::{CallOutcome, Resume, StackFrame, Variable};
 use crate::host::HookId;
 use crate::types::Type;
 use crate::value::{EnumValue, StructValue, Value};
@@ -641,15 +641,33 @@ impl<C> Instance<C> {
         out
     }
 
-    /// Evaluates a watch expression ([`debug::eval_watch`]) in frame
+    /// Evaluates a watch expression ([`crate::debug::eval_watch`]) in frame
     /// `frame` of this instance's paused call, or against the script's
     /// variables only when `frame` is `None` or nothing is paused. Names
-    /// resolve to the innermost local, then a global, then `self`.
+    /// resolve to the innermost local, then a global, then `self`. Host
+    /// properties are not read (see [`Instance::eval_watch_with`]).
     ///
     /// # Errors
     /// Returns a message when the expression is invalid or names something
     /// that does not exist.
     pub fn eval_watch(&self, vm: &Vm, frame: Option<usize>, expr: &str) -> Result<Value, String> {
+        self.eval_watch_with(vm, frame, expr, &mut |_, _| None)
+    }
+
+    /// [`Instance::eval_watch`] that also reads host properties
+    /// (`other.name`) through `property`, typically
+    /// [`HostRegistry::read_property`](crate::HostRegistry::read_property)
+    /// with the host context.
+    ///
+    /// # Errors
+    /// As [`Instance::eval_watch`], plus the errors of property getters.
+    pub fn eval_watch_with(
+        &self,
+        vm: &Vm,
+        frame: Option<usize>,
+        expr: &str,
+        property: &mut crate::watch::PropertyReader<'_>,
+    ) -> Result<Value, String> {
         let locals = frame
             .and_then(|f| self.paused_locals(vm, f))
             .unwrap_or_default();
@@ -662,7 +680,7 @@ impl<C> Instance<C> {
             }
             (name == "self").then_some(Value::Entity(self.self_entity))
         };
-        debug::eval_watch(expr, &lookup)
+        crate::watch::eval(expr, &lookup, property)
     }
 
     /// Current value of an exported variable (for fields of exported

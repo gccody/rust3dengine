@@ -206,6 +206,23 @@ fn asset_hash(assets: &dyn AssetSource, path: &str) -> u64 {
         .map_or(0, |text| spark::source_hash(&text))
 }
 
+/// Seconds between two reports of the same kind of runtime error (same
+/// location, other values) from one entity.
+pub const REPEAT_REPORT_INTERVAL: f64 = 2.0;
+
+/// The last runtime error an entity reported, for flood control.
+#[derive(Debug)]
+struct ErrorRun {
+    /// The full message last logged.
+    message: String,
+    /// Script, line and [`crate::log::message_kind`] of the message.
+    kind: String,
+    /// Errors of this kind not logged since the last report.
+    skipped: u64,
+    /// `unscaled_elapsed` of the last report.
+    reported_at: f64,
+}
+
 /// Compiler, VM and module cache for one running game.
 pub struct ScriptRuntime {
     registry: HostRegistry<GameState>,
@@ -219,7 +236,7 @@ pub struct ScriptRuntime {
     ui_hooks: [HookId; 7],
     vm: Vm,
     modules: HashMap<String, CompiledScript>,
-    last_errors: HashMap<EntityId, String>,
+    last_errors: HashMap<EntityId, ErrorRun>,
     stats: BTreeMap<String, ScriptStats>,
     /// The hook paused in the debugger, if any (see [`debug`]).
     paused: Option<debug::PausedCall>,
@@ -570,12 +587,49 @@ impl ScriptRuntime {
         err: &spark::RuntimeError,
     ) {
         let msg = err.to_string();
-        // Suppress identical consecutive errors from the same entity so a
-        // failing `on_update` does not flood the log every frame.
-        if self.last_errors.get(&id) == Some(&msg) {
+        let kind = format!(
+            "{}:{}:{}",
+            err.path,
+            err.span.map_or(0, |s| s.line),
+            crate::log::message_kind(&err.message)
+        );
+        let now = state.time.unscaled_elapsed;
+        if let Some(run) = self.last_errors.get_mut(&id)
+            && run.kind == kind
+        {
+            // A failing `on_update` must not flood the log every frame:
+            // the identical error is reported once, and the same error with
+            // other values (`index 178`, `index 179`, ...) at most every
+            // `REPEAT_REPORT_INTERVAL` seconds, with the number skipped.
+            let due = now - run.reported_at >= REPEAT_REPORT_INTERVAL || now < run.reported_at;
+            if run.message == msg || !due {
+                run.skipped += 1;
+                return;
+            }
+            let skipped = std::mem::take(&mut run.skipped);
+            run.message.clone_from(&msg);
+            run.reported_at = now;
+            let more = if skipped > 0 {
+                format!(" ({skipped} similar errors skipped)")
+            } else {
+                String::new()
+            };
+            let (first, rest) = msg.split_once('\n').unwrap_or((msg.as_str(), ""));
+            let sep = if rest.is_empty() { "" } else { "\n" };
+            state
+                .log
+                .error(path, format!("entity {id}: {first}{more}{sep}{rest}"));
             return;
         }
-        self.last_errors.insert(id, msg.clone());
+        self.last_errors.insert(
+            id,
+            ErrorRun {
+                message: msg.clone(),
+                kind,
+                skipped: 0,
+                reported_at: now,
+            },
+        );
         state.log.error(path, format!("entity {id}: {msg}"));
     }
 

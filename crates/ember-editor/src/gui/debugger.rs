@@ -488,7 +488,7 @@ fn watches(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         u.horizontal(|u| {
             let r = u.add(
                 egui::TextEdit::singleline(&mut ui.debug.new_watch)
-                    .hint_text("Add watch: score, items[i], player.hp …")
+                    .hint_text("Add watch: score, items[i].hp, other.name …")
                     .desired_width(u.available_width() - 34.0)
                     .char_limit(spark::debug::MAX_WATCH_LEN),
             );

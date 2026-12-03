@@ -49,7 +49,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "log.groups",
         params: "since?: int",
-        doc: "The log as the console's collapse mode shows it: identical messages (also from different entities) grouped. Returns {groups: [{level, source, message, count, entities, first_seq, last_seq}]}.",
+        doc: "The log as the console's collapse mode shows it: repeated messages (also from different entities; warnings/errors also with other numbers, `varies`) grouped. Returns {groups: [{level, source, message, varies, count, entities, first_seq, last_seq}]}.",
     },
     MethodDoc {
         name: "entity.group",

@@ -58,6 +58,8 @@ pub mod ui_tools;
 pub mod view_tools;
 pub mod viewport;
 pub mod widgets;
+#[cfg(test)]
+mod workflow_tests;
 pub mod world_panel;
 
 use std::path::{Path, PathBuf};

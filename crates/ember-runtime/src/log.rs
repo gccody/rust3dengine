@@ -30,6 +30,39 @@ pub struct LogEntry {
     pub message: String,
 }
 
+/// The *kind* of a message: every run of digits replaced by `#`, except
+/// digits right after a `:` (source locations such as `player.spk:12:5`
+/// keep their line and column). `index 178 out of bounds` and `index 179
+/// out of bounds` are the same kind, so a failing loop is one problem, not
+/// one log line per value.
+pub fn message_kind(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut prev: Option<char> = None;
+    let mut in_kept = false;
+    let mut in_masked = false;
+    for c in message.chars() {
+        if c.is_ascii_digit() {
+            if in_kept {
+                out.push(c);
+            } else if !in_masked {
+                if prev == Some(':') {
+                    in_kept = true;
+                    out.push(c);
+                } else {
+                    in_masked = true;
+                    out.push('#');
+                }
+            }
+        } else {
+            in_kept = false;
+            in_masked = false;
+            out.push(c);
+        }
+        prev = Some(c);
+    }
+    out
+}
+
 /// Ring buffer of the most recent log entries.
 #[derive(Clone, Debug)]
 pub struct EngineLog {
@@ -185,6 +218,22 @@ mod tests {
         log.clear();
         assert!(log.is_empty());
         assert_eq!(log.info("t", "x"), 11);
+    }
+
+    #[test]
+    fn message_kinds_mask_values_but_keep_locations() {
+        assert_eq!(
+            message_kind("index 178 out of bounds for array of length 2 at a.spk:11:20"),
+            "index # out of bounds for array of length # at a.spk:11:20"
+        );
+        assert_eq!(
+            message_kind("index 179 out of bounds for array of length 2 at a.spk:11:20"),
+            message_kind("index 178 out of bounds for array of length 2 at a.spk:11:20"),
+        );
+        assert_ne!(message_kind("a.spk:11"), message_kind("a.spk:12"));
+        assert_eq!(message_kind("x1.5y"), "x#.#y");
+        assert_eq!(message_kind("héllo 42"), "héllo #");
+        assert_eq!(message_kind(""), "");
     }
 
     #[test]

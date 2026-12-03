@@ -1,10 +1,16 @@
 //! The console panel: engine and game log with level filters, search,
 //! collapsing of repeated messages and clickable script locations.
 //!
-//! Collapse mode groups identical messages across the whole log, including
-//! the same script error reported by many entities (see
-//! [`crate::core::group_entries`]): one line with a count badge, expandable
-//! into the entities it came from.
+//! Collapse mode groups repeated messages across the whole log, including
+//! the same script error reported by many entities or with other values
+//! each frame (see [`crate::core::group_entries`]): one line with a count
+//! badge, expandable into the entities it came from.
+//!
+//! A line shows the first line of its message, cut to the panel width. The
+//! whole text is one hover away (the tooltip), in the details pane under the
+//! list (click a line; it is selectable and has Copy), or in every row at
+//! once with **Wrap**. Rows carry ids derived from their group, not their
+//! position, so a tooltip stays open while new output scrolls the list.
 
 use std::collections::BTreeSet;
 
@@ -18,12 +24,29 @@ use super::theme::PALETTE;
 use super::widgets;
 use crate::core::{EditorCore, LogGroup, group_entries};
 
-/// Key of a collapsed group (level, source, message).
+/// Key of a console line: (level, source, grouping key).
 pub type GroupKey = (LogLevel, String, String);
 
-/// The key of a group.
+/// The key of a group (stable while the group grows).
 pub fn group_key(g: &LogGroup) -> GroupKey {
-    (g.level, g.source.clone(), g.message.clone())
+    (g.level, g.source.clone(), g.key.clone())
+}
+
+/// The tooltip of a console line: the full message, and for a group how
+/// often it happened.
+pub fn hover_text(g: &LogGroup) -> String {
+    let mut out = g.message.clone();
+    if g.count > 1 {
+        out.push_str(&format!("\n\n{} times", g.count));
+        if g.varies {
+            out.push_str(" with different values (the latest are shown)");
+        }
+        match g.entities.len() {
+            0 | 1 => {}
+            n => out.push_str(&format!(", from {n} entities")),
+        }
+    }
+    out
 }
 
 /// One console row.
@@ -64,10 +87,12 @@ pub fn console_lines<'a>(
                 level: e.level,
                 source: e.source.clone(),
                 message: e.message.clone(),
+                varies: false,
                 count: 1,
                 entities: Vec::new(),
                 first_seq: e.seq,
                 last_seq: e.seq,
+                key: format!("#{}", e.seq),
             })
             .collect()
     }
@@ -230,6 +255,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         u.separator();
         u.checkbox(&mut ui.console.collapse, "Collapse")
             .on_hover_text("Show repeated messages once with a count");
+        u.checkbox(&mut ui.console.wrap, "Wrap")
+            .on_hover_text("Show every message in full, wrapped to the panel width");
         u.checkbox(&mut ui.prefs.clear_console_on_play, "Clear on play");
         u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
             u.set_max_width(260.0);
@@ -243,6 +270,14 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     if !ui.console.expanded.is_empty() {
         let keys: BTreeSet<GroupKey> = lines.iter().map(group_key).collect();
         ui.console.expanded.retain(|k| keys.contains(k));
+    }
+    let selected = ui
+        .console
+        .selected
+        .as_ref()
+        .and_then(|k| lines.iter().position(|g| group_key(g) == *k));
+    if selected.is_none() {
+        ui.console.selected = None;
     }
     let rows = rows(&lines, &ui.console.expanded);
     if lines.is_empty() {
@@ -263,11 +298,19 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let mut select: Option<EntityId> = None;
     let world = core.active_world();
     let row_h = 20.0;
+    let details_h = if selected.is_some() {
+        (u.available_height() * 0.45).clamp(56.0, 240.0)
+    } else {
+        0.0
+    };
     let scroll = egui::ScrollArea::vertical()
         .auto_shrink([false, false])
+        .max_height((u.available_height() - details_h).max(row_h))
         .stick_to_bottom(ui.console.follow)
         .id_salt("console_scroll");
-    let out = scroll.show_rows(u, row_h, rows.len(), |u, range| {
+    let wrap = ui.console.wrap;
+    let mut click: Option<GroupKey> = None;
+    let mut draw_rows = |u: &mut Ui, range: std::ops::Range<usize>| {
         for row in &rows[range] {
             let i = match *row {
                 Row::Line(i) => i,
@@ -287,113 +330,137 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             } else {
                 Vec::new()
             };
-            u.horizontal(|u| {
-                u.set_min_height(row_h);
-                if g.entities.len() > 1 {
-                    let open = ui.console.expanded.contains(&group_key(g));
-                    let caret = if open {
-                        icons::CARET_DOWN
-                    } else {
-                        icons::CARET_RIGHT
-                    };
-                    if u.add(egui::Button::new(caret).frame_when_inactive(false).small())
-                        .on_hover_text(if open {
-                            "Hide the entities"
+            let is_selected = selected == Some(i);
+            u.push_id(group_key(g), |u| {
+                u.horizontal(|u| {
+                    u.set_min_height(row_h);
+                    if is_selected {
+                        u.painter().rect_filled(
+                            u.max_rect().expand2(egui::vec2(4.0, 1.0)),
+                            2.0,
+                            PALETTE.accent_bg.gamma_multiply(0.6),
+                        );
+                    }
+                    if g.entities.len() > 1 {
+                        let open = ui.console.expanded.contains(&group_key(g));
+                        let caret = if open {
+                            icons::CARET_DOWN
                         } else {
-                            "Show the entities that reported this"
-                        })
-                        .clicked()
-                    {
-                        toggle = Some(group_key(g));
-                    }
-                }
-                u.label(RichText::new(level_icon(*level)).color(color));
-                if *count > 1 {
-                    widgets::chip(u, &count.to_string(), PALETTE.text_faint);
-                }
-                match g.entities.as_slice() {
-                    [] => {}
-                    [id] => {
-                        let name = entity_label(world, *id);
-                        if u.link(RichText::new(name).small())
-                            .on_hover_text("Select")
+                            icons::CARET_RIGHT
+                        };
+                        if u.add(egui::Button::new(caret).frame_when_inactive(false).small())
+                            .on_hover_text(if open {
+                                "Hide the entities"
+                            } else {
+                                "Show the entities that reported this"
+                            })
                             .clicked()
-                        {
-                            select = Some(*id);
-                        }
-                    }
-                    many => {
-                        let n = many.len();
-                        if u.add(
-                            egui::Button::new(
-                                RichText::new(format!("{n} entities"))
-                                    .small()
-                                    .color(PALETTE.accent),
-                            )
-                            .frame_when_inactive(false),
-                        )
-                        .clicked()
                         {
                             toggle = Some(group_key(g));
                         }
                     }
-                }
-                u.label(
-                    RichText::new(format!("[{source}]"))
-                        .color(PALETTE.text_faint)
-                        .monospace(),
-                );
-                if let Some(l) = &loc
-                    && u.link(RichText::new(link_text(l)).monospace())
-                        .on_hover_text(format!("Open {}:{}:{}", l.path, l.line, l.col))
-                        .clicked()
-                {
-                    open = Some(l.clone());
-                }
-                let text = RichText::new(first_line).color(color).monospace();
-                let resp = u.add(
-                    egui::Label::new(text)
-                        .truncate()
-                        .sense(egui::Sense::click()),
-                );
-                let mut resp = if multi {
-                    resp.on_hover_ui(|u| {
-                        u.label(RichText::new(message.as_str()).monospace());
-                    })
-                } else {
-                    resp.on_hover_text(message.as_str())
-                };
-                if let Some(l) = &loc {
-                    resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if resp.clicked() {
-                        open = Some(l.clone());
+                    u.label(RichText::new(level_icon(*level)).color(color));
+                    if *count > 1 {
+                        widgets::chip(u, &count.to_string(), PALETTE.text_faint);
                     }
-                }
-                resp.context_menu(|m| {
-                    if m.button(format!("{}  Copy message", icons::COPY)).clicked() {
-                        m.ctx().copy_text(message.clone());
-                        m.close();
+                    match g.entities.as_slice() {
+                        [] => {}
+                        [id] => {
+                            let name = entity_label(world, *id);
+                            if u.link(RichText::new(name).small())
+                                .on_hover_text("Select")
+                                .clicked()
+                            {
+                                select = Some(*id);
+                            }
+                        }
+                        many => {
+                            let n = many.len();
+                            if u.add(
+                                egui::Button::new(
+                                    RichText::new(format!("{n} entities"))
+                                        .small()
+                                        .color(PALETTE.accent),
+                                )
+                                .frame_when_inactive(false),
+                            )
+                            .clicked()
+                            {
+                                toggle = Some(group_key(g));
+                            }
+                        }
                     }
+                    u.label(
+                        RichText::new(format!("[{source}]"))
+                            .color(PALETTE.text_faint)
+                            .monospace(),
+                    );
                     if let Some(l) = &loc
-                        && m.button(format!("{}  Open {}:{}", icons::FILE_CODE, l.path, l.line))
+                        && u.link(RichText::new(link_text(l)).monospace())
+                            .on_hover_text(format!("Open {}:{}:{}", l.path, l.line, l.col))
                             .clicked()
                     {
                         open = Some(l.clone());
-                        m.close();
                     }
-                    // The rest of a stack trace.
-                    for l in all_locs.iter().filter(|l| Some(*l) != loc.as_ref()) {
-                        if m.button(format!("{}  Open {}:{}", icons::FILE_CODE, l.path, l.line))
-                            .clicked()
+                    let label = if wrap {
+                        egui::Label::new(RichText::new(message.as_str()).color(color).monospace())
+                            .wrap()
+                    } else {
+                        egui::Label::new(RichText::new(first_line).color(color).monospace())
+                            .truncate()
+                    };
+                    let mut resp = u.add(label.sense(egui::Sense::click())).on_hover_ui(|u| {
+                        u.set_max_width(640.0);
+                        u.label(RichText::new(hover_text(g)).monospace());
+                    });
+                    if loc.is_some() {
+                        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        // Selects the line for the details pane and opens the
+                        // script at the line it names.
+                        click = Some(group_key(g));
+                        if let Some(l) = &loc {
+                            open = Some(l.clone());
+                        }
+                    }
+                    resp.context_menu(|m| {
+                        if m.button(format!("{}  Copy message", icons::COPY)).clicked() {
+                            m.ctx().copy_text(message.clone());
+                            m.close();
+                        }
+                        if let Some(l) = &loc
+                            && m.button(format!("{}  Open {}:{}", icons::FILE_CODE, l.path, l.line))
+                                .clicked()
                         {
                             open = Some(l.clone());
                             m.close();
                         }
-                    }
-                });
+                        // The rest of a stack trace.
+                        for l in all_locs.iter().filter(|l| Some(*l) != loc.as_ref()) {
+                            if m.button(format!("{}  Open {}:{}", icons::FILE_CODE, l.path, l.line))
+                                .clicked()
+                            {
+                                open = Some(l.clone());
+                                m.close();
+                            }
+                        }
+                        if m.button(format!("{}  Show details", icons::INFO)).clicked() {
+                            click = Some(group_key(g));
+                            m.close();
+                        }
+                    });
+                })
             });
         }
-    });
+    };
+    // Wrapped rows have different heights: drawn in full (the log is
+    // bounded); otherwise only the visible rows are laid out.
+    let out = if wrap {
+        scroll.show(u, |u| draw_rows(u, 0..rows.len()))
+    } else {
+        scroll.show_rows(u, row_h, rows.len(), draw_rows)
+    };
     // Following stops when the user scrolls up and resumes at the bottom.
     let max = (out.content_size.y - out.inner_rect.height()).max(0.0);
     ui.console.follow = out.state.clamped_offset().y >= max - 4.0;
@@ -401,6 +468,16 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         && !ui.console.expanded.remove(&k)
     {
         ui.console.expanded.insert(k);
+    }
+    if let Some(k) = click {
+        ui.console.selected = Some(k);
+    }
+    if let Some(g) = selected.and_then(|i| lines.get(i)) {
+        match details(u, g, details_h) {
+            DetailsAction::None => {}
+            DetailsAction::Close => ui.console.selected = None,
+            DetailsAction::Open(l) => open = Some(l),
+        }
     }
     if let Some(id) = select {
         if core.active_world().contains(id) {
@@ -413,6 +490,68 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     if let Some(l) = open {
         super::external_editor::open_script(core, ui, &l.path, Some((l.line, l.col)));
     }
+}
+
+enum DetailsAction {
+    None,
+    Close,
+    Open(SourceLocation),
+}
+
+/// The details pane under the list: the selected line's full message
+/// (selectable, scrollable), how often it happened, Copy, and links to
+/// every script location in it.
+fn details(u: &mut Ui, g: &LogGroup, height: f32) -> DetailsAction {
+    let mut action = DetailsAction::None;
+    u.separator();
+    u.horizontal(|u| {
+        u.label(RichText::new(level_icon(g.level)).color(level_color(g.level, u)));
+        u.label(
+            RichText::new(format!("[{}]", g.source))
+                .color(PALETTE.text_faint)
+                .monospace(),
+        );
+        if g.count > 1 {
+            let note = if g.varies {
+                format!("{} times, values vary (latest shown)", g.count)
+            } else {
+                format!("{} times", g.count)
+            };
+            u.label(RichText::new(note).small().color(PALETTE.text_faint));
+        }
+        for l in find_locations(&g.message) {
+            if u.link(RichText::new(link_text(&l)).monospace())
+                .on_hover_text(format!("Open {}:{}:{}", l.path, l.line, l.col))
+                .clicked()
+            {
+                action = DetailsAction::Open(l);
+            }
+        }
+        u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+            if widgets::icon_button(u, icons::X, "Close the details").clicked() {
+                action = DetailsAction::Close;
+            }
+            if widgets::icon_button(u, icons::COPY, "Copy the message").clicked() {
+                u.ctx().copy_text(g.message.clone());
+            }
+        });
+    });
+    egui::ScrollArea::vertical()
+        .id_salt("console_details")
+        .max_height((height - 30.0).max(24.0))
+        .auto_shrink([false, true])
+        .show(u, |u| {
+            u.add(
+                egui::Label::new(
+                    RichText::new(g.message.as_str())
+                        .monospace()
+                        .color(level_color(g.level, u)),
+                )
+                .wrap()
+                .selectable(true),
+            );
+        });
+    action
 }
 
 /// "Name #12", or "#12 (deleted)" for entities that are gone.
@@ -533,6 +672,32 @@ mod tests {
             .map(|g| (g.message.as_str(), g.count))
             .collect();
         assert_eq!(order, vec![("hello", 2), ("boom", 4)]);
+    }
+
+    #[test]
+    fn groups_keep_their_key_and_tooltips_say_everything() {
+        let msg = |i: u32| {
+            format!(
+                "entity #{}: runtime error: index {i} out of bounds at scripts/p.spk:11:9",
+                i % 3
+            )
+        };
+        let log: Vec<LogEntry> = (0..30)
+            .map(|i| entry(u64::from(i) + 1, LogLevel::Error, "scripts/p.spk", &msg(i)))
+            .collect();
+        let st = ConsoleState::default();
+        let lines = console_lines(&st, &log[..5]);
+        let key = group_key(&lines[0]);
+        let lines = console_lines(&st, &log);
+        assert_eq!(lines.len(), 1, "one problem, one line");
+        assert_eq!(group_key(&lines[0]), key, "expansion survives new values");
+        let tip = hover_text(&lines[0]);
+        assert!(tip.starts_with(&lines[0].message), "{tip}");
+        assert!(tip.contains("30 times with different values"), "{tip}");
+        assert!(tip.contains("from 3 entities"), "{tip}");
+        // A single message's tooltip is the message.
+        let one = console_lines(&st, &log[..1]);
+        assert_eq!(hover_text(&one[0]), one[0].message);
     }
 
     #[test]

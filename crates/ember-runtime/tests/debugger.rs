@@ -749,3 +749,51 @@ fn on_message(n: int) {
     assert_eq!(int(&s, p, "hits"), 0);
     assert_eq!(s.state.message_stats().dropped_inactive, 1);
 }
+
+#[test]
+fn watches_read_entity_properties_like_the_script() {
+    // A local entity (`other`), as in `on_collision(other: entity)`.
+    let src = "export var target: entity
+fn on_start() {
+    target = world.find(\"E1\")
+}
+fn on_update(dt: float) {
+    let other = target
+    let far = other.position.y + 1.0
+}
+";
+    let (sc, ids) = scene(2, "w.spk");
+    let mut s = sim(&sc, &[("w.spk", src)]);
+    s.set_breakpoints("w.spk", &[7]).unwrap();
+    s.frame(DT);
+    assert!(s.is_debug_paused(), "{:?}", errors(&s));
+    let paused = s.debug_pause().unwrap().entity;
+    let me = if paused == ids[0].0 { "E0" } else { "E1" };
+    assert_eq!(s.debug_watch(0, "other.name").unwrap().value, "\"E1\"");
+    assert_eq!(
+        s.debug_watch(0, "self.name").unwrap().value,
+        format!("\"{me}\"")
+    );
+    assert_eq!(
+        s.debug_watch(0, "other.position.y + 2").unwrap().value,
+        "2.0"
+    );
+    assert_eq!(
+        s.debug_watch(0, "other.name + \"!\" == \"E1!\"")
+            .unwrap()
+            .value,
+        "true"
+    );
+    // Host methods could change the game: refused with the reason.
+    let err = s.debug_watch(0, "other.has_tag(\"x\")").unwrap_err();
+    assert!(err.contains("do not call"), "{err}");
+    let err = s.debug_watch(0, "other.nope").unwrap_err();
+    assert!(err.contains("no property `nope`"), "{err}");
+    // The paused call is intact after the watches.
+    assert!(s.is_debug_paused());
+    assert!(s.debug_watch(0, "far").is_err(), "not yet assigned");
+    s.debug_resume(Resume::Continue);
+    s.set_breakpoints("w.spk", &[]).unwrap();
+    s.frame(DT);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}

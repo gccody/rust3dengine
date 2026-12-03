@@ -131,8 +131,9 @@ editor (or press **F9** on a line): a red dot marks a breakpoint. Press
 **Play**; when the game reaches that line it stops, the line is highlighted
 and the **Debug** panel shows the call stack, the local variables and the
 script's variables. Step with **F10** (over), **F11** (into) and
-**Shift+F11** (out), continue with **F5**. Add expressions such as `score`
-or `items[i]` to the watch list, click a frame of the call stack to look at
+**Shift+F11** (out), continue with **F5**. Add expressions such as `score`,
+`items[i].hp` or `other.name` to the watch list (anything you could write in
+the script except calls that could change the game), click a frame of the call stack to look at
 its caller, and use **Copy stack** to paste the stack into a bug report.
 Tick **Pause on errors** to stop at a script's runtime error instead of
 only logging it; errors in the console link to their line.

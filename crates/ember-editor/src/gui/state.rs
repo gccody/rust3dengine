@@ -591,8 +591,12 @@ pub struct ConsoleState {
     /// one line with a count.
     pub collapse: bool,
     /// Collapsed groups whose entity list is expanded: (level, source,
-    /// message).
+    /// grouping key).
     pub expanded: std::collections::BTreeSet<(LogLevel, String, String)>,
+    /// The line shown in the details pane (same key as `expanded`).
+    pub selected: Option<(LogLevel, String, String)>,
+    /// Show every message in full (wrapped) instead of its first line.
+    pub wrap: bool,
     /// Keep scrolled to the newest entry.
     pub follow: bool,
     /// Log sequence number the user has seen (the tab badge counts newer
@@ -609,6 +613,8 @@ impl Default for ConsoleState {
             filter: String::new(),
             collapse: true,
             expanded: Default::default(),
+            selected: None,
+            wrap: false,
             follow: true,
             seen_seq: 0,
         }

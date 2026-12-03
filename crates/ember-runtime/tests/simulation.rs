@@ -263,6 +263,51 @@ fn runtime_errors_are_logged_once_and_game_continues() {
 }
 
 #[test]
+fn an_error_with_changing_values_is_reported_every_few_seconds() {
+    // The index grows every frame, so no two messages are identical: before
+    // this was throttled it logged one error per frame (a console flood).
+    let bad = "var t: int = 0
+fn on_update(dt: float) {
+    t += 1
+    let arr = [1, 2]
+    let bad = arr[t]
+}
+";
+    let other = "var t: int = 0
+fn on_update(dt: float) {
+    t += 1
+    if t == 30 {
+        let m = {\"a\": 1}
+        let x = m[\"zz\"]
+    }
+}
+";
+    let scene = scene_with(|w| {
+        scripted(w, "Bad", "bad.spk");
+        scripted(w, "Bad2", "bad.spk");
+        scripted(w, "Other", "other.spk");
+    });
+    let mut s = sim(&scene, &[("bad.spk", bad), ("other.spk", other)]);
+    // Five seconds of play.
+    s.step_frames(300, DT);
+    let errs = errors(&s);
+    let bad_errs: Vec<&String> = errs.iter().filter(|e| e.contains("out of")).collect();
+    // Per entity: the first error, then one every 2 s (at 2 s and 4 s).
+    assert_eq!(bad_errs.len(), 6, "{errs:#?}");
+    assert!(
+        bad_errs[2].contains("similar errors skipped"),
+        "the skipped count is reported: {}",
+        bad_errs[2]
+    );
+    assert!(
+        bad_errs.iter().all(|e| e.contains("bad.spk:5:")),
+        "{errs:#?}"
+    );
+    // A different error is reported right away.
+    assert_eq!(errs.iter().filter(|e| e.contains("zz")).count(), 1);
+}
+
+#[test]
 fn infinite_loops_hit_the_instruction_budget() {
     let src = "fn on_update(dt: float) { while true { } }";
     let scene = scene_with(|w| {

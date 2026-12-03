@@ -214,9 +214,13 @@ dispatches can pause: global initializers and code run on behalf of an edit
 ignore breakpoints, and hot-reloaded scripts take effect once the paused
 frame has finished. Loading another scene or destroying the paused entity
 abandons the paused call (the rest of it never runs; the console says so).
-Watch expressions read script variables (`score`, `enemies[i].hp`,
-`pos.y`, `name.len`); engine properties such as `self.position` are not
-variables, so copy them into one to watch them. A typical session:
+Watch expressions are Spark expressions over the paused frame: variables,
+fields, entity properties (`other.name`, `self.position.y`), indexing
+(`enemies[i].hp`), operators (`hp * 2 > max_hp`) and pure builtins
+(`dir.length()`, `math.sqrt(x)`, `items.len()`). They never run code that
+could change the game, so script functions and engine functions or methods
+(`world.find()`, `e.has_tag()`) are refused with a message. A typical
+session:
 
 ```sh
 ember-ctl -p my_game debug.set_breakpoints '{"path": "scripts/player.spk", "lines": [42]}'
@@ -426,7 +430,7 @@ ember-ctl -p my_game level.place_prefab '{"path": "prefabs/crate.prefab.ron", "o
 | `save.clear` | `store?: "saves"\|"prefs" (both)` | Delete every slot of the play-mode store. Returns {deleted}. |
 | `log.read` | `since?: int` | Log entries after sequence number `since`. |
 | `log.clear` | — | Clear the log. |
-| `log.groups` | `since?: int` | The log as the console's collapse mode shows it: identical messages grouped across the whole log, also when they come from different entities (the `entity #N:` prefix is set aside). Returns {groups: [{level, source, message, count, entities, first_seq, last_seq}]} ordered by `last_seq` (a message that keeps repeating comes last, like new console output). |
+| `log.groups` | `since?: int` | The log as the console's collapse mode shows it: repeated messages grouped across the whole log, also when they come from different entities (the `entity #N:` prefix is set aside); warnings and errors also when only their numbers differ (`index 178`/`index 179` at the same script line: `message` is the latest, `varies` is true). Returns {groups: [{level, source, message, varies, count, entities, first_seq, last_seq}]} ordered by `last_seq` (a message that keeps repeating comes last, like new console output). |
 | `history.undo` | — | Undo the last edit. |
 | `history.redo` | — | Redo. |
 | `selection.get` | — | The selection: {id: primary id or null, ids: [all selected ids]}. |
@@ -461,7 +465,7 @@ ember-ctl -p my_game level.place_prefab '{"path": "prefabs/crate.prefab.ron", "o
 | `debug.pause` | — | Pause at the next script line the running game executes (resumes a play-paused game so it can get there). Fails if a script is already paused. |
 | `debug.stack` | — | The paused call stack: {frames: [{function, path, line, col}], text} (innermost first; text is copyable). |
 | `debug.locals` | `frame?: int (0)` | Variables of a frame of the paused script: {frame, locals: [var], globals: [var]} where var = {name, ty, value, children?}; globals start with `self`. |
-| `debug.evaluate` | `expr: string, frame?: int (0)` | Evaluate a watch expression (a variable with .field/.x/.len/[index] accessors; no calls) in a paused frame. Returns a var tree. |
+| `debug.evaluate` | `expr: string, frame?: int (0)` | Evaluate a watch expression (variables, fields, entity properties, indexing, operators, pure builtins; no script/engine calls) in a paused frame. Returns a var tree. |
 | `debug.set_watches` | `watches: [string]` | Replace the watch list (saved per project, at most 64). Returns debug.watches. |
 | `debug.watches` | `frame?: int (0)` | The watch list evaluated in a frame: {watches: [{expr, value, error}]}. |
 | `level.raycast` | `origin: [x,y,z], direction: [x,y,z], exclude?: [int], ground?: bool (true)` | Cast a ray against the triangles of the visible meshes (skipping `exclude` and their descendants) and, unless `ground: false`, the ground plane y = 0. Returns {hit: null \| {entity (null for the ground), point, normal, distance}}. |
