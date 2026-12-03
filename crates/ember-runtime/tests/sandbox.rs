@@ -302,3 +302,77 @@ fn sandbox_player_walks_and_jumps_with_actions() {
         .collect();
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+/// The sandbox player is a character controller: it walks up the four
+/// 0.2 m steps onto the terrace and up the 35° ramp, and respawns (with its
+/// fall stopped) after falling off the world.
+#[test]
+fn sandbox_player_climbs_steps_and_the_steep_ramp() {
+    use ember_runtime::core::Transform;
+    use ember_runtime::core::glam::Vec3;
+    use ember_runtime::core::input::Key;
+
+    let dir = sandbox_dir();
+    let manifest = ProjectManifest::load(&dir).unwrap();
+    let assets: Arc<dyn AssetSource> = Arc::new(FsAssetSource::new(&dir));
+    let mut sim = Simulation::from_scene_path(
+        &manifest.startup_scene,
+        assets,
+        Audio::silent(),
+        &manifest.simulation,
+    )
+    .unwrap();
+    sim.configure_audio(&manifest.audio);
+    let player = sim.state.world.find_by_name("Player").unwrap();
+    let pos = |sim: &Simulation| sim.state.world.global_transform(player).translation();
+    let place = |sim: &mut Simulation, at: Vec3| {
+        sim.state
+            .world
+            .insert(player, Transform::from_translation(at))
+            .unwrap();
+        sim.step_frames(15, 1.0 / 60.0);
+    };
+    let walk = |sim: &mut Simulation, key: Key, done: &dyn Fn(Vec3) -> bool| {
+        sim.state.input.press_key(key);
+        for _ in 0..240 {
+            if done(sim.state.world.global_transform(player).translation()) {
+                break;
+            }
+            sim.step_frames(1, 1.0 / 60.0);
+        }
+        sim.state.input.release_key(key);
+        sim.step_frames(20, 1.0 / 60.0);
+    };
+    sim.step_frames(10, 1.0 / 60.0);
+
+    place(&mut sim, Vec3::new(7.5, 1.0, 0.0));
+    walk(&mut sim, Key::D, &|p| p.x > 11.0);
+    let at = pos(&sim);
+    assert!(
+        (at.y - 1.8).abs() < 0.08,
+        "on the terrace by the steps: {at}"
+    );
+
+    place(&mut sim, Vec3::new(7.5, 1.0, -3.5));
+    walk(&mut sim, Key::D, &|p| p.x > 11.0);
+    let at = pos(&sim);
+    assert!(
+        (at.y - 1.8).abs() < 0.08,
+        "on the terrace by the ramp: {at}"
+    );
+
+    // Off the edge of the world: respawned above the start, not still
+    // falling at full speed.
+    place(&mut sim, Vec3::new(40.0, 1.0, 0.0));
+    sim.step_frames(150, 1.0 / 60.0);
+    let at = pos(&sim);
+    assert!(at.y > -1.0 && at.y < 4.0, "respawned: {at}");
+    let errors: Vec<String> = sim
+        .state
+        .log
+        .entries()
+        .filter(|e| e.level == LogLevel::Error)
+        .map(|e| e.message.clone())
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+}

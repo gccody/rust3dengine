@@ -1,36 +1,27 @@
-// Physics-driven character driven by input actions (input.ron): "move"
-// (WASD, arrow keys, the left stick or d-pad of any gamepad) pushes the
-// body, "jump" (Space or the gamepad's South button) jumps when a downward
-// ray finds ground. Both run in on_fixed_update, where action edges are
-// reported exactly once per press however many physics steps a frame runs.
-export var move_force: float = 25.0
-export var jump_impulse: float = 5.0
-export var max_speed: float = 6.0
-
-var grounded = false
+// A character driven by input actions (input.ron): "move" (WASD, arrow
+// keys, the left stick or d-pad of any gamepad) walks, "jump" (Space or the
+// gamepad's South button) jumps. The entity's character controller climbs
+// the steps and the ramps east of the start, snaps to the ground going
+// down, and rides the moving platform. Both run in on_fixed_update, where
+// action edges are reported exactly once per press however many physics
+// steps a frame runs.
+export var speed: float = 6.0
 
 fn on_fixed_update(dt: float) {
     let m = input.action_vector("move")
     // Up on the stick (+Y) walks forward (-Z). The vector is at most 1
-    // long, so a half-tilted stick walks with half the force.
-    let dir = vec3(m.x, 0, -m.y)
-    if dir.length() > 0.0 {
-        let v = self.velocity
-        let horizontal = vec3(v.x, 0, v.z)
-        if horizontal.length() < max_speed {
-            self.apply_force(dir * move_force)
-        }
+    // long, so a half-tilted stick walks at half speed.
+    if input.action_pressed("jump") {
+        self.jump()
     }
-    grounded = physics.raycast_from(self, self.world_position, vec3(0, -1, 0), 1.1)
-    if grounded and input.action_pressed("jump") {
-        self.apply_impulse(vec3(0, jump_impulse, 0))
-    }
+    self.walk(vec3(m.x, 0, -m.y) * speed, dt)
 }
 
 fn on_update(dt: float) {
     if self.position.y < -20.0 {
+        // Respawn: a teleport, and stop the fall.
         self.position = vec3(0, 3, 0)
-        self.velocity = vec3(0, 0, 0)
+        self.character_velocity = vec3(0, 0, 0)
     }
 }
 
