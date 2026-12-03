@@ -1,0 +1,14 @@
+// Smoothly follows `target` (the player) from behind and above.
+export var target: entity
+export var offset: vec3 = vec3(0, 5, 9)
+export var smoothing: float = 5.0
+
+fn on_update(dt: float) {
+    if not target.valid() {
+        return
+    }
+    let goal = target.world_position + offset
+    let t = math.min(1.0, smoothing * dt)
+    self.position = self.position.lerp(goal, t)
+    self.look_at(target.world_position + vec3(0, 1, 0))
+}

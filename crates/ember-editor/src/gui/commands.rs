@@ -476,7 +476,11 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
                 attach_to,
             })
         }
-        Command::Export => ui.dialog = Some(Dialog::Export(default_export_dir(core))),
+        Command::Export => {
+            ui.dialog = Some(Dialog::Export(Box::new(
+                super::export_dialog::ExportDialog::open(default_export_dir(core), &ui.prefs),
+            )))
+        }
         // Every way out asks about unsaved work (menu, Ctrl+Q, window close).
         Command::Quit => request(core, ui, PendingAction::Quit),
         Command::Undo => {

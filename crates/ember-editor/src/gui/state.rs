@@ -77,7 +77,7 @@ pub enum Dialog {
         attach_to: Option<EntityId>,
     },
     /// Export a standalone build.
-    Export(String),
+    Export(Box<super::export_dialog::ExportDialog>),
     /// Save an entity subtree as a prefab.
     CreatePrefab(EntityId, String),
     /// Ask before discarding unsaved scene changes.
@@ -244,6 +244,10 @@ pub struct Prefs {
     pub clear_console_on_play: bool,
     /// Recently opened projects (most recent first).
     pub recent_projects: Vec<PathBuf>,
+    /// The export target chosen last (`linux`, `windows` or `macos`).
+    pub export_target: Option<String>,
+    /// Player executables chosen in the export dialog, by target name.
+    pub export_players: BTreeMap<String, PathBuf>,
 }
 
 impl Default for Prefs {
@@ -260,6 +264,8 @@ impl Default for Prefs {
             surface_align: false,
             clear_console_on_play: false,
             recent_projects: Vec::new(),
+            export_target: None,
+            export_players: BTreeMap::new(),
         }
     }
 }
@@ -276,6 +282,12 @@ impl Prefs {
         self.snap_rotate = fix(self.snap_rotate, 0.1, 180.0, 15.0);
         self.snap_scale = fix(self.snap_scale, 0.001, 100.0, 0.1);
         self.recent_projects.truncate(12);
+        let known = |name: &str| ember_runtime::export::ExportTarget::from_name(name).is_some();
+        if self.export_target.as_deref().is_some_and(|t| !known(t)) {
+            self.export_target = None;
+        }
+        self.export_players
+            .retain(|name, path| known(name) && !path.as_os_str().is_empty());
     }
 
     /// Records a project as most recently used.
@@ -898,6 +910,22 @@ mod tests {
         p.touch_recent(dir.path());
         p.touch_recent(dir.path());
         assert_eq!(p.recent_projects.len(), 1);
+    }
+
+    #[test]
+    fn prefs_drop_unknown_export_targets() {
+        let mut p: Prefs = serde_json::from_value(serde_json::json!({
+            "export_target": "beos",
+            "export_players": {"windows": "/p/ember-player.exe", "amiga": "/x", "macos": ""},
+        }))
+        .unwrap();
+        p.sanitize();
+        assert_eq!(p.export_target, None);
+        assert_eq!(p.export_players.len(), 1);
+        assert!(p.export_players.contains_key("windows"));
+        // Older prefs files without the fields still load.
+        let old: Prefs = serde_json::from_value(serde_json::json!({"ui_scale": 1.2})).unwrap();
+        assert!(old.export_players.is_empty());
     }
 
     #[test]

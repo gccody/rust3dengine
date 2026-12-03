@@ -315,6 +315,11 @@ pub struct InputState {
     down: HashSet<Key>,
     mouse_down: [bool; 5],
     mouse_position: Vec2,
+    /// Whether `mouse_position` is a real cursor position. Until the first
+    /// one arrives (and after the cursor left the view) a new position is
+    /// taken as-is instead of counting the jump from a stale or default
+    /// position as movement, which would kick mouse-look cameras.
+    mouse_known: bool,
     mouse_delta: Vec2,
     scroll: Vec2,
     pads: BTreeMap<u32, Pad>,
@@ -452,14 +457,18 @@ impl InputState {
     }
 
     /// Sets the cursor position (pixels from the top-left of the view),
-    /// accumulating the movement into [`InputState::mouse_delta`]. Non-finite
-    /// positions are ignored.
+    /// accumulating the movement into [`InputState::mouse_delta`]. The first
+    /// position (at startup, or after [`InputState::forget_mouse_position`])
+    /// produces no movement. Non-finite positions are ignored.
     pub fn set_mouse_position(&mut self, position: Vec2) {
         if !position.is_finite() {
             return;
         }
-        self.mouse_delta += position - self.mouse_position;
+        if self.mouse_known {
+            self.mouse_delta += position - self.mouse_position;
+        }
         self.mouse_position = position;
+        self.mouse_known = true;
     }
 
     /// Sets the cursor position without producing movement (used while the
@@ -467,7 +476,15 @@ impl InputState {
     pub fn set_mouse_position_only(&mut self, position: Vec2) {
         if position.is_finite() {
             self.mouse_position = position;
+            self.mouse_known = true;
         }
+    }
+
+    /// The cursor left the view: its next position is taken without
+    /// counting the jump from where it left as movement. The last position
+    /// stays readable.
+    pub fn forget_mouse_position(&mut self) {
+        self.mouse_known = false;
     }
 
     /// Adds raw relative motion (e.g. from a locked cursor).
@@ -733,8 +750,11 @@ impl InputState {
 
     /// Releases everything (e.g. when the window loses focus): keys, mouse
     /// buttons and gamepad buttons produce "released" edges and gamepad
-    /// axes return to rest. Pads stay connected.
+    /// axes return to rest. Pads stay connected. The cursor position is
+    /// forgotten too, so the first position after focus returns is not
+    /// counted as a jump (see [`InputState::forget_mouse_position`]).
     pub fn reset(&mut self) {
+        self.mouse_known = false;
         let keys: Vec<Key> = self.down.iter().copied().collect();
         for k in keys {
             self.release_key(k);
@@ -869,6 +889,30 @@ mod tests {
         assert_eq!(i.axis(Key::A, Key::D), 0.0);
         i.release_key(Key::D);
         assert_eq!(i.axis(Key::A, Key::D), -1.0);
+    }
+
+    #[test]
+    fn first_cursor_position_is_not_movement() {
+        let mut i = InputState::new();
+        i.set_mouse_position(Vec2::new(800.0, 450.0));
+        assert_eq!(i.mouse_delta(), Vec2::ZERO, "entering the window");
+        assert_eq!(i.mouse_position(), Vec2::new(800.0, 450.0));
+        i.set_mouse_position(Vec2::new(805.0, 450.0));
+        assert_eq!(i.mouse_delta(), Vec2::new(5.0, 0.0));
+        i.end_frame();
+        i.forget_mouse_position();
+        assert_eq!(i.mouse_position(), Vec2::new(805.0, 450.0), "kept");
+        i.set_mouse_position(Vec2::new(10.0, 10.0));
+        assert_eq!(i.mouse_delta(), Vec2::ZERO, "re-entering elsewhere");
+        // A position seen while locked also counts as known.
+        let mut j = InputState::new();
+        j.set_mouse_position_only(Vec2::new(5.0, 5.0));
+        j.set_mouse_position(Vec2::new(6.0, 5.0));
+        assert_eq!(j.mouse_delta(), Vec2::new(1.0, 0.0));
+        // Raw motion is unaffected.
+        j.forget_mouse_position();
+        j.add_mouse_motion(Vec2::new(2.0, 0.0));
+        assert_eq!(j.mouse_delta(), Vec2::new(3.0, 0.0));
     }
 
     #[test]
@@ -1010,6 +1054,18 @@ mod tests {
         assert!(i.gamepad_button_released(pad, GamepadButton::Start));
         assert_eq!(i.gamepad_axis(pad, GamepadAxis::RightX), 0.0);
         assert!(i.gamepad_connected(pad), "focus loss keeps pads connected");
+    }
+
+    #[test]
+    fn reset_then_new_position_is_not_movement() {
+        let mut i = InputState::new();
+        i.set_mouse_position(Vec2::new(100.0, 100.0));
+        i.end_frame();
+        i.reset();
+        i.set_mouse_position(Vec2::new(700.0, 20.0));
+        assert_eq!(i.mouse_delta(), Vec2::ZERO, "regaining focus elsewhere");
+        i.set_mouse_position(Vec2::new(702.0, 20.0));
+        assert_eq!(i.mouse_delta(), Vec2::new(2.0, 0.0));
     }
 
     #[test]

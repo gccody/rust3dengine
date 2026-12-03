@@ -2,7 +2,7 @@
 
 use egui::{Align2, Color32, Key, RichText, Ui};
 use ember_runtime::core::glam::Vec3;
-use ember_runtime::core::{Script, Transform};
+use ember_runtime::core::{EntityId, Script, Transform};
 
 use super::commands::{self, Command};
 use super::icons;
@@ -26,7 +26,7 @@ pub const SCRIPT_TEMPLATES: &[(&str, &str, &str)] = &[
     (
         "Rotator",
         "Spins the entity around its up axis.",
-        "// Spins the entity around the Y axis.\nexport var degrees_per_second: float = 90.0\n\nfn on_update(dt: float) {\n    self.rotate(quat.from_euler(0, degrees_per_second * dt, 0))\n}\n",
+        "// Spins the entity around the Y axis.\nexport var degrees_per_second: float = 90.0\n\nfn on_update(dt: float) {\n    // quat.from_euler takes radians.\n    self.rotate(quat.from_euler(0, math.radians(degrees_per_second) * dt, 0))\n}\n",
     ),
     (
         "Follow camera",
@@ -36,11 +36,40 @@ pub const SCRIPT_TEMPLATES: &[(&str, &str, &str)] = &[
     (
         "Collectible",
         "Destroys itself when something tagged \"player\" touches it. Make its collider a trigger.",
-        "// A pickup: disappears when the player touches it.\n// Make this entity's collider a trigger (Is trigger) and tag the player \"player\".\nexport var spin: float = 120.0\n\nfn on_update(dt: float) {\n    self.rotate(quat.from_euler(0, spin * dt, 0))\n}\n\nfn on_collision(other: entity) {\n    if other.has_tag(\"player\") {\n        print(\"picked up \" + self.name)\n        world.destroy(self)\n    }\n}\n",
+        "// A pickup: disappears when the player touches it.\n// Make this entity's collider a trigger (Is trigger) and tag the player \"player\".\nexport var spin_degrees: float = 120.0\n\nfn on_update(dt: float) {\n    self.rotate(quat.from_euler(0, math.radians(spin_degrees) * dt, 0))\n}\n\nfn on_collision(other: entity) {\n    if other.has_tag(\"player\") {\n        print(\"picked up \" + self.name)\n        world.destroy(self)\n    }\n}\n",
     ),
 ];
 
-fn modal<R>(
+/// The index in [`SCRIPT_TEMPLATES`] of the template that fits the entity a
+/// new script is attached to: a trigger is a pickup (Collectible), a camera
+/// follows something, a dynamic body is a player; anything else starts
+/// empty. Newcomers keep the suggestion, so it must not be a player
+/// controller on a coin.
+pub fn suggested_template(world: &ember_runtime::core::World, id: EntityId) -> usize {
+    use ember_runtime::core::{BodyType, Camera, Collider, RigidBody};
+    let index = |name: &str| {
+        SCRIPT_TEMPLATES
+            .iter()
+            .position(|(n, _, _)| *n == name)
+            .unwrap_or(0)
+    };
+    if world.get::<Collider>(id).is_some_and(|c| c.is_sensor) {
+        index("Collectible")
+    } else if world.has::<Camera>(id) {
+        index("Follow camera")
+    } else if world
+        .get::<RigidBody>(id)
+        .is_some_and(|b| b.body_type == BodyType::Dynamic)
+    {
+        index("Player controller")
+    } else {
+        0
+    }
+}
+
+/// Draws a modal window with a title row; returns the body result and
+/// whether it was dismissed (Escape or click outside).
+pub(super) fn modal<R>(
     ctx: &egui::Context,
     id: &str,
     title: &str,
@@ -68,7 +97,9 @@ fn modal<R>(
     (resp.inner, escaped)
 }
 
-fn buttons(u: &mut Ui, ok: &str, ok_enabled: bool) -> (bool, bool) {
+/// The OK / Cancel row (Enter confirms when OK is enabled); returns
+/// (ok, cancel).
+pub(super) fn buttons(u: &mut Ui, ok: &str, ok_enabled: bool) -> (bool, bool) {
     let mut out = (false, false);
     u.add_space(10.0);
     u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
@@ -363,87 +394,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 });
             }
         }
-        Dialog::Export(mut out) => {
-            let player = ember_runtime::export::default_player_binary();
-            // The player is built with the editor: a debug editor means a
-            // debug (huge, slow) player.
-            let debug = cfg!(debug_assertions)
-                || player
-                    .as_ref()
-                    .is_some_and(|p| p.components().any(|c| c.as_os_str() == "debug"));
-            let player_mb = player
-                .as_ref()
-                .and_then(|p| std::fs::metadata(p).ok())
-                .map(|m| m.len() as f64 / 1_048_576.0);
-            let ((ok, cancel), esc) = modal(
-                ctx,
-                "export",
-                "Export Game",
-                icons::EXPORT,
-                480.0,
-                |u| {
-                    widgets::row(u, "Output folder", |u| {
-                        u.add(egui::TextEdit::singleline(&mut out).desired_width(f32::INFINITY))
-                    });
-                    widgets::hint(
-                        u,
-                        "Creates a standalone executable and a .pak with the game's assets. Scripts are checked first; export stops on errors.",
-                    );
-                    match &player {
-                        Some(p) => {
-                            widgets::row(u, "Player", |u| {
-                                u.label(
-                                    RichText::new(p.display().to_string())
-                                        .small()
-                                        .color(PALETTE.text_dim),
-                                )
-                            });
-                            if let Some(mb) = player_mb {
-                                widgets::row(u, "Game size", |u| {
-                                    u.label(
-                                        RichText::new(format!("about {mb:.0} MB + assets"))
-                                            .small()
-                                            .color(PALETTE.text_dim),
-                                    )
-                                });
-                            }
-                            if debug {
-                                u.label(
-                                RichText::new(format!(
-                                    "{}  This is a debug build of the player: the game will be much larger and slower. Build a release player with `cargo build --release -p ember-runtime` and export from the release editor for distribution.",
-                                    icons::WARNING
-                                ))
-                                .color(PALETTE.warning)
-                                .small(),
-                            );
-                            }
-                        }
-                        None => {
-                            u.label(RichText::new(format!("{}  ember-player was not found next to the editor. Build it with `cargo build -p ember-runtime`.", icons::WARNING_CIRCLE)).color(PALETTE.error));
-                        }
-                    }
-                    buttons(u, "Export", player.is_some() && !out.trim().is_empty())
-                },
-            );
-            if cancel || esc {
-                ui.dialog = None;
-            } else if ok {
-                ui.dialog = None;
-                if let Some(player) = player {
-                    let r = core.export(std::path::Path::new(out.trim()), &player);
-                    if let Some(rep) =
-                        ui.report(r, |rep| format!("Exported {}", rep.executable.display()))
-                    {
-                        ui.toast(
-                            ember_runtime::LogLevel::Info,
-                            format!("Game exported to {}", rep.executable.display()),
-                        );
-                    }
-                }
-            } else {
-                ui.dialog = Some(Dialog::Export(out));
-            }
-        }
+        Dialog::Export(d) => super::export_dialog::show(ctx, core, ui, *d),
         Dialog::CreatePrefab(id, mut path) => {
             let err = path_error(&path, ".prefab.ron");
             let exists = err.is_none() && core.project_dir.join(path.trim()).is_file();
@@ -1041,6 +992,54 @@ mod tests {
                 "template {name} has errors: {:?}",
                 d.iter().map(|d| d.to_string()).collect::<Vec<_>>()
             );
+        }
+    }
+
+    #[test]
+    fn new_scripts_suggest_a_template_for_the_entity() {
+        use ember_runtime::core::{BodyType, Camera, Collider, RigidBody, World};
+        let name = |w: &World, id| SCRIPT_TEMPLATES[suggested_template(w, id)].0;
+        let mut w = World::new();
+        let plain = w.spawn_named("Empty");
+        assert_eq!(name(&w, plain), "Empty");
+        let coin = w.spawn_named("Coin");
+        w.insert(
+            coin,
+            Collider {
+                is_sensor: true,
+                ..Collider::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(name(&w, coin), "Collectible");
+        let wall = w.spawn_named("Wall");
+        w.insert(wall, Collider::default()).unwrap();
+        assert_eq!(name(&w, wall), "Empty");
+        let cam = w.spawn_named("Camera");
+        w.insert(cam, Camera::default()).unwrap();
+        assert_eq!(name(&w, cam), "Follow camera");
+        let ball = w.spawn_named("Ball");
+        w.insert(ball, RigidBody::default()).unwrap();
+        assert_eq!(name(&w, ball), "Player controller");
+        let floor = w.spawn_named("Floor");
+        w.insert(
+            floor,
+            RigidBody {
+                body_type: BodyType::Fixed,
+                ..RigidBody::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(name(&w, floor), "Empty");
+    }
+
+    #[test]
+    fn rotating_templates_convert_degrees() {
+        // `quat.from_euler` takes radians; the templates expose degrees.
+        for (name, _, src) in SCRIPT_TEMPLATES {
+            if src.contains("from_euler") {
+                assert!(src.contains("math.radians("), "template {name}");
+            }
         }
     }
 

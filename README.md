@@ -20,12 +20,13 @@ without a human at the keyboard.
 | **Input** | Keyboard, mouse and hot-pluggable gamepads (gilrs, rumble); rebindable input actions from `input.ron` with radial/axial deadzones and 2D composites; typed text for name entry; exact press/release edges in both `on_update` and `on_fixed_update` |
 | **Saves** | Typed save slots and player preferences in the per-user data directory: atomic writes, checksummed versioned format, validated slot names; in-memory while playing in the editor |
 | **Editor** | egui: hierarchy, inspector, transform gizmos, play/pause/step, console, asset browser, script editor with live diagnostics, undo/redo |
-| **Automation** | Localhost JSON-RPC server (82 methods, including simulated gamepads and typed text), `ember-ctl` CLI client, headless mode |
-| **Shipping** | `ember-editor export` produces a standalone executable and a checksummed `.pak` asset bundle; the player writes rotating log files and crash reports to the per-user data directory, recovers from lost surfaces and GPU devices, scales HUDs on HiDPI displays, lets games switch fullscreen/resolution/vsync at runtime, and runs without a console window on Windows; every file the engine saves is written atomically |
+| **Automation** | Localhost JSON-RPC server (100+ methods, including simulated gamepads and typed text), `ember-ctl` CLI client, headless mode |
+| **Shipping** | `ember-editor export` produces a standalone executable (a `.app` bundle on macOS) and a checksummed `.pak` asset bundle for Windows, macOS or Linux, from any of them given a player built for the target (Windows players cross-compile on Linux with MinGW; the export dialog says what is missing and how to get it); the player writes rotating log files and crash reports to the per-user data directory, recovers from lost surfaces and GPU devices, scales HUDs on HiDPI displays, lets games switch fullscreen/resolution/vsync at runtime, and runs without a console window on Windows; every file the engine saves is written atomically |
 
 ## Quick start
 
-New to Ember? Follow **[docs/getting-started.md](docs/getting-started.md)** — your first game in 20 minutes.
+New to Ember? Follow **[docs/getting-started.md](docs/getting-started.md)** — your first game (score, win, lose, restart, export) in 30 minutes.
+Coming from Lua, Roblox or LÖVE? **[docs/spark/coming-from-lua.md](docs/spark/coming-from-lua.md)** maps what you know to Spark.
 
 ```sh
 # Requirements: Rust (stable), a Vulkan/Metal/DX12 GPU.
@@ -48,6 +49,11 @@ cargo run --release -p ember-runtime --bin ember-player -- --project projects/sa
 # Export a standalone game
 cargo run --release -p ember-editor -- export --project projects/sandbox --out dist/sandbox
 ./dist/sandbox/ember-sandbox
+
+# Export for Windows from Linux (once: rustup target add x86_64-pc-windows-gnu
+# and install MinGW-w64, e.g. sudo apt install gcc-mingw-w64-x86-64)
+cargo build --release -p ember-runtime --bin ember-player --target x86_64-pc-windows-gnu
+cargo run --release -p ember-editor -- export --project projects/sandbox --out dist/sandbox-win --target windows
 ```
 
 No environment setup is needed: when the editor or player is started from
@@ -116,11 +122,14 @@ See [docs/rpc.md](docs/rpc.md) for every method.
 
 ## Documentation
 
+* [docs/getting-started.md](docs/getting-started.md): the first-game tutorial
+* [docs/spark/coming-from-lua.md](docs/spark/coming-from-lua.md): Spark for Lua, Roblox and LÖVE developers
 * [docs/architecture.md](docs/architecture.md): crates, data flow, determinism
 * [docs/scripting-api.md](docs/scripting-api.md): the engine API available to Spark
 * [docs/spark/spec.md](docs/spark/spec.md): the Spark language reference and grammar
 * [docs/spark/abi.md](docs/spark/abi.md): the host binding ABI
 * [docs/renderer.md](docs/renderer.md): the render pipeline
+* [docs/ui.md](docs/ui.md): game UI (menus, HUDs, widgets, layouts)
 * [docs/rpc.md](docs/rpc.md): the editor control API
 * [docs/games-report.md](docs/games-report.md): four games built with Ember (arena FPS, kart racer, orbital puzzle, swarm strategy), their performance, and what building them changed in the engine
 * [AGENTS.md](AGENTS.md): contributor rules and recipes; `.claude/skills/` holds the agent playbooks
@@ -134,8 +143,12 @@ cargo test --workspace
 cargo bench -p spark-lang
 ```
 
-`projects/sandbox` is the test scene: it uses every component, physics body
-type, rendering feature and the entire Spark API (`scripts/api_test.spk`).
+`projects/starter` is the default new-project template, a small finished
+game (island, player, follow camera, coins, HUD, win/lose, restart);
+`--test starter` plays it. `projects/sandbox` is the test scene: it uses
+every component, physics body type, rendering feature and the entire Spark
+API (`scripts/api_test.spk`, on the "API Test" entity, which is inactive so
+newcomers see a clean scene — tick it active and press Play to run it).
 `cargo test -p ember-runtime --test sandbox` runs it headless and checks the
 results. `projects/tetris` is a complete game written in Spark; its test plays
 it through simulated input until game over. `projects/orbit` (Seedfall

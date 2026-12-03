@@ -10,6 +10,7 @@ pub mod commands;
 pub mod completion;
 pub mod console;
 pub mod dialogs;
+pub mod export_dialog;
 pub mod field_hints;
 pub mod find;
 pub mod hierarchy;

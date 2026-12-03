@@ -2,9 +2,9 @@
 //!
 //! ```text
 //! ember-editor [--project <dir>] [--new] [--headless] [--port <n>] [--no-auth] [--no-gpu]
-//! ember-editor new <dir> [--name <name>]
+//! ember-editor new <dir> [--name <name>] [--template empty|starter]
 //! ember-editor check [--project <dir>]
-//! ember-editor export [--project <dir>] --out <dir> [--player <path>]
+//! ember-editor export [--project <dir>] --out <dir> [--target linux|windows|macos] [--player <path>]
 //! ```
 //!
 //! The editor always runs a JSON-RPC server on 127.0.0.1 (see `docs/rpc.md`);
@@ -20,28 +20,36 @@ use ember_editor::core::EditorCore;
 use ember_editor::gui::launcher::{is_project, run_launcher};
 use ember_editor::gui::run_gui;
 use ember_editor::host::run_headless;
+use ember_editor::templates::{apply_template, ensure_project, parse_template};
 use ember_runtime::core::project::create_project;
 use ember_runtime::display;
-use ember_runtime::export::default_player_binary;
+use ember_runtime::export::ExportTarget;
+use ember_runtime::export_targets::{find_player, missing_player_help};
 
 const USAGE: &str = "\
 Ember Editor
 
 usage:
   ember-editor [--project <dir>] [--new] [--headless] [--launcher] [--port <n>] [--no-auth] [--no-gpu]
-  ember-editor new <dir> [--name <name>]
+  ember-editor new <dir> [--name <name>] [--template empty|starter]
   ember-editor check [--project <dir>]
-  ember-editor export [--project <dir>] --out <dir> [--player <path>]
+  ember-editor export [--project <dir>] --out <dir> [--target <os>] [--player <path>]
 
 options:
   --project <dir>  project directory (default: current directory; without a
                    project there, the project launcher opens)
-  --new            create a project in <dir> if it has none
+  --new            create a project in <dir> if it has none (from --template)
   --headless       run without a window (JSON-RPC only)
   --launcher       open the project launcher
   --port <n>       RPC port on 127.0.0.1 (default: 0 = any free port)
   --no-auth        do not require the session token
   --no-gpu         headless: disable GPU screenshots
+  --template <t>   new / --new: `starter` (default; a small finished game
+                   to learn from) or `empty` (camera, sun, floor, cube)
+  --target <os>    export: `linux`, `windows` or `macos` (default: this
+                   system); needs a player built for it (see --player)
+  --player <path>  export: the ember-player executable to ship (default:
+                   found next to the editor or in cargo's target folder)
 ";
 
 #[derive(Debug, Default)]
@@ -52,6 +60,8 @@ struct Args {
     name: Option<String>,
     out: Option<PathBuf>,
     player: Option<PathBuf>,
+    template: Option<String>,
+    target: Option<String>,
     port: u16,
     new: bool,
     headless: bool,
@@ -70,6 +80,8 @@ fn parse() -> Result<Args, String> {
             "--name" => a.name = Some(value("--name")?),
             "--out" | "-o" => a.out = Some(PathBuf::from(value("--out")?)),
             "--player" => a.player = Some(PathBuf::from(value("--player")?)),
+            "--template" => a.template = Some(value("--template")?),
+            "--target" => a.target = Some(value("--target")?),
             "--port" => {
                 let v = value("--port")?;
                 a.port = v.parse().map_err(|_| format!("invalid port `{v}`"))?;
@@ -104,8 +116,14 @@ fn run(a: Args) -> Result<(), String> {
                 .clone()
                 .or_else(|| dir.file_name().and_then(|n| n.to_str()).map(String::from))
                 .unwrap_or_else(|| "New Game".into());
+            let template = parse_template(a.template.as_deref()).map_err(|e| e.to_string())?;
             create_project(&dir, &name).map_err(|e| e.to_string())?;
-            println!("created project `{name}` in {}", dir.display());
+            apply_template(&dir, template).map_err(|e| e.to_string())?;
+            println!(
+                "created project `{name}` ({}) in {}",
+                template.label(),
+                dir.display()
+            );
             Ok(())
         }
         Some("check") => {
@@ -123,20 +141,41 @@ fn run(a: Args) -> Result<(), String> {
         }
         Some("export") => {
             let out = a.out.clone().ok_or("export needs --out <dir>")?;
-            let player = a
-                .player
-                .clone()
-                .or_else(default_player_binary)
-                .ok_or("ember-player not found next to the editor; pass --player <path>")?;
+            let target = match &a.target {
+                Some(t) => ExportTarget::from_name(t).ok_or_else(|| {
+                    format!(
+                        "unknown target `{t}` (expected one of: {})",
+                        ExportTarget::names().join(", ")
+                    )
+                })?,
+                None => ExportTarget::host().ok_or("pass --target linux|windows|macos")?,
+            };
+            let player = match &a.player {
+                Some(p) => p.clone(),
+                None => find_player(target, None).ok_or_else(|| {
+                    format!(
+                        "no {} player found; pass --player <path>.\n{}",
+                        target.label(),
+                        missing_player_help(target)
+                    )
+                })?,
+            };
             let mut core = EditorCore::open(&project, false).map_err(|e| e.to_string())?;
-            let report = core.export(&out, &player).map_err(|e| e.to_string())?;
+            let report = core
+                .export(&out, &player, target)
+                .map_err(|e| e.to_string())?;
             println!(
-                "exported {} and {} ({} assets, {} bytes)",
+                "exported {} for {}: {} and {} ({} assets, {} bytes)",
+                report.package.display(),
+                target.label(),
                 report.executable.display(),
                 report.bundle.display(),
                 report.asset_count,
                 report.bundle_bytes
             );
+            for note in &report.notes {
+                println!("note: {note}");
+            }
             Ok(())
         }
         Some(other) => Err(format!("unknown command `{other}`")),
@@ -166,7 +205,22 @@ fn run(a: Args) -> Result<(), String> {
                     None => Ok(()),
                 };
             }
-            let core = EditorCore::open(&project, a.new).map_err(|e| e.to_string())?;
+            if a.new {
+                let template = parse_template(a.template.as_deref()).map_err(|e| e.to_string())?;
+                let name = project
+                    .canonicalize()
+                    .ok()
+                    .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(String::from))
+                    .or_else(|| {
+                        project
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(String::from)
+                    })
+                    .unwrap_or_else(|| "New Game".into());
+                ensure_project(&project, &name, template).map_err(|e| e.to_string())?;
+            }
+            let core = EditorCore::open(&project, false).map_err(|e| e.to_string())?;
             if a.headless {
                 let mut core = core;
                 core.set_audio_enabled(false);

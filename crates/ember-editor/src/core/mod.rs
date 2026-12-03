@@ -11,7 +11,7 @@ use ember_runtime::core::prefab::PrefabCache;
 use ember_runtime::core::project::{ProjectManifest, create_project};
 use ember_runtime::core::scene::{Prefab, SceneFile, SceneSettings};
 use ember_runtime::core::{EntityId, Name, OutsideRefs, Transform, World};
-use ember_runtime::export::{ExportOptions, ExportReport, export_game};
+use ember_runtime::export::{ExportOptions, ExportReport, ExportTarget, export_game};
 use ember_runtime::{EngineLog, ScriptDiagnostic, ScriptRuntime, Simulation};
 
 use crate::camera::EditorCamera;
@@ -1360,8 +1360,16 @@ impl EditorCore {
 
     // ------------------------------------------------------------ export
 
-    /// Exports the project as a standalone game.
-    pub fn export(&mut self, out_dir: &Path, player: &Path) -> EditorResult<ExportReport> {
+    /// Exports the project as a standalone game for `target`, shipping the
+    /// `player` executable (which must be built for that target). The
+    /// report's shipping notes (signing, permissions) are logged as
+    /// warnings so the console shows them.
+    pub fn export(
+        &mut self,
+        out_dir: &Path,
+        player: &Path,
+        target: ExportTarget,
+    ) -> EditorResult<ExportReport> {
         if let Some(path) = self.prefab_mode() {
             return Err(EditorError::State(format!(
                 "close the prefab `{path}` before exporting"
@@ -1376,6 +1384,7 @@ impl EditorCore {
                 project_dir: self.project_dir.clone(),
                 out_dir: out_dir.to_path_buf(),
                 player_binary: player.to_path_buf(),
+                target,
             },
             |src| {
                 checker
@@ -1389,11 +1398,15 @@ impl EditorCore {
         self.log.info(
             "editor",
             format!(
-                "exported {} ({} assets)",
-                report.executable.display(),
+                "exported {} for {} ({} assets)",
+                report.package.display(),
+                target.label(),
                 report.asset_count
             ),
         );
+        for note in &report.notes {
+            self.log.warn("export", note.clone());
+        }
         Ok(report)
     }
 }

@@ -1,8 +1,17 @@
 // Exercises the entire Spark engine API against the sandbox scene.
 //
-// The integration test `crates/ember-runtime/tests/sandbox.rs` runs this
-// scene headless for 150 frames and asserts `completed == true` and
+// The "API Test" entity is inactive in the scene, so pressing Play shows
+// the sandbox without test output. To run the test on a desktop, select
+// "API Test" in the hierarchy, tick Active and press Play; don't touch the
+// mouse or keyboard while it runs. The integration test
+// `crates/ember-runtime/tests/sandbox.rs` activates it, runs the scene
+// headless for 150 frames and asserts `completed == true` and
 // `failures == 0`. Every failed check is printed as `FAIL: <what>`.
+//
+// Checks that span several frames run on a timeline of `tick`s: one tick
+// per frame, but never faster than 60 per second of real time, so the
+// test behaves the same headless (fixed 1/60 s frames), in a slow debug
+// build and on a 240 Hz display. Physics-driven checks count fixed steps.
 
 import "scripts/lib/api_types.spk" as types
 
@@ -10,6 +19,16 @@ export var failures: int = 0
 export var checks: int = 0
 export var completed: bool = false
 export var frames: int = 0
+// What the display reported; tests/sandbox.rs checks the exact headless
+// values (no monitor, scale 1) while this script only checks what holds
+// in a window too.
+export var resolutions_seen: int = -1
+export var scale_seen: float = 0.0
+// Timeline position (see the header) and whether it advanced this frame.
+export var tick: int = 0
+var ticked = false
+var fixed_steps = 0
+var lab_checked = false
 
 var spawned: entity
 var collisions = 0
@@ -105,6 +124,11 @@ fn language_features() {
     let gone = world.spawn("Gone")
     world.destroy(gone)
     gone.send(types.Probe.Ping(100))
+}
+
+// True in the frame in which the timeline reaches tick `n`.
+fn at(n: int) -> bool {
+    return ticked and tick == n
 }
 
 fn check(cond: bool, what: str) {
@@ -493,21 +517,28 @@ fn audio_mixer_start() {
 }
 
 fn audio_mixer_frame() {
-    if frames == 2 {
-        mix_pos = audio.position(mix_amb)
+    if at(2) {
         time.set_scale(0.0)
     }
-    if frames == 3 {
+    if at(3) {
         check(audio.game_paused() and audio.bus_paused("ambience"), "time scale 0 pauses game audio")
         check(not audio.bus_paused("ui"), "the ui bus keeps playing")
+    }
+    // A real device keeps playing for a moment after the pause request (the
+    // request reaches the audio thread, then a short declicking fade), so
+    // the position is sampled once the voice has settled.
+    if at(8) {
+        mix_pos = audio.position(mix_amb)
+    }
+    if at(12) {
         check(near(audio.position(mix_amb), mix_pos), "paused voices keep their position")
         time.set_scale(1.0)
     }
-    if frames == 4 {
+    if at(16) {
         check(not audio.game_paused(), "audio resumes with the time scale")
         check(audio.position(mix_amb) > mix_pos, "voices resume from where they paused")
     }
-    if frames == 60 {
+    if at(60) {
         check(near(audio.bus_volume("voice"), 0.0), "audio.fade_bus reaches its target")
         audio.set_bus_volume("voice", 1.0)
         check(math.abs(audio.volume(mix_amb) - 0.1) < 0.001, "audio.fade_to reaches its target")
@@ -517,6 +548,7 @@ fn audio_mixer_frame() {
 }
 
 fn on_fixed_update(dt: float) {
+    fixed_steps += 1
     check(near(dt, time.fixed_delta()), "fixed dt")
     drive_hero(dt)
 }
@@ -581,28 +613,36 @@ fn ui_retained_checks() {
     check(not ui.focused().valid(), "ui.clear_focus")
     check(not ui.clicked(probe_button) and not ui.hovered(probe_button) and not ui.pressed(probe_button), "ui.clicked / hovered / pressed")
     check(not ui.pointer_over_ui(), "ui.pointer_over_ui")
-    // The sandbox view is 1280x720; the canvas scales a 1920x1080 reference.
+    // The canvas scales a 1920x1080 reference to the view, matching width
+    // and height halfway (logarithmically): k = sqrt(kx * ky).
+    let view = ui.screen_size()
     let k = ui.canvas_scale(probe_canvas)
-    check(near(k, 1280.0 / 1920.0), "ui.canvas_scale")
-    let c = ui.screen_to_canvas(probe_canvas, vec2(640, 360))
-    check(near(c.x, 960.0) and near(c.y, 540.0), "ui.screen_to_canvas")
+    check(near(k, math.sqrt(view.x / 1920.0 * view.y / 1080.0)), "ui.canvas_scale")
+    let c = ui.screen_to_canvas(probe_canvas, view * 0.5)
+    check(near(c.x, view.x * 0.5 / k) and near(c.y, view.y * 0.5 / k), "ui.screen_to_canvas")
     let back = ui.canvas_to_screen(probe_canvas, c)
-    check(near(back.x, 640.0) and near(back.y, 360.0), "ui.canvas_to_screen")
+    check(near(back.x, view.x * 0.5) and near(back.y, view.y * 0.5), "ui.canvas_to_screen")
     ui.image("assets/ui/check.png", vec2(10, 100), vec2(32, 32), vec3(1, 1, 1), 1.0)
     ui.text_font("custom font", "assets/fonts/JetBrainsMono-Regular.ttf", vec2(10, 140), 20.0, vec3(1, 1, 1))
     check(not ui.button("probe", "Probe", vec2(10, 170), vec2(120, 32)), "ui.button (not clicked)")
 }
 
 fn ui_layout_checks() {
-    // Laid out at the end of the frame it appeared: 240x60 units at 2/3 scale.
+    // Laid out at the end of the frame it appeared: 240x60 canvas units,
+    // horizontally centred.
+    let k = ui.canvas_scale(probe_canvas)
     let size = ui.rect_size(probe_button)
-    check(near(size.x, 160.0) and near(size.y, 40.0), "ui.rect_size")
+    check(near(size.x, 240.0 * k) and near(size.y, 60.0 * k), "ui.rect_size")
     let pos = ui.rect_position(probe_button)
-    check(near(pos.x, 640.0 - 80.0), "ui.rect_position")
+    check(near(pos.x, ui.screen_size().x * 0.5 - 120.0 * k), "ui.rect_position")
 }
 
 fn on_update(dt: float) {
     frames += 1
+    ticked = time.unscaled_elapsed() >= (float(tick) + 0.75) / 60.0
+    if ticked {
+        tick += 1
+    }
     animation_checks_update()
     audio_mixer_frame()
     nav_checks_update()
@@ -620,7 +660,10 @@ fn on_update(dt: float) {
     if frames == 5 {
         scene_checks_later()
     }
-    if frames == 100 {
+    // The physics lab is judged after 100 simulated steps, however many
+    // frames that took (the audio checks pause the game for a while).
+    if not lab_checked and fixed_steps >= 100 {
+        lab_checked = true
         physics_lab_results()
     }
     if frames == 2 {
@@ -628,7 +671,7 @@ fn on_update(dt: float) {
         check(pings == 3 and ping_from == self, "messages: send and sender")
         check(pongs == 1, "messages: broadcast")
     }
-    if frames == 120 {
+    if not completed and lab_checked and tick >= 120 {
         check(spawned.position.y < 5.0, "spawned body falls")
         spawned.velocity = vec3(1, 0, 0)
         check(near(spawned.velocity.x, 1.0), "velocity set")
@@ -813,7 +856,8 @@ fn physics_lab_queries() {
 }
 
 fn drive_hero(dt: float) {
-    if frames >= 1 and frames < 90 and lab_hero.valid() {
+    // 89 steps, starting once the hero's collider is in the physics world.
+    if fixed_steps >= 2 and fixed_steps < 91 and lab_hero.valid() {
         hero_moved += lab_hero.move_and_slide(vec3(2, -5, 0), dt)
     }
 }
@@ -899,12 +943,12 @@ fn animation_checks_start() {
 
 fn animation_checks_update() {
     let arm = world.find("Rigged Arm")
-    if frames == 119 {
+    if at(119) {
         // Seek the crossfaded "bend" clip to its 90° peak; the pose lands this frame.
         arm.animation_time = 0.5
         check(near(arm.animation_time, 0.5), "animation_time seek")
     }
-    if frames == 120 {
+    if at(120) {
         check(arm.get_int("peaks") >= 1, "on_animation_event (peak)")
         check(arm.get_int("events") >= 2, "on_animation_event (rest + peak)")
         check(arm.get_int("late_updates") >= 100, "on_late_update")
@@ -965,7 +1009,7 @@ fn flat_distance(a: vec3, b: vec3) -> float {
 
 fn nav_checks_update() {
     let probe = world.find("Nav Probe")
-    if frames == 10 {
+    if at(10) {
         check(probe.has_path() and not probe.path_pending(), "has_path")
         check(probe.nav_velocity().length() > 0.1, "nav_velocity")
         check(probe.remaining_distance() > 0.5, "remaining_distance")
@@ -974,7 +1018,7 @@ fn nav_checks_update() {
         check(not probe.is_path_partial(), "is_path_partial")
         check(not probe.is_on_nav_link(), "is_on_nav_link")
     }
-    if frames == 100 {
+    if at(100) {
         check(probe.get_int("arrivals") == 1, "on_destination_reached")
         check(flat_distance(probe.world_position, probe_goal) < 0.4, "agent walked to its destination")
         check(probe.nav_warp(vec3(-56, 0.6, 7)), "nav_warp")
@@ -1286,16 +1330,30 @@ fn gameplay_services_checks() {
     display.set_fullscreen("borderless")
     check(display.fullscreen() == "borderless", "display.set_fullscreen")
     display.set_fullscreen("windowed")
+    // Requests are applied at the end of the frame, so restoring the size
+    // right away leaves a real window untouched.
+    let size0 = display.size()
     display.set_size(1600, 900)
     check(display.size() == vec2(1600, 900), "display.set_size / size")
+    display.set_size(int(size0.x), int(size0.y))
     display.set_vsync(false)
     check(not display.vsync(), "display.set_vsync / vsync")
     display.set_vsync(true)
     display.set_cursor_visible(false)
     check(not display.cursor_visible(), "display.set_cursor_visible / cursor_visible")
     display.set_cursor_visible(true)
-    check(display.resolutions().len() == 0, "display.resolutions without a monitor")
-    check(ui.scale_factor() == 1.0, "ui.scale_factor")
+    // Empty headless; the monitor's resolutions, largest first, in a window.
+    let modes = display.resolutions()
+    var sorted = true
+    for i in 1..modes.len() {
+        if modes[i].x * modes[i].y > modes[i - 1].x * modes[i - 1].y {
+            sorted = false
+        }
+    }
+    check(sorted, "display.resolutions")
+    resolutions_seen = modes.len()
+    scale_seen = ui.scale_factor()
+    check(scale_seen > 0.0, "ui.scale_factor")
 
     // ---- real time
     check(time.unscaled_elapsed() >= 0.0, "time.unscaled_elapsed")

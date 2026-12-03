@@ -25,11 +25,11 @@ file.
 
 * **Debugger:** breakpoints, stepping, locals/watch, a clickable and copyable
   call stack (Priya).
-* **Sample project:** the sandbox's API-test HUD ("failures: 2" on a real
-  desktop) and debug lines alarm newcomers; ship a clean starter level.
-* **Tutorial:** continue `getting-started.md` with a HUD, win/lose and
-  restart; a "coming from Lua" Spark cheat sheet (Sam).
-* **Export:** Windows/macOS targets from the export dialog (Sam).
+* **Export:** the Windows player cross-built with MinGW starts under Wine
+  (finds the `.pak`, creates the Vulkan device and the window) but
+  Wine on the Xvfb test desktop shows a black window, so its picture has
+  only been checked on Linux; check it on real Windows. macOS exports are
+  tested with fake Mach-O players only.
 * **Game UI tools:** handles inside rotated parents or on tilted
   world-space canvases (today those elements are edited in the inspector);
   the navmesh fill overlay is drawn without depth and tints walls in front
