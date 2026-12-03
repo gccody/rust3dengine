@@ -1140,12 +1140,8 @@ pub fn dispatch(
                 } else {
                     w.set_component_json(id, kind, value)
                 };
-                r.map_err(|e| EditorError::Invalid(e.to_string()))?;
-                // Blockout parameters only mean something with their parts.
-                if kind.name() == "blockout" {
-                    crate::core::blockout::regenerate(w, id).map_err(EditorError::Invalid)?;
-                }
-                Ok(())
+                // Blockout parameters rebuild their parts (`EditorCore::edit`).
+                r.map_err(|e| EditorError::Invalid(e.to_string()))
             })
             .map_err(from_editor)?;
             core.active_world()

@@ -165,6 +165,21 @@ pub fn rigid_follow(
     )
 }
 
+/// Turns smaller than this (radians) count as no turn at all.
+pub const NO_TURN: f32 = 1e-5;
+
+/// The local rotation of an object after its world placement turns by
+/// `turn`, given its current `local` rotation and its parent's world
+/// rotation. Worked out on the local rotation instead of a decomposed world
+/// matrix, so mirrored (negative) scales and non-uniformly scaled parents
+/// keep their orientation; with no turn the rotation is returned unchanged.
+pub fn turned_local_rotation(local: Quat, parent_rotation: Quat, turn: Quat) -> Quat {
+    if turn.angle_between(Quat::IDENTITY) <= NO_TURN {
+        return local;
+    }
+    (parent_rotation.inverse() * turn * parent_rotation * local).normalize()
+}
+
 /// Halves a snap step, staying within `MIN_SNAP_STEP..=max`.
 pub fn halve_step(step: f32, max: f32) -> f32 {
     clamp_step(step * 0.5, max)
@@ -194,6 +209,7 @@ pub fn array_offsets(count: usize, offset: Vec3) -> Vec<Vec3> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ember_runtime::core::glam::Affine3A;
 
     fn camera() -> CameraDesc {
         CameraDesc::look_at(
@@ -358,5 +374,32 @@ mod tests {
             ]
         );
         assert!(array_offsets(0, Vec3::X).is_empty());
+    }
+
+    #[test]
+    fn turned_local_rotation_keeps_mirrors_and_skewed_parents() {
+        let local = Quat::from_rotation_y(0.6);
+        // No turn: the local rotation is kept bit for bit.
+        assert_eq!(
+            turned_local_rotation(local, Quat::from_rotation_x(0.3), Quat::IDENTITY),
+            local
+        );
+        // A turn under a turned parent is applied in world space.
+        let parent = Quat::from_rotation_z(0.4);
+        let turn = Quat::from_rotation_y(0.5);
+        let t = turned_local_rotation(local, parent, turn);
+        assert!((parent * t).abs_diff_eq(turn * parent * local, 1e-5));
+        // A mirrored object turned about Y keeps its mirror axis: the
+        // world matrix is the turn applied to the original one.
+        let mirrored = Affine3A::from_scale_rotation_translation(
+            Vec3::new(1.0, -1.0, 1.0),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+        );
+        let r = turned_local_rotation(Quat::IDENTITY, Quat::IDENTITY, turn);
+        let after =
+            Affine3A::from_scale_rotation_translation(Vec3::new(1.0, -1.0, 1.0), r, Vec3::ZERO);
+        let expected = Affine3A::from_quat(turn) * mirrored;
+        assert!(after.matrix3.abs_diff_eq(expected.matrix3, 1e-5));
     }
 }

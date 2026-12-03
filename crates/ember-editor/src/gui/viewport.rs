@@ -343,13 +343,20 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         rotate_degrees: ui.prefs.snap_rotate,
         scale: ui.prefs.snap_scale,
     };
+    // Hold V: vertex snapping (see `level_tools`). A press anywhere then
+    // drags the selection by the vertex the hover marker shows.
+    let vertex_key = !modifiers.command
+        && ctx.memory(|m| m.focused().is_none())
+        && ctx.input(|i| i.key_down(egui::Key::V));
+    let vertex_grab = level_tools::starts_vertex_drag(vertex_key, ui.gizmo_mode, gizmo.is_some());
+    let grab_axis = if vertex_grab {
+        Some(Axis::Center)
+    } else {
+        ui.press_axis.or(ui.hovered_axis)
+    };
     if response.drag_started_by(egui::PointerButton::Primary)
         && !modifiers.alt
-        && let (Some((pid, g)), Some(axis), Some(p)) = (
-            gizmo,
-            ui.press_axis.or(ui.hovered_axis),
-            press_origin.or(pointer),
-        )
+        && let (Some((pid, g)), Some(axis), Some(p)) = (gizmo, grab_axis, press_origin.or(pointer))
     {
         let lp = to_local(p);
         let ray = screen_ray(&cam, lp, size);
@@ -401,7 +408,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             };
             core.begin_edit(label);
             let dragged: Vec<EntityId> = drags.iter().map(|(_, id)| *id).collect();
-            level_tools::begin_drag(core, ui, &dragged);
+            if vertex_grab {
+                level_tools::begin_vertex_drag(core, ui, &dragged, &cam, size, lp);
+            } else {
+                level_tools::begin_drag(core, ui, &dragged);
+            }
             ui.drag = Some(drags);
         }
     }
@@ -410,10 +421,6 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         level_tools::end_drag(ui);
         core.end_edit();
     }
-    // Hold V: vertex snapping (see `level_tools`).
-    let vertex_key = !modifiers.command
-        && ctx.memory(|m| m.focused().is_none())
-        && ctx.input(|i| i.key_down(egui::Key::V));
     level_tools::hover_marker(core, ui, &cam, size, pointer.map(to_local), vertex_key);
     // Apply only while the button is down: on the release frame modifiers
     // (Ctrl for snapping) may already be up, which would un-snap the result.
@@ -444,7 +451,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                         // The group moves rigidly (a surface-aligned move
                         // also turns it around the primary).
                         let w = Transform::from_affine(&dr.start_world);
-                        let (target, rot) = crate::snapping::rigid_follow(
+                        let (target, _) = crate::snapping::rigid_follow(
                             w.translation,
                             w.rotation,
                             start_world.translation,
@@ -452,10 +459,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                             drot,
                         );
                         t.translation = dr.parent_world.inverse().transform_point3(target);
-                        if drot.angle_between(Quat::IDENTITY) > 1e-5 {
-                            let parent_rot = Transform::from_affine(&dr.parent_world).rotation;
-                            t.rotation = (parent_rot.inverse() * rot).normalize();
-                        }
+                        let parent_rot =
+                            crate::core::orientation(&core.world, core.world.parent(*id));
+                        t.rotation = crate::snapping::turned_local_rotation(
+                            dr.start_local.rotation,
+                            parent_rot,
+                            drot,
+                        );
                     }
                     GizmoMode::Rotate => {
                         let w = Transform::from_affine(&dr.start_world);
@@ -934,7 +944,7 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
                         a,
                         ui.prefs.surface_snap,
                         icons::STACK_SIMPLE,
-                        "Surface snapping: dragging the move tool's centre handle places the selection on the surface under the cursor. Right-click for options. Hold V while dragging to snap a vertex onto the vertex under the cursor.",
+                        "Surface snapping: dragging the move tool's centre handle places the selection on the surface under the cursor. Right-click for options. Hold V and drag from the highlighted vertex to snap it onto the vertex under the cursor.",
                     );
                     if surface.clicked() {
                         commands::run(Command::ToggleSurfaceSnap, &ctx, core, ui);

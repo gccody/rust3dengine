@@ -325,9 +325,13 @@ rewritten references the same way, so undoing it moves the file back
 puts its path back). `prefab.create` never replaces an existing file unless
 asked to (`overwrite`). Prefab files changed outside the editor update
 their instances when assets are polled, as one undo step on top of the
-kept history: undoing it shows the instances' previous version without
-touching the file (which belongs to whoever changed it), and the next
-reload or reopen follows the file again.
+kept history. Undo never touches the file (it belongs to whoever changed
+it): instances restored as built from an older version of their prefab
+(by undoing the reload or a step before it) are rebased onto the current
+version, with what they show recorded as overrides
+(`PrefabCache::rebase_instances`), so what the editor shows is what the
+scene saves and reopens; redoing the reload returns to the file's
+version.
 
 **Runtime scene switches** (`ember_runtime::scene_manager`) are two-phase.
 *Prepare* (fallible, no side effects) parses the file, builds the world and
@@ -368,7 +372,14 @@ surface placement, rigid group moves, step halving) lives in
 a root with the `blockout` component whose children tagged `blockout_part`
 are generated from its parameters (`ember_editor::core::blockout`);
 regenerating reuses the parts, so their materials, colliders and ids
-survive a parameter change.
+survive a parameter change, and things parented to a part that goes away
+move to the piece. Every edit that adds or changes a `blockout` component
+rebuilds its parts in the same undo step (`EditorCore::edit` and long
+edits); pieces that cannot be rebuilt (members of linked prefab
+instances) keep their parameters. Moves made by snapping turn the local
+rotation (`snapping::turned_local_rotation`) instead of rebuilding it from
+a decomposed world matrix, so mirrored objects and children of
+non-uniformly scaled parents keep their orientation.
 
 ## Ownership & borrowing model
 

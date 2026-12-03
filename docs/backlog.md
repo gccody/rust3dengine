@@ -89,5 +89,11 @@ tap, chords), display settings helper.
 * Rendering: equal-size shadow atlas tiles, no HDR LUTs, glTF samplers not
   imported.
 * Particles/VFX and LOD are not implemented (parity checklist).
-* Intermittent hang seen once in `crates/ember-editor/tests/rpc_workflow.rs`
-  under heavy load; not reproduced.
+* GPU: creating/destroying several Vulkan devices at once in one process
+  can deadlock inside the NVIDIA driver (threads parked in
+  `rt_mutex_schedule`). This was the intermittent `rpc_workflow` hang
+  (reproduced with 4-10 copies of the test binary in parallel; fixed there
+  by giving only the screenshot test a GPU). Other test binaries that open
+  several `GpuContext::new_headless()` in parallel may still hit it; a
+  process-wide lock around GPU context creation and teardown in
+  `ember-renderer` would close it for good.

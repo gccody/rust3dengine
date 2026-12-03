@@ -16,10 +16,11 @@ use ember_runtime::renderer::CameraDesc;
 
 use super::state::{Dialog, UiState};
 use crate::camera::world_to_screen;
-use crate::core::EditorCore;
+use crate::core::{EditorCore, orientation};
 use crate::gizmo::{Axis, GizmoDrag, GizmoMode};
 use crate::snapping::{
     self, MAX_ROTATE_STEP, MAX_SNAP_STEP, VERTEX_PICK_PIXELS, nearest_on_screen, surface_placement,
+    turned_local_rotation,
 };
 
 /// Screen radius used to pick the selection's own vertex (any distance:
@@ -121,20 +122,55 @@ pub fn begin_drag(core: &mut EditorCore, ui: &mut UiState, ids: &[EntityId]) {
         .collect();
 }
 
+/// Starts a vertex-snap drag of `ids` (the primary first) pressed at
+/// `press` (viewport pixels) with V held: grabs the selection's vertex
+/// nearest the press, the one the hover marker showed, wherever on the
+/// selection the press was (not only on a gizmo handle).
+pub fn begin_vertex_drag(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    ids: &[EntityId],
+    cam: &CameraDesc,
+    viewport: Vec2,
+    press: Vec2,
+) {
+    begin_drag(core, ui, ids);
+    if let Some(&primary) = ids.first() {
+        ui.level.vertex_local = Some(grab_vertex(core, ids, primary, cam, viewport, press));
+    }
+}
+
+/// Does a primary press start a vertex-snap drag instead of a gizmo
+/// handle drag or a box selection? With V held, the move tool and a
+/// selection to drag.
+pub fn starts_vertex_drag(vertex_key: bool, mode: GizmoMode, has_selection: bool) -> bool {
+    vertex_key && mode == GizmoMode::Translate && has_selection
+}
+
 /// Ends a drag (or V was released).
 pub fn end_drag(ui: &mut UiState) {
     ui.level.vertex_local = None;
     ui.level.marker = None;
 }
 
-/// The local transform for a world placement under `parent_world`,
-/// keeping `scale`.
-pub fn local_from_world(parent_world: &Affine3A, pos: Vec3, rot: Quat, scale: Vec3) -> Transform {
-    let parent = Transform::from_affine(parent_world);
+/// The local transform of an object that started at `start_local` under
+/// `parent_world` (whose orientation is `parent_rot`, see
+/// [`crate::core::orientation`]) once its origin is at world position `pos`
+/// and it has turned by `turn` (world space). The rotation is turned on the
+/// local rotation, never rebuilt from a decomposed world matrix, so
+/// mirrored objects and children of non-uniformly scaled parents keep their
+/// orientation; the scale is kept.
+pub fn local_from_world(
+    parent_world: &Affine3A,
+    parent_rot: Quat,
+    start_local: &Transform,
+    pos: Vec3,
+    turn: Quat,
+) -> Transform {
     Transform {
         translation: parent_world.inverse().transform_point3(pos),
-        rotation: (parent.rotation.inverse() * rot).normalize(),
-        scale,
+        rotation: turned_local_rotation(start_local.rotation, parent_rot, turn),
+        scale: start_local.scale,
     }
 }
 
@@ -179,6 +215,8 @@ pub fn drag_override(
     }
     let ids: Vec<EntityId> = drags.iter().map(|(_, id)| *id).collect();
     let start = Transform::from_affine(&first.start_world);
+    let world = core.active_world();
+    let parent_rot = orientation(world, world.parent(primary));
     if !vertex {
         ui.level.vertex_local = None;
         ui.level.marker = None;
@@ -200,25 +238,29 @@ pub fn drag_override(
         let pos = start.translation + (target - source_start);
         return Some(local_from_world(
             &first.parent_world,
+            parent_rot,
+            &first.start_local,
             pos,
-            start.rotation,
-            first.start_local.scale,
+            Quat::IDENTITY,
         ));
     }
     if ui.prefs.surface_snap && first.axis == Axis::Center {
         let hit = core.raycast_surface(ray.0, ray.1, &ids, true)?;
+        let start_rot = (parent_rot * first.start_local.rotation).normalize();
         let (pos, rot) = surface_placement(
             hit.point,
             hit.normal,
-            start.rotation,
+            start_rot,
             ui.prefs.surface_align,
             &ui.level.drag_points,
         );
+        let turn = (rot * start_rot.inverse()).normalize();
         return Some(local_from_world(
             &first.parent_world,
+            parent_rot,
+            &first.start_local,
             pos,
-            rot,
-            first.start_local.scale,
+            turn,
         ));
     }
     None
@@ -384,12 +426,40 @@ mod tests {
             Quat::from_rotation_y(1.0),
             Vec3::new(1.0, 2.0, 3.0),
         );
-        let t = local_from_world(&parent, Vec3::new(5.0, 0.0, 0.0), Quat::IDENTITY, Vec3::ONE);
+        let start = Transform {
+            translation: Vec3::ZERO,
+            rotation: Quat::from_rotation_y(0.6),
+            scale: Vec3::new(1.0, -1.0, 1.0),
+        };
+        let t = local_from_world(
+            &parent,
+            Quat::from_rotation_y(1.0),
+            &start,
+            Vec3::new(5.0, 0.0, 0.0),
+            Quat::IDENTITY,
+        );
         let back = parent * t.to_affine();
         assert!(
             back.translation
                 .abs_diff_eq(Vec3::new(5.0, 0.0, 0.0).into(), 1e-4)
         );
+        // A move without a turn keeps the mirrored local rotation exactly.
+        assert_eq!(t.rotation, start.rotation);
+        assert_eq!(t.scale, start.scale);
+        // Under a non-uniformly scaled parent too.
+        let skewed = Affine3A::from_scale_rotation_translation(
+            Vec3::new(3.0, 1.0, 1.0),
+            Quat::IDENTITY,
+            Vec3::ZERO,
+        );
+        let t = local_from_world(
+            &skewed,
+            Quat::IDENTITY,
+            &start,
+            Vec3::new(1.0, 2.0, 3.0),
+            Quat::IDENTITY,
+        );
+        assert_eq!(t.rotation, start.rotation);
     }
 
     /// A translate drag of `id` on the centre handle, started at `cursor`.
@@ -463,6 +533,43 @@ mod tests {
         assert!(drag_override(&mut core, &mut ui, &drags, ray, empty, &cam, vp, false).is_none());
         assert!(ui.level.marker.is_none());
         let _ = b;
+    }
+
+    #[test]
+    fn a_v_press_grabs_the_hovered_vertex_not_the_one_nearest_the_gizmo() {
+        let (_d, mut core) = project();
+        let a = cube(&mut core, "A", Vec3::new(0.0, 0.5, 0.0));
+        let _b = cube(&mut core, "B", Vec3::new(3.0, 0.5, 0.0));
+        let cam = top_camera();
+        let vp = Vec2::new(800.0, 600.0);
+        let mut ui = UiState::default();
+        assert!(starts_vertex_drag(true, GizmoMode::Translate, true));
+        assert!(!starts_vertex_drag(false, GizmoMode::Translate, true));
+        assert!(!starts_vertex_drag(true, GizmoMode::Rotate, true));
+        assert!(!starts_vertex_drag(true, GizmoMode::Translate, false));
+        // The hover marker shows A's -X-Z top corner under the cursor; the
+        // press there (far from the gizmo at A's centre) grabs it.
+        let corner = Vec3::new(-0.5, 1.0, -0.5);
+        let press = world_to_screen(&cam, corner, vp).unwrap();
+        core.selection.set(Some(a));
+        hover_marker(&mut core, &mut ui, &cam, vp, Some(press), true);
+        assert!(ui.level.marker.unwrap().0.abs_diff_eq(corner, 1e-4));
+        let drag = centre_drag(&core, a, &cam, vp, press);
+        let drags = vec![(drag, a)];
+        begin_vertex_drag(&mut core, &mut ui, &[a], &cam, vp, press);
+        // Dragged next to B's -X-Z top corner: that corner of A lands on it,
+        // although the cursor is now nearer A's other corners.
+        let target = Vec3::new(2.5, 1.0, -0.5);
+        let t_s = world_to_screen(&cam, target, vp).unwrap();
+        let c_s = world_to_screen(&cam, Vec3::new(3.0, 1.0, 0.0), vp).unwrap();
+        let cursor = t_s + (c_s - t_s).normalize() * 3.0;
+        let ray = crate::camera::screen_ray(&cam, cursor, vp);
+        let t = drag_override(&mut core, &mut ui, &drags, ray, cursor, &cam, vp, true).unwrap();
+        assert!(
+            t.translation.abs_diff_eq(Vec3::new(3.0, 0.5, 0.0), 1e-4),
+            "{}",
+            t.translation
+        );
     }
 
     #[test]

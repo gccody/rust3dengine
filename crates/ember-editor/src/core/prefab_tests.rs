@@ -461,14 +461,81 @@ fn undoing_a_reload_keeps_earlier_steps_and_never_touches_the_file() {
         Vec3::new(0.0, 4.0, 0.0),
         "the earlier step was undone"
     );
-    // The instance's own overrides are what the scene saves: reopening
-    // builds it from the prefab file, which was never touched.
+    // What the editor shows is what the scene saves: the previous name is
+    // an override on top of the file, which was never touched.
+    core.save_scene(None).unwrap();
+    core.open_scene("scenes/main.scene.ron").unwrap();
+    let light = instance(&core, cube).entities["2"];
+    assert_eq!(core.world.name(light), "Light");
+    assert!(read(dir.path(), &path).unwrap().contains("\"Bulb\""));
+    assert!(!core.prefab_overrides(cube).unwrap().is_empty());
+}
+
+/// Reloads `lamp` after renaming its light on disk to `name`.
+fn rename_light_externally(dir: &Path, core: &mut EditorCore, path: &str, from: &str, to: &str) {
+    let text = read(dir, path).unwrap();
+    write_externally(
+        dir,
+        path,
+        &text.replace(&format!("\"{from}\""), &format!("\"{to}\"")),
+    );
+    core.poll_asset_changes();
+}
+
+#[test]
+fn an_undone_reload_saves_what_is_shown_touched_or_not() {
+    for touch in [false, true] {
+        let (dir, mut core) = project();
+        let (cube, path) = lamp(&mut core);
+        core.save_scene(None).unwrap();
+        let light = instance(&core, cube).entities["2"];
+        rename_light_externally(dir.path(), &mut core, &path, "Light", "Bulb");
+        core.undo().unwrap();
+        assert_eq!(core.world.name(light), "Light");
+        if touch {
+            // Editing the instance afterwards keeps the shown name.
+            core.edit("Move", |w, _| {
+                w.insert(cube, Transform::from_translation(Vec3::new(1.0, 2.0, 3.0)))
+                    .map_err(|e| invalid(e.to_string()))
+            })
+            .unwrap();
+            assert_eq!(core.world.name(light), "Light");
+        }
+        // A later change of the file keeps the override too.
+        rename_light_externally(dir.path(), &mut core, &path, "Bulb", "Lamp");
+        assert_eq!(core.world.name(light), "Light", "touch = {touch}");
+        core.save_scene(None).unwrap();
+        core.open_scene("scenes/main.scene.ron").unwrap();
+        let light = instance(&core, cube).entities["2"];
+        assert_eq!(core.world.name(light), "Light", "touch = {touch}");
+        if touch {
+            assert_eq!(
+                core.world.get::<Transform>(cube).unwrap().translation,
+                Vec3::new(1.0, 2.0, 3.0)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_redone_reload_saves_the_file_version_without_overrides() {
+    let (dir, mut core) = project();
+    let (cube, path) = lamp(&mut core);
+    core.save_scene(None).unwrap();
+    let light = instance(&core, cube).entities["2"];
+    rename_light_externally(dir.path(), &mut core, &path, "Light", "Bulb");
+    core.undo().unwrap();
+    core.redo().unwrap();
+    assert_eq!(core.world.name(light), "Bulb");
+    assert!(core.prefab_overrides(cube).unwrap().is_empty());
     core.save_scene(None).unwrap();
     core.open_scene("scenes/main.scene.ron").unwrap();
     let light = instance(&core, cube).entities["2"];
     assert_eq!(core.world.name(light), "Bulb");
-    assert!(read(dir.path(), &path).unwrap().contains("\"Bulb\""));
     assert!(core.prefab_overrides(cube).unwrap().is_empty());
+    // And it follows the next change of the file.
+    rename_light_externally(dir.path(), &mut core, &path, "Bulb", "Lamp");
+    assert_eq!(core.world.name(light), "Lamp");
 }
 
 #[test]

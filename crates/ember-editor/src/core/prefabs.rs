@@ -746,12 +746,13 @@ impl EditorCore {
     /// Rebuilds the edited world's instances of the prefabs `paths` (whose
     /// documents changed) and records the result as one undo step labelled
     /// `label`, instead of clearing the history: earlier steps stay
-    /// undoable. The step records entities only: undoing it shows the
-    /// instances as they were built from the previous version, with their
-    /// own overrides, and never touches the prefab files (another program
-    /// may own them). Overrides are always relative to the version an
-    /// instance was built from, so saving after an undo stores the same
-    /// overrides and reopening the scene follows the file again.
+    /// undoable. The step never touches the prefab files (another program
+    /// may own them). Undoing it shows the instances as they were, on top
+    /// of the prefab's current version: what differs from that version
+    /// becomes overrides of the instances (see
+    /// [`EditorCore::rebase_stale_instances`]), so what the editor shows
+    /// is what saving stores and reopening shows. Redo returns to the
+    /// file's version.
     pub(crate) fn push_prefab_reload(&mut self, paths: &BTreeSet<String>, label: String) {
         let before = Snapshot::capture(&self.world, &self.settings);
         for path in paths {
@@ -766,6 +767,17 @@ impl EditorCore {
                 "editor",
                 format!("{label}: instances updated (Undo shows their previous version)"),
             );
+        }
+    }
+
+    /// After undo/redo: instances restored as built from a version of
+    /// their prefab other than the current one get the current version as
+    /// their baseline, with what they show recorded as overrides.
+    pub(crate) fn rebase_stale_instances(&mut self) {
+        let stale = self.prefabs.stale_instances(&self.world);
+        if !stale.is_empty() {
+            self.prefabs.rebase_instances(&mut self.world, &stale);
+            self.log_prefab_warnings();
         }
     }
 

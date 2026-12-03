@@ -576,18 +576,26 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 InspectorAction::AlignWithView(t) => {
                     let _ = world.insert(id, *t);
                 }
-                InspectorAction::RegenerateBlockout => {
-                    for e in std::iter::once(id).chain(others.iter().copied()) {
-                        if world.has::<ember_runtime::core::Blockout>(e)
-                            && let Err(err) = crate::core::blockout::regenerate(world, e)
-                        {
-                            ui.error(err);
-                        }
-                    }
-                }
                 _ => {}
             }
         }
+        // Blockout parameters (edited, reset or pasted) rebuild their parts
+        // right away; a piece that cannot be rebuilt keeps its parameters.
+        let blockout_touched = reset
+            .iter()
+            .chain(paste.iter().map(|(k, _)| k))
+            .any(|k| k.name() == "blockout");
+        if blockout_touched
+            || actions
+                .iter()
+                .any(|a| matches!(a, InspectorAction::RegenerateBlockout))
+        {
+            let ids: Vec<EntityId> = std::iter::once(id).chain(others.iter().copied()).collect();
+            for err in core.regenerate_blockouts(&ids) {
+                ui.error(err);
+            }
+        }
+        let world = core.active_world_mut();
         world.update_global_transforms();
         if core.play.is_none() {
             core.dirty = true;

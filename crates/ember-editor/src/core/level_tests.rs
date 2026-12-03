@@ -3,7 +3,7 @@
 //! parametric blockout pieces, and following renamed scene files on undo.
 
 use super::*;
-use ember_runtime::core::glam::{Quat, Vec3};
+use ember_runtime::core::glam::{Affine3A, Mat3A, Quat, Vec3};
 use ember_runtime::core::{
     BLOCKOUT_PART_TAG, Blockout, BlockoutShape, Inactive, MeshRenderer, Primitive, Tags,
 };
@@ -455,4 +455,242 @@ fn remap_path_matches_files_and_folders_only() {
         "not a folder prefix"
     );
     assert_eq!(remap_path("a", "a/b", "x"), None);
+}
+
+/// The full world matrix of `id`.
+fn world_matrix(core: &EditorCore, id: EntityId) -> Affine3A {
+    core.world.compute_global_transform(id).0
+}
+
+#[test]
+fn snapping_and_arrays_keep_mirrored_and_skewed_orientations() {
+    let (_d, mut core) = project();
+    // A mirrored cube (scale y = -1) and a turned child of a parent
+    // stretched along X.
+    let mirrored = cube_at(
+        &mut core,
+        "Mirror",
+        Vec3::new(4.0, 3.0, 0.0),
+        Vec3::new(1.0, -1.0, 1.0),
+    );
+    let parent = cube_at(
+        &mut core,
+        "Stretched",
+        Vec3::new(-6.0, 1.0, 0.0),
+        Vec3::new(3.0, 1.0, 1.0),
+    );
+    let child = core
+        .create_entity(
+            "Child",
+            Some(parent),
+            Some(Transform {
+                translation: Vec3::new(0.2, 1.0, 0.0),
+                rotation: Quat::from_rotation_y(0.6),
+                scale: Vec3::ONE,
+            }),
+        )
+        .unwrap();
+    let mirror_start = world_matrix(&core, mirrored).matrix3;
+    let child_local = core.world.get::<Transform>(child).unwrap().rotation;
+
+    // Vertex snap: a pure translation keeps the mirror axis.
+    core.snap_vertex(&[mirrored], Vec3::new(0.5, 1.0, 0.5), None, 2.0)
+        .unwrap();
+    assert!(
+        world_matrix(&core, mirrored)
+            .matrix3
+            .abs_diff_eq(mirror_start, 1e-6)
+    );
+    // Surface placement without alignment too.
+    core.place_on_surface(&[mirrored], Vec3::new(3.0, 9.0, 3.0), Vec3::NEG_Y, false)
+        .unwrap();
+    assert!(
+        world_matrix(&core, mirrored)
+            .matrix3
+            .abs_diff_eq(mirror_start, 1e-6)
+    );
+    // Array copies of both keep their orientation exactly.
+    let copies = core
+        .duplicate_array(&[mirrored, child], 2, Vec3::new(0.0, 0.0, 3.0))
+        .unwrap();
+    for pair in copies.chunks(2) {
+        assert!(
+            world_matrix(&core, pair[0])
+                .matrix3
+                .abs_diff_eq(mirror_start, 1e-6)
+        );
+        assert_eq!(
+            core.world.get::<Transform>(pair[1]).unwrap().rotation,
+            child_local
+        );
+    }
+    assert_eq!(
+        core.world.get::<Transform>(child).unwrap().rotation,
+        child_local
+    );
+    // An aligned placement turns the mirrored cube by the surface's tilt:
+    // its world matrix is that tilt applied to the old one (no flip).
+    let ramp = cube_at(
+        &mut core,
+        "Ramp",
+        Vec3::new(0.0, 0.0, 20.0),
+        Vec3::new(10.0, 0.2, 10.0),
+    );
+    let tilt = Quat::from_rotation_x(-0.3);
+    core.edit("tilt", |w, _| {
+        let mut t = *w.get::<Transform>(ramp).unwrap();
+        t.rotation = tilt;
+        w.insert(ramp, t).map_err(|e| invalid(e.to_string()))
+    })
+    .unwrap();
+    core.place_on_surface(&[mirrored], Vec3::new(0.0, 9.0, 20.0), Vec3::NEG_Y, true)
+        .unwrap();
+    let after = world_matrix(&core, mirrored).matrix3;
+    let expected = Mat3A::from_quat(tilt) * mirror_start;
+    assert!(
+        after.abs_diff_eq(expected, 1e-4),
+        "{after:?} vs {expected:?}"
+    );
+}
+
+#[test]
+fn array_duplicate_bounds_the_entities_it_creates() {
+    let (_d, mut core) = project();
+    let stairs = core
+        .create_blockout(
+            BlockoutShape::Stairs {
+                steps: 200,
+                rise: 0.1,
+                run: 0.2,
+                width: 1.0,
+            },
+            None,
+            Transform::IDENTITY,
+        )
+        .unwrap();
+    let before = core.world.len();
+    let err = core
+        .duplicate_array(&[stairs], 1000, Vec3::X)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("entities"), "{err}");
+    assert_eq!(core.world.len(), before, "nothing created");
+    // Within the bound the copies (and their parts) are made.
+    let copies = core.duplicate_array(&[stairs], 3, Vec3::X * 2.0).unwrap();
+    assert_eq!(core.world.len(), before + 3 * 201);
+    assert!(pos(&core, copies[2]).abs_diff_eq(Vec3::new(6.0, 0.0, 0.0), 1e-5));
+}
+
+#[test]
+fn every_edit_of_blockout_parameters_rebuilds_the_parts() {
+    let (_d, mut core) = project();
+    // Adding the component to a plain entity (Add Component, entity.create)
+    // generates the parts in the same step.
+    let piece = core.create_entity("Piece", None, None).unwrap();
+    let depth = core.history.undo_len();
+    core.edit("Add Blockout", |w, _| {
+        w.insert(piece, Blockout::default())
+            .map_err(|e| invalid(e.to_string()))
+    })
+    .unwrap();
+    assert_eq!(core.history.undo_len(), depth + 1);
+    assert_eq!(blockout::parts(&core.world, piece).len(), 8);
+    // Changing (or resetting/pasting) the parameters rebuilds them.
+    core.edit("Edit", |w, _| {
+        w.insert(
+            piece,
+            Blockout {
+                shape: BlockoutShape::DEFAULT_RAMP,
+            },
+        )
+        .map_err(|e| invalid(e.to_string()))
+    })
+    .unwrap();
+    assert_eq!(blockout::parts(&core.world, piece).len(), 1);
+    // Invalid parameters fail the edit and change nothing.
+    let bad = core.edit("Edit", |w, _| {
+        w.insert(
+            piece,
+            Blockout {
+                shape: BlockoutShape::Stairs {
+                    steps: 0,
+                    rise: 0.1,
+                    run: 0.1,
+                    width: 1.0,
+                },
+            },
+        )
+        .map_err(|e| invalid(e.to_string()))
+    });
+    assert!(bad.is_err());
+    assert_eq!(
+        core.world.get::<Blockout>(piece).unwrap().shape,
+        BlockoutShape::DEFAULT_RAMP
+    );
+    // A copy that brings its parts along needs no rebuild.
+    let copy = core
+        .edit("Copy", |w, _| {
+            w.duplicate(piece).map_err(|e| invalid(e.to_string()))
+        })
+        .unwrap();
+    assert_eq!(blockout::parts(&core.world, copy).len(), 1);
+    assert_eq!(core.world.children(copy).len(), 1);
+    core.undo().unwrap();
+    core.undo().unwrap();
+    core.undo().unwrap();
+    assert!(
+        blockout::parts(&core.world, piece).is_empty(),
+        "one step each"
+    );
+}
+
+#[test]
+fn prefab_pieces_keep_parameters_that_match_their_parts() {
+    let (_d, mut core) = project();
+    let stairs = core
+        .create_blockout(BlockoutShape::DEFAULT_STAIRS, None, Transform::IDENTITY)
+        .unwrap();
+    core.create_prefab(stairs, "prefabs/stairs.prefab.ron")
+        .unwrap();
+    let more = BlockoutShape::Stairs {
+        steps: 9,
+        rise: 0.15,
+        run: 0.3,
+        width: 2.0,
+    };
+    // A plain edit fails and is rolled back.
+    let err = core
+        .edit("Edit", |w, _| {
+            w.insert(stairs, Blockout { shape: more })
+                .map_err(|e| invalid(e.to_string()))
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("prefab"), "{err}");
+    assert_eq!(
+        core.world.get::<Blockout>(stairs).unwrap().shape,
+        BlockoutShape::DEFAULT_STAIRS
+    );
+    // A long edit (the inspector) puts the parameters back, live and at
+    // the end, with a warning.
+    core.begin_edit("Inspector edit");
+    core.world.insert(stairs, Blockout { shape: more }).unwrap();
+    let errors = core.regenerate_blockouts(&[stairs]);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(
+        core.world.get::<Blockout>(stairs).unwrap().shape,
+        BlockoutShape::DEFAULT_STAIRS
+    );
+    core.world.insert(stairs, Blockout { shape: more }).unwrap();
+    core.end_edit();
+    assert_eq!(
+        core.world.get::<Blockout>(stairs).unwrap().shape,
+        BlockoutShape::DEFAULT_STAIRS
+    );
+    assert_eq!(blockout::parts(&core.world, stairs).len(), 8);
+    // Instantiating the prefab brings matching parts: nothing to rebuild.
+    let copy = core
+        .instantiate_prefab("prefabs/stairs.prefab.ron", None, Some(Vec3::X * 5.0))
+        .unwrap();
+    assert_eq!(blockout::parts(&core.world, copy).len(), 8);
 }

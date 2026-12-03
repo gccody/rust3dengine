@@ -159,8 +159,8 @@ screenshots from the game camera include the UI.
 view's snapping asks (what surface is under the cursor, which vertex is
 closest) on the CPU copy of the meshes, so they work headless.
 `level.snap_vertex` moves objects so one of their vertices lands exactly on a
-scene vertex (the viewport does this while **V** is held during a move-gizmo
-drag), and `level.place_on_surface` rests objects on the surface under a ray,
+scene vertex (in the viewport: hold **V** and drag the selection from the
+vertex it highlights), and `level.place_on_surface` rests objects on the surface under a ray,
 optionally turning them to its normal. `level.blockout_create` builds
 parametric stairs and ramps (a root with the `blockout` component plus
 generated parts); `level.blockout_set`, or `component.set`/`component.patch`

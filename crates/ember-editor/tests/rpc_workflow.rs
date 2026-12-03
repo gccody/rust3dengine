@@ -11,9 +11,30 @@ use ember_editor::rpc::methods::FrameCapture;
 use ember_editor::rpc::{RpcClient, SessionInfo, codes};
 use serde_json::{Value, json};
 
-/// Runs `client` on a thread while this thread serves requests for `core`.
+/// Runs `client` on a thread while this thread serves requests for `core`
+/// (without a GPU: `render.screenshot` fails; see [`serve_with_gpu`]).
 fn serve<T: Send + 'static>(
     core: &mut EditorCore,
+    client: impl FnOnce(SessionInfo) -> T + Send + 'static,
+) -> T {
+    serve_inner(core, false, client)
+}
+
+/// [`serve`] with a headless GPU renderer for screenshots. Only one test
+/// uses it: creating and destroying several Vulkan devices at once in one
+/// process deadlocked inside the NVIDIA driver (test threads parked in
+/// `rt_mutex_schedule`, the driver's priority-inheritance locks), which
+/// made this binary hang when its tests ran in parallel under load.
+fn serve_with_gpu<T: Send + 'static>(
+    core: &mut EditorCore,
+    client: impl FnOnce(SessionInfo) -> T + Send + 'static,
+) -> T {
+    serve_inner(core, true, client)
+}
+
+fn serve_inner<T: Send + 'static>(
+    core: &mut EditorCore,
+    gpu: bool,
     client: impl FnOnce(SessionInfo) -> T + Send + 'static,
 ) -> T {
     let server = start_server(&core.project_dir, 0, true).unwrap();
@@ -21,7 +42,11 @@ fn serve<T: Send + 'static>(
         serde_json::from_str(&std::fs::read_to_string(session_file(&core.project_dir)).unwrap())
             .unwrap();
     assert_eq!(info.port, server.addr().port());
-    let mut capture = HeadlessCapture::new().ok();
+    let mut capture = if gpu {
+        HeadlessCapture::new().ok()
+    } else {
+        None
+    };
     let handle = std::thread::spawn(move || client(info));
     while !handle.is_finished() {
         pump_requests(
@@ -138,7 +163,7 @@ fn agent_builds_and_plays_a_game() {
     core.set_audio_enabled(false);
     let project = dir.path().to_path_buf();
 
-    let screenshot_ok = serve(&mut core, move |info| {
+    let screenshot_ok = serve_with_gpu(&mut core, move |info| {
         let mut c = RpcClient::connect(info.port).unwrap();
         // Unauthenticated calls are rejected.
         assert_eq!(
@@ -1347,5 +1372,15 @@ fn agent_blocks_out_a_level_with_snapping_and_arrays() {
         call(&mut c, "history.undo", json!({}));
         let back = call(&mut c, "entity.get", json!({"id": id}));
         assert_eq!(back["blockout"]["shape"]["Stairs"]["steps"], 4);
+        // An entity created with a blockout component gets its parts.
+        let made = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Steps", "components": {"blockout": {"shape": {"Stairs": {"steps": 3}}}}}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let made = call(&mut c, "entity.get", json!({"id": made}));
+        assert_eq!(made["children"].as_array().map(Vec::len), Some(3));
     });
 }

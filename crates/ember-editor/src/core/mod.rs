@@ -24,7 +24,10 @@ mod level;
 mod prefabs;
 
 pub use gameplay::{MAX_TYPED_TEXT, PlaySaveMode, PlaySaves};
-pub use level::{MAX_ARRAY_COPIES, MAX_ARRAY_OFFSET, SurfaceHit, VertexSnap, top_level};
+pub use level::{
+    MAX_ARRAY_COPIES, MAX_ARRAY_ENTITIES, MAX_ARRAY_OFFSET, SurfaceHit, VertexSnap, orientation,
+    top_level,
+};
 
 /// Errors from editor operations (reported to users and RPC clients).
 #[derive(Debug, thiserror::Error)]
@@ -364,8 +367,19 @@ impl EditorCore {
             None => (&mut self.world, &mut self.settings),
         };
         let before = Snapshot::capture(world, settings);
-        let result = f(world, settings);
+        let mut result = f(world, settings);
         let mut after = Snapshot::capture(world, settings);
+        if result.is_ok() {
+            // Changed blockout parameters rebuild their parts in the same
+            // step; a piece that cannot be rebuilt fails the edit.
+            let (rebuilt, failed) = blockout::sync_pieces(world, &before, &after);
+            if rebuilt > 0 {
+                after = Snapshot::capture(world, settings);
+            }
+            if let Some((_, e)) = failed.into_iter().next() {
+                result = Err(invalid(e));
+            }
+        }
         if recording && result.is_ok() {
             // Linked prefab instances the edit touched record their new
             // overrides in the same undo step.
@@ -404,6 +418,14 @@ impl EditorCore {
     pub fn end_edit(&mut self) {
         if let Some((label, before)) = self.pending.take() {
             let mut after = Snapshot::capture(&self.world, &self.settings);
+            let (rebuilt, failed) = blockout::sync_pieces(&mut self.world, &before, &after);
+            for (id, e) in &failed {
+                blockout::restore_piece(&mut self.world, *id, &before);
+                self.log.warn("editor", e.clone());
+            }
+            if rebuilt > 0 || !failed.is_empty() {
+                after = Snapshot::capture(&self.world, &self.settings);
+            }
             prefabs::sync_touched(&mut self.prefabs, &mut self.world, &before, &mut after);
             if let Some(change) = Change::diff(label, &before, &after) {
                 self.history.push(change);
@@ -449,6 +471,10 @@ impl EditorCore {
         if let Some((from, to)) = &step.moved {
             self.follow_move(from, to);
         }
+        // Instances restored as built from an older version of their prefab
+        // (undoing a reload of a file changed on disk, or a step made before
+        // it) show that version on top of the current one.
+        self.rebase_stale_instances();
         // The step rewrote the open scene's file: that is not an outside change.
         if step.files.iter().any(|(p, _)| *p == self.scene_path) {
             self.scene_mtime = self.assets.modified(&self.scene_path);

@@ -8,6 +8,12 @@
 //! settings a designer gave the first part, and never touches untagged
 //! children. The geometry rules are plain functions ([`part_specs`]) so
 //! they can be tested without a world.
+//!
+//! Parameters only mean something together with their parts, so every
+//! edit that changes or adds a [`Blockout`] (inspector, reset, paste, Add
+//! Component, RPC component and entity methods) rebuilds the parts in the
+//! same undo step ([`sync_pieces`]); a piece that cannot be rebuilt (a
+//! member of a linked prefab instance) keeps its previous parameters.
 
 use ember_runtime::core::glam::{Quat, Vec3};
 use ember_runtime::core::prefab::membership_of;
@@ -17,6 +23,7 @@ use ember_runtime::core::{
 };
 
 use super::{EditorCore, EditorResult, invalid};
+use crate::history::Snapshot;
 
 /// Most steps a stair piece may have.
 pub const MAX_STEPS: u32 = 200;
@@ -183,6 +190,13 @@ pub fn regenerate(world: &mut World, id: EntityId) -> Result<Vec<EntityId>, Stri
         })
         .unwrap_or_default();
     for extra in old.iter().skip(specs.len()) {
+        // Things placed on a part that goes away (a lamp on the top step)
+        // stay where they are, now under the piece itself.
+        for child in world.children_ordered(*extra) {
+            world
+                .set_parent_keep_world(child, Some(id))
+                .map_err(|e| e.to_string())?;
+        }
         world.despawn(*extra).map_err(|e| e.to_string())?;
     }
     let mut out = Vec::with_capacity(specs.len());
@@ -211,6 +225,70 @@ pub fn regenerate(world: &mut World, id: EntityId) -> Result<Vec<EntityId>, Stri
     Ok(out)
 }
 
+/// Do the parts of piece `id` match what `shape` generates (count and
+/// placement)? Pieces copied, pasted or instantiated together with their
+/// parts need no rebuild.
+pub fn parts_match(world: &World, id: EntityId, shape: &BlockoutShape) -> bool {
+    let Ok(specs) = part_specs(shape) else {
+        return false;
+    };
+    let parts = parts(world, id);
+    parts.len() == specs.len()
+        && parts.iter().zip(&specs).all(|(p, spec)| {
+            world.get::<Transform>(*p).is_some_and(|t| {
+                t.translation.abs_diff_eq(spec.transform.translation, 1e-4)
+                    && t.scale.abs_diff_eq(spec.transform.scale, 1e-4)
+                    && t.rotation.abs_diff_eq(spec.transform.rotation, 1e-4)
+            })
+        })
+}
+
+/// After an edit from `before` to the current `world` (captured as
+/// `after`): rebuilds the parts of every piece whose [`Blockout`] the edit
+/// added or changed and whose parts no longer match. Returns how many
+/// pieces were rebuilt and the pieces that could not be (with the reason;
+/// the world is unchanged for them).
+pub(crate) fn sync_pieces(
+    world: &mut World,
+    before: &Snapshot,
+    after: &Snapshot,
+) -> (usize, Vec<(EntityId, String)>) {
+    let mut rebuilt = 0;
+    let mut failed = Vec::new();
+    for (id, rec) in &after.records {
+        let Some(b) = rec.blockout else {
+            continue;
+        };
+        if before.records.get(id).and_then(|r| r.blockout) == Some(b)
+            || parts_match(world, *id, &b.shape)
+        {
+            continue;
+        }
+        match regenerate(world, *id) {
+            Ok(_) => rebuilt += 1,
+            Err(e) => failed.push((*id, e)),
+        }
+    }
+    (rebuilt, failed)
+}
+
+/// Puts back the [`Blockout`] piece `id` had in `before` (removing the
+/// component if it had none), after its parts could not be rebuilt.
+pub(crate) fn restore_piece(world: &mut World, id: EntityId, before: &Snapshot) {
+    put_back(world, id, before.records.get(&id).and_then(|r| r.blockout));
+}
+
+fn put_back(world: &mut World, id: EntityId, previous: Option<Blockout>) {
+    match previous {
+        Some(b) => {
+            let _ = world.insert(id, b);
+        }
+        None => {
+            let _ = world.remove::<Blockout>(id);
+        }
+    }
+}
+
 fn default_renderer() -> MeshRenderer {
     let mut m = Material::color(Vec3::splat(0.6));
     m.roughness = 0.9;
@@ -218,6 +296,28 @@ fn default_renderer() -> MeshRenderer {
 }
 
 impl EditorCore {
+    /// Rebuilds the parts of the pieces `ids` (the inspector's live
+    /// preview while a long edit is open). A piece that cannot be rebuilt
+    /// gets back the parameters it had when the long edit began, so its
+    /// parameters always describe its parts. Returns the errors.
+    pub fn regenerate_blockouts(&mut self, ids: &[EntityId]) -> Vec<String> {
+        let mut errors = Vec::new();
+        for &id in ids {
+            let world = self.active_world_mut();
+            if !world.has::<Blockout>(id) {
+                continue;
+            }
+            if let Err(e) = regenerate(world, id) {
+                if let Some((_, before)) = &self.pending {
+                    let previous = before.records.get(&id).and_then(|r| r.blockout);
+                    put_back(self.active_world_mut(), id, previous);
+                }
+                errors.push(e);
+            }
+        }
+        errors
+    }
+
     /// Creates a parametric blockout piece (one undo step): a static root at
     /// `transform` (under `parent`, keeping the world placement) with its
     /// generated parts. Returns the root.
@@ -414,5 +514,43 @@ mod tests {
         .unwrap();
         assert!(regenerate(&mut w, root).is_err());
         assert_eq!(parts(&w, root).len(), 2);
+    }
+
+    #[test]
+    fn things_on_a_removed_part_stay_where_they_are() {
+        let mut w = World::new();
+        let root = w.spawn_named("Stairs");
+        w.insert(root, Transform::from_translation(Vec3::new(5.0, 0.0, 0.0)))
+            .unwrap();
+        w.insert(
+            root,
+            Blockout {
+                shape: stairs(8, 0.2, 0.3),
+            },
+        )
+        .unwrap();
+        let steps = regenerate(&mut w, root).unwrap();
+        // A lamp on the top step.
+        let lamp = w.spawn_named("Lamp");
+        w.set_parent(lamp, Some(steps[7])).unwrap();
+        w.insert(lamp, Transform::from_translation(Vec3::new(0.0, 1.0, 0.0)))
+            .unwrap();
+        w.update_global_transforms();
+        let before = w.compute_global_transform(lamp).translation();
+        w.insert(
+            root,
+            Blockout {
+                shape: stairs(4, 0.2, 0.3),
+            },
+        )
+        .unwrap();
+        regenerate(&mut w, root).unwrap();
+        assert!(w.contains(lamp), "the lamp survives");
+        assert_eq!(w.parent(lamp), Some(root));
+        assert!(
+            w.compute_global_transform(lamp)
+                .translation()
+                .abs_diff_eq(before, 1e-4)
+        );
     }
 }

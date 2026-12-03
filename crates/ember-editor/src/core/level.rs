@@ -27,13 +27,20 @@ use serde::Serialize;
 use super::{EditorCore, EditorResult, invalid, unique_copy_name};
 use crate::camera::{screen_ray, world_to_screen};
 use crate::snapping::{
-    array_offsets, nearest_on_screen, nearest_point, ray_triangle, rigid_follow, surface_placement,
+    array_offsets, nearest_on_screen, nearest_point, ray_triangle, surface_placement,
+    turned_local_rotation,
 };
 
 /// Most copies one array duplicate may make (per selected object).
 pub const MAX_ARRAY_COPIES: usize = 1000;
+/// Most entities (copies and their descendants) one array duplicate may
+/// create, so a deep hierarchy cannot multiply into an unbounded scene.
+pub const MAX_ARRAY_ENTITIES: usize = 20_000;
 /// Largest array offset component, in metres.
 pub const MAX_ARRAY_OFFSET: f32 = 100_000.0;
+/// Most meshes the snapping geometry cache holds; past it the cache starts
+/// over (entries are rebuilt from the asset loader on demand).
+const MAX_CACHED_MESHES: usize = 256;
 /// How far a ray cast reaches when it hits nothing but the ground plane.
 const MAX_GROUND_DISTANCE: f32 = 10_000.0;
 
@@ -63,12 +70,20 @@ impl LocalMesh {
         if !min.is_finite() || !max.is_finite() {
             return None;
         }
-        // Positions equal to 1e-5 m are the same corner.
+        // Positions equal to 1e-5 m are the same corner. The key is the
+        // rounded value's bits (+0.0 folds -0.0 in), which never saturates
+        // the way an integer conversion would far from the origin.
         let mut seen = BTreeSet::new();
         let corners = vertices
             .iter()
             .copied()
-            .filter(|v| seen.insert((v * 1e5).round().as_ivec3().to_array()))
+            .filter(|v| {
+                seen.insert(
+                    ((v * 1e5).round() + Vec3::ZERO)
+                        .to_array()
+                        .map(f32::to_bits),
+                )
+            })
             .collect();
         Some(Self {
             vertices,
@@ -139,6 +154,11 @@ impl LevelGeometry {
     fn mesh(&mut self, source: &MeshSource) -> Option<Arc<LocalMesh>> {
         if let Some(m) = self.meshes.get(source) {
             return m.clone();
+        }
+        if self.meshes.len() >= MAX_CACHED_MESHES {
+            self.provider.clear();
+            self.meshes.clear();
+            self.stamps.clear();
         }
         if let MeshSource::Gltf { path, .. } = source
             && !self.stamps.contains_key(path)
@@ -217,6 +237,29 @@ fn with_descendants(world: &World, ids: &[EntityId]) -> BTreeSet<EntityId> {
         }
     }
     set
+}
+
+/// The orientation of `id` (`None`: the world itself): the product of the
+/// local rotations of it and its ancestors, ignoring scales. Snapping turns
+/// objects relative to this instead of a rotation decomposed from the
+/// world matrix, which flips for mirrored (negative) scales and skews under
+/// non-uniformly scaled parents.
+pub fn orientation(world: &World, id: Option<EntityId>) -> Quat {
+    let mut rot = Quat::IDENTITY;
+    let mut cursor = id;
+    let mut steps = 0;
+    while let Some(e) = cursor {
+        if steps > world.len() {
+            break; // A parent cycle: stop rather than loop.
+        }
+        steps += 1;
+        let local = world
+            .get::<Transform>(e)
+            .map_or(Quat::IDENTITY, |t| t.rotation);
+        rot = local * rot;
+        cursor = world.parent(e);
+    }
+    rot.normalize()
 }
 
 /// The ids that have no ancestor in `ids` (moving a parent moves its
@@ -538,20 +581,19 @@ impl EditorCore {
         let hit = self
             .raycast_surface(origin, dir, &roots, true)
             .ok_or_else(|| invalid("the ray hits no surface"))?;
-        let pivot = self
-            .active_world()
-            .compute_global_transform(roots[0])
-            .to_transform();
+        let world = self.active_world();
+        let pivot = world.compute_global_transform(roots[0]).translation();
+        let pivot_rot = orientation(world, Some(roots[0]));
         let points: Vec<Vec3> = self
             .subtree_vertices(&roots)
             .into_iter()
-            .map(|p| p - pivot.translation)
+            .map(|p| p - pivot)
             .collect();
-        let (pos, rot) = surface_placement(hit.point, hit.normal, pivot.rotation, align, &points);
-        let turn = (rot * pivot.rotation.inverse()).normalize();
+        let (pos, rot) = surface_placement(hit.point, hit.normal, pivot_rot, align, &points);
+        let turn = (rot * pivot_rot.inverse()).normalize();
         let label = format!("Place {} on surface", self.selection_label(&roots));
         self.edit(&label, |w, _| {
-            move_rigid(w, &roots, pivot.translation, pos, turn);
+            move_rigid(w, &roots, pivot, pos, turn);
             Ok(())
         })?;
         Ok(hit)
@@ -583,6 +625,14 @@ impl EditorCore {
                 "{total} copies requested; at most {MAX_ARRAY_COPIES} per array duplicate"
             )));
         }
+        let world = self.active_world();
+        let per_copy: usize = roots.iter().map(|r| 1 + world.descendants(*r).len()).sum();
+        let entities = per_copy.saturating_mul(count);
+        if entities > MAX_ARRAY_ENTITIES {
+            return Err(invalid(format!(
+                "the array would create {entities} entities (with children); at most {MAX_ARRAY_ENTITIES}"
+            )));
+        }
         let label = if count == 1 {
             format!("Duplicate {} with offset", self.selection_label(&roots))
         } else {
@@ -599,10 +649,13 @@ impl EditorCore {
                         w.insert(copy, Name(new_name))
                             .map_err(|e| invalid(e.to_string()))?;
                     }
-                    move_rigid(w, &[copy], Vec3::ZERO, shift, Quat::IDENTITY);
+                    // The copy has the original's parent, whose transform is
+                    // unchanged: its local translation moves by the shift.
+                    shift_local(w, copy, shift);
                     out.push(copy);
                 }
             }
+            w.update_global_transforms();
             Ok(out)
         })
     }
@@ -628,8 +681,33 @@ impl EditorCore {
     }
 }
 
+/// Moves `id` by `shift` (world space) without touching its rotation or
+/// scale. The caller updates global transforms.
+fn shift_local(w: &mut World, id: EntityId, shift: Vec3) {
+    let Some(mut t) = w.get::<Transform>(id).map(|t| *t) else {
+        return;
+    };
+    let global = w.compute_global_transform(id).translation();
+    let target = global + shift;
+    t.translation = match w.parent(id) {
+        Some(p) => w
+            .compute_global_transform(p)
+            .0
+            .inverse()
+            .transform_point3(target),
+        None => target,
+    };
+    if t.translation.is_finite() {
+        let _ = w.insert(id, t);
+    }
+}
+
 /// Moves `roots` rigidly: their pivot `pivot_start` goes to `pivot_end`
-/// while the group turns by `turn` (world space). Scales are kept.
+/// while the group turns by `turn` (world space). Scales are kept, and the
+/// rotation is turned on the local rotation (see
+/// [`turned_local_rotation`]) so mirrored objects and children of
+/// non-uniformly scaled parents keep their orientation; without a turn
+/// only translations change.
 pub(crate) fn move_rigid(
     w: &mut World,
     roots: &[EntityId],
@@ -640,22 +718,16 @@ pub(crate) fn move_rigid(
     let plans: Vec<(EntityId, Transform)> = roots
         .iter()
         .filter_map(|&id| {
-            let local = w.get::<Transform>(id).map(|t| *t).unwrap_or_default();
-            let g = w.compute_global_transform(id).to_transform();
-            let (pos, rot) = rigid_follow(g.translation, g.rotation, pivot_start, pivot_end, turn);
+            let mut t = w.get::<Transform>(id).map(|t| *t).unwrap_or_default();
+            let pos = w.compute_global_transform(id).translation();
+            let target = pivot_end + turn * (pos - pivot_start);
             let parent = w.parent(id).map(|p| w.compute_global_transform(p).0);
-            let mut t = local;
-            match parent {
-                Some(p) => {
-                    t.translation = p.inverse().transform_point3(pos);
-                    let parent_rot = Transform::from_affine(&p).rotation;
-                    t.rotation = (parent_rot.inverse() * rot).normalize();
-                }
-                None => {
-                    t.translation = pos;
-                    t.rotation = rot;
-                }
-            }
+            let parent_rot = orientation(w, w.parent(id));
+            t.translation = match parent {
+                Some(p) => p.inverse().transform_point3(target),
+                None => target,
+            };
+            t.rotation = turned_local_rotation(t.rotation, parent_rot, turn);
             (t.translation.is_finite() && t.rotation.is_finite()).then_some((id, t))
         })
         .collect();
@@ -663,4 +735,44 @@ pub(crate) fn move_rigid(
         let _ = w.insert(id, t);
     }
     w.update_global_transforms();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ember_runtime::core::Primitive;
+    use ember_runtime::core::assets::FsAssetSource;
+
+    #[test]
+    fn corners_are_deduplicated_far_from_the_origin() {
+        // Two distinct corners 1 m apart, 30 km out (past where an i32 of
+        // value * 1e5 saturates), each listed twice.
+        let a = Vec3::new(30_000.0, 0.0, 0.0);
+        let b = Vec3::new(30_001.0, 0.0, 0.0);
+        let c = Vec3::new(30_000.0, 1.0, -0.0);
+        let mesh = LocalMesh::new(vec![a, b, c, a, b], vec![[0, 1, 2], [3, 4, 2]]).unwrap();
+        assert_eq!(mesh.corners.len(), 3);
+        let signed = LocalMesh::new(
+            vec![Vec3::ZERO, Vec3::new(-0.0, 0.0, 0.0), Vec3::X],
+            vec![[0, 1, 2]],
+        )
+        .unwrap();
+        assert_eq!(signed.corners.len(), 2, "-0 and +0 are one corner");
+    }
+
+    #[test]
+    fn the_mesh_cache_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let assets: Arc<dyn AssetSource> = Arc::new(FsAssetSource::new(dir.path()));
+        let mut geo = LevelGeometry::new(assets);
+        for i in 0..MAX_CACHED_MESHES * 2 + 3 {
+            let source = MeshSource::Gltf {
+                path: format!("models/missing_{i}.glb"),
+                node: 0,
+            };
+            assert!(geo.mesh(&source).is_none());
+            assert!(geo.meshes.len() <= MAX_CACHED_MESHES);
+        }
+        assert!(geo.mesh(&MeshSource::Primitive(Primitive::Cube)).is_some());
+    }
 }

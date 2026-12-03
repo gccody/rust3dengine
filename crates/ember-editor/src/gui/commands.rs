@@ -540,7 +540,7 @@ pub fn handle_shortcuts(
     let text_focus = ctx.memory(|m| m.focused().is_some());
     let mut fire = Vec::new();
     ctx.input_mut(|i| {
-        for cmd in shortcut_order() {
+        for (cmd, shortcut, alternate) in shortcut_order() {
             let blocked_by_text = text_focus
                 && (cmd.is_plain_key()
                     || matches!(
@@ -559,17 +559,10 @@ pub fn handle_shortcuts(
             if blocked_by_text || (flying && cmd.is_plain_key()) {
                 continue;
             }
-            let mut hit = false;
-            if let Some(s) = cmd.shortcut() {
-                hit |= i.consume_shortcut(&s);
+            if alternate && text_focus && shortcut.modifiers.is_none() {
+                continue;
             }
-            for &(m, k) in cmd.alt_shortcuts() {
-                if text_focus && m.is_none() {
-                    continue;
-                }
-                hit |= i.consume_key(m, k);
-            }
-            if hit {
+            if i.consume_shortcut(&shortcut) && !fire.contains(&cmd) {
                 fire.push(cmd);
             }
         }
@@ -591,15 +584,23 @@ pub fn handle_shortcuts(
 
 // ---------------------------------------------------------------- helpers
 
-/// Every command in the order their shortcuts are matched: shortcuts with
-/// more modifiers first. egui matches a shortcut while extra Shift/Alt are
-/// held, so Ctrl+D would otherwise swallow Ctrl+Shift+D (and Ctrl+S
-/// Ctrl+Shift+S).
-pub fn shortcut_order() -> Vec<Command> {
-    let mut order = Command::ALL.to_vec();
+/// Every shortcut of every command (`true`: an alternate one) in the order
+/// they are matched: shortcuts with more modifiers first. egui matches a
+/// shortcut while extra Shift/Alt are held, so Ctrl+D would otherwise
+/// swallow Ctrl+Shift+D (Ctrl+S Ctrl+Shift+S, Ctrl+Z Ctrl+Shift+Z).
+pub fn shortcut_order() -> Vec<(Command, KeyboardShortcut, bool)> {
+    let mut order: Vec<(Command, KeyboardShortcut, bool)> = Vec::new();
+    for &cmd in Command::ALL {
+        if let Some(s) = cmd.shortcut() {
+            order.push((cmd, s, false));
+        }
+        for &(m, k) in cmd.alt_shortcuts() {
+            order.push((cmd, KeyboardShortcut::new(m, k), true));
+        }
+    }
     // A stable sort keeps the palette order among equals.
-    order.sort_by_key(|c| {
-        let m = c.shortcut().map(|s| s.modifiers).unwrap_or_default();
+    order.sort_by_key(|(_, s, _)| {
+        let m = s.modifiers;
         std::cmp::Reverse(
             u8::from(m.command || m.ctrl || m.mac_cmd) + u8::from(m.shift) + u8::from(m.alt),
         )
@@ -1600,7 +1601,8 @@ mod tests {
             });
             shortcut_order()
                 .into_iter()
-                .find(|c| c.shortcut().is_some_and(|s| input.consume_shortcut(&s)))
+                .find(|(_, s, _)| input.consume_shortcut(s))
+                .map(|(c, _, _)| c)
         };
         let cs = Modifiers::COMMAND | Modifiers::SHIFT;
         assert_eq!(fire(Key::D, cs), Some(Command::DuplicateArray));
@@ -1608,7 +1610,10 @@ mod tests {
         assert_eq!(fire(Key::S, cs), Some(Command::SaveAs));
         assert_eq!(fire(Key::S, Modifiers::COMMAND), Some(Command::Save));
         assert_eq!(fire(Key::V, cs), Some(Command::PasteAsChild));
-        assert_eq!(shortcut_order().len(), Command::ALL.len());
+        // Alternate shortcuts take part too: Ctrl+Shift+Z is Redo.
+        assert_eq!(fire(Key::Z, cs), Some(Command::Redo));
+        assert_eq!(fire(Key::Z, Modifiers::COMMAND), Some(Command::Undo));
+        assert_eq!(fire(Key::F5, Modifiers::NONE), Some(Command::PlayToggle));
     }
 
     #[test]
