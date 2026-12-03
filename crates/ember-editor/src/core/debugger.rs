@@ -301,17 +301,16 @@ impl EditorCore {
     }
 
     /// Compiles one script from source (without saving), like
-    /// [`EditorCore::check_script_source`], and also returns the lines a
-    /// breakpoint can stop at when it compiles.
+    /// [`EditorCore::lint_script_source`] (errors, or the warnings of a
+    /// script that compiles), and also returns the lines a breakpoint can
+    /// stop at when it compiles.
     pub fn check_script_lines(
         &self,
         path: &str,
         source: &str,
     ) -> (Vec<ScriptDiagnostic>, Option<BTreeSet<u32>>) {
-        match self.checker.compile_in(self.assets.as_ref(), path, source) {
-            Ok(m) => (Vec::new(), Some(m.breakable_lines(path))),
-            Err(d) => (d, None),
-        }
+        let (module, diags) = self.checker.lint_in(self.assets.as_ref(), path, source);
+        (diags, module.map(|m| m.breakable_lines(path)))
     }
 
     /// Replaces the breakpoints of a script (an empty list clears them),

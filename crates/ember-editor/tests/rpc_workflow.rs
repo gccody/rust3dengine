@@ -211,6 +211,31 @@ fn agent_builds_and_plays_a_game() {
             json!({"id": paddle, "component": "script", "value": {"path": "scripts/paddle.spk"}}),
         );
         assert_eq!(call(&mut c, "script.check", json!({}))["ok"], true);
+        // A misspelt name: the error says what was probably meant, which
+        // columns to replace and with what.
+        let typo = call(
+            &mut c,
+            "script.check",
+            json!({"source": "fn on_start() {\n    self.positon.x = 1.0\n}\n"}),
+        );
+        assert_eq!(typo["ok"], false);
+        let d = &typo["diagnostics"][0];
+        assert_eq!(d["severity"], "error");
+        assert_eq!(
+            (d["line"].as_u64(), d["col"].as_u64(), d["end_col"].as_u64()),
+            (Some(2), Some(10), Some(17))
+        );
+        assert_eq!(d["suggestion"], "position");
+        assert_eq!(d["help"][0], "did you mean `position`?");
+        // A misspelt hook compiles but is never called: a warning.
+        let hook = call(
+            &mut c,
+            "script.check",
+            json!({"source": "fn on_updte(dt: float) { }\n"}),
+        );
+        assert_eq!(hook["ok"], true);
+        assert_eq!(hook["diagnostics"][0]["severity"], "warning");
+        assert_eq!(hook["diagnostics"][0]["suggestion"], "on_update");
         let listed = call(&mut c, "entity.list", json!({"tag": "paddle"}));
         assert_eq!(listed.as_array().unwrap().len(), 1);
         assert_eq!(

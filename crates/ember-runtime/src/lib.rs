@@ -56,7 +56,7 @@ pub mod window_settings;
 
 pub use log::{EngineLog, LogEntry, LogLevel};
 pub use messages::MessageStats;
-pub use scripts::{Hook, ScriptDiagnostic, ScriptRuntime, ScriptStats};
+pub use scripts::{Hook, ScriptDiagnostic, ScriptRuntime, ScriptSeverity, ScriptStats};
 pub use simulation::{Simulation, active_camera};
 pub use state::{DebugLine, GameState};
 

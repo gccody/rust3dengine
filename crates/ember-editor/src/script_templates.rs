@@ -133,7 +133,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let core = EditorCore::open(dir.path(), true).unwrap();
         for t in SCRIPT_TEMPLATES {
-            let d = core.check_script_source("scripts/t.spk", t.source);
+            let d = core.lint_script_source("scripts/t.spk", t.source);
             assert!(
                 d.is_empty(),
                 "template {} has problems: {:?}",

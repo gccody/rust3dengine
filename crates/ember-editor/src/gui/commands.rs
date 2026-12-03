@@ -976,7 +976,11 @@ pub fn toggle_play(core: &mut EditorCore, ui: &mut UiState) {
     for p in &used {
         match core.assets.read_string(p) {
             Ok(src) => {
-                for d in core.check_script_source(p, &src) {
+                for d in core
+                    .check_script_source(p, &src)
+                    .into_iter()
+                    .filter(|d| d.is_error())
+                {
                     problems.push((p.clone(), d.line as usize, d.col as usize, d.message));
                 }
             }

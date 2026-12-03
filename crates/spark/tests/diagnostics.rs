@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use spark::Severity;
+use spark::{Diagnostic, Severity};
 
 /// Asserts an error at `line:col` whose notes contain `help`.
 #[track_caller]
@@ -497,4 +497,105 @@ fn method_suggestions_fit_the_element_type() {
         13,
         "did you mean `join`?",
     );
+}
+
+/// Applies the first diagnostic's quick fix to `src`.
+fn apply_fix(src: &str, d: &Diagnostic) -> String {
+    let fix = d.suggestion.as_deref().expect("a quick fix");
+    let (start, end) = (d.span.start as usize, d.span.end as usize);
+    format!("{}{fix}{}", &src[..start], &src[end..])
+}
+
+#[test]
+fn suggestions_replace_exactly_the_misspelt_name() {
+    // Every kind of unknown name: the span covers the typo and the
+    // replacement makes the program compile.
+    for (src, typo, fix) in [
+        ("var s: strng = \"a\"", "strng", "str"),
+        ("var s: string = \"a\"", "string", "str"),
+        (
+            "fn f() { let a: Vector3 = vec3(0, 0, 0) }",
+            "Vector3",
+            "vec3",
+        ),
+        ("fn show(t: str) { }\nfn f() { shw(\"x\") }", "shw", "show"),
+        (
+            "fn f() { self.positon = vec3(0, 0, 0) }",
+            "positon",
+            "position",
+        ),
+        ("fn f() { let speed = 1.0\n print(sped) }", "sped", "speed"),
+        ("fn f() { print(math.sqr(2.0)) }", "sqr", "sqrt"),
+        (
+            "fn f() { print(vec3(1, 2, 3).lenght()) }",
+            "lenght",
+            "length",
+        ),
+        ("fn f() { mth.sqrt(1.0) }", "mth", "math"),
+        (
+            "struct P { hp: int = 1 }\nfn f() { let p = P {}\n print(p.hpp) }",
+            "hpp",
+            "hp",
+        ),
+        (
+            "struct P { hp: int = 1 }\nfn f() { let p = P { hpp: 2 } }",
+            "hpp",
+            "hp",
+        ),
+        (
+            "enum C { Red, Green }\nfn f() { let c = C.Rd }",
+            "Rd",
+            "Red",
+        ),
+    ] {
+        let errs = compile_errs(src);
+        assert_eq!(errs.len(), 1, "{src}: {errs:?}");
+        let d = &errs[0];
+        assert_eq!(
+            &src[d.span.start as usize..d.span.end as usize],
+            typo,
+            "{src}"
+        );
+        assert_eq!(d.suggestion.as_deref(), Some(fix), "{src}");
+        let fixed = apply_fix(src, d);
+        compile_ok(&fixed);
+    }
+}
+
+#[test]
+fn unrelated_names_offer_no_quick_fix() {
+    let errs = compile_errs("fn f() { print(zzqqxx) }");
+    assert_eq!(errs.len(), 1);
+    assert_eq!(errs[0].suggestion, None);
+    // Hints that are not a replacement (the `null` advice) offer none either.
+    let errs = compile_errs("fn f() { let e = null }");
+    assert!(errs.iter().all(|d| d.suggestion.is_none()), "{errs:?}");
+}
+
+#[test]
+fn hook_typo_warnings_offer_the_hook_name() {
+    let src = "fn on_udpate(dt: float) { }";
+    let m = compile_ok(src);
+    let w = &m.warnings()[0];
+    assert_eq!(
+        &src[w.span.start as usize..w.span.end as usize],
+        "on_udpate"
+    );
+    assert_eq!(w.suggestion.as_deref(), Some("on_update"));
+}
+
+#[test]
+fn imported_names_get_their_prefix_as_quick_fix() {
+    let (reg, _) = registry();
+    let src = "import \"scripts/util.spk\"\nfn f() -> float { return clamp01(1.0) }";
+    let mut files = spark::SourceMap::new().with("scripts/util.spk", UTIL);
+    let errs = match spark::compile_with_imports(src, "scripts/main.spk", &reg, &mut files) {
+        Ok(_) => panic!("expected an error"),
+        Err(d) => d,
+    };
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert_eq!(errs[0].suggestion.as_deref(), Some("util.clamp01"));
+    let fixed = apply_fix(src, &errs[0]);
+    let mut files = spark::SourceMap::new().with("scripts/util.spk", UTIL);
+    assert!(spark::compile_with_imports(&fixed, "scripts/main.spk", &reg, &mut files).is_ok());
 }

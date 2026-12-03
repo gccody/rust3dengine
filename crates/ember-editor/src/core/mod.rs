@@ -1072,12 +1072,21 @@ impl EditorCore {
         write_project_file(&self.assets, path, bytes)
     }
 
-    /// Compiles one script from source (without saving).
+    /// Compiles one script from source (without saving). Empty when it
+    /// compiles; otherwise its errors (and the warnings found with them).
     pub fn check_script_source(&self, path: &str, source: &str) -> Vec<ScriptDiagnostic> {
         self.checker
             .compile_in(self.assets.as_ref(), path, source)
             .err()
             .unwrap_or_default()
+    }
+
+    /// Every diagnostic of one script from source (without saving): its
+    /// errors, or the warnings of a script that compiles (a misspelt hook
+    /// name the engine never calls, for example). The script editor and
+    /// `script.check` show these.
+    pub fn lint_script_source(&self, path: &str, source: &str) -> Vec<ScriptDiagnostic> {
+        self.checker.lint_in(self.assets.as_ref(), path, source).1
     }
 
     /// Compiles every script in the project.

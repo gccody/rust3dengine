@@ -30,6 +30,17 @@ pub use debug::{DebugFrame, DebugPause, DebugScopes, DebugVar, Flow};
 use crate::bindings::{build_registry, field_value};
 use crate::state::{GameState, InstanceSlot};
 
+/// How serious a [`ScriptDiagnostic`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScriptSeverity {
+    /// The script does not compile.
+    Error,
+    /// The script compiles but probably does not do what was meant (a
+    /// misspelt hook name the engine never calls, for example).
+    Warning,
+}
+
 /// A compiler diagnostic in a form suitable for the editor and RPC clients.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ScriptDiagnostic {
@@ -39,10 +50,32 @@ pub struct ScriptDiagnostic {
     pub line: u32,
     /// 1-based column.
     pub col: u32,
+    /// 1-based column one past the end of the reported region on `line`
+    /// (a region spanning lines ends at the end of its first line), so an
+    /// editor can underline exactly the offending text. Equal to `col` when
+    /// the region is empty.
+    pub end_col: u32,
+    /// Error or warning.
+    pub severity: ScriptSeverity,
     /// Message.
     pub message: String,
+    /// Advice below the message, e.g. ``did you mean `speed`?`` for a
+    /// misspelt name (the compiler's notes without their `help: ` prefix).
+    pub help: Vec<String>,
+    /// Text that replaces the region `col..end_col` on `line` to fix the
+    /// problem (the closest known name for a misspelt one), offered by the
+    /// editor as a quick fix.
+    pub suggestion: Option<String>,
     /// Rustc-style rendering with source excerpt.
     pub rendered: String,
+}
+
+impl ScriptDiagnostic {
+    /// Returns `true` for errors (the script does not compile).
+    #[must_use]
+    pub fn is_error(&self) -> bool {
+        self.severity == ScriptSeverity::Error
+    }
 }
 
 impl std::fmt::Display for ScriptDiagnostic {
@@ -206,10 +239,46 @@ fn diagnostics_of(path: &str, source: &str, diags: &[spark::Diagnostic]) -> Vec<
             path: path.to_string(),
             line: d.span.line,
             col: d.span.col,
+            end_col: end_column(source, d.span),
+            severity: match d.severity {
+                spark::Severity::Error => ScriptSeverity::Error,
+                spark::Severity::Warning => ScriptSeverity::Warning,
+            },
             message: d.message.clone(),
+            help: d
+                .notes
+                .iter()
+                .map(|n| n.strip_prefix("help: ").unwrap_or(n).to_string())
+                .collect(),
+            suggestion: d.suggestion.clone(),
             rendered: d.render(source, path),
         })
         .collect()
+}
+
+/// The 1-based column one past the end of `span` on its first line
+/// (columns count characters, like `Span::col`). A span that does not fit
+/// the source (it never should) collapses to its start column.
+fn end_column(source: &str, span: spark::Span) -> u32 {
+    let (start, end) = (span.start as usize, span.end as usize);
+    let Some(text) = source.get(start..end.max(start)) else {
+        return span.col;
+    };
+    let first_line = text.split('\n').next().unwrap_or_default();
+    let width = u32::try_from(first_line.chars().count()).unwrap_or(u32::MAX);
+    span.col.saturating_add(width)
+}
+
+/// Writes compile diagnostics to the console: errors as errors, warnings
+/// as warnings, each with its source excerpt and "did you mean" help.
+fn log_diagnostics(log: &mut crate::EngineLog, path: &str, diags: &[ScriptDiagnostic]) {
+    for d in diags {
+        if d.is_error() {
+            log.error(path, d.rendered.clone());
+        } else {
+            log.warn(path, d.rendered.clone());
+        }
+    }
 }
 
 impl ScriptRuntime {
@@ -287,6 +356,25 @@ impl ScriptRuntime {
         self.compile_with(assets, &HashMap::new(), path, source)
     }
 
+    /// Compiles source text without caching, like
+    /// [`ScriptRuntime::compile_in`], and returns every diagnostic: the
+    /// errors and warnings of a failed compile, or the warnings of a
+    /// successful one (with its module). Editors show these live.
+    pub fn lint_in(
+        &self,
+        assets: &dyn AssetSource,
+        path: &str,
+        source: &str,
+    ) -> (Option<Rc<Module>>, Vec<ScriptDiagnostic>) {
+        match self.compile_in(assets, path, source) {
+            Ok(m) => {
+                let warnings = diagnostics_of(path, source, m.warnings());
+                (Some(m), warnings)
+            }
+            Err(d) => (None, d),
+        }
+    }
+
     fn compile_with(
         &self,
         assets: &dyn AssetSource,
@@ -346,7 +434,11 @@ impl ScriptRuntime {
                     path: path.clone(),
                     line: 0,
                     col: 0,
+                    end_col: 0,
+                    severity: ScriptSeverity::Error,
                     message: e.to_string(),
+                    help: Vec::new(),
+                    suggestion: None,
                     rendered: e.to_string(),
                 }),
             }
@@ -370,12 +462,13 @@ impl ScriptRuntime {
                 }
             };
             let assets = std::sync::Arc::clone(&state.assets);
-            let compiled = match self.compile_in(assets.as_ref(), path, &source) {
-                Ok(m) => CompiledScript::new(Some(m), source, Vec::new()),
-                Err(diags) => {
-                    for d in &diags {
-                        state.log.error(path, d.rendered.clone());
-                    }
+            let compiled = match self.lint_in(assets.as_ref(), path, &source) {
+                (Some(m), warnings) => {
+                    log_diagnostics(&mut state.log, path, &warnings);
+                    CompiledScript::new(Some(m), source, warnings)
+                }
+                (None, diags) => {
+                    log_diagnostics(&mut state.log, path, &diags);
                     CompiledScript::new(None, source, diags)
                 }
             };
@@ -625,9 +718,7 @@ impl ScriptRuntime {
         let module = match self.compile_with(assets.as_ref(), overrides, path, source) {
             Ok(m) => m,
             Err(diags) => {
-                for d in &diags {
-                    state.log.error(path, d.rendered.clone());
-                }
+                log_diagnostics(&mut state.log, path, &diags);
                 // Remember the failing text (and the current state of the
                 // imports it had) so change polling does not retry (and
                 // re-log) it until something changes again. The previous
@@ -659,9 +750,11 @@ impl ScriptRuntime {
                 return Err(diags);
             }
         };
+        let warnings = diagnostics_of(path, source, module.warnings());
+        log_diagnostics(&mut state.log, path, &warnings);
         self.modules.insert(
             path.to_string(),
-            CompiledScript::new(Some(module.clone()), source.to_string(), Vec::new()),
+            CompiledScript::new(Some(module.clone()), source.to_string(), warnings),
         );
         let ids: Vec<EntityId> = state
             .instances

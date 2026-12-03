@@ -26,6 +26,7 @@ pub mod palette;
 pub mod prefab_ui;
 pub mod reflect;
 pub mod render_tools;
+pub mod script_diagnostics;
 pub mod script_editor;
 pub mod search_panel;
 pub mod state;

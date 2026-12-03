@@ -813,11 +813,11 @@ impl<'r, C> Checker<'r, C> {
             None => {
                 if let Some(q) = self.imported_member(name, Member::Type) {
                     self.push_diag(
-                        Diagnostic::error(format!("unknown type `{name}`"), span).with_note(
-                            format!(
+                        Diagnostic::error(format!("unknown type `{name}`"), span)
+                            .with_note(format!(
                                 "help: did you mean `{q}`? Imported names need their module prefix"
-                            ),
-                        ),
+                            ))
+                            .with_replacement(q),
                     );
                     return;
                 }

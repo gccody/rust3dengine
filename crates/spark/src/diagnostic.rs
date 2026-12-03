@@ -33,6 +33,11 @@ pub struct Diagnostic {
     pub span: Span,
     /// Additional free-form notes rendered below the snippet.
     pub notes: Vec<String>,
+    /// Text that would replace the source under [`Diagnostic::span`] to fix
+    /// the problem: the "did you mean" candidate for a misspelt name, whose
+    /// span then covers exactly that name. Editors offer it as a quick fix;
+    /// the human-readable form is also among the notes.
+    pub suggestion: Option<String>,
 }
 
 impl Diagnostic {
@@ -44,6 +49,7 @@ impl Diagnostic {
             message: message.into(),
             span,
             notes: Vec::new(),
+            suggestion: None,
         }
     }
 
@@ -55,6 +61,7 @@ impl Diagnostic {
             message: message.into(),
             span,
             notes: Vec::new(),
+            suggestion: None,
         }
     }
 
@@ -62,6 +69,14 @@ impl Diagnostic {
     #[must_use]
     pub fn with_note(mut self, note: impl Into<String>) -> Self {
         self.notes.push(note.into());
+        self
+    }
+
+    /// Records a replacement for the text under the span (builder style);
+    /// see [`Diagnostic::suggestion`].
+    #[must_use]
+    pub fn with_replacement(mut self, replacement: impl Into<String>) -> Self {
+        self.suggestion = Some(replacement.into());
         self
     }
 
