@@ -531,12 +531,14 @@ fn byte_index(text: &str, chars: usize) -> usize {
 /// (chars).
 pub fn post_edit(before: &str, text: &mut String, cursor: usize) -> usize {
     let mut cursor = cursor;
-    // Tabs → spaces.
-    if text.contains('\t') {
+    // A Tab the widget just typed → spaces. Tabs already in the text (in a
+    // string, or a file indented with tabs) are left alone.
+    if cursor > 0 && text.matches('\t').count() > before.matches('\t').count() {
         let cb = byte_index(text, cursor);
-        let tabs_before = text[..cb].matches('\t').count();
-        *text = text.replace('\t', "    ");
-        cursor += tabs_before * 3;
+        if text[..cb].ends_with('\t') {
+            text.replace_range(cb - 1..cb, "    ");
+            cursor += 3;
+        }
     }
     let inserted = text.chars().count() as isize - before.chars().count() as isize;
     if inserted != 1 || cursor == 0 {
@@ -2014,6 +2016,13 @@ mod tests {
         let c = post_edit(before, &mut t, 2);
         assert_eq!(t, "a    ");
         assert_eq!(c, 5);
+        // Tabs that were there (a string, a tab-indented file) stay when
+        // the widget edits something else.
+        let before = "print(\"a\tb\")x";
+        let mut t = "print(\"a\tb\")".to_string();
+        let c = post_edit(before, &mut t, 12);
+        assert_eq!(t, "print(\"a\tb\")");
+        assert_eq!(c, 12);
     }
 
     #[test]

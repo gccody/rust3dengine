@@ -12,10 +12,14 @@
 //!
 //! The tutorial teaches by example, so its code has to reach the script
 //! editor intact: every text is selectable, each code block has a Copy
-//! button, and Spark blocks a "New script" button that puts the code in a
-//! new script and opens it (testers retyped examples by hand and got
-//! them wrong).
+//! button, and a Spark block that is a whole script by itself has a "New
+//! script" button that puts it in a new script and opens it (testers
+//! retyped examples by hand and got them wrong). Many blocks are fragments
+//! meant to go inside a function; those offer only Copy, since a script
+//! that does not compile in `scripts/` stops the game from exporting. The
+//! window closes when the script opens, so the new tab is in front.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use egui::{RichText, Ui};
@@ -148,6 +152,9 @@ pub struct DocViewer {
     pub scroll_to: Option<usize>,
     /// The page was just opened: scroll to the top.
     pub reset_scroll: bool,
+    /// Spark code blocks (by text) and whether each compiles as a script
+    /// by itself (only those offer "New script"); filled as pages show.
+    pub runnable: HashMap<String, bool>,
 }
 
 /// Files that mark a `docs/` folder as Ember's documentation. A `docs`
@@ -233,6 +240,7 @@ impl DocViewer {
             history: Vec::new(),
             scroll_to: None,
             reset_scroll: true,
+            runnable: HashMap::new(),
         })
     }
 
@@ -672,21 +680,37 @@ pub fn snippet_path(exists: impl Fn(&str) -> bool) -> Option<String> {
         .find(|p| !exists(p))
 }
 
-/// Creates a script holding `code` (from a documentation code block) and
-/// opens it. Examples are often fragments, so the script is written even
-/// when it does not compile yet; the editor shows what is missing.
+/// The script a documentation code block becomes.
+fn script_source(code: &str) -> String {
+    let mut source = code.trim_end().to_string();
+    source.push('\n');
+    source
+}
+
+/// Does `code` compile as a script on its own (so "New script" can offer
+/// it without leaving a broken script that blocks exporting)?
+pub fn compiles_alone(core: &EditorCore, code: &str) -> bool {
+    core.check_script_source("scripts/snippet.spk", &script_source(code))
+        .is_empty()
+}
+
+/// Creates a script holding `code` (a documentation code block that
+/// compiles, see [`compiles_alone`]; anything else is refused, never
+/// written) and opens it, closing the documentation window so the new tab
+/// is in front.
 pub fn new_script(core: &mut EditorCore, ui: &mut UiState, code: &str) {
     let Some(path) = snippet_path(|p| core.assets.exists(p)) else {
         ui.error("Too many snippet scripts in scripts/; rename or delete some");
         return;
     };
-    let mut source = code.trim_end().to_string();
-    source.push('\n');
-    let r = core.write_script(&path, &source, true);
+    let r = core.write_script(&path, &script_source(code), false);
     if ui
-        .report(r, |_| format!("Created {path} from the documentation"))
+        .report(r, |_| {
+            format!("Created {path} from the documentation (Help opens the page again)")
+        })
         .is_some()
     {
+        ui.doc_viewer = None;
         super::assets::refresh(core, ui, true);
         super::external_editor::open_script(core, ui, &path, None);
     }
@@ -695,8 +719,19 @@ pub fn new_script(core: &mut EditorCore, ui: &mut UiState, code: &str) {
 /// Draws the documentation window (when open). Returns the code of a block
 /// whose "New script" button was clicked (the caller creates the script,
 /// see [`new_script`]).
-pub fn show(ctx: &egui::Context, ui: &mut UiState) -> Option<String> {
+pub fn show(ctx: &egui::Context, core: &EditorCore, ui: &mut UiState) -> Option<String> {
     let mut viewer = ui.doc_viewer.take()?;
+    // Which Spark blocks of the page are whole scripts (compiled once per
+    // block text).
+    for block in &viewer.blocks {
+        if let Block::Code { lang, text } = block
+            && is_spark(lang)
+            && !viewer.runnable.contains_key(text)
+        {
+            let ok = compiles_alone(core, text);
+            viewer.runnable.insert(text.clone(), ok);
+        }
+    }
     let mut open = true;
     let mut follow: Option<String> = None;
     let mut copied: Option<String> = None;
@@ -793,7 +828,7 @@ pub fn show(ctx: &egui::Context, ui: &mut UiState) -> Option<String> {
                 // own panels keep labels unselectable).
                 u.style_mut().interaction.selectable_labels = true;
                 for (i, block) in viewer.blocks.iter().enumerate() {
-                    match block_ui(u, block, scroll_to == Some(i)) {
+                    match block_ui(u, block, scroll_to == Some(i), &viewer.runnable) {
                         Some(PageAction::Follow(t)) => follow = Some(t),
                         Some(PageAction::Copy(code)) => copied = Some(code),
                         Some(PageAction::NewScript(code)) => new_script = Some(code),
@@ -833,7 +868,12 @@ pub fn show(ctx: &egui::Context, ui: &mut UiState) -> Option<String> {
     new_script
 }
 
-fn block_ui(u: &mut Ui, block: &Block, scroll_here: bool) -> Option<PageAction> {
+fn block_ui(
+    u: &mut Ui,
+    block: &Block,
+    scroll_here: bool,
+    runnable: &HashMap<String, bool>,
+) -> Option<PageAction> {
     match block {
         Block::Heading(level, text) => {
             u.add_space(if *level <= 2 { 10.0 } else { 6.0 });
@@ -892,6 +932,7 @@ fn block_ui(u: &mut Ui, block: &Block, scroll_here: bool) -> Option<PageAction> 
                                 action = Some(PageAction::Copy(text.clone()));
                             }
                             if is_spark(lang)
+                                && runnable.get(text) == Some(&true)
                                 && widgets::icon_text_button(u, icons::FILE_PLUS, "New script")
                                     .on_hover_text(
                                         "Create a script in scripts/ holding this code and open it",
@@ -1163,6 +1204,7 @@ mod tests {
         assert!(ui.doc_viewer.is_some());
         let (msg, err, _) = ui.status.clone().unwrap();
         assert!(!err && msg.contains("Getting started"), "{msg}");
+        let h = crate::gui::harness::Harness::new();
         let ctx = egui::Context::default();
         for _ in 0..2 {
             let raw = egui::RawInput {
@@ -1173,7 +1215,7 @@ mod tests {
                 ..Default::default()
             };
             let mut out = ctx.run_ui(raw, |root| {
-                show(root.ctx(), &mut ui);
+                show(root.ctx(), &h.core, &mut ui);
             });
             out.textures_delta.clear();
         }
@@ -1191,7 +1233,7 @@ mod tests {
         assert!(ui2.status.unwrap().1, "an error explains it");
     }
 
-    const SAMPLE: &str = "# Coins\n\nPick them up with this script.\n\n```spark\nfn on_start() {\n    print(\"hi\")\n}\n```\n\n```sh\ncargo run\n```\n";
+    const SAMPLE: &str = "# Coins\n\nPick them up with this script.\n\n```spark\nfn on_start() {\n    print(\"hi\")\n}\n```\n\n```sh\ncargo run\n```\n\nInside `on_update`:\n\n```spark\nif input.key_pressed(\"R\") {\n    world.reload()\n}\n```\n";
 
     /// The whole editor with the documentation window showing `SAMPLE`.
     fn harness_with_sample() -> crate::gui::harness::Harness {
@@ -1211,7 +1253,7 @@ mod tests {
         let copies: Vec<_> = h.texts_containing("Copy");
         assert_eq!(
             copies.iter().filter(|t| t.ends_with("Copy")).count(),
-            2,
+            3,
             "one Copy button per code block: {copies:?}"
         );
         let first = h
@@ -1226,7 +1268,8 @@ mod tests {
             "{:?}",
             h.ui.status
         );
-        // Only Spark blocks offer a new script.
+        // Only Spark blocks that are whole scripts offer a new script
+        // (not the shell block, not the fragment).
         assert_eq!(h.texts_containing("New script").len(), 1);
     }
 
@@ -1247,11 +1290,71 @@ mod tests {
                 .is_some(),
             "opened in the script editor"
         );
+        // The window is out of the way: the new script is in front.
+        assert!(h.ui.doc_viewer.is_none());
+        h.idle();
+        h.idle();
+        assert!(
+            h.texts_containing("on_start")
+                .iter()
+                .any(|t| t.contains("print")),
+            "the script is drawn: {:?}",
+            h.texts_containing("on_start")
+        );
         // A second one does not overwrite the first.
+        open(&mut h.ui, "getting-started.md");
+        if let Some(v) = &mut h.ui.doc_viewer {
+            v.blocks = parse(SAMPLE);
+        }
+        h.idle();
         let button = h.find_containing("New script").expect("button");
         h.click(button.center());
         assert!(h.core.assets.exists("scripts/snippet_2.spk"));
         assert!(h.core.assets.exists(path));
+        // Export still finds every script compiling.
+        assert!(h.core.check_all_scripts().is_empty());
+    }
+
+    #[test]
+    fn fragments_are_never_written_as_scripts() {
+        let mut h = crate::gui::harness::Harness::new();
+        let fragment = "if input.key_pressed(\"R\") {\n    world.reload()\n}";
+        assert!(!compiles_alone(&h.core, fragment));
+        assert!(compiles_alone(
+            &h.core,
+            "fn on_start() {\n    print(\"hi\")\n}"
+        ));
+        // Even if asked directly, nothing broken lands in scripts/.
+        new_script(&mut h.core, &mut h.ui, fragment);
+        assert!(!h.core.assets.exists("scripts/snippet.spk"));
+        assert!(
+            h.ui.status.as_ref().is_some_and(|s| s.1),
+            "{:?}",
+            h.ui.status
+        );
+        assert!(h.core.check_all_scripts().is_empty());
+        // Of the shipped documentation's Spark blocks, those offered as new
+        // scripts all compile, and the tutorial's fragments are not offered.
+        let md = load("getting-started.md").unwrap().0;
+        let blocks: Vec<String> = parse(&md)
+            .into_iter()
+            .filter_map(|b| match b {
+                Block::Code { lang, text } if is_spark(&lang) => Some(text),
+                _ => None,
+            })
+            .collect();
+        let offered = blocks.iter().filter(|t| compiles_alone(&h.core, t)).count();
+        assert!(
+            offered > 0 && offered < blocks.len(),
+            "{offered} of {}",
+            blocks.len()
+        );
+        assert!(
+            blocks
+                .iter()
+                .filter(|t| t.trim_start().starts_with("if input.key_pressed"))
+                .all(|t| !compiles_alone(&h.core, t))
+        );
     }
 
     #[test]

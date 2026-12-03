@@ -599,7 +599,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "export.game",
         params: "out_dir: string, target?: string, player?: string, zip?: bool",
-        doc: "Export a standalone game (player executable + .pak bundle; a .app for macOS) for `target` (linux, windows or macos; default: this system). `player` is an ember-player built for the target (default: found next to the editor or in cargo's target folder). With `zip`, the game is also zipped for sharing next to `out_dir` (`<game>-<target>.zip`, executable permission recorded). Returns {target, package, executable, bundle, asset_count, bundle_bytes, signed, notes, zip?: {path, bytes, files}}; notes say what to do before sharing (macOS signing, lost executable permissions).",
+        doc: "Export a standalone game (player executable + .pak bundle; a .app for macOS) for `target` (linux, windows or macos; default: this system). `player` is an ember-player built for the target (default: found next to the editor or in cargo's target folder). With `zip`, the game is also zipped for sharing as `<game>-<target>.zip` (executable permission recorded): next to `out_dir` when that folder is named after the target (`my-game-build/linux`), else inside it. Returns {target, package, executable, bundle, asset_count, bundle_bytes, signed, notes, zip?: {path, bytes, files}, zip_error?: string}; a zip that fails leaves the export in place and comes back as `zip_error`. Notes say what to do before sharing (macOS signing, lost executable permissions).",
     },
     MethodDoc {
         name: "export.targets",
@@ -2095,9 +2095,15 @@ pub fn dispatch(
             let mut value =
                 serde_json::to_value(&report).map_err(|e| RpcError::app(e.to_string()))?;
             if zip {
-                let z = core.zip_export(&report, &out).map_err(from_editor)?;
-                value["zip"] =
-                    serde_json::to_value(&z).map_err(|e| RpcError::app(e.to_string()))?;
+                // The game is exported either way: a failed zip is reported
+                // next to the export, not instead of it.
+                match core.zip_export(&report, &out) {
+                    Ok(z) => {
+                        value["zip"] =
+                            serde_json::to_value(&z).map_err(|e| RpcError::app(e.to_string()))?;
+                    }
+                    Err(e) => value["zip_error"] = Value::String(e.to_string()),
+                }
             }
             Ok(value)
         }

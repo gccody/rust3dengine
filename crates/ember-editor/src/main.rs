@@ -50,8 +50,10 @@ options:
                    system); needs a player built for it (see --player)
   --player <path>  export: the ember-player executable to ship (default:
                    found next to the editor or in cargo's target folder)
-  --zip            export: also zip the game for sharing, next to --out
-                   (<game>-<os>.zip, executable permission recorded)
+  --zip            export: also zip the game for sharing as <game>-<os>.zip
+                   (executable permission recorded): next to --out when it
+                   is named after the system (my-game-build/linux), else
+                   inside it
 ";
 
 #[derive(Debug, Default)]

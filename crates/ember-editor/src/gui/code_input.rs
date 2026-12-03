@@ -16,13 +16,15 @@
 //!
 //! Indentation follows the rule people who type their own indentation
 //! expect: Enter copies the line's indentation (one level more after `{`),
-//! but that indentation is *soft*. Indentation the user types on that fresh
-//! line (spaces or Tab) replaces it instead of adding to it, so code typed
-//! from a tutorial line by line never turns into a staircase, and a `}`
-//! typed there moves one level left (only then: a `}` after indentation the
-//! user typed stays where they put it). Pasted code keeps its own shape:
-//! the block's common indentation is re-based to where it lands, line
-//! breaks are normalised and tabs become spaces, nothing is re-indented.
+//! but that indentation is *soft*. Spaces the user types on that fresh,
+//! empty line replace it instead of adding to it, so code typed from a
+//! tutorial line by line never turns into a staircase, and a `}` typed
+//! there moves one level left (only then: a `}` after indentation the user
+//! typed stays where they put it). The Tab key always indents: on a fresh
+//! line it adds a level on top of the automatic indentation, never less.
+//! Pasted code keeps its own shape: the block's common indentation is
+//! re-based to where it lands and line breaks are normalised; tabs in the
+//! indentation become spaces, nothing else is touched or re-indented.
 
 use std::hash::{Hash, Hasher};
 
@@ -118,56 +120,103 @@ pub fn expand_tabs(text: &str, col: usize) -> String {
     out
 }
 
-/// Is the mark still describing `text` and the caret?
+/// Is the caret (chars) at the end of its line?
+fn at_line_end(text: &str, caret: usize) -> bool {
+    let b = byte_at(text, caret);
+    text[b..].is_empty() || text[b..].starts_with('\n')
+}
+
+/// Is the mark still describing `text` and the caret, on a line holding
+/// nothing but the automatic indentation?
 fn auto_valid(auto: &AutoIndent, text: &str, sel: (usize, usize)) -> bool {
-    sel.0 == sel.1 && sel.1 == auto.at && auto.at >= auto.len && hash_text(text) == auto.text_hash
+    sel.0 == sel.1
+        && sel.1 == auto.at
+        && auto.at >= auto.len
+        && hash_text(text) == auto.text_hash
+        && at_line_end(text, auto.at)
+}
+
+/// Width (columns, tabs to the next stop) of `line`'s leading whitespace,
+/// and the rest of the line.
+fn split_indent(line: &str) -> (usize, &str) {
+    let mut width = 0;
+    for (i, c) in line.char_indices() {
+        match c {
+            ' ' => width += 1,
+            '\t' => width += INDENT - width % INDENT,
+            _ => return (width, &line[i..]),
+        }
+    }
+    (width, "")
 }
 
 /// The text to insert for a paste of `pasted` at a caret whose line holds
-/// `prefix` before it: line breaks normalised, tabs expanded, blank lines
-/// emptied, and the block's common indentation re-based to where it lands
-/// (the caret's column when only indentation precedes it, else the line's
-/// indentation for the lines after the first). Relative indentation is kept
-/// exactly.
+/// `prefix` before it: line breaks normalised, indentation tabs expanded
+/// (tabs after a line's first character, in strings say, are kept), blank
+/// lines emptied, and the block's common indentation re-based to where it
+/// lands (the caret's column when only indentation precedes it, else the
+/// line's indentation for the lines after the first). Relative indentation
+/// is kept exactly.
+///
+/// A selection made with the mouse usually starts at the first word of its
+/// first line, so that line arrives without the indentation it had. When
+/// the first line has none but the lines after it do, its indentation is
+/// taken to be the next line's (one level less when the first line opens
+/// a block with `{`): a block copied from inside a function lands with the
+/// shape it had there instead of shifted by the caret's column.
 pub fn rebase_paste(prefix: &str, pasted: &str) -> String {
     let text = pasted.replace("\r\n", "\n").replace('\r', "\n");
-    let text = expand_tabs(&text, 0);
-    let lines: Vec<&str> = text.split('\n').collect();
-    let at_indent = prefix.chars().all(|c| c == ' ');
-    let base = leading_spaces(prefix);
+    let raw: Vec<&str> = text.split('\n').collect();
+    let lines: Vec<(usize, &str)> = raw.iter().map(|l| split_indent(l)).collect();
+    let at_indent = prefix.chars().all(|c| c == ' ' || c == '\t');
+    let base = split_indent(prefix).0;
+    let blank = |rest: &str| rest.trim().is_empty();
+    let mut later = lines[1..]
+        .iter()
+        .filter(|(_, r)| !blank(r))
+        .map(|(w, _)| *w);
+    let next = later.next();
+    let rest_min = next.into_iter().chain(later).min();
+    let (first_w, first_rest) = lines[0];
+    let first_indent = match next {
+        Some(n) if first_w == 0 && !blank(first_rest) => {
+            if first_rest.trim_end().ends_with('{') {
+                n.saturating_sub(INDENT)
+            } else {
+                n
+            }
+        }
+        _ => first_w,
+    };
     // The first line counts towards the common indentation only when it
     // starts the line (pasted at the indentation); after code it continues
     // that line and is inserted as it is.
-    let common = lines
-        .iter()
-        .enumerate()
-        .filter(|(i, l)| (*i > 0 || at_indent) && !l.trim().is_empty())
-        .map(|(_, l)| leading_spaces(l))
-        .min()
-        .unwrap_or(0);
+    let first = (at_indent && !blank(first_rest)).then_some(first_indent);
+    let common = first.into_iter().chain(rest_min).min().unwrap_or(0);
     let mut out = String::with_capacity(text.len() + lines.len() * base);
-    for (i, line) in lines.iter().enumerate() {
+    for (i, (w, rest)) in lines.iter().enumerate() {
         if i > 0 {
             out.push('\n');
         }
-        if line.trim().is_empty() {
+        if blank(rest) {
             // Blank lines carry no indentation (no trailing spaces); a
             // whitespace-only paste is kept as typed.
             if lines.len() == 1 {
-                out.push_str(line);
+                out.push_str(raw[0]);
             }
             continue;
         }
-        if i == 0 {
-            if at_indent {
-                out.push_str(&line[common.min(leading_spaces(line))..]);
-            } else {
-                out.push_str(line);
-            }
-        } else {
-            out.extend(std::iter::repeat_n(' ', base));
-            out.push_str(&line[common.min(leading_spaces(line))..]);
+        if i == 0 && !at_indent {
+            out.push_str(raw[0]);
+            continue;
         }
+        let pad = if i == 0 {
+            first_indent.saturating_sub(common)
+        } else {
+            base + w.saturating_sub(common)
+        };
+        out.extend(std::iter::repeat_n(' ', pad));
+        out.push_str(rest);
     }
     out
 }
@@ -249,7 +298,9 @@ impl Buf<'_> {
         } else {
             self.replace(a, b, &format!("\n{pad}"));
         }
-        if indent > 0 {
+        // Soft only on an empty line: Enter inside a line carries the rest
+        // of it along, and what is typed there adds to the indentation.
+        if indent > 0 && at_line_end(self.text, self.sel.1) {
             *self.auto = Some(AutoIndent {
                 at: self.sel.1,
                 len: indent,
@@ -336,9 +387,13 @@ impl Buf<'_> {
         } else if self.multi_line() {
             self.shift_lines(true);
         } else {
-            // Spaces to the next stop (soft indentation is replaced, see
-            // `typed`).
-            self.typed("\t");
+            // Spaces to the next stop. On a fresh line this adds a level on
+            // top of the automatic indentation: Tab always indents.
+            self.auto.take();
+            let (a, b) = self.range();
+            let ba = byte_at(self.text, a);
+            let col = self.text[line_start(self.text, ba)..ba].chars().count();
+            self.replace(a, b, &" ".repeat(INDENT - col % INDENT));
         }
     }
 
@@ -377,14 +432,18 @@ fn step(e: &Event) -> Step<'_> {
         Event::Paste(t) => Step::Paste(t),
         Event::Key { pressed: false, .. } => Step::Skip,
         Event::Key { key, modifiers, .. } => {
-            let plain =
-                !modifiers.ctrl && !modifiers.command && !modifiers.alt && !modifiers.mac_cmd;
+            let shortcut = modifiers.ctrl || modifiers.command || modifiers.mac_cmd;
+            let plain = !shortcut && !modifiers.alt;
             match key {
                 Key::Enter if plain => Step::Enter,
                 Key::Tab if plain => Step::Tab {
                     shift: modifiers.shift,
                 },
-                Key::Enter
+                // Escape leaves the editor: what follows it in the frame
+                // is not typed into the script (the text widget gives up
+                // focus there).
+                Key::Escape
+                | Key::Enter
                 | Key::Tab
                 | Key::Backspace
                 | Key::Delete
@@ -400,7 +459,10 @@ fn step(e: &Event) -> Step<'_> {
                 | Key::Cut
                 | Key::Copy
                 | Key::Paste => Step::Stop,
-                _ if plain => Step::Skip,
+                // Option/Alt types characters on many layouts (`{ } [ ] | @`
+                // on German and French Macs); the character follows as
+                // text. Only Ctrl/Command chords are shortcuts.
+                _ if !shortcut => Step::Skip,
                 _ => Step::Stop,
             }
         }
@@ -570,11 +632,97 @@ mod tests {
     }
 
     #[test]
-    fn tab_typed_indentation_replaces_the_automatic_one() {
-        let tabs = "fn f() {\n\tx = 1\n\tif x {\n\t\ty = 2\n\t}\n}";
-        let want = "fn f() {\n    x = 1\n    if x {\n        y = 2\n    }\n}";
-        assert_eq!(run("", keyboard(tabs), 1), want);
-        assert_eq!(run("", keyboard(tabs), 1000), want);
+    fn tab_after_enter_indents_one_more_level() {
+        // Inside a function and an `if`: the automatic 8, Tab makes 12
+        // (it used to replace the 8 with 4 and leave the block).
+        let mut t = "fn f() {\n    if a {".to_string();
+        let mut auto = None;
+        let n = t.chars().count();
+        let mut ev = vec![key(Key::Enter), key(Key::Tab), text("x")];
+        apply(&mut t, (n, n), &mut auto, &mut ev, Until::End);
+        assert_eq!(t, "fn f() {\n    if a {\n            x");
+        // At depth 1 Tab indents too (it used to do nothing).
+        assert_eq!(run("", keyboard("fn f() {\n\tx"), 1), "fn f() {\n        x");
+        // Never below the automatic indentation, however it arrives.
+        for per_frame in [1, 1000] {
+            let out = run("fn f() {\n    if a {", keyboard("\n\t\tx"), per_frame);
+            assert_eq!(out, "fn f() {\n    if a {\n                x");
+        }
+        // Spaces still replace it (the user's own indentation).
+        assert_eq!(
+            run("fn f() {\n    if a {", keyboard("\n        x"), 1),
+            "fn f() {\n    if a {\n        x"
+        );
+    }
+
+    #[test]
+    fn enter_inside_a_line_is_not_soft() {
+        // Enter before `b` carries `b` along: a space typed there adds to
+        // the indentation instead of replacing it.
+        let mut t = "    total = a +b".to_string();
+        let mut auto = None;
+        let mut ev = vec![key(Key::Enter)];
+        let r = apply(&mut t, (15, 15), &mut auto, &mut ev, Until::End);
+        assert_eq!(t, "    total = a +\n    b");
+        assert!(auto.is_none(), "no soft mark on a line with text");
+        let c = r.selection.unwrap().1;
+        let mut ev = vec![text(" ")];
+        apply(&mut t, (c, c), &mut auto, &mut ev, Until::End);
+        assert_eq!(t, "    total = a +\n     b");
+        // A mark made stale by text after the caret is ignored too.
+        let mut t = "fn f() {".to_string();
+        let mut ev = vec![key(Key::Enter)];
+        apply(&mut t, (8, 8), &mut auto, &mut ev, Until::End);
+        let mark = auto.unwrap();
+        assert!(auto_valid(&mark, &t, (13, 13)));
+        let mut moved = t.clone();
+        moved.push('z');
+        assert!(!auto_valid(&mark, &moved, (13, 13)));
+    }
+
+    #[test]
+    fn option_typed_characters_keep_the_walk_going() {
+        // Option+8/9 type `{`/`}` on German Macs: the key carries `alt`
+        // and the character follows as text.
+        let alt = |k| Event::Key {
+            key: k,
+            physical_key: Some(k),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers {
+                alt: true,
+                ..Modifiers::NONE
+            },
+        };
+        let mut ev = keyboard("fn f() ");
+        ev.extend([alt(Key::Num8), text("{")]);
+        ev.extend(keyboard("\nx\n"));
+        ev.extend([alt(Key::Num9), text("}"), text("!")]);
+        for per_frame in [1, 1000] {
+            assert_eq!(
+                run("", ev.clone(), per_frame),
+                "fn f() {\n    x\n}!",
+                "{per_frame}"
+            );
+        }
+        // Alt+Enter and Ctrl/Command chords still stop it.
+        let mut t = String::new();
+        let mut auto = None;
+        let mut ev = vec![alt(Key::Enter), text("x")];
+        assert_eq!(
+            apply(&mut t, (0, 0), &mut auto, &mut ev, Until::End),
+            Applied::default()
+        );
+    }
+
+    #[test]
+    fn escape_ends_the_typing() {
+        let mut t = String::new();
+        let mut auto = None;
+        let mut ev = vec![text("a"), key(Key::Escape), text("b")];
+        apply(&mut t, (0, 0), &mut auto, &mut ev, Until::End);
+        assert_eq!(t, "a");
+        assert_eq!(ev.len(), 2, "Escape and what follows are the widget's");
     }
 
     #[test]
@@ -740,6 +888,49 @@ mod tests {
         );
         // Spaces alone are pasted as they are.
         assert_eq!(rebase_paste("", "    "), "    ");
+    }
+
+    #[test]
+    fn a_selection_from_the_first_word_keeps_its_shape() {
+        // Copied from `if` inside a function: `if` lost its indentation,
+        // the rest kept theirs. At depth 1 it lands as it was.
+        let copied = "if a {\n        b()\n    }";
+        assert_eq!(rebase_paste("    ", copied), "if a {\n        b()\n    }");
+        // At column 0 the block moves left as a whole.
+        assert_eq!(rebase_paste("", copied), "if a {\n    b()\n}");
+        // Deeper.
+        assert_eq!(
+            rebase_paste("        ", copied),
+            "if a {\n            b()\n        }"
+        );
+        // A first line that does not open a block sits at the next line's
+        // indentation.
+        assert_eq!(
+            rebase_paste("    ", "x = 1\n        y = 2\n        z = 3"),
+            "x = 1\n    y = 2\n    z = 3"
+        );
+        // A whole function copied from column 0 is unchanged.
+        let f = "fn f() {\n    x()\n}";
+        assert_eq!(rebase_paste("", f), f);
+        assert_eq!(rebase_paste("    ", f), "fn f() {\n        x()\n    }");
+        // After code, the lines below follow the line's indentation.
+        assert_eq!(
+            rebase_paste("    let f = ", "fn() {\n        b()\n    }"),
+            "fn() {\n        b()\n    }"
+        );
+    }
+
+    #[test]
+    fn paste_keeps_tabs_inside_lines() {
+        assert_eq!(rebase_paste("", "print(\"a\tb\")"), "print(\"a\tb\")");
+        // Indentation tabs become spaces, the tab in the string stays.
+        assert_eq!(
+            rebase_paste("", "if a {\n\tprint(\"x\ty\")\n}"),
+            "if a {\n    print(\"x\ty\")\n}"
+        );
+        // Mid-line, the first line is inserted exactly.
+        assert_eq!(rebase_paste("x = ", "\"a\tb\""), "\"a\tb\"");
+        assert_eq!(rebase_paste("x = ", "\t1\n\t2"), "\t1\n2");
     }
 
     #[test]

@@ -10,15 +10,22 @@
 //!
 //! The writer is a small, dependency-light implementation of the classic
 //! zip format (deflate via `flate2`, CRC-32, no zip64): exports are tens of
-//! megabytes, and anything that would need zip64 (a file or archive over
-//! 4 GiB, more than 65 535 entries) is refused with an error instead of
-//! producing an archive other tools misread. Files are streamed from disk
-//! into a temporary file that replaces the zip only when complete
-//! ([`ember_core::fsutil::atomic_write_with`]).
+//! megabytes, and anything that would need zip64 (a file, the archive or
+//! an offset of 4 GiB or more, 65 535 or more entries counting folders) is
+//! refused with an error instead of producing an archive other tools
+//! misread (those values are zip64's markers). Files are streamed from
+//! disk into a temporary file that replaces the zip only when complete
+//! ([`ember_core::fsutil::atomic_write_with`]); a zip can be cancelled
+//! between chunks ([`zip_export_cancellable`]), which removes that
+//! temporary file. Symbolic links inside a macOS app are stored as links,
+//! never followed: a link pointing outside the app must not pull foreign
+//! files into a game people share, and a link to a parent folder must not
+//! loop.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use crate::export::{ExportError, ExportReport, ExportTarget};
@@ -29,8 +36,11 @@ const MODE_EXEC: u32 = 0o100_755;
 const MODE_FILE: u32 = 0o100_644;
 /// Unix permissions of folders.
 const MODE_DIR: u32 = 0o040_755;
-/// Largest number of entries without zip64.
-const MAX_ENTRIES: usize = u16::MAX as usize;
+/// Unix mode of a symbolic link (its target is the entry's data).
+const MODE_LINK: u32 = 0o120_777;
+/// Largest number of entries (files, folders and links) without zip64:
+/// 65 535 itself is zip64's marker value.
+const MAX_ENTRIES: usize = u16::MAX as usize - 1;
 /// Folder nesting followed inside a macOS app (they are shallow; the bound
 /// stops symlink loops).
 const MAX_DEPTH: usize = 32;
@@ -46,13 +56,39 @@ pub struct ZipReport {
     pub files: usize,
 }
 
-/// One entry: its name inside the zip and where it comes from (`None` for
-/// a folder).
+/// One entry: its name inside the zip and where its data comes from
+/// (neither for a folder).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
     name: String,
+    /// A file to store.
     source: Option<PathBuf>,
+    /// A symbolic link's target, stored as the entry's data.
+    link: Option<String>,
     mode: u32,
+}
+
+impl Entry {
+    fn folder(name: String) -> Self {
+        Self {
+            name,
+            source: None,
+            link: None,
+            mode: MODE_DIR,
+        }
+    }
+
+    fn is_dir(&self) -> bool {
+        self.source.is_none() && self.link.is_none()
+    }
+}
+
+/// The error for more entries than a zip without zip64 holds.
+fn too_many(path: &Path) -> ExportError {
+    io_error(
+        path,
+        format!("more than {MAX_ENTRIES} entries (files and folders) do not fit in a zip"),
+    )
 }
 
 /// The base name the export used for its files (`space-game` for
@@ -66,14 +102,19 @@ fn stem(report: &ExportReport) -> String {
         .unwrap_or_else(|| "game".into())
 }
 
-/// Where [`zip_export`] puts the zip by default: next to the output folder
-/// `out_dir` (inside it when it has no parent), named after the game and
-/// the target, e.g. `space-game-build/space-game-linux.zip` for an export
-/// into `space-game-build/linux`.
+/// Where [`zip_export`] puts the zip by default, named after the game and
+/// the target: next to the output folder when that is the editor's
+/// per-system folder (`space-game-build/space-game-linux.zip` for an export
+/// into `space-game-build/linux`), otherwise inside the output folder, so a
+/// folder typed by hand (the home folder, say) never sends the zip into
+/// its parent.
 pub fn default_zip_path(report: &ExportReport, out_dir: &Path) -> PathBuf {
     let name = format!("{}-{}.zip", stem(report), report.target.name());
+    let per_system = out_dir
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case(report.target.name()));
     match out_dir.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.join(name),
+        Some(p) if per_system && !p.as_os_str().is_empty() => p.join(name),
         _ => out_dir.join(name),
     }
 }
@@ -90,20 +131,12 @@ fn entries(report: &ExportReport) -> Result<Vec<Entry>, ExportError> {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .ok_or_else(|| io_error(app, "the exported app has no name"))?;
-            out.push(Entry {
-                name: format!("{name}/"),
-                source: None,
-                mode: MODE_DIR,
-            });
+            out.push(Entry::folder(format!("{name}/")));
             walk(app, &name, &report.executable, &mut out, 0)?;
         }
         ExportTarget::Linux | ExportTarget::Windows => {
             let folder = stem(report);
-            out.push(Entry {
-                name: format!("{folder}/"),
-                source: None,
-                mode: MODE_DIR,
-            });
+            out.push(Entry::folder(format!("{folder}/")));
             for (path, mode) in [(&report.executable, MODE_EXEC), (&report.bundle, MODE_FILE)] {
                 let file = path
                     .file_name()
@@ -112,22 +145,21 @@ fn entries(report: &ExportReport) -> Result<Vec<Entry>, ExportError> {
                 out.push(Entry {
                     name: format!("{folder}/{file}"),
                     source: Some(path.clone()),
+                    link: None,
                     mode,
                 });
             }
         }
     }
     if out.len() > MAX_ENTRIES {
-        return Err(io_error(
-            &report.package,
-            format!("more than {MAX_ENTRIES} files do not fit in a zip"),
-        ));
+        return Err(too_many(&report.package));
     }
     Ok(out)
 }
 
 /// Adds the contents of folder `dir` (named `prefix` in the zip), sorted by
-/// name so the archive is the same every time.
+/// name so the archive is the same every time. Symbolic links are stored
+/// as links (see the module docs).
 fn walk(
     dir: &Path,
     prefix: &str,
@@ -146,13 +178,21 @@ fn walk(
     for child in children {
         let path = child.path();
         let name = format!("{prefix}/{}", child.file_name().to_string_lossy());
-        let meta = std::fs::metadata(&path).map_err(|e| io_error(&path, e))?;
-        if meta.is_dir() {
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| io_error(&path, e))?;
+        if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(&path).map_err(|e| io_error(&path, e))?;
+            let target = target
+                .to_str()
+                .ok_or_else(|| io_error(&path, "a link whose target is not valid UTF-8"))?
+                .replace('\\', "/");
             out.push(Entry {
-                name: format!("{name}/"),
+                name,
                 source: None,
-                mode: MODE_DIR,
+                link: Some(target),
+                mode: MODE_LINK,
             });
+        } else if meta.is_dir() {
+            out.push(Entry::folder(format!("{name}/")));
             walk(&path, &name, executable, out, depth + 1)?;
         } else {
             let mode = if path == executable {
@@ -163,14 +203,12 @@ fn walk(
             out.push(Entry {
                 name,
                 source: Some(path),
+                link: None,
                 mode,
             });
         }
         if out.len() > MAX_ENTRIES {
-            return Err(io_error(
-                dir,
-                format!("more than {MAX_ENTRIES} files do not fit in a zip"),
-            ));
+            return Err(too_many(dir));
         }
     }
     Ok(())
@@ -187,6 +225,17 @@ fn io_error(path: &Path, e: impl std::fmt::Display) -> ExportError {
 /// there), see the module docs. The output folder may hold other files;
 /// only the exported game goes in.
 pub fn zip_export(report: &ExportReport, zip: &Path) -> Result<ZipReport, ExportError> {
+    zip_export_cancellable(report, zip, &AtomicBool::new(false))
+}
+
+/// [`zip_export`] that gives up as soon as `cancel` is set (checked
+/// between chunks of a few hundred kilobytes): the temporary file is
+/// removed and an older zip at `zip` stays as it was.
+pub fn zip_export_cancellable(
+    report: &ExportReport,
+    zip: &Path,
+    cancel: &AtomicBool,
+) -> Result<ZipReport, ExportError> {
     let entries = entries(report)?;
     if let Some(parent) = zip.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
@@ -202,7 +251,7 @@ pub fn zip_export(report: &ExportReport, zip: &Path) -> Result<ZipReport, Export
                 files += 1;
                 failed = Some(src.clone());
             }
-            let record = write_entry(file, e, stamp)?;
+            let record = write_entry(file, e, stamp, cancel)?;
             central.push(record);
         }
         failed = None;
@@ -232,10 +281,15 @@ struct Record {
     stamp: Stamp,
 }
 
+/// The error a cancelled zip ends with.
+fn cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "zipping was cancelled")
+}
+
 /// When the entries were written, in the two forms zip readers use.
 #[derive(Debug, Clone, Copy)]
 struct Stamp {
-    /// MS-DOS date and time; zip has no time zone, so these are UTC.
+    /// MS-DOS date and time, in UTC (see [`dos_date_time`]).
     date: u16,
     time: u16,
     /// Seconds since 1970 for the "UT" extra field, which unzip, 7-Zip
@@ -280,8 +334,13 @@ fn too_big(what: &str) -> io::Error {
     io::Error::other(format!("{what} is larger than a zip can hold (4 GiB)"))
 }
 
+/// `n` as a zip size or offset; 0xFFFF_FFFF and above need zip64 (that
+/// value is its marker).
 fn u32_of(n: u64, what: &str) -> io::Result<u32> {
-    u32::try_from(n).map_err(|_| too_big(what))
+    u32::try_from(n)
+        .ok()
+        .filter(|v| *v != u32::MAX)
+        .ok_or_else(|| too_big(what))
 }
 
 /// Counts what passes through to the file.
@@ -302,7 +361,15 @@ impl Write for Counting<'_> {
     }
 }
 
-fn write_entry(file: &mut File, e: &Entry, stamp: Stamp) -> io::Result<Record> {
+fn write_entry(
+    file: &mut File,
+    e: &Entry,
+    stamp: Stamp,
+    cancel: &AtomicBool,
+) -> io::Result<Record> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(cancelled());
+    }
     let offset = u32_of(file.stream_position()?, "the zip")?;
     let name = e.name.as_bytes().to_vec();
     let name_len = u16::try_from(name.len()).map_err(|_| io::Error::other("file name too long"))?;
@@ -336,13 +403,16 @@ fn write_entry(file: &mut File, e: &Entry, stamp: Stamp) -> io::Result<Record> {
                 flate2::write::DeflateEncoder::new(&mut counting, flate2::Compression::default());
             let mut buf = vec![0u8; 256 * 1024];
             loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(cancelled());
+                }
                 let n = input.read(&mut buf)?;
                 if n == 0 {
                     break;
                 }
                 hasher.update(&buf[..n]);
                 total += n as u64;
-                if total > u64::from(u32::MAX) {
+                if total >= u64::from(u32::MAX) {
                     return Err(too_big(&src.display().to_string()));
                 }
                 enc.write_all(&buf[..n])?;
@@ -360,6 +430,23 @@ fn write_entry(file: &mut File, e: &Entry, stamp: Stamp) -> io::Result<Record> {
         sizes.extend(size.to_le_bytes());
         file.write_all(&sizes)?;
         file.seek(SeekFrom::Start(end))?;
+    } else if let Some(target) = &e.link {
+        // A link's data is its target path, stored uncompressed.
+        let data = target.as_bytes();
+        let mut hasher = flate2::Crc::new();
+        hasher.update(data);
+        crc = hasher.sum();
+        size = u32_of(data.len() as u64, &e.name)?;
+        compressed = size;
+        file.write_all(data)?;
+        let end = file.stream_position()?;
+        file.seek(SeekFrom::Start(u64::from(offset) + 14))?;
+        let mut sizes = Vec::with_capacity(12);
+        sizes.extend(crc.to_le_bytes());
+        sizes.extend(compressed.to_le_bytes());
+        sizes.extend(size.to_le_bytes());
+        file.write_all(&sizes)?;
+        file.seek(SeekFrom::Start(end))?;
     }
     Ok(Record {
         name,
@@ -369,7 +456,7 @@ fn write_entry(file: &mut File, e: &Entry, stamp: Stamp) -> io::Result<Record> {
         size,
         offset,
         mode: e.mode,
-        is_dir: e.source.is_none(),
+        is_dir: e.is_dir(),
         stamp,
     })
 }
@@ -402,7 +489,10 @@ fn write_central(file: &mut File, records: &[Record]) -> io::Result<()> {
         cd.extend(extra);
     }
     let size = u32_of(cd.len() as u64, "the zip directory")?;
-    let count = u16::try_from(records.len()).map_err(|_| io::Error::other("too many files"))?;
+    let count = u16::try_from(records.len())
+        .ok()
+        .filter(|n| usize::from(*n) <= MAX_ENTRIES)
+        .ok_or_else(|| io::Error::other("too many entries for a zip"))?;
     cd.extend(0x0605_4b50u32.to_le_bytes());
     cd.extend(0u16.to_le_bytes()); // this disk
     cd.extend(0u16.to_le_bytes()); // disk of the directory
@@ -414,9 +504,16 @@ fn write_central(file: &mut File, records: &[Record]) -> io::Result<()> {
     file.write_all(&cd)
 }
 
-/// MS-DOS date and time (UTC; two-second resolution) of `t`, as zip stores
-/// them; times before 1980 (the format's start) become 1980-01-01. Readers
-/// that know the "UT" field ([`Stamp::extra`]) show local time instead.
+/// MS-DOS date and time (two-second resolution) of `t`, as zip stores
+/// them; times before 1980 (the format's start) become 1980-01-01.
+///
+/// By convention this field holds local time, but finding the local UTC
+/// offset portably needs either a time-zone crate or `unsafe` calls into
+/// the C library, which the engine avoids; it holds UTC instead. Every
+/// entry also carries the "UT" extra field ([`Stamp::extra`]) with the
+/// exact moment, which unzip, 7-Zip, macOS' Archive Utility and the Linux
+/// archive tools prefer and show in local time; Windows Explorer reads only
+/// this field and shows the UTC time.
 fn dos_date_time(t: SystemTime) -> (u16, u16) {
     let secs = t
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -644,6 +741,100 @@ mod tests {
             1,
             "no temp file"
         );
+    }
+
+    #[test]
+    fn a_hand_typed_folder_keeps_the_zip_inside() {
+        let dir = tempfile::tempdir().unwrap();
+        // The home folder typed as the output: the zip must not go to its
+        // parent (`/home`).
+        let out = dir.path().join("me");
+        let r = report(ExportTarget::Linux, &out);
+        let zip = default_zip_path(&r, &out);
+        assert_eq!(zip, out.join("space-game-linux.zip"));
+        zip_export(&r, &zip).unwrap();
+        // The zip holds the game, not itself.
+        let names: Vec<_> = read_zip(&zip).into_iter().map(|e| e.0).collect();
+        assert_eq!(names.len(), 3, "{names:?}");
+        // The per-system folder of another system is not "per-system".
+        let r = report(ExportTarget::Windows, &dir.path().join("linux"));
+        assert_eq!(
+            default_zip_path(&r, &dir.path().join("linux")),
+            dir.path().join("linux/space-game-windows.zip")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_in_an_app_are_stored_as_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("macos");
+        let r = report(ExportTarget::MacOs, &out);
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, b"outside the app").unwrap();
+        let res = r.package.join("Contents/Resources");
+        std::os::unix::fs::symlink(&secret, res.join("outside.txt")).unwrap();
+        std::os::unix::fs::symlink("space-game.pak", res.join("current.pak")).unwrap();
+        // A link to a parent folder used to be followed until the depth
+        // limit.
+        std::os::unix::fs::symlink(&r.package, r.package.join("Contents/loop")).unwrap();
+        let zip = dir.path().join("game.zip");
+        let z = zip_export(&r, &zip).unwrap();
+        assert_eq!(z.files, 2, "links are not files");
+        let entries = read_zip(&zip);
+        let get = |n: &str| entries.iter().find(|e| e.0.ends_with(n)).unwrap();
+        let outside = get("Resources/outside.txt");
+        assert_eq!(outside.1, MODE_LINK);
+        assert_eq!(outside.2, secret.to_str().unwrap().as_bytes());
+        assert!(
+            entries.iter().all(|e| e.2 != b"outside the app"),
+            "the file outside the app is not in the zip"
+        );
+        assert_eq!(get("Resources/current.pak").2, b"space-game.pak");
+        assert_eq!(get("Contents/loop").1, MODE_LINK);
+        assert!(!entries.iter().any(|e| e.0.contains("loop/")));
+        // unzip recreates them as links.
+        assert_eq!(
+            get("Contents/loop").2,
+            r.package.to_str().unwrap().as_bytes()
+        );
+    }
+
+    #[test]
+    fn a_cancelled_zip_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("linux");
+        let r = report(ExportTarget::Linux, &out);
+        let zip = dir.path().join("g.zip");
+        let cancel = AtomicBool::new(true);
+        let err = zip_export_cancellable(&r, &zip, &cancel)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cancelled"), "{err}");
+        assert!(!zip.exists());
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "no temp file"
+        );
+        // An older zip stays as it was.
+        zip_export(&r, &zip).unwrap();
+        let before = std::fs::read(&zip).unwrap();
+        assert!(zip_export_cancellable(&r, &zip, &cancel).is_err());
+        assert_eq!(std::fs::read(&zip).unwrap(), before);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn limits_stop_below_the_zip64_markers() {
+        // 0xFFFF_FFFF is zip64's marker: refused, one less is fine.
+        assert!(u32_of(u64::from(u32::MAX), "f").is_err());
+        assert!(u32_of(u64::from(u32::MAX) + 1, "f").is_err());
+        assert_eq!(u32_of(u64::from(u32::MAX) - 1, "f").unwrap(), u32::MAX - 1);
+        // 65 535 entries is the marker too.
+        assert_eq!(MAX_ENTRIES, 65_534);
+        let msg = too_many(Path::new("a.app")).to_string();
+        assert!(msg.contains("65534 entries (files and folders)"), "{msg}");
     }
 
     #[test]

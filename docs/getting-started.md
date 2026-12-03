@@ -498,11 +498,15 @@ same sources as the editor wins, and a stale one (say, an old
 
 When the export is done the dialog shows where the game is, its size and
 anything left to do, with **Open Folder** and, for the system the editor
-runs on, **Play**. To share the game, send your friends the whole folder,
-zipped: **Create .zip** writes `<game>-<system>.zip` next to the folder
-(for example `my_game-build/my-game-windows.zip`), with the executable
-permission Linux and macOS need recorded inside, whichever system you
-export on. They unzip it and start the game. From the command line:
+runs on, **Play**. To share the game, send your friends one file:
+**Create .zip** packs the game and its `.pak` (or the macOS app) into
+`<game>-<system>.zip` next to the system's folder (for example
+`my_game-build/my-game-windows.zip`; inside the folder when you typed
+another one), with the executable permission Linux and macOS need
+recorded inside, whichever system you export on. They unzip it and start
+the game. The zip is made in the background: you can close the result
+page meanwhile, the status bar says when it is done, and exporting into
+the same folder waits until then. From the command line:
 `ember-editor export --project my_game --out dist/my_game --target windows --zip`.
 
 **Escape in your game.** Exported games pause on Escape with a small

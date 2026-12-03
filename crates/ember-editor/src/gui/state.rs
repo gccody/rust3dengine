@@ -572,6 +572,9 @@ pub struct UiState {
     pub keymap_edit: super::keymap_ui::KeymapEditState,
     /// The documentation viewer window, when open.
     pub doc_viewer: Option<super::doc_viewer::DocViewer>,
+    /// The exported game being zipped (or the last zip made); outlives the
+    /// Export dialog (see `export_dialog`).
+    pub export_zip: Option<super::export_dialog::ZipJob>,
     /// Rendered previews of materials, models and skies (thumbnails, material inspector).
     pub previews: super::previews::Previews,
     /// The material asset the inspector shows instead of the entity selection.
@@ -720,6 +723,7 @@ impl Default for UiState {
             keymap: Default::default(),
             keymap_edit: Default::default(),
             doc_viewer: None,
+            export_zip: None,
             previews: Default::default(),
             material_asset: None,
         }

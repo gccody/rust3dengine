@@ -19,7 +19,13 @@
 //! to open the folder and, for this computer's system, to play the game
 //! right away — testers otherwise hunted for the folder in a file manager.
 //! The page says what to send to friends and makes the zip to send
-//! ([`ember_runtime::export_zip`], on a background thread).
+//! ([`ember_runtime::export_zip`], on a background thread). The zip job
+//! belongs to the editor ([`UiState::export_zip`]), not to the page: it
+//! keeps running when the page is closed, its result is still reported
+//! (status bar and console, [`poll_zip`]), exporting into the folder being
+//! zipped waits until it is done (rewriting the executable under the zip
+//! would mix old and new bytes), and quitting cancels it and removes its
+//! temporary file.
 //!
 //! The dialog opens on this computer's system (a remembered Windows target
 //! confused Linux users), and each system gets its own folder,
@@ -34,13 +40,14 @@
 //! dialog stays responsive and shows the last known answer meanwhile.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use egui::{RichText, Ui};
 use ember_runtime::build_info::format_size;
 use ember_runtime::export::{ExportReport, ExportTarget};
 use ember_runtime::export_targets::{self, TargetStatus, Toolchain, ToolchainProbe};
-use ember_runtime::export_zip::{ZipReport, default_zip_path, zip_export};
+use ember_runtime::export_zip::{ZipReport, default_zip_path, zip_export_cancellable};
 
 use super::dialogs::{buttons, modal};
 use super::icons;
@@ -74,47 +81,116 @@ pub struct ExportOutcome {
     pub report: ExportReport,
     /// Where "Create .zip" writes the zip.
     pub zip_path: PathBuf,
-    /// The zip being made or made.
-    pub zip: Option<ZipJob>,
-    /// The finished zip was announced in the console.
-    pub zip_reported: bool,
 }
 
 /// Zips an export on a background thread (a debug player is hundreds of
-/// megabytes; the dialog stays responsive meanwhile).
-#[derive(Clone, Debug)]
+/// megabytes; the editor stays responsive meanwhile). Kept in
+/// [`UiState::export_zip`]; dropping it (a new zip, quitting the editor)
+/// cancels the work and waits for the thread, which removes the
+/// unfinished zip's temporary file.
+#[derive(Debug)]
 pub struct ZipJob {
+    /// The export folder being zipped.
+    pub folder: PathBuf,
+    /// The zip being written.
+    pub path: PathBuf,
+    /// The result was announced (status bar, console).
+    pub reported: bool,
     slot: Arc<OnceLock<Result<ZipReport, String>>>,
+    cancel: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ZipJob {
-    /// Starts zipping `report` into `path`. If no thread can be spawned it
-    /// runs here.
-    pub fn start(report: ExportReport, path: PathBuf) -> ZipJob {
+    /// Starts zipping `report` (exported into `folder`) into `path`.
+    pub fn start(report: ExportReport, folder: PathBuf, path: PathBuf) -> ZipJob {
         let slot = Arc::new(OnceLock::new());
-        let worker = Arc::clone(&slot);
-        let run = move || zip_export(&report, &path).map_err(|e| e.to_string());
-        let job = std::thread::Builder::new()
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (worker, stop, zip) = (Arc::clone(&slot), Arc::clone(&cancel), path.clone());
+        let thread = std::thread::Builder::new()
             .name("export-zip".into())
             .spawn(move || {
-                let _ = worker.set(run());
+                let r = zip_export_cancellable(&report, &zip, &stop).map_err(|e| e.to_string());
+                let _ = worker.set(r);
             });
-        if let Err(e) = job {
-            let _ = slot.set(Err(format!("cannot start zipping: {e}")));
+        let thread = match thread {
+            Ok(t) => Some(t),
+            Err(e) => {
+                let _ = slot.set(Err(format!("cannot start zipping: {e}")));
+                None
+            }
+        };
+        ZipJob {
+            folder,
+            path,
+            reported: false,
+            slot,
+            cancel,
+            thread,
         }
-        ZipJob { slot }
     }
 
     /// The result once zipping has finished.
     pub fn result(&self) -> Option<&Result<ZipReport, String>> {
         self.slot.get()
     }
+
+    /// Still zipping.
+    pub fn running(&self) -> bool {
+        self.result().is_none()
+    }
+
+    /// Still zipping the export folder `dir`?
+    pub fn busy_with(&self, dir: &Path) -> bool {
+        self.running() && same_dir(&self.folder, dir)
+    }
+
+    /// Waits for the thread (tests).
+    #[cfg(test)]
+    pub fn wait(&mut self) {
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+
+    /// A job that never finishes (tests).
+    #[cfg(test)]
+    pub fn pending(folder: PathBuf, path: PathBuf) -> ZipJob {
+        ZipJob {
+            folder,
+            path,
+            reported: false,
+            slot: Arc::new(OnceLock::new()),
+            cancel: Arc::new(AtomicBool::new(false)),
+            thread: None,
+        }
+    }
 }
 
-impl PartialEq for ZipJob {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.slot, &other.slot)
+impl Drop for ZipJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
+}
+
+/// Drops a zip job that has finished (and was reported): after a new
+/// export its zip describes the old files, and the result page must offer
+/// "Create .zip" again instead of showing it as made. A running job (for
+/// another folder: exporting into its own folder waits) stays.
+pub fn forget_finished_zip(job: &mut Option<ZipJob>) {
+    if job.as_ref().is_some_and(|j| !j.running()) {
+        *job = None;
+    }
+}
+
+/// Do `a` and `b` name the same folder (typed relative or absolute,
+/// with or without a trailing separator)?
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let abs = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    abs(a).components().eq(abs(b).components())
 }
 
 /// What to tell people about sharing an export.
@@ -125,7 +201,7 @@ pub fn share_text(report: &ExportReport, zip: &Path) -> String {
         .unwrap_or_default();
     match report.target {
         ExportTarget::MacOs => format!(
-            "To share the game, send your friends the app zipped: \"Create .zip\" makes {zip_name}; they unzip it and open the app."
+            "To share the game, send your friends one file: \"Create .zip\" packs the app into {zip_name}. They unzip it and open the app."
         ),
         t => {
             let exe = report
@@ -134,7 +210,7 @@ pub fn share_text(report: &ExportReport, zip: &Path) -> String {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             format!(
-                "To share the game, send your friends this whole folder, zipped: \"Create .zip\" makes {zip_name}. They unzip it on {} and start {exe}.",
+                "To share the game, send your friends one file: \"Create .zip\" packs {exe} and its .pak into {zip_name}. They unzip it on {} and start {exe}.",
                 t.label()
             )
         }
@@ -158,8 +234,6 @@ impl ExportOutcome {
             share: share_text(report, &zip_path),
             report: report.clone(),
             zip_path,
-            zip: None,
-            zip_reported: false,
         }
     }
 }
@@ -290,6 +364,12 @@ impl ExportDialog {
     /// Export is possible: a usable player and an output folder.
     pub fn can_export(&self) -> bool {
         self.status.ready() && !self.out_dir.trim().is_empty()
+    }
+
+    /// The output folder is being zipped by `zip`: exporting into it now
+    /// would rewrite the files the zip is reading.
+    pub fn waits_for_zip(&self, zip: Option<&ZipJob>) -> bool {
+        zip.is_some_and(|z| z.busy_with(Path::new(self.out_dir.trim())))
     }
 
     /// Stores the target and its player in the preferences; returns whether
@@ -430,17 +510,14 @@ enum ResultAction {
 }
 
 /// Draws the result page; returns whether the dialog stays open.
-fn show_result(
-    ctx: &egui::Context,
-    core: &mut EditorCore,
-    ui: &mut UiState,
-    outcome: &mut ExportOutcome,
-) -> bool {
-    report_zip(core, ui, outcome);
-    let zip_state = outcome.zip.as_ref().map(|j| j.result().cloned());
-    if let Some(None) = zip_state {
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
-    }
+fn show_result(ctx: &egui::Context, ui: &mut UiState, outcome: &mut ExportOutcome) -> bool {
+    let zip_state = ui
+        .export_zip
+        .as_ref()
+        .filter(|j| j.path == outcome.zip_path)
+        .map(|j| j.result().cloned());
+    // Another export's zip is still running: one at a time.
+    let other_zip = zip_state.is_none() && ui.export_zip.as_ref().is_some_and(ZipJob::running);
     let (action, esc) = modal(
         ctx,
         "export-done",
@@ -515,12 +592,18 @@ fn show_result(
                     }
                     Some(None) => {}
                     _ => {
-                        if widgets::icon_text_button(u, icons::PACKAGE, "Create .zip")
-                            .on_hover_text(format!(
-                                "Zip the game into {}",
-                                outcome.zip_path.display()
-                            ))
-                            .clicked()
+                        let hover = if other_zip {
+                            "Another zip is still being made".to_string()
+                        } else {
+                            format!("Zip the game into {}", outcome.zip_path.display())
+                        };
+                        if u.add_enabled_ui(!other_zip, |u| {
+                            widgets::icon_text_button(u, icons::PACKAGE, "Create .zip")
+                        })
+                        .inner
+                        .on_hover_text(hover)
+                        .on_disabled_hover_text("Another zip is still being made")
+                        .clicked()
                         {
                             action = Some(ResultAction::Zip);
                         }
@@ -553,11 +636,11 @@ fn show_result(
             true
         }
         Some(ResultAction::Zip) => {
-            outcome.zip = Some(ZipJob::start(
+            ui.export_zip = Some(ZipJob::start(
                 outcome.report.clone(),
+                outcome.folder.clone(),
                 outcome.zip_path.clone(),
             ));
-            outcome.zip_reported = false;
             true
         }
         Some(ResultAction::ShowZip) => {
@@ -575,14 +658,21 @@ fn show_result(
     }
 }
 
-/// Tells the console and the status bar when a zip has finished (once).
-fn report_zip(core: &mut EditorCore, ui: &mut UiState, outcome: &mut ExportOutcome) {
-    if outcome.zip_reported {
-        return;
-    }
-    let Some(result) = outcome.zip.as_ref().and_then(ZipJob::result) else {
+/// Follows the zip job every frame, with the result page open or not:
+/// repaints while it runs and tells the console and the status bar when it
+/// has finished (once).
+pub fn poll_zip(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
+    let Some(job) = &mut ui.export_zip else {
         return;
     };
+    let Some(result) = job.result().cloned() else {
+        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        return;
+    };
+    if job.reported {
+        return;
+    }
+    job.reported = true;
     match result {
         Ok(z) => {
             let msg = format!(
@@ -598,13 +688,12 @@ fn report_zip(core: &mut EditorCore, ui: &mut UiState, outcome: &mut ExportOutco
             ui.error(format!("Could not create the zip: {e}"));
         }
     }
-    outcome.zip_reported = true;
 }
 
 /// Draws the dialog and runs the export when confirmed.
 pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d: ExportDialog) {
     if let Some(outcome) = &mut d.result {
-        if show_result(ctx, core, ui, outcome) {
+        if show_result(ctx, ui, outcome) {
             ui.dialog = Some(Dialog::Export(Box::new(d)));
         } else {
             ui.dialog = None;
@@ -616,6 +705,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
     let mut copy = None;
+    let zip_busy = d.waits_for_zip(ui.export_zip.as_ref());
     let ((ok, cancel), esc) = modal(ctx, "export", "Export Game", icons::EXPORT, 520.0, |u| {
         widgets::row(u, "Target", |u| {
             u.horizontal(|u| {
@@ -712,6 +802,18 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
             }
             (None, None) => {}
         }
+        if zip_busy {
+            u.horizontal(|u| {
+                u.spinner();
+                u.label(
+                    RichText::new(
+                        "This folder is being zipped; export into it once the zip is done.",
+                    )
+                    .color(PALETTE.text_dim)
+                    .small(),
+                );
+            });
+        }
         if let Some(error) = &d.error {
             u.add_space(4.0);
             u.label(
@@ -720,7 +822,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
                     .small(),
             );
         }
-        buttons(u, "Export", d.can_export())
+        buttons(u, "Export", d.can_export() && !zip_busy)
     });
     if let Some(cmd) = copy {
         ctx.copy_text(cmd);
@@ -730,7 +832,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
         ui.dialog = None;
         return;
     }
-    if !ok {
+    if !ok || zip_busy || d.waits_for_zip(ui.export_zip.as_ref()) {
         ui.dialog = Some(Dialog::Export(Box::new(d)));
         return;
     }
@@ -742,6 +844,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
             Ok(report) => {
                 ui.status(export_summary(&report));
                 d.finish(&report);
+                forget_finished_zip(&mut ui.export_zip);
             }
             Err(e) => {
                 ui.error(format!("Export failed: {e}"));
@@ -1032,15 +1135,20 @@ mod tests {
         assert_eq!(r.info.len(), 1, "{:?}", r.info);
         assert!(r.info[0].contains("pause menu"), "{:?}", r.info);
         assert_eq!(r.notes, vec!["a note".to_string()]);
-        assert_eq!(r.zip_path, PathBuf::from("/out/space-game-windows.zip"));
+        // A folder typed by hand keeps the zip inside it.
+        assert_eq!(
+            r.zip_path,
+            PathBuf::from("/out/game/space-game-windows.zip")
+        );
+        // The page describes what the zip holds: the game and its .pak.
         assert!(
-            r.share.contains("send your friends this whole folder")
+            r.share.contains("one file")
+                && r.share.contains("space-game.exe and its .pak")
                 && r.share.contains("space-game-windows.zip")
-                && r.share.contains("space-game.exe"),
+                && !r.share.contains("folder"),
             "{}",
             r.share
         );
-        assert!(r.zip.is_none());
         assert_eq!(
             r.playable_here,
             ExportTarget::host() == Some(ExportTarget::Windows)
@@ -1066,27 +1174,17 @@ mod tests {
         let outcome = ExportOutcome::from_report(&r, &out);
         assert_eq!(outcome.zip_path, dir.path().join("space-game-linux.zip"));
         assert!(outcome.share.contains("on Linux"), "{}", outcome.share);
-        let job = ZipJob::start(r.clone(), outcome.zip_path.clone());
-        let start = std::time::Instant::now();
-        let done = loop {
-            if let Some(res) = job.result() {
-                break res.clone();
-            }
-            assert!(start.elapsed().as_secs() < 60, "zip never finished");
-            std::thread::yield_now();
-        };
-        let z = done.unwrap();
+        let mut job = ZipJob::start(r.clone(), out.clone(), outcome.zip_path.clone());
+        job.wait();
+        let z = job.result().cloned().unwrap().unwrap();
         assert_eq!(z.files, 2);
         assert!(outcome.zip_path.is_file());
+        assert!(!job.running() && !job.busy_with(&out));
         // A failure comes back as a message.
         std::fs::remove_file(&r.bundle).unwrap();
-        let job = ZipJob::start(r, dir.path().join("x.zip"));
-        let err = loop {
-            if let Some(res) = job.result() {
-                break res.clone();
-            }
-            std::thread::yield_now();
-        };
+        let mut job = ZipJob::start(r, out, dir.path().join("x.zip"));
+        job.wait();
+        let err = job.result().cloned().unwrap();
         assert!(err.unwrap_err().contains("space-game.pak"));
         let mac = ExportReport {
             package: PathBuf::from("/out/game/space-game.app"),
@@ -1094,6 +1192,110 @@ mod tests {
         };
         let text = share_text(&mac, Path::new("/out/space-game-macos.zip"));
         assert!(text.contains("open the app"), "{text}");
+    }
+
+    #[test]
+    fn exporting_waits_while_its_folder_is_zipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("game-build/linux");
+        let mut d = ExportDialog::with_toolchain(
+            dir.path().join("game-build").display().to_string(),
+            &Prefs::default(),
+            no_tools(),
+        );
+        d.out_dir = out.display().to_string();
+        let job = ZipJob::pending(out.clone(), dir.path().join("game-build/g-linux.zip"));
+        assert!(job.running());
+        assert!(d.waits_for_zip(Some(&job)));
+        // The same folder typed differently is the same folder.
+        d.out_dir = format!("{}/", out.display());
+        assert!(d.waits_for_zip(Some(&job)));
+        // Another folder, no job, or a finished job: no waiting.
+        d.out_dir = dir.path().join("game-build/windows").display().to_string();
+        assert!(!d.waits_for_zip(Some(&job)));
+        assert!(!d.waits_for_zip(None));
+        let mut done = ZipJob::start(
+            report(ExportTarget::Linux, &out),
+            out.clone(),
+            dir.path().join("x.zip"),
+        );
+        done.wait();
+        d.out_dir = out.display().to_string();
+        assert!(!d.waits_for_zip(Some(&done)));
+        // A new export forgets the finished zip (it holds the old files)
+        // but never a running one.
+        let mut slot = Some(done);
+        forget_finished_zip(&mut slot);
+        assert!(slot.is_none());
+        let mut slot = Some(job);
+        forget_finished_zip(&mut slot);
+        assert!(slot.is_some());
+    }
+
+    #[test]
+    fn a_zip_is_reported_after_the_page_closed() {
+        let mut h = crate::gui::harness::Harness::new();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("linux");
+        std::fs::create_dir_all(&out).unwrap();
+        let mut r = report(ExportTarget::Linux, &out);
+        r.executable = out.join("space-game");
+        std::fs::write(&r.executable, b"player").unwrap();
+        std::fs::write(&r.bundle, b"assets").unwrap();
+        let zip = dir.path().join("space-game-linux.zip");
+        let mut job = ZipJob::start(r, out, zip.clone());
+        job.wait();
+        h.ui.export_zip = Some(job);
+        // No dialog open: the editor still tells the user, once.
+        assert!(h.ui.dialog.is_none());
+        h.idle();
+        let status = h.ui.status.clone().unwrap();
+        assert!(
+            !status.1 && status.0.contains("space-game-linux.zip"),
+            "{status:?}"
+        );
+        assert!(h.ui.export_zip.as_ref().unwrap().reported);
+        let logged = |h: &crate::gui::harness::Harness| {
+            h.core
+                .log
+                .entries()
+                .filter(|e| e.message.contains("space-game-linux.zip"))
+                .count()
+        };
+        assert_eq!(logged(&h), 1);
+        h.idle();
+        assert_eq!(logged(&h), 1, "reported once");
+    }
+
+    #[test]
+    fn dropping_a_zip_job_cancels_it_and_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("linux");
+        std::fs::create_dir_all(&out).unwrap();
+        let mut r = report(ExportTarget::Linux, &out);
+        r.executable = out.join("space-game");
+        // Big enough to still be zipping when dropped most of the time.
+        let noise: Vec<u8> = (0..24u32 << 20)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        std::fs::write(&r.executable, &noise).unwrap();
+        std::fs::write(&r.bundle, b"assets").unwrap();
+        let zip = dir.path().join("g.zip");
+        let job = ZipJob::start(r, out, zip.clone());
+        drop(job);
+        // Either finished before the drop or cancelled: never half a zip
+        // or a temporary file.
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|n| n == "linux" || n == "g.zip"),
+            "{names:?}"
+        );
+        if zip.exists() {
+            assert!(std::fs::metadata(&zip).unwrap().len() > 1000);
+        }
     }
 
     #[test]

@@ -89,11 +89,88 @@ fn a_block_typed_line_by_line_keeps_the_users_indentation() {
 }
 
 #[test]
-fn a_block_typed_with_tabs_keeps_its_shape() {
-    let tabs = BLOCK.replace("    ", "\t");
+fn tab_after_enter_indents_further() {
+    // Inside an `if` in a function the automatic indentation is 8: Tab
+    // makes it 12, never less (it used to drop to 4, out of the block).
+    for chars in [1, 40] {
+        let mut h = editor();
+        type_keys(&mut h, "\nfn f() {\nif a {\n\tx", chars);
+        assert_eq!(
+            text(&h),
+            format!("{FIRST}\nfn f() {{\n    if a {{\n            x"),
+            "{chars} per frame"
+        );
+    }
+}
+
+#[test]
+fn a_block_copied_from_its_first_word_lands_as_it_was() {
+    // A mouse selection starting at `if` inside a function: the first line
+    // has no indentation, the others have theirs. Pasted after Enter in a
+    // function it must not move right by the caret's column.
     let mut h = editor();
-    type_keys(&mut h, &format!("\n{tabs}"), 1);
-    assert_eq!(text(&h), format!("{FIRST}\n{BLOCK}"));
+    type_keys(&mut h, "\nfn f() {\n", 1);
+    h.clipboard = "if a {\n        b()\n    }".into();
+    h.key(Key::V, Modifiers::COMMAND);
+    assert_eq!(
+        text(&h),
+        format!("{FIRST}\nfn f() {{\n    if a {{\n        b()\n    }}")
+    );
+}
+
+#[test]
+fn braces_typed_with_option_are_typing() {
+    // German and French Mac layouts type `{` and `}` with Option: the key
+    // arrives with `alt`, the character as text.
+    let alt = |key| Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers {
+            alt: true,
+            ..Modifiers::NONE
+        },
+    };
+    let mut ev = keyboard("\nfn f() ");
+    ev.extend([alt(Key::Num8), Event::Text("{".into())]);
+    ev.extend(keyboard("\nx\n"));
+    ev.extend([alt(Key::Num9), Event::Text("}".into())]);
+    ev.extend(keyboard("\nvar y = 1"));
+    for per_frame in [1, 60] {
+        let mut h = editor();
+        for chunk in ev.chunks(per_frame * 3) {
+            h.burst(chunk.to_vec());
+        }
+        h.idle();
+        assert_eq!(
+            text(&h),
+            format!("{FIRST}\nfn f() {{\n    x\n}}\nvar y = 1"),
+            "{per_frame}"
+        );
+    }
+}
+
+#[test]
+fn text_after_escape_is_not_typed() {
+    // Escape leaves the editor; letters after it in the same frame are
+    // not typed into the script (as before the in-order typing).
+    let mut h = editor();
+    type_keys(&mut h, "\nab", 40);
+    let mut ev = vec![press(Key::Escape)];
+    ev.extend(keyboard("cd"));
+    h.burst(ev);
+    h.idle();
+    assert_eq!(text(&h), format!("{FIRST}\nab"));
+    // The same with the completion list open (Escape closes it).
+    let mut h = editor();
+    type_keys(&mut h, "\nvar done = fal", 1);
+    assert!(h.ui.scripts[PATH].completion.is_some(), "list open");
+    let mut ev = vec![press(Key::Escape)];
+    ev.extend(keyboard("x"));
+    h.burst(ev);
+    h.idle();
+    assert_eq!(text(&h), format!("{FIRST}\nvar done = fal"));
 }
 
 #[test]
