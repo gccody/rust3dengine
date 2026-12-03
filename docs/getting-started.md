@@ -31,10 +31,16 @@ Click **Create & Open**. (Command line alternative:
 | **Scene** (centre) | The 3D view. Hold the **right mouse button** and use **W A S D** (Q/E for down/up) to fly. Middle-drag pans, the wheel zooms, **F** frames the selection. |
 | **Inspector** (right) | The components of the selected entity: position, mesh, physics, script… Hover any label for an explanation. |
 | **Scene Settings** (right, second tab) | Sky, lighting, post-processing and gravity. |
-| **Assets** (bottom) | Your project's files. Double-click to open; drag them into the scene or onto inspector fields. |
-| **Console** (bottom) | Messages from the engine and your scripts (`print`). Click an error to jump to the line. |
+| **Assets** (bottom) | Your project's files. Double-click to open; drag them into the scene or onto inspector fields. Right-click a file to **Find usages**; sounds have a play button. |
+| **Console** (bottom) | Messages from the engine and your scripts (`print`). Click an error to jump to the line. **Collapse** shows an error reported by many entities once, with a count; expand it to see (and select) the entities. |
+| **Search** (bottom, opens on demand) | **Ctrl+Shift+F** searches every script; usages of an asset are listed here too. Click a result to jump to it. |
 
-Every command is in the menus and in the command palette (**Ctrl+K**).
+In a script, **Ctrl+F** finds and **Ctrl+H** replaces; typing `.` after a
+value lists what that value has (`len` on arrays, `get` on maps, the fields
+of your structs, …).
+
+Every command is in the menus and in the command palette (**Ctrl+K**), which
+also finds files, entities and components to add to the selection.
 **Help → Keyboard Shortcuts** lists all shortcuts.
 
 ## 3. Make the player ball

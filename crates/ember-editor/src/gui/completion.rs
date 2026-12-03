@@ -7,6 +7,14 @@
 //! after `module.`, bare `name`/`name(args)` rows are entity members and
 //! complete after `self.` or any entity expression. Keywords, built-in
 //! types and the identifiers declared in the open file are added too.
+//!
+//! After a dot, completion is *type-aware*: [`complete_typed`] asks the
+//! Spark type checker for the static type of the expression before the dot
+//! (see [`spark::probe`]) and lists exactly that type's members — `len` and
+//! `push` on arrays, `keys` on maps, fields and methods of a struct, a
+//! module's functions, an enum's variants. The catalog then only supplies
+//! documentation, and is the fallback when the type cannot be determined
+//! (for example while the receiver itself has an error).
 
 use std::sync::OnceLock;
 
@@ -264,6 +272,111 @@ fn rank(items: Vec<Item>, partial: &str) -> Vec<Item> {
     scored.into_iter().map(|(_, i)| i).take(40).collect()
 }
 
+/// The catalog's documentation for member `name` of a receiver described
+/// by `receiver_name` (`"module input"`, `"entity"`, ...).
+fn catalog_doc(receiver_name: &str, name: &str) -> String {
+    let cat = catalog();
+    let list = match receiver_name.strip_prefix("module ") {
+        Some(m) => cat
+            .modules
+            .iter()
+            .find(|(n, _)| n == m)
+            .map(|(_, l)| l.as_slice()),
+        None => Some(cat.members.as_slice()),
+    };
+    list.and_then(|l| l.iter().find(|i| i.label == name))
+        .map(|i| i.doc.clone())
+        .unwrap_or_default()
+}
+
+/// Completion items for the members found by the type checker, ranked
+/// against the partial name.
+pub fn member_items(list: &spark::MemberList, partial: &str) -> Vec<Item> {
+    let items = list
+        .members
+        .iter()
+        .map(|m| Item {
+            label: m.name.clone(),
+            insert: if m.kind.is_callable() {
+                format!("{}(", m.name)
+            } else {
+                m.name.clone()
+            },
+            detail: if m.detail.is_empty() {
+                m.kind.name().to_string()
+            } else {
+                m.detail.clone()
+            },
+            doc: catalog_doc(&list.receiver_name, &m.name),
+        })
+        .collect();
+    rank(items, partial)
+}
+
+/// The last member probe of a document. Probing parses and type-checks
+/// the script (and resolves its imports), far too much for every keystroke;
+/// while the user types a member name after the same dot, only the name
+/// changes, so the result is reused as long as the text before the name
+/// and after the cursor are unchanged.
+#[derive(Debug, Default)]
+pub struct ProbeCache {
+    key: Option<(usize, String, String)>,
+    list: Option<spark::MemberList>,
+    computed: usize,
+}
+
+impl ProbeCache {
+    /// The members for the member name starting at byte `start` of `text`
+    /// (the cursor at byte `cursor`), from the cache or from `probe`.
+    pub fn get(
+        &mut self,
+        text: &str,
+        start: usize,
+        cursor: usize,
+        probe: impl FnOnce() -> Option<spark::MemberList>,
+    ) -> Option<spark::MemberList> {
+        let start = start.min(text.len());
+        let cursor = cursor.clamp(start, text.len());
+        let (Some(before), Some(after)) = (text.get(..start), text.get(cursor..)) else {
+            return probe();
+        };
+        let fresh = self
+            .key
+            .as_ref()
+            .is_some_and(|(s, b, a)| *s == start && b == before && a == after);
+        if !fresh {
+            self.list = probe();
+            self.key = Some((start, before.to_string(), after.to_string()));
+            self.computed += 1;
+        }
+        self.list.clone()
+    }
+
+    /// How many probes actually ran (for tests).
+    pub fn computed(&self) -> usize {
+        self.computed
+    }
+}
+
+/// Like [`complete`], but after a dot asks `probe` (given the byte offset
+/// where the member name starts) for the receiver's members first; the
+/// catalog is the fallback when `probe` returns `None`.
+pub fn complete_typed(
+    text: &str,
+    cursor: usize,
+    forced: bool,
+    probe: impl FnOnce(usize) -> Option<spark::MemberList>,
+) -> Vec<Item> {
+    let (start, qualifier, partial) = word_at(text, cursor);
+    if let Some(q) = &qualifier
+        && !q.chars().next().is_some_and(|c| c.is_ascii_digit())
+        && let Some(list) = probe(start)
+    {
+        return member_items(&list, &partial);
+    }
+    complete(text, cursor, forced)
+}
+
 /// Completion candidates for the word at `cursor` (byte offset).
 /// `forced` (Ctrl+Space) lists candidates even for an empty word.
 pub fn complete(text: &str, cursor: usize, forced: bool) -> Vec<Item> {
@@ -395,5 +508,99 @@ mod tests {
             "too short unless forced"
         );
         assert!(!complete("a", 1, true).is_empty());
+    }
+
+    #[test]
+    fn typed_completion_lists_the_receivers_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::core::EditorCore::open(dir.path(), true).unwrap();
+        let probe = |src: &str| {
+            let cursor = src.find('|').unwrap();
+            let text = format!("{}{}", &src[..cursor], &src[cursor + 1..]);
+            let items = complete_typed(&text, cursor, false, |at| {
+                core.script_members_at("scripts/t.spk", &text, at, &Default::default())
+                    .ok()
+                    .flatten()
+            });
+            items.into_iter().map(|i| i.label).collect::<Vec<_>>()
+        };
+        // Arrays: their methods only, not entity members.
+        let a = probe("fn on_start() {\n    let xs = [1, 2]\n    xs.|\n}\n");
+        assert!(
+            a.contains(&"len".to_string()) && a.contains(&"push".to_string()),
+            "{a:?}"
+        );
+        assert!(!a.contains(&"position".to_string()), "{a:?}");
+        // Maps.
+        let m = probe("var hp = {\"a\": 1}\nfn on_start() {\n    hp.ke|\n}\n");
+        assert_eq!(m.first().map(String::as_str), Some("keys"), "{m:?}");
+        // Strings rank by the typed prefix.
+        let s = probe("fn on_start() {\n    let n = \"x\"\n    n.sp|\n}\n");
+        assert_eq!(s.first().map(String::as_str), Some("split"), "{s:?}");
+        // Entities: the engine API, with its documentation.
+        let text = "fn on_update(dt: float) {\n    self.pos\n}\n";
+        let at = text.find("pos").unwrap() + 3;
+        let items = complete_typed(text, at, false, |o| {
+            core.script_members_at("scripts/t.spk", text, o, &Default::default())
+                .ok()
+                .flatten()
+        });
+        let pos = items.iter().find(|i| i.label == "position").unwrap();
+        assert_eq!(pos.detail, ": vec3");
+        assert!(!pos.doc.is_empty(), "docs come from the API reference");
+        // Unknown receivers fall back to the catalog.
+        let f = complete_typed("nope.pos", 8, false, |_| None);
+        assert!(f.iter().any(|i| i.label == "position"));
+        // Methods insert a call, fields do not.
+        let x = complete_typed("v.", 2, false, |_| {
+            Some(spark::MemberList {
+                receiver: None,
+                receiver_name: "vec3".into(),
+                members: vec![
+                    spark::Member {
+                        name: "x".into(),
+                        kind: spark::MemberKind::Field,
+                        detail: ": float".into(),
+                    },
+                    spark::Member {
+                        name: "length".into(),
+                        kind: spark::MemberKind::Method,
+                        detail: "() -> float".into(),
+                    },
+                ],
+            })
+        });
+        let ins: Vec<&str> = x.iter().map(|i| i.insert.as_str()).collect();
+        assert!(ins.contains(&"x") && ins.contains(&"length("), "{ins:?}");
+    }
+
+    #[test]
+    fn member_probes_are_reused_while_typing_the_name() {
+        let list = |name: &str| spark::MemberList {
+            receiver_name: name.into(),
+            receiver: None,
+            members: Vec::new(),
+        };
+        let mut cache = ProbeCache::default();
+        // Typing `len` after `items.` one letter at a time.
+        let mut text = String::from("let n = items.\nnext()");
+        let start = "let n = items.".len();
+        for (i, c) in "len".chars().enumerate() {
+            text.insert(start + i, c);
+            let cur = start + i + 1;
+            let got = cache.get(&text, start, cur, || Some(list("[int]")));
+            assert_eq!(got.unwrap().receiver_name, "[int]");
+        }
+        assert_eq!(cache.computed(), 1, "one probe for the whole name");
+        // Another dot, or an edit elsewhere, probes again.
+        text.insert_str(0, "var a = 1\n");
+        let start = start + 10;
+        cache.get(&text, start, start + 3, || Some(list("[int]")));
+        assert_eq!(cache.computed(), 2);
+        let none = cache.get(&text, 4, 5, || None);
+        assert!(none.is_none());
+        assert_eq!(cache.computed(), 3);
+        // Out-of-range offsets never panic.
+        assert!(cache.get("é", 1, 1, || None).is_none());
     }
 }

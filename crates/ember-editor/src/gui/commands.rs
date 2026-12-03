@@ -136,6 +136,14 @@ pub enum Command {
     ShowAssets,
     /// Show the console.
     ShowConsole,
+    /// Find in the active script.
+    Find,
+    /// Find and replace in the active script.
+    Replace,
+    /// Find in every project script.
+    FindInFiles,
+    /// List where the selected asset is used.
+    FindUsages,
 }
 
 impl Command {
@@ -193,6 +201,10 @@ impl Command {
         Command::ShowWorld,
         Command::ShowAssets,
         Command::ShowConsole,
+        Command::Find,
+        Command::Replace,
+        Command::FindInFiles,
+        Command::FindUsages,
         Command::ResetLayout,
         Command::Preferences,
         Command::Shortcuts,
@@ -261,6 +273,10 @@ impl Command {
             Command::ShowWorld => "Show Scene Settings",
             Command::ShowAssets => "Show Assets",
             Command::ShowConsole => "Show Console",
+            Command::Find => "Find in Script…",
+            Command::Replace => "Replace in Script…",
+            Command::FindInFiles => "Find in Files…",
+            Command::FindUsages => "Find Usages of Selected Asset",
         }
     }
 
@@ -317,6 +333,9 @@ impl Command {
             Command::ShowWorld => icons::GLOBE_HEMISPHERE_WEST,
             Command::ShowAssets => icons::FOLDER_OPEN,
             Command::ShowConsole => icons::TERMINAL_WINDOW,
+            Command::Find | Command::FindInFiles => icons::MAGNIFYING_GLASS,
+            Command::Replace => icons::ARROWS_LEFT_RIGHT,
+            Command::FindUsages => icons::LINK,
         }
     }
 
@@ -360,6 +379,9 @@ impl Command {
             Command::ToolResize => k(n, Key::T),
             Command::ToggleSpace => k(n, Key::X),
             Command::Palette => k(c, Key::K),
+            Command::Find => k(c, Key::F),
+            Command::Replace => k(c, Key::H),
+            Command::FindInFiles => k(cs, Key::F),
             _ => None,
         }
     }
@@ -551,6 +573,15 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::ShowWorld => ui.focus_tab(Tab::World),
         Command::ShowAssets => ui.focus_tab(Tab::Assets),
         Command::ShowConsole => ui.focus_tab(Tab::Console),
+        Command::Find => super::search_panel::request_find(ui, super::find::FindRequest::Find),
+        Command::Replace => {
+            super::search_panel::request_find(ui, super::find::FindRequest::Replace)
+        }
+        Command::FindInFiles => super::search_panel::open_find_in_files(ctx, core, ui),
+        Command::FindUsages => match ui.assets.selected.clone() {
+            Some(path) => super::search_panel::show_usages(core, ui, &path),
+            None => ui.status("Select an asset in the Assets panel first"),
+        },
     }
 }
 
@@ -619,6 +650,32 @@ pub fn handle_shortcuts(
         }
     });
     for cmd in fire {
+        run(cmd, ctx, core, ui);
+    }
+}
+
+/// Runs the shortcuts that text fields would otherwise swallow, before the
+/// panels are drawn: egui's text widgets treat Ctrl+H as Backspace, which
+/// would delete a character instead of opening Replace.
+pub fn intercept_text_shortcuts(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
+    if ui.game_input || ui.dialog.is_some() || ui.palette.is_some() {
+        return;
+    }
+    // Only inside a script editor: elsewhere Ctrl+H stays the text field's
+    // own (or, with nothing focused, the normal shortcut pass handles it).
+    let focused = ctx.memory(|m| m.focused());
+    let in_script = focused.is_some_and(|f| {
+        ui.scripts
+            .keys()
+            .any(|p| super::script_editor::owns_focus(p, f))
+    });
+    if !in_script {
+        return;
+    }
+    let cmd = Command::Replace;
+    if let Some(s) = cmd.shortcut()
+        && ctx.input_mut(|i| i.consume_shortcut(&s))
+    {
         run(cmd, ctx, core, ui);
     }
 }
@@ -925,33 +982,14 @@ pub fn delete_selection(core: &mut EditorCore, ui: &mut UiState) {
     });
 }
 
-/// Groups the selected roots under a new empty entity placed at their
-/// average position.
+/// Groups the selected roots under a new empty entity placed at the centre
+/// of their current world positions (see [`EditorCore::group_entities`]).
 pub fn group_selection(core: &mut EditorCore, ui: &mut UiState) {
-    let roots = core.selection.roots(&core.world);
+    let roots = core.selection.roots(core.active_world());
     if roots.is_empty() {
         return;
     }
-    let center = roots
-        .iter()
-        .map(|&id| core.world.global_transform(id).translation())
-        .sum::<Vec3>()
-        / roots.len() as f32;
-    let parent = core.world.parent(roots[0]);
-    let r = core.edit("Group", |w, _| {
-        let g = w.spawn_named("Group");
-        w.insert(g, Transform::from_translation(center))
-            .map_err(|e| EditorError::Invalid(e.to_string()))?;
-        if let Some(p) = parent {
-            w.set_parent_keep_world(g, Some(p))
-                .map_err(|e| EditorError::Invalid(e.to_string()))?;
-        }
-        for &id in &roots {
-            w.set_parent_keep_world(id, Some(g))
-                .map_err(|e| EditorError::Invalid(e.to_string()))?;
-        }
-        Ok(g)
-    });
+    let r = core.group_entities(&roots, "Group");
     if let Some(g) = ui.report(r, |_| "Grouped".into()) {
         core.selection.set(Some(g));
         ui.renaming = Some((g, "Group".into()));
@@ -1475,7 +1513,8 @@ pub fn drop_asset(
         } else {
             Some(at.unwrap_or_else(|| spawn_point(core)))
         };
-        let r = core.instantiate_prefab(path, onto, pos);
+        // Dropped instances get distinct names ("Crate", "Crate (2)", ...).
+        let r = core.instantiate_prefab_named(path, onto, pos, true);
         if let Some(id) = ui.report(r, |_| format!("Instantiated {path}")) {
             core.selection.set(Some(id));
         }
@@ -1506,7 +1545,7 @@ pub fn drop_asset(
         let p = path.to_string();
         let target = onto;
         let pos = at.unwrap_or_else(|| spawn_point(core)) + Vec3::Y;
-        let name = file_title(path);
+        let name = crate::core::unique_instance_name(core.active_world(), &file_title(path));
         let r = core.edit("Add sound", move |w, _| {
             let id = match target {
                 Some(t) => t,
@@ -1731,6 +1770,107 @@ mod tests {
     }
 
     #[test]
+    fn specific_shortcuts_are_matched_first() {
+        let order = shortcut_order();
+        let pos = |c: Command, shift: bool| {
+            order
+                .iter()
+                .position(|(x, s, _)| *x == c && s.modifiers.shift == shift)
+                .unwrap()
+        };
+        assert!(pos(Command::FindInFiles, true) < pos(Command::Find, false));
+        assert!(pos(Command::SaveAs, true) < pos(Command::Save, false));
+        assert!(pos(Command::Redo, true) < pos(Command::Undo, false));
+        assert!(pos(Command::PasteAsChild, true) < pos(Command::Paste, false));
+        // Ctrl+Shift+F runs Find in Files, not Find.
+        let ctx = egui::Context::default();
+        let mut fired = Vec::new();
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::F,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND | Modifiers::SHIFT,
+            }],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.input_mut(|i| {
+                for (cmd, s, _) in shortcut_order() {
+                    if i.consume_shortcut(&s) {
+                        fired.push(cmd);
+                    }
+                }
+            });
+        });
+        out.textures_delta.clear();
+        assert_eq!(fired, vec![Command::FindInFiles]);
+    }
+
+    #[test]
+    fn find_commands_target_the_script_or_the_search_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.write_script("scripts/a.spk", "let hp = 1\n", false)
+            .unwrap();
+        let mut ui = UiState::default();
+        let ctx = egui::Context::default();
+        super::super::script_editor::open(&mut core, &mut ui, "scripts/a.spk");
+        ui.apply_tab_requests();
+        run(Command::Find, &ctx, &mut core, &mut ui);
+        assert_eq!(
+            ui.scripts["scripts/a.spk"].find_request,
+            Some(super::super::find::FindRequest::Find)
+        );
+        run(Command::FindInFiles, &ctx, &mut core, &mut ui);
+        ui.apply_tab_requests();
+        assert!(ui.has_tab(&Tab::Search));
+        // Find usages works on the asset selected in the Assets panel.
+        run(Command::FindUsages, &ctx, &mut core, &mut ui);
+        assert!(ui.search.usages.is_none());
+        ui.assets.selected = Some("scripts/a.spk".into());
+        run(Command::FindUsages, &ctx, &mut core, &mut ui);
+        assert_eq!(
+            ui.search.usages.as_ref().map(|u| u.0.as_str()),
+            Some("scripts/a.spk")
+        );
+    }
+
+    #[test]
+    fn group_is_placed_at_the_selection_centre() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        // Freshly created: no cached global transforms yet.
+        let a = core
+            .create_entity(
+                "A",
+                None,
+                Some(Transform::from_translation(Vec3::new(2.0, 0.0, 0.0))),
+            )
+            .unwrap();
+        let b = core
+            .create_entity(
+                "B",
+                None,
+                Some(Transform::from_translation(Vec3::new(4.0, 2.0, 0.0))),
+            )
+            .unwrap();
+        core.selection.set_many(vec![a, b]);
+        group_selection(&mut core, &mut ui);
+        let g = core.selection.primary().unwrap();
+        assert_ne!(g, a);
+        assert_eq!(core.world.parent(a), Some(g));
+        assert_eq!(core.world.parent(b), Some(g));
+        let t = core.world.get::<Transform>(g).unwrap().translation;
+        assert!((t - Vec3::new(3.0, 1.0, 0.0)).length() < 1e-5, "{t}");
+        // Children kept their world positions.
+        let wa = core.world.live_global_transform(a).translation();
+        assert!((wa - Vec3::new(2.0, 0.0, 0.0)).length() < 1e-5);
+    }
+
+    #[test]
     fn file_helpers() {
         assert_eq!(file_stem("Big Crate (2)"), "big_crate_2");
         assert_eq!(file_stem("   "), "untitled");
@@ -1931,5 +2071,67 @@ mod tests {
         if core.editor_camera.forward().y < -0.05 {
             assert!(p.y.abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn ctrl_h_opens_replace_only_inside_a_script_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let path = "scripts/a.spk";
+        core.write_script(path, "let hp = 1\n", false).unwrap();
+        let mut ui = UiState::default();
+        let ctx = egui::Context::default();
+        super::super::script_editor::open(&mut core, &mut ui, path);
+        ui.apply_tab_requests();
+        // Returns whether the Ctrl+H press was consumed.
+        let mut press = |focus: egui::Id, ui: &mut UiState| {
+            ctx.memory_mut(|m| m.request_focus(focus));
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::H,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            };
+            let mut consumed = false;
+            let mut out = ctx.run_ui(input, |root| {
+                // Focus requests apply when the widget is seen; keep the
+                // id alive like a drawn widget would.
+                root.memory_mut(|m| m.request_focus(focus));
+                intercept_text_shortcuts(root.ctx(), &mut core, ui);
+                consumed = root.input(|i| i.events.is_empty());
+            });
+            out.textures_delta.clear();
+            consumed
+        };
+        // Another text field (e.g. an inspector name): left alone.
+        let other = egui::Id::NULL.with("inspector_name");
+        assert!(!press(other, &mut ui));
+        assert_eq!(ui.scripts[path].find_request, None);
+        // The script's code editor and its find field: Replace opens.
+        let editor = super::super::script_editor::editor_id(path);
+        assert!(press(editor, &mut ui));
+        assert_eq!(
+            ui.scripts[path].find_request,
+            Some(super::super::find::FindRequest::Replace)
+        );
+        ui.scripts.get_mut(path).unwrap().find_request = None;
+        assert!(press(editor.with("find_field"), &mut ui));
+        assert_eq!(
+            ui.scripts[path].find_request,
+            Some(super::super::find::FindRequest::Replace)
+        );
+        // Weights count Ctrl too: the order is most modifiers first.
+        let order = shortcut_order();
+        let count =
+            |m: &Modifiers| u8::from(m.ctrl || m.command) + u8::from(m.shift) + u8::from(m.alt);
+        assert!(
+            order
+                .windows(2)
+                .all(|w| count(&w[0].1.modifiers) >= count(&w[1].1.modifiers))
+        );
     }
 }

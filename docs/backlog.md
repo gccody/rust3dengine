@@ -25,14 +25,6 @@ file.
 
 * **Debugger:** breakpoints, stepping, locals/watch, a clickable and copyable
   call stack (Priya).
-* **Script editor:** find & replace, find in files, type-aware completion
-  (members of the value's type, e.g. `len` on arrays) (Priya, Maya).
-* **Hierarchy:** dropping a multi-selection onto an entity should parent it
-  (reported by Priya, not reproduced yet); Ctrl+G should keep the group at
-  the selection's place; instances dropped from Assets get unique names.
-* **Assets:** "find usages" and a warning before deleting an asset in use;
-  sound preview; the command palette should also find assets and components.
-* **Console:** collapse identical errors from different entities.
 * **Sample project:** the sandbox's API-test HUD ("failures: 2" on a real
   desktop) and debug lines alarm newcomers; ship a clean starter level.
 * **Tutorial:** continue `getting-started.md` with a HUD, win/lose and

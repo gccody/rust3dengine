@@ -33,6 +33,9 @@
 //!   root without a transform does not make the placed root's transform an
 //!   override. The root's scale is an ordinary override. Documents store
 //!   the placement in the root's `transform`.
+//! * **Root name.** Instances are routinely renamed (`Crate (2)`), so the
+//!   root's name is an override that applying never writes into the prefab
+//!   (that would rename every instance); reverting restores it.
 //! * The entity state is the truth while editing: [`PrefabCache::sync_instance`]
 //!   recomputes the overrides from the instance's entities, and
 //!   [`PrefabCache::rebuild_instance`] rebuilds the entities from the
@@ -1471,7 +1474,11 @@ impl PrefabCache {
                 let Some(kind) = ComponentKind::from_name(name) else {
                     continue;
                 };
-                if !filter.component_matches(kind) || structural(kind, is_root) {
+                // The root's name stays the instance's (see the module docs).
+                if !filter.component_matches(kind)
+                    || structural(kind, is_root)
+                    || (is_root && kind == ComponentKind::Name)
+                {
                     continue;
                 }
                 if is_root && kind == ComponentKind::Transform {

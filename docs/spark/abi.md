@@ -371,6 +371,30 @@ pub struct ResolvedImport { pub path: String, pub source: String }
 | `has_hook(name)`, `has_hook_id(HookId)`, `hook_id(name)` | hook lookup |
 | `instruction_count()`, `disassemble()` | introspection / debugging |
 
+**Tooling: members at a position.** Editors complete `value.` with the
+members of the value's static type by running the real parser and checker
+up to that point:
+
+```rust
+pub fn members_at<C>(source: &str, path: &str, registry: &HostRegistry<C>,
+    resolver: &mut dyn ImportResolver, offset: usize) -> Option<MemberList>;
+pub struct MemberList { pub receiver: Option<Type>, pub receiver_name: String,
+    pub members: Vec<Member> }
+pub struct Member { pub name: String, pub kind: MemberKind, pub detail: String }
+// MemberKind: Field, Property, Method, Variant, Function, Constant, Type
+```
+
+`offset` is the byte where the member name starts (right after the `.`);
+a missing name is filled in internally, so `xs.` and `xs.le` both work.
+The result lists struct fields, `vec3`/`quat` components, script methods,
+host properties and methods (with `(read-only)` details), built-in methods
+of `str`/arrays/maps, `send` on entities, the functions of host and
+built-in modules, the functions/constants/types of imported modules and
+the variants of enums, sorted by name; `detail` is a signature such as
+`(str, int) -> bool` or a type such as `: vec3`. `None` means the position
+does not follow a `.` or the receiver's type is unknown; errors elsewhere
+in the file do not prevent an answer.
+
 ---
 
 ## 6. Instances

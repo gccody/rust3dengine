@@ -121,8 +121,8 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "asset.delete",
-        params: "path: string",
-        doc: "Delete an asset file or folder (recursively).",
+        params: "path: string, force?: bool (false)",
+        doc: "Delete an asset file or folder (recursively). Refused while scenes, prefabs or scripts reference it unless `force`. Returns {deleted, usages} (the references now broken).",
     },
     MethodDoc {
         name: "asset.mkdir",
@@ -246,8 +246,8 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "prefab.instantiate",
-        params: "path: string, parent?: int, position?: [x,y,z]",
-        doc: "Instantiate a prefab: a linked instance in edit mode, a plain copy in play mode. Returns {id}.",
+        params: "path: string, parent?: int, position?: [x,y,z], unique_name?: bool (false)",
+        doc: "Instantiate a prefab: a linked instance in edit mode, a plain copy in play mode. With `unique_name` the instance is named `Name (2)`, `Name (3)`, ... when the name is taken. Returns {id}.",
     },
     MethodDoc {
         name: "prefab.info",
@@ -512,7 +512,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "entity.move",
         params: "ids: [int], parent?: int|null, index?: int",
-        doc: "Reparent entities (keeping world transforms) and place them at a sibling position in the hierarchy (end if omitted), as one undo step. Same prefab rule as entity.set_parent.",
+        doc: "Reparent entities (keeping world transforms) and place them at a sibling position in the hierarchy (end if omitted), as one undo step. `index` counts the siblings without the moved entities. Same prefab rule as entity.set_parent.",
     },
     MethodDoc {
         name: "entity.children",
@@ -1179,8 +1179,14 @@ pub fn dispatch(
             let path = req_str(p, "path")?;
             let parent = opt_id(p, "parent")?;
             let position = vec3_param(p, "position")?;
+            let unique = match param(p, "unique_name") {
+                None => false,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| RpcError::invalid_params("`unique_name` must be a boolean"))?,
+            };
             let id = core
-                .instantiate_prefab(path, parent, position)
+                .instantiate_prefab_named(path, parent, position, unique)
                 .map_err(from_editor)?;
             Ok(json!({"id": id.0}))
         }
@@ -1672,8 +1678,28 @@ pub fn dispatch(
         }
         "asset.delete" => {
             let path = req_str(p, "path")?;
+            let force = opt_bool(p, "force")?.unwrap_or(false);
+            let usages = core.asset_usages(path).map_err(from_editor)?;
+            if !usages.is_empty() && !force {
+                let shown: Vec<String> = usages
+                    .iter()
+                    .take(5)
+                    .map(|u| format!("{}:{}", u.file, u.line))
+                    .collect();
+                let more = if usages.len() > shown.len() {
+                    ", …"
+                } else {
+                    ""
+                };
+                return Err(RpcError::app(format!(
+                    "`{path}` is still used in {} place(s) ({}{more}); see asset.usages, \
+                     or pass force: true to delete it anyway",
+                    usages.len(),
+                    shown.join(", ")
+                )));
+            }
             core.delete_asset(path).map_err(from_editor)?;
-            Ok(json!({"deleted": path}))
+            Ok(json!({"deleted": path, "usages": usages}))
         }
         "asset.mkdir" => {
             let path = req_str(p, "path")?;
@@ -1876,6 +1902,7 @@ pub fn dispatch(
         }
         _ => super::gameplay::dispatch(core, method, p)
             .or_else(|| super::level::dispatch(core, method, p))
+            .or_else(|| super::workflow::dispatch(core, method, p))
             .unwrap_or_else(|| {
                 Err(RpcError::new(
                     codes::METHOD_NOT_FOUND,
@@ -1922,6 +1949,7 @@ pub fn all_methods() -> impl Iterator<Item = &'static MethodDoc> {
         .iter()
         .chain(super::gameplay::METHODS)
         .chain(super::level::METHODS)
+        .chain(super::workflow::METHODS)
 }
 
 fn play_state(core: &EditorCore) -> Value {

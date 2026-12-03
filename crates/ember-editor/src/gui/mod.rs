@@ -3,6 +3,7 @@
 //! turns input into core operations and persists the user's layout and
 //! preferences.
 
+pub mod asset_tools;
 pub mod assets;
 pub mod blockout_ui;
 pub mod commands;
@@ -10,6 +11,7 @@ pub mod completion;
 pub mod console;
 pub mod dialogs;
 pub mod field_hints;
+pub mod find;
 pub mod hierarchy;
 pub mod icons;
 pub mod inspector;
@@ -17,10 +19,12 @@ pub mod launcher;
 pub mod layout;
 pub mod level_tools;
 pub mod nav_tools;
+pub mod palette;
 pub mod prefab_ui;
 pub mod reflect;
 pub mod render_tools;
 pub mod script_editor;
+pub mod search_panel;
 pub mod state;
 pub mod theme;
 pub mod ui_tools;
@@ -609,7 +613,10 @@ impl App {
                         }
                         continue;
                     };
-                    let name = commands::file_title(&path);
+                    let name = crate::core::unique_instance_name(
+                        self.core.active_world(),
+                        &commands::file_title(&path),
+                    );
                     let pos = at.unwrap_or_else(|| commands::spawn_point(&self.core));
                     let r = self.core.edit(&format!("Import {name}"), |w, _| {
                         let root = instantiate_model(w, &model_nodes(&model), &path, &name);

@@ -10,6 +10,27 @@ fn project() -> (tempfile::TempDir, EditorCore) {
 }
 
 #[test]
+fn moving_nothing_records_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    let undo = core.history.undo_len();
+    let dirty = core.dirty;
+    core.move_entities(&[], None, Some(0)).unwrap();
+    assert_eq!(core.history.undo_len(), undo);
+    assert_eq!(core.dirty, dirty);
+    // Duplicate ids move once.
+    let a = core.create_entity("A", None, None).unwrap();
+    let b = core.create_entity("B", None, None).unwrap();
+    core.move_entities(&[b, b], None, Some(0)).unwrap();
+    assert_eq!(core.world.roots_ordered()[0], b);
+    assert!(core.world.roots_ordered().contains(&a));
+    assert!(
+        core.move_entities(&[EntityId(999_999)], None, None)
+            .is_err()
+    );
+}
+
+#[test]
 fn opens_new_project_with_starter_scene() {
     let (_dir, core) = project();
     assert_eq!(core.scene_path, "scenes/main.scene.ron");

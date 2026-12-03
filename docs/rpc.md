@@ -180,9 +180,13 @@ as one undo step.
 | `asset.read` | `path: string` | Read a text asset. Returns {text}. |
 | `asset.write` | `path: string, text?: string, base64?: string` | Write a text or binary asset inside the project. |
 | `asset.rename` | `from: string, to: string` | Rename/move an asset file or folder and update references to it in the open scene and in other scene, prefab and script files. One undo step moves the file back and restores the rewritten files (folders above 64 MB are not moved back). Returns {path}. |
-| `asset.delete` | `path: string` | Delete an asset file or folder (recursively). |
+| `asset.delete` | `path: string, force?: bool (false)` | Delete an asset file or folder (recursively). Refused while scenes, prefabs or scripts reference it (the error names the first places; `asset.usages` lists them all) unless `force` is true. Returns {deleted, usages}, `usages` being the references that are now broken. References built at run time in scripts (`"audio/" + name`) cannot be detected. |
 | `asset.mkdir` | `path: string` | Create a folder in the project. Returns {path}. |
 | `asset.dirs` | — | All project folders (including empty ones). Returns {dirs}. |
+| `asset.usages` | `path: string` | Where an asset (or anything in a folder) is referenced: scenes (the open one as edited, `unsaved: true` when it differs from the file), prefabs, scripts, materials and other project files. A reference is the project-relative path as a quoted string (also `"path#part"`), the same rule `asset.rename` uses. Returns {path, count, usages: [{file, kind (scene\|prefab\|script\|material\|other), line, col, target, text, unsaved}]}. |
+| `asset.preview_sound` | `path: string` | Play a sound file (wav, ogg, mp3, flac, at most 64 MiB) without entering play mode, stopping any other preview (and stopped by `play.start`). Returns {path, duration}. |
+| `asset.stop_preview` | — | Stop the sound preview. Returns {stopped} (false if nothing was playing). |
+| `asset.preview_state` | — | The sound preview: {playing, path, position, duration} (seconds). |
 | `scene.info` | — | Scene path, name, settings and entity count. |
 | `scene.open` | `path: string` | Open a scene (stops play mode). |
 | `scene.new` | `path: string, name?: string` | Start a new empty scene at path (unsaved). |
@@ -200,11 +204,12 @@ as one undo step.
 | `entity.rename` | `id: int, name: string` | Rename an entity (undoable). |
 | `entity.delete_many` | `ids: [int]` | Delete several entities and their children as one undo step. Returns {removed}. |
 | `entity.duplicate_many` | `ids: [int]` | Duplicate several entity subtrees as one undo step. Returns {ids}. |
-| `entity.move` | `ids: [int], parent?: int\|null, index?: int` | Reparent entities (keeping world transforms) and place them at a sibling position in the hierarchy (end if omitted), as one undo step. Same prefab rule as `entity.set_parent`. |
+| `entity.move` | `ids: [int], parent?: int\|null, index?: int` | Reparent entities (keeping world transforms) and place them at a sibling position in the hierarchy (end if omitted), as one undo step. `index` counts the parent's children *without* the moved entities (so `index: 0` puts them first). Same prefab rule as `entity.set_parent`. |
 | `entity.children` | `id?: int` | Children of an entity (roots when omitted) in hierarchy display order. Returns {ids}. |
 | `entity.copy` | `ids: [int]` | Serialize entity subtrees for the clipboard. Returns {text}. |
 | `entity.paste` | `text: string, parent?: int` | Paste entities from `entity.copy` text as one undo step. Returns {ids}. |
 | `entity.find` | `name?: string, tag?: string` | Ids of entities by exact name or tag. |
+| `entity.group` | `ids: [int], name?: string ("Group")` | Group entities (descendants of other listed entities stay with their parent) under a new entity placed at the centre of their current world positions, under the first entity's parent; world transforms are kept; one undo step; selects the group. Returns {id}. |
 | `component.list` | — | All component kinds with their default values. |
 | `component.get` | `id: int, component: string` | Read one component. |
 | `component.set` | `id: int, component: string, value: object` | Replace a component (missing fields use defaults). |
@@ -212,7 +217,7 @@ as one undo step.
 | `component.remove` | `id: int, component: string` | Remove a component. |
 | `prefab.create` | `id: int, path: string, overwrite?: bool` | Save an entity subtree as a prefab asset (`*.prefab.ron`); in edit mode the subtree becomes a linked instance of it and instances inside it become nested prefabs. An existing file is an error unless `overwrite: true`. Undoable (the file too). Returns {path}. |
 | `prefab.relink` | `id: int, path: string` | Point the instance the entity belongs to at another prefab file (a prefab renamed or moved outside the editor) and rebuild it; overrides carry over by prefab entity key. Undoable. Returns {root, path}. |
-| `prefab.instantiate` | `path: string, parent?: int, position?: [x,y,z]` | Instantiate a prefab: a linked instance in edit mode, a plain copy in play mode. Returns {id}. |
+| `prefab.instantiate` | `path: string, parent?: int, position?: [x,y,z], unique_name?: bool (false)` | Instantiate a prefab: a linked instance in edit mode, a plain copy in play mode. With `unique_name` the instance is named `Name (2)`, `Name (3)`, ... when the name is taken (as the editor does for instances dropped from Assets). Returns {id}. |
 | `prefab.info` | `id: int` | Prefab link of an entity: {linked, root, path, key, is_root, overrides} (`linked: false` for plain entities). |
 | `prefab.overrides` | `id: int` | Overrides of the instance the entity belongs to: [{key, entity, component, kind (modified\|added\|removed\|entity_removed\|entity_added), fields}]. The root's translation and rotation are its placement and never listed; a non-unit root scale is a normal override. |
 | `prefab.apply` | `id: int, key?: string, component?: string` | Write the instance's overrides (all, one prefab entity's, and/or one component's) into the prefab and update every instance. The root's placement (translation, rotation) is never written into the prefab. Undoable (the prefab file too). Returns {applied}. |
@@ -226,6 +231,8 @@ as one undo step.
 | `script.read` | `path: string` | Read a Spark script. |
 | `script.write` | `path: string, source: string, force?: bool` | Compile and save a script (hot-reloads in play mode). Fails with diagnostics unless force. |
 | `script.check` | `path?: string, source?: string` | Compile without saving: one script, given source, or the whole project. Returns {diagnostics}. |
+| `script.find` | `query: string, case_sensitive?: bool (false), whole_word?: bool (false), limit?: int (1000, 1 to 5000; 0 is an error)` | Find text in every script of the project (literal, non-overlapping; whole words do not touch letters, digits, `_` or combining marks). Returns {matches: [{path, line, col, len, text, text_col}], truncated}; `text` is the trimmed line and `text_col` the match's character offset in it. |
+| `script.members` | `path: string, offset: int, source?: string (the file on disk)` | Type-aware completion as the script editor shows it: the members available after the `.` that ends right before byte `offset`, resolved by the type checker (fields, properties and methods of the value's static type, including inferred locals and imported types; functions of a module; variants of an enum). Returns {known, receiver, members: [{name, kind (field\|property\|method\|variant\|function\|constant\|type), detail}]}; `known` is false when the receiver's type cannot be determined. |
 | `script.fields` | `id: int` | Live exported field values of an entity's script (play mode) or its overrides. |
 | `script.set_field` | `id: int, name: string, value: any` | Set a live exported field of a running script (play mode), e.g. to stage a test. |
 | `script.api` | — | The Spark engine API reference (markdown). |
@@ -268,6 +275,7 @@ as one undo step.
 | `save.clear` | `store?: "saves"\|"prefs" (both)` | Delete every slot of the play-mode store. Returns {deleted}. |
 | `log.read` | `since?: int` | Log entries after sequence number `since`. |
 | `log.clear` | — | Clear the log. |
+| `log.groups` | `since?: int` | The log as the console's collapse mode shows it: identical messages grouped across the whole log, also when they come from different entities (the `entity #N:` prefix is set aside). Returns {groups: [{level, source, message, count, entities, first_seq, last_seq}]} ordered by `last_seq` (a message that keeps repeating comes last, like new console output). |
 | `history.undo` | — | Undo the last edit. |
 | `history.redo` | — | Redo. |
 | `selection.get` | — | The selection: {id: primary id or null, ids: [all selected ids]}. |

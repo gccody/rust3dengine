@@ -552,7 +552,25 @@ fn agent_organises_the_hierarchy_and_assets() {
                 .unwrap()
                 .is_err()
         );
-        call(&mut c, "asset.delete", json!({"path": "scripts/ai"}));
+        // The folder holds a script the scene still uses: deleting it needs
+        // `force`, and the result lists the references now broken.
+        let refused = c
+            .call("asset.delete", json!({"path": "scripts/ai"}))
+            .unwrap()
+            .unwrap_err();
+        assert!(refused.message.contains("force"), "{}", refused.message);
+        assert!(
+            refused.message.contains("still used in"),
+            "{}",
+            refused.message
+        );
+        let deleted = call(
+            &mut c,
+            "asset.delete",
+            json!({"path": "scripts/ai", "force": true}),
+        );
+        assert_eq!(deleted["deleted"], json!("scripts/ai"));
+        assert!(!deleted["usages"].as_array().unwrap().is_empty());
         assert!(
             !call(&mut c, "asset.dirs", json!({}))["dirs"]
                 .as_array()
@@ -1382,5 +1400,201 @@ fn agent_blocks_out_a_level_with_snapping_and_arrays() {
             .unwrap();
         let made = call(&mut c, "entity.get", json!({"id": made}));
         assert_eq!(made["children"].as_array().map(Vec::len), Some(3));
+    });
+}
+
+/// 0.05 s of 16-bit mono silence at 8 kHz.
+fn tiny_wav() -> Vec<u8> {
+    let data = 800u32;
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    for v in [16u32, 1 | (1 << 16), 8000, 16000, 2 | (16 << 16)] {
+        wav.extend_from_slice(&v.to_le_bytes());
+    }
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data.to_le_bytes());
+    wav.resize(wav.len() + data as usize, 0);
+    wav
+}
+
+#[test]
+fn agent_searches_finds_usages_and_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    std::fs::create_dir_all(dir.path().join("audio")).unwrap();
+    std::fs::write(dir.path().join("audio/blip.wav"), tiny_wav()).unwrap();
+    // The same script error reported by three entities, plus one other.
+    for id in [4, 9, 6] {
+        core.log.error(
+            "scripts/enemy.spk",
+            format!("entity #{id}: division by zero"),
+        );
+    }
+    core.log.warn("engine", "low memory");
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        let id = |v: &Value| v["id"].as_u64().unwrap();
+
+        // Grouped log.
+        let groups = call(&mut c, "log.groups", json!({}))["groups"].clone();
+        let groups = groups.as_array().unwrap();
+        let errors: Vec<&Value> = groups
+            .iter()
+            .filter(|g| g["source"] == json!("scripts/enemy.spk"))
+            .collect();
+        assert_eq!(errors.len(), 1, "{groups:?}");
+        assert_eq!(errors[0]["level"], json!("error"));
+        assert_eq!(errors[0]["message"], json!("division by zero"));
+        assert_eq!(errors[0]["count"], json!(3));
+        assert_eq!(errors[0]["entities"], json!([4, 6, 9]));
+        assert!(groups.iter().any(|g| g["message"] == json!("low memory")));
+
+        // Find in files and type-aware members.
+        let src = "fn on_start() {\n    let hp = [1, 2]\n    print(hp.len())\n}\n";
+        call(
+            &mut c,
+            "script.write",
+            json!({"path": "scripts/hero.spk", "source": src}),
+        );
+        let found = call(&mut c, "script.find", json!({"query": "HP"}));
+        assert_eq!(found["matches"].as_array().unwrap().len(), 2);
+        assert_eq!(found["matches"][0]["line"], json!(2));
+        assert_eq!(found["truncated"], json!(false));
+        let exact = call(
+            &mut c,
+            "script.find",
+            json!({"query": "HP", "case_sensitive": true}),
+        );
+        assert!(exact["matches"].as_array().unwrap().is_empty());
+        assert!(
+            c.call("script.find", json!({"query": "x", "whole_word": "yes"}))
+                .unwrap()
+                .is_err()
+        );
+        // A limit of 0 is an error, not "one result".
+        assert!(
+            c.call("script.find", json!({"query": "hp", "limit": 0}))
+                .unwrap()
+                .is_err()
+        );
+        let one = call(&mut c, "script.find", json!({"query": "hp", "limit": 1}));
+        assert_eq!(one["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(one["truncated"], json!(true));
+        let offset = src.find("hp.len").unwrap() + 3;
+        let members = call(
+            &mut c,
+            "script.members",
+            json!({"path": "scripts/hero.spk", "offset": offset}),
+        );
+        assert_eq!(members["known"], json!(true));
+        assert_eq!(members["receiver"], json!("[int]"));
+        let names: Vec<&str> = members["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap())
+            .collect();
+        assert!(
+            names.contains(&"len") && names.contains(&"push"),
+            "{names:?}"
+        );
+        let unknown = call(
+            &mut c,
+            "script.members",
+            json!({"path": "scripts/hero.spk", "offset": 2}),
+        );
+        assert_eq!(unknown["known"], json!(false));
+        assert!(
+            c.call("script.members", json!({"path": "../x.spk", "offset": 1}))
+                .unwrap()
+                .is_err()
+        );
+
+        // Usages of a prefab, and unique instance names.
+        let crate_id = id(&call(&mut c, "entity.create", json!({"name": "Crate"})));
+        call(
+            &mut c,
+            "prefab.create",
+            json!({"id": crate_id, "path": "prefabs/crate.prefab.ron"}),
+        );
+        let inst = id(&call(
+            &mut c,
+            "prefab.instantiate",
+            json!({"path": "prefabs/crate.prefab.ron", "unique_name": true}),
+        ));
+        assert_eq!(
+            call(&mut c, "entity.get", json!({"id": inst}))["name"],
+            json!("Crate (2)")
+        );
+        let usages = call(
+            &mut c,
+            "asset.usages",
+            json!({"path": "prefabs/crate.prefab.ron"}),
+        );
+        assert!(usages["count"].as_u64().unwrap() >= 1);
+        assert_eq!(usages["usages"][0]["kind"], json!("scene"));
+        assert_eq!(usages["usages"][0]["unsaved"], json!(true));
+        assert!(
+            c.call("asset.usages", json!({"path": "../etc"}))
+                .unwrap()
+                .is_err()
+        );
+
+        // Grouping places the group at the centre.
+        let a = id(&call(
+            &mut c,
+            "entity.create",
+            json!({"name": "A", "components": {"transform": {"translation": [2.0, 0.0, 0.0]}}}),
+        ));
+        let b = id(&call(
+            &mut c,
+            "entity.create",
+            json!({"name": "B", "components": {"transform": {"translation": [4.0, 0.0, 2.0]}}}),
+        ));
+        let g = id(&call(
+            &mut c,
+            "entity.group",
+            json!({"ids": [a, b], "name": "Pair"}),
+        ));
+        let gv = call(&mut c, "entity.get", json!({"id": g}));
+        assert_eq!(gv["name"], json!("Pair"));
+        assert_eq!(gv["transform"]["translation"], json!([3.0, 0.0, 1.0]));
+        assert_eq!(
+            call(&mut c, "entity.children", json!({"id": g}))["ids"],
+            json!([a, b])
+        );
+        assert!(
+            c.call("entity.group", json!({"ids": [999_999]}))
+                .unwrap()
+                .is_err()
+        );
+
+        // Sound preview.
+        let started = call(
+            &mut c,
+            "asset.preview_sound",
+            json!({"path": "audio/blip.wav"}),
+        );
+        assert!(started["duration"].as_f64().unwrap() > 0.0);
+        let state = call(&mut c, "asset.preview_state", json!({}));
+        assert_eq!(state["playing"], json!(true));
+        assert_eq!(state["path"], json!("audio/blip.wav"));
+        assert_eq!(
+            call(&mut c, "asset.stop_preview", json!({}))["stopped"],
+            json!(true)
+        );
+        assert_eq!(
+            call(&mut c, "asset.preview_state", json!({}))["playing"],
+            json!(false)
+        );
+        assert!(
+            c.call("asset.preview_sound", json!({"path": "scripts/hero.spk"}))
+                .unwrap()
+                .is_err()
+        );
     });
 }
