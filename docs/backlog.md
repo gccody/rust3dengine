@@ -123,6 +123,12 @@ Remaining after the r4-gameplay fixes:
   frame; captures use the main camera's culling and LOD). Lit particles take
   no local-light shadows. Outlines need closed, opaque meshes. Depth of field
   assumes metres.
+* Custom shaders (r6): WGSL hooks only (no node graph); no loops, no extra
+  bindings or textures beyond the material's five; the overdraw and wireframe
+  debug views ignore `vertex` displacement. Decals: opaque and masked surfaces
+  only, colour and normals only (no roughness/metallic/emission), a colour
+  texture plus a normal map rather than a full material asset; they project
+  onto everything in the box, moving objects included.
 * Particles: CPU simulation only; no collisions or sub-emitters. Trails are
   CPU-expanded strips (at most 2¹⁹ points per frame); mesh particles are one
   draw per particle (batched by the renderer, not GPU-instanced from the
