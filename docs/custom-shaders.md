@@ -97,16 +97,33 @@ Helpers you may call:
 Shader files come from projects and downloads, so the engine treats them as untrusted.
 A bad shader never crashes the editor or the game and never loses the GPU device:
 
-* The file is compiled **in isolation** first, against only the API above. Engine
+* Compiling runs on a worker thread with a 64 MiB stack, never on the editor's or the
+  game's main thread.
+* A token pre-scan runs before the WGSL parser: at most **256 operators per statement**
+  (split long formulas with `let` steps), brackets and blocks nested at most **32 deep**,
+  at most **64 `else if` branches** per function. These keep the parser's and the
+  validator's recursion shallow, so a hostile 60 KB `a + a + a + ...` chain is an error,
+  not a stack overflow.
+* The file is compiled **in isolation** next, against only the API above. Engine
   internals (lights, draw data, bind groups) are unknown identifiers. Module-scope
   variables, bindings, overrides and entry points are rejected.
 * **No loops** (`for`, `while`, `loop`): an endless loop would hang the GPU. Unroll small
   loops by hand.
-* Size limits: 64 KiB of source, 64 functions, 16 384 expressions, 4 KiB per type (local
-  arrays), 16 parameter numbers, 32-character parameter names.
-* Names you declare must not clash with the engine's shader.
-* After composing, naga validates the full module again, and the GPU module and pipelines
-  are created inside wgpu error scopes, so a driver-side failure is reported, not fatal.
+* Size limits: 64 KiB of source, 64 functions, 16 384 expressions, 65 536 expressions for
+  one function with every function it calls inlined (a chain of functions that each call
+  the previous one twice doubles per level), 4 KiB per type (local arrays), 16 parameter
+  numbers, 32-character parameter names.
+* Names you declare must not clash with the engine's shader, and must not be WGSL
+  built-in function names (`sqrt`, `all`, `textureDimensions`...), predeclared types or
+  their aliases (`vec3f`, `mat4x4f`...), address spaces and access modes, or reserved
+  words. Struct members may use such names (`r.min`).
+* After composing, naga validates the full module again; the renderer creates the GPU
+  module from that validated module, so no WGSL is parsed on the render thread.
+* The GPU module and every pipeline are created inside wgpu error scopes, so a
+  driver-side failure is reported, not fatal. Pipelines are built on worker threads: the
+  first frames after a shader is created or changed may draw the material with the
+  built-in shading until they are ready (screenshots, previews and reflection probe
+  captures wait for them).
 * Non-finite results (NaN or infinity from a division by zero) are replaced on the GPU by
   the material's own values. Parameter values are clamped to ±1 000 000.
 

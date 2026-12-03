@@ -349,10 +349,11 @@ fn every_api_helper_has_the_same_signature_in_the_sandbox() {
 #[test]
 fn lines_map_back_to_the_users_file() {
     let c = compile(SURFACE_OK).unwrap();
-    assert_eq!(c.user_line_of(c.user_line), Some(1));
-    assert_eq!(c.user_line_of(c.user_line + 4), Some(5));
-    assert_eq!(c.user_line_of(c.user_line - 1), None);
-    assert_eq!(c.user_line_of(c.user_line + 500), None);
+    let of = |n| user_line_of(c.user_line, c.user_lines, n);
+    assert_eq!(of(c.user_line), Some(1));
+    assert_eq!(of(c.user_line + 4), Some(5));
+    assert_eq!(of(c.user_line - 1), None);
+    assert_eq!(of(c.user_line + 500), None);
     // Pure helpers of the API work from user code.
     compile("fn surface(input: SurfaceInput, s: Surface) -> Surface {\n    var o = s;\n    o.alpha = fbm3(input.position) * luminance(o.base_color) + hash13(input.position) + remap(0.5, 0.0, 1.0, 0.0, 2.0);\n    o.base_color = ramp3(0.5, o.base_color, o.base_color, o.base_color, 0.3, 0.6, 0.1) * triplanar_weights(input.normal, 2.0).x;\n    o.normal = tangent_to_world(input, vec3<f32>(0.0, 0.0, 1.0));\n    return o;\n}\nfn light(input: LightInput, s: Surface) -> vec3<f32> {\n    return pbr_light(input, s) * 0.5;\n}\n").unwrap();
     // Division by zero and NaN are valid code (the GPU side sanitises results).
@@ -367,4 +368,128 @@ fn parse_info_reads_only_the_header() {
     assert_eq!(info.params.len(), 1);
     assert_eq!(info.bounds_padding, 0.5);
     assert!(parse_info("// @param x\n").is_err());
+}
+
+/// A surface hook whose body is `body` (which may use `o`, `v` and `w`).
+fn surface_with(body: &str) -> String {
+    format!(
+        "fn surface(input: SurfaceInput, s: Surface) -> Surface {{\n    var o = s;\n    let v = vec3<f32>(0.5);\n    let w = 0.5;\n{body}\n    return o;\n}}\n"
+    )
+}
+
+#[test]
+fn a_60_kb_operator_chain_is_refused_without_overflowing_the_stack() {
+    // naga lowers `w + w + ...` recursively: 60 KB of it overflowed the stack (an abort,
+    // not an error). The pre-scan refuses it with the statement's line.
+    let chain = "w+".repeat(30_000);
+    let source = surface_with(&format!("    o.alpha = {chain}w;"));
+    assert!(source.len() > 60_000 && source.len() <= MAX_SOURCE_BYTES);
+    let e = forbidden(&source, "operators");
+    assert_eq!(e.line(), Some(5), "{e}");
+    // Every other recursive shape: unary, member access, nesting, else-if chains.
+    let unary = "-".repeat(20_000);
+    forbidden(
+        &surface_with(&format!("    o.alpha = {unary}w;")),
+        "operators",
+    );
+    let swizzles = ".xyz".repeat(10_000);
+    forbidden(
+        &surface_with(&format!("    o.base_color = v{swizzles};")),
+        "operators",
+    );
+    let open = "(".repeat(20_000);
+    let close = ")".repeat(20_000);
+    forbidden(
+        &surface_with(&format!("    o.alpha = {open}w{close};")),
+        "nested",
+    );
+    let blocks = "{".repeat(20_000) + &"}".repeat(20_000);
+    forbidden(&surface_with(&format!("    {blocks}")), "nested");
+    let mut chain = String::from("    if w > 0.0 {\n    }");
+    for i in 0..2_000 {
+        chain.push_str(&format!(" else if w > {i}.0 {{\n    }}"));
+    }
+    forbidden(&surface_with(&chain), "else if");
+    // Within the limits, long but sane code still compiles.
+    let ok = "w*0.5+".repeat(MAX_OPERATORS_PER_STATEMENT / 2 - 1);
+    compile(&surface_with(&format!("    o.alpha = {ok}w;"))).unwrap();
+    let nested = "(".repeat(MAX_NESTING - 3) + "w" + &")".repeat(MAX_NESTING - 3);
+    compile(&surface_with(&format!("    o.alpha = {nested};"))).unwrap();
+    // Exponents and comments do not count as operators.
+    let floats = "1e-3*".repeat(MAX_OPERATORS_PER_STATEMENT - 2);
+    compile(&surface_with(&format!(
+        "    /* - - - */ o.alpha = {floats}w; // ------------------"
+    )))
+    .unwrap();
+}
+
+#[test]
+fn call_trees_that_double_per_level_are_refused() {
+    // g1 calls g0 twice, g2 calls g1 twice...: a few hundred expressions in naga, 2^40
+    // once a backend or driver inlines the calls.
+    let mut source = String::from("fn g0(x: f32) -> f32 {\n    return x * 1.5 + 0.25;\n}\n");
+    for i in 1..=40 {
+        let p = i - 1;
+        source.push_str(&format!(
+            "fn g{i}(x: f32) -> f32 {{\n    return g{p}(x) + g{p}(x + 1.0);\n}}\n"
+        ));
+    }
+    source.push_str(
+        "fn surface(input: SurfaceInput, s: Surface) -> Surface {\n    var o = s;\n    o.alpha = g40(o.alpha);\n    return o;\n}\n",
+    );
+    let e = forbidden(&source, "inlined");
+    // The first function over the budget is reported, on its own line.
+    assert!(e.line().is_some_and(|l| l > 3), "{e}");
+    // A shallow tree is fine.
+    let small = "fn g0(x: f32) -> f32 {\n    return x * 1.5;\n}\nfn g1(x: f32) -> f32 {\n    return g0(x) + g0(x);\n}\n".to_string()
+        + "fn surface(input: SurfaceInput, s: Surface) -> Surface {\n    var o = s;\n    o.alpha = g1(o.alpha) + fbm3(input.position);\n    return o;\n}\n";
+    compile(&small).unwrap();
+}
+
+#[test]
+fn builtin_and_reserved_names_cannot_be_declared() {
+    for (decl, name) in [
+        (
+            "fn all(x: vec3<bool>) -> bool {\n    return true;\n}\n",
+            "all",
+        ),
+        (
+            "fn textureDimensions(x: f32) -> vec2<u32> {\n    return vec2<u32>(1u);\n}\n",
+            "textureDimensions",
+        ),
+        ("fn exp2(x: f32) -> f32 {\n    return x;\n}\n", "exp2"),
+        ("fn dpdx(x: f32) -> f32 {\n    return 0.0;\n}\n", "dpdx"),
+        (
+            "fn determinant(m: mat3x3<f32>) -> f32 {\n    return 1.0;\n}\n",
+            "determinant",
+        ),
+        ("fn sqrt(x: f32) -> f32 {\n    return x;\n}\n", "sqrt"),
+        ("alias vec3f = vec4<f32>;\n", "vec3f"),
+        ("alias mat4x4f = mat3x3<f32>;\n", "mat4x4f"),
+        ("struct vec4 {\n    a: f32,\n}\n", "vec4"),
+        ("const max: f32 = 1.0;\n", "max"),
+        ("const uniform: f32 = 1.0;\n", "uniform"),
+        (
+            "fn helper(sqrt: f32) -> f32 {\n    return sqrt;\n}\n",
+            "sqrt",
+        ),
+        (
+            "fn helper(x: f32) -> f32 {\n    let length = x;\n    return length;\n}\n",
+            "length",
+        ),
+        (
+            "fn helper(x: f32) -> f32 {\n    var<function> mix = x;\n    return mix;\n}\n",
+            "mix",
+        ),
+        ("fn typedef(x: f32) -> f32 {\n    return x;\n}\n", "typedef"),
+    ] {
+        let e = forbidden(&format!("{decl}{SURFACE_OK}"), &format!("`{name}`"));
+        assert!(e.to_string().contains("built-in or reserved"), "{e}");
+        assert!(e.line().is_some_and(|l| l <= 3), "{decl}: {e}");
+    }
+    // Struct members and field accesses named like built-ins are fine.
+    compile(&format!(
+        "struct Range {{\n    min: f32,\n    max: f32,\n}}\nfn width(r: Range) -> f32 {{\n    return r.max - r.min;\n}}\n{SURFACE_OK}"
+    ))
+    .unwrap();
 }

@@ -359,6 +359,14 @@ pub struct Renderer {
     textures: Pool<GpuTexture>,
     /// Custom material shaders (their modules and pipelines live in `pipelines`).
     custom_shaders: Pool<custom::CustomShaderEntry>,
+    /// Custom shader pipeline builds running on worker threads.
+    custom_jobs: Vec<custom::BuildJob>,
+    /// Sample count of the last frame (what a new custom shader's pipelines are prewarmed
+    /// for).
+    custom_samples: u32,
+    /// Set while a frame that is read back is encoded: it waits for the custom shader
+    /// pipelines it needs instead of drawing those materials built-in.
+    wait_for_shaders: bool,
     white: GpuTexture,
     flat_normal: GpuTexture,
     black_view: wgpu::TextureView,
@@ -543,6 +551,9 @@ impl Renderer {
             environment,
             meshes: Pool::default(),
             custom_shaders: Pool::default(),
+            custom_jobs: Vec::new(),
+            custom_samples: 1,
+            wait_for_shaders: false,
             textures: Pool::default(),
             white,
             flat_normal,
@@ -1218,6 +1229,7 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("ember readback frame"),
             });
+        self.wait_for_shaders = true;
         self.encode_frame(
             ctx,
             &mut encoder,
@@ -1227,6 +1239,7 @@ impl Renderer {
             width,
             height,
         );
+        self.wait_for_shaders = false;
         overlay(ctx, &mut encoder, &readback.view, Readback::FORMAT);
         encoder.copy_texture_to_buffer(
             readback.texture.as_image_copy(),

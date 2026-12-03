@@ -311,9 +311,12 @@ plain fields of `Material` and `Camera` that map onto renderer types.
 ## Custom shaders and decals
 
 Custom material shaders are user code running on the GPU, so the trust boundary
-is the renderer: `ember_renderer::custom_shader` validates a snippet in
-isolation (naga, no bindings, no loops, size limits) before composing it into
-the mesh shader, and GPU objects are created inside wgpu error scopes. The core
+is the renderer: `ember_renderer::custom_shader` pre-scans the tokens (bounded
+operator chains and nesting, no built-in names), validates a snippet in
+isolation (naga on a 64 MiB worker thread, no bindings, no loops, size limits)
+before composing it into the mesh shader, and GPU objects are created inside
+wgpu error scopes (pipelines on worker threads, so a slow driver compile never
+stalls a frame). The core
 only stores the reference and parameter values (`ember_core::material_shader`,
 fields of `Material`); the runtime owns compilation, caching and hot reload per
 `SceneRenderer` (`material_shaders.rs`) and the Spark bindings

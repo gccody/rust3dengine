@@ -470,3 +470,132 @@ fn destroyed_and_stale_shaders_render_builtin() {
     );
     assert_eq!(max_difference(&img, &reference), 0);
 }
+
+#[test]
+fn masked_prepass_sees_the_real_facing() {
+    // Regression: the masked prepass and shadow passes called the surface hook with
+    // `front_facing` always true. A double-sided wall showing its back, whose hook cuts
+    // back faces away, then wrote depth in the prepass although the colour pass discarded
+    // it, hiding everything behind it.
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let wall = renderer.create_mesh(&ctx, &MeshData::plane(Vec2::splat(3.0), 0));
+    let ball = sphere(&mut renderer, &ctx);
+    let custom = shading(
+        &mut renderer,
+        &ctx,
+        "fn surface(input: SurfaceInput, s: Surface) -> Surface {\n    var o = s;\n    o.alpha = select(0.0, 1.0, input.front_facing);\n    return o;\n}\n",
+    );
+    let mut material = with_custom(gray(0.9, 0.5), custom);
+    material.alpha_mode = AlphaMode::Mask(0.5);
+    material.double_sided = true;
+    // The plane's normal (+Y) turned to -Z: its back faces the camera.
+    let wall_at = Mat4::from_translation(Vec3::new(0.0, 0.0, 1.5))
+        * Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+    let red = MaterialParams::color(Vec4::new(1.0, 0.0, 0.0, 1.0), 0.0, 0.5);
+    let draws = [
+        draw(wall, material, wall_at, false),
+        draw(
+            ball,
+            red,
+            Mat4::from_translation(Vec3::new(0.0, 0.0, -1.0)),
+            false,
+        ),
+    ];
+    let settings = dark();
+    let img = render(
+        &mut renderer,
+        &ctx,
+        &FrameDesc {
+            sun: Some(sun()),
+            ..frame_of(&draws, &settings)
+        },
+        W,
+        H,
+    );
+    img.save("custom_masked_backface");
+    let (x, y) = project(&camera(), W, H, Vec3::new(0.0, 0.0, 0.0));
+    let p = img.pixel(x, y);
+    assert!(
+        p[0] > 40 && p[1] < p[0] / 2,
+        "the ball behind the cut-away wall: {p:?}"
+    );
+}
+
+#[test]
+fn pipelines_build_on_workers_and_readbacks_wait_for_them() {
+    use ember_renderer::wgpu;
+    // Custom pipelines are built by worker threads (a large shader's driver compile must
+    // not stall frames): creating a shader prewarms its rigid set, live frames start the
+    // sets they miss and draw built-in meanwhile, and read-back frames wait, so the very
+    // first screenshot already shows the custom look.
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let mesh = sphere(&mut renderer, &ctx);
+    let custom = shading(&mut renderer, &ctx, RED_SURFACE);
+    assert!(
+        renderer.custom_shader_builds_pending() > 0
+            || renderer.custom_shader_ready(custom.shader, false, 1),
+        "creating a shader prewarms its rigid single-sample pipelines"
+    );
+    renderer.wait_for_custom_shaders();
+    assert_eq!(renderer.custom_shader_builds_pending(), 0);
+    assert!(renderer.custom_shader_ready(custom.shader, false, 1));
+    assert!(!renderer.custom_shader_ready(custom.shader, false, 4));
+
+    // A live frame at 4x MSAA starts the missing set without waiting for it.
+    let mut settings = dark();
+    settings.msaa_samples = 4;
+    let draws = [draw(
+        mesh,
+        with_custom(gray(0.5, 0.5), custom),
+        Mat4::IDENTITY,
+        false,
+    )];
+    let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("live target"),
+        size: wgpu::Extent3d {
+            width: W,
+            height: H,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: renderer.output_format(),
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    renderer.render(&ctx, &frame_of(&draws, &settings), &view, W, H);
+    assert!(
+        renderer.custom_shader_builds_pending() > 0
+            || renderer.custom_shader_ready(custom.shader, false, 4),
+        "the live frame started the 4x set"
+    );
+
+    // A fresh shader read back at once (no wait in between) is drawn custom.
+    let fresh = shading(&mut renderer, &ctx, RED_SURFACE);
+    let draws = [draw(
+        mesh,
+        with_custom(gray(0.5, 0.5), fresh),
+        Mat4::IDENTITY,
+        false,
+    )];
+    let img = render(&mut renderer, &ctx, &frame_of(&draws, &settings), W, H);
+    let centre = project(&camera(), W, H, Vec3::ZERO);
+    let [r, g, b, _] = img.pixel(centre.0, centre.1);
+    assert!(
+        r > 200 && g < 20 && b < 20,
+        "the first readback waits for the custom pipelines, got {r} {g} {b}"
+    );
+    assert!(renderer.custom_shader_ready(fresh.shader, false, 4));
+    // Destroying a shader while its build runs discards the build.
+    let doomed = shading(&mut renderer, &ctx, RED_SURFACE);
+    assert!(renderer.destroy_custom_shader(doomed.shader));
+    renderer.wait_for_custom_shaders();
+    assert!(!renderer.custom_shader_ready(doomed.shader, false, 4));
+    assert_eq!(renderer.custom_shader_error(doomed.shader), None);
+}

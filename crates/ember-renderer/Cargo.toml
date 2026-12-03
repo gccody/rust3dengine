@@ -12,7 +12,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-wgpu.workspace = true
+wgpu = { workspace = true, features = ["naga-ir"] }
 naga.workspace = true
 glam.workspace = true
 bytemuck.workspace = true

@@ -70,7 +70,8 @@ fn fs_decal(in: DecalOut) -> DecalTargets {
     if depth <= 0.0 {
         discard;
     }
-    let uv = (in.clip.xy + vec2<f32>(0.5)) * view.viewport.zw;
+    // The fragment position is already the pixel centre.
+    let uv = in.clip.xy * view.viewport.zw;
     let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
     let w = view.inv_view_proj * ndc;
     let world = w.xyz / w.w;

@@ -718,10 +718,11 @@ fn apply_fog(color: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
 // ---------------------------------------------------------------------------------------------
 // Fragment entry points.
 
-// Alpha of a masked (alpha-tested) material at this fragment.
-fn coverage(in: VertexOut) -> f32 {
+// Alpha of a masked (alpha-tested) material at this fragment (`front`: the side being
+// drawn, which a custom surface hook may cut differently).
+fn coverage(in: VertexOut, front: bool) -> f32 {
     if CUSTOM_SURFACE {
-        return surface_at(in, true).alpha;
+        return surface_at(in, front).alpha;
     }
     let d = draws[in.draw];
     return d.base_color.a * in.color.a * textureSample(t_base_color, s_material, material_uv(0u, in.uv)).a;
@@ -839,7 +840,7 @@ fn surface_at(in: VertexOut, front: bool) -> Surface {
 // Prepass for alpha-masked materials: discards fragments below the cutoff.
 @fragment
 fn fs_prepass_mask(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    if coverage(in) < draws[in.draw].alpha.x {
+    if coverage(in, front) < draws[in.draw].alpha.x {
         discard;
     }
     return prepass_normal(in, facing(in, front));
@@ -847,8 +848,8 @@ fn fs_prepass_mask(in: VertexOut, @builtin(front_facing) front: bool) -> @locati
 
 // Shadow casters with alpha-masked materials (depth only, cut-out texels cast no shadow).
 @fragment
-fn fs_shadow_mask(in: VertexOut) {
-    if coverage(in) < draws[in.draw].alpha.x {
+fn fs_shadow_mask(in: VertexOut, @builtin(front_facing) front: bool) {
+    if coverage(in, front) < draws[in.draw].alpha.x {
         discard;
     }
 }
@@ -882,9 +883,9 @@ fn fs_outline(in: OutlineOut) -> @location(0) vec4<f32> {
 // Overdraw debug view: every fragment adds one (additive blending, no depth test). Masked
 // materials still discard their cut-out texels.
 @fragment
-fn fs_overdraw(in: VertexOut) -> @location(0) vec4<f32> {
+fn fs_overdraw(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let d = draws[in.draw];
-    if d.alpha.y > 0.5 && d.alpha.y < 1.5 && coverage(in) < d.alpha.x {
+    if d.alpha.y > 0.5 && d.alpha.y < 1.5 && coverage(in, front) < d.alpha.x {
         discard;
     }
     return vec4<f32>(1.0, 1.0, 1.0, 1.0);

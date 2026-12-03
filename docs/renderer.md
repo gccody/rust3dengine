@@ -55,7 +55,7 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
 | `capture_reflection_probe(ctx, frame, position, resolution)` / `destroy_reflection_probe` / `reflection_probe_count` / `is_reflection_probe` / `reflection_probe_memory` | Render the scene of `frame` around `position` into a prefiltered cubemap → `ProbeHandle`; GPU bytes held by probes and their atlas (see *Reflection probes*) |
 | `depth_of_field_allocated()` | Whether the depth-of-field targets exist (they are created on first use) |
 | `FrameDesc::reflection_probes` | `ReflectionProbeDesc` volumes of this frame (box transform, capture position, box projection, blend distance, intensity, priority) |
-| `custom_shader::compile(source)` → `CompiledShader`; `create_custom_shader(ctx, &compiled)` / `destroy_custom_shader` / `custom_shader_error` / `custom_shader_info`; `MaterialParams::custom` | Validated user WGSL hooks (`vertex`, `surface`, `light`) with declared parameters; `custom_shader::PRESETS` are the five built-in looks (see *Custom material shaders*) |
+| `custom_shader::compile(source)` → `CompiledShader`; `create_custom_shader(ctx, &compiled)` / `destroy_custom_shader` / `custom_shader_error` / `custom_shader_info` / `custom_shader_ready` / `custom_shader_builds_pending` / `wait_for_custom_shaders`; `MaterialParams::custom` | Validated user WGSL hooks (`vertex`, `surface`, `light`) with declared parameters; `custom_shader::PRESETS` are the five built-in looks (see *Custom material shaders*) |
 | `FrameDesc::{decals, time}`, `DecalDesc`, `MAX_DECALS`, `drawn_decal_count()` | Projected box decals of this frame (see *Decals*); `time` is the clock custom shaders read |
 
 The CPU building blocks are public and usable without a GPU: `mesh` (generators, tangent and
@@ -323,20 +323,34 @@ default is plain PBR and costs nothing.
 ### Custom material shaders
 
 `MaterialParams::custom` (`CustomShading { shader, params }`) runs user WGSL on a material
-(the writing guide is [custom-shaders.md](custom-shaders.md)). `custom_shader::compile` parses
-the `// @` header, validates the snippet with naga *in isolation* (against
+(the writing guide is [custom-shaders.md](custom-shaders.md)). `custom_shader::compile` runs on
+a worker thread with a 64 MiB stack; it parses the `// @` header, runs a token pre-scan
+(`custom_shader_scan.rs`: at most 256 operators per statement, nesting 32 deep, 64 `else if`
+branches per function, no declarations named after WGSL built-ins, types, aliases or
+reserved words; naga lowers expression trees recursively, so these bounds are what keeps a
+hostile operator chain from overflowing the stack), validates the snippet with naga *in
+isolation* (against
 `custom_types.wgsl` and placeholder bodies of the binding helpers, so engine internals are
 unknown identifiers), rejects module-scope variables, bindings, overrides, entry points,
-loops and oversized code, then composes it into the mesh module (`compose_engine`:
-common + custom types + binding helpers + generated `Params` and hook wrappers + user code +
-mesh shader) and validates that again. `create_custom_shader` creates the GPU module inside
+loops and oversized code (including call trees above 65 536 expressions once inlined), then
+composes it into the mesh module (`compose_engine`: common + custom types + binding helpers +
+generated `Params` and hook wrappers + user code + mesh shader) and validates that again.
+`create_custom_shader` creates the GPU module from that validated naga module
+(`ShaderSource::Naga`, wgpu's `naga-ir` feature; no WGSL is parsed again) inside
 wgpu error scopes (validation, out-of-memory, internal), so driver errors come back as
 `CustomShaderError` with the user's line numbers instead of a panic.
 
 Draws are batched by shader (`0` = built-in): each custom shader has its own forward,
 prepass, shadow and outline pipelines (rigid always, deformed when a skinned or morphed mesh
-uses it), created on first use, again inside error scopes; a shader that fails there is
-marked failed, its pipelines dropped and its draws use the built-in pipelines. The hooks run
+uses it). They are built on worker threads, each inside its own error scopes (scopes are
+per thread): `create_custom_shader` prewarms the rigid set at the last frame's sample count,
+and a frame that needs a missing set starts its build and draws those materials with the
+built-in pipelines until it is ready. `render_to_rgba` and reflection probe captures wait for
+the sets they need (`wait_for_custom_shaders` waits for all;
+`custom_shader_builds_pending` and `custom_shader_ready` report progress). No wgpu pipeline
+cache is used (Vulkan-only and optional); driver shader caches make rebuilds cheap. A shader
+that fails there is marked failed, its pipelines dropped and its draws use the built-in
+pipelines. The hooks run
 in every pass, so `vertex` displacement reaches the prepass and shadows (`// @bounds` pads
 culling bounds), and `// @alpha_clip` shaders bind their material in the prepass and shadow
 pass. The hook wrappers replace non-finite results with the material's own values (checked

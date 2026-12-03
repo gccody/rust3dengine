@@ -197,3 +197,46 @@ fn normal_only_decals_change_shading_not_colour() {
         "still grey: {p:?}"
     );
 }
+
+/// Where the ray through the centre of pixel (`x`, `y`) meets the floor (y = 0).
+fn floor_at_pixel(x: u32, y: u32) -> Vec3 {
+    let cam = camera();
+    let inverse = (cam.projection(W as f32 / H as f32) * cam.view).inverse();
+    let ndc_x = (x as f32 + 0.5) / W as f32 * 2.0 - 1.0;
+    let ndc_y = 1.0 - (y as f32 + 0.5) / H as f32 * 2.0;
+    let near = inverse.project_point3(Vec3::new(ndc_x, ndc_y, 1.0));
+    let far = inverse.project_point3(Vec3::new(ndc_x, ndc_y, 0.5));
+    let t = near.y / (near.y - far.y);
+    near + (far - near) * t
+}
+
+#[test]
+fn decal_edges_are_sampled_at_pixel_centres() {
+    // Regression: the decal pass added half a pixel to the fragment position (which is
+    // already the pixel centre), so it reconstructed the surface one half pixel off and
+    // shifted every decal edge. Put the box's right edge 0.3 px beyond the centre of one
+    // column: that column is inside, the next one outside, on every row.
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let column = W / 2 + 10;
+    let row = H / 2;
+    let centre = floor_at_pixel(column, row);
+    let pixel = floor_at_pixel(column + 1, row).x - centre.x;
+    assert!(pixel > 0.0);
+    let edge = centre.x + 0.3 * pixel;
+    let decal = floor_decal(
+        Vec3::new(edge - 1.0, 0.0, 0.0),
+        2.0,
+        Vec4::new(1.0, 0.0, 0.0, 1.0),
+    );
+    let img = shoot(&mut renderer, &ctx, &[decal], 1);
+    img.save("decal_edge");
+    let mut inside = 0;
+    let mut outside = 0;
+    for y in row - 5..row + 5 {
+        inside += usize::from(reddish(img.pixel(column, y)));
+        outside += usize::from(!reddish(img.pixel(column + 1, y)));
+    }
+    assert_eq!((inside, outside), (10, 10), "edge column misplaced");
+}

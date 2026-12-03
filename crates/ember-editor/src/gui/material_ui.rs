@@ -172,9 +172,14 @@ pub fn mesh_section(
         }
         c |= material_fields(u, id.0, &mut mr.material, ctx);
     }
-    // The inline shader draws inline materials and the model's own ones; a material
-    // asset brings its own.
-    if mr.material_asset.is_none() {
+    // The inline shader draws inline materials and the model's own ones, and material
+    // assets without a shader of their own (see `lookdev::layer_material`), so it stays
+    // visible (and removable) whenever it is set.
+    let has_asset = mr.material_asset.as_deref().is_some_and(|p| !p.is_empty());
+    if shader_row_visible(has_asset, mr.material.shader.as_deref()) {
+        if has_asset && let Some(hint) = inline_shader_hint(&effective) {
+            widgets::hint(u, hint);
+        }
         let mut copy = None;
         c |= super::shader_ui::shader_section(
             u,
@@ -189,6 +194,33 @@ pub fn mesh_section(
         }
     }
     c
+}
+
+/// Whether the inline material's Shader row is shown: always without a material asset
+/// (the inline shader is how primitives get one), and with one whenever an inline shader
+/// is set, because the runtime still uses it for assets that have no shader.
+fn shader_row_visible(has_asset: bool, inline_shader: Option<&str>) -> bool {
+    !has_asset || inline_shader.is_some_and(|s| !s.is_empty())
+}
+
+/// What the inline shader does next to material assets: used by those without a shader
+/// of their own, ignored by those with one (the runtime's precedence).
+fn inline_shader_hint(effective: &[EffectiveMaterial]) -> Option<&'static str> {
+    let assets: Vec<&EffectiveMaterial> = effective
+        .iter()
+        .filter(|e| matches!(e.source, MaterialSource::Asset | MaterialSource::Slot))
+        .collect();
+    if assets.is_empty() {
+        return None;
+    }
+    let own = |e: &&EffectiveMaterial| e.base.shader.as_deref().is_some_and(|s| !s.is_empty());
+    Some(if assets.iter().all(own) {
+        "The material asset has its own shader, which wins: this inline shader is not used."
+    } else if assets.iter().any(own) {
+        "Used by the materials without a shader of their own; the others keep theirs."
+    } else {
+        "The material asset has no shader, so this inline shader draws it."
+    })
 }
 
 /// Per-primitive material slots of a glTF mesh, and the extraction button.
@@ -949,6 +981,62 @@ pub fn asset_inspector(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_inline_shader_row_stays_visible_next_to_a_material_asset() {
+        // Regression: with a material asset the row was hidden although the runtime still
+        // draws the asset with the inline shader when the asset has none.
+        assert!(shader_row_visible(false, None));
+        assert!(shader_row_visible(false, Some("builtin:toon")));
+        assert!(!shader_row_visible(true, None));
+        assert!(!shader_row_visible(true, Some("")));
+        assert!(shader_row_visible(true, Some("builtin:toon")));
+
+        let entry = |source, shader: Option<&str>| EffectiveMaterial {
+            source,
+            label: String::new(),
+            material: Material::default(),
+            base: Material {
+                shader: shader.map(str::to_string),
+                ..Material::default()
+            },
+            warning: None,
+        };
+        assert_eq!(
+            inline_shader_hint(&[entry(MaterialSource::Inline, None)]),
+            None
+        );
+        let used = inline_shader_hint(&[entry(MaterialSource::Asset, None)]).unwrap();
+        assert!(used.contains("draws it"), "{used}");
+        let ignored =
+            inline_shader_hint(&[entry(MaterialSource::Asset, Some("shaders/wind.wgsl"))]).unwrap();
+        assert!(ignored.contains("not used"), "{ignored}");
+        let mixed = inline_shader_hint(&[
+            entry(MaterialSource::Slot, Some("shaders/wind.wgsl")),
+            entry(MaterialSource::Asset, None),
+        ])
+        .unwrap();
+        assert!(mixed.contains("without a shader"), "{mixed}");
+
+        // The runtime agrees: an asset without a shader takes the inline one.
+        let inline = Material {
+            shader: Some("builtin:toon".into()),
+            ..Material::default()
+        };
+        let layered = ember_runtime::core::lookdev::layer_material(
+            &Material::default(),
+            &inline,
+            &Default::default(),
+        );
+        assert_eq!(layered.shader.as_deref(), Some("builtin:toon"));
+        let own = Material {
+            shader: Some("shaders/wind.wgsl".into()),
+            ..Material::default()
+        };
+        let layered =
+            ember_runtime::core::lookdev::layer_material(&own, &inline, &Default::default());
+        assert_eq!(layered.shader.as_deref(), Some("shaders/wind.wgsl"));
+    }
 
     #[test]
     fn slots_are_stored_compactly() {

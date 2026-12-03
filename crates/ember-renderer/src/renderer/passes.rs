@@ -118,7 +118,8 @@ impl Renderer {
         );
         let collect_casters = sun_shadows || !local.views.is_empty();
 
-        self.prepare_custom_shaders(device, frame, samples);
+        let block = self.wait_for_shaders || self.capturing;
+        self.prepare_custom_shaders(device, frame, samples, block);
         if self.prepare_decals(device, &ctx.queue, frame.decals, size) {
             self.lighting_group = None;
         }

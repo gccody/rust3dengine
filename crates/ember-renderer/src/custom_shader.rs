@@ -18,29 +18,49 @@
 //! `input.params.name`.
 //!
 //! **User code is untrusted.** A broken or hostile shader must never crash the editor or the
-//! game or lose the GPU device. So [`compile`] first validates the snippet *in isolation*:
-//! together with the API it is allowed to see (`custom_types.wgsl` and placeholder bodies
-//! of the binding helpers), nothing else. Any reference to the engine's internals (lights,
-//! draw data, bind groups) is therefore an unknown identifier. The isolated module must
-//! declare no module-scope variables, bindings, overrides or entry points, contain no loops
-//! (an unbounded loop hangs the GPU, which ends in a device loss), stay below size limits
-//! (source bytes, functions, expressions, the size of every type it creates) and its
-//! declarations must not reuse names of the engine's shader. Only then is it composed into
-//! the real mesh module, which naga validates again (stage rules, uniformity). On the GPU
-//! side the renderer creates the module and pipelines inside wgpu error scopes, so an error
-//! no CPU check caught is reported instead of reaching wgpu's panicking default handler. A
-//! material whose shader failed renders with the built-in shading (the runtime additionally
-//! shows an unmistakable error material) and the error, with the user's line number, is
-//! reported. Non-finite results of the functions are replaced on the GPU by the material's
-//! own values, so a division by zero cannot poison the HDR image.
+//! game or lose the GPU device. [`compile`] therefore checks it in stages, on a worker
+//! thread with a [`COMPILE_STACK_BYTES`] stack (never on the caller's thread):
+//!
+//! 1. A token pre-scan (`custom_shader_scan.rs`) bounds what naga would recurse on: at most
+//!    [`MAX_OPERATORS_PER_STATEMENT`] operators per statement, brackets nested at most
+//!    [`MAX_NESTING`] deep, at most [`MAX_ELSE_IF`] `else if` branches per function. It also
+//!    refuses declarations named after WGSL built-ins, predeclared types and aliases and
+//!    reserved words (`fn all`, `alias vec3f`, `let sqrt`), which would otherwise change
+//!    what the engine's own code means.
+//! 2. The snippet is validated *in isolation*: together with the API it is allowed to see
+//!    (`custom_types.wgsl` and placeholder bodies of the binding helpers), nothing else, so
+//!    any reference to the engine's internals (lights, draw data, bind groups) is an
+//!    unknown identifier. The isolated module must declare no module-scope variables,
+//!    bindings, overrides or entry points, contain no loops (an unbounded loop hangs the
+//!    GPU, which ends in a device loss), stay below size limits (source bytes, functions,
+//!    expressions, the size of every type it creates, and [`MAX_INLINED_EXPRESSIONS`] for
+//!    a function with every call it makes inlined, which stops call trees whose size
+//!    doubles with each level) and its declarations must not reuse names of the engine's
+//!    shader.
+//! 3. Only then is it composed into the real mesh module, which naga validates again
+//!    (stage rules, uniformity). The validated naga module is what the renderer hands to
+//!    wgpu (`ShaderSource::Naga`), so no WGSL is parsed again on the render thread.
+//!
+//! On the GPU side the renderer creates the module and every pipeline inside wgpu error
+//! scopes (pipelines on worker threads, see `renderer/custom.rs`), so an error no CPU check
+//! caught is reported instead of reaching wgpu's panicking default handler. A material
+//! whose shader failed renders with the built-in shading (the runtime additionally shows an
+//! unmistakable error material) and the error, with the user's line number, is reported.
+//! Non-finite results of the functions are replaced on the GPU by the material's own
+//! values, so a division by zero cannot poison the HDR image.
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use glam::Vec4;
 
 use crate::gpu_util::src;
+
+#[path = "custom_shader_scan.rs"]
+mod scan;
+
+pub use scan::{MAX_ELSE_IF, MAX_NESTING, MAX_OPERATORS_PER_STATEMENT};
 
 /// Largest accepted shader source in bytes.
 pub const MAX_SOURCE_BYTES: usize = 64 * 1024;
@@ -50,6 +70,11 @@ pub const MAX_PARAM_FLOATS: usize = 16;
 pub const MAX_USER_FUNCTIONS: usize = 64;
 /// Most expressions over all functions of a shader (bounds the work per pixel).
 pub const MAX_USER_EXPRESSIONS: usize = 16_384;
+/// Most expressions of one function counting every function it calls, inlined (a call tree
+/// in which each function calls the previous one twice doubles per level).
+pub const MAX_INLINED_EXPRESSIONS: u64 = 65_536;
+/// Stack of the thread [`compile`] runs naga on.
+pub const COMPILE_STACK_BYTES: usize = 64 * 1024 * 1024;
 /// Largest size in bytes of any type a shader creates (e.g. a local array).
 pub const MAX_TYPE_BYTES: u32 = 4096;
 /// Largest culling margin (`// @bounds`) in world units.
@@ -307,6 +332,10 @@ pub enum CustomShaderError {
     /// The GPU driver rejected the shader or one of its pipelines.
     #[error("the GPU rejected the shader: {0}")]
     Gpu(String),
+    /// The compiler itself failed (no thread could be started, or naga panicked on the
+    /// shader). The shader is not used.
+    #[error("the shader compiler failed: {0}")]
+    Internal(String),
 }
 
 impl CustomShaderError {
@@ -315,7 +344,7 @@ impl CustomShaderError {
     pub fn diagnostic(&self) -> Option<&ShaderDiagnostic> {
         match self {
             Self::Header(d) | Self::Syntax(d) | Self::Invalid(d) | Self::Forbidden(d) => Some(d),
-            Self::TooLarge { .. } | Self::Gpu(_) => None,
+            Self::TooLarge { .. } | Self::Gpu(_) | Self::Internal(_) => None,
         }
     }
 
@@ -328,15 +357,27 @@ impl CustomShaderError {
 
 /// A shader that passed every CPU check, ready for
 /// [`crate::Renderer::create_custom_shader`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct CompiledShader {
     info: CustomShaderInfo,
     /// The complete mesh module (engine code with the user's functions).
     pub(crate) source: String,
+    /// `source` parsed and validated: what the GPU module is created from.
+    pub(crate) module: Arc<naga::Module>,
     /// Line of the composed source where the user's file starts (1-based).
     pub(crate) user_line: u32,
     /// Number of lines of the user's file.
     pub(crate) user_lines: u32,
+}
+
+/// Equal when made from the same source (the module is derived from it).
+impl PartialEq for CompiledShader {
+    fn eq(&self, other: &Self) -> bool {
+        self.info == other.info
+            && self.source == other.source
+            && self.user_line == other.user_line
+            && self.user_lines == other.user_lines
+    }
 }
 
 impl CompiledShader {
@@ -345,12 +386,13 @@ impl CompiledShader {
     pub fn info(&self) -> &CustomShaderInfo {
         &self.info
     }
+}
 
-    /// Maps a line of the composed module to the user's file.
-    pub(crate) fn user_line_of(&self, composed: u32) -> Option<u32> {
-        let line = composed.checked_sub(self.user_line)? + 1;
-        (line <= self.user_lines).then_some(line)
-    }
+/// Maps a line of a composed module whose user code starts at `user_line` and spans
+/// `user_lines` lines to the user's file.
+pub(crate) fn user_line_of(user_line: u32, user_lines: u32, composed: u32) -> Option<u32> {
+    let line = composed.checked_sub(user_line)? + 1;
+    (line <= user_lines).then_some(line)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1000,12 +1042,83 @@ fn check_sandbox(
             }
         }
     }
+    check_inlined_size(module, map)?;
     if !(hooks.vertex || hooks.surface || hooks.light) {
         return Err(CustomShaderError::Forbidden(ShaderDiagnostic::general(
             "define at least one of `fn vertex`, `fn surface` or `fn light` (see the presets)",
         )));
     }
     Ok(hooks)
+}
+
+/// Functions called by the statements of `block` (once per call site).
+fn calls(block: &naga::Block, out: &mut Vec<naga::Handle<naga::Function>>) {
+    use naga::Statement as S;
+    for statement in block.iter() {
+        match statement {
+            S::Call { function, .. } => out.push(*function),
+            S::Block(b) => calls(b, out),
+            S::If { accept, reject, .. } => {
+                calls(accept, out);
+                calls(reject, out);
+            }
+            S::Switch { cases, .. } => {
+                for case in cases {
+                    calls(&case.body, out);
+                }
+            }
+            S::Loop {
+                body, continuing, ..
+            } => {
+                calls(body, out);
+                calls(continuing, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Refuses a function whose expressions, with every call inlined, exceed
+/// [`MAX_INLINED_EXPRESSIONS`]. Backends and drivers inline calls, so a tree of 64
+/// functions that each call the previous one twice is 2^64 expressions to them, although
+/// naga's arena holds only a few hundred.
+fn check_inlined_size(module: &naga::Module, map: &Mapper<'_>) -> Result<(), CustomShaderError> {
+    let mut size: Vec<Option<u64>> = vec![None; module.functions.len()];
+    // WGSL forbids recursion and naga orders functions so callees come first; a callee
+    // that is somehow not sized yet counts as over the budget.
+    let mut callees = Vec::new();
+    for (h, f) in module.functions.iter() {
+        callees.clear();
+        calls(&f.body, &mut callees);
+        let mut total = u64::try_from(f.expressions.len()).unwrap_or(u64::MAX);
+        for callee in &callees {
+            let callee_size = size
+                .get(callee.index())
+                .copied()
+                .flatten()
+                .unwrap_or(u64::MAX);
+            total = total.saturating_add(callee_size);
+        }
+        if let Some(slot) = size.get_mut(h.index()) {
+            *slot = Some(total);
+        }
+        let span = module.functions.get_span(h);
+        if total > MAX_INLINED_EXPRESSIONS && map.in_user(span) {
+            let name = f.name.as_deref().unwrap_or("?");
+            let amount = if total == u64::MAX {
+                "too many".to_string()
+            } else {
+                format!("{total}")
+            };
+            return Err(CustomShaderError::Forbidden(map.diagnostic(
+                span,
+                format!(
+                    "`{name}` is too large once the functions it calls are inlined ({amount} expressions, at most {MAX_INLINED_EXPRESSIONS}); call fewer functions or call them fewer times"
+                ),
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn named_type(module: &naga::Module, name: &str) -> Option<naga::Handle<naga::Type>> {
@@ -1057,8 +1170,13 @@ fn hook_signature_matches(module: &naga::Module, f: &naga::Function, name: &str)
 /// the module docs for every check). The result goes to
 /// [`crate::Renderer::create_custom_shader`].
 ///
+/// The work runs on a new thread with a [`COMPILE_STACK_BYTES`] stack, which this call
+/// waits for (a few milliseconds): naga recurses over expression trees, and the caller's
+/// stack (the editor's or the game's main thread) must never be what bounds that.
+///
 /// # Errors
-/// [`CustomShaderError`] with the user's line and column where the problem is tied to one.
+/// [`CustomShaderError`] with the user's line and column where the problem is tied to one;
+/// [`CustomShaderError::Internal`] when no thread could be started or naga panicked.
 pub fn compile(source: &str) -> Result<CompiledShader, CustomShaderError> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err(CustomShaderError::TooLarge {
@@ -1066,7 +1184,23 @@ pub fn compile(source: &str) -> Result<CompiledShader, CustomShaderError> {
             max: MAX_SOURCE_BYTES,
         });
     }
+    let owned = source.to_owned();
+    let worker = std::thread::Builder::new()
+        .name("ember-shader-compiler".into())
+        .stack_size(COMPILE_STACK_BYTES)
+        .spawn(move || compile_here(&owned))
+        .map_err(|e| CustomShaderError::Internal(format!("could not start a thread: {e}")))?;
+    worker.join().unwrap_or_else(|_| {
+        Err(CustomShaderError::Internal(
+            "naga panicked on this shader".into(),
+        ))
+    })
+}
+
+/// [`compile`] on the current thread (which must have a large stack).
+fn compile_here(source: &str) -> Result<CompiledShader, CustomShaderError> {
     let mut info = parse_header(source)?;
+    scan::prescan(source)?;
     let user_lines = u32::try_from(source.lines().count().max(1)).unwrap_or(u32::MAX);
 
     // 1. In isolation: only the API is visible.
@@ -1092,6 +1226,7 @@ pub fn compile(source: &str) -> Result<CompiledShader, CustomShaderError> {
     Ok(CompiledShader {
         info,
         source: composed,
+        module: Arc::new(module),
         user_line,
         user_lines,
     })
