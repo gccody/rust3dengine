@@ -13,8 +13,9 @@ use super::section::{Section, SectionCtx};
 fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
     let d = &ctx.defaults.environment;
     let env = &mut ctx.settings.environment;
-    let mut c = env.migrate_legacy_exposure().is_some();
-    c |= prop_rows::slider(
+    // Legacy exposure multipliers are migrated where settings enter the
+    // editor (scene load, RPC, paste), never by drawing this row.
+    let mut c = prop_rows::slider(
         u,
         "Exposure",
         "Image brightness in stops before tone mapping: +1 doubles it, −1 halves it. 0 EV is a camera at EV100 15 (a sunny day), the reference Ember's light units use; interiors lit by real-world lamps need about +8 EV. Grading's exposure offset and a camera's compensation add to it.",

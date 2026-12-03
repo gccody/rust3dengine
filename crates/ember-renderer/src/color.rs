@@ -96,6 +96,9 @@ pub fn aces_fitted(color: Vec3) -> Vec3 {
 /// blend towards white.
 pub const HUE_PRESERVING_WHITE_START: f32 = 4.0;
 
+/// The largest half-float value; the tone-map shader clamps scene colour to it.
+const MAX_HALF: f32 = 65504.0;
+
 /// The hue-preserving tonemapper (CPU twin of the shader's `hue_preserving`): the ACES curve
 /// applied to the brightest channel and the colour scaled with it, so the ratio between the
 /// channels (hue and saturation) survives. ACES and AgX map each channel on its own, which
@@ -105,9 +108,18 @@ pub const HUE_PRESERVING_WHITE_START: f32 = 4.0;
 /// so extreme highlights still read as bright.
 #[must_use]
 pub fn hue_preserving_tonemap(color: Vec3) -> Vec3 {
-    let c = color.max(Vec3::ZERO);
+    // The tone-map shader clamps its input to the half-float range first
+    // (`clamp(c, 0, 65504)`), so an infinite channel is very bright, not
+    // black. NaN counts as 0.
+    let c = Vec3::from_array(color.to_array().map(|v| {
+        if v.is_nan() {
+            0.0
+        } else {
+            v.clamp(0.0, MAX_HALF)
+        }
+    }));
     let peak = c.max_element();
-    if !peak.is_finite() || peak <= 1e-6 {
+    if peak <= 1e-6 {
         return Vec3::ZERO;
     }
     let mapped = aces_fitted(Vec3::splat(peak)).y;
@@ -224,6 +236,11 @@ mod tests {
         assert!((hue_preserving_tonemap(grey) - aces_fitted(grey)).length() < 1e-5);
         assert_eq!(hue_preserving_tonemap(Vec3::ZERO), Vec3::ZERO);
         assert_eq!(hue_preserving_tonemap(Vec3::splat(f32::NAN)), Vec3::ZERO);
+        // Like the shader (which clamps to the half-float range first), an
+        // infinite channel is as bright as 65504, not black.
+        let inf = hue_preserving_tonemap(Vec3::new(f32::INFINITY, 0.0, 0.0));
+        assert_eq!(inf, hue_preserving_tonemap(Vec3::new(65504.0, 0.0, 0.0)));
+        assert!(inf.x > 0.95, "{inf}");
         assert_eq!(
             hue_preserving_tonemap(Vec3::new(-1.0, -2.0, 0.0)),
             Vec3::ZERO

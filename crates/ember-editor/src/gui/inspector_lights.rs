@@ -14,7 +14,7 @@
 //! high the light comes from, 90° = straight down) and azimuth (the compass
 //! direction it comes from) — and write a roll-free rotation back to the
 //! entity's transform (respecting its parent). The scene view's rotate tool
-//! also turns lights in local space by default (see
+//! also always turns lights in local space (see
 //! [`effective_gizmo_space`]), so dragging the pitch ring changes elevation
 //! alone.
 
@@ -87,18 +87,17 @@ pub fn parent_rotation(world: &World, id: EntityId) -> Quat {
         .unwrap_or(Quat::IDENTITY)
 }
 
-/// The space the rotate gizmo uses for an entity: lights turn in local
-/// space by default (`lights_local`), so their pitch ring changes
-/// elevation alone; everything else, and the move and scale tools, follow
-/// the toolbar's choice.
+/// The space the rotate gizmo uses for an entity: aimed lights
+/// (directional and spot) always turn in local space, so their pitch ring
+/// changes elevation alone; everything else, and the move and scale tools
+/// on lights, follow the toolbar's choice.
 pub fn effective_gizmo_space(
     world: &World,
     id: EntityId,
     mode: GizmoMode,
     chosen: GizmoSpace,
-    lights_local: bool,
 ) -> GizmoSpace {
-    if mode == GizmoMode::Rotate && lights_local && is_aimed_light(world, id) {
+    if mode == GizmoMode::Rotate && is_aimed_light(world, id) {
         GizmoSpace::Local
     } else {
         chosen
@@ -208,6 +207,7 @@ pub fn temperature_row(u: &mut Ui, use_temperature: &mut bool, kelvin: &mut f32)
                             u.add(
                                 egui::DragValue::new(kelvin)
                                     .range(MIN_KELVIN..=MAX_KELVIN)
+                                    .clamp_existing_to_range(false)
                                     .speed(10.0)
                                     .suffix(" K")
                                     .fixed_decimals(0),
@@ -328,8 +328,7 @@ pub fn spot_ui(
         0.01..=1e4,
         " m",
     );
-    let outer_before = l.outer_angle;
-    c |= prop_rows::slider(
+    let outer_changed = prop_rows::slider(
         u,
         "Cone angle",
         "Angle from the beam's axis to the edge of the light cone.",
@@ -338,7 +337,7 @@ pub fn spot_ui(
         1.0..=89.0,
         "°",
     );
-    c |= prop_rows::slider(
+    let inner_changed = prop_rows::slider(
         u,
         "Inner angle",
         "Angle from the axis to the edge of the fully lit core; between it and the cone angle the light fades out. Equal angles give a hard edge.",
@@ -347,14 +346,17 @@ pub fn spot_ui(
         0.0..=89.0,
         "°",
     );
+    // Only an edit is fixed up (keeping the angle the user moved; the other
+    // follows). A stored inner angle above the outer one is shown as it is:
+    // selecting a light must never edit it.
     if l.inner_angle > l.outer_angle {
-        // Keep the angle the user moved; the other follows.
-        if l.outer_angle != outer_before {
+        if outer_changed {
             l.inner_angle = l.outer_angle;
-        } else {
+        } else if inner_changed {
             l.outer_angle = l.inner_angle;
         }
     }
+    c |= outer_changed || inner_changed;
     if let Some(t) = transform {
         c |= direction_rows(u, ("Tilt", "Heading"), t, parent);
     }
@@ -443,33 +445,33 @@ mod tests {
     }
 
     #[test]
-    fn lights_rotate_locally_by_default() {
+    fn aimed_lights_always_rotate_locally() {
         let mut w = World::new();
         let sun = w.spawn();
         w.insert(sun, DirectionalLight::default()).unwrap();
         let spot = w.spawn();
         w.insert(spot, SpotLight::default()).unwrap();
+        let lamp = w.spawn();
+        w.insert(lamp, PointLight::default()).unwrap();
         let cube = w.spawn();
         for id in [sun, spot] {
             assert_eq!(
-                effective_gizmo_space(&w, id, GizmoMode::Rotate, GizmoSpace::World, true),
+                effective_gizmo_space(&w, id, GizmoMode::Rotate, GizmoSpace::World),
                 GizmoSpace::Local
             );
             assert_eq!(
-                effective_gizmo_space(&w, id, GizmoMode::Rotate, GizmoSpace::World, false),
-                GizmoSpace::World,
-                "the preference turns it off"
-            );
-            assert_eq!(
-                effective_gizmo_space(&w, id, GizmoMode::Translate, GizmoSpace::World, true),
+                effective_gizmo_space(&w, id, GizmoMode::Translate, GizmoSpace::World),
                 GizmoSpace::World,
                 "moving keeps the toolbar's space"
             );
         }
-        assert_eq!(
-            effective_gizmo_space(&w, cube, GizmoMode::Rotate, GizmoSpace::World, true),
-            GizmoSpace::World
-        );
+        for id in [cube, lamp] {
+            assert_eq!(
+                effective_gizmo_space(&w, id, GizmoMode::Rotate, GizmoSpace::World),
+                GizmoSpace::World,
+                "only aimed lights"
+            );
+        }
         assert!(entity_icon(&w, spot).is_some() && entity_icon(&w, sun).is_none());
     }
 

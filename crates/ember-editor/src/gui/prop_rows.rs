@@ -92,7 +92,8 @@ pub fn differs(a: f32, b: f32) -> bool {
 }
 
 /// A slider row. `unit` is appended to the value ("EV", "°", " m"), and
-/// values typed outside the slider range are clamped to `range`.
+/// values typed outside the slider range are clamped to `range`. A stored
+/// value outside the range is shown as it is (never rewritten by display).
 pub fn slider(
     u: &mut Ui,
     label: &str,
@@ -102,18 +103,46 @@ pub fn slider(
     range: RangeInclusive<f32>,
     unit: &str,
 ) -> bool {
-    let before = *v;
-    let d = differs(*v, default);
-    let changed = prop_value(u, label, tip, d, v, default, |u, v| {
-        u.spacing_mut().slider_width = (u.available_width() - 70.0).max(40.0);
-        u.add(
-            widgets::slider(v, range)
-                .suffix(unit)
-                .max_decimals(decimals_for(unit)),
-        )
-        .changed()
-    });
-    keep_finite(v, before, changed)
+    let limits = range.clone();
+    slider_impl(
+        u,
+        label,
+        tip,
+        v,
+        default,
+        (range, limits),
+        false,
+        unit,
+        decimals_for(unit),
+    )
+}
+
+/// A slider row over the common `range` that accepts typed values up to
+/// `limits` (Unreal's "slider range" and "clamp range"): the slider covers
+/// what artists usually want, typing reaches the rest. Values are only
+/// clamped when the user edits them.
+#[allow(clippy::too_many_arguments)]
+pub fn slider_typed(
+    u: &mut Ui,
+    label: &str,
+    tip: &str,
+    v: &mut f32,
+    default: f32,
+    range: RangeInclusive<f32>,
+    limits: RangeInclusive<f32>,
+    unit: &str,
+) -> bool {
+    slider_impl(
+        u,
+        label,
+        tip,
+        v,
+        default,
+        (range, limits),
+        false,
+        unit,
+        decimals_for(unit),
+    )
 }
 
 /// A logarithmic slider row (for values spanning decades: densities,
@@ -129,18 +158,78 @@ pub fn log_slider(
     unit: &str,
     decimals: usize,
 ) -> bool {
+    let limits = range.clone();
+    slider_impl(
+        u,
+        label,
+        tip,
+        v,
+        default,
+        (range, limits),
+        true,
+        unit,
+        decimals,
+    )
+}
+
+/// [`log_slider`] over the common `range`, accepting typed values up to
+/// `limits` (see [`slider_typed`]); a logarithmic slider cannot reach 0,
+/// typing can.
+#[allow(clippy::too_many_arguments)]
+pub fn log_slider_typed(
+    u: &mut Ui,
+    label: &str,
+    tip: &str,
+    v: &mut f32,
+    default: f32,
+    range: RangeInclusive<f32>,
+    limits: RangeInclusive<f32>,
+    unit: &str,
+    decimals: usize,
+) -> bool {
+    slider_impl(
+        u,
+        label,
+        tip,
+        v,
+        default,
+        (range, limits),
+        true,
+        unit,
+        decimals,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slider_impl(
+    u: &mut Ui,
+    label: &str,
+    tip: &str,
+    v: &mut f32,
+    default: f32,
+    (range, limits): (RangeInclusive<f32>, RangeInclusive<f32>),
+    logarithmic: bool,
+    unit: &str,
+    decimals: usize,
+) -> bool {
     let before = *v;
     let d = differs(*v, default);
     let changed = prop_value(u, label, tip, d, v, default, |u, v| {
         u.spacing_mut().slider_width = (u.available_width() - 70.0).max(40.0);
+        // egui never clamps here; edits are clamped to `limits` below, so
+        // a stored value outside them survives being displayed.
         u.add(
-            widgets::slider(v, range)
-                .logarithmic(true)
+            egui::Slider::new(v, range)
+                .clamping(egui::SliderClamping::Never)
+                .logarithmic(logarithmic)
                 .suffix(unit)
                 .max_decimals(decimals),
         )
         .changed()
     });
+    if changed && v.is_finite() {
+        *v = v.clamp(*limits.start(), *limits.end());
+    }
     keep_finite(v, before, changed)
 }
 
@@ -184,7 +273,12 @@ pub fn drag_u32(
 ) -> bool {
     let d = *v != default;
     prop_value(u, label, tip, d, v, default, |u, v| {
-        u.add(egui::DragValue::new(v).range(range)).changed()
+        u.add(
+            egui::DragValue::new(v)
+                .range(range)
+                .clamp_existing_to_range(false),
+        )
+        .changed()
     })
 }
 
@@ -275,6 +369,7 @@ pub fn min_max(
                 egui::DragValue::new(min)
                     .speed(0.05)
                     .range(range.clone())
+                    .clamp_existing_to_range(false)
                     .max_decimals(2)
                     .suffix(unit),
             )
@@ -285,6 +380,7 @@ pub fn min_max(
                 egui::DragValue::new(max)
                     .speed(0.05)
                     .range(range)
+                    .clamp_existing_to_range(false)
                     .max_decimals(2)
                     .suffix(unit),
             )
@@ -299,7 +395,9 @@ pub fn min_max(
         return false;
     }
     let changed = changed || reset;
-    if *min > *max {
+    // Only an edit is fixed up: a stored inverted pair is shown as it is
+    // (displaying a row must never write the scene).
+    if changed && *min > *max {
         // Keep the side the user moved.
         if *min != bmin {
             *max = *min;
@@ -384,17 +482,70 @@ mod tests {
             let opts = [(1u32, "Off", ""), (4, "4×", "")];
             assert!(!choice(u, "M", "", "m", &mut msaa, 1, &opts));
             assert_eq!(msaa, 3, "an unsupported value is kept until picked");
-            let (mut lo, mut hi) = (-5.0, 5.0);
-            assert!(!min_max(
+            // Out of range and inverted pairs stay as stored.
+            for (a, b) in [(-5.0, 5.0), (-20.0, 18.0), (8.0, -8.0)] {
+                let (mut lo, mut hi) = (a, b);
+                assert!(!min_max(
+                    u,
+                    "R",
+                    "",
+                    &mut lo,
+                    &mut hi,
+                    (-5.0, 5.0),
+                    -16.0..=16.0,
+                    ""
+                ));
+                assert_eq!((lo, hi), (a, b));
+            }
+            let mut n = 40u32;
+            assert!(!drag_u32(u, "N", "", &mut n, 8, 0..=32));
+            assert_eq!(n, 40);
+            let mut d = -3.0;
+            assert!(!drag(u, "D", "", &mut d, 1.0, 0.1, 0.0..=10.0, " m"));
+            assert_eq!(d, -3.0);
+            let mut t = 12.0;
+            assert!(!slider_typed(
                 u,
-                "R",
+                "T",
                 "",
-                &mut lo,
-                &mut hi,
-                (-5.0, 5.0),
-                -16.0..=16.0,
+                &mut t,
+                0.0,
+                -5.0..=5.0,
+                -10.0..=10.0,
                 ""
             ));
+            assert_eq!(t, 12.0, "beyond even the typed limits");
+            let mut zero = 0.0;
+            assert!(!log_slider_typed(
+                u,
+                "L",
+                "",
+                &mut zero,
+                1.0,
+                0.05..=50.0,
+                0.0..=100.0,
+                "",
+                2
+            ));
+            assert_eq!(zero, 0.0, "a log slider shows 0 without moving it");
+            let mut big = 1e6;
+            assert!(!log_slider(u, "B", "", &mut big, 1.0, 0.01..=10.0, "", 2));
+            assert_eq!(big, 1e6);
+            // The light temperature row, in a panel too narrow for its
+            // slider (a drag value then) and in a wide one.
+            for width in [90.0, 400.0] {
+                u.allocate_ui(egui::vec2(width, 20.0), |u| {
+                    for k in [90_000.0, 100.0] {
+                        let (mut on, mut kelvin) = (true, k);
+                        assert!(!super::super::inspector_lights::temperature_row(
+                            u,
+                            &mut on,
+                            &mut kelvin
+                        ));
+                        assert_eq!(kelvin, k, "{width}");
+                    }
+                });
+            }
         });
     }
 }

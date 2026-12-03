@@ -49,6 +49,7 @@ pub mod audio;
 pub mod blockout;
 pub mod compact;
 pub mod components;
+pub mod finite;
 pub mod fsutil;
 pub mod hierarchy;
 pub mod id;

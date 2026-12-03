@@ -44,13 +44,14 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
             "°",
         );
     });
-    c |= prop_rows::slider(
+    c |= prop_rows::slider_typed(
         u,
         "Sky intensity",
-        "Brightness of the visible sky relative to the ambient light (1 = as lit).",
+        "Brightness of the visible sky relative to the ambient light (1 = as lit). The slider covers 0–4; type up to 16.",
         &mut env.sky_intensity,
         d.sky_intensity,
         0.0..=4.0,
+        0.0..=16.0,
         "×",
     );
     c |= prop_rows::color(
@@ -60,13 +61,14 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
         &mut env.sky_tint,
         d.sky_tint,
     );
-    c |= prop_rows::slider(
+    c |= prop_rows::slider_typed(
         u,
         "Ambient intensity",
-        "Strength of the light and reflections the environment gives the scene (image-based lighting). 0 = only lamps and the sun.",
+        "Strength of the light and reflections the environment gives the scene (image-based lighting). 0 = only lamps and the sun. The slider covers 0–4; type up to 16.",
         &mut env.ibl_intensity,
         d.ibl_intensity,
         0.0..=4.0,
+        0.0..=16.0,
         "×",
     );
     c |= prop_rows::choice(

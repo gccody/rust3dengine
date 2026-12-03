@@ -453,11 +453,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                         // Lights turn in local space so the pitch ring
                         // changes elevation alone.
                         super::inspector_lights::effective_gizmo_space(
-                            &core.world,
+                            core.active_world(),
                             id,
                             ui.gizmo_mode,
                             ui.gizmo_space,
-                            true,
                         ),
                         g.translation,
                         g.rotation,
@@ -1461,6 +1460,17 @@ pub fn compact_count(n: u64) -> String {
     }
 }
 
+/// The GPU timing the viewport renderer runs with: on while the statistics
+/// overlay is shown, off otherwise (timestamps, readbacks and polls every
+/// frame are only worth it when someone reads them).
+pub fn stats_timing(overlay: bool) -> ember_runtime::renderer::GpuTiming {
+    if overlay {
+        ember_runtime::renderer::GpuTiming::On
+    } else {
+        ember_runtime::renderer::GpuTiming::Off
+    }
+}
+
 /// The text of the statistics overlay: frame time and its parts, what the
 /// renderer drew (draw calls, triangles) and GPU time per pass group.
 pub fn stats_text(
@@ -1955,6 +1965,13 @@ fn collider_lines(out: &mut Vec<DebugLine>, m: Mat4, c: &Collider, color: Vec4) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gpu_timing_runs_only_while_the_overlay_shows() {
+        use ember_runtime::renderer::GpuTiming;
+        assert_eq!(stats_timing(true), GpuTiming::On);
+        assert_eq!(stats_timing(false), GpuTiming::Off);
+    }
+
     #[test]
     fn hint_badges_keep_clear_of_the_statistics_box() {
         let view = Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(1000.0, 500.0));

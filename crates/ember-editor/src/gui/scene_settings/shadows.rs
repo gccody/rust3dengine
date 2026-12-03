@@ -127,7 +127,7 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
             d.max_local_shadows,
             0..=32,
         );
-        c |= prop_rows::choice(
+        let atlas_changed = prop_rows::choice(
             u,
             "Atlas size",
             "Texels per side of the texture all point and spot shadows share.",
@@ -136,17 +136,41 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
             d.local_atlas_resolution,
             &ATLAS_SIZES,
         );
+        if atlas_changed {
+            s.local_tile_resolution = fit_tile(s.local_tile_resolution, s.local_atlas_resolution);
+        }
+        c |= atlas_changed;
         c |= prop_rows::choice(
             u,
             "Tile size",
-            "Texels per side of one light's shadow map in the atlas (grown automatically when too many would not fit).",
+            "Texels per side of one light's shadow map in the atlas, at most the atlas size (shrunk automatically when too many would not fit).",
             "scene_tile_res",
             &mut s.local_tile_resolution,
             d.local_tile_resolution,
-            &TILE_SIZES,
+            &tile_options(s.local_atlas_resolution),
         );
     });
     c
+}
+
+/// The tile sizes that fit in an atlas of `atlas` texels per side.
+pub fn tile_options(atlas: u32) -> Vec<(u32, &'static str, &'static str)> {
+    TILE_SIZES
+        .iter()
+        .copied()
+        .filter(|(t, _, _)| *t <= atlas)
+        .collect()
+}
+
+/// `tile` shrunk to the largest tile size that fits the atlas (unchanged
+/// when it fits already).
+pub fn fit_tile(tile: u32, atlas: u32) -> u32 {
+    if tile <= atlas {
+        return tile;
+    }
+    tile_options(atlas)
+        .last()
+        .map_or(atlas.min(tile), |(t, _, _)| *t)
 }
 
 /// The section.
@@ -181,5 +205,24 @@ mod tests {
                 .iter()
                 .any(|(v, _, _)| *v == d.local_tile_resolution)
         );
+    }
+
+    #[test]
+    fn tile_sizes_never_exceed_the_atlas() {
+        for (atlas, _, _) in ATLAS_SIZES {
+            let options = tile_options(atlas);
+            assert!(!options.is_empty(), "{atlas}");
+            assert!(options.iter().all(|(t, _, _)| *t <= atlas));
+            for (tile, _, _) in TILE_SIZES {
+                let fitted = fit_tile(tile, atlas);
+                assert!(fitted <= atlas && fitted <= tile, "{tile} in {atlas}");
+                let mut s = ember_runtime::core::scene::SceneSettings::default();
+                s.environment.shadows.local_atlas_resolution = atlas;
+                s.environment.shadows.local_tile_resolution = fitted;
+                assert!(s.validate().is_ok(), "{tile} in {atlas}");
+            }
+        }
+        assert_eq!(fit_tile(1024, 512), 512);
+        assert_eq!(fit_tile(256, 512), 256);
     }
 }

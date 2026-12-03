@@ -677,11 +677,14 @@ impl EditorCore {
 
     /// Makes a material asset the material of an entity's mesh renderer, as
     /// one undo step. The inline material's tint (base colour, emissive and
-    /// a fading alpha mode, which layer over an asset) is reset so the
-    /// object looks like the asset, and per-primitive slots (which would win
-    /// over it) are cleared. Returns how many slots were replaced.
+    /// a fading alpha mode, which layer over an asset) and the per-parameter
+    /// overrides are reset so the object looks like the asset, and
+    /// per-primitive slots (which would win over it) are cleared. A missing
+    /// or unreadable material is refused before anything changes (a typo
+    /// must not wipe the tint). Returns how many slots were replaced.
     pub fn assign_material(&mut self, id: EntityId, path: &str) -> EditorResult<usize> {
         let path = lookdev::material_path(path).map_err(|e| invalid(e.to_string()))?;
+        self.read_material(&path)?;
         let world = self.active_world();
         if !world.contains(id) {
             return Err(invalid(format!("entity {} does not exist", id.0)));
@@ -700,6 +703,7 @@ impl EditorCore {
                 mr.material_asset = Some(path);
                 mr.material_slots.clear();
                 reset_asset_tint(&mut mr.material);
+                mr.material_overrides = lookdev::MaterialOverrides::default();
             }
             Ok(())
         })?;

@@ -150,7 +150,8 @@ impl FrameCapture for GuiCapture<'_> {
         crate::host::preview_with(self.ctx, self.previews, core, job)
     }
 
-    fn frame_stats(&self) -> Option<ember_runtime::renderer::FrameStats> {
+    fn frame_stats(&mut self) -> Option<ember_runtime::renderer::FrameStats> {
+        self.scene.request_gpu_timing();
         Some(self.scene.frame_stats())
     }
 }
@@ -1143,6 +1144,11 @@ impl App {
                     .unwrap_or_default()
             };
             gpu.scene.set_debug_view(view);
+            // GPU timing costs queries and readbacks every frame: only
+            // while the statistics overlay shows it (render.stats asks for
+            // a while on its own).
+            gpu.scene
+                .set_gpu_timing(viewport::stats_timing(self.ui.view.stats));
             gpu.scene.set_lod_overrides(self.core.lod_previews());
             gpu.scene
                 .sync_probe_bakes(self.core.probe_bake_generation());

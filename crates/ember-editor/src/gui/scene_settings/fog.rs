@@ -62,7 +62,7 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
             4,
         );
     });
-    c |= prop_rows::drag(
+    let start_changed = prop_rows::drag(
         u,
         "Start",
         "Distance from the camera, in metres, where fog begins.",
@@ -72,8 +72,9 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
         0.0..=100_000.0,
         " m",
     );
+    let mut end_changed = false;
     u.add_enabled_ui(linear, |u| {
-        c |= prop_rows::drag(
+        end_changed = prop_rows::drag(
             u,
             "End",
             "Distance where linear fog becomes opaque, in metres (Linear mode).",
@@ -84,9 +85,14 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
             " m",
         );
     });
-    if f.end < f.start {
+    // Keep start <= end for the side the user moved; a stored inverted pair
+    // is shown as it is (displaying must never write the scene).
+    if end_changed && f.end < f.start {
+        f.start = f.end;
+    } else if start_changed && f.end < f.start {
         f.end = f.start;
     }
+    c |= start_changed || end_changed;
     c |= prop_rows::slider(
         u,
         "Max opacity",

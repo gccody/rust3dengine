@@ -44,7 +44,7 @@ pub fn pretty(key: &str) -> String {
 /// Known enum variants for string-valued fields, keyed by field name.
 pub fn enum_variants(key: &str) -> Option<&'static [&'static str]> {
     Some(match key {
-        "tonemapping" | "tonemapper" => &["Aces", "AgX", "None"],
+        "tonemapping" | "tonemapper" => &["Aces", "AgX", "HuePreserving", "None"],
         "body_type" => &["Dynamic", "Fixed", "KinematicPosition", "KinematicVelocity"],
         "friction_combine" | "restitution_combine" => &["Average", "Min", "Multiply", "Max"],
         _ => return None,
@@ -730,6 +730,22 @@ pub const MIXED: Color32 = Color32::from_rgb(0x9a, 0x9e, 0xa8);
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn every_tonemapper_is_offered() {
+        use ember_runtime::core::scene::Tonemapping;
+        let offered = enum_variants("tonemapping").unwrap();
+        for t in [
+            Tonemapping::Aces,
+            Tonemapping::AgX,
+            Tonemapping::None,
+            Tonemapping::HuePreserving,
+        ] {
+            let name = serde_json::to_value(t).unwrap();
+            assert!(offered.contains(&name.as_str().unwrap()), "{name}");
+        }
+        assert_eq!(offered.len(), 4);
+    }
 
     #[test]
     fn pretty_labels() {

@@ -437,6 +437,15 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         ui.error(e);
     }
 
+    // Every write path of the panel (rows, reset, paste, "Other settings")
+    // ends here: refuse values the engine does not support, keeping what
+    // the scene had.
+    if next != current
+        && let Err(e) = next.validate_change(&current)
+    {
+        ui.error(e.to_string());
+        next = current.clone();
+    }
     let sun_changed = sun != sun_before;
     if next != current || sun_changed {
         apply(core, ui, next, sun.filter(|_| sun_changed));

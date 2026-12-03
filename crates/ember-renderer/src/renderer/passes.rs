@@ -63,6 +63,9 @@ impl Renderer {
         let plan = self.prepare_frame(ctx, frame, format, (width, height), samples, &mut scratch);
         self.ensure_lighting_groups(device);
         // Statistics (probe captures are not the user's frame).
+        if !self.capturing {
+            self.sync_gpu_timer(ctx);
+        }
         let timed = !self.capturing
             && self.gpu_timer.as_mut().is_some_and(|t| {
                 t.collect(ctx);

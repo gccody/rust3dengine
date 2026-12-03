@@ -32,6 +32,44 @@ pub const SECTIONS: &[Section] = &[
 mod tests {
     use super::*;
     use ember_runtime::core::scene::SceneSettings;
+    use serde_json::json;
+
+    #[test]
+    fn paste_refuses_unsupported_values() {
+        use super::super::{anti_aliasing, section, shadows};
+        let mut s = SceneSettings::default();
+        let before = s.clone();
+        for (sec, values) in [
+            (
+                &anti_aliasing::SECTION,
+                json!({"environment.msaa_samples": 3}),
+            ),
+            (
+                &shadows::SECTION,
+                json!({"environment.shadows": {"cascades": 9, "resolution": 64}}),
+            ),
+            (
+                &shadows::SECTION,
+                json!({"environment.shadows": {"local_atlas_resolution": 512, "local_tile_resolution": 1024}}),
+            ),
+        ] {
+            let r = section::apply_values(sec, &mut s, &values);
+            assert!(r.is_err(), "{values} was pasted");
+            assert_eq!(s, before, "a refused paste leaves the settings alone");
+        }
+        section::apply_values(
+            &anti_aliasing::SECTION,
+            &mut s,
+            &json!({"environment.msaa_samples": 8}),
+        )
+        .unwrap();
+        assert_eq!(s.environment.msaa_samples, 8);
+        // Resetting a section whose stored value is unsupported works.
+        s.environment.shadows.cascades = 9;
+        section::reset(&shadows::SECTION, &mut s, &SceneSettings::default());
+        assert_eq!(s.environment.shadows.cascades, 4);
+        assert!(s.validate().is_ok());
+    }
 
     #[test]
     fn section_ids_are_unique() {

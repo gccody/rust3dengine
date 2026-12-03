@@ -85,9 +85,9 @@ file.
   "Copy settings" put there in this session); the copy also goes to the
   system clipboard, but text copied elsewhere is not read.
 * GPU pass timings are per pass group (seven groups), not per draw or per
-  shadow cascade, and need timestamp queries inside encoders (absent on
-  some backends, e.g. WebGPU and older Metal); draw calls count mesh draws
-  only.
+  shadow cascade; draw calls count mesh draws only. The marker-pass
+  fallback for devices without timestamps inside encoders (Metal) is
+  exercised on Vulkan by forcing it; it has not been run on a Mac.
 
 ## Gameplay services (independent review)
 

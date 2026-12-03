@@ -134,18 +134,21 @@ pub struct HexStep {
     pub keep: Option<String>,
 }
 
-/// The commit rules of the hex field for one frame: `text` is what the field
-/// holds after this frame's typing, `focused` whether it still has keyboard
-/// focus and `ended` whether editing ended this frame (Enter, Tab, a click
-/// elsewhere).
+/// The commit rules of the hex field for one frame: `current` is the stored
+/// colour, `base` the colour when editing began (its HDR intensity scales
+/// the typed hue, so committing a value never changes the scale of the
+/// next frame's), `text` what the field holds after this frame's typing,
+/// `focused` whether it still has keyboard focus and `ended` whether
+/// editing ended this frame (Enter, Tab, a click elsewhere).
 pub fn hex_step(
     current: Vec3,
+    base: Vec3,
     text: &str,
     focused: bool,
     ended: bool,
     space: ColorSpace,
 ) -> HexStep {
-    let parsed = parse_hex_in(text, space).map(|v| apply_typed(current, v));
+    let parsed = parse_hex_in(text, space).map(|v| apply_typed(base, v));
     let differs = |v: &Vec3| !v.abs_diff_eq(current, 1e-7);
     if focused && !ended {
         let commit = parsed
@@ -171,7 +174,10 @@ pub fn hex_step(
 pub fn hex_field(ui: &mut Ui, salt: &str, c: &mut Vec3, space: ColorSpace) -> bool {
     let id = ui.make_persistent_id(("hex", salt));
     let edit_id = id.with("edit");
+    let base_id = id.with("base");
     let stored: Option<String> = ui.data(|d| d.get_temp::<String>(id));
+    // The colour when editing began (kept while the text is being edited).
+    let base: Vec3 = ui.data(|d| d.get_temp::<Vec3>(base_id)).unwrap_or(*c);
     let mut text = stored.unwrap_or_else(|| shown_hex(*c, space));
     let r = ui.add(
         egui::TextEdit::singleline(&mut text)
@@ -185,12 +191,16 @@ pub fn hex_field(ui: &mut Ui, salt: &str, c: &mut Vec3, space: ColorSpace) -> bo
     // Escape abandons the typed text; Enter, Tab and clicks elsewhere apply it.
     let cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
     let ended = r.lost_focus() && !cancelled;
-    let step = hex_step(*c, &text, focused && !cancelled, ended, space);
+    let step = hex_step(*c, base, &text, focused && !cancelled, ended, space);
     match step.keep {
-        Some(t) => {
-            ui.data_mut(|d| d.insert_temp(id, t));
-        }
-        None => ui.data_mut(|d| d.remove::<String>(id)),
+        Some(t) => ui.data_mut(|d| {
+            d.insert_temp(id, t);
+            d.insert_temp(base_id, base);
+        }),
+        None => ui.data_mut(|d| {
+            d.remove::<String>(id);
+            d.remove::<Vec3>(base_id);
+        }),
     }
     r.on_hover_text(
         "Hex colour (sRGB, as on screen). A full #RRGGBB applies as you type; Enter applies #RGB too.",
@@ -310,28 +320,32 @@ mod tests {
     fn a_complete_hex_commits_while_typing() {
         let white = Vec3::ONE;
         // Partial input waits.
-        let s = hex_step(white, "#FF8", true, false, L);
+        let s = hex_step(white, white, "#FF8", true, false, L);
         assert_eq!(s.commit, None);
         assert_eq!(s.keep.as_deref(), Some("#FF8"));
         // Six digits apply at once and the text stays in the field.
-        let s = hex_step(white, "#FF8020", true, false, L);
+        let s = hex_step(white, white, "#FF8020", true, false, L);
         assert_eq!(hex_in(s.commit.unwrap(), L), "#FF8020");
         assert_eq!(s.keep.as_deref(), Some("#FF8020"));
         // Without the '#' too.
-        assert!(hex_step(white, "ff8020", true, false, L).commit.is_some());
+        assert!(
+            hex_step(white, white, "ff8020", true, false, L)
+                .commit
+                .is_some()
+        );
     }
 
     #[test]
     fn ending_the_edit_commits_short_forms_and_drops_garbage() {
         let white = Vec3::ONE;
-        let s = hex_step(white, "#F80", false, true, L);
+        let s = hex_step(white, white, "#F80", false, true, L);
         assert_eq!(hex_in(s.commit.unwrap(), L), "#FF8800");
         assert_eq!(s.keep, None, "the field shows the stored colour again");
-        let s = hex_step(white, "#GG0000", false, true, L);
+        let s = hex_step(white, white, "#GG0000", false, true, L);
         assert_eq!(s.commit, None);
         assert_eq!(s.keep, None);
         // Not focused and not ending: nothing (another field is edited).
-        let s = hex_step(white, "#000000", false, false, L);
+        let s = hex_step(white, white, "#000000", false, false, L);
         assert_eq!(
             s,
             HexStep {
@@ -340,7 +354,7 @@ mod tests {
             }
         );
         // Typing the colour it already has is not a change.
-        let s = hex_step(white, "#FFFFFF", false, true, L);
+        let s = hex_step(white, white, "#FFFFFF", false, true, L);
         assert_eq!(s.commit, None);
     }
 
@@ -348,10 +362,30 @@ mod tests {
     fn hdr_colours_keep_their_intensity() {
         let hdr = Vec3::new(4.0, 2.0, 0.0);
         assert_eq!(shown_hex(hdr, L), hex_in(Vec3::new(1.0, 0.5, 0.0), L));
-        let s = hex_step(hdr, "#00FF00", true, false, L);
+        let s = hex_step(hdr, hdr, "#00FF00", true, false, L);
         let v = s.commit.unwrap();
         assert!((v - Vec3::new(0.0, 4.0, 0.0)).length() < 1e-5, "{v}");
         assert_eq!(apply_typed(Vec3::splat(0.5), Vec3::X), Vec3::X);
+    }
+
+    #[test]
+    fn a_typed_hdr_colour_stays_put_while_the_field_has_focus() {
+        // The intensity comes from the colour when editing began, not from
+        // the value committed a frame ago (which drifted 1.73, 0.37, 0.216…).
+        let base = Vec3::new(8.0, 4.0, 0.0);
+        let mut c = base;
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            if let Some(v) = hex_step(c, base, "#808080", true, false, L).commit {
+                c = v;
+            }
+            seen.push(c);
+        }
+        assert!(seen.iter().all(|v| *v == seen[0]), "{seen:?}");
+        let grey = parse_hex("#808080").unwrap() * 8.0;
+        assert!((seen[0] - grey).length() < 1e-5, "{seen:?}");
+        // Ending the edit commits nothing new either.
+        assert_eq!(hex_step(c, base, "#808080", false, true, L).commit, None);
     }
 
     #[test]

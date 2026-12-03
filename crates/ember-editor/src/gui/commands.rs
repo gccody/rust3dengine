@@ -2142,13 +2142,17 @@ pub fn drop_asset(
             at.or_else(|| Some(spawn_point_snapped(core, ui.prefs.snap_translate))),
         ));
     } else if lower.ends_with(".spk") {
-        let Some(target) = onto.or(core.selection.primary()) else {
+        // Only the entity the asset was dropped on: a drop on empty space
+        // never falls back to the selection (the user may not even see it).
+        // The inspector's script and material fields are the explicit way
+        // to set them on the selection.
+        let Some(target) = onto else {
             ui.error("Drop the script onto an entity to attach it");
             return;
         };
         attach_script(core, ui, target, path);
     } else if lower.ends_with(ember_runtime::core::lookdev::MATERIAL_EXTENSION) {
-        let Some(target) = onto.or(core.selection.primary()) else {
+        let Some(target) = onto else {
             ui.error("Drop the material onto a mesh to use it");
             return;
         };
@@ -2423,6 +2427,41 @@ mod tests {
             core.world.get::<MeshRenderer>(empty).is_none(),
             "no mesh: nothing is added"
         );
+        // A drop on empty space never assigns to the selection.
+        core.create_material("art/blue.material.ron", None, false)
+            .unwrap();
+        core.selection.set(Some(cube));
+        let depth = core.history.undo_len();
+        drop_asset(&mut core, &mut ui, "art/blue.material.ron", None, None);
+        assert_eq!(
+            core.world
+                .get::<MeshRenderer>(cube)
+                .unwrap()
+                .material_asset
+                .as_deref(),
+            Some("art/red.material.ron"),
+            "the selection keeps its material"
+        );
+        assert_eq!(core.history.undo_len(), depth);
+        drop_asset(&mut core, &mut ui, "scripts/x.spk", None, None);
+        assert_eq!(core.history.undo_len(), depth, "nor a script");
+        // A typo'd material is refused without touching the mesh.
+        drop_asset(
+            &mut core,
+            &mut ui,
+            "art/typo.material.ron",
+            None,
+            Some(cube),
+        );
+        assert_eq!(
+            core.world
+                .get::<MeshRenderer>(cube)
+                .unwrap()
+                .material_asset
+                .as_deref(),
+            Some("art/red.material.ron")
+        );
+        assert_eq!(core.history.undo_len(), depth);
         // Slots would win over the dropped material: they go, in the same undo step.
         core.edit("slots", |w, _| {
             if let Some(mut mr) = w.get_mut::<MeshRenderer>(cube) {

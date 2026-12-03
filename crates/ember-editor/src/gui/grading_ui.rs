@@ -44,13 +44,14 @@ pub fn grading_rows(
         "",
     );
     subheading(u, "Tone");
-    c |= prop_rows::slider(
+    c |= prop_rows::slider_typed(
         u,
         "Exposure offset",
-        "Brightness offset in stops added to the scene exposure (+1 doubles the image).",
+        "Brightness offset in stops added to the scene exposure (+1 doubles the image). The slider covers ±5 EV; type up to ±10 EV.",
         &mut g.exposure_compensation,
         d.exposure_compensation,
         -5.0..=5.0,
+        -10.0..=10.0,
         " EV",
     );
     c |= prop_rows::slider(

@@ -585,8 +585,28 @@ otherwise be edited generically under "Other settings") or two sections own
 the same path. Edits are one undo step per gesture ("Scene settings"); while
 playing they change the running game only. The Sun section edits the
 scene's first shadowed directional light in place with the light
-inspector's rows. `scene.set_settings` refuses values the renderer does not
-support (`SceneSettings::validate`).
+inspector's rows.
+
+**Displaying never edits.** A row writes the scene only when the user changes
+it: sliders and drag values never clamp a stored value just by showing it
+(`widgets::slider` / `drag_f32`, `clamp_existing_to_range(false)`), and pair
+fix-ups (fog start ≤ end, metering min ≤ max, spot inner ≤ outer) run only
+on an edit, for the side that was moved. Otherwise opening the panel on an
+odd scene marked it dirty and added an undo step that re-applied itself
+after undo. `prop_rows::slider_typed` gives a slider over the common range
+that accepts typed values up to wider limits. A test draws every section and
+light inspector with out-of-range and inverted values and checks nothing
+changed.
+
+**Validation.** `SceneSettings::problems` lists unsupported values (sample
+counts, cascade counts, shadow sizes, a tile larger than its atlas) and
+every non-finite number anywhere in the settings (`ember_core::finite` walks
+the value through serde, so a new field is covered without a list).
+`validate_change(before)` refuses only problems an edit introduces, so one
+stored odd value never blocks an unrelated change; `scene.set_settings`, the
+panel (rows, reset, paste, "Other settings") and section paste all go
+through it, and scene loads repair stored values with `sanitize` (with a
+warning).
 
 **Shared rows.** Colour grading (`gui/grading_ui.rs`: white balance, tone,
 lift/gamma/gain colour wheels from `gui/color_wheels.rs`, LUT, lens) is the

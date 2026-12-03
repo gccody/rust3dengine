@@ -38,6 +38,7 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
 | `render_with_format(..)` | The same, for a target with another color format (pipelines are created on first use) |
 | `render_to_rgba(ctx, frame, w, h)` | Offscreen render and readback: tightly packed sRGB RGBA8 |
 | `frame_stats()` | `FrameStats { draw_calls, triangles, gpu_passes }` of the last frame (see *Frame statistics*) |
+| `set_gpu_timing(GpuTiming)` / `request_gpu_timing()` / `gpu_timing_active()` | GPU pass timing: off by default, on while asked for (see *Frame statistics*) |
 | `set_color_lut(ctx, Option<&ColorLut>)` | The 3D LUT of the color grading (`ColorLut::from_cube`, `from_strip_image`, `from_file_bytes`, `identity`) |
 | `FrameDesc::{sun, directional_lights, point_lights, spot_lights}` | Lights (see *Lights and shadows*) |
 | `FrameDesc::debug_view` | `DebugView` of this call (see *Debug views*); `DebugView::{ALL, name, from_name}` |
@@ -290,13 +291,24 @@ adaptation +0.01 ms; MSAA 4× instead of FXAA +0.18 ms (3.52 ms in total).
 outline passes (instances included; full-screen passes are not counted), and `gpu_passes`
 holds the GPU time of seven pass groups (`GPU_PASS_GROUPS`: shadows, depth prepass, ambient
 occlusion, opaque & transparent, particles, post (exposure, bloom, DoF), tone map & output).
-Timing writes a timestamp between the groups (`CommandEncoder::write_timestamp`), resolves the
-query set at the end of the frame into one of three readback buffers, maps it after the
-submission and reads it a frame or two later without waiting (`PollType::Poll`), so it never
-stalls the GPU. A pass added to `encode_passes` counts towards the group it is encoded in. It
-needs `TIMESTAMP_QUERY` and `TIMESTAMP_QUERY_INSIDE_ENCODERS`, which the device requests when
-the adapter has them; elsewhere `gpu_passes` is `None`. The editor's statistics overlay and
-the `render.stats` RPC show these numbers.
+A pass added to `encode_passes` counts towards the group it is encoded in.
+
+Counting is always on (two atomic adds per draw). **GPU timing is off by default**, so a
+shipped game never pays for it: `set_gpu_timing(GpuTiming::On)` keeps it on (the editor does
+while its statistics overlay is shown), `request_gpu_timing()` turns it on for the next
+`GPU_TIMING_LEASE_FRAMES` (120) frames (the `render.stats` RPC), and `gpu_passes` is `None`
+while it is off. While on, a timestamp is written between the groups, the query set is
+resolved at the end of the frame into one of three readback buffers, mapped after the
+submission and read a frame or two later without waiting (`PollType::Poll`), so it never
+stalls the GPU.
+
+Timestamps need `TIMESTAMP_QUERY`, which the device requests when the adapter has it. With
+`TIMESTAMP_QUERY_INSIDE_ENCODERS` too they are written straight into the command encoder;
+without it (Apple's Metal samples only at pass boundaries) each mark is an empty compute pass
+whose `timestamp_writes` records when it begins. `GpuTiming::PassMarkers` forces that path so
+it is tested everywhere (`tests/frame_stats.rs` checks both paths measure non-zero time).
+Without `TIMESTAMP_QUERY`, `gpu_passes` stays `None`. The editor's statistics overlay and the
+`render.stats` RPC show these numbers.
 
 ### Transparency
 

@@ -6,14 +6,22 @@
 //! the GPU.
 //!
 //! Counting happens in the draw helpers through atomics (the pass encoders
-//! only borrow the renderer immutably). GPU timing writes a timestamp
-//! between pass groups into one query set, resolves it at the end of the
-//! frame and copies it into one of a few readback buffers; the buffer is
-//! mapped after the frame is submitted and read a frame or two later
-//! without ever waiting for the GPU. Timing is skipped (and reported as
-//! unavailable) on devices without `TIMESTAMP_QUERY` and
-//! `TIMESTAMP_QUERY_INSIDE_ENCODERS`, and while a frame finds every readback
-//! buffer still in flight.
+//! only borrow the renderer immutably) and is always on: it costs two
+//! atomic adds per draw. GPU timing is off until asked for
+//! ([`GpuTiming`], `Renderer::set_gpu_timing` / `request_gpu_timing`), so a
+//! shipped game never pays for queries, readbacks and polls nobody reads.
+//! While on, it writes a timestamp between pass groups into one query set,
+//! resolves it at the end of the frame and copies it into one of a few
+//! readback buffers; the buffer is mapped after the frame is submitted and
+//! read a frame or two later without ever waiting for the GPU.
+//!
+//! Timestamps go straight into the command encoder where the device has
+//! `TIMESTAMP_QUERY_INSIDE_ENCODERS`. Devices with only `TIMESTAMP_QUERY`
+//! (Apple's Metal among them) sample at pass boundaries, so there each
+//! mark is an empty compute pass whose `timestamp_writes` records the time
+//! it begins: the same readings at the same points of the frame. Without
+//! `TIMESTAMP_QUERY` (or while every readback buffer is still in flight)
+//! the frame is not timed and timings are reported as unavailable.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -114,6 +122,22 @@ struct Slot {
     state: Arc<AtomicU8>,
 }
 
+/// Whether the renderer measures GPU time per pass group.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GpuTiming {
+    /// No timestamp queries (the default; what a shipped game uses).
+    #[default]
+    Off,
+    /// Timestamps the best way the device supports: inside the command
+    /// encoder, or through marker passes where the device only samples at
+    /// pass boundaries.
+    On,
+    /// Always through marker passes (what devices without
+    /// `TIMESTAMP_QUERY_INSIDE_ENCODERS` use; selectable so that path is
+    /// tested on every machine).
+    PassMarkers,
+}
+
 /// GPU timestamp queries between pass groups (see the module docs).
 #[derive(Debug)]
 pub(crate) struct GpuTimer {
@@ -122,22 +146,28 @@ pub(crate) struct GpuTimer {
     slots: Vec<Slot>,
     /// Nanoseconds per timestamp tick.
     period_ns: f32,
+    /// Whether timestamps are written through marker passes.
+    markers: bool,
     /// The slot the frame being encoded writes into.
     current: Option<usize>,
     latest: Option<Vec<PassTiming>>,
 }
 
 impl GpuTimer {
-    /// The features timing needs.
+    /// The features timing uses when the adapter has them
+    /// (`TIMESTAMP_QUERY` is required, writing inside encoders optional).
     pub(crate) const FEATURES: wgpu::Features =
         wgpu::Features::TIMESTAMP_QUERY.union(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
 
-    /// A timer, or `None` when the device cannot write timestamps between
-    /// passes.
-    pub(crate) fn new(ctx: &GpuContext) -> Option<Self> {
-        if !ctx.device.features().contains(Self::FEATURES) {
+    /// A timer in `mode`, or `None` when timing is off or the device cannot
+    /// write timestamps at all.
+    pub(crate) fn new(ctx: &GpuContext, mode: GpuTiming) -> Option<Self> {
+        let features = ctx.device.features();
+        if mode == GpuTiming::Off || !features.contains(wgpu::Features::TIMESTAMP_QUERY) {
             return None;
         }
+        let markers = mode == GpuTiming::PassMarkers
+            || !features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
         let size = u64::from(MARKS) * u64::from(wgpu::QUERY_SIZE);
         let queries = ctx.device.create_query_set(&wgpu::QuerySetDescriptor {
             label: Some("ember gpu timing"),
@@ -166,9 +196,32 @@ impl GpuTimer {
             resolve,
             slots,
             period_ns: ctx.queue.get_timestamp_period(),
+            markers,
             current: None,
             latest: None,
         })
+    }
+
+    /// Whether this timer writes through marker passes.
+    pub(crate) fn uses_markers(&self) -> bool {
+        self.markers
+    }
+
+    /// Writes timestamp `index` at this point of the encoder.
+    fn write(&self, encoder: &mut wgpu::CommandEncoder, index: u32) {
+        if self.markers {
+            // An empty compute pass that samples the time it begins.
+            let _pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("ember gpu timing mark"),
+                timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                    query_set: &self.queries,
+                    beginning_of_pass_write_index: Some(index),
+                    end_of_pass_write_index: None,
+                }),
+            });
+        } else {
+            encoder.write_timestamp(&self.queries, index);
+        }
     }
 
     /// Starts timing a frame; false when every readback buffer is still in
@@ -179,7 +232,7 @@ impl GpuTimer {
             .iter()
             .position(|s| s.state.load(Ordering::Acquire) == FREE);
         if self.current.is_some() {
-            encoder.write_timestamp(&self.queries, 0);
+            self.write(encoder, 0);
         }
         self.current.is_some()
     }
@@ -188,7 +241,7 @@ impl GpuTimer {
     /// [`GPU_PASS_GROUPS`]).
     pub(crate) fn mark(&self, encoder: &mut wgpu::CommandEncoder, group: usize) {
         if self.current.is_some() && (group as u32) < MARKS - 1 {
-            encoder.write_timestamp(&self.queries, group as u32 + 1);
+            self.write(encoder, group as u32 + 1);
         }
     }
 

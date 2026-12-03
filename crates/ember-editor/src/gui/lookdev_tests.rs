@@ -220,3 +220,234 @@ fn ticking_global_on_a_volume_does_not_move_the_rows_below() {
     let after = h.find("Temperature").expect("still shown");
     assert_eq!(before, after, "the Temperature row stayed in place");
 }
+
+/// Settings no row of the panel would write: inverted pairs, values
+/// outside every slider and drag range, HDR colours and stored values the
+/// renderer does not support. `inverted` flips the pairs the other way.
+fn odd_settings(s: &mut ember_runtime::core::scene::SceneSettings, inverted: bool) {
+    use ember_runtime::core::lookdev::FogMode;
+    s.gravity = Vec3::new(0.0, -100.0, 0.0);
+    let e = &mut s.environment;
+    e.exposure_ev = 30.0;
+    e.ibl_intensity = 30.0;
+    e.sky_intensity = 40.0;
+    e.sky_tint = Vec3::new(8.0, 4.0, 0.0);
+    e.hdri_rotation = 270.0;
+    e.show_skybox = inverted;
+    e.clear_color = Vec3::splat(3.0);
+    e.msaa_samples = 3;
+    e.bloom.enabled = true;
+    e.bloom.threshold = 0.0;
+    e.bloom.intensity = 2.0;
+    e.ssao.enabled = true;
+    e.ssao.radius = 50.0;
+    e.ssao.intensity = 9.0;
+    e.ssao.direct_lighting = 4.0;
+    let sh = &mut e.shadows;
+    sh.cascades = 9;
+    sh.resolution = 64;
+    sh.max_distance = 5000.0;
+    sh.pcf_radius = 20.0;
+    sh.local_shadows = true;
+    sh.max_local_shadows = 40;
+    sh.local_atlas_resolution = 512;
+    sh.local_tile_resolution = 1024;
+    let f = &mut e.fog;
+    f.enabled = true;
+    f.mode = if inverted {
+        FogMode::Exponential
+    } else {
+        FogMode::Linear
+    };
+    (f.start, f.end) = if inverted { (-5.0, 1e6) } else { (50.0, 10.0) };
+    f.density = 5.0;
+    f.max_opacity = 3.0;
+    f.sky_amount = -1.0;
+    f.sky_tint = 2.0;
+    f.sun_scattering = 9.0;
+    f.color = Vec3::new(5.0, 0.0, 0.0);
+    f.height_fog = true;
+    f.height = -1e6;
+    f.height_density = 0.0;
+    f.height_falloff = 50.0;
+    let a = &mut e.auto_exposure;
+    a.enabled = true;
+    (a.min_ev, a.max_ev) = if inverted { (8.0, -8.0) } else { (-20.0, 18.0) };
+    a.speed_up = 50.0;
+    a.speed_down = -1.0;
+    let g = &mut e.grading;
+    g.exposure_compensation = 12.0;
+    g.temperature = 300.0;
+    g.tint = -300.0;
+    g.contrast = 5.0;
+    g.saturation = -1.0;
+    g.lift = Vec3::new(2.0, -2.0, 0.5);
+    g.gamma = Vec3::new(0.0, 9.0, 1.0);
+    g.gain = Vec3::splat(-3.0);
+    g.lut_strength = 3.0;
+    g.vignette_intensity = if inverted { 0.0 } else { 2.0 };
+    g.vignette_smoothness = 0.0;
+    g.chromatic_aberration = 5.0;
+    g.grain_intensity = -1.0;
+}
+
+#[test]
+fn displaying_every_section_and_light_never_changes_values() {
+    use ember_runtime::core::Transform;
+    use ember_runtime::core::glam::{EulerRot, Quat};
+    use ember_runtime::core::lookdev::SpotLight;
+
+    use super::scene_settings::{self, sections::SECTIONS};
+
+    for inverted in [false, true] {
+        let mut h = Harness::new();
+        odd_settings(&mut h.core.settings, inverted);
+        // A sun with odd values too (the Sun section edits it in place).
+        let sun = h.core.create_entity("Sun", None, None).unwrap();
+        h.core
+            .edit("sun", |w, _| {
+                w.insert(
+                    sun,
+                    DirectionalLight {
+                        intensity: -2.0,
+                        use_temperature: true,
+                        temperature: 90_000.0,
+                        color: Vec3::new(9.0, 0.0, 0.0),
+                        ..DirectionalLight::default()
+                    },
+                )
+                .unwrap();
+                // A rolled rotation the direction rows cannot express.
+                w.insert(
+                    sun,
+                    Transform {
+                        rotation: Quat::from_euler(EulerRot::XYZ, 0.3, 1.0, 2.0),
+                        ..Transform::default()
+                    },
+                )
+                .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        h.core.dirty = false;
+        let before = h.core.settings.clone();
+        let sun_before = *h.core.world.get::<DirectionalLight>(sun).unwrap();
+        let sun_rot = h.core.world.get::<Transform>(sun).unwrap().rotation;
+        let depth = h.core.history.undo_len();
+        for s in SECTIONS {
+            scene_settings::set_open(&h.ctx, s, true);
+        }
+        h.ui.focus_tab(Tab::World);
+        for _ in 0..4 {
+            h.idle();
+        }
+        for label in [
+            "Max opacity",
+            "Metering range",
+            "Max lights",
+            "Exposure offset",
+            "Threshold",
+        ] {
+            assert!(h.find(label).is_some(), "{label} is drawn");
+        }
+        assert_eq!(h.core.settings, before, "inverted: {inverted}");
+        assert_eq!(
+            *h.core.world.get::<DirectionalLight>(sun).unwrap(),
+            sun_before
+        );
+        assert_eq!(
+            h.core.world.get::<Transform>(sun).unwrap().rotation,
+            sun_rot
+        );
+        assert!(!h.core.dirty, "inverted: {inverted}");
+        assert_eq!(
+            h.core.history.undo_len(),
+            depth,
+            "{:?}",
+            h.core.history.undo_label()
+        );
+    }
+
+    // Every light inspector, selected with inconsistent values.
+    let odd_spot = SpotLight {
+        inner_angle: 40.0,
+        outer_angle: 30.0,
+        range: 0.0,
+        intensity: -1.0,
+        use_temperature: true,
+        temperature: 100.0,
+        ..SpotLight::default()
+    };
+    let wide_spot = SpotLight {
+        inner_angle: 95.0,
+        outer_angle: 120.0,
+        ..SpotLight::default()
+    };
+    let odd_point = PointLight {
+        range: 1e9,
+        use_temperature: true,
+        temperature: 1e6,
+        color: Vec3::splat(-1.0),
+        ..PointLight::default()
+    };
+    let (mut h, spot) = selected(|w, id| {
+        w.insert(id, odd_spot).unwrap();
+    });
+    let other = h.core.create_entity("Other spot", None, None).unwrap();
+    let lamp = h.core.create_entity("Lamp", None, None).unwrap();
+    h.core
+        .edit("lights", |w, _| {
+            w.insert(other, wide_spot).unwrap();
+            w.insert(lamp, odd_point).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    h.core.dirty = false;
+    let depth = h.core.history.undo_len();
+    for id in [spot, other, lamp] {
+        h.core.selection.set(Some(id));
+        h.ui.focus_tab(Tab::Inspector);
+        for _ in 0..4 {
+            h.idle();
+        }
+        assert!(
+            h.find("Temperature").is_some(),
+            "the light's rows are drawn"
+        );
+    }
+    assert_eq!(*h.core.world.get::<SpotLight>(spot).unwrap(), odd_spot);
+    assert_eq!(*h.core.world.get::<SpotLight>(other).unwrap(), wide_spot);
+    assert_eq!(*h.core.world.get::<PointLight>(lamp).unwrap(), odd_point);
+    assert!(!h.core.dirty);
+    assert_eq!(
+        h.core.history.undo_len(),
+        depth,
+        "{:?}",
+        h.core.history.undo_label()
+    );
+}
+
+#[test]
+fn undoing_a_settings_edit_sticks_while_the_panel_is_open() {
+    // The fog fix-up once re-applied an undone edit on the next frame.
+    let mut h = scene_settings();
+    h.core
+        .edit("fog", |_, s| {
+            s.environment.fog.enabled = true;
+            s.environment.fog.start = 50.0;
+            s.environment.fog.end = 10.0;
+            Ok(())
+        })
+        .unwrap();
+    super::scene_settings::set_search_text(&h.ctx, "fog");
+    for _ in 0..3 {
+        h.idle();
+    }
+    assert_eq!(h.core.settings.environment.fog.end, 10.0);
+    h.core.undo().unwrap();
+    for _ in 0..3 {
+        h.idle();
+    }
+    assert!(!h.core.settings.environment.fog.enabled, "the undo stuck");
+    assert!(h.core.history.redo_label().is_some());
+}

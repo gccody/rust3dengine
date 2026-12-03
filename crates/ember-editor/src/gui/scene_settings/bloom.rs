@@ -10,13 +10,14 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
     let d = &ctx.defaults.environment.bloom;
     let b = &mut ctx.settings.environment.bloom;
     let mut c = false;
-    c |= prop_rows::log_slider(
+    c |= prop_rows::log_slider_typed(
         u,
         "Threshold",
-        "Scene brightness (after exposure) above which pixels start to glow. 1 = the brightest a display shows; lower values make more of the image bloom.",
+        "Scene brightness (after exposure) above which pixels start to glow. 1 = the brightest a display shows; lower values make more of the image bloom. The slider covers 0.05–50; type 0 (everything glows) up to 100.",
         &mut b.threshold,
         d.threshold,
         0.05..=50.0,
+        0.0..=100.0,
         "",
         2,
     );

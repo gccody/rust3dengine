@@ -137,7 +137,8 @@ pub fn is_modified(section: &Section, settings: &SceneSettings, defaults: &Scene
 
 /// Writes `values` (an object keyed by owned path, as from
 /// [`owned_values`]) into `settings`. Paths the section does not own are
-/// ignored; a value of the wrong shape fails the whole paste and leaves
+/// ignored; a value of the wrong shape or one the engine does not support
+/// ([`SceneSettings::validate_change`]) fails the whole paste and leaves
 /// `settings` untouched.
 pub fn apply_values(
     section: &Section,
@@ -160,6 +161,9 @@ pub fn apply_values(
     let mut next: SceneSettings =
         serde_json::from_value(root).map_err(|e| format!("invalid settings: {e}"))?;
     next.environment.migrate_legacy_exposure();
+    // Pasted text is user input: refuse values the renderer does not
+    // support (MSAA 3, nine cascades) instead of storing them.
+    next.validate_change(settings).map_err(|e| e.to_string())?;
     *settings = next;
     Ok(())
 }

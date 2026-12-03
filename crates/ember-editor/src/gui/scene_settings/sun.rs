@@ -11,6 +11,7 @@
 
 use egui::Ui;
 use ember_runtime::core::glam::Quat;
+use ember_runtime::core::world::Uid;
 use ember_runtime::core::{DirectionalLight, EntityId, Transform, World};
 
 use super::super::icons;
@@ -36,24 +37,22 @@ pub struct SunEdit {
 
 /// The scene's sun: the first active directional light that casts shadows,
 /// else the first active one (ascending entity order, as the renderer
-/// picks its shadowed light).
+/// picks its shadowed light). The panel calls this every frame, so it
+/// visits only the entities that have a directional light.
 pub fn find_sun(world: &World) -> Option<EntityId> {
-    let mut lights: Vec<(EntityId, bool)> = world
-        .entities()
-        .into_iter()
-        .filter(|id| world.is_active(*id))
-        .filter_map(|id| {
-            world
-                .get::<DirectionalLight>(id)
-                .map(|l| (id, l.cast_shadows))
-        })
-        .collect();
-    lights.sort_by_key(|(id, _)| *id);
-    lights
-        .iter()
-        .find(|(_, shadows)| *shadows)
-        .or(lights.first())
-        .map(|(id, _)| *id)
+    let mut best: Option<(bool, EntityId)> = None;
+    for (uid, light) in world.ecs().query::<(&Uid, &DirectionalLight)>().iter() {
+        let id = uid.0;
+        if !world.is_active(id) {
+            continue;
+        }
+        // Shadowed lights first, then the lowest id.
+        let candidate = (!light.cast_shadows, id);
+        if best.is_none_or(|b| candidate < b) {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, id)| id)
 }
 
 /// The editable copy of the sun of `world`.
@@ -140,8 +139,13 @@ mod tests {
         let sun = w.spawn_named("Sun");
         w.insert(sun, DirectionalLight::default()).unwrap();
         assert_eq!(find_sun(&w), Some(sun));
+        let second = w.spawn_named("Second sun");
+        w.insert(second, DirectionalLight::default()).unwrap();
+        assert_eq!(find_sun(&w), Some(sun), "the lowest shadowed id wins");
         w.set_active(sun, false).unwrap();
-        assert_eq!(find_sun(&w), Some(fill), "inactive lights are skipped");
+        assert_eq!(find_sun(&w), Some(second), "inactive lights are skipped");
+        w.set_active(second, false).unwrap();
+        assert_eq!(find_sun(&w), Some(fill));
     }
 
     #[test]

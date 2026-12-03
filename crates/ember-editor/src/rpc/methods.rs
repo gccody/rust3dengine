@@ -72,8 +72,11 @@ pub trait FrameCapture {
 
     /// Draw calls, triangles and GPU pass timings of the host's last rendered
     /// frame (the viewport, or the last `render.screenshot`). `None` for
-    /// hosts without a renderer.
-    fn frame_stats(&self) -> Option<ember_runtime::renderer::FrameStats> {
+    /// hosts without a renderer. GPU timing is off until statistics are
+    /// asked for, so hosts turn it on for the next frames here (see
+    /// `SceneRenderer::request_gpu_timing`): the first call may report no
+    /// timings yet.
+    fn frame_stats(&mut self) -> Option<ember_runtime::renderer::FrameStats> {
         None
     }
 }
@@ -1079,8 +1082,10 @@ pub fn dispatch(
             let mut settings: SceneSettings = serde_json::from_value(value)
                 .map_err(|e| RpcError::invalid_params(e.to_string()))?;
             settings.environment.migrate_legacy_exposure();
+            // Only what the patch changed is checked: a stored value the
+            // patch leaves alone never blocks it.
             settings
-                .validate()
+                .validate_change(&current)
                 .map_err(|e| RpcError::invalid_params(e.to_string()))?;
             if let Some(play) = &mut core.play {
                 play.sim.state.physics.set_gravity(settings.gravity);
