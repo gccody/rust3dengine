@@ -1,0 +1,273 @@
+//! The `debug.*` methods driven through the RPC dispatcher, as an agent
+//! would: breakpoints saved with the project, a game paused mid-frame,
+//! stepping, locals, watches and errors for bad parameters.
+
+use serde_json::{Value, json};
+
+use super::super::methods::{Effects, dispatch};
+use super::super::server::RpcError;
+use crate::core::EditorCore;
+
+const SCRIPT: &str = "export var n: int = 0
+export var total: int = 0
+fn add(a: int, b: int) -> int {
+    let sum = a + b
+    return sum
+}
+fn on_update(dt: float) {
+    n += 1
+    let doubled = add(n, n)
+    total += doubled
+}
+";
+
+fn try_call(core: &mut EditorCore, method: &str, params: Value) -> Result<Value, RpcError> {
+    dispatch(core, None, method, &params, &mut Effects::default())
+}
+
+fn call(core: &mut EditorCore, method: &str, params: Value) -> Value {
+    try_call(core, method, params.clone())
+        .unwrap_or_else(|e| panic!("{method}({params}) failed: {e:?}"))
+}
+
+/// A project with one scripted entity; returns its id.
+fn game() -> (tempfile::TempDir, EditorCore, u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    call(
+        &mut core,
+        "script.write",
+        json!({"path": "scripts/c.spk", "source": SCRIPT}),
+    );
+    let id = call(
+        &mut core,
+        "entity.create",
+        json!({"name": "Counter", "components": {"script": {"path": "scripts/c.spk"}}}),
+    )["id"]
+        .as_u64()
+        .unwrap();
+    (dir, core, id)
+}
+
+#[test]
+fn agent_debugs_a_running_script() {
+    let (dir, mut core, id) = game();
+    let r = call(
+        &mut core,
+        "debug.set_breakpoints",
+        json!({"path": "scripts/c.spk", "lines": [10, 9, 9]}),
+    );
+    assert_eq!(r, json!({"path": "scripts/c.spk", "lines": [9, 10]}));
+    let r = call(
+        &mut core,
+        "debug.toggle_breakpoint",
+        json!({"path": "scripts/c.spk", "line": 10}),
+    );
+    assert_eq!(r["set"], false);
+    // Saved with the project.
+    let saved = std::fs::read_to_string(dir.path().join(".ember/debug.json")).unwrap();
+    assert!(saved.contains("scripts/c.spk"), "{saved}");
+
+    // Nothing to inspect before playing.
+    assert!(try_call(&mut core, "debug.continue", json!({})).is_err());
+    assert!(try_call(&mut core, "debug.locals", json!({})).is_err());
+    let watches = call(
+        &mut core,
+        "debug.set_watches",
+        json!({"watches": ["n", "total"]}),
+    );
+    assert_eq!(watches["watches"][0]["error"], "not paused");
+
+    call(&mut core, "play.start", json!({}));
+    call(&mut core, "play.step", json!({"frames": 5}));
+    let play = call(&mut core, "play.state", json!({}));
+    assert_eq!(play["debug_paused"], true);
+    // The breakpoint stopped the first frame; the other frames never ran.
+    assert_eq!(play["frame"], 1);
+    let state = call(&mut core, "debug.state", json!({}));
+    assert_eq!(state["paused"], true);
+    assert_eq!(state["pause"]["reason"], "breakpoint");
+    assert_eq!(state["pause"]["entity"], id);
+    assert_eq!(state["pause"]["entity_name"], "Counter");
+    assert_eq!(state["pause"]["frames"][0]["line"], 9);
+    assert_eq!(state["breakpoints"], json!({"scripts/c.spk": [9]}));
+    // play.step is refused while a script is paused.
+    assert!(try_call(&mut core, "play.step", json!({})).is_err());
+    // Exports of the paused script stay readable.
+    let fields = call(&mut core, "script.fields", json!({"id": id}));
+    assert_eq!(fields["n"], 1);
+
+    // Step into `add`: two frames on the stack.
+    let state = call(&mut core, "debug.step_into", json!({}));
+    let frames = state["pause"]["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0]["function"], "add");
+    assert_eq!(frames[0]["line"], 4);
+    assert_eq!(frames[1]["function"], "on_update");
+    let stack = call(&mut core, "debug.stack", json!({}));
+    let text = stack["text"].as_str().unwrap();
+    assert!(text.contains("at add (scripts/c.spk:4:"), "{text}");
+    assert!(text.contains("at on_update (scripts/c.spk:9:"), "{text}");
+
+    let locals = call(&mut core, "debug.locals", json!({"frame": 0}));
+    let names: Vec<&str> = locals["locals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["a", "b"]);
+    assert_eq!(locals["locals"][0]["value"], "1");
+    assert_eq!(locals["globals"][0]["name"], "self");
+    let caller = call(&mut core, "debug.locals", json!({"frame": 1}));
+    assert_eq!(caller["frame"], 1);
+    assert!(try_call(&mut core, "debug.locals", json!({"frame": 9})).is_err());
+    assert!(try_call(&mut core, "debug.locals", json!({"frame": -1})).is_err());
+
+    let v = call(&mut core, "debug.evaluate", json!({"expr": "a"}));
+    assert_eq!(v["value"], "1");
+    let v = call(
+        &mut core,
+        "debug.evaluate",
+        json!({"expr": "n", "frame": 1}),
+    );
+    assert_eq!(v["value"], "1");
+    assert!(try_call(&mut core, "debug.evaluate", json!({"expr": "add(1, 2)"})).is_err());
+    let w = call(&mut core, "debug.watches", json!({}));
+    assert_eq!(w["watches"][0]["value"]["value"], "1");
+    assert_eq!(w["watches"][1]["value"]["value"], "0");
+
+    // Step out: back in on_update at the line after the call. Stepping
+    // over the last line finishes the frame.
+    let state = call(&mut core, "debug.step_out", json!({}));
+    assert_eq!(state["pause"]["frames"][0]["function"], "on_update");
+    assert_eq!(state["pause"]["frames"][0]["line"], 10);
+    let state = call(&mut core, "debug.step_over", json!({}));
+    assert_eq!(state["paused"], false);
+    let fields = call(&mut core, "script.fields", json!({"id": id}));
+    assert_eq!(fields["total"], 2);
+
+    // The step stops at the first line of the next frame.
+    call(&mut core, "play.step", json!({}));
+    let state = call(&mut core, "debug.state", json!({}));
+    assert_eq!(state["pause"]["reason"], "step");
+    assert_eq!(state["pause"]["frames"][0]["line"], 8);
+    // Continue runs to the breakpoint; clearing it lets the game run.
+    let state = call(&mut core, "debug.continue", json!({}));
+    assert_eq!(state["pause"]["reason"], "breakpoint");
+    call(&mut core, "debug.clear_breakpoints", json!({}));
+    call(&mut core, "debug.continue", json!({}));
+    call(&mut core, "play.step", json!({"frames": 3}));
+    let fields = call(&mut core, "script.fields", json!({"id": id}));
+    assert_eq!(fields["n"], 5);
+
+    // A pause request stops at the next line.
+    call(&mut core, "debug.pause", json!({}));
+    call(&mut core, "play.step", json!({}));
+    let state = call(&mut core, "debug.state", json!({}));
+    assert_eq!(state["pause"]["reason"], "pause");
+    call(&mut core, "debug.continue", json!({}));
+
+    // The debugger log tells the user where it stopped.
+    let log = call(&mut core, "log.read", json!({}));
+    assert!(
+        log.to_string()
+            .contains("paused (breakpoint) at scripts/c.spk:9")
+    );
+    call(&mut core, "play.stop", json!({}));
+    assert_eq!(call(&mut core, "debug.state", json!({}))["playing"], false);
+}
+
+#[test]
+fn runtime_errors_pause_when_enabled() {
+    let (_dir, mut core, _) = game();
+    call(
+        &mut core,
+        "script.write",
+        json!({"path": "scripts/c.spk", "source": "fn on_update(dt: float) {\n    let xs: [int] = []\n    let k = xs[2]\n}\n"}),
+    );
+    call(&mut core, "debug.pause_on_error", json!({"enabled": true}));
+    call(&mut core, "play.start", json!({}));
+    call(&mut core, "play.step", json!({}));
+    let state = call(&mut core, "debug.state", json!({}));
+    assert_eq!(state["pause"]["reason"], "error");
+    assert!(state["pause"]["error"].as_str().unwrap().contains("index"));
+    assert_eq!(state["pause"]["frames"][0]["line"], 3);
+    assert_eq!(state["pause_on_error"], true);
+    let state = call(&mut core, "debug.continue", json!({}));
+    assert_eq!(state["paused"], false);
+}
+
+#[test]
+fn settings_survive_reopening_the_project() {
+    let (dir, mut core, _) = game();
+    call(
+        &mut core,
+        "debug.set_breakpoints",
+        json!({"path": "scripts/c.spk", "lines": [4]}),
+    );
+    call(&mut core, "debug.pause_on_error", json!({"enabled": true}));
+    call(
+        &mut core,
+        "debug.set_watches",
+        json!({"watches": [" n ", ""]}),
+    );
+    drop(core);
+    let mut core = EditorCore::open(dir.path(), false).unwrap();
+    let state = call(&mut core, "debug.state", json!({}));
+    assert_eq!(state["breakpoints"], json!({"scripts/c.spk": [4]}));
+    assert_eq!(state["pause_on_error"], true);
+    assert_eq!(state["watches"], json!(["n"]));
+    // A corrupt file is ignored with a warning.
+    std::fs::write(dir.path().join(".ember/debug.json"), "{oops").unwrap();
+    let mut core = EditorCore::open(dir.path(), false).unwrap();
+    let state = call(&mut core, "debug.state", json!({}));
+    assert_eq!(state["breakpoints"], json!({}));
+}
+
+#[test]
+fn bad_parameters_are_rejected() {
+    let (_dir, mut core, _) = game();
+    for (method, params) in [
+        ("debug.set_breakpoints", json!({"path": "scripts/c.spk"})),
+        (
+            "debug.set_breakpoints",
+            json!({"path": "scripts/c.spk", "lines": [0]}),
+        ),
+        (
+            "debug.set_breakpoints",
+            json!({"path": "scripts/c.spk", "lines": ["x"]}),
+        ),
+        (
+            "debug.set_breakpoints",
+            json!({"path": "../outside.spk", "lines": [1]}),
+        ),
+        (
+            "debug.set_breakpoints",
+            json!({"path": "scenes/main.scene.ron", "lines": [1]}),
+        ),
+        (
+            "debug.set_breakpoints",
+            json!({"path": "scripts/c.spk", "lines": (1..=2000).collect::<Vec<_>>()}),
+        ),
+        ("debug.toggle_breakpoint", json!({"path": "scripts/c.spk"})),
+        ("debug.clear_breakpoints", json!({"path": 3})),
+        ("debug.pause_on_error", json!({})),
+        ("debug.set_watches", json!({"watches": [1]})),
+        ("debug.set_watches", json!({"watches": ["x".repeat(300)]})),
+        ("debug.set_watches", json!({"watches": vec!["x"; 65]})),
+        ("debug.evaluate", json!({})),
+        ("debug.pause", json!({})),
+        ("debug.stack", json!({})),
+    ] {
+        assert!(
+            try_call(&mut core, method, params.clone()).is_err(),
+            "{method}({params}) should fail"
+        );
+    }
+    assert_eq!(
+        call(&mut core, "debug.state", json!({}))["breakpoints"],
+        json!({})
+    );
+}

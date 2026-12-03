@@ -24,6 +24,9 @@ use spark::{
 
 type Module = spark::Module<GameState>;
 
+mod debug;
+pub use debug::{DebugFrame, DebugPause, DebugScopes, DebugVar, Flow};
+
 use crate::bindings::{build_registry, field_value};
 use crate::state::{GameState, InstanceSlot};
 
@@ -181,6 +184,11 @@ pub struct ScriptRuntime {
     modules: HashMap<String, CompiledScript>,
     last_errors: HashMap<EntityId, String>,
     stats: BTreeMap<String, ScriptStats>,
+    /// The hook paused in the debugger, if any (see [`debug`]).
+    paused: Option<debug::PausedCall>,
+    /// Hooks dispatched with `call_debuggable` may pause (off while the
+    /// simulation runs nested work).
+    allow_pause: bool,
 }
 
 impl std::fmt::Debug for ScriptRuntime {
@@ -250,6 +258,8 @@ impl ScriptRuntime {
             modules: HashMap::new(),
             last_errors: HashMap::new(),
             stats: BTreeMap::new(),
+            paused: None,
+            allow_pause: true,
         })
     }
 

@@ -6,6 +6,11 @@
 //! converts tabs to spaces, has a find bar, and never silently loses work:
 //! files changed on disk reload automatically when there are no local
 //! edits and raise a conflict banner when there are.
+//!
+//! The gutter is also the debugger's: clicking it toggles a breakpoint
+//! (saved with the project, see `core::debugger`), and while a script is
+//! paused the line it stopped at is highlighted. Breakpoints move with
+//! their lines as the text is edited.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -155,6 +160,33 @@ fn mtime(core: &EditorCore, path: &str) -> Option<SystemTime> {
     std::fs::metadata(core.project_dir.join(path))
         .and_then(|m| m.modified())
         .ok()
+}
+
+/// The widget id of a script's text editor.
+fn editor_id(path: &str) -> egui::Id {
+    egui::Id::unique(("script_editor", path))
+}
+
+/// The 1-based line of the cursor in an open script's editor.
+pub fn cursor_line(ctx: &egui::Context, ui: &UiState, path: &str) -> Option<usize> {
+    let doc = ui.scripts.get(path)?;
+    let state = egui::TextEdit::load_state(ctx, editor_id(path))?;
+    let index = state.cursor.char_range()?.primary.index.0;
+    Some(line_of(&doc.text, byte_index(&doc.text, index)))
+}
+
+/// The 1-based line containing byte offset `byte`.
+fn line_of(text: &str, byte: usize) -> usize {
+    text[..byte.min(text.len())].matches('\n').count() + 1
+}
+
+/// The line under a vertical position, given the top of every line's row
+/// (ascending) and the bottom of the last one.
+fn gutter_line(y: f32, tops: &[f32], bottom: f32) -> Option<usize> {
+    if tops.first().is_none_or(|t| y < *t) || y >= bottom {
+        return None;
+    }
+    Some(tops.partition_point(|t| *t <= y))
 }
 
 /// Opens a script tab (loading it if needed) and optionally moves the
@@ -488,7 +520,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         doc.conflict = false;
     }
 
-    let editor_id = egui::Id::unique(("script_editor", path));
+    let editor_id = editor_id(path);
     let (ctrl_s, ctrl_f) = u.input(|i| {
         (
             i.modifiers.command && i.key_pressed(egui::Key::S),
@@ -499,7 +531,15 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     if has_focus && ctrl_s {
         do_save = true;
     }
+    if has_focus {
+        ui.debug.last_script = Some(path.to_string());
+    }
+    // Debugger marks: breakpoints and, while paused, the execution line.
+    let breakpoints = core.breakpoints_in(path);
+    let exec = super::debugger::exec_marks(core.debug_pause().as_ref(), ui.debug.frame, path);
+    let mut toggle_line: Option<usize> = None;
     let doc = ui.scripts.get_mut(path).expect("document loaded");
+    let start_text = doc.text.clone();
     if has_focus && ctrl_f {
         doc.find = Some(doc.find.take().unwrap_or_default());
         doc.focus_find = true;
@@ -697,14 +737,17 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         .auto_shrink([false, false])
         .show(u, |u| {
             u.horizontal_top(|u| {
-                // Gutter.
+                // Gutter: breakpoint column, then line numbers.
                 let lines = doc.text.split('\n').count().max(1);
                 let digits = lines.to_string().len().max(3);
-                let gutter_w = digits as f32 * 8.0 + 18.0;
-                let (gutter, _) = u.allocate_exact_size(
+                let gutter_w = digits as f32 * 8.0 + 30.0;
+                let (gutter, gutter_resp) = u.allocate_exact_size(
                     egui::vec2(gutter_w, lines as f32 * row_h + 4.0),
-                    egui::Sense::hover(),
+                    egui::Sense::click(),
                 );
+                let gutter_resp = gutter_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                // Execution-line backgrounds go under the text.
+                let line_bg = u.painter().add(egui::Shape::Noop);
                 let te = egui::TextEdit::multiline(&mut doc.text)
                     .id(editor_id)
                     .code_editor()
@@ -721,8 +764,56 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                 // Paint the gutter aligned to the galley rows.
                 let painter = u.painter_at(gutter.expand2(egui::vec2(0.0, 2.0)));
                 let top = out.galley_pos.y;
+                // Row positions come from the laid-out text (one row per
+                // line: the editor never wraps); multiples of the font's
+                // row height drift away from them on long files.
+                let tops: Vec<f32> = out
+                    .galley
+                    .rows
+                    .iter()
+                    .map(|r| top + r.rect().min.y)
+                    .collect();
+                let bottom = out
+                    .galley
+                    .rows
+                    .last()
+                    .map_or(top + row_h, |r| top + r.rect().max.y);
+                let line_y = |line: usize| {
+                    tops.get(line.saturating_sub(1))
+                        .copied()
+                        .unwrap_or(top + line.saturating_sub(1) as f32 * row_h)
+                };
+                let mark_x = gutter.min.x + 8.0;
+                let hovered_line = u
+                    .ctx()
+                    .pointer_hover_pos()
+                    .filter(|p| gutter.contains(*p))
+                    .and_then(|p| gutter_line(p.y, &tops, bottom));
+                if gutter_resp.clicked()
+                    && let Some(p) = gutter_resp.interact_pointer_pos()
+                {
+                    toggle_line = gutter_line(p.y, &tops, bottom);
+                }
+                let mut bgs = Vec::new();
+                for (line, color) in [
+                    (exec.selected, super::debugger::FRAME_LINE),
+                    (exec.current, super::debugger::EXEC_LINE),
+                ] {
+                    if let Some(line) = line {
+                        let y = line_y(line as usize);
+                        bgs.push(egui::Shape::rect_filled(
+                            egui::Rect::from_min_max(
+                                egui::pos2(out.galley_pos.x - 2.0, y),
+                                egui::pos2(u.clip_rect().max.x, y + row_h),
+                            ),
+                            0.0,
+                            color,
+                        ));
+                    }
+                }
+                u.painter().set(line_bg, egui::Shape::Vec(bgs));
                 for line in 1..=lines {
-                    let y = top + (line - 1) as f32 * row_h;
+                    let y = line_y(line);
                     if y > u.clip_rect().max.y || y + row_h < u.clip_rect().min.y {
                         continue;
                     }
@@ -741,12 +832,34 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                         FontId::monospace(12.0),
                         color,
                     );
-                    if err.is_some() {
+                    let mid = egui::pos2(mark_x, y + row_h / 2.0);
+                    let has_bp = u32::try_from(line).is_ok_and(|l| breakpoints.contains(&l));
+                    if has_bp {
+                        painter.circle_filled(mid, 5.0, super::debugger::BREAKPOINT);
+                    } else if hovered_line == Some(line) {
                         painter.circle_filled(
-                            egui::pos2(gutter.min.x + 5.0, y + row_h / 2.0),
-                            3.0,
-                            PALETTE.error,
+                            mid,
+                            5.0,
+                            super::debugger::BREAKPOINT.gamma_multiply(0.35),
                         );
+                    }
+                    if u32::try_from(line).ok() == exec.current {
+                        // The execution arrow, drawn over a breakpoint.
+                        let (h, w) = (5.0, 7.0);
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![
+                                egui::pos2(mid.x - w / 2.0, mid.y - h),
+                                egui::pos2(mid.x + w / 2.0 + 1.0, mid.y),
+                                egui::pos2(mid.x - w / 2.0, mid.y + h),
+                            ],
+                            super::debugger::EXEC_ARROW,
+                            egui::Stroke::new(1.0, PALETTE.bg_deep),
+                        ));
+                    }
+                    if err.is_some() {
+                        if !has_bp {
+                            painter.circle_filled(mid, 3.0, PALETTE.error);
+                        }
                         // Squiggle under the line.
                         let x0 = out.galley_pos.x;
                         let row_w = out
@@ -774,7 +887,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                 if let Some(p) = u.ctx().pointer_hover_pos()
                     && gutter.contains(p)
                 {
-                    let line = ((p.y - top) / row_h) as usize + 1;
+                    let line = gutter_line(p.y, &tops, bottom).unwrap_or(0);
                     if let Some(msg) = error_lines.get(&line) {
                         egui::Tooltip::always_open(
                             u.ctx().clone(),
@@ -878,7 +991,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                     let b = offset_of(&doc.text, line, col);
                     let ci = char_index(&doc.text, b);
                     new_cursor = Some(ci);
-                    let y = top + (line.saturating_sub(1)) as f32 * row_h;
+                    let y = line_y(line);
                     scroll_to = Some(egui::Rect::from_min_size(
                         egui::pos2(out.galley_pos.x, y),
                         egui::vec2(10.0, row_h),
@@ -941,6 +1054,14 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         });
     if let Some(j) = jump {
         doc.goto = Some(j);
+    }
+    // Breakpoints stay on their statements while lines are added or
+    // removed above them.
+    if doc.text != start_text {
+        core.shift_breakpoints_for_edit(path, &start_text, &doc.text);
+    }
+    if let Some(line) = toggle_line {
+        super::debugger::toggle(core, ui, path, line);
     }
     if do_save {
         save(core, ui, path);
@@ -1090,6 +1211,21 @@ mod tests {
         let c = post_edit(before, &mut t, 2);
         assert_eq!(t, "a    ");
         assert_eq!(c, 5);
+    }
+
+    #[test]
+    fn gutter_rows_map_to_lines() {
+        let tops = [10.0, 26.5, 43.0];
+        assert_eq!(gutter_line(5.0, &tops, 59.5), None);
+        assert_eq!(gutter_line(10.0, &tops, 59.5), Some(1));
+        assert_eq!(gutter_line(26.4, &tops, 59.5), Some(1));
+        assert_eq!(gutter_line(26.5, &tops, 59.5), Some(2));
+        assert_eq!(gutter_line(59.0, &tops, 59.5), Some(3));
+        assert_eq!(gutter_line(59.5, &tops, 59.5), None);
+        assert_eq!(gutter_line(20.0, &[], 59.5), None);
+        assert_eq!(line_of("a\nb\nc", 0), 1);
+        assert_eq!(line_of("a\nb\nc", 2), 2);
+        assert_eq!(line_of("a\nb\nc", 99), 3);
     }
 
     #[test]

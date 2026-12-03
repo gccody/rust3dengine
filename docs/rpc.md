@@ -153,6 +153,38 @@ Escape), `input.text` types into the focused text field, and `ui.state`
 reports focus, hover, pointer capture and this frame's UI events. Edit-mode
 screenshots from the game camera include the UI.
 
+## Script debugger
+
+The `debug.*` methods drive the Spark debugger of the running game.
+Breakpoints (`debug.set_breakpoints`, `debug.toggle_breakpoint`), the
+pause-on-error switch and the watch list belong to the project: they are
+saved in `<project>/.ember/debug.json` and applied to every `play.start`
+and, when they change, to the running game. A hook that reaches a
+breakpoint stops the game *in the middle of its frame*: `play.state`
+reports `debug_paused: true`, a `play.step` in progress ends there, further
+`play.step` calls are refused, and the editor keeps
+running (rendering, answering requests) while `debug.stack`,
+`debug.locals` and `debug.evaluate` inspect the paused call. `debug.continue`
+and `debug.step_over` / `step_into` / `step_out` run it on; the rest of the
+frame follows unless another breakpoint is hit, and each returns the new
+`debug.state`. Stepping past the end of a hook stops at the next script line
+the game runs (usually in the next hook or frame). Only hooks the frame
+dispatches can pause: global initializers and code run on behalf of an edit
+(destroying an entity while paused runs its `on_destroy` to completion)
+ignore breakpoints, and hot-reloaded scripts take effect once the paused
+frame has finished. A typical session:
+
+```sh
+ember-ctl -p my_game debug.set_breakpoints '{"path": "scripts/player.spk", "lines": [42]}'
+ember-ctl -p my_game play.start
+ember-ctl -p my_game play.step '{"frames": 10}'
+ember-ctl -p my_game debug.state          # pause.frames[0] = {path, line, ...}
+ember-ctl -p my_game debug.locals '{"frame": 0}'
+ember-ctl -p my_game debug.evaluate '{"expr": "self.position.y"}'
+ember-ctl -p my_game debug.step_over
+ember-ctl -p my_game debug.continue
+```
+
 ## Methods
 
 | Method | Params | Description |
@@ -219,7 +251,7 @@ screenshots from the game camera include the UI.
 | `play.stop` | — | Leave play mode (game state discarded). |
 | `play.pause` | `paused: bool` | Pause or resume real-time play. |
 | `play.step` | `frames?: int (1), dt?: float (1/60)` | Advance play mode deterministically (works while paused). |
-| `play.state` | — | {playing, paused, frame, elapsed, entities}. |
+| `play.state` | — | {playing, paused, frame, elapsed, entities, debug_paused} (debug_paused: a script is stopped in the debugger, see debug.state). |
 | `model.import` | `path: string, parent?: int, position?: [x,y,z]` | Instantiate a glTF/GLB model's node hierarchy into the active world: one entity per node, a `skin` on skinned meshes and an `animator` on the root of animated models. Returns `{id}` of the root. |
 | `animation.clips` | `id: int` | Clips of an entity's animator: `{source, clips: [{name, duration, channels, events}], warnings}` (works in edit and play mode). |
 | `animation.preview` | `id: int, clip?: string, time?: float (0)` | Show a clip at a time (clamped to the clip). Edit mode: applies the pose to the edited scene as an undoable change (no `clip`: the model's rest pose); consecutive previews of the same animator replace each other in the history, so scrubbing leaves one undo step that restores the pose from before the first preview, and the clip library is cached until the asset file changes. Play mode: the running animator plays `clip` from `time` (no events fire for the skipped time). |
@@ -269,3 +301,18 @@ screenshots from the game camera include the UI.
 | `nav.clear` | — | Delete the baked asset; returns `{path, deleted}`. |
 | `nav.path` | `from: [x,y,z], to: [x,y,z], agent?: int` | Debug path query without play mode (in play mode on the running game's navmesh); `agent` uses that entity's `nav_agent.area_mask`. Returns `{found, partial, length, points, kinds, polygons}`. |
 | `nav.debug` | `max_lines?: int (50000), max_triangles?: int (50000)` | Debug geometry for overlays: `{lines: [[ax,ay,az, bx,by,bz, r,g,b,a]], triangles: [[ax,ay,az, bx,by,bz, cx,cy,cz, r,g,b,a]], total_lines, total_triangles}` (polygon edges, links, obstacles; detail triangles colored by area). |
+| `debug.state` | — | Debugger state: {playing, paused, pause: {entity, entity_name, script, reason (breakpoint\|step\|pause\|error), error, frames: [{function, path, line, col}]}\|null, breakpoints: {path: [line]}, pause_on_error, watches}. |
+| `debug.set_breakpoints` | `path: string, lines: [int]` | Replace the breakpoints of a script (empty list clears). Saved per project (.ember/debug.json) and applied to the running game. Returns {path, lines}. |
+| `debug.toggle_breakpoint` | `path: string, line: int` | Add or remove one breakpoint. Returns {path, line, set}. |
+| `debug.clear_breakpoints` | `path?: string` | Remove the breakpoints of one script, or all. |
+| `debug.pause_on_error` | `enabled: bool` | Pause the game at a script's runtime error (inspect the stack and locals; continuing reports the error). Saved per project. |
+| `debug.continue` | — | Resume the paused script; the frame finishes unless it hits another breakpoint. Returns debug.state. |
+| `debug.step_over` | — | Run to the next line of the paused function (calls run through). Returns debug.state. |
+| `debug.step_into` | — | Run to the next line executed, entering called functions. Returns debug.state. |
+| `debug.step_out` | — | Run until the paused function returns, stopping at the next line of its caller. Returns debug.state. |
+| `debug.pause` | — | Pause at the next script line the running game executes (resumes a play-paused game so it can get there). |
+| `debug.stack` | — | The paused call stack: {frames: [{function, path, line, col}], text} (innermost first; text is copyable). |
+| `debug.locals` | `frame?: int (0)` | Variables of a frame of the paused script: {frame, locals: [var], globals: [var]} where var = {name, ty, value, children?}; globals start with `self`. |
+| `debug.evaluate` | `expr: string, frame?: int (0)` | Evaluate a watch expression (a variable with .field/.x/.len/[index] accessors; no calls) in a paused frame. Returns a var tree. |
+| `debug.set_watches` | `watches: [string]` | Replace the watch list (saved per project, at most 64). Returns debug.watches. |
+| `debug.watches` | `frame?: int (0)` | The watch list evaluated in a frame: {watches: [{expr, value, error}]}. |

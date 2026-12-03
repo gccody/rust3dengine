@@ -115,6 +115,20 @@ pub enum Command {
     ShowAssets,
     /// Show the console.
     ShowConsole,
+    /// Debugger: continue the paused script.
+    DebugContinue,
+    /// Debugger: run to the next line of the paused function.
+    DebugStepOver,
+    /// Debugger: run to the next line, entering calls.
+    DebugStepInto,
+    /// Debugger: run until the paused function returns.
+    DebugStepOut,
+    /// Debugger: pause at the next script line.
+    DebugPause,
+    /// Debugger: toggle the breakpoint on the script editor's cursor line.
+    DebugToggleBreakpoint,
+    /// Show the Debug panel.
+    ShowDebug,
 }
 
 impl Command {
@@ -144,6 +158,12 @@ impl Command {
         Command::DistributeX,
         Command::DistributeZ,
         Command::DropToFloor,
+        Command::DebugContinue,
+        Command::DebugStepOut,
+        Command::DebugStepOver,
+        Command::DebugStepInto,
+        Command::DebugPause,
+        Command::DebugToggleBreakpoint,
         Command::PlayToggle,
         Command::PlayFromHere,
         Command::ToggleMaximize,
@@ -163,6 +183,7 @@ impl Command {
         Command::ShowWorld,
         Command::ShowAssets,
         Command::ShowConsole,
+        Command::ShowDebug,
         Command::ResetLayout,
         Command::Preferences,
         Command::Shortcuts,
@@ -221,6 +242,13 @@ impl Command {
             Command::ShowWorld => "Show Scene Settings",
             Command::ShowAssets => "Show Assets",
             Command::ShowConsole => "Show Console",
+            Command::DebugContinue => "Continue",
+            Command::DebugStepOver => "Step Over",
+            Command::DebugStepInto => "Step Into",
+            Command::DebugStepOut => "Step Out",
+            Command::DebugPause => "Pause Scripts (Break)",
+            Command::DebugToggleBreakpoint => "Toggle Breakpoint",
+            Command::ShowDebug => "Show Debugger",
         }
     }
 
@@ -269,6 +297,13 @@ impl Command {
             Command::ShowWorld => icons::GLOBE_HEMISPHERE_WEST,
             Command::ShowAssets => icons::FOLDER_OPEN,
             Command::ShowConsole => icons::TERMINAL_WINDOW,
+            Command::DebugContinue => icons::PLAY,
+            Command::DebugStepOver => icons::ARROW_CLOCKWISE,
+            Command::DebugStepInto => icons::ARROW_SQUARE_IN,
+            Command::DebugStepOut => icons::ARROW_SQUARE_OUT,
+            Command::DebugPause => icons::PAUSE,
+            Command::DebugToggleBreakpoint => icons::RECORD,
+            Command::ShowDebug => icons::BUG,
         }
     }
 
@@ -309,6 +344,12 @@ impl Command {
             Command::ToolResize => k(n, Key::T),
             Command::ToggleSpace => k(n, Key::X),
             Command::Palette => k(c, Key::K),
+            Command::DebugContinue => k(n, Key::F5),
+            Command::DebugStepOver => k(n, Key::F10),
+            Command::DebugStepInto => k(n, Key::F11),
+            Command::DebugStepOut => k(Modifiers::SHIFT, Key::F11),
+            Command::DebugPause => k(n, Key::F6),
+            Command::DebugToggleBreakpoint => k(n, Key::F9),
             _ => None,
         }
     }
@@ -347,6 +388,22 @@ impl Command {
         self.shortcut().is_some_and(|s| s.modifiers.is_none())
     }
 
+    /// Debugger commands: their function keys also work while a text field
+    /// (the script editor) has focus, and they leave their keys to other
+    /// commands while disabled (F5 plays and F10 steps a frame unless a
+    /// script is paused).
+    pub fn is_debug(self) -> bool {
+        matches!(
+            self,
+            Command::DebugContinue
+                | Command::DebugStepOver
+                | Command::DebugStepInto
+                | Command::DebugStepOut
+                | Command::DebugPause
+                | Command::DebugToggleBreakpoint
+        )
+    }
+
     /// Can the command run now?
     pub fn enabled(self, core: &EditorCore) -> bool {
         let has_sel = !core.selection.is_empty();
@@ -370,6 +427,11 @@ impl Command {
             Command::SaveAs | Command::Export => !playing && core.prefab_mode().is_none(),
             Command::NewScene => !playing,
             Command::PlayToggle | Command::PlayFromHere => playing || core.prefab_mode().is_none(),
+            Command::DebugContinue
+            | Command::DebugStepOver
+            | Command::DebugStepInto
+            | Command::DebugStepOut => core.is_debug_paused(),
+            Command::DebugPause => playing && !core.is_debug_paused(),
             _ => true,
         }
     }
@@ -482,6 +544,13 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::ShowWorld => ui.focus_tab(Tab::World),
         Command::ShowAssets => ui.focus_tab(Tab::Assets),
         Command::ShowConsole => ui.focus_tab(Tab::Console),
+        Command::DebugContinue
+        | Command::DebugStepOver
+        | Command::DebugStepInto
+        | Command::DebugStepOut
+        | Command::DebugPause
+        | Command::DebugToggleBreakpoint
+        | Command::ShowDebug => super::debugger::run(cmd, ctx, core, ui),
     }
 }
 
@@ -513,7 +582,11 @@ pub fn handle_shortcuts(
     let mut fire = Vec::new();
     ctx.input_mut(|i| {
         for &cmd in Command::ALL {
-            let blocked_by_text = text_focus
+            if cmd.is_debug() && !cmd.enabled(core) {
+                continue;
+            }
+            let blocked_by_text = !cmd.is_debug()
+                && text_focus
                 && (cmd.is_plain_key()
                     || matches!(
                         cmd,

@@ -102,6 +102,10 @@ pub struct GameState {
     /// The entity whose script started each voice.
     pub(crate) voice_owners: HashMap<VoiceId, EntityId>,
     pub(crate) instances: BTreeMap<EntityId, InstanceSlot>,
+    /// The instance whose hook is paused in the script debugger (taken out
+    /// of its slot like any running instance, see `scripts::debug`); kept
+    /// here so its exports stay readable while the game is paused.
+    pub(crate) parked: Option<(EntityId, spark::Instance<GameState>)>,
     pub(crate) pending_destroy: BTreeSet<EntityId>,
     pub(crate) last_hit: Option<RayHit>,
     /// Every hit of the last query (`physics.hit_*_at`).
@@ -176,6 +180,7 @@ impl GameState {
             current_entity: None,
             voice_owners: HashMap::new(),
             instances: BTreeMap::new(),
+            parked: None,
             pending_destroy: BTreeSet::new(),
             last_hit: None,
             last_hits: Vec::new(),
@@ -294,19 +299,27 @@ impl GameState {
         self.instances.get(&id).map(|s| s.path.as_str())
     }
 
+    /// The script instance of an entity, also while its hook is paused in
+    /// the debugger. `None` while a hook of it runs.
+    fn instance_of(&self, id: EntityId) -> Option<&spark::Instance<GameState>> {
+        match self.instances.get(&id)?.instance.as_ref() {
+            Some(inst) => Some(inst),
+            None => self
+                .parked
+                .as_ref()
+                .filter(|(parked, _)| *parked == id)
+                .map(|(_, inst)| inst),
+        }
+    }
+
     /// Reads a script export of a running instance.
     pub fn script_export(&self, id: EntityId, name: &str) -> Option<spark::Value> {
-        self.instances
-            .get(&id)?
-            .instance
-            .as_ref()?
-            .get_export(name)
-            .cloned()
+        self.instance_of(id)?.get_export(name).cloned()
     }
 
     /// All exports (name, value) of a running instance.
     pub fn script_exports(&self, id: EntityId) -> Vec<(String, spark::Value)> {
-        let Some(inst) = self.instances.get(&id).and_then(|s| s.instance.as_ref()) else {
+        let Some(inst) = self.instance_of(id) else {
             return Vec::new();
         };
         inst.module()

@@ -11,7 +11,7 @@ use super::icons;
 use super::state::{Action, Dialog, PendingAction, Tab, UiState};
 use super::theme::PALETTE;
 use super::{
-    console, dialogs, hierarchy, inspector, script_editor, viewport, widgets, world_panel,
+    console, debugger, dialogs, hierarchy, inspector, script_editor, viewport, widgets, world_panel,
 };
 use crate::core::EditorCore;
 
@@ -61,6 +61,16 @@ impl TabViewer for Tabs<'_> {
                 }
             }
             Tab::Script(p) => script_editor::title(self.ui, p).into(),
+            Tab::Debug => {
+                let t = format!("{}  Debug", icons::BUG);
+                if self.core.is_debug_paused() {
+                    RichText::new(format!("{t}  {}", icons::PAUSE))
+                        .color(debugger::EXEC_ARROW)
+                        .into()
+                } else {
+                    t.into()
+                }
+            }
         }
     }
 
@@ -79,6 +89,7 @@ impl TabViewer for Tabs<'_> {
             Tab::World => world_panel::show(u, self.core, self.ui),
             Tab::Assets => assets::show(u, self.core, self.ui, self.thumbs),
             Tab::Console => console::show(u, self.core, self.ui),
+            Tab::Debug => debugger::show(u, self.core, self.ui),
             Tab::Script(p) => {
                 let p = p.clone();
                 script_editor::show(u, self.core, self.ui, &p);
@@ -344,6 +355,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 Command::ShowWorld,
                 Command::ShowAssets,
                 Command::ShowConsole,
+                Command::ShowDebug,
             ] {
                 commands::menu_item(m, c, core, ui);
             }
@@ -363,6 +375,17 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 Command::PlayFromHere,
                 Command::Pause,
                 Command::Step,
+            ] {
+                commands::menu_item(m, c, core, ui);
+            }
+            m.separator();
+            for c in [
+                Command::DebugContinue,
+                Command::DebugStepOver,
+                Command::DebugStepInto,
+                Command::DebugStepOut,
+                Command::DebugPause,
+                Command::DebugToggleBreakpoint,
             ] {
                 commands::menu_item(m, c, core, ui);
             }
@@ -495,6 +518,7 @@ fn play_controls(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 {
                     commands::run(Command::Step, &ctx, core, ui);
                 }
+                debugger::play_controls(m, core, ui);
             });
         });
 }
@@ -522,7 +546,7 @@ fn status_bar(u: &mut Ui, core: &EditorCore, ui: &UiState) {
         u.with_layout(Layout::right_to_left(Align::Center), |u| {
             if let Some(p) = &core.play {
                 u.label(
-                    RichText::new(format!("frame {}  ·  {:.1}s{}", p.sim.state.time.frame, p.sim.state.time.elapsed, if p.paused { "  ·  paused" } else { "" }))
+                    RichText::new(format!("frame {}  ·  {:.1}s{}", p.sim.state.time.frame, p.sim.state.time.elapsed, if p.sim.is_debug_paused() { "  ·  stopped in the debugger" } else if p.paused { "  ·  paused" } else { "" }))
                         .small()
                         .monospace()
                         .color(PALETTE.accent),
@@ -579,6 +603,7 @@ fn toasts(ctx: &egui::Context, ui: &mut UiState) {
 pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut Thumbnails) {
     let ctx = root.ctx().clone();
     ui.screen = ctx.content_rect().size();
+    debugger::frame_update(core, ui);
     // Keep the project file list fresh even when the Assets tab is hidden
     // (pickers and the palette use it).
     assets::refresh(core, ui, false);

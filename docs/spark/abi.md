@@ -602,7 +602,113 @@ with the same hook declarations if the engine keeps using previously resolved
 
 ---
 
-## 10. Complete example
+## 10. Debugging
+
+A host attaches a `Debugger` to a `Vm` to get line breakpoints, stepping,
+pause requests and pause-on-error, and inspects paused calls (call stack,
+locals, globals, watch expressions). The VM never blocks: a call that stops
+**returns** `CallOutcome::Paused` with its registers and frames parked in
+the `Vm`; the host keeps running (drawing its UI, answering requests) and
+later continues the call with `Instance::resume`.
+
+```rust
+impl Vm {
+    pub fn set_debugger(&mut self, debugger: Option<Debugger>);
+    pub fn debugger(&self) -> Option<&Debugger>;
+    pub fn debugger_mut(&mut self) -> Option<&mut Debugger>;
+    pub fn is_paused(&self) -> bool;
+    pub fn pause_reason(&self) -> Option<&PauseReason>; // Breakpoint | Step | Requested | Error(RuntimeError)
+    pub fn abandon_paused(&mut self) -> bool;           // drop the parked call (e.g. play mode stopped)
+}
+
+impl Debugger {
+    pub fn new() -> Self;
+    pub fn set_breakpoints(&mut self, path: &str, lines: impl IntoIterator<Item = u32>)
+        -> Result<(), BreakpointError>;                 // replaces that file's set; empty clears
+    pub fn clear_breakpoints(&mut self);
+    pub fn has_breakpoint(&self, path: &str, line: u32) -> bool;
+    pub fn set_pause_on_error(&mut self, on: bool);
+    pub fn request_pause(&mut self);                    // stop at the next line any call executes
+    pub fn cancel_step(&mut self);
+    pub fn is_stepping(&self) -> bool;
+}
+
+pub enum CallOutcome<T> { Done(T), Paused }
+pub enum Resume { Continue, StepInto, StepOver, StepOut }
+
+impl<C> Instance<C> {
+    pub fn call_hook_debuggable(&mut self, vm: &mut Vm, hook: HookId, args: &[Value], ctx: &mut C)
+        -> Result<CallOutcome<Value>, RuntimeError>;
+    pub fn deliver_message_debuggable(&mut self, vm: &mut Vm, msg: &Message, ctx: &mut C)
+        -> Result<CallOutcome<Delivery>, RuntimeError>;
+    pub fn resume(&mut self, vm: &mut Vm, ctx: &mut C, how: Resume)
+        -> Result<CallOutcome<Value>, RuntimeError>;
+    pub fn is_paused(&self, vm: &Vm) -> bool;
+    pub fn paused_stack(&self, vm: &Vm) -> Vec<StackFrame>;      // innermost first: {function, path, line, col}
+    pub fn paused_locals(&self, vm: &Vm, frame: usize) -> Option<Vec<Variable>>; // {name, ty, value}
+    pub fn debug_globals(&self) -> Vec<Variable>;                 // `self` first, then the script's globals
+    pub fn eval_watch(&self, vm: &Vm, frame: Option<usize>, expr: &str) -> Result<Value, String>;
+}
+```
+
+* **Where calls can pause.** Only `*_debuggable` calls (and `resume`) can
+  stop. Ordinary calls (`call_hook`, `deliver_message`, `init_globals`,
+  `migrate`, ...) always run to completion, as does every call made while
+  another call is paused: a host may keep calling into the VM (other
+  instances) and those calls simply ignore breakpoints. One call can be paused per `Vm`.
+* **Breakpoints** are `(module path, 1-based line)` pairs, matched against
+  the path of the module a function was compiled from, so breakpoints in
+  imported modules work. A breakpoint fires when execution *enters* a line
+  (its first instruction executed after an instruction of another line,
+  so a loop body's lines fire on every iteration). Lines without code (comments,
+  closing braces) never fire. At most `MAX_BREAKPOINT_FILES` files and
+  `MAX_BREAKPOINTS_PER_FILE` lines per file (`BreakpointError` otherwise);
+  line 0 is rejected.
+* **Stepping** (`Resume`) is relative to the paused frame: `StepOver` stops
+  at the next line of this function or a caller (calls run through),
+  `StepInto` at the next line executed anywhere, `StepOut` at the next line
+  of a caller. A step that runs past the end of the top-level call stays
+  pending and stops at the first line of the next debuggable call on the
+  VM. A breakpoint hit while stepping reports `PauseReason::Breakpoint`.
+* **Pause on error.** With `set_pause_on_error(true)` a runtime fault
+  (including budget and memory faults) pauses *before* the frames are
+  unwound, with `PauseReason::Error(err)`, so the faulting frame's locals
+  can be inspected. Resuming such a call (any `Resume`) returns the
+  `RuntimeError` exactly as an undebugged call would have.
+* **Budgets.** The instruction budget of a top-level call is kept across a
+  pause: time spent paused is not charged, and a resumed call continues
+  with what it had left.
+* **Inspection.** `paused_locals(frame)` lists the parameters and locals in
+  scope at the paused instruction of frame `frame` (0 = innermost), in
+  declaration order (inner variables shadow outer ones of the same name
+  later in the list). `Variable::tree()` / `VarNode::build` turn a value
+  into a bounded tree for display (`MAX_VAR_DEPTH`, `MAX_VAR_CHILDREN`,
+  values summarised to `MAX_VALUE_TEXT` characters).
+* **Watch expressions** (`eval_watch`, at most `MAX_WATCH_LEN` bytes) are
+  side-effect free paths: a local or global name, then any number of
+  `.field`, `.x/.y/.z/.w`, `.len`, `.0`/`.1` (enum payloads) and `[index]`
+  accessors, where an index is an integer, a string or bool literal, or
+  another path (`items[i]`, `scores["ann"]`). Calls, operators and host
+  properties are not evaluated (`self.position` is not readable: host
+  properties may have side effects). With `frame: None` only globals are
+  visible.
+* **Zero cost when detached.** The interpreter is compiled twice; the copy
+  with debugger checks (line tracking, breakpoints, steps, pause on error)
+  runs only while a debugger with something to do (breakpoints, a pending
+  step or pause request, pause-on-error) is attached. Without a debugger,
+  or with an idle one, calls run the copy without them (the only added
+  work is one check per top-level call); `cargo bench -p spark-lang`
+  shows no difference.
+
+The Ember runtime (`ScriptRuntime` / `Simulation`) builds on this: a
+breakpoint in a hook stops the simulation's frame in the middle of that
+hook, and the frame continues when the hook is resumed (see
+`crates/ember-runtime/src/simulation.rs` and the `debug.*` RPC methods in
+`docs/rpc.md`).
+
+---
+
+## 11. Complete example
 
 ```rust
 use spark::{compile, HostRegistry, Instance, Type, Value, Vm};

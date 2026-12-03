@@ -7,6 +7,7 @@ pub mod assets;
 pub mod commands;
 pub mod completion;
 pub mod console;
+pub mod debugger;
 pub mod dialogs;
 pub mod hierarchy;
 pub mod icons;

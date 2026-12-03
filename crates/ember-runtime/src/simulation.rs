@@ -17,6 +17,14 @@
 //! time is stopped (`time.set_scale(0)`): presses made in a pause menu are
 //! discarded instead of being delivered to gameplay on resume.
 //!
+//! ## Debugging
+//!
+//! A hook can pause in the script debugger (see [`crate::scripts::Flow`]).
+//! The frame is a queue of steps ([`flow`]) so that it can stop right after
+//! the paused hook and continue later; while paused, [`Simulation::frame`]
+//! does nothing, game audio is paused, and [`Simulation::debug_resume`]
+//! continues or steps the script and then finishes the frame.
+//!
 //! ## Inactive entities
 //!
 //! Entities that are not active in the hierarchy
@@ -24,7 +32,7 @@
 //! instantiated (and `on_start` does not run) until they first become
 //! active, and running instances pause, keeping their state.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use ember_audio::Audio;
@@ -35,16 +43,21 @@ use ember_core::save::{SaveBackend, SaveSystem};
 use ember_core::scene::SceneFile;
 use ember_core::time::FixedStepper;
 use ember_core::{
-    AudioListener, AudioProjectSettings, AudioSource, Camera, CollisionLayers, EntityId, Script,
-    World, world::Uid,
+    AudioListener, AudioProjectSettings, AudioSource, Camera, CollisionLayers, EntityId, World,
+    world::Uid,
 };
-use spark::Value;
+use spark::{Resume, Value};
 
 use crate::bindings::ensure_clip;
 use crate::bindings_audio;
 use crate::scene_manager::{PreparedScene, build_scene, carry_over, persistent_entities, renumber};
-use crate::scripts::{Hook, ScriptDiagnostic, ScriptRuntime};
+use crate::scripts::{
+    DebugPause, DebugScopes, DebugVar, Flow, Hook, ScriptDiagnostic, ScriptRuntime,
+};
 use crate::state::GameState;
+
+mod flow;
+use flow::{Lifecycle, Step};
 
 /// Maximum passes of the lifecycle loop per frame (entities spawned by
 /// `on_start` are started in the same frame, up to this depth).
@@ -62,6 +75,12 @@ pub struct Simulation {
     scene_name: String,
     /// Paused by the host (the editor's pause button).
     host_paused: bool,
+    /// The rest of the current frame (non-empty only while a hook is paused
+    /// in the debugger, see [`flow`]).
+    steps: VecDeque<Step>,
+    /// Script changes saved while paused in the debugger, applied when the
+    /// frame completes.
+    pending_reloads: Vec<(String, String)>,
 }
 
 impl std::fmt::Debug for Simulation {
@@ -112,6 +131,8 @@ impl Simulation {
             audio_started: BTreeSet::new(),
             scene_name: scene.name.clone(),
             host_paused: false,
+            steps: VecDeque::new(),
+            pending_reloads: Vec::new(),
         })
     }
 
@@ -180,7 +201,8 @@ impl Simulation {
     }
 
     fn apply_audio_pause(&mut self) {
-        let paused = self.host_paused || self.state.time.time_scale <= 0.0;
+        let paused =
+            self.host_paused || self.state.time.time_scale <= 0.0 || self.scripts.is_paused();
         self.state.audio.set_game_paused(paused);
     }
 
@@ -215,62 +237,53 @@ impl Simulation {
         if self.started {
             return;
         }
+        self.queue_start();
+        self.run();
+    }
+
+    /// Queues the work of [`Simulation::start`] in front of the step queue.
+    fn queue_start(&mut self) {
         self.started = true;
-        self.state.world.update_global_transforms();
-        self.state.physics.sync_from_world(&self.state.world);
-        crate::navigation::start(&mut self.state);
-        self.process_lifecycle();
-        self.sync_audio(0.0);
+        self.push_front([
+            Step::StartBegin,
+            Step::Lifecycle(Lifecycle::new()),
+            Step::SyncAudio { dt: 0.0 },
+        ]);
     }
 
     /// Advances one rendered frame by `real_dt` seconds of wall-clock time.
+    /// Does nothing while a script is paused in the debugger.
     pub fn frame(&mut self, real_dt: f64) {
+        if self.is_debug_paused() {
+            return;
+        }
         if !self.started {
-            self.start();
+            self.queue_start();
         }
-        self.state.debug_lines.clear();
-        self.state.ui.clear();
-        self.state.rumble_requests.clear();
-        self.state.time.advance(real_dt);
-        self.state.input.set_fixed_context(false);
-        // UI input first: clicks on UI are captured before gameplay (scripts and input
-        // actions) sees them, and the `on_ui_*` hooks run before this frame's updates.
-        crate::ui::begin_frame(&mut self.state);
-        self.update_actions();
-        if !self.state.ui_system.events().is_empty() {
-            self.dispatch_ui_events();
-            self.process_lifecycle();
+        self.steps.extend([
+            Step::FrameBegin { real_dt },
+            Step::FixedSteps,
+            Step::PreUpdate,
+            Step::FrameEnd { real_dt },
+        ]);
+        self.run();
+    }
+
+    /// Drains the step queue; if a hook paused, game audio pauses with it,
+    /// otherwise deferred script reloads are applied.
+    fn run(&mut self) {
+        if self.run_steps() == Flow::Paused {
+            self.apply_audio_pause();
+            return;
         }
-        let steps = self.stepper.advance(self.state.time.delta);
-        for _ in 0..steps {
-            self.fixed_step();
+        for (path, source) in std::mem::take(&mut self.pending_reloads) {
+            let _ = self.scripts.hot_reload(&mut self.state, &path, &source);
         }
-        if steps == 0 && self.state.time.delta <= 0.0 {
-            // Gameplay time is stopped: edges belong to whatever runs in
-            // `on_update` (a pause menu), not to the next fixed step.
-            self.state.input.end_fixed_step();
-        }
-        self.state.time.fixed_alpha = self.stepper.alpha().clamp(0.0, 1.0);
-        // Render poses between the last two steps; scripts can read them
-        // (`render_position`) in `on_update`, e.g. for follow cameras.
-        self.state.world.update_global_transforms();
-        self.state
-            .physics
-            .update_interpolation(&mut self.state.world, self.state.time.fixed_alpha as f32);
-        let dt = self.state.time.delta;
-        self.scripts
-            .call_all(&mut self.state, Hook::Update, &[Value::Float(dt)]);
-        self.process_lifecycle();
-        // Messages are delivered after the lifecycle pass (new entities have
-        // run `on_start`, destroyed ones are gone); handlers may spawn or
-        // destroy entities, which a second pass takes care of.
-        if !self.state.messages.is_empty() && self.scripts.deliver_messages(&mut self.state) > 0 {
-            self.process_lifecycle();
-        }
-        self.update_animation(dt);
-        self.scripts
-            .call_all(&mut self.state, Hook::LateUpdate, &[Value::Float(dt)]);
-        self.process_lifecycle();
+    }
+
+    /// The end of a frame: transforms, audio, UI drawing, input edges and
+    /// scene switches.
+    fn frame_end(&mut self, real_dt: f64) {
         self.state.world.update_global_transforms();
         // Audio runs on real time, unclamped (a device kept playing through
         // a hitch): fades and menu sounds continue while the game is paused;
@@ -301,6 +314,55 @@ impl Simulation {
         }
     }
 
+    // ------------------------------------------------------------ debugger
+
+    /// The script runtime, mutably (debugger configuration).
+    pub fn scripts_mut(&mut self) -> &mut ScriptRuntime {
+        &mut self.scripts
+    }
+
+    /// Is a script paused in the debugger (the frame stopped in a hook)?
+    pub fn is_debug_paused(&self) -> bool {
+        self.scripts.is_paused()
+    }
+
+    /// The paused hook: entity, script, reason and call stack.
+    pub fn debug_pause(&self) -> Option<DebugPause> {
+        self.scripts.pause_info(&self.state)
+    }
+
+    /// Locals of frame `frame` (0 = innermost) of the paused hook and the
+    /// script's variables.
+    ///
+    /// # Errors
+    /// Fails when nothing is paused or the frame does not exist.
+    pub fn debug_scopes(&self, frame: usize) -> Result<DebugScopes, String> {
+        self.scripts.debug_scopes(&self.state, frame)
+    }
+
+    /// Evaluates a watch expression in frame `frame` of the paused hook.
+    ///
+    /// # Errors
+    /// Fails when nothing is paused or the expression cannot be evaluated.
+    pub fn debug_watch(&self, frame: usize, expr: &str) -> Result<DebugVar, String> {
+        self.scripts.debug_watch(&self.state, frame, expr)
+    }
+
+    /// Continues (or steps) the paused hook, then the rest of the frame.
+    /// Returns `true` if a script paused again. Does nothing when no
+    /// script is paused.
+    pub fn debug_resume(&mut self, how: Resume) -> bool {
+        if !self.scripts.is_paused() {
+            return false;
+        }
+        if self.scripts.resume(&mut self.state, how) == Flow::Paused {
+            return true;
+        }
+        self.run();
+        self.apply_audio_pause();
+        self.is_debug_paused()
+    }
+
     /// Runs `frames` frames of exactly `dt` seconds each (deterministic
     /// stepping for tests and the RPC `play.step` method).
     pub fn step_frames(&mut self, frames: u32, dt: f64) {
@@ -318,96 +380,17 @@ impl Simulation {
         }
     }
 
-    /// Delivers this frame's UI events to the `on_ui_*` hooks: each goes to the element's own
-    /// script if it defines the hook, otherwise to the nearest ancestor whose script does.
-    fn dispatch_ui_events(&mut self) {
-        use crate::ui::UiEvent;
-        let events = self.state.ui_system.events().to_vec();
-        for ev in events {
-            let (hook, args) = match &ev {
-                UiEvent::Click(e) => (Hook::UiClick, vec![Value::Entity(e.0)]),
-                UiEvent::Hover(e, on) => {
-                    (Hook::UiHover, vec![Value::Entity(e.0), Value::Bool(*on)])
-                }
-                UiEvent::ValueChanged(e, v) => (
-                    Hook::UiValueChanged,
-                    vec![Value::Entity(e.0), Value::Float(f64::from(*v))],
-                ),
-                UiEvent::TextChanged(e, t) => {
-                    (Hook::UiTextChanged, vec![Value::Entity(e.0), Value::str(t)])
-                }
-                UiEvent::Submit(e, t) => (Hook::UiSubmit, vec![Value::Entity(e.0), Value::str(t)]),
-                UiEvent::Focus(e, on) => {
-                    (Hook::UiFocus, vec![Value::Entity(e.0), Value::Bool(*on)])
-                }
-                UiEvent::Cancel(e) => (Hook::UiCancel, vec![Value::Entity(e.0)]),
-            };
-            let mut target = Some(ev.entity());
-            let mut depth = 0;
-            while let Some(t) = target {
-                if depth > 256 || !self.state.is_alive(t) {
-                    break;
-                }
-                if self.scripts.has_hook(&self.state, t, hook) {
-                    self.scripts.call(&mut self.state, t, hook, &args);
-                    break;
-                }
-                target = self.state.world.parent(t);
-                depth += 1;
-            }
-        }
-    }
-
-    /// Advances the animators (after `on_update`, before global transforms are refreshed)
-    /// and delivers the animation events they crossed to `on_animation_event`.
-    fn update_animation(&mut self, dt: f64) {
-        let events = crate::animation::update(&mut self.state, dt);
-        if events.is_empty() {
-            return;
-        }
-        for (id, name) in events {
-            if self.state.is_alive(id) && self.state.world.is_active(id) {
-                self.scripts.call(
-                    &mut self.state,
-                    id,
-                    Hook::AnimationEvent,
-                    &[Value::str(&name)],
-                );
-            }
-        }
-    }
-
-    /// Moves the nav agents (after `on_fixed_update`, before the physics step, so
-    /// character controllers and bodies they drive are simulated right away) and
-    /// calls `on_destination_reached()` on the agents that arrived.
-    fn update_navigation(&mut self, dt: f64) {
-        let reached = crate::navigation::fixed_update(&mut self.state, dt);
-        for id in reached {
-            if self.state.is_alive(id) {
-                self.scripts
-                    .call(&mut self.state, id, Hook::DestinationReached, &[]);
-            }
-        }
-    }
-
-    /// One fixed step, in the order (like Unity's): `on_fixed_update` →
-    /// navigation (agents moved, `on_destination_reached`) →
-    /// physics sync → step → write-back → `on_collision` /
-    /// `on_collision_end` / `on_contact` / `on_joint_break`.
+    /// The physics part of a fixed step (like Unity's order: after
+    /// `on_fixed_update` and navigation): sync, step, write-back, and the
+    /// `on_collision` / `on_collision_end` / `on_contact` / `on_joint_break`
+    /// calls it causes, in order.
     ///
     /// Scripts drive the step they precede: forces, kinematic targets and
     /// character moves set in `on_fixed_update` are simulated right away,
     /// and the write-back after the step is the last word on every body's
     /// pose, so all of them (kinematic platforms and characters too) are
     /// drawn interpolated between steps.
-    fn fixed_step(&mut self) {
-        let fixed = self.stepper.step();
-        // Everything in a fixed step reads the fixed-step input layer.
-        self.state.input.set_fixed_context(true);
-        self.update_actions();
-        self.scripts
-            .call_all(&mut self.state, Hook::FixedUpdate, &[Value::Float(fixed)]);
-        self.update_navigation(fixed);
+    fn physics_step(&mut self, fixed: f64) -> Vec<flow::Call> {
         let state = &mut self.state;
         state.world.update_global_transforms();
         state.physics.sync_from_world(&state.world);
@@ -419,6 +402,7 @@ impl Simulation {
         for message in state.physics.drain_diagnostics() {
             state.log.error("physics", message);
         }
+        let mut calls = Vec::new();
         for ev in events {
             let hook = if ev.started {
                 Hook::Collision
@@ -434,10 +418,11 @@ impl Simulation {
                 targets.push((ev.body_b, ev.body_a));
             }
             for (target, other) in targets {
-                if self.state.is_alive(target) && self.state.world.is_active(target) {
-                    self.scripts
-                        .call(&mut self.state, target, hook, &[Value::Entity(other.0)]);
-                }
+                calls.push(flow::Call {
+                    id: target,
+                    hook,
+                    args: vec![Value::Entity(other.0)],
+                });
             }
         }
         for impact in impacts {
@@ -462,16 +447,16 @@ impl Simulation {
                     targets.push(body);
                 }
                 for target in targets {
-                    if self.state.is_alive(target) && self.state.world.is_active(target) {
-                        let args = [
+                    calls.push(flow::Call {
+                        id: target,
+                        hook: Hook::Contact,
+                        args: vec![
                             Value::Entity(other.0),
                             Value::Vec3(impact.point),
                             Value::Vec3(normal),
                             Value::Float(f64::from(impact.impulse)),
-                        ];
-                        self.scripts
-                            .call(&mut self.state, target, Hook::Contact, &args);
-                    }
+                        ],
+                    });
                 }
             }
         }
@@ -481,140 +466,20 @@ impl Simulation {
                 targets.push(b.body);
             }
             for target in targets {
-                if self.state.is_alive(target) && self.state.world.is_active(target) {
-                    self.scripts.call(
-                        &mut self.state,
-                        target,
-                        Hook::JointBreak,
-                        &[Value::Entity(b.other.0)],
-                    );
-                }
+                calls.push(flow::Call {
+                    id: target,
+                    hook: Hook::JointBreak,
+                    args: vec![Value::Entity(b.other.0)],
+                });
             }
         }
-        self.state.input.end_fixed_step();
-        self.state.input.set_fixed_context(false);
+        calls
     }
 
-    /// Creates instances for new scripts, runs `on_start`, destroys pending
-    /// entities (running `on_destroy`) and drops instances whose script was
-    /// removed.
+    /// Runs a lifecycle pass now (see [`flow`]), outside the frame and
+    /// without pausing.
     fn process_lifecycle(&mut self) {
-        for _ in 0..MAX_LIFECYCLE_PASSES {
-            let mut changed = false;
-
-            // Script components added, removed or swapped.
-            let scripted: Vec<(EntityId, Script)> = {
-                let mut v: Vec<(EntityId, Script)> = self
-                    .state
-                    .world
-                    .ecs()
-                    .query::<(&Uid, &Script)>()
-                    .iter()
-                    .filter(|(_, s)| !s.disabled && !s.path.is_empty())
-                    .map(|(u, s)| (u.0, s.clone()))
-                    .collect();
-                v.sort_by_key(|(id, _)| *id);
-                v
-            };
-            let wanted: BTreeSet<EntityId> = scripted.iter().map(|(id, _)| *id).collect();
-            let stale: Vec<EntityId> = self
-                .state
-                .instances
-                .keys()
-                .filter(|id| !wanted.contains(id))
-                .copied()
-                .collect();
-            for id in stale {
-                self.scripts.call(&mut self.state, id, Hook::Destroy, &[]);
-                self.state.instances.remove(&id);
-                self.scripts.forget(id);
-            }
-            for (id, script) in &scripted {
-                let swap = self
-                    .state
-                    .instances
-                    .get(id)
-                    .is_some_and(|slot| slot.path != script.path);
-                if swap {
-                    self.scripts.call(&mut self.state, *id, Hook::Destroy, &[]);
-                    self.state.instances.remove(id);
-                }
-                if !self.state.instances.contains_key(id)
-                    && !self.state.pending_destroy.contains(id)
-                    && self.state.world.is_active(*id)
-                {
-                    self.scripts.instantiate(&mut self.state, *id, script);
-                    changed = true;
-                }
-            }
-
-            // on_start for instances that have not started.
-            let to_start: Vec<EntityId> = self
-                .state
-                .instances
-                .iter()
-                .filter(|(id, s)| !s.started && self.state.world.is_active(**id))
-                .map(|(id, _)| *id)
-                .collect();
-            for id in to_start {
-                if let Some(slot) = self.state.instances.get_mut(&id) {
-                    slot.started = true;
-                }
-                self.scripts.call(&mut self.state, id, Hook::Start, &[]);
-                changed = true;
-            }
-
-            // play_on_start audio for new entities.
-            let audio: Vec<(EntityId, AudioSource)> = self
-                .state
-                .world
-                .ecs()
-                .query::<(&Uid, &AudioSource)>()
-                .iter()
-                .filter(|(u, a)| a.play_on_start && !self.audio_started.contains(&u.0))
-                .map(|(u, a)| (u.0, a.clone()))
-                .filter(|(id, _)| self.state.world.is_active(*id))
-                .collect();
-            for (id, source) in audio {
-                self.audio_started.insert(id);
-                self.play_source(id, &source);
-            }
-
-            // Destruction.
-            if !self.state.pending_destroy.is_empty() {
-                changed = true;
-                let roots: Vec<EntityId> = std::mem::take(&mut self.state.pending_destroy)
-                    .into_iter()
-                    .collect();
-                let mut doomed: Vec<EntityId> = Vec::new();
-                for r in roots {
-                    if self.state.world.contains(r) {
-                        doomed.push(r);
-                        doomed.extend(self.state.world.descendants(r));
-                    }
-                }
-                doomed.sort_unstable();
-                doomed.dedup();
-                for &id in &doomed {
-                    self.scripts.call(&mut self.state, id, Hook::Destroy, &[]);
-                }
-                for &id in &doomed {
-                    self.state.instances.remove(&id);
-                    self.scripts.forget(id);
-                    bindings_audio::release_entity_voices(&mut self.state, id);
-                    self.audio_started.remove(&id);
-                    let _ = self.state.world.despawn_one(id);
-                }
-            }
-
-            if !changed {
-                return;
-            }
-        }
-        self.state.log.warn(
-            "engine",
-            "lifecycle did not settle (scripts keep spawning entities in on_start)",
-        );
+        self.run_nested(vec![Step::Lifecycle(Lifecycle::new())]);
     }
 
     fn play_source(&mut self, id: EntityId, source: &AudioSource) {
@@ -707,7 +572,19 @@ impl Simulation {
     pub fn load_scene(&mut self, scene: &SceneFile) -> Result<(), String> {
         match build_scene(scene, "", &mut self.state.prefabs) {
             Ok(prepared) => {
-                self.apply_scene(prepared);
+                if self.steps.is_empty() {
+                    self.apply_scene(prepared);
+                    self.run();
+                } else {
+                    // Paused in the debugger: load without disturbing the
+                    // paused frame.
+                    let allow = self.scripts.set_allow_pause(false);
+                    let saved = std::mem::take(&mut self.steps);
+                    self.apply_scene(prepared);
+                    let _ = self.run_steps();
+                    self.steps = saved;
+                    self.scripts.set_allow_pause(allow);
+                }
                 Ok(())
             }
             Err(e) => {
@@ -878,8 +755,9 @@ impl Simulation {
         for w in warnings {
             self.state.log.warn("engine", w);
         }
-        self.started = false;
-        self.start();
+        // The new scene starts as part of whatever drains the step queue
+        // (the frame, or `load_scene`).
+        self.queue_start();
     }
 
     /// Destroys an entity and its descendants immediately: `on_destroy`
@@ -899,7 +777,20 @@ impl Simulation {
 
     /// Recompiles a script from new source text and migrates its running
     /// instances (live hot reload; scene state is preserved).
+    ///
+    /// While a script is paused in the debugger the change is checked (and
+    /// its errors returned) but applied only when the frame completes, so
+    /// the paused call finishes with the code it started with; `Ok(0)` is
+    /// returned then.
     pub fn hot_reload(&mut self, path: &str, source: &str) -> Result<usize, Vec<ScriptDiagnostic>> {
+        if self.scripts.is_paused() {
+            self.scripts
+                .compile_in(self.state.assets.as_ref(), path, source)?;
+            self.pending_reloads.retain(|(p, _)| p != path);
+            self.pending_reloads
+                .push((path.to_string(), source.to_string()));
+            return Ok(0);
+        }
         self.scripts.hot_reload(&mut self.state, path, source)
     }
 
@@ -961,6 +852,10 @@ impl Simulation {
     /// changed. Returns the reloaded paths.
     pub fn reload_changed_scripts(&mut self) -> Vec<String> {
         let mut reloaded = Vec::new();
+        if self.scripts.is_paused() {
+            // Picked up by the first poll after the debugger continues.
+            return reloaded;
+        }
         let assets = Arc::clone(&self.state.assets);
         for (path, text) in self.scripts.changed_scripts(assets.as_ref()) {
             if self

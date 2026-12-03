@@ -357,7 +357,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "play.state",
         params: "",
-        doc: "{playing, paused, frame, elapsed, entities}.",
+        doc: "{playing, paused, frame, elapsed, entities, debug_paused} (debug_paused: a script is stopped in the debugger, see debug.state).",
     },
     MethodDoc {
         name: "model.import",
@@ -1873,12 +1873,14 @@ pub fn dispatch(
                 "total_triangles": geo.triangles.len(),
             }))
         }
-        _ => super::gameplay::dispatch(core, method, p).unwrap_or_else(|| {
-            Err(RpcError::new(
-                codes::METHOD_NOT_FOUND,
-                format!("unknown method `{method}` (see rpc.methods)"),
-            ))
-        }),
+        _ => super::gameplay::dispatch(core, method, p)
+            .or_else(|| super::debug::dispatch(core, method, p))
+            .unwrap_or_else(|| {
+                Err(RpcError::new(
+                    codes::METHOD_NOT_FOUND,
+                    format!("unknown method `{method}` (see rpc.methods)"),
+                ))
+            }),
     }
 }
 
@@ -1915,7 +1917,10 @@ fn ui_view(core: &EditorCore, params: &Value) -> Result<(glam::Vec2, f32), RpcEr
 /// Every method of every table ([`METHODS`] and the subsystem tables such
 /// as [`super::gameplay::METHODS`]), in documentation order.
 pub fn all_methods() -> impl Iterator<Item = &'static MethodDoc> {
-    METHODS.iter().chain(super::gameplay::METHODS)
+    METHODS
+        .iter()
+        .chain(super::gameplay::METHODS)
+        .chain(super::debug::METHODS)
 }
 
 fn play_state(core: &EditorCore) -> Value {
@@ -1927,6 +1932,7 @@ fn play_state(core: &EditorCore) -> Value {
             "elapsed": play.sim.state.time.elapsed,
             "entities": play.sim.state.world.len(),
             "quit_requested": play.sim.state.quit_requested,
+            "debug_paused": play.sim.is_debug_paused(),
         }),
         None => json!({"playing": false}),
     }

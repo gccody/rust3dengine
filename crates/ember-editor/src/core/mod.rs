@@ -18,8 +18,11 @@ use crate::camera::EditorCamera;
 use crate::history::{Change, FileChange, History, Snapshot};
 use crate::selection::Selection;
 
+pub mod debugger;
 mod gameplay;
 mod prefabs;
+
+pub use debugger::{DebugAction, DebugSettings, DebugState, WatchResult, shift_breakpoints};
 
 pub use gameplay::{MAX_TYPED_TEXT, PlaySaveMode, PlaySaves};
 
@@ -120,6 +123,10 @@ pub struct EditorCore {
     prefab_mode: Option<prefabs::PrefabMode>,
     /// The open scene file's leading comments (kept when saving).
     scene_header: String,
+    /// Script debugger settings saved with the project (breakpoints...).
+    debug: DebugSettings,
+    /// Number of debugger pauses so far (see [`EditorCore::debug_pause_count`]).
+    debug_pauses: u64,
 }
 
 impl std::fmt::Debug for EditorCore {
@@ -181,7 +188,10 @@ impl EditorCore {
             prefabs: PrefabCache::new(shared),
             prefab_mode: None,
             scene_header: String::new(),
+            debug: DebugSettings::default(),
+            debug_pauses: 0,
         };
+        core.load_debug_settings();
         let startup = core.manifest.startup_scene.clone();
         if core.assets.exists(&startup) {
             core.open_scene(&startup)?;
@@ -1093,9 +1103,12 @@ impl EditorCore {
         self.log.info("editor", "play mode started");
         sim.configure_audio(&self.manifest.audio);
         sim.set_save_backend(self.play_save_backend()?);
+        self.configure_debugger(&mut sim);
         sim.start();
         self.play_log_seq = 0;
         self.play = Some(PlayState { sim, paused: false });
+        // `on_start` may already have stopped at a breakpoint.
+        self.note_debug_pause(false);
         self.pump_play_log();
         Ok(())
     }
@@ -1218,16 +1231,19 @@ impl EditorCore {
         Ok(())
     }
 
-    /// Advances play mode by real time (no-op when paused or not playing).
+    /// Advances play mode by real time (no-op when paused, stopped in the
+    /// debugger or not playing).
     pub fn tick(&mut self, real_dt: f64) {
+        let was = self.is_debug_paused();
         if let Some(play) = &mut self.play {
-            if play.paused {
+            if play.paused || play.sim.is_debug_paused() {
                 // Unpausable audio (the `ui` bus) keeps playing.
                 play.sim.idle_audio(real_dt);
             } else {
                 play.sim.frame(real_dt);
             }
         }
+        self.note_debug_pause(was);
         self.pump_play_log();
     }
 
@@ -1240,7 +1256,13 @@ impl EditorCore {
         if !(dt.is_finite() && dt > 0.0 && dt <= 1.0) {
             return Err(invalid("dt must be in (0, 1]"));
         }
+        if play.sim.is_debug_paused() {
+            return Err(EditorError::State(
+                "a script is paused in the debugger (use debug.continue or a step)".into(),
+            ));
+        }
         play.sim.step_frames(frames, dt);
+        self.note_debug_pause(false);
         self.pump_play_log();
         Ok(())
     }

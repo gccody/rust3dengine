@@ -23,8 +23,6 @@ file.
 
 ## Editor (from round-3 user tests)
 
-* **Debugger:** breakpoints, stepping, locals/watch, a clickable and copyable
-  call stack (Priya).
 * **Script editor:** find & replace, find in files, type-aware completion
   (members of the value's type, e.g. `len` on arrays) (Priya, Maya).
 * **Level design:** vertex/surface snapping while dragging, a typed snap

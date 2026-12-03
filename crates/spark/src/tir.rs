@@ -294,6 +294,9 @@ pub(crate) struct TFunction {
     /// A `mut fn` method: register 0 (`this`) survives the return so the
     /// caller can write it back.
     pub(crate) keep_receiver: bool,
+    /// Name and (if known) type of every local, indexed by [`LocalId`]
+    /// (parameters first). Debug information only.
+    pub(crate) locals: Vec<(String, Option<Type>)>,
 }
 
 /// How a global gets its initial value.

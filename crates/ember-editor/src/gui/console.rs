@@ -54,6 +54,29 @@ pub fn find_location(text: &str) -> Option<SourceLocation> {
     None
 }
 
+/// Every script location in a message, one per line at most, in order and
+/// without repeats (a runtime error and its stack trace).
+pub fn find_locations(text: &str) -> Vec<SourceLocation> {
+    let mut out: Vec<SourceLocation> = Vec::new();
+    for line in text.lines() {
+        if let Some(l) = find_location(line)
+            && !out.contains(&l)
+        {
+            out.push(l);
+        }
+    }
+    out
+}
+
+/// Short `file.spk:line` text for a location link.
+fn link_text(l: &SourceLocation) -> String {
+    format!(
+        "{}:{}",
+        l.path.rsplit('/').next().unwrap_or(&l.path),
+        l.line
+    )
+}
+
 fn level_color(level: LogLevel, ui: &Ui) -> Color32 {
     match level {
         LogLevel::Info => ui.visuals().text_color(),
@@ -194,6 +217,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             let first_line = message.lines().next().unwrap_or("");
             let multi = message.lines().nth(1).is_some();
             let loc = find_location(message).or_else(|| find_location(source));
+            let all_locs = if multi {
+                find_locations(message)
+            } else {
+                Vec::new()
+            };
             u.horizontal(|u| {
                 u.set_min_height(row_h);
                 u.label(RichText::new(level_icon(*level)).color(color));
@@ -205,6 +233,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                         .color(PALETTE.text_faint)
                         .monospace(),
                 );
+                if let Some(l) = &loc
+                    && u.link(RichText::new(link_text(l)).monospace())
+                        .on_hover_text(format!("Open {}:{}:{}", l.path, l.line, l.col))
+                        .clicked()
+                {
+                    open = Some(l.clone());
+                }
                 let text = RichText::new(first_line).color(color).monospace();
                 let resp = u.add(
                     egui::Label::new(text)
@@ -235,6 +270,15 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     {
                         open = Some(l.clone());
                         m.close();
+                    }
+                    // The rest of a stack trace.
+                    for l in all_locs.iter().filter(|l| Some(*l) != loc.as_ref()) {
+                        if m.button(format!("{}  Open {}:{}", icons::FILE_CODE, l.path, l.line))
+                            .clicked()
+                        {
+                            open = Some(l.clone());
+                            m.close();
+                        }
                     }
                 });
             });
@@ -272,5 +316,23 @@ mod tests {
             find_location("(`scripts/b c.spk:7:2`)").map(|l| l.line),
             Some(7)
         );
+    }
+
+    #[test]
+    fn finds_every_location_of_a_stack_trace() {
+        let msg = "entity 3: runtime error: index 2 out of range at scripts/u.spk:4:9\n    at util.get (scripts/u.spk:4:9)\n    at on_update (scripts/p.spk:12:5)";
+        let locs = find_locations(msg);
+        assert_eq!(
+            locs.iter()
+                .map(|l| (l.path.as_str(), l.line))
+                .collect::<Vec<_>>(),
+            [("scripts/u.spk", 4), ("scripts/p.spk", 12)]
+        );
+        assert_eq!(link_text(&locs[1]), "p.spk:12");
+        // The debugger's pause message links to the paused line.
+        let l =
+            find_location("paused (breakpoint) at scripts/p.spk:9:5 in entity 1 (Player)").unwrap();
+        assert_eq!((l.path.as_str(), l.line, l.col), ("scripts/p.spk", 9, 5));
+        assert!(find_locations("nothing").is_empty());
     }
 }

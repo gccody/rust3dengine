@@ -1,0 +1,243 @@
+//! JSON-RPC methods of the script debugger (`debug.*`): breakpoints,
+//! pause-on-error, continue/step/pause, the paused call stack, locals and
+//! watch expressions. Kept in its own table like [`super::gameplay`];
+//! `rpc.methods` and `docs/rpc.md` list it with the others.
+
+use serde_json::{Value, json};
+
+use super::methods::MethodDoc;
+use super::server::RpcError;
+use crate::core::{DebugAction, EditorCore, EditorError};
+
+/// The debugger methods, in documentation order.
+pub const METHODS: &[MethodDoc] = &[
+    MethodDoc {
+        name: "debug.state",
+        params: "",
+        doc: "Debugger state: {playing, paused, pause: {entity, entity_name, script, reason (breakpoint|step|pause|error), error, frames: [{function, path, line, col}]}|null, breakpoints: {path: [line]}, pause_on_error, watches}.",
+    },
+    MethodDoc {
+        name: "debug.set_breakpoints",
+        params: "path: string, lines: [int]",
+        doc: "Replace the breakpoints of a script (empty list clears). Saved per project (.ember/debug.json) and applied to the running game. Returns {path, lines}.",
+    },
+    MethodDoc {
+        name: "debug.toggle_breakpoint",
+        params: "path: string, line: int",
+        doc: "Add or remove one breakpoint. Returns {path, line, set}.",
+    },
+    MethodDoc {
+        name: "debug.clear_breakpoints",
+        params: "path?: string",
+        doc: "Remove the breakpoints of one script, or all.",
+    },
+    MethodDoc {
+        name: "debug.pause_on_error",
+        params: "enabled: bool",
+        doc: "Pause the game at a script's runtime error (inspect the stack and locals; continuing reports the error). Saved per project.",
+    },
+    MethodDoc {
+        name: "debug.continue",
+        params: "",
+        doc: "Resume the paused script; the frame finishes unless it hits another breakpoint. Returns debug.state.",
+    },
+    MethodDoc {
+        name: "debug.step_over",
+        params: "",
+        doc: "Run to the next line of the paused function (calls run through). Returns debug.state.",
+    },
+    MethodDoc {
+        name: "debug.step_into",
+        params: "",
+        doc: "Run to the next line executed, entering called functions. Returns debug.state.",
+    },
+    MethodDoc {
+        name: "debug.step_out",
+        params: "",
+        doc: "Run until the paused function returns, stopping at the next line of its caller. Returns debug.state.",
+    },
+    MethodDoc {
+        name: "debug.pause",
+        params: "",
+        doc: "Pause at the next script line the running game executes (resumes a play-paused game so it can get there).",
+    },
+    MethodDoc {
+        name: "debug.stack",
+        params: "",
+        doc: "The paused call stack: {frames: [{function, path, line, col}], text} (innermost first; text is copyable).",
+    },
+    MethodDoc {
+        name: "debug.locals",
+        params: "frame?: int (0)",
+        doc: "Variables of a frame of the paused script: {frame, locals: [var], globals: [var]} where var = {name, ty, value, children?}; globals start with `self`.",
+    },
+    MethodDoc {
+        name: "debug.evaluate",
+        params: "expr: string, frame?: int (0)",
+        doc: "Evaluate a watch expression (a variable with .field/.x/.len/[index] accessors; no calls) in a paused frame. Returns a var tree.",
+    },
+    MethodDoc {
+        name: "debug.set_watches",
+        params: "watches: [string]",
+        doc: "Replace the watch list (saved per project, at most 64). Returns debug.watches.",
+    },
+    MethodDoc {
+        name: "debug.watches",
+        params: "frame?: int (0)",
+        doc: "The watch list evaluated in a frame: {watches: [{expr, value, error}]}.",
+    },
+];
+
+fn param<'a>(params: &'a Value, name: &str) -> Option<&'a Value> {
+    params.get(name).filter(|v| !v.is_null())
+}
+
+fn from_editor(e: EditorError) -> RpcError {
+    match e {
+        EditorError::Invalid(m) => RpcError::invalid_params(m),
+        other => RpcError::app(other.to_string()),
+    }
+}
+
+fn req_str<'a>(p: &'a Value, name: &str) -> Result<&'a str, RpcError> {
+    param(p, name)
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::invalid_params(format!("missing string parameter `{name}`")))
+}
+
+fn line_value(v: &Value) -> Option<u32> {
+    v.as_u64().and_then(|l| u32::try_from(l).ok())
+}
+
+fn frame(p: &Value) -> Result<usize, RpcError> {
+    match param(p, "frame") {
+        None => Ok(0),
+        Some(v) => v
+            .as_u64()
+            .and_then(|f| usize::try_from(f).ok())
+            .filter(|f| *f < 1 << 16)
+            .ok_or_else(|| RpcError::invalid_params("`frame` must be a frame index >= 0")),
+    }
+}
+
+fn to_json<T: serde::Serialize>(v: &T) -> Result<Value, RpcError> {
+    serde_json::to_value(v).map_err(|e| RpcError::app(e.to_string()))
+}
+
+fn state(core: &EditorCore) -> Result<Value, RpcError> {
+    to_json(&core.debug_state())
+}
+
+fn resume(core: &mut EditorCore, action: DebugAction) -> Result<Value, RpcError> {
+    core.debug_resume(action).map_err(from_editor)?;
+    state(core)
+}
+
+/// Executes one debugger method, or returns `None` if `method` is not one
+/// of [`METHODS`].
+pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result<Value, RpcError>> {
+    let result = match method {
+        "debug.state" => state(core),
+        "debug.set_breakpoints" => (|| {
+            let path = req_str(p, "path")?;
+            let lines = param(p, "lines")
+                .and_then(Value::as_array)
+                .ok_or_else(|| RpcError::invalid_params("missing array parameter `lines`"))?;
+            if lines.len() > crate::core::debugger::MAX_BREAKPOINTS_PER_FILE {
+                return Err(RpcError::invalid_params("too many breakpoint lines"));
+            }
+            let lines: Vec<u32> = lines
+                .iter()
+                .map(|v| {
+                    line_value(v).ok_or_else(|| {
+                        RpcError::invalid_params("`lines` must contain line numbers >= 1")
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+            let set = core.set_breakpoints(path, &lines).map_err(from_editor)?;
+            let path = ember_runtime::core::assets::normalize_path(path)
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            Ok(json!({"path": path, "lines": set}))
+        })(),
+        "debug.toggle_breakpoint" => (|| {
+            let path = req_str(p, "path")?;
+            let line = param(p, "line")
+                .and_then(line_value)
+                .ok_or_else(|| RpcError::invalid_params("`line` must be a line number >= 1"))?;
+            let set = core.toggle_breakpoint(path, line).map_err(from_editor)?;
+            let path = ember_runtime::core::assets::normalize_path(path)
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            Ok(json!({"path": path, "line": line, "set": set}))
+        })(),
+        "debug.clear_breakpoints" => (|| {
+            let path = match param(p, "path") {
+                None => None,
+                Some(v) => Some(
+                    v.as_str()
+                        .ok_or_else(|| RpcError::invalid_params("`path` must be a string"))?,
+                ),
+            };
+            core.clear_breakpoints(path).map_err(from_editor)?;
+            Ok(json!({"cleared": true}))
+        })(),
+        "debug.pause_on_error" => (|| {
+            let on = param(p, "enabled")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| RpcError::invalid_params("missing bool parameter `enabled`"))?;
+            core.set_pause_on_error(on).map_err(from_editor)?;
+            Ok(json!({"pause_on_error": on}))
+        })(),
+        "debug.continue" => resume(core, DebugAction::Continue),
+        "debug.step_over" => resume(core, DebugAction::StepOver),
+        "debug.step_into" => resume(core, DebugAction::StepInto),
+        "debug.step_out" => resume(core, DebugAction::StepOut),
+        "debug.pause" => core
+            .debug_request_pause()
+            .map(|()| json!({"requested": true}))
+            .map_err(from_editor),
+        "debug.stack" => (|| {
+            let pause = core
+                .debug_state()
+                .pause
+                .ok_or_else(|| RpcError::app("no script is paused in the debugger"))?;
+            Ok(json!({"frames": to_json(&pause.frames)?, "text": pause.stack_text()}))
+        })(),
+        "debug.locals" => (|| {
+            let scopes = core.debug_scopes(frame(p)?).map_err(from_editor)?;
+            to_json(&scopes)
+        })(),
+        "debug.evaluate" => (|| {
+            let expr = req_str(p, "expr")?;
+            let v = core.debug_evaluate(frame(p)?, expr).map_err(from_editor)?;
+            to_json(&v)
+        })(),
+        "debug.set_watches" => (|| {
+            let list = param(p, "watches")
+                .and_then(Value::as_array)
+                .ok_or_else(|| RpcError::invalid_params("missing array parameter `watches`"))?;
+            if list.len() > crate::core::debugger::MAX_WATCHES {
+                return Err(RpcError::invalid_params("too many watch expressions"));
+            }
+            let watches: Vec<String> = list
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| RpcError::invalid_params("`watches` must be strings"))
+                })
+                .collect::<Result<_, _>>()?;
+            core.set_watches(watches).map_err(from_editor)?;
+            Ok(json!({"watches": to_json(&core.evaluate_watches(0))?}))
+        })(),
+        "debug.watches" => (|| {
+            let f = frame(p)?;
+            Ok(json!({"watches": to_json(&core.evaluate_watches(f))?}))
+        })(),
+        _ => return None,
+    };
+    Some(result)
+}
+
+#[cfg(test)]
+#[path = "debug_tests.rs"]
+mod tests;

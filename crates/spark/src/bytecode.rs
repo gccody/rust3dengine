@@ -615,6 +615,23 @@ pub(crate) struct Function {
     pub(crate) keep_receiver: bool,
     /// Jump tables of `Switch` instructions (absolute pcs, indexed by tag).
     pub(crate) jump_tables: Vec<Box<[u32]>>,
+    /// Debug information: where each named local lives and when it is in
+    /// scope (parameters and `this` included), for the debugger.
+    pub(crate) locals: Vec<LocalDebug>,
+}
+
+/// Debug record of a named local variable of a [`Function`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LocalDebug {
+    pub(crate) name: Rc<str>,
+    /// Declared or inferred type (`None` if the checker could not tell).
+    pub(crate) ty: Option<Type>,
+    /// Frame-relative register holding the value.
+    pub(crate) reg: Reg,
+    /// First pc at which the local holds its value.
+    pub(crate) start: u32,
+    /// First pc after its scope ended.
+    pub(crate) end: u32,
 }
 
 /// Where an exported value lives: a global, and for fields of exported
