@@ -1686,8 +1686,10 @@ pub fn overlay_lines(
             );
         }
         let scale = g.to_transform().scale;
-        for (min, max, color) in super::render_tools::volume_boxes(world, id, scale) {
-            box_lines(&mut lines, m, min, max, color);
+        for b in super::render_tools::volume_boxes(world, id, scale) {
+            for (p, q) in super::render_tools::box_segments(m, b.min, b.max, b.dashed) {
+                lines.push(line(p, q, b.color));
+            }
         }
     }
     lines

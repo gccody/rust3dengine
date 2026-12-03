@@ -174,7 +174,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "scene.set_settings",
         params: "patch: object",
-        doc: "Merge a partial SceneSettings object (gravity, environment...).",
+        doc: "Merge a partial SceneSettings object (gravity, environment...); unsupported values (MSAA 3, 5 cascades, non-finite numbers) are refused.",
     },
     MethodDoc {
         name: "physics.layers",
@@ -1049,6 +1049,9 @@ pub fn dispatch(
             let mut settings: SceneSettings = serde_json::from_value(value)
                 .map_err(|e| RpcError::invalid_params(e.to_string()))?;
             settings.environment.migrate_legacy_exposure();
+            settings
+                .validate()
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
             if let Some(play) = &mut core.play {
                 play.sim.state.physics.set_gravity(settings.gravity);
             }

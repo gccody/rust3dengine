@@ -22,6 +22,7 @@ pub mod external_editor;
 pub mod field_hints;
 pub mod find;
 pub mod focus;
+pub mod grading_ui;
 #[cfg(test)]
 mod harness;
 pub mod hierarchy;
@@ -30,6 +31,7 @@ pub mod import_dialog;
 #[cfg(test)]
 mod input_tests;
 pub mod inspector;
+pub mod inspector_lights;
 pub mod inspector_render;
 pub mod inspector_vfx;
 pub mod keymap;
@@ -50,6 +52,7 @@ pub mod prop_rows;
 pub mod recent_projects;
 pub mod reflect;
 pub mod render_tools;
+pub mod scene_settings;
 pub mod script_diagnostics;
 pub mod script_editor;
 pub mod search_panel;
@@ -63,7 +66,6 @@ pub mod ui_tools;
 pub mod view_tools;
 pub mod viewport;
 pub mod widgets;
-pub mod world_panel;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

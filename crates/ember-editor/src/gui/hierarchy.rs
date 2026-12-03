@@ -57,6 +57,8 @@ pub fn entity_icon(world: &World, id: EntityId) -> &'static str {
         icons::SUN
     } else if world.has::<PointLight>(id) {
         icons::LIGHTBULB
+    } else if let Some((icon, _)) = lookdev_icon(world, id) {
+        icon
     } else if world.has::<ParticleEmitter>(id) {
         icons::FIRE
     } else if let Some(m) = world.get::<MeshRenderer>(id) {
@@ -85,11 +87,20 @@ pub fn entity_icon(world: &World, id: EntityId) -> &'static str {
     }
 }
 
+/// Icons of the look-development entities (spot lights, reflection probes,
+/// post-process volumes).
+fn lookdev_icon(world: &World, id: EntityId) -> Option<(&'static str, Color32)> {
+    super::inspector_lights::entity_icon(world, id)
+        .or_else(|| super::inspector_render::entity_icon(world, id))
+}
+
 fn icon_color(world: &World, id: EntityId) -> Color32 {
     if world.has::<Camera>(id) {
         Color32::from_rgb(0x8f, 0xb8, 0xf0)
     } else if world.has::<DirectionalLight>(id) || world.has::<PointLight>(id) {
         Color32::from_rgb(0xf0, 0xcf, 0x6a)
+    } else if let Some((_, color)) = lookdev_icon(world, id) {
+        color
     } else if world.has::<ParticleEmitter>(id) {
         Color32::from_rgb(0xf0, 0x9a, 0x5a)
     } else if world.has::<MeshRenderer>(id) {

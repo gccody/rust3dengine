@@ -1,0 +1,222 @@
+//! The contract between the Scene Settings panel and its sections.
+//!
+//! A section is a plain value ([`Section`]): a title, an icon, search
+//! keywords, the settings it owns and a function that draws its rows. The
+//! panel lays the sections out in the order of
+//! [`super::sections::SECTIONS`] and gives each the same frame: a
+//! collapsible card with an optional enable checkbox in its header, a
+//! "modified" marker, and a menu to reset, copy or paste the section. None
+//! of that is the section's business, so a new renderer feature adds its
+//! settings with one file and one line in the list, without touching the
+//! layout code.
+//!
+//! The settings a section owns are named by their JSON path in
+//! [`SceneSettings`] (`"environment.fog"`, `"gravity"`). The panel uses them
+//! to reset, copy and paste the section, to show whether it differs from the
+//! defaults, and to know which settings no section draws (those are edited
+//! generically under "Other settings", so a setting added to the engine is
+//! never invisible).
+
+use egui::Ui;
+use ember_runtime::core::World;
+use ember_runtime::core::scene::SceneSettings;
+use serde_json::Value as Json;
+
+use super::super::commands::Command;
+use super::super::reflect::FieldCtx;
+use super::sun::SunEdit;
+
+/// One section of the Scene Settings panel.
+#[derive(Clone, Copy, Debug)]
+pub struct Section {
+    /// Stable identifier (collapse state, RPC/test lookup).
+    pub id: &'static str,
+    /// Card title.
+    pub title: &'static str,
+    /// Card icon (a [`super::super::icons`] glyph).
+    pub icon: &'static str,
+    /// Extra words the panel's search matches (row labels, synonyms).
+    pub keywords: &'static str,
+    /// JSON paths in [`SceneSettings`] this section draws (dotted, e.g.
+    /// `"environment.fog"`).
+    pub owns: &'static [&'static str],
+    /// The setting the header checkbox switches, if the section can be
+    /// turned off as a whole (its rows are then shown disabled, not
+    /// hidden, so nothing moves under the cursor).
+    pub enabled: Option<fn(&mut SceneSettings) -> &mut bool>,
+    /// Whether the card starts open.
+    pub default_open: bool,
+    /// Draws the rows; returns true when a value changed.
+    pub body: fn(&mut Ui, &mut SectionCtx<'_, '_>) -> bool,
+}
+
+/// An operation a section asks the panel to run after drawing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PanelAction {
+    /// Run an editor command (shared with the menus and the palette), e.g.
+    /// a bake button.
+    Command(Command),
+    /// Create a directional light as the scene's sun.
+    CreateSun,
+    /// Select an entity (and show it in the inspector).
+    Select(ember_runtime::core::EntityId),
+}
+
+/// What a section's rows may read and change.
+pub struct SectionCtx<'a, 'f> {
+    /// The settings being edited (written back by the panel).
+    pub settings: &'a mut SceneSettings,
+    /// Defaults to compare against (reset arrows).
+    pub defaults: &'a SceneSettings,
+    /// Asset pickers and drag-and-drop state.
+    pub fields: &'a mut FieldCtx<'f>,
+    /// The scene being edited (read only; e.g. the sun's entity).
+    pub world: &'a World,
+    /// The scene's sun, when it has one, editable in place (see
+    /// [`super::sun`]).
+    pub sun: Option<&'a mut SunEdit>,
+    /// Operations to run after the panel is drawn (bake buttons, "Create
+    /// sun"); they need the editor mutably, which rows do not have.
+    pub actions: &'a mut Vec<PanelAction>,
+    /// The game is running: edits affect it only and are discarded on Stop.
+    pub playing: bool,
+    /// Whether the section's header checkbox is on (rows are disabled when
+    /// off).
+    pub section_enabled: bool,
+}
+
+impl std::fmt::Debug for SectionCtx<'_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SectionCtx")
+            .field("playing", &self.playing)
+            .field("sun", &self.sun.is_some())
+            .finish()
+    }
+}
+
+/// The value at a dotted JSON path.
+pub fn get_path<'v>(root: &'v Json, path: &str) -> Option<&'v Json> {
+    path.split('.').try_fold(root, |v, k| v.get(k))
+}
+
+/// Replaces the value at a dotted JSON path (intermediate objects must
+/// exist). Returns whether it was found.
+pub fn set_path(root: &mut Json, path: &str, value: Json) -> bool {
+    let mut cur = root;
+    let mut keys = path.split('.').peekable();
+    while let Some(k) = keys.next() {
+        let Some(next) = cur.get_mut(k) else {
+            return false;
+        };
+        if keys.peek().is_none() {
+            *next = value;
+            return true;
+        }
+        cur = next;
+    }
+    false
+}
+
+/// The owned values of `section` in `settings`, as a JSON object keyed by
+/// path (what "Copy settings" puts on the clipboard).
+pub fn owned_values(section: &Section, settings: &SceneSettings) -> Json {
+    let root = serde_json::to_value(settings).unwrap_or(Json::Null);
+    let mut out = serde_json::Map::new();
+    for p in section.owns {
+        if let Some(v) = get_path(&root, p) {
+            out.insert((*p).to_string(), v.clone());
+        }
+    }
+    Json::Object(out)
+}
+
+/// Whether any owned value of `section` differs from `defaults`.
+pub fn is_modified(section: &Section, settings: &SceneSettings, defaults: &SceneSettings) -> bool {
+    owned_values(section, settings) != owned_values(section, defaults)
+}
+
+/// Writes `values` (an object keyed by owned path, as from
+/// [`owned_values`]) into `settings`. Paths the section does not own are
+/// ignored; a value of the wrong shape fails the whole paste and leaves
+/// `settings` untouched.
+pub fn apply_values(
+    section: &Section,
+    settings: &mut SceneSettings,
+    values: &Json,
+) -> Result<(), String> {
+    let Json::Object(map) = values else {
+        return Err("expected an object of settings".into());
+    };
+    let mut root = serde_json::to_value(&*settings).map_err(|e| e.to_string())?;
+    let mut applied = 0;
+    for (k, v) in map {
+        if section.owns.contains(&k.as_str()) && set_path(&mut root, k, v.clone()) {
+            applied += 1;
+        }
+    }
+    if applied == 0 {
+        return Err(format!("no {} settings in the pasted text", section.title));
+    }
+    let mut next: SceneSettings =
+        serde_json::from_value(root).map_err(|e| format!("invalid settings: {e}"))?;
+    next.environment.migrate_legacy_exposure();
+    *settings = next;
+    Ok(())
+}
+
+/// Restores the owned values of `section` to their defaults.
+pub fn reset(section: &Section, settings: &mut SceneSettings, defaults: &SceneSettings) {
+    let values = owned_values(section, defaults);
+    // The defaults always have the owned paths, so this cannot fail.
+    let _ = apply_values(section, settings, &values);
+}
+
+/// The clipboard text of a section's settings.
+pub fn clipboard_text(section: &Section, settings: &SceneSettings) -> String {
+    let body = serde_json::json!({
+        "ember_scene_settings": section.id,
+        "values": owned_values(section, settings),
+    });
+    serde_json::to_string_pretty(&body).unwrap_or_default()
+}
+
+/// The values in a clipboard text made by [`clipboard_text`] (or a bare
+/// object of paths).
+pub fn parse_clipboard(text: &str) -> Result<Json, String> {
+    let v: Json = serde_json::from_str(text.trim()).map_err(|_| {
+        "the clipboard does not hold scene settings (copy a section first)".to_string()
+    })?;
+    Ok(match v.get("values") {
+        Some(values) => values.clone(),
+        None => v,
+    })
+}
+
+/// Environment keys no section owns (edited generically under "Other
+/// settings").
+pub fn unowned_environment_keys(sections: &[Section], settings: &SceneSettings) -> Vec<String> {
+    let env = serde_json::to_value(&settings.environment).unwrap_or(Json::Null);
+    let Json::Object(map) = env else {
+        return Vec::new();
+    };
+    map.keys()
+        .filter(|k| {
+            let path = format!("environment.{k}");
+            !sections.iter().any(|s| {
+                s.owns
+                    .iter()
+                    .any(|o| *o == path || path.starts_with(&format!("{o}.")))
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Whether `section` matches a search: every word of `query` appears in its
+/// title or keywords (case-insensitive). An empty query matches everything.
+pub fn matches(section: &Section, query: &str) -> bool {
+    let hay = format!("{} {} {}", section.title, section.keywords, section.id).to_lowercase();
+    query
+        .split_whitespace()
+        .all(|w| hay.contains(&w.to_lowercase()))
+}

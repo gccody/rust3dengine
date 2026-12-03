@@ -264,6 +264,15 @@ pub enum SceneError {
     /// The document is larger than [`MAX_SCENE_BYTES`].
     #[error("the document is {0} bytes; scenes are limited to {MAX_SCENE_BYTES} bytes")]
     TooLarge(usize),
+    /// A scene setting has a value the engine does not support (see
+    /// [`SceneSettings::validate`]).
+    #[error("invalid scene setting `{field}`: {message}")]
+    InvalidSetting {
+        /// Dotted path of the setting (`environment.msaa_samples`).
+        field: &'static str,
+        /// What is wrong and what is allowed.
+        message: String,
+    },
 }
 
 impl From<ron::error::SpannedError> for SceneError {
@@ -294,6 +303,10 @@ pub enum Tonemapping {
     AgX,
     /// Clamp only.
     None,
+    /// The ACES curve applied to each pixel's brightest channel with the
+    /// colour scaled along: saturated highlights (emissive, neon, fire) keep
+    /// their hue instead of turning white.
+    HuePreserving,
 }
 
 /// Bloom post-process settings.
@@ -539,6 +552,12 @@ impl EnvironmentSettings {
     }
 }
 
+/// Whether `n` is an MSAA sample count the renderer supports (1 = off, 2, 4
+/// or 8).
+pub fn is_valid_msaa(n: u32) -> bool {
+    matches!(n, 1 | 2 | 4 | 8)
+}
+
 /// Per-scene settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -547,6 +566,91 @@ pub struct SceneSettings {
     pub gravity: Vec3,
     /// Rendering environment.
     pub environment: EnvironmentSettings,
+}
+
+impl SceneSettings {
+    /// Checks the settings whose values are a fixed set or a range the
+    /// renderer supports (sample counts, cascade counts, shadow map sizes)
+    /// and that numbers are finite. Renderers clamp out-of-range values, so
+    /// scene files are not rejected; editors and the RPC API validate what
+    /// users type, so a value that would silently change (MSAA 3 becoming
+    /// 2) is refused with an explanation instead.
+    pub fn validate(&self) -> Result<(), SceneError> {
+        fn bad(field: &'static str, message: String) -> Result<(), SceneError> {
+            Err(SceneError::InvalidSetting { field, message })
+        }
+        let env = &self.environment;
+        let sh = &env.shadows;
+        if !self.gravity.is_finite() {
+            return bad("gravity", "must be finite".into());
+        }
+        if !is_valid_msaa(env.msaa_samples) {
+            return bad(
+                "environment.msaa_samples",
+                format!("must be 1 (off), 2, 4 or 8, got {}", env.msaa_samples),
+            );
+        }
+        if !(1..=4).contains(&sh.cascades) {
+            return bad(
+                "environment.shadows.cascades",
+                format!("must be 1 to 4, got {}", sh.cascades),
+            );
+        }
+        if !(256..=8192).contains(&sh.resolution) {
+            return bad(
+                "environment.shadows.resolution",
+                format!("must be 256 to 8192 texels, got {}", sh.resolution),
+            );
+        }
+        if sh.max_local_shadows > 32 {
+            return bad(
+                "environment.shadows.max_local_shadows",
+                format!("must be 0 to 32, got {}", sh.max_local_shadows),
+            );
+        }
+        if !(512..=8192).contains(&sh.local_atlas_resolution) {
+            return bad(
+                "environment.shadows.local_atlas_resolution",
+                format!(
+                    "must be 512 to 8192 texels, got {}",
+                    sh.local_atlas_resolution
+                ),
+            );
+        }
+        if !(64..=sh.local_atlas_resolution).contains(&sh.local_tile_resolution) {
+            return bad(
+                "environment.shadows.local_tile_resolution",
+                format!(
+                    "must be 64 texels up to the atlas size ({}), got {}",
+                    sh.local_atlas_resolution, sh.local_tile_resolution
+                ),
+            );
+        }
+        let floats = [
+            ("environment.exposure_ev", env.exposure_ev),
+            ("environment.ibl_intensity", env.ibl_intensity),
+            ("environment.sky_intensity", env.sky_intensity),
+            ("environment.hdri_rotation", env.hdri_rotation),
+            ("environment.bloom.threshold", env.bloom.threshold),
+            ("environment.bloom.intensity", env.bloom.intensity),
+            ("environment.ssao.radius", env.ssao.radius),
+            ("environment.ssao.intensity", env.ssao.intensity),
+            ("environment.shadows.max_distance", sh.max_distance),
+            ("environment.shadows.pcf_radius", sh.pcf_radius),
+            ("environment.fog.density", env.fog.density),
+            ("environment.fog.start", env.fog.start),
+            ("environment.fog.end", env.fog.end),
+        ];
+        for (field, v) in floats {
+            if !v.is_finite() {
+                return bad(field, "must be a finite number".into());
+            }
+        }
+        if !(env.sky_tint.is_finite() && env.clear_color.is_finite() && env.fog.color.is_finite()) {
+            return bad("environment", "colours must be finite".into());
+        }
+        Ok(())
+    }
 }
 
 impl Default for SceneSettings {
@@ -864,6 +968,28 @@ impl Prefab {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_validation_refuses_unsupported_values() {
+        assert!(SceneSettings::default().validate().is_ok());
+        let mut s = SceneSettings::default();
+        s.environment.msaa_samples = 3;
+        let e = s.validate().unwrap_err();
+        assert!(e.to_string().contains("msaa_samples"), "{e}");
+        for n in [1, 2, 4, 8] {
+            s.environment.msaa_samples = n;
+            assert!(s.validate().is_ok());
+        }
+        s.environment.shadows.cascades = 0;
+        assert!(s.validate().is_err());
+        s.environment.shadows.cascades = 4;
+        s.environment.shadows.local_tile_resolution = 8192;
+        s.environment.shadows.local_atlas_resolution = 4096;
+        assert!(s.validate().is_err(), "a tile larger than the atlas");
+        s.environment.shadows.local_tile_resolution = 512;
+        s.gravity.y = f32::NAN;
+        assert!(s.validate().is_err());
+    }
 
     #[test]
     fn legacy_exposure_multiplier_migrates_to_ev() {

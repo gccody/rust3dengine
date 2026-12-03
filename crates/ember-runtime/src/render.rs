@@ -107,6 +107,7 @@ pub fn render_settings(env: &EnvironmentSettings) -> RenderSettings {
             Tonemapping::Aces => Tonemapper::Aces,
             Tonemapping::AgX => Tonemapper::AgX,
             Tonemapping::None => Tonemapper::None,
+            Tonemapping::HuePreserving => Tonemapper::HuePreserving,
         },
         ibl_intensity: env.ibl_intensity,
         show_skybox: env.show_skybox,
