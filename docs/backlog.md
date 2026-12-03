@@ -126,12 +126,13 @@ Remaining after the r4-gameplay fixes:
   several `GpuContext::new_headless()` in parallel may still hit it; a
   process-wide lock around GPU context creation and teardown in
   `ember-renderer` would close it for good.
-* Intermittent hang seen once in `crates/ember-runtime/tests/ui_render.rs`
-  (`custom_fonts_render` spinning on the CPU while `clip_rects_cut_children`
-  waited on a driver mutex) during a full workspace run under heavy load;
-  passes alone and in repeated parallel runs. A process-wide lock around GPU
-  device *creation* alone was tried (NVIDIA RTX 3080) and made
-  `rpc_workflow` segfault in 2 of 5 parallel runs (0 of 8 without it), so it
-  was not kept: creation and teardown would both have to be serialized, and
-  teardown happens wherever the last `GpuContext` clone drops (public fields,
-  no single owner).
+* `ui_render` hung twice in full workspace runs (two tests parked in the
+  driver while creating their own devices in parallel); it and
+  `lod_particles` now share one device per test binary, like the renderer's
+  own tests. A process-wide lock around GPU device *creation* alone was
+  tried (NVIDIA RTX 3080) and made `rpc_workflow` segfault in 2 of 5
+  parallel runs, so it was not kept: creation and teardown would both have
+  to be serialized, and teardown happens wherever the last `GpuContext`
+  clone drops (public fields, no single owner). Test binaries that still
+  create a device per test (`animation`, `scenes`: one GPU test each) are
+  safe as long as they keep a single GPU test.

@@ -3,7 +3,7 @@
 //! cull distance), particle emitters simulate through the game loop (honouring time scale and
 //! inactive entities) and draw as billboards. GPU tests skip without an adapter.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use ember_runtime::audio::Audio;
 use ember_runtime::core::assets::AssetSource;
@@ -21,14 +21,19 @@ use ember_runtime::{Simulation, particles};
 
 const ROCK: &str = "models/lod_rock.glb";
 
+/// One GPU device for the whole test binary: creating and destroying several Vulkan
+/// devices at once in one process can deadlock inside the NVIDIA driver (see
+/// `docs/backlog.md`), and the tests run in parallel.
 fn gpu() -> Option<GpuContext> {
-    match GpuContext::new_headless() {
+    static CTX: OnceLock<Option<GpuContext>> = OnceLock::new();
+    CTX.get_or_init(|| match GpuContext::new_headless() {
         Ok(c) => Some(c),
         Err(e) => {
             eprintln!("skipping GPU test: {e}");
             None
         }
-    }
+    })
+    .clone()
 }
 
 fn assets() -> Arc<dyn AssetSource> {

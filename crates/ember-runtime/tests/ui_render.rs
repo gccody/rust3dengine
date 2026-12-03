@@ -2,7 +2,7 @@
 //! cover the right fraction, clip rects cut children, custom fonts are used, and colors and
 //! alpha blending are correct in an sRGB target. Skipped without a GPU adapter.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use ember_runtime::core::assets::{AssetSource, FsAssetSource};
 use ember_runtime::core::glam::{Vec2, Vec3, Vec4};
@@ -18,14 +18,23 @@ struct Gpu {
     renderer: SceneRenderer,
 }
 
-fn gpu() -> Option<Gpu> {
-    let ctx = match GpuContext::new_headless() {
-        Ok(ctx) => ctx,
+/// One GPU device for the whole test binary: creating and destroying several Vulkan
+/// devices at once in one process can deadlock inside the NVIDIA driver (see
+/// `docs/backlog.md`), and the tests run in parallel.
+fn shared_context() -> Option<GpuContext> {
+    static CTX: OnceLock<Option<GpuContext>> = OnceLock::new();
+    CTX.get_or_init(|| match GpuContext::new_headless() {
+        Ok(ctx) => Some(ctx),
         Err(e) => {
             eprintln!("skipping GPU test: {e}");
-            return None;
+            None
         }
-    };
+    })
+    .clone()
+}
+
+fn gpu() -> Option<Gpu> {
+    let ctx = shared_context()?;
     let renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
     Some(Gpu { ctx, renderer })
 }
