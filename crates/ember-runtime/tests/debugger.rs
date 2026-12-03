@@ -292,6 +292,113 @@ fn hot_reload_waits_for_the_paused_frame() {
 }
 
 #[test]
+fn a_fix_saved_while_paused_on_an_error_applies_before_the_frame_continues() {
+    let broken = "export var reached: int = 0
+fn on_update(dt: float) {
+    let xs: [int] = []
+    reached = xs[3]
+}
+";
+    let fixed = "export var reached: int = 0
+fn on_update(dt: float) {
+    reached = 7
+}
+";
+    let (sc, ids) = scene(3, "f.spk");
+    let mut s = sim(&sc, &[("f.spk", broken)]);
+    s.set_pause_on_error(true);
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    assert_eq!(s.debug_pause().unwrap().entity, ids[0].0);
+    // The user fixes and saves the script while paused, then continues once.
+    assert_eq!(s.hot_reload("f.spk", fixed).unwrap(), 0);
+    assert!(
+        !s.debug_resume(Resume::Continue),
+        "the other instances run the fix instead of stopping on the old error"
+    );
+    assert_eq!(
+        errors(&s).len(),
+        1,
+        "only the paused call failed: {:?}",
+        errors(&s)
+    );
+    assert_eq!(
+        int(&s, ids[0], "reached"),
+        0,
+        "the paused call ended with its error"
+    );
+    assert_eq!(int(&s, ids[1], "reached"), 7);
+    assert_eq!(int(&s, ids[2], "reached"), 7);
+    s.frame(DT);
+    assert!(!s.is_debug_paused());
+    assert_eq!(int(&s, ids[0], "reached"), 7);
+}
+
+#[test]
+fn a_fix_written_to_disk_while_paused_applies_before_the_frame_continues() {
+    use ember_runtime::core::assets::FsAssetSource;
+    let dir = tempfile::tempdir().unwrap();
+    let broken = "export var reached: int = 0
+fn on_update(dt: float) {
+    let xs: [int] = []
+    reached = xs[3]
+}
+";
+    std::fs::write(dir.path().join("g.spk"), broken).unwrap();
+    let (sc, ids) = scene(2, "g.spk");
+    let mut s = Simulation::new(
+        &sc,
+        Arc::new(FsAssetSource::new(dir.path())),
+        Audio::silent(),
+        &SimulationSettings::default(),
+    )
+    .unwrap();
+    s.set_pause_on_error(true);
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    // Saved by another program (an external code editor).
+    std::fs::write(
+        dir.path().join("g.spk"),
+        "export var reached: int = 0\nfn on_update(dt: float) {\n    reached = 5\n}\n",
+    )
+    .unwrap();
+    assert!(!s.debug_resume(Resume::Continue));
+    assert_eq!(int(&s, ids[1], "reached"), 5);
+}
+
+#[test]
+fn a_fix_that_does_not_compile_is_reported_when_the_game_continues() {
+    use ember_runtime::core::assets::FsAssetSource;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("h.spk"), COUNTER).unwrap();
+    let (sc, ids) = scene(1, "h.spk");
+    let mut s = Simulation::new(
+        &sc,
+        Arc::new(FsAssetSource::new(dir.path())),
+        Audio::silent(),
+        &SimulationSettings::default(),
+    )
+    .unwrap();
+    s.set_breakpoints("h.spk", &[4]).unwrap();
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    // Another program saves a version that does not compile.
+    std::fs::write(
+        dir.path().join("h.spk"),
+        "fn on_update(dt: float) {\n    n += \n}\n",
+    )
+    .unwrap();
+    s.set_breakpoints("h.spk", &[]).unwrap();
+    assert!(!s.debug_resume(Resume::Continue));
+    let errs = errors(&s);
+    assert!(
+        errs.iter().any(|e| e.contains("h.spk was not reloaded")),
+        "{errs:?}"
+    );
+    assert!(int(&s, ids[0], "n") >= 1, "the old version kept running");
+}
+
+#[test]
 fn editor_actions_while_paused_run_to_completion() {
     let src = "export var n: int = 0
 fn on_update(dt: float) {

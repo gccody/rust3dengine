@@ -172,7 +172,7 @@ impl EditorCore {
                 if let Some(mut s) = self.world.get_mut::<NavMeshSurface>(id) {
                     s.baked_path = path.clone();
                 }
-                self.dirty = true;
+                self.mark_dirty();
             } else {
                 let p = path.clone();
                 self.edit("Bake navmesh", move |w, _| {
@@ -371,7 +371,7 @@ impl EditorCore {
                 filter.include = mask;
                 NavQuery::default().find_path(mesh, from, to, QUERY_EXTENTS, &filter)
             })
-            .ok_or_else(|| EditorError::State("no navmesh: bake one first (nav.bake)".into()))?;
+            .ok_or_else(|| EditorError::State("no navigation mesh yet: bake one first".into()))?;
         Ok(match path {
             Some(p) => json!({
                 "found": true,

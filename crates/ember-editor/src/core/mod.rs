@@ -2,6 +2,7 @@
 //! headless mode and the JSON-RPC server. Nothing in here depends on a
 //! window, so every editor feature is testable and scriptable.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,17 +16,23 @@ use ember_runtime::export::{ExportOptions, ExportReport, ExportTarget, export_ga
 use ember_runtime::{EngineLog, ScriptDiagnostic, ScriptRuntime, Simulation};
 
 use crate::camera::EditorCamera;
-use crate::history::{Change, FileChange, History, Snapshot};
+use crate::history::{Change, History, Snapshot};
 use crate::selection::Selection;
 
 pub mod blockout;
+mod clipboard;
 pub mod debugger;
+mod disk_sync;
 mod gameplay;
 mod level;
 mod log_groups;
 mod organize;
+pub use disk_sync::DiskDiff;
+mod prefab_health;
+pub use prefab_health::PrefabProblem;
 mod prefabs;
 mod preview;
+pub mod recovery;
 mod search;
 mod usages;
 
@@ -60,6 +67,10 @@ pub enum EditorError {
     /// Script compilation failed.
     #[error("script has {} error(s)", .0.len())]
     Script(Vec<ScriptDiagnostic>),
+    /// Saving would overwrite a file that changed on disk since the editor
+    /// opened or saved it (see [`EditorCore::save_scene_with`]).
+    #[error("{0}")]
+    Conflict(String),
 }
 
 /// Result alias for editor operations.
@@ -114,9 +125,19 @@ pub struct EditorCore {
     pub log: EngineLog,
     /// Viewport camera (also used for `camera: "editor"` screenshots).
     pub editor_camera: EditorCamera,
-    /// Modification time of the scene file when it was last opened or saved
-    /// by the editor (external-change detection).
-    pub scene_mtime: Option<std::time::SystemTime>,
+    /// Content hash of the open document's file when it was last opened or
+    /// saved by the editor (external-change detection).
+    scene_hash: Option<u64>,
+    /// The last hash taken of the open document's file, with the time and
+    /// size it was taken at (see `disk_sync`), so polling hashes a file
+    /// again only when it changed.
+    disk_probe: std::cell::RefCell<Option<disk_sync::DiskProbe>>,
+    /// See [`EditorCore::take_file_moves`].
+    file_moves: Vec<(String, String)>,
+    /// Autosave and crash recovery (see [`recovery`]).
+    recovery: recovery::RecoveryState,
+    /// See [`EditorCore::prefab_problems`].
+    prefab_problems: BTreeMap<EntityId, PrefabProblem>,
     checker: ScriptRuntime,
     /// Exports per script path, keyed by a hash of the source text and the
     /// `(path, hash)` of every module it imports.
@@ -208,7 +229,11 @@ impl EditorCore {
             play_log_seq: 0,
             audio_enabled: true,
             play_saves: PlaySaves::default(),
-            scene_mtime: None,
+            scene_hash: None,
+            disk_probe: Default::default(),
+            file_moves: Vec::new(),
+            recovery: recovery::RecoveryState::default(),
+            prefab_problems: BTreeMap::new(),
             animation_preview: animation::PreviewState::default(),
             navigation: navigation::NavEditorState::default(),
             particle_preview: vfx::ParticlePreview::default(),
@@ -267,8 +292,19 @@ impl EditorCore {
         let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
         let text = ember_runtime::core::scene::read_scene_text(self.assets.as_ref(), &path)
             .map_err(|e| EditorError::Io(format!("{path}: {e}")))?;
-        let (scene, warnings) = SceneFile::from_ron_with_warnings(&text)
-            .map_err(|e| invalid(format!("{path}: {e}")))?;
+        self.load_scene_text(&path, &text)?;
+        self.remember_scene_on_disk();
+        self.log.info("editor", format!("opened scene {path}"));
+        Ok(())
+    }
+
+    /// Makes `text` the edited scene at `path` (normalized): a clean
+    /// document with a fresh history. The caller records what the file on
+    /// disk is (see [`EditorCore::remember_scene_on_disk`]).
+    pub(crate) fn load_scene_text(&mut self, path: &str, text: &str) -> EditorResult<()> {
+        let path = path.to_string();
+        let (scene, warnings) =
+            SceneFile::from_ron_with_warnings(text).map_err(|e| invalid(format!("{path}: {e}")))?;
         let mut world = scene.to_world().map_err(|e| invalid(e.to_string()))?;
         self.leave_prefab_mode()?;
         self.stop_play();
@@ -293,8 +329,7 @@ impl EditorCore {
         self.history.clear();
         self.pending = None;
         self.dirty = false;
-        self.scene_mtime = self.assets.modified(&path);
-        self.log.info("editor", format!("opened scene {path}"));
+        self.refresh_prefab_problems();
         Ok(())
     }
 
@@ -311,9 +346,11 @@ impl EditorCore {
         self.scene_path = path;
         self.selection.clear();
         self.history.clear();
+        // Never saved: dirty until it is, whatever is undone.
+        self.history.mark_unsaved();
         self.pending = None;
         self.dirty = true;
-        self.scene_mtime = None;
+        self.scene_hash = None;
         Ok(())
     }
 
@@ -342,8 +379,21 @@ impl EditorCore {
     }
 
     /// Saves the edited scene (to `path`, or the current scene path). While
-    /// a prefab is open for editing this saves the prefab instead.
+    /// a prefab is open for editing this saves the prefab instead. Refuses
+    /// with [`EditorError::Conflict`] when the file changed on disk since it
+    /// was opened or saved (see [`EditorCore::save_scene_with`]).
     pub fn save_scene(&mut self, path: Option<&str>) -> EditorResult<String> {
+        self.save_scene_with(path, false)
+    }
+
+    /// [`EditorCore::save_scene`]; with `overwrite` a file that changed on
+    /// disk meanwhile is replaced by the editor's version (the user chose
+    /// to keep theirs), and so is an existing file at another `path` (Save
+    /// As onto it). Without it such a save fails with
+    /// [`EditorError::Conflict`] and writes nothing, so a change made by
+    /// another program or person, or another scene, is never overwritten
+    /// silently.
+    pub fn save_scene_with(&mut self, path: Option<&str>, overwrite: bool) -> EditorResult<String> {
         if let Some(prefab) = self.prefab_mode().map(str::to_string) {
             if let Some(p) = path
                 && normalize_path(p).ok().as_deref() != Some(prefab.as_str())
@@ -352,23 +402,54 @@ impl EditorCore {
                     "`{prefab}` is open for editing; close it before saving the scene elsewhere"
                 )));
             }
-            return self.save_prefab();
+            return self.save_prefab_with(overwrite);
         }
         self.end_edit();
         let path = match path {
             Some(p) => normalize_path(p).map_err(|e| invalid(e.to_string()))?,
             None => self.scene_path.clone(),
         };
+        if !overwrite {
+            if path == self.scene_path {
+                self.check_unchanged_on_disk()?;
+            } else if self.assets.exists(&path) {
+                return Err(EditorError::Conflict(format!(
+                    "`{path}` already exists; choose another name, or save again choosing to replace it"
+                )));
+            }
+        }
         let text = self
             .scene_document()
             .to_ron()
             .map_err(|e| invalid(e.to_string()))?;
         self.write_asset_text(&path, &text)?;
         self.scene_path = path.clone();
-        self.dirty = false;
-        self.scene_mtime = self.assets.modified(&path);
+        self.history.mark_saved();
+        self.sync_dirty();
+        self.remember_scene_on_disk();
+        self.refresh_recovery();
         self.log.info("editor", format!("saved scene {path}"));
         Ok(path)
+    }
+
+    /// The error for saving over a document that changed on disk.
+    pub(crate) fn disk_conflict(&self) -> EditorError {
+        EditorError::Conflict(format!(
+            "`{}` changed on disk after the editor opened it; reload it from disk, or save again choosing to overwrite the version on disk",
+            self.scene_path
+        ))
+    }
+
+    /// Mirrors the history's dirty state into [`EditorCore::dirty`].
+    pub(crate) fn sync_dirty(&mut self) {
+        self.dirty = self.history.is_dirty();
+    }
+
+    /// Marks the document as changed outside the undo history: no undo
+    /// makes it clean again, only saving does.
+    pub fn mark_dirty(&mut self) {
+        self.history.mark_unsaved();
+        self.dirty = true;
     }
 
     // ------------------------------------------------------------ editing
@@ -430,7 +511,7 @@ impl EditorCore {
             }
             (Ok(_), Some(change)) if recording => {
                 self.history.push(change);
-                self.dirty = true;
+                self.dirty = self.history.is_dirty();
             }
             _ => {}
         }
@@ -466,8 +547,11 @@ impl EditorCore {
             prefabs::sync_touched(&mut self.prefabs, &mut self.world, &before, &mut after);
             if let Some(change) = Change::diff(label, &before, &after) {
                 self.history.push(change);
-                self.dirty = true;
             }
+            // Panels mark the scene dirty while a long edit runs; the
+            // history decides once it ends (an edit that changed nothing,
+            // or returned to the saved state, leaves it clean).
+            self.sync_dirty();
             self.log_prefab_warnings();
         }
     }
@@ -485,53 +569,164 @@ impl EditorCore {
             ));
         }
         self.end_edit();
+        let moved = self.history.undo_move();
+        self.move_for_step(moved, "undo")?;
         let step = self.history.undo(&mut self.world, &mut self.settings);
         Ok(self.finish_step(step))
     }
 
-    /// Completes an undo/redo step: writes back the files it restores
-    /// (prefabs written by prefab operations) and marks the scene dirty.
+    /// Moves the file or folder of an undo/redo of a rename *before* the
+    /// step is applied: when the move cannot happen (something new at the
+    /// destination, a file held open, another device), nothing changes and
+    /// the step stays where it is, so the history never claims a move that
+    /// did not happen.
+    fn move_for_step(&mut self, moved: Option<(String, String)>, what: &str) -> EditorResult<()> {
+        self.check_move(moved.clone(), what)?;
+        let Some((from, to)) = moved else {
+            return Ok(());
+        };
+        let (_, from_full) = self.checked_asset_path(&from)?;
+        let (_, to_full) = self.checked_asset_path(&to)?;
+        if std::fs::symlink_metadata(&from_full).is_err() {
+            self.log.warn(
+                "editor",
+                format!("{from} no longer exists, so there was nothing to move to {to}"),
+            );
+            return Ok(());
+        }
+        to_full
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::rename(&from_full, &to_full))
+            .map_err(|e| {
+                EditorError::Io(format!(
+                    "cannot {what} the rename: moving `{from}` to `{to}` failed ({e}); nothing was changed"
+                ))
+            })?;
+        // A model's import settings go with it, as they are now.
+        self.move_import_settings(&from, &to);
+        Ok(())
+    }
+
+    /// Refuses an undo or redo whose file move cannot happen: something
+    /// new exists at the destination (moving onto it would destroy it).
+    fn check_move(&self, moved: Option<(String, String)>, what: &str) -> EditorResult<()> {
+        let Some((from, to)) = moved else {
+            return Ok(());
+        };
+        let (_, from_full) = self.checked_asset_path(&from)?;
+        let (_, to_full) = self.checked_asset_path(&to)?;
+        if std::fs::symlink_metadata(&from_full).is_ok()
+            && std::fs::symlink_metadata(&to_full).is_ok()
+        {
+            return Err(EditorError::State(format!(
+                "cannot {what} the rename: `{from}` would move to `{to}`, but something else is there now; rename or move `{to}` first"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Completes an undo/redo step: makes the file writes it asks for (each
+    /// only if the file still holds what the step left there, so newer
+    /// contents are never replaced), performs its file move, and updates
+    /// the dirty state from the history.
     fn finish_step(&mut self, step: Option<crate::history::Step>) -> Option<String> {
         let step = step?;
-        self.note_prefabs_written(step.files.iter().map(|(p, _)| p.as_str()));
-        for (path, contents) in &step.files {
-            let result = match contents {
-                Some(bytes) => write_project_file(&self.assets, path, bytes),
-                None => remove_project_file(&self.assets, path),
+        self.note_prefabs_written(step.files.iter().map(|f| f.path.as_str()));
+        let mut kept = Vec::new();
+        for f in &step.files {
+            let current = self.assets.read(&f.path).ok();
+            if !f.applies_to(current.as_deref()) {
+                kept.push(f.path.clone());
+                continue;
+            }
+            let result = match &f.contents {
+                Some(bytes) => write_project_file(&self.assets, &f.path, bytes),
+                None => remove_project_file(&self.assets, &f.path),
             };
             if let Err(e) = result {
-                self.log
-                    .error("editor", format!("undo could not restore {path}: {e}"));
+                self.log.error(
+                    "editor",
+                    format!("{}: could not restore {}: {e}", step.label, f.path),
+                );
             }
-            self.prefabs.invalidate(path);
+            self.prefabs.invalidate(&f.path);
+        }
+        if !kept.is_empty() {
+            self.log.warn(
+                "editor",
+                format!(
+                    "{}: kept {} as it is now: it changed after this step, and undo/redo never replaces newer contents",
+                    step.label,
+                    kept.join(", ")
+                ),
+            );
         }
         if let Some((from, to)) = &step.moved {
-            self.follow_move(from, to);
+            self.after_move(from, to);
+        }
+        if let Some(doc) = step.doc.clone() {
+            self.set_doc_state(doc);
         }
         // Instances restored as built from an older version of their prefab
         // (undoing a reload of a file changed on disk, or a step made before
-        // it) show that version on top of the current one.
-        self.rebase_stale_instances();
-        // The step rewrote the open scene's file: that is not an outside change.
-        if step.files.iter().any(|(p, _)| *p == self.scene_path) {
-            self.scene_mtime = self.assets.modified(&self.scene_path);
+        // it) show that version on top of the current one; their overrides
+        // change, so the document no longer matches its file.
+        if self.rebase_stale_instances() {
+            self.history.mark_unsaved();
         }
-        self.dirty = true;
+        // The step rewrote the open scene's file: that is not an outside change.
+        if step.files.iter().any(|f| f.path == self.scene_path) {
+            self.remember_scene_on_disk();
+        }
+        self.sync_dirty();
         self.prune_selection();
+        self.refresh_prefab_problems();
         Some(step.label)
+    }
+
+    /// After the file move of an undo/redo of a rename (made by
+    /// [`EditorCore::move_for_step`]): rewrites the references to it in the
+    /// project's scene, prefab and script files (on their current
+    /// contents) and lets open documents follow.
+    fn after_move(&mut self, from: &str, to: &str) {
+        self.follow_move(from, to);
+        self.prefabs.invalidate(from);
+        self.prefabs.invalidate(to);
+        let rewrites = self.rewrite_references_on_disk(from, to);
+        self.note_prefabs_written(rewrites.iter().map(String::as_str));
+        if !rewrites.is_empty() {
+            self.log.info(
+                "editor",
+                format!("updated references to {to} in {}", rewrites.join(", ")),
+            );
+        }
     }
 
     /// A file or folder moved from `from` to `to` (a rename, or undoing
     /// one): the open scene, the prefab open for editing and the scene
-    /// waiting behind it follow it, keeping their unsaved state.
+    /// waiting behind it follow it, keeping their unsaved state. Front ends
+    /// collect the move with [`EditorCore::take_file_moves`] (open script
+    /// tabs follow it too).
     fn follow_move(&mut self, from: &str, to: &str) {
         if let Some(n) = remap_path(&self.scene_path, from, to) {
             self.scene_path = n;
-            self.scene_mtime = self.assets.modified(&self.scene_path);
         }
         if let Some(mode) = &mut self.prefab_mode {
             mode.follow_move(from, to);
         }
+        // Bounded: a front end without open documents never collects them.
+        if self.file_moves.len() >= 1024 {
+            self.file_moves.remove(0);
+        }
+        self.file_moves.push((from.to_string(), to.to_string()));
+    }
+
+    /// File and folder moves made by renames and their undo/redo since the
+    /// last call, as `(from, to)`, oldest first (front ends move their open
+    /// documents along).
+    pub fn take_file_moves(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.file_moves)
     }
 
     /// Redoes the last undone edit.
@@ -541,6 +736,9 @@ impl EditorCore {
                 "redo is unavailable in play mode".into(),
             ));
         }
+        self.end_edit();
+        let moved = self.history.redo_move();
+        self.move_for_step(moved, "redo")?;
         let step = self.history.redo(&mut self.world, &mut self.settings);
         Ok(self.finish_step(step))
     }
@@ -601,15 +799,6 @@ impl EditorCore {
             w.set_parent_keep_world(id, parent)
                 .map_err(|e| invalid(e.to_string()))
         })
-    }
-
-    /// Has the scene file been changed on disk by something other than this
-    /// editor since it was opened or saved?
-    pub fn scene_changed_on_disk(&self) -> bool {
-        match (self.scene_mtime, self.assets.modified(&self.scene_path)) {
-            (Some(known), Some(now)) => now != known,
-            _ => false,
-        }
     }
 
     /// Drops selected entities that no longer exist in the active world.
@@ -771,6 +960,16 @@ impl EditorCore {
     /// Serializes entity subtrees for the clipboard (RON prefabs, one per
     /// root, in a list, with the scene they come from).
     pub fn copy_entities(&self, ids: &[EntityId]) -> EditorResult<String> {
+        self.clipboard_text(&clipboard::top_level(self.active_world(), ids), None)
+    }
+
+    /// The clipboard text of [`EditorCore::copy_entities`], with the
+    /// original records when the entities are being cut.
+    fn clipboard_text(
+        &self,
+        ids: &[EntityId],
+        cut: Option<clipboard::CutRecords>,
+    ) -> EditorResult<String> {
         let world = self.active_world();
         let mut prefabs = Vec::new();
         for &id in ids {
@@ -782,6 +981,7 @@ impl EditorCore {
         ron::to_string(&ClipboardEntities {
             prefabs,
             scene: Some(self.scene_path.clone()),
+            cut,
         })
         .map_err(|e| invalid(e.to_string()))
     }
@@ -791,17 +991,26 @@ impl EditorCore {
     /// entities outside the copied subtrees are kept when pasting into the
     /// scene they were copied from and cleared otherwise (they would name
     /// unrelated entities). Copies of linked prefab instances stay linked.
+    /// Entities cut with [`EditorCore::cut_entities`] are moved back with
+    /// their own ids by the first paste into the scene they came from.
     pub fn paste_entities(
         &mut self,
         text: &str,
         parent: Option<EntityId>,
     ) -> EditorResult<Vec<EntityId>> {
-        if text.len() > 16 * 1024 * 1024 {
+        if text.len() > MAX_CLIPBOARD_BYTES {
             return Err(invalid("clipboard content is too large"));
         }
         let clip: ClipboardEntities = ron::from_str(text)
             .map_err(|_| invalid("the clipboard does not contain Ember entities"))?;
-        let outside = if clip.scene.as_deref() == Some(self.scene_path.as_str()) {
+        let same_scene = clip.scene.as_deref() == Some(self.scene_path.as_str());
+        if same_scene
+            && let Some(cut) = &clip.cut
+            && let Some(result) = self.paste_cut(cut, parent)
+        {
+            return result;
+        }
+        let outside = if same_scene {
             OutsideRefs::Keep
         } else {
             OutsideRefs::Clear
@@ -881,10 +1090,11 @@ impl EditorCore {
     /// Renames or moves an asset file or folder inside the project and
     /// updates every reference to it in the open scene (scripts, models,
     /// textures, sounds, sky, prefab links) and in the other scene, prefab
-    /// and script files. One undo step covers all of it: undoing moves the
-    /// file back and restores every rewritten file (a folder holding more
-    /// than [`MAX_UNDOABLE_MOVE_BYTES`] is moved for good, with a warning).
-    /// Returns the new path.
+    /// and script files. One undo step covers all of it. The step is a
+    /// *move*: undoing it moves the file or folder back and rewrites the
+    /// references again, on the files' current contents, so nothing edited
+    /// after the rename is ever lost (see [`crate::history`]). Returns the
+    /// new path.
     pub fn rename_asset(&mut self, from: &str, to: &str) -> EditorResult<String> {
         let (from_n, from_full) = self.checked_asset_path(from)?;
         let (to_n, to_full) = self.checked_asset_path(to)?;
@@ -897,8 +1107,6 @@ impl EditorCore {
         if to_n.starts_with(&format!("{from_n}/")) {
             return Err(invalid("cannot move a folder into itself"));
         }
-        // The moved files' contents, so the undo step can move them back.
-        let moved = moved_files(&from_full, &from_n, &to_n);
         let recording = self.play.is_none();
         if recording {
             self.end_edit();
@@ -910,86 +1118,23 @@ impl EditorCore {
         }
         std::fs::rename(&from_full, &to_full)
             .map_err(|e| EditorError::Io(format!("{}: {e}", from_full.display())))?;
-        // A model's import settings move with it (see `import`).
-        let moved_settings = self.move_import_settings(&from_n, &to_n);
-        let remap = |s: &str| remap_path(s, &from_n, &to_n);
+        // A model's import settings move with it (see `import`); undo and
+        // redo move them along with the model (see `move_for_step`).
+        self.move_import_settings(&from_n, &to_n);
         self.follow_move(&from_n, &to_n);
         self.prefabs.invalidate(&from_n);
         if recording {
-            let w = &mut self.world;
-            for id in w.entities() {
-                for kind in w.component_kinds(id).unwrap_or_default() {
-                    let Ok(mut j) = w.get_component_json(id, kind) else {
-                        continue;
-                    };
-                    if remap_strings(&mut j, &remap) {
-                        let _ = w.set_component_json(id, kind, j);
-                    }
-                }
-            }
-            if let Some(h) = &self.settings.environment.hdri
-                && let Some(n) = remap(h)
-            {
-                self.settings.environment.hdri = Some(n);
-            }
+            remap_world_references(&mut self.world, &mut self.settings, &from_n, &to_n);
         }
-        let rewrites = self.rewrite_references_on_disk(&from_n, &to_n);
-        let updated: Vec<String> = rewrites.iter().map(|c| c.path.clone()).collect();
+        let updated = self.rewrite_references_on_disk(&from_n, &to_n);
+        self.note_prefabs_written(updated.iter().map(String::as_str));
         if recording {
             let after = Snapshot::capture(&self.world, &self.settings);
-            let mut files = Vec::new();
-            // Undo moves the files back only when their contents were kept.
-            let tracked = moved.is_some();
-            match moved {
-                Some(list) => {
-                    for (old, new, bytes) in list {
-                        files.push(FileChange {
-                            path: old,
-                            before: Some(bytes.clone()),
-                            after: None,
-                        });
-                        files.push(FileChange {
-                            path: new,
-                            before: None,
-                            after: Some(bytes),
-                        });
-                    }
-                }
-                None => {
-                    self.log.warn(
-                        "editor",
-                        format!(
-                            "`{from_n}` is too large to keep for undo; undoing the rename restores references but does not move it back"
-                        ),
-                    );
-                }
-            }
-            // The settings go back only together with their model: a model too large to
-            // move back keeps its settings next to it.
-            if tracked && let Some((old, new, bytes)) = moved_settings {
-                files.push(FileChange {
-                    path: old,
-                    before: Some(bytes.clone()),
-                    after: None,
-                });
-                files.push(FileChange {
-                    path: new,
-                    before: None,
-                    after: Some(bytes),
-                });
-            }
-            files.extend(rewrites);
-            if let Some(mut change) =
-                Change::diff_with_files(format!("Rename {from_n}"), &before, &after, files)
-            {
-                if tracked {
-                    change = change.with_rename(from_n.clone(), to_n.clone());
-                }
-                if change.entity_count() > 0 || before.settings != after.settings {
-                    self.dirty = true;
-                }
-                self.history.push(change);
-            }
+            // Only references in the open scene make the scene dirty.
+            let change =
+                Change::file_move(format!("Rename {from_n}"), &before, &after, &from_n, &to_n);
+            self.history.push(change);
+            self.sync_dirty();
         }
         self.log.info(
             "editor",
@@ -1008,10 +1153,15 @@ impl EditorCore {
     /// Replaces quoted references to `from` (a file, or a folder prefix) by
     /// `to` in every scene, prefab, script, material asset (its textures) and
     /// model import settings file (its extracted materials) except the open
-    /// scene (which is updated in memory). Text-level replacement of the exact
-    /// quoted path keeps each file's formatting and comments. Returns the
-    /// changes made (for undo).
-    fn rewrite_references_on_disk(&mut self, from: &str, to: &str) -> Vec<FileChange> {
+    /// document (which is updated in memory). The scene waiting behind a
+    /// prefab open for editing is updated in memory *and* in its file, and
+    /// keeps knowing which version of the file it matches, so it neither
+    /// points at the old path nor mistakes the rewrite for an outside
+    /// change. Text-level replacement of the exact quoted path keeps each
+    /// file's formatting and comments, and works on whatever the files
+    /// contain now (so undoing a rename, which rewrites them back, never
+    /// loses edits made since). Returns the rewritten paths.
+    fn rewrite_references_on_disk(&mut self, from: &str, to: &str) -> Vec<String> {
         let mut changed = Vec::new();
         // Plain and escaped spellings (RON escapes `'`, `"` and `\`), like
         // "find usages" (`usages::find_references`).
@@ -1027,6 +1177,7 @@ impl EditorCore {
                 }
             }
         }
+        let waiting = self.waiting_scene_path();
         for file in self.assets.list() {
             let is_ref_file = file.ends_with(".scene.ron")
                 || file.ends_with(".prefab.ron")
@@ -1035,6 +1186,7 @@ impl EditorCore {
                 || is_import_settings(&file);
             if !is_ref_file
                 || file == self.scene_path
+                || Some(&file) == waiting.as_ref()
                 || file.split('/').any(|s| s.starts_with('.'))
             {
                 continue;
@@ -1042,20 +1194,13 @@ impl EditorCore {
             let Ok(text) = self.assets.read_string(&file) else {
                 continue;
             };
-            if !pairs.iter().any(|(f, _)| text.contains(f.as_str())) {
+            let Some(new) = replace_references(&text, &pairs) else {
                 continue;
-            }
-            let new = pairs
-                .iter()
-                .fold(text.clone(), |acc, (f, t)| acc.replace(f.as_str(), t));
+            };
             match self.write_asset_text(&file, &new) {
                 Ok(()) => {
                     self.prefabs.invalidate(&file);
-                    changed.push(FileChange {
-                        path: file,
-                        before: Some(text.into_bytes()),
-                        after: Some(new.into_bytes()),
-                    });
+                    changed.push(file);
                 }
                 Err(e) => {
                     self.log.warn(
@@ -1064,6 +1209,9 @@ impl EditorCore {
                     );
                 }
             }
+        }
+        if let Some(file) = self.waiting_scene_follows_rename(from, to, &pairs) {
+            changed.push(file);
         }
         changed
     }
@@ -1138,6 +1286,7 @@ impl EditorCore {
         }
         let before = self.assets.read_string(&path).ok();
         self.write_asset_text(&path, source)?;
+        self.script_saved(&path);
         // Breakpoints stay on their statements.
         if let Some(before) = before {
             self.rebase_breakpoints(&path, &before, source);
@@ -1148,6 +1297,34 @@ impl EditorCore {
             let _ = play.sim.hot_reload(&path, source);
         }
         Ok(diags)
+    }
+
+    /// Saves an editor buffer of a script that was loaded (or last saved)
+    /// as `based_on`, like [`EditorCore::write_script`], but only while the
+    /// file still holds exactly that: a file changed since by another
+    /// program or person is refused with [`EditorError::Conflict`] and left
+    /// alone, so saving never replaces a change made elsewhere. A missing
+    /// file is written (saving recreates it).
+    pub fn save_script_buffer(
+        &mut self,
+        path: &str,
+        source: &str,
+        force: bool,
+        based_on: &str,
+    ) -> EditorResult<Vec<ScriptDiagnostic>> {
+        let normalized = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
+        if self.assets.exists(&normalized) {
+            let current = self
+                .assets
+                .read(&normalized)
+                .map_err(|e| EditorError::Io(format!("{normalized}: {e}")))?;
+            if current != based_on.as_bytes() {
+                return Err(EditorError::Conflict(format!(
+                    "`{normalized}` changed on disk after you opened it; reload it, or keep your version and save again"
+                )));
+            }
+        }
+        self.write_script(&normalized, source, force)
     }
 
     /// Exported fields of a script (name, type, default), compiled from disk.
@@ -1414,13 +1591,13 @@ impl EditorCore {
         let play = self
             .play
             .as_mut()
-            .ok_or_else(|| EditorError::State("not in play mode (call play.start first)".into()))?;
+            .ok_or_else(|| EditorError::State("not in play mode: start play mode first".into()))?;
         if !(dt.is_finite() && dt > 0.0 && dt <= 1.0) {
             return Err(invalid("dt must be in (0, 1]"));
         }
         if play.sim.is_debug_paused() {
             return Err(EditorError::State(
-                "a script is paused in the debugger (use debug.continue or a step)".into(),
+                "a script is paused in the debugger: continue or step it first".into(),
             ));
         }
         play.sim.step_frames(frames, dt);
@@ -1513,11 +1690,17 @@ pub use materials::{EffectiveMaterial, ExtractedMaterials, MaterialSource, Model
 mod vfx;
 pub use vfx::{MAX_PREVIEW_STEP, ParticleAction};
 #[cfg(test)]
+mod data_safety_review_tests;
+#[cfg(test)]
+mod data_safety_tests;
+#[cfg(test)]
 mod level_tests;
 #[cfg(test)]
 mod prefab_regression_tests;
 #[cfg(test)]
 mod prefab_tests;
+#[cfg(test)]
+mod recovery_tests;
 #[cfg(test)]
 mod tests;
 mod ui;
@@ -1526,6 +1709,17 @@ mod vfx_tests;
 
 pub use ui::{UiPreset, UiSnap, apply_native_size};
 
+/// Does `text` hold entities copied (or cut) by the editor, as
+/// [`EditorCore::copy_entities`] writes them? Front ends paste the system
+/// clipboard only when it does, so text copied elsewhere afterwards never
+/// pastes the entities copied before it.
+pub fn is_entity_clipboard(text: &str) -> bool {
+    text.len() <= MAX_CLIPBOARD_BYTES && ron::from_str::<ClipboardEntities>(text).is_ok()
+}
+
+/// Largest clipboard text pasted.
+const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
+
 /// Clipboard payload for copied entities.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct ClipboardEntities {
@@ -1533,60 +1727,14 @@ struct ClipboardEntities {
     /// The scene the entities were copied from.
     #[serde(default)]
     scene: Option<String>,
+    /// The original records when the entities were cut (a move).
+    #[serde(default)]
+    cut: Option<clipboard::CutRecords>,
 }
 
-/// Largest total size of the files an asset rename keeps in its undo step
-/// (larger folders are moved without being restorable by undo).
-pub const MAX_UNDOABLE_MOVE_BYTES: u64 = 64 << 20;
-
-/// The files a rename of `from_full` (project path `from`) to `to` moves:
-/// `(old path, new path, contents)`, or `None` if they exceed
-/// [`MAX_UNDOABLE_MOVE_BYTES`] or cannot all be read. Symbolic links are
-/// not followed.
-fn moved_files(from_full: &Path, from: &str, to: &str) -> Option<Vec<(String, String, Vec<u8>)>> {
-    fn walk(
-        dir: &Path,
-        rel: &str,
-        out: &mut Vec<(String, Vec<u8>)>,
-        budget: &mut u64,
-        depth: usize,
-    ) -> Option<()> {
-        if depth > 32 {
-            return None;
-        }
-        let mut entries: Vec<_> = std::fs::read_dir(dir).ok()?.flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
-        for e in entries {
-            let name = e.file_name().to_string_lossy().to_string();
-            let kind = e.file_type().ok()?;
-            let sub = format!("{rel}/{name}");
-            if kind.is_dir() {
-                walk(&e.path(), &sub, out, budget, depth + 1)?;
-            } else if kind.is_file() {
-                let len = e.metadata().ok()?.len();
-                *budget = budget.checked_sub(len)?;
-                out.push((sub, std::fs::read(e.path()).ok()?));
-            }
-        }
-        Some(())
-    }
-    let meta = std::fs::symlink_metadata(from_full).ok()?;
-    let mut files = Vec::new();
-    let mut budget = MAX_UNDOABLE_MOVE_BYTES;
-    if meta.is_dir() {
-        walk(from_full, "", &mut files, &mut budget, 0)?;
-    } else if meta.is_file() {
-        budget.checked_sub(meta.len())?;
-        files.push((String::new(), std::fs::read(from_full).ok()?));
-    } else {
-        return None;
-    }
-    Some(
-        files
-            .into_iter()
-            .map(|(rel, bytes)| (format!("{from}{rel}"), format!("{to}{rel}"), bytes))
-            .collect(),
-    )
+/// Hash identifying a file's contents (external-change detection).
+pub(crate) fn content_hash(bytes: &[u8]) -> u64 {
+    ember_runtime::core::pak::fnv1a64(bytes)
 }
 
 /// Validates a project-relative path for writing: normalized, not hidden.
@@ -1654,6 +1802,48 @@ pub fn unique_copy_name(world: &World, name: &str) -> String {
 
 /// `path` after moving `from` (a file, or a folder and everything in it)
 /// to `to`; `None` when the move does not affect it.
+/// `text` with every `(from, to)` pair replaced; `None` if none occurs.
+pub(crate) fn replace_references(text: &str, pairs: &[(String, String)]) -> Option<String> {
+    if !pairs.iter().any(|(f, _)| text.contains(f.as_str())) {
+        return None;
+    }
+    Some(
+        pairs
+            .iter()
+            .fold(text.to_string(), |acc, (f, t)| acc.replace(f.as_str(), t)),
+    )
+}
+
+/// Points every asset reference of a world's components and its settings
+/// at `to` instead of `from` (a file, or a folder prefix). Returns whether
+/// anything changed.
+pub(crate) fn remap_world_references(
+    world: &mut World,
+    settings: &mut SceneSettings,
+    from: &str,
+    to: &str,
+) -> bool {
+    let remap = |s: &str| remap_path(s, from, to);
+    let mut changed = false;
+    for id in world.entities() {
+        for kind in world.component_kinds(id).unwrap_or_default() {
+            let Ok(mut j) = world.get_component_json(id, kind) else {
+                continue;
+            };
+            if remap_strings(&mut j, &remap) {
+                changed |= world.set_component_json(id, kind, j).is_ok();
+            }
+        }
+    }
+    if let Some(h) = &settings.environment.hdri
+        && let Some(n) = remap(h)
+    {
+        settings.environment.hdri = Some(n);
+        changed = true;
+    }
+    changed
+}
+
 pub(crate) fn remap_path(path: &str, from: &str, to: &str) -> Option<String> {
     if path == from {
         Some(to.to_string())

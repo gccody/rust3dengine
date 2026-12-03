@@ -129,7 +129,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "asset.rename",
         params: "from: string, to: string",
-        doc: "Rename/move an asset file or folder and update references to it in the open scene and in other scene, prefab and script files. One undo step moves the file back and restores the rewritten files (folders above 64 MB are not moved back). Returns {path}.",
+        doc: "Rename/move an asset file or folder and update references to it in the open scene and in other scene, prefab and script files. Undo moves the file or folder back as it is now (edits made after the rename are kept) and points the references back; it refuses while something else occupies the old name. Returns {path}.",
     },
     MethodDoc {
         name: "asset.delete",
@@ -153,18 +153,18 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "scene.open",
-        params: "path: string",
-        doc: "Open a scene (stops play mode).",
+        params: "path: string, discard?: bool (false)",
+        doc: "Open a scene (stops play mode). Refused while the open scene or prefab has unsaved changes (error data {unsaved: true}): save them first, or pass `discard: true` to drop them.",
     },
     MethodDoc {
         name: "scene.new",
-        params: "path: string, name?: string",
-        doc: "Start a new empty scene at path (unsaved).",
+        params: "path: string, name?: string, discard?: bool (false)",
+        doc: "Start a new empty scene at path (unsaved). Refused while the open scene or prefab has unsaved changes, like scene.open, unless `discard: true`.",
     },
     MethodDoc {
         name: "scene.save",
-        params: "path?: string",
-        doc: "Save the edited scene. Returns {path}.",
+        params: "path?: string, overwrite?: bool (false)",
+        doc: "Save the edited scene (or the prefab open for editing). When its file changed on disk since the editor opened or saved it (by content, checked on every save), nothing is written and the error has data {conflict: true}: compare with scene.disk_diff, take the file with scene.reload, or save again with `overwrite: true` to replace it. Saving to another `path` where a file exists is refused the same way. Returns {path}.",
     },
     MethodDoc {
         name: "scene.get",
@@ -638,8 +638,29 @@ pub(super) fn from_editor(e: EditorError) -> RpcError {
         EditorError::Invalid(m) => RpcError::invalid_params(m),
         EditorError::Script(diags) => RpcError::app(format!("script has {} error(s)", diags.len()))
             .with_data(json!({"diagnostics": diags})),
+        EditorError::Conflict(m) => RpcError::app(m).with_data(json!({"conflict": true})),
         other => RpcError::app(other.to_string()),
     }
+}
+
+/// Refuses to replace the open document while it has unsaved changes,
+/// unless the call says `discard: true`; with it, a prefab open for editing
+/// is closed without saving so the replacement can go ahead.
+fn refuse_unsaved(core: &mut EditorCore, p: &Value) -> Result<(), RpcError> {
+    if !core.has_unsaved_changes() {
+        return Ok(());
+    }
+    if !opt_bool(p, "discard")?.unwrap_or(false) {
+        let docs = core.unsaved_documents().join(", ");
+        return Err(RpcError::app(format!(
+            "{docs} has unsaved changes; save first, or pass `discard: true` to drop them"
+        ))
+        .with_data(json!({"unsaved": true})));
+    }
+    if core.prefab_mode().is_some() {
+        core.close_prefab(false).map_err(from_editor)?;
+    }
+    Ok(())
 }
 
 /// `{layers: [name], bits: {name: bit}}` for a layer table.
@@ -966,12 +987,15 @@ pub fn dispatch(
             }.unwrap_or(Value::Null),
         })),
         "scene.open" => {
-            core.open_scene(req_str(p, "path")?).map_err(from_editor)?;
+            let path = req_str(p, "path")?;
+            refuse_unsaved(core, p)?;
+            core.open_scene(path).map_err(from_editor)?;
             Ok(json!({"path": core.scene_path, "entities": core.world.len()}))
         }
         "scene.new" => {
             let path = req_str(p, "path")?;
             let name = opt_str(p, "name")?.unwrap_or("New Scene");
+            refuse_unsaved(core, p)?;
             core.new_scene(path, name).map_err(from_editor)?;
             Ok(json!({"path": core.scene_path}))
         }
@@ -979,7 +1003,10 @@ pub fn dispatch(
             if core.is_playing() {
                 return Err(RpcError::app("stop play mode before saving the scene"));
             }
-            let path = core.save_scene(opt_str(p, "path")?).map_err(from_editor)?;
+            let overwrite = opt_bool(p, "overwrite")?.unwrap_or(false);
+            let path = core
+                .save_scene_with(opt_str(p, "path")?, overwrite)
+                .map_err(from_editor)?;
             Ok(json!({"path": path}))
         }
         "scene.get" => {
@@ -2148,6 +2175,7 @@ pub fn dispatch(
             .or_else(|| super::level::dispatch(core, method, p))
             .or_else(|| super::workflow::dispatch(core, method, p))
             .or_else(|| super::vfx::dispatch(core, method, p))
+            .or_else(|| super::data_safety::dispatch(core, method, p))
             .unwrap_or_else(|| {
                 Err(RpcError::new(
                     codes::METHOD_NOT_FOUND,
@@ -2197,6 +2225,7 @@ pub fn all_methods() -> impl Iterator<Item = &'static MethodDoc> {
         .chain(super::level::METHODS)
         .chain(super::workflow::METHODS)
         .chain(super::vfx::METHODS)
+        .chain(super::data_safety::METHODS)
 }
 
 fn play_state(core: &EditorCore) -> Value {

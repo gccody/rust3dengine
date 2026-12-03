@@ -394,6 +394,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         });
     if let Some(m) = &membership {
         u.add_space(4.0);
+        if let Some(problem) = core.prefab_problem(m.root).cloned() {
+            super::data_safety::missing_prefab_banner(u, core, ui, &problem);
+            u.add_space(4.0);
+        }
         prefab_actions.extend(super::prefab_ui::inspector_bar(u, core, ui, id, m));
     }
     u.add_space(4.0);

@@ -270,8 +270,11 @@ pub fn inspector_bar(
                 return;
             }
             u.horizontal_wrapped(|u| {
-                if u.button(format!("{}  Open", icons::PENCIL_SIMPLE))
+                // A missing prefab cannot be opened (see the banner above).
+                let usable = core.prefab_problem(m.root).is_none();
+                if u.add_enabled(usable, egui::Button::new(format!("{}  Open", icons::PENCIL_SIMPLE)))
                     .on_hover_text("Edit the prefab itself; saving updates every instance")
+                    .on_disabled_hover_text("The prefab file cannot be loaded; relink or unpack the instance")
                     .clicked()
                 {
                     actions.push(PrefabAction::Open(m.path.clone()));
@@ -528,7 +531,10 @@ pub fn request_close(core: &mut EditorCore, ui: &mut UiState) {
 /// Leaves prefab edit mode (saving first if `save`).
 pub fn close(core: &mut EditorCore, ui: &mut UiState, save: bool) {
     let r = core.close_prefab(save);
-    ui.report(r, |_| format!("Back to {}", core_scene_label(core)));
+    let back = format!("Back to {}", core_scene_label(core));
+    // Saving over a prefab file changed on disk asks (Reload / Overwrite /
+    // Cancel); overwriting then closes the prefab.
+    super::data_safety::report_save(core, ui, r, Some(PendingAction::ClosePrefab), |_| back);
     ui.prefab.invalidate();
 }
 

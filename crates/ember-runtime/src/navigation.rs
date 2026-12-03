@@ -749,7 +749,7 @@ pub fn start(state: &mut GameState) {
     if !surface.bake_at_runtime {
         state.log.warn(
             "navigation",
-            "no navmesh is available: bake one in the editor (nav.bake) or enable bake_at_runtime on the NavMeshSurface",
+            "no navigation mesh is available: bake one in the editor (Bake Navigation Mesh) or turn on Bake At Runtime on the NavMeshSurface",
         );
         state.navigation.status = "unavailable".into();
         return;

@@ -126,6 +126,13 @@ pub enum Dialog {
     PlayWithErrors(Vec<(String, usize, usize, String)>),
     /// Closing a script tab with unsaved edits.
     CloseScript(String),
+    /// The open document changed on disk: compare, reload, overwrite or
+    /// cancel; the action runs after a successful save.
+    DiskConflict(Option<PendingAction>),
+    /// Unsaved work left by sessions that crashed (newest first).
+    Recover(Vec<crate::core::recovery::RecoverySession>),
+    /// Relink instances of a prefab that went missing.
+    RelinkPrefab(Box<super::data_safety::RelinkState>),
     /// Duplicate the selection several times with an offset.
     DuplicateArray {
         /// Number of copies.
@@ -516,6 +523,8 @@ pub struct UiState {
     pub level: super::level_tools::LevelToolState,
     /// Search panel (find in files, usages).
     pub search: super::search_panel::SearchPanelState,
+    /// Changed-on-disk banner, autosave errors (see `gui::data_safety`).
+    pub safety: super::data_safety::SafetyUi,
     /// Which panel owns the keyboard.
     pub focus: super::focus::FocusState,
     /// The effective keymap of the preferences.
@@ -665,6 +674,7 @@ impl Default for UiState {
             nav_tools: Default::default(),
             level: Default::default(),
             search: Default::default(),
+            safety: Default::default(),
             focus: Default::default(),
             keymap: Default::default(),
             keymap_edit: Default::default(),
@@ -741,6 +751,20 @@ impl UiState {
     /// Opens a tab (deferred like [`UiState::focus_tab`]).
     pub fn open_tab(&mut self, tab: Tab) {
         self.tab_requests.push(tab);
+    }
+
+    /// Removes a tab from the dock now, and drops any pending request to
+    /// focus it (which would bring it back).
+    pub fn close_tab_now(&mut self, tab: &Tab) {
+        self.tab_requests.retain(|t| t != tab);
+        let path = self
+            .dock
+            .iter_all_tabs()
+            .find(|(_, x)| *x == tab)
+            .map(|(p, _)| p);
+        if let Some(path) = path {
+            self.dock.remove_tab(path);
+        }
     }
 
     /// Applies deferred tab requests.

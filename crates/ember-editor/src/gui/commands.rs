@@ -24,6 +24,10 @@ pub enum Command {
     Save,
     /// Save the scene under a new path.
     SaveAs,
+    /// Replace the open document with its file on disk (undoable).
+    ReloadFromDisk,
+    /// Offer the unsaved work of sessions that crashed.
+    RecoverWork,
     /// New scene.
     NewScene,
     /// New script.
@@ -180,6 +184,8 @@ impl Command {
     pub const ALL: &'static [Command] = &[
         Command::Save,
         Command::SaveAs,
+        Command::ReloadFromDisk,
+        Command::RecoverWork,
         Command::NewScene,
         Command::NewScript,
         Command::NewMaterial,
@@ -260,6 +266,8 @@ impl Command {
         match self {
             Command::Save => "Save",
             Command::SaveAs => "Save Scene As…",
+            Command::ReloadFromDisk => "Reload from Disk",
+            Command::RecoverWork => "Recover Unsaved Work…",
             Command::NewScene => "New Scene…",
             Command::NewScript => "New Script…",
             Command::Export => "Export Game…",
@@ -341,6 +349,8 @@ impl Command {
     pub fn icon(self) -> &'static str {
         match self {
             Command::Save | Command::SaveAs => icons::FLOPPY_DISK,
+            Command::ReloadFromDisk => icons::ARROW_CLOCKWISE,
+            Command::RecoverWork => icons::ARROW_COUNTER_CLOCKWISE,
             Command::NewScene => icons::FILE_PLUS,
             Command::NewScript => icons::FILE_CODE,
             Command::Export => icons::EXPORT,
@@ -592,8 +602,8 @@ impl Command {
             Command::ToggleVisibility => !playing && has_sel,
             Command::Pause | Command::Step => playing,
             Command::SaveAs | Command::Export => !playing && core.prefab_mode().is_none(),
+            Command::NewScene | Command::ReloadFromDisk => !playing,
             Command::Import | Command::NewMaterial => !playing,
-            Command::NewScene => !playing,
             Command::PlayToggle | Command::PlayFromHere => playing || core.prefab_mode().is_none(),
             Command::Stop => playing,
             Command::DebugContinue
@@ -617,6 +627,17 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
     match cmd {
         Command::Save => save(core, ui),
         Command::SaveAs => ui.dialog = Some(Dialog::SaveAs(core.scene_path.clone())),
+        Command::ReloadFromDisk => {
+            let r = core.reload_from_disk();
+            ui.report(r, |p| {
+                format!("Reloaded {p} from disk (Undo brings your version back)")
+            });
+        }
+        Command::RecoverWork => {
+            if !super::data_safety::offer_recovery(core, ui) {
+                ui.status("No unsaved work to recover");
+            }
+        }
         Command::NewScene => request(core, ui, PendingAction::NewScene),
         Command::NewScript => {
             // Like the inspector's button: attach to the selected entity.
@@ -665,10 +686,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             });
         }
         Command::Copy => copy_selection(core, ui, ctx),
-        Command::Cut => {
-            copy_selection(core, ui, ctx);
-            delete_selection(core, ui);
-        }
+        Command::Cut => cut_selection(core, ui, ctx),
         Command::Paste => paste(core, ui, ctx, None),
         Command::PasteAsChild => {
             let p = core.selection.primary();
@@ -871,6 +889,21 @@ pub fn handle_shortcuts(
                     refused = Some((cmd, op.chords()[0]));
                     continue;
                 }
+                // A paste event carries the system clipboard: entities
+                // (copied here, or in another editor) replace the internal
+                // clipboard; anything else (text copied elsewhere since) is
+                // not mistaken for the entities copied before it.
+                if op == super::keymap::ClipboardOp::Paste
+                    && let Some(system) = paste_event_text(&i.events)
+                {
+                    if !paste_allowed(cmd, system) {
+                        ui.status("The clipboard holds no entities to paste");
+                        continue;
+                    }
+                    if crate::core::is_entity_clipboard(system) {
+                        ui.clipboard = Some(system.to_string());
+                    }
+                }
                 if !fire.contains(&cmd) {
                     fire.push(cmd);
                 }
@@ -960,6 +993,22 @@ pub fn intercept_text_shortcuts(ctx: &egui::Context, core: &mut EditorCore, ui: 
 /// the order they are matched (see [`super::keymap::Keymap::match_order`]).
 pub fn shortcut_order() -> Vec<(Command, KeyboardShortcut, bool)> {
     super::keymap::Keymap::default().match_order()
+}
+
+/// The text of the frame's paste event (Ctrl+V), if any.
+pub fn paste_event_text(events: &[egui::Event]) -> Option<&str> {
+    events.iter().find_map(|e| match e {
+        egui::Event::Paste(t) => Some(t.as_str()),
+        _ => None,
+    })
+}
+
+/// May the command the keymap binds to the paste chord run for a paste
+/// event carrying `system` (the system clipboard)? The entity pastes only
+/// when it holds entities; any other command bound there runs as usual.
+pub fn paste_allowed(cmd: Command, system: &str) -> bool {
+    !matches!(cmd, Command::Paste | Command::PasteAsChild)
+        || crate::core::is_entity_clipboard(system)
 }
 
 /// Editor commands for the clipboard events of a frame (`Copy`, `Cut`,
@@ -1076,7 +1125,7 @@ pub fn save(core: &mut EditorCore, ui: &mut UiState) {
         // reads the file on disk).
         if core.has_unsaved_changes() && !core.is_playing() {
             let r = core.save_scene(None);
-            ui.report(r, |p| format!("Saved {path} and {p}"));
+            super::data_safety::report_save(core, ui, r, None, |p| format!("Saved {path} and {p}"));
         }
         return;
     }
@@ -1085,7 +1134,7 @@ pub fn save(core: &mut EditorCore, ui: &mut UiState) {
         return;
     }
     let r = core.save_scene(None);
-    ui.report(r, |p| format!("Saved {p}"));
+    super::data_safety::report_save(core, ui, r, None, |p| format!("Saved {p}"));
 }
 
 /// Runs `action` now, or asks first when the scene has unsaved changes.
@@ -1099,14 +1148,15 @@ pub fn request(core: &mut EditorCore, ui: &mut UiState, action: PendingAction) {
     }
 }
 
-/// Drops unsaved scene and prefab changes (the user chose "Don't save"):
-/// a prefab open for editing is closed without saving and the scene is
-/// marked clean, so nothing asks again.
+/// Prepares for the action the user chose "Don't save" for: a prefab open
+/// for editing is closed without saving. The scene is left as it is, still
+/// marked unsaved: the action replaces it (opening another scene, starting
+/// a new one, switching projects), and if that fails or is cancelled the
+/// unsaved work is still there and still protected.
 pub fn discard_changes(core: &mut EditorCore) {
     if core.prefab_mode().is_some() {
         let _ = core.close_prefab(false);
     }
-    core.dirty = false;
 }
 
 /// Performs a pending action without asking.
@@ -1137,7 +1187,11 @@ pub fn perform(core: &mut EditorCore, ui: &mut UiState, action: PendingAction) {
                     discard_changes(core);
                     ui.actions.push(Action::Quit);
                 }
-                Err(e) => ui.error(format!("cannot start the editor: {e}")),
+                Err(e) => {
+                    // This editor stays: what it discarded is unsaved again.
+                    ui.safety.discarded = false;
+                    ui.error(format!("cannot start the editor: {e}"));
+                }
             }
         }
         PendingAction::NewScene => {
@@ -1145,6 +1199,8 @@ pub fn perform(core: &mut EditorCore, ui: &mut UiState, action: PendingAction) {
                 name: "New Scene".into(),
             })
         }
+        // "Don't save" already closed it (see `discard_changes`).
+        PendingAction::ClosePrefab if core.prefab_mode().is_none() => ui.prefab.invalidate(),
         PendingAction::ClosePrefab => super::prefab_ui::close(core, ui, false),
     }
 }
@@ -1219,6 +1275,27 @@ pub fn copy_selection(core: &mut EditorCore, ui: &mut UiState, ctx: &egui::Conte
             ui.clipboard = Some(text);
             ui.status(format!(
                 "Copied {} entit{}",
+                roots.len(),
+                if roots.len() == 1 { "y" } else { "ies" }
+            ));
+        }
+        Err(e) => ui.error(e.to_string()),
+    }
+}
+
+/// Cuts the selected subtrees: a later paste into this scene moves them
+/// back with their ids (see [`EditorCore::cut_entities`]).
+pub fn cut_selection(core: &mut EditorCore, ui: &mut UiState, ctx: &egui::Context) {
+    let roots = core.selection.roots(core.active_world());
+    if roots.is_empty() {
+        return;
+    }
+    match core.cut_entities(&roots) {
+        Ok(text) => {
+            ctx.copy_text(text.clone());
+            ui.clipboard = Some(text);
+            ui.status(format!(
+                "Cut {} entit{}",
                 roots.len(),
                 if roots.len() == 1 { "y" } else { "ies" }
             ));
@@ -2219,6 +2296,37 @@ mod tests {
         prefs.set(Command::Copy, &[]);
         let unbound = Keymap::new(&prefs);
         assert!(clipboard_commands(&[egui::Event::Copy], &unbound).is_empty());
+    }
+
+    #[test]
+    fn ctrl_v_pastes_only_entities_from_the_system_clipboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let id = core.create_entity("Crate", None, None).unwrap();
+        let copied = core.copy_entities(&[id]).unwrap();
+        let evs = [egui::Event::Paste(copied.clone())];
+        assert_eq!(paste_event_text(&evs), Some(copied.as_str()));
+        assert!(paste_allowed(Command::Paste, &copied));
+        assert!(paste_allowed(Command::PasteAsChild, &copied));
+        // Text copied in another program since is not the entities.
+        let text = "hello from a browser";
+        assert!(!paste_allowed(Command::Paste, text));
+        assert!(!paste_allowed(Command::PasteAsChild, text));
+        // Another command bound to the paste chord runs as bound.
+        assert!(paste_allowed(Command::Duplicate, text));
+        assert_eq!(paste_event_text(&[egui::Event::Copy]), None);
+    }
+
+    #[test]
+    fn dont_save_keeps_the_scene_marked_unsaved_until_it_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.create_entity("Unsaved", None, None).unwrap();
+        discard_changes(&mut core);
+        // If the action that follows fails or is cancelled, the work is
+        // still protected.
+        assert!(core.dirty);
+        assert!(core.has_unsaved_changes());
     }
 
     #[test]

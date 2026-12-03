@@ -520,6 +520,33 @@ fn clipboard_chords_run_what_the_keymap_binds() {
     );
 }
 
+/// Ctrl+V runs Paste through the keymap, and Paste then checks what the
+/// system clipboard holds: text copied in another program since the entity
+/// copy is not mistaken for those entities.
+#[test]
+fn ctrl_v_pastes_through_the_keymap_and_only_entities() {
+    let mut h = harness_with_entities();
+    let before = entity_count(&h);
+    h.click(h.panel(&Tab::Scene).center());
+    h.key(Key::C, Modifiers::COMMAND);
+    assert!(h.ui.clipboard.is_some(), "copied");
+    // Something else lands on the system clipboard.
+    h.clipboard = "hello from a browser".into();
+    h.key(Key::V, Modifiers::COMMAND);
+    assert_eq!(entity_count(&h), before, "nothing pasted");
+    h.idle();
+    assert!(h.find_containing("no entities to paste").is_some());
+    // Entities on the system clipboard paste again.
+    h.key(Key::C, Modifiers::COMMAND);
+    h.key(Key::V, Modifiers::COMMAND);
+    assert_eq!(entity_count(&h), before + 1, "pasted");
+    // Unbound Paste: Ctrl+V does nothing, even with entities to paste.
+    h.ui.prefs.keymap.set(Command::Paste, &[]);
+    h.idle();
+    h.key(Key::V, Modifiers::COMMAND);
+    assert_eq!(entity_count(&h), before + 1, "unbound Paste did not paste");
+}
+
 #[test]
 fn the_keyboard_leaves_a_closed_script_tab() {
     let mut h = Harness::new();

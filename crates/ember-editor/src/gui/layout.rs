@@ -271,6 +271,8 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             m.separator();
             commands::menu_item(m, Command::Save, core, ui);
             commands::menu_item(m, Command::SaveAs, core, ui);
+            commands::menu_item(m, Command::ReloadFromDisk, core, ui);
+            commands::menu_item(m, Command::RecoverWork, core, ui);
             commands::menu_item(m, Command::CloseTab, core, ui);
             m.separator();
             commands::menu_item(m, Command::NewScript, core, ui);
@@ -724,8 +726,21 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
             )
             .show(root, |u| super::prefab_ui::mode_banner(u, core, ui));
     }
+    if super::data_safety::banner_visible(ui) {
+        egui::Panel::top("disk_conflict")
+            .frame(
+                egui::Frame::new()
+                    .fill(PALETTE.warning.gamma_multiply(0.25))
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
+            )
+            .show(root, |u| super::data_safety::disk_banner(u, core, ui));
+    }
 
     commands::intercept_text_shortcuts(&ctx, core, ui);
+    // Files moved by renames and their undo/redo: open script tabs follow.
+    for (from, to) in core.take_file_moves() {
+        dialogs::rename_open_documents(ui, &from, &to);
+    }
     let mut dock = std::mem::replace(&mut ui.dock, DockState::new(Vec::new()));
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(PALETTE.bg_deep))

@@ -33,8 +33,8 @@ use super::script_diagnostics as diag;
 use super::state::{ScriptDoc, Tab, UiState};
 use super::theme::PALETTE;
 use super::widgets;
-use crate::core::EditorCore;
 use crate::core::debugger::shift_breakpoints;
+use crate::core::{EditorCore, EditorError};
 
 /// Code colours.
 mod syntax {
@@ -215,27 +215,52 @@ fn gutter_line(y: f32, tops: &[f32], bottom: f32) -> Option<usize> {
 /// Opens a script tab (loading it if needed) and optionally moves the
 /// cursor to (line, column).
 pub fn open_at(core: &mut EditorCore, ui: &mut UiState, path: &str, goto: Option<(usize, usize)>) {
-    if !ui.scripts.contains_key(path) {
-        match core.assets.read_string(path) {
-            Ok(text) => {
-                let doc = ScriptDoc {
-                    saved: text.clone(),
-                    text,
-                    disk_mtime: mtime(core, path),
-                    ..Default::default()
-                };
-                ui.scripts.insert(path.to_string(), doc);
-            }
-            Err(e) => {
-                ui.error(format!("Cannot open {path}: {e}"));
-                return;
-            }
-        }
+    if !load(core, ui, path) {
+        return;
     }
     if let Some(doc) = ui.scripts.get_mut(path) {
         doc.goto = goto.or(doc.goto);
     }
     ui.open_tab(Tab::Script(path.to_string()));
+}
+
+/// Loads a script's document from disk unless it is loaded already,
+/// without opening or focusing a tab. Returns whether it is loaded.
+fn load(core: &EditorCore, ui: &mut UiState, path: &str) -> bool {
+    if ui.scripts.contains_key(path) {
+        return true;
+    }
+    match core.assets.read_string(path) {
+        Ok(text) => {
+            let doc = ScriptDoc {
+                saved: text.clone(),
+                text,
+                disk_mtime: mtime(core, path),
+                ..Default::default()
+            };
+            ui.scripts.insert(path.to_string(), doc);
+            true
+        }
+        Err(e) => {
+            ui.error(format!("Cannot open {path}: {e}"));
+            false
+        }
+    }
+}
+
+/// Closes a script tab right away, after the close dialog's Save or Don't
+/// save: the document is dropped and the tab leaves the dock in the same
+/// frame, so nothing reloads the file into a tab the user just closed.
+pub fn close(core: &mut EditorCore, ui: &mut UiState, path: &str, save_first: bool) {
+    if save_first {
+        save(core, ui, path);
+        if ui.scripts.get(path).is_some_and(ScriptDoc::dirty) {
+            // The save failed (and said why): keep the work open.
+            return;
+        }
+    }
+    ui.scripts.remove(path);
+    ui.close_tab_now(&Tab::Script(path.to_string()));
 }
 
 /// Opens a script tab.
@@ -279,7 +304,10 @@ fn take_disk_text(core: &mut EditorCore, path: &str, doc: &mut ScriptDoc, text: 
 
 /// Saves a script document (compiling it; saving with errors is allowed
 /// and reported). The breakpoints shown for the buffer become the saved
-/// ones.
+/// ones. A file that changed on disk since the document was loaded or
+/// saved is not replaced: the tab raises its conflict banner (Reload from
+/// disk / Keep my version) instead, and saving again after "Keep my
+/// version" replaces the file.
 pub fn save(core: &mut EditorCore, ui: &mut UiState, path: &str) {
     let Some(doc) = ui.scripts.get_mut(path) else {
         return;
@@ -287,15 +315,43 @@ pub fn save(core: &mut EditorCore, ui: &mut UiState, path: &str) {
     refresh_doc(core, path, doc);
     let text = doc.text.clone();
     let shown: Vec<u32> = doc.breakpoints.iter().copied().collect();
-    let r = core.write_script(path, &text, true);
+    let r = core.save_script_buffer(path, &text, true, &doc.saved);
+    if let Err(EditorError::Conflict(_)) = &r {
+        if !doc.conflict {
+            // As if the disk check had noticed it: the saved breakpoints
+            // follow the file, the buffer keeps its own.
+            if let Ok(disk) = core.assets.read_string(path) {
+                core.rebase_breakpoints(path, &doc.saved, &disk);
+            }
+            doc.bp_generation = Some(core.breakpoint_generation());
+            doc.disk_mtime = mtime(core, path);
+            doc.conflict = true;
+        }
+        ui.toast(
+            ember_runtime::LogLevel::Warn,
+            format!(
+                "{path} changed on disk after you opened it, so it was not saved: choose Reload from disk or Keep my version in its tab"
+            ),
+        );
+        return;
+    }
     let playing = core.is_playing();
+    // Paused on a breakpoint or error: the new code takes over when the
+    // game continues, before the rest of the frame runs.
+    let paused = core.is_debug_paused();
     if let Some(diags) = ui.report(r, |d| {
         if d.iter().any(|d| d.is_error()) {
             format!("Saved {path} with {}", diag::summary(d))
         } else {
             format!(
                 "Saved {path}{}",
-                if playing { " (hot reloaded)" } else { "" }
+                if paused {
+                    " (applies when you continue)"
+                } else if playing {
+                    " (hot reloaded)"
+                } else {
+                    ""
+                }
             )
         }
     }) && let Some(doc) = ui.scripts.get_mut(path)
@@ -313,6 +369,20 @@ pub fn save(core: &mut EditorCore, ui: &mut UiState, path: &str) {
             doc.bp_generation = None;
         }
     }
+}
+
+/// "Keep my version" in a conflict banner: the buffer now builds on the
+/// file's current version, so the next save replaces it (the user chose
+/// so); until then nothing is written.
+pub fn keep_my_version(core: &EditorCore, ui: &mut UiState, path: &str) {
+    let Some(doc) = ui.scripts.get_mut(path) else {
+        return;
+    };
+    if let Ok(disk) = core.assets.read_string(path) {
+        doc.saved = disk;
+    }
+    doc.disk_mtime = mtime(core, path);
+    doc.conflict = false;
 }
 
 /// Checks open documents against the files on disk: clean documents reload,
@@ -604,9 +674,10 @@ pub fn take_text_before_confirm(events: &mut Vec<egui::Event>) -> Option<String>
 /// Draws one script tab.
 pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     if !ui.scripts.contains_key(path) {
-        // The tab survived a restart (saved layout): load the document.
-        open_at(core, ui, path, None);
-        if !ui.scripts.contains_key(path) {
+        // The tab survived a restart (saved layout): load the document. It
+        // is only loaded: opening the tab here would bring back a tab that
+        // is being closed.
+        if !load(core, ui, path) {
             widgets::empty_state(u, icons::WARNING, "Script not found", path);
             return;
         }
@@ -681,7 +752,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                         if u.button("Reload from disk").clicked() {
                             reload = true;
                         }
-                        if u.button("Keep my version").clicked() {
+                        if u
+                            .button("Keep my version")
+                            .on_hover_text(
+                                "Keep editing your version; saving it then replaces the file on disk",
+                            )
+                            .clicked()
+                        {
                             keep_mine = true;
                         }
                     });
@@ -698,8 +775,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         doc.bp_generation = None;
         doc.conflict = false;
     }
-    if keep_mine && let Some(doc) = ui.scripts.get_mut(path) {
-        doc.conflict = false;
+    if keep_mine {
+        keep_my_version(core, ui, path);
     }
 
     let editor_id = editor_id(path);
@@ -1711,6 +1788,103 @@ mod tests {
         assert_eq!(tops.len(), 301);
         assert_eq!(tops, rows);
         assert!(tops.windows(2).all(|w| w[1] > w[0]));
+    }
+
+    fn has_tab(ui: &UiState, path: &str) -> bool {
+        let tab = Tab::Script(path.to_string());
+        ui.dock.iter_all_tabs().any(|(_, t)| *t == tab)
+    }
+
+    #[test]
+    fn dont_save_closes_a_modified_script_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let path = "scripts/close_me.spk";
+        core.write_script(path, "fn on_start() {\n}\n", false)
+            .unwrap();
+        let mut ui = UiState::default();
+        open(&mut core, &mut ui, path);
+        ui.apply_tab_requests();
+        assert!(has_tab(&ui, path));
+        ui.scripts
+            .get_mut(path)
+            .unwrap()
+            .text
+            .push_str("// unsaved\n");
+
+        close(&mut core, &mut ui, path, false);
+        assert!(!has_tab(&ui, path), "the tab closes in the same frame");
+        assert!(!ui.scripts.contains_key(path));
+        // Later frames do not bring it back.
+        ui.apply_tab_requests();
+        assert!(!has_tab(&ui, path));
+        assert_eq!(
+            core.assets.read_string(path).unwrap(),
+            "fn on_start() {\n}\n",
+            "nothing was saved"
+        );
+    }
+
+    #[test]
+    fn saving_over_an_outside_change_asks_instead_of_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let path = "scripts/shared.spk";
+        core.write_script(path, "fn on_start() {\n}\n", false)
+            .unwrap();
+        let mut ui = UiState::default();
+        open(&mut core, &mut ui, path);
+        let mine = "fn on_start() {\n    print(\"mine\")\n}\n";
+        ui.scripts.get_mut(path).unwrap().text = mine.to_string();
+        // Changed elsewhere within one disk poll: the tab does not know yet.
+        let theirs = "fn on_start() {\n    print(\"theirs\")\n}\n";
+        std::fs::write(dir.path().join(path), theirs).unwrap();
+        save(&mut core, &mut ui, path);
+        assert_eq!(core.assets.read_string(path).unwrap(), theirs, "kept");
+        let doc = &ui.scripts[path];
+        assert!(doc.conflict, "the tab shows Reload / Keep my version");
+        assert!(doc.dirty(), "the buffer keeps the user's work");
+        // Saving again without choosing still does not overwrite.
+        save(&mut core, &mut ui, path);
+        assert_eq!(core.assets.read_string(path).unwrap(), theirs);
+        // "Keep my version", then save: replaces the file, deliberately.
+        keep_my_version(&core, &mut ui, path);
+        assert!(!ui.scripts[path].conflict);
+        assert!(ui.scripts[path].dirty());
+        save(&mut core, &mut ui, path);
+        assert_eq!(core.assets.read_string(path).unwrap(), mine);
+        assert!(!ui.scripts[path].dirty());
+    }
+
+    #[test]
+    fn save_and_close_writes_then_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let path = "scripts/close_me.spk";
+        core.write_script(path, "fn on_start() {\n}\n", false)
+            .unwrap();
+        let mut ui = UiState::default();
+        open(&mut core, &mut ui, path);
+        ui.apply_tab_requests();
+        let edited = "fn on_start() {\n    print(\"x\")\n}\n";
+        ui.scripts.get_mut(path).unwrap().text = edited.into();
+        close(&mut core, &mut ui, path, true);
+        assert!(!has_tab(&ui, path));
+        assert_eq!(core.assets.read_string(path).unwrap(), edited);
+    }
+
+    #[test]
+    fn loading_a_restored_tab_does_not_reopen_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let path = "scripts/a.spk";
+        core.write_script(path, "fn on_start() {\n}\n", false)
+            .unwrap();
+        let mut ui = UiState::default();
+        assert!(load(&core, &mut ui, path));
+        assert!(ui.scripts.contains_key(path));
+        assert!(ui.tab_requests.is_empty());
+        assert!(!load(&core, &mut ui, "scripts/missing.spk"));
     }
 
     #[test]

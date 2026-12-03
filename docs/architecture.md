@@ -387,11 +387,33 @@ is renumbered, instantiated or duplicated.
 
 **Editor.** `EditorCore` wraps every prefab operation (create, instantiate,
 apply, revert, unpack, prefab edit mode) in one undo step; steps carry the
-prefab files they wrote (`history::FileChange`), so undo restores the scene
-and its prefabs together; an asset rename records the moved files and the
-rewritten references the same way, so undoing it moves the file back
-(and the editor follows the move: undoing the rename of the open scene
-puts its path back). `prefab.create` never replaces an existing file unless
+prefab files they wrote (`history::FileWrite`), so undo restores the scene
+and its prefabs together. File writes in the history are compare-and-swap:
+undo and redo write a file only while it still holds what the step left
+there, so a file changed since is never replaced. An asset rename is
+recorded as a move, not as snapshots: undo moves the file or folder back as
+it is now and rewrites the references on their current contents, so edits
+made after the rename survive (and the editor follows the move: undoing the
+rename of the open scene puts its path back). The move is made before the
+step is applied, so a move that fails leaves the history and the scene
+untouched; the scene waiting behind an open prefab follows renames in
+memory and in its file. A step can also carry the document's name, leading
+comments and prefab root (`history::DocState`), which is how undoing a
+reload restores all of the editor's version. The history keeps a save
+point that drives the dirty flag, and steps that do not change the saved
+document (file moves, prefab reloads) leave it alone. Saving refuses with a
+conflict when the document's file changed on disk (by content hash, read
+afresh on every save; polling hashes only when the file's time or size
+moved), and so does a Save As onto an existing file or a script save over
+a file changed since the buffer was loaded (`save_script_buffer`);
+`EditorCore::reload_from_disk` takes the file's version as an undoable
+step. Unsaved documents are autosaved to `.ember/recovery/<session>/`
+(`core::recovery`; each session holds a lock on its folder, so a folder
+whose lock is free is a crashed session to offer; without working locks a
+heartbeat file stands in, folders are prepared under a temporary name and
+renamed into place, and copies are named by content with the manifest
+written last). Restored script buffers stay in the core, and in every
+autosave, until a front end takes them or the script is saved. `prefab.create` never replaces an existing file unless
 asked to (`overwrite`). Prefab files changed outside the editor update
 their instances when assets are polled, as one undo step on top of the
 kept history. Undo never touches the file (it belongs to whoever changed

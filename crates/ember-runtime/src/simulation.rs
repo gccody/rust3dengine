@@ -348,8 +348,42 @@ impl Simulation {
             self.apply_audio_pause();
             return;
         }
+        self.apply_pending_reloads();
+    }
+
+    /// Applies the script reloads deferred while a hook was paused (see
+    /// [`Simulation::hot_reload`]). Called once no call is paused any more.
+    /// Returns the paths it reloaded.
+    fn apply_pending_reloads(&mut self) -> Vec<String> {
+        let mut applied = Vec::new();
         for (path, source) in std::mem::take(&mut self.pending_reloads) {
-            let _ = self.scripts.hot_reload(&mut self.state, &path, &source);
+            if self.reload_or_report(&path, &source) {
+                applied.push(path);
+            }
+        }
+        applied
+    }
+
+    /// Hot-reloads one script; a version that does not compile is reported
+    /// in the log (the previous version keeps running) instead of being
+    /// dropped silently. Returns whether it was reloaded.
+    fn reload_or_report(&mut self, path: &str, source: &str) -> bool {
+        match self.scripts.hot_reload(&mut self.state, path, source) {
+            Ok(_) => {
+                self.state.log.info("engine", format!("reloaded {path}"));
+                true
+            }
+            Err(diags) => {
+                let first = diags.first().map(|d| format!(": {d}")).unwrap_or_default();
+                self.state.log.error(
+                    "engine",
+                    format!(
+                        "{path} was not reloaded, the previous version keeps running ({} error(s){first})",
+                        diags.len()
+                    ),
+                );
+                false
+            }
         }
     }
 
@@ -485,12 +519,28 @@ impl Simulation {
     /// Continues (or steps) the paused hook, then the rest of the frame.
     /// Returns `true` if a script paused again. Does nothing when no
     /// script is paused.
+    ///
+    /// Script changes saved while the hook was paused (a fix for the error
+    /// it stopped on, typically) apply as soon as the paused call is over,
+    /// *before* the rest of the frame runs: the other instances of the
+    /// script run the fixed code instead of stopping on the same, already
+    /// fixed error one after the other. Scripts changed on disk meanwhile
+    /// are picked up at the same point.
     pub fn debug_resume(&mut self, how: Resume) -> bool {
         if !self.scripts.is_paused() {
             return false;
         }
         if self.scripts.resume(&mut self.state, how) == Flow::Paused {
             return true;
+        }
+        let applied = self.apply_pending_reloads();
+        let assets = Arc::clone(&self.state.assets);
+        for (path, text) in self.scripts.changed_scripts(assets.as_ref()) {
+            // A reload handed over by the host wins over the file.
+            if applied.contains(&path) {
+                continue;
+            }
+            self.reload_or_report(&path, &text);
         }
         self.run();
         self.apply_audio_pause();

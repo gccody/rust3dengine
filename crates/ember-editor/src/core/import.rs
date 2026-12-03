@@ -603,32 +603,27 @@ impl EditorCore {
     }
 
     /// Moves a model's import settings along when the model file moves (`from` and `to`
-    /// are normalized project paths). Returns the `(old, new, bytes)` of the moved settings
-    /// so the caller's undo step can move them back.
-    pub(crate) fn move_import_settings(
-        &mut self,
-        from: &str,
-        to: &str,
-    ) -> Option<(String, String, Vec<u8>)> {
+    /// are normalized project paths). Renames call it, and so do their undo and redo
+    /// (which move the model back and forth), so the settings always sit beside the
+    /// model with whatever they contain by then. Settings already at `to` are kept.
+    pub(crate) fn move_import_settings(&mut self, from: &str, to: &str) {
         if !is_model_path(from) {
-            return None;
+            return;
         }
         let (old, new) = (settings_path(from), settings_path(to));
-        let old_full = self.assets.full_path(&old).ok()?;
-        let new_full = self.assets.full_path(&new).ok()?;
+        let (Ok(old_full), Ok(new_full)) =
+            (self.assets.full_path(&old), self.assets.full_path(&new))
+        else {
+            return;
+        };
         if !old_full.is_file() || new_full.exists() {
-            return None;
+            return;
         }
-        let bytes = std::fs::read(&old_full).ok()?;
-        match std::fs::rename(&old_full, &new_full) {
-            Ok(()) => Some((old, new, bytes)),
-            Err(e) => {
-                self.log.warn(
-                    "editor",
-                    format!("could not move {old} along with its model: {e}"),
-                );
-                None
-            }
+        if let Err(e) = std::fs::rename(&old_full, &new_full) {
+            self.log.warn(
+                "editor",
+                format!("could not move {old} along with its model: {e}"),
+            );
         }
     }
 }
@@ -956,20 +951,24 @@ mod tests {
         assert_eq!(huge.sanitized().scale, 1e4);
     }
 
-    /// A model too large to keep for undo is moved for good; its settings must stay with
-    /// it when the rename is undone instead of moving back alone.
+    /// A model's import settings follow it through a rename and its undo and
+    /// redo, however large the model (renames undo by moving it, never by
+    /// keeping its bytes), so they never end up beside a missing file.
     #[test]
-    fn settings_stay_with_a_model_too_large_to_move_back() {
+    fn settings_follow_a_large_model_through_undo_and_redo() {
         let (d, mut core) = core();
         let big = std::fs::File::create(d.path().join("big.glb")).unwrap();
-        big.set_len(super::super::MAX_UNDOABLE_MOVE_BYTES + 1)
-            .unwrap();
+        big.set_len(200 << 20).unwrap();
         drop(big);
         std::fs::write(d.path().join("big.glb.import.ron"), "(scale: 2.0)").unwrap();
         core.rename_asset("big.glb", "moved.glb").unwrap();
         assert!(d.path().join("moved.glb.import.ron").is_file());
         core.undo().unwrap();
-        assert!(d.path().join("moved.glb").is_file(), "not moved back");
+        assert!(d.path().join("big.glb").is_file(), "moved back");
+        assert!(d.path().join("big.glb.import.ron").is_file());
+        assert!(!d.path().join("moved.glb.import.ron").exists());
+        core.redo().unwrap();
+        assert!(d.path().join("moved.glb").is_file());
         assert!(d.path().join("moved.glb.import.ron").is_file());
         assert!(!d.path().join("big.glb.import.ron").exists());
     }
