@@ -264,6 +264,10 @@ pub struct Prefs {
     pub keymap: super::keymap::KeymapPrefs,
     /// Opening scripts in an external code editor.
     pub external_editor: super::external_editor::ExternalEditorPrefs,
+    /// The file could not be read and could not be backed up either:
+    /// saving would destroy it, so nothing is saved this session.
+    #[serde(skip)]
+    pub save_blocked: bool,
 }
 
 impl Default for Prefs {
@@ -284,6 +288,7 @@ impl Default for Prefs {
             export_players: BTreeMap::new(),
             keymap: Default::default(),
             external_editor: Default::default(),
+            save_blocked: false,
         }
     }
 }
@@ -734,6 +739,8 @@ impl UiState {
         for t in std::mem::take(&mut self.tab_requests) {
             self.focus_tab_now(t);
         }
+        // A closed panel no longer owns the keyboard.
+        super::focus::validate_scope(self);
     }
 
     fn focus_tab_now(&mut self, tab: Tab) {
@@ -817,6 +824,7 @@ impl UiState {
                 self.maximized = Some(full);
             }
         }
+        super::focus::validate_scope(self);
     }
 
     /// Resets the dock layout (keeping open script tabs).
@@ -831,6 +839,7 @@ impl UiState {
         for s in scripts {
             self.open_tab_now(s);
         }
+        super::focus::validate_scope(self);
     }
 
     /// Is any tab of this kind open?

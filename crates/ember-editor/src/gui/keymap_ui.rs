@@ -50,6 +50,8 @@ pub struct KeymapEditState {
     pub pending: Option<PendingConflict>,
     /// "Reset all" asked for confirmation.
     pub confirm_reset: bool,
+    /// Why the last recorded key was refused (a clipboard or fixed key).
+    pub refused: Option<String>,
 }
 
 /// What a key press means while a binding is recorded.
@@ -59,11 +61,17 @@ pub enum CaptureInput {
     Cancel,
     /// The keys to bind.
     Keys(KeyboardShortcut),
+    /// A clipboard chord (Ctrl+C, …): the window reports it as a clipboard
+    /// event without the key, so it cannot be bound.
+    Clipboard(keymap::ClipboardOp),
 }
 
 /// The first key press among `events`, as capture input.
 pub fn captured_input(events: &[egui::Event]) -> Option<CaptureInput> {
     events.iter().find_map(|e| match e {
+        e if keymap::ClipboardOp::of_event(e).is_some() => {
+            keymap::ClipboardOp::of_event(e).map(CaptureInput::Clipboard)
+        }
         egui::Event::Key {
             key,
             pressed: true,
@@ -142,14 +150,31 @@ fn process_capture(ctx: &egui::Context, ui: &mut UiState) {
     };
     let input = ctx.input_mut(|i| {
         let input = captured_input(&i.events);
-        i.events
-            .retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)));
+        i.events.retain(|e| {
+            !matches!(
+                e,
+                egui::Event::Key { .. }
+                    | egui::Event::Text(_)
+                    | egui::Event::Copy
+                    | egui::Event::Cut
+                    | egui::Event::Paste(_)
+            )
+        });
         input
     });
     match input {
         None => {}
         Some(CaptureInput::Cancel) => ui.keymap_edit.capture = None,
+        Some(CaptureInput::Clipboard(op)) => {
+            // Keep recording: the user picks another key.
+            let s = op.chords()[0];
+            ui.keymap_edit.refused = keymap::unbindable_reason(ctx, &s);
+        }
+        Some(CaptureInput::Keys(s)) if keymap::unbindable_reason(ctx, &s).is_some() => {
+            ui.keymap_edit.refused = keymap::unbindable_reason(ctx, &s);
+        }
         Some(CaptureInput::Keys(s)) => {
+            ui.keymap_edit.refused = None;
             ui.keymap_edit.capture = None;
             match apply_binding(&mut ui.prefs.keymap, capture, s, false) {
                 Ok(()) => {
@@ -197,6 +222,7 @@ pub fn dialog(ctx: &egui::Context, ui: &mut UiState) {
         ui.keymap_edit.capture = None;
         ui.keymap_edit.pending = None;
         ui.keymap_edit.confirm_reset = false;
+        ui.keymap_edit.refused = None;
     }
 }
 
@@ -231,7 +257,27 @@ fn body(u: &mut Ui, ui: &mut UiState, map: &Keymap) {
             ui.keymap_edit.confirm_reset = true;
         }
     });
+    if let Some(why) = ui.keymap_edit.refused.clone() {
+        u.add(
+            egui::Label::new(
+                RichText::new(format!("{}  {why}", icons::WARNING)).color(PALETTE.warning),
+            )
+            .wrap(),
+        );
+    }
     let conflicts = map.conflicts();
+    for (cmd, s, what) in map.fixed_conflicts() {
+        u.label(
+            RichText::new(format!(
+                "{}  {} of {} is a fixed key ({what}); both would act. Change it.",
+                icons::WARNING,
+                ctx.format_shortcut(&s),
+                cmd.label(),
+            ))
+            .color(PALETTE.error)
+            .small(),
+        );
+    }
     for c in &conflicts {
         u.label(
             RichText::new(format!(
@@ -341,15 +387,27 @@ fn preset_row(u: &mut Ui, ui: &mut UiState) -> bool {
                         .clicked()
                         && p != current
                     {
-                        ui.prefs.keymap.preset = p;
-                        // Overrides that now equal the preset disappear.
-                        ui.prefs.keymap.sanitize();
+                        // The current overrides are kept for the old
+                        // preset; the new one gets its own back.
+                        ui.prefs.keymap.switch_preset(p);
                         changed = true;
                     }
                 }
             });
     });
     widgets::hint(u, ui.prefs.keymap.preset.description());
+    let map = Keymap::new(&ui.prefs.keymap);
+    let n = map.conflicts().len() + map.fixed_conflicts().len();
+    if n > 0 {
+        u.label(
+            RichText::new(format!(
+                "{}  {n} conflicting shortcut(s): see Edit shortcuts…",
+                icons::WARNING
+            ))
+            .color(PALETTE.error)
+            .small(),
+        );
+    }
     changed
 }
 
@@ -406,6 +464,7 @@ fn command_row(
                     replace: Some(i),
                 });
                 ui.keymap_edit.pending = None;
+                ui.keymap_edit.refused = None;
             }
             if widgets::icon_button(u, icons::X, "Remove this shortcut").clicked() {
                 remove_binding(&mut ui.prefs.keymap, cmd, i);
@@ -431,6 +490,7 @@ fn command_row(
         {
             ui.keymap_edit.capture = Some(Capture { cmd, replace: None });
             ui.keymap_edit.pending = None;
+            ui.keymap_edit.refused = None;
         }
         if u.add_enabled(
             overridden,
@@ -524,6 +584,59 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_and_fixed_keys_are_refused_while_recording() {
+        assert_eq!(
+            captured_input(&[egui::Event::Copy]),
+            Some(CaptureInput::Clipboard(keymap::ClipboardOp::Copy))
+        );
+        assert_eq!(
+            captured_input(&[egui::Event::Paste("x".into())]),
+            Some(CaptureInput::Clipboard(keymap::ClipboardOp::Paste))
+        );
+        let ctx = egui::Context::default();
+        let mut ui = UiState {
+            dialog: Some(Dialog::Shortcuts),
+            ..Default::default()
+        };
+        let frame = |ui: &mut UiState, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |root| dialog(root.ctx(), ui));
+            out.textures_delta.clear();
+        };
+        let cap = Capture {
+            cmd: Command::Frame,
+            replace: Some(0),
+        };
+        ui.keymap_edit.capture = Some(cap);
+        frame(&mut ui, vec![egui::Event::Copy]);
+        assert_eq!(ui.keymap_edit.capture, Some(cap), "still recording");
+        assert!(
+            ui.keymap_edit
+                .refused
+                .as_deref()
+                .unwrap()
+                .contains("clipboard")
+        );
+        // A backend that does send the key press is refused the same way.
+        frame(&mut ui, vec![key(Key::V, Modifiers::COMMAND)]);
+        assert_eq!(ui.keymap_edit.capture, Some(cap));
+        frame(&mut ui, vec![key(Key::ArrowUp, Modifiers::NONE)]);
+        assert!(ui.keymap_edit.refused.as_deref().unwrap().contains("fixed"));
+        assert!(!ui.prefs.keymap.is_overridden(Command::Frame));
+        frame(&mut ui, vec![key(Key::G, Modifiers::NONE)]);
+        assert!(ui.keymap_edit.capture.is_none());
+        assert!(ui.keymap_edit.refused.is_none());
+        assert_eq!(ui.prefs.keymap.overrides["frame"], vec!["G".to_string()]);
+    }
+
+    #[test]
     fn a_used_key_is_only_moved_on_request() {
         let mut prefs = KeymapPrefs::default();
         let ctrl_d = KeyboardShortcut::new(Modifiers::COMMAND, Key::D);
@@ -553,9 +666,14 @@ mod tests {
             replace: None,
         };
         apply_binding(&mut prefs, add, f7, false).unwrap();
-        // F6 is the debugger's Break key: they may share it (it only takes
-        // the key while a game runs and is not paused).
-        apply_binding(&mut prefs, add, f6, false).unwrap();
+        // F6 is the debugger's Break key: it takes the key while a game
+        // runs, so Toggle Grid may only have it by moving it.
+        assert_eq!(
+            apply_binding(&mut prefs, add, f6, false),
+            Err(vec![Command::DebugPause])
+        );
+        apply_binding(&mut prefs, add, f6, true).unwrap();
+        assert!(Keymap::new(&prefs).bindings(Command::DebugPause).is_empty());
         assert_eq!(Keymap::new(&prefs).bindings(Command::ToggleGrid), &[f7, f6]);
         // Adding a key the command already has does not duplicate it.
         apply_binding(&mut prefs, add, f6, false).unwrap();

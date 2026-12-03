@@ -333,8 +333,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         ui.dragging_asset = None;
     }
 
-    // Arrow keys, F2 and H work while the hierarchy owns the keyboard (it
-    // was the last panel clicked; see `focus`).
+    // Arrow keys work while the hierarchy owns the keyboard (it was the
+    // last panel clicked; see `focus`).
     if super::focus::has_keyboard(ui, &super::state::Tab::Hierarchy)
         && u.ctx().memory(|m| m.focused().is_none())
         && ui.renaming.is_none()
@@ -935,14 +935,14 @@ pub fn context_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, id: Ent
 }
 
 fn keyboard(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rows: &[Row]) {
-    let (up, down, left, right, f2, h) = u.input(|i| {
+    // F2 (Rename) and H (Hide / Show Selection) are keymap commands; the
+    // arrows are fixed navigation keys (see `keymap::FIXED_KEYS`).
+    let (up, down, left, right) = u.input(|i| {
         (
             i.key_pressed(egui::Key::ArrowUp),
             i.key_pressed(egui::Key::ArrowDown),
             i.key_pressed(egui::Key::ArrowLeft),
             i.key_pressed(egui::Key::ArrowRight),
-            i.key_pressed(egui::Key::F2),
-            i.key_pressed(egui::Key::H) && !i.modifiers.any(),
         )
     });
     let current = core
@@ -987,19 +987,6 @@ fn keyboard(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rows: &[Row]) {
         }
         if right && row.has_children && !row.expanded {
             ui.hierarchy.collapsed.remove(&row.id);
-        }
-        if f2 {
-            ui.renaming = Some((row.id, core.active_world().name(row.id)));
-        }
-        if h {
-            let vis = core
-                .active_world()
-                .get::<MeshRenderer>(row.id)
-                .map(|m| m.visible);
-            if let Some(v) = vis {
-                let ids = core.selection.ids().to_vec();
-                commands::set_visible(core, ui, &ids, !v);
-            }
         }
     }
 }

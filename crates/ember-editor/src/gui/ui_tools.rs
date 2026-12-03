@@ -1412,7 +1412,7 @@ pub fn overlay(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rec
     let preset_enabled = Command::UiAnchorPreset(AnchorPreset::Center, false, false).enabled(core);
     let mut picked = None;
     let mut native = false;
-    egui::Area::new(egui::Id::unique("viewport_ui_tools"))
+    let overlay = egui::Area::new(egui::Id::unique("viewport_ui_tools"))
         .order(egui::Order::Middle)
         .fixed_pos(rect.min + egui::vec2(8.0, 46.0))
         .show(ctx, |a| {
@@ -1451,6 +1451,7 @@ pub fn overlay(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rec
                 });
             });
         });
+    super::focus::record_scene_overlay(ui, overlay.response.layer_id);
     if let Some((preset, set_pivot, snap)) = picked {
         super::commands::run(
             Command::UiAnchorPreset(preset, set_pivot, snap),

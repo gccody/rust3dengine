@@ -164,6 +164,25 @@ pub fn build_command(
     Ok((fill(program), out))
 }
 
+/// Waits for a started program on a background thread, so it does not stay
+/// behind as a zombie process once it exits (dropping a `Child` never
+/// collects its exit status). The editor does not wait for the program;
+/// the returned handle finishes once it has been collected.
+pub fn reap(mut child: std::process::Child) -> Option<std::thread::JoinHandle<()>> {
+    let spawned = std::thread::Builder::new()
+        .name("reap-child".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    match spawned {
+        Ok(h) => Some(h),
+        Err(e) => {
+            log::warn!("cannot watch a started program: {e}");
+            None
+        }
+    }
+}
+
 fn spawn(program: &str, args: &[String], dir: &Path) -> std::io::Result<()> {
     let run = |prog: &str| {
         std::process::Command::new(prog)
@@ -173,7 +192,9 @@ fn spawn(program: &str, args: &[String], dir: &Path) -> std::io::Result<()> {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .map(|_| ())
+            .map(|child| {
+                reap(child);
+            })
     };
     match run(program) {
         // Windows editors often install a `code.cmd`-style launcher that
@@ -284,6 +305,15 @@ pub fn prefs_section(u: &mut Ui, ui: &mut UiState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn started_programs_are_collected() {
+        let child = std::process::Command::new("true").spawn().unwrap();
+        // The watcher finishes only after `wait` collected the exit status
+        // (which is what removes the zombie).
+        reap(child).unwrap().join().unwrap();
+    }
 
     #[test]
     fn command_lines_split_like_a_shell() {

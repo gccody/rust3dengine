@@ -77,6 +77,9 @@ impl TabViewer for Tabs<'_> {
     }
 
     fn ui(&mut self, u: &mut Ui, tab: &mut Tab) {
+        // Remember where the panel was drawn (an undocked panel is its own
+        // window): presses there hand the keyboard to it.
+        super::focus::record_panel(self.ui, u.layer_id(), tab);
         // Lay panels out within what is visible: the dock can hand a tab a
         // region wider than its clip rect, and content would then run off
         // the right edge (and keep the panel wide on later frames).
@@ -733,6 +736,7 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
                 .show_inside(u, &mut tabs);
         });
     ui.dock = dock;
+    super::focus::end_dock(ui);
     ui.apply_tab_requests();
 
     assets::drag_preview(&ctx, ui);

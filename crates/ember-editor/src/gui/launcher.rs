@@ -137,10 +137,24 @@ impl Launcher {
         &self.prefs
     }
 
+    /// Saves the recent list. Only that list is written, into the file as
+    /// it is on disk now (read, change, write): the launcher's copy of the
+    /// other preferences is stale when an editor is running and saving its
+    /// own changes.
     fn save_prefs(&mut self) {
-        if let Some(path) = &self.prefs_path
-            && let Err(e) = super::store_prefs(path, &self.prefs)
-        {
+        let Some(path) = &self.prefs_path else {
+            return;
+        };
+        let mut on_disk = super::load_prefs(Some(path));
+        if on_disk.save_blocked {
+            self.error = Some(format!(
+                "Cannot save the recent list: {} could not be read",
+                path.display()
+            ));
+            return;
+        }
+        on_disk.recent_projects = self.prefs.recent_projects.clone();
+        if let Err(e) = super::store_prefs(path, &on_disk) {
             self.error = Some(format!("Cannot save the recent list: {e}"));
         }
     }
@@ -584,6 +598,30 @@ mod tests {
     use super::*;
     use crate::core::EditorCore;
     use ember_runtime::core::project::create_project;
+
+    #[test]
+    fn removing_a_recent_project_writes_only_the_recent_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("editor_prefs.json");
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        let launcher_prefs = Prefs {
+            recent_projects: vec![a.clone(), b.clone()],
+            ..Prefs::default()
+        };
+        let mut l = Launcher::new(launcher_prefs, dir.path().to_path_buf())
+            .with_prefs_path(Some(path.clone()));
+        // A running editor saved other changes after the launcher started.
+        let editor = Prefs {
+            ui_scale: 1.75,
+            recent_projects: vec![a.clone(), b.clone()],
+            ..Prefs::default()
+        };
+        super::super::store_prefs(&path, &editor).unwrap();
+        l.recent_action(super::super::recent_projects::RowAction::Remove(a.clone()));
+        let saved = super::super::load_prefs(Some(&path));
+        assert_eq!(saved.recent_projects, vec![b]);
+        assert_eq!(saved.ui_scale, 1.75, "the editor's change survived");
+    }
 
     #[test]
     fn lists_folders_with_projects_first() {

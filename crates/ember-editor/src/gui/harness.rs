@@ -29,6 +29,9 @@ pub struct Harness {
     /// Text painted in the last frame with its screen rect.
     texts: Vec<(String, Rect)>,
     pointer: Pos2,
+    /// The system clipboard as the editor last set it (egui-winit pastes
+    /// its text on Ctrl+V).
+    pub clipboard: String,
     _dir: tempfile::TempDir,
 }
 
@@ -58,6 +61,7 @@ impl Harness {
             thumbs: Thumbnails::default(),
             texts: Vec::new(),
             pointer: Pos2::new(1.0, 1.0),
+            clipboard: String::new(),
             _dir: dir,
         };
         h.idle();
@@ -78,6 +82,11 @@ impl Harness {
             .ctx
             .run_ui(raw, |root| super::layout::draw(root, core, ui, thumbs));
         out.textures_delta.clear();
+        for cmd in &out.platform_output.commands {
+            if let egui::OutputCommand::CopyText(t) = cmd {
+                self.clipboard = t.clone();
+            }
+        }
         self.texts.clear();
         for clipped in &out.shapes {
             collect_texts(&clipped.shape, &mut self.texts);
@@ -145,8 +154,27 @@ impl Harness {
         }]);
     }
 
-    /// Presses and releases `key` with `modifiers` (one frame each).
+    /// Presses and releases `key` with `modifiers` (one frame each), as
+    /// egui-winit reports it: the clipboard chords (Ctrl+C / X / V, and
+    /// Windows' Ctrl+Insert / Shift+Delete / Shift+Insert) arrive as
+    /// `Copy` / `Cut` / `Paste` events with no key press at all, and
+    /// Ctrl+V with an empty clipboard sends nothing.
     pub fn key(&mut self, key: Key, modifiers: Modifiers) {
+        let clip = |op| match op {
+            super::keymap::ClipboardOp::Copy => Some(Event::Copy),
+            super::keymap::ClipboardOp::Cut => Some(Event::Cut),
+            super::keymap::ClipboardOp::Paste => {
+                (!self.clipboard.is_empty()).then(|| Event::Paste(self.clipboard.clone()))
+            }
+        };
+        let chord = super::keymap::shortcut_of(modifiers, key);
+        if let Some(op) = super::keymap::clipboard_chord(&chord) {
+            let mut events = vec![Event::ModifiersChanged(modifiers)];
+            events.extend(clip(op));
+            self.frame(events);
+            self.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+            return;
+        }
         let ev = |pressed| Event::Key {
             key,
             physical_key: None,
@@ -158,6 +186,22 @@ impl Harness {
         self.frame(vec![ev(false), Event::ModifiersChanged(Modifiers::NONE)]);
     }
 
+    /// Several events in one frame (a fast typist on a busy frame).
+    pub fn burst(&mut self, events: Vec<Event>) {
+        self.frame(events);
+    }
+
+    /// A key press event (for [`Harness::burst`]).
+    pub fn key_event(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
     /// Types `text` into whatever has keyboard focus.
     pub fn type_text(&mut self, text: &str) {
         self.frame(vec![Event::Text(text.to_owned())]);
@@ -166,6 +210,14 @@ impl Harness {
     /// Screen rect of the first painted text equal to `text`.
     pub fn find(&self, text: &str) -> Option<Rect> {
         self.texts.iter().find(|(t, _)| t == text).map(|(_, r)| *r)
+    }
+
+    /// Screen rect of the first painted text equal to `text` inside `area`.
+    pub fn find_in(&self, text: &str, area: Rect) -> Option<Rect> {
+        self.texts
+            .iter()
+            .find(|(t, r)| t == text && area.contains(r.center()))
+            .map(|(_, r)| *r)
     }
 
     /// Screen rect of the first painted text containing `needle`.
@@ -183,6 +235,24 @@ impl Harness {
             .filter(|(t, _)| t.contains(needle))
             .map(|(t, _)| t.clone())
             .collect()
+    }
+
+    /// Moves `tab` out of the dock into its own floating window at `rect`
+    /// (like dragging its tab out), and lays the frame out again.
+    pub fn undock(&mut self, tab: &Tab, rect: Rect) {
+        let path = self
+            .ui
+            .dock
+            .find_tab(tab)
+            .unwrap_or_else(|| panic!("no tab {tab:?}"));
+        let t = self.ui.dock.remove_tab(path).expect("tab removed");
+        let surface = self.ui.dock.add_window(vec![t]);
+        if let Some(w) = self.ui.dock.get_window_state_mut(surface) {
+            w.set_position(rect.min);
+            w.set_size(rect.size());
+        }
+        self.idle();
+        self.idle();
     }
 
     /// Rect of the dock panel showing `tab` (the whole leaf body).

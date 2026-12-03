@@ -10,7 +10,7 @@
 //! next to the editor when it exists (so edited docs show up), else from
 //! the copy built into the editor, so Help always works.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use egui::{RichText, Ui};
 
@@ -136,6 +136,17 @@ pub struct DocViewer {
     pub reset_scroll: bool,
 }
 
+/// Files that mark a `docs/` folder as Ember's documentation. A `docs`
+/// folder found above the editor could be anybody's (one in the home
+/// folder, one at the file system root): only one holding Ember's own
+/// references replaces the built-in pages.
+const DOCS_MARKERS: &[&str] = &["spark/spec.md", "scripting-api.md"];
+
+/// Is `dir` Ember's documentation folder?
+pub fn is_ember_docs(dir: &Path) -> bool {
+    DOCS_MARKERS.iter().all(|m| dir.join(m).is_file())
+}
+
 fn docs_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::current_exe()
         .ok()
@@ -144,12 +155,22 @@ fn docs_dirs() -> Vec<PathBuf> {
                 .skip(1)
                 .take(5)
                 .map(|d| d.join("docs"))
-                .filter(|d| d.is_dir())
+                .filter(|d| is_ember_docs(d))
                 .collect()
         })
         .unwrap_or_default();
     dirs.dedup();
     dirs
+}
+
+/// May a link leave the editor? Only web and mail addresses are handed to
+/// the desktop's opener: other schemes (`file:`, custom URL handlers)
+/// could start arbitrary programs.
+pub fn allowed_external(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    ["http://", "https://", "mailto:"]
+        .iter()
+        .any(|p| lower.starts_with(p))
 }
 
 /// Normalises a page path (`docs/`-relative, no `..`, Markdown only).
@@ -238,7 +259,10 @@ impl DocViewer {
                 *self = next;
                 Ok(None)
             }
-            LinkTarget::External(url) => Ok(Some(url)),
+            LinkTarget::External(url) if allowed_external(&url) => Ok(Some(url)),
+            LinkTarget::External(url) => Err(format!(
+                "{url}: only web (http, https) and mail links are opened"
+            )),
         }
     }
 
@@ -344,9 +368,29 @@ pub fn parse_inline(text: &str) -> Vec<Span> {
             out.push(Span::Text(std::mem::take(plain)));
         }
     };
-    let find = |from: usize, pat: &[char]| -> Option<usize> {
-        (from..chars.len().saturating_sub(pat.len() - 1)).find(|&j| chars[j..].starts_with(pat))
+    // Where each delimiter next starts, from every position (built once,
+    // back to front): looking a closer up is then constant time, so a line
+    // full of unmatched `[` or backticks stays linear instead of scanning
+    // to the end of the line from each of them.
+    let next_of = |pat: &[char]| -> Vec<Option<usize>> {
+        let mut next = vec![None; chars.len() + 1];
+        for j in (0..chars.len()).rev() {
+            next[j] = if chars[j..].starts_with(pat) {
+                Some(j)
+            } else {
+                next[j + 1]
+            };
+        }
+        next
     };
+    let (tick, star2, star, link_mid, paren) = (
+        next_of(&['`']),
+        next_of(&['*', '*']),
+        next_of(&['*']),
+        next_of(&[']', '(']),
+        next_of(&[')']),
+    );
+    let at = |table: &[Option<usize>], from: usize| table.get(from).copied().flatten();
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
@@ -356,7 +400,7 @@ pub fn parse_inline(text: &str) -> Vec<Span> {
             continue;
         }
         if c == '`'
-            && let Some(end) = find(i + 1, &['`'])
+            && let Some(end) = at(&tick, i + 1)
         {
             flush(&mut plain, &mut out);
             out.push(Span::Code(chars[i + 1..end].iter().collect()));
@@ -365,7 +409,7 @@ pub fn parse_inline(text: &str) -> Vec<Span> {
         }
         if c == '*'
             && chars.get(i + 1) == Some(&'*')
-            && let Some(end) = find(i + 2, &['*', '*'])
+            && let Some(end) = at(&star2, i + 2)
             && end > i + 2
         {
             flush(&mut plain, &mut out);
@@ -375,7 +419,7 @@ pub fn parse_inline(text: &str) -> Vec<Span> {
         }
         if c == '*'
             && chars.get(i + 1).is_some_and(|n| !n.is_whitespace())
-            && let Some(end) = find(i + 1, &['*'])
+            && let Some(end) = at(&star, i + 1)
             && end > i + 1
         {
             flush(&mut plain, &mut out);
@@ -384,8 +428,8 @@ pub fn parse_inline(text: &str) -> Vec<Span> {
             continue;
         }
         if c == '['
-            && let Some(close) = find(i + 1, &[']', '('])
-            && let Some(end) = find(close + 2, &[')'])
+            && let Some(close) = at(&link_mid, i + 1)
+            && let Some(end) = at(&paren, close + 2)
         {
             flush(&mut plain, &mut out);
             out.push(Span::Link {
@@ -883,6 +927,64 @@ mod tests {
             LinkTarget::External(_)
         ));
         assert_eq!(slug("2. Find your way around"), "2-find-your-way-around");
+    }
+
+    #[test]
+    fn only_web_and_mail_links_leave_the_editor() {
+        assert!(allowed_external("https://example.com"));
+        assert!(allowed_external("HTTP://example.com"));
+        assert!(allowed_external("mailto:a@b.c"));
+        for bad in [
+            "file:///etc/passwd",
+            "ssh://host",
+            "steam://run/1",
+            "vscode://x",
+        ] {
+            assert!(!allowed_external(bad), "{bad}");
+        }
+        let mut v = DocViewer::open("getting-started.md").unwrap();
+        assert!(v.follow("file:///etc/passwd").is_err());
+        assert!(v.follow("custom-app://do/something").is_err());
+        assert_eq!(
+            v.follow("https://example.com/x").unwrap(),
+            Some("https://example.com/x".to_string())
+        );
+    }
+
+    #[test]
+    fn a_foreign_docs_folder_is_not_ours() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("docs");
+        std::fs::create_dir_all(docs.join("spark")).unwrap();
+        std::fs::write(docs.join("getting-started.md"), "# Someone else's").unwrap();
+        assert!(!is_ember_docs(&docs));
+        std::fs::write(docs.join("spark/spec.md"), "#").unwrap();
+        std::fs::write(docs.join("scripting-api.md"), "#").unwrap();
+        assert!(is_ember_docs(&docs));
+        // The repository's own folder qualifies.
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
+        assert!(is_ember_docs(&repo));
+    }
+
+    #[test]
+    fn unmatched_delimiters_parse_in_linear_time() {
+        // Quadratic scanning would take seconds on these lines.
+        for c in ["[", "`", "*", "**", "[a]("] {
+            let line = c.repeat(200_000);
+            let t = std::time::Instant::now();
+            let spans = parse_inline(&line);
+            assert!(!spans.is_empty());
+            assert!(t.elapsed().as_secs() < 5, "{c}: {:?}", t.elapsed());
+        }
+        // Matched delimiters still work around unmatched ones.
+        assert_eq!(
+            parse_inline("[ `a` ["),
+            vec![
+                Span::Text("[ ".into()),
+                Span::Code("a".into()),
+                Span::Text(" [".into())
+            ]
+        );
     }
 
     #[test]

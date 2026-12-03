@@ -343,3 +343,260 @@ fn the_shortcut_editor_lists_bindings_on_one_line() {
     assert!(save.height() < 24.0, "binding wrapped: {save:?}");
     assert!(save.width() > save.height(), "binding wrapped: {save:?}");
 }
+
+// ------------------------------------------------- review regressions
+
+fn select_all_count(h: &Harness) -> usize {
+    h.core.selection.len()
+}
+
+#[test]
+fn a_window_over_the_scene_does_not_take_the_scene_keys() {
+    let mut h = harness_with_entities();
+    let before = entity_count(&h);
+    super::doc_viewer::open(&mut h.ui, "getting-started.md");
+    h.idle();
+    h.idle();
+    let scene = h.panel(&Tab::Scene);
+    // The documentation window covers the middle of the scene view.
+    let covered = scene.center();
+    assert!(
+        h.find_containing("Documentation")
+            .is_some_and(|t| t.min.y < covered.y),
+        "doc window drawn"
+    );
+    h.click(covered);
+    assert_eq!(h.ui.focus.scope, None, "the window has the keyboard");
+    h.key(Key::A, Modifiers::COMMAND);
+    assert_eq!(select_all_count(&h), 1, "no Select All from the window");
+    h.key(Key::Delete, Modifiers::NONE);
+    assert_eq!(entity_count(&h), before, "nothing deleted");
+
+    // The scene keeps its keyboard when clicked beside the window, but
+    // hovering the window does not lend the window's keys to the scene.
+    let beside = Pos2::new(scene.min.x + 20.0, scene.center().y);
+    h.click(beside);
+    assert_eq!(h.ui.focus.scope, Some(Tab::Scene));
+    h.hover(covered);
+    h.key(Key::C, Modifiers::COMMAND);
+    assert!(
+        h.clipboard.is_empty(),
+        "Ctrl+C over the window copied nothing"
+    );
+    h.key(Key::A, Modifiers::COMMAND);
+    assert_eq!(select_all_count(&h), 1);
+    h.hover(beside);
+    h.key(Key::A, Modifiers::COMMAND);
+    assert_eq!(
+        select_all_count(&h),
+        before,
+        "the scene's own keys still work"
+    );
+}
+
+#[test]
+fn an_undocked_inspector_over_the_scene_owns_its_clicks() {
+    let mut h = harness_with_entities();
+    let scene = h.panel(&Tab::Scene);
+    let rect = egui::Rect::from_min_size(
+        scene.center() - egui::vec2(200.0, 150.0),
+        egui::vec2(400.0, 300.0),
+    );
+    h.undock(&Tab::Inspector, rect);
+    let spot = empty_spot(&h, &Tab::Inspector);
+    assert!(scene.contains(spot), "the window floats over the scene");
+    h.click(spot);
+    assert_eq!(h.ui.focus.scope, Some(Tab::Inspector));
+    h.key(Key::A, Modifiers::COMMAND);
+    assert_eq!(select_all_count(&h), 1, "Ctrl+A did not select all");
+    assert!(status(&h).contains("Inspector"), "{}", status(&h));
+}
+
+#[test]
+fn an_undocked_hierarchy_takes_the_keyboard() {
+    let mut h = harness_with_entities();
+    let before = entity_count(&h);
+    let assets = h.panel(&Tab::Assets);
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(assets.min.x + 40.0, assets.max.y - 520.0),
+        egui::vec2(360.0, 500.0),
+    );
+    h.undock(&Tab::Hierarchy, rect);
+    let window = h.panel(&Tab::Hierarchy);
+    let alpha = h.find_in("Alpha", window).expect("row drawn in the window");
+    h.click(alpha.center());
+    assert_eq!(h.ui.focus.scope, Some(Tab::Hierarchy));
+    let alpha_id = h.core.selection.primary().unwrap();
+    assert_eq!(h.core.active_world().name(alpha_id), "Alpha");
+    // Arrows move the selection, Delete deletes.
+    h.key(Key::ArrowDown, Modifiers::NONE);
+    let beta = h.core.selection.primary().unwrap();
+    assert_eq!(h.core.active_world().name(beta), "Beta");
+    h.key(Key::Delete, Modifiers::NONE);
+    assert_eq!(entity_count(&h), before - 1, "{}", status(&h));
+}
+
+#[test]
+fn enter_in_the_same_frame_as_the_last_letter() {
+    // `retur` + `n` and Enter in one frame: the word is complete, so a
+    // newline, and the letter lands before it.
+    let mut h = script_at_end("var n: int = 0\n");
+    type_chars(&mut h, "retur");
+    assert!(h.ui.scripts["scripts/e.spk"].completion.is_some());
+    h.burst(vec![
+        egui::Event::Text("n".into()),
+        Harness::key_event(Key::Enter, Modifiers::NONE),
+    ]);
+    assert_eq!(script_text(&h), "var n: int = 0\nreturn\n\n");
+    // `ret` + `u` and Enter: still a prefix, so Enter completes.
+    let mut h = script_at_end("var n: int = 0\n");
+    type_chars(&mut h, "ret");
+    h.burst(vec![
+        egui::Event::Text("u".into()),
+        Harness::key_event(Key::Enter, Modifiers::NONE),
+    ]);
+    assert_eq!(script_text(&h), "var n: int = 0\nreturn\n");
+}
+
+#[test]
+fn the_recorder_refuses_a_key_a_debugger_command_uses() {
+    let mut h = Harness::new();
+    h.ui.dialog = Some(super::state::Dialog::Shortcuts);
+    h.idle();
+    h.ui.keymap_edit.capture = Some(super::keymap_ui::Capture {
+        cmd: Command::ToggleGrid,
+        replace: None,
+    });
+    h.key(Key::F9, Modifiers::NONE);
+    let pending = h.ui.keymap_edit.pending.clone().expect("asks first");
+    assert_eq!(pending.others, vec![Command::DebugToggleBreakpoint]);
+    // A clipboard chord is refused with an explanation.
+    h.ui.keymap_edit.pending = None;
+    h.ui.keymap_edit.capture = Some(super::keymap_ui::Capture {
+        cmd: Command::ToggleGrid,
+        replace: None,
+    });
+    h.key(Key::C, Modifiers::COMMAND);
+    assert!(h.ui.keymap_edit.capture.is_some(), "still recording");
+    h.idle();
+    assert!(
+        h.find_containing("system clipboard key").is_some(),
+        "{:?}",
+        h.ui.keymap_edit.refused
+    );
+}
+
+#[test]
+fn clipboard_chords_run_what_the_keymap_binds() {
+    let mut h = harness_with_entities();
+    let before = entity_count(&h);
+    h.click(h.panel(&Tab::Scene).center());
+    // Default: Ctrl+C copies, Ctrl+V pastes (as egui-winit reports them:
+    // clipboard events, no key presses).
+    h.key(Key::C, Modifiers::COMMAND);
+    assert!(!h.clipboard.is_empty(), "copied");
+    h.key(Key::V, Modifiers::COMMAND);
+    assert_eq!(entity_count(&h), before + 1, "pasted");
+    // Unbound Copy: Ctrl+C does nothing.
+    h.ui.prefs.keymap.set(Command::Copy, &[]);
+    h.clipboard.clear();
+    h.ui.clipboard = None;
+    h.idle();
+    h.key(Key::C, Modifiers::COMMAND);
+    assert!(h.clipboard.is_empty(), "unbound Copy did not copy");
+    assert!(h.ui.clipboard.is_none());
+    // A command bound to Ctrl+C runs instead.
+    h.ui.prefs
+        .keymap
+        .set(Command::Frame, &[parse_binding("Ctrl+C").unwrap()]);
+    h.idle();
+    h.ui.actions.clear();
+    h.key(Key::C, Modifiers::COMMAND);
+    assert!(
+        h.ui.actions
+            .iter()
+            .any(|a| matches!(a, super::state::Action::FrameSelection)),
+        "Frame ran from Ctrl+C"
+    );
+}
+
+#[test]
+fn the_keyboard_leaves_a_closed_script_tab() {
+    let mut h = Harness::new();
+    h.core
+        .write_script("scripts/w.spk", "var n: int = 0\n", false)
+        .unwrap();
+    super::script_editor::open(&mut h.core, &mut h.ui, "scripts/w.spk");
+    h.idle();
+    h.idle();
+    let tab = Tab::Script("scripts/w.spk".into());
+    let line = h.find_containing("var n").expect("script text drawn");
+    h.click(line.center());
+    assert_eq!(h.ui.focus.scope, Some(tab.clone()));
+    h.key(Key::W, Modifiers::COMMAND);
+    h.idle();
+    assert!(h.ui.dock.find_tab(&tab).is_none());
+    let scope = h.ui.focus.scope.clone().expect("a panel has the keyboard");
+    assert!(h.ui.dock.find_tab(&scope).is_some(), "{scope:?} is open");
+    assert_ne!(super::focus::scope_name(&h.ui), "script editor");
+    // Maximizing hides the other panels: the keyboard follows.
+    let spot = empty_spot(&h, &Tab::Inspector);
+    h.click(spot);
+    super::commands::run(
+        Command::ToggleMaximize,
+        &h.ctx.clone(),
+        &mut h.core,
+        &mut h.ui,
+    );
+    h.idle();
+    assert_eq!(h.ui.focus.scope, Some(Tab::Scene));
+}
+
+#[test]
+fn close_tab_needs_its_exact_keys_and_never_eats_typing() {
+    let mut h = Harness::new();
+    h.core
+        .write_script("scripts/x.spk", "var n: int = 0\n", false)
+        .unwrap();
+    super::script_editor::open(&mut h.core, &mut h.ui, "scripts/x.spk");
+    h.idle();
+    h.idle();
+    let tab = Tab::Script("scripts/x.spk".into());
+    let line = h.find_containing("var n").expect("script text drawn");
+    h.click(line.center());
+    // Ctrl+Shift+W is not Ctrl+W.
+    h.key(Key::W, Modifiers::COMMAND | Modifiers::SHIFT);
+    h.idle();
+    assert!(
+        h.ui.dock.find_tab(&tab).is_some(),
+        "Ctrl+Shift+W kept the tab"
+    );
+    // A plain key bound to Close Script Tab types in the script instead.
+    h.ui.prefs
+        .keymap
+        .set(Command::CloseTab, &[parse_binding("Q").unwrap()]);
+    h.idle();
+    h.burst(vec![
+        Harness::key_event(Key::Q, Modifiers::NONE),
+        egui::Event::Text("q".into()),
+    ]);
+    h.idle();
+    assert!(h.ui.dock.find_tab(&tab).is_some(), "typing q kept the tab");
+    assert!(h.ui.scripts["scripts/x.spk"].text.contains('q'));
+}
+
+#[test]
+fn hierarchy_keys_follow_the_keymap() {
+    let mut h = harness_with_entities();
+    h.ui.prefs
+        .keymap
+        .set(Command::Rename, &[parse_binding("F4").unwrap()]);
+    h.idle();
+    let window = h.panel(&Tab::Hierarchy);
+    let alpha = h.find_in("Alpha", window).expect("row drawn");
+    h.click(alpha.center());
+    h.key(Key::F2, Modifiers::NONE);
+    assert!(h.ui.renaming.is_none(), "F2 no longer renames");
+    h.key(Key::F4, Modifiers::NONE);
+    assert!(h.ui.renaming.is_some(), "the remapped key renames");
+}

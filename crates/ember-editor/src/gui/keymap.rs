@@ -29,7 +29,7 @@ const MAX_OVERRIDES: usize = 512;
 const MAX_BINDING_TEXT: usize = 48;
 
 /// A starting set of bindings.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub enum KeymapPreset {
     /// Ember's defaults (Unity-style editing keys plus F5 / F10 play and
     /// step, like Godot and Visual Studio).
@@ -49,6 +49,19 @@ impl KeymapPreset {
         KeymapPreset::Unity,
         KeymapPreset::Godot,
     ];
+
+    /// The preset with this stored name (any case); `None` for a name this
+    /// version does not know (a newer editor's preset, a typo).
+    pub fn from_name(name: &str) -> Option<KeymapPreset> {
+        Self::ALL
+            .into_iter()
+            .find(|p| format!("{p:?}").eq_ignore_ascii_case(name.trim()))
+    }
+
+    /// The stored name (`"Godot"`).
+    pub fn name(self) -> String {
+        format!("{self:?}")
+    }
 
     /// Display name.
     pub fn label(self) -> &'static str {
@@ -75,47 +88,144 @@ impl KeymapPreset {
     }
 }
 
+/// Overrides by command id (binding texts; an empty list unbinds).
+pub type Overrides = BTreeMap<String, Vec<String>>;
+
 /// The keymap as stored in the preferences: a preset plus per-command
 /// overrides (command id → binding texts; an empty list unbinds).
+///
+/// Reading is lenient, field by field: the preferences file is edited by
+/// hand and by other versions of the editor, and one value this version
+/// cannot read (a preset name in another case, a newer preset, a binding
+/// written as a string instead of a list) must never cost the user the
+/// rest of their settings.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KeymapPrefs {
     /// Base bindings.
+    #[serde(deserialize_with = "lenient_preset")]
     pub preset: KeymapPreset,
     /// Commands whose bindings differ from the preset.
-    pub overrides: BTreeMap<String, Vec<String>>,
+    #[serde(deserialize_with = "lenient_overrides")]
+    pub overrides: Overrides,
+    /// The overrides made for the other presets, by preset name: switching
+    /// presets puts the current overrides aside and brings back the new
+    /// preset's own, so trying another preset loses nothing and old
+    /// overrides never clash with the new preset's keys.
+    #[serde(
+        deserialize_with = "lenient_other_presets",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub other_presets: BTreeMap<String, Overrides>,
+}
+
+fn lenient_preset<'de, D: serde::Deserializer<'de>>(d: D) -> Result<KeymapPreset, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_str()
+        .and_then(KeymapPreset::from_name)
+        .unwrap_or_default())
+}
+
+fn overrides_from_value(v: serde_json::Value) -> Overrides {
+    let serde_json::Value::Object(map) = v else {
+        return Overrides::new();
+    };
+    map.into_iter()
+        .filter_map(|(id, v)| {
+            let list = match v {
+                serde_json::Value::String(s) => vec![s],
+                serde_json::Value::Array(items) => items
+                    .into_iter()
+                    .filter_map(|i| i.as_str().map(str::to_owned))
+                    .collect(),
+                _ => return None,
+            };
+            Some((id, list))
+        })
+        .collect()
+}
+
+fn lenient_overrides<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Overrides, D::Error> {
+    Ok(overrides_from_value(serde_json::Value::deserialize(d)?))
+}
+
+fn lenient_other_presets<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, Overrides>, D::Error> {
+    let serde_json::Value::Object(map) = serde_json::Value::deserialize(d)? else {
+        return Ok(BTreeMap::new());
+    };
+    Ok(map
+        .into_iter()
+        .map(|(k, v)| (k, overrides_from_value(v)))
+        .collect())
+}
+
+/// Drops what a hand edit got wrong in one preset's overrides.
+fn sanitize_overrides(preset: KeymapPreset, overrides: Overrides) -> Overrides {
+    let mut clean = BTreeMap::new();
+    for (id, texts) in overrides {
+        if clean.len() >= MAX_OVERRIDES {
+            break;
+        }
+        let Some(cmd) = command_by_id(&id) else {
+            continue;
+        };
+        let mut list: Vec<KeyboardShortcut> = Vec::new();
+        for t in &texts {
+            if let Some(s) = parse_binding(t)
+                && !list.contains(&s)
+                && list.len() < MAX_BINDINGS
+            {
+                list.push(s);
+            }
+        }
+        // A list that lost entries it could not read is kept as what
+        // remains; one that matches the preset needs no override.
+        if list != preset_bindings(preset, cmd) {
+            clean.insert(id, list.iter().map(format_binding).collect());
+        }
+    }
+    clean
 }
 
 impl KeymapPrefs {
     /// Drops what a hand-edited preferences file got wrong: unknown command
-    /// ids, unreadable bindings, duplicates, too many entries, and
-    /// overrides that equal the preset.
+    /// ids, unreadable bindings, duplicates, too many entries, overrides
+    /// that equal the preset, and the put-aside overrides of presets this
+    /// version does not know.
     pub fn sanitize(&mut self) {
-        let preset = self.preset;
-        let mut clean = BTreeMap::new();
-        for (id, texts) in std::mem::take(&mut self.overrides) {
-            if clean.len() >= MAX_OVERRIDES {
-                break;
-            }
-            let Some(cmd) = command_by_id(&id) else {
-                continue;
-            };
-            let mut list: Vec<KeyboardShortcut> = Vec::new();
-            for t in &texts {
-                if let Some(s) = parse_binding(t)
-                    && !list.contains(&s)
-                    && list.len() < MAX_BINDINGS
-                {
-                    list.push(s);
+        self.overrides = sanitize_overrides(self.preset, std::mem::take(&mut self.overrides));
+        let current = self.preset.name();
+        let others = std::mem::take(&mut self.other_presets);
+        for (name, o) in others {
+            if let Some(p) = KeymapPreset::from_name(&name)
+                && p.name() != current
+            {
+                let o = sanitize_overrides(p, o);
+                if !o.is_empty() {
+                    self.other_presets.insert(p.name(), o);
                 }
             }
-            // A list that lost entries it could not read is kept as what
-            // remains; one that matches the preset needs no override.
-            if list != preset_bindings(preset, cmd) {
-                clean.insert(id, list.iter().map(format_binding).collect());
-            }
         }
-        self.overrides = clean;
+    }
+
+    /// Switches to `preset`: the current overrides are put aside for the
+    /// old preset and the new preset's own overrides come back.
+    pub fn switch_preset(&mut self, preset: KeymapPreset) {
+        if preset == self.preset {
+            return;
+        }
+        let old = std::mem::take(&mut self.overrides);
+        if !old.is_empty() {
+            self.other_presets.insert(self.preset.name(), old);
+        }
+        self.overrides = self
+            .other_presets
+            .remove(&preset.name())
+            .unwrap_or_default();
+        self.preset = preset;
+        self.sanitize();
     }
 
     /// Sets a command's bindings (removing the override when they equal the
@@ -312,12 +422,198 @@ pub fn preset_bindings(preset: KeymapPreset, cmd: Command) -> Vec<KeyboardShortc
     }
 }
 
+/// Debugger commands that only take their keys while a script is paused
+/// at a breakpoint (and leave them to the others otherwise).
+pub fn paused_only(cmd: Command) -> bool {
+    matches!(
+        cmd,
+        Command::DebugContinue
+            | Command::DebugStepOver
+            | Command::DebugStepInto
+            | Command::DebugStepOut
+    )
+}
+
 /// Two commands may share a key when they never want it at the same time:
-/// the debugger's commands take their keys only while a script is paused
-/// and leave them to the others otherwise (F5 continues or plays, F10 steps
-/// a line or a frame).
+/// Continue and the three Step commands work only while a script is
+/// paused, the other commands only while it is not (F5 continues or plays,
+/// F10 steps a line or a frame). Debug Pause (while the game runs) and
+/// Toggle Breakpoint (any time) compete with every other command.
 pub fn may_share(a: Command, b: Command) -> bool {
-    a.is_debug() != b.is_debug()
+    paused_only(a) != paused_only(b)
+}
+
+/// The clipboard operation the windowing layer turns a chord into. egui's
+/// desktop backend reports Ctrl+C / Ctrl+X / Ctrl+V (and Windows'
+/// Ctrl+Insert / Shift+Delete / Shift+Insert, and the Copy/Cut/Paste
+/// keys) as clipboard events instead of key presses, so these chords
+/// cannot be recorded as shortcuts; their events run whatever the keymap
+/// binds to the matching Ctrl chord ([`Keymap::clipboard_command`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardOp {
+    /// `Event::Copy`.
+    Copy,
+    /// `Event::Cut`.
+    Cut,
+    /// `Event::Paste`.
+    Paste,
+}
+
+impl ClipboardOp {
+    /// The chords that produce the operation's event, the Ctrl one first.
+    pub fn chords(self) -> [KeyboardShortcut; 3] {
+        let k = KeyboardShortcut::new;
+        let (c, s) = (Modifiers::COMMAND, Modifiers::SHIFT);
+        match self {
+            ClipboardOp::Copy => [
+                k(c, Key::C),
+                k(c, Key::Insert),
+                k(Modifiers::NONE, Key::Copy),
+            ],
+            ClipboardOp::Cut => [
+                k(c, Key::X),
+                k(s, Key::Delete),
+                k(Modifiers::NONE, Key::Cut),
+            ],
+            ClipboardOp::Paste => [
+                k(c, Key::V),
+                k(s, Key::Insert),
+                k(Modifiers::NONE, Key::Paste),
+            ],
+        }
+    }
+
+    /// The operation of a clipboard event.
+    pub fn of_event(e: &egui::Event) -> Option<ClipboardOp> {
+        match e {
+            egui::Event::Copy => Some(ClipboardOp::Copy),
+            egui::Event::Cut => Some(ClipboardOp::Cut),
+            egui::Event::Paste(_) => Some(ClipboardOp::Paste),
+            _ => None,
+        }
+    }
+}
+
+/// Is `s` a chord the windowing layer reserves for the clipboard?
+pub fn clipboard_chord(s: &KeyboardShortcut) -> Option<ClipboardOp> {
+    [ClipboardOp::Copy, ClipboardOp::Cut, ClipboardOp::Paste]
+        .into_iter()
+        .find(|op| op.chords().contains(s))
+}
+
+/// Keys with a fixed meaning in a panel, outside the keymap: binding a
+/// command to one of them would make one key press do two things.
+pub const FIXED_KEYS: &[(Modifiers, Key, &str)] = &[
+    (Modifiers::NONE, Key::ArrowUp, "Hierarchy: previous entity"),
+    (Modifiers::NONE, Key::ArrowDown, "Hierarchy: next entity"),
+    (
+        Modifiers::NONE,
+        Key::ArrowLeft,
+        "Hierarchy: collapse / parent",
+    ),
+    (Modifiers::NONE, Key::ArrowRight, "Hierarchy: expand"),
+    (
+        Modifiers::SHIFT,
+        Key::ArrowUp,
+        "Hierarchy: extend the selection up",
+    ),
+    (
+        Modifiers::SHIFT,
+        Key::ArrowDown,
+        "Hierarchy: extend the selection down",
+    ),
+    (
+        Modifiers::COMMAND,
+        Key::Space,
+        "Script editor: show completions",
+    ),
+    (
+        Modifiers::COMMAND,
+        Key::Slash,
+        "Script editor: toggle comment",
+    ),
+    (Modifiers::NONE, Key::F3, "Script editor: find next"),
+    (Modifiers::SHIFT, Key::F3, "Script editor: find previous"),
+];
+
+/// What a fixed key does (`None` when `s` is free for the keymap).
+pub fn fixed_key(s: &KeyboardShortcut) -> Option<&'static str> {
+    FIXED_KEYS
+        .iter()
+        .find(|(m, k, _)| KeyboardShortcut::new(*m, *k) == *s)
+        .map(|(_, _, what)| *what)
+}
+
+/// Why `s` cannot be bound by pressing it (`None`: it can).
+pub fn unbindable_reason(ctx: &egui::Context, s: &KeyboardShortcut) -> Option<String> {
+    if let Some(op) = clipboard_chord(s) {
+        let owner = match current(ctx).clipboard_command(op) {
+            Some(cmd) => format!("It stays with {}.", cmd.label()),
+            None => "It does nothing while no command has it.".to_string(),
+        };
+        return Some(format!(
+            "{} is a system clipboard key: the window reports it as {op:?}, never as a key press, so it cannot be recorded. {owner}",
+            ctx.format_shortcut(s),
+        ));
+    }
+    fixed_key(s).map(|what| {
+        format!(
+            "{} is fixed ({what}) and cannot be bound to a command.",
+            ctx.format_shortcut(s)
+        )
+    })
+}
+
+/// A key press matching `s` exactly: the same modifiers, no extra ones
+/// (egui's own matching ignores an extra Shift or Alt, so Ctrl+Shift+W
+/// would also close a tab). An extra Shift is accepted only for symbols
+/// typed with Shift on common layouts (`+`, `?`, `:`, …).
+pub fn matches_exactly(modifiers: Modifiers, key: Key, s: &KeyboardShortcut) -> bool {
+    if key != s.logical_key {
+        return false;
+    }
+    let pressed = shortcut_of(modifiers, key);
+    if pressed == *s {
+        return true;
+    }
+    let shifted_symbol = matches!(
+        key,
+        Key::Plus
+            | Key::Questionmark
+            | Key::Colon
+            | Key::Pipe
+            | Key::Exclamationmark
+            | Key::OpenCurlyBracket
+            | Key::CloseCurlyBracket
+    );
+    shifted_symbol
+        && !s.modifiers.shift
+        && pressed.modifiers.shift
+        && shortcut_of(
+            Modifiers {
+                shift: false,
+                ..modifiers
+            },
+            key,
+        ) == *s
+}
+
+/// Consumes one key press matching `s` exactly ([`matches_exactly`]).
+pub fn consume_exact(i: &mut egui::InputState, s: &KeyboardShortcut) -> bool {
+    let mut hit = false;
+    i.events.retain(|e| match e {
+        egui::Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } if !hit && matches_exactly(*modifiers, *key, s) => {
+            hit = true;
+            false
+        }
+        _ => true,
+    });
+    hit
 }
 
 /// Two commands bound to the same key.
@@ -405,6 +701,31 @@ impl Keymap {
             .iter()
             .filter(|(c, b)| *c != except && !may_share(*c, except) && b.contains(shortcut))
             .map(|(c, _)| *c)
+            .collect()
+    }
+
+    /// The command a clipboard event runs: the one bound to the
+    /// operation's chords (Ctrl+C for Copy, …), in matching order. `None`
+    /// when the user unbound them.
+    pub fn clipboard_command(&self, op: ClipboardOp) -> Option<Command> {
+        let order = self.match_order();
+        op.chords().iter().find_map(|chord| {
+            order
+                .iter()
+                .find(|(_, s, _)| s == chord)
+                .map(|(cmd, _, _)| *cmd)
+        })
+    }
+
+    /// Bindings that use a fixed key ([`FIXED_KEYS`]): (command, binding,
+    /// what the key does).
+    pub fn fixed_conflicts(&self) -> Vec<(Command, KeyboardShortcut, &'static str)> {
+        self.entries
+            .iter()
+            .flat_map(|(cmd, b)| {
+                b.iter()
+                    .filter_map(move |s| fixed_key(s).map(|what| (*cmd, *s, what)))
+            })
             .collect()
     }
 
@@ -535,9 +856,10 @@ mod tests {
         for preset in KeymapPreset::ALL {
             let map = Keymap::new(&KeymapPrefs {
                 preset,
-                overrides: BTreeMap::new(),
+                ..Default::default()
             });
             assert_eq!(map.conflicts(), Vec::new(), "{preset:?}");
+            assert_eq!(map.fixed_conflicts(), Vec::new(), "{preset:?}");
             // The essentials stay reachable in every preset.
             for c in [
                 Command::Save,
@@ -554,7 +876,7 @@ mod tests {
     fn presets_differ_where_the_editors_differ() {
         let godot = Keymap::new(&KeymapPrefs {
             preset: KeymapPreset::Godot,
-            overrides: BTreeMap::new(),
+            ..Default::default()
         });
         assert_eq!(
             godot.primary(Command::Stop),
@@ -566,7 +888,7 @@ mod tests {
         );
         let unity = Keymap::new(&KeymapPrefs {
             preset: KeymapPreset::Unity,
-            overrides: BTreeMap::new(),
+            ..Default::default()
         });
         assert!(
             !unity
@@ -626,8 +948,114 @@ mod tests {
             !prefs.overrides.contains_key("save"),
             "same as the preset: no override needed"
         );
-        // Unknown presets fall back to the defaults instead of failing.
-        assert!(serde_json::from_str::<KeymapPrefs>(r#"{"preset":"Blender"}"#).is_err());
+    }
+
+    #[test]
+    fn reading_is_lenient_field_by_field() {
+        // An unknown preset (a newer editor's) falls back to the default;
+        // a name in another case is still recognised.
+        let p: KeymapPrefs = serde_json::from_str(r#"{"preset":"Blender"}"#).unwrap();
+        assert_eq!(p.preset, KeymapPreset::Ember);
+        let p: KeymapPrefs =
+            serde_json::from_str(r#"{"preset":"godot","overrides":{"frame":"F6"}}"#).unwrap();
+        assert_eq!(p.preset, KeymapPreset::Godot);
+        assert_eq!(p.overrides["frame"], vec!["F6".to_string()]);
+        // Values of the wrong shape are skipped, the rest kept.
+        let p: KeymapPrefs = serde_json::from_str(
+            r#"{"preset":7,"overrides":{"frame":3,"save":["Ctrl+S",4]},"other_presets":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!(p.preset, KeymapPreset::Ember);
+        assert!(!p.overrides.contains_key("frame"));
+        assert_eq!(p.overrides["save"], vec!["Ctrl+S".to_string()]);
+        let p: KeymapPrefs = serde_json::from_str(r#"{"overrides":[1,2]}"#).unwrap();
+        assert!(p.overrides.is_empty());
+    }
+
+    #[test]
+    fn switching_presets_keeps_each_presets_overrides() {
+        let mut prefs = KeymapPrefs::default();
+        let f5 = KeyboardShortcut::new(Modifiers::NONE, Key::F5);
+        let f8 = KeyboardShortcut::new(Modifiers::NONE, Key::F8);
+        prefs.set(Command::PlayToggle, &[f5]);
+        prefs.set(Command::Frame, &[f8]);
+        prefs.switch_preset(KeymapPreset::Godot);
+        // Godot's own keys, no carried-over Frame on F8 (Godot's Stop).
+        let godot = Keymap::new(&prefs);
+        assert_eq!(godot.bindings(Command::Stop), &[f8]);
+        assert_ne!(godot.bindings(Command::Frame), &[f8]);
+        assert!(godot.conflicts().is_empty());
+        // Back to Ember: the Ember overrides return (Play = F5 only).
+        prefs.switch_preset(KeymapPreset::Ember);
+        let ember = Keymap::new(&prefs);
+        assert_eq!(ember.bindings(Command::PlayToggle), &[f5]);
+        assert_eq!(ember.bindings(Command::Frame), &[f8]);
+        assert!(prefs.other_presets.is_empty());
+        // The put-aside overrides survive a save and load.
+        prefs.switch_preset(KeymapPreset::Unity);
+        let text = serde_json::to_string(&prefs).unwrap();
+        let mut back: KeymapPrefs = serde_json::from_str(&text).unwrap();
+        back.sanitize();
+        assert_eq!(back, prefs);
+        back.switch_preset(KeymapPreset::Ember);
+        assert_eq!(Keymap::new(&back).bindings(Command::PlayToggle), &[f5]);
+    }
+
+    #[test]
+    fn clipboard_events_follow_the_keymap() {
+        let map = Keymap::default();
+        assert_eq!(
+            map.clipboard_command(ClipboardOp::Copy),
+            Some(Command::Copy)
+        );
+        assert_eq!(
+            map.clipboard_command(ClipboardOp::Paste),
+            Some(Command::Paste)
+        );
+        let mut prefs = KeymapPrefs::default();
+        prefs.set(Command::Copy, &[]);
+        assert_eq!(
+            Keymap::new(&prefs).clipboard_command(ClipboardOp::Copy),
+            None
+        );
+        let ctrl_c = KeyboardShortcut::new(Modifiers::COMMAND, Key::C);
+        prefs.set(Command::Frame, &[ctrl_c]);
+        assert_eq!(
+            Keymap::new(&prefs).clipboard_command(ClipboardOp::Copy),
+            Some(Command::Frame)
+        );
+        assert_eq!(clipboard_chord(&ctrl_c), Some(ClipboardOp::Copy));
+        assert_eq!(
+            clipboard_chord(&KeyboardShortcut::new(Modifiers::SHIFT, Key::Delete)),
+            Some(ClipboardOp::Cut)
+        );
+        assert_eq!(
+            clipboard_chord(&KeyboardShortcut::new(Modifiers::COMMAND, Key::D)),
+            None
+        );
+        let ctx = egui::Context::default();
+        assert!(unbindable_reason(&ctx, &ctrl_c).is_some());
+        let up = KeyboardShortcut::new(Modifiers::NONE, Key::ArrowUp);
+        assert!(unbindable_reason(&ctx, &up).is_some());
+        let g = KeyboardShortcut::new(Modifiers::NONE, Key::G);
+        assert!(unbindable_reason(&ctx, &g).is_none());
+    }
+
+    #[test]
+    fn exact_matching_rejects_extra_modifiers() {
+        let ctrl_w = KeyboardShortcut::new(Modifiers::COMMAND, Key::W);
+        let cs = Modifiers::COMMAND | Modifiers::SHIFT;
+        assert!(matches_exactly(Modifiers::COMMAND, Key::W, &ctrl_w));
+        assert!(!matches_exactly(cs, Key::W, &ctrl_w));
+        assert!(!matches_exactly(
+            Modifiers::COMMAND | Modifiers::ALT,
+            Key::W,
+            &ctrl_w
+        ));
+        assert!(!matches_exactly(Modifiers::NONE, Key::W, &ctrl_w));
+        // `+` is typed with Shift on most layouts.
+        let ctrl_plus = KeyboardShortcut::new(Modifiers::COMMAND, Key::Plus);
+        assert!(matches_exactly(cs, Key::Plus, &ctrl_plus));
     }
 
     #[test]
@@ -651,6 +1079,27 @@ mod tests {
                 .users_of(&f5, Command::PlayToggle)
                 .is_empty()
         );
+        // Toggle Breakpoint and Debug Pause are not paused-only: they
+        // compete like any command.
+        let f9 = KeyboardShortcut::new(Modifiers::NONE, Key::F9);
+        assert_eq!(
+            Keymap::default().users_of(&f9, Command::ToggleGrid),
+            vec![Command::DebugToggleBreakpoint]
+        );
+        let f6 = KeyboardShortcut::new(Modifiers::NONE, Key::F6);
+        assert_eq!(
+            Keymap::default().users_of(&f6, Command::ToggleGrid),
+            vec![Command::DebugPause]
+        );
+        let mut prefs = KeymapPrefs::default();
+        prefs.set(
+            Command::DebugToggleBreakpoint,
+            &[KeyboardShortcut::new(Modifiers::COMMAND, Key::G)],
+        );
+        assert_eq!(Keymap::new(&prefs).conflicts().len(), 1, "shadows Group");
+        // Paused-only commands do not share among themselves.
+        assert!(!may_share(Command::DebugContinue, Command::DebugStepOver));
+        assert!(may_share(Command::DebugStepOver, Command::Step));
     }
 
     #[test]

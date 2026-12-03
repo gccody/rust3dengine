@@ -978,7 +978,7 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
         return;
     }
     // Tools.
-    egui::Area::new(egui::Id::unique("viewport_tools"))
+    let overlay = egui::Area::new(egui::Id::unique("viewport_tools"))
         .order(egui::Order::Middle)
         .fixed_pos(rect.min + egui::vec2(8.0, 8.0))
         .show(&ctx, |a| {
@@ -1092,8 +1092,9 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
                 });
             });
         });
+    super::focus::record_scene_overlay(ui, overlay.response.layer_id);
     // View options.
-    egui::Area::new(egui::Id::unique("viewport_view"))
+    let overlay = egui::Area::new(egui::Id::unique("viewport_view"))
         .order(egui::Order::Middle)
         .pivot(Align2::RIGHT_TOP)
         .fixed_pos(egui::pos2(rect.max.x - 8.0, rect.min.y + 8.0))
@@ -1162,6 +1163,7 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
                 });
             });
         });
+    super::focus::record_scene_overlay(ui, overlay.response.layer_id);
     // Orientation widget (click an axis to look along it).
     let center = egui::pos2(rect.max.x - 52.0, rect.min.y + 92.0);
     orientation_widget(u, core, center);

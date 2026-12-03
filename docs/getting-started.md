@@ -56,15 +56,21 @@ also finds files, entities and components to add to the selection.
 **Help → Keyboard Shortcuts** lists all shortcuts and lets you change them:
 click a key to record a new one, **+** adds a second key, and a key that
 another command already uses asks before it moves. Presets make the editor
-feel like **Unity** (Ctrl+P plays) or **Godot** (F5 plays, F8 stops); your
+feel like **Unity** (Ctrl+P plays) or **Godot** (F5 plays, F8 stops); each
+preset keeps its own changes, so trying another one loses nothing. Your
 changes are saved with your preferences and every menu shows the keys you
-chose. The **Help** menu also opens this tutorial and the other guides in a
+chose. Ctrl+C, Ctrl+X and Ctrl+V are the system clipboard keys and cannot be
+recorded (they run whatever is bound to them, Copy, Cut and Paste by
+default); the hierarchy's arrow keys and the script editor's Ctrl+Space and
+Ctrl+/ are fixed. The **Help** menu also opens this tutorial and the other guides in a
 documentation window inside the editor.
 
-The panel you last clicked owns the keyboard. Scene commands — Select All,
-Delete, Duplicate, the W/E/R/T tools, F to frame — work while the Scene view
-or the Hierarchy has it (or the mouse is over them), so a stray Ctrl+A after
-clicking next to an inspector field cannot select the whole scene. When
+The panel you last clicked owns the keyboard, and an undocked panel is no
+different. Scene commands — Select All, Delete, Duplicate, the W/E/R/T
+tools, F to frame, H to hide — work while the Scene view or the Hierarchy
+has it (or the mouse is over them), so a stray Ctrl+A after clicking next
+to an inspector field, or inside a window floating over the scene, cannot
+select the whole scene. When
 Select All did select everything, the inspector says so in a yellow banner,
 because an edit then changes every entity.
 

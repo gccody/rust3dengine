@@ -44,6 +44,12 @@ file.
 * The external script editor is a command template with presets; installed
   editors are not detected, and the editor does not learn when the external
   program saves (the file watcher reloads clean script tabs).
+* Debug Pause takes its key from a running game even when it is a plain
+  letter (only the debugger's keys reach the editor while the game has the
+  input); the shortcut editor does not warn about binding it to one.
+* A running editor saves its whole preferences file, so a recent project
+  removed in another editor's launcher comes back when the first editor
+  saves (the launcher itself now writes only the recent list).
 
 ## Gameplay services (independent review)
 

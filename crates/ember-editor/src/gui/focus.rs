@@ -16,8 +16,14 @@
 //! one of them. Elsewhere their keys do nothing, so a stray key press in
 //! the inspector can never change the scene. Global commands (Save, Undo,
 //! Play, the palette) work from every panel.
+//!
+//! Presses are mapped by the layer they land on, recorded while each frame
+//! draws: the dock area and every undocked panel window map to their
+//! panels, the scene view's own overlays to the Scene view, and any other
+//! floating window (the documentation, a dialog) owns the keyboard itself,
+//! even where it floats over the scene.
 
-use egui::{Order, Pos2, RichText, Ui};
+use egui::{LayerId, Order, Pos2, RichText, Ui};
 use egui_dock::{DockState, SurfaceIndex};
 use ember_runtime::core::EntityId;
 
@@ -35,6 +41,18 @@ pub struct FocusState {
     /// The entities the last Select All selected (to say so while that
     /// selection lasts: an edit then changes every entity).
     pub select_all: Option<Vec<EntityId>>,
+    /// Layers of the scene view's own floating overlays (tool bar, View
+    /// menu button, UI anchor tools) in the last frame: a press on them
+    /// belongs to the Scene view. Every other floating window is not the
+    /// scene. (The statistics overlay takes no clicks.)
+    scene_layers: Vec<LayerId>,
+    /// Overlay layers recorded while the current frame draws.
+    next_scene_layers: Vec<LayerId>,
+    /// The layer each dock surface was drawn in during the last frame
+    /// (the main dock area and every undocked window).
+    surface_layers: Vec<(LayerId, SurfaceIndex)>,
+    /// Panels drawn in the current frame, with their layer.
+    drawn: Vec<(LayerId, Tab)>,
 }
 
 impl Default for FocusState {
@@ -43,32 +61,78 @@ impl Default for FocusState {
             // The scene view is the centre of a fresh editor.
             scope: Some(Tab::Scene),
             select_all: None,
+            scene_layers: Vec::new(),
+            next_scene_layers: Vec::new(),
+            surface_layers: Vec::new(),
+            drawn: Vec::new(),
         }
     }
 }
 
-/// The dock panel shown at `pos` (main dock area only).
-pub fn panel_at(dock: &DockState<Tab>, pos: Pos2) -> Option<Tab> {
+/// Records that a scene view overlay was drawn in `layer` this frame.
+pub fn record_scene_overlay(ui: &mut UiState, layer: LayerId) {
+    if !ui.focus.next_scene_layers.contains(&layer) {
+        ui.focus.next_scene_layers.push(layer);
+    }
+}
+
+/// Records that the dock drew `tab` in `layer` this frame.
+pub fn record_panel(ui: &mut UiState, layer: LayerId, tab: &Tab) {
+    ui.focus.drawn.push((layer, tab.clone()));
+}
+
+/// Maps the panels drawn this frame to their dock surfaces (call after the
+/// dock is drawn and put back into `ui.dock`).
+pub fn end_dock(ui: &mut UiState) {
+    let drawn = std::mem::take(&mut ui.focus.drawn);
+    let mut layers: Vec<(LayerId, SurfaceIndex)> = Vec::new();
+    for (layer, tab) in drawn {
+        if let Some(path) = ui.dock.find_tab(&tab)
+            && !layers.iter().any(|(l, _)| *l == layer)
+        {
+            layers.push((layer, path.surface));
+        }
+    }
+    ui.focus.surface_layers = layers;
+}
+
+/// The dock panel shown at `pos` on `surface`.
+pub fn panel_at(dock: &DockState<Tab>, surface: SurfaceIndex, pos: Pos2) -> Option<Tab> {
     dock.iter_leaves()
-        .filter(|(path, _)| path.surface == SurfaceIndex::main())
+        .filter(|(path, _)| path.surface == surface)
         .find(|(_, leaf)| leaf.rect.contains(pos))
         .and_then(|(_, leaf)| leaf.tabs.get(leaf.active.0).cloned())
 }
 
+/// The panel an undocked window shows when a press misses its leaves (its
+/// frame or title): the window's first leaf.
+fn window_panel(dock: &DockState<Tab>, surface: SurfaceIndex) -> Option<Tab> {
+    dock.iter_leaves()
+        .filter(|(path, _)| path.surface == surface)
+        .find_map(|(_, leaf)| leaf.tabs.get(leaf.active.0).cloned())
+}
+
 /// What a press at `pos` hands the keyboard to: `Some(Some(tab))` a dock
-/// panel, `Some(None)` a floating window, `None` nothing new (menus,
-/// popups, dialogs and the menu or status bar leave the scope alone).
-fn target_at(ctx: &egui::Context, dock: &DockState<Tab>, pos: Pos2) -> Option<Option<Tab>> {
+/// panel (docked or undocked), `Some(None)` a floating window that is not
+/// a panel, `None` nothing new (menus, popups, dialogs and the menu or
+/// status bar leave the scope alone).
+fn target_at(ctx: &egui::Context, ui: &UiState, pos: Pos2) -> Option<Option<Tab>> {
     let layer = ctx.layer_id_at(pos)?;
+    // Only the scene view's own overlays belong to it: a window floating
+    // above the scene (the documentation, an undocked panel) does not.
+    if ui.focus.scene_layers.contains(&layer) {
+        return Some(Some(Tab::Scene));
+    }
+    if let Some(&(_, surface)) = ui.focus.surface_layers.iter().find(|(l, _)| *l == layer) {
+        let tab = panel_at(&ui.dock, surface, pos);
+        if surface == SurfaceIndex::main() {
+            return tab.map(Some);
+        }
+        return Some(tab.or_else(|| window_panel(&ui.dock, surface)));
+    }
     match layer.order {
-        Order::Background => panel_at(dock, pos).map(Some),
-        // Floating areas: the scene view's own overlays (tool bar, view
-        // menu button, orientation widget) belong to it; any other window
-        // takes the keyboard away from the panels.
-        Order::Middle => match panel_at(dock, pos) {
-            Some(Tab::Scene) => Some(Some(Tab::Scene)),
-            _ => Some(None),
-        },
+        Order::Background => panel_at(&ui.dock, SurfaceIndex::main(), pos).map(Some),
+        Order::Middle => Some(None),
         _ => None,
     }
 }
@@ -77,6 +141,8 @@ fn target_at(ctx: &egui::Context, dock: &DockState<Tab>, pos: Pos2) -> Option<Op
 /// the panels are drawn (it uses the previous frame's layout), so a panel
 /// can ask [`has_keyboard`] in the very frame it is clicked.
 pub fn begin_frame(ctx: &egui::Context, ui: &mut UiState) {
+    ui.focus.scene_layers = std::mem::take(&mut ui.focus.next_scene_layers);
+    ui.focus.drawn.clear();
     let press = ctx.input(|i| {
         i.pointer
             .any_pressed()
@@ -84,10 +150,37 @@ pub fn begin_frame(ctx: &egui::Context, ui: &mut UiState) {
             .flatten()
     });
     if let Some(pos) = press
-        && let Some(target) = target_at(ctx, &ui.dock, pos)
+        && let Some(target) = target_at(ctx, ui, pos)
     {
         ui.focus.scope = target;
     }
+    validate_scope(ui);
+}
+
+/// Keeps the keyboard on a visible panel: when the owning panel was closed
+/// (Ctrl+W, its close button, a layout reset) or hidden behind another tab
+/// of its leaf, the keyboard moves to the panel shown in its place, else
+/// to the focused panel, else to the Scene view.
+pub fn validate_scope(ui: &mut UiState) {
+    let Some(tab) = ui.focus.scope.clone() else {
+        return;
+    };
+    if let Some(path) = ui.dock.find_tab(&tab) {
+        let leaf = ui
+            .dock
+            .iter_leaves()
+            .find(|(p, _)| p.surface == path.surface && p.node == path.node)
+            .map(|(_, leaf)| leaf.tabs.get(leaf.active.0).cloned());
+        match leaf {
+            Some(Some(active)) if active != tab => ui.focus.scope = Some(active),
+            _ => {}
+        }
+        return;
+    }
+    let focused = ui.dock.find_active_focused().map(|(_, t)| t.clone());
+    ui.focus.scope = focused
+        .or_else(|| ui.dock.find_tab(&Tab::Scene).map(|_| Tab::Scene))
+        .or_else(|| ui.dock.iter_all_tabs().next().map(|(_, t)| t.clone()));
 }
 
 /// Does `tab` own the keyboard?
@@ -95,17 +188,29 @@ pub fn has_keyboard(ui: &UiState, tab: &Tab) -> bool {
     ui.focus.scope.as_ref() == Some(tab)
 }
 
+/// What is under the pointer: `Some(Some(tab))` a panel, `Some(None)` a
+/// floating window that is not a panel, `None` nothing that takes keys.
+fn hovered(ctx: &egui::Context, ui: &UiState) -> Option<Option<Tab>> {
+    let pos = ctx.pointer_hover_pos()?;
+    target_at(ctx, ui, pos)
+}
+
 /// The panel under the pointer (not counting popups and windows above it).
 pub fn hovered_panel(ctx: &egui::Context, ui: &UiState) -> Option<Tab> {
-    let pos = ctx.pointer_hover_pos()?;
-    target_at(ctx, &ui.dock, pos).flatten()
+    hovered(ctx, ui).flatten()
 }
 
 /// May keyboard shortcuts act on the scene now? Yes while the Scene view or
-/// the Hierarchy owns the keyboard or is under the pointer.
+/// the Hierarchy owns the keyboard or is under the pointer, unless the
+/// pointer is over a floating window that is not a scene panel (the
+/// documentation viewer, a dialog): keys typed there are meant for it.
 pub fn scene_keys_active(ctx: &egui::Context, ui: &UiState) -> bool {
     let scene_panel = |t: &Option<Tab>| matches!(t, Some(Tab::Scene | Tab::Hierarchy));
-    scene_panel(&ui.focus.scope) || scene_panel(&hovered_panel(ctx, ui))
+    match hovered(ctx, ui) {
+        Some(None) => false,
+        Some(t) if scene_panel(&t) => true,
+        _ => scene_panel(&ui.focus.scope),
+    }
 }
 
 /// A short name of the panel owning the keyboard, for hints.
@@ -242,11 +347,12 @@ mod tests {
             leaf.rect = egui::Rect::from_min_size(egui::pos2(x, 0.0), egui::vec2(100.0, 100.0));
             x += 100.0;
         }
+        let main = SurfaceIndex::main();
         let tabs: Vec<Option<Tab>> = (0..4)
-            .map(|i| panel_at(&ui.dock, egui::pos2(i as f32 * 100.0 + 50.0, 50.0)))
+            .map(|i| panel_at(&ui.dock, main, egui::pos2(i as f32 * 100.0 + 50.0, 50.0)))
             .collect();
         assert!(tabs.iter().all(Option::is_some));
-        assert!(panel_at(&ui.dock, egui::pos2(-10.0, 50.0)).is_none());
+        assert!(panel_at(&ui.dock, main, egui::pos2(-10.0, 50.0)).is_none());
         ui.focus.scope = tabs[0].clone();
         assert!(has_keyboard(&ui, tabs[0].as_ref().unwrap()));
     }
