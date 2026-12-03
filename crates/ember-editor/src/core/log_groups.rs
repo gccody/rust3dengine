@@ -11,7 +11,9 @@
 //!
 //! Warnings and errors are grouped by *kind*, not exact text: the numbers in
 //! them are masked (see [`ember_runtime::log::message_kind`]), keeping
-//! source locations. A loop failing with `index 178 out of bounds`, `index
+//! source locations and the digits of names and paths (`wall1.png` and
+//! `wall2.png` stay apart), and the runtime's "(N similar errors skipped)"
+//! note is ignored. A loop failing with `index 178 out of bounds`, `index
 //! 179 …` is one line with a count at the failing script line, showing the
 //! latest values. Info messages (script `print`s) are grouped only when
 //! identical, because their values are what the user is reading.
@@ -60,13 +62,16 @@ pub fn entity_prefix(message: &str) -> Option<(EntityId, &str)> {
     Some((EntityId(id), text))
 }
 
-/// The grouping key of an entry: [`normalized`], with numbers masked for
-/// warnings and errors.
+/// The grouping key of an entry: [`normalized`]; for warnings and errors
+/// also without the runtime's "similar errors skipped" note and with
+/// standalone numbers masked (names and paths keep their digits, see
+/// [`ember_runtime::log::message_kind`]).
 fn group_text(level: LogLevel, message: &str) -> (Option<EntityId>, String) {
     let (id, text) = normalized(message);
     if level == LogLevel::Info {
         (id, text)
     } else {
+        let text = ember_runtime::log::without_skipped_note(&text);
         (id, ember_runtime::log::message_kind(&text))
     }
 }
@@ -289,6 +294,51 @@ mod tests {
         // The key does not change as the group grows.
         let fewer = group_entries(&e[..10]);
         assert_eq!(fewer[0].key, g[0].key);
+    }
+
+    #[test]
+    fn different_files_stay_apart_and_skip_notes_do_not_split_groups() {
+        let e = vec![
+            entry(
+                1,
+                LogLevel::Warn,
+                "renderer",
+                "cannot load texture textures/wall1.png: not found",
+            ),
+            entry(
+                2,
+                LogLevel::Warn,
+                "renderer",
+                "cannot load texture textures/wall2.png: not found",
+            ),
+            entry(
+                3,
+                LogLevel::Warn,
+                "renderer",
+                "cannot load texture textures/wall3.png: not found",
+            ),
+        ];
+        assert_eq!(group_entries(&e).len(), 3, "one line per file");
+        // The runtime's first report and its later throttled ones (with the
+        // skip note) are one problem.
+        let err = |seq, i: u32, note: &str| {
+            entry(
+                seq,
+                LogLevel::Error,
+                "scripts/p.spk",
+                &format!(
+                    "entity #3: runtime error: index {i} out of bounds{note} at scripts/p.spk:5:9"
+                ),
+            )
+        };
+        let e = vec![
+            err(1, 1, ""),
+            err(2, 120, &ember_runtime::log::skipped_note(119)),
+            err(3, 240, &ember_runtime::log::skipped_note(119)),
+        ];
+        let g = group_entries(&e);
+        assert_eq!(g.len(), 1, "{g:#?}");
+        assert_eq!(g[0].count, 3);
     }
 
     #[test]

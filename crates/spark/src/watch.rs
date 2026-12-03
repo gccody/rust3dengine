@@ -5,35 +5,45 @@
 //!
 //! Users type into the watch list what they would write in the script
 //! (`other.name`, `enemies[i].hp * 2`, `pos.distance(target) < 3.0`), so
-//! the evaluator follows the language's expression grammar and semantics
-//! (precedence, int/float widening, wrapping int arithmetic, vector maths,
-//! `and`/`or` short-circuiting). It is an interpreter of its own rather than
-//! the compiler because a paused call must not be disturbed: compiling and
-//! running a snippet would need registers on the VM's stack, which holds the
-//! parked frames.
+//! the evaluator reads the expression with the language's own lexer (every
+//! literal, escape and `f"..."` string reads as in a script) and follows its
+//! grammar and semantics (precedence, int/float widening, wrapping int
+//! arithmetic, vector maths, `and`/`or` short-circuiting). It is an
+//! interpreter of its own rather than the compiler because a paused call
+//! must not be disturbed: compiling and running a snippet would need
+//! registers on the VM's stack, which holds the parked frames.
 //!
 //! A watch must never change state, so it refuses anything that could:
 //! script functions and methods, host functions and methods
-//! (`world.spawn()`, `e.apply_force()`), and the impure builtins (`push`,
-//! `pop`, `math.random`, ...). Host **properties** (`other.name`,
+//! (`world.spawn()`, `e.apply_force()`), and the builtins the compiler
+//! also keeps out of constants (`Builtin::is_pure`: `push`, `pop`,
+//! `math.random`, ...). Host **properties** (`other.name`,
 //! `self.position`) are read through a callback the host provides, because
 //! property getters only read (hosts that register getters with side
-//! effects should not offer them to watches). Everything else the compiler
-//! accepts in an expression works: literals, variables, `self`, fields,
-//! vector components, indexing, `.len` (also without parentheses), the
-//! operators, the pure builtin methods (`length()`, `dot()`, `contains()`,
-//! `get()`, ...), the pure `math` / `vec2` / `vec3` / `quat` functions and
+//! effects should not offer them to watches).
+//!
+//! What works: literals, `f"..."` strings (with `{x:.2}`), variables,
+//! `self`, the script's constants (`MAX_HP`; the compiler inlines them, so
+//! the module keeps a copy) and enum variants (`State.Idle`,
+//! `State.Hit(2.0)`), fields, vector components, payload indices (`.0`),
+//! indexing, `.len` (also without parentheses), the operators, the pure
+//! builtin methods (`length()`, `dot()`, `contains()`, `get()`, `join()`,
+//! ...), the pure `math` / `vec2` / `vec3` / `quat` functions and
 //! constants, and `int()` / `float()` / `str()` / `vec2()` / `vec3()` /
-//! `quat()`. Types are checked as values are computed, so an error names
+//! `quat()`. Not supported: array, map and struct literals, and names from
+//! imported modules (`util.MAX`). Types are checked as values are computed
+//! (a container's element type is its first element's), so an error names
 //! the value that did not fit instead of failing to compile.
 
 use std::rc::Rc;
 
 use crate::builtins::{self, Builtin, Sig};
 use crate::debug::{MAX_WATCH_LEN, kind_of, summary, watch_too_long};
+use crate::lexer::{TokenKind, tokenize};
 use crate::meter::Meter;
+use crate::parser::MAX_PRECISION;
 use crate::rng::Rng;
-use crate::types::Type;
+use crate::types::{EnumType, Type};
 use crate::value::{MapKey, Value};
 use crate::vm::VmConfig;
 
@@ -64,6 +74,17 @@ pub fn eval(
     lookup: &dyn Fn(&str) -> Option<Value>,
     property: &mut PropertyReader<'_>,
 ) -> Result<Value, String> {
+    eval_in(expr, lookup, property, &[])
+}
+
+/// [`eval`] that also knows the script's enum types (`State.Idle`,
+/// `State.Hit(3)`). The script's constants come through `lookup`.
+pub(crate) fn eval_in(
+    expr: &str,
+    lookup: &dyn Fn(&str) -> Option<Value>,
+    property: &mut PropertyReader<'_>,
+    enums: &[Rc<EnumType>],
+) -> Result<Value, String> {
     if watch_too_long(expr) {
         return Err(format!(
             "watch expression too long (the limit is {MAX_WATCH_LEN} characters)"
@@ -90,6 +111,7 @@ pub fn eval(
     let mut ev = Evaluator {
         lookup,
         property,
+        enums,
         meter: Meter::new(&config, 0),
         rng: Rng::new(0),
     };
@@ -101,10 +123,23 @@ pub fn eval(
 #[derive(Clone, Debug, PartialEq)]
 enum Tok {
     Ident(String),
-    Int(i64),
+    /// Always non-negative, like the language's literal; `-9223372036854775808`
+    /// is folded by the parser.
+    Int(u64),
     Float(f64),
     Str(String),
+    /// Operators, punctuation and keywords (`and`, `or`, `not`, `if`, ...).
     Punct(&'static str),
+    /// `f"`
+    FStrStart,
+    /// The closing `"` of a format string.
+    FStrEnd,
+    /// `{` of an interpolation.
+    InterpStart,
+    /// `}` of an interpolation.
+    InterpEnd,
+    /// `.2` in `{x:.2}`.
+    FmtSpec(String),
 }
 
 #[derive(Clone, Debug)]
@@ -115,135 +150,48 @@ struct Token {
     col: usize,
 }
 
-/// Operators, longest first so `<=` is not read as `<`.
-const PUNCT: &[&str] = &[
-    "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "+", "-", "*", "/", "%", "<", ">", "(", ")",
-    "[", "]", ".", ",", "&", "|", "^", "!",
-];
-
+/// Splits a watch into tokens with the language's own lexer, so literals
+/// (`0xFF`, `.5`, `1e3`, escapes, `f"..."`) read exactly as in a script.
 fn lex(src: &str) -> Result<Vec<Token>, String> {
-    let chars: Vec<(usize, char)> = src.char_indices().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while let Some(&(start, c)) = chars.get(i) {
-        let col = i + 1;
-        if c.is_whitespace() {
-            i += 1;
-            continue;
-        }
-        let end_of = |j: usize| chars.get(j).map_or(src.len(), |(b, _)| *b);
-        if c.is_ascii_alphabetic() || c == '_' {
-            let mut j = i;
-            while chars
-                .get(j)
-                .is_some_and(|(_, c)| c.is_ascii_alphanumeric() || *c == '_')
-            {
-                j += 1;
+    let (tokens, diags) = tokenize(src);
+    if let Some(d) = diags.iter().find(|d| d.is_error()) {
+        return Err(format!("{} at column {}", d.message, d.span.col));
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    for t in tokens {
+        let text = src
+            .get(t.span.start as usize..t.span.end as usize)
+            .unwrap_or_default()
+            .to_string();
+        let tok = match t.kind {
+            TokenKind::Newline | TokenKind::Eof => continue,
+            TokenKind::Int(i) => Tok::Int(i),
+            TokenKind::Float(f) => Tok::Float(f),
+            TokenKind::Str(s) => Tok::Str(s),
+            TokenKind::Ident(w) => Tok::Ident(w),
+            k @ (TokenKind::True | TokenKind::False | TokenKind::SelfKw) => {
+                Tok::Ident(k.symbol().to_string())
             }
-            let word = &src[start..end_of(j)];
-            out.push(Token {
-                tok: Tok::Ident(word.to_string()),
-                text: word.to_string(),
-                col,
-            });
-            i = j;
-        } else if c.is_ascii_digit() {
-            let mut j = i;
-            // `pair.0.1` is two payload indices, not the float `0.1`.
-            let after_dot = matches!(
-                out.last(),
-                Some(Token {
-                    tok: Tok::Punct("."),
-                    ..
-                })
-            );
-            let mut float = after_dot;
-            while let Some(&(_, d)) = chars.get(j) {
-                let next_digit = chars.get(j + 1).is_some_and(|(_, n)| n.is_ascii_digit());
-                if d.is_ascii_digit() || d == '_' {
-                    j += 1;
-                } else if d == '.' && !float && next_digit {
-                    float = true;
-                    j += 1;
-                } else if (d == 'e' || d == 'E')
-                    && (next_digit
-                        || (chars
-                            .get(j + 1)
-                            .is_some_and(|(_, n)| *n == '-' || *n == '+')
-                            && chars.get(j + 2).is_some_and(|(_, n)| n.is_ascii_digit())))
-                {
-                    float = true;
-                    j += 2;
-                } else {
-                    break;
-                }
-            }
-            let text = &src[start..end_of(j)];
-            let clean: String = text.chars().filter(|c| *c != '_').collect();
-            let tok = if float && !after_dot {
-                Tok::Float(
-                    clean
-                        .parse()
-                        .map_err(|_| format!("invalid number `{text}` at column {col}"))?,
-                )
-            } else {
-                Tok::Int(
-                    clean
-                        .parse()
-                        .map_err(|_| format!("invalid number `{text}` at column {col}"))?,
-                )
-            };
-            out.push(Token {
-                tok,
-                text: text.to_string(),
-                col,
-            });
-            i = j;
-        } else if c == '"' {
-            let mut s = String::new();
-            let mut j = i + 1;
-            loop {
-                let Some(&(_, ch)) = chars.get(j) else {
-                    return Err("unterminated string".to_string());
-                };
-                match ch {
-                    '"' => break,
-                    '\\' => {
-                        s.push(match chars.get(j + 1).map(|(_, e)| *e) {
-                            Some('n') => '\n',
-                            Some('t') => '\t',
-                            Some('"') => '"',
-                            Some('\\') => '\\',
-                            _ => return Err("invalid escape in string".to_string()),
-                        });
-                        j += 2;
-                    }
-                    other => {
-                        s.push(other);
-                        j += 1;
-                    }
-                }
-            }
-            out.push(Token {
-                tok: Tok::Str(s),
-                text: src[start..end_of(j + 1)].to_string(),
-                col,
-            });
-            i = j + 1;
-        } else {
-            let rest = &src[start..];
-            let Some(p) = PUNCT.iter().find(|p| rest.starts_with(**p)) else {
-                return Err(format!("unexpected `{c}` at column {col}"));
-            };
-            out.push(Token {
-                tok: Tok::Punct(p),
-                text: (*p).to_string(),
-                col,
-            });
-            i += p.chars().count();
-        }
+            TokenKind::FStrStart => Tok::FStrStart,
+            TokenKind::FStrEnd => Tok::FStrEnd,
+            TokenKind::InterpStart => Tok::InterpStart,
+            TokenKind::InterpEnd => Tok::InterpEnd,
+            TokenKind::FmtSpec(spec) => Tok::FmtSpec(spec),
+            other => Tok::Punct(other.symbol()),
+        };
+        out.push(Token {
+            tok,
+            text,
+            col: t.span.col as usize,
+        });
     }
     Ok(out)
+}
+
+/// `.0` after a value: the lexer reads a payload index as a float.
+fn payload_index(text: &str) -> Option<&str> {
+    text.strip_prefix('.')
+        .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
 // ---------------------------------------------------------------- parser
@@ -312,6 +260,14 @@ enum Node {
     Neg(Box<Node>),
     Not(Box<Node>),
     Binary(BinOp, Box<Node>, Box<Node>),
+    /// `f"..."`: literal text and interpolations with their precision.
+    Format(Vec<FormatPart>),
+}
+
+#[derive(Clone, Debug)]
+enum FormatPart {
+    Lit(String),
+    Expr(Node, Option<u8>),
 }
 
 struct Parser<'a> {
@@ -327,10 +283,6 @@ impl Parser<'_> {
 
     fn at_punct(&self, p: &str) -> bool {
         matches!(self.peek(), Some(Tok::Punct(q)) if *q == p)
-    }
-
-    fn at_word(&self, w: &str) -> bool {
-        matches!(self.peek(), Some(Tok::Ident(q)) if q == w)
     }
 
     fn expect(&mut self, p: &str) -> Result<(), String> {
@@ -362,7 +314,7 @@ impl Parser<'_> {
 
     fn or(&mut self) -> Result<Node, String> {
         let mut l = self.and()?;
-        while self.at_word("or") || self.at_punct("||") {
+        while self.at_punct("or") {
             self.pos += 1;
             let r = self.and()?;
             l = Node::Binary(BinOp::Or, Box::new(l), Box::new(r));
@@ -372,7 +324,7 @@ impl Parser<'_> {
 
     fn and(&mut self) -> Result<Node, String> {
         let mut l = self.not()?;
-        while self.at_word("and") || self.at_punct("&&") {
+        while self.at_punct("and") {
             self.pos += 1;
             let r = self.not()?;
             l = Node::Binary(BinOp::And, Box::new(l), Box::new(r));
@@ -381,7 +333,7 @@ impl Parser<'_> {
     }
 
     fn not(&mut self) -> Result<Node, String> {
-        if self.at_word("not") || self.at_punct("!") {
+        if self.at_punct("not") {
             self.pos += 1;
             self.enter()?;
             let n = self.not();
@@ -443,6 +395,13 @@ impl Parser<'_> {
     }
 
     fn unary(&mut self) -> Result<Node, String> {
+        // The one literal only reachable through `-`, as in the language.
+        if self.at_punct("-")
+            && matches!(self.tokens.get(self.pos + 1), Some(Token { tok: Tok::Int(n), .. }) if *n == 1 << 63)
+        {
+            self.pos += 2;
+            return Ok(Node::Lit(Value::Int(i64::MIN)));
+        }
         if self.at_punct("-") {
             self.pos += 1;
             self.enter()?;
@@ -456,7 +415,17 @@ impl Parser<'_> {
     fn postfix(&mut self) -> Result<Node, String> {
         let mut n = self.primary()?;
         loop {
-            if self.at_punct(".") {
+            // `pair.0`: the lexer reads `.0` as a float.
+            if let Some(Token {
+                tok: Tok::Float(_),
+                text,
+                ..
+            }) = self.tokens.get(self.pos)
+                && let Some(i) = payload_index(text)
+            {
+                n = Node::Member(Box::new(n), i.to_string());
+                self.pos += 1;
+            } else if self.at_punct(".") {
                 self.pos += 1;
                 let name = match self.tokens.get(self.pos) {
                     Some(Token {
@@ -520,7 +489,12 @@ impl Parser<'_> {
         };
         self.pos += 1;
         Ok(match &t.tok {
-            Tok::Int(i) => Node::Lit(Value::Int(*i)),
+            Tok::Int(i) => Node::Lit(Value::Int(i64::try_from(*i).map_err(|_| {
+                format!(
+                    "integer literal `{}` is too large at column {}",
+                    t.text, t.col
+                )
+            })?)),
             Tok::Float(f) => Node::Lit(Value::Float(*f)),
             Tok::Str(s) => Node::Lit(Value::str(s)),
             Tok::Ident(w) if w == "true" => Node::Lit(Value::Bool(true)),
@@ -542,13 +516,74 @@ impl Parser<'_> {
                 self.expect(")")?;
                 n
             }
-            Tok::Punct(_) => {
+            Tok::FStrStart => self.format()?,
+            _ => {
                 return Err(format!(
                     "expected a variable name at column {}, found `{}`",
                     t.col, t.text
                 ));
             }
         })
+    }
+
+    /// The rest of `f"...{x:.2}..."` after `f"` (the language's grammar).
+    fn format(&mut self) -> Result<Node, String> {
+        let mut parts = Vec::new();
+        loop {
+            let Some(t) = self.tokens.get(self.pos) else {
+                return Err("unterminated format string".to_string());
+            };
+            self.pos += 1;
+            match &t.tok {
+                Tok::FStrEnd => return Ok(Node::Format(parts)),
+                Tok::Str(s) => parts.push(FormatPart::Lit(s.clone())),
+                Tok::InterpStart => {
+                    let e = self.expr()?;
+                    let precision = match self.tokens.get(self.pos) {
+                        Some(Token {
+                            tok: Tok::FmtSpec(spec),
+                            ..
+                        }) => {
+                            self.pos += 1;
+                            Some(precision(spec)?)
+                        }
+                        _ => None,
+                    };
+                    match self.tokens.get(self.pos) {
+                        Some(Token {
+                            tok: Tok::InterpEnd,
+                            ..
+                        }) => self.pos += 1,
+                        Some(t) => {
+                            return Err(format!(
+                                "expected `}}` in format string at column {}, found `{}`",
+                                t.col, t.text
+                            ));
+                        }
+                        None => return Err("unterminated format string".to_string()),
+                    }
+                    parts.push(FormatPart::Expr(e, precision));
+                }
+                _ => {
+                    return Err(format!(
+                        "unexpected `{}` in format string at column {}",
+                        t.text, t.col
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// A format specification (`.N`), checked like the compiler does.
+fn precision(spec: &str) -> Result<u8, String> {
+    let digits = spec.trim().strip_prefix('.');
+    match digits.and_then(|d| d.parse::<u8>().ok()) {
+        Some(n) if n <= MAX_PRECISION && digits.is_some_and(|d| d.len() <= 2) => Ok(n),
+        _ => Err(format!(
+            "invalid format specification `{spec}`: expected `.N`, the number of digits \
+             after the decimal point (0 to {MAX_PRECISION})"
+        )),
     }
 }
 
@@ -557,6 +592,7 @@ impl Parser<'_> {
 struct Evaluator<'a, 'b> {
     lookup: &'a dyn Fn(&str) -> Option<Value>,
     property: &'a mut PropertyReader<'b>,
+    enums: &'a [Rc<EnumType>],
     meter: Meter,
     rng: Rng,
 }
@@ -565,29 +601,14 @@ struct Evaluator<'a, 'b> {
 const MODULES: &[&str] = &["math", "vec2", "vec3", "quat"];
 
 /// Builtins that change state or are not repeatable: never run by a watch.
+/// The same list the compiler uses for constant initializers.
 fn impure(b: Builtin) -> bool {
-    use Builtin as B;
-    matches!(
-        b,
-        B::Random
-            | B::RandomRangeInt
-            | B::RandomRangeFloat
-            | B::Seed
-            | B::Assert
-            | B::AssertMsg
-            | B::ArrayPush
-            | B::ArrayPop
-            | B::ArrayClear
-            | B::ArrayInsert
-            | B::ArrayRemove
-            | B::MapSet
-            | B::MapRemove
-            | B::MapClear
-    )
+    !b.is_pure()
 }
 
-/// The static type of a value as far as builtin resolution needs it (array
-/// and map element types are not needed to pick a builtin).
+/// The static type of a value, for picking a builtin method (`join` exists
+/// only on `[str]`) and checking its arguments. A container's element type
+/// is its first element's; an empty one's is unknown ([`Type::Unit`]).
 fn type_of(v: &Value) -> Type {
     match v {
         Value::Unit => Type::Unit,
@@ -599,8 +620,18 @@ fn type_of(v: &Value) -> Type {
         Value::Quat(_) => Type::Quat,
         Value::Entity(_) => Type::Entity,
         Value::Str(_) => Type::Str,
-        Value::Array(_) => Type::Array(Box::new(Type::Unit)),
-        Value::Map(_) => Type::Map(Box::new((Type::Unit, Type::Unit))),
+        Value::Array(a) => {
+            let elem = a.try_borrow().ok().and_then(|a| a.first().map(type_of));
+            Type::Array(Box::new(elem.unwrap_or(Type::Unit)))
+        }
+        Value::Map(m) => {
+            let kv = m.try_borrow().ok().and_then(|m| {
+                m.iter()
+                    .next()
+                    .map(|(k, v)| (type_of(&k.to_value()), type_of(v)))
+            });
+            Type::Map(Box::new(kv.unwrap_or((Type::Unit, Type::Unit))))
+        }
         Value::Struct(s) => Type::Struct(Rc::clone(&s.ty)),
         Value::Enum(e) => Type::Enum(Rc::clone(&e.ty)),
     }
@@ -628,6 +659,8 @@ impl Evaluator<'_, '_> {
             Node::Name(name) => (self.lookup)(name).ok_or_else(|| {
                 if MODULES.contains(&name.as_str()) {
                     format!("`{name}` is a module: use `{name}.<name>`")
+                } else if self.enum_named(name).is_some() {
+                    format!("`{name}` is an enum: use `{name}.<variant>`")
                 } else {
                     format!("no variable named `{name}`")
                 }
@@ -635,9 +668,13 @@ impl Evaluator<'_, '_> {
             Node::Member(recv, field) => {
                 if let Node::Name(m) = &**recv
                     && (self.lookup)(m).is_none()
-                    && MODULES.contains(&m.as_str())
                 {
-                    return self.module_call(m, field, &[], false);
+                    if MODULES.contains(&m.as_str()) {
+                        return self.module_call(m, field, &[], false);
+                    }
+                    if let Some(e) = self.enum_named(m) {
+                        return variant(&e, field, None);
+                    }
                 }
                 let v = self.eval(recv)?;
                 self.member(&v, field, recv)
@@ -690,7 +727,52 @@ impl Evaluator<'_, '_> {
                 let b = self.eval(r)?;
                 self.binary(*op, &a, &b)
             }
+            Node::Format(parts) => self.format(parts),
         }
+    }
+
+    /// The script's enum type called `name`.
+    fn enum_named(&self, name: &str) -> Option<Rc<EnumType>> {
+        self.enums.iter().find(|e| e.name == name).cloned()
+    }
+
+    /// `f"..."`, formatted like the compiled script: `str(x)` for each
+    /// interpolation, `.N` digits for numbers and vectors.
+    fn format(&mut self, parts: &[FormatPart]) -> Result<Value, String> {
+        let mut out = String::new();
+        for part in parts {
+            let text = match part {
+                FormatPart::Lit(s) => Value::str(s),
+                FormatPart::Expr(e, precision) => {
+                    let v = self.eval(e)?;
+                    match (precision, &v) {
+                        (_, Value::Unit) => {
+                            return Err("cannot format a value of type `unit`".to_string());
+                        }
+                        (Some(p), Value::Int(_)) => {
+                            let f = Value::Float(num(&v).unwrap_or(0.0));
+                            self.exec(Builtin::ToStrPrec, &[f, Value::Int(i64::from(*p))])?
+                        }
+                        (
+                            Some(p),
+                            Value::Float(_) | Value::Vec2(_) | Value::Vec3(_) | Value::Quat(_),
+                        ) => self.exec(Builtin::ToStrPrec, &[v, Value::Int(i64::from(*p))])?,
+                        (Some(_), other) => {
+                            return Err(format!(
+                                "a precision can only be applied to numbers and vectors, not a {}",
+                                kind_of(other)
+                            ));
+                        }
+                        (None, _) => self.exec(Builtin::ToStr, &[v])?,
+                    }
+                }
+            };
+            if let Value::Str(s) = &text {
+                self.meter.alloc(s.len())?;
+                out.push_str(s);
+            }
+        }
+        Ok(Value::str(&out))
     }
 
     fn member(&mut self, v: &Value, field: &str, recv: &Node) -> Result<Value, String> {
@@ -730,6 +812,14 @@ impl Evaluator<'_, '_> {
             let vals = self.eval_all(args)?;
             return self.free_call(name, &vals);
         };
+        // `State.Hit(3)`: building an enum value changes nothing.
+        if let Node::Name(m) = recv
+            && (self.lookup)(m).is_none()
+            && let Some(e) = self.enum_named(m)
+        {
+            let vals = self.eval_all(args)?;
+            return variant(&e, name, Some(vals));
+        }
         // `world.find(…)`, `input.key_down(…)`: host modules.
         if let Node::Name(m) = recv
             && (self.lookup)(m).is_none()
@@ -741,7 +831,14 @@ impl Evaluator<'_, '_> {
         }
         let r = self.eval(recv)?;
         let vals = self.eval_all(args)?;
-        let sig = builtins::method(&type_of(&r), name);
+        let ty = type_of(&r);
+        let sig = builtins::method(&ty, name).or_else(|| {
+            // An empty array's element type is unknown: `[str]` methods
+            // (`join`) still apply.
+            (ty == Type::array(Type::Unit))
+                .then(|| builtins::method(&Type::array(Type::Str), name))
+                .flatten()
+        });
         match sig {
             Some(Sig::Call {
                 builtin, params, ..
@@ -976,15 +1073,46 @@ fn coerce(name: &str, params: &[Type], args: Vec<Value>) -> Result<Vec<Value>, S
         .zip(params)
         .map(|(v, ty)| {
             let kind = kind_of(&v);
-            // Element types of arrays and maps are not known here: the
-            // builtin checks those itself.
-            if matches!(ty, Type::Unit) {
+            // The element type of an empty container is not known here:
+            // the builtin checks those itself.
+            if !known(ty) {
                 return Ok(v);
             }
             v.coerce_to(ty)
                 .ok_or_else(|| format!("`{name}()` expects {ty}, not a {kind}"))
         })
         .collect()
+}
+
+/// Whether `ty` is fully known (no element type of an empty container).
+fn known(ty: &Type) -> bool {
+    match ty {
+        Type::Unit => false,
+        Type::Array(e) => known(e),
+        Type::Map(kv) => known(&kv.0) && known(&kv.1),
+        _ => true,
+    }
+}
+
+/// `State.Idle` (`payload` `None`) or `State.Hit(3)`, checked like the
+/// compiler checks a variant.
+fn variant(e: &Rc<EnumType>, name: &str, payload: Option<Vec<Value>>) -> Result<Value, String> {
+    let Some(tag) = e.variant_index(name) else {
+        return Err(format!("enum `{}` has no variant `{name}`", e.name));
+    };
+    let fields = e.variants.get(tag).map_or(&[][..], |v| &v.fields[..]);
+    let payload = match payload {
+        None if fields.is_empty() => Vec::new(),
+        None => {
+            return Err(format!(
+                "variant `{}.{name}` holds values: write `{}.{name}(...)`",
+                e.name, e.name
+            ));
+        }
+        Some(vals) => coerce(&format!("{}.{name}", e.name), fields, vals)?,
+    };
+    let tag = u32::try_from(tag).map_err(|_| "too many variants".to_string())?;
+    Ok(e.make(tag, payload.into_boxed_slice()))
 }
 
 /// How a node reads in an error message (`enemies[…].hp`).
@@ -1067,6 +1195,7 @@ fn index(v: &Value, key: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::VariantDef;
     use glam::{Quat, Vec2, Vec3};
 
     fn vars(n: &str) -> Option<Value> {
@@ -1082,6 +1211,10 @@ mod tests {
             "other" => Some(Value::Entity(7)),
             "self" => Some(Value::Entity(3)),
             "ok" => Some(Value::Bool(true)),
+            "flags" => Some(Value::Int(0x1F0)),
+            "names" => Some(Value::array(vec![Value::str("a"), Value::str("b")])),
+            "none" => Some(Value::array(Vec::new())),
+            "floats" => Some(Value::array(vec![Value::Float(1.5)])),
             _ => None,
         }
     }
@@ -1125,7 +1258,9 @@ mod tests {
         assert_eq!(ev("i == 1.0"), Ok(Value::Bool(true)));
         assert_eq!(ev("name == \"héllo\" and ok"), Ok(Value::Bool(true)));
         assert_eq!(ev("not ok or i != 1"), Ok(Value::Bool(false)));
-        assert_eq!(ev("!ok || true"), Ok(Value::Bool(true)));
+        // As in a script, `!`, `&&` and `||` are refused with the language's hint.
+        assert!(ev("!ok").unwrap_err().contains("use `not`"));
+        assert!(ev("ok || ok").unwrap_err().contains("use `or`"));
         assert_eq!(ev("p * 2"), Ok(Value::Vec3(Vec3::new(2.0, 4.0, 6.0))));
         assert_eq!(ev("2 * p - p"), Ok(Value::Vec3(Vec3::new(1.0, 2.0, 3.0))));
         assert_eq!(ev("q * p"), Ok(Value::Vec3(Vec3::new(1.0, 2.0, 3.0))));
@@ -1199,6 +1334,93 @@ mod tests {
         assert!(ev(&deep).unwrap_err().contains("deeply"));
         let negs = format!("{}1", "-".repeat(40));
         assert!(ev(&negs).unwrap_err().contains("deeply"));
+    }
+
+    fn enum_type(name: &str, variants: &[(&str, &[Type])]) -> Rc<EnumType> {
+        Rc::new(EnumType::new(
+            name.into(),
+            "t.spk".into(),
+            variants
+                .iter()
+                .map(|(n, f)| VariantDef {
+                    name: (*n).into(),
+                    fields: f.to_vec(),
+                })
+                .collect(),
+        ))
+    }
+
+    #[test]
+    fn literals_read_like_in_the_language() {
+        assert_eq!(ev("flags & 0xFF"), Ok(Value::Int(0xF0)));
+        assert_eq!(ev("0b101"), Ok(Value::Int(5)));
+        assert_eq!(ev("1_000"), Ok(Value::Int(1000)));
+        assert_eq!(ev(".5"), Ok(Value::Float(0.5)));
+        assert_eq!(ev("1."), Ok(Value::Float(1.0)));
+        assert_eq!(ev("2E+2"), Ok(Value::Float(200.0)));
+        assert_eq!(ev("-9223372036854775808"), Ok(Value::Int(i64::MIN)));
+        assert!(ev("9223372036854775808").unwrap_err().contains("too large"));
+        assert_eq!(ev(r#""a\rb""#), Ok(Value::str("a\rb")));
+        assert_eq!(ev(r#""\0""#), Ok(Value::str("\0")));
+        assert_eq!(ev(r#""it\'s""#), Ok(Value::str("it's")));
+        assert_eq!(ev(r#""\u{41}""#), Ok(Value::str("A")));
+        assert!(ev(r#""\q""#).is_err());
+        // Format strings, precision included.
+        assert_eq!(ev(r#"f"x {flags} y""#), Ok(Value::str("x 496 y")));
+        assert_eq!(
+            ev(r#"f"{f:.2}|{i:.1}|{name}""#),
+            Ok(Value::str("0.50|1.0|héllo"))
+        );
+        assert_eq!(ev(r#"f"{{{i + 1}}}""#), Ok(Value::str("{2}")));
+        assert!(ev(r#"f"{name:.2}""#).unwrap_err().contains("precision"));
+        assert!(
+            ev(r#"f"{f:x}""#)
+                .unwrap_err()
+                .contains("format specification")
+        );
+        // Payload indices still read as members.
+        let two = enum_type("P", &[("Two", &[Type::Int, Type::Int])]);
+        let pair =
+            |n: &str| (n == "pair").then(|| two.make(0, Box::new([Value::Int(4), Value::Int(5)])));
+        assert_eq!(eval("pair.1", &pair, &mut host), Ok(Value::Int(5)));
+        assert_eq!(eval("pair.0 + pair.1", &pair, &mut host), Ok(Value::Int(9)));
+    }
+
+    #[test]
+    fn array_methods_see_the_element_type() {
+        assert_eq!(ev(r#"names.join(",")"#), Ok(Value::str("a,b")));
+        assert_eq!(ev(r#"none.join(",")"#), Ok(Value::str("")));
+        assert_eq!(ev("floats.contains(1.5)"), Ok(Value::Bool(true)));
+        assert!(ev(r#"arr.join(",")"#).is_err(), "no join on [int]");
+        assert!(
+            ev(r#"arr.contains("x")"#)
+                .unwrap_err()
+                .contains("expects int")
+        );
+    }
+
+    #[test]
+    fn enums_and_purity_come_from_the_language() {
+        let state = enum_type("State", &[("Idle", &[]), ("Hit", &[Type::Float])]);
+        let s = state.make(0, Box::new([]));
+        let lookup = |n: &str| (n == "s").then(|| s.clone());
+        let enums = [Rc::clone(&state)];
+        let e = |x: &str| eval_in(x, &lookup, &mut host, &enums);
+        assert_eq!(e("s == State.Idle"), Ok(Value::Bool(true)));
+        assert_eq!(e("State.Hit(2) == State.Hit(2.0)"), Ok(Value::Bool(true)));
+        assert_eq!(e("State.Hit(2).0"), Ok(Value::Float(2.0)));
+        assert!(e("State.Nope").unwrap_err().contains("no variant"));
+        assert!(e("State.Hit").unwrap_err().contains("holds values"));
+        assert!(
+            e(r#"State.Hit("x")"#)
+                .unwrap_err()
+                .contains("expects float")
+        );
+        assert!(e("State").unwrap_err().contains("is an enum"));
+        // The compiler's list of impure builtins: `int("3")` (explicit
+        // conversion) runs, the method form of a refused builtin does not.
+        assert!(impure(Builtin::StrToInt) && impure(Builtin::ArrayPush));
+        assert_eq!(ev(r#"int("3")"#), Ok(Value::Int(3)));
     }
 
     #[test]

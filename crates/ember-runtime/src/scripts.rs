@@ -210,7 +210,11 @@ fn asset_hash(assets: &dyn AssetSource, path: &str) -> u64 {
 /// location, other values) from one entity.
 pub const REPEAT_REPORT_INTERVAL: f64 = 2.0;
 
-/// The last runtime error an entity reported, for flood control.
+/// Kinds of runtime error remembered per entity for flood control (an
+/// entity failing in several hooks alternates between them).
+pub const MAX_ERROR_RUNS: usize = 8;
+
+/// One kind of runtime error an entity reported, for flood control.
 #[derive(Debug)]
 struct ErrorRun {
     /// The full message last logged.
@@ -221,6 +225,9 @@ struct ErrorRun {
     skipped: u64,
     /// `unscaled_elapsed` of the last report.
     reported_at: f64,
+    /// `unscaled_elapsed` of the last error of this kind (reported or not):
+    /// the run seen longest ago is forgotten first.
+    seen_at: f64,
 }
 
 /// Compiler, VM and module cache for one running game.
@@ -236,7 +243,9 @@ pub struct ScriptRuntime {
     ui_hooks: [HookId; 7],
     vm: Vm,
     modules: HashMap<String, CompiledScript>,
-    last_errors: HashMap<EntityId, ErrorRun>,
+    /// Per entity, the kinds of runtime error it reported (at most
+    /// [`MAX_ERROR_RUNS`]).
+    last_errors: HashMap<EntityId, Vec<ErrorRun>>,
     stats: BTreeMap<String, ScriptStats>,
     /// The hook paused in the debugger, if any (see [`debug`]).
     paused: Option<debug::PausedCall>,
@@ -594,13 +603,13 @@ impl ScriptRuntime {
             crate::log::message_kind(&err.message)
         );
         let now = state.time.unscaled_elapsed;
-        if let Some(run) = self.last_errors.get_mut(&id)
-            && run.kind == kind
-        {
+        let runs = self.last_errors.entry(id).or_default();
+        if let Some(run) = runs.iter_mut().find(|r| r.kind == kind) {
             // A failing `on_update` must not flood the log every frame:
             // the identical error is reported once, and the same error with
             // other values (`index 178`, `index 179`, ...) at most every
             // `REPEAT_REPORT_INTERVAL` seconds, with the number skipped.
+            run.seen_at = now;
             let due = now - run.reported_at >= REPEAT_REPORT_INTERVAL || now < run.reported_at;
             if run.message == msg || !due {
                 run.skipped += 1;
@@ -610,7 +619,7 @@ impl ScriptRuntime {
             run.message.clone_from(&msg);
             run.reported_at = now;
             let more = if skipped > 0 {
-                format!(" ({skipped} similar errors skipped)")
+                crate::log::skipped_note(skipped)
             } else {
                 String::new()
             };
@@ -621,15 +630,33 @@ impl ScriptRuntime {
                 .error(path, format!("entity {id}: {first}{more}{sep}{rest}"));
             return;
         }
-        self.last_errors.insert(
-            id,
-            ErrorRun {
-                message: msg.clone(),
-                kind,
-                skipped: 0,
-                reported_at: now,
-            },
-        );
+        if runs.len() >= MAX_ERROR_RUNS {
+            // Forget the kind seen longest ago (the first of equals, so the
+            // choice is deterministic); what it held back is not lost.
+            let oldest = runs
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1.seen_at.total_cmp(&b.1.seen_at))
+                .map_or(0, |(i, _)| i);
+            let gone = runs.remove(oldest);
+            if gone.skipped > 0 {
+                let first = gone.message.lines().next().unwrap_or_default();
+                state.log.error(
+                    path,
+                    format!(
+                        "entity {id}: {first}{}",
+                        crate::log::skipped_note(gone.skipped)
+                    ),
+                );
+            }
+        }
+        runs.push(ErrorRun {
+            message: msg.clone(),
+            kind,
+            skipped: 0,
+            reported_at: now,
+            seen_at: now,
+        });
         state.log.error(path, format!("entity {id}: {msg}"));
     }
 

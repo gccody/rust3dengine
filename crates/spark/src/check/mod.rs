@@ -489,6 +489,23 @@ impl<'r, C> Checker<'r, C> {
             }
         }
         self.enter_unit(0);
+        let mut consts: Vec<(String, Value)> = self
+            .unit()
+            .consts
+            .iter()
+            .map(|(name, c)| (name.clone(), c.value.clone()))
+            .collect();
+        consts.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut enums: Vec<Rc<EnumType>> = self
+            .unit()
+            .types
+            .values()
+            .filter_map(|t| match t {
+                NamedType::Enum(e) => Some(Rc::clone(e)),
+                NamedType::Struct(_) => None,
+            })
+            .collect();
+        enums.sort_by(|a, b| a.name.cmp(&b.name));
 
         TProgram {
             globals: tglobals,
@@ -499,6 +516,8 @@ impl<'r, C> Checker<'r, C> {
             struct_types: std::mem::take(&mut self.struct_types),
             variant_ctors: std::mem::take(&mut self.variant_ctors),
             message_handler,
+            consts,
+            enums,
         }
     }
 

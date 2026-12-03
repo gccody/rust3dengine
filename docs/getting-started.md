@@ -132,8 +132,10 @@ editor (or press **F9** on a line): a red dot marks a breakpoint. Press
 and the **Debug** panel shows the call stack, the local variables and the
 script's variables. Step with **F10** (over), **F11** (into) and
 **Shift+F11** (out), continue with **F5**. Add expressions such as `score`,
-`items[i].hp` or `other.name` to the watch list (anything you could write in
-the script except calls that could change the game), click a frame of the call stack to look at
+`items[i].hp`, `hp < MAX_HP` or `other.name` to the watch list (expressions
+as you write them in the script: variables, constants, enum variants,
+operators and builtins that only read; calls that could change the game and
+array or struct literals are not evaluated), click a frame of the call stack to look at
 its caller, and use **Copy stack** to paste the stack into a bug report.
 Tick **Pause on errors** to stop at a script's runtime error instead of
 only logging it; errors in the console link to their line.

@@ -431,9 +431,14 @@ or the reload redone, and the GUI says so in a banner. Deleting an asset
 is a move into `.ember/trash/<n>/` recorded like a rename that rewrites no
 references (`core::trash`, `history::Change::file_trash`), so undo puts the
 file back and references work again; entries older than a week are purged
-when the project opens. Replace in files (`core::replace`) uses the find
-matcher, writes each script like a save (hot reload, breakpoints follow)
-and records all files as one compare-and-swap step; undo and redo of
+when the project opens. The trash never follows links: `.ember` and
+`.ember/trash` must be real folders inside the project (a link is refused
+with a message), and only real numbered folders are purged. Replace in
+files (`core::replace`) uses the find matcher, checks every file first
+(each against the content hash its preview was made from, so a file changed
+since is refused and nothing is written), writes each script like a save
+(hot reload, breakpoints follow) and records all files as one
+compare-and-swap step; undo and redo of
 script files move their breakpoints too. Unsaved documents are autosaved to `.ember/recovery/<session>/`
 (`core::recovery`; each session holds a lock on its folder, so a folder
 whose lock is free is a crashed session to offer; without working locks a

@@ -13,9 +13,18 @@
 //! each widget: whenever the game loses the keyboard (or the debugger moves
 //! focus), the keys held at that moment are *swallowed* until they are
 //! released. Their presses, repeats and releases are removed from the
-//! frame's events before any panel draws, and so is every text event while
-//! one of them is still down (text events do not say which key made them).
-//! Keys pressed afterwards type normally once the held ones are up.
+//! frame's events before any panel draws, and so is every text or IME
+//! commit event while one of them is still down (text events do not say
+//! which key made them). They are also hidden from `key_down`, so the scene
+//! view's WASD fly camera does not start flying with the game's W. Keys
+//! pressed afterwards type normally once the held ones are up.
+//!
+//! The guard only ever filters the *editor's* input: while the game has
+//! the keyboard nothing is filtered and the swallowed set is empty, so a
+//! release always reaches the game. Whoever takes the keyboard from the
+//! game also releases the game's keys
+//! ([`super::viewport::release_game_input`]), so a key let go while the
+//! editor had the keyboard is never stuck down in the game.
 
 use std::collections::BTreeSet;
 
@@ -52,8 +61,13 @@ impl InputGuard {
 /// panel reads events. `game_input` is whether the game has the keyboard
 /// now.
 pub fn begin_frame(ctx: &egui::Context, guard: &mut InputGuard, game_input: bool) {
-    let lost = guard.game_had_input && !game_input;
     let requested = std::mem::take(&mut guard.requested);
+    if game_input {
+        // The game reads these events: its releases must reach it.
+        guard.swallowed.clear();
+        return;
+    }
+    let lost = guard.game_had_input;
     ctx.input_mut(|i| {
         if lost || requested {
             // Every key down, including ones pressed this very frame.
@@ -63,9 +77,11 @@ pub fn begin_frame(ctx: &egui::Context, guard: &mut InputGuard, game_input: bool
             return;
         }
         filter_events(&mut i.events, &mut guard.swallowed);
-        // A release the window never reported (focus left the window
-        // meanwhile): egui no longer counts the key as down.
-        guard.swallowed.retain(|k| i.keys_down.contains(k));
+        // Still held: not down for the editor either (egui re-adds them
+        // from each auto-repeat, so this runs every frame until released).
+        for k in &guard.swallowed {
+            i.keys_down.remove(k);
+        }
     });
 }
 
@@ -76,7 +92,8 @@ pub fn end_frame(guard: &mut InputGuard, game_input: bool) {
 }
 
 /// Removes the swallowed keys' events and, while one of them is down, all
-/// text; a key's release ends its swallowing.
+/// text and IME commits; a key's release (or the window losing focus) ends
+/// its swallowing.
 pub fn filter_events(events: &mut Vec<Event>, swallowed: &mut BTreeSet<Key>) {
     let mut held = !swallowed.is_empty();
     events.retain(|e| match e {
@@ -92,7 +109,7 @@ pub fn filter_events(events: &mut Vec<Event>, swallowed: &mut BTreeSet<Key>) {
             true
         }
         // Text typed before the last held key went up is its repeat.
-        Event::Text(_) => {
+        Event::Text(_) | Event::Ime(egui::ImeEvent::Commit(_)) => {
             held = held && !swallowed.is_empty();
             !held
         }
@@ -152,6 +169,15 @@ mod tests {
     }
 
     #[test]
+    fn ime_commits_wait_like_text() {
+        let mut set = BTreeSet::from([Key::W]);
+        let commit = Event::Ime(egui::ImeEvent::Commit("w".into()));
+        let mut ev = vec![commit.clone(), key(Key::W, false, false), commit.clone()];
+        filter_events(&mut ev, &mut set);
+        assert_eq!(ev, vec![commit]);
+    }
+
+    #[test]
     fn losing_window_focus_ends_swallowing() {
         let mut set = BTreeSet::from([Key::W]);
         let mut ev = vec![Event::WindowFocused(false), Event::Text("a".into())];
@@ -194,6 +220,25 @@ mod tests {
         assert!(!guard.is_swallowing());
         let seen = run(&mut guard, vec![Event::Text("q".into())], false);
         assert_eq!(seen, vec![Event::Text("q".into())]);
+        // Swallowed keys are not down for the editor (the fly camera).
+        let _ = run(&mut guard, vec![key(Key::D, true, false)], true);
+        let mut down = true;
+        let raw = egui::RawInput {
+            events: vec![key(Key::D, true, true)],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            begin_frame(ui.ctx(), &mut guard, false);
+            down = ui.ctx().input(|i| i.key_down(Key::D));
+            end_frame(&mut guard, false);
+        });
+        out.textures_delta.clear();
+        assert!(!down, "a swallowed key is not down for the editor");
+        // The game gets the keyboard back while D is still held: nothing is
+        // filtered any more, so its release reaches the game.
+        let seen = run(&mut guard, vec![key(Key::D, false, false)], true);
+        assert_eq!(seen, vec![key(Key::D, false, false)]);
+        assert!(!guard.is_swallowing());
         // A debugger-driven focus change arms it without a game.
         let _ = run(&mut guard, vec![key(Key::A, true, false)], false);
         guard.swallow_held_keys();

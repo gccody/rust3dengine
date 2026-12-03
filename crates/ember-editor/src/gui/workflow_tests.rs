@@ -111,6 +111,103 @@ fn a_viewport_pick_scrolls_the_hierarchy_to_the_entity() {
 }
 
 #[test]
+fn a_click_on_an_object_in_the_viewport_reveals_it_in_the_hierarchy() {
+    use ember_runtime::core::glam::{Vec2, Vec3};
+    use ember_runtime::core::{MeshRenderer, Transform};
+    use ember_runtime::render::{ray_obb, screen_ray};
+    use ember_runtime::renderer::Aabb;
+
+    let mut h = Harness::new();
+    let ids: Vec<_> = (0..120)
+        .map(|i| {
+            h.core
+                .create_entity(&format!("Thing {i:03}"), None, None)
+                .unwrap()
+        })
+        .collect();
+    // A cube inside a collapsed group far down the list, placed under a
+    // point of the scene view.
+    let rect = h.ui.viewport_rect;
+    assert!(rect.width() > 100.0, "the scene view is laid out: {rect:?}");
+    let click = rect.min + egui::vec2(rect.width() * 0.3, rect.height() * 0.65);
+    let size = Vec2::new(rect.width(), rect.height());
+    let local = |p: egui::Pos2| Vec2::new(p.x - rect.min.x, p.y - rect.min.y);
+    let cam = h.core.editor_camera.desc();
+    let (o, d) = screen_ray(&cam, local(click), size);
+    let at = Transform {
+        translation: o + d.normalize() * 6.0,
+        ..Transform::default()
+    };
+    let cube = h
+        .core
+        .create_entity("Deep Cube", Some(ids[100]), Some(at))
+        .unwrap();
+    h.core
+        .edit("mesh", |w, _| {
+            w.insert(cube, MeshRenderer::default())
+                .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))
+        })
+        .unwrap();
+    h.ui.hierarchy.collapsed.insert(ids[100]);
+    h.idle();
+    let panel = h.panel(&Tab::Hierarchy);
+    let visible = |h: &Harness, name: &str| {
+        h.find_in(name, panel)
+            .is_some_and(|r| r.min.y >= panel.min.y && r.max.y <= panel.max.y)
+    };
+    assert!(!visible(&h, "Thing 100"));
+    // A real click in the scene view queues the pick; the editor's ray
+    // test runs on the GPU (mesh bounds), here on the unit cube's bounds
+    // with the same ray; then the editor's own selection step.
+    let pick = |h: &mut Harness| {
+        h.ui.actions.clear();
+        h.click(click);
+        let (pos, add, fallback) = h
+            .ui
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                super::state::Action::Pick { pos, add, fallback } => Some((*pos, *add, *fallback)),
+                _ => None,
+            })
+            .expect("the click queued a pick");
+        h.ui.actions.clear();
+        let (o, d) = screen_ray(&h.core.editor_camera.desc(), pos, size);
+        let world = h.core.active_world();
+        let unit = Aabb {
+            min: Vec3::splat(-0.5),
+            max: Vec3::splat(0.5),
+        };
+        let mut meshes: Vec<_> = world
+            .entities()
+            .into_iter()
+            .filter(|&id| world.get::<MeshRenderer>(id).is_some())
+            .collect();
+        meshes.sort_unstable();
+        let hit = meshes
+            .into_iter()
+            .filter_map(|id| {
+                ray_obb(o, d, world.global_transform(id).matrix(), unit).map(|t| (id, t))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(id, _)| id);
+        super::apply_pick(&mut h.core, &mut h.ui, hit, add, fallback);
+        for _ in 0..3 {
+            h.idle();
+        }
+    };
+    // The first click selects the group and scrolls to it, the second
+    // drills down to the cube and expands the group.
+    pick(&mut h);
+    assert_eq!(h.core.selection.primary(), Some(ids[100]));
+    assert!(visible(&h, "Thing 100"), "the group scrolled into view");
+    pick(&mut h);
+    assert_eq!(h.core.selection.primary(), Some(cube));
+    assert!(!h.ui.hierarchy.collapsed.contains(&ids[100]), "expanded");
+    assert!(visible(&h, "Deep Cube"), "the cube scrolled into view");
+}
+
+#[test]
 fn name_selection_keeps_extensions() {
     use super::dialogs::name_selection;
     assert_eq!(name_selection("player.spk", true), 0..6);

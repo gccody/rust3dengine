@@ -175,6 +175,8 @@ pub(crate) fn generate<C>(
         export_slots,
         struct_types: program.struct_types,
         variant_ctors: program.variant_ctors,
+        consts: program.consts,
+        enums: program.enums,
         message_handler: program.message_handler.map(|h| MessageHandler {
             func: h.func,
             ty: h.ty,

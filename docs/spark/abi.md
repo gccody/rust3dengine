@@ -730,16 +730,21 @@ impl<C> HostRegistry<C> {
   values summarised to `MAX_VALUE_TEXT` characters).
 * **Watch expressions** (`eval_watch`, at most `MAX_WATCH_LEN` characters)
   are Spark expressions evaluated without running script code
-  (`spark::watch`): literals, locals, globals and `self`, fields,
-  `.x/.y/.z/.w`, `.0`/`.1` (enum payloads), `[index]`, `.len` (with or
-  without `()`; characters for strings), every operator with the
-  language's precedence and semantics (`and`/`or` short-circuit), the pure
-  builtin methods (`length()`, `dot()`, `contains()`, `get()`, `has()`,
-  `to_upper()`, ...), the pure `math`/`vec2`/`vec3`/`quat` functions and
-  constants, and `int()`/`float()`/`str()`/`vec2()`/`vec3()`/`quat()`.
-  Script functions, host functions and methods, and impure builtins
-  (`push`, `pop`, `clear`, `math.random`, ...) are refused with a message
-  saying what watches support. Host **properties** (`other.name`,
+  (`spark::watch`), read by the language's lexer so literals match a
+  script exactly (`0xFF`, `.5`, escapes, `f"{x:.2}"`): literals, locals,
+  globals and `self`, the script's constants (the module keeps them for
+  watches although uses are inlined) and enum variants (`State.Idle`,
+  `State.Hit(2.0)`), fields, `.x/.y/.z/.w`, `.0`/`.1` (enum payloads),
+  `[index]`, `.len` (with or without `()`; characters for strings), every
+  operator with the language's precedence and semantics (`and`/`or`
+  short-circuit), the pure builtin methods (`length()`, `dot()`,
+  `contains()`, `get()`, `has()`, `join()`, `to_upper()`, ...), the pure
+  `math`/`vec2`/`vec3`/`quat` functions and constants, and
+  `int()`/`float()`/`str()`/`vec2()`/`vec3()`/`quat()`. Not supported:
+  array, map and struct literals, and names from imported modules. Script
+  functions, host functions and methods, and the builtins
+  `Builtin::is_pure` rejects (`push`, `pop`, `clear`, `math.random`, ...)
+  are refused with a message saying what watches support. Host **properties** (`other.name`,
   `self.position`) are read by `eval_watch_with(vm, frame, expr, reader)`;
   `HostRegistry::read_property(ctx, receiver, name)` is the reader a host
   passes when its property getters only read (Ember's do). With

@@ -766,3 +766,65 @@ fn a_held_game_key_never_types_into_the_script_a_breakpoint_opens() {
         "typing works again after the release: {text}"
     );
 }
+
+fn game_key_down(h: &Harness) -> bool {
+    h.core
+        .play
+        .as_ref()
+        .unwrap()
+        .sim
+        .state
+        .input
+        .key_down(ember_runtime::core::input::Key::W)
+}
+
+#[test]
+fn a_game_key_released_while_paused_is_not_stuck_after_continue() {
+    let mut h = game_with_breakpoint();
+    h.burst(held(Key::W, "w", false));
+    h.core.tick(1.0 / 60.0);
+    assert!(h.core.is_debug_paused());
+    h.burst(held(Key::W, "w", true));
+    assert!(!game_key_down(&h), "the pause released the game's keys");
+    // The user lets go of W while reading the script, then continues.
+    h.burst(vec![key_up(Key::W)]);
+    h.core.toggle_breakpoint("scripts/c.spk", 3).unwrap();
+    h.core
+        .debug_resume(crate::core::DebugAction::Continue)
+        .unwrap();
+    h.idle();
+    h.idle();
+    assert!(h.ui.game_input, "the game has the keyboard again");
+    assert!(!game_key_down(&h));
+}
+
+#[test]
+fn a_game_key_held_through_continue_is_released_in_the_game() {
+    let mut h = game_with_breakpoint();
+    h.burst(held(Key::W, "w", false));
+    h.core.tick(1.0 / 60.0);
+    assert!(h.core.is_debug_paused());
+    h.burst(held(Key::W, "w", true));
+    // While paused, the held W does not fly the scene camera either.
+    assert!(!h.ctx.input(|i| i.key_down(Key::W)));
+    h.core.toggle_breakpoint("scripts/c.spk", 3).unwrap();
+    h.core
+        .debug_resume(crate::core::DebugAction::Continue)
+        .unwrap();
+    h.idle();
+    h.burst(held(Key::W, "w", true));
+    assert!(h.ui.game_input);
+    // The pause released W in the game; auto-repeats do not press it again.
+    assert!(!game_key_down(&h));
+    // Pressed again in the scene view after Continue, then released: the
+    // release arrives (the guard filters nothing while the game has the
+    // keyboard).
+    h.ui.focus_tab(Tab::Scene);
+    h.idle();
+    h.burst(vec![key_up(Key::W)]);
+    h.burst(held(Key::W, "w", false));
+    assert!(game_key_down(&h), "a new press reaches the game");
+    h.burst(vec![key_up(Key::W)]);
+    h.idle();
+    assert!(!game_key_down(&h), "the release reached the game");
+}

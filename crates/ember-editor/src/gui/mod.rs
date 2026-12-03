@@ -193,6 +193,39 @@ pub fn click_target(
     }
 }
 
+/// Selects what a viewport click hit and reveals it in the hierarchy: the
+/// part of [`Action::Pick`] after the GPU ray test (`hit`, the nearest
+/// object under the cursor). The group root is preferred over one of its
+/// parts unless the root is already selected ([`click_target`]); with no
+/// object hit, `fallback` (a game-UI element) is selected; `add` toggles.
+pub(crate) fn apply_pick(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    hit: Option<EntityId>,
+    add: bool,
+    fallback: Option<EntityId>,
+) {
+    let hit = hit
+        .map(|id| {
+            click_target(
+                core.active_world(),
+                id,
+                core.selection.ids(),
+                ui.prefs.direct_pick,
+            )
+        })
+        .or(fallback);
+    match (hit, add) {
+        (Some(id), true) => core.selection.toggle(id),
+        (Some(id), false) => core.selection.set(Some(id)),
+        (None, false) => core.selection.clear(),
+        (None, true) => {}
+    }
+    if let Some(id) = hit {
+        hierarchy::reveal(core.active_world(), ui, id);
+    }
+}
+
 // ---------------------------------------------------------------- persistence
 
 /// Per-user configuration directory for the editor.
@@ -715,19 +748,7 @@ impl App {
                     let cam = self.core.editor_camera.desc();
                     let (o, d) = screen_ray(&cam, pos, size);
                     let hit = pick_hit(gpu, &self.core, o, d).map(|(id, _)| id);
-                    // Prefer selecting the model root over one of its parts
-                    // unless the root is already selected (click again to
-                    // drill down), like Unity.
-                    let hit = hit.map(|id| self.prefab_root_for_pick(id)).or(fallback);
-                    match (hit, add) {
-                        (Some(id), true) => self.core.selection.toggle(id),
-                        (Some(id), false) => self.core.selection.set(Some(id)),
-                        (None, false) => self.core.selection.clear(),
-                        (None, true) => {}
-                    }
-                    if let Some(id) = hit {
-                        hierarchy::reveal(self.core.active_world(), &mut self.ui, id);
-                    }
+                    apply_pick(&mut self.core, &mut self.ui, hit, add, fallback);
                 }
                 Action::PickForMenu { pos } => {
                     let Some(gpu) = &mut self.gpu else { continue };

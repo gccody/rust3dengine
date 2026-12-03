@@ -12,7 +12,9 @@ use serde_json::{Value, json};
 
 use super::methods::MethodDoc;
 use super::server::RpcError;
-use crate::core::{EditorCore, EditorError, MAX_FIND_RESULTS, MAX_REPLACE_FILES, SearchOptions};
+use crate::core::{
+    EditorCore, EditorError, MAX_FIND_RESULTS, MAX_REPLACE_FILES, ReplaceFile, SearchOptions,
+};
 
 /// The workflow methods, in documentation order.
 pub const METHODS: &[MethodDoc] = &[
@@ -39,12 +41,12 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "script.find",
         params: "query: string, case_sensitive?: bool (false), whole_word?: bool (false), limit?: int (1000, 1 to 5000)",
-        doc: "Find text in every script of the project. Returns {matches: [{path, line, col, len, text, text_col}], truncated}.",
+        doc: "Find text in every script of the project. Returns {matches: [{path, line, col, len, text, text_col, hash}], truncated}; `hash` is the file's content hash when searched (pass it to script.replace).",
     },
     MethodDoc {
         name: "script.replace",
-        params: "query: string, replacement: string, case_sensitive?: bool (false), whole_word?: bool (false), paths?: [string] (every script)",
-        doc: "Replace every match of `query` (as `script.find` finds them) in the scripts `paths` (the files kept from a `script.find` preview), or in every script. Files are saved like `script.write` with force (also when they no longer compile) and the whole replacement is one undo step (`history.undo`; a file edited since is kept). Returns {replaced, files: [{path, count, errors}], unchanged: [path]} (`unchanged`: named files without a match).",
+        params: "query: string, replacement: string, case_sensitive?: bool (false), whole_word?: bool (false), paths?: [string | {path, hash}] (every script)",
+        doc: "Replace every match of `query` (as `script.find` finds them) in the scripts `paths` (the files kept from a `script.find` preview, each optionally with the `hash` script.find returned: a file changed since is refused with a conflict and nothing is written), or in every script. Every file is checked before any is written. Files are saved like `script.write` with force (also when they no longer compile) and the whole replacement is one undo step (`history.undo`; a file edited since is kept). Returns {replaced, files: [{path, count, errors}], unchanged: [path]} (`unchanged`: named files without a match).",
     },
     MethodDoc {
         name: "script.members",
@@ -172,13 +174,29 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                             "`paths` lists more than {MAX_REPLACE_FILES} files"
                         )));
                     }
+                    let bad = || {
+                        RpcError::invalid_params(
+                            "`paths` must hold strings or {path: string, hash?: string}",
+                        )
+                    };
                     let list = arr
                         .iter()
-                        .map(|s| s.as_str().map(str::to_string))
-                        .collect::<Option<Vec<_>>>()
-                        .ok_or_else(|| {
-                            RpcError::invalid_params("`paths` must be an array of strings")
-                        })?;
+                        .map(|v| match v {
+                            Value::String(s) => Ok(ReplaceFile::any(s.as_str())),
+                            Value::Object(o) => Ok(ReplaceFile {
+                                path: o
+                                    .get("path")
+                                    .and_then(Value::as_str)
+                                    .ok_or_else(bad)?
+                                    .into(),
+                                hash: match o.get("hash") {
+                                    None | Some(Value::Null) => None,
+                                    Some(h) => Some(h.as_str().ok_or_else(bad)?.to_string()),
+                                },
+                            }),
+                            _ => Err(bad()),
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
                     Some(list)
                 }
             };

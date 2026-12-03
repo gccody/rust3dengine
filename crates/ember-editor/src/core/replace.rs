@@ -2,32 +2,58 @@
 //!
 //! Find in files only listed places; renaming a function or a tag across a
 //! project meant opening every file. Replace uses the same matcher as the
-//! find ([`super::search::find_matches`]: literal, optionally case-sensitive and
-//! whole-word), so what the preview lists is exactly what changes. The
-//! front end previews the matches, lets the user leave files out, then
-//! calls [`EditorCore::replace_in_scripts`] with the files to change.
+//! find ([`super::search::find_matches`]: literal, optionally
+//! case-sensitive and whole-word). The front end previews the matches, lets
+//! the user leave files out, then calls [`EditorCore::replace_in_scripts`]
+//! with the files to change and the content hash each had when it was
+//! searched ([`ScriptMatch::hash`](super::ScriptMatch)). A file that changed
+//! since (saved elsewhere, edited by another program) would have matches
+//! nobody previewed, so the whole replacement is refused and names it.
 //!
-//! The whole replacement is **one undo step** recording each file's
-//! contents before and after ([`Change::files_only`]). Undo writes a file
-//! back only while it still holds what the replacement wrote, so a file
-//! edited afterwards (in the script editor or another program) is kept, and
-//! the undo says so. Files are written like a script save
-//! ([`EditorCore::write_script`], atomic, hot-reloaded in play mode,
-//! breakpoints following their statements), also when the replacement
-//! leaves a compile error: the report counts those files so the user can
-//! fix or undo.
+//! Every file is read, checked and replaced in memory first; only when all
+//! of them are fine is anything written, so a refusal (a changed file, a
+//! file that would grow too large) never leaves a half-done replacement.
+//! The writes are recorded as **one undo step** with each file's contents
+//! before and after ([`Change::files_only`]). Undo writes a file back only
+//! while it still holds what the replacement wrote, so a file edited
+//! afterwards is kept, and the undo says so. Files are written like a
+//! script save ([`EditorCore::write_script`]: atomic, breakpoints follow
+//! their statements, hot-reloaded in play mode), also when the replacement
+//! leaves a compile error: the report says which files so the user can fix
+//! or undo. Like deleting an asset, a replacement made in play mode is
+//! recorded too and can be undone after Stop.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
-use ember_runtime::core::assets::{AssetSource, normalize_path};
+use ember_runtime::core::assets::normalize_path;
 use serde::Serialize;
 
-use super::search::{MAX_QUERY_LEN, SearchOptions, is_project_script, replace_all};
-use super::{EditorCore, EditorResult, invalid};
+use super::search::{MAX_QUERY_LEN, SearchOptions, is_project_script, replace_all, script_hash};
+use super::{EditorCore, EditorError, EditorResult, invalid};
 use crate::history::{Change, FileChange};
 
 /// Most files one replacement may change.
 pub const MAX_REPLACE_FILES: usize = 1000;
+
+/// A file to replace in, with the [`script_hash`] of the text the user
+/// previewed (`None`: whatever the file holds now).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplaceFile {
+    /// Project-relative script path.
+    pub path: String,
+    /// Expected content hash; the file is refused when it differs.
+    pub hash: Option<String>,
+}
+
+impl ReplaceFile {
+    /// A file without an expected hash.
+    pub fn any(path: impl Into<String>) -> ReplaceFile {
+        ReplaceFile {
+            path: path.into(),
+            hash: None,
+        }
+    }
+}
 
 /// One file a replacement changed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -54,23 +80,25 @@ pub struct ReplaceReport {
 
 impl EditorCore {
     /// Replaces every match of `query` by `replacement` in the scripts
-    /// `paths` (project-relative `.spk` files: the ones the user kept in the
-    /// preview), or in every script of the project when `paths` is `None`.
-    /// All files are written, then recorded as one undo step labelled with
-    /// the query. A file that cannot be written stops the replacement: what
-    /// was already written stays and is in the undo step.
+    /// `files` (the ones the user kept in the preview, each with the hash
+    /// it had when searched), or in every script of the project when
+    /// `files` is `None`. Everything is checked before anything is written;
+    /// the writes are one undo step labelled with the query. Only an I/O
+    /// failure while writing can stop it halfway: what was written is then
+    /// in the undo step.
     ///
     /// # Errors
     /// An empty or over-long query or replacement, more than
-    /// [`MAX_REPLACE_FILES`] paths, a path that is not a project script, a
-    /// file that would grow over [`spark::MAX_SOURCE_LEN`], or a write
-    /// failure.
+    /// [`MAX_REPLACE_FILES`] files, a path that is not a project script,
+    /// [`EditorError::Conflict`] naming the files that changed since they
+    /// were searched, a file that would grow over [`spark::MAX_SOURCE_LEN`]
+    /// (nothing written in these cases), or a write failure.
     pub fn replace_in_scripts(
         &mut self,
         query: &str,
         replacement: &str,
         opts: SearchOptions,
-        paths: Option<&[String]>,
+        files: Option<&[ReplaceFile]>,
     ) -> EditorResult<ReplaceReport> {
         if query.is_empty() {
             return Err(invalid("the search text is empty"));
@@ -80,34 +108,46 @@ impl EditorCore {
                 "the search or replacement text is too long (at most {MAX_QUERY_LEN} bytes)"
             )));
         }
-        let named = paths.is_some();
-        let files: BTreeSet<String> = match paths {
-            None => self.script_paths().into_iter().collect(),
-            Some(paths) => {
-                if paths.len() > MAX_REPLACE_FILES {
+        let named = files.is_some();
+        let targets: BTreeMap<String, Option<String>> = match files {
+            None => self.script_paths().into_iter().map(|p| (p, None)).collect(),
+            Some(files) => {
+                if files.len() > MAX_REPLACE_FILES {
                     return Err(invalid(format!(
                         "too many files (at most {MAX_REPLACE_FILES})"
                     )));
                 }
-                let mut files = BTreeSet::new();
-                for p in paths {
-                    let n = normalize_path(p).map_err(|e| invalid(e.to_string()))?;
+                let mut targets = BTreeMap::new();
+                for f in files {
+                    let n = normalize_path(&f.path).map_err(|e| invalid(e.to_string()))?;
                     if !is_project_script(&n) {
                         return Err(invalid(format!("`{n}` is not a project script")));
                     }
-                    files.insert(n);
+                    targets.insert(n, f.hash.clone());
                 }
-                files
+                targets
             }
         };
+        // Check and replace everything in memory first.
         let mut report = ReplaceReport::default();
-        let mut changes = Vec::new();
-        let mut result = Ok(());
-        for path in files {
-            let (new, count) = match self.read_script_bounded(&path) {
-                Ok(text) => replace_all(&text, query, replacement, opts),
-                Err(_) => (String::new(), 0),
+        let mut planned = Vec::new();
+        let mut changed = Vec::new();
+        let mut too_large = Vec::new();
+        for (path, expected) in targets {
+            let text = self.read_script_bounded(&path).ok();
+            if let Some(expected) = &expected
+                && text.as_deref().map(script_hash).as_ref() != Some(expected)
+            {
+                changed.push(path);
+                continue;
+            }
+            let Some(text) = text else {
+                if named {
+                    report.unchanged.push(path);
+                }
+                continue;
             };
+            let (new, count) = replace_all(&text, query, replacement, opts);
             if count == 0 {
                 if named {
                     report.unchanged.push(path);
@@ -115,18 +155,32 @@ impl EditorCore {
                 continue;
             }
             if new.len() > spark::MAX_SOURCE_LEN {
-                result = Err(invalid(format!(
-                    "{path} would grow over {} bytes; nothing more was replaced",
-                    spark::MAX_SOURCE_LEN
-                )));
-                break;
+                too_large.push(path);
+                continue;
             }
-            let before = self.assets.read(&path).ok();
+            planned.push((path, text, new, count));
+        }
+        if !changed.is_empty() {
+            return Err(EditorError::Conflict(format!(
+                "{} changed since the search, so it may have matches you did not see; nothing was replaced (search again)",
+                changed.join(", ")
+            )));
+        }
+        if !too_large.is_empty() {
+            return Err(invalid(format!(
+                "{} would grow over {} bytes; nothing was replaced",
+                too_large.join(", "),
+                spark::MAX_SOURCE_LEN
+            )));
+        }
+        let mut changes = Vec::new();
+        let mut result = Ok(());
+        for (path, before, new, count) in planned {
             match self.write_script(&path, &new, true) {
                 Ok(diags) => {
                     changes.push(FileChange {
                         path: path.clone(),
-                        before,
+                        before: Some(before.into_bytes()),
                         after: Some(new.into_bytes()),
                     });
                     report.replaced += count;
@@ -225,7 +279,10 @@ mod tests {
                 "speed",
                 "velocity",
                 whole,
-                Some(&["scripts/a.spk".into(), "scripts/b.spk".into()]),
+                Some(&[
+                    ReplaceFile::any("scripts/a.spk"),
+                    ReplaceFile::any("scripts/b.spk"),
+                ]),
             )
             .unwrap();
         assert_eq!(r.replaced, 2);
@@ -281,6 +338,78 @@ mod tests {
     }
 
     #[test]
+    fn a_file_changed_since_the_search_is_refused_and_nothing_written() {
+        let (dir, mut core) = core();
+        core.write_script("scripts/a.spk", A, false).unwrap();
+        core.write_script("scripts/b.spk", A, false).unwrap();
+        let (found, _) = core
+            .find_in_scripts("speed", SearchOptions::default(), &Default::default(), 100)
+            .unwrap();
+        let files: Vec<ReplaceFile> = ["scripts/a.spk", "scripts/b.spk"]
+            .iter()
+            .map(|p| ReplaceFile {
+                path: (*p).into(),
+                hash: found.iter().find(|m| m.path == *p).map(|m| m.hash.clone()),
+            })
+            .collect();
+        // After the preview, b.spk gains a match nobody saw.
+        let changed = format!("{A}var speed2 = 1\n");
+        std::fs::write(dir.path().join("scripts/b.spk"), &changed).unwrap();
+        let label = core.history.undo_label().map(str::to_owned);
+        let err = core
+            .replace_in_scripts("speed", "pace", SearchOptions::default(), Some(&files))
+            .unwrap_err();
+        assert!(matches!(err, EditorError::Conflict(_)), "{err}");
+        assert!(err.to_string().contains("scripts/b.spk"), "{err}");
+        assert_eq!(read(&dir, "scripts/a.spk"), A, "nothing written");
+        assert_eq!(read(&dir, "scripts/b.spk"), changed);
+        assert_eq!(core.history.undo_label().map(str::to_owned), label);
+        // With the hashes of the current text it goes through.
+        let fresh: Vec<ReplaceFile> = ["scripts/a.spk", "scripts/b.spk"]
+            .iter()
+            .map(|p| ReplaceFile {
+                path: (*p).into(),
+                hash: Some(script_hash(&read(&dir, p))),
+            })
+            .collect();
+        let r = core
+            .replace_in_scripts("speed", "pace", SearchOptions::default(), Some(&fresh))
+            .unwrap();
+        assert_eq!(r.files.len(), 2);
+    }
+
+    #[test]
+    fn a_file_growing_too_large_stops_everything_before_any_write() {
+        let (dir, mut core) = core();
+        // a.spk comes first and would be fine; b.spk would grow too large.
+        core.write_script("scripts/a.spk", A, false).unwrap();
+        let big = format!("{A}// {}\n", "speed ".repeat(spark::MAX_SOURCE_LEN / 12));
+        std::fs::write(dir.path().join("scripts/b.spk"), &big).unwrap();
+        let long = "y".repeat(MAX_QUERY_LEN);
+        let err = core
+            .replace_in_scripts("speed", &long, SearchOptions::default(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("scripts/b.spk") && err.contains("nothing was replaced"),
+            "{err}"
+        );
+        assert_eq!(read(&dir, "scripts/a.spk"), A, "a.spk untouched");
+    }
+
+    #[test]
+    fn a_replacement_in_play_mode_is_undoable_after_stop() {
+        let (dir, mut core) = core();
+        core.write_script("scripts/a.spk", A, false).unwrap();
+        core.start_play().unwrap();
+        core.replace_in_scripts("speed", "pace", SearchOptions::default(), None)
+            .unwrap();
+        core.stop_play();
+        core.undo().unwrap();
+        assert_eq!(read(&dir, "scripts/a.spk"), A);
+    }
+
+    #[test]
     fn undo_keeps_a_file_edited_after_the_replacement() {
         let (dir, mut core) = core();
         core.write_script("scripts/a.spk", A, false).unwrap();
@@ -304,22 +433,27 @@ mod tests {
                 "fn",
                 "fun",
                 SearchOptions::default(),
-                Some(&["scripts/a.spk".into()]),
+                Some(&[ReplaceFile::any("scripts/a.spk")]),
             )
             .unwrap();
         assert!(r.files[0].errors, "the file no longer compiles");
         let opts = SearchOptions::default();
         assert!(core.replace_in_scripts("", "x", opts, None).is_err());
         assert!(
-            core.replace_in_scripts("a", "b", opts, Some(&["../x.spk".into()]))
+            core.replace_in_scripts("a", "b", opts, Some(&[ReplaceFile::any("../x.spk")]))
                 .is_err()
         );
         assert!(
-            core.replace_in_scripts("a", "b", opts, Some(&["scenes/main.scene.ron".into()]))
-                .is_err()
+            core.replace_in_scripts(
+                "a",
+                "b",
+                opts,
+                Some(&[ReplaceFile::any("scenes/main.scene.ron")])
+            )
+            .is_err()
         );
         assert!(
-            core.replace_in_scripts("a", "b", opts, Some(&[".ember/x.spk".into()]))
+            core.replace_in_scripts("a", "b", opts, Some(&[ReplaceFile::any(".ember/x.spk")]))
                 .is_err()
         );
         let long = "x".repeat(MAX_QUERY_LEN + 1);

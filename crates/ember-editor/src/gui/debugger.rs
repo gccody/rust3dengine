@@ -189,7 +189,10 @@ pub fn frame_update(core: &mut EditorCore, ui: &mut UiState) {
     let paused = core.is_debug_paused();
     if paused {
         if ui.game_input {
-            ui.game_input = false;
+            // The game's held keys are released, as when the user takes
+            // the keyboard back: a key let go while paused must not stay
+            // down in the game after Continue.
+            super::viewport::release_game_input(core, ui);
             ui.debug.return_game_input = true;
         }
     } else if std::mem::take(&mut ui.debug.return_game_input) && core.is_playing() {

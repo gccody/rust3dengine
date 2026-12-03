@@ -644,7 +644,8 @@ impl<C> Instance<C> {
     /// Evaluates a watch expression ([`crate::debug::eval_watch`]) in frame
     /// `frame` of this instance's paused call, or against the script's
     /// variables only when `frame` is `None` or nothing is paused. Names
-    /// resolve to the innermost local, then a global, then `self`. Host
+    /// resolve to the innermost local, then a global, then `self`, then a
+    /// constant of the script; its enums give variants (`State.Idle`). Host
     /// properties are not read (see [`Instance::eval_watch_with`]).
     ///
     /// # Errors
@@ -678,9 +679,17 @@ impl<C> Instance<C> {
             if let Some(v) = self.get_global(name) {
                 return Some(v.clone());
             }
-            (name == "self").then_some(Value::Entity(self.self_entity))
+            if name == "self" {
+                return Some(Value::Entity(self.self_entity));
+            }
+            let consts = &self.module.consts;
+            consts
+                .binary_search_by(|(n, _)| n.as_str().cmp(name))
+                .ok()
+                .and_then(|i| consts.get(i))
+                .map(|(_, v)| v.clone())
         };
-        crate::watch::eval(expr, &lookup, property)
+        crate::watch::eval_in(expr, &lookup, property, &self.module.enums)
     }
 
     /// Current value of an exported variable (for fields of exported

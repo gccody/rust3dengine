@@ -49,7 +49,7 @@ pub use level::{
 pub use log_groups::{LogGroup, entity_prefix, group_entries};
 pub use organize::{selection_center, unique_instance_name};
 pub use preview::{AUDIO_EXTENSIONS, MAX_PREVIEW_BYTES, PreviewState, is_audio_path};
-pub use replace::{MAX_REPLACE_FILES, ReplaceReport, ReplacedFile};
+pub use replace::{MAX_REPLACE_FILES, ReplaceFile, ReplaceReport, ReplacedFile};
 pub use search::{
     MAX_FIND_RESULTS, MAX_QUERY_LEN, ScriptMatch, SearchOptions, find_matches, line_col,
     replace_all,
@@ -638,6 +638,11 @@ impl EditorCore {
         if std::fs::symlink_metadata(&from_full).is_ok()
             && std::fs::symlink_metadata(&to_full).is_ok()
         {
+            if trash::is_trash_path(&from) {
+                return Err(EditorError::State(format!(
+                    "cannot {what}: the deleted `{to}` cannot come back because something new is at `{to}` now; rename or move it first, or copy what you need from `{from}` by hand"
+                )));
+            }
             return Err(EditorError::State(format!(
                 "cannot {what}: `{from}` would move to `{to}`, but something else is there now; rename or move `{to}` first"
             )));

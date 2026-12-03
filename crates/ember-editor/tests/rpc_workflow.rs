@@ -1579,6 +1579,27 @@ fn agent_searches_finds_usages_and_groups() {
         assert_eq!(read(&mut c, "scripts/other.spk"), src, "left out");
         call(&mut c, "history.undo", json!({}));
         assert_eq!(read(&mut c, "scripts/hero.spk"), src);
+        // With the hash from script.find: refused once the file changed.
+        let found = call(
+            &mut c,
+            "script.find",
+            json!({"query": "hp", "whole_word": true}),
+        );
+        let hash = found["matches"][0]["hash"].clone();
+        assert!(hash.is_string(), "{found}");
+        let stale = json!({"query": "hp", "replacement": "life", "whole_word": true,
+                           "paths": [{"path": found["matches"][0]["path"], "hash": hash}]});
+        call(
+            &mut c,
+            "script.write",
+            json!({"path": found["matches"][0]["path"], "source": format!("{src}// hp\n")}),
+        );
+        assert!(c.call("script.replace", stale).unwrap().is_err());
+        call(
+            &mut c,
+            "script.write",
+            json!({"path": found["matches"][0]["path"], "source": src}),
+        );
         for bad in [
             json!({"query": "", "replacement": "x"}),
             json!({"query": "hp"}),

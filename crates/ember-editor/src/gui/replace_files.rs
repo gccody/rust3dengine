@@ -10,9 +10,12 @@
 //!
 //! Scripts with unsaved edits in the script editor are left out and cannot
 //! be ticked: replacing on disk under an open buffer would make the next
-//! save a conflict. The core ([`EditorCore::replace_in_scripts`]) writes the
-//! files as one undo step; afterwards, clean open documents show the new
-//! text and the search runs again.
+//! save a conflict. Each file goes to the core
+//! ([`EditorCore::replace_in_scripts`]) with the content hash it had when
+//! searched, so a file changed on disk since the preview is refused
+//! (nothing is written, the search runs again so the preview shows what is
+//! there now). The core writes the files as one undo step; afterwards,
+//! clean open documents show the new text and the search runs again.
 
 use std::collections::BTreeSet;
 
@@ -22,7 +25,7 @@ use super::search_panel::{self, SearchMode};
 use super::state::UiState;
 use super::theme::PALETTE;
 use super::{icons, widgets};
-use crate::core::EditorCore;
+use crate::core::{EditorCore, EditorError, ReplaceFile};
 
 /// The replace part of the Search panel.
 #[derive(Debug, Default)]
@@ -40,8 +43,9 @@ pub struct ReplaceState {
 /// What pressing "Replace" would change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
-    /// Files to change, in result order.
-    pub files: Vec<String>,
+    /// Files to change, in result order, with the hash each had when it
+    /// was searched.
+    pub files: Vec<ReplaceFile>,
     /// Matches in them.
     pub matches: usize,
     /// Result files left out (by the user or because they are unsaved).
@@ -101,7 +105,10 @@ pub fn plan(ui: &UiState) -> Result<Plan, &'static str> {
     };
     for (file, matches) in search_panel::by_file(&st.results, |m| m.path.as_str()) {
         if included(ui, file) {
-            plan.files.push(file.to_string());
+            plan.files.push(ReplaceFile {
+                path: file.to_string(),
+                hash: matches.first().map(|m| m.hash.clone()),
+            });
             plan.matches += matches.len();
         } else {
             plan.left_out += 1;
@@ -160,6 +167,13 @@ pub fn apply(core: &mut EditorCore, ui: &mut UiState) {
                     if broken.len() == 1 { "s" } else { "" }
                 ));
             }
+        }
+        Err(EditorError::Conflict(why)) => {
+            // Show what the files hold now; the user checks and replaces again.
+            search_panel::run_search(core, ui);
+            ui.error(format!(
+                "Replace refused: {why}. The results show the files as they are now."
+            ));
         }
         Err(e) => ui.error(format!("Replace failed: {e}")),
     }
@@ -301,7 +315,9 @@ mod tests {
             .push_str("// x\n");
         assert!(blocked_reason(&ui, "scripts/c.spk").is_some());
         let p = plan(&ui).unwrap();
-        assert_eq!(p.files, vec!["scripts/a.spk".to_string()]);
+        let paths: Vec<&str> = p.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["scripts/a.spk"]);
+        assert!(p.files[0].hash.is_some(), "the previewed text's hash");
         assert_eq!(p.left_out, 2);
         toggle_file(&mut ui, "scripts/a.spk");
         assert_eq!(plan(&ui), Err("Every file is left out"));
@@ -318,6 +334,31 @@ mod tests {
         ui.search.options = SearchOptions::default();
         ui.search.truncated = true;
         assert!(plan(&ui).is_err());
+    }
+
+    #[test]
+    fn a_file_changed_since_the_preview_is_not_replaced() {
+        let (dir, mut core, mut ui) = setup();
+        ui.search.query = "hp".into();
+        search_panel::run_search(&core, &mut ui);
+        assert_eq!(ui.search.results.len(), 6);
+        // After the preview, a.spk gains another match (saved elsewhere).
+        let changed = "fn on_start() {\n    print(\"hp hp\")\n    let secret_hp = 1\n}\n";
+        std::fs::write(dir.path().join("scripts/a.spk"), changed).unwrap();
+        ui.search.replace.text = "X".into();
+        apply(&mut core, &mut ui);
+        let read = |p: &str| std::fs::read_to_string(dir.path().join(p)).unwrap();
+        assert_eq!(read("scripts/a.spk"), changed, "not replaced");
+        assert!(
+            read("scripts/b.spk").contains("hp hp"),
+            "nothing replaced at all"
+        );
+        let status = ui.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(status.contains("scripts/a.spk"), "{status}");
+        // The preview now shows the new match; replacing again works.
+        assert_eq!(ui.search.results.len(), 7);
+        apply(&mut core, &mut ui);
+        assert!(read("scripts/a.spk").contains("secret_X"));
     }
 
     #[test]

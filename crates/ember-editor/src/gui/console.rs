@@ -298,14 +298,17 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let mut select: Option<EntityId> = None;
     let world = core.active_world();
     let row_h = 20.0;
-    let details_h = if selected.is_some() {
-        (u.available_height() * 0.45).clamp(56.0, 240.0)
+    let (list_h, details_h) = if selected.is_some() {
+        split_heights(u.available_height(), row_h)
     } else {
-        0.0
+        (u.available_height(), 0.0)
     };
     let scroll = egui::ScrollArea::vertical()
         .auto_shrink([false, false])
-        .max_height((u.available_height() - details_h).max(row_h))
+        .max_height(list_h)
+        // egui's default minimum (64 px) would push the details pane out of
+        // a short console (a 1366×768 laptop).
+        .min_scrolled_height(list_h.min(row_h))
         .stick_to_bottom(ui.console.follow)
         .id_salt("console_scroll");
     let wrap = ui.console.wrap;
@@ -498,6 +501,21 @@ enum DetailsAction {
     Open(SourceLocation),
 }
 
+/// Smallest height of the details pane: its header and about two lines of
+/// the message.
+pub const DETAILS_MIN_HEIGHT: f32 = 76.0;
+
+/// How a console of height `avail` is split between the list and the
+/// details pane: the details get half (at least [`DETAILS_MIN_HEIGHT`],
+/// at most 260 px), the list keeps one row when it can, and in a console
+/// too short for both the details win (the user asked for them).
+pub fn split_heights(avail: f32, row_h: f32) -> (f32, f32) {
+    let avail = avail.max(0.0);
+    let want = (avail * 0.5).clamp(DETAILS_MIN_HEIGHT, 260.0);
+    let details = want.min(avail - row_h).max(DETAILS_MIN_HEIGHT.min(avail));
+    ((avail - details).max(0.0), details)
+}
+
 /// The details pane under the list: the selected line's full message
 /// (selectable, scrollable), how often it happened, Copy, and links to
 /// every script location in it.
@@ -536,9 +554,13 @@ fn details(u: &mut Ui, g: &LogGroup, height: f32) -> DetailsAction {
             }
         });
     });
+    // Whatever the header left of the pane's share (the list above took
+    // the rest), and never less than two lines.
+    let body = u.available_height().min(height).max(36.0);
     egui::ScrollArea::vertical()
         .id_salt("console_details")
-        .max_height((height - 30.0).max(24.0))
+        .max_height(body)
+        .min_scrolled_height(body)
         .auto_shrink([false, true])
         .show(u, |u| {
             u.add(
@@ -599,6 +621,24 @@ fn entity_row(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_details_pane_keeps_room_for_the_message() {
+        let row = 20.0;
+        // A 1366×768 laptop's console: about 110 px under the toolbar.
+        for avail in [60.0, 90.0, 110.0, 160.0, 400.0, 1000.0] {
+            let (list, details) = split_heights(avail, row);
+            assert!((list + details - avail).abs() < 0.01, "{avail}");
+            assert!(
+                details >= DETAILS_MIN_HEIGHT.min(avail),
+                "{avail}: {details}"
+            );
+            assert!(details <= 260.0);
+            if avail >= DETAILS_MIN_HEIGHT + row {
+                assert!(list >= row, "{avail}: the selected row's list keeps a row");
+            }
+        }
+    }
+
     use super::*;
 
     fn entry(seq: u64, level: LogLevel, source: &str, message: &str) -> LogEntry {

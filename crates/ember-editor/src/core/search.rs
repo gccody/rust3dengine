@@ -255,6 +255,15 @@ pub struct ScriptMatch {
     pub text: String,
     /// Character offset of the match within `text`.
     pub text_col: usize,
+    /// [`script_hash`] of the text searched (for
+    /// [`EditorCore::replace_in_scripts`] to refuse a file changed since).
+    pub hash: String,
+}
+
+/// The content hash of a script's text as searches and replacements
+/// compare it (16 hex digits).
+pub fn script_hash(text: &str) -> String {
+    format!("{:016x}", super::content_hash(text.as_bytes()))
 }
 
 /// The excerpt of the line holding `start..end` and the match's character
@@ -323,6 +332,7 @@ impl EditorCore {
                 continue;
             }
             let mut lines = LineTracker::new(text);
+            let hash = script_hash(text);
             for (s, e) in find_matches(text, query, opts) {
                 if out.len() == limit {
                     return Ok((out, true));
@@ -336,6 +346,7 @@ impl EditorCore {
                     len: text[s..e].chars().count(),
                     text: excerpt,
                     text_col,
+                    hash: hash.clone(),
                 });
             }
         }
