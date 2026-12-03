@@ -68,6 +68,48 @@ fn every_name_dialog_types_into_its_field_at_once() {
 }
 
 #[test]
+fn a_viewport_pick_scrolls_the_hierarchy_to_the_entity() {
+    let mut h = Harness::new();
+    let ids: Vec<_> = (0..120)
+        .map(|i| {
+            h.core
+                .create_entity(&format!("Thing {i:03}"), None, None)
+                .unwrap()
+        })
+        .collect();
+    // A child inside a collapsed parent deep in the list.
+    let child = h
+        .core
+        .create_entity("Deep Child", Some(ids[100]), None)
+        .unwrap();
+    h.ui.hierarchy.collapsed.insert(ids[100]);
+    h.idle();
+    let panel = h.panel(&Tab::Hierarchy);
+    let visible = |h: &Harness, name: &str| {
+        h.find_in(name, panel)
+            .is_some_and(|r| r.min.y >= panel.min.y && r.max.y <= panel.max.y)
+    };
+    assert!(!visible(&h, "Thing 090"));
+    // Picks in the viewport select and reveal (as `Action::Pick` does),
+    // from the top, from further down and back up again.
+    for (id, name) in [
+        (ids[90], "Thing 090"),
+        (ids[110], "Thing 110"),
+        (ids[40], "Thing 040"),
+        (child, "Deep Child"),
+        (ids[5], "Thing 005"),
+    ] {
+        h.core.selection.set(Some(id));
+        super::hierarchy::reveal(h.core.active_world(), &mut h.ui, id);
+        for _ in 0..3 {
+            h.idle();
+        }
+        assert!(visible(&h, name), "{name} scrolled into view");
+    }
+    assert!(!h.ui.hierarchy.collapsed.contains(&ids[100]), "expanded");
+}
+
+#[test]
 fn name_selection_keeps_extensions() {
     use super::dialogs::name_selection;
     assert_eq!(name_selection("player.spk", true), 0..6);
