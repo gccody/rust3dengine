@@ -750,9 +750,9 @@ pub fn handle_shortcuts(
                 fire.push(cmd);
             }
         }
-        // The windowing layer turns Ctrl+C / Ctrl+X into clipboard events
-        // instead of key presses; outside text fields they are the editor's
-        // Copy / Cut.
+        // The windowing layer turns Ctrl+C / Ctrl+X / Ctrl+V into clipboard
+        // events instead of key presses; outside text fields they are the
+        // editor's Copy / Cut / Paste.
         if !text_focus && !game {
             for cmd in clipboard_commands(&i.events) {
                 if !fire.contains(&cmd) {
@@ -818,13 +818,17 @@ pub fn shortcut_order() -> Vec<(Command, KeyboardShortcut, bool)> {
     order
 }
 
-/// Editor commands for the clipboard events of a frame (`Copy`, `Cut`).
+/// Editor commands for the clipboard events of a frame (`Copy`, `Cut`,
+/// `Paste`: the windowing layer turns Ctrl+V into a paste event carrying
+/// the system clipboard, never a key press; the editor pastes its own
+/// clipboard).
 pub fn clipboard_commands(events: &[egui::Event]) -> Vec<Command> {
     let mut out = Vec::new();
     for e in events {
         let cmd = match e {
             egui::Event::Copy => Command::Copy,
             egui::Event::Cut => Command::Cut,
+            egui::Event::Paste(_) => Command::Paste,
             _ => continue,
         };
         if !out.contains(&cmd) {
@@ -1849,9 +1853,17 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_events_map_to_copy_and_cut() {
-        let evs = vec![egui::Event::Copy, egui::Event::Copy, egui::Event::Cut];
-        assert_eq!(clipboard_commands(&evs), vec![Command::Copy, Command::Cut]);
+    fn clipboard_events_map_to_copy_cut_and_paste() {
+        let evs = vec![
+            egui::Event::Copy,
+            egui::Event::Copy,
+            egui::Event::Cut,
+            egui::Event::Paste("anything".into()),
+        ];
+        assert_eq!(
+            clipboard_commands(&evs),
+            vec![Command::Copy, Command::Cut, Command::Paste]
+        );
         assert!(clipboard_commands(&[egui::Event::Text("c".into())]).is_empty());
     }
 

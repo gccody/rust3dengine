@@ -861,7 +861,14 @@ pub fn context_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, id: Ent
             |pm| {
                 use super::prefab_ui::PrefabAction;
                 let mut action = None;
-                if pm
+                // A missing prefab cannot be opened: offer to relink it.
+                let problem = core.prefab_problem(info.root).cloned();
+                if let Some(p) = &problem {
+                    if pm.button(format!("{}  Relink…", icons::LINK)).clicked() {
+                        super::data_safety::open_relink(core, ui, p);
+                        pm.close();
+                    }
+                } else if pm
                     .button(format!("{}  Open prefab", icons::PENCIL_SIMPLE))
                     .clicked()
                 {

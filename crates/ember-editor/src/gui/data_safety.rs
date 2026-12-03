@@ -48,6 +48,8 @@ pub struct SafetyUi {
     pub diff: Option<Result<DiskDiff, String>>,
     /// The last autosave error shown (each new one is shown once).
     pub autosave_error: Option<String>,
+    /// Content hash of a changed file that could not be reloaded.
+    pub failed_reload: Option<u64>,
 }
 
 /// The relink picker's state.
@@ -80,20 +82,26 @@ pub fn check_disk(core: &mut EditorCore, ui: &mut UiState) {
         ui.safety.disk_hash = None;
         return;
     }
+    let disk_hash = core
+        .assets
+        .read(&core.scene_path)
+        .ok()
+        .map(|b| ember_runtime::core::pak::fnv1a64(&b));
     if !core.dirty {
+        // A file that cannot be loaded (half written, broken) is reported
+        // once per version, not on every check.
+        if ui.safety.failed_reload.is_some() && ui.safety.failed_reload == disk_hash {
+            return;
+        }
         let path = core.scene_path.clone();
         let r = core.reload_from_disk();
+        ui.safety.failed_reload = r.is_err().then_some(disk_hash).flatten();
         ui.report(r, |_| format!("Reloaded {path} (it changed on disk)"));
         ui.safety.conflict = false;
         return;
     }
     ui.safety.conflict = true;
-    ui.safety.disk_hash = core
-        .assets
-        .full_path(&core.scene_path)
-        .ok()
-        .and_then(|p| std::fs::read(p).ok())
-        .map(|b| ember_runtime::core::pak::fnv1a64(&b));
+    ui.safety.disk_hash = disk_hash;
 }
 
 /// Is the "changed on disk" banner shown?
@@ -720,6 +728,19 @@ mod tests {
         change_on_disk(&dir, &core);
         check_disk(&mut core, &mut ui);
         assert!(banner_visible(&ui));
+    }
+
+    #[test]
+    fn a_broken_file_on_disk_is_reported_once() {
+        let (dir, mut core, mut ui) = project();
+        let path = dir.path().join(&core.scene_path);
+        std::fs::write(&path, "(version: 1, entities: [ broken").unwrap();
+        check_disk(&mut core, &mut ui);
+        assert!(ui.safety.failed_reload.is_some());
+        assert_eq!(ui.toasts.len(), 1);
+        check_disk(&mut core, &mut ui);
+        assert_eq!(ui.toasts.len(), 1, "not again for the same file");
+        assert!(core.world.find_by_name("Main Camera").is_some(), "kept");
     }
 
     #[test]
