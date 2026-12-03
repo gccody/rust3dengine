@@ -309,7 +309,10 @@ impl EditorCore {
         path: &str,
         source: &str,
     ) -> (Vec<ScriptDiagnostic>, Option<BTreeSet<u32>>) {
-        let (module, diags) = self.checker.lint_in(self.assets.as_ref(), path, source);
+        let (module, mut diags) = self.checker.lint_in(self.assets.as_ref(), path, source);
+        if module.is_some() {
+            diags.extend(self.project_lints(path, source));
+        }
         (diags, module.map(|m| m.breakable_lines(path)))
     }
 

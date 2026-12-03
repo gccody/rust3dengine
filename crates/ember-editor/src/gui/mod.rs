@@ -67,9 +67,11 @@ pub mod script_editor;
 #[cfg(test)]
 mod script_typing_tests;
 pub mod search_panel;
+pub mod sound_status;
 pub mod stable_ids;
 pub mod state;
 pub mod theme;
+pub mod trigger_note;
 #[cfg(test)]
 mod tutorial_tests;
 pub mod ui_preview;
@@ -875,9 +877,18 @@ impl App {
                         (None, Some(g)) if (g - o).length() < 500.0 => g,
                         _ => o + d * 10.0,
                     };
+                    let lower = path.to_lowercase();
+                    // Models dropped onto a player character (or the model it wears)
+                    // become its look; in play mode they are imported as usual.
+                    let onto_character = (lower.ends_with(".glb") || lower.ends_with(".gltf"))
+                        && !self.core.is_playing()
+                        && hit.is_some_and(|(id, _)| {
+                            crate::core::character_drop_target(self.core.active_world(), id)
+                                .is_some()
+                        });
                     // Scripts, sounds and materials go onto the mesh under
                     // the cursor (for a model, the part that was hit).
-                    let onto = if commands::drop_applies_to_hit(&path) {
+                    let onto = if onto_character || commands::drop_applies_to_hit(&path) {
                         hit.map(|(id, _)| id)
                     } else {
                         None

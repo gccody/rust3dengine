@@ -22,15 +22,25 @@ use crate::selection::Selection;
 
 pub mod arrange;
 pub mod blockout;
+mod character_model;
 mod clipboard;
 pub mod debugger;
 mod disk_sync;
+mod effects;
+mod find_lint;
 mod gameplay;
+mod script_attach;
+mod sound_log;
+pub use sound_log::{PlayingSound, SOUND_LOG_SOURCE};
 mod level;
 mod log_groups;
 mod organize;
 pub mod placement;
 pub mod playtest;
+pub mod trigger_check;
+pub use character_model::{
+    ANIMATION_SCRIPT, CHARACTER_MODEL_TAG, CharacterModel, ClipChoice, character_drop_target,
+};
 pub use disk_sync::DiskDiff;
 mod prefab_health;
 pub use prefab_health::PrefabProblem;
@@ -197,6 +207,11 @@ pub struct EditorCore {
     model_materials: std::cell::RefCell<materials::ModelMaterialCache>,
     /// Reflection probe bake requests (see [`EditorCore::probe_bake_generation`]).
     probe_bakes: u64,
+    /// Entity names and tags of the project's scenes, prefabs and scripts,
+    /// for the script checks and the trigger checks (see [`find_lint`]).
+    find_names: find_lint::NameIndex,
+    /// The game's sounds already reported in the console.
+    sound_watch: sound_log::SoundWatch,
 }
 
 impl std::fmt::Debug for EditorCore {
@@ -273,6 +288,8 @@ impl EditorCore {
             viewport: viewport::ViewportState::default(),
             model_materials: Default::default(),
             probe_bakes: 0,
+            find_names: find_lint::NameIndex::default(),
+            sound_watch: sound_log::SoundWatch::default(),
         };
         core.load_debug_settings();
         core.load_viewport_state();
@@ -1286,7 +1303,28 @@ impl EditorCore {
     /// name the engine never calls, for example). The script editor and
     /// `script.check` show these.
     pub fn lint_script_source(&self, path: &str, source: &str) -> Vec<ScriptDiagnostic> {
-        self.checker.lint_in(self.assets.as_ref(), path, source).1
+        let (module, mut diags) = self.checker.lint_in(self.assets.as_ref(), path, source);
+        if module.is_some() {
+            diags.extend(self.project_lints(path, source));
+        }
+        diags
+    }
+
+    /// Warnings about a script that compiles which need the project to
+    /// find: a `world.find("Name")` that no scene or prefab has an entity
+    /// for (see [`find_lint`]).
+    pub(crate) fn project_lints(&self, path: &str, source: &str) -> Vec<ScriptDiagnostic> {
+        let mut worlds = vec![&self.world];
+        if let Some(play) = &self.play {
+            worlds.push(&play.sim.state.world);
+        }
+        find_lint::find_warnings(
+            &self.find_names,
+            self.assets.as_ref(),
+            &worlds,
+            path,
+            source,
+        )
     }
 
     /// Compiles every script in the project.
@@ -1460,12 +1498,14 @@ impl EditorCore {
                 .map_err(EditorError::State)?;
         }
         self.log.info("editor", "play mode started");
+        self.warn_about_triggers();
         sim.configure_audio(&self.manifest.audio);
         sim.set_save_backend(self.play_save_backend()?);
         self.configure_debugger(&mut sim);
         prepare(&mut sim.state.world);
         sim.start();
         self.play_log_seq = 0;
+        self.sound_watch.reset();
         self.play = Some(PlayState { sim, paused: false });
         // `on_start` may already have stopped at a breakpoint.
         self.note_debug_pause(false);
@@ -1640,7 +1680,8 @@ impl EditorCore {
         Ok(())
     }
 
-    /// Copies new play-mode log entries into the editor log.
+    /// Copies new play-mode log entries into the editor log, plus a line per
+    /// sound the game started.
     fn pump_play_log(&mut self) {
         if let Some(play) = &self.play {
             for e in play.sim.state.log.since(self.play_log_seq) {
@@ -1648,6 +1689,7 @@ impl EditorCore {
                 self.log.push_quiet(e.level, e.source, e.message);
             }
         }
+        self.log_new_sounds();
     }
 
     /// Hot-reloads assets changed on disk: scripts (and sounds, models,
@@ -1820,13 +1862,16 @@ pub(crate) fn write_project_file(
             .map_err(|e| EditorError::Io(format!("{}: {e}", dir.display())))?;
     }
     // Atomic: a crash mid-save keeps the previous scene/script intact.
-    ember_runtime::core::fsutil::atomic_write(&full, bytes)
-        .map_err(|e| EditorError::Io(format!("{}: {e}", full.display())))
+    let written = ember_runtime::core::fsutil::atomic_write(&full, bytes)
+        .map_err(|e| EditorError::Io(format!("{}: {e}", full.display())));
+    find_lint::project_files_changed();
+    written
 }
 
 /// Deletes a project file (missing files are fine).
 pub(crate) fn remove_project_file(assets: &FsAssetSource, path: &str) -> EditorResult<()> {
     let (_, full) = writable_path(assets, path)?;
+    find_lint::project_files_changed();
     match std::fs::remove_file(&full) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

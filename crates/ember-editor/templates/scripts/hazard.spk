@@ -7,15 +7,19 @@
 export var damage: float = 1.0
 export var target_tag: str = "player"
 export var repeat_every: float = 1.0
-// Speed (m/s) a character is thrown away from (and up off) the hazard;
-// 0: none.
+// Speed (m/s) a character or physics body is thrown away from (and up
+// off) the hazard; 0: none.
 export var knockback: float = 4.0
 
 var touching: [entity] = []
 var timers: [float] = []
 
+// Set once the console was told about an untagged player (see `hint`).
+var hinted = false
+
 fn on_collision(other: entity) {
     if not other.has_tag(target_tag) {
+        hint(other)
         return
     }
     hurt(other)
@@ -55,12 +59,30 @@ fn on_update(dt: float) {
 
 fn hurt(other: entity) {
     other.send(damage)
-    if knockback > 0.0 and other.has_component("character_controller") {
-        var away = other.world_position - self.world_position
-        away.y = 0.0
-        if away.length() < 0.01 {
-            away = vec3(0, 0, 1)
-        }
-        other.character_velocity = away.normalized() * knockback + vec3(0, knockback * 0.6, 0)
+    if knockback <= 0.0 {
+        return
     }
+    var away = other.world_position - self.world_position
+    away.y = 0.0
+    if away.length() < 0.01 {
+        away = vec3(0, 0, 1)
+    }
+    let throw = away.normalized() * knockback + vec3(0, knockback * 0.6, 0)
+    if other.has_component("character_controller") {
+        other.character_velocity = throw
+    } else if other.has_component("rigid_body") {
+        // A physics body (a rolling ball) gets the same speed from a push.
+        // Pushes only move dynamic bodies, never platforms or walls.
+        other.apply_impulse((throw - other.velocity) * other.mass)
+    }
+}
+
+// Says once why touching the hazard does nothing when nothing in the game
+// carries `target_tag` (an untagged player, or a typo in Target Tag).
+fn hint(other: entity) {
+    if hinted or world.find_tagged(target_tag).valid() {
+        return
+    }
+    hinted = true
+    print(other.name + " touched a hazard, but nothing is tagged \"" + target_tag + "\", so nothing happens: select the player and add the tag (+ add tag in the inspector), or change Target Tag.")
 }

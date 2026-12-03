@@ -67,16 +67,29 @@ impl EditorCore {
         parent: Option<EntityId>,
         transform: Option<Transform>,
     ) -> EditorResult<EntityId> {
-        let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
-        let layout = load_model_nodes(self.assets.as_ref(), &path).map_err(invalid)?;
+        let plan = self.model_import_plan(path)?;
         if let Some(p) = parent
             && !self.active_world().contains(p)
         {
             return Err(invalid(format!("entity {p} does not exist")));
         }
+        self.edit(&format!("Import {}", plan.name), |w, _| {
+            let root = plan.instantiate(w, transform);
+            if let Some(p) = parent {
+                w.set_parent(root, Some(p))
+                    .map_err(|e| invalid(e.to_string()))?;
+            }
+            Ok(root)
+        })
+    }
+
+    /// Everything needed to place `path` (normalized here): its node layout and the
+    /// import settings that apply to every placement (root scale and up axis, extracted
+    /// materials per primitive; a broken settings file is reported and ignored).
+    pub(crate) fn model_import_plan(&mut self, path: &str) -> EditorResult<ModelImportPlan> {
+        let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
+        let layout = load_model_nodes(self.assets.as_ref(), &path).map_err(invalid)?;
         let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-        // Import settings: scale and up axis for the root, extracted materials for the
-        // primitives (a broken settings file is reported and ignored).
         let settings = match self.model_import_settings(&path) {
             Ok(s) => s,
             Err(e) => {
@@ -100,42 +113,12 @@ impl EditorCore {
                 Err(_) => Vec::new(),
             }
         };
-        self.edit(&format!("Import {name}"), |w, _| {
-            let root = instantiate_model(w, &layout, &path, &name);
-            if settings.changes_transform() || transform.is_some() {
-                let base = transform
-                    .or_else(|| w.get::<Transform>(root).map(|t| *t))
-                    .unwrap_or_default();
-                let t = EditorCore::imported_root_transform(&settings, base);
-                w.insert(root, t).map_err(|e| invalid(e.to_string()))?;
-            }
-            if !slots.is_empty() {
-                // Only the new instance (descendants of its root).
-                let mut ids = Vec::new();
-                let mut stack = vec![root];
-                while let Some(e) = stack.pop() {
-                    ids.push(e);
-                    stack.extend(w.children(e));
-                }
-                ids.sort();
-                for id in ids {
-                    let Some(mut mr) = w.get_mut::<ember_runtime::core::MeshRenderer>(id) else {
-                        continue;
-                    };
-                    if let ember_runtime::core::MeshSource::Gltf { path: p, node } = &mr.mesh
-                        && *p == path
-                        && mr.material_slots.is_empty()
-                        && let Some(s) = slots.get(*node)
-                    {
-                        mr.material_slots = s.clone();
-                    }
-                }
-            }
-            if let Some(p) = parent {
-                w.set_parent(root, Some(p))
-                    .map_err(|e| invalid(e.to_string()))?;
-            }
-            Ok(root)
+        Ok(ModelImportPlan {
+            path,
+            name,
+            layout,
+            settings,
+            slots,
         })
     }
 
@@ -252,5 +235,62 @@ impl EditorCore {
                 "layers": [],
             })),
         }
+    }
+}
+
+/// A model ready to be placed (see [`EditorCore::model_import_plan`]).
+#[derive(Debug)]
+pub(crate) struct ModelImportPlan {
+    /// The model's normalized project path.
+    pub(crate) path: String,
+    /// The root entity's name (the file name).
+    pub(crate) name: String,
+    /// The model's nodes and clips.
+    pub(crate) layout: ember_runtime::render::ModelLayout,
+    settings: super::import::ModelImportSettings,
+    /// Extracted materials per node and primitive.
+    slots: Vec<Vec<Option<String>>>,
+}
+
+impl ModelImportPlan {
+    /// Instantiates the model into `w` with its import settings: the root at `transform`
+    /// (its own placement when `None`) turned and scaled by the settings, and extracted
+    /// materials on its primitives. Returns the root.
+    pub(crate) fn instantiate(
+        &self,
+        w: &mut ember_runtime::core::World,
+        transform: Option<Transform>,
+    ) -> EntityId {
+        let root = instantiate_model(w, &self.layout, &self.path, &self.name);
+        if self.settings.changes_transform() || transform.is_some() {
+            let base = transform
+                .or_else(|| w.get::<Transform>(root).map(|t| *t))
+                .unwrap_or_default();
+            let t = EditorCore::imported_root_transform(&self.settings, base);
+            let _ = w.insert(root, t);
+        }
+        if !self.slots.is_empty() {
+            // Only the new instance (descendants of its root).
+            let mut ids = Vec::new();
+            let mut stack = vec![root];
+            while let Some(e) = stack.pop() {
+                ids.push(e);
+                stack.extend(w.children(e));
+            }
+            ids.sort();
+            for id in ids {
+                let Some(mut mr) = w.get_mut::<ember_runtime::core::MeshRenderer>(id) else {
+                    continue;
+                };
+                if let ember_runtime::core::MeshSource::Gltf { path: p, node } = &mr.mesh
+                    && *p == self.path
+                    && mr.material_slots.is_empty()
+                    && let Some(s) = self.slots.get(*node)
+                {
+                    mr.material_slots = s.clone();
+                }
+            }
+        }
+        root
     }
 }

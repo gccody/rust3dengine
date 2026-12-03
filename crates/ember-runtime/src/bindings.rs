@@ -1295,6 +1295,24 @@ fn register_world(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     ));
     reg!(r.function(
         "world",
+        "find_tagged",
+        &[Type::Str],
+        Type::Entity,
+        |s: &mut GameState, a: &[Value]| {
+            // The tag says what an entity is for ("player"), so scripts keep
+            // working when it is renamed; the lowest id wins, as for `find`.
+            let tag = string(a, 0)?;
+            let found = s
+                .world
+                .find_by_tag(tag)
+                .into_iter()
+                .find(|id| s.is_alive(*id))
+                .unwrap_or(EntityId::INVALID);
+            Ok(ent_value(found))
+        }
+    ));
+    reg!(r.function(
+        "world",
         "count",
         &[],
         Type::Int,

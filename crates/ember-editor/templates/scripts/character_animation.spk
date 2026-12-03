@@ -1,0 +1,70 @@
+// Character animation: plays a character model's idle, walk, run, jump and
+// fall clips from how its parent moves, and turns the model to face where it
+// is going. Put it on the model (the entity with the Animator) under the
+// player; dropping a model onto a Player Character does that for you and
+// fills in the clip names. Leave a clip name empty to skip that state.
+export var idle_clip: str = "Idle"
+export var walk_clip: str = "Walk"
+export var run_clip: str = ""
+export var jump_clip: str = ""
+export var fall_clip: str = ""
+// Faster than this (m/s) plays the run clip (when there is one).
+export var run_speed: float = 4.0
+// Seconds to blend from one clip to the next.
+export var blend: float = 0.15
+// How quickly the model turns towards where it walks (0: never turns).
+export var turn_speed: float = 12.0
+
+var base_rotation = quat.identity()
+var yaw = 0.0
+
+fn on_start() {
+    // The model's own rotation (from its import settings) stays underneath
+    // the turning.
+    base_rotation = self.rotation
+}
+
+fn on_update(dt: float) {
+    let body = self.parent
+    if not body.valid() {
+        return
+    }
+    var velocity = vec3(0, 0, 0)
+    var grounded = true
+    if body.has_component("character_controller") {
+        velocity = body.character_velocity
+        grounded = body.is_grounded
+    } else if body.has_component("rigid_body") {
+        velocity = body.velocity
+    }
+    let flat = vec3(velocity.x, 0, velocity.z)
+    let speed = flat.length()
+    // Turn towards the direction of travel (models face +Z).
+    if turn_speed > 0.0 and speed > 0.3 {
+        let want = math.atan2(flat.x, flat.z)
+        var diff = want - yaw
+        while diff > math.pi() {
+            diff -= math.tau()
+        }
+        while diff < -math.pi() {
+            diff += math.tau()
+        }
+        yaw += diff * math.min(1.0, turn_speed * dt)
+        self.rotation = quat.from_axis_angle(vec3(0, 1, 0), yaw) * base_rotation
+    }
+    var clip = idle_clip
+    if not grounded and velocity.y > 0.5 and jump_clip != "" {
+        clip = jump_clip
+    } else if not grounded and velocity.y < -1.0 and fall_clip != "" {
+        clip = fall_clip
+    } else if not grounded and velocity.y < -1.0 and jump_clip != "" {
+        clip = jump_clip
+    } else if speed > run_speed and run_clip != "" {
+        clip = run_clip
+    } else if speed > 0.3 and walk_clip != "" {
+        clip = walk_clip
+    }
+    if clip != "" {
+        self.crossfade_animation(clip, blend)
+    }
+}

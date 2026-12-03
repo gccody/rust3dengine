@@ -1037,6 +1037,11 @@ impl Audio {
         }
     }
 
+    /// The owner tag of a voice (see [`Audio::set_voice_owner`]).
+    pub fn voice_owner(&self, voice: VoiceId) -> Option<u64> {
+        self.voices.get(&voice).and_then(|v| v.owner)
+    }
+
     /// Playback position of a voice in seconds into the clip.
     pub fn voice_playback_position(&self, voice: VoiceId) -> Option<f64> {
         self.voices.get(&voice).map(|v| v.position)

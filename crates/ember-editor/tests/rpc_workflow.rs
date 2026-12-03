@@ -2699,3 +2699,193 @@ fn assigning_a_missing_material_changes_nothing_and_a_real_one_resets_overrides(
     assert_eq!(mr["material_overrides"]["roughness"], 0.25);
     assert_eq!(mr["material"]["base_color"], json!([1.0, 0.25, 0.25, 1.0]));
 }
+
+#[test]
+fn agent_adds_effects_dresses_the_player_and_fixes_a_trigger_nobody_touches() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    let glb = ember_runtime::renderer::samples::rigged_arm_glb().unwrap();
+    let b64 = ember_runtime::renderer::glb::encode_base64(&glb);
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+
+        // Ready-made effects.
+        let presets = call(&mut c, "effects.presets", json!({}));
+        let names: Vec<&str> = presets
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            ["Sparkles", "Sparkle Burst", "Fire", "Smoke", "Dust"]
+        );
+        assert!(presets[2]["emitter"]["rate"].as_f64().unwrap() > 0.0);
+        let fire = call(
+            &mut c,
+            "effects.create",
+            json!({"preset": "fire", "position": [1.0, 0.0, 2.0]}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let emitter = call(
+            &mut c,
+            "component.get",
+            json!({"id": fire, "component": "particle_emitter"}),
+        );
+        assert_eq!(emitter["rate"], presets[2]["emitter"]["rate"]);
+        let err = c
+            .call("effects.create", json!({"preset": "rain"}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+        assert!(err.message.contains("Sparkles"), "{}", err.message);
+
+        // A model on a player character.
+        call(
+            &mut c,
+            "asset.write",
+            json!({"path": "assets/models/arm.glb", "base64": b64}),
+        );
+        let player = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Hero", "components": {
+                "transform": {"translation": [0.0, 1.0, 0.0]},
+                "rigid_body": {"body_type": "KinematicPosition"},
+                "character_controller": {},
+            }}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        // A collider shape is replaced whole (a partial object would merge into the box).
+        call(
+            &mut c,
+            "component.set",
+            json!({"id": player, "component": "collider",
+                   "value": {"shape": {"Capsule": {"half_height": 0.5, "radius": 0.5}}}}),
+        );
+        let r = call(
+            &mut c,
+            "character.set_model",
+            json!({"id": player, "model": "assets/models/arm.glb"}),
+        );
+        assert_eq!(r["clips"]["idle"], "wave");
+        assert_eq!(r["clips"]["walk"], "walk");
+        assert_eq!(r["script"], "scripts/character_animation.spk");
+        assert!(r["scale"].as_f64().unwrap() > 0.0, "{r}");
+        let err = c
+            .call(
+                "character.set_model",
+                json!({"id": fire, "model": "assets/models/arm.glb"}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+
+        // A lava slab level with the floor: a walking character never touches it.
+        // Reported, then made to reach up.
+        call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Ground", "components": {
+                "transform": {"scale": [20.0, 1.0, 20.0]},
+                "rigid_body": {"body_type": "Fixed"},
+                "collider": {"shape": {"Box": {"half_extents": [0.5, 0.01, 0.5]}}},
+            }}),
+        );
+        let lava = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Lava", "components": {
+                "transform": {"translation": [4.0, 0.005, 0.0], "scale": [3.0, 0.01, 3.0]},
+                "collider": {"is_sensor": true},
+            }}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let problems = call(&mut c, "triggers.check", json!({}));
+        assert_eq!(problems.as_array().unwrap().len(), 1, "{problems}");
+        assert_eq!(problems[0]["id"], lava);
+        assert_eq!(problems[0]["kind"], "under_feet");
+        assert_eq!(problems[0]["fixable"], true);
+        assert_eq!(problems[0]["never_fires"], true);
+        let r = call(&mut c, "triggers.reach_up", json!({"id": lava}));
+        assert_eq!(r["changed"], true);
+        assert_eq!(call(&mut c, "triggers.check", json!({})), json!([]));
+        let r = call(&mut c, "triggers.reach_up", json!({"id": lava}));
+        assert_eq!(r["changed"], false, "already reaches up");
+        for bad in [json!({"id": lava, "height": -1.0}), json!({"id": 99999})] {
+            let err = c.call("triggers.reach_up", bad).unwrap().unwrap_err();
+            assert_eq!(err.code, codes::INVALID_PARAMS);
+        }
+        call(&mut c, "history.undo", json!({}));
+        assert_eq!(
+            call(&mut c, "triggers.check", json!({}))
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "undone"
+        );
+        call(&mut c, "triggers.reach_up", json!({"id": lava}));
+
+        // A hazard on the lava while nothing is tagged `player`: it never hurts anyone.
+        call(
+            &mut c,
+            "script.write",
+            json!({"path": "scripts/lava.spk",
+                   "source": include_str!("../templates/scripts/hazard.spk")}),
+        );
+        let r = call(
+            &mut c,
+            "script.attach",
+            json!({"id": lava, "path": "scripts/lava.spk"}),
+        );
+        assert_eq!(r["tags_added"], json!([]));
+        let problems = call(&mut c, "triggers.check", json!({}));
+        assert_eq!(problems[0]["kind"], "no_target", "{problems}");
+        assert_eq!(problems[0]["fixable"], false);
+        // Attaching the Player controller template tags the hero: fixed.
+        call(
+            &mut c,
+            "script.write",
+            json!({"path": "scripts/hero.spk",
+                   "source": include_str!("../templates/scripts/player_controller.spk")}),
+        );
+        let r = call(
+            &mut c,
+            "script.attach",
+            json!({"id": player, "path": "scripts/hero.spk"}),
+        );
+        assert_eq!(r["tags_added"], json!(["player"]));
+        assert_eq!(call(&mut c, "triggers.check", json!({})), json!([]));
+        for bad in [
+            json!({"id": 99999, "path": "scripts/hero.spk"}),
+            json!({"id": player, "path": "../outside.spk"}),
+            json!({"id": player}),
+        ] {
+            let err = c.call("script.attach", bad).unwrap().unwrap_err();
+            assert_eq!(err.code, codes::INVALID_PARAMS);
+        }
+        // Now a tagged moving body could wear a model too; an untagged one cannot.
+        let crate_ = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Crate", "components": {"rigid_body": {}}}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let err = c
+            .call(
+                "character.set_model",
+                json!({"id": crate_, "model": "assets/models/arm.glb"}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+    });
+}
