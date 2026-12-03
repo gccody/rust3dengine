@@ -13,6 +13,8 @@
 use glam::{Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 
+use crate::components::MeshSource;
+
 /// Hard cap of live particles per emitter, whatever `max_particles` says.
 pub const MAX_PARTICLES: u32 = 100_000;
 /// Keys of a curve or gradient beyond this many are ignored.
@@ -29,6 +31,10 @@ pub const MAX_LIFETIME: f32 = 600.0;
 pub const MAX_RATE: f32 = 100_000.0;
 /// Largest flipbook grid edge (columns or rows).
 pub const MAX_FLIPBOOK_EDGE: u32 = 64;
+/// Most points a particle's trail keeps (its live head not counted).
+pub const MAX_TRAIL_POINTS: u32 = 64;
+/// Largest trail width, segment distance and texture tile length (m).
+pub const MAX_TRAIL_LENGTH: f32 = 10_000.0;
 
 /// Replaces a non-finite value by `fallback`.
 fn finite_or(v: f32, fallback: f32) -> f32 {
@@ -214,17 +220,46 @@ pub struct CurveKey {
     pub value: f32,
 }
 
-/// A value over a particle's life, linear between keys (sorted by `t`). Without keys the
-/// value is 1 everywhere, so the curve multiplies nothing.
+/// How a [`ParticleCurve`] goes from one key to the next.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CurveInterpolation {
+    /// Straight lines between keys (sharp corners at the keys).
+    #[default]
+    Linear,
+    /// A smooth monotone cubic through the keys: it never overshoots (a curve between 0
+    /// and 1 stays between 0 and 1, a rising run of keys never dips) and is flat at the
+    /// first and last key, so two keys ease in and out.
+    Smooth,
+}
+
+impl CurveInterpolation {
+    /// Every interpolation, in menu order.
+    pub const ALL: [Self; 2] = [Self::Linear, Self::Smooth];
+
+    /// Display name.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Linear => "Linear",
+            Self::Smooth => "Smooth",
+        }
+    }
+}
+
+/// A value over a particle's life through its keys (sorted by `t`), linear or smooth
+/// ([`CurveInterpolation`]). Without keys the value is 1 everywhere, so the curve multiplies
+/// nothing.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ParticleCurve {
     /// Keys in ascending `t` (keys out of order are evaluated in list order).
     pub keys: Vec<CurveKey>,
+    /// Linear or smooth between keys.
+    pub interpolation: CurveInterpolation,
 }
 
 impl ParticleCurve {
-    /// A curve through the given `(t, value)` keys.
+    /// A linear curve through the given `(t, value)` keys.
     #[must_use]
     pub fn from_keys(keys: &[(f32, f32)]) -> Self {
         Self {
@@ -232,29 +267,91 @@ impl ParticleCurve {
                 .iter()
                 .map(|&(t, value)| CurveKey { t, value })
                 .collect(),
+            interpolation: CurveInterpolation::Linear,
         }
     }
 
-    /// The value at normalized age `t` (clamped to `0..=1`). Keys with non-finite fields
-    /// are skipped; past the first and last key the curve is constant.
+    /// The same keys with another interpolation.
+    #[must_use]
+    pub fn with_interpolation(mut self, interpolation: CurveInterpolation) -> Self {
+        self.interpolation = interpolation;
+        self
+    }
+
+    /// The value at normalized age `t` (clamped to `0..=1`). Only the first
+    /// [`MAX_CURVE_KEYS`] keys count and keys with non-finite fields are skipped; past the
+    /// first and last key the curve is constant. Never allocates (the simulation calls it
+    /// for every particle every frame).
     #[must_use]
     pub fn evaluate(&self, t: f32) -> f32 {
         let t = finite_or(t, 0.0).clamp(0.0, 1.0);
-        let mut prev: Option<CurveKey> = None;
+        // The usable keys, on the stack.
+        let mut keys = [CurveKey::default(); MAX_CURVE_KEYS];
+        let mut n = 0;
         for k in self.keys.iter().take(MAX_CURVE_KEYS) {
-            if !k.t.is_finite() || !k.value.is_finite() {
-                continue;
+            if k.t.is_finite() && k.value.is_finite() {
+                keys[n] = *k;
+                n += 1;
             }
-            if t <= k.t {
-                return match prev {
-                    Some(p) if k.t > p.t => p.value + (k.value - p.value) * (t - p.t) / (k.t - p.t),
-                    _ => k.value,
-                };
-            }
-            prev = Some(*k);
         }
-        prev.map_or(1.0, |p| p.value)
+        let keys = &keys[..n];
+        let Some(first) = keys.first() else {
+            return 1.0;
+        };
+        // The first key at or after `t` (list order).
+        let Some(i) = keys.iter().position(|k| t <= k.t) else {
+            return keys[n - 1].value;
+        };
+        if i == 0 {
+            return first.value;
+        }
+        let (p, k) = (keys[i - 1], keys[i]);
+        if k.t <= p.t {
+            return k.value;
+        }
+        let u = (t - p.t) / (k.t - p.t);
+        match self.interpolation {
+            CurveInterpolation::Linear => p.value + (k.value - p.value) * u,
+            CurveInterpolation::Smooth => {
+                let h = k.t - p.t;
+                let m0 = monotone_tangent(keys, i - 1);
+                let m1 = monotone_tangent(keys, i);
+                let (u2, u3) = (u * u, u * u * u);
+                let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+                let h10 = u3 - 2.0 * u2 + u;
+                let h01 = -2.0 * u3 + 3.0 * u2;
+                let h11 = u3 - u2;
+                let v = h00 * p.value + h10 * h * m0 + h01 * k.value + h11 * h * m1;
+                // Rounding must not step outside the segment's range (monotone).
+                if v.is_finite() {
+                    v.clamp(p.value.min(k.value), p.value.max(k.value))
+                } else {
+                    p.value + (k.value - p.value) * u
+                }
+            }
+        }
     }
+}
+
+/// Slope of a monotone cubic at key `i` (Fritsch–Butland weighted harmonic mean of the
+/// neighbouring secants): zero at the ends, at local extrema and next to flat or
+/// zero-length segments, which keeps every segment monotone.
+fn monotone_tangent(keys: &[CurveKey], i: usize) -> f32 {
+    if i == 0 || i + 1 >= keys.len() {
+        return 0.0;
+    }
+    let (a, b, c) = (keys[i - 1], keys[i], keys[i + 1]);
+    let (h0, h1) = (b.t - a.t, c.t - b.t);
+    if h0 <= 0.0 || h1 <= 0.0 {
+        return 0.0;
+    }
+    let (d0, d1) = ((b.value - a.value) / h0, (c.value - b.value) / h1);
+    if d0 * d1 <= 0.0 || !d0.is_finite() || !d1.is_finite() {
+        return 0.0;
+    }
+    let (w0, w1) = (2.0 * h1 + h0, h1 + 2.0 * h0);
+    let m = (w0 + w1) / (w0 / d0 + w1 / d1);
+    if m.is_finite() { m } else { 0.0 }
 }
 
 /// One key of a [`ParticleGradient`].
@@ -316,6 +413,200 @@ impl ParticleGradient {
             prev = Some(*k);
         }
         prev.map_or(Vec4::ONE, |p| p.color)
+    }
+}
+
+/// What a trail follows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TrailMode {
+    /// Every particle draws the path it travelled (sparks, comets, magic missiles).
+    #[default]
+    PerParticle,
+    /// One ribbon through all live particles from the oldest to the newest (a sword
+    /// swipe, a smoke ribbon, a laser through a swarm).
+    Ribbon,
+}
+
+impl TrailMode {
+    /// Every mode, in menu order.
+    pub const ALL: [Self; 2] = [Self::PerParticle, Self::Ribbon];
+
+    /// Display name.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PerParticle => "Per particle",
+            Self::Ribbon => "Ribbon",
+        }
+    }
+}
+
+/// How a trail's texture runs along it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TrailTextureMode {
+    /// Once over the whole trail (head to tail).
+    #[default]
+    Stretch,
+    /// Repeated every `tile_length` metres.
+    Tile,
+}
+
+/// Trails or ribbons behind an emitter's particles, drawn as camera-facing strips. Off by
+/// default.
+///
+/// A per-particle trail records the particle's position whenever it moved `min_distance`
+/// from the last recorded point (at most `max_points` kept); points older than `lifetime`
+/// seconds fade away and the trail ends with its particle. Along the trail, `x` runs from 0
+/// at the head (the particle) to 1 at the tail: per particle it is the age of the point
+/// over `lifetime`, for a ribbon the position in the particle list.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ParticleTrails {
+    /// Draw trails.
+    pub enabled: bool,
+    /// Per-particle trails or one ribbon through the particles.
+    pub mode: TrailMode,
+    /// Most recorded points per trail (`2..=MAX_TRAIL_POINTS`).
+    pub max_points: u32,
+    /// Distance the particle moves before a new point is recorded (m).
+    pub min_distance: f32,
+    /// Seconds a recorded point lasts.
+    pub lifetime: f32,
+    /// Width of the strip (m).
+    pub width: f32,
+    /// Multiply the width by the particle's current size.
+    pub inherit_size: bool,
+    /// Width multiplier along the trail (0 = head, 1 = tail; no keys = 1).
+    pub width_over_trail: ParticleCurve,
+    /// Multiply the colour by the particle's current colour (start colour, colour over
+    /// lifetime and intensity).
+    pub inherit_color: bool,
+    /// Colour along the trail (0 = head, 1 = tail; alpha is coverage).
+    pub color_over_trail: ParticleGradient,
+    /// Project path of the strip texture (PNG/JPEG; U along the trail, V across). None
+    /// draws a soft-edged strip.
+    pub texture: Option<String>,
+    /// Stretch the texture over the trail or tile it.
+    pub texture_mode: TrailTextureMode,
+    /// Length of one texture repetition in [`TrailTextureMode::Tile`] (m).
+    pub tile_length: f32,
+    /// Keep drawing the particles themselves (off: only the trails show).
+    pub show_particles: bool,
+}
+
+impl Default for ParticleTrails {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: TrailMode::PerParticle,
+            max_points: 16,
+            min_distance: 0.1,
+            lifetime: 0.5,
+            width: 0.1,
+            inherit_size: false,
+            width_over_trail: ParticleCurve::default(),
+            inherit_color: true,
+            color_over_trail: ParticleGradient::from_keys(&[
+                (0.0, Vec4::ONE),
+                (1.0, Vec4::new(1.0, 1.0, 1.0, 0.0)),
+            ]),
+            texture: None,
+            texture_mode: TrailTextureMode::Stretch,
+            tile_length: 1.0,
+            show_particles: true,
+        }
+    }
+}
+
+impl ParticleTrails {
+    /// `max_points` clamped to `2..=MAX_TRAIL_POINTS`.
+    #[must_use]
+    pub fn max_points_clamped(&self) -> u32 {
+        self.max_points.clamp(2, MAX_TRAIL_POINTS)
+    }
+
+    /// `min_distance` finite and in `0..=MAX_TRAIL_LENGTH`.
+    #[must_use]
+    pub fn min_distance_clamped(&self) -> f32 {
+        finite_or(self.min_distance, 0.1).clamp(0.0, MAX_TRAIL_LENGTH)
+    }
+
+    /// `lifetime` finite and in `0.01..=MAX_LIFETIME`.
+    #[must_use]
+    pub fn lifetime_clamped(&self) -> f32 {
+        finite_or(self.lifetime, 0.5).clamp(0.01, MAX_LIFETIME)
+    }
+
+    /// `width` finite and in `0..=MAX_TRAIL_LENGTH`.
+    #[must_use]
+    pub fn width_clamped(&self) -> f32 {
+        finite_or(self.width, 0.1).clamp(0.0, MAX_TRAIL_LENGTH)
+    }
+
+    /// `tile_length` finite and in `0.01..=MAX_TRAIL_LENGTH`.
+    #[must_use]
+    pub fn tile_length_clamped(&self) -> f32 {
+        finite_or(self.tile_length, 1.0).clamp(0.01, MAX_TRAIL_LENGTH)
+    }
+
+    /// Whether the emitter's particles themselves are drawn (always without trails).
+    #[must_use]
+    pub fn draws_particles(&self) -> bool {
+        !self.enabled || self.show_particles
+    }
+}
+
+/// Which way a mesh particle faces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MeshParticleAlign {
+    /// A random axis per particle; the particle's rotation and spin turn the mesh about it
+    /// (tumbling debris, leaves, rocks).
+    #[default]
+    Random,
+    /// The mesh's forward (-Z) points along the velocity; rotation and spin roll it about
+    /// that axis (arrows, shards, sparks with a direction).
+    Velocity,
+}
+
+impl MeshParticleAlign {
+    /// Every alignment, in menu order.
+    pub const ALL: [Self; 2] = [Self::Random, Self::Velocity];
+
+    /// Display name.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Random => "Random tumble",
+            Self::Velocity => "Along velocity",
+        }
+    }
+}
+
+/// Draws each particle as a mesh instead of a billboard: lit and shadowed like any mesh
+/// renderer, scaled by the particle's size (a size of 1 draws the mesh at its own size),
+/// with the particle's colour tinting the material's base colour.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ParticleMesh {
+    /// The mesh (a primitive or one node of a glTF model).
+    pub mesh: MeshSource,
+    /// Optional `.material.ron` asset (the model's own materials, or a white material for
+    /// primitives, without one).
+    pub material: Option<String>,
+    /// How the mesh is oriented.
+    pub align: MeshParticleAlign,
+    /// Whether the particles cast shadows.
+    pub cast_shadows: bool,
+}
+
+impl Default for ParticleMesh {
+    fn default() -> Self {
+        Self {
+            mesh: MeshSource::default(),
+            material: None,
+            align: MeshParticleAlign::Random,
+            cast_shadows: true,
+        }
     }
 }
 
@@ -458,6 +749,10 @@ pub struct ParticleEmitter {
     /// How much scene lighting (sky, sun with shadows, other lights) shades the particles:
     /// 0 unlit (emissive), 1 fully lit (smoke, dust).
     pub lit: f32,
+    /// Draw each particle as a mesh instead of a billboard (`None`: billboards).
+    pub mesh: Option<ParticleMesh>,
+    /// Trails or a ribbon behind the particles (off by default).
+    pub trails: ParticleTrails,
 }
 
 impl Default for ParticleEmitter {
@@ -497,6 +792,8 @@ impl Default for ParticleEmitter {
             unscaled_time: false,
             soft_distance: 0.0,
             lit: 0.0,
+            mesh: None,
+            trails: ParticleTrails::default(),
         }
     }
 }
@@ -620,6 +917,68 @@ mod tests {
     }
 
     #[test]
+    fn smooth_curves_ease_and_never_overshoot() {
+        let grow = ParticleCurve::from_keys(&[(0.0, 0.0), (1.0, 1.0)])
+            .with_interpolation(CurveInterpolation::Smooth);
+        assert_eq!(grow.evaluate(0.0), 0.0);
+        assert_eq!(grow.evaluate(1.0), 1.0);
+        assert!((grow.evaluate(0.5) - 0.5).abs() < 1e-6, "symmetric");
+        assert!(grow.evaluate(0.1) < 0.1, "eases in (flat start)");
+        assert!(grow.evaluate(0.9) > 0.9, "eases out");
+        // A sharp peak and steps: monotone between keys, never outside the key values.
+        let spiky = ParticleCurve::from_keys(&[
+            (0.0, 0.0),
+            (0.1, 5.0),
+            (0.2, 5.0),
+            (0.25, 0.0),
+            (0.6, 0.1),
+            (1.0, 3.0),
+        ])
+        .with_interpolation(CurveInterpolation::Smooth);
+        let mut last = spiky.evaluate(0.6);
+        for i in 0..=400 {
+            let t = i as f32 / 400.0;
+            let v = spiky.evaluate(t);
+            assert!((0.0..=5.0).contains(&v), "t={t} v={v}");
+            if t >= 0.6 {
+                assert!(v >= last - 1e-6, "rising run never dips at {t}");
+                last = v;
+            }
+            if (0.1..=0.2).contains(&t) {
+                assert!((v - 5.0).abs() < 1e-5, "flat segment stays flat at {t}");
+            }
+        }
+        // Keys pass through exactly.
+        assert!(spiky.evaluate(0.25).abs() < 1e-6);
+        assert!((spiky.evaluate(0.6) - 0.1).abs() < 1e-6);
+        // Garbage keys and duplicate times stay finite.
+        let bad = ParticleCurve::from_keys(&[
+            (f32::NAN, 9.0),
+            (0.5, 1.0),
+            (0.5, 2.0),
+            (0.7, 1e30),
+            (0.8, -1e30),
+        ])
+        .with_interpolation(CurveInterpolation::Smooth);
+        for i in 0..=20 {
+            assert!(bad.evaluate(i as f32 / 20.0).is_finite());
+        }
+        assert_eq!(
+            ParticleCurve::default()
+                .with_interpolation(CurveInterpolation::Smooth)
+                .evaluate(0.4),
+            1.0
+        );
+    }
+
+    #[test]
+    fn curves_without_interpolation_load_as_linear() {
+        let c: ParticleCurve = ron::from_str("(keys: [(t: 0.0, value: 1.0)])").unwrap();
+        assert_eq!(c.interpolation, CurveInterpolation::Linear);
+        assert_eq!(c.evaluate(0.5), 1.0);
+    }
+
+    #[test]
     fn gradients_interpolate_colors() {
         let g = ParticleGradient::from_keys(&[(0.0, Vec4::ZERO), (1.0, Vec4::ONE)]);
         assert!(g.evaluate(0.25).abs_diff_eq(Vec4::splat(0.25), 1e-6));
@@ -632,6 +991,51 @@ mod tests {
         );
         assert_eq!(e.color_over_lifetime.evaluate(1.0).w, 0.0, "and out");
         assert_eq!(e.color_over_lifetime.evaluate(0.15).w, 1.0);
+    }
+
+    #[test]
+    fn trail_settings_are_clamped_and_off_by_default() {
+        let e = ParticleEmitter::default();
+        assert!(!e.trails.enabled);
+        assert!(e.mesh.is_none());
+        assert!(e.trails.draws_particles());
+        let silly = ParticleTrails {
+            enabled: true,
+            show_particles: false,
+            max_points: 100_000,
+            min_distance: f32::NAN,
+            lifetime: -4.0,
+            width: f32::INFINITY,
+            tile_length: 0.0,
+            ..ParticleTrails::default()
+        };
+        assert_eq!(silly.max_points_clamped(), MAX_TRAIL_POINTS);
+        assert_eq!(silly.min_distance_clamped(), 0.1);
+        assert_eq!(silly.lifetime_clamped(), 0.01);
+        assert_eq!(silly.width_clamped(), 0.1);
+        assert_eq!(silly.tile_length_clamped(), 0.01);
+        assert!(!silly.draws_particles());
+        assert_eq!(
+            ParticleTrails {
+                max_points: 0,
+                ..silly
+            }
+            .max_points_clamped(),
+            2
+        );
+    }
+
+    #[test]
+    fn old_emitters_load_without_trails_or_meshes() {
+        let e: ParticleEmitter = ron::from_str("(rate: 5.0)").unwrap();
+        assert_eq!(e.rate, 5.0);
+        assert_eq!(e.trails, ParticleTrails::default());
+        assert!(e.mesh.is_none());
+        let m: ParticleEmitter =
+            ron::from_str("(mesh: Some((mesh: Primitive(Sphere), align: Velocity)))").unwrap();
+        let mesh = m.mesh.unwrap();
+        assert_eq!(mesh.align, MeshParticleAlign::Velocity);
+        assert!(mesh.cast_shadows);
     }
 
     #[test]

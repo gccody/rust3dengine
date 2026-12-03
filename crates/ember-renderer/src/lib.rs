@@ -43,6 +43,7 @@ pub mod settings;
 pub mod shadow;
 mod targets;
 pub mod texture_options;
+pub mod trails;
 mod uniforms;
 
 pub use context::{GpuContext, SurfaceFrame, WindowSurface};
@@ -74,3 +75,4 @@ pub use settings::{
     AutoExposureSettings, BloomSettings, ColorGradingSettings, DepthOfFieldSettings, DofQuality,
     FogMode, FogSettings, RenderSettings, ShadowSettings, SsaoSettings, Tonemapper,
 };
+pub use trails::{TrailBatch, TrailPoint, TrailStrip};

@@ -20,6 +20,7 @@ pub mod external_editor;
 pub mod field_hints;
 pub mod find;
 pub mod focus;
+pub mod gradient_editor;
 #[cfg(test)]
 mod harness;
 pub mod hierarchy;
@@ -29,6 +30,7 @@ pub mod import_dialog;
 mod input_tests;
 pub mod inspector;
 pub mod inspector_decal;
+pub mod inspector_particles;
 pub mod inspector_render;
 pub mod inspector_vfx;
 pub mod keymap;
@@ -40,6 +42,8 @@ pub mod light_units;
 pub mod material_ui;
 pub mod nav_tools;
 pub mod palette;
+#[cfg(test)]
+mod particle_input_tests;
 pub mod place_palette;
 pub mod prefab_ui;
 pub mod previews;

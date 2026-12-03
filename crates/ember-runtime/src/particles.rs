@@ -28,6 +28,11 @@
 //! removed in place. Once warmed up, an update does not allocate
 //! (`tests/particles_alloc.rs` enforces it).
 //!
+//! **Trails and meshes.** Trail history is recorded here after particles move (see
+//! [`crate::particle_trails`]); emitters drawn as meshes or with hidden particles are
+//! skipped by the billboard extraction ([`extract`]) and drawn by
+//! [`crate::particle_meshes`] instead.
+//!
 //! **Bounded work.** Settings and time steps come from users and scripts, so one update must
 //! stay cheap whatever they are: births older than the longest lifetime are skipped
 //! analytically, burst repetitions before the step are not walked, and at most
@@ -40,6 +45,8 @@ use ember_core::particles::{
 use ember_core::physics::render_transform;
 use ember_core::{EntityId, GlobalTransform, World, world::Uid};
 use ember_renderer::{ParticleBatch, ParticleBlendMode, ParticleInstance, TextureHandle};
+
+use crate::particle_trails::{self, NO_TRAIL, TrailPool};
 
 /// Largest number of whole emitter cycles one update walks through for bursts.
 const MAX_CYCLES_PER_UPDATE: u64 = 64;
@@ -68,6 +75,12 @@ pub struct Particle {
     pub color: Vec4,
     /// First flipbook frame.
     pub start_frame: u32,
+    /// Rotation axis of a mesh particle ([`ember_core::MeshParticleAlign::Random`]); +Y
+    /// for billboards.
+    pub axis: Vec3,
+    /// Slot of the particle's trail in its emitter's trail pool
+    /// ([`crate::particle_trails::NO_TRAIL`] without one).
+    pub trail: u32,
 }
 
 impl Particle {
@@ -190,6 +203,8 @@ pub struct ParticleState {
     /// edit-mode preview restarts finished effects but leaves stopped ones alone.
     stopped: bool,
     origin: StateOrigin,
+    /// Recorded trail points (see [`crate::particle_trails`]).
+    trails: TrailPool,
 }
 
 impl ParticleState {
@@ -209,7 +224,14 @@ impl ParticleState {
             accumulator: 0.0,
             stopped: false,
             origin: StateOrigin::of(emitter),
+            trails: TrailPool::default(),
         }
+    }
+
+    /// The recorded trails of the particles.
+    #[must_use]
+    pub fn trail_pool(&self) -> &TrailPool {
+        &self.trails
     }
 
     /// The live particles.
@@ -267,9 +289,11 @@ impl ParticleState {
         self.accumulator = 0.0;
     }
 
-    /// Removes every live particle (emission continues if playing).
+    /// Removes every live particle and its trail (emission continues if playing).
     pub fn clear(&mut self) {
         self.particles.clear();
+        let stride = self.trails.stride();
+        self.trails.reset(stride);
     }
 
     /// Emits `count` particles at once (capped by the free slots and [`MAX_BURST_COUNT`]);
@@ -331,19 +355,35 @@ impl ParticleState {
         if !(dt.is_finite() && dt > 0.0) {
             return;
         }
+        self.advance(emitter, pose, dt);
+        // Trails record where the particles ended the step (new ones included).
+        particle_trails::update(
+            &mut self.trails,
+            &mut self.particles,
+            &emitter.trails,
+            emitter.max_particles_clamped(),
+        );
+    }
+
+    /// Moves, ages and emits particles for one step (see [`Self::step`]).
+    fn advance(&mut self, emitter: &ParticleEmitter, pose: &EmitterPose, dt: f32) {
         let gravity = self.gravity(emitter, pose);
         // Age and move the live particles first: particles born this step are integrated
         // for their own part of the step when they spawn.
         let damping = (-emitter.drag_clamped() * dt).exp();
+        let trails = &mut self.trails;
         self.particles.retain_mut(|p| {
             p.age += dt;
-            if p.age >= p.lifetime {
-                return false;
+            let alive = p.age < p.lifetime && {
+                p.velocity = (p.velocity + gravity * dt) * damping;
+                p.position += p.velocity * dt;
+                p.rotation = (p.rotation + p.spin * dt) % std::f32::consts::TAU;
+                p.position.is_finite() && p.velocity.is_finite()
+            };
+            if !alive && p.trail != NO_TRAIL {
+                trails.release(p.trail);
             }
-            p.velocity = (p.velocity + gravity * dt) * damping;
-            p.position += p.velocity * dt;
-            p.rotation = (p.rotation + p.spin * dt) % std::f32::consts::TAU;
-            p.position.is_finite() && p.velocity.is_finite()
+            alive
         });
         if !self.playing {
             return;
@@ -508,6 +548,12 @@ impl ParticleState {
         } else {
             0
         };
+        // Only mesh particles draw an axis, so billboard effects keep their random stream.
+        let axis = if e.mesh.is_some() {
+            rng.unit_vector()
+        } else {
+            Vec3::Y
+        };
         let mut p = Particle {
             position,
             velocity,
@@ -518,6 +564,8 @@ impl ParticleState {
             spin,
             color: if color.is_finite() { color } else { Vec4::ONE },
             start_frame,
+            axis,
+            trail: NO_TRAIL,
         };
         if pre_age > 0.0 {
             if pre_age >= lifetime {
@@ -783,7 +831,10 @@ pub fn extract(
             .ecs()
             .query::<(&Uid, &ParticleEmitter, &ParticleState)>()
             .iter()
-            .filter(|(_, _, s)| !s.particles.is_empty())
+            .filter(|(_, e, s)| {
+                // Mesh particles and trails-only emitters draw no billboards.
+                !s.particles.is_empty() && e.mesh.is_none() && e.trails.draws_particles()
+            })
             .map(|(u, _, _)| u.0),
     );
     out.ids.sort_unstable();

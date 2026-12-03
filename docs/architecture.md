@@ -31,7 +31,7 @@ dependencies. Lower layers never know about higher ones.
 | `spark` (`spark-lang`) | glam | Spark compiler + VM. Engine-agnostic: the host registers bindings. |
 | `ember-physics` | ember-core, rapier3d | Syncs ECS bodies/colliders/joints with rapier, events, layered queries, character controller, mesh colliders, render interpolation. |
 | `ember-audio` | kira | Clip cache (decoded or streamed), mixer buses and effects, voices with priorities and stealing, 3D attenuation/cones/doppler; silent fallback without a device. See `audio.md`. |
-| `ember-renderer` | wgpu, gltf, image | PBR/IBL renderer: directional, point and spot lights with cascaded and atlas shadows, fog, SSAO, MSAA/FXAA, bloom, eye adaptation, tonemapping and color grading with LUTs, depth of field, box-projected reflection probes, toon/rim/outline materials, debug views, GPU skinning and morph targets, instanced soft and lit particle billboards; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
+| `ember-renderer` | wgpu, gltf, image | PBR/IBL renderer: directional, point and spot lights with cascaded and atlas shadows, fog, SSAO, MSAA/FXAA, bloom, eye adaptation, tonemapping and color grading with LUTs, depth of field, box-projected reflection probes, toon/rim/outline materials, debug views, GPU skinning and morph targets, instanced soft and lit particle billboards and trail strips; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
 | `ember-animation` | glam | Engine-agnostic animation: validated clips and sampling, layered players with crossfades, override/additive pose blending, animation events, root motion, joint palettes, easing curves. Knows nothing about entities, files or GPUs. |
 | `ember-navigation` | glam | Engine-agnostic navigation: tiled Recast-style navmesh baking, A* with funnel smoothing, partial paths, raycasts, area costs, off-mesh links, carving obstacles, ORCA crowds, validated binary format. Knows nothing about entities, files or physics. See `navigation.md`. |
 | `ember-runtime` | all of the above, winit, gilrs | `Simulation` (the game loop), Spark bindings, retained game UI (layout, drawing, interaction), particle simulation, `SceneRenderer` (with LOD selection), gamepads, `ember-player` (logs, crash reports, surface recovery), export. |
@@ -273,6 +273,13 @@ whatever the settings or the step (births older than the longest lifetime are
 skipped, at most `max_particles` spawns are attempted per step). The editor
 owns a second, preview `ParticleSystem` that plays every emitter in the
 edited world.
+
+Trails and mesh particles reuse the same state. Trail history is a ring pool
+inside `ParticleState` (`particle_trails.rs`), recorded after the particles
+move and handed to the renderer as plain point strips; mesh particles
+(`particle_meshes.rs`) become ordinary mesh draws in `SceneRenderer`, so
+they get lighting, shadows and batching without a particle-specific mesh
+path in the renderer.
 
 Level of detail is selected in `SceneRenderer::extract` from the view's
 camera (`ember-runtime/src/lod.rs` measures screen size; `ember_core::Lod::select`

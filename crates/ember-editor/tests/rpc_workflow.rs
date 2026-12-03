@@ -1825,6 +1825,47 @@ fn agent_previews_particles_and_levels_of_detail() {
         assert_eq!(off["preview"], false);
         assert_eq!(off["total_particles"], 0);
 
+        // Trails, mesh particles and smooth curves are plain component data (r6).
+        let sparks = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Sparks", "components": {
+                "transform": {},
+                "particle_emitter": {
+                    "rate": 20.0, "seed": 5,
+                    "size_over_lifetime": {"keys": [{"t": 0.0, "value": 0.0}, {"t": 1.0, "value": 1.0}], "interpolation": "Smooth"},
+                    "trails": {"enabled": true, "mode": "Ribbon", "width": 0.05},
+                    "mesh": {"mesh": {"Primitive": "Sphere"}, "align": "Velocity"},
+                },
+            }}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let e = call(
+            &mut c,
+            "component.get",
+            json!({"id": sparks, "component": "particle_emitter"}),
+        );
+        assert_eq!(e["trails"]["mode"], "Ribbon");
+        assert_eq!(
+            e["trails"]["max_points"], 16,
+            "unset fields take their defaults"
+        );
+        assert_eq!(e["mesh"]["align"], "Velocity");
+        assert_eq!(e["mesh"]["cast_shadows"], true);
+        assert_eq!(e["size_over_lifetime"]["interpolation"], "Smooth");
+        assert!(e["color_over_lifetime"]["keys"].is_array());
+        let fire_e = call(
+            &mut c,
+            "component.get",
+            json!({"id": fire, "component": "particle_emitter"}),
+        );
+        assert_eq!(fire_e["trails"]["enabled"], false, "off by default");
+        assert!(fire_e["mesh"].is_null());
+        let info = call(&mut c, "particles.preview", json!({"step": 0.5}));
+        assert!(info["total_particles"].as_u64().unwrap() > 0);
+        call(&mut c, "entity.delete", json!({"id": sparks}));
+
         // Level of detail: a sphere that turns into a cube when small, culled far away.
         let rock = call(
             &mut c,

@@ -123,8 +123,10 @@ Remaining after the r4-gameplay fixes:
   frame; captures use the main camera's culling and LOD). Lit particles take
   no local-light shadows. Outlines need closed, opaque meshes. Depth of field
   assumes metres.
-* Particles: CPU simulation only (no collisions, trails, sub-emitters). LOD:
-  instant switches with hysteresis, no cross-fade.
+* Particles: CPU simulation only; no collisions or sub-emitters. Trails are
+  CPU-expanded strips (at most 2¹⁹ points per frame); mesh particles are one
+  draw per particle (batched by the renderer, not GPU-instanced from the
+  simulation). LOD: instant switches with hysteresis, no cross-fade.
 * GPU: creating/destroying several Vulkan devices at once in one process
   can deadlock inside the NVIDIA driver (threads parked in
   `rt_mutex_schedule`). This was the intermittent `rpc_workflow` hang

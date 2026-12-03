@@ -15,6 +15,7 @@ pub use decals::MAX_DECALS;
 mod particles;
 mod passes;
 mod probes;
+mod trails;
 mod wire;
 
 use std::collections::HashMap;

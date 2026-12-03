@@ -94,8 +94,9 @@ pub use navigation::{
     NavAgent, NavArea, NavGeometrySource, NavLink, NavMeshSurface, NavObstacle, NavObstacleShape,
 };
 pub use particles::{
-    EmitterShape, Flipbook, FloatRange, ParticleBlend, ParticleBurst, ParticleCurve,
-    ParticleEmitter, ParticleGradient, SimulationSpace,
+    CurveInterpolation, EmitterShape, Flipbook, FloatRange, MeshParticleAlign, ParticleBlend,
+    ParticleBurst, ParticleCurve, ParticleEmitter, ParticleGradient, ParticleMesh, ParticleTrails,
+    SimulationSpace, TrailMode, TrailTextureMode,
 };
 pub use persistent::Persistent;
 pub use physics::{

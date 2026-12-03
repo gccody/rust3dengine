@@ -1,7 +1,8 @@
 //! Level of detail and particles from scene data to pixels: glTF `_LOD<n>` meshes become one
 //! entity with a `Lod`, the scene renderer picks the level per frame (with hysteresis and a
 //! cull distance), particle emitters simulate through the game loop (honouring time scale and
-//! inactive entities) and draw as billboards. GPU tests skip without an adapter.
+//! inactive entities) and draw as billboards, meshes or trails. GPU tests skip without an
+//! adapter.
 
 use std::sync::{Arc, OnceLock};
 
@@ -13,7 +14,8 @@ use ember_runtime::core::project::SimulationSettings;
 use ember_runtime::core::scene::{SceneFile, SceneSettings};
 use ember_runtime::core::{
     DirectionalLight, EmitterShape, EntityId, FloatRange, Inactive, Lod, LodChoice, MeshRenderer,
-    MeshSource, Name, ParticleEmitter, ParticleGradient, Transform, World,
+    MeshSource, Name, ParticleEmitter, ParticleGradient, ParticleMesh, ParticleTrails, Transform,
+    World,
 };
 use ember_runtime::render::{SceneRenderer, instantiate_model, load_model_nodes};
 use ember_runtime::renderer::{CameraDesc, GpuContext, samples, wgpu};
@@ -359,6 +361,101 @@ fn particles_render_as_billboards() {
     let (dark, drawn) = shoot(&world);
     assert_eq!(drawn, 0);
     assert_eq!(dark, [0, 0, 0]);
+}
+
+/// Mesh particles draw as lit meshes (no billboards); trails draw strips (and, with
+/// `show_particles` off, no billboards either). Both honour activation.
+#[test]
+fn mesh_particles_and_trails_render() {
+    let Some(ctx) = gpu() else { return };
+    let assets = assets();
+    let mut world = World::new();
+    let sun = world.spawn_named("Sun");
+    world.insert(sun, DirectionalLight::default()).unwrap();
+    let debris = world.spawn_named("Debris");
+    world.insert(debris, Transform::default()).unwrap();
+    world
+        .insert(
+            debris,
+            ParticleEmitter {
+                size: FloatRange { min: 0.4, max: 0.4 },
+                mesh: Some(ParticleMesh::default()),
+                ..emitter()
+            },
+        )
+        .unwrap();
+    let sparks = world.spawn_named("Sparks");
+    world.insert(sparks, Transform::default()).unwrap();
+    world
+        .insert(
+            sparks,
+            ParticleEmitter {
+                speed: FloatRange { min: 1.0, max: 1.0 },
+                shape: EmitterShape::Cone {
+                    angle: 20.0,
+                    radius: 0.0,
+                },
+                trails: ParticleTrails {
+                    enabled: true,
+                    min_distance: 0.02,
+                    width: 0.1,
+                    show_particles: false,
+                    ..ParticleTrails::default()
+                },
+                ..emitter()
+            },
+        )
+        .unwrap();
+    world.insert(sparks, Inactive {}).unwrap();
+    world.update_global_transforms();
+    let mut system = particles::ParticleSystem::new();
+    let mut step = |world: &mut World| {
+        for _ in 0..30 {
+            system.update(world, 1.0 / 60.0, 1.0 / 60.0);
+        }
+    };
+    step(&mut world);
+
+    let settings = dark_settings();
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, 0.8, 0.1, 100.0);
+    let (w, h) = (64u32, 64u32);
+    let mut shoot = |world: &World| {
+        let px = renderer
+            .render_to_rgba(
+                &ctx,
+                world,
+                &settings,
+                assets.as_ref(),
+                camera,
+                &[],
+                &[],
+                w,
+                h,
+            )
+            .unwrap();
+        let lit = px.chunks(4).filter(|p| p[0] > 20).count();
+        (
+            lit,
+            renderer.drawn_particle_count(),
+            renderer.drawn_trail_vertex_count(),
+        )
+    };
+    let (lit, billboards, trails) = shoot(&world);
+    assert!(lit > 20, "the cubes show: {lit} lit pixels");
+    assert_eq!((billboards, trails), (0, 0), "meshes are not billboards");
+
+    world.insert(debris, Inactive {}).unwrap();
+    world.remove::<Inactive>(sparks);
+    step(&mut world);
+    let (lit, billboards, trails) = shoot(&world);
+    assert!(lit > 10, "the trails show: {lit} lit pixels");
+    assert_eq!(billboards, 0, "trails only");
+    assert!(trails > 100, "{trails} trail vertices");
+
+    world.insert(sparks, Inactive {}).unwrap();
+    let (lit, billboards, trails) = shoot(&world);
+    assert_eq!((lit, billboards, trails), (0, 0, 0));
 }
 
 fn sim_with_emitter(emitter: ParticleEmitter) -> (Simulation, EntityId) {

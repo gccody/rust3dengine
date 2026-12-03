@@ -45,6 +45,8 @@ pub mod logfile;
 pub mod material_shaders;
 pub mod messages;
 pub mod navigation;
+pub mod particle_meshes;
+pub mod particle_trails;
 pub mod particles;
 pub mod pause_menu;
 pub mod physics_meshes;

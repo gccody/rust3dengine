@@ -712,6 +712,12 @@ pub struct FrameDesc<'a> {
     pub particle_batches: &'a [crate::particles::ParticleBatch],
     /// The particles the batches refer to.
     pub particles: &'a [crate::particles::ParticleInstance],
+    /// Particle trails and ribbons drawn as camera-facing strips (see [`crate::trails`]).
+    pub trail_batches: &'a [crate::trails::TrailBatch],
+    /// The strips the trail batches refer to.
+    pub trail_strips: &'a [crate::trails::TrailStrip],
+    /// The points the strips refer to.
+    pub trail_points: &'a [crate::trails::TrailPoint],
     /// Reflection probe volumes (the most relevant [`crate::effects::MAX_FRAME_PROBES`]
     /// are shaded; outside every volume the sky lights the scene).
     pub reflection_probes: &'a [ReflectionProbeDesc],
@@ -785,6 +791,9 @@ impl<'a> FrameDesc<'a> {
             delta_time: 0.0,
             particle_batches: &[],
             particles: &[],
+            trail_batches: &[],
+            trail_strips: &[],
+            trail_points: &[],
             reflection_probes: &[],
             time: 0.0,
             decals: &[],
