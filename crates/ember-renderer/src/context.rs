@@ -128,6 +128,9 @@ impl GpuContext {
             info.backend,
             info.device_type
         );
+        if let Some(warning) = software_adapter_warning(&info) {
+            log::warn!("{warning}");
+        }
         Ok(Self {
             instance,
             adapter,
@@ -135,6 +138,25 @@ impl GpuContext {
             queue,
         })
     }
+}
+
+/// Explains a software rasterizer (llvmpipe/lavapipe, WARP, SwiftShader), or `None` for real
+/// hardware.
+///
+/// wgpu silently falls back to a CPU adapter when the GPU driver cannot be loaded, most often
+/// because a driver update replaced the user-space libraries while the old kernel module is
+/// still running. Every frame then costs one to two orders of magnitude more, and without
+/// this warning the game just looks slow for no visible reason.
+fn software_adapter_warning(info: &wgpu::AdapterInfo) -> Option<String> {
+    if info.device_type != wgpu::DeviceType::Cpu {
+        return None;
+    }
+    Some(format!(
+        "rendering on the CPU with the software rasterizer '{}' ({}): no GPU driver could be \
+         loaded, so frames will be very slow. If a GPU is installed, its driver is missing or \
+         broken; after a driver update, reboot so the kernel module matches the libraries",
+        info.name, info.driver
+    ))
 }
 
 /// A configured window surface (swapchain).
@@ -312,6 +334,44 @@ impl WindowSurface {
         ctx.queue.present(frame.texture);
         if suboptimal {
             self.surface.configure(&ctx.device, &self.config);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn adapter(name: &str, device_type: wgpu::DeviceType) -> wgpu::AdapterInfo {
+        wgpu::AdapterInfo {
+            name: name.into(),
+            vendor: 0,
+            device: 0,
+            device_type,
+            device_pci_bus_id: String::new(),
+            driver: "test driver".into(),
+            driver_info: String::new(),
+            backend: wgpu::Backend::Vulkan,
+            subgroup_min_size: 8,
+            subgroup_max_size: 8,
+            transient_saves_memory: None,
+            limit_bucket: None,
+        }
+    }
+
+    #[test]
+    fn a_software_rasterizer_is_reported_and_real_gpus_are_not() {
+        let warning = software_adapter_warning(&adapter("llvmpipe", wgpu::DeviceType::Cpu))
+            .expect("CPU adapters warn");
+        assert!(warning.contains("llvmpipe"), "{warning}");
+        assert!(warning.contains("reboot"), "{warning}");
+        for kind in [
+            wgpu::DeviceType::DiscreteGpu,
+            wgpu::DeviceType::IntegratedGpu,
+            wgpu::DeviceType::VirtualGpu,
+            wgpu::DeviceType::Other,
+        ] {
+            assert_eq!(software_adapter_warning(&adapter("gpu", kind)), None);
         }
     }
 }
