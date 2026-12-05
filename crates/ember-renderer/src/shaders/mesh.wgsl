@@ -459,15 +459,18 @@ fn ambient_light(world_pos: vec3<f32>, n: vec3<f32>, r: vec3<f32>, perceptual_ro
     return Ambient(radiance, irradiance);
 }
 
+// Poisson disc for shadow filtering. The first four taps are the outermost, one per
+// quadrant, and the fifth is next to the centre: when these five agree the kernel is
+// treated as uniformly lit or shadowed (`shadow_early_out`).
 var<private> POISSON: array<vec2<f32>, 16> = array<vec2<f32>, 16>(
     vec2<f32>(-0.94201624, -0.39906216), vec2<f32>(0.94558609, -0.76890725),
-    vec2<f32>(-0.09418410, -0.92938870), vec2<f32>(0.34495938, 0.29387760),
-    vec2<f32>(-0.91588581, 0.45771432), vec2<f32>(-0.81544232, -0.87912464),
-    vec2<f32>(-0.38277543, 0.27676845), vec2<f32>(0.97484398, 0.75648379),
+    vec2<f32>(0.97484398, 0.75648379), vec2<f32>(-0.81409955, 0.91437590),
+    vec2<f32>(0.14383161, -0.14100790), vec2<f32>(-0.09418410, -0.92938870),
+    vec2<f32>(0.34495938, 0.29387760), vec2<f32>(-0.91588581, 0.45771432),
+    vec2<f32>(-0.81544232, -0.87912464), vec2<f32>(-0.38277543, 0.27676845),
     vec2<f32>(0.44323325, -0.97511554), vec2<f32>(0.53742981, -0.47373420),
     vec2<f32>(-0.26496911, -0.41893023), vec2<f32>(0.79197514, 0.19090188),
-    vec2<f32>(-0.24188840, 0.99706507), vec2<f32>(-0.81409955, 0.91437590),
-    vec2<f32>(0.19984126, 0.78641367), vec2<f32>(0.14383161, -0.14100790),
+    vec2<f32>(-0.24188840, 0.99706507), vec2<f32>(0.19984126, 0.78641367),
 );
 
 fn d_ggx(n_dot_h: f32, a: f32) -> f32 {
@@ -535,9 +538,14 @@ fn shadow_cascade_taps(world_pos: vec3<f32>, geo_normal: vec3<f32>, n_dot_l: f32
     let radius = lights.shadow_params.y * lights.shadow_params.w;
     let n = min(taps, 16u);
     var sum = 0.0;
-    for (var i = 0u; i < n; i++) {
-        let o = POISSON[i] * radius;
-        sum += textureSampleCompareLevel(t_shadow, s_shadow, uv + o, i32(cascade), depth);
+    for (var i = 0u; i < min(n, 5u); i++) {
+        sum += textureSampleCompareLevel(t_shadow, s_shadow, uv + POISSON[i] * radius, i32(cascade), depth);
+    }
+    if shadow_early_out(sum, n) {
+        return sum * 0.2;
+    }
+    for (var i = 5u; i < n; i++) {
+        sum += textureSampleCompareLevel(t_shadow, s_shadow, uv + POISSON[i] * radius, i32(cascade), depth);
     }
     return sum / f32(n);
 }
@@ -567,6 +575,17 @@ fn sun_shadow(world_pos: vec3<f32>, geo_normal: vec3<f32>, n_dot_l: f32, view_de
     }
     let fade = clamp((view_depth - lights.shadow_fade.x) / max(lights.shadow_fade.y - lights.shadow_fade.x, 1e-3), 0.0, 1.0);
     return mix(s, 1.0, fade);
+}
+
+// Early out of a 16-tap shadow filter after its first five taps (`sum` of their bilinear
+// comparisons: four outer ones and one at the centre). When all five agree the fragment is
+// away from shadow edges and the other eleven taps (inside the same disc) agree too; only
+// penumbra fragments pay for the whole kernel, lit floors and shadowed walls take five
+// taps. The centre tap keeps the shadow of a caster narrower than the kernel (a pole, a
+// rope) that all four outer taps straddle; what is lost is the faint outer blur of such
+// thin shadows.
+fn shadow_early_out(sum: f32, taps: u32) -> bool {
+    return taps > 5u && (sum < 1e-4 || sum > 5.0 - 1e-4);
 }
 
 // Shadow of a point or spot light from its atlas tile(s). Point lights pick the cube face by
@@ -623,9 +642,14 @@ fn local_shadow_taps(light: LocalLight, world_pos: vec3<f32>, geo_n: vec3<f32>, 
     let radius = lights.local_shadow.x * lights.local_shadow.y;
     let n = min(taps, 16u);
     var sum = 0.0;
-    for (var i = 0u; i < n; i++) {
-        let suv = clamp(uv + POISSON[i] * radius, lo, hi);
-        sum += textureSampleCompareLevel(t_local_shadow, s_shadow, suv, ndc.z);
+    for (var i = 0u; i < min(n, 5u); i++) {
+        sum += textureSampleCompareLevel(t_local_shadow, s_shadow, clamp(uv + POISSON[i] * radius, lo, hi), ndc.z);
+    }
+    if shadow_early_out(sum, n) {
+        return sum * 0.2;
+    }
+    for (var i = 5u; i < n; i++) {
+        sum += textureSampleCompareLevel(t_local_shadow, s_shadow, clamp(uv + POISSON[i] * radius, lo, hi), ndc.z);
     }
     return sum / f32(n);
 }

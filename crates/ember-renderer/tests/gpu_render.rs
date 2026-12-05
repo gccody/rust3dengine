@@ -148,6 +148,87 @@ fn directional_light_casts_measurable_shadow() {
     }
 }
 
+#[test]
+fn shadow_edges_are_filtered_into_a_smooth_penumbra() {
+    // The PCF kernel stops after five of its taps when they agree; the edge of a shadow
+    // must still get the whole kernel (a gradual ramp, no speckles or steps), and a caster
+    // narrower than the kernel must still cast a shadow.
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let floor = ground(&mut renderer, &ctx, 20.0);
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(1.0));
+    let bar = renderer.create_mesh(&ctx, &MeshData::cuboid(Vec3::new(0.2, 0.05, 2.0)));
+    let mut settings = plain_settings();
+    settings.shadows.enabled = true;
+    settings.shadows.cascades = 1;
+    settings.shadows.resolution = 512;
+    settings.shadows.pcf_radius = 3.0;
+    settings.shadows.max_distance = 20.0;
+    let draws = [
+        draw(floor, gray(0.7, 0.9), Mat4::IDENTITY, true),
+        draw(
+            cube,
+            gray(0.7, 0.9),
+            Mat4::from_translation(Vec3::new(0.0, 1.5, 0.0)),
+            true,
+        ),
+        draw(
+            bar,
+            gray(0.7, 0.9),
+            Mat4::from_translation(Vec3::new(-2.0, 1.5, 0.0)),
+            true,
+        ),
+    ];
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 6.0, 6.0), Vec3::ZERO, 0.9, 0.1, 100.0);
+    let frame = FrameDesc {
+        sun: Some(DirectionalLightDesc {
+            direction: Vec3::new(0.0, -1.0, 0.0),
+            color: Vec3::ONE,
+            intensity: 4.0,
+            cast_shadows: true,
+        }),
+        draws: &draws,
+        ..FrameDesc::new(camera, &settings)
+    };
+    let (w, h) = (320, 240);
+    let img = render(&mut renderer, &ctx, &frame, w, h);
+    img.save("shadow_penumbra");
+    let floor_luma = |x: f32| {
+        let (px, py) = project(&camera, w, h, Vec3::new(x, 0.0, 0.3));
+        img.luma(px, py)
+    };
+    // Floor luminance from under the box's centre outwards across its shadow edge.
+    let samples: Vec<f32> = (0..=40).map(|i| floor_luma(i as f32 * 0.025)).collect();
+    let (dark, bright) = (samples[0], samples[40]);
+    assert!(
+        dark < bright - 40.0,
+        "shadow {dark} vs lit {bright}: {samples:?}"
+    );
+    let span = bright - dark;
+    let between = samples
+        .iter()
+        .filter(|&&l| l > dark + 0.15 * span && l < bright - 0.15 * span)
+        .count();
+    assert!(between >= 3, "a soft penumbra, got {samples:?}");
+    for pair in samples.windows(2) {
+        assert!(
+            pair[1] >= pair[0] - 3.0,
+            "the ramp only brightens outwards: {samples:?}"
+        );
+    }
+    // The bar is narrower than the kernel: its four outer taps straddle it, yet no point
+    // across its shadow may come out fully lit.
+    let across_bar: Vec<f32> = (-10..=10)
+        .map(|i| floor_luma(-2.0 + i as f32 * 0.01))
+        .collect();
+    let brightest = across_bar.iter().copied().fold(f32::MIN, f32::max);
+    assert!(
+        brightest < bright - 0.05 * span,
+        "a thin caster's shadow has no lit holes: {across_bar:?} vs lit {bright}"
+    );
+}
+
 /// Box standing on the floor viewed from the front; returns luminance at the crease.
 fn ssao_scene(enabled: bool) -> Option<(f32, f32, Image)> {
     let (ctx, mut renderer) = setup()?;
