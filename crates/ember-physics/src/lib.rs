@@ -1772,6 +1772,13 @@ impl Physics {
         } else {
             1.0
         };
+        // A body that did not move during the last step (at rest, asleep) is
+        // drawn exactly where it is: blending a pose with itself is not exact
+        // in floating point and would change the drawn pose by a few bits every
+        // frame (invalidating cached shadows, for one).
+        if s.previous == s.current {
+            return Some(s.current);
+        }
         let (p0, r0) = s.previous;
         let (p1, r1) = s.current;
         Some((p0.lerp(p1, a), r0.slerp(r1, a).normalize()))
@@ -1802,8 +1809,11 @@ impl Physics {
             };
             let simulated = world.global_transform(*id).0;
             let (ct, cr) = state.current;
-            let correction = rigid(t, r) * rigid(ct, cr).inverse();
-            let rendered = correction * simulated;
+            let rendered = if (t, r) == (ct, cr) {
+                simulated
+            } else {
+                rigid(t, r) * rigid(ct, cr).inverse() * simulated
+            };
             if rendered.is_finite() {
                 wanted.push((
                     *id,

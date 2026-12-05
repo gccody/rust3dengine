@@ -476,6 +476,11 @@ pub fn render_transform(world: &World, id: EntityId) -> GlobalTransform {
             if current != pose.simulated || pose.simulated.matrix3.determinant().abs() < 1e-12 {
                 return global;
             }
+            if pose.rendered == pose.simulated {
+                // At rest: exactly the global transform, not a round trip
+                // through an inverse that changes the last bits.
+                return global;
+            }
             return GlobalTransform(pose.rendered * pose.simulated.inverse() * global.0);
         }
         depth += 1;

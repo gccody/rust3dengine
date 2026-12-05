@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use ember_core::glam::{Quat, Vec3};
+use ember_core::glam::{EulerRot, Quat, Vec3};
 use ember_core::physics::render_transform;
 use ember_core::{
     BodyType, CharacterController, Collider, ColliderShape, InterpolatedPose, Joint, JointKind,
@@ -214,6 +214,44 @@ fn without_interpolation_frames_judder() {
     }
     let still = drawn.windows(2).filter(|w| w[0] == w[1]).count();
     assert!(still > 10, "{still} frames without motion");
+}
+
+#[test]
+fn bodies_at_rest_are_drawn_exactly_where_they_are() {
+    // A body that stopped moving must be drawn at the very same pose every
+    // frame, whatever the interpolation fraction: renderers cache work by the
+    // drawn transform (reused shadow tiles).
+    let mut w = World::new();
+    let mut p = Physics::default();
+    floor(&mut w);
+    // Turned about two axes so its rotation is not trivial when it settles.
+    let b = body_box(
+        &mut w,
+        BodyType::Dynamic,
+        Vec3::new(0.0, 1.0, 0.0),
+        Quat::from_euler(EulerRot::YXZ, 0.7, 0.3, 0.0),
+        Vec3::splat(0.25),
+    );
+    let mut rested = false;
+    for _ in 0..2000 {
+        step(&mut p, &mut w, 1);
+        if p.is_sleeping(b) == Some(true) {
+            rested = true;
+            break;
+        }
+    }
+    assert!(rested, "the ball comes to rest");
+    step(&mut p, &mut w, 1);
+    let mut drawn = Vec::new();
+    for alpha in [0.0, 0.13, 0.5, 0.77, 0.999] {
+        p.update_interpolation(&mut w, alpha);
+        drawn.push(render_transform(&w, b));
+    }
+    assert!(
+        drawn.iter().all(|t| *t == drawn[0]),
+        "bit-identical poses: {drawn:?}"
+    );
+    assert_eq!(drawn[0], w.global_transform(b), "drawn where it is");
 }
 
 #[test]
