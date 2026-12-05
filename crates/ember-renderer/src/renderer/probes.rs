@@ -223,6 +223,7 @@ impl Renderer {
         position: Vec3,
         resolution: u32,
     ) -> Result<ProbeHandle, RenderError> {
+        self.before_queue_writes();
         let environment = self.capture_environment(ctx, frame, position, resolution)?;
         let (index, generation) = self.probe_envs.insert(environment);
         Ok(ProbeHandle { index, generation })

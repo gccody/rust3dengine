@@ -452,6 +452,45 @@ pub struct Renderer {
     /// Frames left of a one-off timing request
     /// ([`Renderer::request_gpu_timing`]).
     timing_lease: u32,
+    /// Called before the renderer writes to the queue ([`Renderer::set_queue_gate`]).
+    queue_gate: GateSlot,
+    /// A frame was planned but not recorded yet (its shadow tiles are not drawn).
+    unrecorded_plan: bool,
+    /// Counts planned frames, so [`Renderer::record`] only records the latest.
+    plan_generation: u64,
+}
+
+/// A hook the renderer calls before writing to the GPU queue; see
+/// [`Renderer::set_queue_gate`].
+pub type QueueGate = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// [`QueueGate`] storage that can be printed.
+#[derive(Default)]
+struct GateSlot(Option<QueueGate>);
+
+impl std::fmt::Debug for GateSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Some(gate)"
+        } else {
+            "None"
+        })
+    }
+}
+
+/// A frame whose CPU work and uploads are done ([`Renderer::prepare`]), waiting to be
+/// recorded into a target ([`Renderer::record`]).
+pub struct PreparedFrame {
+    plan: Box<passes::FramePlan>,
+    generation: u64,
+}
+
+impl std::fmt::Debug for PreparedFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedFrame")
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Frames [`Renderer::request_gpu_timing`] keeps timing on for (about two
@@ -651,6 +690,9 @@ impl Renderer {
             gpu_timer: None,
             gpu_timing: GpuTiming::Off,
             timing_lease: 0,
+            queue_gate: GateSlot::default(),
+            unrecorded_plan: false,
+            plan_generation: 0,
             pipelines: {
                 // Pre-create the pipelines for the primary output and readback formats.
                 pipelines.output(device, output_format);
@@ -1164,6 +1206,7 @@ impl Renderer {
         image: &RgbaF32Image,
         options: &EnvironmentOptions,
     ) -> Result<(), RenderError> {
+        self.before_queue_writes();
         self.environment = self.ibl.generate(&ctx.device, &ctx.queue, image, options)?;
         self.lighting_group = None;
         self.sky_group = None;
@@ -1199,30 +1242,115 @@ impl Renderer {
         width: u32,
         height: u32,
     ) {
-        if width == 0 || height == 0 {
+        let Some(prepared) = self.prepare_with_format(ctx, frame, format, width, height) else {
             return;
+        };
+        let encoder = self.record(ctx, prepared, target);
+        let submit = std::time::Instant::now();
+        ctx.queue.submit([encoder.finish()]);
+        self.frame_submitted(submit, submit.elapsed());
+    }
+
+    /// The first half of [`Self::render`] for callers that submit frames themselves (the
+    /// player submits on a render thread): culling, batching, shadow planning and all
+    /// buffer uploads of a `width` x `height` frame. `None` when nothing is drawn (zero or
+    /// oversized target). [`Self::record`] then records it into the target, which does not
+    /// have to be known (acquired) until then.
+    ///
+    /// The uploads are the first queue writes of the frame; the [queue
+    /// gate](Self::set_queue_gate) is called right before them.
+    pub fn prepare(
+        &mut self,
+        ctx: &GpuContext,
+        frame: &FrameDesc<'_>,
+        width: u32,
+        height: u32,
+    ) -> Option<PreparedFrame> {
+        self.prepare_with_format(ctx, frame, self.output_format, width, height)
+    }
+
+    fn prepare_with_format(
+        &mut self,
+        ctx: &GpuContext,
+        frame: &FrameDesc<'_>,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) -> Option<PreparedFrame> {
+        if width == 0 || height == 0 {
+            return None;
         }
         let max = ctx.device.limits().max_texture_dimension_2d;
         if width > max || height > max {
             log::error!(
                 "render: {width}x{height} exceeds the device maximum texture size {max}; frame skipped"
             );
-            return;
+            return None;
         }
+        let plan = self.plan_frame(ctx, frame, format, width, height);
+        self.plan_generation = self.plan_generation.wrapping_add(1);
+        Some(PreparedFrame {
+            plan: Box::new(plan),
+            generation: self.plan_generation,
+        })
+    }
+
+    /// Records a [prepared](Self::prepare) frame into `target`, a view of the prepared size
+    /// and the output format, and returns the commands for the caller to submit. Submit
+    /// them before the next frame's uploads (see [`Self::set_queue_gate`]), then call
+    /// [`Self::frame_submitted`].
+    ///
+    /// Only the most recently prepared frame can be recorded: an older one (another frame
+    /// was prepared or rendered since) records nothing.
+    pub fn record(
+        &mut self,
+        ctx: &GpuContext,
+        prepared: PreparedFrame,
+        target: &wgpu::TextureView,
+    ) -> wgpu::CommandEncoder {
         let mut encoder = ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("ember frame"),
             });
-        self.encode_frame(ctx, &mut encoder, frame, target, format, width, height);
-        let submit = std::time::Instant::now();
-        ctx.queue.submit([encoder.finish()]);
+        if prepared.generation != self.plan_generation || !self.unrecorded_plan {
+            log::warn!("render: a stale prepared frame was not recorded");
+            return encoder;
+        }
+        self.record_plan(ctx, &mut encoder, &prepared.plan, target);
+        encoder
+    }
+
+    /// Sets a hook called before the renderer writes to the GPU queue (uploads, captures,
+    /// environment and LUT changes). Queue writes take effect before any command buffer
+    /// submitted after them, so a host that submits a recorded frame later, on another
+    /// thread, installs a gate that blocks until that frame is submitted; everything the
+    /// renderer does before its first write (culling, batching, shadow planning) then
+    /// overlaps the submission. Creating new meshes and textures is not gated: nothing
+    /// recorded uses them yet.
+    pub fn set_queue_gate(&mut self, gate: Option<QueueGate>) {
+        self.queue_gate = GateSlot(gate);
+    }
+
+    /// Calls the [queue gate](Self::set_queue_gate), if any. Hosts call this before
+    /// writing to the queue for resources the renderer's frames use (a HUD drawn into
+    /// the same frame).
+    pub fn before_queue_writes(&self) {
+        if let Some(gate) = &self.queue_gate.0 {
+            gate();
+        }
+    }
+
+    /// Tells the renderer that the encoder of the last [`Self::record`] was submitted,
+    /// which started at `start` and took `duration` (reported as `renderer: submit` in
+    /// [`FrameStats::cpu`]). Starts reading back that frame's GPU timings.
+    pub fn frame_submitted(&mut self, start: std::time::Instant, duration: std::time::Duration) {
         self.after_submit();
         if !self.capturing {
             self.cpu_timings.push(CpuTiming {
                 name: "renderer: submit",
-                start: submit,
-                duration: submit.elapsed(),
+                start,
+                duration,
             });
         }
     }
@@ -1326,6 +1454,7 @@ impl Renderer {
             wgpu::TextureFormat,
         ),
     ) -> Result<Vec<u8>, RenderError> {
+        self.before_queue_writes();
         if width == 0 || height == 0 {
             return Err(RenderError::InvalidInput(format!(
                 "cannot render a {width}x{height} image"
@@ -1442,6 +1571,7 @@ impl Renderer {
     /// Sets the 3D color LUT applied by the tonemap pass (blended by
     /// [`crate::ColorGradingSettings::lut_strength`]), or removes it with `None`.
     pub fn set_color_lut(&mut self, ctx: &GpuContext, lut: Option<&ColorLut>) {
+        self.before_queue_writes();
         let info = lut.map(|l| {
             let (domain_min, domain_max) = l.domain();
             LutInfo {

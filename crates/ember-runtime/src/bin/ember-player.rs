@@ -71,6 +71,7 @@ use ember_runtime::pause_menu::{self, MenuInput, PauseMenu, Routing};
 use ember_runtime::profiling::ProfileSession;
 use ember_runtime::render::{SceneRenderer, game_camera};
 use ember_runtime::scene_manager::DEFAULT_UPLOAD_BUDGET;
+use ember_runtime::submit::{FrameSubmitter, Submitted};
 use ember_runtime::surface_recovery::{AcquireOutcome, RecoveryAction, SurfaceRecovery};
 use ember_runtime::text_input::{ImeApplier, ImeTarget, ime_request};
 use ember_runtime::window::{GpuHealth, create_window_gpu, recreate_window_surface, watch_device};
@@ -99,6 +100,27 @@ struct Gfx {
     surface: WindowSurface,
     renderer: SceneRenderer,
     health: Arc<GpuHealth>,
+    /// Submits and presents the last frame on a render thread while the next
+    /// one is simulated.
+    submitter: FrameSubmitter,
+}
+
+impl Gfx {
+    /// Waits until the frame on the render thread is submitted and presented.
+    /// Acquiring the next image and changing the surface call this first; queue
+    /// writes wait through the renderer's queue gate. See `ember_runtime::submit`.
+    fn settle(&mut self) {
+        if let Some(done) = self.submitter.settle() {
+            self.submitted(done);
+        }
+    }
+
+    fn submitted(&mut self, done: Submitted) {
+        if done.reconfigure {
+            self.surface.reconfigure(&self.ctx);
+        }
+        self.renderer.submitted(done.start, done.submit);
+    }
 }
 
 struct Player {
@@ -209,13 +231,18 @@ impl Player {
         let (ctx, surface) = create_window_gpu(event_loop, window.clone(), vsync, false)
             .context("initializing GPU")?;
         let health = watch_device(&ctx);
-        let renderer = SceneRenderer::new(&ctx, surface.format()).context("creating renderer")?;
+        let mut renderer =
+            SceneRenderer::new(&ctx, surface.format()).context("creating renderer")?;
+        let submitter = FrameSubmitter::new(ctx.queue.clone());
+        // The renderer's uploads wait for the frame on the render thread to be submitted.
+        renderer.set_queue_gate(Some(submitter.gate()));
         Ok(Gfx {
             window,
             ctx,
             surface,
             renderer,
             health,
+            submitter,
         })
     }
 
@@ -342,16 +369,6 @@ impl Player {
                 self.recheck_escape();
             }
         }
-        // Assets decoded by an asynchronous scene load, a budget per frame.
-        if let Some(gfx) = &mut self.gfx {
-            let state = &mut self.sim.state;
-            gfx.renderer.upload_pending(
-                &gfx.ctx,
-                state.assets.as_ref(),
-                &mut state.asset_uploads,
-                DEFAULT_UPLOAD_BUDGET,
-            );
-        }
         drop(housekeeping);
         // Script output and errors are forwarded to the `log` crate by the
         // engine log, so they appear on stderr and in the log file.
@@ -360,6 +377,18 @@ impl Player {
         pause_menu::advance(&mut self.sim, dt);
         for request in std::mem::take(&mut self.sim.state.rumble_requests) {
             self.gamepads.rumble(&request);
+        }
+        // Assets decoded by an asynchronous scene load, a budget per frame. New
+        // meshes and textures do not touch anything the frame on the render thread
+        // uses, so this does not wait for it.
+        if let Some(gfx) = &mut self.gfx {
+            let state = &mut self.sim.state;
+            gfx.renderer.upload_pending(
+                &gfx.ctx,
+                state.assets.as_ref(),
+                &mut state.asset_uploads,
+                DEFAULT_UPLOAD_BUDGET,
+            );
         }
         self.apply_window_changes();
         self.apply_cursor();
@@ -382,6 +411,26 @@ impl Player {
 
     fn present(&mut self, event_loop: &ActiveEventLoop) {
         let Some(gfx) = &mut self.gfx else { return };
+        // The frame is prepared before its swapchain image is acquired: culling,
+        // batching and shadow planning overlap the previous frame's submission on
+        // the render thread (the renderer's uploads wait for it).
+        let render = ember_runtime::core::profiler::scope("render");
+        let (width, height) = gfx.surface.size();
+        let state = &self.sim.state;
+        let mut prepared = gfx.renderer.prepare(
+            &gfx.ctx,
+            &state.world,
+            &state.settings,
+            state.assets.as_ref(),
+            game_camera(&state.world),
+            &state.debug_lines,
+            &[],
+            width,
+            height,
+        );
+        drop(render);
+        // The previous image must be presented before the next is acquired.
+        gfx.settle();
         let acquire = ember_runtime::core::profiler::scope("acquire");
         let (outcome, frame) = match gfx.surface.acquire(&gfx.ctx) {
             Ok(Some(frame)) => (AcquireOutcome::Frame, Some(frame)),
@@ -400,6 +449,21 @@ impl Player {
                 }
                 let (width, height) = gfx.surface.size();
                 let state = &self.sim.state;
+                let render = ember_runtime::core::profiler::scope("render: record");
+                if prepared.size() != (width, height) {
+                    // Acquiring reconfigured the surface to a new size.
+                    prepared = gfx.renderer.prepare(
+                        &gfx.ctx,
+                        &state.world,
+                        &state.settings,
+                        state.assets.as_ref(),
+                        game_camera(&state.world),
+                        &state.debug_lines,
+                        &[],
+                        width,
+                        height,
+                    );
+                }
                 let physical = Vec2::new(width as f32, height as f32);
                 // HUD commands are in logical pixels; scale them to the
                 // swapchain on HiDPI displays.
@@ -414,23 +478,12 @@ impl Player {
                 } else {
                     Cow::Owned(scale_commands(&logical, state.screen_size, physical))
                 };
-                let render = ember_runtime::core::profiler::scope("render");
-                gfx.renderer.render(
-                    &gfx.ctx,
-                    &state.world,
-                    &state.settings,
-                    state.assets.as_ref(),
-                    game_camera(&state.world),
-                    &state.debug_lines,
-                    &[],
-                    &ui,
-                    frame.view(),
-                    width,
-                    height,
-                );
+                let encoder = gfx.renderer.record(&gfx.ctx, prepared, &ui, frame.view());
                 drop(render);
-                let _present = ember_runtime::core::profiler::scope("present");
-                gfx.surface.present(&gfx.ctx, frame);
+                // Finished, submitted and presented on the render thread.
+                if let Some(done) = gfx.submitter.submit(encoder, Some(frame)) {
+                    gfx.submitted(done);
+                }
                 for err in gfx.renderer.take_errors() {
                     log::error!("asset error: {err}");
                 }
@@ -449,6 +502,9 @@ impl Player {
         if let Some(msg) = &msg {
             log::warn!("{msg}");
         }
+        if let Some(gfx) = &mut self.gfx {
+            gfx.settle();
+        }
         let vsync = self.sim.state.window.vsync;
         match action {
             RecoveryAction::Render | RecoveryAction::Skip => {}
@@ -466,6 +522,7 @@ impl Player {
                     surface,
                     renderer,
                     health,
+                    submitter,
                 } = old;
                 // Only one swapchain may exist per window on some platforms.
                 drop(surface);
@@ -477,6 +534,7 @@ impl Player {
                             surface,
                             renderer,
                             health,
+                            submitter,
                         });
                     }
                     Ok(surface) => {
@@ -490,6 +548,7 @@ impl Player {
                                     surface,
                                     renderer,
                                     health,
+                                    submitter,
                                 });
                             }
                             Err(e) => {
@@ -556,6 +615,7 @@ impl Player {
             return;
         }
         let Some(gfx) = &mut self.gfx else { return };
+        gfx.settle();
         if let Some(vsync) = changes.vsync {
             gfx.surface.set_vsync(&gfx.ctx, vsync);
         }
@@ -759,6 +819,7 @@ impl ApplicationHandler for Player {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
                 if let Some(gfx) = &mut self.gfx {
+                    gfx.settle();
                     gfx.surface.resize(&gfx.ctx, size.width, size.height);
                 }
                 self.sync_window_state();

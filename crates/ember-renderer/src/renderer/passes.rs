@@ -54,7 +54,25 @@ impl Renderer {
         width: u32,
         height: u32,
     ) {
+        let plan = self.plan_frame(ctx, frame, format, width, height);
+        self.record_plan(ctx, encoder, &plan, target);
+    }
+
+    /// The CPU half of a frame and its uploads ([`super::Renderer::prepare`]).
+    pub(super) fn plan_frame(
+        &mut self,
+        ctx: &GpuContext,
+        frame: &FrameDesc<'_>,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) -> FramePlan {
         let device = &ctx.device;
+        if std::mem::take(&mut self.unrecorded_plan) {
+            // The last prepared frame was never recorded: the shadow tiles it planned
+            // were remembered as rendered but never drawn.
+            self.shadow_cache.clear();
+        }
         let shadow_settings = &frame.settings.shadows;
         let samples = self.supported_samples(ctx, frame.settings.msaa_sample_count());
         self.ensure_targets(device, width, height, samples);
@@ -69,7 +87,29 @@ impl Renderer {
         }
         let mut scratch = std::mem::take(&mut self.scratch);
         let plan = self.prepare_frame(ctx, frame, format, (width, height), samples, &mut scratch);
+        self.scratch = scratch;
         self.ensure_lighting_groups(device);
+        if !self.capturing {
+            self.cpu_timings.push(super::CpuTiming {
+                name: "renderer: prepare",
+                start: prepare,
+                duration: prepare.elapsed(),
+            });
+        }
+        self.unrecorded_plan = true;
+        plan
+    }
+
+    /// Records a planned frame into `encoder` ([`super::Renderer::record`]).
+    pub(super) fn record_plan(
+        &mut self,
+        ctx: &GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        plan: &FramePlan,
+        target: &wgpu::TextureView,
+    ) {
+        self.unrecorded_plan = false;
+        let encode = std::time::Instant::now();
         // Statistics (probe captures are not the user's frame).
         if !self.capturing {
             self.sync_gpu_timer(ctx);
@@ -82,15 +122,9 @@ impl Renderer {
         if !self.capturing {
             self.draw_counter.reset();
         }
-        let encode = std::time::Instant::now();
-        if !self.capturing {
-            self.cpu_timings.push(super::CpuTiming {
-                name: "renderer: prepare",
-                start: prepare,
-                duration: encode - prepare,
-            });
-        }
-        self.encode_passes(encoder, &plan, &scratch, target);
+        let scratch = std::mem::take(&mut self.scratch);
+        self.encode_passes(encoder, plan, &scratch, target);
+        self.scratch = scratch;
         if timed && let Some(t) = &mut self.gpu_timer {
             t.end(encoder);
         }
@@ -102,7 +136,6 @@ impl Renderer {
                 duration: encode.elapsed(),
             });
         }
-        self.scratch = scratch;
         self.frame_index = self.frame_index.wrapping_add(1);
     }
 
@@ -163,9 +196,8 @@ impl Renderer {
 
         let block = self.wait_for_shaders || self.capturing;
         self.prepare_custom_shaders(device, frame, samples, block);
-        if self.prepare_decals(device, &ctx.queue, frame.decals, size) {
-            self.lighting_group = None;
-        }
+        // Nothing up to the uploads below may write to the queue: with a queue gate the
+        // previous frame may still be waiting for submission (`Renderer::set_queue_gate`).
         let collect = std::time::Instant::now();
         let (main_batches, transparent_batches, outline_batches) =
             self.collect_draws(device, frame, &view, collect_casters, samples, scratch);
@@ -187,6 +219,7 @@ impl Renderer {
                 if scratch.any_deformed {
                     self.pipelines.ensure_wire(device, format, true);
                 }
+                self.before_queue_writes();
                 self.prepare_wireframes(ctx, &scratch.drawn_meshes);
             }
             _ => {}
@@ -268,6 +301,10 @@ impl Renderer {
         self.cpu_phase("prepare: shadow batches", shadow_start);
 
         let uploads = std::time::Instant::now();
+        self.before_queue_writes();
+        if self.prepare_decals(device, &ctx.queue, frame.decals, size) {
+            self.lighting_group = None;
+        }
         self.upload_draws(ctx, scratch);
         self.upload_views(ctx, &view, &cascades, &local, frame.time);
         self.upload_lights(
@@ -1872,7 +1909,7 @@ struct PostState {
 }
 
 /// Everything the pass encoders need, produced by [`Renderer::prepare_frame`].
-struct FramePlan {
+pub(super) struct FramePlan {
     output: OutputPipelines,
     ldr_output: Option<OutputPipelines>,
     format: wgpu::TextureFormat,

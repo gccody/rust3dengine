@@ -188,6 +188,15 @@ impl SurfaceFrame {
     pub fn texture(&self) -> &wgpu::Texture {
         &self.texture.texture
     }
+
+    /// Presents the frame through `queue` (any thread) after its commands were
+    /// submitted. Returns `true` when the swapchain no longer matches the window
+    /// exactly: call [`WindowSurface::reconfigure`] before the next acquire.
+    /// [`WindowSurface::present`] does both.
+    pub fn present_on(self, queue: &wgpu::Queue) -> bool {
+        queue.present(self.texture);
+        self.suboptimal
+    }
 }
 
 impl WindowSurface {
@@ -330,9 +339,15 @@ impl WindowSurface {
 
     /// Presents a frame acquired with [`Self::acquire`] after its commands were submitted.
     pub fn present(&mut self, ctx: &GpuContext, frame: SurfaceFrame) {
-        let suboptimal = frame.suboptimal;
-        ctx.queue.present(frame.texture);
-        if suboptimal {
+        if frame.present_on(&ctx.queue) {
+            self.reconfigure(ctx);
+        }
+    }
+
+    /// Configures the swapchain again with the current settings (after a frame
+    /// presented with [`SurfaceFrame::present_on`] reported it suboptimal).
+    pub fn reconfigure(&mut self, ctx: &GpuContext) {
+        if self.configured {
             self.surface.configure(&ctx.device, &self.config);
         }
     }

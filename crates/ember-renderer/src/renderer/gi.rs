@@ -354,6 +354,7 @@ impl Renderer {
         settings: &IrradianceBakeSettings,
         frame_settings: &crate::settings::RenderSettings,
     ) -> Result<BakeProgress, RenderError> {
+        self.before_queue_writes();
         let (bounces, resolution) = sanitize_bake(settings)?;
         let device = &ctx.device;
         let counts = settings.counts;
@@ -481,6 +482,7 @@ impl Renderer {
         frame: &FrameDesc<'_>,
         max_probes: u32,
     ) -> Result<BakeStatus, RenderError> {
+        self.before_queue_writes();
         self.advance_bake(ctx, frame, max_probes.max(1).saturating_mul(6), false)
     }
 
@@ -493,6 +495,7 @@ impl Renderer {
         frame: &FrameDesc<'_>,
         max_faces: u32,
     ) -> Result<BakeStatus, RenderError> {
+        self.before_queue_writes();
         self.advance_bake(ctx, frame, max_faces.max(1), false)
     }
 
@@ -503,6 +506,7 @@ impl Renderer {
         ctx: &GpuContext,
         frame: &FrameDesc<'_>,
     ) -> Result<IrradianceVolumeData, RenderError> {
+        self.before_queue_writes();
         loop {
             match self.advance_bake(ctx, frame, u32::MAX, true)? {
                 BakeStatus::Finished(data) => return Ok(data),

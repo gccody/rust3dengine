@@ -61,6 +61,7 @@ pub mod scripts;
 pub mod settings;
 pub mod simulation;
 pub mod state;
+pub mod submit;
 pub mod surface_recovery;
 pub mod text_input;
 pub mod ui;

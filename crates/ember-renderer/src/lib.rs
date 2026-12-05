@@ -59,7 +59,7 @@ pub use image_data::ProceduralSky;
 pub use lut::ColorLut;
 pub use renderer::{
     CpuTiming, FrameStats, GPU_PASS_GROUPS, GPU_TIMING_LEASE_FRAMES, GpuTiming, ImportedModel,
-    ImportedNode, MAX_DECALS, PassTiming, Renderer, srgb_to_linear,
+    ImportedNode, MAX_DECALS, PassTiming, PreparedFrame, QueueGate, Renderer, srgb_to_linear,
 };
 pub use texture_options::TextureOptions;
 pub use uniforms::{MAX_DIRECTIONAL_LIGHTS, MAX_POINT_LIGHTS, MAX_SHADOW_TILES, MAX_SPOT_LIGHTS};

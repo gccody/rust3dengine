@@ -332,6 +332,22 @@ pub fn primitive_mesh(p: Primitive) -> MeshData {
     }
 }
 
+/// A scene frame [prepared](SceneRenderer::prepare) for [recording](SceneRenderer::record).
+#[derive(Debug)]
+pub struct PreparedScene {
+    /// The renderer's half; `None` when nothing is drawn (zero-sized target).
+    frame: Option<ember_renderer::PreparedFrame>,
+    /// The prepared target size.
+    size: (u32, u32),
+}
+
+impl PreparedScene {
+    /// The target size the frame was prepared for; record it into a view of this size.
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+}
+
 /// Renders worlds through a [`Renderer`] with asset caching.
 pub struct SceneRenderer {
     /// The underlying renderer.
@@ -1542,6 +1558,35 @@ impl SceneRenderer {
         width: u32,
         height: u32,
     ) {
+        let prepared = self.prepare(
+            ctx, world, settings, assets, camera, lines, overlay, width, height,
+        );
+        let encoder = self.record(ctx, prepared, ui, target);
+        let start = Instant::now();
+        {
+            let _submit = ember_core::profiler::scope("renderer: submit");
+            ctx.queue.submit([encoder.finish()]);
+        }
+        self.submitted(start, start.elapsed());
+    }
+
+    /// The first half of [`Self::render`] for hosts that submit frames themselves:
+    /// extracts the scene and prepares the frame (culling, batching, uploads; see
+    /// [`ember_renderer::Renderer::prepare`]) without needing the target yet. Record it
+    /// with [`Self::record`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare(
+        &mut self,
+        ctx: &GpuContext,
+        world: &World,
+        settings: &SceneSettings,
+        assets: &dyn AssetSource,
+        camera: CameraDesc,
+        lines: &[DebugLine],
+        overlay: &[RDebugLine],
+        width: u32,
+        height: u32,
+    ) -> PreparedScene {
         let profiling = ember_core::profiler::is_enabled();
         if profiling {
             // GPU pass times feed the profiler; timing stays on while it runs.
@@ -1588,13 +1633,54 @@ impl SceneRenderer {
             irradiance_volumes: self.lighting.volume_descs(),
             area_lights: self.lighting.area_lights(),
         };
-        self.renderer.render(ctx, &frame, target, width, height);
-        if profiling {
+        PreparedScene {
+            frame: self.renderer.prepare(ctx, &frame, width, height),
+            size: (width, height),
+        }
+    }
+
+    /// Records a [prepared](Self::prepare) frame and the HUD into `target` (a view of
+    /// the prepared size) without submitting them. Submit the encoder, then call
+    /// [`Self::submitted`], before the next frame's uploads (see
+    /// [`ember_renderer::Renderer::set_queue_gate`]).
+    pub fn record(
+        &mut self,
+        ctx: &GpuContext,
+        prepared: PreparedScene,
+        ui: &[UiCommand],
+        target: &ember_renderer::wgpu::TextureView,
+    ) -> ember_renderer::wgpu::CommandEncoder {
+        // The HUD writes its buffers through the queue too.
+        self.renderer.before_queue_writes();
+        let mut encoder = match prepared.frame {
+            Some(frame) => self.renderer.record(ctx, frame, target),
+            None => {
+                ctx.device
+                    .create_command_encoder(&ember_renderer::wgpu::CommandEncoderDescriptor {
+                        label: Some("empty frame"),
+                    })
+            }
+        };
+        if ember_core::profiler::is_enabled() {
             record_frame_stats(&self.renderer.frame_stats());
         }
         let format = self.renderer.output_format();
         let _hud = ember_core::profiler::scope("hud");
-        self.hud.render(ctx, target, format, (width, height), ui);
+        self.hud
+            .encode(ctx, &mut encoder, target, format, prepared.size, ui);
+        encoder
+    }
+
+    /// Sets the hook called before the renderer writes to the queue; see
+    /// [`ember_renderer::Renderer::set_queue_gate`].
+    pub fn set_queue_gate(&mut self, gate: Option<ember_renderer::QueueGate>) {
+        self.renderer.set_queue_gate(gate);
+    }
+
+    /// Reports that the encoder of the last [`Self::record`] was submitted (at `start`,
+    /// taking `duration`).
+    pub fn submitted(&mut self, start: Instant, duration: Duration) {
+        self.renderer.frame_submitted(start, duration);
     }
 
     /// Renders to an RGBA8 image (top row first).
@@ -2410,7 +2496,9 @@ fn alpha_mode(mode: ember_core::AlphaMode) -> ember_renderer::AlphaMode {
 /// pass groups, draw calls and triangles) to the frame profiler.
 fn record_frame_stats(stats: &ember_renderer::FrameStats) {
     use ember_core::profiler;
-    for t in &stats.cpu {
+    // Submission is timed by a scope where it happens (`render`, the player's render
+    // thread), not twice.
+    for t in stats.cpu.iter().filter(|t| t.name != "renderer: submit") {
         profiler::record_span(t.name, t.start, t.duration);
     }
     if let Some(passes) = &stats.gpu_passes {

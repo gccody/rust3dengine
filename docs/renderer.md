@@ -335,8 +335,26 @@ occlusion, opaque & transparent, particles, post (exposure, bloom, DoF), tone ma
 A pass added to `encode_passes` counts towards the group it is encoded in. `cpu` holds the
 wall-clock time of the renderer's CPU phases (`renderer: prepare` with its sub-phases
 `prepare: collect draws`, `prepare: shadow batches` and `prepare: uploads & effects`,
-`renderer: encode`, `renderer: submit`), always measured; the runtime forwards all of it to
-the frame profiler (`docs/profiling.md`).
+`renderer: encode`, `renderer: submit`), always measured; the runtime forwards it to the
+frame profiler (`docs/profiling.md`).
+
+### Preparing and recording separately
+
+`render` is `prepare` + `record` + submit. Hosts that submit frames themselves call the halves:
+`prepare(ctx, frame, width, height)` does all CPU work and uploads and returns a
+`PreparedFrame`; `record(ctx, prepared, target)` records it into the target and returns the
+encoder (submit it, then call `frame_submitted`). The target does not have to exist before
+`record`, so the player prepares a frame before acquiring its swapchain image. Only the latest
+prepared frame records; one dropped without recording makes the next frame redraw every
+local shadow tile (the tile cache had counted it as drawn).
+
+Queue writes take effect before any command buffer submitted after them, so a host that
+submits a recorded frame later (on another thread) installs a **queue gate**
+(`set_queue_gate`): a hook the renderer calls right before its first queue write of a frame
+(and before captures, bakes, environment and LUT changes), which blocks until that frame is
+submitted. Everything up to the uploads (culling, batching, shadow planning) may not write to
+the queue, so it overlaps the submission. `before_queue_writes()` calls the gate for hosts
+that write to the queue themselves (the runtime's HUD).
 
 Counting is always on (two atomic adds per draw). **GPU timing is off by default**, so a
 shipped game never pays for it: `set_gpu_timing(GpuTiming::On)` keeps it on (the editor does

@@ -253,6 +253,94 @@ fn reused_local_shadows_follow_casters_and_lights() {
     );
 }
 
+/// Hosts that submit frames themselves prepare a frame before its target exists
+/// (`Renderer::prepare`) and may drop it (the swapchain image could not be acquired), or
+/// prepare again before recording. Neither may leave shadow tiles remembered as drawn
+/// when they never were, and a stale prepared frame records nothing.
+#[test]
+fn unrecorded_prepared_frames_do_not_break_shadow_reuse() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let floor = ground(&mut renderer, &ctx, 30.0);
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(1.0));
+    let settings = dark_settings();
+    let draws = vec![
+        draw(floor, gray(1.0, 1.0), Mat4::IDENTITY, true),
+        draw(
+            cube,
+            gray(1.0, 1.0),
+            Mat4::from_translation(Vec3::new(1.0, 2.0, 0.0)),
+            true,
+        ),
+    ];
+    let points = vec![PointLightDesc {
+        position: Vec3::new(0.0, 4.0, 0.0),
+        intensity: 16.0,
+        range: 20.0,
+        cast_shadows: true,
+        ..PointLightDesc::default()
+    }];
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 7.0, 7.0), Vec3::ZERO, 0.9, 0.1, 50.0);
+    let frame = FrameDesc {
+        draws: &draws,
+        point_lights: &points,
+        ..FrameDesc::new(camera, &settings)
+    };
+    let (w, h) = (96, 96);
+    let expected = {
+        let (other_ctx, mut other) = setup().expect("gpu");
+        assert_eq!(ground(&mut other, &other_ctx, 30.0), floor);
+        assert_eq!(other.create_mesh(&other_ctx, &MeshData::cube(1.0)), cube);
+        render(&mut other, &other_ctx, &frame, w, h)
+    };
+    let matches = |img: &Image| {
+        img.pixels
+            .iter()
+            .zip(&expected.pixels)
+            .all(|(a, b)| a.abs_diff(*b) <= 2)
+    };
+
+    // Planned (tiles included), then dropped without recording.
+    drop(renderer.prepare(&ctx, &frame, w, h).expect("prepared"));
+    assert!(
+        matches(&render(&mut renderer, &ctx, &frame, w, h)),
+        "a dropped frame"
+    );
+
+    // Two frames prepared; only the second can be recorded.
+    let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("target"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: renderer.output_format(),
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let stale = renderer.prepare(&ctx, &frame, w, h).expect("prepared");
+    let latest = renderer.prepare(&ctx, &frame, w, h).expect("prepared");
+    let stale = renderer.record(&ctx, stale, &view);
+    let latest = renderer.record(&ctx, latest, &view);
+    let start = std::time::Instant::now();
+    ctx.queue.submit([stale.finish(), latest.finish()]);
+    renderer.frame_submitted(start, start.elapsed());
+    assert!(
+        renderer.frame_stats().draw_calls > 0,
+        "the latest frame was recorded"
+    );
+    assert!(
+        matches(&render(&mut renderer, &ctx, &frame, w, h)),
+        "after prepare, prepare, record"
+    );
+}
+
 #[test]
 fn shadow_budget_limits_shadowed_lights() {
     let Some((ctx, mut renderer)) = setup() else {

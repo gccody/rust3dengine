@@ -70,7 +70,10 @@ count: draw calls                  238.903    248.000    290.000    298.000
   every few frames at a high frame rate) shows the cost of a frame that has a step.
 * Nested scopes are included in their parents (`render: extract` is part of `render`).
 * `frame` is the time between frame ends: everything, including waiting for the GPU
-  (`acquire`) and presenting.
+  (`acquire`) and for the render thread (`wait for submit`, `wait for present`). In the
+  player, submitting and presenting run on the `ember-submit` thread while the main thread
+  simulates and prepares the next frame, so `renderer: submit` is not part of the main
+  thread's time.
 * The frame is **GPU-bound** when `gpu: total` is close to `frame` and `acquire` is large (the
   CPU waits for a free swapchain image). It is **CPU-bound** when the CPU scopes add up to the
   frame time and `gpu: total` is well below it.
@@ -79,12 +82,14 @@ count: draw calls                  238.903    248.000    290.000    298.000
 
 | Scope | Where |
 |-------|-------|
-| `player: input & assets`, `acquire`, `render`, `present` | The player's frame (`ember-player`) |
+| `player: input & assets`, `render` (scene extraction and the renderer's prepare), `wait for present`, `acquire`, `render: record` | The player's frame (`ember-player`) |
+| `wait for submit` | The renderer's first queue write of a frame waiting for the render thread to submit the previous one (`FrameSubmitter::gate`) |
+| `renderer: submit`, `present` (thread `ember-submit`) | The player's render thread (`ember_runtime::submit::FrameSubmitter`): finishing the command encoder, `Queue::submit` and presenting, overlapped with the next frame's simulation and preparation |
 | `simulation` | `Simulation::frame` |
 | `sim: frame begin`, `sim: fixed step`, `sim: physics`, `sim: navigation`, `sim: interpolation`, `sim: lifecycle`, `sim: messages`, `sim: animation`, `sim: frame end`, `sim: ui events` | The simulation's frame steps (`simulation/flow.rs`) |
 | `scripts` | Every script hook call (`on_update`, `on_fixed_update`, collision callbacks...) |
 | `render: extract` (`extract: gather`, `extract: meshes`, `extract: lights & effects`), `render: probes`, `hud` | The runtime's scene renderer (`render.rs`) |
-| `renderer: prepare` (`prepare: collect draws`, `prepare: shadow batches`, `prepare: uploads & effects`), `renderer: encode`, `renderer: submit` | The renderer's CPU phases, measured by `ember-renderer` (`FrameStats::cpu`) and forwarded by the runtime |
+| `renderer: prepare` (`prepare: collect draws`, `prepare: shadow batches`, `prepare: uploads & effects`), `renderer: encode` | The renderer's CPU phases, measured by `ember-renderer` (`FrameStats::cpu`) and forwarded by the runtime (its `renderer: submit` is timed by the runtime's own scope instead) |
 | `gpu: …` | `GPU_PASS_GROUPS`, measured with timestamp queries |
 | `count: draw calls`, `count: triangles` | `FrameStats` |
 

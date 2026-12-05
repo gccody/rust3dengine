@@ -113,6 +113,20 @@ polls gamepads and sets the logical `screen_size` and `scale_factor`; after
 it, it applies rumble and window requests (`state.rumble_requests`,
 `state.window`), mirrors the cursor state and presents.
 
+Presenting is split across two threads. The main thread prepares the frame
+(`SceneRenderer::prepare`: extraction, culling, batching, shadow planning and
+uploads), acquires the swapchain image, records the passes
+(`SceneRenderer::record`) and hands the command encoder and image to a
+`submit::FrameSubmitter`, whose `ember-submit` thread finishes the encoder
+(where wgpu validates and translates every pass), submits and presents it
+while the main thread already simulates and prepares the next frame. Queue
+writes take effect before any later submission, so the renderer's per-frame
+uploads must not run before the previous frame is submitted: the renderer
+calls a queue gate (`Renderer::set_queue_gate`, `FrameSubmitter::gate`) right
+before its first write, which blocks until then. Acquiring the next image and
+changing the surface `settle` (wait until the frame is presented). New meshes
+and textures need neither: nothing recorded uses them yet.
+
 ## Input
 
 `InputState` (ember-core) holds keyboard, mouse, gamepad (up to 8 pads with
