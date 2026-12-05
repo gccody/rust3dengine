@@ -311,6 +311,11 @@ struct FnGen {
     debug_locals: Vec<LocalDebug>,
     /// Indices into `debug_locals` of the locals whose scope is still open.
     open_locals: Vec<usize>,
+    /// Emit fused compare-and-branch instructions (16-bit targets).
+    fuse: bool,
+    /// A fused jump's target did not fit in 16 bits; the function must be
+    /// generated again without fusion.
+    fuse_overflow: bool,
 }
 
 fn narrow(v: usize) -> u16 {
@@ -339,11 +344,29 @@ impl FnGen {
             local_info: Vec::new(),
             debug_locals: Vec::new(),
             open_locals: Vec::new(),
+            fuse: false,
+            fuse_overflow: false,
         }
     }
 
+    /// Generates a function. Fused compare-and-branch instructions have
+    /// 16-bit jump targets; in the rare function too long for them, code is
+    /// generated a second time without them.
     fn function(f: &TFunction) -> (Function, Vec<Diagnostic>) {
+        let fused = Self::function_with(f, true);
+        if fused.fuse_overflow {
+            return Self::function_with(f, false).finish_fn(f);
+        }
+        fused.finish_fn(f)
+    }
+
+    fn finish_fn(self, f: &TFunction) -> (Function, Vec<Diagnostic>) {
+        self.finish(&f.name, &f.path, f.params.clone(), f.ret.clone())
+    }
+
+    fn function_with(f: &TFunction, fuse: bool) -> Self {
         let mut g = FnGen::new(f.span);
+        g.fuse = fuse;
         g.keep_receiver = f.keep_receiver;
         g.local_info.clone_from(&f.locals);
         for (i, p) in f.params.iter().enumerate() {
@@ -356,7 +379,7 @@ impl FnGen {
         g.stmts(&f.body);
         g.emit(Instr::ReturnUnit, f.span);
         g.close_locals(0);
-        g.finish(&f.name, &f.path, f.params.clone(), f.ret.clone())
+        g
     }
 
     fn global_init(name: &str, idx: u16, e: &TExpr, path: &Rc<str>) -> (Function, Vec<Diagnostic>) {
@@ -406,6 +429,13 @@ impl FnGen {
     }
 
     fn patch(&mut self, at: usize, target: u32) {
+        if let Some(t) = self.code.get_mut(at).and_then(Instr::short_target_mut) {
+            match u16::try_from(target) {
+                Ok(v) => *t = v,
+                Err(_) => self.fuse_overflow = true,
+            }
+            return;
+        }
         match &mut self.code[at] {
             Instr::Jump { target: t }
             | Instr::JumpIfFalse { target: t, .. }
@@ -592,8 +622,7 @@ impl FnGen {
                 let mut end_jumps = Vec::new();
                 let count = branches.len();
                 for (i, (cond, body)) in branches.iter().enumerate() {
-                    let c = self.expr_any(cond);
-                    let skip = self.emit(Instr::JumpIfFalse { cond: c, target: 0 }, cond.span);
+                    let skips = self.branch(cond, false);
                     self.next_reg = mark;
                     self.stmts(body);
                     let is_last = i + 1 == count && else_block.is_none();
@@ -601,7 +630,9 @@ impl FnGen {
                         end_jumps.push(self.emit(Instr::Jump { target: 0 }, cond.span));
                     }
                     let here = self.here();
-                    self.patch(skip, here);
+                    for j in skips {
+                        self.patch(j, here);
+                    }
                 }
                 if let Some(body) = else_block {
                     self.stmts(body);
@@ -612,16 +643,19 @@ impl FnGen {
                 }
             }
             TStmt::While { cond, body } => {
-                let top = self.here();
-                let c = self.expr_any(cond);
-                let exit = self.emit(Instr::JumpIfFalse { cond: c, target: 0 }, cond.span);
-                self.next_reg = mark;
+                // The condition is tested at the bottom, so an iteration
+                // runs one conditional jump and no unconditional one.
+                let entry = self.emit(Instr::Jump { target: 0 }, cond.span);
+                let body_start = self.here();
                 self.new_loop();
                 self.stmts(body);
-                self.emit(Instr::Jump { target: top }, cond.span);
+                let check = self.here();
+                self.patch(entry, check);
+                for j in self.branch(cond, true) {
+                    self.patch(j, body_start);
+                }
                 let end = self.here();
-                self.patch(exit, end);
-                self.finish_loop(end, top);
+                self.finish_loop(end, check);
             }
             TStmt::ForRange {
                 var,
@@ -898,6 +932,14 @@ impl FnGen {
         for (i, (lits, _)) in arms.iter().enumerate() {
             for lit in lits {
                 match lit {
+                    Value::Int(x) if self.fuse && i16::try_from(*x).is_ok() => {
+                        // Jumps to the arm if `v == imm`.
+                        let imm = i16::try_from(*x).unwrap_or(0);
+                        let target = 0;
+                        let j = self.emit(Instr::JumpUnlessNeIntImm { a: v, imm, target }, span);
+                        tests.push((i, j));
+                        continue;
+                    }
                     Value::Int(x) if i16::try_from(*x).is_ok() => {
                         let imm = i16::try_from(*x).unwrap_or(0);
                         self.emit(Instr::EqIntImm { dst: t, a: v, imm }, span);
@@ -940,6 +982,207 @@ impl FnGen {
         for j in end_jumps {
             self.patch(j, end);
         }
+    }
+
+    /// Emits a conditional jump on the `bool` expression `e`. The returned
+    /// jumps are taken when `e` evaluates to `when` and must be patched to
+    /// the target; otherwise execution falls through. Comparisons compile to
+    /// fused compare-and-branch instructions and `and`/`or`/`not` to control
+    /// flow, so a condition never materializes a `bool` it only tests.
+    /// Evaluation order and short-circuiting are those of the expression.
+    fn branch(&mut self, e: &TExpr, when: bool) -> Vec<usize> {
+        let mark = self.next_reg;
+        let jumps = match &e.kind {
+            TExprKind::Const(Value::Bool(b)) => {
+                if *b == when {
+                    vec![self.emit(Instr::Jump { target: 0 }, e.span)]
+                } else {
+                    Vec::new()
+                }
+            }
+            TExprKind::Unary(UnOp::Not, inner) => self.branch(inner, !when),
+            TExprKind::And(a, b) | TExprKind::Or(a, b) => {
+                let is_and = matches!(e.kind, TExprKind::And(..));
+                if is_and == when {
+                    // `a and b` is true only if both are; `a or b` is false
+                    // only if both are: `a` deciding otherwise skips `b`.
+                    let skip = self.branch(a, !when);
+                    let taken = self.branch(b, when);
+                    let here = self.here();
+                    for j in skip {
+                        self.patch(j, here);
+                    }
+                    taken
+                } else {
+                    // Either operand alone decides.
+                    let mut taken = self.branch(a, when);
+                    taken.extend(self.branch(b, when));
+                    taken
+                }
+            }
+            TExprKind::Binary(op, a, b) if self.fuse && is_scalar_cmp(*op) => {
+                self.branch_cmp(*op, a, b, when, e.span)
+            }
+            _ => {
+                let cond = self.expr_any(e);
+                let jump = if when {
+                    Instr::JumpIfTrue { cond, target: 0 }
+                } else {
+                    Instr::JumpIfFalse { cond, target: 0 }
+                };
+                vec![self.emit(jump, e.span)]
+            }
+        };
+        self.next_reg = mark;
+        jumps
+    }
+
+    /// Emits a fused compare-and-branch for an `int` or `float` comparison
+    /// (see [`FnGen::branch`]).
+    fn branch_cmp(
+        &mut self,
+        op: BinOp,
+        a: &TExpr,
+        b: &TExpr,
+        when: bool,
+        span: Span,
+    ) -> Vec<usize> {
+        use BinOp as B;
+        // A constant on the left moves to the right (as in `expr_to`).
+        let (mut op, a, b) = match mirrored(op) {
+            Some(m) if is_imm_candidate(a) && !is_imm_candidate(b) => (m, b, a),
+            _ => (op, a, b),
+        };
+        let mut when = when;
+        let is_int = matches!(
+            op,
+            B::LtInt | B::LeInt | B::GtInt | B::GeInt | B::EqInt | B::NeInt
+        );
+        // Integer comparisons and float `==`/`!=` are negated exactly, so
+        // they always compile to "jump unless".
+        if when && (is_int || matches!(op, B::EqFloat | B::NeFloat)) {
+            op = negate_cmp(op);
+            when = false;
+        }
+        let ra = self.expr_any(a);
+        let target = 0;
+        let float_k = match &b.kind {
+            TExprKind::Const(Value::Float(v))
+                if matches!(op, B::LtFloat | B::LeFloat | B::GtFloat | B::GeFloat) =>
+            {
+                self.add_fconst(*v)
+            }
+            _ => None,
+        };
+        let instr = match (&b.kind, float_k) {
+            (TExprKind::Const(Value::Int(k)), _) if is_int && i16::try_from(*k).is_ok() => {
+                let imm = i16::try_from(*k).unwrap_or(0);
+                match op {
+                    B::LtInt => Instr::JumpUnlessLtIntImm { a: ra, imm, target },
+                    B::LeInt => Instr::JumpUnlessLeIntImm { a: ra, imm, target },
+                    B::GtInt => Instr::JumpUnlessGtIntImm { a: ra, imm, target },
+                    B::GeInt => Instr::JumpUnlessGeIntImm { a: ra, imm, target },
+                    B::EqInt => Instr::JumpUnlessEqIntImm { a: ra, imm, target },
+                    _ => Instr::JumpUnlessNeIntImm { a: ra, imm, target },
+                }
+            }
+            (_, Some(k)) => match (op, when) {
+                (B::LtFloat, false) => Instr::JumpUnlessLtFloatK { a: ra, k, target },
+                (B::LeFloat, false) => Instr::JumpUnlessLeFloatK { a: ra, k, target },
+                (B::GtFloat, false) => Instr::JumpUnlessGtFloatK { a: ra, k, target },
+                (B::GeFloat, false) => Instr::JumpUnlessGeFloatK { a: ra, k, target },
+                (B::LtFloat, true) => Instr::JumpIfLtFloatK { a: ra, k, target },
+                (B::LeFloat, true) => Instr::JumpIfLeFloatK { a: ra, k, target },
+                (B::GtFloat, true) => Instr::JumpIfGtFloatK { a: ra, k, target },
+                _ => Instr::JumpIfGeFloatK { a: ra, k, target },
+            },
+            _ => {
+                let rb = self.expr_any(b);
+                match (op, when) {
+                    (B::LtInt, _) => Instr::JumpUnlessLtInt {
+                        a: ra,
+                        b: rb,
+                        target,
+                    },
+                    (B::LeInt, _) => Instr::JumpUnlessLeInt {
+                        a: ra,
+                        b: rb,
+                        target,
+                    },
+                    (B::GtInt, _) => Instr::JumpUnlessLtInt {
+                        a: rb,
+                        b: ra,
+                        target,
+                    },
+                    (B::GeInt, _) => Instr::JumpUnlessLeInt {
+                        a: rb,
+                        b: ra,
+                        target,
+                    },
+                    (B::EqInt, _) => Instr::JumpUnlessEqInt {
+                        a: ra,
+                        b: rb,
+                        target,
+                    },
+                    (B::NeInt, _) => Instr::JumpUnlessNeInt {
+                        a: ra,
+                        b: rb,
+                        target,
+                    },
+                    (B::EqFloat, _) => Instr::JumpUnlessEqFloat {
+                        a: ra,
+                        b: rb,
+                        target,
+                    },
+                    (B::NeFloat, _) => Instr::JumpUnlessNeFloat {
+                        a: ra,
+                        b: rb,
+                        target,
+                    },
+                    (B::LtFloat, false) => Instr::JumpUnlessLtFloat {
+                        a: ra,
+                        b: rb,
+                        target,
+                    },
+                    (B::LeFloat, false) => Instr::JumpUnlessLeFloat {
+                        a: ra,
+                        b: rb,
+                        target,
+                    },
+                    (B::GtFloat, false) => Instr::JumpUnlessLtFloat {
+                        a: rb,
+                        b: ra,
+                        target,
+                    },
+                    (B::GeFloat, false) => Instr::JumpUnlessLeFloat {
+                        a: rb,
+                        b: ra,
+                        target,
+                    },
+                    (B::LtFloat, true) => Instr::JumpIfLtFloat {
+                        a: ra,
+                        b: rb,
+                        target,
+                    },
+                    (B::LeFloat, true) => Instr::JumpIfLeFloat {
+                        a: ra,
+                        b: rb,
+                        target,
+                    },
+                    (B::GtFloat, true) => Instr::JumpIfLtFloat {
+                        a: rb,
+                        b: ra,
+                        target,
+                    },
+                    _ => Instr::JumpIfLeFloat {
+                        a: rb,
+                        b: ra,
+                        target,
+                    },
+                }
+            }
+        };
+        vec![self.emit(instr, span)]
     }
 
     fn finish_loop(&mut self, break_target: u32, continue_target: u32) {
@@ -1735,6 +1978,46 @@ fn mirrored(op: BinOp) -> Option<BinOp> {
         B::GeFloat => B::LeFloat,
         _ => return None,
     })
+}
+
+/// Comparisons of two `int`s or two `float`s (they have fused
+/// compare-and-branch forms).
+fn is_scalar_cmp(op: BinOp) -> bool {
+    use BinOp as B;
+    matches!(
+        op,
+        B::LtInt
+            | B::LeInt
+            | B::GtInt
+            | B::GeInt
+            | B::EqInt
+            | B::NeInt
+            | B::LtFloat
+            | B::LeFloat
+            | B::GtFloat
+            | B::GeFloat
+            | B::EqFloat
+            | B::NeFloat
+    )
+}
+
+/// The comparison that is true exactly when `op` is false. Exact for every
+/// integer comparison and for float `==`/`!=`, but not for the float
+/// orderings (`NaN < x` and `NaN >= x` are both false), which callers never
+/// pass.
+fn negate_cmp(op: BinOp) -> BinOp {
+    use BinOp as B;
+    match op {
+        B::LtInt => B::GeInt,
+        B::LeInt => B::GtInt,
+        B::GtInt => B::LeInt,
+        B::GeInt => B::LtInt,
+        B::EqInt => B::NeInt,
+        B::NeInt => B::EqInt,
+        B::EqFloat => B::NeFloat,
+        B::NeFloat => B::EqFloat,
+        other => other,
+    }
 }
 
 fn is_imm_candidate(e: &TExpr) -> bool {

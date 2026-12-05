@@ -415,6 +415,161 @@ pub(crate) enum Instr {
         cond: Reg,
         target: u32,
     },
+
+    // Fused compare-and-branch instructions for the conditions of `if`,
+    // `while` and integer `match`: `JumpUnless<Op>` jumps to `target` unless
+    // `a <op> b` holds, `JumpIf<Op>` jumps if it holds. They replace a
+    // comparison into a temporary `bool` followed by `JumpIfFalse`/
+    // `JumpIfTrue`. The target is 16 bits; functions too long for that are
+    // compiled without them (see `codegen`). Integer conditions are negated
+    // exactly (`not (a < b)` is `b <= a`), so integers only need the
+    // `JumpUnless` forms; float comparisons are false for NaN, so the
+    // polarity cannot be flipped by changing the operator and floats have
+    // both forms (`==`/`!=` excepted: they are exact negations).
+    /// Jumps unless `a < b` (ints).
+    JumpUnlessLtInt {
+        a: Reg,
+        b: Reg,
+        target: u16,
+    },
+    /// Jumps unless `a <= b` (ints).
+    JumpUnlessLeInt {
+        a: Reg,
+        b: Reg,
+        target: u16,
+    },
+    /// Jumps unless `a == b` (ints).
+    JumpUnlessEqInt {
+        a: Reg,
+        b: Reg,
+        target: u16,
+    },
+    /// Jumps unless `a != b` (ints).
+    JumpUnlessNeInt {
+        a: Reg,
+        b: Reg,
+        target: u16,
+    },
+    /// Jumps unless `a < imm`.
+    JumpUnlessLtIntImm {
+        a: Reg,
+        imm: i16,
+        target: u16,
+    },
+    /// Jumps unless `a <= imm`.
+    JumpUnlessLeIntImm {
+        a: Reg,
+        imm: i16,
+        target: u16,
+    },
+    /// Jumps unless `a > imm`.
+    JumpUnlessGtIntImm {
+        a: Reg,
+        imm: i16,
+        target: u16,
+    },
+    /// Jumps unless `a >= imm`.
+    JumpUnlessGeIntImm {
+        a: Reg,
+        imm: i16,
+        target: u16,
+    },
+    /// Jumps unless `a == imm`.
+    JumpUnlessEqIntImm {
+        a: Reg,
+        imm: i16,
+        target: u16,
+    },
+    /// Jumps unless `a != imm`.
+    JumpUnlessNeIntImm {
+        a: Reg,
+        imm: i16,
+        target: u16,
+    },
+    /// Jumps unless `a < b` (floats).
+    JumpUnlessLtFloat {
+        a: Reg,
+        b: Reg,
+        target: u16,
+    },
+    /// Jumps unless `a <= b` (floats).
+    JumpUnlessLeFloat {
+        a: Reg,
+        b: Reg,
+        target: u16,
+    },
+    /// Jumps unless `a == b` (floats).
+    JumpUnlessEqFloat {
+        a: Reg,
+        b: Reg,
+        target: u16,
+    },
+    /// Jumps unless `a != b` (floats).
+    JumpUnlessNeFloat {
+        a: Reg,
+        b: Reg,
+        target: u16,
+    },
+    /// Jumps unless `a < fconsts[k]`.
+    JumpUnlessLtFloatK {
+        a: Reg,
+        k: u16,
+        target: u16,
+    },
+    /// Jumps unless `a <= fconsts[k]`.
+    JumpUnlessLeFloatK {
+        a: Reg,
+        k: u16,
+        target: u16,
+    },
+    /// Jumps unless `a > fconsts[k]`.
+    JumpUnlessGtFloatK {
+        a: Reg,
+        k: u16,
+        target: u16,
+    },
+    /// Jumps unless `a >= fconsts[k]`.
+    JumpUnlessGeFloatK {
+        a: Reg,
+        k: u16,
+        target: u16,
+    },
+    /// Jumps if `a < b` (floats).
+    JumpIfLtFloat {
+        a: Reg,
+        b: Reg,
+        target: u16,
+    },
+    /// Jumps if `a <= b` (floats).
+    JumpIfLeFloat {
+        a: Reg,
+        b: Reg,
+        target: u16,
+    },
+    /// Jumps if `a < fconsts[k]`.
+    JumpIfLtFloatK {
+        a: Reg,
+        k: u16,
+        target: u16,
+    },
+    /// Jumps if `a <= fconsts[k]`.
+    JumpIfLeFloatK {
+        a: Reg,
+        k: u16,
+        target: u16,
+    },
+    /// Jumps if `a > fconsts[k]`.
+    JumpIfGtFloatK {
+        a: Reg,
+        k: u16,
+        target: u16,
+    },
+    /// Jumps if `a >= fconsts[k]`.
+    JumpIfGeFloatK {
+        a: Reg,
+        k: u16,
+        target: u16,
+    },
     /// Integer `for` loop entry: jump to `target` unless
     /// `r[counter] < r[counter + 1]`.
     ForPrep {
@@ -588,6 +743,39 @@ pub(crate) enum Instr {
         a: Reg,
         b: Reg,
     },
+}
+
+impl Instr {
+    /// The 16-bit jump target of a fused compare-and-branch instruction.
+    pub(crate) fn short_target_mut(&mut self) -> Option<&mut u16> {
+        match self {
+            Instr::JumpUnlessLtInt { target, .. }
+            | Instr::JumpUnlessLeInt { target, .. }
+            | Instr::JumpUnlessEqInt { target, .. }
+            | Instr::JumpUnlessNeInt { target, .. }
+            | Instr::JumpUnlessLtIntImm { target, .. }
+            | Instr::JumpUnlessLeIntImm { target, .. }
+            | Instr::JumpUnlessGtIntImm { target, .. }
+            | Instr::JumpUnlessGeIntImm { target, .. }
+            | Instr::JumpUnlessEqIntImm { target, .. }
+            | Instr::JumpUnlessNeIntImm { target, .. }
+            | Instr::JumpUnlessLtFloat { target, .. }
+            | Instr::JumpUnlessLeFloat { target, .. }
+            | Instr::JumpUnlessEqFloat { target, .. }
+            | Instr::JumpUnlessNeFloat { target, .. }
+            | Instr::JumpUnlessLtFloatK { target, .. }
+            | Instr::JumpUnlessLeFloatK { target, .. }
+            | Instr::JumpUnlessGtFloatK { target, .. }
+            | Instr::JumpUnlessGeFloatK { target, .. }
+            | Instr::JumpIfLtFloat { target, .. }
+            | Instr::JumpIfLeFloat { target, .. }
+            | Instr::JumpIfLtFloatK { target, .. }
+            | Instr::JumpIfLeFloatK { target, .. }
+            | Instr::JumpIfGtFloatK { target, .. }
+            | Instr::JumpIfGeFloatK { target, .. } => Some(target),
+            _ => None,
+        }
+    }
 }
 
 /// A compiled function.

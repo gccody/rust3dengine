@@ -991,6 +991,49 @@ impl Vm {
             }};
         }
 
+        // Fused compare-and-branch: jumps to `target` if `a <op> b` equals
+        // `when`.
+        macro_rules! jcmp {
+            ($a:expr, $b:expr, $A:ident, $target:expr, $when:expr, $op:tt) => {{
+                let holds = match (&reg!($a), &reg!($b)) {
+                    (Value::$A(x), Value::$A(y)) => *x $op *y,
+                    _ => fault!(TYPE_FAULT),
+                };
+                if holds == $when {
+                    pc = $target as usize;
+                }
+            }};
+        }
+        // Fused compare-and-branch with an immediate `int`; jumps unless
+        // `a <op> imm`.
+        macro_rules! jimm {
+            ($a:expr, $imm:expr, $target:expr, $op:tt) => {{
+                let holds = match &reg!($a) {
+                    Value::Int(x) => *x $op i64::from($imm),
+                    _ => fault!(TYPE_FAULT),
+                };
+                if !holds {
+                    pc = $target as usize;
+                }
+            }};
+        }
+        // Fused compare-and-branch with a float constant; jumps to `target`
+        // if `a <op> fconsts[k]` equals `when`.
+        macro_rules! jk {
+            ($a:expr, $k:expr, $target:expr, $when:expr, $op:tt) => {{
+                let Some(&c) = f.fconsts.get($k as usize) else {
+                    fault!("internal error: invalid constant index");
+                };
+                let holds = match &reg!($a) {
+                    Value::Float(x) => *x $op c,
+                    _ => fault!(TYPE_FAULT),
+                };
+                if holds == $when {
+                    pc = $target as usize;
+                }
+            }};
+        }
+
         // Float operation with a constant from the function's float pool.
         macro_rules! fk {
             ($dst:expr, $a:expr, $k:expr, |$x:ident, $c:ident| $out:expr) => {{
@@ -1372,6 +1415,30 @@ impl Vm {
                     Value::Bool(false) => {}
                     _ => fault!(TYPE_FAULT),
                 },
+                Instr::JumpUnlessLtInt { a, b, target } => jcmp!(a, b, Int, target, false, <),
+                Instr::JumpUnlessLeInt { a, b, target } => jcmp!(a, b, Int, target, false, <=),
+                Instr::JumpUnlessEqInt { a, b, target } => jcmp!(a, b, Int, target, false, ==),
+                Instr::JumpUnlessNeInt { a, b, target } => jcmp!(a, b, Int, target, false, !=),
+                Instr::JumpUnlessLtIntImm { a, imm, target } => jimm!(a, imm, target, <),
+                Instr::JumpUnlessLeIntImm { a, imm, target } => jimm!(a, imm, target, <=),
+                Instr::JumpUnlessGtIntImm { a, imm, target } => jimm!(a, imm, target, >),
+                Instr::JumpUnlessGeIntImm { a, imm, target } => jimm!(a, imm, target, >=),
+                Instr::JumpUnlessEqIntImm { a, imm, target } => jimm!(a, imm, target, ==),
+                Instr::JumpUnlessNeIntImm { a, imm, target } => jimm!(a, imm, target, !=),
+                Instr::JumpUnlessLtFloat { a, b, target } => jcmp!(a, b, Float, target, false, <),
+                Instr::JumpUnlessLeFloat { a, b, target } => jcmp!(a, b, Float, target, false, <=),
+                Instr::JumpUnlessEqFloat { a, b, target } => jcmp!(a, b, Float, target, false, ==),
+                Instr::JumpUnlessNeFloat { a, b, target } => jcmp!(a, b, Float, target, false, !=),
+                Instr::JumpUnlessLtFloatK { a, k, target } => jk!(a, k, target, false, <),
+                Instr::JumpUnlessLeFloatK { a, k, target } => jk!(a, k, target, false, <=),
+                Instr::JumpUnlessGtFloatK { a, k, target } => jk!(a, k, target, false, >),
+                Instr::JumpUnlessGeFloatK { a, k, target } => jk!(a, k, target, false, >=),
+                Instr::JumpIfLtFloat { a, b, target } => jcmp!(a, b, Float, target, true, <),
+                Instr::JumpIfLeFloat { a, b, target } => jcmp!(a, b, Float, target, true, <=),
+                Instr::JumpIfLtFloatK { a, k, target } => jk!(a, k, target, true, <),
+                Instr::JumpIfLeFloatK { a, k, target } => jk!(a, k, target, true, <=),
+                Instr::JumpIfGtFloatK { a, k, target } => jk!(a, k, target, true, >),
+                Instr::JumpIfGeFloatK { a, k, target } => jk!(a, k, target, true, >=),
                 Instr::ForPrep { counter, target } => {
                     let c = base + counter as usize;
                     match (&regs[c], &regs[c + 1]) {
