@@ -160,6 +160,99 @@ fn point_light_shadows_use_the_cube_faces() {
     assert!(unshadowed > 60.0, "{unshadowed}");
 }
 
+/// Local shadow tiles are reused while nothing changes (`shadow_cache`): a renderer that
+/// keeps drawing frames must show exactly what a fresh one shows, after casters move, a
+/// light moves, a light leaves the frame and comes back, and the camera moves.
+#[test]
+fn reused_local_shadows_follow_casters_and_lights() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let floor = ground(&mut renderer, &ctx, 30.0);
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(1.0));
+    let settings = dark_settings();
+    let scene = |cube_x: f32, light_x: f32, camera_x: f32, lights: bool| {
+        let draws = vec![
+            draw(floor, gray(1.0, 1.0), Mat4::IDENTITY, true),
+            draw(
+                cube,
+                gray(1.0, 1.0),
+                Mat4::from_translation(Vec3::new(cube_x, 2.0, 0.0)),
+                true,
+            ),
+        ];
+        let points = if lights {
+            vec![PointLightDesc {
+                position: Vec3::new(light_x, 4.0, 0.0),
+                intensity: 16.0,
+                range: 20.0,
+                cast_shadows: true,
+                ..PointLightDesc::default()
+            }]
+        } else {
+            Vec::new()
+        };
+        let camera = CameraDesc::look_at(Vec3::new(camera_x, 7.0, 7.0), Vec3::ZERO, 0.9, 0.1, 50.0);
+        (draws, points, camera)
+    };
+    let (w, h) = (160, 160);
+    let fresh = |cube_x, light_x, camera_x| {
+        let (other_ctx, mut other) = setup().expect("gpu");
+        // Same creation order: the same mesh handles.
+        assert_eq!(ground(&mut other, &other_ctx, 30.0), floor);
+        assert_eq!(other.create_mesh(&other_ctx, &MeshData::cube(1.0)), cube);
+        let (draws, points, camera) = scene(cube_x, light_x, camera_x, true);
+        let frame = FrameDesc {
+            draws: &draws,
+            point_lights: &points,
+            ..FrameDesc::new(camera, &settings)
+        };
+        render(&mut other, &other_ctx, &frame, w, h)
+    };
+    let steps = [
+        // (cube x, light x, camera x, light present)
+        (0.0, 0.0, 0.0, true),
+        (0.0, 0.0, 0.0, true),
+        (2.5, 0.0, 0.0, true),
+        (2.5, 1.0, 0.0, true),
+        (2.5, 1.0, 1.5, true),
+        (2.5, 1.0, 1.5, false),
+        (2.5, 1.0, 1.5, true),
+    ];
+    let mut shadow_at = Vec::new();
+    for (i, &(cube_x, light_x, camera_x, lights)) in steps.iter().enumerate() {
+        let (draws, points, camera) = scene(cube_x, light_x, camera_x, lights);
+        let frame = FrameDesc {
+            draws: &draws,
+            point_lights: &points,
+            ..FrameDesc::new(camera, &settings)
+        };
+        let img = render(&mut renderer, &ctx, &frame, w, h);
+        if !lights {
+            continue;
+        }
+        let expected = fresh(cube_x, light_x, camera_x);
+        let differing = img
+            .pixels
+            .iter()
+            .zip(&expected.pixels)
+            .filter(|(a, b)| a.abs_diff(**b) > 2)
+            .count();
+        assert!(
+            differing == 0,
+            "step {i}: {differing} channels differ from a fresh render"
+        );
+        // The cube (2 units up) casts its shadow from the light (4 units up) onto the floor.
+        let under = light_x + (cube_x - light_x) * 2.0;
+        let (sx, sy) = project(&camera, w, h, Vec3::new(under, 0.0, 0.0));
+        shadow_at.push(img.mean_luma(sx, sy, 1));
+    }
+    assert!(
+        shadow_at.iter().all(|l| *l < 10.0),
+        "shadows: {shadow_at:?}"
+    );
+}
+
 #[test]
 fn shadow_budget_limits_shadowed_lights() {
     let Some((ctx, mut renderer)) = setup() else {

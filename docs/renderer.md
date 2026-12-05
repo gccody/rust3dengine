@@ -166,6 +166,17 @@ strip parsing).
   light may still take a tile a point light could not. The rest are shaded unshadowed. The atlas
   is allocated the first time a shadowed light is visible (4096² `Depth32Float` = 64 MiB by
   default) and released when local shadows are disabled.
+- **Reused shadow tiles.** A local light's shadow does not depend on the camera, and in most
+  frames nothing in its range moves, so each tile remembers what it was rendered from: its
+  view-projection and a hash of the casters it saw (mesh and generation, transform, and for
+  cut-out casters their material and alpha). A tile whose light and casters are unchanged keeps
+  its depth; the atlas pass loads the atlas, resets only the changed tiles to the far depth (a
+  depth-only triangle in the tile viewport) and renders them again, and is skipped when no tile
+  changed. Lights keep their tiles while their view is unchanged, even when importance
+  reorders them (a light that moved takes the first free run of tiles; a fragmented atlas is
+  packed again). Skinned or morphed casters and casters with a custom shader make a tile
+  render every frame (their depth can change while the draw does not). A five-torch dungeon
+  (`projects/brackeys3d`) went from 30 cube faces per frame to none once the level settled.
 - **Shadow filtering.** Tiles are widened by the PCF kernel so filtering never leaves a tile
   (point faces use a slightly wider than 90° field of view). Receivers are offset along the
   normal (`normal_bias` texels, growing at grazing angles) and towards the light (`depth_bias`
@@ -317,7 +328,11 @@ off by default.
 outline passes (instances included; full-screen passes are not counted), and `gpu_passes`
 holds the GPU time of seven pass groups (`GPU_PASS_GROUPS`: shadows, depth prepass, ambient
 occlusion, opaque & transparent, particles, post (exposure, bloom, DoF), tone map & output).
-A pass added to `encode_passes` counts towards the group it is encoded in.
+A pass added to `encode_passes` counts towards the group it is encoded in. `cpu` holds the
+wall-clock time of the renderer's CPU phases (`renderer: prepare` with its sub-phases
+`prepare: collect draws`, `prepare: shadow batches` and `prepare: uploads & effects`,
+`renderer: encode`, `renderer: submit`), always measured; the runtime forwards all of it to
+the frame profiler (`docs/profiling.md`).
 
 Counting is always on (two atomic adds per draw). **GPU timing is off by default**, so a
 shipped game never pays for it: `set_gpu_timing(GpuTiming::On)` keeps it on (the editor does

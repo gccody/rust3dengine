@@ -225,10 +225,6 @@ The port of Brackeys' Godot tutorial runs at 1.36 ms per frame against Godot
 4.3's 0.89 ms on the same flythrough (RTX 3080, 1280×720; see the project
 README). Gaps it showed:
 
-* **Local shadows are redrawn every frame.** Five shadowed torches cost
-  0.36 ms (30 cube faces); Godot spends 0.11 ms because it re-renders a
-  positional light's shadow only when something in its range changes.
-  Caching static lights' atlas tiles would close most of the gap.
 * **No control over the HDRI sun in ambient light.** With a directional
   light, `max_radiance` is always 20, so a scene cannot keep the sky's warm
   bounce the way Godot does. The port fakes it with `sky_tint`, which also

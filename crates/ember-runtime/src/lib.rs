@@ -52,6 +52,7 @@ pub mod particle_trails;
 pub mod particles;
 pub mod pause_menu;
 pub mod physics_meshes;
+pub mod profiling;
 pub mod render;
 pub mod render_effects;
 pub mod render_lighting;

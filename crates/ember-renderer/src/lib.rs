@@ -45,6 +45,7 @@ mod renderer;
 pub mod samples;
 pub mod settings;
 pub mod shadow;
+mod shadow_cache;
 mod targets;
 pub mod texture_options;
 pub mod trails;
@@ -57,8 +58,8 @@ pub use ibl::EnvironmentOptions;
 pub use image_data::ProceduralSky;
 pub use lut::ColorLut;
 pub use renderer::{
-    FrameStats, GPU_PASS_GROUPS, GPU_TIMING_LEASE_FRAMES, GpuTiming, ImportedModel, ImportedNode,
-    MAX_DECALS, PassTiming, Renderer, srgb_to_linear,
+    CpuTiming, FrameStats, GPU_PASS_GROUPS, GPU_TIMING_LEASE_FRAMES, GpuTiming, ImportedModel,
+    ImportedNode, MAX_DECALS, PassTiming, Renderer, srgb_to_linear,
 };
 pub use texture_options::TextureOptions;
 pub use uniforms::{MAX_DIRECTIONAL_LIGHTS, MAX_POINT_LIGHTS, MAX_SHADOW_TILES, MAX_SPOT_LIGHTS};

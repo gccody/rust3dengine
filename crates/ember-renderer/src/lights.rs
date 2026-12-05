@@ -60,6 +60,8 @@ pub(crate) struct ShadowTileView {
     pub light_range: f32,
     /// Pixel viewport `(x, y, size)` in the atlas.
     pub viewport: (u32, u32, u32),
+    /// Tile index in the atlas.
+    pub tile: u32,
 }
 
 /// Result of [`plan_local_lights`].
@@ -67,9 +69,10 @@ pub(crate) struct ShadowTileView {
 pub(crate) struct LocalLightPlan {
     /// Lights in GPU order.
     pub lights: Vec<GpuLocalLight>,
-    /// GPU description of every used atlas tile (index = tile index).
+    /// GPU description of the atlas tiles up to the last used one (index = tile index;
+    /// unused tiles in between are zeroed).
     pub tiles: Vec<GpuShadowTile>,
-    /// Render information of every used atlas tile.
+    /// Render information of every used atlas tile, light by light.
     pub views: Vec<ShadowTileView>,
 }
 
@@ -158,13 +161,15 @@ const CUBE_FACES: [Vec3; 6] = [
     Vec3::NEG_Z,
 ];
 
-/// Selects the local lights of a frame and assigns shadow tiles.
+/// Selects the local lights of a frame and assigns shadow tiles. `previous` holds the
+/// view-projection last rendered into each atlas tile (see [`assign_shadows`]).
 pub(crate) fn plan_local_lights(
     points: &[PointLightDesc],
     spots: &[SpotLightDesc],
     frustum: &Frustum,
     camera: Vec3,
     shadows: Option<&LocalShadowConfig>,
+    previous: &[Option<Mat4>],
 ) -> LocalLightPlan {
     let point_candidates: Vec<(usize, Candidate)> = points
         .iter()
@@ -237,7 +242,7 @@ pub(crate) fn plan_local_lights(
 
     let mut plan = LocalLightPlan::default();
     if let Some(cfg) = shadows {
-        assign_shadows(&mut candidates, cfg, &mut plan);
+        assign_shadows(&mut candidates, cfg, previous, &mut plan);
     }
     plan.lights = candidates.into_iter().map(|c| c.light).collect();
     plan
@@ -245,9 +250,16 @@ pub(crate) fn plan_local_lights(
 
 /// Gives the most important shadow casters atlas tiles (in importance order) until the
 /// light budget or the atlas runs out.
+///
+/// Tile placement is stable: a light whose tiles would show exactly what tiles of the
+/// previous frame showed (`previous[i]`, the view-projection last rendered into tile `i`)
+/// keeps those tiles, so the renderer can reuse their depth instead of rendering them again
+/// (see `shadow_cache`). The other lights take the first free run of tiles; if the free
+/// space is too fragmented, everything is packed from tile 0 again.
 fn assign_shadows(
     candidates: &mut [Candidate],
     cfg: &LocalShadowConfig,
+    previous: &[Option<Mat4>],
     plan: &mut LocalLightPlan,
 ) {
     let mut order: Vec<usize> = (0..candidates.len())
@@ -260,9 +272,13 @@ fn assign_shadows(
             .then(a.cmp(&b))
     });
     let capacity = cfg.tile_count();
-    let mut lights_shadowed = 0;
+    // Widen each projection so a PCF kernel at the cone/face edge stays in the tile.
+    let margin = 2.0 * (cfg.pcf_radius.max(0.0) + 1.5) / cfg.tile as f32;
+    // (candidate, faces as (view-projection, field of view)) of the shadowed lights.
+    let mut chosen: Vec<(usize, Vec<(Mat4, f32)>)> = Vec::new();
+    let mut tiles_needed = 0;
     for i in order {
-        if lights_shadowed >= cfg.budget {
+        if chosen.len() as u32 >= cfg.budget {
             break;
         }
         let c = candidates[i];
@@ -271,13 +287,11 @@ fn assign_shadows(
             ShadowShape::Point => 6,
             ShadowShape::Spot { .. } => 1,
         };
-        if plan.tiles.len() + needed > capacity {
+        if tiles_needed + needed > capacity {
             // A spot light may still fit after a point light did not.
             continue;
         }
-        let first = plan.tiles.len();
-        // Widen each projection so a PCF kernel at the cone/face edge stays in the tile.
-        let margin = 2.0 * (cfg.pcf_radius.max(0.0) + 1.5) / cfg.tile as f32;
+        tiles_needed += needed;
         let near = shadow_near(c.range);
         let faces: Vec<(Vec3, f32)> = match shape {
             ShadowShape::Point => CUBE_FACES
@@ -289,13 +303,31 @@ fn assign_shadows(
                 vec![(direction, (2.0 * half).min(170f32.to_radians()))]
             }
         };
-        for (dir, fov) in faces {
-            let index = plan.tiles.len() as u32;
-            let proj = glam::camera::rh::proj::directx::perspective(fov, 1.0, near, c.range);
-            let view_proj = proj * look_to(c.position, dir);
+        let faces = faces
+            .into_iter()
+            .map(|(dir, fov)| {
+                let proj = glam::camera::rh::proj::directx::perspective(fov, 1.0, near, c.range);
+                (proj * look_to(c.position, dir), fov)
+            })
+            .collect();
+        chosen.push((i, faces));
+    }
+
+    let firsts = place_tiles(&chosen, capacity, previous);
+    let used = chosen
+        .iter()
+        .zip(&firsts)
+        .map(|((_, faces), first)| first + faces.len())
+        .max()
+        .unwrap_or(0);
+    plan.tiles = vec![GpuShadowTile::default(); used];
+    let atlas = cfg.atlas as f32;
+    for ((i, faces), &first) in chosen.iter().zip(&firsts) {
+        let c = &candidates[*i];
+        for (face, &(view_proj, fov)) in faces.iter().enumerate() {
+            let index = (first + face) as u32;
             let (tx, ty) = (index % cfg.per_row, index / cfg.per_row);
-            let atlas = cfg.atlas as f32;
-            plan.tiles.push(GpuShadowTile {
+            plan.tiles[index as usize] = GpuShadowTile {
                 view_proj: view_proj.to_cols_array_2d(),
                 rect: [
                     (tx * cfg.tile) as f32 / atlas,
@@ -309,18 +341,64 @@ fn assign_shadows(
                     cfg.normal_bias,
                     0.0,
                 ],
-            });
+            };
             plan.views.push(ShadowTileView {
                 view_proj,
                 frustum: Frustum::from_view_proj(&view_proj),
                 light_position: c.position,
                 light_range: c.range,
                 viewport: (tx * cfg.tile, ty * cfg.tile, cfg.tile),
+                tile: index,
             });
         }
-        candidates[i].light.color_shadow[3] = first as f32;
-        lights_shadowed += 1;
+        candidates[*i].light.color_shadow[3] = first as f32;
     }
+}
+
+/// The first tile of every chosen light (see [`assign_shadows`]): lights whose faces match
+/// a run of `previous` tiles keep it, the rest take the first free run that fits.
+fn place_tiles(
+    chosen: &[(usize, Vec<(Mat4, f32)>)],
+    capacity: usize,
+    previous: &[Option<Mat4>],
+) -> Vec<usize> {
+    let mut used = vec![false; capacity];
+    let mut firsts: Vec<Option<usize>> = vec![None; chosen.len()];
+    for (slot, (_, faces)) in firsts.iter_mut().zip(chosen) {
+        let n = faces.len();
+        *slot = (0..(capacity + 1).saturating_sub(n)).find(|&start| {
+            (0..n).all(|f| {
+                !used[start + f] && previous.get(start + f).copied().flatten() == Some(faces[f].0)
+            })
+        });
+        if let Some(start) = *slot {
+            used[start..start + n].fill(true);
+        }
+    }
+    for (slot, (_, faces)) in firsts.iter_mut().zip(chosen) {
+        if slot.is_some() {
+            continue;
+        }
+        let n = faces.len();
+        *slot = (0..(capacity + 1).saturating_sub(n))
+            .find(|&start| used[start..start + n].iter().all(|u| !u));
+        match *slot {
+            Some(start) => used[start..start + n].fill(true),
+            None => {
+                // Fragmented: pack everything again (the total always fits).
+                let mut next = 0;
+                return chosen
+                    .iter()
+                    .map(|(_, faces)| {
+                        let first = next;
+                        next += faces.len();
+                        first
+                    })
+                    .collect();
+            }
+        }
+    }
+    firsts.into_iter().map(|f| f.unwrap_or(0)).collect()
 }
 
 /// Packs the additional directional lights (invalid ones are skipped, at most
@@ -389,7 +467,7 @@ mod tests {
             range: 0.0,
             ..point(-3.0)
         });
-        let plan = plan_local_lights(&lights, &[], &frustum(), Vec3::ZERO, None);
+        let plan = plan_local_lights(&lights, &[], &frustum(), Vec3::ZERO, None, &[]);
         assert_eq!(plan.lights.len(), MAX_POINT_LIGHTS);
         let max_z = plan
             .lights
@@ -434,6 +512,7 @@ mod tests {
             &frustum(),
             Vec3::ZERO,
             None,
+            &[],
         );
         assert_eq!(plan.lights.len(), 1);
         let l = plan.lights[0];
@@ -469,7 +548,7 @@ mod tests {
             .collect();
         // A bright light far away beats a dim one nearby only when it is bright enough.
         lights[3].intensity = 1e6;
-        let plan = plan_local_lights(&lights, &[], &frustum(), Vec3::ZERO, Some(&config(2)));
+        let plan = plan_local_lights(&lights, &[], &frustum(), Vec3::ZERO, Some(&config(2)), &[]);
         let shadowed: Vec<usize> = plan
             .lights
             .iter()
@@ -484,7 +563,7 @@ mod tests {
         assert_eq!(plan.views[5].viewport, (512, 512, 512));
         assert_eq!(plan.tiles[5].rect[..3], [0.25, 0.25, 0.25]);
         // A zero budget shadows nothing.
-        let none = plan_local_lights(&lights, &[], &frustum(), Vec3::ZERO, Some(&config(0)));
+        let none = plan_local_lights(&lights, &[], &frustum(), Vec3::ZERO, Some(&config(0)), &[]);
         assert!(none.tiles.is_empty());
     }
 
@@ -506,7 +585,7 @@ mod tests {
             position: Vec3::new(0.0, 3.0, -6.0),
             ..SpotLightDesc::default()
         };
-        let plan = plan_local_lights(&[p], &[s, s], &frustum(), Vec3::ZERO, Some(&cfg));
+        let plan = plan_local_lights(&[p], &[s, s], &frustum(), Vec3::ZERO, Some(&cfg), &[]);
         assert_eq!(
             plan.lights[0].color_shadow[3], -1.0,
             "point light does not fit"
@@ -514,6 +593,69 @@ mod tests {
         assert_eq!(plan.lights[1].color_shadow[3], 0.0);
         assert_eq!(plan.lights[2].color_shadow[3], 1.0);
         assert_eq!(plan.tiles.len(), 2);
+    }
+
+    fn previous_tiles(plan: &LocalLightPlan) -> Vec<Option<Mat4>> {
+        let mut v = vec![None; 16];
+        for view in &plan.views {
+            v[view.tile as usize] = Some(view.view_proj);
+        }
+        v
+    }
+
+    #[test]
+    fn lights_keep_their_tiles_while_their_view_is_unchanged() {
+        let a = PointLightDesc {
+            cast_shadows: true,
+            ..point(-4.0)
+        };
+        let b = PointLightDesc {
+            cast_shadows: true,
+            ..point(-8.0)
+        };
+        let cfg = config(8);
+        let plan = |lights: &[PointLightDesc], camera: Vec3, previous: &[Option<Mat4>]| {
+            plan_local_lights(lights, &[], &frustum(), camera, Some(&cfg), previous)
+        };
+        let first = plan(&[a, b], Vec3::ZERO, &[]);
+        assert_eq!(first.lights[0].color_shadow[3], 0.0);
+        assert_eq!(first.lights[1].color_shadow[3], 6.0);
+        // Next to `b` it becomes the most important light, but both keep their tiles.
+        let moved = plan(&[a, b], Vec3::new(0.0, 0.0, -8.0), &previous_tiles(&first));
+        assert_eq!(moved.lights[0].color_shadow[3], 0.0);
+        assert_eq!(moved.lights[1].color_shadow[3], 6.0);
+        assert_eq!(moved.views[0].tile, 6, "views are listed light by light");
+        // A light that moved takes free tiles; the unchanged one stays put.
+        let a2 = PointLightDesc {
+            position: Vec3::new(0.0, 0.0, -4.5),
+            ..a
+        };
+        let next = plan(&[a2, b], Vec3::ZERO, &previous_tiles(&first));
+        assert_eq!(next.lights[0].color_shadow[3], 0.0);
+        assert_eq!(next.lights[1].color_shadow[3], 6.0);
+        // Tiles before a kept light are zeroed when nothing uses them.
+        let only_b = plan(&[b], Vec3::ZERO, &previous_tiles(&first));
+        assert_eq!(only_b.lights[0].color_shadow[3], 6.0);
+        assert_eq!(only_b.tiles.len(), 12);
+        assert_eq!(only_b.tiles[0], GpuShadowTile::default());
+        assert_eq!(only_b.views.len(), 6);
+    }
+
+    #[test]
+    fn fragmented_atlases_are_packed_again() {
+        let m = |x: f32| Mat4::from_translation(Vec3::splat(x));
+        let spot = (0, vec![(m(1.0), 1.0)]);
+        let point = (1, (0..6).map(|i| (m(10.0 + i as f32), 1.0)).collect());
+        let mut previous = vec![None; 8];
+        previous[3] = Some(m(1.0));
+        // The spot keeps tile 3; the point light fits neither before nor after it.
+        assert_eq!(
+            place_tiles(&[spot.clone(), point.clone()], 8, &previous),
+            vec![0, 1]
+        );
+        previous[3] = None;
+        previous[7] = Some(m(1.0));
+        assert_eq!(place_tiles(&[spot, point], 8, &previous), vec![7, 0]);
     }
 
     #[test]
@@ -524,7 +666,7 @@ mod tests {
             range: 10.0,
             ..SpotLightDesc::default()
         };
-        let plan = plan_local_lights(&[], &[s], &frustum(), Vec3::ZERO, Some(&config(4)));
+        let plan = plan_local_lights(&[], &[s], &frustum(), Vec3::ZERO, Some(&config(4)), &[]);
         let vp = plan.views[0].view_proj;
         // A point on the axis projects to the tile center with depth in (0, 1).
         let q = vp.project_point3(Vec3::new(0.0, 0.0, -6.0));
@@ -541,7 +683,7 @@ mod tests {
             cast_shadows: true,
             ..point(-5.0)
         };
-        let plan = plan_local_lights(&[p], &[], &frustum(), Vec3::ZERO, Some(&config(4)));
+        let plan = plan_local_lights(&[p], &[], &frustum(), Vec3::ZERO, Some(&config(4)), &[]);
         for dir in CUBE_FACES {
             let target = Vec3::new(0.0, 0.0, -5.0) + dir * 0.5;
             let covered = plan.views.iter().any(|v| {

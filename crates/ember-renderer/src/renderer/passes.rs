@@ -8,6 +8,7 @@
 //! adaptation, bloom, depth of field, tonemap/grading (+ FXAA), wireframe overlay and debug
 //! lines.
 
+use std::hash::{Hash, Hasher};
 use std::sync::mpsc;
 
 use glam::{Mat3, Mat4, Vec3};
@@ -26,6 +27,7 @@ use crate::math::Frustum;
 use crate::mesh::Aabb;
 use crate::pipelines::OutputPipelines;
 use crate::shadow::{Cascade, CascadeParams, compute_cascades};
+use crate::shadow_cache::FastHasher;
 use crate::targets::{DofTargets, Targets};
 use crate::uniforms::{
     Batch, BloomUniform, DofUniform, ExposureUniform, FogUniform, GpuDraw, LightsUniform,
@@ -61,6 +63,10 @@ impl Renderer {
             shadow_settings.clamped_resolution(),
             shadow_settings.cascade_count(),
         );
+        let prepare = std::time::Instant::now();
+        if !self.capturing {
+            self.cpu_timings.clear();
+        }
         let mut scratch = std::mem::take(&mut self.scratch);
         let plan = self.prepare_frame(ctx, frame, format, (width, height), samples, &mut scratch);
         self.ensure_lighting_groups(device);
@@ -76,12 +82,25 @@ impl Renderer {
         if !self.capturing {
             self.draw_counter.reset();
         }
+        let encode = std::time::Instant::now();
+        if !self.capturing {
+            self.cpu_timings.push(super::CpuTiming {
+                name: "renderer: prepare",
+                start: prepare,
+                duration: encode - prepare,
+            });
+        }
         self.encode_passes(encoder, &plan, &scratch, target);
         if timed && let Some(t) = &mut self.gpu_timer {
             t.end(encoder);
         }
         if !self.capturing {
             self.last_counts = self.draw_counter.get();
+            self.cpu_timings.push(super::CpuTiming {
+                name: "renderer: encode",
+                start: encode,
+                duration: encode.elapsed(),
+            });
         }
         self.scratch = scratch;
         self.frame_index = self.frame_index.wrapping_add(1);
@@ -129,12 +148,16 @@ impl Renderer {
                     normal_bias: finite_or(shadow_settings.normal_bias, 1.5).clamp(0.0, 64.0),
                 }
             });
+        if let Some(cfg) = &local_config {
+            self.shadow_cache.set_layout((cfg.atlas, cfg.tile));
+        }
         let local = plan_local_lights(
             frame.point_lights,
             frame.spot_lights,
             &view.frustum,
             view.position,
             local_config.as_ref(),
+            &self.shadow_cache.previous(),
         );
         let collect_casters = sun_shadows || !local.views.is_empty();
 
@@ -143,8 +166,11 @@ impl Renderer {
         if self.prepare_decals(device, &ctx.queue, frame.decals, size) {
             self.lighting_group = None;
         }
+        let collect = std::time::Instant::now();
         let (main_batches, transparent_batches, outline_batches) =
             self.collect_draws(device, frame, &view, collect_casters, samples, scratch);
+        self.cpu_phase("prepare: collect draws", collect);
+        let shadow_start = std::time::Instant::now();
         self.pipelines.ensure_mesh(device, false, samples);
         if scratch.any_deformed {
             self.pipelines.ensure_mesh(device, true, samples);
@@ -172,7 +198,7 @@ impl Renderer {
             let caster_min_depth = scratch
                 .casters
                 .iter()
-                .flat_map(|(_, aabb)| aabb.corners())
+                .flat_map(|(_, aabb, _)| aabb.corners())
                 .map(|c| c.dot(dir))
                 .reduce(f32::min);
             cascades = compute_cascades(&CascadeParams {
@@ -197,32 +223,14 @@ impl Renderer {
                     scratch
                         .casters
                         .iter()
-                        .filter(|(_, aabb)| cf.intersects_aabb(aabb))
-                        .map(|(item, _)| *item),
+                        .filter(|(_, aabb, _)| cf.intersects_aabb(aabb))
+                        .map(|(item, _, _)| *item),
                 );
                 cascade_batches.push(build_batches(
                     &mut scratch.cascade_items,
                     &mut scratch.instances,
                 ));
             }
-        }
-        let mut tile_batches = Vec::with_capacity(local.views.len());
-        for tile in &local.views {
-            scratch.cascade_items.clear();
-            scratch.cascade_items.extend(
-                scratch
-                    .casters
-                    .iter()
-                    .filter(|(_, aabb)| {
-                        aabb_sphere_overlap(aabb, tile.light_position, tile.light_range)
-                            && tile.frustum.intersects_aabb(aabb)
-                    })
-                    .map(|(item, _)| *item),
-            );
-            tile_batches.push(build_batches(
-                &mut scratch.cascade_items,
-                &mut scratch.instances,
-            ));
         }
         // The atlas is allocated the first time a tile is needed and then kept (lights that
         // flicker in and out of view must not reallocate it every frame); it is resized when
@@ -233,7 +241,33 @@ impl Renderer {
             (None, _) => 1,
         };
         self.ensure_shadow_atlas(device, atlas_size);
+        // Tiles whose light and casters did not change keep their depth (`shadow_cache`).
+        let mut tile_batches = Vec::with_capacity(local.views.len());
+        for tile in &local.views {
+            scratch.cascade_items.clear();
+            let mut contents = FastHasher::default();
+            let mut volatile = false;
+            for (item, aabb, hash) in &scratch.casters {
+                if aabb_sphere_overlap(aabb, tile.light_position, tile.light_range)
+                    && tile.frustum.intersects_aabb(aabb)
+                {
+                    scratch.cascade_items.push(*item);
+                    match hash {
+                        Some(h) => contents.write_u64(*h),
+                        None => volatile = true,
+                    }
+                }
+            }
+            let contents = (!volatile).then(|| contents.finish());
+            tile_batches.push(
+                self.shadow_cache
+                    .needs_render(tile.tile, tile.view_proj, contents)
+                    .then(|| build_batches(&mut scratch.cascade_items, &mut scratch.instances)),
+            );
+        }
+        self.cpu_phase("prepare: shadow batches", shadow_start);
 
+        let uploads = std::time::Instant::now();
         self.upload_draws(ctx, scratch);
         self.upload_views(ctx, &view, &cascades, &local, frame.time);
         self.upload_lights(
@@ -272,6 +306,7 @@ impl Renderer {
             !debug.is_data_view(),
         );
         let (depth_line_vertices, line_vertices) = self.upload_lines(ctx, frame, scratch);
+        self.cpu_phase("prepare: uploads & effects", uploads);
 
         FramePlan {
             output,
@@ -300,6 +335,18 @@ impl Renderer {
             format,
             depth_line_vertices,
             line_vertices,
+        }
+    }
+
+    /// Records a CPU sub-phase of the frame that began at `start` (see
+    /// [`super::CpuTiming`]); probe captures are not the user's frame.
+    fn cpu_phase(&mut self, name: &'static str, start: std::time::Instant) {
+        if !self.capturing {
+            self.cpu_timings.push(super::CpuTiming {
+                name,
+                start,
+                duration: start.elapsed(),
+            });
         }
     }
 
@@ -538,7 +585,23 @@ impl Renderer {
                     material: if masked || shader != 0 { material } else { 0 },
                     ..sort
                 };
-                scratch.casters.push((caster, world));
+                // What the caster's depth depends on (see `shadow_cache`).
+                let contents = (!deformed && shader == 0).then(|| {
+                    let mut h = FastHasher::default();
+                    h.write_u32(item.mesh.index);
+                    h.write_u32(item.mesh.generation);
+                    for v in item.transform.to_cols_array() {
+                        h.write_u32(v.to_bits());
+                    }
+                    if masked {
+                        key.hash(&mut h);
+                        let draw = &scratch.draws[draw_index as usize];
+                        h.write_u32(draw.base_color[3].to_bits());
+                        h.write_u32(draw.alpha[0].to_bits());
+                    }
+                    h.finish()
+                });
+                scratch.casters.push((caster, world, contents));
             }
         }
         if bad_deform && !self.warned_bad_deform {
@@ -1264,25 +1327,38 @@ impl Renderer {
             pass.set_bind_group(0, &self.view_group, &[offset]);
             self.draw_shadow_batches(&mut pass, batches, scratch);
         }
-        if plan.tile_batches.is_empty() {
+        if plan.tile_batches.iter().all(Option::is_none) {
             return;
         }
-        // One pass over the whole atlas: each tile is a viewport.
-        let mut pass = depth_pass(
-            encoder,
-            "local shadow atlas pass",
-            &self.shadow_atlas.view,
-            1.0,
-        );
+        // One pass over the whole atlas, keeping the tiles that are still valid: each changed
+        // tile is a viewport, reset to the far depth and rendered again.
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("local shadow atlas pass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.shadow_atlas.view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
         for (i, (batches, viewport)) in plan
             .tile_batches
             .iter()
             .zip(&plan.tile_viewports)
             .enumerate()
         {
+            let Some(batches) = batches else { continue };
             let (x, y, size) = *viewport;
             pass.set_viewport(x as f32, y as f32, size as f32, size as f32, 0.0, 1.0);
             pass.set_scissor_rect(x, y, size, size);
+            pass.set_pipeline(&self.pipelines.shadow_clear);
+            pass.draw(0..3, 0..1);
             let offset = (self.view_stride * (TILE_VIEW_SLOT + i as u64)) as u32;
             pass.set_bind_group(0, &self.view_group, &[offset]);
             self.draw_shadow_batches(&mut pass, batches, scratch);
@@ -1799,7 +1875,8 @@ struct FramePlan {
     dof_active: bool,
     cascade_batches: Vec<Vec<Batch>>,
     /// Caster batches of each local shadow atlas tile.
-    tile_batches: Vec<Vec<Batch>>,
+    /// Batches of every planned atlas tile; `None` for tiles whose depth is reused.
+    tile_batches: Vec<Option<Vec<Batch>>>,
     /// Pixel viewport `(x, y, size)` of each tile.
     tile_viewports: Vec<(u32, u32, u32)>,
     ssao_enabled: bool,

@@ -3064,3 +3064,59 @@ fn agent_adds_effects_dresses_the_player_and_fixes_a_trigger_nobody_touches() {
         assert_eq!(err.code, codes::INVALID_PARAMS);
     });
 }
+
+#[test]
+fn agent_profiles_play_mode_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    dispatch(
+        &mut core,
+        "script.write",
+        json!({"path": "scripts/spin.spk", "source": "fn on_update(dt: float) { self.position = self.position + vec3(dt, 0, 0) }"}),
+    )
+    .unwrap();
+    dispatch(
+        &mut core,
+        "entity.create",
+        json!({"name": "Spinner", "components": {"script": {"path": "scripts/spin.spk"}}}),
+    )
+    .unwrap();
+    // Nothing to stop yet.
+    assert!(dispatch(&mut core, "profiler.stop", json!({})).is_err());
+    dispatch(&mut core, "play.start", json!({})).unwrap();
+    dispatch(&mut core, "profiler.start", json!({"frames": 1000})).unwrap();
+    dispatch(&mut core, "play.step", json!({"frames": 12})).unwrap();
+    let out = dispatch(
+        &mut core,
+        "profiler.stop",
+        json!({"path": "profiles/run.json", "skip": 2}),
+    )
+    .unwrap();
+    // Other tests in this process may end frames too; at least ours are there.
+    assert!(out["frames"].as_u64().unwrap() >= 10, "{out}");
+    let trace = std::path::PathBuf::from(out["trace"].as_str().unwrap());
+    assert_eq!(trace, dir.path().join("profiles").join("run.json"));
+    let json: Value = serde_json::from_slice(&std::fs::read(&trace).unwrap()).unwrap();
+    assert!(json["traceEvents"].as_array().unwrap().len() > 10);
+    let text = std::fs::read_to_string(out["summary_path"].as_str().unwrap()).unwrap();
+    assert!(text.contains("scripts"), "{text}");
+    let rows = out["summary"].as_array().unwrap();
+    for name in ["frame", "simulation", "scripts", "sim: physics"] {
+        let row = rows
+            .iter()
+            .find(|r| r["name"] == name)
+            .unwrap_or_else(|| panic!("{name} missing from {out}"));
+        assert!(row["avg"].as_f64().unwrap() >= 0.0);
+    }
+    // Paths are confined to the project unless absolute.
+    dispatch(&mut core, "profiler.start", json!({})).unwrap();
+    assert!(
+        dispatch(
+            &mut core,
+            "profiler.stop",
+            json!({"path": "../escape.json"})
+        )
+        .is_err()
+    );
+}

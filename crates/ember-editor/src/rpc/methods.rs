@@ -575,6 +575,16 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Statistics of the last rendered frame (the viewport, or the last render.screenshot in headless mode): {draw_calls, triangles, gpu_ms, gpu_passes: [{name, ms}] or null without GPU timestamp support}.",
     },
     MethodDoc {
+        name: "profiler.start",
+        params: "frames?: int (100000)",
+        doc: "Start a frame profile (CPU scopes of simulation, scripts, physics, scene extraction and renderer, GPU pass times, draw counts) of at most `frames` frames; replaces one already running. Frames end with each editor tick and each stepped frame.",
+    },
+    MethodDoc {
+        name: "profiler.stop",
+        params: "path?: string (.ember/profile.json), skip?: int (0)",
+        doc: "Stop the profile, drop the first `skip` frames, write a Chrome trace (open in ui.perfetto.dev) to `path` and its summary table next to it (.txt). Returns {frames, trace, summary_path, summary: [{name, frames, calls_per_frame, avg, p50, p95, max}]} (milliseconds; `gpu: ` rows are GPU pass groups, `count: ` rows counters).",
+    },
+    MethodDoc {
         name: "render.debug_views",
         params: "",
         doc: "Names of the debug views accepted by render.screenshot `view` (lit, unlit, normals, ...).",
@@ -2006,6 +2016,35 @@ pub fn dispatch(
                 .frame_stats()
                 .ok_or_else(|| RpcError::app("this editor host has no renderer statistics"))?;
             Ok(frame_stats_json(&stats))
+        }
+        "profiler.start" => {
+            let frames = param(p, "frames")
+                .and_then(Value::as_u64)
+                .unwrap_or(ember_runtime::core::profiler::MAX_FRAMES as u64);
+            ember_runtime::core::profiler::start(frames.min(usize::MAX as u64) as usize);
+            Ok(json!({"started": true}))
+        }
+        "profiler.stop" => {
+            let mut capture = ember_runtime::core::profiler::stop()
+                .ok_or_else(|| RpcError::app("no profile is running (profiler.start)"))?;
+            let skip = param(p, "skip").and_then(Value::as_u64).unwrap_or(0);
+            capture.skip_frames(skip.min(usize::MAX as u64) as usize);
+            let path = match opt_str(p, "path")? {
+                Some(path) if std::path::Path::new(path).is_absolute() => PathBuf::from(path),
+                Some(path) => core
+                    .assets
+                    .full_path(path)
+                    .map_err(|e| RpcError::invalid_params(e.to_string()))?,
+                None => core.project_dir.join(".ember").join("profile.json"),
+            };
+            let out = ember_runtime::profiling::write_capture(&capture, &path)
+                .map_err(|e| RpcError::app(e.to_string()))?;
+            Ok(json!({
+                "frames": capture.frames().len(),
+                "trace": out.trace.display().to_string(),
+                "summary_path": out.summary.display().to_string(),
+                "summary": capture.summary(),
+            }))
         }
         "render.debug_views" => Ok(json!({
             "views": DebugView::ALL.iter().map(|v| v.name()).collect::<Vec<_>>()

@@ -202,6 +202,9 @@ pub(crate) struct Pipelines {
     pub bloom_upsample: wgpu::RenderPipeline,
     pub exposure: wgpu::ComputePipeline,
     pub resolve: wgpu::RenderPipeline,
+    /// Resets one local shadow atlas tile (set as viewport) to the far depth, so
+    /// the atlas can be loaded and only changed tiles rendered again.
+    pub shadow_clear: wgpu::RenderPipeline,
     /// Depth of field: near-field CoC per tile, its dilation, and the gather.
     pub dof_tile: wgpu::RenderPipeline,
     pub dof_dilate: wgpu::RenderPipeline,
@@ -257,6 +260,15 @@ const ADDITIVE: wgpu::BlendState = wgpu::BlendState {
     },
     alpha: wgpu::BlendComponent::REPLACE,
 };
+
+/// A fullscreen triangle at the far depth (1, standard depth) without a fragment stage.
+const SHADOW_CLEAR_WGSL: &str = "
+@vertex
+fn vs_clear(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(uv * 2.0 - vec2<f32>(1.0), 1.0, 1.0);
+}
+";
 
 fn depth_state(write: bool, compare: wgpu::CompareFunction) -> wgpu::DepthStencilState {
     wgpu::DepthStencilState {
@@ -759,6 +771,24 @@ impl Pipelines {
             },
         );
 
+        let shadow_clear_module = shader(device, "shadow tile clear", &[SHADOW_CLEAR_WGSL]);
+        let shadow_clear = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow tile clear pipeline"),
+            layout: Some(&layout(device, "shadow tile clear pl", &[])),
+            vertex: wgpu::VertexState {
+                module: &shadow_clear_module,
+                entry_point: Some("vs_clear"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(depth_state(true, wgpu::CompareFunction::Always)),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
+
         let dof_module = shader(device, "depth of field", &[src::FULLSCREEN, src::DOF]);
         let dof_pl = layout(device, "depth of field pl", &[&dof_layout]);
         let dof_tile = fullscreen(
@@ -827,6 +857,7 @@ impl Pipelines {
             bloom_upsample,
             exposure,
             resolve,
+            shadow_clear,
             dof_tile,
             dof_dilate,
             dof,

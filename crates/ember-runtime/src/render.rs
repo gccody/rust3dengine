@@ -1065,9 +1065,11 @@ impl SceneRenderer {
         extra_lines: &[DebugLine],
         view: LodView,
     ) -> Option<DirectionalLightDesc> {
+        let gather = ember_core::profiler::scope("extract: gather");
         self.maintain(world, assets);
         let scene = SceneContents::gather(world);
         self.sync_environment(ctx, assets, &settings.environment, !scene.suns.is_empty());
+        drop(gather);
         self.draws.clear();
         self.point_lights.clear();
         self.spot_lights.clear();
@@ -1086,6 +1088,7 @@ impl SceneRenderer {
         }
         self.lod_view = view;
         self.lod_views[view as usize].next.clear();
+        let meshes = ember_core::profiler::scope("extract: meshes");
         for (id, mr, transform) in renderables {
             let lod = world.get::<Lod>(id);
             let mesh = match &lod {
@@ -1109,6 +1112,8 @@ impl SceneRenderer {
         }
         let memory = &mut self.lod_views[view as usize];
         std::mem::swap(&mut memory.choices, &mut memory.next);
+        drop(meshes);
+        let lights = ember_core::profiler::scope("extract: lights & effects");
 
         let suns = scene.suns;
         let drawn = |id: EntityId| {
@@ -1190,6 +1195,7 @@ impl SceneRenderer {
             }
         }
         self.extract_particle_draws(ctx, world, assets, &|id| drawn(id).matrix());
+        drop(lights);
         sun
     }
 
@@ -1434,11 +1440,20 @@ impl SceneRenderer {
         width: u32,
         height: u32,
     ) {
+        let profiling = ember_core::profiler::is_enabled();
+        if profiling {
+            // GPU pass times feed the profiler; timing stays on while it runs.
+            self.renderer.request_gpu_timing();
+        }
+        let extract = ember_core::profiler::scope("render: extract");
         let sun = self.extract(ctx, world, settings, assets, &camera, lines, LodView::Live);
         self.sync_lut(ctx, assets, settings.environment.color_lut.as_ref());
+        drop(extract);
         let render_settings = render_settings(&settings.environment);
         let mode = crate::render_effects::CaptureMode::Live;
+        let probes = ember_core::profiler::scope("render: probes");
         self.update_probes(ctx, world, &render_settings, camera, sun, mode);
+        drop(probes);
         let camera = graded_camera(world, settings, camera);
         self.lines.extend_from_slice(overlay);
         let now = Instant::now();
@@ -1472,7 +1487,11 @@ impl SceneRenderer {
             area_lights: self.lighting.area_lights(),
         };
         self.renderer.render(ctx, &frame, target, width, height);
+        if profiling {
+            record_frame_stats(&self.renderer.frame_stats());
+        }
         let format = self.renderer.output_format();
+        let _hud = ember_core::profiler::scope("hud");
         self.hud.render(ctx, target, format, (width, height), ui);
     }
 
@@ -2247,6 +2266,20 @@ fn alpha_mode(mode: ember_core::AlphaMode) -> ember_renderer::AlphaMode {
         }
         ember_core::AlphaMode::Blend => ember_renderer::AlphaMode::Blend,
     }
+}
+
+/// Forwards what the renderer measured in its last frame (CPU phases, GPU
+/// pass groups, draw calls and triangles) to the frame profiler.
+fn record_frame_stats(stats: &ember_renderer::FrameStats) {
+    use ember_core::profiler;
+    for t in &stats.cpu {
+        profiler::record_span(t.name, t.start, t.duration);
+    }
+    if let Some(passes) = &stats.gpu_passes {
+        profiler::record_gpu(passes.iter().map(|p| (p.name, p.ms)));
+    }
+    profiler::record_counter("draw calls", f64::from(stats.draw_calls));
+    profiler::record_counter("triangles", stats.triangles as f64);
 }
 
 #[cfg(test)]

@@ -94,6 +94,29 @@ pub(super) enum Step {
     Info(String),
 }
 
+impl Step {
+    /// The profiler scope this step is timed under (see
+    /// [`ember_core::profiler`]); every hook call counts as `scripts`.
+    fn profile_name(&self) -> &'static str {
+        match self {
+            Self::StartBegin => "sim: start",
+            Self::FrameBegin { .. } => "sim: frame begin",
+            Self::UiEvents { .. } => "sim: ui events",
+            Self::FixedSteps | Self::FixedBegin | Self::FixedEnd => "sim: fixed step",
+            Self::Navigation { .. } => "sim: navigation",
+            Self::Physics { .. } => "sim: physics",
+            Self::PreUpdate => "sim: interpolation",
+            Self::CallAll { .. } | Self::Calls { .. } => "scripts",
+            Self::Lifecycle(_) | Self::RemoveInstance { .. } => "sim: lifecycle",
+            Self::Messages(_) => "sim: messages",
+            Self::Animation { .. } => "sim: animation",
+            Self::SyncAudio { .. } => "sim: audio",
+            Self::FrameEnd { .. } => "sim: frame end",
+            Self::Info(_) => "sim: log",
+        }
+    }
+}
+
 /// Cursor of one lifecycle pass (see `Simulation::process_lifecycle` in the
 /// module docs of [`super`]).
 #[derive(Debug)]
@@ -188,6 +211,7 @@ impl Simulation {
 
     #[allow(clippy::too_many_lines)]
     fn exec(&mut self, step: Step) -> Flow {
+        let _scope = ember_core::profiler::scope(step.profile_name());
         match step {
             Step::StartBegin => {
                 self.state.world.update_global_transforms();

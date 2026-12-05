@@ -329,6 +329,7 @@ impl Simulation {
         if self.is_debug_paused() {
             return;
         }
+        let _scope = ember_core::profiler::scope("simulation");
         if !self.started {
             self.queue_start();
         }

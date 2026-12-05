@@ -48,6 +48,8 @@
 //!   parameter values.
 //! * [`lighting`] — baked irradiance volumes, area lights, volumetric fog and
 //!   screen-space reflection settings.
+//! * [`profiler`] — the frame profiler (CPU scopes, GPU pass times,
+//!   counters; summaries and Perfetto traces).
 
 pub mod actions;
 pub mod activation;
@@ -76,6 +78,7 @@ pub mod particles;
 pub mod persistent;
 pub mod physics;
 pub mod prefab;
+pub mod profiler;
 pub mod project;
 pub mod render_features;
 pub mod save;

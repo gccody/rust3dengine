@@ -21,7 +21,7 @@ mod stats;
 mod trails;
 mod wire;
 
-pub use stats::{FrameStats, GPU_PASS_GROUPS, GpuTiming, PassTiming};
+pub use stats::{CpuTiming, FrameStats, GPU_PASS_GROUPS, GpuTiming, PassTiming};
 
 /// Device features the renderer uses for GPU pass timing when the adapter has them.
 pub(crate) const TIMING_FEATURES: wgpu::Features = stats::GpuTimer::FEATURES;
@@ -336,7 +336,9 @@ struct Scratch {
     /// Visible alpha-blended draws with their squared camera distance.
     transparent: Vec<(f32, SortItem)>,
     sorted_transparent: Vec<SortItem>,
-    casters: Vec<(SortItem, Aabb)>,
+    /// Shadow casters with their world bounds and content hash (`None`: their depth
+    /// can change while the draw does not, see `shadow_cache`).
+    casters: Vec<(SortItem, Aabb, Option<u64>)>,
     cascade_items: Vec<SortItem>,
     /// Visible opaque/masked draws with an outline.
     outlines: Vec<SortItem>,
@@ -412,6 +414,8 @@ pub struct Renderer {
     targets: Option<Targets>,
     shadow_map: ShadowMap,
     shadow_atlas: ShadowAtlas,
+    /// What each local shadow atlas tile was last rendered from.
+    shadow_cache: crate::shadow_cache::ShadowTileCache,
     lighting_group: Option<wgpu::BindGroup>,
     sky_group: Option<wgpu::BindGroup>,
     tonemap_group: Option<wgpu::BindGroup>,
@@ -439,6 +443,8 @@ pub struct Renderer {
     draw_counter: stats::DrawCounter,
     /// Draw calls and triangles of the last finished frame.
     last_counts: (u32, u64),
+    /// CPU phases of the last frame (see [`FrameStats::cpu`]).
+    cpu_timings: Vec<CpuTiming>,
     /// GPU pass timing (`None` while timing is off or unsupported).
     gpu_timer: Option<stats::GpuTimer>,
     /// The timing the owner asked for ([`Renderer::set_gpu_timing`]).
@@ -619,6 +625,7 @@ impl Renderer {
             targets: None,
             shadow_map: ShadowMap::new(device, 1024, 1),
             shadow_atlas: ShadowAtlas::new(device, 1),
+            shadow_cache: crate::shadow_cache::ShadowTileCache::default(),
             lighting_group: None,
             sky_group: None,
             tonemap_group: None,
@@ -640,6 +647,7 @@ impl Renderer {
             fx: screen_fx::ScreenFxState::new(device),
             draw_counter: stats::DrawCounter::default(),
             last_counts: (0, 0),
+            cpu_timings: Vec::new(),
             gpu_timer: None,
             gpu_timing: GpuTiming::Off,
             timing_lease: 0,
@@ -1207,8 +1215,16 @@ impl Renderer {
                 label: Some("ember frame"),
             });
         self.encode_frame(ctx, &mut encoder, frame, target, format, width, height);
+        let submit = std::time::Instant::now();
         ctx.queue.submit([encoder.finish()]);
         self.after_submit();
+        if !self.capturing {
+            self.cpu_timings.push(CpuTiming {
+                name: "renderer: submit",
+                start: submit,
+                duration: submit.elapsed(),
+            });
+        }
     }
 
     /// What the last rendered frame cost: draw calls, triangles and (while
@@ -1219,6 +1235,7 @@ impl Renderer {
             draw_calls: self.last_counts.0,
             triangles: self.last_counts.1,
             gpu_passes: self.gpu_timer.as_ref().and_then(stats::GpuTimer::latest),
+            cpu: self.cpu_timings.clone(),
         }
     }
 
@@ -1561,6 +1578,7 @@ impl Renderer {
             return;
         }
         self.shadow_atlas = ShadowAtlas::new(device, size);
+        self.shadow_cache.clear();
         self.lighting_group = None;
     }
 

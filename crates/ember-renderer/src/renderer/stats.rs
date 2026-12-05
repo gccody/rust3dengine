@@ -56,6 +56,20 @@ pub struct PassTiming {
     pub ms: f32,
 }
 
+/// A CPU phase of the last rendered frame, measured with the wall clock
+/// (always on: a few clock reads per frame). The runtime forwards these to
+/// its frame profiler, which this crate cannot depend on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CpuTiming {
+    /// Phase name: `renderer: prepare` (culling, batching, uploads),
+    /// `renderer: encode` (recording passes) or `renderer: submit`.
+    pub name: &'static str,
+    /// When the phase began.
+    pub start: std::time::Instant,
+    /// How long it took.
+    pub duration: std::time::Duration,
+}
+
 /// What the last rendered frame cost.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FrameStats {
@@ -67,6 +81,8 @@ pub struct FrameStats {
     /// GPU time per pass group of a recent frame, or `None` when the device
     /// cannot measure it (or no measurement has arrived yet).
     pub gpu_passes: Option<Vec<PassTiming>>,
+    /// CPU time of the renderer's phases in the last frame.
+    pub cpu: Vec<CpuTiming>,
 }
 
 impl FrameStats {

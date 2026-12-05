@@ -1663,6 +1663,8 @@ impl EditorCore {
         self.tick_particle_preview(real_dt);
         self.pump_play_log();
         self.update_sound_preview(real_dt);
+        // One editor tick is one profiler frame (see `profiler.start`).
+        ember_runtime::core::profiler::end_frame();
     }
 
     /// Steps play mode by `frames` frames of `dt` seconds, even if paused.
@@ -1679,7 +1681,10 @@ impl EditorCore {
                 "a script is paused in the debugger: continue or step it first".into(),
             ));
         }
-        play.sim.step_frames(frames, dt);
+        for _ in 0..frames {
+            play.sim.step_frames(1, dt);
+            ember_runtime::core::profiler::end_frame();
+        }
         self.note_debug_pause(false);
         self.pump_play_log();
         Ok(())

@@ -27,6 +27,9 @@
 //! while it shows. `--version` prints what kind of build the player is
 //! (`ember_runtime::build_info`).
 //!
+//! `EMBER_PROFILE=<trace.json>` records a frame profile of the run and
+//! writes it when the game quits (`ember_runtime::profiling`).
+//!
 //! Release builds for Windows use the GUI subsystem (no console window
 //! pops up behind the game), and such programs have no standard output:
 //! `--version` and `--help` print nothing there, even from a terminal.
@@ -65,6 +68,7 @@ use ember_runtime::hud::{UiCommand, scale_commands};
 use ember_runtime::input_map::{map_key, map_mouse_button};
 use ember_runtime::logfile;
 use ember_runtime::pause_menu::{self, MenuInput, PauseMenu, Routing};
+use ember_runtime::profiling::ProfileSession;
 use ember_runtime::render::{SceneRenderer, game_camera};
 use ember_runtime::scene_manager::DEFAULT_UPLOAD_BUDGET;
 use ember_runtime::surface_recovery::{AcquireOutcome, RecoveryAction, SurfaceRecovery};
@@ -127,6 +131,8 @@ struct Player {
     /// The built-in pause menu (Escape), see `ember_runtime::pause_menu`.
     pause_menu: PauseMenu,
     error: Option<anyhow::Error>,
+    /// The frame profile being recorded (`EMBER_PROFILE`).
+    profile: Option<ProfileSession>,
 }
 
 /// The input method of a winit window.
@@ -291,6 +297,24 @@ impl Player {
     }
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+        self.redraw_frame(event_loop);
+        ember_runtime::core::profiler::end_frame();
+        if self.profile.as_ref().is_some_and(ProfileSession::is_full) {
+            self.finish_profile();
+        }
+    }
+
+    /// Writes the profile of this run, if one is being recorded.
+    fn finish_profile(&mut self) {
+        if let Some(session) = self.profile.take()
+            && let Err(e) = session.finish()
+        {
+            log::error!("could not write the profile: {e}");
+        }
+    }
+
+    fn redraw_frame(&mut self, event_loop: &ActiveEventLoop) {
+        let housekeeping = ember_runtime::core::profiler::scope("player: input & assets");
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f64();
         self.last_frame = now;
@@ -328,6 +352,7 @@ impl Player {
                 DEFAULT_UPLOAD_BUDGET,
             );
         }
+        drop(housekeeping);
         // Script output and errors are forwarded to the `log` crate by the
         // engine log, so they appear on stderr and in the log file.
         // While the pause menu is open the game stands still, input given
@@ -357,11 +382,13 @@ impl Player {
 
     fn present(&mut self, event_loop: &ActiveEventLoop) {
         let Some(gfx) = &mut self.gfx else { return };
+        let acquire = ember_runtime::core::profiler::scope("acquire");
         let (outcome, frame) = match gfx.surface.acquire(&gfx.ctx) {
             Ok(Some(frame)) => (AcquireOutcome::Frame, Some(frame)),
             Ok(None) => (AcquireOutcome::Skipped, None),
             Err(e) => (AcquireOutcome::Failed(e.to_string()), None),
         };
+        drop(acquire);
         // One outdated or timed-out acquire (after every resize) must not
         // drop to the idle frame rate; several in a row do.
         self.presenting = self.present_misses.record(outcome == AcquireOutcome::Frame);
@@ -387,6 +414,7 @@ impl Player {
                 } else {
                     Cow::Owned(scale_commands(&logical, state.screen_size, physical))
                 };
+                let render = ember_runtime::core::profiler::scope("render");
                 gfx.renderer.render(
                     &gfx.ctx,
                     &state.world,
@@ -400,6 +428,8 @@ impl Player {
                     width,
                     height,
                 );
+                drop(render);
+                let _present = ember_runtime::core::profiler::scope("present");
                 gfx.surface.present(&gfx.ctx, frame);
                 for err in gfx.renderer.take_errors() {
                     log::error!("asset error: {err}");
@@ -812,6 +842,7 @@ impl ApplicationHandler for Player {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.shutdown();
+        self.finish_profile();
     }
 }
 
@@ -966,6 +997,7 @@ fn run(
         last_asset_poll: Instant::now(),
         pause_menu,
         error: None,
+        profile: ProfileSession::from_env(),
     };
     event_loop.run_app(&mut player).context("event loop")?;
     match player.error {
