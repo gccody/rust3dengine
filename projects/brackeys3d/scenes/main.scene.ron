@@ -18,6 +18,7 @@
       shadows: (enabled: true, cascades: 4, resolution: 2048, max_distance: 100.0, pcf_radius: 1.5, local_shadows: true, max_local_shadows: 8),
       color_lut: "assets/grading/color_correction.png",
       msaa_samples: 4,
+      fxaa: false,
     ),
   ),
   entities: [

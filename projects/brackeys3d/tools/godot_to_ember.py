@@ -789,8 +789,13 @@ class Converter:
             lut = "assets/grading/color_correction.png"
             write_gradient_lut(os.path.join(self.dst, lut), grad["offsets"], grad["colors"])
             parts.append(f"color_lut: {ron_str(lut)}")
-        msaa = {"0": 1, "1": 2, "2": 4, "3": 8}.get(project.get("rendering", {}).get("anti_aliasing/quality/msaa_3d", "0"), 1)
+        rendering = project.get("rendering", {})
+        msaa = {"0": 1, "1": 2, "2": 4, "3": 8}.get(rendering.get("anti_aliasing/quality/msaa_3d", "0"), 1)
         parts.append(f"msaa_samples: {msaa}")
+        # Godot's screen-space AA (FXAA/SMAA) is off unless the project turns it on;
+        # Ember's FXAA is on by default.
+        fxaa = rendering.get("anti_aliasing/quality/screen_space_aa", "0") != "0"
+        parts.append(f"fxaa: {str(fxaa).lower()}")
         return "(\n    gravity: (0.0, -9.8, 0.0),\n    environment: (\n" + "".join(
             f"      {x},\n" for x in parts
         ) + "    ),\n  )"
