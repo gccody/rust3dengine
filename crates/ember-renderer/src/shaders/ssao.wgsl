@@ -1,4 +1,4 @@
-// Screen-space ambient occlusion.
+// Screen-space ambient occlusion, at half resolution.
 //
 // For each pixel the view-space position and normal are reconstructed, and N samples are
 // taken on a golden-angle spiral inside the projection of a view-space sphere of `radius`
@@ -35,7 +35,9 @@ fn ign(px: vec2<f32>) -> f32 {
 @fragment
 fn fs_ssao(in: FullscreenOut) -> @location(0) vec4<f32> {
     let size = vec2<i32>(textureDimensions(t_depth));
-    let px = vec2<i32>(in.position.xy);
+    // Rendered at half resolution: each output pixel takes the top-left full-resolution pixel
+    // of its 2×2 block (sample offsets below are in full-resolution pixels).
+    let px = min(vec2<i32>(in.position.xy) * 2, size - vec2<i32>(1));
     let depth = textureLoad(t_depth, px, 0);
     if depth <= 0.0 {
         // Sky (reversed Z far plane): no occlusion.

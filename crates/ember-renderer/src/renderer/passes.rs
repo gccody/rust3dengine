@@ -577,11 +577,13 @@ impl Renderer {
             }
             // Blended surfaces cast no shadow; masked ones cast cut-out shadows.
             if collect_casters && item.cast_shadows && !blend {
-                // Shadow batches ignore culling mode; only masked and custom-shaded casters
-                // need the material.
+                // Shadow batches ignore the material's culling mode: closed meshes cull the faces
+                // towards the light (same silhouette, half the work), open ones render both
+                // (`double_sided`). Only masked and custom-shaded casters need the material.
+                let closed = mesh.closed && !masked && shader == 0 && !mixed_mirror;
                 let caster = SortItem {
-                    double_sided: false,
-                    mirrored: false,
+                    double_sided: !closed,
+                    mirrored: closed && sort.mirrored,
                     material: if masked || shader != 0 { material } else { 0 },
                     ..sort
                 };
@@ -1288,17 +1290,20 @@ impl Renderer {
         batches: &[Batch],
         scratch: &Scratch,
     ) {
-        let mut current: Option<(bool, bool, u32)> = None;
+        let mut current: Option<(bool, bool, u32, usize)> = None;
         for batch in batches {
             let Some(set) = self.pipelines.shadow_for(batch.shader, batch.deformed) else {
                 continue;
             };
-            let state = (batch.masked, batch.deformed, batch.shader);
+            // Casters are marked double sided unless they are closed (see `collect_draws`).
+            let state = (batch.masked, batch.deformed, batch.shader, batch.variant());
             if current != Some(state) {
                 pass.set_pipeline(if batch.masked {
                     &set.shadow_mask
-                } else {
+                } else if batch.double_sided {
                     &set.shadow
+                } else {
+                    &set.shadow_closed[usize::from(batch.mirrored)]
                 });
                 current = Some(state);
             }

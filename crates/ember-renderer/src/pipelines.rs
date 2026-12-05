@@ -64,7 +64,12 @@ pub(crate) struct OutputPipelines {
 /// Shadow-caster pipelines of one vertex flavour (single-sample depth only).
 #[derive(Debug)]
 pub(crate) struct ShadowPipelines {
+    /// Both faces (open meshes: a single-sided plane still casts).
     pub shadow: wgpu::RenderPipeline,
+    /// Closed meshes: only the faces turned away from the light, half the rasterization for
+    /// the same silhouette (and no self-shadowing acne on lit faces). Indexed by mirrored
+    /// winding.
+    pub shadow_closed: [wgpu::RenderPipeline; 2],
     /// Shadow casters with alpha-masked materials.
     pub shadow_mask: wgpu::RenderPipeline,
 }
@@ -1002,27 +1007,42 @@ impl Pipelines {
             slope_scale: 1.5,
             clamp: 0.0,
         };
-        // Shadow casters are rendered without culling, so the winding of mirrored
-        // transforms is irrelevant here.
-        let shadow = Self::mesh_pipeline(
-            device,
-            &MeshPipelineDesc {
-                label: "shadow pipeline",
-                module,
-                layout: if custom {
-                    &layouts.masked
-                } else {
-                    &layouts.depth_only
+        // Open casters render both faces (the winding of mirrored transforms is irrelevant);
+        // closed ones cull the faces towards the light.
+        let depth_only = |label: &str, cull: Option<wgpu::Face>, front: wgpu::FrontFace| {
+            Self::mesh_pipeline(
+                device,
+                &MeshPipelineDesc {
+                    label,
+                    module,
+                    layout: if custom {
+                        &layouts.masked
+                    } else {
+                        &layouts.depth_only
+                    },
+                    fragment: None,
+                    depth: shadow_depth.clone(),
+                    raster: (cull, front),
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    deformed,
+                    vertex: VertexStage::Shadow,
+                    samples: 1,
                 },
-                fragment: None,
-                depth: shadow_depth.clone(),
-                raster: (None, wgpu::FrontFace::Ccw),
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                deformed,
-                vertex: VertexStage::Shadow,
-                samples: 1,
-            },
-        );
+            )
+        };
+        let shadow = depth_only("shadow pipeline", None, wgpu::FrontFace::Ccw);
+        let shadow_closed = [
+            depth_only(
+                "closed shadow pipeline",
+                Some(wgpu::Face::Front),
+                wgpu::FrontFace::Ccw,
+            ),
+            depth_only(
+                "closed mirrored shadow pipeline",
+                Some(wgpu::Face::Front),
+                wgpu::FrontFace::Cw,
+            ),
+        ];
         let shadow_mask = Self::mesh_pipeline(
             device,
             &MeshPipelineDesc {
@@ -1045,6 +1065,7 @@ impl Pipelines {
         );
         ShadowPipelines {
             shadow,
+            shadow_closed,
             shadow_mask,
         }
     }

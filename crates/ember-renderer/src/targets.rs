@@ -300,8 +300,11 @@ impl Targets {
         let depth = view(&target(device, "depth target", size, DEPTH_FORMAT, 1, 1));
         let normal = view(&target(device, "normal target", size, NORMAL_FORMAT, 1, 1));
         let hdr = view(&target(device, "hdr target", size, HDR_FORMAT, 1, 1));
-        let ao_raw = view(&target(device, "ssao raw target", size, AO_FORMAT, 1, 1));
-        let ao_tmp = view(&target(device, "ssao blur target", size, AO_FORMAT, 1, 1));
+        // Occlusion is computed and blurred horizontally at half resolution; the vertical blur
+        // writes the full-resolution result, upsampling with depth- and normal-aware weights.
+        let half = (width.div_ceil(2).max(1), height.div_ceil(2).max(1));
+        let ao_raw = view(&target(device, "ssao raw target", half, AO_FORMAT, 1, 1));
+        let ao_tmp = view(&target(device, "ssao blur target", half, AO_FORMAT, 1, 1));
         let ao = view(&target(device, "ssao target", size, AO_FORMAT, 1, 1));
 
         let msaa = (samples > 1).then(|| {
