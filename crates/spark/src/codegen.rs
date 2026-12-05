@@ -255,12 +255,21 @@ fn const_key(v: &Value) -> Option<ConstKey> {
 }
 
 /// A place whose sub-expressions have been evaluated into registers.
+#[derive(Clone)]
 enum EPlace {
     Local(Reg),
     Global(u16),
     Index {
         arr: Reg,
         idx: Reg,
+    },
+    /// A field of a struct held in an array (`a[i].f`): read, written and
+    /// detached in place with one instruction each, without copying the
+    /// element into a register.
+    IndexField {
+        arr: Reg,
+        idx: Reg,
+        field: u8,
     },
     Prop {
         obj: Reg,
@@ -1231,6 +1240,13 @@ impl FnGen {
                 }
             }
             TPlace::Field { inner, field } => {
+                if let (TPlace::Index { array, index }, Ok(field)) =
+                    (&**inner, u8::try_from(*field))
+                {
+                    let arr = self.expr_any(array);
+                    let idx = self.expr_any(index);
+                    return EPlace::IndexField { arr, idx, field };
+                }
                 let inner = self.eval_place(inner, span);
                 let holder = self.load(&inner, span);
                 EPlace::Field {
@@ -1281,6 +1297,17 @@ impl FnGen {
                         dst,
                         arr: *arr,
                         idx: *idx,
+                    },
+                    span,
+                );
+            }
+            EPlace::IndexField { arr, idx, field } => {
+                self.emit(
+                    Instr::GetIndexField {
+                        dst,
+                        arr: *arr,
+                        idx: *idx,
+                        field: *field,
                     },
                     span,
                 );
@@ -1348,6 +1375,16 @@ impl FnGen {
                     span,
                 );
             }
+            EPlace::IndexField { arr, idx, field } => {
+                self.emit(
+                    Instr::ClearIndexField {
+                        arr: *arr,
+                        idx: *idx,
+                        field: *field,
+                    },
+                    span,
+                );
+            }
             EPlace::MapEntry { map, key } => {
                 self.emit(
                     Instr::ClearMapValue {
@@ -1395,6 +1432,19 @@ impl FnGen {
                     Instr::SetIndex {
                         arr: *arr,
                         idx: *idx,
+                        src,
+                    },
+                    span,
+                );
+            }
+            EPlace::IndexField { arr, idx, field } => {
+                // Writes the field in place (copying the element only if it
+                // is shared), so it needs no detaching.
+                self.emit(
+                    Instr::SetIndexField {
+                        arr: *arr,
+                        idx: *idx,
+                        field: *field,
                         src,
                     },
                     span,
@@ -1601,7 +1651,7 @@ impl FnGen {
                 // being overwritten by the write-back.
                 let snapshot = root_slot(&ep).map(|root| {
                     let r = self.alloc();
-                    self.load_into(root, r, span);
+                    self.load_into(&root, r, span);
                     (root, r)
                 });
                 let base = self.alloc_n(args.len() + 1);
@@ -1634,7 +1684,7 @@ impl FnGen {
                 );
                 if let Some((root, before)) = snapshot {
                     let now = self.alloc();
-                    self.load_into(root, now, span);
+                    self.load_into(&root, now, span);
                     self.emit(Instr::CheckSame { a: before, b: now }, span);
                 }
                 self.store_impl(&ep, base, detached, span);
@@ -1736,6 +1786,21 @@ impl FnGen {
             }
             TExprKind::Field(obj, field) => {
                 self.clear = true;
+                if let (TExprKind::Index(arr, idx), Ok(field)) = (&obj.kind, u8::try_from(*field)) {
+                    let arr = self.expr_any(arr);
+                    let idx = self.expr_any(idx);
+                    self.emit(
+                        Instr::GetIndexField {
+                            dst,
+                            arr,
+                            idx,
+                            field,
+                        },
+                        span,
+                    );
+                    self.next_reg = mark;
+                    return;
+                }
                 let src = self.expr_any(obj);
                 self.emit(
                     Instr::GetField {
@@ -1920,9 +1985,13 @@ impl FnGen {
 
 /// The global, array element or map entry that (transitively) contains a
 /// place, if any (locals and host properties have none).
-fn root_slot(p: &EPlace) -> Option<&EPlace> {
+fn root_slot(p: &EPlace) -> Option<EPlace> {
     match p {
-        EPlace::Global(_) | EPlace::Index { .. } | EPlace::MapEntry { .. } => Some(p),
+        EPlace::Global(_) | EPlace::Index { .. } | EPlace::MapEntry { .. } => Some(p.clone()),
+        EPlace::IndexField { arr, idx, .. } => Some(EPlace::Index {
+            arr: *arr,
+            idx: *idx,
+        }),
         EPlace::Field { inner, .. } | EPlace::Comp { inner, .. } => root_slot(inner),
         EPlace::Local(_) | EPlace::Prop { .. } => None,
     }

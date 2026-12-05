@@ -1404,6 +1404,59 @@ impl Vm {
                     end_critical!();
                 }
 
+                Instr::GetIndexField {
+                    dst,
+                    arr,
+                    idx,
+                    field,
+                } => {
+                    let r = get_index_field(&reg!(arr), &reg!(idx), field);
+                    match r {
+                        Ok(v) => reg!(dst) = v,
+                        Err(e) => fault!(e),
+                    }
+                }
+                Instr::SetIndexField {
+                    arr,
+                    idx,
+                    field,
+                    src,
+                } => {
+                    let v = reg!(src).clone();
+                    meter.fuel = budget;
+                    let r = set_index_field(
+                        &reg!(arr),
+                        &reg!(idx),
+                        field,
+                        v,
+                        meter,
+                        critical,
+                        &mut deferred,
+                    );
+                    budget = meter.fuel;
+                    if let Err(e) = r {
+                        fault!(e);
+                    }
+                    end_critical!();
+                }
+                Instr::ClearIndexField { arr, idx, field } => {
+                    meter.fuel = budget;
+                    let r = set_index_field(
+                        &reg!(arr),
+                        &reg!(idx),
+                        field,
+                        Value::Unit,
+                        meter,
+                        critical,
+                        &mut deferred,
+                    );
+                    budget = meter.fuel;
+                    match r {
+                        Ok(()) => critical = true,
+                        Err(e) => fault!(e),
+                    }
+                }
+
                 Instr::Jump { target } => pc = target as usize,
                 Instr::JumpIfFalse { cond, target } => match reg!(cond) {
                     Value::Bool(false) => pc = target as usize,
@@ -2005,6 +2058,74 @@ fn raise<C>(
     regs.clear();
     frames.clear();
     Err(err)
+}
+
+/// Reads field `field` of the struct (or enum payload value) held in
+/// `arr[idx]` without copying the element.
+fn get_index_field(arr: &Value, idx: &Value, field: u8) -> Result<Value, String> {
+    let (Value::Array(items), Value::Int(i)) = (arr, idx) else {
+        return Err(TYPE_FAULT.to_string());
+    };
+    let Ok(items) = items.try_borrow() else {
+        return Err("array is currently borrowed by the host".to_string());
+    };
+    let v = match usize::try_from(*i).ok().and_then(|k| items.get(k)) {
+        Some(Value::Struct(s)) => s.fields.get(usize::from(field)),
+        Some(Value::Enum(e)) => e.payload.get(usize::from(field)),
+        Some(_) => None,
+        None => {
+            return Err(format!(
+                "index {i} out of bounds for array of length {}",
+                items.len()
+            ));
+        }
+    };
+    v.cloned().ok_or_else(|| TYPE_FAULT.to_string())
+}
+
+/// Stores `value` into field `field` of the struct held in `arr[idx]`, in
+/// place. A shared struct is cloned first (copy on write); the clone is
+/// charged against the allocation budget, and inside a write-back sequence
+/// (`critical`) a failed charge is deferred to its end like other faults
+/// there.
+fn set_index_field(
+    arr: &Value,
+    idx: &Value,
+    field: u8,
+    value: Value,
+    meter: &mut Meter,
+    critical: bool,
+    deferred: &mut Option<String>,
+) -> Result<(), String> {
+    let (Value::Array(items), Value::Int(i)) = (arr, idx) else {
+        return Err(TYPE_FAULT.to_string());
+    };
+    let Ok(mut items) = items.try_borrow_mut() else {
+        return Err("array is currently borrowed by the host".to_string());
+    };
+    let len = items.len();
+    let Some(slot) = usize::try_from(*i).ok().and_then(|k| items.get_mut(k)) else {
+        return Err(format!("index {i} out of bounds for array of length {len}"));
+    };
+    let Value::Struct(s) = slot else {
+        return Err(TYPE_FAULT.to_string());
+    };
+    if Rc::strong_count(s) > 1
+        && let Err(e) = meter.alloc(s.fields.len() * size_of::<Value>())
+    {
+        if critical {
+            deferred.get_or_insert(e);
+        } else {
+            return Err(e);
+        }
+    }
+    match Rc::make_mut(s).fields.get_mut(usize::from(field)) {
+        Some(f) => {
+            *f = value;
+            Ok(())
+        }
+        None => Err(TYPE_FAULT.to_string()),
+    }
 }
 
 /// Clears the returning frame if needed and pops the caller frame.

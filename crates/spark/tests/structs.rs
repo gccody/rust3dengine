@@ -95,6 +95,85 @@ fn field_updates_do_not_copy_unshared_structs() {
 }
 
 #[test]
+fn nested_fields_of_array_elements_update_in_place() {
+    // `items[i].inner.v.y += 1` detaches the inner struct inside the element
+    // (`ClearIndexField`), updates it and writes it back: no copies, so a
+    // small allocation budget suffices.
+    let fields: String = (0..64).map(|i| format!("f{i}: int\n")).collect();
+    let src = format!(
+        "struct Inner {{\n{fields} v: vec3\n}}\nstruct Outer {{ inner: Inner\n n: int }}\nvar items: [Outer]\n\
+         fn setup() {{ for i in 0..4 {{ items.push(Outer {{ }})\n items[i].inner.f1 = i\n items[i].n = 0 }} }}\n\
+         fn update() {{ for k in 0..1000 {{ items[k % 4].inner.v.y += 1.0\n items[k % 4].inner.f2 += 2\n items[k % 4].n -= 1 }} }}\n\
+         fn total() -> float {{ var t = 0.0\n for o in items {{ t += o.inner.v.y + float(o.inner.f2 + o.n + o.inner.f1) }}\n return t }}"
+    );
+    let mut h = Harness::new(&src);
+    h.call_ok("setup", &[]);
+    h.vm.config_mut().max_allocation_bytes = Some(4096);
+    h.call_ok("update", &[]);
+    h.vm.config_mut().max_allocation_bytes = Some(256 << 20);
+    // 1000 * (1.0 + 2 - 1) plus the indices 0+1+2+3.
+    assert_eq!(h.call_ok("total", &[]), Value::Float(2006.0));
+    let asm = compile_ok(&src).disassemble();
+    assert!(
+        asm.contains("SetIndexField") && asm.contains("ClearIndexField"),
+        "{asm}"
+    );
+    assert!(!asm.contains("ClearIndex {"), "{asm}");
+}
+
+#[test]
+fn shared_array_elements_are_copied_on_write() {
+    let src = with_point(
+        "struct W { inner: P }
+fn f() -> str {
+    var a = [P { x: 1.0 }, P { x: 2.0 }]
+    var b: [P] = []
+    b.push(a[0])
+    let c = a[1]
+    a[0].x = 9.0
+    a[1].x += 5.0
+    a[1].shift(0.5)
+    var ws = [W { inner: P { x: 3.0 } }]
+    let keep = ws[0]
+    ws[0].inner.x *= 2.0
+    ws[0].inner.shift(1.0)
+    return str(a[0].x) + \" \" + str(b[0].x) + \" \" + str(a[1].x) + \" \" + str(c.x) + \" \" + str(ws[0].inner.x) + \" \" + str(keep.inner.x)
+}",
+    );
+    let mut h = Harness::new(&src);
+    assert_eq!(
+        h.call_ok("f", &[]),
+        Value::Str("9.0 1.0 7.5 2.0 7.0 3.0".into())
+    );
+}
+
+#[test]
+fn array_element_field_access_out_of_bounds_is_an_error() {
+    let src = with_point(
+        "var a: [P]
+fn setup() { a.push(P { x: 1.0 }) }
+fn read(i: int) -> float { return a[i].x }
+fn write(i: int) { a[i].x = 2.0 }
+fn bump(i: int) { a[i].y += 1.0 }
+fn nested(i: int) { var w = [a]
+ w[0][i].x = 3.0 }",
+    );
+    let mut h = Harness::new(&src);
+    h.call_ok("setup", &[]);
+    for f in ["read", "write", "bump", "nested"] {
+        for i in [1, -1] {
+            let e = h.call(f, &[Value::Int(i)]).unwrap_err();
+            assert_eq!(
+                e.message,
+                format!("index {i} out of bounds for array of length 1"),
+                "{f}({i})"
+            );
+        }
+    }
+    assert_eq!(h.call_ok("read", &[Value::Int(0)]), Value::Float(1.0));
+}
+
+#[test]
 fn methods_read_and_mutate() {
     let src = with_point(
         "var g = P { x: 1.0, y: 1.0 }\nvar arr: [P]\n\

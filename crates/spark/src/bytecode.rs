@@ -403,6 +403,28 @@ pub(crate) enum Instr {
         idx: Reg,
         src: Reg,
     },
+    /// `dst = arr[idx].fields[field]` without copying the element.
+    GetIndexField {
+        dst: Reg,
+        arr: Reg,
+        idx: Reg,
+        field: u8,
+    },
+    /// `arr[idx].fields[field] = src`, in place: the element (a struct) is
+    /// cloned first only if it is shared (copy on write).
+    SetIndexField {
+        arr: Reg,
+        idx: Reg,
+        field: u8,
+        src: Reg,
+    },
+    /// `arr[idx].fields[field] = unit`: detaches a field value before an
+    /// in-place update of it (like `ClearIndex` for whole elements).
+    ClearIndexField {
+        arr: Reg,
+        idx: Reg,
+        field: u8,
+    },
 
     Jump {
         target: u32,
