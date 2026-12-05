@@ -8,7 +8,7 @@
 
 use crate::gpu_util::{
     AO_FORMAT, AO_INPUT_FORMAT, DEPTH_FORMAT, DOF_TILE, DOF_TILE_FORMAT, HDR_FORMAT, LDR_FORMAT,
-    NORMAL_FORMAT,
+    NORMAL_FORMAT, SHADOW_FORMAT,
 };
 use crate::pipelines::{Pipelines, Samplers};
 use crate::uniforms::bloom_mip_count;
@@ -523,7 +523,7 @@ impl ShadowMap {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: DEPTH_FORMAT,
+            format: SHADOW_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
@@ -573,7 +573,7 @@ impl ShadowAtlas {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: DEPTH_FORMAT,
+            format: SHADOW_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });

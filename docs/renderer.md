@@ -135,8 +135,8 @@ strip parsing).
 
 | # | Pass | Target(s) | Notes |
 |---|------|-----------|-------|
-| 1 | Shadow cascades (1–4) | `Depth32Float` 2D array, `resolution²` per layer | Primary sun only. Depth-only, slope-scaled bias; closed meshes render only their faces turned away from the light, open ones both faces (single-sided planes still cast shadows). Cascades are fitted with bounding spheres of practical-split frustum slices (boxes for orthographic cameras), so their size does not change when the camera rotates. Centers are snapped to whole texels in light space, which stops shimmering. Depth range extends toward the light to include off-screen casters |
-| 1b | Local shadow atlas | `Depth32Float`, `local_atlas_resolution²`, allocated on first use | One pass; every tile is a viewport. Spot lights: one perspective tile; point lights: six 90°+ tiles (cube faces). Casters are culled by the light sphere and the tile frustum (see *Lights and shadows*) |
+| 1 | Shadow cascades (1–4) | `Depth16Unorm` 2D array, `resolution²` per layer | Primary sun only. Shadow maps are 16-bit (like Godot's default): half the bandwidth of 32-bit depth, which is most of their cost, and ample precision for the biases used (a cascade's depth range over 65536 steps is far below its texel size). Depth-only, slope-scaled bias; closed meshes render only their faces turned away from the light, open ones both faces (single-sided planes still cast shadows). Cascades are fitted with bounding spheres of practical-split frustum slices (boxes for orthographic cameras), so their size does not change when the camera rotates. Centers are snapped to whole texels in light space, which stops shimmering. Depth range extends toward the light to include off-screen casters |
+| 1b | Local shadow atlas | `Depth16Unorm`, `local_atlas_resolution²`, allocated on first use | One pass; every tile is a viewport. Spot lights: one perspective tile; point lights: six 90°+ tiles (cube faces). Casters are culled by the light sphere and the tile frustum (see *Lights and shadows*) |
 | 2 | Depth + normal prepass | Reversed-Z depth, `Rgba16Float` view-space normals (multisampled with MSAA) | Same vertex shader as the main pass (`@invariant` position) |
 | 2b | MSAA resolve | Single-sample depth + normals | Only with MSAA: a fullscreen pass keeps each pixel's nearest sample (and its normal) for SSAO, the blur, debug lines and the wireframe overlay (hardware depth resolve is not portable). When outlines are drawn, the depth is resolved again after the forward pass, so their hulls reach depth of field and the debug lines |
 | 3a | SSAO input | `Rgba16Float`, half resolution | Packs the normal and linear view depth of the top-left full-resolution pixel of each 2×2 block into one texel. The occlusion spiral and both blurs read this instead of the full-resolution depth and normal targets: one small fetch per tap from a texture a quarter the size (it stays in cache), and depth is unprojected once per pixel instead of once per tap |
@@ -168,7 +168,7 @@ strip parsing).
   `ShadowSettings::max_local_shadows` lights (default 8, at most 32) are shadowed or the atlas
   (`local_atlas_resolution / local_tile_resolution` squared tiles, at most 64) is full; a spot
   light may still take a tile a point light could not. The rest are shaded unshadowed. The atlas
-  is allocated the first time a shadowed light is visible (4096² `Depth32Float` = 64 MiB by
+  is allocated the first time a shadowed light is visible (4096² `Depth16Unorm` = 32 MiB by
   default) and released when local shadows are disabled.
 - **Reused shadow tiles.** A local light's shadow does not depend on the camera, and in most
   frames nothing in its range moves, so each tile remembers what it was rendered from: its

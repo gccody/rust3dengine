@@ -17,8 +17,8 @@ use std::collections::HashMap;
 use crate::frame::{SamplerOptions, TextureFilter, TextureWrap};
 use crate::gpu_util::{
     self, AO_FORMAT, AO_INPUT_FORMAT, DEPTH_FORMAT, DOF_TILE_FORMAT, FullscreenPipeline,
-    HDR_FORMAT, NORMAL_FORMAT, float_texture, fullscreen_pipeline, layout, sampler_entry, shader,
-    src, storage_entry, texture_entry, uniform_entry,
+    HDR_FORMAT, NORMAL_FORMAT, SHADOW_FORMAT, float_texture, fullscreen_pipeline, layout,
+    sampler_entry, shader, src, storage_entry, texture_entry, uniform_entry,
 };
 use crate::mesh::{SkinVertex, Vertex};
 use crate::uniforms::LineVertex;
@@ -811,7 +811,10 @@ impl Pipelines {
                 buffers: &[],
             },
             primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(depth_state(true, wgpu::CompareFunction::Always)),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: SHADOW_FORMAT,
+                ..depth_state(true, wgpu::CompareFunction::Always)
+            }),
             multisample: wgpu::MultisampleState::default(),
             fragment: None,
             multiview_mask: None,
@@ -1028,6 +1031,7 @@ impl Pipelines {
         custom: bool,
     ) -> ShadowPipelines {
         let mut shadow_depth = depth_state(true, wgpu::CompareFunction::LessEqual);
+        shadow_depth.format = SHADOW_FORMAT;
         shadow_depth.bias = wgpu::DepthBiasState {
             constant: 0,
             slope_scale: 1.5,
