@@ -218,3 +218,32 @@ Remaining after the r4-gameplay fixes:
   clone drops (public fields, no single owner). Test binaries that still
   create a device per test (`animation`, `scenes`: one GPU test each) are
   safe as long as they keep a single GPU test.
+
+## Godot comparison (`projects/brackeys3d`, 2026-12-04)
+
+The port of Brackeys' Godot tutorial runs at 1.36 ms per frame against Godot
+4.3's 0.89 ms on the same flythrough (RTX 3080, 1280×720; see the project
+README). Gaps it showed:
+
+* **Local shadows are redrawn every frame.** Five shadowed torches cost
+  0.36 ms (30 cube faces); Godot spends 0.11 ms because it re-renders a
+  positional light's shadow only when something in its range changes.
+  Caching static lights' atlas tiles would close most of the gap.
+* **No control over the HDRI sun in ambient light.** With a directional
+  light, `max_radiance` is always 20, so a scene cannot keep the sky's warm
+  bounce the way Godot does. The port fakes it with `sky_tint`, which also
+  tints the visible sky. Expose the clamp (or a separate ambient tint) in
+  the environment settings.
+* **Shadow casting ignores back-face culling.** Open-topped meshes (the kit's
+  ceiling tiles) shadow the floor below them. Godot culls back faces in
+  the shadow pass unless a mesh is set to double-sided shadows. Ember's
+  behaviour is more correct, but there is no per-renderer "single-sided
+  shadows" option for ported content.
+* **Wayland presentation adds ~0.85 ms per frame** with vsync off (2.2 ms
+  versus 1.36 ms through X11 in a wlroots compositor).
+* **No inline collision geometry.** There are no convex-point or
+  triangle-list collider shapes; the converter writes a `.glb` for Godot's
+  `ConcavePolygonShape3D`.
+* **Spark:** there is no `input.vector(left, right, up, down)` over four
+  actions (`Input.get_vector`); tests can set only exported script
+  variables.

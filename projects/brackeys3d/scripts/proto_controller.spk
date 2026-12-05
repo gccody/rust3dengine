@@ -1,0 +1,213 @@
+// ProtoController v1.0 by Brackeys (CC0), ported from GDScript to Spark.
+// Intended for rapid prototyping of first-person games.
+// Happy prototyping!
+//
+// The Godot version moves a CharacterBody3D with move_and_slide and keeps
+// its own velocity. Here the entity's Character Controller is the motor:
+// the prefab configures it like a CharacterBody3D (velocity changes
+// instantly, no coyote time or jump buffer, no auto-stepping), and the
+// script only says how fast to walk and when to jump.
+
+// Can we move around?
+export var can_move: bool = true
+// Are we affected by gravity?
+export var has_gravity: bool = true
+// Can we press to jump?
+export var can_jump: bool = true
+// Can we hold to run?
+export var can_sprint: bool = false
+// Can we press to enter freefly mode (noclip)?
+export var can_freefly: bool = false
+
+// Speeds
+// Look around rotation speed (radians per pixel of mouse motion).
+export var look_speed: float = 0.002
+// Normal speed.
+export var base_speed: float = 7.0
+// Speed of jump.
+export var jump_velocity: float = 4.5
+// How fast do we run?
+export var sprint_speed: float = 10.0
+// How fast do we freefly?
+export var freefly_speed: float = 25.0
+
+// Input actions (input.ron)
+export var input_left: str = "ui_left"
+export var input_right: str = "ui_right"
+export var input_forward: str = "ui_up"
+export var input_back: str = "ui_down"
+export var input_jump: str = "ui_accept"
+export var input_sprint: str = "sprint"
+export var input_freefly: str = "freefly"
+
+var mouse_captured = false
+// x: pitch of the head, y: yaw of the body (radians).
+export var look_rotation: vec2 = vec2(0, 0)
+var move_speed = 0.0
+export var freeflying: bool = false
+
+// IMPORTANT REFERENCES
+var head: entity
+var collision_layers = 0
+var collision_mask = 0
+
+fn on_start() {
+    check_input_mappings()
+    for c in self.children() {
+        if c.name == "Head" {
+            head = c
+        }
+    }
+    look_rotation.y = self.rotation.to_euler().y
+    if head.valid() {
+        look_rotation.x = head.rotation.to_euler().x
+    }
+    collision_layers = self.collision_layers
+    collision_mask = self.collision_mask
+    // The motor jumps to a height; Godot's jump sets an upward speed.
+    let g = math.max(-physics.gravity().y, 0.001)
+    self.set_jump_height(jump_velocity * jump_velocity / (2.0 * g))
+    if not has_gravity {
+        self.set_gravity_scale(0.0)
+    }
+}
+
+fn on_update(dt: float) {
+    // Mouse capturing
+    if input.mouse_pressed(0) {
+        capture_mouse()
+    }
+    if input.key_pressed("Escape") {
+        release_mouse()
+    }
+
+    // Look around
+    if mouse_captured {
+        let md = input.mouse_delta()
+        if md.x != 0.0 or md.y != 0.0 {
+            rotate_look(md)
+        }
+    }
+
+    // Toggle freefly mode
+    if can_freefly and input.action_pressed(input_freefly) {
+        if not freeflying {
+            enable_freefly()
+        } else {
+            disable_freefly()
+        }
+    }
+}
+
+fn on_fixed_update(dt: float) {
+    // If freeflying, handle freefly and nothing else
+    if can_freefly and freeflying {
+        let input_dir = move_input()
+        let look = quat.from_euler(look_rotation.x, look_rotation.y, 0.0)
+        let motion = look.rotate(vec3(input_dir.x, 0, input_dir.y)).normalized()
+        self.position += motion * freefly_speed * dt
+        return
+    }
+
+    // Apply jumping
+    if can_jump and input.action_pressed(input_jump) and self.is_grounded {
+        self.jump()
+    }
+
+    // Modify speed based on sprinting
+    if can_sprint and input.action_down(input_sprint) {
+        move_speed = sprint_speed
+    } else {
+        move_speed = base_speed
+    }
+
+    // Apply desired movement (the motor adds gravity and slides along walls)
+    if can_move {
+        let input_dir = move_input()
+        let move_dir = self.rotation.rotate(vec3(input_dir.x, 0, input_dir.y)).normalized()
+        self.walk(move_dir * move_speed, dt)
+    } else {
+        self.character_velocity = vec3(0, 0, 0)
+        self.walk(vec3(0, 0, 0), dt)
+    }
+}
+
+// Godot's Input.get_vector(left, right, forward, back): x right, y back.
+fn move_input() -> vec2 {
+    let x = input.action_value(input_right) - input.action_value(input_left)
+    let y = input.action_value(input_back) - input.action_value(input_forward)
+    let v = vec2(x, y)
+    if v.length() > 1.0 {
+        return v.normalized()
+    }
+    return v
+}
+
+// Rotate us to look around.
+// Base of controller rotates around y (left/right). Head rotates around x (up/down).
+fn rotate_look(rot_input: vec2) {
+    look_rotation.x -= rot_input.y * look_speed
+    look_rotation.x = math.clamp(look_rotation.x, math.radians(-85.0), math.radians(85.0))
+    look_rotation.y -= rot_input.x * look_speed
+    self.rotation = quat.from_euler(0.0, look_rotation.y, 0.0)
+    if head.valid() {
+        head.rotation = quat.from_euler(look_rotation.x, 0.0, 0.0)
+    }
+}
+
+fn enable_freefly() {
+    // Godot disables the collision shape: no layers, no mask.
+    self.collision_layers = 0
+    self.collision_mask = 0
+    freeflying = true
+    self.character_velocity = vec3(0, 0, 0)
+}
+
+fn disable_freefly() {
+    self.collision_layers = collision_layers
+    self.collision_mask = collision_mask
+    freeflying = false
+}
+
+fn capture_mouse() {
+    input.lock_cursor(true)
+    mouse_captured = true
+}
+
+fn release_mouse() {
+    input.lock_cursor(false)
+    mouse_captured = false
+}
+
+// Checks if some Input Actions haven't been created.
+// Disables functionality accordingly.
+fn check_input_mappings() {
+    if can_move and not input.has_action(input_left) {
+        print("Movement disabled. No InputAction found for input_left: " + input_left)
+        can_move = false
+    }
+    if can_move and not input.has_action(input_right) {
+        print("Movement disabled. No InputAction found for input_right: " + input_right)
+        can_move = false
+    }
+    if can_move and not input.has_action(input_forward) {
+        print("Movement disabled. No InputAction found for input_forward: " + input_forward)
+        can_move = false
+    }
+    if can_move and not input.has_action(input_back) {
+        print("Movement disabled. No InputAction found for input_back: " + input_back)
+        can_move = false
+    }
+    if can_jump and not input.has_action(input_jump) {
+        print("Jumping disabled. No InputAction found for input_jump: " + input_jump)
+        can_jump = false
+    }
+    if can_sprint and not input.has_action(input_sprint) {
+        print("Sprinting disabled. No InputAction found for input_sprint: " + input_sprint)
+        can_sprint = false
+    }
+    if can_freefly and not input.has_action(input_freefly) {
+        print("Freefly disabled. No InputAction found for input_freefly: " + input_freefly)
+        can_freefly = false
+    }
+}

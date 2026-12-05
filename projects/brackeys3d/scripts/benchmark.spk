@@ -1,0 +1,108 @@
+// Engine comparison benchmark (scenes/benchmark.scene.ron).
+//
+// Loads the level, switches the player off and flies this entity's camera
+// along a fixed loop through both rooms, one step per rendered frame, so
+// every run (and the Godot twin of this script, see README.md) renders the
+// same views. After `warmup` frames it records `frames` frame times and
+// prints one line:
+//
+//   BENCH ember frames=1200 avg_ms=... p50_ms=... p95_ms=... p99_ms=... max_ms=... fps=...
+//
+// then quits. Run it with tools/bench.sh, or open the benchmark scene in the
+// editor and press Play.
+
+export var frames: int = 1200
+export var warmup: int = 120
+// Leave vsync to the project setting (true to measure uncapped).
+export var disable_vsync: bool = true
+
+// Camera path (metres), a closed loop: the start room, the doorway, the hall.
+let PATH = [
+    vec3(9.4, 1.7, 25.9), vec3(14.2, 1.7, 23.0), vec3(14.2, 1.7, 18.0),
+    vec3(12.0, 2.2, 12.0), vec3(10.0, 2.2, 6.0), vec3(10.0, 2.2, 1.0),
+    vec3(3.0, 2.2, 0.0), vec3(18.0, 2.2, 0.0), vec3(19.0, 2.2, 10.0),
+    vec3(14.2, 1.7, 17.0), vec3(14.2, 1.7, 23.0),
+]
+// Histogram of frame times in 0.01 ms buckets (the last one collects the rest).
+let BUCKETS = 10000
+
+var level = -1
+var frame = 0
+var total_ms = 0.0
+var max_ms = 0.0
+var counts: [int] = []
+export var finished: bool = false
+
+fn on_start() {
+    level = scene.load_additive("scenes/main.scene.ron")
+    if disable_vsync {
+        display.set_vsync(false)
+    }
+    for i in 0..BUCKETS {
+        counts.push(0)
+    }
+}
+
+fn path_length() -> float {
+    var total = 0.0
+    for i in 0..PATH.len() {
+        total += PATH[i].distance(PATH[(i + 1) % PATH.len()])
+    }
+    return total
+}
+
+fn point_at(distance: float) -> vec3 {
+    let total = path_length()
+    var s = distance - math.floor(distance / total) * total
+    for i in 0..PATH.len() {
+        let a = PATH[i]
+        let b = PATH[(i + 1) % PATH.len()]
+        let l = a.distance(b)
+        if s <= l {
+            return a.lerp(b, s / l)
+        }
+        s -= l
+    }
+    return PATH[0]
+}
+
+fn percentile(p: float) -> float {
+    let target = int(float(frames) * p)
+    var seen = 0
+    for i in 0..BUCKETS {
+        seen += counts[i]
+        if seen > target {
+            return float(i) * 0.01
+        }
+    }
+    return float(BUCKETS) * 0.01
+}
+
+fn on_update(dt: float) {
+    if finished or not scene.is_loaded(level) {
+        return
+    }
+    let player = world.find_tagged("player")
+    if player.valid() and player.active {
+        player.active = false
+    }
+    frame += 1
+    let t = float(frame % frames) / float(frames) * path_length()
+    self.position = point_at(t)
+    self.look_at(point_at(t + 3.0))
+
+    // The time of the frame that just ended (the first one is the load).
+    if frame > warmup + 1 {
+        let ms = time.unscaled_delta() * 1000.0
+        total_ms += ms
+        max_ms = math.max(max_ms, ms)
+        let b = math.min(int(ms * 100.0), BUCKETS - 1)
+        counts[b] += 1
+    }
+    if frame >= warmup + 1 + frames {
+        let avg = total_ms / float(frames)
+        print(f"BENCH ember frames={frames} avg_ms={avg:.3} p50_ms={percentile(0.5):.3} p95_ms={percentile(0.95):.3} p99_ms={percentile(0.99):.3} max_ms={max_ms:.3} fps={1000.0 / avg:.1} res={int(ui.screen_size().x)}x{int(ui.screen_size().y)}")
+        finished = true
+        game.quit()
+    }
+}

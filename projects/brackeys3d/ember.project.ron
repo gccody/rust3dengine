@@ -1,0 +1,19 @@
+(
+  name: "Brackeys 3D (Ember port)",
+  version: "0.1.0",
+  identifier: "brackeys3d",
+  startup_scene: "scenes/main.scene.ron",
+  window: (
+    title: "Brackeys 3D (Ember port)",
+    width: 1152,
+    height: 648,
+    vsync: true,
+    fullscreen: false,
+    resizable: true,
+  ),
+  simulation: (
+    fixed_hz: 60.0,
+    max_steps_per_frame: 8,
+    script_instruction_budget: 10000000,
+  ),
+)
