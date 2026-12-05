@@ -246,11 +246,7 @@ impl Physics {
     /// A joint whose entity, body or target is inactive in the hierarchy goes
     /// dormant silently (pooled objects are deactivated routinely, which is
     /// not a configuration error) and comes back when everything is active.
-    pub(crate) fn sync_joints(
-        &mut self,
-        world: &World,
-        inactive: &std::collections::HashSet<EntityId>,
-    ) {
+    pub(crate) fn sync_joints(&mut self, world: &World, inactive: &ember_core::IdSet) {
         let mut joints: Vec<(EntityId, Joint)> = world
             .ecs()
             .query::<(&Uid, &Joint)>()

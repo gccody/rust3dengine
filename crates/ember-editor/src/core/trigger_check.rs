@@ -36,7 +36,7 @@
 //! to the nearest rigid body among its entity and its ancestors (as in physics), so only
 //! colliders of fixed bodies, or of none, count as floors.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use ember_runtime::core::assets::AssetSource;
 use ember_runtime::core::glam::{Mat4, Vec3};
@@ -287,7 +287,7 @@ fn is_static(world: &World, id: EntityId) -> bool {
 }
 
 /// The solid, static colliders of the active hierarchy with their bounds.
-fn solids(world: &World, inactive: &HashSet<EntityId>) -> Vec<(EntityId, Bounds)> {
+fn solids(world: &World, inactive: &ember_core::IdSet) -> Vec<(EntityId, Bounds)> {
     world
         .entities()
         .into_iter()
@@ -299,7 +299,7 @@ fn solids(world: &World, inactive: &HashSet<EntityId>) -> Vec<(EntityId, Bounds)
 
 /// The skin of the world's character controllers: the largest `offset` of an active one
 /// (the default when there is none yet: the player may be added later).
-fn character_skin(world: &World, inactive: &HashSet<EntityId>) -> f32 {
+fn character_skin(world: &World, inactive: &ember_core::IdSet) -> f32 {
     world
         .entities()
         .into_iter()
@@ -312,7 +312,7 @@ fn character_skin(world: &World, inactive: &HashSet<EntityId>) -> f32 {
 
 /// What the geometric checks need, gathered once per world.
 struct Surroundings {
-    inactive: HashSet<EntityId>,
+    inactive: ember_core::IdSet,
     solids: Vec<(EntityId, Bounds)>,
     skin: f32,
 }

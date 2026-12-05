@@ -33,7 +33,7 @@
 //! assets the new world does not reference are freed, so GPU memory does
 //! not grow across scene changes.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -44,8 +44,8 @@ use ember_core::lookdev::{self, TextureFilter, TextureWrap};
 use ember_core::physics::render_transform;
 use ember_core::scene::{EnvironmentSettings, FogMode, SceneSettings, Tonemapping};
 use ember_core::{
-    Animator, Camera, DirectionalLight, EntityId, GlobalTransform, InterpolatedPose, Lod,
-    LodChoice, Material, MeshRenderer, MeshSource, MorphWeights, Name, Parent, PointLight,
+    Animator, Camera, DirectionalLight, EntityId, GlobalTransform, IdMap, IdSet, InterpolatedPose,
+    Lod, LodChoice, Material, MeshRenderer, MeshSource, MorphWeights, Name, Parent, PointLight,
     Primitive, Skin, SpotLight, Transform, World, world::Uid,
 };
 use ember_renderer::color::kelvin_to_linear_rgb;
@@ -397,7 +397,7 @@ pub struct SceneRenderer {
     /// The irradiance bake in progress (see [`Self::step_irradiance_bake`]).
     baker: crate::render_lighting::IrradianceBaker,
     /// Resolved draws of static mesh renderers by entity (see [`CachedDraws`]).
-    draw_cache: HashMap<EntityId, CachedDraws>,
+    draw_cache: IdMap<CachedDraws>,
     /// Bumped whenever a cached asset is dropped or replaced: cached draws from an older
     /// epoch may reference it and are resolved again.
     draw_epoch: u64,
@@ -501,7 +501,7 @@ impl SceneRenderer {
             time: 0.0,
             lighting: crate::render_lighting::LightingCache::default(),
             baker: crate::render_lighting::IrradianceBaker::default(),
-            draw_cache: HashMap::new(),
+            draw_cache: IdMap::default(),
             draw_epoch: 0,
             extract_count: 0,
         })
@@ -1133,7 +1133,7 @@ impl SceneRenderer {
         drop(gather);
         let interpolated = has_interpolation(world);
         if interpolated {
-            let posed: HashSet<EntityId> = world
+            let posed: IdSet = world
                 .ecs()
                 .query::<(&Uid, &InterpolatedPose)>()
                 .iter()
@@ -1141,7 +1141,7 @@ impl SceneRenderer {
                 .collect();
             // Whether an entity or one of its ancestors has a render pose, memoized
             // along the parent chains.
-            let mut memo: HashMap<EntityId, bool> = HashMap::new();
+            let mut memo: IdMap<bool> = IdMap::default();
             for (id, _, transform, _, _) in &mut renderables {
                 if posed_in_chain(world, *id, &posed, &mut memo) {
                     *transform = render_transform(world, *id).matrix();
@@ -1284,7 +1284,7 @@ impl SceneRenderer {
             &mut |path| self.particle_texture(ctx, assets, path),
         );
         self.particles = particles;
-        for (id, decal) in crate::decals::gather(world) {
+        for (id, decal) in crate::decals::gather(world, &inactive) {
             let mut load = |path: &Option<String>, srgb: bool| match path {
                 Some(p) => self.texture(ctx, assets, p, srgb).map(Some).ok_or(()),
                 None => Ok(None),
@@ -1967,7 +1967,7 @@ impl SceneContents {
 
     /// The lights of [`Self::gather`] only (`meshes` stays empty), skipping the
     /// `inactive` entities.
-    pub fn gather_lights(world: &World, inactive: &HashSet<EntityId>) -> Self {
+    pub fn gather_lights(world: &World, inactive: &IdSet) -> Self {
         let mut suns: Vec<(EntityId, DirectionalLight)> = world
             .ecs()
             .query::<(&Uid, &DirectionalLight)>()
@@ -2003,12 +2003,7 @@ impl SceneContents {
 
 /// Whether `id` or one of its ancestors is in `posed` (has a render pose); results for the
 /// entities along the way are remembered in `memo`.
-fn posed_in_chain(
-    world: &World,
-    id: EntityId,
-    posed: &HashSet<EntityId>,
-    memo: &mut HashMap<EntityId, bool>,
-) -> bool {
+fn posed_in_chain(world: &World, id: EntityId, posed: &IdSet, memo: &mut IdMap<bool>) -> bool {
     let mut chain = Vec::new();
     let mut cursor = Some(id);
     let mut found = false;

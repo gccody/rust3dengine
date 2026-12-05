@@ -7,7 +7,6 @@ use glam::Affine3A;
 use hecs::Entity;
 use serde::{Deserialize, Serialize};
 
-use crate::EntityId;
 use crate::activation::Inactive;
 use crate::animation::{Animator, MorphWeights, Skin};
 use crate::blockout::Blockout;
@@ -28,6 +27,7 @@ use crate::ui::{
     UiButton, UiCanvas, UiContentFit, UiGroup, UiImage, UiLayout, UiLayoutElement, UiNavigation,
     UiRect, UiScrollView, UiSlider, UiText, UiTextField, UiToggle,
 };
+use crate::{EntityId, IdMap};
 
 /// Errors produced by [`World`] operations.
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
@@ -496,7 +496,7 @@ fn merge_json(target: &mut serde_json::Value, patch: serde_json::Value) {
 /// [`World::ecs`] / [`World::ecs_mut`] for high-performance system queries.
 pub struct World {
     ecs: hecs::World,
-    index: HashMap<EntityId, Entity>,
+    index: IdMap<Entity>,
     next_id: u64,
     generation: u64,
 }
@@ -529,7 +529,7 @@ impl World {
     pub fn new() -> Self {
         Self {
             ecs: hecs::World::new(),
-            index: HashMap::new(),
+            index: IdMap::default(),
             next_id: 1,
             generation: next_generation(),
         }
@@ -923,23 +923,41 @@ impl World {
         // Done, but in or below a cycle: descendants are roots as well.
         const TRAPPED: u8 = 3;
         let mut ids: Vec<EntityId> = Vec::with_capacity(self.index.len());
+        let mut entities: Vec<Entity> = Vec::with_capacity(self.index.len());
         let mut parents: Vec<Option<EntityId>> = Vec::with_capacity(self.index.len());
         let mut locals: Vec<Affine3A> = Vec::with_capacity(self.index.len());
-        for (u, t, p) in self
+        for (e, u, t, p) in self
             .ecs
-            .query::<(&Uid, Option<&Transform>, Option<&Parent>)>()
+            .query::<(Entity, &Uid, Option<&Transform>, Option<&Parent>)>()
             .iter()
         {
             ids.push(u.0);
+            entities.push(e);
             parents.push(p.map(|p| p.0));
             locals.push(t.map(|t| t.to_affine()).unwrap_or(Affine3A::IDENTITY));
         }
-        let slot: HashMap<EntityId, usize> =
-            ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+        // Slots are found by the ECS entity's dense index rather than through a
+        // map of ids: no hashing per entity, and only children look their parent
+        // up in `index`.
+        let mut slot_of = vec![
+            u32::MAX;
+            entities
+                .iter()
+                .map(|e| e.id() as usize + 1)
+                .max()
+                .unwrap_or(0)
+        ];
+        for (i, e) in entities.iter().enumerate() {
+            slot_of[e.id() as usize] = i as u32;
+        }
+        let slot = |e: Entity| match slot_of.get(e.id() as usize) {
+            Some(&i) if i != u32::MAX => Some(i as usize),
+            _ => None,
+        };
         // A parent that does not exist makes the entity a root.
         let parent_slot: Vec<Option<usize>> = parents
             .iter()
-            .map(|p| p.and_then(|p| slot.get(&p).copied()))
+            .map(|p| p.and_then(|p| self.index.get(&p).copied()).and_then(slot))
             .collect();
         let mut state = vec![PENDING; ids.len()];
         let mut world = vec![Affine3A::IDENTITY; ids.len()];
@@ -985,8 +1003,8 @@ impl World {
                 }
             }
         }
-        for (u, g) in self.ecs.query_mut::<(&Uid, &mut GlobalTransform)>() {
-            if let Some(&i) = slot.get(&u.0) {
+        for (e, g) in self.ecs.query_mut::<(Entity, &mut GlobalTransform)>() {
+            if let Some(i) = slot(e) {
                 g.0 = world[i];
             }
         }
@@ -995,7 +1013,7 @@ impl World {
             .query::<(Entity, &Uid)>()
             .without::<&GlobalTransform>()
             .iter()
-            .filter_map(|(e, u)| slot.get(&u.0).map(|&i| (e, world[i])))
+            .filter_map(|(e, _)| slot(e).map(|i| (e, world[i])))
             .collect();
         for (e, m) in missing {
             let _ = self.ecs.insert_one(e, GlobalTransform(m));

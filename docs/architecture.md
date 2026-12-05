@@ -658,6 +658,10 @@ readable).
 * Physics uses ordered maps for all body/collider/joint bookkeeping;
   identical inputs produce bit-identical simulations, including joints,
   characters, mesh colliders and layers (tested).
+* Hash maps keyed by entity id use `ember_core::IdMap` / `IdSet` (a fast
+  multiply-xorshift hasher instead of SipHash; the world index, activation,
+  the renderer's per-entity caches). Their seed is random per process like the
+  standard maps', so their iteration order must never reach results.
 * Spark's `math.random` is a seeded xorshift owned by the VM.
 * Navmesh bakes are byte-identical for the same input regardless of thread
   count; crowds update agents in entity-id order from a snapshot of the

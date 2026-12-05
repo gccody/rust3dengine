@@ -44,7 +44,7 @@
 //! rebuilt from the current transform and [`Velocity`] when they become
 //! active again.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use ember_core::glam::{Affine3A, Quat, Vec3};
@@ -1003,7 +1003,7 @@ impl Physics {
     fn sync_bodies(
         &mut self,
         world: &World,
-        inactive: &HashSet<EntityId>,
+        inactive: &ember_core::IdSet,
         mass_dirty: &mut BTreeSet<EntityId>,
     ) {
         let mut body_entities: Vec<(EntityId, RigidBody)> = world
@@ -1093,7 +1093,7 @@ impl Physics {
     fn sync_colliders(
         &mut self,
         world: &World,
-        inactive: &HashSet<EntityId>,
+        inactive: &ember_core::IdSet,
         mass_dirty: &mut BTreeSet<EntityId>,
     ) {
         let mut entities: Vec<(EntityId, Collider)> = world

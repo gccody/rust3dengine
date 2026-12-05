@@ -95,7 +95,7 @@ pub use blockout::{BLOCKOUT_PART_TAG, Blockout, BlockoutShape};
 pub use components::*;
 pub use decal::Decal;
 pub use hierarchy::SiblingOrder;
-pub use id::EntityId;
+pub use id::{EntityId, IdMap, IdSet};
 pub use lod::{Lod, LodChoice, LodLevel};
 pub use lookdev::SpotLight;
 pub use navigation::{

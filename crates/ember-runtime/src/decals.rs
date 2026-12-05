@@ -8,12 +8,12 @@
 
 use ember_core::glam::Mat4;
 use ember_core::world::Uid;
-use ember_core::{Decal, EntityId, World};
+use ember_core::{Decal, EntityId, IdSet, World};
 use ember_renderer::{DecalDesc, TextureHandle};
 
 /// The active, visible decals of `world` in ascending entity order, sanitised.
-pub fn gather(world: &World) -> Vec<(EntityId, Decal)> {
-    let inactive = world.inactive_entities();
+/// `inactive` is [`World::inactive_entities`] (computed once per frame by the caller).
+pub fn gather(world: &World, inactive: &IdSet) -> Vec<(EntityId, Decal)> {
     let mut out: Vec<(EntityId, Decal)> = world
         .ecs()
         .query::<(&Uid, &Decal)>()
@@ -92,7 +92,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let got = gather(&world);
+        let got = gather(&world, &world.inactive_entities());
         let got_ids: Vec<EntityId> = got.iter().map(|(id, _)| *id).collect();
         assert_eq!(got_ids, vec![ids[0], ids[3]]);
         assert_eq!(got[1].1.size, Vec3::new(1.0, 2.0, 2.0), "sanitised");

@@ -25,12 +25,10 @@
 //! Being a regular component, `Inactive` is saved in scenes and prefabs,
 //! undoable in the editor and editable over RPC like everything else.
 
-use std::collections::{HashMap, HashSet};
-
 use serde::{Deserialize, Serialize};
 
 use crate::world::Uid;
-use crate::{EntityId, Parent, World, WorldError};
+use crate::{EntityId, IdMap, IdSet, Parent, World, WorldError};
 
 /// Marks an entity, and with it its whole subtree, inactive (see the module
 /// docs). Remove it to reactivate.
@@ -84,7 +82,7 @@ impl World {
     /// Every entity that is not active in the hierarchy (inactive entities
     /// and all their descendants). Cheap when nothing is inactive, so
     /// per-frame systems call it once and filter against the set.
-    pub fn inactive_entities(&self) -> HashSet<EntityId> {
+    pub fn inactive_entities(&self) -> IdSet {
         let mut stack: Vec<EntityId> = self
             .ecs()
             .query::<(&Uid, &Inactive)>()
@@ -92,13 +90,13 @@ impl World {
             .map(|(u, _)| u.0)
             .collect();
         if stack.is_empty() {
-            return HashSet::new();
+            return IdSet::default();
         }
-        let mut children: HashMap<EntityId, Vec<EntityId>> = HashMap::new();
+        let mut children: IdMap<Vec<EntityId>> = IdMap::default();
         for (u, p) in self.ecs().query::<(&Uid, &Parent)>().iter() {
             children.entry(p.0).or_default().push(u.0);
         }
-        let mut out = HashSet::new();
+        let mut out = IdSet::default();
         while let Some(id) = stack.pop() {
             if out.insert(id)
                 && let Some(kids) = children.get(&id)
@@ -133,7 +131,7 @@ mod tests {
         assert!(w.is_inactive_self(root) && !w.is_inactive_self(child));
         assert_eq!(
             w.inactive_entities(),
-            HashSet::from([root, child, grandchild])
+            IdSet::from_iter([root, child, grandchild])
         );
 
         // A child marked inactive itself stays inactive when the parent
