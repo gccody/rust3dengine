@@ -1477,6 +1477,13 @@ impl Renderer {
         if plan.ssao_enabled {
             fullscreen_pass(
                 encoder,
+                "ssao input",
+                &targets.ao_input_view,
+                Some((&self.pipelines.ssao_prepare, &targets.ssao_prepare_group)),
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            );
+            fullscreen_pass(
+                encoder,
                 "ssao pass",
                 &targets.ao_raw_view,
                 Some((&self.pipelines.ssao, &targets.ssao_group)),

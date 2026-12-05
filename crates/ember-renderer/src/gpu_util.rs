@@ -9,6 +9,8 @@ pub(crate) const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Fl
 pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 pub(crate) const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub(crate) const AO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+/// Packed half-resolution SSAO input: normal and linear view depth (`ssao_prepare.wgsl`).
+pub(crate) const AO_INPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Depth-of-field tile targets: the near-field circle of confusion per tile, in pixels.
 pub(crate) const DOF_TILE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 /// Edge of a depth-of-field tile in pixels (`DOF_TILE` in `dof.wgsl`).
@@ -29,6 +31,7 @@ pub(crate) mod src {
     pub const LINES: &str = include_str!("shaders/lines.wgsl");
     pub const PARTICLES: &str = include_str!("shaders/particles.wgsl");
     pub const TRAILS: &str = include_str!("shaders/trails.wgsl");
+    pub const SSAO_PREPARE: &str = include_str!("shaders/ssao_prepare.wgsl");
     pub const SSAO: &str = include_str!("shaders/ssao.wgsl");
     pub const SSAO_BLUR: &str = include_str!("shaders/ssao_blur.wgsl");
     pub const BLOOM: &str = include_str!("shaders/bloom.wgsl");

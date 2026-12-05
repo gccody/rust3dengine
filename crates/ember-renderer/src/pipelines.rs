@@ -16,9 +16,9 @@ use std::collections::HashMap;
 
 use crate::frame::{SamplerOptions, TextureFilter, TextureWrap};
 use crate::gpu_util::{
-    self, AO_FORMAT, DEPTH_FORMAT, DOF_TILE_FORMAT, FullscreenPipeline, HDR_FORMAT, NORMAL_FORMAT,
-    float_texture, fullscreen_pipeline, layout, sampler_entry, shader, src, storage_entry,
-    texture_entry, uniform_entry,
+    self, AO_FORMAT, AO_INPUT_FORMAT, DEPTH_FORMAT, DOF_TILE_FORMAT, FullscreenPipeline,
+    HDR_FORMAT, NORMAL_FORMAT, float_texture, fullscreen_pipeline, layout, sampler_entry, shader,
+    src, storage_entry, texture_entry, uniform_entry,
 };
 use crate::mesh::{SkinVertex, Vertex};
 use crate::uniforms::LineVertex;
@@ -172,7 +172,10 @@ pub(crate) struct Pipelines {
     /// Group 3 of deformed pipelines: the mesh's morph-target deltas.
     pub deform_layout: wgpu::BindGroupLayout,
     pub sky_layout: wgpu::BindGroupLayout,
+    /// SSAO input packing: parameters, full-resolution depth and normals.
     pub ssao_layout: wgpu::BindGroupLayout,
+    /// SSAO occlusion: parameters and the packed half-resolution input.
+    pub ssao_sample_layout: wgpu::BindGroupLayout,
     pub blur_layout: wgpu::BindGroupLayout,
     pub bloom_layout: wgpu::BindGroupLayout,
     pub tonemap_layout: wgpu::BindGroupLayout,
@@ -199,6 +202,7 @@ pub(crate) struct Pipelines {
     sky_pl: wgpu::PipelineLayout,
     sky: HashMap<u32, wgpu::RenderPipeline>,
 
+    pub ssao_prepare: wgpu::RenderPipeline,
     pub ssao: wgpu::RenderPipeline,
     pub ssao_blur_h: wgpu::RenderPipeline,
     pub ssao_blur_v: wgpu::RenderPipeline,
@@ -570,13 +574,19 @@ impl Pipelines {
                 float_texture(2, FS, false),
             ],
         });
+        let ssao_sample_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("ssao sample layout"),
+                entries: &[uniform_entry(0, FS, false), float_texture(1, FS, false)],
+            });
         let blur_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ssao blur layout"),
             entries: &[
                 float_texture(0, FS, false),
-                depth_texture(1),
+                float_texture(1, FS, false),
                 uniform_entry(2, FS, false),
-                float_texture(3, FS, false),
+                depth_texture(3),
+                float_texture(4, FS, false),
             ],
         });
         let bloom_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -691,8 +701,22 @@ impl Pipelines {
                 },
             )
         };
+        let prepare_module = shader(
+            device,
+            "ssao prepare",
+            &[src::FULLSCREEN, src::SSAO_PREPARE],
+        );
+        let prepare_pl = layout(device, "ssao prepare pl", &[&ssao_layout]);
+        let ssao_prepare = fullscreen(
+            "ssao prepare pipeline",
+            &prepare_pl,
+            &prepare_module,
+            "fs_prepare",
+            AO_INPUT_FORMAT,
+            None,
+        );
         let ssao_module = shader(device, "ssao", &[src::FULLSCREEN, src::SSAO]);
-        let ssao_pl = layout(device, "ssao pl", &[&ssao_layout]);
+        let ssao_pl = layout(device, "ssao pl", &[&ssao_sample_layout]);
         let ssao = fullscreen(
             "ssao pipeline",
             &ssao_pl,
@@ -835,6 +859,7 @@ impl Pipelines {
             deform_layout,
             sky_layout,
             ssao_layout,
+            ssao_sample_layout,
             blur_layout,
             bloom_layout,
             tonemap_layout,
@@ -854,6 +879,7 @@ impl Pipelines {
             sky_module,
             sky_pl,
             sky: HashMap::new(),
+            ssao_prepare,
             ssao,
             ssao_blur_h,
             ssao_blur_v,

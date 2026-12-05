@@ -1,4 +1,5 @@
-// Screen-space ambient occlusion, at half resolution.
+// Screen-space ambient occlusion, at half resolution (reading the packed normal and depth
+// of `ssao_prepare.wgsl`).
 //
 // For each pixel the view-space position and normal are reconstructed, and N samples are
 // taken on a golden-angle spiral inside the projection of a view-space sphere of `radius`
@@ -18,13 +19,20 @@ struct SsaoParams {
 };
 
 @group(0) @binding(0) var<uniform> ssao: SsaoParams;
-@group(0) @binding(1) var t_depth: texture_depth_2d;
-@group(0) @binding(2) var t_normal: texture_2d<f32>;
+// Half resolution, from `ssao_prepare.wgsl`: xyz normal, w linear view depth (0: sky).
+@group(0) @binding(1) var t_input: texture_2d<f32>;
 
-fn view_pos(uv: vec2<f32>, depth: f32) -> vec3<f32> {
-    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-    let p = ssao.inv_proj * ndc;
-    return p.xyz / p.w;
+// View-space position of the full-resolution texture coordinate `uv` at linear view depth
+// `z`, from the projection's rows (perspective and orthographic alike).
+fn view_pos(uv: vec2<f32>, z: f32) -> vec3<f32> {
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let zv = -z;
+    let w = ssao.proj[2][3] * zv + ssao.proj[3][3];
+    return vec3<f32>(
+        (ndc.x * w - ssao.proj[2][0] * zv - ssao.proj[3][0]) / ssao.proj[0][0],
+        (ndc.y * w - ssao.proj[2][1] * zv - ssao.proj[3][1]) / ssao.proj[1][1],
+        zv,
+    );
 }
 
 // Jimenez's interleaved gradient noise in [0, 1).
@@ -34,18 +42,18 @@ fn ign(px: vec2<f32>) -> f32 {
 
 @fragment
 fn fs_ssao(in: FullscreenOut) -> @location(0) vec4<f32> {
-    let size = vec2<i32>(textureDimensions(t_depth));
-    // Rendered at half resolution: each output pixel takes the top-left full-resolution pixel
-    // of its 2×2 block (sample offsets below are in full-resolution pixels).
-    let px = min(vec2<i32>(in.position.xy) * 2, size - vec2<i32>(1));
-    let depth = textureLoad(t_depth, px, 0);
-    if depth <= 0.0 {
-        // Sky (reversed Z far plane): no occlusion.
+    let half = vec2<i32>(textureDimensions(t_input));
+    let hp = min(vec2<i32>(in.position.xy), half - vec2<i32>(1));
+    let center = textureLoad(t_input, hp, 0);
+    if center.w <= 0.0 {
+        // Sky: no occlusion.
         return vec4<f32>(1.0);
     }
-    let uv = (vec2<f32>(px) + vec2<f32>(0.5)) * ssao.screen.zw;
-    let p = view_pos(uv, depth);
-    let n = normalize(textureLoad(t_normal, px, 0).xyz);
+    // Each output pixel stands for the top-left full-resolution pixel of its 2×2 block
+    // (sample offsets below are in full-resolution pixels).
+    let px = hp * 2;
+    let p = view_pos((vec2<f32>(px) + vec2<f32>(0.5)) * ssao.screen.zw, center.w);
+    let n = normalize(center.xyz);
     let radius = ssao.params.x;
     let bias = ssao.params.y;
     let count = u32(ssao.params.w);
@@ -71,12 +79,12 @@ fn fs_ssao(in: FullscreenOut) -> @location(0) vec4<f32> {
         let t = (fi + 0.5) / f32(count);
         let angle = fi * 2.39996323 + rotation;
         let offset = vec2<f32>(cos(angle), sin(angle)) * (t * max_px);
-        let spx = clamp(vec2<i32>(vec2<f32>(px) + offset), vec2<i32>(0), size - vec2<i32>(1));
-        let sd = textureLoad(t_depth, spx, 0);
-        if sd <= 0.0 {
+        let shp = clamp(vec2<i32>(floor((vec2<f32>(px) + offset) * 0.5)), vec2<i32>(0), half - vec2<i32>(1));
+        let sz = textureLoad(t_input, shp, 0).w;
+        if sz <= 0.0 {
             continue;
         }
-        let q = view_pos((vec2<f32>(spx) + vec2<f32>(0.5)) * ssao.screen.zw, sd);
+        let q = view_pos((vec2<f32>(shp * 2) + vec2<f32>(0.5)) * ssao.screen.zw, sz);
         let v = q - p;
         let vv = dot(v, v);
         // Full weight inside the radius, fading out to sqrt(2) · radius (far surfaces that

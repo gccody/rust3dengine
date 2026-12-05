@@ -7,7 +7,8 @@
 //! MSAA those single-sample targets are rendered directly.
 
 use crate::gpu_util::{
-    AO_FORMAT, DEPTH_FORMAT, DOF_TILE, DOF_TILE_FORMAT, HDR_FORMAT, LDR_FORMAT, NORMAL_FORMAT,
+    AO_FORMAT, AO_INPUT_FORMAT, DEPTH_FORMAT, DOF_TILE, DOF_TILE_FORMAT, HDR_FORMAT, LDR_FORMAT,
+    NORMAL_FORMAT,
 };
 use crate::pipelines::{Pipelines, Samplers};
 use crate::uniforms::bloom_mip_count;
@@ -118,10 +119,13 @@ pub(crate) struct Targets {
     /// Single-sample (resolve target with MSAA) HDR scene color.
     pub hdr_view: wgpu::TextureView,
     pub msaa: Option<MsaaTargets>,
+    /// Half-resolution packed normal + linear depth read by the SSAO passes.
+    pub ao_input_view: wgpu::TextureView,
     pub ao_raw_view: wgpu::TextureView,
     pub ao_tmp_view: wgpu::TextureView,
     pub ao_view: wgpu::TextureView,
     pub bloom: Option<BloomChain>,
+    pub ssao_prepare_group: wgpu::BindGroup,
     pub ssao_group: wgpu::BindGroup,
     pub blur_h_group: wgpu::BindGroup,
     pub blur_v_group: wgpu::BindGroup,
@@ -303,6 +307,14 @@ impl Targets {
         // Occlusion is computed and blurred horizontally at half resolution; the vertical blur
         // writes the full-resolution result, upsampling with depth- and normal-aware weights.
         let half = (width.div_ceil(2).max(1), height.div_ceil(2).max(1));
+        let ao_input = view(&target(
+            device,
+            "ssao input target",
+            half,
+            AO_INPUT_FORMAT,
+            1,
+            1,
+        ));
         let ao_raw = view(&target(device, "ssao raw target", half, AO_FORMAT, 1, 1));
         let ao_tmp = view(&target(device, "ssao blur target", half, AO_FORMAT, 1, 1));
         let ao = view(&target(device, "ssao target", size, AO_FORMAT, 1, 1));
@@ -342,14 +354,23 @@ impl Targets {
             }
         });
 
-        let ssao_group = bind_group(
+        let ssao_prepare_group = bind_group(
             device,
-            "ssao bind group",
+            "ssao prepare bind group",
             &pipelines.ssao_layout,
             &[
                 buffers.ssao.as_entire_binding(),
                 wgpu::BindingResource::TextureView(&depth),
                 wgpu::BindingResource::TextureView(&normal),
+            ],
+        );
+        let ssao_group = bind_group(
+            device,
+            "ssao bind group",
+            &pipelines.ssao_sample_layout,
+            &[
+                buffers.ssao.as_entire_binding(),
+                wgpu::BindingResource::TextureView(&ao_input),
             ],
         );
         let blur = |source: &wgpu::TextureView| {
@@ -359,8 +380,9 @@ impl Targets {
                 &pipelines.blur_layout,
                 &[
                     wgpu::BindingResource::TextureView(source),
-                    wgpu::BindingResource::TextureView(&depth),
+                    wgpu::BindingResource::TextureView(&ao_input),
                     buffers.ssao.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&depth),
                     wgpu::BindingResource::TextureView(&normal),
                 ],
             )
@@ -456,10 +478,12 @@ impl Targets {
             normal_view: normal,
             hdr_view: hdr,
             msaa,
+            ao_input_view: ao_input,
             ao_raw_view: ao_raw,
             ao_tmp_view: ao_tmp,
             ao_view: ao,
             bloom,
+            ssao_prepare_group,
             ssao_group,
             blur_h_group,
             blur_v_group,
