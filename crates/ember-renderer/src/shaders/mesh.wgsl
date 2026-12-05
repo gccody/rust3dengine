@@ -229,7 +229,8 @@ fn prepass_normal(in: VertexOut, front: bool) -> vec4<f32> {
         n = -n;
     }
     let vn = normalize((view.view * vec4<f32>(n, 0.0)).xyz);
-    return vec4<f32>(vn, 1.0);
+    // Unsigned normal target (`NORMAL_FORMAT`).
+    return vec4<f32>(vn * 0.5 + vec3<f32>(0.5), 1.0);
 }
 
 @fragment

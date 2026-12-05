@@ -64,6 +64,21 @@ fn fs_blur_v(in: FullscreenOut) -> @location(0) vec4<f32> {
     if depth <= 0.0 {
         return vec4<f32>(1.0);
     }
-    let n = textureLoad(t_blur_normal, px, 0).xyz;
-    return vec4<f32>(blur(linear_depth(depth), n, px / 2, vec2<i32>(0, 1)));
+    // The normal target stores `n * 0.5 + 0.5`.
+    let n = textureLoad(t_blur_normal, px, 0).xyz * 2.0 - vec3<f32>(1.0);
+    let z = linear_depth(depth);
+    // A half-resolution texel holds the top-left pixel of its 2×2 block. A pixel in the right
+    // column may lie on another surface than that one (a silhouette between them): blur the
+    // next block's column instead when its depth is closer, or every tap would be rejected and
+    // the other surface's occlusion would bleed in.
+    var ao_px = px / 2;
+    if (px.x & 1) == 1 {
+        let next = vec2<i32>(min(ao_px.x + 1, i32(textureDimensions(t_input).x) - 1), ao_px.y);
+        let own_z = textureLoad(t_input, ao_px, 0).w;
+        let next_z = textureLoad(t_input, next, 0).w;
+        if abs(next_z - z) < abs(own_z - z) {
+            ao_px = next;
+        }
+    }
+    return vec4<f32>(blur(z, n, ao_px, vec2<i32>(0, 1)));
 }

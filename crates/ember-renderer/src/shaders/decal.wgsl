@@ -83,7 +83,8 @@ fn fs_decal(in: DecalOut) -> DecalTargets {
     let axis_x = normalize(decal.box_to_world[0].xyz);
     let axis_y = normalize(decal.box_to_world[1].xyz);
     let axis_z = normalize(decal.box_to_world[2].xyz);
-    let view_normal = textureLoad(t_normal, pixel, 0).xyz;
+    // The normal target stores `n * 0.5 + 0.5`.
+    let view_normal = textureLoad(t_normal, pixel, 0).xyz * 2.0 - vec3<f32>(1.0);
     let surface_n = normalize((transpose(view.view) * vec4<f32>(view_normal, 0.0)).xyz);
     // Surfaces facing the projector (+Z of the box) receive it fully; steep ones fade.
     let facing = dot(surface_n, axis_z);

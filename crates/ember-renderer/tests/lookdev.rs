@@ -1089,6 +1089,87 @@ fn ssao_is_strong_in_creases_and_absent_on_flat_surfaces() {
     assert!(far_point(1.5) <= far_point(0.5) + 1.0);
 }
 
+/// SSAO is computed at half resolution and upsampled with depth-aware weights: a panel
+/// floating in front of a dark crease must not pick up the crease's occlusion along its
+/// silhouette, wherever its edges fall on the half-resolution grid (four image widths).
+#[test]
+fn ssao_does_not_bleed_across_silhouettes() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let floor = ground(&mut renderer, &ctx, 30.0);
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(2.0));
+    let panel = renderer.create_mesh(&ctx, &MeshData::cube(1.0));
+    let mut settings = RenderSettings::default();
+    settings.ssao.radius = 0.5;
+    settings.ssao.intensity = 3.0;
+    settings.show_skybox = false;
+    settings.clear_color = Vec3::ZERO;
+    // Two metres in front of the crease at the box's base, covering it on screen.
+    let draws = [
+        draw(floor, gray(0.3, 1.0), Mat4::IDENTITY, false),
+        draw(
+            cube,
+            gray(0.3, 1.0),
+            Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+            false,
+        ),
+        draw(
+            panel,
+            gray(1.0, 1.0),
+            Mat4::from_scale_rotation_translation(
+                Vec3::new(0.8, 0.4, 0.05),
+                Quat::IDENTITY,
+                Vec3::new(0.0, 1.0, 3.0),
+            ),
+            false,
+        ),
+    ];
+    let camera = CameraDesc::look_at(
+        Vec3::new(0.0, 3.0, 7.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        0.9,
+        0.1,
+        100.0,
+    );
+    for w in 320..324 {
+        let h = 240;
+        let mut view = |debug_view| {
+            let frame = FrameDesc {
+                draws: &draws,
+                debug_view,
+                ..FrameDesc::new(camera, &settings)
+            };
+            render(&mut renderer, &ctx, &frame, w, h)
+        };
+        let unlit = view(DebugView::Unlit);
+        let ao = view(DebugView::AmbientOcclusion);
+        let is_panel = |x: u32, y: u32| unlit.luma(x, y) > 250.0;
+        let mut checked = 0;
+        let mut darkest = 255.0f32;
+        for y in 0..h {
+            for x in 0..w {
+                // Pixels the panel covers completely (antialiased outline pixels are
+                // darker in the unlit view).
+                if is_panel(x, y) {
+                    checked += 1;
+                    darkest = darkest.min(ao.luma(x, y));
+                }
+            }
+        }
+        assert!(checked > 300, "width {w}: panel pixels: {checked}");
+        // The crease behind it is dark; the floating panel is open.
+        let (cx, cy) = project(&camera, w, h, Vec3::new(0.85, 0.0, 1.06));
+        let crease = ao.mean_luma(cx, cy, 1);
+        assert!(crease < 100.0, "width {w}: crease: {crease}");
+        // (The crease reads below 100; a pixel that picked up its occlusion reads ~120.)
+        assert!(
+            darkest > 220.0,
+            "width {w}: occlusion bled onto the panel: {darkest}"
+        );
+    }
+}
+
 /// Counts pixels that are neither background nor fully covered.
 fn edge_pixels(img: &Image) -> usize {
     img.pixels
