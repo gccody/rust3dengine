@@ -55,7 +55,7 @@ the thread that created them (one `Vm` per scripting thread).
 | `float` | `Type::Float` | `Value::Float` | `f64` |
 | `vec2` | `Type::Vec2` | `Value::Vec2` | `glam::Vec2` |
 | `vec3` | `Type::Vec3` | `Value::Vec3` | `glam::Vec3` |
-| `quat` | `Type::Quat` | `Value::Quat` | `glam::Quat` |
+| `quat` | `Type::Quat` | `Value::Quat` | `PackedQuat` (see below) |
 | `entity` | `Type::Entity` | `Value::Entity` | `u64` (opaque) |
 | `str` | `Type::Str` | `Value::Str` | `Rc<str>` |
 | `[T]` | `Type::Array(Box<T>)` / `Type::array(T)` | `Value::Array` | `Rc<RefCell<Vec<Value>>>` (`ArrayRef`) |
@@ -69,6 +69,12 @@ the thread that created them (one `Vm` per scripting thread).
   `as_entity`, `as_str`, `as_array`. Constructors: `Value::str(&str)`,
   `Value::array(Vec<Value>)`, and `From` impls for `bool`, `i64`, `f64`,
   `Vec2`, `Vec3`, `Quat`, `&str`, `String`.
+* `Value` is 24 bytes. To keep it there, a quaternion is stored as a
+  `PackedQuat`: public `f32` fields `x, y, z, w` without the 16-byte
+  alignment of the SIMD `glam::Quat`. Convert with `PackedQuat::get()` /
+  `Quat::from(p)` and `PackedQuat::from(q)`; `Value::from(q)` and
+  `as_quat()` take and return `glam::Quat` directly, so most hosts never
+  name the packed type.
 * **Entity handles** are opaque to Spark. `INVALID_ENTITY` (`0`) is the
   default value of `entity` variables and exports. Hosts should encode their
   entity ids so that `0` is never a live entity (e.g. `hecs::Entity::to_bits`

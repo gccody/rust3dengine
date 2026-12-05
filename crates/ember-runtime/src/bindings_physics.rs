@@ -611,7 +611,7 @@ fn register_body_settings(r: &mut HostRegistry<GameState>) -> Result<(), String>
         |s: &mut GameState, a: &[Value]| {
             let id = entity(a, 0)?;
             alive(s, id)?;
-            Ok(Value::Quat(
+            Ok(Value::from(
                 render_transform(&s.world, id).to_transform().rotation,
             ))
         }

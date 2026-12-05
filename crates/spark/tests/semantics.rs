@@ -908,8 +908,8 @@ fn early(x: int) { if x > 0 { return } }
     );
     assert_eq!(h.call_ok("id_s", &[Value::str("hi")]), Value::str("hi!"));
     assert_eq!(
-        h.call_ok("id_q", &[Value::Quat(Quat::IDENTITY)]),
-        Value::Quat(Quat::IDENTITY)
+        h.call_ok("id_q", &[Value::from(Quat::IDENTITY)]),
+        Value::from(Quat::IDENTITY)
     );
     assert_eq!(h.call_ok("id_e", &[Value::Entity(77)]), Value::Entity(77));
     assert_eq!(

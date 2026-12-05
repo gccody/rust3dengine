@@ -15,6 +15,7 @@
 //! instruction sequence, so no script code (and no fault) can observe the
 //! container in between.
 
+use crate::builtins::Builtin;
 use crate::bytecode::{
     ExportInfo, ExportSlot, Function, GlobalInfo, GlobalInit, HostImport, Instr, LocalDebug,
     MessageHandler, Module, Reg,
@@ -271,6 +272,15 @@ enum EPlace {
         idx: Reg,
         field: u8,
     },
+    /// `IndexField` on an array held in global `glob`, which is read by
+    /// each access instead of once into a register. Only used when nothing
+    /// that could reassign the global runs between the place's evaluation
+    /// and its accesses (an index or right-hand side without effects).
+    GlobalIndexField {
+        glob: u16,
+        idx: Reg,
+        field: u8,
+    },
     Prop {
         obj: Reg,
         getter: u16,
@@ -325,6 +335,11 @@ struct FnGen {
     /// A fused jump's target did not fit in 16 bits; the function must be
     /// generated again without fusion.
     fuse_overflow: bool,
+    /// Address fields of elements of global arrays directly
+    /// (`EPlace::GlobalIndexField`). Off while evaluating the receiver of a
+    /// `mut self` call, whose write-back sequence needs the array in a
+    /// register.
+    fuse_globals: bool,
 }
 
 fn narrow(v: usize) -> u16 {
@@ -355,6 +370,7 @@ impl FnGen {
             open_locals: Vec::new(),
             fuse: false,
             fuse_overflow: false,
+            fuse_globals: true,
         }
     }
 
@@ -619,11 +635,15 @@ impl FnGen {
                     self.store(&ep, cur, *span);
                 }
             }
-            TStmt::Expr(e) => {
-                if !matches!(e.kind, TExprKind::Local(_)) {
+            TStmt::Expr(e) => match &e.kind {
+                TExprKind::Local(_) => {}
+                TExprKind::CallBuiltin(Builtin::ArrayPush, args) if args.len() == 2 => {
+                    self.push_stmt(&args[0], &args[1], e.span);
+                }
+                _ => {
                     let _ = self.expr_any(e);
                 }
-            }
+            },
             TStmt::If {
                 branches,
                 else_block,
@@ -1243,6 +1263,12 @@ impl FnGen {
                 if let (TPlace::Index { array, index }, Ok(field)) =
                     (&**inner, u8::try_from(*field))
                 {
+                    if let Some(glob) = global_array(array).filter(|_| self.fuse_globals)
+                        && !has_effects(index)
+                    {
+                        let idx = self.expr_any(index);
+                        return EPlace::GlobalIndexField { glob, idx, field };
+                    }
                     let arr = self.expr_any(array);
                     let idx = self.expr_any(index);
                     return EPlace::IndexField { arr, idx, field };
@@ -1306,6 +1332,17 @@ impl FnGen {
                     Instr::GetIndexField {
                         dst,
                         arr: *arr,
+                        idx: *idx,
+                        field: *field,
+                    },
+                    span,
+                );
+            }
+            EPlace::GlobalIndexField { glob, idx, field } => {
+                self.emit(
+                    Instr::GetGlobalIndexField {
+                        dst,
+                        glob: *glob,
                         idx: *idx,
                         field: *field,
                     },
@@ -1385,6 +1422,16 @@ impl FnGen {
                     span,
                 );
             }
+            EPlace::GlobalIndexField { glob, idx, field } => {
+                self.emit(
+                    Instr::ClearGlobalIndexField {
+                        glob: *glob,
+                        idx: *idx,
+                        field: *field,
+                    },
+                    span,
+                );
+            }
             EPlace::MapEntry { map, key } => {
                 self.emit(
                     Instr::ClearMapValue {
@@ -1443,6 +1490,17 @@ impl FnGen {
                 self.emit(
                     Instr::SetIndexField {
                         arr: *arr,
+                        idx: *idx,
+                        field: *field,
+                        src,
+                    },
+                    span,
+                );
+            }
+            EPlace::GlobalIndexField { glob, idx, field } => {
+                self.emit(
+                    Instr::SetGlobalIndexField {
+                        glob: *glob,
                         idx: *idx,
                         field: *field,
                         src,
@@ -1534,6 +1592,26 @@ impl FnGen {
         let t = self.alloc();
         self.expr_to(e, t);
         t
+    }
+
+    /// `arr.push(item)` as a statement: both operands are read where they
+    /// are, and a temporary item is moved into the array instead of copied
+    /// (a copy would leave a second reference that makes the next in-place
+    /// update of the element copy it).
+    fn push_stmt(&mut self, arr: &TExpr, item: &TExpr, span: Span) {
+        self.clear = true;
+        // Reading the array from its local after the item is evaluated is
+        // only equivalent to reading it first if the item cannot run code.
+        let ra = if has_effects(item) {
+            let t = self.alloc();
+            self.expr_to(arr, t);
+            t
+        } else {
+            self.expr_any(arr)
+        };
+        let take = !matches!(item.kind, TExprKind::Local(_));
+        let src = self.expr_any(item);
+        self.emit(Instr::ArrayPush { arr: ra, src, take }, span);
     }
 
     /// Evaluates the arguments into a fresh contiguous register window.
@@ -1644,7 +1722,9 @@ impl FnGen {
             }
             TExprKind::CallMut { func, place, args } => {
                 self.clear = true;
+                let fuse_globals = std::mem::replace(&mut self.fuse_globals, false);
                 let ep = self.eval_place(place, span);
+                self.fuse_globals = fuse_globals;
                 // The receiver is copied in and written back. If it lives in
                 // a global, array or map, remember the containing value so a
                 // change made to it during the call is detected instead of
@@ -1705,6 +1785,19 @@ impl FnGen {
                 if args.iter().any(|a| a.ty.is_heap()) {
                     self.clear = true;
                 }
+                if let [arg] = args.as_slice() {
+                    let src = self.expr_any(arg);
+                    self.emit(
+                        Instr::CallBuiltin1 {
+                            builtin: *builtin,
+                            dst,
+                            src,
+                        },
+                        span,
+                    );
+                    self.next_reg = mark;
+                    return;
+                }
                 let base = self.args_window(args);
                 self.emit(
                     Instr::CallBuiltin {
@@ -1740,6 +1833,14 @@ impl FnGen {
                 );
             }
             TExprKind::Index(arr, idx) => {
+                if let Some(glob) = global_array(arr)
+                    && !has_effects(idx)
+                {
+                    let idx = self.expr_any(idx);
+                    self.emit(Instr::GetGlobalIndex { dst, glob, idx }, span);
+                    self.next_reg = mark;
+                    return;
+                }
                 let ra = self.expr_any(arr);
                 let ri = self.expr_any(idx);
                 self.emit(
@@ -1787,6 +1888,22 @@ impl FnGen {
             TExprKind::Field(obj, field) => {
                 self.clear = true;
                 if let (TExprKind::Index(arr, idx), Ok(field)) = (&obj.kind, u8::try_from(*field)) {
+                    if let Some(glob) = global_array(arr)
+                        && !has_effects(idx)
+                    {
+                        let idx = self.expr_any(idx);
+                        self.emit(
+                            Instr::GetGlobalIndexField {
+                                dst,
+                                glob,
+                                idx,
+                                field,
+                            },
+                            span,
+                        );
+                        self.next_reg = mark;
+                        return;
+                    }
                     let arr = self.expr_any(arr);
                     let idx = self.expr_any(idx);
                     self.emit(
@@ -1983,6 +2100,14 @@ impl FnGen {
     }
 }
 
+/// The global holding the array `e`, when `e` is a plain global read.
+fn global_array(e: &TExpr) -> Option<u16> {
+    match e.kind {
+        TExprKind::Global(g) => u16::try_from(g).ok(),
+        _ => None,
+    }
+}
+
 /// The global, array element or map entry that (transitively) contains a
 /// place, if any (locals and host properties have none).
 fn root_slot(p: &EPlace) -> Option<EPlace> {
@@ -1992,6 +2117,9 @@ fn root_slot(p: &EPlace) -> Option<EPlace> {
             arr: *arr,
             idx: *idx,
         }),
+        // Never a `mut self` receiver (`fuse_globals` is off for those), so
+        // no write-back snapshot is needed.
+        EPlace::GlobalIndexField { .. } => None,
         EPlace::Field { inner, .. } | EPlace::Comp { inner, .. } => root_slot(inner),
         EPlace::Local(_) | EPlace::Prop { .. } => None,
     }

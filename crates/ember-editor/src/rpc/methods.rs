@@ -934,7 +934,7 @@ fn json_script_value(v: &Value, like: &spark::Value) -> Option<spark::Value> {
         }
         V::Quat(_) => {
             let f = floats(4)?;
-            V::Quat(glam::Quat::from_xyzw(f[0], f[1], f[2], f[3]))
+            V::from(glam::Quat::from_xyzw(f[0], f[1], f[2], f[3]))
         }
         V::Entity(_) => V::Entity(v.get("entity").unwrap_or(v).as_u64()?),
         V::Unit | V::Array(_) | V::Map(_) | V::Struct(_) | V::Enum(_) => return None,

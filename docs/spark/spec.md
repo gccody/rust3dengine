@@ -56,7 +56,16 @@ source ──lexer──▶ tokens ──parser──▶ AST (spans) ──type 
   comparisons are encoded directly in the instruction (`AddIntImm`,
   `LtIntImm`, `MulFloatK`, ...), so `i + 1` or `x * 0.5` is a single
   instruction. Integer `for` loops compile to a fused increment-compare-branch
-  instruction. Every instruction is 8 bytes. Host calls compile to an index into the module's
+  instruction, and the scalar comparisons that decide an `if`, `while` or
+  `match` arm compile to fused compare-and-branch instructions
+  (`JumpUnlessLtInt`, `JumpUnlessGtFloatK`, ...); `and`, `or` and `not` in a
+  condition become control flow, and `while` loops test their condition at
+  the bottom (a function too long for 16-bit jump targets falls back to
+  separate compare and jump instructions). `items[i].field` reads and
+  writes the field inside the array element without copying the element;
+  `arr.push(x)` as a statement and one-argument builtins (`len`,
+  `math.sqrt`, ...) read their operands where they are instead of copying
+  them into an argument window. Every instruction is 8 bytes. Host calls compile to an index into the module's
   import table — there is no name lookup at run time.
 * The **VM** executes bytecode on a single contiguous register stack using
   register windows: a call's arguments are evaluated into consecutive
@@ -77,9 +86,11 @@ source ──lexer──▶ tokens ──parser──▶ AST (spans) ──type 
 * **Why not NaN-boxing** — NaN-boxing packs every value into 64 bits.
   Spark's most common gameplay values, `vec3` (12 bytes) and `quat`
   (16 bytes), do not fit and would have to be heap-boxed, turning every vector
-  operation into an allocation. Spark instead uses a 32-byte tagged `Value`
+  operation into an allocation. Spark instead uses a 24-byte tagged `Value`
   in which numbers, vectors, quaternions and entity handles are stored
-  **inline**; vector math never allocates.
+  **inline** (quaternions as four unaligned `f32`s, so the 16-byte SIMD
+  alignment of `glam::Quat` does not pad every value to 32 bytes); vector
+  math never allocates.
 * **Why not a JIT** — a JIT (e.g. Cranelift) adds a large amount of complexity,
   is unavailable on some platforms (iOS, consoles, hardened runtimes forbid
   writable+executable memory), and makes hot reload and debugging harder.

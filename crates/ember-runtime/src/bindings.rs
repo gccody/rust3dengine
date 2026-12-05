@@ -218,7 +218,7 @@ fn field_to_value(f: &FieldValue) -> Value {
         FieldValue::Str(s) => Value::str(s),
         FieldValue::Vec2(v) => Value::Vec2(*v),
         FieldValue::Vec3(v) => Value::Vec3(*v),
-        FieldValue::Quat(q) => Value::Quat(*q),
+        FieldValue::Quat(q) => Value::from(*q),
         FieldValue::Entity(e) => Value::Entity(e.0),
     }
 }
@@ -233,7 +233,7 @@ pub fn value_to_field(v: &Value) -> Option<FieldValue> {
         Value::Str(s) => FieldValue::Str(s.to_string()),
         Value::Vec2(v) => FieldValue::Vec2(*v),
         Value::Vec3(v) => FieldValue::Vec3(*v),
-        Value::Quat(q) => FieldValue::Quat(*q),
+        Value::Quat(q) => FieldValue::Quat(q.get()),
         Value::Entity(e) => FieldValue::Entity(EntityId(*e)),
         Value::Unit | Value::Array(_) | Value::Map(_) | Value::Struct(_) | Value::Enum(_) => {
             return None;
@@ -416,7 +416,7 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         e.clone(),
         "rotation",
         Type::Quat,
-        |s: &mut GameState, a: &[Value]| Ok(Value::Quat(transform(s, entity(a, 0)?)?.rotation)),
+        |s: &mut GameState, a: &[Value]| Ok(Value::from(transform(s, entity(a, 0)?)?.rotation)),
         |s: &mut GameState, a: &[Value]| {
             let q = quat(a, 1)?;
             if !q.is_finite() || q.length_squared() < 1e-12 {

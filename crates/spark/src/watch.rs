@@ -1205,7 +1205,7 @@ mod tests {
             "i" => Some(Value::Int(1)),
             "f" => Some(Value::Float(0.5)),
             "p" => Some(Value::Vec3(Vec3::new(1.0, 2.0, 3.0))),
-            "q" => Some(Value::Quat(Quat::IDENTITY)),
+            "q" => Some(Value::from(Quat::IDENTITY)),
             "v2" => Some(Value::Vec2(Vec2::new(3.0, 4.0))),
             "name" => Some(Value::str("héllo")),
             "other" => Some(Value::Entity(7)),

@@ -45,7 +45,7 @@ let CONST = 1
         m.exports()[3].default,
         Value::Vec3(Vec3::new(0.0, -3.0, 4.0))
     );
-    assert_eq!(m.exports()[4].default, Value::Quat(Quat::IDENTITY));
+    assert_eq!(m.exports()[4].default, Value::from(Quat::IDENTITY));
     assert_eq!(m.exports()[5].default, Value::Entity(INVALID_ENTITY));
     assert_eq!(m.exports()[6].default, Value::Bool(false));
     assert_eq!(

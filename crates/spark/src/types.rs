@@ -600,7 +600,7 @@ impl Type {
             Type::Str => Value::str(""),
             Type::Vec2 => Value::Vec2(glam::Vec2::ZERO),
             Type::Vec3 => Value::Vec3(glam::Vec3::ZERO),
-            Type::Quat => Value::Quat(glam::Quat::IDENTITY),
+            Type::Quat => Value::from(glam::Quat::IDENTITY),
             Type::Entity => Value::Entity(crate::INVALID_ENTITY),
             Type::Array(_) => Value::array(Vec::new()),
             Type::Map(..) => Value::empty_map(),
@@ -784,7 +784,7 @@ mod tests {
         assert_eq!(Type::Int.default_value(), Value::Int(0));
         assert_eq!(
             Type::Quat.default_value(),
-            Value::Quat(glam::Quat::IDENTITY)
+            Value::from(glam::Quat::IDENTITY)
         );
         assert_eq!(
             Type::Entity.default_value(),

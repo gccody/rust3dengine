@@ -29,9 +29,86 @@ use std::rc::Rc;
 /// the host overrides `valid`.
 pub const INVALID_ENTITY: u64 = 0;
 
-// Registers hold `Value`s, so their size matters for the interpreter loop:
-// numbers, vectors, quaternions and handles stay inline in at most 32 bytes.
-const _: () = assert!(size_of::<Value>() <= 32);
+// Registers, array elements and struct fields are `Value`s, so their size
+// is the interpreter's memory traffic: numbers, vectors, quaternions and
+// handles stay inline in 24 bytes.
+const _: () = assert!(size_of::<Value>() <= 24);
+
+/// A quaternion as a [`Value`] stores it: `x, y, z, w` without the 16-byte
+/// alignment of the SIMD [`glam::Quat`], which would round every `Value` up
+/// from 24 to 32 bytes. Convert with [`PackedQuat::get`] and `From<Quat>`;
+/// the products scripts use are implemented directly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PackedQuat {
+    /// The `x` component (vector part).
+    pub x: f32,
+    /// The `y` component (vector part).
+    pub y: f32,
+    /// The `z` component (vector part).
+    pub z: f32,
+    /// The `w` component (scalar part).
+    pub w: f32,
+}
+
+impl PackedQuat {
+    /// The identity rotation.
+    pub const IDENTITY: PackedQuat = PackedQuat {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        w: 1.0,
+    };
+
+    /// Unpacks the quaternion.
+    #[inline]
+    #[must_use]
+    pub fn get(self) -> Quat {
+        Quat::from_xyzw(self.x, self.y, self.z, self.w)
+    }
+}
+
+impl Default for PackedQuat {
+    fn default() -> Self {
+        PackedQuat::IDENTITY
+    }
+}
+
+impl From<Quat> for PackedQuat {
+    #[inline]
+    fn from(q: Quat) -> Self {
+        PackedQuat {
+            x: q.x,
+            y: q.y,
+            z: q.z,
+            w: q.w,
+        }
+    }
+}
+
+impl From<PackedQuat> for Quat {
+    #[inline]
+    fn from(q: PackedQuat) -> Self {
+        q.get()
+    }
+}
+
+impl std::ops::Mul for PackedQuat {
+    type Output = PackedQuat;
+    /// Composes two rotations (`glam::Quat` multiplication).
+    #[inline]
+    fn mul(self, rhs: PackedQuat) -> PackedQuat {
+        (self.get() * rhs.get()).into()
+    }
+}
+
+impl std::ops::Mul<Vec3> for PackedQuat {
+    type Output = Vec3;
+    /// Rotates a vector.
+    #[inline]
+    fn mul(self, rhs: Vec3) -> Vec3 {
+        self.get() * rhs
+    }
+}
 
 /// Shared, mutable array storage.
 pub type ArrayRef = Rc<RefCell<Vec<Value>>>;
@@ -182,8 +259,8 @@ pub enum Value {
     Vec2(Vec2),
     /// `vec3`
     Vec3(Vec3),
-    /// `quat`
-    Quat(Quat),
+    /// `quat` (see [`PackedQuat`]).
+    Quat(PackedQuat),
     /// `entity` handle (opaque to Spark).
     Entity(u64),
     /// `str` (immutable, shared).
@@ -288,7 +365,7 @@ impl Value {
     #[must_use]
     pub fn as_quat(&self) -> Option<Quat> {
         match self {
-            Value::Quat(v) => Some(*v),
+            Value::Quat(v) => Some(v.get()),
             _ => None,
         }
     }
@@ -780,7 +857,7 @@ impl From<Vec3> for Value {
 
 impl From<Quat> for Value {
     fn from(v: Quat) -> Self {
-        Value::Quat(v)
+        Value::Quat(v.into())
     }
 }
 
@@ -801,6 +878,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn values_are_24_bytes_and_quats_round_trip() {
+        assert_eq!(size_of::<Value>(), 24);
+        let q = Quat::from_rotation_y(0.7) * Quat::from_rotation_x(-0.3);
+        let p = PackedQuat::from(q);
+        assert_eq!(p.get(), q);
+        assert_eq!((p.x, p.y, p.z, p.w), (q.x, q.y, q.z, q.w));
+        assert_eq!(PackedQuat::default().get(), Quat::IDENTITY);
+        assert_eq!(PackedQuat::IDENTITY.get(), Quat::IDENTITY);
+        let r = PackedQuat::from(Quat::from_rotation_z(1.1));
+        assert_eq!((p * r).get(), q * r.get());
+        assert_eq!(p * Vec3::new(1.0, 2.0, 3.0), q * Vec3::new(1.0, 2.0, 3.0));
+    }
+
+    #[test]
     fn accessors() {
         assert_eq!(Value::Bool(true).as_bool(), Some(true));
         assert_eq!(Value::Int(3).as_int(), Some(3));
@@ -808,7 +899,7 @@ mod tests {
         assert_eq!(Value::Float(2.5).as_float(), Some(2.5));
         assert_eq!(Value::Vec2(Vec2::ONE).as_vec2(), Some(Vec2::ONE));
         assert_eq!(Value::Vec3(Vec3::X).as_vec3(), Some(Vec3::X));
-        assert_eq!(Value::Quat(Quat::IDENTITY).as_quat(), Some(Quat::IDENTITY));
+        assert_eq!(Value::from(Quat::IDENTITY).as_quat(), Some(Quat::IDENTITY));
         assert_eq!(Value::Entity(9).as_entity(), Some(9));
         assert_eq!(Value::str("hi").as_str(), Some("hi"));
         assert!(Value::array(vec![]).as_array().is_some());

@@ -328,7 +328,7 @@ pub(crate) fn module_fn(module: &str, name: &str, args: &[Type]) -> Option<Sig> 
         ("vec3", "right") => Sig::Const(Value::Vec3(Vec3::X), Type::Vec3),
         ("vec3", "forward") => Sig::Const(Value::Vec3(Vec3::NEG_Z), Type::Vec3),
         ("vec3", "back") => Sig::Const(Value::Vec3(Vec3::Z), Type::Vec3),
-        ("quat", "identity") => Sig::Const(Value::Quat(Quat::IDENTITY), Type::Quat),
+        ("quat", "identity") => Sig::Const(Value::from(Quat::IDENTITY), Type::Quat),
         ("quat", "from_euler") => call(Builtin::QuatFromEuler, &[Float, Float, Float], Type::Quat),
         ("quat", "from_axis_angle") => {
             call(Builtin::QuatFromAxisAngle, &[Type::Vec3, Float], Type::Quat)
@@ -571,7 +571,7 @@ fn v3(args: &[Value], i: usize) -> Result<Vec3, String> {
 
 fn q(args: &[Value], i: usize) -> Result<Quat, String> {
     match args.get(i) {
-        Some(Value::Quat(v)) => Ok(*v),
+        Some(Value::Quat(v)) => Ok(v.get()),
         _ => fault(),
     }
 }
@@ -752,7 +752,7 @@ pub(crate) fn exec(
             f32_of(f(args, 1)?),
             f32_of(f(args, 2)?),
         )),
-        B::QuatNew => Value::Quat(Quat::from_xyzw(
+        B::QuatNew => Value::from(Quat::from_xyzw(
             f32_of(f(args, 0)?),
             f32_of(f(args, 1)?),
             f32_of(f(args, 2)?),
@@ -892,7 +892,7 @@ pub(crate) fn exec(
         B::Vec3Lerp => Value::Vec3(v3(args, 0)?.lerp(v3(args, 1)?, f32_of(f(args, 2)?))),
         B::QuatFromEuler => {
             let (x, y, z) = (f(args, 0)?, f(args, 1)?, f(args, 2)?);
-            Value::Quat(Quat::from_euler(
+            Value::from(Quat::from_euler(
                 EulerRot::YXZ,
                 f32_of(y),
                 f32_of(x),
@@ -902,26 +902,26 @@ pub(crate) fn exec(
         B::QuatFromAxisAngle => {
             let axis = v3(args, 0)?.normalize_or_zero();
             if axis == Vec3::ZERO {
-                Value::Quat(Quat::IDENTITY)
+                Value::from(Quat::IDENTITY)
             } else {
-                Value::Quat(Quat::from_axis_angle(axis, f32_of(f(args, 1)?)))
+                Value::from(Quat::from_axis_angle(axis, f32_of(f(args, 1)?)))
             }
         }
-        B::QuatLookRotation => Value::Quat(look_rotation(v3(args, 0)?, v3(args, 1)?)),
-        B::QuatNormalized => Value::Quat(safe_normalize_quat(q(args, 0)?)),
+        B::QuatLookRotation => Value::from(look_rotation(v3(args, 0)?, v3(args, 1)?)),
+        B::QuatNormalized => Value::from(safe_normalize_quat(q(args, 0)?)),
         B::QuatInverse => {
             let quat = q(args, 0)?;
             let len_sq = quat.length_squared();
             if len_sq > 0.0 && len_sq.is_finite() {
-                Value::Quat(quat.conjugate() * len_sq.recip())
+                Value::from(quat.conjugate() * len_sq.recip())
             } else {
-                Value::Quat(Quat::IDENTITY)
+                Value::from(Quat::IDENTITY)
             }
         }
         B::QuatSlerp => {
             let a = safe_normalize_quat(q(args, 0)?);
             let b = safe_normalize_quat(q(args, 1)?);
-            Value::Quat(a.slerp(b, f32_of(f(args, 2)?)))
+            Value::from(a.slerp(b, f32_of(f(args, 2)?)))
         }
         B::QuatToEuler => {
             let (y, x, z) = q(args, 0)?.to_euler(EulerRot::YXZ);
@@ -1052,16 +1052,8 @@ pub(crate) fn exec(
             Value::Int(i64::try_from(len).unwrap_or(i64::MAX))
         }
         B::ArrayPush => {
-            let a = arr(args, 0)?;
             let item = args.get(1).cloned().ok_or_else(|| TYPE_FAULT.to_string())?;
-            let mut items = a.try_borrow_mut().map_err(|_| borrow_err())?;
-            if items.len() >= MAX_ARRAY_LEN {
-                return Err(format!(
-                    "array too large (the limit is {MAX_ARRAY_LEN} elements)"
-                ));
-            }
-            meter.alloc(size_of::<Value>())?;
-            items.push(item);
+            array_push(args.first(), item, meter)?;
             Value::Unit
         }
         B::ArrayPop => {
@@ -1176,7 +1168,24 @@ pub(crate) fn exec(
     })
 }
 
-fn borrow_err() -> String {
+/// `push`: appends `item` to the array `a`. Shared by the builtin and the
+/// `ArrayPush` instruction so both enforce the same limit and charge.
+pub(crate) fn array_push(a: Option<&Value>, item: Value, meter: &mut Meter) -> Result<(), String> {
+    let Some(Value::Array(a)) = a else {
+        return fault();
+    };
+    let mut items = a.try_borrow_mut().map_err(|_| borrow_err())?;
+    if items.len() >= MAX_ARRAY_LEN {
+        return Err(format!(
+            "array too large (the limit is {MAX_ARRAY_LEN} elements)"
+        ));
+    }
+    meter.alloc(size_of::<Value>())?;
+    items.push(item);
+    Ok(())
+}
+
+pub(crate) fn borrow_err() -> String {
     "array is currently borrowed by the host".to_string()
 }
 

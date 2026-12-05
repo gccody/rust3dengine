@@ -147,7 +147,7 @@ pub fn registry() -> (HostRegistry<World>, StandardHooks) {
         Type::Quat,
         |w, args| {
             let e = entity_arg(args, 0)?;
-            Ok(Value::Quat(
+            Ok(Value::from(
                 w.rotations.get(&e).copied().unwrap_or(Quat::IDENTITY),
             ))
         },

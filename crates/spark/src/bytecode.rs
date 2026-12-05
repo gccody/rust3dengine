@@ -425,6 +425,35 @@ pub(crate) enum Instr {
         idx: Reg,
         field: u8,
     },
+    // The same accesses on an array held in a global (`bodies[i].x` where
+    // `bodies` is a global), reading the array from global `glob` directly
+    // instead of first copying its reference into a register.
+    /// `dst = globals[glob][idx]`.
+    GetGlobalIndex {
+        dst: Reg,
+        glob: u16,
+        idx: Reg,
+    },
+    /// `dst = globals[glob][idx].fields[field]`.
+    GetGlobalIndexField {
+        dst: Reg,
+        glob: u16,
+        idx: Reg,
+        field: u8,
+    },
+    /// `globals[glob][idx].fields[field] = src` (see `SetIndexField`).
+    SetGlobalIndexField {
+        glob: u16,
+        idx: Reg,
+        field: u8,
+        src: Reg,
+    },
+    /// `globals[glob][idx].fields[field] = unit` (see `ClearIndexField`).
+    ClearGlobalIndexField {
+        glob: u16,
+        idx: Reg,
+        field: u8,
+    },
 
     Jump {
         target: u32,
@@ -629,6 +658,22 @@ pub(crate) enum Instr {
         builtin: Builtin,
         args: Reg,
         dst: Reg,
+    },
+    /// Calls a one-argument builtin with its argument read from `src` in
+    /// place, so no argument window is filled (`len`, `math.sqrt`, ...).
+    CallBuiltin1 {
+        builtin: Builtin,
+        dst: Reg,
+        src: Reg,
+    },
+    /// `arr.push(src)` as a statement: appends `src` to the array in `arr`
+    /// (moved out when `take`, because `src` is a temporary; copied
+    /// otherwise). Same limits and charges as the `push` builtin, without an
+    /// argument window or a result register.
+    ArrayPush {
+        arr: Reg,
+        src: Reg,
+        take: bool,
     },
     /// Prints `count` values starting at `args`.
     Print {
@@ -1111,6 +1156,10 @@ impl<C> Module<C> {
                     ),
                     Instr::CallBuiltin { builtin, args, dst } => format!(
                         "CallBuiltin {{ builtin: {builtin:?} ({}), args: {args}, dst: {dst} }}",
+                        builtin.name()
+                    ),
+                    Instr::CallBuiltin1 { builtin, dst, src } => format!(
+                        "CallBuiltin1 {{ builtin: {builtin:?} ({}), dst: {dst}, src: {src} }}",
                         builtin.name()
                     ),
                     other => format!("{other:?}"),

@@ -7,7 +7,7 @@
 //! script recursion a clean [`RuntimeError`] instead of a native stack
 //! overflow.
 
-use crate::builtins::{self, MAX_STRING_LEN, TYPE_FAULT};
+use crate::builtins::{self, Builtin, MAX_STRING_LEN, TYPE_FAULT};
 use crate::bytecode::{Function, Instr, Module};
 use crate::debug::{
     CallOutcome, Debugger, PauseReason, Resume, StackFrame, Step, Variable, line_pause,
@@ -16,7 +16,7 @@ use crate::diagnostic::render_snippet;
 use crate::meter::Meter;
 use crate::rng::{DEFAULT_SEED, Rng};
 use crate::span::Span;
-use crate::value::{MapKey, StructValue, Value};
+use crate::value::{MapKey, PackedQuat, StructValue, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::ops::Bound;
@@ -1114,7 +1114,7 @@ impl Vm {
                 Instr::SetGlobal { idx, src } => {
                     let v = reg!(src).clone();
                     match globals.get_mut(idx as usize) {
-                        Some(slot) => *slot = v,
+                        Some(slot) => put(slot, v),
                         None => fault!("internal error: invalid global index"),
                     }
                     end_critical!();
@@ -1352,12 +1352,13 @@ impl Vm {
                     let ok = match &mut reg!(dst) {
                         Value::Vec2(v) => set_component(v.as_mut(), comp, x),
                         Value::Vec3(v) => set_component(v.as_mut(), comp, x),
-                        Value::Quat(q) => {
-                            let mut arr = q.to_array();
-                            let ok = set_component(&mut arr, comp, x);
-                            *q = glam::Quat::from_array(arr);
-                            ok
-                        }
+                        Value::Quat(q) => match comp {
+                            0 => set_f32(&mut q.x, x),
+                            1 => set_f32(&mut q.y, x),
+                            2 => set_f32(&mut q.z, x),
+                            3 => set_f32(&mut q.w, x),
+                            _ => false,
+                        },
                         _ => false,
                     };
                     if !ok {
@@ -1372,21 +1373,7 @@ impl Vm {
                     set!(dst, Value::array(items));
                 }
                 Instr::GetIndex { dst, arr, idx } => {
-                    let r = match (&reg!(arr), &reg!(idx)) {
-                        (Value::Array(items), Value::Int(i)) => match items.try_borrow() {
-                            Ok(items) => {
-                                match usize::try_from(*i).ok().and_then(|k| items.get(k)) {
-                                    Some(v) => Ok(v.clone()),
-                                    None => Err(format!(
-                                        "index {i} out of bounds for array of length {}",
-                                        items.len()
-                                    )),
-                                }
-                            }
-                            Err(_) => Err("array is currently borrowed by the host".to_string()),
-                        },
-                        _ => Err(TYPE_FAULT.to_string()),
-                    };
+                    let r = get_index(&reg!(arr), &reg!(idx));
                     match r {
                         Ok(v) => set!(dst, v),
                         Err(e) => fault!(e),
@@ -1400,7 +1387,7 @@ impl Vm {
                                 let len = items.len();
                                 match usize::try_from(*i).ok().and_then(|k| items.get_mut(k)) {
                                     Some(slot) => {
-                                        *slot = v;
+                                        put(slot, v);
                                         Ok(())
                                     }
                                     None => Err(format!(
@@ -1464,6 +1451,77 @@ impl Vm {
                         critical,
                         &mut deferred,
                     );
+                    budget = meter.fuel;
+                    match r {
+                        Ok(()) => critical = true,
+                        Err(e) => fault!(e),
+                    }
+                }
+                Instr::GetGlobalIndex { dst, glob, idx } => {
+                    let r = match globals.get(glob as usize) {
+                        Some(arr) => get_index(arr, &reg!(idx)),
+                        None => Err("internal error: invalid global index".to_string()),
+                    };
+                    match r {
+                        Ok(v) => set!(dst, v),
+                        Err(e) => fault!(e),
+                    }
+                }
+                Instr::GetGlobalIndexField {
+                    dst,
+                    glob,
+                    idx,
+                    field,
+                } => {
+                    let r = match globals.get(glob as usize) {
+                        Some(arr) => get_index_field(arr, &reg!(idx), field),
+                        None => Err("internal error: invalid global index".to_string()),
+                    };
+                    match r {
+                        Ok(v) => set!(dst, v),
+                        Err(e) => fault!(e),
+                    }
+                }
+                Instr::SetGlobalIndexField {
+                    glob,
+                    idx,
+                    field,
+                    src,
+                } => {
+                    let v = reg!(src).clone();
+                    meter.fuel = budget;
+                    let r = match globals.get(glob as usize) {
+                        Some(arr) => set_index_field(
+                            arr,
+                            &reg!(idx),
+                            field,
+                            v,
+                            meter,
+                            critical,
+                            &mut deferred,
+                        ),
+                        None => Err("internal error: invalid global index".to_string()),
+                    };
+                    budget = meter.fuel;
+                    if let Err(e) = r {
+                        fault!(e);
+                    }
+                    end_critical!();
+                }
+                Instr::ClearGlobalIndexField { glob, idx, field } => {
+                    meter.fuel = budget;
+                    let r = match globals.get(glob as usize) {
+                        Some(arr) => set_index_field(
+                            arr,
+                            &reg!(idx),
+                            field,
+                            Value::Unit,
+                            meter,
+                            critical,
+                            &mut deferred,
+                        ),
+                        None => Err("internal error: invalid global index".to_string()),
+                    };
                     budget = meter.fuel;
                     match r {
                         Ok(()) => critical = true,
@@ -1627,6 +1685,39 @@ impl Vm {
                     ));
                     set!(dst, v);
                 }
+                Instr::CallBuiltin1 { builtin, dst, src } => {
+                    // The hottest one-argument builtins skip the dispatcher.
+                    let v = match (builtin, &reg!(src)) {
+                        (Builtin::Sqrt, Value::Float(x)) => Ok(Value::Float(x.sqrt())),
+                        (Builtin::ArrayLen, Value::Array(items)) => items
+                            .try_borrow()
+                            .map(|items| Value::Int(i64::try_from(items.len()).unwrap_or(i64::MAX)))
+                            .map_err(|_| builtins::borrow_err()),
+                        _ => {
+                            meter.fuel = budget;
+                            let r = builtins::exec(
+                                builtin,
+                                std::slice::from_ref(&reg!(src)),
+                                rng,
+                                meter,
+                            );
+                            budget = meter.fuel;
+                            r
+                        }
+                    };
+                    match v {
+                        Ok(v) => set!(dst, v),
+                        Err(e) => fault!(e),
+                    }
+                }
+                Instr::ArrayPush { arr, src, take } => {
+                    let item = if take {
+                        std::mem::take(&mut reg!(src))
+                    } else {
+                        reg!(src).clone()
+                    };
+                    metered!(builtins::array_push(Some(&reg!(arr)), item, meter));
+                }
                 Instr::Print { args, count } => {
                     let start = base + args as usize;
                     let mut line = String::new();
@@ -1726,7 +1817,7 @@ impl Vm {
                     let ok = match &mut reg!(dst) {
                         Value::Struct(s) => match Rc::make_mut(s).fields.get_mut(field as usize) {
                             Some(slot) => {
-                                *slot = v;
+                                put(slot, v);
                                 true
                             }
                             None => false,
@@ -2092,6 +2183,24 @@ fn put(slot: &mut Value, v: Value) {
 
 /// Reads field `field` of the struct (or enum payload value) held in
 /// `arr[idx]` without copying the element.
+/// `arr[idx]` (`GetIndex`, `GetGlobalIndex`).
+#[inline]
+fn get_index(arr: &Value, idx: &Value) -> Result<Value, String> {
+    let (Value::Array(items), Value::Int(i)) = (arr, idx) else {
+        return Err(TYPE_FAULT.to_string());
+    };
+    let Ok(items) = items.try_borrow() else {
+        return Err("array is currently borrowed by the host".to_string());
+    };
+    match usize::try_from(*i).ok().and_then(|k| items.get(k)) {
+        Some(v) => Ok(v.clone()),
+        None => Err(format!(
+            "index {i} out of bounds for array of length {}",
+            items.len()
+        )),
+    }
+}
+
 fn get_index_field(arr: &Value, idx: &Value, field: u8) -> Result<Value, String> {
     let (Value::Array(items), Value::Int(i)) = (arr, idx) else {
         return Err(TYPE_FAULT.to_string());
@@ -2151,7 +2260,7 @@ fn set_index_field(
     }
     match Rc::make_mut(s).fields.get_mut(usize::from(field)) {
         Some(f) => {
-            *f = value;
+            put(f, value);
             Ok(())
         }
         None => Err(TYPE_FAULT.to_string()),
@@ -2194,7 +2303,7 @@ fn component3(v: glam::Vec3, c: u8) -> Option<f32> {
     }
 }
 
-fn component4(q: glam::Quat, c: u8) -> Option<f32> {
+fn component4(q: PackedQuat, c: u8) -> Option<f32> {
     match c {
         0 => Some(q.x),
         1 => Some(q.y),
@@ -2202,6 +2311,11 @@ fn component4(q: glam::Quat, c: u8) -> Option<f32> {
         3 => Some(q.w),
         _ => None,
     }
+}
+
+fn set_f32(slot: &mut f32, x: f32) -> bool {
+    *slot = x;
+    true
 }
 
 fn set_component(components: &mut [f32], comp: u8, x: f32) -> bool {
@@ -2312,7 +2426,7 @@ mod tests {
             Value::Float(1.0),
             Value::Vec2(glam::Vec2::ONE),
             Value::Vec3(glam::Vec3::ONE),
-            Value::Quat(glam::Quat::IDENTITY),
+            Value::from(glam::Quat::IDENTITY),
             Value::Entity(7),
         ];
         assert!(!plain.iter().any(Value::owns_heap));
@@ -2372,8 +2486,8 @@ mod tests {
         assert_eq!(component2(glam::Vec2::ONE, 2), None);
         assert_eq!(component3(glam::Vec3::Z, 2), Some(1.0));
         assert_eq!(component3(glam::Vec3::Z, 3), None);
-        assert_eq!(component4(glam::Quat::IDENTITY, 3), Some(1.0));
-        assert_eq!(component4(glam::Quat::IDENTITY, 4), None);
+        assert_eq!(component4(PackedQuat::IDENTITY, 3), Some(1.0));
+        assert_eq!(component4(PackedQuat::IDENTITY, 4), None);
         let mut a = [0.0f32; 2];
         assert!(set_component(&mut a, 1, 5.0));
         assert!(!set_component(&mut a, 2, 5.0));

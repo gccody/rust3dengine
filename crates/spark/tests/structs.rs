@@ -113,12 +113,89 @@ fn nested_fields_of_array_elements_update_in_place() {
     h.vm.config_mut().max_allocation_bytes = Some(256 << 20);
     // 1000 * (1.0 + 2 - 1) plus the indices 0+1+2+3.
     assert_eq!(h.call_ok("total", &[]), Value::Float(2006.0));
+    // `items` is a global, so the array is addressed through the global.
     let asm = compile_ok(&src).disassemble();
     assert!(
-        asm.contains("SetIndexField") && asm.contains("ClearIndexField"),
+        asm.contains("SetGlobalIndexField") && asm.contains("ClearGlobalIndexField"),
         "{asm}"
     );
     assert!(!asm.contains("ClearIndex {"), "{asm}");
+}
+
+#[test]
+fn global_array_elements_are_addressed_through_the_global() {
+    let src = "struct Inner { v: vec3 }
+struct B { x: float, n: int, inner: Inner }
+var bs: [B] = [B { x: 1.0 }, B { x: 2.0 }]
+var flags = [true, false]
+fn f() -> str {
+    bs[0].x += 0.5
+    bs[1].n = 3
+    bs[1].inner.v.y = 4.0
+    bs[0].inner.v.z -= 1.0
+    let a = bs[1].x + bs[0].x
+    let first = bs[0]
+    bs[0].x = 10.0
+    return str(a) + \" \" + str(first.x) + \" \" + str(bs[0].x) + \" \" + str(bs[1].n) + \" \" + str(bs[1].inner.v) + \" \" + str(bs[0].inner.v) + \" \" + str(flags[1])
+}";
+    let mut h = Harness::new(src);
+    assert_eq!(
+        h.call_ok("f", &[]),
+        Value::str("3.5 1.5 10.0 3 vec3(0.0, 4.0, 0.0) vec3(0.0, 0.0, -1.0) false")
+    );
+    let asm = compile_ok(src).disassemble();
+    for op in [
+        "GetGlobalIndexField",
+        "SetGlobalIndexField",
+        "ClearGlobalIndexField",
+        "GetGlobalIndex {",
+    ] {
+        assert!(asm.contains(op), "missing {op} in\n{asm}");
+    }
+    assert!(!asm.contains("GetGlobal {"), "{asm}");
+}
+
+#[test]
+fn global_array_index_with_effects_reads_the_array_first() {
+    // The array operand is evaluated before the index (spec 7.1). An index
+    // that calls a function replacing the global array therefore still
+    // reads from, and writes to, the array that was there before.
+    let src = "struct P { x: float }
+var g: [P] = [P { x: 1.0 }]
+var old: [P] = []
+fn swap() -> int { old = g
+ g = [P { x: 5.0 }]
+ return 0 }
+fn read() -> float { return g[swap()].x }
+fn write() -> str { g[swap()].x = 3.0
+ return str(old[0].x) + \" \" + str(g[0].x) }
+fn whole() -> float { let p = g[swap()]
+ return p.x }";
+    let mut h = Harness::new(src);
+    assert_eq!(h.call_ok("read", &[]), Value::Float(1.0));
+    assert_eq!(h.call_ok("write", &[]), Value::str("3.0 5.0"));
+    assert_eq!(h.call_ok("whole", &[]), Value::Float(5.0));
+    // The accesses with a calling index use the array in a register.
+    let asm = compile_ok(src).disassemble();
+    for op in ["  GetIndexField", "  SetIndexField", "  GetIndex {"] {
+        assert!(asm.contains(op), "missing {op} in\n{asm}");
+    }
+}
+
+#[test]
+fn global_array_field_access_errors() {
+    let src = "struct P { x: float }
+var g: [P] = [P { x: 1.0 }]
+fn read(i: int) -> float { return g[i].x }
+fn write(i: int) { g[i].x = 2.0 }
+fn elem(i: int) -> P { return g[i] }";
+    let mut h = Harness::new(src);
+    for f in ["read", "write", "elem"] {
+        let e = h.call(f, &[Value::Int(1)]).unwrap_err();
+        assert!(e.message.contains("out of bounds"), "{f}: {}", e.message);
+        let e = h.call(f, &[Value::Int(-1)]).unwrap_err();
+        assert!(e.message.contains("out of bounds"), "{f}: {}", e.message);
+    }
 }
 
 #[test]

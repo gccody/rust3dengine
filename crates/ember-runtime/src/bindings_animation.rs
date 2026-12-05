@@ -716,7 +716,7 @@ fn register_tween(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let to = quat(a, 1)?;
             let k = easing(string(a, 3)?)?.apply(tween_t(a, 2)?) as f32;
             // Overshooting curves (back, elastic) extrapolate along the arc.
-            Ok(Value::Quat(slerp_extrapolated(from, to, k)))
+            Ok(Value::from(slerp_extrapolated(from, to, k)))
         }
     ));
     reg!(r.function(
