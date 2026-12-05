@@ -221,9 +221,10 @@ Remaining after the r4-gameplay fixes:
 
 ## Godot comparison (`projects/brackeys3d`, 2026-12-04)
 
-The port of Brackeys' Godot tutorial runs at 1.36 ms per frame against Godot
-4.3's 0.89 ms on the same flythrough (RTX 3080, 1280×720; see the project
-README). Gaps it showed:
+The port of Brackeys' Godot tutorial first ran at 1.36 ms per frame against
+Godot 4.3's 0.89 ms on the same flythrough (RTX 3080, 1280×720). After the
+frame-time work it runs at 0.834 ms against Godot's 0.873 ms (2026-12-05; see
+the project README). Gaps it showed:
 
 * **No control over the HDRI sun in ambient light.** With a directional
   light, `max_radiance` is always 20, so a scene cannot keep the sky's warm
@@ -235,8 +236,8 @@ README). Gaps it showed:
   the shadow pass unless a mesh is set to double-sided shadows. Ember's
   behaviour is more correct, but there is no per-renderer "single-sided
   shadows" option for ported content.
-* **Wayland presentation adds ~0.85 ms per frame** with vsync off (2.2 ms
-  versus 1.36 ms through X11 in a wlroots compositor).
+* **Wayland presentation adds ~0.23 ms per frame** with vsync off (1.07 ms
+  versus 0.834 ms through X11 in a wlroots compositor).
 * **No inline collision geometry.** There are no convex-point or
   triangle-list collider shapes; the converter writes a `.glb` for Godot's
   `ConcavePolygonShape3D`.

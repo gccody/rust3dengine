@@ -89,32 +89,61 @@ cargo build --release -p ember-runtime --bin ember-player
 projects/brackeys3d/tools/bench.sh path/to/Godot_v4.3-stable_linux.x86_64 /tmp/brackeys/3d_game 3
 ```
 
-Results (2026-12-04): RTX 3080, Linux, 1280×720, vsync off, presenting through
+Results (2026-12-05): RTX 3080, Linux, 1280×720, vsync off, presenting through
 Xwayland. Godot 4.3-stable Forward+ with Jolt; Ember release player. Each
 figure is the median of three runs.
 
 | | Godot 4.3 | Ember |
 |--|--:|--:|
-| average frame | **0.89 ms** (1120 fps) | 1.36 ms (735 fps) |
-| p50 / p95 / p99 | 0.87 / 1.17 / 1.53 ms | 1.36 / 1.57 / 2.12 ms |
-| max | 2.6 ms | 2.9 ms |
-| same, torch shadows off | 0.78 ms | 1.00 ms |
+| average frame | 0.873 ms (1145 fps) | **0.834 ms** (1199 fps) |
+| p50 / p95 / p99 | 0.86 / 1.13 / 1.32 ms | **0.84 / 1.08 / 1.30 ms** |
+| max | 2.2 ms | 2.4 ms |
+| same, torch shadows off | 0.772 ms | **0.748 ms** |
 | launch to 121st frame | 1.04 s | **0.98 s** |
 | peak memory (RSS) | 403 MB | **263 MB** |
 | shipped game | not measured (needs Godot's export templates) | 39 MB (34.5 MB player + 6 MB `.pak`) |
 
-Ember's frame is GPU-bound. `render.stats` from the start camera reports
-1.39 ms of GPU time: shadows 0.51 ms, opaque 0.38 ms, SSAO 0.27 ms and depth
-prepass 0.12 ms. That covers 474 draws and 640k triangles, most of them shadow
-passes.
+Launch, memory and size were measured on 2026-12-04; the frame-time work since
+then did not change them.
 
-Most of the gap is shadows. Turning the five torch shadows off saves Ember
-0.36 ms but Godot only 0.11 ms. Ember renders the 30 point-light cube faces
-every frame. Godot keeps a positional light's shadow until something in its
-range changes, and nothing here moves.
+Both engines are GPU-bound here, and both pay roughly 0.15 ms per frame for
+the compositor to take the frame. Ember's own GPU time (`EMBER_PROFILE`, see
+`docs/profiling.md`) is about 0.69 ms per frame:
+
+| pass group | GPU ms |
+|--|--:|
+| shadows (four 2048² cascades, cached torch tiles) | 0.18 |
+| depth + normal prepass (4× MSAA) | 0.08 |
+| SSAO (half resolution, blurred, upsampled) | 0.11 |
+| opaque and transparent (4× MSAA) | 0.25 |
+| bloom | 0.05 |
+| tone map and output | 0.03 |
+
+The first port ran at 1.36 ms. Profiling it with the frame profiler led to
+these changes, in order:
+
+* **Torch shadow tiles are reused** while nothing in a light's range changes,
+  as Godot does. Before, all 30 point-light cube faces were rendered every
+  frame.
+* **SSAO runs at half resolution** from one packed normal-and-depth texture,
+  and closed meshes cast shadows with front faces culled.
+* **Shadow filtering stops after five taps** when they agree. Only penumbra
+  pixels pay for all sixteen.
+* **Per-frame CPU work got cheaper:** fast entity-id hashing, cheaper
+  hierarchy passes, and cached draws for unchanged mesh renderers.
+* **The port's antialiasing now matches Godot's** (4× MSAA without FXAA).
+* **Shadow maps are 16-bit**, as are Godot's. Their cost is bandwidth, not
+  triangles.
+* **Resting physics bodies are drawn exactly where they are.** The
+  interpolated pose of a barrel at rest changed in its last bits every frame,
+  so every torch tile it was in was re-rendered.
+* **Frames are submitted on a render thread.** The next frame is culled and
+  batched while the previous one is translated and submitted.
+* **Prepass normals are 10-bit.** This halves the bandwidth of the
+  multisampled normal target.
 
 Presentation also matters. Through Ember's native Wayland path the same run
-averages 2.2 ms. Godot cannot turn vsync off on wlroots' Wayland at all, which
+averages 1.07 ms. Godot cannot turn vsync off on wlroots' Wayland at all, which
 is why both engines are measured through X11.
 
 ## What porting it was like
