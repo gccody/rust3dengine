@@ -199,6 +199,17 @@ pub enum Value {
 }
 
 impl Value {
+    /// Returns `true` for the variants that own a reference-counted heap
+    /// object (and so have a destructor): strings, arrays, maps, structs
+    /// and enums. Scalars, vectors, quaternions and entities are plain data.
+    #[inline]
+    pub(crate) fn owns_heap(&self) -> bool {
+        matches!(
+            self,
+            Value::Str(_) | Value::Array(_) | Value::Map(_) | Value::Struct(_) | Value::Enum(_)
+        )
+    }
+
     /// Creates a string value.
     #[must_use]
     pub fn str(s: &str) -> Value {

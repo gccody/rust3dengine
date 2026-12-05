@@ -959,35 +959,48 @@ impl Vm {
                 regs[base + $r as usize]
             };
         }
-        // Typed binary operation: both operands must hold the given variants.
-        macro_rules! bin {
-            ($dst:expr, $a:expr, $b:expr, $A:ident, $B:ident, |$x:ident, $y:ident| $out:expr) => {{
-                let v = match (&reg!($a), &reg!($b)) {
-                    (Value::$A($x), Value::$B($y)) => {
-                        let ($x, $y) = (*$x, *$y);
-                        Some($out)
-                    }
-                    _ => None,
-                };
-                match v {
-                    Some(v) => reg!($dst) = v,
-                    None => fault!(TYPE_FAULT),
+        // Writes a register (see `put`).
+        macro_rules! set {
+            ($r:expr, $v:expr) => {{
+                let v = $v;
+                put(&mut reg!($r), v)
+            }};
+        }
+        // Writes a plain-data result of variant `$R` into a register. When
+        // the register already holds that variant (temporaries and locals
+        // keep their type), only the payload is stored, in place.
+        macro_rules! set_typed {
+            ($r:expr, $R:ident, $v:expr) => {{
+                let v = $v;
+                match &mut reg!($r) {
+                    Value::$R(slot) => *slot = v,
+                    slot => put(slot, Value::$R(v)),
                 }
             }};
         }
+        // Typed binary operation: both operands must hold the given variants.
+        macro_rules! bin {
+            ($dst:expr, $a:expr, $b:expr, $A:ident, $B:ident, |$x:ident, $y:ident| Value::$R:ident($out:expr)) => {{
+                let v = match (&reg!($a), &reg!($b)) {
+                    (Value::$A($x), Value::$B($y)) => {
+                        let ($x, $y) = (*$x, *$y);
+                        $out
+                    }
+                    _ => fault!(TYPE_FAULT),
+                };
+                set_typed!($dst, $R, v);
+            }};
+        }
         macro_rules! un {
-            ($dst:expr, $src:expr, $A:ident, |$x:ident| $out:expr) => {{
+            ($dst:expr, $src:expr, $A:ident, |$x:ident| Value::$R:ident($out:expr)) => {{
                 let v = match &reg!($src) {
                     Value::$A($x) => {
                         let $x = *$x;
-                        Some($out)
+                        $out
                     }
-                    _ => None,
+                    _ => fault!(TYPE_FAULT),
                 };
-                match v {
-                    Some(v) => reg!($dst) = v,
-                    None => fault!(TYPE_FAULT),
-                }
+                set_typed!($dst, $R, v);
             }};
         }
 
@@ -1036,11 +1049,11 @@ impl Vm {
 
         // Float operation with a constant from the function's float pool.
         macro_rules! fk {
-            ($dst:expr, $a:expr, $k:expr, |$x:ident, $c:ident| $out:expr) => {{
+            ($dst:expr, $a:expr, $k:expr, |$x:ident, $c:ident| Value::$R:ident($out:expr)) => {{
                 let Some(&$c) = f.fconsts.get($k as usize) else {
                     fault!("internal error: invalid constant index");
                 };
-                un!($dst, $a, Float, |$x| $out)
+                un!($dst, $a, Float, |$x| Value::$R($out))
             }};
         }
 
@@ -1085,17 +1098,17 @@ impl Vm {
             match instr {
                 Instr::Move { dst, src } => {
                     let v = reg!(src).clone();
-                    reg!(dst) = v;
+                    set!(dst, v);
                 }
-                Instr::LoadInt { dst, value } => reg!(dst) = Value::Int(i64::from(value)),
-                Instr::LoadBool { dst, value } => reg!(dst) = Value::Bool(value),
+                Instr::LoadInt { dst, value } => set!(dst, Value::Int(i64::from(value))),
+                Instr::LoadBool { dst, value } => set!(dst, Value::Bool(value)),
                 Instr::LoadConst { dst, idx } => match f.consts.get(idx as usize) {
-                    Some(v) => reg!(dst) = v.clone(),
+                    Some(v) => set!(dst, v.clone()),
                     None => fault!("internal error: invalid constant index"),
                 },
-                Instr::LoadSelf { dst } => reg!(dst) = Value::Entity(self_entity),
+                Instr::LoadSelf { dst } => set!(dst, Value::Entity(self_entity)),
                 Instr::GetGlobal { dst, idx } => match globals.get(idx as usize) {
-                    Some(v) => reg!(dst) = v.clone(),
+                    Some(v) => set!(dst, v.clone()),
                     None => fault!("internal error: invalid global index"),
                 },
                 Instr::SetGlobal { idx, src } => {
@@ -1144,7 +1157,7 @@ impl Vm {
                             "shift count {y} out of range (it must be between 0 and 63)"
                         ));
                     };
-                    reg!(dst) = Value::Int(if left { x << n } else { x >> n });
+                    set!(dst, Value::Int(if left { x << n } else { x >> n }));
                 }
                 Instr::DivInt { dst, a, b } | Instr::RemInt { dst, a, b } => {
                     let is_div = matches!(instr, Instr::DivInt { .. });
@@ -1159,11 +1172,12 @@ impl Vm {
                             "integer remainder by zero"
                         });
                     }
-                    reg!(dst) = Value::Int(if is_div {
+                    let q = if is_div {
                         x.wrapping_div(y)
                     } else {
                         x.wrapping_rem(y)
-                    });
+                    };
+                    set!(dst, Value::Int(q));
                 }
                 Instr::AddFloat { dst, a, b } => {
                     bin!(dst, a, b, Float, Float, |x, y| Value::Float(x + y))
@@ -1213,7 +1227,7 @@ impl Vm {
                         }
                         (x, y) => x == y,
                     };
-                    reg!(dst) = Value::Bool(equal == matches!(instr, Instr::Eq { .. }));
+                    set!(dst, Value::Bool(equal == matches!(instr, Instr::Eq { .. })));
                 }
 
                 Instr::AddVec2 { dst, a, b } => {
@@ -1283,7 +1297,7 @@ impl Vm {
                         _ => Err(TYPE_FAULT.to_string()),
                     };
                     match joined {
-                        Ok(v) => reg!(dst) = v,
+                        Ok(v) => set!(dst, v),
                         Err(e) => fault!(e),
                     }
                 }
@@ -1326,7 +1340,7 @@ impl Vm {
                         _ => None,
                     };
                     match v {
-                        Some(x) => reg!(dst) = Value::Float(f64::from(x)),
+                        Some(x) => set!(dst, Value::Float(f64::from(x))),
                         None => fault!(TYPE_FAULT),
                     }
                 }
@@ -1355,7 +1369,7 @@ impl Vm {
                     let s = base + start as usize;
                     metered!(meter.alloc(usize::from(count) * size_of::<Value>()));
                     let items = regs[s..s + count as usize].to_vec();
-                    reg!(dst) = Value::array(items);
+                    set!(dst, Value::array(items));
                 }
                 Instr::GetIndex { dst, arr, idx } => {
                     let r = match (&reg!(arr), &reg!(idx)) {
@@ -1374,7 +1388,7 @@ impl Vm {
                         _ => Err(TYPE_FAULT.to_string()),
                     };
                     match r {
-                        Ok(v) => reg!(dst) = v,
+                        Ok(v) => set!(dst, v),
                         Err(e) => fault!(e),
                     }
                 }
@@ -1412,7 +1426,7 @@ impl Vm {
                 } => {
                     let r = get_index_field(&reg!(arr), &reg!(idx), field);
                     match r {
-                        Ok(v) => reg!(dst) = v,
+                        Ok(v) => set!(dst, v),
                         Err(e) => fault!(e),
                     }
                 }
@@ -1532,7 +1546,7 @@ impl Vm {
                     };
                     match next {
                         Ok(Some(v)) => {
-                            regs[s + 2] = v;
+                            put(&mut regs[s + 2], v);
                             if let Value::Int(i) = &mut regs[s + 1] {
                                 *i += 1;
                             }
@@ -1593,7 +1607,7 @@ impl Vm {
                         None => Err("internal error: argument window out of range".to_string()),
                     };
                     match result {
-                        Ok(v) if v.shallow_matches(&imp.ret) => reg!(dst) = v,
+                        Ok(v) if v.shallow_matches(&imp.ret) => set!(dst, v),
                         Ok(v) => fault!(format!(
                             "host function `{}` returned a value of type `{}` but is declared to return `{}`",
                             imp.name,
@@ -1611,7 +1625,7 @@ impl Vm {
                         rng,
                         meter
                     ));
-                    reg!(dst) = v;
+                    set!(dst, v);
                 }
                 Instr::Print { args, count } => {
                     let start = base + args as usize;
@@ -1640,7 +1654,7 @@ impl Vm {
 
                 Instr::Take { dst, src } => {
                     let v = std::mem::take(&mut reg!(src));
-                    reg!(dst) = v;
+                    set!(dst, v);
                 }
                 Instr::ClearGlobal { idx } => match globals.get_mut(idx as usize) {
                     Some(slot) => {
@@ -1684,10 +1698,11 @@ impl Vm {
                         fault!("internal error: field window out of range");
                     };
                     let fields: Box<[Value]> = values.into();
-                    reg!(dst) = Value::Struct(Rc::new(StructValue {
+                    let v = Value::Struct(Rc::new(StructValue {
                         ty: Rc::clone(st),
                         fields,
                     }));
+                    set!(dst, v);
                 }
                 Instr::GetField { dst, src, field } => {
                     let v = match &reg!(src) {
@@ -1696,7 +1711,7 @@ impl Vm {
                         _ => None,
                     };
                     match v {
-                        Some(v) => reg!(dst) = v,
+                        Some(v) => set!(dst, v),
                         None => fault!(TYPE_FAULT),
                     }
                 }
@@ -1752,10 +1767,10 @@ impl Vm {
                     let Some(values) = regs.get(s..s + n) else {
                         fault!("internal error: payload window out of range");
                     };
-                    reg!(dst) = ty.make(*tag, values.into());
+                    set!(dst, ty.make(*tag, values.into()));
                 }
                 Instr::GetTag { dst, src } => match &reg!(src) {
-                    Value::Enum(e) => reg!(dst) = Value::Int(i64::from(e.tag)),
+                    Value::Enum(e) => set!(dst, Value::Int(i64::from(e.tag))),
                     _ => fault!(TYPE_FAULT),
                 },
                 Instr::Switch { src, table } => {
@@ -1786,7 +1801,7 @@ impl Vm {
                         };
                         map.insert(k, v.clone());
                     }
-                    reg!(dst) = Value::Map(Rc::new(std::cell::RefCell::new(map)));
+                    set!(dst, Value::Map(Rc::new(std::cell::RefCell::new(map))));
                 }
                 Instr::GetMap { dst, map, key } => {
                     let r = match (&reg!(map), MapKey::from_value(&reg!(key))) {
@@ -1797,7 +1812,7 @@ impl Vm {
                         _ => Err(TYPE_FAULT.to_string()),
                     };
                     match r {
-                        Ok(v) => reg!(dst) = v,
+                        Ok(v) => set!(dst, v),
                         Err(e) => fault!(e),
                     }
                 }
@@ -1851,9 +1866,9 @@ impl Vm {
                     };
                     match next {
                         Ok(Some((k, v))) => {
-                            regs[s + 1] = k.clone();
-                            regs[s + 2] = k;
-                            regs[s + 3] = v;
+                            put(&mut regs[s + 1], k.clone());
+                            put(&mut regs[s + 2], k);
+                            put(&mut regs[s + 3], v);
                         }
                         Ok(None) => pc = target as usize,
                         Err(e) => fault!(e),
@@ -1918,7 +1933,7 @@ impl Vm {
                             out.push_str(x);
                         }
                     }
-                    reg!(dst) = Value::Str(Rc::from(out));
+                    set!(dst, Value::Str(Rc::from(out)));
                 }
                 Instr::Send { args } => {
                     let s = base + args as usize;
@@ -1973,7 +1988,7 @@ impl Vm {
                         let Some(cf) = module.functions.get(caller.func as usize) else {
                             fault!("internal error: invalid return frame");
                         };
-                        regs[caller.ret as usize] = v;
+                        put(&mut regs[caller.ret as usize], v);
                         cur = caller.func;
                         f = cf;
                         code = &cf.code;
@@ -1998,7 +2013,7 @@ impl Vm {
                         let Some(cf) = module.functions.get(caller.func as usize) else {
                             fault!("internal error: invalid return frame");
                         };
-                        regs[caller.ret as usize] = Value::Unit;
+                        put(&mut regs[caller.ret as usize], Value::Unit);
                         cur = caller.func;
                         f = cf;
                         code = &cf.code;
@@ -2058,6 +2073,21 @@ fn raise<C>(
     regs.clear();
     frames.clear();
     Err(err)
+}
+
+/// Overwrites a register with `v`. Most writes replace a scalar (the result
+/// of earlier arithmetic in the same register), which has no destructor:
+/// skipping the drop of the old value keeps the out-of-line `Value` drop
+/// glue, and the call to it, out of every arithmetic instruction. Heap
+/// values are dropped as usual.
+#[inline(always)]
+fn put(slot: &mut Value, v: Value) {
+    if slot.owns_heap() {
+        *slot = v;
+    } else {
+        // `mem::forget` of a value without a destructor leaks nothing.
+        std::mem::forget(std::mem::replace(slot, v));
+    }
 }
 
 /// Reads field `field` of the struct (or enum payload value) held in
@@ -2245,6 +2275,48 @@ fn build_error<C>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn put_drops_heap_values_and_skips_plain_data() {
+        let s: Rc<str> = Rc::from("x");
+        let arr = Value::array(vec![Value::Int(1)]);
+        let Value::Array(arr_rc) = &arr else {
+            unreachable!()
+        };
+        let arr_rc = Rc::clone(arr_rc);
+        // Overwriting a heap value releases its reference.
+        let mut slot = Value::Str(Rc::clone(&s));
+        assert_eq!(Rc::strong_count(&s), 2);
+        put(&mut slot, Value::Float(1.0));
+        assert_eq!(Rc::strong_count(&s), 1);
+        assert_eq!(slot, Value::Float(1.0));
+        put(&mut slot, arr);
+        assert_eq!(Rc::strong_count(&arr_rc), 2);
+        put(&mut slot, Value::Unit);
+        assert_eq!(Rc::strong_count(&arr_rc), 1);
+        // Plain data over plain data of another kind.
+        put(&mut slot, Value::Int(3));
+        put(&mut slot, Value::Vec3(glam::Vec3::ONE));
+        assert_eq!(slot, Value::Vec3(glam::Vec3::ONE));
+        // Exactly the reference-counted variants own heap objects.
+        let heap = [
+            Value::Str(Rc::clone(&s)),
+            Value::Array(Rc::clone(&arr_rc)),
+            Value::empty_map(),
+        ];
+        assert!(heap.iter().all(Value::owns_heap));
+        let plain = [
+            Value::Unit,
+            Value::Bool(true),
+            Value::Int(1),
+            Value::Float(1.0),
+            Value::Vec2(glam::Vec2::ONE),
+            Value::Vec3(glam::Vec3::ONE),
+            Value::Quat(glam::Quat::IDENTITY),
+            Value::Entity(7),
+        ];
+        assert!(!plain.iter().any(Value::owns_heap));
+    }
 
     #[test]
     fn default_config() {
