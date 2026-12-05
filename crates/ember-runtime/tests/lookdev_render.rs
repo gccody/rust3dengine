@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
 use ember_runtime::core::assets::{AssetSource, FsAssetSource};
-use ember_runtime::core::glam::{Quat, Vec3};
+use ember_runtime::core::glam::{Quat, Vec3, Vec4};
 use ember_runtime::core::lookdev::MaterialOverrides;
 use ember_runtime::core::scene::SceneSettings;
 use ember_runtime::core::{
@@ -450,4 +450,53 @@ fn material_slots_and_overrides_render() {
         !renderer.take_errors().is_empty(),
         "missing slot file reported"
     );
+}
+
+/// Mesh renderers' resolved draws are reused between frames (`CachedDraws`): what is drawn
+/// must still follow every change of the component, the transform, activation and despawning.
+#[test]
+fn reused_draws_follow_components_transforms_and_activation() {
+    let Some(ctx) = gpu() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let assets = FsAssetSource::new(dir.path());
+    let settings = dark_settings();
+    let mut world = cube_world(None);
+    let cube = world.find_by_name("Cube").unwrap();
+    let glow = |rgb: Vec3| Material {
+        base_color: Vec4::new(0.0, 0.0, 0.0, 1.0),
+        emissive: rgb,
+        ..Material::default()
+    };
+    world.get_mut::<MeshRenderer>(cube).unwrap().material = glow(Vec3::X);
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    let mut shot = |world: &World| shoot(&mut renderer, &ctx, world, &settings, &assets);
+    for _ in 0..2 {
+        let red = shot(&world);
+        assert!(red[0] > 200 && red[2] < 20, "{red:?}");
+    }
+    // A component edit is drawn on the next frame.
+    world.get_mut::<MeshRenderer>(cube).unwrap().material = glow(Vec3::Z);
+    let blue = shot(&world);
+    assert!(blue[2] > 200 && blue[0] < 20, "{blue:?}");
+    // So is a move (out of the view center), and the way back.
+    world
+        .insert(cube, Transform::from_translation(Vec3::new(5.0, 0.0, 0.0)))
+        .unwrap();
+    world.update_global_transforms();
+    assert_eq!(shot(&world)[..3], [0, 0, 0], "moved away");
+    world.insert(cube, Transform::default()).unwrap();
+    world.update_global_transforms();
+    assert!(shot(&world)[2] > 200, "back");
+    // Hidden, deactivated and despawned entities draw nothing; shown again, they draw.
+    world.get_mut::<MeshRenderer>(cube).unwrap().visible = false;
+    assert_eq!(shot(&world)[..3], [0, 0, 0], "hidden");
+    world.get_mut::<MeshRenderer>(cube).unwrap().visible = true;
+    world.set_active(cube, false).unwrap();
+    assert_eq!(shot(&world)[..3], [0, 0, 0], "inactive");
+    world.set_active(cube, true).unwrap();
+    assert!(shot(&world)[2] > 200, "active again");
+    world.despawn(cube).unwrap();
+    assert_eq!(shot(&world)[..3], [0, 0, 0], "despawned");
 }

@@ -188,6 +188,16 @@ transform still equals the simulated one — so teleports and script edits
 show immediately and are never interpolated, and scripts keep reading the
 real simulated `Transform`.
 
+Extraction is retained where it can be: each static mesh renderer's resolved
+draws (meshes and complete material parameters, the expensive part: material
+layering, asset and texture lookups) are cached per entity and reused while
+the component compares equal and no asset cache entry was dropped or
+replaced since (`draw_epoch`, bumped by hot reload, eviction and cache
+clears; a different world clears the cache). Only the transform is filled in
+each frame. Entities with a `Lod`, `Skin` or `MorphWeights` component, or
+with a custom shader, resolve every frame. Interpolated transforms are looked
+up only for entities that have a pose on themselves or an ancestor.
+
 ## Physics details
 
 * **Edit detection.** After each write-back the physics snapshots the exact

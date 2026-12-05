@@ -33,7 +33,7 @@
 //! assets the new world does not reference are freed, so GPU memory does
 //! not grow across scene changes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -396,6 +396,28 @@ pub struct SceneRenderer {
     lighting: crate::render_lighting::LightingCache,
     /// The irradiance bake in progress (see [`Self::step_irradiance_bake`]).
     baker: crate::render_lighting::IrradianceBaker,
+    /// Resolved draws of static mesh renderers by entity (see [`CachedDraws`]).
+    draw_cache: HashMap<EntityId, CachedDraws>,
+    /// Bumped whenever a cached asset is dropped or replaced: cached draws from an older
+    /// epoch may reference it and are resolved again.
+    draw_epoch: u64,
+    /// Extractions so far (marks the cache entries still in use).
+    extract_count: u64,
+}
+
+/// The draws a mesh renderer resolved to (meshes and complete material parameters, without
+/// the transform), reused while the component and every asset cache stay unchanged.
+/// Resolving means material layering, asset lookups by path and texture handle lookups for
+/// each primitive, which for a level of hundreds of static props cost more than the rest of
+/// the frame's CPU work; a component comparison is much cheaper. Entities whose draws can
+/// change on their own are never cached: levels of detail (camera distance), skins and morph
+/// targets (poses) and custom shaders (the GPU reports compile errors later).
+#[derive(Debug)]
+struct CachedDraws {
+    mesh_renderer: MeshRenderer,
+    epoch: u64,
+    last_used: u64,
+    items: Vec<DrawItem>,
 }
 
 /// Period of the custom-shader clock (seconds): long enough that a wrap is rare, short
@@ -479,6 +501,9 @@ impl SceneRenderer {
             time: 0.0,
             lighting: crate::render_lighting::LightingCache::default(),
             baker: crate::render_lighting::IrradianceBaker::default(),
+            draw_cache: HashMap::new(),
+            draw_epoch: 0,
+            extract_count: 0,
         })
     }
 
@@ -505,12 +530,14 @@ impl SceneRenderer {
         }
         self.environment = None;
         self.material_assets.clear();
+        self.draw_epoch += 1;
         self.lut = None;
         self.shaders.clear(&mut self.renderer);
         self.lighting.clear(&mut self.renderer);
     }
 
     fn drop_model(&mut self, path: &str) {
+        self.draw_epoch += 1;
         if let Some(model) = self.models.remove(path).and_then(|c| c.model) {
             for m in &model.meshes {
                 self.renderer.destroy_mesh(*m);
@@ -522,6 +549,7 @@ impl SceneRenderer {
     }
 
     fn drop_texture(&mut self, key: &(String, bool)) {
+        self.draw_epoch += 1;
         self.particle_textures.clear();
         if let Some(t) = self.textures.remove(key).and_then(|c| c.texture) {
             self.renderer.destroy_texture(t);
@@ -580,6 +608,7 @@ impl SceneRenderer {
             .collect();
         for path in &stale {
             self.material_assets.remove(path);
+            self.draw_epoch += 1;
         }
         stale
     }
@@ -694,7 +723,11 @@ impl SceneRenderer {
             changed.extend(self.environment_files.iter().map(|(p, _)| p.clone()));
         }
         changed.extend(self.stale_materials(assets));
-        changed.extend(self.shaders.reload_changed(&mut self.renderer, assets));
+        let shaders = self.shaders.reload_changed(&mut self.renderer, assets);
+        if !shaders.is_empty() {
+            self.draw_epoch += 1;
+        }
+        changed.extend(shaders);
         if self.lut.is_some() && files_changed(assets, &self.lut_files) {
             self.lut = None;
             changed.extend(self.lut_files.iter().map(|(p, _)| p.clone()));
@@ -826,6 +859,7 @@ impl SceneRenderer {
         }
         if self.world_generation != Some(world.generation()) {
             self.world_generation = Some(world.generation());
+            self.draw_cache.clear();
             // The world's material assets are read first, so eviction keeps their
             // textures (uploaded ahead by an asynchronous load or an asset preview).
             for path in scene_assets(world).materials {
@@ -1067,9 +1101,9 @@ impl SceneRenderer {
     ) -> Option<DirectionalLightDesc> {
         let gather = ember_core::profiler::scope("extract: gather");
         self.maintain(world, assets);
-        let scene = SceneContents::gather(world);
+        let inactive = world.inactive_entities();
+        let scene = SceneContents::gather_lights(world, &inactive);
         self.sync_environment(ctx, assets, &settings.environment, !scene.suns.is_empty());
-        drop(gather);
         self.draws.clear();
         self.point_lights.clear();
         self.spot_lights.clear();
@@ -1079,18 +1113,61 @@ impl SceneRenderer {
         self.morph_weights.clear();
         self.decals.clear();
 
-        let mut renderables = scene.meshes;
+        // Borrowed straight from the world: nothing is cloned per frame.
+        let mut query = world.ecs().query::<(
+            &Uid,
+            &MeshRenderer,
+            Option<&GlobalTransform>,
+            (Option<&Lod>, Option<&Skin>, Option<&MorphWeights>),
+        )>();
+        let mut renderables: Vec<(EntityId, &MeshRenderer, Mat4, Option<&Lod>, bool)> = query
+            .iter()
+            .filter(|(u, mr, ..)| mr.visible && !inactive.contains(&u.0))
+            .map(|(u, mr, g, (lod, skin, morph))| {
+                let transform = g.map_or(Mat4::IDENTITY, GlobalTransform::matrix);
+                let cacheable = lod.is_none() && skin.is_none() && morph.is_none();
+                (u.0, mr, transform, lod, cacheable)
+            })
+            .collect();
+        renderables.sort_by_key(|r| r.0);
+        drop(gather);
         let interpolated = has_interpolation(world);
         if interpolated {
-            for (id, _, transform) in &mut renderables {
-                *transform = render_transform(world, *id).matrix();
+            let posed: HashSet<EntityId> = world
+                .ecs()
+                .query::<(&Uid, &InterpolatedPose)>()
+                .iter()
+                .map(|(u, _)| u.0)
+                .collect();
+            // Whether an entity or one of its ancestors has a render pose, memoized
+            // along the parent chains.
+            let mut memo: HashMap<EntityId, bool> = HashMap::new();
+            for (id, _, transform, _, _) in &mut renderables {
+                if posed_in_chain(world, *id, &posed, &mut memo) {
+                    *transform = render_transform(world, *id).matrix();
+                }
             }
         }
         self.lod_view = view;
         self.lod_views[view as usize].next.clear();
+        self.extract_count += 1;
         let meshes = ember_core::profiler::scope("extract: meshes");
-        for (id, mr, transform) in renderables {
-            let lod = world.get::<Lod>(id);
+        for (id, mr, transform, lod, cacheable) in renderables {
+            if cacheable
+                && let Some(cached) = self.draw_cache.get_mut(&id)
+                && cached.epoch == self.draw_epoch
+                && cached.mesh_renderer == *mr
+            {
+                cached.last_used = self.extract_count;
+                self.draws.extend(
+                    cached
+                        .items
+                        .iter()
+                        .map(|item| DrawItem { transform, ..*item }),
+                );
+                continue;
+            }
+            let first = self.draws.len();
             let mesh = match &lod {
                 Some(lod) => {
                     match self.select_lod(ctx, assets, camera, id, lod, &mr.mesh, &transform) {
@@ -1107,8 +1184,33 @@ impl SceneRenderer {
                 None => Some(&mr.mesh),
             };
             if let Some(mesh) = mesh {
-                self.push_mesh(ctx, world, assets, id, &mr, mesh, transform);
+                self.push_mesh(ctx, world, assets, id, mr, mesh, transform);
             }
+            let items = &self.draws[first..];
+            if cacheable
+                && items
+                    .iter()
+                    .all(|d| d.deform.is_none() && d.material.custom.is_none())
+            {
+                self.draw_cache.insert(
+                    id,
+                    CachedDraws {
+                        mesh_renderer: mr.clone(),
+                        epoch: self.draw_epoch,
+                        last_used: self.extract_count,
+                        items: items.to_vec(),
+                    },
+                );
+            } else {
+                self.draw_cache.remove(&id);
+            }
+        }
+        drop(query);
+        // Entries of entities that were not drawn this time (despawned, hidden) go once
+        // they outnumber the rest.
+        if self.draw_cache.len() > 64 + 2 * self.draws.len() {
+            let now = self.extract_count;
+            self.draw_cache.retain(|_, c| c.last_used == now);
         }
         let memory = &mut self.lod_views[view as usize];
         std::mem::swap(&mut memory.choices, &mut memory.next);
@@ -1844,6 +1946,7 @@ impl SceneContents {
     /// transforms).
     pub fn gather(world: &World) -> Self {
         let inactive = world.inactive_entities();
+        let mut contents = Self::gather_lights(world, &inactive);
         let mut meshes: Vec<(EntityId, MeshRenderer, Mat4)> = world
             .ecs()
             .query::<(&Uid, &MeshRenderer, Option<&GlobalTransform>)>()
@@ -1858,6 +1961,13 @@ impl SceneContents {
             })
             .collect();
         meshes.sort_by_key(|(id, _, _)| *id);
+        contents.meshes = meshes;
+        contents
+    }
+
+    /// The lights of [`Self::gather`] only (`meshes` stays empty), skipping the
+    /// `inactive` entities.
+    pub fn gather_lights(world: &World, inactive: &HashSet<EntityId>) -> Self {
         let mut suns: Vec<(EntityId, DirectionalLight)> = world
             .ecs()
             .query::<(&Uid, &DirectionalLight)>()
@@ -1883,12 +1993,45 @@ impl SceneContents {
             .collect();
         spot_lights.sort_by_key(|(id, _)| *id);
         Self {
-            meshes,
+            meshes: Vec::new(),
             suns,
             point_lights,
             spot_lights,
         }
     }
+}
+
+/// Whether `id` or one of its ancestors is in `posed` (has a render pose); results for the
+/// entities along the way are remembered in `memo`.
+fn posed_in_chain(
+    world: &World,
+    id: EntityId,
+    posed: &HashSet<EntityId>,
+    memo: &mut HashMap<EntityId, bool>,
+) -> bool {
+    let mut chain = Vec::new();
+    let mut cursor = Some(id);
+    let mut found = false;
+    while let Some(c) = cursor {
+        if let Some(&known) = memo.get(&c) {
+            found = known;
+            break;
+        }
+        if posed.contains(&c) {
+            found = true;
+            break;
+        }
+        chain.push(c);
+        // A corrupt parent cycle ends the walk.
+        if chain.len() > 1024 {
+            break;
+        }
+        cursor = world.parent(c);
+    }
+    for c in chain {
+        memo.insert(c, found);
+    }
+    found
 }
 
 /// Intersects a world ray with a box given in the local space of `model`.
