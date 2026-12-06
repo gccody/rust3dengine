@@ -50,7 +50,7 @@ use crate::builtins::{self, Builtin, Plain};
 use crate::bytecode::{Function, Instr, Module};
 use crate::meter::Meter;
 use crate::rng::Rng;
-use crate::value::{MapKey, Value};
+use crate::value::{Array, MapKey, Value};
 use std::rc::Rc;
 
 /// Stores `$x` as a `Value::$R` into the place `$slot`, in place when the
@@ -155,43 +155,92 @@ fn field_of(v: &Value, field: usize) -> Option<&Value> {
     }
 }
 
-/// Runs `$body` with `$item` bound to `arr[idx]` (a `&Value`), or runs
-/// `$else` for anything but an in-bounds read of an array that is not
-/// borrowed.
+/// Copies element `k` of `items` into `slot`, typed and in place: an
+/// unboxed element is stored straight into the register's payload when the
+/// register already holds that variant, without building a [`Value`].
+/// `false` if `k` is out of bounds. Shared with `interpret`.
+#[inline(always)]
+pub(super) fn load_elem(items: &Array, k: usize, slot: &mut Value) -> bool {
+    macro_rules! typed {
+        ($v:expr, $R:ident) => {
+            match $v.get(k) {
+                Some(&x) => {
+                    store_typed!(*slot, $R, x);
+                    true
+                }
+                None => false,
+            }
+        };
+    }
+    match items {
+        Array::Values(v) => match v.get(k) {
+            Some(x) => {
+                assign!(*slot, x);
+                true
+            }
+            None => false,
+        },
+        Array::Bool(v) => typed!(v, Bool),
+        Array::Int(v) => typed!(v, Int),
+        Array::Float(v) => typed!(v, Float),
+        Array::Vec2(v) => typed!(v, Vec2),
+        Array::Vec3(v) => typed!(v, Vec3),
+        Array::Quat(v) => typed!(v, Quat),
+        Array::Entity(v) => typed!(v, Entity),
+    }
+}
+
+/// Stores a copy of `src` as element `k` of `items`, in place. `false`
+/// (and no change) if `k` is out of bounds or `src` does not fit the
+/// storage kind (`interpret` then generalizes the array).
+#[inline(always)]
+fn store_elem(items: &mut Array, k: usize, src: &Value) -> bool {
+    macro_rules! typed {
+        ($v:expr, $x:expr) => {
+            match $v.get_mut(k) {
+                Some(slot) => {
+                    *slot = *$x;
+                    true
+                }
+                None => false,
+            }
+        };
+    }
+    match (items, src) {
+        (Array::Values(v), src) => match v.get_mut(k) {
+            Some(slot) => {
+                assign!(*slot, src);
+                true
+            }
+            None => false,
+        },
+        (Array::Bool(v), Value::Bool(x)) => typed!(v, x),
+        (Array::Int(v), Value::Int(x)) => typed!(v, x),
+        (Array::Float(v), Value::Float(x)) => typed!(v, x),
+        (Array::Vec2(v), Value::Vec2(x)) => typed!(v, x),
+        (Array::Vec3(v), Value::Vec3(x)) => typed!(v, x),
+        (Array::Quat(v), Value::Quat(x)) => typed!(v, x),
+        (Array::Entity(v), Value::Entity(x)) => typed!(v, x),
+        _ => false,
+    }
+}
+
+/// Runs `$body` with `$item` bound to `arr[idx]` (a `&Value`) of an array
+/// stored as values (struct elements always are), or runs `$else` for
+/// anything but an in-bounds read of such an array that is not borrowed.
 macro_rules! with_index {
     ($arr:expr, $idx:expr, |$item:ident| $body:expr, $else:expr) => {{
         let found = match ($arr, $idx) {
             (Value::Array(items), Value::Int(i)) => match items.try_borrow() {
-                Ok(items) => match usize::try_from(*i).ok().and_then(|k| items.get(k)) {
-                    Some($item) => {
-                        $body;
-                        true
-                    }
-                    None => false,
-                },
-                Err(_) => false,
-            },
-            _ => false,
-        };
-        if !found {
-            $else
-        }
-    }};
-}
-
-/// Runs `$body` with `$slot` bound to `arr[idx]` (a `&mut Value`), or runs
-/// `$else` for anything but an in-bounds element of an array that is not
-/// borrowed.
-macro_rules! with_index_mut {
-    ($arr:expr, $idx:expr, |$slot:ident| $body:expr, $else:expr) => {{
-        let found = match ($arr, $idx) {
-            (Value::Array(items), Value::Int(i)) => match items.try_borrow_mut() {
-                Ok(mut items) => match usize::try_from(*i).ok().and_then(|k| items.get_mut(k)) {
-                    Some($slot) => {
-                        $body;
-                        true
-                    }
-                    None => false,
+                Ok(items) => match (&*items, usize::try_from(*i)) {
+                    (Array::Values(items), Ok(k)) => match items.get(k) {
+                        Some($item) => {
+                            $body;
+                            true
+                        }
+                        None => false,
+                    },
+                    _ => false,
                 },
                 Err(_) => false,
             },
@@ -210,16 +259,20 @@ macro_rules! with_index_field_mut {
     ($arr:expr, $idx:expr, $field:expr, |$slot:ident| $body:expr, $else:expr) => {{
         let found = match ($arr, $idx) {
             (Value::Array(items), Value::Int(i)) => match items.try_borrow_mut() {
-                Ok(mut items) => match usize::try_from(*i).ok().and_then(|k| items.get_mut(k)) {
-                    Some(Value::Struct(s)) => {
-                        match Rc::get_mut(s).and_then(|s| s.fields.get_mut(usize::from($field))) {
-                            Some($slot) => {
-                                $body;
-                                true
+                Ok(mut items) => match (&mut *items, usize::try_from(*i)) {
+                    (Array::Values(items), Ok(k)) => match items.get_mut(k) {
+                        Some(Value::Struct(s)) => {
+                            match Rc::get_mut(s).and_then(|s| s.fields.get_mut(usize::from($field)))
+                            {
+                                Some($slot) => {
+                                    $body;
+                                    true
+                                }
+                                None => false,
                             }
-                            None => false,
                         }
-                    }
+                        _ => false,
+                    },
                     _ => false,
                 },
                 Err(_) => false,
@@ -599,19 +652,27 @@ pub(super) fn run<C>(m: &mut Machine<'_, '_, C>) {
                     // it is read first; a destination that is the array
                     // itself goes to `interpret`.
                     let Value::Int(i) = reg!(idx) else { break };
-                    let i = Value::Int(i);
+                    let Ok(k) = usize::try_from(i) else { break };
                     let Ok([d, a]) = regs.get_disjoint_mut([dst as usize, arr as usize]) else {
                         break;
                     };
-                    with_index!(&*a, &i, |item| assign!(*d, item), break);
+                    let Value::Array(items) = &*a else { break };
+                    let Ok(items) = items.try_borrow() else { break };
+                    if !load_elem(&items, k, d) {
+                        break;
+                    }
                 }
                 Instr::SetIndex { arr, idx, src } => {
-                    with_index_mut!(
-                        &reg!(arr),
-                        &reg!(idx),
-                        |slot| assign!(*slot, &reg!(src)),
-                        break
-                    );
+                    let (Value::Array(items), Value::Int(i)) = (&reg!(arr), &reg!(idx)) else {
+                        break;
+                    };
+                    let Ok(k) = usize::try_from(*i) else { break };
+                    let Ok(mut items) = items.try_borrow_mut() else {
+                        break;
+                    };
+                    if !store_elem(&mut items, k, &reg!(src)) {
+                        break;
+                    }
                 }
                 Instr::GetIndexField {
                     dst,
@@ -650,11 +711,14 @@ pub(super) fn run<C>(m: &mut Machine<'_, '_, C>) {
                 }
                 Instr::GetGlobalIndex { dst, glob, idx } => {
                     let Value::Int(i) = reg!(idx) else { break };
-                    let i = Value::Int(i);
-                    let Some(arr) = m.globals.get(glob as usize) else {
+                    let Ok(k) = usize::try_from(i) else { break };
+                    let Some(Value::Array(items)) = m.globals.get(glob as usize) else {
                         break;
                     };
-                    with_index!(arr, &i, |item| assign!(reg!(dst), item), break);
+                    let Ok(items) = items.try_borrow() else { break };
+                    if !load_elem(&items, k, &mut reg!(dst)) {
+                        break;
+                    }
                 }
                 Instr::GetGlobalIndexField {
                     dst,

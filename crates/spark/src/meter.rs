@@ -90,6 +90,22 @@ impl Meter {
 
     /// Charges an allocation of `bytes` bytes, plus the work of filling it.
     pub(crate) fn alloc(&mut self, bytes: usize) -> Result<(), String> {
+        self.alloc_parts(bytes, bytes)
+    }
+
+    /// Charges `n` array elements of `elem_size` bytes each. The work charge
+    /// counts every element as one 24-byte value slot whatever its storage
+    /// (see [`crate::array`]), so instruction counts do not depend on how an
+    /// array stores its elements; the allocation budget sees the real size.
+    pub(crate) fn alloc_elems(&mut self, n: usize, elem_size: usize) -> Result<(), String> {
+        self.alloc_parts(
+            n.saturating_mul(elem_size),
+            n.saturating_mul(size_of::<Value>()),
+        )
+    }
+
+    /// Charges an allocation of `bytes` bytes and `work` bytes of work.
+    pub(crate) fn alloc_parts(&mut self, bytes: usize, work: usize) -> Result<(), String> {
         let b = u64::try_from(bytes).unwrap_or(u64::MAX);
         if self.heap < b {
             self.heap = 0;
@@ -99,7 +115,7 @@ impl Meter {
             ));
         }
         self.heap -= b;
-        self.charge_work(bytes)
+        self.charge_work(work)
     }
 
     /// Charges one message carrying `value` (and the deep copy of it the
@@ -120,7 +136,8 @@ impl Meter {
     /// remaining allocation budget, so it is bounded too.
     pub(crate) fn alloc_deep(&mut self, value: &Value) -> Result<(), String> {
         let limit = usize::try_from(self.heap).unwrap_or(usize::MAX);
-        self.alloc(value.deep_size(limit))
+        let cost = value.deep_cost(limit);
+        self.alloc_parts(cost.heap, cost.work)
     }
 
     /// Compares two values like `==`, charging one instruction unit per 8

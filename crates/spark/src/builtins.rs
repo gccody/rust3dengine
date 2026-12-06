@@ -8,7 +8,7 @@
 use crate::meter::Meter;
 use crate::rng::Rng;
 use crate::types::Type;
-use crate::value::{INVALID_ENTITY, MapKey, Value};
+use crate::value::{Array, INVALID_ENTITY, MapKey, Value};
 use glam::{EulerRot, Mat3, Quat, Vec2, Vec3};
 use std::rc::Rc;
 
@@ -1149,8 +1149,15 @@ pub(crate) fn exec(
             let a = arr(args, 0)?;
             let sep = s(args, 1)?;
             let items = a.try_borrow().map_err(|_| borrow_err())?;
+            // Strings are always stored as values (an empty array may have
+            // any storage kind).
+            let items: &[Value] = match &*items {
+                Array::Values(v) => v,
+                typed if typed.is_empty() => &[],
+                _ => return fault(),
+            };
             let mut len = sep.len().saturating_mul(items.len().saturating_sub(1));
-            for v in items.iter() {
+            for v in items {
                 match v {
                     Value::Str(p) => len = len.saturating_add(p.len()),
                     _ => return fault(),
@@ -1214,7 +1221,7 @@ pub(crate) fn exec(
                 ));
             }
             meter.charge_work(items.len() - idx)?;
-            meter.alloc(size_of::<Value>())?;
+            meter.alloc_elems(1, items.kind_after_store(&item).elem_size())?;
             items.insert(idx, item);
             Value::Unit
         }
@@ -1224,7 +1231,10 @@ pub(crate) fn exec(
             let mut items = a.try_borrow_mut().map_err(|_| borrow_err())?;
             let idx = index_of(i, items.len(), false)?;
             meter.charge_work(items.len() - idx)?;
-            items.remove(idx)
+            match items.remove(idx) {
+                Some(v) => v,
+                None => return fault(),
+            }
         }
         B::ArrayContains => {
             let a = arr(args, 0)?;
@@ -1234,7 +1244,7 @@ pub(crate) fn exec(
                 // Structured comparisons charge the work as they go.
                 let mut found = false;
                 for v in items.iter() {
-                    if meter.compare(v, needle)? {
+                    if meter.compare(&v, needle)? {
                         found = true;
                         break;
                     }
@@ -1244,7 +1254,7 @@ pub(crate) fn exec(
                 // Each comparison may itself be linear in the needle's size.
                 let per_item = 1 + value_size(needle) / 16;
                 meter.charge_work(items.len().saturating_mul(per_item))?;
-                Value::Bool(items.iter().any(|v| v == needle))
+                Value::Bool(items.contains(needle))
             }
         }
         B::MapLen => {
@@ -1364,7 +1374,7 @@ pub(crate) fn array_push(a: Option<&Value>, item: Value, meter: &mut Meter) -> R
             "array too large (the limit is {MAX_ARRAY_LEN} elements)"
         ));
     }
-    meter.alloc(size_of::<Value>())?;
+    meter.alloc_elems(1, items.kind_after_store(&item).elem_size())?;
     items.push(item);
     Ok(())
 }

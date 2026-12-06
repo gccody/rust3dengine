@@ -152,11 +152,8 @@ impl StructType {
 
     /// A struct value with every field at its default.
     pub(crate) fn default_value(self: &Rc<Self>) -> Value {
-        let fields = self.fields.iter().map(field_default).collect();
-        Value::Struct(Rc::new(StructValue {
-            ty: Rc::clone(self),
-            fields,
-        }))
+        let fields: Vec<Value> = self.fields.iter().map(field_default).collect();
+        Value::Struct(StructValue::new(self, &fields))
     }
 }
 
@@ -303,22 +300,18 @@ impl EnumType {
     }
 
     /// Builds a variant value with the given payload.
-    pub(crate) fn make(self: &Rc<Self>, tag: u32, payload: Box<[Value]>) -> Value {
-        Value::Enum(Rc::new(EnumValue {
-            ty: Rc::clone(self),
-            tag,
-            payload,
-        }))
+    pub(crate) fn make(self: &Rc<Self>, tag: u32, payload: &[Value]) -> Value {
+        Value::Enum(EnumValue::new(self, tag, payload))
     }
 
     /// The first variant with default payload values.
     pub(crate) fn default_value(self: &Rc<Self>) -> Value {
-        let payload = self
+        let payload: Vec<Value> = self
             .variants
             .first()
             .map(|v| v.fields.iter().map(Type::default_value).collect())
             .unwrap_or_default();
-        self.make(0, payload)
+        self.make(0, &payload)
     }
 }
 

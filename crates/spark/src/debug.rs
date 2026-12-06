@@ -467,7 +467,7 @@ impl VarNode {
                             node.children.push(more(items.len() - i));
                             break;
                         }
-                        push(&mut node, format!("[{i}]"), v, budget);
+                        push(&mut node, format!("[{i}]"), &v, budget);
                     }
                 }
             }

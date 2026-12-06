@@ -18,7 +18,7 @@ use crate::diagnostic::render_snippet;
 use crate::meter::Meter;
 use crate::rng::{DEFAULT_SEED, Rng};
 use crate::span::Span;
-use crate::value::{MapKey, PackedQuat, StructValue, Value};
+use crate::value::{Array, EnumValue, MapKey, PackedQuat, StructValue, Value};
 use std::collections::VecDeque;
 use std::fmt;
 use std::rc::Rc;
@@ -1469,12 +1469,11 @@ impl Vm {
                         (Value::Array(items), Value::Int(i)) => match items.try_borrow_mut() {
                             Ok(mut items) => {
                                 let len = items.len();
-                                match usize::try_from(*i).ok().and_then(|k| items.get_mut(k)) {
-                                    Some(slot) => {
-                                        put(slot, v);
-                                        Ok(())
-                                    }
-                                    None => Err(format!(
+                                // A value of another kind generalizes the
+                                // storage (see `Array::set`).
+                                match usize::try_from(*i) {
+                                    Ok(k) if items.set(k, v) => Ok(()),
+                                    _ => Err(format!(
                                         "index {i} out of bounds for array of length {len}"
                                     )),
                                 }
@@ -1821,9 +1820,15 @@ impl Vm {
                         (Value::Array(items), Value::Int(i)) => match items.try_borrow_mut() {
                             Ok(mut items) => {
                                 let len = items.len();
-                                match usize::try_from(*i).ok().and_then(|k| items.get_mut(k)) {
-                                    Some(slot) => {
-                                        *slot = Value::Unit;
+                                match usize::try_from(*i).ok().filter(|&k| k < len) {
+                                    Some(k) => {
+                                        // Unboxed elements hold no reference
+                                        // to drop: they stay as they are.
+                                        if let Array::Values(v) = &mut *items
+                                            && let Some(slot) = v.get_mut(k)
+                                        {
+                                            *slot = Value::Unit;
+                                        }
                                         critical = true;
                                         Ok(())
                                     }
@@ -1864,13 +1869,15 @@ impl Vm {
                         charge_cow!(s.fields.len());
                     }
                     let ok = match &mut reg!(dst) {
-                        Value::Struct(s) => match Rc::make_mut(s).fields.get_mut(field as usize) {
-                            Some(slot) => {
-                                put(slot, v);
-                                true
+                        Value::Struct(s) => {
+                            match StructValue::make_mut(s).get_mut(field as usize) {
+                                Some(slot) => {
+                                    put(slot, v);
+                                    true
+                                }
+                                None => false,
                             }
-                            None => false,
-                        },
+                        }
                         _ => false,
                     };
                     if !ok {
@@ -1884,13 +1891,15 @@ impl Vm {
                         charge_cow!(s.fields.len());
                     }
                     let ok = match &mut reg!(dst) {
-                        Value::Struct(s) => match Rc::make_mut(s).fields.get_mut(field as usize) {
-                            Some(slot) => {
-                                *slot = Value::Unit;
-                                true
+                        Value::Struct(s) => {
+                            match StructValue::make_mut(s).get_mut(field as usize) {
+                                Some(slot) => {
+                                    *slot = Value::Unit;
+                                    true
+                                }
+                                None => false,
                             }
-                            None => false,
-                        },
+                        }
                         _ => false,
                     };
                     if !ok {
@@ -2237,11 +2246,12 @@ fn concat_n(regs: &[Value], start: Reg, count: u16, meter: &mut Meter) -> Result
 /// An array of the `count` values from register `start` (`NewArray`).
 fn new_array(regs: &[Value], start: Reg, count: u16, meter: &mut Meter) -> Result<Value, String> {
     let s = usize::from(start);
-    meter.alloc(usize::from(count) * size_of::<Value>())?;
-    match regs.get(s..s + usize::from(count)) {
-        Some(items) => Ok(Value::array(items.to_vec())),
-        None => Err("internal error: element window out of range".to_string()),
-    }
+    let Some(items) = regs.get(s..s + usize::from(count)) else {
+        return Err("internal error: element window out of range".to_string());
+    };
+    let kind = Array::kind_for(items);
+    meter.alloc_elems(items.len(), kind.elem_size())?;
+    Ok(Value::from_array(Array::from_slice_as(kind, items)))
 }
 
 /// A struct of type `ty` with the field values from register `start`
@@ -2262,10 +2272,7 @@ fn new_struct<C>(
     let Some(values) = regs.get(s..s + n) else {
         return Err("internal error: field window out of range".to_string());
     };
-    Ok(Value::Struct(Rc::new(StructValue {
-        ty: Rc::clone(st),
-        fields: values.into(),
-    })))
+    Ok(Value::Struct(StructValue::new(st, values)))
 }
 
 /// The enum variant of constructor `ctor` with the payload from register
@@ -2286,7 +2293,7 @@ fn new_variant<C>(
     let Some(values) = regs.get(s..s + n) else {
         return Err("internal error: payload window out of range".to_string());
     };
-    Ok(ty.make(*tag, values.into()))
+    Ok(Value::Enum(EnumValue::new(ty, *tag, values)))
 }
 
 /// A map of the `count` key-value pairs from register `start` (`NewMap`).
@@ -2356,22 +2363,21 @@ fn for_map(regs: &mut [Value], base: Reg) -> Result<bool, String> {
 #[inline]
 fn for_each(regs: &mut [Value], base: Reg) -> Result<bool, String> {
     let s = usize::from(base);
-    let next = match (regs.get(s), regs.get(s + 1)) {
-        (Some(Value::Array(items)), Some(Value::Int(i))) => match items.try_borrow() {
-            Ok(items) => usize::try_from(*i).ok().and_then(|k| items.get(k)).cloned(),
-            Err(_) => return Err("array is currently borrowed by the host".to_string()),
-        },
-        _ => return Err(TYPE_FAULT.to_string()),
+    let Some([arr, idx, slot]) = regs.get_mut(s..s + 3) else {
+        return Err(TYPE_FAULT.to_string());
     };
-    let Some(v) = next else { return Ok(false) };
-    let Some(slot) = regs.get_mut(s + 2) else {
-        return Err("internal error: loop window out of range".to_string());
+    let (Value::Array(items), Value::Int(i)) = (&*arr, &mut *idx) else {
+        return Err(TYPE_FAULT.to_string());
     };
-    put(slot, v);
-    if let Some(Value::Int(i)) = regs.get_mut(s + 1) {
+    let Ok(items) = items.try_borrow() else {
+        return Err("array is currently borrowed by the host".to_string());
+    };
+    // The element goes straight into the loop variable (typed, in place).
+    let loaded = usize::try_from(*i).is_ok_and(|k| fast::load_elem(&items, k, slot));
+    if loaded {
         *i += 1;
     }
-    Ok(true)
+    Ok(loaded)
 }
 
 /// `arr[idx]` (`GetIndex`, `GetGlobalIndex`).
@@ -2384,7 +2390,7 @@ fn get_index(arr: &Value, idx: &Value) -> Result<Value, String> {
         return Err("array is currently borrowed by the host".to_string());
     };
     match usize::try_from(*i).ok().and_then(|k| items.get(k)) {
-        Some(v) => Ok(v.clone()),
+        Some(v) => Ok(v),
         None => Err(format!(
             "index {i} out of bounds for array of length {}",
             items.len()
@@ -2399,16 +2405,15 @@ fn get_index_field(arr: &Value, idx: &Value, field: u8) -> Result<Value, String>
     let Ok(items) = items.try_borrow() else {
         return Err("array is currently borrowed by the host".to_string());
     };
-    let v = match usize::try_from(*i).ok().and_then(|k| items.get(k)) {
+    let len = items.len();
+    let Some(k) = usize::try_from(*i).ok().filter(|&k| k < len) else {
+        return Err(format!("index {i} out of bounds for array of length {len}"));
+    };
+    // Structs and enums are always stored as values.
+    let v = match items.as_values().and_then(|v| v.get(k)) {
         Some(Value::Struct(s)) => s.fields.get(usize::from(field)),
         Some(Value::Enum(e)) => e.payload.get(usize::from(field)),
-        Some(_) => None,
-        None => {
-            return Err(format!(
-                "index {i} out of bounds for array of length {}",
-                items.len()
-            ));
-        }
+        _ => None,
     };
     v.cloned().ok_or_else(|| TYPE_FAULT.to_string())
 }
@@ -2434,14 +2439,17 @@ fn set_index_field(
         return Err("array is currently borrowed by the host".to_string());
     };
     let len = items.len();
-    let Some(slot) = usize::try_from(*i).ok().and_then(|k| items.get_mut(k)) else {
+    let Some(k) = usize::try_from(*i).ok().filter(|&k| k < len) else {
         return Err(format!("index {i} out of bounds for array of length {len}"));
     };
-    let Value::Struct(s) = slot else {
+    let Some(Value::Struct(s)) = (match &mut *items {
+        Array::Values(v) => v.get_mut(k),
+        _ => None,
+    }) else {
         return Err(TYPE_FAULT.to_string());
     };
     if Rc::strong_count(s) > 1
-        && let Err(e) = meter.alloc(s.fields.len() * size_of::<Value>())
+        && let Err(e) = meter.alloc(size_of_val(&s.fields))
     {
         if critical {
             deferred.get_or_insert(e);
@@ -2449,7 +2457,7 @@ fn set_index_field(
             return Err(e);
         }
     }
-    match Rc::make_mut(s).fields.get_mut(usize::from(field)) {
+    match StructValue::make_mut(s).get_mut(usize::from(field)) {
         Some(f) => {
             put(f, value);
             Ok(())

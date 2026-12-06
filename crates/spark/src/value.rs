@@ -9,14 +9,37 @@
 //!
 //! Structs and enums have *value semantics* implemented as copy-on-write:
 //! copying one only bumps a reference count, and the first write through a
-//! shared reference clones it (`Rc::make_mut`). Arrays and maps keep
-//! reference semantics.
+//! shared reference clones it ([`StructValue::make_mut`]). Arrays and maps
+//! keep reference semantics.
+//!
+//! A struct or enum value is a single heap allocation: the type descriptor
+//! (and an enum's tag) followed by the fields inline, as the dynamically
+//! sized [`StructValue`] / [`EnumValue`] behind a (fat) `Rc`. Safe Rust
+//! cannot allocate such a value of a runtime length directly, so one is
+//! built as `Rc<StructValue<[Value; N]>>` for the exact field count `N` and
+//! unsized to `Rc<StructValue<[Value]>>`; one constructor exists per
+//! possible count (field indices are `u8`, so `N <= 255`, the compiler's
+//! limit). Compared with a separate `Box<[Value]>` this halves the
+//! allocations per struct, saves the box's 16 bytes and removes one
+//! dependent load from every field access.
+//!
+//! Layout (for machine code that reads values directly): the `Rc` points at
+//! the standard `RcInner { strong: usize, weak: usize, value }`, which is
+//! `repr(C)`; [`StructValue`] and [`EnumValue`] are `repr(C)` too, so field
+//! `i` of a struct is at byte `16 + 8 + 24 * i` of the allocation (after
+//! the counts and the `Rc<StructType>`), and payload value `i` of an enum
+//! is at `16 + 16 + 24 * i` (after the counts, the `Rc<EnumType>` and the
+//! `u32` tag with its padding). The fat pointer's length is the field
+//! count.
+//!
+//! Arrays store plain elements unboxed; see [`crate::array`].
 //!
 //! Spark's static types guarantee that no value can (directly or
 //! indirectly) contain itself: an array or map only holds values of a
 //! strictly smaller type, and the compiler rejects recursive struct and enum
 //! declarations. Reference cycles — and therefore leaks — are impossible.
 
+pub use crate::array::{Array, ArrayKind, ArrayRef};
 use crate::map::SparkMap;
 use crate::types::{EnumType, StructType, Type};
 use glam::{Quat, Vec2, Vec3};
@@ -110,9 +133,6 @@ impl std::ops::Mul<Vec3> for PackedQuat {
     }
 }
 
-/// Shared, mutable array storage.
-pub type ArrayRef = Rc<RefCell<Vec<Value>>>;
-
 /// Shared, mutable map storage. Iteration is in ascending key order, which
 /// keeps every map operation deterministic.
 pub type MapRef = Rc<RefCell<SparkMap>>;
@@ -166,14 +186,35 @@ impl MapKey {
 }
 
 /// The payload of a struct value: its type and its fields in declaration
-/// order.
-#[derive(Clone)]
-pub struct StructValue {
+/// order, in one allocation (see the module docs). Hosts see it as
+/// `StructValue` (= `StructValue<[Value]>`); the parameter only exists so
+/// that values can be built at their exact size.
+#[repr(C)]
+pub struct StructValue<F: ?Sized = [Value]> {
     pub(crate) ty: Rc<StructType>,
-    pub(crate) fields: Box<[Value]>,
+    pub(crate) fields: F,
 }
 
 impl StructValue {
+    /// A struct of type `ty` with copies of `fields` (in declaration order).
+    /// More than 255 fields (beyond the compiler's limit) are cut off.
+    pub(crate) fn new(ty: &Rc<StructType>, fields: &[Value]) -> Rc<StructValue> {
+        let fields = fields.get(..MAX_INLINE).unwrap_or(fields);
+        alloc_struct(Rc::clone(ty), fields)
+    }
+
+    /// The fields of the struct in `this` for writing, cloning the struct
+    /// first if it is shared (copy on write).
+    pub(crate) fn make_mut(this: &mut Rc<StructValue>) -> &mut [Value] {
+        if Rc::get_mut(this).is_none() {
+            *this = StructValue::new(&this.ty, &this.fields);
+        }
+        match Rc::get_mut(this) {
+            Some(s) => &mut s.fields,
+            None => &mut [],
+        }
+    }
+
     /// The struct's type.
     #[must_use]
     pub fn ty(&self) -> &Rc<StructType> {
@@ -195,20 +236,28 @@ impl StructValue {
 
 impl fmt::Debug for StructValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&Value::Struct(Rc::new(self.clone())), f)
+        fmt_struct(self, f)
     }
 }
 
 /// The payload of an enum value: its type, the variant's tag (index) and the
-/// variant's payload.
-#[derive(Clone)]
-pub struct EnumValue {
+/// variant's payload, in one allocation (see the module docs). Hosts see it
+/// as `EnumValue` (= `EnumValue<[Value]>`).
+#[repr(C)]
+pub struct EnumValue<P: ?Sized = [Value]> {
     pub(crate) ty: Rc<EnumType>,
     pub(crate) tag: u32,
-    pub(crate) payload: Box<[Value]>,
+    pub(crate) payload: P,
 }
 
 impl EnumValue {
+    /// Variant `tag` of `ty` with copies of `payload`. More than 255 values
+    /// (beyond the compiler's limit) are cut off.
+    pub(crate) fn new(ty: &Rc<EnumType>, tag: u32, payload: &[Value]) -> Rc<EnumValue> {
+        let payload = payload.get(..MAX_INLINE).unwrap_or(payload);
+        alloc_enum(Rc::clone(ty), tag, payload)
+    }
+
     /// The enum's type.
     #[must_use]
     pub fn ty(&self) -> &Rc<EnumType> {
@@ -239,8 +288,96 @@ impl EnumValue {
 
 impl fmt::Debug for EnumValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&Value::Enum(Rc::new(self.clone())), f)
+        fmt_enum(self, f)
     }
+}
+
+/// Largest field (or payload) count a struct (or enum) value can have.
+const MAX_INLINE: usize = 255;
+
+/// A struct with exactly `N` fields, unsized.
+fn sized_struct<const N: usize>(ty: Rc<StructType>, fields: &[Value]) -> Rc<StructValue> {
+    let fields: [Value; N] = match <&[Value; N]>::try_from(fields) {
+        Ok(f) => f.clone(),
+        Err(_) => std::array::from_fn(|i| fields.get(i).cloned().unwrap_or_default()),
+    };
+    Rc::new(StructValue { ty, fields })
+}
+
+/// An enum value with exactly `N` payload values, unsized.
+fn sized_enum<const N: usize>(ty: Rc<EnumType>, tag: u32, payload: &[Value]) -> Rc<EnumValue> {
+    let payload: [Value; N] = match <&[Value; N]>::try_from(payload) {
+        Ok(p) => p.clone(),
+        Err(_) => std::array::from_fn(|i| payload.get(i).cloned().unwrap_or_default()),
+    };
+    Rc::new(EnumValue { ty, tag, payload })
+}
+
+/// Defines `alloc_struct` and `alloc_enum`, which pick the constructor for
+/// the slice's length (one per count in `0..=MAX_INLINE`).
+macro_rules! sized_ctors {
+    ($($n:literal)*) => {
+        fn alloc_struct(ty: Rc<StructType>, fields: &[Value]) -> Rc<StructValue> {
+            match fields.len() {
+                $($n => sized_struct::<$n>(ty, fields),)*
+                _ => sized_struct::<MAX_INLINE>(ty, fields),
+            }
+        }
+
+        fn alloc_enum(ty: Rc<EnumType>, tag: u32, payload: &[Value]) -> Rc<EnumValue> {
+            match payload.len() {
+                $($n => sized_enum::<$n>(ty, tag, payload),)*
+                _ => sized_enum::<MAX_INLINE>(ty, tag, payload),
+            }
+        }
+    };
+}
+
+sized_ctors!(
+    0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
+    32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63
+    64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95
+    96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120
+    121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144
+    145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164 165 166 167 168
+    169 170 171 172 173 174 175 176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191 192
+    193 194 195 196 197 198 199 200 201 202 203 204 205 206 207 208 209 210 211 212 213 214 215 216
+    217 218 219 220 221 222 223 224 225 226 227 228 229 230 231 232 233 234 235 236 237 238 239 240
+    241 242 243 244 245 246 247 248 249 250 251 252 253 254
+);
+
+/// Formats a struct the way `print` shows it.
+fn fmt_struct(s: &StructValue, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(&s.ty.name)?;
+    if s.fields.is_empty() {
+        return f.write_str(" {}");
+    }
+    f.write_str(" { ")?;
+    for (i, (def, v)) in s.ty.fields.iter().zip(s.fields.iter()).enumerate() {
+        if i > 0 {
+            f.write_str(", ")?;
+        }
+        f.write_str(&def.name)?;
+        f.write_str(": ")?;
+        v.fmt_inner(f, true)?;
+    }
+    f.write_str(" }")
+}
+
+/// Formats an enum value the way `print` shows it.
+fn fmt_enum(e: &EnumValue, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "{}.{}", e.ty.name, e.variant())?;
+    if e.payload.is_empty() {
+        return Ok(());
+    }
+    f.write_str("(")?;
+    for (i, v) in e.payload.iter().enumerate() {
+        if i > 0 {
+            f.write_str(", ")?;
+        }
+        v.fmt_inner(f, true)?;
+    }
+    f.write_str(")")
 }
 
 /// A Spark runtime value.
@@ -293,10 +430,18 @@ impl Value {
         Value::Str(Rc::from(s))
     }
 
-    /// Creates an array value from elements.
+    /// Creates an array value from elements. Elements that are all of one
+    /// plain kind (`bool`, `int`, `float`, `vec2`, `vec3`, `quat`,
+    /// `entity`) are stored unboxed (see [`Array`]).
     #[must_use]
     pub fn array(items: Vec<Value>) -> Value {
-        Value::Array(Rc::new(RefCell::new(items)))
+        Value::from_array(Array::from_values(items))
+    }
+
+    /// Creates an array value with the given storage.
+    #[must_use]
+    pub fn from_array(array: Array) -> Value {
+        Value::Array(Rc::new(RefCell::new(array)))
     }
 
     /// Creates an empty map value.
@@ -483,7 +628,22 @@ impl Value {
     pub fn matches_type(&self, ty: &Type) -> bool {
         match (self, ty) {
             (Value::Array(items), Type::Array(elem)) => match items.try_borrow() {
-                Ok(items) => items.iter().all(|v| v.matches_type(elem)),
+                Ok(items) => match &*items {
+                    Array::Values(v) => v.iter().all(|v| v.matches_type(elem)),
+                    typed => {
+                        typed.is_empty()
+                            || matches!(
+                                (typed.kind(), &**elem),
+                                (ArrayKind::Bool, Type::Bool)
+                                    | (ArrayKind::Int, Type::Int)
+                                    | (ArrayKind::Float, Type::Float)
+                                    | (ArrayKind::Vec2, Type::Vec2)
+                                    | (ArrayKind::Vec3, Type::Vec3)
+                                    | (ArrayKind::Quat, Type::Quat)
+                                    | (ArrayKind::Entity, Type::Entity)
+                            )
+                    }
+                },
                 Err(_) => false,
             },
             (Value::Map(map), Type::Map(kv)) => match map.try_borrow() {
@@ -520,7 +680,12 @@ impl Value {
         }
         match self {
             Value::Array(items) => match items.try_borrow() {
-                Ok(items) => Value::array(items.iter().map(Value::deep_clone).collect()),
+                Ok(items) => match &*items {
+                    Array::Values(v) => {
+                        Value::from_array(Array::Values(v.iter().map(Value::deep_clone).collect()))
+                    }
+                    typed => Value::from_array(typed.clone()),
+                },
                 Err(_) => self.clone(),
             },
             Value::Map(map) => match map.try_borrow() {
@@ -531,51 +696,64 @@ impl Value {
                 ))),
                 Err(_) => self.clone(),
             },
-            Value::Struct(s) => Value::Struct(Rc::new(StructValue {
-                ty: Rc::clone(&s.ty),
-                fields: s.fields.iter().map(Value::deep_clone).collect(),
-            })),
-            Value::Enum(e) => Value::Enum(Rc::new(EnumValue {
-                ty: Rc::clone(&e.ty),
-                tag: e.tag,
-                payload: e.payload.iter().map(Value::deep_clone).collect(),
-            })),
+            Value::Struct(s) => {
+                let fields: Vec<Value> = s.fields.iter().map(Value::deep_clone).collect();
+                Value::Struct(StructValue::new(&s.ty, &fields))
+            }
+            Value::Enum(e) => {
+                let payload: Vec<Value> = e.payload.iter().map(Value::deep_clone).collect();
+                Value::Enum(EnumValue::new(&e.ty, e.tag, &payload))
+            }
             other => other.clone(),
         }
     }
 
     /// Approximate number of bytes [`Value::deep_clone`] allocates, or a
     /// number larger than `limit` as soon as the count exceeds it (so the
-    /// walk itself never does more than about `limit / 32` steps). Used to
-    /// charge allocation budgets before copying.
+    /// walk itself never does more than about `limit / 24` steps). Used to
+    /// charge allocation budgets before copying (see [`Value::deep_cost`]).
+    #[cfg(test)]
     pub(crate) fn deep_size(&self, limit: usize) -> usize {
-        let mut total = 0usize;
-        self.add_deep_size(limit, &mut total);
-        total
+        self.deep_cost(limit).heap
     }
 
-    fn add_deep_size(&self, limit: usize, total: &mut usize) {
-        if *total > limit || !self.needs_deep_copy() {
+    /// The cost of [`Value::deep_clone`]: the bytes it allocates (`heap`,
+    /// counting unboxed array elements at their real size) and the work of
+    /// filling them (`work`, which counts every element and field as one
+    /// 24-byte value slot whatever its storage, so that instruction charges
+    /// do not depend on the storage kind). The walk stops as soon as `heap`
+    /// exceeds `limit`.
+    pub(crate) fn deep_cost(&self, limit: usize) -> DeepCost {
+        let mut cost = DeepCost::default();
+        self.add_deep_cost(limit, &mut cost);
+        cost
+    }
+
+    fn add_deep_cost(&self, limit: usize, cost: &mut DeepCost) {
+        if cost.heap > limit || !self.needs_deep_copy() {
             return;
         }
         let slot = size_of::<Value>();
         let mut walk = |n: usize, items: &mut dyn Iterator<Item = &Value>| {
-            *total = total.saturating_add(n.saturating_mul(slot));
+            cost.add(n.saturating_mul(slot), n.saturating_mul(slot));
             for v in items {
-                if *total > limit {
+                if cost.heap > limit {
                     return;
                 }
                 if let Value::Str(s) = v {
-                    *total = total.saturating_add(s.len());
+                    cost.add(s.len(), s.len());
                 } else {
-                    v.add_deep_size(limit, total);
+                    v.add_deep_cost(limit, cost);
                 }
             }
         };
         match self {
             Value::Array(items) => {
                 if let Ok(items) = items.try_borrow() {
-                    walk(items.len(), &mut items.iter());
+                    match &*items {
+                        Array::Values(v) => walk(v.len(), &mut v.iter()),
+                        typed => cost.add(typed.heap_bytes(), typed.len().saturating_mul(slot)),
+                    }
                 }
             }
             Value::Map(map) => {
@@ -642,7 +820,22 @@ impl Value {
                     return Some(true);
                 }
                 match (a.try_borrow(), b.try_borrow()) {
-                    (Ok(a), Ok(b)) => all(&a, &b, steps),
+                    (Ok(a), Ok(b)) => match (&*a, &*b) {
+                        (Array::Values(a), Array::Values(b)) => all(a, b, steps),
+                        (a, b) => {
+                            // Typed elements are plain data: one step each,
+                            // like the values they stand for.
+                            if a.len() != b.len() {
+                                return Some(false);
+                            }
+                            for (x, y) in a.iter().zip(b.iter()) {
+                                if !x.eq_bounded(&y, steps)? {
+                                    return Some(false);
+                                }
+                            }
+                            Some(true)
+                        }
+                    },
                     _ => Some(false),
                 }
             }
@@ -743,37 +936,25 @@ impl Value {
                 }
                 f.write_str("}")
             }
-            Value::Struct(s) => {
-                f.write_str(&s.ty.name)?;
-                if s.fields.is_empty() {
-                    return f.write_str(" {}");
-                }
-                f.write_str(" { ")?;
-                for (i, (def, v)) in s.ty.fields.iter().zip(s.fields.iter()).enumerate() {
-                    if i > 0 {
-                        f.write_str(", ")?;
-                    }
-                    f.write_str(&def.name)?;
-                    f.write_str(": ")?;
-                    v.fmt_inner(f, true)?;
-                }
-                f.write_str(" }")
-            }
-            Value::Enum(e) => {
-                write!(f, "{}.{}", e.ty.name, e.variant())?;
-                if e.payload.is_empty() {
-                    return Ok(());
-                }
-                f.write_str("(")?;
-                for (i, v) in e.payload.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(", ")?;
-                    }
-                    v.fmt_inner(f, true)?;
-                }
-                f.write_str(")")
-            }
+            Value::Struct(s) => fmt_struct(s, f),
+            Value::Enum(e) => fmt_enum(e, f),
         }
+    }
+}
+
+/// See [`Value::deep_cost`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DeepCost {
+    /// Bytes allocated.
+    pub(crate) heap: usize,
+    /// Bytes of work, counting every element as a 24-byte slot.
+    pub(crate) work: usize,
+}
+
+impl DeepCost {
+    fn add(&mut self, heap: usize, work: usize) {
+        self.heap = self.heap.saturating_add(heap);
+        self.work = self.work.saturating_add(work);
     }
 }
 
