@@ -517,7 +517,11 @@ impl Vm {
   only by those per-value caps, so engines should still monitor scripts.
 * **Call depth / registers**: script recursion is bounded by
   `max_call_depth` and `max_registers`; exceeding either is a
-  `RuntimeError`, never a native stack overflow.
+  `RuntimeError`, never a native stack overflow. Independently of these
+  limits, a `Vm` keeps 65,536 register slots (1.5 MB) of slack above the
+  deepest frame of the current call, so that register accesses need no
+  bounds checks; the register stack is allocated on the first call and
+  reused.
 * **`print`**: if a handler is installed, each `print(...)` call invokes it
   with one line (no trailing newline); otherwise lines are buffered and
   retrieved with `take_output()`. The buffer keeps at most

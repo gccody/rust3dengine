@@ -7,8 +7,10 @@
 //! script recursion a clean [`RuntimeError`] instead of a native stack
 //! overflow.
 
+mod fast;
+
 use crate::builtins::{self, Builtin, MAX_STRING_LEN, TYPE_FAULT};
-use crate::bytecode::{Function, Instr, Module};
+use crate::bytecode::{Function, HostImport, Instr, Module, Reg};
 use crate::debug::{
     CallOutcome, Debugger, PauseReason, Resume, StackFrame, Step, Variable, line_pause,
 };
@@ -259,7 +261,35 @@ struct Frame {
     func: u32,
     pc: u32,
     base: u32,
-    ret: u32,
+    /// Caller register (relative to `base`) that receives the result.
+    ret: Reg,
+}
+
+/// Registers addressable by one frame: every `u16` register operand.
+const WINDOW: usize = 1 << 16;
+
+/// The register window of the frame starting at `base`, growing the stack
+/// so that it holds `WINDOW` registers from there. Because the window is a
+/// fixed-size array and register operands are `u16`, the interpreter's
+/// register accesses are statically in bounds: no per-access check, and no
+/// `unsafe`. The cost is a constant `WINDOW` slots (1.5 MB) of slack above
+/// the deepest frame. The logical limits (`max_registers`, each function's
+/// register count) are still checked on every call. `None` only if `base`
+/// is beyond any possible stack (an internal error).
+#[inline(always)]
+fn window(regs: &mut Vec<Value>, base: usize) -> Option<&mut [Value; WINDOW]> {
+    if regs.len().saturating_sub(base) < WINDOW {
+        grow_window(regs, base)?;
+    }
+    regs.get_mut(base..)?.first_chunk_mut()
+}
+
+/// Grows the register stack for [`window`] (once per new maximum depth).
+#[cold]
+#[inline(never)]
+fn grow_window(regs: &mut Vec<Value>, base: usize) -> Option<()> {
+    regs.resize(base.checked_add(WINDOW)?, Value::Unit);
+    Some(())
 }
 
 /// Interpreter position: where a call (re)starts.
@@ -882,12 +912,17 @@ impl Vm {
                 &module.path,
             ));
         };
-        // Work on a slice so the optimizer can keep its pointer and length
-        // in registers (stores into a `Vec`'s buffer could otherwise alias
-        // the `Vec` header and force reloads after every write).
-        let mut regs: &mut [Value] = regs_vec.as_mut_slice();
         let mut cur = pos.cur;
         let mut base = pos.base;
+        // The current frame's registers, as a fixed-size window: register
+        // operands are `u16`, so indexing it needs no bounds check (see
+        // `window`).
+        let Some(mut regs) = window(regs_vec, base) else {
+            return Err(RuntimeError::new(
+                "internal error: register window out of range",
+                &module.path,
+            ));
+        };
         let mut pc = pos.pc;
         let mut code: &[Instr] = &f.code;
         let mut bp_lines = dbg.and_then(|d| d.lines_in(&f.path));
@@ -956,7 +991,7 @@ impl Vm {
         }
         macro_rules! reg {
             ($r:expr) => {
-                regs[base + $r as usize]
+                regs[$r as usize]
             };
         }
         // Writes a register (see `put`).
@@ -1058,6 +1093,43 @@ impl Vm {
         }
 
         loop {
+            // Ordinary instructions run in the fast loop; it returns at the
+            // first one that needs this loop (see `fast`). It does not watch
+            // lines, so debuggable calls stay here, and write-back sequences
+            // (`critical`) end in this loop too.
+            if !DEBUG && !critical {
+                let mut m = fast::Machine {
+                    regs: regs_vec,
+                    frames,
+                    module,
+                    globals,
+                    ctx,
+                    meter,
+                    rng,
+                    self_entity,
+                    max_depth,
+                    max_regs,
+                    at: fast::Cursor {
+                        f,
+                        cur,
+                        base,
+                        pc,
+                        budget,
+                        fault: None,
+                    },
+                };
+                fast::run(&mut m);
+                let at = m.at;
+                (f, cur, base, pc, budget) = (at.f, at.cur, at.base, at.pc, at.budget);
+                code = &f.code;
+                regs = match window(regs_vec, base) {
+                    Some(w) => w,
+                    None => fault!("internal error: register window out of range"),
+                };
+                if let Some(e) = at.fault {
+                    fault!(e);
+                }
+            }
             // The implicit return at the end of a function belongs to no
             // statement: stepping past the last line leaves the function.
             if DEBUG
@@ -1083,7 +1155,7 @@ impl Vm {
                     })));
                 }
             }
-            let Some(&instr) = code.get(pc) else {
+            let Some(instr) = code.get(pc) else {
                 fault!("internal error: execution ran past the end of a function");
             };
             if budget == 0 {
@@ -1095,7 +1167,7 @@ impl Vm {
             }
             pc += 1;
 
-            match instr {
+            match *instr {
                 Instr::Move { dst, src } => {
                     let v = reg!(src).clone();
                     set!(dst, v);
@@ -1273,33 +1345,8 @@ impl Vm {
                     bin!(dst, a, b, Quat, Vec3, |x, y| Value::Vec3(x * y));
                 }
                 Instr::Concat { dst, a, b } => {
-                    let joined = match (&reg!(a), &reg!(b)) {
-                        (Value::Str(x), Value::Str(y)) => {
-                            let len = x.len() + y.len();
-                            if len > MAX_STRING_LEN {
-                                Err(format!(
-                                    "string too large ({len} bytes; the limit is {MAX_STRING_LEN})"
-                                ))
-                            } else if let Err(e) = {
-                                meter.fuel = budget;
-                                let r = meter.alloc(len);
-                                budget = meter.fuel;
-                                r
-                            } {
-                                Err(e)
-                            } else {
-                                let mut s = String::with_capacity(len);
-                                s.push_str(x);
-                                s.push_str(y);
-                                Ok(Value::Str(Rc::from(s)))
-                            }
-                        }
-                        _ => Err(TYPE_FAULT.to_string()),
-                    };
-                    match joined {
-                        Ok(v) => set!(dst, v),
-                        Err(e) => fault!(e),
-                    }
+                    let v = metered!(concat(&reg!(a), &reg!(b), meter));
+                    set!(dst, v);
                 }
 
                 Instr::AddIntImm { dst, a, imm } => {
@@ -1367,10 +1414,8 @@ impl Vm {
                 }
 
                 Instr::NewArray { dst, start, count } => {
-                    let s = base + start as usize;
-                    metered!(meter.alloc(usize::from(count) * size_of::<Value>()));
-                    let items = regs[s..s + count as usize].to_vec();
-                    set!(dst, Value::array(items));
+                    let v = metered!(new_array(&regs[..], start, count, meter));
+                    set!(dst, v);
                 }
                 Instr::GetIndex { dst, arr, idx } => {
                     let r = get_index(&reg!(arr), &reg!(idx));
@@ -1565,7 +1610,7 @@ impl Vm {
                 Instr::JumpIfGtFloatK { a, k, target } => jk!(a, k, target, true, >),
                 Instr::JumpIfGeFloatK { a, k, target } => jk!(a, k, target, true, >=),
                 Instr::ForPrep { counter, target } => {
-                    let c = base + counter as usize;
+                    let c = counter as usize;
                     match (&regs[c], &regs[c + 1]) {
                         (Value::Int(x), Value::Int(end)) => {
                             if x >= end {
@@ -1576,7 +1621,7 @@ impl Vm {
                     }
                 }
                 Instr::ForLoop { counter, target } => {
-                    let c = base + counter as usize;
+                    let c = counter as usize;
                     let end = match &regs[c + 1] {
                         Value::Int(end) => *end,
                         _ => fault!(TYPE_FAULT),
@@ -1591,28 +1636,11 @@ impl Vm {
                         _ => fault!(TYPE_FAULT),
                     }
                 }
-                Instr::ForEach { base: b, target } => {
-                    let s = base + b as usize;
-                    let next = match (&regs[s], &regs[s + 1]) {
-                        (Value::Array(items), Value::Int(i)) => match items.try_borrow() {
-                            Ok(items) => {
-                                Ok(usize::try_from(*i).ok().and_then(|k| items.get(k)).cloned())
-                            }
-                            Err(_) => Err("array is currently borrowed by the host".to_string()),
-                        },
-                        _ => Err(TYPE_FAULT.to_string()),
-                    };
-                    match next {
-                        Ok(Some(v)) => {
-                            put(&mut regs[s + 2], v);
-                            if let Value::Int(i) = &mut regs[s + 1] {
-                                *i += 1;
-                            }
-                        }
-                        Ok(None) => pc = target as usize,
-                        Err(e) => fault!(e),
-                    }
-                }
+                Instr::ForEach { base: b, target } => match for_each(&mut regs[..], b) {
+                    Ok(true) => {}
+                    Ok(false) => pc = target as usize,
+                    Err(e) => fault!(e),
+                },
 
                 Instr::Call {
                     func: callee_idx,
@@ -1632,16 +1660,16 @@ impl Vm {
                     if needed > max_regs {
                         fault!("stack overflow: register stack exhausted");
                     }
-                    if regs.len() < needed {
-                        regs_vec.resize(needed, Value::Unit);
-                        regs = regs_vec.as_mut_slice();
-                    }
                     frames.push(Frame {
                         func: cur,
                         pc: pc as u32,
                         base: base as u32,
-                        ret: (base + dst as usize) as u32,
+                        ret: dst,
                     });
+                    regs = match window(regs_vec, new_base) {
+                        Some(w) => w,
+                        None => fault!("internal error: register window out of range"),
+                    };
                     cur = u32::from(callee_idx);
                     f = callee;
                     code = &callee.code;
@@ -1656,27 +1684,17 @@ impl Vm {
                     }
                 }
                 Instr::CallHost { import, args, dst } => {
-                    let Some(imp) = module.imports.get(import as usize) else {
-                        fault!("internal error: invalid host import");
+                    let r = match module.imports.get(import as usize) {
+                        Some(imp) => call_host(imp, ctx, &regs[..], args),
+                        None => Err("internal error: invalid host import".to_string()),
                     };
-                    let start = base + args as usize;
-                    let result = match regs.get(start..start + imp.argc) {
-                        Some(argv) => (imp.func)(ctx, argv),
-                        None => Err("internal error: argument window out of range".to_string()),
-                    };
-                    match result {
-                        Ok(v) if v.shallow_matches(&imp.ret) => set!(dst, v),
-                        Ok(v) => fault!(format!(
-                            "host function `{}` returned a value of type `{}` but is declared to return `{}`",
-                            imp.name,
-                            v.kind_name(),
-                            imp.ret
-                        )),
-                        Err(msg) => fault!(format!("host function `{}` failed: {msg}", imp.name)),
+                    match r {
+                        Ok(v) => set!(dst, v),
+                        Err(e) => fault!(e),
                     }
                 }
                 Instr::CallBuiltin { builtin, args, dst } => {
-                    let start = base + args as usize;
+                    let start = args as usize;
                     let v = metered!(builtins::exec(
                         builtin,
                         regs.get(start..).unwrap_or(&[]),
@@ -1719,7 +1737,7 @@ impl Vm {
                     metered!(builtins::array_push(Some(&reg!(arr)), item, meter));
                 }
                 Instr::Print { args, count } => {
-                    let start = base + args as usize;
+                    let start = args as usize;
                     let mut line = String::new();
                     let mut fits = true;
                     for (i, v) in regs[start..start + count as usize].iter().enumerate() {
@@ -1779,20 +1797,7 @@ impl Vm {
                     }
                 }
                 Instr::NewStruct { dst, start, ty } => {
-                    let Some(st) = module.struct_types.get(ty as usize) else {
-                        fault!("internal error: invalid struct type");
-                    };
-                    let n = st.fields.len();
-                    let s = base + start as usize;
-                    metered!(meter.alloc(n * size_of::<Value>()));
-                    let Some(values) = regs.get(s..s + n) else {
-                        fault!("internal error: field window out of range");
-                    };
-                    let fields: Box<[Value]> = values.into();
-                    let v = Value::Struct(Rc::new(StructValue {
-                        ty: Rc::clone(st),
-                        fields,
-                    }));
+                    let v = metered!(new_struct(module, &regs[..], start, ty, meter));
                     set!(dst, v);
                 }
                 Instr::GetField { dst, src, field } => {
@@ -1849,16 +1854,8 @@ impl Vm {
                     }
                 }
                 Instr::NewVariant { dst, start, ctor } => {
-                    let Some((ty, tag)) = module.variant_ctors.get(ctor as usize) else {
-                        fault!("internal error: invalid enum constructor");
-                    };
-                    let n = ty.variants.get(*tag as usize).map_or(0, |v| v.fields.len());
-                    let s = base + start as usize;
-                    metered!(meter.alloc(n * size_of::<Value>()));
-                    let Some(values) = regs.get(s..s + n) else {
-                        fault!("internal error: payload window out of range");
-                    };
-                    set!(dst, ty.make(*tag, values.into()));
+                    let v = metered!(new_variant(module, &regs[..], start, ctor, meter));
+                    set!(dst, v);
                 }
                 Instr::GetTag { dst, src } => match &reg!(src) {
                     Value::Enum(e) => set!(dst, Value::Int(i64::from(e.tag))),
@@ -1879,34 +1876,13 @@ impl Vm {
                     }
                 }
                 Instr::NewMap { dst, start, count } => {
-                    let s = base + start as usize;
-                    let n = count as usize;
-                    metered!(meter.alloc(n * 2 * size_of::<Value>()));
-                    let Some(pairs) = regs.get(s..s + 2 * n) else {
-                        fault!("internal error: map window out of range");
-                    };
-                    let mut map = BTreeMap::new();
-                    for [k, v] in pairs.as_chunks::<2>().0 {
-                        let Some(k) = MapKey::from_value(k) else {
-                            fault!(TYPE_FAULT);
-                        };
-                        map.insert(k, v.clone());
-                    }
-                    set!(dst, Value::Map(Rc::new(std::cell::RefCell::new(map))));
+                    let v = metered!(new_map(&regs[..], start, count, meter));
+                    set!(dst, v);
                 }
-                Instr::GetMap { dst, map, key } => {
-                    let r = match (&reg!(map), MapKey::from_value(&reg!(key))) {
-                        (Value::Map(m), Some(k)) => match m.try_borrow() {
-                            Ok(m) => m.get(&k).cloned().ok_or_else(|| builtins::missing_key(&k)),
-                            Err(_) => Err("map is currently borrowed by the host".to_string()),
-                        },
-                        _ => Err(TYPE_FAULT.to_string()),
-                    };
-                    match r {
-                        Ok(v) => set!(dst, v),
-                        Err(e) => fault!(e),
-                    }
-                }
+                Instr::GetMap { dst, map, key } => match get_map(&reg!(map), &reg!(key)) {
+                    Ok(v) => set!(dst, v),
+                    Err(e) => fault!(e),
+                },
                 Instr::SetMap { map, key, src } => {
                     let v = reg!(src).clone();
                     let (Value::Map(m), Some(k)) = (&reg!(map), MapKey::from_value(&reg!(key)))
@@ -1935,38 +1911,13 @@ impl Vm {
                         fault!(e);
                     }
                 }
-                Instr::ForMap { base: b, target } => {
-                    let s = base + b as usize;
-                    let next = match &regs[s] {
-                        Value::Map(m) => match m.try_borrow() {
-                            Ok(m) => {
-                                let entry = match &regs[s + 1] {
-                                    Value::Bool(false) => m.iter().next(),
-                                    cursor => match MapKey::from_value(cursor) {
-                                        Some(k) => {
-                                            m.range((Bound::Excluded(k), Bound::Unbounded)).next()
-                                        }
-                                        None => None,
-                                    },
-                                };
-                                Ok(entry.map(|(k, v)| (k.to_value(), v.clone())))
-                            }
-                            Err(_) => Err("map is currently borrowed by the host".to_string()),
-                        },
-                        _ => Err(TYPE_FAULT.to_string()),
-                    };
-                    match next {
-                        Ok(Some((k, v))) => {
-                            put(&mut regs[s + 1], k.clone());
-                            put(&mut regs[s + 2], k);
-                            put(&mut regs[s + 3], v);
-                        }
-                        Ok(None) => pc = target as usize,
-                        Err(e) => fault!(e),
-                    }
-                }
+                Instr::ForMap { base: b, target } => match for_map(&mut regs[..], b) {
+                    Ok(true) => {}
+                    Ok(false) => pc = target as usize,
+                    Err(e) => fault!(e),
+                },
                 Instr::ForPrepStep { counter, target } => {
-                    let c = base + counter as usize;
+                    let c = counter as usize;
                     match (&regs[c], &regs[c + 1], &regs[c + 2]) {
                         (_, _, Value::Int(0)) => {
                             fault!("the step of a `for` loop must not be zero")
@@ -1981,7 +1932,7 @@ impl Vm {
                     }
                 }
                 Instr::ForLoopStep { counter, target } => {
-                    let c = base + counter as usize;
+                    let c = counter as usize;
                     let (end, step) = match (&regs[c + 1], &regs[c + 2]) {
                         (Value::Int(end), Value::Int(step)) => (*end, *step),
                         _ => fault!(TYPE_FAULT),
@@ -2001,33 +1952,11 @@ impl Vm {
                     }
                 }
                 Instr::ConcatN { dst, start, count } => {
-                    let s = base + start as usize;
-                    let Some(parts) = regs.get(s..s + count as usize) else {
-                        fault!("internal error: format window out of range");
-                    };
-                    let mut len = 0usize;
-                    for p in parts {
-                        match p {
-                            Value::Str(x) => len = len.saturating_add(x.len()),
-                            _ => fault!(TYPE_FAULT),
-                        }
-                    }
-                    if len > MAX_STRING_LEN {
-                        fault!(format!(
-                            "string too large ({len} bytes; the limit is {MAX_STRING_LEN})"
-                        ));
-                    }
-                    metered!(meter.alloc(len));
-                    let mut out = String::with_capacity(len);
-                    for p in parts {
-                        if let Value::Str(x) = p {
-                            out.push_str(x);
-                        }
-                    }
-                    set!(dst, Value::Str(Rc::from(out)));
+                    let v = metered!(concat_n(&regs[..], start, count, meter));
+                    set!(dst, v);
                 }
                 Instr::Send { args } => {
-                    let s = base + args as usize;
+                    let s = args as usize;
                     let target = match &regs[s] {
                         Value::Entity(e) => MessageTarget::Entity(*e),
                         _ => fault!(TYPE_FAULT),
@@ -2075,15 +2004,19 @@ impl Vm {
 
                 Instr::Return { src } => {
                     let v = std::mem::take(&mut reg!(src));
-                    if let Some(caller) = finish_frame(regs, frames, f, base) {
+                    if let Some(caller) = finish_frame(regs, frames, f) {
                         let Some(cf) = module.functions.get(caller.func as usize) else {
                             fault!("internal error: invalid return frame");
                         };
-                        put(&mut regs[caller.ret as usize], v);
                         cur = caller.func;
                         f = cf;
                         code = &cf.code;
                         base = caller.base as usize;
+                        regs = match window(regs_vec, base) {
+                            Some(w) => w,
+                            None => fault!("internal error: register window out of range"),
+                        };
+                        put(&mut regs[usize::from(caller.ret)], v);
                         pc = caller.pc as usize;
                         if DEBUG {
                             // The rest of the calling line does not stop again.
@@ -2100,15 +2033,19 @@ impl Vm {
                     }
                 }
                 Instr::ReturnUnit => {
-                    if let Some(caller) = finish_frame(regs, frames, f, base) {
+                    if let Some(caller) = finish_frame(regs, frames, f) {
                         let Some(cf) = module.functions.get(caller.func as usize) else {
                             fault!("internal error: invalid return frame");
                         };
-                        put(&mut regs[caller.ret as usize], Value::Unit);
                         cur = caller.func;
                         f = cf;
                         code = &cf.code;
                         base = caller.base as usize;
+                        regs = match window(regs_vec, base) {
+                            Some(w) => w,
+                            None => fault!("internal error: register window out of range"),
+                        };
+                        put(&mut regs[usize::from(caller.ret)], Value::Unit);
                         pc = caller.pc as usize;
                         if DEBUG {
                             // The rest of the calling line does not stop again.
@@ -2180,9 +2117,219 @@ fn put(slot: &mut Value, v: Value) {
         std::mem::forget(std::mem::replace(slot, v));
     }
 }
+/// Calls host import `imp` with the argument window starting at register
+/// `args` (`CallHost`), checking the result against the declared type.
+#[inline]
+fn call_host<C>(
+    imp: &HostImport<C>,
+    ctx: &mut C,
+    regs: &[Value],
+    args: Reg,
+) -> Result<Value, String> {
+    let start = usize::from(args);
+    let result = match regs.get(start..start + imp.argc) {
+        Some(argv) => (imp.func)(ctx, argv),
+        None => Err("internal error: argument window out of range".to_string()),
+    };
+    match result {
+        Ok(v) if v.shallow_matches(&imp.ret) => Ok(v),
+        Ok(v) => Err(format!(
+            "host function `{}` returned a value of type `{}` but is declared to return `{}`",
+            imp.name,
+            v.kind_name(),
+            imp.ret
+        )),
+        Err(msg) => Err(format!("host function `{}` failed: {msg}", imp.name)),
+    }
+}
 
-/// Reads field `field` of the struct (or enum payload value) held in
-/// `arr[idx]` without copying the element.
+/// `a + b` on strings (`Concat`), charged against the allocation budget.
+fn concat(a: &Value, b: &Value, meter: &mut Meter) -> Result<Value, String> {
+    let (Value::Str(x), Value::Str(y)) = (a, b) else {
+        return Err(TYPE_FAULT.to_string());
+    };
+    let len = x.len() + y.len();
+    if len > MAX_STRING_LEN {
+        return Err(format!(
+            "string too large ({len} bytes; the limit is {MAX_STRING_LEN})"
+        ));
+    }
+    meter.alloc(len)?;
+    let mut s = String::with_capacity(len);
+    s.push_str(x);
+    s.push_str(y);
+    Ok(Value::Str(Rc::from(s)))
+}
+
+/// The concatenation of the `count` strings from register `start`
+/// (`ConcatN`, used by format strings).
+fn concat_n(regs: &[Value], start: Reg, count: u16, meter: &mut Meter) -> Result<Value, String> {
+    let s = usize::from(start);
+    let Some(parts) = regs.get(s..s + usize::from(count)) else {
+        return Err("internal error: format window out of range".to_string());
+    };
+    let mut len = 0usize;
+    for p in parts {
+        match p {
+            Value::Str(x) => len = len.saturating_add(x.len()),
+            _ => return Err(TYPE_FAULT.to_string()),
+        }
+    }
+    if len > MAX_STRING_LEN {
+        return Err(format!(
+            "string too large ({len} bytes; the limit is {MAX_STRING_LEN})"
+        ));
+    }
+    meter.alloc(len)?;
+    let mut out = String::with_capacity(len);
+    for p in parts {
+        if let Value::Str(x) = p {
+            out.push_str(x);
+        }
+    }
+    Ok(Value::Str(Rc::from(out)))
+}
+
+/// An array of the `count` values from register `start` (`NewArray`).
+fn new_array(regs: &[Value], start: Reg, count: u16, meter: &mut Meter) -> Result<Value, String> {
+    let s = usize::from(start);
+    meter.alloc(usize::from(count) * size_of::<Value>())?;
+    match regs.get(s..s + usize::from(count)) {
+        Some(items) => Ok(Value::array(items.to_vec())),
+        None => Err("internal error: element window out of range".to_string()),
+    }
+}
+
+/// A struct of type `ty` with the field values from register `start`
+/// (`NewStruct`).
+fn new_struct<C>(
+    module: &Module<C>,
+    regs: &[Value],
+    start: Reg,
+    ty: u16,
+    meter: &mut Meter,
+) -> Result<Value, String> {
+    let Some(st) = module.struct_types.get(usize::from(ty)) else {
+        return Err("internal error: invalid struct type".to_string());
+    };
+    let n = st.fields.len();
+    let s = usize::from(start);
+    meter.alloc(n * size_of::<Value>())?;
+    let Some(values) = regs.get(s..s + n) else {
+        return Err("internal error: field window out of range".to_string());
+    };
+    Ok(Value::Struct(Rc::new(StructValue {
+        ty: Rc::clone(st),
+        fields: values.into(),
+    })))
+}
+
+/// The enum variant of constructor `ctor` with the payload from register
+/// `start` (`NewVariant`).
+fn new_variant<C>(
+    module: &Module<C>,
+    regs: &[Value],
+    start: Reg,
+    ctor: u16,
+    meter: &mut Meter,
+) -> Result<Value, String> {
+    let Some((ty, tag)) = module.variant_ctors.get(usize::from(ctor)) else {
+        return Err("internal error: invalid enum constructor".to_string());
+    };
+    let n = ty.variants.get(*tag as usize).map_or(0, |v| v.fields.len());
+    let s = usize::from(start);
+    meter.alloc(n * size_of::<Value>())?;
+    let Some(values) = regs.get(s..s + n) else {
+        return Err("internal error: payload window out of range".to_string());
+    };
+    Ok(ty.make(*tag, values.into()))
+}
+
+/// A map of the `count` key-value pairs from register `start` (`NewMap`).
+fn new_map(regs: &[Value], start: Reg, count: u16, meter: &mut Meter) -> Result<Value, String> {
+    let s = usize::from(start);
+    let n = usize::from(count);
+    meter.alloc(n * 2 * size_of::<Value>())?;
+    let Some(pairs) = regs.get(s..s + 2 * n) else {
+        return Err("internal error: map window out of range".to_string());
+    };
+    let mut map = BTreeMap::new();
+    for [k, v] in pairs.as_chunks::<2>().0 {
+        let Some(k) = MapKey::from_value(k) else {
+            return Err(TYPE_FAULT.to_string());
+        };
+        map.insert(k, v.clone());
+    }
+    Ok(Value::Map(Rc::new(std::cell::RefCell::new(map))))
+}
+
+/// `map[key]` (`GetMap`); a missing key is an error.
+#[inline]
+fn get_map(map: &Value, key: &Value) -> Result<Value, String> {
+    match (map, MapKey::from_value(key)) {
+        (Value::Map(m), Some(k)) => match m.try_borrow() {
+            Ok(m) => m.get(&k).cloned().ok_or_else(|| builtins::missing_key(&k)),
+            Err(_) => Err("map is currently borrowed by the host".to_string()),
+        },
+        _ => Err(TYPE_FAULT.to_string()),
+    }
+}
+
+/// One step of `for k, v in map` (`ForMap`): registers `base` to
+/// `base + 3` hold the map, the cursor (the last key, `false` before the
+/// first), the key and the value. `Ok(false)` when the loop is done.
+fn for_map(regs: &mut [Value], base: Reg) -> Result<bool, String> {
+    let s = usize::from(base);
+    let next = match (regs.get(s), regs.get(s + 1)) {
+        (Some(Value::Map(m)), Some(cursor)) => match m.try_borrow() {
+            Ok(m) => {
+                let entry = match cursor {
+                    Value::Bool(false) => m.iter().next(),
+                    cursor => match MapKey::from_value(cursor) {
+                        Some(k) => m.range((Bound::Excluded(k), Bound::Unbounded)).next(),
+                        None => None,
+                    },
+                };
+                entry.map(|(k, v)| (k.to_value(), v.clone()))
+            }
+            Err(_) => return Err("map is currently borrowed by the host".to_string()),
+        },
+        _ => return Err(TYPE_FAULT.to_string()),
+    };
+    let Some((k, v)) = next else { return Ok(false) };
+    let Some([cursor, key, value]) = regs.get_mut(s + 1..s + 4) else {
+        return Err("internal error: loop window out of range".to_string());
+    };
+    put(cursor, k.clone());
+    put(key, k);
+    put(value, v);
+    Ok(true)
+}
+
+/// One step of `for x in array` (`ForEach`): registers `base`, `base + 1`
+/// and `base + 2` hold the array, the next index and the loop variable.
+/// `Ok(false)` when the loop is done.
+#[inline]
+fn for_each(regs: &mut [Value], base: Reg) -> Result<bool, String> {
+    let s = usize::from(base);
+    let next = match (regs.get(s), regs.get(s + 1)) {
+        (Some(Value::Array(items)), Some(Value::Int(i))) => match items.try_borrow() {
+            Ok(items) => usize::try_from(*i).ok().and_then(|k| items.get(k)).cloned(),
+            Err(_) => return Err("array is currently borrowed by the host".to_string()),
+        },
+        _ => return Err(TYPE_FAULT.to_string()),
+    };
+    let Some(v) = next else { return Ok(false) };
+    let Some(slot) = regs.get_mut(s + 2) else {
+        return Err("internal error: loop window out of range".to_string());
+    };
+    put(slot, v);
+    if let Some(Value::Int(i)) = regs.get_mut(s + 1) {
+        *i += 1;
+    }
+    Ok(true)
+}
+
 /// `arr[idx]` (`GetIndex`, `GetGlobalIndex`).
 #[inline]
 fn get_index(arr: &Value, idx: &Value) -> Result<Value, String> {
@@ -2268,17 +2415,12 @@ fn set_index_field(
 }
 
 /// Clears the returning frame if needed and pops the caller frame.
-fn finish_frame(
-    regs: &mut [Value],
-    frames: &mut Vec<Frame>,
-    f: &Function,
-    base: usize,
-) -> Option<Frame> {
+fn finish_frame(regs: &mut [Value], frames: &mut Vec<Frame>, f: &Function) -> Option<Frame> {
     if f.clear_on_return {
         // A `mut fn` method keeps register 0 (`this`): the caller writes it
         // back to the receiver.
-        let start = base + usize::from(f.keep_receiver);
-        let end = (base + f.num_regs as usize).min(regs.len());
+        let start = usize::from(f.keep_receiver);
+        let end = (f.num_regs as usize).min(regs.len());
         for r in &mut regs[start.min(end)..end] {
             *r = Value::Unit;
         }

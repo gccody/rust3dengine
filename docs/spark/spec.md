@@ -65,14 +65,22 @@ source ──lexer──▶ tokens ──parser──▶ AST (spans) ──type 
   writes the field inside the array element without copying the element;
   `arr.push(x)` as a statement and one-argument builtins (`len`,
   `math.sqrt`, ...) read their operands where they are instead of copying
-  them into an argument window. Every instruction is 8 bytes. Host calls compile to an index into the module's
-  import table — there is no name lookup at run time.
+  them into an argument window. Every instruction is 8 bytes. Host calls
+  compile to an index into the module's import table — there is no name
+  lookup at run time.
 * The **VM** executes bytecode on a single contiguous register stack using
   register windows: a call's arguments are evaluated into consecutive
   registers at the top of the caller's frame and the callee's frame simply
   starts there, so calls copy nothing and allocate nothing. Script calls never
   recurse on the native stack, so unbounded script recursion produces a clean
-  runtime error instead of a crash.
+  runtime error instead of a crash. Each frame addresses its registers
+  through a fixed window of 65,536 slots (every 16-bit register operand), so
+  register accesses need no bounds checks; the stack keeps that much slack
+  above the deepest frame. Ordinary instructions run in a compact fast loop
+  that keeps the interpreter's state in machine registers; instructions it
+  does not handle, faults, debuggable calls and in-place write-back
+  sequences go through the general loop, with identical results and
+  budget charges.
 
 ### 1.2 Why a typed register VM with reference counting
 

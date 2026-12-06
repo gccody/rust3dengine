@@ -1,0 +1,347 @@
+//! The interpreter runs ordinary code in a fast loop and hands the rest to
+//! its general loop, which is also the only loop debuggable calls use.
+//! These tests run the same programs both ways (normally, and with a
+//! breakpoint armed on a line that never runs, which sends every
+//! instruction through the general loop) and require identical outcomes:
+//! results, errors with their locations and call stacks, instruction
+//! counts, host side effects and global state, including when an
+//! instruction or allocation budget runs out at any point.
+
+mod common;
+
+use common::*;
+use spark::{Debugger, Instance, Module, Value, Vm, VmConfig};
+use std::rc::Rc;
+
+const PROGRAM: &str = r#"
+struct P {
+    x: float
+    y: float
+    tags: [str]
+    mut fn shift(d: float) { this.x += d
+ this.y -= d }
+    fn len2() -> float { return this.x * this.x + this.y * this.y }
+}
+enum Shape { Dot, Circle(float), Rect(float, float) }
+var points: [P] = [P { x: 1.0, y: 2.0 }, P { x: 3.0, y: 4.0 }]
+var counter = 0
+var name = "n"
+var table: {str: int} = {}
+
+fn fib(n: int) -> int {
+    if n < 2 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+fn area(s: Shape) -> float {
+    match s {
+        Dot => return 0.0
+        Circle(r) => return 3.0 * r * r
+        Rect(w, h) => return w * h
+    }
+}
+fn math_mix() -> str {
+    var acc = 0.0
+    var v = vec3(1.0, 2.0, 3.0)
+    var i = 0
+    while i < 40 {
+        acc += float(i) * 0.5 - math.sqrt(float(i))
+        v = v * 1.5 + vec3(0.0, 1.0, 0.0)
+        v.y = v.y / 2.0
+        if acc > 10.0 and not (v.x < 0.0) { acc -= 3.0 }
+        i += 1
+    }
+    for k in 10..0 step -3 { acc += float(k) }
+    let w = vec2(acc, -acc)
+    return str(acc) + " " + str(v) + " " + str(w.x) + " " + str(fib(12))
+}
+fn heap_mix() -> str {
+    var parts: [str] = []
+    for i in 0..30 { parts.push("p" + str(i)) }
+    var copy = parts
+    copy[0] = "changed"
+    var p = points[1]
+    p.shift(0.5)
+    p.tags.push("t")
+    points[0].x += p.x
+    points[1].tags = ["a", "b"]
+    let q = points[1]
+    points[1].y = 9.0
+    var shapes: [Shape] = [Shape.Dot, Shape.Circle(2.0), Shape.Rect(2.0, 3.0)]
+    var total = 0.0
+    for s in shapes { total += area(s) }
+    table["k" + str(counter)] = counter
+    counter += 1
+    name = name + "!"
+    world.log(f"{parts[0]}/{copy[0]}/{parts.len()}")
+    return f"{p.x} {p.len2()} {points[0].x} {q.y} {points[1].y} {total} {table.len()} {name} {self.name}"
+}
+fn host_mix() -> float {
+    var acc = 0.0
+    for i in 0..20 {
+        acc += world.scale(float(i))
+        self.position = self.position + vec3(1.0, 0.0, 0.0)
+    }
+    world.log(str(self.position))
+    return acc + host_add(2, 3)
+}
+fn int_mix() -> str {
+    var h = 17
+    var hits = 0
+    for i in 1..50 {
+        h = (h * 31 + i) % 1000003
+        h = h ^ (h << 3) & 65535 | (h >> 2)
+        if h / 7 % 2 == 0 { hits += 1 }
+        if str(i % 3) == "1" { hits += 2 }
+        if self != world.spawn("x") { hits += 1 }
+        var s = Shape.Dot
+        if i % 2 == 1 { s = Shape.Circle(float(i)) }
+        match s {
+            Dot => hits += 1
+            Circle(r) => hits += int(r) % 5
+            Rect(w, h2) => hits -= 1
+        }
+    }
+    return f"{h} {hits} {7.5 % 2.0}"
+}
+fn bad_shift(n: int) -> int { return 1 << n }
+fn nested_fail(depth: int) -> int {
+    if depth == 0 {
+        world.log("about to fail")
+        world.fail("boom")
+        return 0
+    }
+    return nested_fail(depth - 1) + 1
+}
+fn bad_host() -> int { return world.bad_return() + 1 }
+fn out_of_bounds() -> float {
+    var i = 0
+    var s = 0.0
+    while true {
+        s += points[i].x
+        i += 1
+    }
+    return s
+}
+fn div_zero(n: int) -> int { return 10 / n }
+fn recurse(n: int) -> int { return recurse(n + 1) + 1 }
+fn grow() -> int {
+    var items: [P] = []
+    var text = ""
+    for i in 0..100000 {
+        items.push(P { x: float(i), y: 0.0 })
+        text = text + "x"
+    }
+    return items.len() + text.len()
+}
+fn spin() -> int {
+    var n = 0
+    while true {
+        n += 1
+        counter += 1
+        points[0].y += 1.0
+    }
+    return n
+}
+"#;
+
+/// The line the breakpoint is set on: past the end of the program, so it
+/// never pauses but arms the debugger for every call.
+const UNREACHED_LINE: u32 = 10_000;
+
+/// What one call did, rendered for comparison.
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    result: String,
+    instructions: u64,
+    globals: String,
+    log: Vec<String>,
+    position: String,
+}
+
+fn run(
+    module: &Rc<Module<World>>,
+    func: &str,
+    args: &[Value],
+    general: bool,
+    config: impl FnOnce(&mut VmConfig),
+) -> Outcome {
+    let mut vm = Vm::new();
+    let mut world = World::new();
+    let mut inst = Instance::new(Rc::clone(module), SELF);
+    inst.init_globals(&mut vm, &mut world).unwrap();
+    if general {
+        let mut d = Debugger::new();
+        d.set_breakpoints("test.spark", [UNREACHED_LINE]).unwrap();
+        vm.set_debugger(Some(d));
+    }
+    config(vm.config_mut());
+    let result = match inst.call(&mut vm, func, args, &mut world) {
+        Ok(v) => format!("ok: {v:?}"),
+        Err(e) => format!("error: {e}"),
+    };
+    assert!(!vm.is_paused(), "{func}: a call paused");
+    let globals = inst
+        .module()
+        .globals()
+        .iter()
+        .map(|g| format!("{} = {:?}", g.name, inst.get_global(&g.name)))
+        .collect::<Vec<_>>()
+        .join("; ");
+    Outcome {
+        result,
+        instructions: vm.last_instruction_count(),
+        globals,
+        log: world.log.clone(),
+        position: format!("{:?}", world.positions.get(&SELF)),
+    }
+}
+
+/// Runs `func` both ways and returns the (identical) outcome.
+#[track_caller]
+fn same(
+    module: &Rc<Module<World>>,
+    func: &str,
+    args: &[Value],
+    config: impl Fn(&mut VmConfig),
+) -> Outcome {
+    let fast = run(module, func, args, false, &config);
+    let general = run(module, func, args, true, &config);
+    assert_eq!(fast, general, "{func}{args:?}: the two loops disagree");
+    fast
+}
+
+fn unlimited(_: &mut VmConfig) {}
+
+#[test]
+fn ordinary_code_computes_the_same_both_ways() {
+    let module = compile_ok(PROGRAM);
+    for func in ["math_mix", "heap_mix", "host_mix", "int_mix"] {
+        let out = same(&module, func, &[], unlimited);
+        assert!(out.result.starts_with("ok: "), "{func}: {}", out.result);
+        assert!(out.instructions > 100, "{func}: {}", out.instructions);
+    }
+    let out = same(&module, "heap_mix", &[], unlimited);
+    assert_eq!(
+        out.result,
+        "ok: Str(\"3.5 24.5 4.5 4.0 9.0 18.0 1 n! player\")"
+    );
+    // Arrays are shared references: `copy` is `parts`.
+    assert_eq!(out.log, ["changed/changed/30"]);
+    let out = same(&module, "host_mix", &[], unlimited);
+    assert_eq!(out.result, "ok: Float(385.0)");
+    assert_eq!(out.position, "Some(Vec3(20.0, 0.0, 0.0))");
+}
+
+#[test]
+fn faults_are_the_same_both_ways() {
+    let module = compile_ok(PROGRAM);
+    let cases: [(&str, Vec<Value>, &str); 6] = [
+        (
+            "nested_fail",
+            vec![Value::Int(3)],
+            "host function `world.fail` failed: boom",
+        ),
+        (
+            "bad_host",
+            vec![],
+            "returned a value of type `str` but is declared to return `int`",
+        ),
+        (
+            "out_of_bounds",
+            vec![],
+            "index 2 out of bounds for array of length 2",
+        ),
+        ("div_zero", vec![Value::Int(0)], "integer division by zero"),
+        ("recurse", vec![Value::Int(0)], "stack overflow"),
+        (
+            "bad_shift",
+            vec![Value::Int(64)],
+            "shift count 64 out of range",
+        ),
+    ];
+    for (func, args, needle) in cases {
+        let out = same(&module, func, &args, unlimited);
+        assert!(out.result.contains(needle), "{func}: {}", out.result);
+        assert!(out.result.contains("test.spark:"), "{func}: {}", out.result);
+    }
+    // The failing host call is three frames deep, and its log line was
+    // written before it failed.
+    let out = same(&module, "nested_fail", &[Value::Int(3)], unlimited);
+    assert_eq!(
+        out.result.matches("nested_fail").count(),
+        4,
+        "{}",
+        out.result
+    );
+    assert_eq!(out.log, ["about to fail"]);
+}
+
+#[test]
+fn every_instruction_budget_ends_the_same_way() {
+    let module = compile_ok(PROGRAM);
+    for func in ["math_mix", "heap_mix", "host_mix", "int_mix"] {
+        let total = same(&module, func, &[], unlimited).instructions;
+        for budget in 1..=total + 1 {
+            let out = same(&module, func, &[], |c| c.instruction_budget = Some(budget));
+            if budget < total {
+                assert!(
+                    out.result.contains("instruction budget exceeded"),
+                    "{func} with budget {budget}: {}",
+                    out.result
+                );
+            } else {
+                assert!(out.result.starts_with("ok: "), "{func}: {}", out.result);
+            }
+        }
+    }
+    // A loop that never ends stops at exactly its budget.
+    let out = same(&module, "spin", &[], |c| c.instruction_budget = Some(1000));
+    assert!(out.result.contains("instruction budget exceeded"));
+    assert_eq!(out.instructions, 1000);
+}
+
+#[test]
+fn every_allocation_budget_ends_the_same_way() {
+    let module = compile_ok(PROGRAM);
+    for func in ["heap_mix", "math_mix"] {
+        for bytes in (0..6000).step_by(24) {
+            same(&module, func, &[], |c| c.max_allocation_bytes = Some(bytes));
+        }
+    }
+    // Pushes and concatenations that run out of memory fault in place.
+    let out = same(&module, "grow", &[], |c| {
+        c.max_allocation_bytes = Some(200_000);
+    });
+    assert!(
+        out.result.contains("memory limit exceeded"),
+        "{}",
+        out.result
+    );
+}
+
+#[test]
+fn deep_calls_grow_the_stacks_the_same_way() {
+    // Each frame of `deep` needs registers past the end of the stack the
+    // previous calls used, so the register and frame stacks grow while the
+    // recursion descends; the limit on call depth applies in both loops.
+    let src = "fn deep(n: int) -> int {\n    if n == 0 { return 0 }\n    let a = n * 2\n    let b = a + 1\n    return deep(n - 1) + b - a\n}";
+    let module = compile_ok(src);
+    let out = same(&module, "deep", &[Value::Int(1000)], unlimited);
+    assert_eq!(out.result, "ok: Int(1000)");
+    let out = same(&module, "deep", &[Value::Int(1000)], |c| {
+        c.max_call_depth = 100;
+    });
+    assert!(
+        out.result.contains("maximum call depth of 100"),
+        "{}",
+        out.result
+    );
+    let out = same(&module, "deep", &[Value::Int(1000)], |c| {
+        c.max_registers = 300;
+    });
+    assert!(
+        out.result.contains("register stack exhausted"),
+        "{}",
+        out.result
+    );
+}
