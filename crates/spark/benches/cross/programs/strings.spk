@@ -1,0 +1,18 @@
+fn main() -> int {
+    var parts: [str] = []
+    for i in 0..200000 { parts.push("item" + str(i)) }
+    let joined = parts.join(",")
+    let back = joined.split(",")
+    var total = 0
+    for p in back {
+        total += p.len()
+        if p.ends_with("7") { total += 1 }
+    }
+    for i in 0..200000 {
+        let t = f"p{i}:{i * 2}"
+        total += t.len()
+    }
+    total += joined.replace("item", "obj").len()
+    total += joined.len()
+    return total
+}

@@ -1,0 +1,13 @@
+fn main() -> int {
+    let n = 500000
+    var m: {int: int} = {}
+    for i in 0..n { m[(i * 7919) % 1000003] = i }
+    var acc = 0
+    for i in 0..2 * n { acc += m.get((i * 7919) % 1000003, 0) }
+    for i in 0..n step 2 { m.remove((i * 7919) % 1000003) }
+    for k, v in m { acc += v }
+    var s: {str: int} = {}
+    for i in 0..100000 { s["key" + str(i)] = i }
+    for i in 0..200000 { acc += s.get("key" + str(i), 0) }
+    return acc
+}

@@ -1,0 +1,25 @@
+fn main() -> int {
+    let w = 800
+    let h = 800
+    var count = 0
+    for py in 0..h {
+        let ci = 2.0 * float(py) / float(h) - 1.0
+        for px in 0..w {
+            let cr = 2.5 * float(px) / float(w) - 2.0
+            var zr = 0.0
+            var zi = 0.0
+            var i = 0
+            var inside = true
+            while i < 100 {
+                let zr2 = zr * zr
+                let zi2 = zi * zi
+                if zr2 + zi2 > 4.0 { inside = false; break }
+                zi = 2.0 * zr * zi + ci
+                zr = zr2 - zi2 + cr
+                i += 1
+            }
+            if inside { count += 1 }
+        }
+    }
+    return count
+}

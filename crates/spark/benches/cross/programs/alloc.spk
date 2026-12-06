@@ -1,0 +1,16 @@
+struct Item {
+    id: int
+    x: float
+    y: float
+}
+fn main() -> int {
+    var total = 0.0
+    for r in 0..20 {
+        var items: [Item] = []
+        for i in 0..200000 { items.push(Item { id: i, x: float(i) * 0.5, y: float(r) }) }
+        var s = 0.0
+        for it in items { s += it.x + it.y + float(it.id % 3) }
+        total += s
+    }
+    return int(total)
+}

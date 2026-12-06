@@ -1,0 +1,5 @@
+fn main() -> int {
+    var acc = 0.0
+    for i in 0..10000000 { acc += host.noop(1.0) }
+    return int(acc)
+}

@@ -1,0 +1,85 @@
+//! Runs a standalone Spark program for the cross-language benchmarks
+//! (`benches/cross`): compiles the file, initializes its globals, calls
+//! `main() -> int` without instruction or allocation limits and prints
+//! anything it printed, then the result. Compile and run times and the
+//! number of instructions executed go to stderr.
+//!
+//! `cargo run --release -p spark-lang --example sparkrun -- prog.spk`
+//! (`SPARK_DISASM=1` also prints the bytecode). The host registers one
+//! import, `host.noop(x: float) -> float`, for the host-call benchmark.
+
+#![allow(clippy::print_stdout, clippy::print_stderr)]
+
+use spark::{HostRegistry, Instance, Type, Value, Vm, VmConfig, compile};
+use std::process::ExitCode;
+use std::rc::Rc;
+use std::time::Instant;
+
+fn main() -> ExitCode {
+    let Some(path) = std::env::args().nth(1) else {
+        println!("usage: sparkrun <program.spk>");
+        return ExitCode::FAILURE;
+    };
+    let src = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("cannot read {path}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut reg: HostRegistry<u64> = HostRegistry::new();
+    let noop = reg.function("host", "noop", &[Type::Float], Type::Float, |calls, a| {
+        *calls += 1;
+        Ok(a[0].clone())
+    });
+    if let Err(e) = noop {
+        eprintln!("cannot register host.noop: {e}");
+        return ExitCode::FAILURE;
+    }
+    let t0 = Instant::now();
+    let module = match compile(&src, &path, &reg) {
+        Ok(m) => Rc::new(m),
+        Err(d) => {
+            eprintln!("{}", spark::render_all(&d, &src, &path));
+            return ExitCode::FAILURE;
+        }
+    };
+    let compile_time = t0.elapsed();
+    if std::env::var_os("SPARK_DISASM").is_some() {
+        eprintln!("{}", module.disassemble());
+    }
+    let mut vm = Vm::with_config(VmConfig {
+        instruction_budget: None,
+        max_allocation_bytes: None,
+        ..VmConfig::default()
+    });
+    let mut calls = 0u64;
+    let mut inst = Instance::new(module, 1);
+    if let Err(e) = inst.init_globals(&mut vm, &mut calls) {
+        eprintln!("runtime error: {e}");
+        return ExitCode::FAILURE;
+    }
+    let t1 = Instant::now();
+    let result = inst.call(&mut vm, "main", &[], &mut calls);
+    let run_time = t1.elapsed();
+    for line in vm.take_output() {
+        println!("{line}");
+    }
+    match result {
+        Ok(Value::Int(v)) => println!("{v}"),
+        Ok(v) => println!("{v:?}"),
+        Err(e) => {
+            eprintln!("runtime error: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    let instructions = vm.last_instruction_count();
+    #[allow(clippy::cast_precision_loss)]
+    let per = run_time.as_secs_f64() * 1e9 / instructions.max(1) as f64;
+    eprintln!(
+        "compile_ms={:.3} run_ms={:.3} instructions={instructions} ns_per_instruction={per:.2}",
+        compile_time.as_secs_f64() * 1e3,
+        run_time.as_secs_f64() * 1e3,
+    );
+    ExitCode::SUCCESS
+}

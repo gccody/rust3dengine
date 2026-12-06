@@ -1,0 +1,17 @@
+fn main() -> int {
+    let n = 5000000
+    var flags: [bool] = []
+    for i in 0..n + 1 { flags.push(true) }
+    flags[0] = false
+    flags[1] = false
+    var i = 2
+    while i * i <= n {
+        if flags[i] {
+            for j in i * i..n + 1 step i { flags[j] = false }
+        }
+        i += 1
+    }
+    var count = 0
+    for k in 0..n + 1 { if flags[k] { count += 1 } }
+    return count
+}

@@ -43,6 +43,7 @@ cargo test --workspace                     # unit + integration tests (GPU tests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 cargo bench -p spark-lang                  # VM benchmarks (criterion)
+python3 crates/spark/benches/cross/run.py  # Spark vs Lua/LuaJIT/Python/Node/C (CPU + RSS)
 
 cargo run -p ember-editor -- --project projects/sandbox             # GUI editor
 cargo run -p ember-editor -- --project projects/sandbox --headless  # RPC only

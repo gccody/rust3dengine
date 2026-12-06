@@ -1,0 +1,27 @@
+struct P {
+    pos: vec3
+    vel: vec3
+}
+fn main() -> int {
+    var ps: [P] = []
+    for i in 0..10000 {
+        let f = float(i)
+        ps.push(P { pos: vec3(f % 100.0, 10.0 + f % 7.0, f % 13.0), vel: vec3(1.0, 0.0, -1.0) })
+    }
+    let dt = 0.016
+    let g = vec3(0, -9.8, 0) * dt
+    let n = ps.len()
+    for frame in 0..500 {
+        for i in 0..n {
+            ps[i].vel += g
+            ps[i].pos += ps[i].vel * dt
+            if ps[i].pos.y < 0.0 {
+                ps[i].pos.y = -ps[i].pos.y
+                ps[i].vel.y = -ps[i].vel.y * 0.8
+            }
+        }
+    }
+    var sum = vec3(0, 0, 0)
+    for p in ps { sum += p.pos }
+    return int(sum.x + sum.y + sum.z)
+}
