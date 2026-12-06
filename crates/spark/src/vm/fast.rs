@@ -25,8 +25,8 @@
 //!   a fault detected before anything changed (an operand of an unexpected
 //!   type, an index out of bounds, a missing key, a borrowed array), a
 //!   shared struct to copy on write, a call that needs the frame or
-//!   register stack to grow or exceeds a limit, a `mut fn` return, the
-//!   top-level return, or an exhausted budget. `interpret` re-executes that
+//!   register stack to grow or exceeds a limit, the top-level return, or an
+//!   exhausted budget. `interpret` re-executes that
 //!   instruction with full semantics, including the fault and its message.
 //!   Which instructions are handled here is measured, not exhaustive: each
 //!   handler changes the code layout and register allocation of the whole
@@ -198,6 +198,22 @@ macro_rules! with_index_field_mut {
             $else
         }
     }};
+}
+
+/// Releases the heap values a returning frame of `f` holds, as
+/// `finish_frame` does (a `mut fn` keeps `this` in register 0 for the
+/// caller to write back). Plain data needs no clearing: no register is read
+/// before it is written. Out of line, so that the loop in it does not take
+/// machine registers from the fast loop.
+#[inline(never)]
+fn release_frame(f: &Function, regs: &mut [Value]) {
+    let start = usize::from(f.keep_receiver);
+    let end = (f.num_regs as usize).clamp(start, regs.len());
+    for r in &mut regs[start..end] {
+        if r.owns_heap() {
+            *r = Value::Unit;
+        }
+    }
 }
 
 /// The VM state the fast loop works on besides its position.
@@ -902,9 +918,6 @@ pub(super) fn run<C>(m: &mut Machine<'_, '_, C>) {
                     continue 'frame;
                 }
                 Instr::Return { .. } | Instr::ReturnUnit => {
-                    if m.at.f.clear_on_return {
-                        break;
-                    }
                     // The top-level return ends the call: the full interpreter
                     // does that.
                     let Some(&caller) = m.frames.last() else {
@@ -917,6 +930,9 @@ pub(super) fn run<C>(m: &mut Machine<'_, '_, C>) {
                         Instr::Return { src } => std::mem::take(&mut reg!(src)),
                         _ => Value::Unit,
                     };
+                    if m.at.f.clear_on_return {
+                        release_frame(m.at.f, &mut regs[..]);
+                    }
                     let cbase = caller.base as usize;
                     // The caller's window is still part of the stack (it only
                     // grows), so the slot exists.

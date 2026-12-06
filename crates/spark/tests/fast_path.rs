@@ -386,3 +386,40 @@ fn deep_calls_grow_the_stacks_the_same_way() {
         out.result
     );
 }
+
+#[test]
+fn returns_from_frames_holding_heap_values_release_them() {
+    // `keep` and `twice` hold references to the argument; their returns
+    // run in the fast loop and must drop them, as the general loop does.
+    let src = "struct Box { items: [int] }
+fn keep(a: [int]) -> int { let b = a
+ let s = Box { items: b }
+ return s.items.len() }
+fn twice(a: [int]) -> int { return keep(a) + keep(a) }
+fn outer(a: [int]) -> int {
+    var n = 0
+    for i in 0..50 { n += twice(a) }
+    return n
+}";
+    let module = compile_ok(src);
+    for general in [false, true] {
+        let arr = Value::array(vec![Value::Int(1), Value::Int(2)]);
+        let Value::Array(rc) = &arr else {
+            unreachable!()
+        };
+        let rc = Rc::clone(rc);
+        let mut vm = Vm::new();
+        let mut world = World::new();
+        let mut inst = Instance::new(Rc::clone(&module), SELF);
+        inst.init_globals(&mut vm, &mut world).unwrap();
+        if general {
+            let mut d = Debugger::new();
+            d.set_breakpoints("test.spark", [UNREACHED_LINE]).unwrap();
+            vm.set_debugger(Some(d));
+        }
+        let out = inst.call(&mut vm, "outer", &[arr], &mut world).unwrap();
+        assert_eq!(out, Value::Int(200));
+        // The VM (and its register stack) is still alive.
+        assert_eq!(Rc::strong_count(&rc), 1, "general loop: {general}");
+    }
+}
