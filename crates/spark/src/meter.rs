@@ -195,6 +195,19 @@ mod tests {
                 .unwrap_err()
                 .contains("at most 2 messages")
         );
+        // Array elements are charged at their real size, but their work at
+        // one 24-byte slot each.
+        let mut m = Meter::new(
+            &VmConfig {
+                instruction_budget: Some(1000),
+                max_allocation_bytes: Some(1000),
+                ..VmConfig::default()
+            },
+            1,
+        );
+        m.alloc_elems(100, 1).unwrap();
+        assert_eq!((m.heap, m.used()), (900, 2400 / 64));
+        assert!(m.alloc_elems(200, 8).unwrap_err().contains("memory limit"));
         let mut m = Meter::new(
             &VmConfig {
                 instruction_budget: Some(2),

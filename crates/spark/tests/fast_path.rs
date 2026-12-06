@@ -103,6 +103,36 @@ fn int_mix() -> str {
     }
     return f"{h} {hits} {7.5 % 2.0}"
 }
+var flags: [bool] = []
+var fl: [float] = [0.5, 1.5]
+// Every unboxed array storage kind, through indexing, loops and builtins.
+fn typed_mix() -> str {
+    for i in 0..20 { flags.push(i % 3 == 0) }
+    flags[1] = true
+    var cnt = 0
+    for f in flags { if f { cnt += 1 } }
+    var vs: [vec3] = [vec3(1.0, 2.0, 3.0)]
+    vs.push(vec3(0.0, 1.0, 0.0))
+    vs[0] = vs[0] + vs[1]
+    vs[1].y = 5.0
+    var qs = [quat.from_euler(0.1, 0.0, 0.0)]
+    qs.insert(0, quat.from_euler(0.0, 0.2, 0.0))
+    var es = [self, world.spawn("t")]
+    let e = es.pop()
+    var ints = [3, 1, 2]
+    ints[2] += 10
+    let r = ints.remove(0)
+    var v2s: [vec2] = []
+    v2s.push(vec2(1.0, 2.0))
+    v2s[0].x = 4.0
+    fl[1] = fl[0] + fl[1]
+    let g = fl[1]
+    var sum = 0.0
+    for x in fl { sum += x }
+    let copied = ints.copy()
+    copied.push(7)
+    return f"{cnt} {flags[1]} {vs} {qs.len()} {es} {e != self} {ints} {r} {v2s} {g} {fl.contains(2.0)} {sum} {copied} {ints.len()}"
+}
 var grid: [[int]] = [[1, 2], [3]]
 var ring: [int] = [2, 0, -1]
 fn builtin_mix() -> str {
@@ -256,7 +286,14 @@ fn unlimited(_: &mut VmConfig) {}
 #[test]
 fn ordinary_code_computes_the_same_both_ways() {
     let module = compile_ok(PROGRAM);
-    for func in ["math_mix", "heap_mix", "host_mix", "int_mix", "builtin_mix"] {
+    for func in [
+        "math_mix",
+        "heap_mix",
+        "host_mix",
+        "int_mix",
+        "builtin_mix",
+        "typed_mix",
+    ] {
         let out = same(&module, func, &[], unlimited);
         assert!(out.result.starts_with("ok: "), "{func}: {}", out.result);
         assert!(out.instructions > 100, "{func}: {}", out.instructions);
@@ -271,6 +308,11 @@ fn ordinary_code_computes_the_same_both_ways() {
     let out = same(&module, "host_mix", &[], unlimited);
     assert_eq!(out.result, "ok: Float(385.0)");
     assert_eq!(out.position, "Some(Vec3(20.0, 0.0, 0.0))");
+    let out = same(&module, "typed_mix", &[], unlimited);
+    assert_eq!(
+        out.result,
+        "ok: Str(\"8 true [vec3(1.0, 3.0, 3.0), vec3(0.0, 5.0, 0.0)] 2 [entity(1)] true [1, 12] 3 [vec2(4.0, 2.0)] 2.0 true 2.5 [1, 12, 7] 2\")"
+    );
 }
 
 #[test]
@@ -320,7 +362,14 @@ fn faults_are_the_same_both_ways() {
 #[test]
 fn every_instruction_budget_ends_the_same_way() {
     let module = compile_ok(PROGRAM);
-    for func in ["math_mix", "heap_mix", "host_mix", "int_mix", "builtin_mix"] {
+    for func in [
+        "math_mix",
+        "heap_mix",
+        "host_mix",
+        "int_mix",
+        "builtin_mix",
+        "typed_mix",
+    ] {
         let total = same(&module, func, &[], unlimited).instructions;
         for budget in 1..=total + 1 {
             let out = same(&module, func, &[], |c| c.instruction_budget = Some(budget));
@@ -344,8 +393,8 @@ fn every_instruction_budget_ends_the_same_way() {
 #[test]
 fn every_allocation_budget_ends_the_same_way() {
     let module = compile_ok(PROGRAM);
-    for func in ["heap_mix", "math_mix"] {
-        for bytes in (0..6000).step_by(24) {
+    for func in ["heap_mix", "math_mix", "typed_mix"] {
+        for bytes in (0..6000).step_by(8) {
             same(&module, func, &[], |c| c.max_allocation_bytes = Some(bytes));
         }
     }

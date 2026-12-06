@@ -1169,6 +1169,111 @@ mod tests {
         assert!(copy.deep_size(10) > 10, "the walk stops past the limit");
     }
 
+    fn point_type(n: usize) -> Rc<StructType> {
+        let fields = (0..n)
+            .map(|i| crate::types::FieldDef {
+                name: Rc::from(format!("f{i}").as_str()),
+                ty: Type::Int,
+                default: Value::Int(0),
+            })
+            .collect();
+        Rc::new(StructType::new("P".into(), "t.spk".into(), fields))
+    }
+
+    #[test]
+    fn structs_are_one_allocation_of_their_exact_size() {
+        for n in [0, 1, 3, 9, 200, 254, 255] {
+            let ty = point_type(n);
+            let vals: Vec<Value> = (0..n as i64).map(Value::Int).collect();
+            let s = StructValue::new(&ty, &vals);
+            assert_eq!(s.fields(), &vals[..]);
+            // The allocation holds the type pointer and the fields inline.
+            assert_eq!(size_of_val(&*s), 8 + 24 * n);
+        }
+        // More fields than any struct can have are cut off.
+        let too_many: Vec<Value> = (0..300).map(Value::Int).collect();
+        assert_eq!(
+            StructValue::new(&point_type(0), &too_many).fields().len(),
+            255
+        );
+    }
+
+    #[test]
+    fn make_mut_copies_shared_structs_only() {
+        let ty = point_type(2);
+        let mut a = StructValue::new(&ty, &[Value::Int(1), Value::Int(2)]);
+        let first = Rc::as_ptr(&a).cast::<u8>();
+        StructValue::make_mut(&mut a)[0] = Value::Int(5);
+        assert_eq!(Rc::as_ptr(&a).cast::<u8>(), first, "unique: in place");
+        let b = Rc::clone(&a);
+        StructValue::make_mut(&mut a)[1] = Value::Int(7);
+        assert_ne!(Rc::as_ptr(&a).cast::<u8>(), first, "shared: copied");
+        assert_eq!(b.fields(), &[Value::Int(5), Value::Int(2)]);
+        assert_eq!(a.fields(), &[Value::Int(5), Value::Int(7)]);
+        assert_eq!(a.field("f1"), Some(&Value::Int(7)));
+        assert_eq!(format!("{a:?}"), "P { f0: 5, f1: 7 }");
+        assert_ne!(Value::Struct(a), Value::Struct(b));
+    }
+
+    #[test]
+    fn enums_are_one_allocation() {
+        let ty = Rc::new(EnumType::new(
+            "E".into(),
+            "t.spk".into(),
+            vec![
+                crate::types::VariantDef {
+                    name: Rc::from("A"),
+                    fields: vec![],
+                },
+                crate::types::VariantDef {
+                    name: Rc::from("B"),
+                    fields: vec![Type::Int, Type::Str],
+                },
+            ],
+        ));
+        let b = EnumValue::new(&ty, 1, &[Value::Int(3), Value::str("x")]);
+        assert_eq!(size_of_val(&*b), 16 + 2 * 24);
+        assert_eq!((b.tag(), b.variant()), (1, "B"));
+        assert_eq!(format!("{b:?}"), "E.B(3, \"x\")");
+        let a = EnumValue::new(&ty, 0, &[]);
+        assert_eq!(size_of_val(&*a), 16);
+        assert_eq!(Value::Enum(a.clone()).to_string(), "E.A");
+        assert_eq!(Value::Enum(a.clone()), ty.make(0, &[]));
+        assert_ne!(Value::Enum(a), Value::Enum(b));
+    }
+
+    #[test]
+    fn deep_cost_counts_real_bytes_and_slot_work() {
+        let bools = Value::array(vec![Value::Bool(true); 100]);
+        let cost = bools.deep_cost(usize::MAX);
+        assert_eq!(
+            cost,
+            DeepCost {
+                heap: 100,
+                work: 2400
+            }
+        );
+        let strs = Value::array(vec![Value::str("abcd"); 10]);
+        assert_eq!(
+            strs.deep_cost(usize::MAX),
+            DeepCost {
+                heap: 280,
+                work: 280
+            }
+        );
+        let nested = Value::array(vec![Value::array(vec![Value::Vec3(Vec3::ONE); 2])]);
+        assert_eq!(
+            nested.deep_cost(usize::MAX),
+            DeepCost {
+                heap: 24 + 24,
+                work: 24 + 48
+            }
+        );
+        // The walk stops once the bytes exceed the limit.
+        let many = Value::array(vec![Value::str("x"); 1000]);
+        assert!(many.deep_cost(100).heap > 100);
+    }
+
     #[test]
     fn deep_clone_copies_nested_arrays() {
         let inner = Value::array(vec![Value::Int(1)]);
