@@ -78,6 +78,33 @@ Spark before and after the interpreter work, from commit `7c70b69` to
 | strings | 0.110 s | 0.091 s | 1.2× |
 | hostcall | 0.204 s | 0.144 s | 1.4× |
 
+### With the JIT
+
+Spark on 2026-12-06, same machine, at the merge of the container-access
+work (`docs/spark/jit.md`). The three columns are the default (`Auto`:
+only functions the cost model expects to win are compiled), the
+interpreter alone (`SPARK_JIT=0`) and every function compiled at its first
+call (`SPARK_JIT=force`). CPU seconds; LuaJIT with its JIT on for
+comparison.
+
+| Program | Default | `SPARK_JIT=0` | `SPARK_JIT=force` | LuaJIT |
+|---|---|---|---|---|
+| fib | 0.028 s | 0.134 s | 0.028 s | 0.014 s |
+| mandel | 0.105 s | 0.459 s | 0.104 s | 0.063 s |
+| nbody | 0.333 s | 0.912 s | 0.334 s | 0.075 s |
+| sieve | 0.133 s / 15 MB | 0.189 s / 11 MB | 0.133 s / 15 MB | 0.067 s / 67 MB |
+| particles | 0.102 s | 0.219 s | 0.102 s | 0.033 s |
+| alloc | 0.484 s | 0.479 s | 0.506 s | 0.409 s |
+| map | 0.105 s | 0.103 s | 0.125 s | 0.056 s |
+| strings | 0.072 s | 0.071 s | 0.103 s | 0.102 s |
+| hostcall | 0.141 s | 0.148 s | 0.139 s | 0.123 s |
+
+`alloc`, `map` and `strings` stay interpreted in the default mode: their
+loops are dominated by allocation, map access and string building, which
+machine code can only hand to helpers, and forcing them through the JIT
+is slower. The JIT adds about 3.5 MB of resident memory (Cranelift and
+code memory) once anything is compiled.
+
 ## How to read the results
 
 * Spark is in the same class as the Lua 5.4 interpreter.
@@ -89,7 +116,8 @@ Spark before and after the interpreter work, from commit `7c70b69` to
   interpreters. Spark has a Cranelift JIT tier (`docs/spark/jit.md`, on by
   default on x86_64 and aarch64). Run with `SPARK_JIT=0` to measure the
   interpreter alone, or `SPARK_JIT=force` to compile everything at the
-  first call. The table above was measured before the JIT existed.
+  first call. The first table was measured before the JIT existed; see
+  "With the JIT" for the current numbers.
 * The memory baseline is about 5 MB. It is the binary plus the 1.5 MB of
   register-window slack that removes bounds checks (`vm::WINDOW`).
 * A value takes 24 bytes. An array of bools or ints therefore costs 24 bytes
