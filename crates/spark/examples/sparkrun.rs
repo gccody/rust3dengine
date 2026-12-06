@@ -5,7 +5,10 @@
 //! number of instructions executed go to stderr.
 //!
 //! `cargo run --release -p spark-lang --example sparkrun -- prog.spk`
-//! (`SPARK_DISASM=1` also prints the bytecode). The host registers one
+//! (`SPARK_DISASM=1` also prints the bytecode; `SPARK_JIT=0` interprets
+//! only, `SPARK_JIT=force` compiles every function on its first call, and
+//! `SPARK_JIT_DUMP=1` prints the Cranelift IR and machine-code size of
+//! every compiled function). The host registers one
 //! import, `host.noop(x: float) -> float`, for the host-call benchmark.
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
@@ -54,7 +57,7 @@ fn main() -> ExitCode {
         ..VmConfig::default()
     });
     let mut calls = 0u64;
-    let mut inst = Instance::new(module, 1);
+    let mut inst = Instance::new(Rc::clone(&module), 1);
     if let Err(e) = inst.init_globals(&mut vm, &mut calls) {
         eprintln!("runtime error: {e}");
         return ExitCode::FAILURE;
@@ -77,9 +80,10 @@ fn main() -> ExitCode {
     #[allow(clippy::cast_precision_loss)]
     let per = run_time.as_secs_f64() * 1e9 / instructions.max(1) as f64;
     eprintln!(
-        "compile_ms={:.3} run_ms={:.3} instructions={instructions} ns_per_instruction={per:.2}",
+        "compile_ms={:.3} run_ms={:.3} instructions={instructions} ns_per_instruction={per:.2} jit_functions={}",
         compile_time.as_secs_f64() * 1e3,
         run_time.as_secs_f64() * 1e3,
+        module.jit_compiled_functions(),
     );
     ExitCode::SUCCESS
 }

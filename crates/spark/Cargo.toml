@@ -14,8 +14,29 @@ workspace = true
 [lib]
 name = "spark"
 
+[features]
+default = ["jit"]
+# Native-code JIT tier (Cranelift). Only takes effect on x86_64 and aarch64;
+# elsewhere, or with the feature off, Spark runs in the interpreter alone.
+jit = [
+    "dep:cranelift-codegen",
+    "dep:cranelift-frontend",
+    "dep:cranelift-jit",
+    "dep:cranelift-module",
+    "dep:cranelift-native",
+    "dep:log",
+]
+
 [dependencies]
 glam.workspace = true
+
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+cranelift-codegen = { workspace = true, optional = true }
+cranelift-frontend = { workspace = true, optional = true }
+cranelift-jit = { workspace = true, optional = true }
+cranelift-module = { workspace = true, optional = true }
+cranelift-native = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion.workspace = true

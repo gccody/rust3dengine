@@ -85,8 +85,11 @@ Spark before and after the interpreter work, from commit `7c70b69` to
     calls.
   * It is within 5–25% on calls, maps and numeric loops.
   * It is 2–3× faster than CPython and Node with the JIT off.
-* JIT compilers (LuaJIT, V8) are 5–15× faster on numeric code. Spark has no
-  JIT, and none is planned while it must stay `unsafe`-free and portable.
+* JIT compilers (LuaJIT, V8) are 5–15× faster on numeric code than the
+  interpreters. Spark has a Cranelift JIT tier (`docs/spark/jit.md`, on by
+  default on x86_64 and aarch64). Run with `SPARK_JIT=0` to measure the
+  interpreter alone, or `SPARK_JIT=force` to compile everything at the
+  first call. The table above was measured before the JIT existed.
 * The memory baseline is about 5 MB. It is the binary plus the 1.5 MB of
   register-window slack that removes bounds checks (`vm::WINDOW`).
 * A value takes 24 bytes. An array of bools or ints therefore costs 24 bytes

@@ -164,7 +164,9 @@ pub(crate) fn generate<C>(
             source_paths.push(Rc::clone(&f.path));
         }
     }
+    let jit = crate::jit::JitState::new(functions.len());
     Ok(Module {
+        jit,
         source_paths: source_paths.into_boxed_slice(),
         path: root_path,
         functions,

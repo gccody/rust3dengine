@@ -1055,6 +1055,18 @@ pub struct Module<C> {
     /// its imports): a debuggable call needs line checks only when one of
     /// them has breakpoints.
     pub(crate) source_paths: Box<[Rc<str>]>,
+    /// Hotness counters and machine code of the native-code tier (released
+    /// with the module).
+    pub(crate) jit: crate::jit::JitState<C>,
+}
+
+impl<C> Module<C> {
+    /// Number of the module's functions that the native-code tier has
+    /// compiled so far (always 0 without it). For tests and statistics.
+    #[must_use]
+    pub fn jit_compiled_functions(&self) -> usize {
+        crate::jit::compiled_functions(self)
+    }
 }
 
 impl<C> fmt::Debug for Module<C> {

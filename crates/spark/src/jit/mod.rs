@@ -1,0 +1,578 @@
+//! The native-code tier: a method JIT that translates hot bytecode
+//! functions to machine code with Cranelift.
+//!
+//! # Why
+//!
+//! The interpreter (`vm::interpret` and its fast loop) pays for every
+//! instruction with a dispatch, a tag check per operand and a store of the
+//! result to the register file in memory. On numeric code that is 5–15× the
+//! cost of the arithmetic itself. Spark's bytecode is already specialized
+//! by static type (`AddFloat`, `JumpUnlessLtIntImm`, ...), so a compiler can
+//! keep plain values (numbers, bools, vectors, entity handles) in machine
+//! registers, drop the dispatch and the tag checks, and call functions
+//! natively. That is what this module does, without giving up any of the
+//! interpreter's guarantees.
+//!
+//! # Contract (see `docs/spark/jit.md` for the full design)
+//!
+//! * **The interpreter stays the reference.** Machine code only runs
+//!   instructions whose semantics it reproduces bit for bit; everything
+//!   else is executed by safe Rust helpers that mirror the interpreter
+//!   ([`step`]), and anything rare or failing *deoptimizes*: the machine code
+//!   writes its live register values back to the VM's register file, every
+//!   native frame on the stack turns itself into an interpreter frame, and
+//!   the interpreter re-executes the instruction with full semantics (fault
+//!   messages, stack traces and budget accounting stay in one place).
+//! * **Exact metering.** The instruction budget is charged per straight-line
+//!   segment and the unexecuted rest is given back on a side exit, so
+//!   `Vm::last_instruction_count` and the instruction at which the budget
+//!   runs out are identical to the interpreter's.
+//! * **Memory safety does not depend on the type checker.** Every value the
+//!   machine code loads from memory it did not just write itself (function
+//!   parameters at an interpreter entry, globals, helper and call results)
+//!   is guarded by a tag check that deoptimizes on mismatch. Heap values
+//!   (strings, arrays, maps, structs, enums) are never dereferenced by
+//!   machine code: they stay in the register file and are only touched by
+//!   safe Rust helpers.
+//! * **`unsafe` lives here only** (`#![allow(unsafe_code)]` below): calling
+//!   generated code, and the helpers turning the raw pointers it passes back
+//!   into references. Every block states its invariants.
+//!
+//! Tiering: functions start cold in the interpreter, which counts calls and
+//! loop back-edges ([`JitState::call_heat`], the fast loop's tick counter).
+//! A hot function is compiled once ([`translate`]); the interpreter then
+//! enters it at its first instruction or, for a long-running loop, at a loop
+//! header (on-stack replacement). Functions that cannot be compiled, or
+//! keep deoptimizing, stay in the interpreter for good.
+
+#![allow(unsafe_code)]
+
+mod analysis;
+mod ctx;
+mod helpers;
+mod step;
+mod translate;
+
+use crate::bytecode::Module;
+use crate::meter::Meter;
+use crate::rng::Rng;
+use crate::value::Value;
+use crate::vm::{Frame, JitMode, Message, OutputBuffer};
+use std::cell::{Cell, RefCell};
+use std::marker::PhantomData;
+
+pub(crate) use ctx::JitCtx;
+
+/// The JIT tier is compiled into this build.
+pub(crate) const ENABLED: bool = true;
+
+/// Heat a function starts with in [`JitMode::Auto`]: calls cost one unit,
+/// loop back-edges one unit each (counted in batches of [`TICKS_AUTO`]).
+const HOT: i32 = 400;
+
+/// Loop back-edges between two hotness polls of the fast loop in
+/// [`JitMode::Auto`].
+pub(crate) const TICKS_AUTO: i32 = 64;
+
+/// Heat cost of one call in [`JitMode::Eager`]: compile on the first call.
+const EAGER_STEP: i32 = 1 << 30;
+
+/// Side exits (other than faults) after which a function is abandoned to
+/// the interpreter for good.
+const DEOPT_LIMIT: u32 = 64;
+
+/// Bytes of native stack the machine code may use below the entry
+/// trampoline before a call deoptimizes (native recursion is bounded by
+/// this, independently of `VmConfig::max_call_depth`).
+const NATIVE_STACK: usize = 256 << 10;
+
+/// Heat units to subtract per call into `func` in `mode` (0: no counting).
+#[inline]
+#[must_use]
+pub(crate) fn call_step(mode: JitMode) -> i32 {
+    match mode {
+        JitMode::Off => 0,
+        JitMode::Auto => 1,
+        JitMode::Eager => EAGER_STEP,
+    }
+}
+
+/// Back-edges between hotness polls in `mode` (`i32::MAX`: never).
+#[inline]
+#[must_use]
+pub(crate) fn tick_interval(mode: JitMode) -> i32 {
+    match mode {
+        JitMode::Off => i32::MAX,
+        JitMode::Auto => TICKS_AUTO,
+        JitMode::Eager => 1,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Status {
+    /// Not compiled (yet).
+    Cold,
+    /// Machine code exists and may be entered.
+    Compiled,
+    /// Cannot be compiled, or abandoned: interpreter only.
+    Failed,
+}
+
+/// Per-function tiering state.
+struct FnState {
+    /// Counts down to compilation; stays at or below 0 once compiled so the
+    /// interpreter keeps polling (and entering) the function.
+    heat: Cell<i32>,
+    status: Cell<Status>,
+    /// Address of the host-entry wrapper (see [`translate`]).
+    host_entry: Cell<usize>,
+    /// Bytecode pcs of the entry points, by entry id - 1 (pc 0 first, then
+    /// loop headers).
+    entries: RefCell<Box<[u32]>>,
+    /// Side exits so far (see [`DEOPT_LIMIT`]).
+    deopts: Cell<u32>,
+    /// Whether compiling pays off ([`JitState::profitable`]), once known.
+    profit: Cell<Profit>,
+}
+
+/// Memo of [`JitState::profitable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Profit {
+    Unknown,
+    /// Being decided (a call cycle): assumed profitable.
+    Visiting,
+    Yes,
+    No,
+}
+
+/// Call-graph depth up to which [`JitState::profitable`] looks into callees;
+/// deeper ones are assumed profitable (bounds the recursion).
+const PROFIT_DEPTH: u32 = 24;
+
+/// The JIT state of one [`Module`]: hotness counters, compiled code and the
+/// code memory (released when the module is dropped).
+pub(crate) struct JitState<C> {
+    funcs: Box<[FnState]>,
+    /// Internal entry address of each function's machine code (0: none).
+    /// Machine code calls through this table, so its address must stay
+    /// fixed for the module's lifetime (it is a boxed slice).
+    table: Box<[Cell<usize>]>,
+    backend: RefCell<Option<translate::Backend>>,
+    /// The backend could not be created (unsupported CPU): never compile.
+    broken: Cell<bool>,
+    /// The last VM to enter ran in [`JitMode::Eager`]: compile everything,
+    /// profitable or not (so tests push every function through the JIT).
+    eager: Cell<bool>,
+    /// Native runs started, and how many of them ended in a side exit
+    /// (`SPARK_JIT_DUMP` prints them when the module is dropped).
+    entries: Cell<u64>,
+    exits: Cell<u64>,
+    _host: PhantomData<fn(&mut C)>,
+}
+
+impl<C> JitState<C> {
+    /// Fresh state for a module with `functions` functions.
+    pub(crate) fn new(functions: usize) -> Self {
+        Self {
+            funcs: (0..functions)
+                .map(|_| FnState {
+                    heat: Cell::new(HOT),
+                    status: Cell::new(Status::Cold),
+                    host_entry: Cell::new(0),
+                    entries: RefCell::new(Box::new([])),
+                    deopts: Cell::new(0),
+                    profit: Cell::new(Profit::Unknown),
+                })
+                .collect(),
+            table: (0..functions).map(|_| Cell::new(0)).collect(),
+            backend: RefCell::new(None),
+            broken: Cell::new(false),
+            eager: Cell::new(false),
+            entries: Cell::new(0),
+            exits: Cell::new(0),
+            _host: PhantomData,
+        }
+    }
+
+    /// Counts a call of `func` made by the interpreter; `true` when the
+    /// interpreter should poll the JIT ([`enter`]) for it: the function is
+    /// hot or compiled.
+    #[inline(always)]
+    pub(crate) fn call_heat(&self, func: usize, step: i32) -> bool {
+        match self.funcs.get(func) {
+            Some(fs) => {
+                let h = fs.heat.get().wrapping_sub(step);
+                fs.heat.set(h);
+                h <= 0
+            }
+            None => false,
+        }
+    }
+
+    /// Number of functions with machine code (for tests and statistics).
+    pub(crate) fn compiled_count(&self) -> usize {
+        self.funcs
+            .iter()
+            .filter(|f| f.status.get() == Status::Compiled)
+            .count()
+    }
+
+    /// Stops entering `func` (too many side exits): its callers' native
+    /// calls deoptimize from now on and the interpreter runs it.
+    fn abandon(&self, func: usize) {
+        if let Some(fs) = self.funcs.get(func) {
+            log::debug!("spark jit: abandoning function #{func} after repeated side exits");
+            fs.status.set(Status::Failed);
+            fs.heat.set(i32::MAX);
+        }
+        if let Some(slot) = self.table.get(func) {
+            slot.set(0);
+        }
+    }
+}
+
+impl<C> JitState<C> {
+    /// Whether machine code for `func` is expected to beat the interpreter:
+    /// its loops are mostly inline machine code rather than helper calls
+    /// ([`analysis::Profile::favours_native`]), and every function it calls
+    /// is profitable too (otherwise its native calls would side-exit to an
+    /// interpreted callee every time). Always `true` in [`JitMode::Eager`].
+    fn profitable(&self, module: &Module<C>, func: usize, depth: u32) -> bool {
+        if self.eager.get() {
+            return true;
+        }
+        let Some(fs) = self.funcs.get(func) else {
+            return false;
+        };
+        match fs.profit.get() {
+            Profit::Yes | Profit::Visiting => return true,
+            Profit::No => return false,
+            Profit::Unknown if depth > PROFIT_DEPTH => return true,
+            Profit::Unknown => {}
+        }
+        fs.profit.set(Profit::Visiting);
+        let (yes, profile) = match analysis::analyze(module, func) {
+            Ok(a) => {
+                let p = a.profile;
+                let yes = p.favours_native()
+                    && p.calls
+                        .iter()
+                        .all(|&c| self.profitable(module, usize::from(c), depth + 1));
+                (yes, p)
+            }
+            Err(_) => (false, analysis::Profile::default()),
+        };
+        if translate::dump_enabled() {
+            let name = module.functions.get(func).map_or("?", |f| &*f.name);
+            eprintln!(
+                "spark jit: `{name}` profitable: {yes} ({} native, {} helper instructions in loops)",
+                profile.native, profile.helper
+            );
+        }
+        fs.profit.set(if yes { Profit::Yes } else { Profit::No });
+        yes
+    }
+
+    /// Compiles `func` unless that was tried before; `true` if machine code
+    /// exists afterwards.
+    fn ensure_compiled(&self, module: &Module<C>, func: usize) -> bool {
+        let Some(fs) = self.funcs.get(func) else {
+            return false;
+        };
+        match fs.status.get() {
+            Status::Compiled => return true,
+            Status::Failed => return false,
+            Status::Cold => {}
+        }
+        if self.broken.get() || !self.profitable(module, func, 0) {
+            fs.status.set(Status::Failed);
+            fs.heat.set(i32::MAX);
+            return false;
+        }
+        let Ok(mut backend) = self.backend.try_borrow_mut() else {
+            return false;
+        };
+        if backend.is_none() {
+            match translate::Backend::new() {
+                Ok(b) => *backend = Some(b),
+                Err(e) => {
+                    log::debug!("spark jit: disabled ({e})");
+                    self.broken.set(true);
+                    fs.status.set(Status::Failed);
+                    return false;
+                }
+            }
+        }
+        let Some(be) = backend.as_mut() else {
+            return false;
+        };
+        let helpers = helpers::Helpers::new::<C>();
+        let table = self.table.as_ptr().cast::<usize>();
+        match translate::compile(be, module, func, table, &helpers) {
+            Ok(code) => {
+                if let Some(slot) = self.table.get(func) {
+                    slot.set(code.internal);
+                }
+                fs.host_entry.set(code.host_entry);
+                *fs.entries.borrow_mut() = code.entries.into_boxed_slice();
+                fs.status.set(Status::Compiled);
+                fs.heat.set(0);
+                true
+            }
+            Err(e) => {
+                let name = module.functions.get(func).map_or("?", |f| &*f.name);
+                log::debug!("spark jit: not compiling `{name}` (#{func}): {e}");
+                fs.status.set(Status::Failed);
+                fs.heat.set(i32::MAX);
+                false
+            }
+        }
+    }
+
+    /// Internal entry address of `func`, compiling it first if needed (a
+    /// native call to a function that is not compiled yet); 0 if it has
+    /// no machine code.
+    fn resolve(&self, module: &Module<C>, func: usize) -> usize {
+        if self.ensure_compiled(module, func) {
+            self.table.get(func).map_or(0, Cell::get)
+        } else {
+            0
+        }
+    }
+}
+
+impl<C> Drop for JitState<C> {
+    fn drop(&mut self) {
+        if let Some(be) = self.backend.get_mut().take() {
+            if translate::dump_enabled() {
+                eprintln!(
+                    "spark jit: {} functions compiled ({} bytes), {} native runs, {} side exits",
+                    self.compiled_count(),
+                    be.code_bytes,
+                    self.entries.get(),
+                    self.exits.get()
+                );
+            }
+            // SAFETY: the module owning this state is being dropped, so no
+            // interpreter call can be running its code: the interpreter
+            // borrows the module for the whole call, and machine code only
+            // runs inside such a call. No function pointer into this code
+            // memory survives the module (the table and entries are part of
+            // this state).
+            unsafe { be.free() };
+        }
+    }
+}
+
+/// Everything [`enter`] needs from the interpreter: the VM state machine
+/// code and its helpers work on. The references are turned into raw
+/// pointers for the duration of the native call and not used meanwhile.
+pub(crate) struct Entry<'a, 'm, C> {
+    pub module: &'m Module<C>,
+    pub regs: &'a mut Vec<Value>,
+    pub frames: &'a mut Vec<Frame>,
+    pub globals: &'a mut [Value],
+    pub ctx: &'a mut C,
+    pub meter: &'a mut Meter,
+    pub rng: &'a mut Rng,
+    pub print_handler: &'a mut Option<Box<dyn FnMut(&str)>>,
+    pub output: &'a mut OutputBuffer,
+    pub outbox: &'a mut Vec<Message>,
+    pub self_entity: u64,
+    pub max_depth: usize,
+    pub max_regs: usize,
+    pub mode: JitMode,
+    /// Inside a write-back sequence (see `critical` in the interpreter).
+    pub critical: &'a mut bool,
+    /// Allocation fault deferred to the end of the write-back sequence.
+    pub deferred: &'a mut Option<String>,
+}
+
+/// What happened in [`enter`].
+pub(crate) enum Outcome {
+    /// No machine code for this position: keep interpreting.
+    NotEntered,
+    /// The function the machine code was entered in returned `value` (its
+    /// frame is already released); `fuel` is the remaining budget.
+    Returned { value: Value, fuel: u64 },
+    /// The machine code left at `pc` of `func` (frame at register `base`):
+    /// the interpreter's frame stack has been rebuilt, and execution
+    /// continues there, raising `fault` first if it is set (the position
+    /// is then past the faulting instruction, like the interpreter's own
+    /// faults).
+    Exited {
+        func: u32,
+        pc: usize,
+        base: usize,
+        fuel: u64,
+        fault: Option<String>,
+    },
+}
+
+/// Polls the JIT at the interpreter position (`cur`, `pc`, frame `base`):
+/// counts heat, compiles the function when it becomes hot, and runs its
+/// machine code if there is an entry point at `pc`. `osr` marks a poll
+/// from loop back-edges (adds a batch of heat instead of one call).
+#[allow(clippy::too_many_lines)]
+pub(crate) fn enter<C>(
+    e: Entry<'_, '_, C>,
+    cur: u32,
+    pc: usize,
+    base: usize,
+    budget: u64,
+    osr: bool,
+) -> Outcome {
+    let module = e.module;
+    let st = &module.jit;
+    let fidx = cur as usize;
+    let Some(fs) = st.funcs.get(fidx) else {
+        return Outcome::NotEntered;
+    };
+    match fs.status.get() {
+        Status::Failed => {
+            fs.heat.set(i32::MAX);
+            return Outcome::NotEntered;
+        }
+        Status::Cold => {
+            st.eager.set(e.mode == JitMode::Eager);
+            let cost = match (e.mode, osr) {
+                (JitMode::Off, _) => return Outcome::NotEntered,
+                (JitMode::Eager, _) => EAGER_STEP,
+                (JitMode::Auto, true) => TICKS_AUTO,
+                (JitMode::Auto, false) => 1,
+            };
+            let h = fs.heat.get().saturating_sub(cost);
+            fs.heat.set(h);
+            if h > 0 || !st.ensure_compiled(module, fidx) {
+                return Outcome::NotEntered;
+            }
+        }
+        Status::Compiled => fs.heat.set(0),
+    }
+    let Ok(pc32) = u32::try_from(pc) else {
+        return Outcome::NotEntered;
+    };
+    let Some(id) = fs.entries.borrow().iter().position(|&p| p == pc32) else {
+        return Outcome::NotEntered;
+    };
+    let Some(f) = module.functions.get(fidx) else {
+        return Outcome::NotEntered;
+    };
+    let host_entry = fs.host_entry.get();
+    if host_entry == 0
+        || e.globals.len() != module.globals.len()
+        || base.saturating_add(f.num_regs as usize) > e.regs.len()
+    {
+        return Outcome::NotEntered;
+    }
+
+    let native_fuel = budget.min(i64::MAX as u64);
+    let excess = budget - native_fuel;
+    let regs_ptr = e.regs.as_mut_ptr();
+    let regs_len = e.regs.len();
+    let limit = regs_len.min(e.max_regs);
+    let depth_left = (e.max_depth as i64)
+        .saturating_sub(1)
+        .saturating_sub(e.frames.len() as i64);
+    let stack_here = std::ptr::addr_of!(depth_left) as usize;
+    let mut jctx = JitCtx {
+        // `limit <= len`: within or one past the end of the allocation.
+        regs_limit: regs_ptr.wrapping_add(limit),
+        globals: e.globals.as_mut_ptr(),
+        table: st.table.as_ptr().cast::<usize>(),
+        self_entity: e.self_entity,
+        exit_pc: 0,
+        exit_kind: 0,
+        exit_base: std::ptr::null_mut(),
+        exit_fuel: 0,
+        exit_func: 0,
+        critical: u8::from(*e.critical),
+        stack_floor: stack_here.saturating_sub(NATIVE_STACK),
+        scratch: [0; 4],
+        ret: Value::Unit,
+        regs_ptr,
+        regs_len,
+        globals_len: e.globals.len(),
+        module: std::ptr::from_ref(module).cast(),
+        host: std::ptr::from_mut(e.ctx).cast(),
+        meter: std::ptr::from_mut(e.meter),
+        rng: std::ptr::from_mut(e.rng),
+        print_handler: std::ptr::from_mut(e.print_handler),
+        output: std::ptr::from_mut(e.output),
+        outbox: std::ptr::from_mut(e.outbox),
+        excess,
+        deferred: e.deferred.take(),
+        fault: None,
+        unwind: Vec::new(),
+        panic: None,
+    };
+    // `base + num_regs <= len` was checked above.
+    let base_ptr = regs_ptr.wrapping_add(base);
+    let entry_id = i64::try_from(id + 1).unwrap_or(0);
+    st.entries.set(st.entries.get() + 1);
+    // SAFETY: `host_entry` is the address of the host-entry wrapper that
+    // `translate::compile` generated for `cur`, with exactly this
+    // signature and the platform's C calling convention; its code memory
+    // lives as long as `module`, which outlives this call. The wrapper and
+    // everything it calls only access: `jctx` (alive for the call), the
+    // frame `base..base + num_regs` of the register stack (checked above)
+    // and the frames of native callees (each checked against
+    // `regs_limit` before the call), the globals (`globals_len` matches
+    // the module, so constant global indices validated at compile time are
+    // in bounds), and the VM state behind the other pointers, through safe
+    // helpers. None of the references those pointers were derived from is
+    // used until the call returns, and the register stack is not resized
+    // meanwhile (machine code deoptimizes instead of growing it).
+    let r = unsafe {
+        let entry: ctx::HostEntry = std::mem::transmute::<usize, ctx::HostEntry>(host_entry);
+        entry(
+            &raw mut jctx,
+            base_ptr,
+            native_fuel as i64,
+            depth_left,
+            entry_id,
+        )
+    };
+    *e.critical = jctx.critical != 0;
+    *e.deferred = jctx.deferred.take();
+    if r >= 0 {
+        let value = std::mem::take(&mut jctx.ret);
+        return Outcome::Returned {
+            value,
+            fuel: (r as u64).saturating_add(excess),
+        };
+    }
+    st.exits.set(st.exits.get() + 1);
+    // A side exit: rebuild the interpreter's frames for the native callers
+    // (each pushed its frame while unwinding, innermost first).
+    e.frames.extend(jctx.unwind.drain(..).rev());
+    let fuel = u64::try_from(jctx.exit_fuel)
+        .unwrap_or(0)
+        .saturating_add(excess);
+    let exit_base = (jctx.exit_base as usize).wrapping_sub(regs_ptr as usize) / size_of::<Value>();
+    let fault = jctx.fault.take();
+    if let Some(payload) = jctx.panic.take() {
+        std::panic::resume_unwind(payload);
+    }
+    if jctx.exit_kind == ctx::EXIT_DEOPT
+        && let Some(xs) = st.funcs.get(jctx.exit_func as usize)
+    {
+        let n = xs.deopts.get() + 1;
+        xs.deopts.set(n);
+        if n > DEOPT_LIMIT {
+            st.abandon(jctx.exit_func as usize);
+        }
+    }
+    Outcome::Exited {
+        func: jctx.exit_func,
+        pc: jctx.exit_pc as usize,
+        base: exit_base,
+        fuel,
+        fault,
+    }
+}
+
+/// Number of functions of `module` with machine code.
+pub(crate) fn compiled_functions<C>(module: &Module<C>) -> usize {
+    module.jit.compiled_count()
+}

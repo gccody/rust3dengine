@@ -89,6 +89,13 @@ memchr = "2.7"
 # Deflate and CRC-32 for zipping exported games (`ember_runtime::export_zip`);
 # already in the tree through the PNG decoder.
 flate2 = "1.1"
+# Spark's native-code JIT tier (`crates/spark/src/jit`). One release line for
+# all five crates; update them together.
+cranelift-codegen = "0.138.1"
+cranelift-frontend = "0.138.1"
+cranelift-jit = "0.138.1"
+cranelift-module = "0.138.1"
+cranelift-native = "0.138.1"
 
 # Dev
 tempfile = "3"
