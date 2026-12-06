@@ -214,6 +214,10 @@ trait Key: Clone + Sized {
     fn prefix(&self) -> u64 {
         0
     }
+    /// [`Key::prefix`] of a borrowed key, `None` for a key of another kind.
+    fn prefix_ref(_k: KeyRef<'_>) -> Option<u64> {
+        None
+    }
 }
 
 impl Key for i64 {
@@ -265,6 +269,13 @@ impl Key for i64 {
             (*self as u64) ^ (1 << 63)
         }
     }
+    #[inline]
+    fn prefix_ref(k: KeyRef<'_>) -> Option<u64> {
+        match k {
+            KeyRef::Int(i) => Some(i.prefix()),
+            _ => None,
+        }
+    }
 }
 
 impl Key for u64 {
@@ -310,6 +321,13 @@ impl Key for u64 {
     #[inline]
     fn prefix(&self) -> u64 {
         *self
+    }
+    #[inline]
+    fn prefix_ref(k: KeyRef<'_>) -> Option<u64> {
+        match k {
+            KeyRef::Entity(e) => Some(e),
+            _ => None,
+        }
     }
 }
 
@@ -593,6 +611,62 @@ impl Index {
     }
 }
 
+/// The direct-addressed index of a table whose keys are dense integers
+/// (ids counting up, grid coordinates, a few thousand values among a few
+/// thousand more): the slot of a key is its [`Key::prefix`] minus the
+/// smallest one, so a lookup is one array read, with no hash, probe or tag
+/// to compare, and an insertion is one write. A table uses it while its keys
+/// span at most [`max_span`] positions and falls back to hashing when a key
+/// would stretch the range further.
+#[derive(Clone, Default)]
+struct Direct {
+    /// The prefix of the key whose slot is `slots[0]`.
+    base: u64,
+    /// `position + 1` of the entry of each key in range; `0` for no entry.
+    /// Empty when the table does not use direct addressing.
+    slots: Vec<u32>,
+}
+
+impl Direct {
+    /// Whether the table is addressed directly.
+    #[inline]
+    fn is_active(&self) -> bool {
+        !self.slots.is_empty()
+    }
+
+    /// The offset of the key with prefix `p` in `slots`, if in range.
+    #[inline]
+    fn offset(&self, p: u64) -> Option<usize> {
+        let off = p.wrapping_sub(self.base);
+        if off < self.slots.len() as u64 {
+            #[allow(clippy::cast_possible_truncation)]
+            Some(off as usize)
+        } else {
+            None
+        }
+    }
+
+    /// The position of the entry for prefix `p`.
+    #[inline]
+    fn find(&self, p: u64) -> Option<usize> {
+        match *self.slots.get(self.offset(p)?)? {
+            0 => None,
+            slot => Some(slot as usize - 1),
+        }
+    }
+}
+
+/// The longest range of keys that is addressed directly for a table of `n`
+/// entries: at four slots of four bytes per entry it costs about what the
+/// hash index of the same table does, and a table that fills its range
+/// (half or more of the keys present) costs less.
+fn max_span(n: usize) -> u64 {
+    4 * n as u64 + 64
+}
+
+/// The smallest table that looks at its keys for dense ranges.
+const MIN_DIRECT: usize = 16;
+
 /// A map's entries with one kind of key (see the module docs).
 #[derive(Clone)]
 struct Table<K> {
@@ -616,6 +690,12 @@ struct Table<K> {
     /// How many entries the table takes before it refuses more (see
     /// [`MAX_ENTRIES`]; only tests lower it).
     max_entries: usize,
+    /// The index of a table with dense integer keys, which then has no hash
+    /// index (see [`Direct`]).
+    direct: Direct,
+    /// The number of entries at which a table with integer keys looks
+    /// again whether they are dense enough for [`Direct`].
+    next_check: usize,
 }
 
 impl<K> Default for Table<K> {
@@ -630,6 +710,8 @@ impl<K> Default for Table<K> {
             salt: 0,
             added: 0,
             max_entries: MAX_ENTRIES,
+            direct: Direct::default(),
+            next_check: MIN_DIRECT,
         }
     }
 }
@@ -643,6 +725,20 @@ impl<K> Table<K> {
             .index
             .find(hash, |i| entries.get(i).is_some_and(|e| eq(&e.key)))?;
         entries.get(pos)?.value.as_ref()
+    }
+}
+
+impl Table<i64> {
+    /// The value under the int key `i`: the lookup that scripts do most.
+    #[inline]
+    fn get_int(&self, i: i64) -> Option<&Value> {
+        if self.direct.is_active() {
+            let pos = self.direct.find(i.prefix())?;
+            return self.entries.get(pos)?.value.as_ref();
+        }
+        #[allow(clippy::cast_sign_loss)]
+        let hash = hash_word(i as u64 ^ self.salt);
+        self.get_where(hash, |k| *k == i)
     }
 }
 
@@ -663,7 +759,7 @@ impl<K: Key> Table<K> {
         K::hash_ref(k, self.salt)
     }
 
-    /// The position of `k`'s entry (live or removed).
+    /// The position of `k`'s entry (live or removed) in the hash index.
     #[inline]
     fn find(&self, hash: u64, k: KeyRef<'_>) -> Option<usize> {
         let entries = &self.entries;
@@ -671,17 +767,27 @@ impl<K: Key> Table<K> {
             .find(hash, |i| entries.get(i).is_some_and(|e| e.key.eq_ref(k)))
     }
 
+    /// The position of `k`'s entry (live or removed), by whichever index
+    /// the table has, and the hash of `k` (`0` when there is no hash index,
+    /// see [`Table::push_new`]).
+    #[inline]
+    fn locate(&self, k: KeyRef<'_>) -> (u64, Option<usize>) {
+        if self.direct.is_active() {
+            (0, K::prefix_ref(k).and_then(|p| self.direct.find(p)))
+        } else {
+            let hash = self.hash(k);
+            (hash, self.find(hash, k))
+        }
+    }
+
     #[inline]
     fn get(&self, k: KeyRef<'_>) -> Option<&Value> {
-        self.entries
-            .get(self.find(self.hash(k), k)?)?
-            .value
-            .as_ref()
+        self.entries.get(self.locate(k).1?)?.value.as_ref()
     }
 
     #[inline]
     fn get_mut(&mut self, k: KeyRef<'_>) -> Option<&mut Value> {
-        let i = self.find(self.hash(k), k)?;
+        let i = self.locate(k).1?;
         self.entries.get_mut(i)?.value.as_mut()
     }
 
@@ -713,8 +819,9 @@ impl<K: Key> Table<K> {
     }
 
     /// Appends an entry for a key that has none (the table must have room,
-    /// see [`Table::has_room`]).
-    fn push_new(&mut self, hash: u64, key: K, value: Value) {
+    /// see [`Table::has_room`]). `hash` is the key's hash, if the table has
+    /// a hash index (see [`Table::locate`]).
+    fn push_new(&mut self, mut hash: u64, key: K, value: Value) {
         let pos = self.entries.len();
         if self.covered == pos
             && self
@@ -729,12 +836,27 @@ impl<K: Key> Table<K> {
             }
             self.covered += 1;
         }
-        if self.index.is_full() {
-            // Rebuilding reads the keys in storage order and writes the
-            // slots independently of one another, which is much cheaper
-            // than moving slots one by one.
-            let capacity = self.entries.len() + 1;
-            self.rebuild_index(capacity);
+        let prefix = key.prefix();
+        let mut direct = self.direct.is_active();
+        if direct && !self.direct_reserve(prefix) {
+            // The key is too far from the others for a slot of its own.
+            took("direct left");
+            self.leave_direct();
+            direct = false;
+            hash = self.hash(key.key_ref());
+        } else if !direct && self.index.is_full() {
+            // Time to grow the index: dense integer keys get the direct
+            // one, which needs no more of a pass over the entries.
+            if self.entries.len() >= MIN_DIRECT && self.try_direct(Some(prefix)) {
+                took("direct at growth");
+                direct = true;
+            } else {
+                // Rebuilding reads the keys in storage order and writes the
+                // slots independently of one another, which is much
+                // cheaper than moving slots one by one.
+                let capacity = self.entries.len() + 1;
+                self.rebuild_index(capacity);
+            }
         }
         self.entries.push(Entry {
             key,
@@ -742,23 +864,118 @@ impl<K: Key> Table<K> {
         });
         self.live += 1;
         self.added += 1;
-        let skipped = self.index.insert(hash, pos);
-        if skipped > LONG_PROBE && self.added > self.entries.len() / 4 + 64 {
-            // Keys that collide under this salt will not under another one
-            // (the attacker would have to find keys that collide under all
-            // of them). Rate limited, so rebuilding costs O(1) per insert.
-            self.salt = self.salt.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            self.added = 0;
-            let capacity = self.entries.len();
-            self.rebuild_index(capacity);
+        if direct {
+            #[allow(clippy::cast_possible_truncation)]
+            if let Some(slot) = self
+                .direct
+                .offset(prefix)
+                .and_then(|o| self.direct.slots.get_mut(o))
+            {
+                *slot = pos as u32 + 1;
+            }
+        } else {
+            let skipped = self.index.insert(hash, pos);
+            if skipped > LONG_PROBE && self.added > self.entries.len() / 4 + 64 {
+                // Keys that collide under this salt will not under another
+                // one (the attacker would have to find keys that collide
+                // under all of them). Rate limited, so rebuilding costs
+                // O(1) per insert.
+                self.salt = self.salt.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                self.added = 0;
+                let capacity = self.entries.len();
+                self.rebuild_index(capacity);
+            }
+            if self.entries.len() >= self.next_check && self.try_direct(None) {
+                took("direct at check");
+            }
         }
+    }
+
+    /// Makes room in the direct index for the key with prefix `p`, growing
+    /// the range upwards (doubling, so ascending keys cost O(1) each) or
+    /// downwards (with room to spare). `false` if the range would grow past
+    /// [`max_span`].
+    fn direct_reserve(&mut self, p: u64) -> bool {
+        if self.direct.offset(p).is_some() {
+            return true;
+        }
+        let len = self.direct.slots.len() as u64;
+        let limit = max_span(self.entries.len() + 1);
+        if p >= self.direct.base {
+            let need = (p - self.direct.base).saturating_add(1);
+            if need > limit {
+                return false;
+            }
+            let new_len = need.max((2 * len).min(limit));
+            #[allow(clippy::cast_possible_truncation)]
+            self.direct.slots.resize(new_len as usize, 0);
+        } else {
+            let need = self.direct.base - p;
+            if len.saturating_add(need) > limit {
+                return false;
+            }
+            let room = (len / 4).max(16);
+            let add = (need + room)
+                .min(self.direct.base)
+                .min(limit.saturating_sub(len))
+                .max(need);
+            #[allow(clippy::cast_possible_truncation)]
+            let mut slots = vec![0u32; add as usize];
+            slots.extend_from_slice(&self.direct.slots);
+            self.direct.slots = slots;
+            self.direct.base -= add;
+        }
+        true
+    }
+
+    /// Goes back to the hash index, for keys that are no longer dense.
+    fn leave_direct(&mut self) {
+        self.direct = Direct::default();
+        let n = self.entries.len();
+        self.rebuild_index(n + 1);
+        self.next_check = n + n / 2 + 16;
+    }
+
+    /// Switches a table with integer keys to the direct index if they (and
+    /// the key about to be added, with prefix `extra`) are dense enough (see
+    /// [`max_span`]), and schedules the next look at them if not. Returns
+    /// whether the table is addressed directly now.
+    fn try_direct(&mut self, extra: Option<u64>) -> bool {
+        let n = self.entries.len();
+        if !K::PREFIX {
+            self.next_check = usize::MAX;
+            return false;
+        }
+        self.next_check = n + n / 2 + 16;
+        let (lo, hi) = self
+            .entries
+            .iter()
+            .map(|e| e.key.prefix())
+            .chain(extra)
+            .fold((u64::MAX, 0), |(lo, hi), k| (lo.min(k), hi.max(k)));
+        if n == 0 && extra.is_none() || hi - lo >= max_span(n + usize::from(extra.is_some())) {
+            return false;
+        }
+        let span = hi - lo + 1;
+        #[allow(clippy::cast_possible_truncation)]
+        let mut slots = vec![0u32; (span + span / 8 + 8) as usize];
+        for (i, e) in self.entries.iter().enumerate() {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                slots[(e.key.prefix() - lo) as usize] = i as u32 + 1;
+            }
+        }
+        self.direct = Direct { base: lo, slots };
+        self.index = Index::default();
+        self.next_check = usize::MAX;
+        true
     }
 
     /// Stores `value` under `key`, returning the value it replaced (or, for
     /// a table that is full, the value itself, which was not stored).
     fn insert(&mut self, key: K, value: Value) -> Option<Value> {
-        let hash = self.hash(key.key_ref());
-        if let Some(i) = self.find(hash, key.key_ref()) {
+        let (hash, found) = self.locate(key.key_ref());
+        if let Some(i) = found {
             let entry = self.entries.get_mut(i)?;
             let old = entry.value.replace(value);
             if old.is_none() {
@@ -785,8 +1002,8 @@ impl<K: Key> Table<K> {
     ) -> Result<(), String> {
         let fault = || crate::builtins::TYPE_FAULT.to_string();
         let k = KeyRef::from_value(key).ok_or_else(fault)?;
-        let hash = self.hash(k);
-        match self.find(hash, k) {
+        let (hash, found) = self.locate(k);
+        match found {
             Some(i) => {
                 if let Some(slot) = self.entries.get_mut(i).and_then(|e| e.value.as_mut()) {
                     *slot = value;
@@ -817,7 +1034,7 @@ impl<K: Key> Table<K> {
 
     /// Removes the entry under `k`, returning its value.
     fn remove(&mut self, k: KeyRef<'_>) -> Option<Value> {
-        let i = self.find(self.hash(k), k)?;
+        let i = self.locate(k).1?;
         let old = self.entries.get_mut(i)?.value.take()?;
         self.live -= 1;
         let removed = self.entries.len() - self.live;
@@ -836,9 +1053,14 @@ impl<K: Key> Table<K> {
     /// Rebuilds the index, with room for a few more entries, after the
     /// entries moved.
     fn reindex(&mut self) {
+        self.hint = usize::MAX;
+        self.direct = Direct::default();
+        if self.entries.len() >= MIN_DIRECT && self.try_direct(None) {
+            took("direct at reindex");
+            return;
+        }
         let capacity = self.entries.len() + 1;
         self.rebuild_index(capacity);
-        self.hint = usize::MAX;
     }
 
     /// Drops removed entries, keeping the order of the rest. The index is
@@ -1246,11 +1468,7 @@ impl SparkMap {
     #[inline]
     pub(crate) fn lookup(&self, key: &Value) -> Option<Option<&Value>> {
         Some(match (&self.store, key) {
-            (Store::Int(t), Value::Int(i)) => {
-                #[allow(clippy::cast_sign_loss)]
-                let hash = hash_word(*i as u64 ^ t.salt);
-                t.get_where(hash, |k| k == i)
-            }
+            (Store::Int(t), Value::Int(i)) => t.get_int(*i),
             (Store::Str(t), Value::Str(s)) => {
                 t.get_where(hash_bytes(s.as_bytes(), t.salt), |k| **k == **s)
             }
@@ -1477,6 +1695,41 @@ impl SparkMap {
             let e = &t.entries[pos];
             Some((e.key.to_key(), e.value.as_ref()?))
         }, None)
+    }
+}
+
+#[cfg(test)]
+impl<K: Key> Table<K> {
+    /// Panics unless the index, the order and the counters agree with the
+    /// entries (test helper).
+    fn assert_consistent(&self) {
+        let n = self.entries.len();
+        for (i, e) in self.entries.iter().enumerate() {
+            assert_eq!(self.locate(e.key.key_ref()).1, Some(i), "entry {i}");
+        }
+        assert_eq!(
+            self.live,
+            self.entries.iter().filter(|e| e.value.is_some()).count()
+        );
+        assert!(self.covered <= n);
+        assert!(self.order.is_empty() || self.order.len() == self.covered);
+        if self.direct.is_active() {
+            assert_eq!(self.index.len, 0, "a direct table has no hash index");
+            assert!(self.index.slots.is_empty());
+            let used = self.direct.slots.iter().filter(|&&s| s != 0).count();
+            assert_eq!(used, n);
+            assert!(self.direct.slots.len() as u64 <= 2 * max_span(n + 1) + 16);
+        } else {
+            assert_eq!(self.index.len, n);
+        }
+    }
+}
+
+#[cfg(test)]
+impl SparkMap {
+    /// [`Table::assert_consistent`] of whichever table the map has.
+    fn assert_consistent(&self) {
+        on_table!(&self.store, t => t.assert_consistent(), ());
     }
 }
 
@@ -1811,6 +2064,7 @@ mod tests {
         r: &BTreeMap<K, i64>,
         to_key: &impl Fn(&K) -> MapKey,
     ) {
+        m.assert_consistent();
         assert_eq!(m.len(), r.len());
         let all: Vec<_> = m.iter().map(|(k, v)| (k, v.clone())).collect();
         let want: Vec<_> = r.iter().map(|(k, v)| (to_key(k), Value::Int(*v))).collect();
@@ -1870,6 +2124,9 @@ mod tests {
                     }
                 }
                 assert_eq!(m.len(), r.len());
+                if step % 8 == 0 {
+                    m.assert_consistent();
+                }
             }
             assert_same(&mut m, &r, &to_key);
         }
@@ -1994,6 +2251,7 @@ mod tests {
                     _ => assert_same(&mut m, &r, &to_key),
                 }
                 assert_eq!(m.len(), r.len(), "round {round} step {step}");
+                m.assert_consistent();
             }
             assert_same(&mut m, &r, &to_key);
         }
@@ -2664,5 +2922,209 @@ mod tests {
         for k in &keys {
             assert_eq!(m.get(&int(*k)), Some(&Value::Int(*k)));
         }
+    }
+
+    /// The table of an `{int: _}` map, mutably.
+    fn ints_mut(m: &mut SparkMap) -> &mut Table<i64> {
+        match &mut m.store {
+            Store::Int(t) => t,
+            _ => panic!("not an int table"),
+        }
+    }
+
+    fn way() -> &'static str {
+        PATH.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn dense_int_keys_get_the_direct_index_and_sparse_ones_do_not() {
+        // Ids counting up: direct as soon as there are a few of them.
+        let mut m = SparkMap::new();
+        for i in 0..1000 {
+            m.insert(int(i), Value::Int(i));
+            if i == 15 {
+                // Sixteen keys: the first look.
+                assert_eq!(way(), "direct at check");
+                assert!(ints(&m).direct.is_active());
+            }
+        }
+        let t = ints(&m);
+        assert!(t.direct.is_active() && t.index.slots.is_empty());
+        assert!(t.direct.slots.len() <= 2048, "{}", t.direct.slots.len());
+        m.assert_consistent();
+        for i in 0..1000 {
+            assert_eq!(m.get(&int(i)), Some(&Value::Int(i)));
+        }
+        assert_eq!(
+            (m.get(&int(1000)), m.get(&int(-1)), m.get(&int(i64::MAX))),
+            (None, None, None)
+        );
+        // Keys of another kind are absent, not mistaken for their number.
+        assert!(m.get_ref(KeyRef::Str("1")).is_none() && m.get_ref(KeyRef::Entity(1)).is_none());
+        assert!(m.get_ref(KeyRef::Bool(true)).is_none());
+        // Sparse keys never leave the hash index.
+        let mut m = SparkMap::new();
+        for i in 0..1000i64 {
+            m.insert(int(i << 30), Value::Int(i));
+        }
+        assert!(!ints(&m).direct.is_active() && !ints(&m).index.slots.is_empty());
+        m.assert_consistent();
+        for i in 0..1000i64 {
+            assert_eq!(m.get(&int(i << 30)), Some(&Value::Int(i)));
+        }
+        // So do small maps, and strings.
+        let m: SparkMap = (0..10).map(|i| (int(i), Value::Unit)).collect();
+        assert!(!ints(&m).direct.is_active());
+        let mut m = SparkMap::new();
+        for i in 0..100 {
+            m.insert(text(&i.to_string()), Value::Unit);
+        }
+        let Store::Str(t) = &m.store else { panic!() };
+        assert!(!t.direct.is_active());
+    }
+
+    #[test]
+    fn a_key_far_from_the_others_sends_the_table_back_to_hashing_and_compaction_returns() {
+        let mut m: SparkMap = (0..500).map(|i| (int(i), Value::Int(i))).collect();
+        assert!(ints(&m).direct.is_active());
+        // Within reach, the range stretches; out of reach, it does not.
+        m.insert(int(1500), Value::Int(1500));
+        assert!(
+            ints(&m).direct.is_active(),
+            "four slots per entry are allowed"
+        );
+        m.assert_consistent();
+        m.insert(int(1 << 40), Value::Int(-1));
+        assert_eq!(way(), "direct left");
+        assert!(!ints(&m).direct.is_active());
+        m.assert_consistent();
+        for i in (0..500).chain([1500]) {
+            assert_eq!(m.get(&int(i)), Some(&Value::Int(i)));
+        }
+        assert_eq!(m.get(&int(1 << 40)), Some(&Value::Int(-1)));
+        // The outlier goes; once the removed entry is dropped the rest is
+        // dense again.
+        assert_eq!(m.remove(&int(1 << 40)), Some(Value::Int(-1)));
+        ints_mut(&mut m).compact();
+        assert_eq!(way(), "direct at reindex");
+        assert!(ints(&m).direct.is_active());
+        m.assert_consistent();
+        assert_eq!(m.len(), 501);
+        assert_eq!(walk(&mut m).len(), 501);
+        // A table that fell back is not looked at again for a while (it
+        // would be a pass over the entries per insert otherwise).
+        let mut m: SparkMap = (0..500).map(|i| (int(i), Value::Unit)).collect();
+        m.insert(int(1 << 40), Value::Unit);
+        let t = ints(&m);
+        assert!(t.next_check > t.entries.len() + 100, "{}", t.next_check);
+    }
+
+    #[test]
+    fn the_direct_range_stretches_down_and_up_in_both_directions() {
+        // Keys counting down from the middle of the int range.
+        let mut m = SparkMap::new();
+        for i in 0..2000i64 {
+            m.insert(int(10_000 - i), Value::Int(i));
+        }
+        assert!(ints(&m).direct.is_active());
+        m.assert_consistent();
+        // Through zero into the negatives, and back up past the start.
+        for i in 0..1500i64 {
+            m.insert(int(-i), Value::Int(-i));
+        }
+        for i in 10_001..11_000 {
+            m.insert(int(i), Value::Int(i));
+        }
+        assert!(
+            ints(&m).direct.is_active(),
+            "{}",
+            ints(&m).direct.slots.len()
+        );
+        m.assert_consistent();
+        let mut want: Vec<i64> = (8_001..=10_000)
+            .chain(-1499..=0)
+            .chain(10_001..11_000)
+            .collect();
+        want.sort_unstable();
+        assert_eq!(m.len(), want.len());
+        assert_eq!(walk(&mut m), want);
+        for k in &want {
+            assert!(m.get(&int(*k)).is_some());
+        }
+        // Entity ids work the same way, down to id 0.
+        let mut e = SparkMap::new();
+        for i in (0..300u64).rev() {
+            e.insert(MapKey::Entity(i), Value::Unit);
+        }
+        let Store::Entity(t) = &e.store else { panic!() };
+        assert!(t.direct.is_active());
+        assert_eq!(t.direct.base, 0);
+        e.assert_consistent();
+        assert!(e.get(&MapKey::Entity(0)).is_some() && e.get(&MapKey::Entity(300)).is_none());
+        // The bottom and top of the int range sit next to each other in
+        // prefix space only when they are close: here they are not.
+        let mut m: SparkMap = (0..100).map(|i| (int(i64::MIN + i), Value::Unit)).collect();
+        assert!(ints(&m).direct.is_active());
+        m.insert(int(i64::MAX), Value::Unit);
+        assert!(!ints(&m).direct.is_active());
+        m.assert_consistent();
+        assert_eq!(walk(&mut m).len(), 101);
+    }
+
+    #[test]
+    fn a_range_that_fills_up_moves_to_direct_addressing_at_a_check() {
+        // Up to 40 000 of the 100 003 keys of a range: the range costs more
+        // than the 4 slots per entry that are allowed until 25 000 have
+        // arrived, and the table looks again every so often.
+        let mut m = SparkMap::new();
+        let mut direct_at = None;
+        for i in 0..40_000i64 {
+            m.insert(int(i * 7919 % 100_003), Value::Int(i));
+            if direct_at.is_none() && ints(&m).direct.is_active() {
+                direct_at = Some(i);
+                assert!(
+                    way() == "direct at check" || way() == "direct at growth",
+                    "{}",
+                    way()
+                );
+            }
+        }
+        let at = direct_at.expect("the keys are dense enough at the end");
+        assert!(at > 25_000, "switched at {at}");
+        m.assert_consistent();
+        for i in 0..40_000i64 {
+            assert_eq!(m.get(&int(i * 7919 % 100_003)), Some(&Value::Int(i)));
+        }
+    }
+
+    #[test]
+    fn a_window_of_keys_that_drifts_matches_a_sorted_tree() {
+        // Keys near a centre that moves around: the direct range stretches,
+        // falls back, comes back at a compaction.
+        let mut rng = crate::rng::Rng::new(77);
+        let mut m = SparkMap::new();
+        let mut r: BTreeMap<i64, i64> = BTreeMap::new();
+        let mut centre = 0i64;
+        for step in 0..6000i64 {
+            centre += rng.range_int(-6, 7);
+            if step % 997 == 0 {
+                centre += rng.range_int(-100_000, 100_000);
+            }
+            let k = centre + rng.range_int(-40, 40);
+            match rng.range_int(0, 10) {
+                0..=5 => assert_eq!(
+                    m.insert(int(k), Value::Int(step)),
+                    r.insert(k, step).map(Value::Int)
+                ),
+                6..=8 => assert_eq!(m.remove(&int(k)), r.remove(&k).map(Value::Int)),
+                _ => {
+                    assert_eq!(m.get(&int(k)), r.get(&k).map(|v| Value::Int(*v)).as_ref());
+                }
+            }
+            if step % 500 == 499 {
+                assert_same(&mut m, &r, &int_key);
+            }
+        }
+        assert_same(&mut m, &r, &int_key);
     }
 }
