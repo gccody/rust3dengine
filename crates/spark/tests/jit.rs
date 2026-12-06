@@ -474,9 +474,10 @@ fn f(n: int) -> float { var s = 0.0
     );
     assert_eq!(module.jit_compiled_functions(), 2);
     // ... and so are loops over containers when machine code reads them
-    // itself; with every access a helper call (the layout probe failed, or
-    // `SPARK_JIT_INLINE=0`) they stay interpreted, and so do their callers
-    // ...
+    // itself, and their callers (a native call beats an interpreted one
+    // even with an argument copied through a helper). With every access a
+    // helper call (the layout probe failed, or `SPARK_JIT_INLINE=0`) the
+    // estimate for `g` is negative and both stay interpreted ...
     let heap = "fn g(xs: [int]) -> int { var s = 0
  for i in 0..xs.len() { s += xs[i]
  xs[i] = s }
@@ -494,10 +495,24 @@ fn f(n: int) -> int { var xs: [int] = [1, 2, 3, 4, 5, 6, 7, 8]
         3,
         &unlimited,
     );
-    // `g` reads and writes its array in machine code; `f` copies the
-    // array into the argument window through a helper on every call.
-    let expect = if JitMode::inline_containers() { 1 } else { 0 };
+    let expect = if JitMode::inline_containers() { 2 } else { 0 };
     assert_eq!(module.jit_compiled_functions(), expect);
+    // ... while loops dominated by instructions machine code can only run
+    // through the generic helper (allocation, pushes) stay interpreted.
+    let alloc = "struct Item { id: int, x: float }
+fn f(n: int) -> int { var items: [Item] = []
+ for i in 0..n { items.push(Item { id: i, x: float(i) * 0.5 }) }
+ return items.len() }";
+    let module = compile_ok(alloc);
+    run(
+        &module,
+        "f",
+        &[Value::Int(2_000)],
+        JitMode::Auto,
+        3,
+        &unlimited,
+    );
+    assert_eq!(module.jit_compiled_functions(), 0);
     // ... unless every function is forced through the JIT.
     let module = compile_ok(heap);
     run(

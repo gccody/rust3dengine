@@ -2733,18 +2733,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
     fn lean(&mut self, pc: usize, e: &analysis::Effect) -> R<bool> {
         use Instr as I;
         let instr = self.f.code[pc];
-        if !matches!(
-            instr,
-            I::GetField { .. }
-                | I::GetIndex { .. }
-                | I::GetIndexField { .. }
-                | I::GetGlobalIndex { .. }
-                | I::GetGlobalIndexField { .. }
-                | I::SetIndex { .. }
-                | I::SetIndexField { .. }
-                | I::SetGlobalIndexField { .. }
-                | I::CallHost { .. }
-        ) {
+        if !analysis::has_lean_helper(&instr) {
             return Ok(false);
         }
         for &(r, u) in &e.uses {

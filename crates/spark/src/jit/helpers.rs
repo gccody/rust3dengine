@@ -35,6 +35,7 @@ use crate::bytecode::Module;
 use crate::value::{Array, Value};
 use crate::vm::{Frame, put};
 use std::panic::AssertUnwindSafe;
+use std::rc::Rc;
 
 /// Addresses of the helpers, as machine code calls them.
 #[derive(Clone, Copy, Debug)]
@@ -451,6 +452,15 @@ fn assign(slot: &mut Value, src: &Value) {
             }
         }};
     }
+    macro_rules! shared {
+        ($R:ident, $x:expr) => {{
+            let x = Rc::clone($x);
+            match slot {
+                Value::$R(s) => *s = x,
+                s => put(s, Value::$R(x)),
+            }
+        }};
+    }
     match src {
         Value::Bool(x) => typed!(Bool, x),
         Value::Int(x) => typed!(Int, x),
@@ -459,7 +469,15 @@ fn assign(slot: &mut Value, src: &Value) {
         Value::Vec3(x) => typed!(Vec3, x),
         Value::Quat(x) => typed!(Quat, x),
         Value::Entity(x) => typed!(Entity, x),
-        other => put(slot, other.clone()),
+        // Heap values: a slot that holds the same variant swaps the
+        // reference in place (the old one is released by the assignment);
+        // `Value::clone` would build the copy in a temporary first.
+        Value::Str(x) => shared!(Str, x),
+        Value::Array(x) => shared!(Array, x),
+        Value::Map(x) => shared!(Map, x),
+        Value::Struct(x) => shared!(Struct, x),
+        Value::Enum(x) => shared!(Enum, x),
+        Value::Unit => put(slot, Value::Unit),
     }
 }
 
@@ -743,6 +761,45 @@ fn load_elem(slot: &mut Value, a: &Value, i: i64, field: Option<u8>) -> bool {
     true
 }
 
+/// Stores `v` as element `i` of array `a` if that needs no change of the
+/// storage kind and cannot fail; `false` (nothing changed) otherwise, and
+/// the caller takes the general path with its error messages.
+#[inline(always)]
+fn store_elem(a: &Value, i: i64, v: &Value) -> bool {
+    let Value::Array(items) = a else {
+        return false;
+    };
+    let Ok(mut items) = items.try_borrow_mut() else {
+        return false;
+    };
+    let Ok(k) = usize::try_from(i) else {
+        return false;
+    };
+    macro_rules! typed {
+        ($v:expr, $x:expr) => {{
+            match $v.get_mut(k) {
+                Some(s) => *s = *$x,
+                None => return false,
+            }
+        }};
+    }
+    match (&mut *items, v) {
+        (Array::Values(e), v) => match e.get_mut(k) {
+            Some(s) => assign(s, v),
+            None => return false,
+        },
+        (Array::Bool(e), Value::Bool(x)) => typed!(e, x),
+        (Array::Int(e), Value::Int(x)) => typed!(e, x),
+        (Array::Float(e), Value::Float(x)) => typed!(e, x),
+        (Array::Vec2(e), Value::Vec2(x)) => typed!(e, x),
+        (Array::Vec3(e), Value::Vec3(x)) => typed!(e, x),
+        (Array::Quat(e), Value::Quat(x)) => typed!(e, x),
+        (Array::Entity(e), Value::Entity(x)) => typed!(e, x),
+        _ => return false,
+    }
+    true
+}
+
 /// `SetIndex`.
 pub(super) extern "C" fn jit_set_index(
     ctx: *mut JitCtx,
@@ -770,14 +827,31 @@ fn set_index_body(
         return fail(ctx, BAD_REG);
     };
     let (Some(v), Some(a)) = (
-        usize::try_from(src)
-            .ok()
-            .and_then(|s| regs.get(s))
-            .map(copy_of),
+        usize::try_from(src).ok().and_then(|s| regs.get(s)),
         usize::try_from(arr).ok().and_then(|k| regs.get(k)),
     ) else {
         return fail(ctx, BAD_REG);
     };
+    // The common case — an element of the array's own kind, in bounds, the
+    // array not borrowed — stores the element in place, without building
+    // a copy of the value first (see `assign`).
+    let i = if by_value != 0 {
+        Some(idx)
+    } else {
+        match usize::try_from(idx).ok().and_then(|r| regs.get(r)) {
+            Some(Value::Int(i)) => Some(*i),
+            _ => None,
+        }
+    };
+    if let Some(i) = i
+        && store_elem(a, i, v)
+    {
+        return match end_critical(ctx) {
+            Ok(()) => 0,
+            Err(e) => fail(ctx, e),
+        };
+    }
+    let v = copy_of(v);
     let r = with_index(regs, idx, by_value, |i| crate::vm::set_index(a, i, v))
         .unwrap_or_else(|| Err(BAD_REG.to_string()));
     match r.and_then(|()| end_critical(ctx)) {

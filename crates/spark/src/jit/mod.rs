@@ -283,8 +283,11 @@ impl<C> JitState<C> {
         if translate::dump_enabled() {
             let name = module.functions.get(func).map_or("?", |f| &*f.name);
             eprintln!(
-                "spark jit: `{name}` profitable: {yes} ({} native, {} helper instructions in loops)",
-                profile.native, profile.helper
+                "spark jit: `{name}` profitable: {yes} ({} native, {} helper instructions in loops, estimated gain {} x {})",
+                profile.native,
+                profile.helper,
+                profile.gain,
+                analysis::COST_UNIT
             );
         }
         fs.profit.set(if yes { Profit::Yes } else { Profit::No });

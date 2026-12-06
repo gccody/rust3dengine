@@ -1005,27 +1005,102 @@ pub(super) struct Analysis {
     pub profile: Profile,
 }
 
-/// A static estimate of what compiling a function buys: how many of the
-/// instructions in its loops (or in the whole function if it has none)
-/// would run as inline machine code, how many through helpers, and which
-/// functions those loops call. Helper calls from machine code cost more
-/// than the interpreter's inline handlers for the same instruction, so a
-/// function dominated by them runs faster interpreted.
+/// A static estimate of what compiling a function buys.
+///
+/// Every instruction in the function's loops (or in the whole function if
+/// it has none) adds what it is expected to save, in [`COST_UNIT`]s, as
+/// machine code over the interpreter: inline machine code saves the
+/// interpreter's dispatch and decoding, a helper call costs more than the
+/// interpreter's inline handler for the same instruction (see
+/// [`Saving`]). Instructions in nested loops run more often, so each level
+/// of nesting multiplies an instruction's weight by [`NEST_WEIGHT`] (up to
+/// [`MAX_NEST`] levels). A function is worth compiling when the total is
+/// positive and the functions it calls are worth compiling too.
+///
+/// The weights were measured on an i9-10900KF (release build) with small
+/// loops of each kind, run interpreted and forced through the JIT: an
+/// inline arithmetic instruction saves about 1.5 ns, an inline container
+/// access about 3 ns, a native call about 3 ns; a lean helper (field and
+/// element access that cannot be inline) loses about 2 ns, a copy of a
+/// heap value 1.5 ns, and an instruction that machine code runs through
+/// the generic `jit_step` helper about 10 ns (it writes back the registers
+/// machine code keeps in CPU registers, decodes the instruction again and
+/// reloads them).
 #[derive(Clone, Debug, Default)]
 pub(super) struct Profile {
-    /// Inline machine-code instructions (arithmetic, branches, ...).
+    /// Inline machine-code instructions (arithmetic, branches, inline
+    /// container accesses, native calls), unweighted; for diagnostics.
     pub native: u32,
     /// Instructions run by a helper (containers, strings, copies of heap
-    /// values). Host calls are left out: they cost the same either way.
+    /// values), unweighted; for diagnostics. Host calls are left out: they
+    /// cost the same either way.
     pub helper: u32,
+    /// The weighted estimate of time saved, in [`COST_UNIT`]s.
+    pub gain: i64,
     /// Functions called anywhere in the function (by index), deduplicated.
     pub calls: Vec<u16>,
+}
+
+/// The unit of [`Profile::gain`]: half a nanosecond.
+pub(super) const COST_UNIT: &str = "0.5 ns";
+
+/// Weight factor per level of loop nesting.
+const NEST_WEIGHT: i64 = 4;
+
+/// Deepest loop nesting that still raises an instruction's weight.
+const MAX_NEST: u32 = 3;
+
+/// What one execution of an instruction saves as machine code, in
+/// [`COST_UNIT`]s (negative: it costs more than in the interpreter).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Saving {
+    /// Plain inline machine code.
+    Native = 3,
+    /// An inline container access, or a native call.
+    Inline = 6,
+    /// A host call: the same work either way.
+    Neutral = 0,
+    /// A lean helper (see [`has_lean_helper`]).
+    Lean = -4,
+    /// A helper that copies or releases a heap value.
+    Copy = -3,
+    /// The generic `jit_step` helper.
+    Step = -20,
+}
+
+/// Instructions that machine code runs through a dedicated lean helper
+/// when it cannot do them inline (the translator's `lean`).
+pub(super) fn has_lean_helper(instr: &Instr) -> bool {
+    matches!(
+        instr,
+        Instr::GetField { .. }
+            | Instr::GetIndex { .. }
+            | Instr::GetIndexField { .. }
+            | Instr::GetGlobalIndex { .. }
+            | Instr::GetGlobalIndexField { .. }
+            | Instr::SetIndex { .. }
+            | Instr::SetIndexField { .. }
+            | Instr::SetGlobalIndexField { .. }
+            | Instr::CallHost { .. }
+    )
+}
+
+/// What `instr`, planned as `plan`, saves per execution.
+pub(super) fn saving(plan: Plan, instr: &Instr) -> Saving {
+    match (plan, instr) {
+        (_, Instr::CallHost { .. }) => Saving::Neutral,
+        (Plan::Native, _) => Saving::Native,
+        (Plan::Inline | Plan::Call, _) => Saving::Inline,
+        (Plan::Copy, _) => Saving::Copy,
+        (Plan::Step, i) if has_lean_helper(i) => Saving::Lean,
+        (Plan::Step, _) => Saving::Step,
+    }
 }
 
 impl Profile {
     /// Whether the function's own instructions favour machine code.
     pub(super) fn favours_native(&self) -> bool {
-        self.native >= 5 * self.helper
+        self.gain > 0
     }
 }
 
@@ -1410,15 +1485,24 @@ pub(super) fn analyze<C>(
 
     // Profile: the instructions inside loops (the ranges spanned by
     // backward branches), with their plans in the final register states.
-    let mut in_loop = vec![false; n];
+    // Nesting depth: the number of distinct loops (backward branch
+    // targets) whose range contains the pc.
+    let mut loops: Vec<(usize, usize)> = Vec::new();
     for pc in 0..n {
         for t in successors(f, pc) {
             if t <= pc {
-                in_loop[t..=pc].iter_mut().for_each(|x| *x = true);
+                match loops.iter_mut().find(|l| l.0 == t) {
+                    Some(l) => l.1 = l.1.max(pc),
+                    None => loops.push((t, pc)),
+                }
             }
         }
     }
-    let any_loop = in_loop.iter().any(|&x| x);
+    let mut depth = vec![0u32; n];
+    for &(a, b) in &loops {
+        depth[a..=b].iter_mut().for_each(|d| *d += 1);
+    }
+    let any_loop = !loops.is_empty();
     let mut profile = Profile::default();
     for (bi, block) in blocks.iter().enumerate() {
         let mut state = entry[bi].clone();
@@ -1436,14 +1520,17 @@ pub(super) fn analyze<C>(
             {
                 profile.calls.push(*func);
             }
-            if any_loop && !in_loop[pc] {
+            if any_loop && depth[pc] == 0 {
                 continue;
             }
-            match (e.plan, instr) {
-                (_, Instr::CallHost { .. }) => {}
-                (Plan::Native | Plan::Call | Plan::Inline, _) => profile.native += 1,
-                (Plan::Copy | Plan::Step, _) => profile.helper += 1,
+            let save = saving(e.plan, instr);
+            match save {
+                Saving::Neutral => {}
+                Saving::Native | Saving::Inline => profile.native += 1,
+                Saving::Lean | Saving::Copy | Saving::Step => profile.helper += 1,
             }
+            let weight = NEST_WEIGHT.pow(depth[pc].clamp(1, MAX_NEST) - 1);
+            profile.gain += save as i64 * weight;
         }
     }
 
