@@ -305,3 +305,58 @@ fn keys_of_different_kinds_hash_and_order_apart() {
     );
     assert_eq!(v, Value::str("123-14false"));
 }
+
+#[test]
+fn keys_at_the_ends_of_int_iterate_in_order_while_the_loop_changes_the_map() {
+    // `hi` is removed before the loop reaches it; keys next to both ends
+    // are added after the cursor passes the first.
+    let v = run_body(
+        "str",
+        "let hi = 9223372036854775807\n let lo = -hi - 1\n\
+         var m: {int: int} = {hi: 1, lo: 2, 0: 3}\n var out = \"\"\n\
+         for k, v in m {\n  out += str(v)\n\
+         if k == lo { m[lo + 1] = 5\n m[hi - 1] = 6\n m.remove(hi) }\n }\n\
+         m[hi] = 7\n m[lo] = 8\n\
+         var keys = \"\"\n for k in m { keys += str(m[k]) }\n\
+         return out + \"|\" + keys + \"|\" + str(m.len()) + str(m.has(hi)) + str(m.get(lo, 0))",
+    );
+    assert_eq!(v, Value::str("2536|85367|5true8"));
+}
+
+#[test]
+fn int_keys_a_whole_range_apart_and_runs_of_ascending_keys_iterate_in_order() {
+    // Keys more than 2^38 apart cannot be sorted packed with a position.
+    let v = run_body(
+        "int",
+        "var m: {int: int} = {}\n\
+         for i in 0..3000 { m[(i * 7919) % 3001 * 1000000000000000 - 1500000000000000000] = i }\n\
+         for i in 0..3000 step 3 { m.remove((i * 7919) % 3001 * 1000000000000000 - 1500000000000000000) }\n\
+         var last = -9223372036854775807 - 1\n var n = 0\n var sum = 0\n\
+         for k, v in m {\n if n > 0 and k <= last { return -1 }\n last = k\n n += 1\n sum += v\n }\n\
+         if n != m.len() { return -2 }\n\
+         return sum * 10000 + n",
+    );
+    let (mut n, mut sum) = (0i64, 0i64);
+    for i in 0..3000i64 {
+        if i % 3 != 0 {
+            n += 1;
+            sum += i;
+        }
+    }
+    assert_eq!(v, Value::Int(sum * 10_000 + n));
+    // Ids counting up, one stray key, then counting up again (and down).
+    let v = run_body(
+        "int",
+        "var m: {int: int} = {}\n\
+         for i in 100..200 { m[i] = i }\n m[5] = 5\n\
+         for i in 300..400 { m[i] = i }\n for i in 0..50 { m[299 - i] = i }\n\
+         var last = -1\n var n = 0\n var sum = 0\n\
+         for k, v in m {\n if k <= last { return -1 }\n last = k\n n += 1\n sum += k\n }\n\
+         return sum * 1000 + n",
+    );
+    let keys: Vec<i64> = [5].into_iter().chain(100..200).chain(250..400).collect();
+    assert_eq!(
+        v,
+        Value::Int(keys.iter().sum::<i64>() * 1000 + keys.len() as i64)
+    );
+}
