@@ -9,7 +9,7 @@ contributor. Read it before changing code.
 | Path | What |
 |------|------|
 | `crates/ember-core` | ECS world (hecs, stable `EntityId`s), components, scenes/prefabs (RON), input, time, project manifest, asset sources, `.pak` bundles |
-| `crates/spark` (package `spark-lang`, lib `spark`) | Spark lexer → parser → module loader (`import`) → type checker → register bytecode → VM. Engine-agnostic (imports are resolved by the host through `ImportResolver`) |
+| `crates/spark` (package `spark-lang`, lib `spark`) | Spark lexer → parser → module loader (`import`) → type checker → register bytecode → VM → Cranelift JIT tier (`src/jit/`, feature `jit`). Engine-agnostic (imports are resolved by the host through `ImportResolver`) |
 | `crates/ember-physics` | rapier3d integration (sync, step, write-back, events, queries) |
 | `crates/ember-audio` | kira playback + spatial voices, silent fallback |
 | `crates/ember-renderer` | wgpu PBR renderer (IBL, CSM+PCF, SSAO, bloom, ACES/AgX, GPU skinning and morph targets, instanced particle billboards), glTF import. No ECS knowledge |
@@ -27,7 +27,7 @@ contributor. Read it before changing code.
 | `projects/brackeys3d` | Port of Brackeys' CC0 "3D game in Godot" tutorial for engine comparison: scene, prefabs, materials and input generated from the Godot project by `tools/godot_to_ember.py`, ProtoController hand-ported to Spark (`crates/ember-runtime/tests/brackeys3d.rs`); `tools/bench.sh` benchmarks it against Godot 4.3 (results in its README) |
 | `tools/build_dist.py` | Distribution build (into `target/dist-build`): a self-contained editor folder (`dist/ember-<version>-<os>/`, swapped in only when complete) with stripped `dist`-profile players for every target this machine can build in `players/<target>/` (found by the export dialog/CLI/RPC), build-machine paths remapped; `--install-targets` lets it run `rustup target add` |
 | `tools/vdesk` | Private virtual desktop (Xvfb + xfwm4 + XTEST + ffmpeg) to drive and screenshot the real GUI in tests and reviews |
-| `docs/` | `getting-started.md` (tutorial), `architecture.md`, `scripting-api.md`, `rpc.md`, `renderer.md`, `profiling.md` (frame profiler: `EMBER_PROFILE`, `profiler.*` RPC, Perfetto traces), `ui.md` (game UI guide), `navigation.md`, `spark/spec.md` (grammar), `spark/coming-from-lua.md`, `spark/abi.md` (host ABI); `backlog.md` (open findings from reviews and user tests) |
+| `docs/` | `getting-started.md` (tutorial), `architecture.md`, `scripting-api.md`, `rpc.md`, `renderer.md`, `profiling.md` (frame profiler: `EMBER_PROFILE`, `profiler.*` RPC, Perfetto traces), `ui.md` (game UI guide), `navigation.md`, `spark/spec.md` (grammar), `spark/coming-from-lua.md`, `spark/abi.md` (host ABI), `spark/jit.md` (native-code tier); `backlog.md` (open findings from reviews and user tests) |
 | `.claude/skills/` | Task-specific playbooks (development, Spark scripting, building games through the editor API) |
 
 Dependency direction is strictly downward (editor → runtime → {spark, physics,
@@ -65,7 +65,10 @@ cargo run -p ember-editor -- export --project projects/sandbox --out dist/sandbo
   with a `// SAFETY:` comment explaining the invariants. The only current
   use: `ember_runtime::display::apply_env` (process-start environment setup
   so the editor/player find the desktop session without user-set variables),
-  called once as the first statement of each binary's `main`. Test-only: the
+  called once as the first statement of each binary's `main`, and the Spark
+  JIT tier `crates/spark/src/jit/` (`#![allow(unsafe_code)]` on that module
+  tree only: calling Cranelift-generated code and rebuilding references in
+  its helpers; safety argument in `docs/spark/jit.md`). Test-only: the
   counting global allocators of `crates/ember-runtime/tests/animation_alloc.rs`
   and `crates/ember-runtime/tests/particles_alloc.rs` (enforce the
   allocation-free animation and particle updates).

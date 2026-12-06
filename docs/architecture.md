@@ -28,7 +28,7 @@ dependencies. Lower layers never know about higher ones.
 | Crate | Depends on | Responsibility |
 |-------|-----------|----------------|
 | `ember-core` | glam, hecs, serde, ron | Data model: ECS, components, scenes, input state and actions, save games, atomic file writes. No GPU/audio/physics. |
-| `spark` (`spark-lang`) | glam | Spark compiler + VM. Engine-agnostic: the host registers bindings. |
+| `spark` (`spark-lang`) | glam, cranelift (feature `jit`) | Spark compiler + VM. Engine-agnostic: the host registers bindings. Hot functions are compiled to machine code by a Cranelift JIT tier (`crates/spark/src/jit/`, see `docs/spark/jit.md`); the interpreter remains the reference and the fallback. |
 | `ember-physics` | ember-core, rapier3d | Syncs ECS bodies/colliders/joints with rapier, events, layered queries, character controller, mesh colliders, render interpolation. |
 | `ember-audio` | kira | Clip cache (decoded or streamed), mixer buses and effects, voices with priorities and stealing, 3D attenuation/cones/doppler; silent fallback without a device. See `audio.md`. |
 | `ember-renderer` | wgpu, gltf, image | PBR/IBL renderer: directional, point and spot lights with cascaded and atlas shadows, fog, SSAO, MSAA/FXAA, bloom, eye adaptation, tonemapping and color grading with LUTs, depth of field, box-projected reflection probes, screen-space reflections, baked irradiance volumes (L1 SH probe grids), rectangle and disc area lights, froxel volumetric fog, toon/rim/outline materials, debug views, GPU skinning and morph targets, custom material shaders (validated WGSL hooks), projected box decals, instanced soft and lit particle billboards and trail strips; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
