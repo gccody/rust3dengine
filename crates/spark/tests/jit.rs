@@ -1231,7 +1231,8 @@ fn guarded_lines_cost_linear_code() {
             "{shape} {n}: {:?}",
             module.jit_stats()
         );
-        module.jit_code_size()
+        let (b, ir) = module.jit_code_size();
+        (b, ir, module.jit_stats().versioned_loops)
     };
     for shape in ["arith", "field", "element", "helper", "fuel"] {
         // (Lines with a helper call or a loop take more IR: fewer, to stay
@@ -1244,9 +1245,9 @@ fn guarded_lines_cost_linear_code() {
             "field" | "element" if !inline => 10,
             _ => 40,
         };
-        let (b1, ir1) = size(shape, n);
-        let (b2, ir2) = size(shape, 2 * n);
-        let (b4, ir4) = size(shape, 4 * n);
+        let (b1, ir1, v1) = size(shape, n);
+        let (b2, ir2, v2) = size(shape, 2 * n);
+        let (b4, ir4, v4) = size(shape, 4 * n);
         // Machine code per IR instruction stays in the optimized range.
         for (b, ir) in [(b1, ir1), (b2, ir2), (b4, ir4)] {
             assert!(
@@ -1257,11 +1258,23 @@ fn guarded_lines_cost_linear_code() {
         // Code per added line does not grow with the lines before it:
         // `2n` more lines cost about twice what `n` more did (quadratic
         // growth would make it four times).
-        let (d1, d2) = (b2 - b1, b4 - b2);
-        assert!(
-            d2 <= d1 * 5 / 2 + 2048,
-            "{shape}: {b1} -> {b2} -> {b4} bytes ({ir1} -> {ir2} -> {ir4} IR)"
+        let what = format!(
+            "{shape}: {b1} -> {b2} -> {b4} bytes ({ir1} -> {ir2} -> {ir4} IR, \
+             {v1} -> {v2} -> {v4} versioned loops)"
         );
+        // A loop compiled in two copies doubles its code once, within
+        // per-loop and per-function bounds, so the number of versioned
+        // loops changes with the size. With the same number, `2n` more
+        // lines cost about twice what `n` more did (quadratic growth
+        // would make it four times); otherwise four times the lines cost
+        // at most six times as much (quadratic: sixteen, or eight after a
+        // doubling).
+        if v1 == v2 && v2 == v4 {
+            let (d1, d2) = (b2 - b1, b4 - b2);
+            assert!(d2 <= d1 * 5 / 2 + 2048, "{what}");
+        } else {
+            assert!(b4 <= b1 * 6 + 2048 && b4 <= b2 * 3 + 2048, "{what}");
+        }
         same(&guard_lines(shape, 20), "main", &[], 1, &unlimited);
     }
 }

@@ -1086,15 +1086,23 @@ impl Facts {
 }
 
 /// A loop compiled in two copies (see `analysis::LoopPlan`): the
-/// pre-header that every edge from outside enters, the blocks of the
-/// hoisted copy (`a`) and of the plain copy (`b`) for the loop's blocks
-/// `header..=last`, and `to_b`, the plain copy's way in.
+/// pre-header that every edge into its header from outside enters, the
+/// blocks of the hoisted copy (`a`) and of the plain copy (`b`) for the
+/// loop's blocks `header..=last`, and `to_b`, the plain copy's way in.
+/// A loop entered at another block `entry` (a `while` loop, entered at
+/// its test) is inverted: the edges from outside enter `test`, one more
+/// copy of that block, whose edge into the loop goes to the pre-header,
+/// so a loop that runs no iteration pays for the test only; `to_b_test`
+/// is the plain copy's way in at `entry`.
 struct Version {
     plan: usize,
     header: usize,
+    entry: usize,
     last: usize,
     pre: ir::Block,
     to_b: ir::Block,
+    test: ir::Block,
+    to_b_test: ir::Block,
     a: Vec<ir::Block>,
     b: Vec<ir::Block>,
 }
@@ -1154,9 +1162,12 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                     Version {
                         plan,
                         header: lp.header,
+                        entry: lp.entry,
                         last: lp.last,
                         pre: b.create_block(),
                         to_b: b.create_block(),
+                        test: b.create_block(),
+                        to_b_test: b.create_block(),
                         a: (0..n).map(|_| b.create_block()).collect(),
                         b: (0..n).map(|_| b.create_block()).collect(),
                     }
@@ -1894,6 +1905,32 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         self.guard_soft(heap, pc, ctx::SOFT_LIMIT);
     }
 
+    /// Drops the heap values that the dead registers `regs` (not empty)
+    /// may hold, on an edge into a block that expects none, where the
+    /// interpreter would drop them later with no difference it could
+    /// tell (`analysis::early_drops`). One test on the hot path; the guard
+    /// facts survive (the values are dead: no fact is about them, and
+    /// dropping one cannot free a container a fact's register or global
+    /// still holds).
+    fn drop_stale(&mut self, regs: &[usize]) {
+        let facts = self.facts.clone();
+        let anchored = std::mem::take(&mut self.anchored);
+        let heap = self.heap_tags(regs);
+        let d = self.b.create_block();
+        self.b.set_cold_block(d);
+        let c = self.b.create_block();
+        self.b.ins().brif(heap, d, NOARGS, c, NOARGS);
+        self.switch_to(d);
+        let base = self.basev;
+        for &r in regs {
+            self.drop_check_at(base, Self::slot_off(r), false);
+        }
+        self.b.ins().jump(c, NOARGS);
+        self.b.seal_block(c);
+        self.continue_in(c, facts);
+        self.anchored = anchored;
+    }
+
     /// Non-zero if one of the slots of `regs` (not empty) holds a heap
     /// value: their tags are or-ed together and tested at once (a valid
     /// tag is below 16, and the heap tags are exactly those with bit 3
@@ -1975,26 +2012,10 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         }
     }
 
-    /// Whether register `r`, cached at the entry of block `bi` (in the
-    /// copy being translated), must be clean there: past the block's
-    /// dirty cut, or in a hoisted loop copy, a register the loop never
-    /// defines (its pre-header wrote it back).
+    /// Whether register `r`, cached at the entry of block `bi`, must be
+    /// clean there: past the block's dirty cut.
     fn must_be_clean(&self, bi: usize, r: usize) -> bool {
-        if r >= self.dirty_cut[bi] {
-            return true;
-        }
-        match self.copy {
-            Some((v, true)) => {
-                let ver = &self.versions[v];
-                (ver.header..=ver.last).contains(&bi)
-                    && self
-                        .an
-                        .loops
-                        .get(ver.plan)
-                        .is_some_and(|p| !p.defined.get(r))
-            }
-            _ => false,
-        }
+        r >= self.dirty_cut[bi]
     }
 
     fn needs_reconcile(&self, bi: usize) -> R<bool> {
@@ -2077,11 +2098,23 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 Ab::Unset => return Err("edge into unanalyzed block".to_string()),
             }
         }
-        let to_b = self
-            .versions
-            .iter()
-            .find(|v| v.pre == target)
-            .map(|v| v.to_b);
+        // Stale heap values the interpreter would drop later, at no
+        // difference it could tell: dropped here.
+        let (drops, clean): (Vec<usize>, Vec<usize>) = clean
+            .into_iter()
+            .partition(|&r| self.an.drop_ok.get(bi).is_some_and(|b| b.get(r)));
+        if !drops.is_empty() {
+            self.drop_stale(&drops);
+        }
+        let to_b = self.versions.iter().find_map(|v| {
+            if v.pre == target {
+                Some(v.to_b)
+            } else if v.test == target && v.entry != v.header {
+                Some(v.to_b_test)
+            } else {
+                None
+            }
+        });
         match (clean.is_empty(), to_b) {
             (true, _) => {}
             (false, Some(to_b)) => {
@@ -2257,6 +2290,15 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             if let Some(v) = self.versions.iter().position(|v| v.header == bi) {
                 self.preheader(v)?;
                 let (h, last) = (self.versions[v].header, self.versions[v].last);
+                let (e, test) = (self.versions[v].entry, self.versions[v].test);
+                if e != h {
+                    // The inverted loop's test, entered from outside (no
+                    // hoisted facts there).
+                    self.copy = None;
+                    let base = std::mem::take(&mut self.base);
+                    self.translate_block(e, test)?;
+                    self.base = base;
+                }
                 for hoisted in [true, false] {
                     if !hoisted {
                         if self.base_lost {
@@ -2290,9 +2332,9 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
     /// preferences.
     fn entry_state(&self, bi: usize) -> &'c [Ab] {
         let an: &'c Analysis = self.an;
-        if let Some((v, false)) = self.copy {
+        if let (false, Some((v, false))) = (an.entry_plain.is_empty(), self.copy) {
             let ver = &self.versions[v];
-            if (ver.header..=ver.last).contains(&bi) && !an.entry_plain.is_empty() {
+            if (ver.header..=ver.last).contains(&bi) {
                 return &an.entry_plain[bi];
             }
         }
@@ -2301,7 +2343,8 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
 
     /// The machine block an edge to block `bi` from the current point
     /// goes to: inside a loop copy, that copy's block; into a versioned
-    /// loop from outside, its pre-header.
+    /// loop from outside, its pre-header (or the extra copy of its test,
+    /// for an inverted loop).
     fn target_of(&self, bi: usize) -> ir::Block {
         if let Some((v, hoisted)) = self.copy {
             let ver = &self.versions[v];
@@ -2313,10 +2356,15 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 };
             }
         }
-        match self.versions.iter().find(|v| v.header == bi) {
-            Some(v) => v.pre,
-            None => self.blocks[bi],
+        for v in &self.versions {
+            if v.header == bi {
+                return v.pre;
+            }
+            if v.entry == bi {
+                return v.test;
+            }
         }
+        self.blocks[bi]
     }
 
     /// Records the current facts on an edge into `blk` (see
@@ -2427,10 +2475,17 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             (ver.header, ver.pre, ver.to_b, ver.a[0], ver.b[0], ver.plan)
         };
         let lp = self.an.loops.get(plan).ok_or("loop plan")?.clone();
-        // The plain copy's way in: counted, then its header.
+        // The plain copy's ways in: counted, then its header (or test).
         self.switch_to(to_b);
         self.count_loop(1);
         self.b.ins().jump(b0, NOARGS);
+        let ver = &self.versions[v];
+        if ver.entry != ver.header {
+            let (t, bt) = (ver.to_b_test, ver.b[ver.entry - ver.header]);
+            self.switch_to(t);
+            self.count_loop(1);
+            self.b.ins().jump(bt, NOARGS);
+        }
         // The pre-header, in the header's state (as `translate_block`).
         self.switch_to(pre);
         let cut = self.dirty_cut[h];
@@ -2531,14 +2586,6 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 .load(types::I8, flags(), self.ctxv, OFF_CRITICAL);
             self.check(crit, on);
             self.facts.no_critical = true;
-        }
-        // The registers the loop never defines are written back once
-        // here: the hoisted copy keeps them clean, so its side exits need
-        // not write them back.
-        for r in 0..self.an.nregs {
-            if !lp.defined.get(r) {
-                self.flush(r);
-            }
         }
         self.count_loop(0);
         self.base = self.facts.clone();

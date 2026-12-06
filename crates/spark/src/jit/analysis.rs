@@ -1087,6 +1087,18 @@ impl Bits {
             *w &= !(1 << (r % 64));
         }
     }
+    fn intersect(&mut self, o: &Bits) -> bool {
+        let mut changed = false;
+        for (a, b) in self.0.iter_mut().zip(&o.0) {
+            let n = *a & *b;
+            changed |= n != *a;
+            *a = n;
+        }
+        changed
+    }
+    fn fill(&mut self, v: bool) {
+        self.0.fill(if v { u64::MAX } else { 0 });
+    }
     fn union(&mut self, o: &Bits) -> bool {
         let mut changed = false;
         for (a, b) in self.0.iter_mut().zip(&o.0) {
@@ -1117,6 +1129,10 @@ pub(super) struct Analysis {
     /// of a versioned loop (see [`LoopPlan`]). Empty when no loop
     /// preferred anything (then it is `entry`).
     pub entry_plain: Vec<Vec<Ab>>,
+    /// Per loop header (or entry block), the preferred registers that
+    /// this function's own code may leave a heap value in, and that the
+    /// edges in drop if they do (see [`early_drops`]); empty elsewhere.
+    pub drop_ok: Vec<Bits>,
     /// The loops compiled in two copies (see [`LoopPlan`]), by header
     /// block, in block order.
     pub loops: Vec<LoopPlan>,
@@ -1580,7 +1596,7 @@ pub(super) fn analyze<C>(
     for &e in &entries {
         is_entry[block_of[e]] = true;
     }
-    let mut entry = forward(&cx, &blocks, &live_in, &start, &is_entry, &[], work)?;
+    let mut entry = forward(&cx, &blocks, &live_in, &start, &is_entry, &[], &[], work)?;
     // Second pass: at loop headers, the dead registers that the loop
     // writes, and only as plain values, are made `Plain`: the edges into
     // the loop from outside (and its entry stub) check that they hold no
@@ -1601,6 +1617,33 @@ pub(super) fn analyze<C>(
         }
     }
     let mut prefer: Vec<Vec<bool>> = Vec::new();
+    let mut picks: Vec<Option<(Vec<bool>, Vec<bool>)>> = vec![None; nb];
+    let may_drop = early_drops(&cx, &blocks, &entry, nregs, work)?;
+    let mut drop_ok: Vec<Bits> = vec![Bits::new(0); nb];
+    // Where this function's own code may leave a heap value in a dead
+    // register: the states if no entry stub entered and the caller left
+    // no heap value in the frame (stale values of the caller still reach
+    // the checks, but at most until the first overwrite in each call).
+    let local = if loop_end.iter().any(Option::is_some) {
+        let mut st = start.clone();
+        for (r, a) in st.iter_mut().enumerate() {
+            if *a == Ab::Mem && r >= f.params.len() {
+                *a = Ab::Plain;
+            }
+        }
+        forward(
+            &cx,
+            &blocks,
+            &live_in,
+            &st,
+            &vec![false; nb],
+            &[],
+            &[],
+            work,
+        )?
+    } else {
+        Vec::new()
+    };
     for h in 0..nb {
         let Some(last) = loop_end[h] else { continue };
         {
@@ -1638,28 +1681,122 @@ pub(super) fn analyze<C>(
                     }
                 }
             }
-            prefer[h] = how.iter().map(|&x| x == 1).collect();
+            let pick: Vec<bool> = how.iter().map(|&x| x == 1).collect();
+            let lb = block_of[last];
+            // The candidates an edge from outside the loop may bring a
+            // heap value of this function into: its state at the end of
+            // the predecessor in `local` (without preferences, which only
+            // add plain registers). The others still check, for stale
+            // values of the caller (soft exits, rare).
+            let mut bad = vec![false; nregs];
+            for bi in h..=lb {
+                for &p in &blocks[bi].preds {
+                    if p >= h && p <= lb {
+                        continue;
+                    }
+                    work.charge(nregs + (blocks[p].end - blocks[p].start) * EFFECT)?;
+                    let mut state = local[p].clone();
+                    if state.iter().all(|a| *a == Ab::Unset) {
+                        continue;
+                    }
+                    for slot in &mut state {
+                        if *slot == Ab::Unset {
+                            *slot = Ab::Mem;
+                        }
+                    }
+                    for (q, instr) in f.code[blocks[p].start..blocks[p].end].iter().enumerate() {
+                        let e = effect(&cx, blocks[p].start + q, instr, &AbState(&mut state));
+                        apply(&mut state, &e);
+                    }
+                    for (r, x) in bad.iter_mut().enumerate() {
+                        *x |= state[r] == Ab::Mem;
+                    }
+                }
+            }
+            picks[h] = Some((pick, bad));
         }
+    }
+    // The loops compiled in two copies, chosen in the states without
+    // preferences (the plans do not depend on them).
+    let mut loop_plans = plan_loops(&cx, &blocks, &block_of, &entries, &entry, &loop_end, work)?;
+    // Preferences: at the header and wherever the edges from outside
+    // enter (the test of a `while` loop), a register the loop writes,
+    // only as plain values, dead there. An edge that brings a heap value
+    // into one drops it if that cannot be told apart from the
+    // interpreter's later drop (`drop_ok`), else enters the plain copy of
+    // a versioned loop; a loop without one prefers only what an edge from
+    // outside cannot bring a heap value into, or it may drop.
+    for (h, p) in picks.into_iter().enumerate() {
+        let Some((mut pick, bad)) = p else { continue };
+        let plan = loop_plans.iter().find(|lp| lp.header == h);
+        let lb = loop_end[h].map_or(h, |l| block_of[l]);
+        let e = loop_entry(&blocks, h, lb).filter(|&e| e != h);
+        if plan.is_none() {
+            for (r, x) in pick.iter_mut().enumerate() {
+                *x &= !bad[r] || (may_drop[h].get(r) && e.is_none_or(|e| may_drop[e].get(r)));
+            }
+        }
+        for t in std::iter::once(h).chain(e) {
+            let mut d = Bits::new(nregs);
+            for r in 0..nregs {
+                if pick[r] && bad[r] && may_drop[t].get(r) {
+                    d.set(r);
+                }
+            }
+            drop_ok[t] = d;
+        }
+        if let Some(e) = e {
+            prefer[e] = pick.clone();
+        }
+        prefer[h] = pick;
     }
     let mut entry_plain = Vec::new();
     if !prefer.is_empty() {
-        let pass2 = forward(&cx, &blocks, &live_in, &start, &is_entry, &prefer, work)?;
+        // The plain copy of a versioned loop runs in these states: its
+        // edges out of the loop bring them along.
+        let mut alt: Vec<Option<(Vec<Ab>, usize, usize)>> = vec![None; nb];
+        for lp in &loop_plans {
+            for bi in lp.header..=lp.last {
+                if blocks[bi]
+                    .succs
+                    .iter()
+                    .all(|&t| t >= lp.header && t <= lp.last)
+                {
+                    continue;
+                }
+                work.charge(nregs + (blocks[bi].end - blocks[bi].start) * EFFECT)?;
+                let mut state = entry[bi].clone();
+                for slot in &mut state {
+                    if *slot == Ab::Unset {
+                        *slot = Ab::Mem;
+                    }
+                }
+                for (q, instr) in f.code[blocks[bi].start..blocks[bi].end].iter().enumerate() {
+                    let e = effect(&cx, blocks[bi].start + q, instr, &AbState(&mut state));
+                    apply(&mut state, &e);
+                }
+                alt[bi] = Some((state, lp.header, lp.last));
+            }
+        }
+        let pass2 = forward(
+            &cx, &blocks, &live_in, &start, &is_entry, &prefer, &alt, work,
+        )?;
         entry_plain = std::mem::replace(&mut entry, pass2);
+        // Both copies of a versioned loop cache the same registers
+        // (preferences only choose between `Plain` and `Mem`), checked.
+        loop_plans.retain(|lp| {
+            (lp.header..=lp.last).all(|bi| {
+                entry[bi]
+                    .iter()
+                    .zip(&entry_plain[bi])
+                    .all(|(a, b)| match (a, b) {
+                        (Ab::Reg(x), Ab::Reg(y)) => x == y,
+                        (Ab::Reg(_), _) | (_, Ab::Reg(_)) => false,
+                        _ => true,
+                    })
+            })
+        });
     }
-    let loop_plans = plan_loops(
-        &cx,
-        &blocks,
-        &block_of,
-        &entries,
-        &entry,
-        if entry_plain.is_empty() {
-            &entry
-        } else {
-            &entry_plain
-        },
-        &loop_end,
-        work,
-    )?;
 
     // The entry stubs load every register cached at their entry point:
     // refuse here if that alone would exceed the IR budget of a compile.
@@ -1795,6 +1932,7 @@ pub(super) fn analyze<C>(
         live_in,
         entry,
         entry_plain,
+        drop_ok,
         loops: loop_plans,
         entries,
         seg_start,
@@ -1811,7 +1949,10 @@ pub(super) fn analyze<C>(
 /// entry stub may find anything there), unless `prefer[b][r]` (if given)
 /// makes dead register `r` `Plain` at the entry of block `b`: the edges
 /// into it, entry stubs included, check that it holds no heap value
-/// (`Tr::require_clean`).
+/// (`Tr::require_clean`). `alt[b]`, for a block `b` of a loop
+/// `h..=last` compiled in two copies, is its state at the end in the
+/// plain copy: its edges out of the loop bring that state too.
+#[allow(clippy::too_many_arguments)]
 fn forward<C>(
     cx: &Ctx<'_, C>,
     blocks: &[Block],
@@ -1819,6 +1960,7 @@ fn forward<C>(
     start: &[Ab],
     is_entry: &[bool],
     prefer: &[Vec<bool>],
+    alt: &[Option<(Vec<Ab>, usize, usize)>],
     budget: &mut Work,
 ) -> Result<Vec<Vec<Ab>>, String> {
     let f = cx.f;
@@ -1861,8 +2003,15 @@ fn forward<C>(
         for &s in &blocks[bi].succs {
             let live = &live_in[blocks[s].start];
             let mut changed_s = false;
+            let other = alt
+                .get(bi)
+                .and_then(Option::as_ref)
+                .filter(|(_, h, last)| s < *h || s > *last);
             for r in 0..nregs {
                 let mut j = join(entry[s][r], state[r], live.get(r));
+                if let Some((st, _, _)) = other {
+                    j = join(j, st[r], live.get(r));
+                }
                 if !live.get(r) {
                     if preferred(s, r) {
                         j = Ab::Plain;
@@ -2103,6 +2252,11 @@ pub(super) struct Counted {
 #[derive(Clone, Debug)]
 pub(super) struct LoopPlan {
     pub header: usize,
+    /// The block the edges from outside enter: the header, or for a loop
+    /// with its test at the bottom (`while`), the test's block (the
+    /// header is then reached from outside only by entry stubs, which go
+    /// to the plain copy).
+    pub entry: usize,
     pub last: usize,
     pub arrays: Vec<HoistArr>,
     pub counted: Option<Counted>,
@@ -2110,10 +2264,6 @@ pub(super) struct LoopPlan {
     /// stores: the pre-header checks that none is open, and the stores
     /// skip their check.
     pub no_critical: bool,
-    /// The registers the loop defines (besides its counter at the end):
-    /// the others keep their value through the loop, so the pre-header
-    /// writes them back once and the hoisted copy keeps them clean.
-    pub defined: Bits,
 }
 
 /// Bytecode instructions of one loop that may be compiled twice.
@@ -2121,17 +2271,142 @@ const MAX_VERSIONED_LOOP: usize = 400;
 /// Bytecode instructions per function that may be compiled twice.
 const MAX_VERSIONED: usize = 1200;
 
+/// Per block, the registers whose heap value machine code may drop at the
+/// block's entry, although the interpreter would drop it later, when it
+/// overwrites the register (see "Dropping dead values early" in
+/// `docs/spark/jit.md`): those that every path from there overwrites, or
+/// releases by returning from a frame that clears its registers, through
+/// instructions that cannot change the heap (no store, copy, call or
+/// helper step: [`fact_kills`] says they kill no fact). Nothing on such a
+/// path can tell the two drops apart: only a copy on write reads a
+/// reference count, the allocation budget never gives bytes back, and a
+/// drop runs no user code. A path that faults (or ends otherwise) leaves
+/// the value to whoever overwrites the slot later, so it allows nothing.
+/// The greatest fixed point, backwards, in the states `entry`.
+fn early_drops<C>(
+    cx: &Ctx<'_, C>,
+    blocks: &[Block],
+    entry: &[Vec<Ab>],
+    nregs: usize,
+    work: &mut Work,
+) -> Result<Vec<Bits>, String> {
+    let f = cx.f;
+    let nb = blocks.len();
+    // Per block: each instruction's registers it defines, or `None` if
+    // it may change the heap.
+    let mut steps: Vec<Vec<Option<Vec<usize>>>> = Vec::with_capacity(nb);
+    for (bi, b) in blocks.iter().enumerate() {
+        work.charge(nregs + (b.end - b.start) * EFFECT)?;
+        let mut state = entry[bi].clone();
+        for slot in &mut state {
+            if *slot == Ab::Unset {
+                *slot = Ab::Mem;
+            }
+        }
+        let mut v = Vec::with_capacity(b.end - b.start);
+        for (q, instr) in f.code[b.start..b.end].iter().enumerate() {
+            let e = effect(cx, b.start + q, instr, &AbState(&mut state));
+            apply(&mut state, &e);
+            let k = fact_kills(instr, e.plan, false);
+            v.push(
+                (!k.all && !k.elements && e.clobber_from.is_none())
+                    .then(|| e.defs.iter().map(|&(r, _)| usize::from(r)).collect()),
+            );
+        }
+        steps.push(v);
+    }
+    let mut ok = vec![
+        {
+            let mut b = Bits::new(nregs);
+            b.fill(true);
+            b
+        };
+        nb
+    ];
+    let mut changed = true;
+    let mut rounds = 0usize;
+    while changed {
+        changed = false;
+        rounds += 1;
+        if rounds > 1000 {
+            return Err("analysis did not converge".to_string());
+        }
+        for bi in (0..nb).rev() {
+            let b = &blocks[bi];
+            work.charge(nregs / 8 * (b.succs.len() + 1) + (b.end - b.start) * 2)?;
+            let mut cur = Bits::new(nregs);
+            if b.succs.is_empty() {
+                let returns = matches!(
+                    f.code.get(b.end.wrapping_sub(1)),
+                    Some(Instr::Return { .. } | Instr::ReturnUnit)
+                );
+                cur.fill(returns && f.clear_on_return);
+                if f.keep_receiver {
+                    cur.clear(0);
+                }
+            } else {
+                cur.fill(true);
+                for &s in &b.succs {
+                    cur.intersect(&ok[s]);
+                }
+            }
+            for step in steps[bi].iter().rev() {
+                match step {
+                    None => cur.fill(false),
+                    Some(defs) => {
+                        for &r in defs {
+                            cur.set(r);
+                        }
+                    }
+                }
+            }
+            if ok[bi] != cur {
+                ok[bi] = cur;
+                changed = true;
+            }
+        }
+    }
+    Ok(ok)
+}
+
+/// Whether the loop with header block `h` and last block `lb` can be
+/// versioned, and if so, the block the edges from outside enter (see
+/// [`LoopPlan::entry`]): a loop of at most [`MAX_VERSIONED_LOOP`]
+/// instructions with no other loop header inside, entered from outside
+/// either only at its header, or only at one other block (its header then
+/// has no predecessor outside).
+fn versionable(blocks: &[Block], entries: &[usize], h: usize, lb: usize) -> Option<usize> {
+    let (lo, hi) = (blocks[h].start, blocks[lb].end);
+    if hi - lo > MAX_VERSIONED_LOOP || entries.iter().any(|&e| e > lo && e < hi) {
+        return None;
+    }
+    loop_entry(blocks, h, lb)
+}
+
+/// The block that the edges from outside enter the loop with header
+/// block `h` and last block `lb` through: the header, or one other block
+/// if the header has no predecessor outside (a `while` loop, entered at
+/// its test). `None` if there are several.
+fn loop_entry(blocks: &[Block], h: usize, lb: usize) -> Option<usize> {
+    let outside = |bi: usize| blocks[bi].preds.iter().any(|&p| p < h || p > lb);
+    let mut inner = (h + 1..=lb).filter(|&bi| outside(bi));
+    match (inner.next(), inner.next()) {
+        (None, _) => Some(h),
+        (Some(e), None) if !outside(h) => Some(e),
+        _ => None,
+    }
+}
+
 /// Chooses the loops to compile in two copies and what their pre-headers
-/// check (see [`LoopPlan`]). `entry` are the final block states, `plain`
-/// the states without loop-header preferences.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+/// check (see [`LoopPlan`]), in the block states `entry` without
+/// loop-header preferences.
+#[allow(clippy::too_many_lines)]
 fn plan_loops<C>(
     cx: &Ctx<'_, C>,
     blocks: &[Block],
     block_of: &[usize],
     entries: &[usize],
     entry: &[Vec<Ab>],
-    plain: &[Vec<Ab>],
     loop_end: &[Option<usize>],
     work: &mut Work,
 ) -> Result<Vec<LoopPlan>, String> {
@@ -2145,33 +2420,13 @@ fn plan_loops<C>(
         let lb = block_of[last_pc];
         let (lo, hi) = (blocks[h].start, blocks[lb].end);
         let len = hi - lo;
-        if len > MAX_VERSIONED_LOOP || len > budget {
+        if len > budget {
             continue;
         }
-        // Innermost: no other entry point (loop header) inside.
-        if entries.iter().any(|&e| e > lo && e < hi) {
+        let Some(eb) = versionable(blocks, entries, h, lb) else {
             continue;
-        }
-        // Entered only through its header.
-        if (h + 1..=lb).any(|bi| blocks[bi].preds.iter().any(|&p| p < h || p > lb)) {
-            continue;
-        }
+        };
         work.charge((lb + 1 - h) * nregs + len * EFFECT)?;
-        // Both copies cache the same registers.
-        let agree = (h..=lb).all(|bi| {
-            entry[bi].iter().zip(&plain[bi]).all(|(a, b)| match (a, b) {
-                (Ab::Reg(x), Ab::Reg(y)) => x == y,
-                (Ab::Reg(_), _) | (_, Ab::Reg(_)) => false,
-                _ => true,
-            })
-        });
-        if !agree {
-            continue;
-        }
-        let prefers = entry[h]
-            .iter()
-            .zip(&plain[h])
-            .any(|(a, b)| *a == Ab::Plain && *b != Ab::Plain);
         // The effects as the hoisted copy plans them.
         let mut defined = Bits::new(nregs);
         let mut effects = Vec::with_capacity(len);
@@ -2229,8 +2484,8 @@ fn plan_loops<C>(
             let regs = if c.step { 3 } else { 2 };
             c.counter + regs <= nregs && (0..regs).all(|i| !defined.get(c.counter + i))
         });
-        // The last instruction's definitions count too (from here on only
-        // for `defined`: the counter is the only one of a counted loop).
+        // The last instruction's definitions count too for the arrays (a
+        // counted loop's is its counter, never an array).
         if let Some((_, e)) = effects.last() {
             for &(r, _) in &e.defs {
                 defined.set(usize::from(r));
@@ -2353,20 +2608,17 @@ fn plan_loops<C>(
             arrays.clear();
         }
         let no_critical = !kills.all && stores;
-        if arrays.is_empty() && !no_critical && !prefers {
+        if arrays.is_empty() && !no_critical {
             continue;
         }
         budget -= len;
-        if let Some(c) = counted {
-            defined.set(c.counter);
-        }
         out.push(LoopPlan {
             header: h,
+            entry: eb,
             last: lb,
             arrays,
             counted,
             no_critical,
-            defined,
         });
     }
     Ok(out)
