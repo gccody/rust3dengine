@@ -125,6 +125,12 @@ pub(super) struct Backend {
     /// already proved them (counted while translating, refused functions
     /// included; see `JitStats::fact_hits`).
     pub fact_hits: usize,
+    /// Map instructions translated to calls of their lean helpers
+    /// (counted like `fact_hits`; see `JitStats::map_helpers`).
+    pub map_helpers: usize,
+    /// Allocations, `push` and `pop` translated to calls of their lean
+    /// helpers (see `JitStats::alloc_helpers`).
+    pub alloc_helpers: usize,
     /// Functions compiled so far (see [`MODULE_FUNCTIONS`]).
     pub functions: usize,
     /// A compile failed midway (or panicked): the contexts may be
@@ -326,6 +332,8 @@ impl Backend {
             mem_bytes: 0,
             ir_total: 0,
             fact_hits: 0,
+            map_helpers: 0,
+            alloc_helpers: 0,
             functions: 0,
             broken: false,
         })
@@ -609,6 +617,8 @@ fn compile_once<C>(
     let host_cc = be.host_cc;
     let tcfg = be.jit.target_config();
     let hits;
+    let maps;
+    let allocs;
     let built = {
         let self_ref = be.jit.declare_func_in_func(id, &mut be.cx.func);
         let mut b = FunctionBuilder::new(&mut be.cx.func, &mut be.fcx);
@@ -617,6 +627,8 @@ fn compile_once<C>(
             t.stack_check = stack_check;
             let r = t.build();
             hits = t.fact_hits;
+            maps = t.map_helpers;
+            allocs = t.alloc_helpers;
             (r, t.over)
         };
         if r.is_ok() {
@@ -636,6 +648,8 @@ fn compile_once<C>(
     let ir_insts = be.cx.func.dfg.num_insts();
     be.ir_total += ir_insts;
     be.fact_hits += hits;
+    be.map_helpers += maps;
+    be.alloc_helpers += allocs;
     if let Err(e) = built {
         be.jit.clear_context(&mut be.cx);
         // Drops the SSA builder's per-variable maps (the context is reused).
@@ -1022,6 +1036,11 @@ struct Tr<'a, 'b, 'c, C> {
     /// Guards this function left out thanks to facts (see
     /// [`Backend::fact_hits`]).
     fact_hits: usize,
+    /// Map instructions sent to their lean helpers (see
+    /// [`Backend::map_helpers`]).
+    map_helpers: usize,
+    /// Allocations, `push` and `pop` sent to their lean helpers.
+    alloc_helpers: usize,
     /// A zero of each machine type (defined in the entry block).
     zeros: [(ir::Type, ir::Value); 4],
     /// The native-call entry checks the native stack floor itself (a
@@ -1208,6 +1227,8 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             after_interp: None,
             over: false,
             fact_hits: 0,
+            map_helpers: 0,
+            alloc_helpers: 0,
             zeros,
             stack_check: false,
             checked_at: None,
@@ -1271,6 +1292,13 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
 
     fn sig(&mut self, name: &'static str, params: &[ir::Type], rets: &[ir::Type]) -> ir::SigRef {
         if let Some(s) = self.sigs.get(name) {
+            // One name, one shape (a reused name would call a helper with
+            // the wrong arguments).
+            debug_assert!(
+                self.b.func.dfg.signatures[*s].params.len() == params.len()
+                    && self.b.func.dfg.signatures[*s].returns.len() == rets.len(),
+                "helper signature `{name}` reused with another shape"
+            );
             return *s;
         }
         // Helpers are Rust `extern "C"` functions: the host convention.
@@ -4152,7 +4180,131 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         let rest = i64::from(self.an.charged_after[pc]) - 1;
         let c = |t: &mut Self, v: i64| t.i64c(v);
         let mut metered = false;
+        // The helper's result is the instruction's plain result (`MapHas`,
+        // `MapRemove`) or its branch decision (`ForMap`).
+        let mut plain_result = None;
+        let mut branch_to = None;
+        if matches!(
+            instr,
+            I::GetMap { .. }
+                | I::MapGetOr { .. }
+                | I::MapHas { .. }
+                | I::MapRemove { .. }
+                | I::SetMap { .. }
+                | I::ForMap { .. }
+        ) {
+            self.map_helpers += 1;
+        }
         let r = match instr {
+            I::GetMap { dst, map, key } | I::MapGetOr { dst, map, key } => {
+                let default = i64::from(matches!(instr, I::MapGetOr { .. }));
+                let a = [
+                    ctxv,
+                    base,
+                    c(self, i64::from(dst)),
+                    c(self, i64::from(map)),
+                    c(self, i64::from(key)),
+                    c(self, default),
+                ];
+                let sig = self.sig("map_get", &[i64t; 6], &[i64t]);
+                self.call_helper(sig, self.h.map_get, &a)[0]
+            }
+            I::MapHas { dst, map, key } | I::MapRemove { dst, map, key } => {
+                let remove = i64::from(matches!(instr, I::MapRemove { .. }));
+                let a = [
+                    ctxv,
+                    base,
+                    c(self, i64::from(map)),
+                    c(self, i64::from(key)),
+                    c(self, remove),
+                ];
+                let sig = self.sig("map_has", &[i64t; 5], &[i64t]);
+                plain_result = Some(dst);
+                self.call_helper(sig, self.h.map_has, &a)[0]
+            }
+            I::SetMap { map, key, src } => {
+                let f = self.fuel_val();
+                let fin = self.b.ins().iadd_imm_s(f, rest);
+                let a = [
+                    ctxv,
+                    base,
+                    c(self, i64::from(map)),
+                    c(self, i64::from(key)),
+                    c(self, i64::from(src)),
+                    fin,
+                ];
+                let sig = self.sig("set_map", &[i64t; 6], &[i64t]);
+                metered = true;
+                self.call_helper(sig, self.h.set_map, &a)[0]
+            }
+            I::NewStruct {
+                dst,
+                start,
+                ty: what,
+            }
+            | I::NewVariant {
+                dst,
+                start,
+                ctor: what,
+            }
+            | I::NewArray {
+                dst,
+                start,
+                count: what,
+            } => {
+                let kind = match instr {
+                    I::NewStruct { .. } => super::helpers::NEW_STRUCT,
+                    I::NewVariant { .. } => super::helpers::NEW_VARIANT,
+                    _ => super::helpers::NEW_ARRAY,
+                };
+                let f = self.fuel_val();
+                let fin = self.b.ins().iadd_imm_s(f, rest);
+                let a = [
+                    ctxv,
+                    base,
+                    c(self, kind),
+                    c(self, i64::from(dst)),
+                    c(self, i64::from(start)),
+                    c(self, i64::from(what)),
+                    fin,
+                ];
+                let sig = self.sig("new_value", &[i64t; 7], &[i64t]);
+                metered = true;
+                self.alloc_helpers += 1;
+                self.call_helper(sig, self.h.new_value, &a)[0]
+            }
+            I::ArrayPush { arr, src, take } => {
+                let f = self.fuel_val();
+                let fin = self.b.ins().iadd_imm_s(f, rest);
+                let a = [
+                    ctxv,
+                    base,
+                    c(self, i64::from(arr)),
+                    c(self, i64::from(src)),
+                    c(self, i64::from(take)),
+                    fin,
+                ];
+                let sig = self.sig("array_push", &[i64t; 6], &[i64t]);
+                metered = true;
+                self.alloc_helpers += 1;
+                self.call_helper(sig, self.h.push, &a)[0]
+            }
+            I::CallBuiltin1 {
+                builtin: Builtin::ArrayPop,
+                dst,
+                src,
+            } => {
+                let a = [ctxv, base, c(self, i64::from(dst)), c(self, i64::from(src))];
+                let sig = self.sig("array_pop", &[i64t; 4], &[i64t]);
+                self.alloc_helpers += 1;
+                self.call_helper(sig, self.h.pop, &a)[0]
+            }
+            I::ForMap { base: b, target } => {
+                let a = [ctxv, base, c(self, i64::from(b))];
+                let sig = self.sig("for_map", &[i64t; 3], &[i64t]);
+                branch_to = Some(target);
+                self.call_helper(sig, self.h.for_map, &a)[0]
+            }
             I::GetField { dst, src, field } => {
                 let a = [
                     ctxv,
@@ -4278,8 +4430,16 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         } else {
             self.check_fault(r, pc, Some(rest));
         }
+        if let Some(dst) = plain_result {
+            let v = self.b.ins().ireduce(types::I8, r);
+            self.def(usize::from(dst), Class::Bool, &[v]);
+            return Ok(true);
+        }
         for &(r, _) in &e.defs {
             self.def_mem(usize::from(r));
+        }
+        if let Some(target) = branch_to {
+            self.branch(r, target as usize, pc + 1)?;
         }
         Ok(true)
     }

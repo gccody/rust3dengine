@@ -1097,6 +1097,12 @@ pub struct JitStats {
     /// them earlier on the same path (array holder and storage kind,
     /// struct field count, uniqueness), counted at compile time.
     pub fact_hits: usize,
+    /// Map instructions (`get`, `has`, `remove`, insertion, `for k, v`)
+    /// compiled to calls of their lean helpers, counted at compile time.
+    pub map_helpers: usize,
+    /// New structs, enum values and arrays, `push` and `pop` compiled to
+    /// calls of their lean helpers, counted at compile time.
+    pub alloc_helpers: usize,
 }
 
 impl<C> Module<C> {

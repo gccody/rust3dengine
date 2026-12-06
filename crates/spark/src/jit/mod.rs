@@ -907,6 +907,14 @@ pub(crate) fn stats<C>(module: &Module<C>) -> crate::bytecode::JitStats {
             Ok(b) => b.as_ref().map_or(0, |be| be.fact_hits),
             Err(_) => 0,
         },
+        alloc_helpers: match module.jit.backend.try_borrow() {
+            Ok(b) => b.as_ref().map_or(0, |be| be.alloc_helpers),
+            Err(_) => 0,
+        },
+        map_helpers: match module.jit.backend.try_borrow() {
+            Ok(b) => b.as_ref().map_or(0, |be| be.map_helpers),
+            Err(_) => 0,
+        },
         code_memory: match module.jit.backend.try_borrow() {
             Ok(b) => b.as_ref().map_or(0, |be| be.mem_bytes),
             Err(_) => 0,

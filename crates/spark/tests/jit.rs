@@ -505,13 +505,29 @@ fn f(n: int) -> int { var xs: [int] = [1, 2, 3, 4, 5, 6, 7, 8]
     );
     let expect = if JitMode::inline_containers() { 2 } else { 0 };
     assert_eq!(module.jit_compiled_functions(), expect);
-    // ... while loops dominated by instructions machine code can only run
-    // through the generic helper (allocation, pushes) stay interpreted.
+    // ... and so are loops that allocate (lean helpers for new values
+    // and `push`) ...
     let alloc = "struct Item { id: int, x: float }
 fn f(n: int) -> int { var items: [Item] = []
  for i in 0..n { items.push(Item { id: i, x: float(i) * 0.5 }) }
  return items.len() }";
     let module = compile_ok(alloc);
+    run(
+        &module,
+        "f",
+        &[Value::Int(2_000)],
+        JitMode::Auto,
+        3,
+        &unlimited,
+    );
+    assert_eq!(module.jit_compiled_functions(), 1);
+    assert!(module.jit_stats().alloc_helpers >= 2);
+    // ... while loops dominated by instructions machine code can only run
+    // through the generic helper (strings) stay interpreted.
+    let strings = "fn f(n: int) -> int { var s = \"\"
+ for i in 0..n { s = s + str(i % 10) }
+ return s.len() }";
+    let module = compile_ok(strings);
     run(
         &module,
         "f",
@@ -540,10 +556,9 @@ fn f(n: int) -> int { var items: [Item] = []
 /// compiled by on-stack replacement within its single call.
 #[test]
 fn refused_functions_do_not_keep_other_loops_from_compiling() {
-    let src = "struct Item { id: int, x: float }
-fn grow(n: int) -> int { var items: [Item] = []
- for i in 0..n { items.push(Item { id: i, x: float(i) * 0.5 }) }
- return items.len() }
+    let src = "fn grow(n: int) -> int { var s = \"\"
+ for i in 0..n { s = s + str(i % 10) }
+ return s.len() }
 fn spin(n: int) -> int { var t = 0
  for i in 0..n { t = (t * 3 + i) % 1000003 }
  return t }
@@ -1521,6 +1536,426 @@ fn run(n: int) -> int {{
         assert_eq!(st.interpreted_calls, (20_000 / every) as u64, "{st:?}");
         same(&src, "run", &[Value::Int(20_000)], 1, &cfg);
     }
+}
+
+// ---- Maps ----
+
+const MAPS: &str = r#"
+var gm: {int: int} = {1: 10, 2: 20}
+fn ints(n: int) -> str {
+    var m: {int: int} = {}
+    var acc = 0
+    for i in 0..n {
+        m[(i * 37) % 101] = i
+        acc += m.get((i * 13) % 101, -1)
+        if m.has(i % 50) { acc += 1 }
+        if i % 7 == 0 {
+            if m.remove((i * 3) % 101) { acc += 100 }
+        }
+    }
+    for k, v in m {
+        acc += k * v
+        if k % 5 == 0 { m.remove(k + 1) }
+        if k % 11 == 0 { m[k + 1000] = 1 }
+    }
+    return f"{acc} {m.len()}"
+}
+fn strs(n: int) -> str {
+    var m: {str: int} = {}
+    for i in 0..n { m["k" + str(i % 17)] = i }
+    var acc = 0
+    for k, v in m { acc += v + k.len() }
+    let k = "k3"
+    acc += m.get(k, 0) + m[k]
+    if m.has("k99") { acc += 1 }
+    return f"{acc}"
+}
+fn missing(n: int) -> int {
+    var m: {int: int} = {}
+    var acc = 0
+    for i in 0..n { m[i] = i }
+    for i in 0..n + 5 { acc += m[i] }
+    return acc
+}
+fn aliased(n: int) -> int {
+    var m: {int: int} = {}
+    for i in 0..10 { m[i] = (i * 3 + 1) % 10 }
+    var k = 1
+    for i in 0..n {
+        k = m[k]
+        k = m.get(k, 0)
+    }
+    return k
+}
+fn heap_values(n: int) -> str {
+    var m: {int: str} = {}
+    var s = ""
+    for i in 0..n {
+        m[i % 5] = "v" + str(i)
+        s = m[i % 5]
+        let t = m.get(i % 7, "none")
+        if t.len() > 3 { s = t }
+    }
+    return s
+}
+fn global_map(n: int) -> int {
+    var acc = 0
+    for i in 0..n {
+        gm[i % 4] = i
+        acc += gm.get(i % 6, 0)
+        if gm.has(i % 3) { acc += gm[i % 3] }
+    }
+    for k, v in gm { acc += v }
+    return acc
+}
+fn int_loop(n: int) -> int {
+    var m: {int: int} = {}
+    for i in 0..n { m[(i * 7919) % 100003] = i }
+    var acc = 0
+    for i in 0..2 * n { acc += m.get((i * 7919) % 100003, 0) }
+    for i in 0..n step 2 { m.remove((i * 7919) % 100003) }
+    for k, v in m { acc += v }
+    return acc
+}
+"#;
+
+const MAP_CALLS: [(&str, i64); 7] = [
+    ("ints", 300),
+    ("strs", 60),
+    ("missing", 40),
+    ("aliased", 50),
+    ("heap_values", 40),
+    ("global_map", 50),
+    ("int_loop", 300),
+];
+
+#[test]
+fn map_instructions_agree_and_use_their_helpers() {
+    for (func, n) in MAP_CALLS {
+        let out = same(MAPS, func, &[Value::Int(n)], 3, &unlimited);
+        if func == "missing" {
+            assert!(out[0].result.contains("not found"), "{}", out[0].result);
+        } else {
+            assert!(
+                out[0].result.starts_with("ok: "),
+                "{func}: {}",
+                out[0].result
+            );
+        }
+    }
+    if !JitMode::available() {
+        return;
+    }
+    let module = compile_ok(MAPS);
+    for (func, n) in MAP_CALLS {
+        run(
+            &module,
+            func,
+            &[Value::Int(n)],
+            JitMode::Eager,
+            1,
+            &unlimited,
+        );
+        assert!(
+            module.jit_is_compiled(func),
+            "{func}: {:?}",
+            module.jit_stats()
+        );
+    }
+    let st = module.jit_stats();
+    // Every map instruction of the module, through a lean helper.
+    let listing = module.disassemble();
+    let map_instrs = [
+        "GetMap {",
+        "MapGetOr {",
+        "MapHas {",
+        "MapRemove {",
+        "SetMap {",
+        "ForMap {",
+    ]
+    .iter()
+    .map(|i| listing.matches(i).count())
+    .sum::<usize>();
+    assert!(map_instrs >= 25, "{listing}");
+    assert_eq!(st.map_helpers, map_instrs, "{st:?}");
+    // Only the missing key leaves machine code (a fault).
+    assert_eq!(st.side_exits, 1, "{st:?}");
+    // Integer-keyed map loops pay off without forcing.
+    let module = compile_ok(MAPS);
+    run(
+        &module,
+        "int_loop",
+        &[Value::Int(3000)],
+        JitMode::Auto,
+        1,
+        &unlimited,
+    );
+    assert!(
+        module.jit_is_compiled("int_loop"),
+        "{:?}",
+        module.jit_stats()
+    );
+}
+
+#[test]
+fn map_budgets_end_the_same_way() {
+    for (func, n) in [("ints", 60), ("strs", 20), ("heap_values", 12)] {
+        let total = same(MAPS, func, &[Value::Int(n)], 1, &unlimited)[0].instructions;
+        let step = (total / 300).max(1);
+        let mut budget = 1;
+        while budget <= total + 1 {
+            same(MAPS, func, &[Value::Int(n)], 1, &|c: &mut VmConfig| {
+                c.instruction_budget = Some(budget)
+            });
+            budget += if budget < 200 { 1 } else { step };
+        }
+        for bytes in (0..8000).step_by(40) {
+            same(MAPS, func, &[Value::Int(n)], 1, &|c: &mut VmConfig| {
+                c.max_allocation_bytes = Some(bytes)
+            });
+        }
+    }
+}
+
+#[test]
+fn maps_borrowed_by_the_host_fail_the_same_way() {
+    let mut seen = Vec::new();
+    for mode in MODES {
+        let module = compile_ok(MAPS);
+        let mut vm = Vm::new();
+        vm.config_mut().jit = mode;
+        let mut world = World::new();
+        let mut inst = Instance::new(Rc::clone(&module), SELF);
+        inst.init_globals(&mut vm, &mut world).unwrap();
+        let mut out = Vec::new();
+        let call = |inst: &mut Instance<World>, vm: &mut Vm, world: &mut World| match inst.call(
+            vm,
+            "global_map",
+            &[Value::Int(20)],
+            world,
+        ) {
+            Ok(v) => format!("ok: {v:?} {}", vm.last_instruction_count()),
+            Err(e) => format!("error: {e} {}", vm.last_instruction_count()),
+        };
+        for _ in 0..3 {
+            out.push(call(&mut inst, &mut vm, &mut world));
+        }
+        let Some(Value::Map(m)) = inst.get_global("gm").cloned() else {
+            panic!("gm is not a map");
+        };
+        {
+            let _shared = m.borrow();
+            out.push(call(&mut inst, &mut vm, &mut world));
+        }
+        {
+            let _exclusive = m.borrow_mut();
+            out.push(call(&mut inst, &mut vm, &mut world));
+        }
+        out.push(call(&mut inst, &mut vm, &mut world));
+        assert!(out[3].contains("borrowed by the host"), "{}", out[3]);
+        assert!(out[4].contains("borrowed by the host"), "{}", out[4]);
+        seen.push(out);
+    }
+    assert_eq!(seen[0], seen[1]);
+    assert_eq!(seen[0], seen[2]);
+}
+
+// ---- Allocation ----
+
+const ALLOCS: &str = r#"
+struct Item {
+    id: int
+    x: float
+    name: str
+    tags: [str]
+}
+enum Shape {
+    Dot
+    Circle(float)
+    Named(str, int)
+}
+var gxs: [int] = [1, 2, 3]
+fn structs(n: int) -> str {
+    var items: [Item] = []
+    var t = 0.0
+    for i in 0..n {
+        items.push(Item { id: i, x: float(i) * 0.5, name: "i" + str(i % 3), tags: [] })
+        let it = items[items.len() - 1]
+        t += it.x + float(it.name.len())
+        if i % 4 == 0 { let p = items.pop()
+            t += p.x }
+    }
+    return f"{t} {items.len()}"
+}
+fn variants(n: int) -> str {
+    var shapes: [Shape] = []
+    var t = 0.0
+    for i in 0..n {
+        if i % 3 == 0 { shapes.push(Shape.Dot) }
+        if i % 3 == 1 { shapes.push(Shape.Circle(float(i))) }
+        if i % 3 == 2 { shapes.push(Shape.Named("s", i)) }
+        match shapes[i] {
+            Dot => t += 1.0
+            Circle(r) => t += r
+            Named(s, k) => t += float(k + s.len())
+        }
+    }
+    return f"{t}"
+}
+fn arrays(n: int) -> str {
+    var acc = 0
+    var keep: [[int]] = []
+    for i in 0..n {
+        let a = [i, i + 1, i * 2]
+        acc += a[1] + a.len()
+        var b: [int] = []
+        b.push(i)
+        b.push(a[2])
+        acc += b.pop() + b.len()
+        if i % 5 == 0 { keep.push(a) }
+    }
+    return f"{acc} {keep.len()}"
+}
+fn pops(n: int) -> int {
+    var xs: [int] = []
+    for i in 0..n { xs.push(i) }
+    var acc = 0
+    for i in 0..n + 3 { acc += xs.pop() }
+    return acc
+}
+fn globals_push(n: int) -> int {
+    var acc = 0
+    for i in 0..n {
+        gxs.push(i)
+        acc += gxs.pop() + gxs.len()
+    }
+    return acc
+}
+"#;
+
+const ALLOC_CALLS: [(&str, i64); 5] = [
+    ("structs", 80),
+    ("variants", 60),
+    ("arrays", 80),
+    ("pops", 30),
+    ("globals_push", 40),
+];
+
+#[test]
+fn allocation_agrees_and_uses_its_helpers() {
+    for (func, n) in ALLOC_CALLS {
+        let out = same(ALLOCS, func, &[Value::Int(n)], 3, &unlimited);
+        if func == "pops" {
+            assert!(
+                out[0].result.contains("pop from an empty array"),
+                "{}",
+                out[0].result
+            );
+        } else {
+            assert!(
+                out[0].result.starts_with("ok: "),
+                "{func}: {}",
+                out[0].result
+            );
+        }
+    }
+    if !JitMode::available() {
+        return;
+    }
+    let module = compile_ok(ALLOCS);
+    for (func, n) in ALLOC_CALLS {
+        run(
+            &module,
+            func,
+            &[Value::Int(n)],
+            JitMode::Eager,
+            1,
+            &unlimited,
+        );
+        assert!(
+            module.jit_is_compiled(func),
+            "{func}: {:?}",
+            module.jit_stats()
+        );
+    }
+    let st = module.jit_stats();
+    let listing = module.disassemble();
+    let allocs = [
+        "NewStruct {",
+        "NewVariant {",
+        "NewArray {",
+        "ArrayPush {",
+        "ArrayPop",
+    ]
+    .iter()
+    .map(|i| listing.matches(i).count())
+    .sum::<usize>();
+    // (The globals' initializer builds `gxs`: one more array.)
+    assert!(allocs >= 15, "{listing}");
+    assert_eq!(st.alloc_helpers, allocs, "{st:?}");
+    // Only the empty pop leaves machine code (a fault).
+    assert_eq!(st.side_exits, 1, "{st:?}");
+}
+
+#[test]
+fn allocation_budgets_end_the_same_way() {
+    for (func, n) in [("structs", 12), ("variants", 12), ("arrays", 12)] {
+        let total = same(ALLOCS, func, &[Value::Int(n)], 1, &unlimited)[0].instructions;
+        let step = (total / 300).max(1);
+        let mut budget = 1;
+        while budget <= total + 1 {
+            same(ALLOCS, func, &[Value::Int(n)], 1, &|c: &mut VmConfig| {
+                c.instruction_budget = Some(budget)
+            });
+            budget += if budget < 200 { 1 } else { step };
+        }
+        let mut hit = false;
+        for bytes in (0..6000).step_by(24) {
+            let out = same(ALLOCS, func, &[Value::Int(n)], 1, &|c: &mut VmConfig| {
+                c.max_allocation_bytes = Some(bytes)
+            });
+            hit |= out[0].result.contains("memory limit exceeded");
+        }
+        assert!(hit, "{func}: no allocation budget was hit");
+    }
+}
+
+#[test]
+fn arrays_borrowed_by_the_host_push_and_pop_the_same_way() {
+    let mut seen = Vec::new();
+    for mode in MODES {
+        let module = compile_ok(ALLOCS);
+        let mut vm = Vm::new();
+        vm.config_mut().jit = mode;
+        let mut world = World::new();
+        let mut inst = Instance::new(Rc::clone(&module), SELF);
+        inst.init_globals(&mut vm, &mut world).unwrap();
+        let mut out = Vec::new();
+        let call = |inst: &mut Instance<World>, vm: &mut Vm, world: &mut World| match inst.call(
+            vm,
+            "globals_push",
+            &[Value::Int(20)],
+            world,
+        ) {
+            Ok(v) => format!("ok: {v:?} {}", vm.last_instruction_count()),
+            Err(e) => format!("error: {e} {}", vm.last_instruction_count()),
+        };
+        for _ in 0..3 {
+            out.push(call(&mut inst, &mut vm, &mut world));
+        }
+        let Some(Value::Array(a)) = inst.get_global("gxs").cloned() else {
+            panic!("gxs is not an array");
+        };
+        {
+            let _shared = a.borrow();
+            out.push(call(&mut inst, &mut vm, &mut world));
+        }
+        out.push(call(&mut inst, &mut vm, &mut world));
+        assert!(out[3].contains("borrowed by the host"), "{}", out[3]);
+        seen.push(out);
+    }
+    assert_eq!(seen[0], seen[1]);
+    assert_eq!(seen[0], seen[2]);
 }
 
 /// Mutual recursion, self recursion with several arguments, and calls in

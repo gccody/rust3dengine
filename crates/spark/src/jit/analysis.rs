@@ -678,9 +678,11 @@ pub(super) fn effect<C>(cx: &Ctx<'_, C>, pc: usize, instr: &Instr, s: &dyn Locs)
             .use_window(start, 2 * usize::from(count))
             .def(dst, D::Mem),
         I::GetMap { dst, map, key } => step().use_(map, U::Mem).use_(key, U::Mem).def(dst, D::Mem),
-        I::MapHas { dst, map, key } | I::MapRemove { dst, map, key } => {
-            step().use_(map, U::Mem).use_(key, U::Mem).def(dst, D::Mem)
-        }
+        // Plain results: the lean helper returns the bool.
+        I::MapHas { dst, map, key } | I::MapRemove { dst, map, key } => step()
+            .use_(map, U::Mem)
+            .use_(key, U::Mem)
+            .def(dst, D::Plain(K::Bool)),
         I::MapGetOr { dst, map, key } => step()
             .use_(map, U::Mem)
             .use_(key, U::Mem)
@@ -1183,7 +1185,9 @@ pub(super) struct Analysis {
 /// loops of each kind, run interpreted and forced through the JIT: an
 /// inline arithmetic instruction saves about 1.5 ns, an inline container
 /// access about 3 ns, a native call about 3 ns; a lean helper (field and
-/// element access that cannot be inline) loses about 2 ns, a copy of a
+/// element access that cannot be inline, map insertion and loop steps,
+/// allocation, `push`, `pop`) loses about 2 ns, a map lookup through its
+/// helper costs what the interpreter's handler costs, a copy of a
 /// heap value 1.5 ns, and an instruction that machine code runs through
 /// the generic `jit_step` helper about 10 ns (it writes back the registers
 /// machine code keeps in CPU registers, decodes the instruction again and
@@ -1252,6 +1256,20 @@ pub(super) fn has_lean_helper(instr: &Instr) -> bool {
             | Instr::SetIndexField { .. }
             | Instr::SetGlobalIndexField { .. }
             | Instr::CallHost { .. }
+            | Instr::GetMap { .. }
+            | Instr::MapGetOr { .. }
+            | Instr::MapHas { .. }
+            | Instr::MapRemove { .. }
+            | Instr::SetMap { .. }
+            | Instr::ForMap { .. }
+            | Instr::NewStruct { .. }
+            | Instr::NewVariant { .. }
+            | Instr::NewArray { .. }
+            | Instr::ArrayPush { .. }
+            | Instr::CallBuiltin1 {
+                builtin: Builtin::ArrayPop,
+                ..
+            }
     )
 }
 
@@ -1259,6 +1277,17 @@ pub(super) fn has_lean_helper(instr: &Instr) -> bool {
 pub(super) fn saving(plan: Plan, instr: &Instr) -> Saving {
     match (plan, instr) {
         (_, Instr::CallHost { .. }) => Saving::Neutral,
+        // Map lookups through their lean helpers cost what the
+        // interpreter's handlers cost (measured: 8.7 ns against 8.8 ns
+        // for `get`, 6.5 against 7 for `has`); inserting and `for k, v`
+        // lose about 2 ns, like other lean helpers.
+        (
+            Plan::Step,
+            Instr::GetMap { .. }
+            | Instr::MapGetOr { .. }
+            | Instr::MapHas { .. }
+            | Instr::MapRemove { .. },
+        ) => Saving::Neutral,
         (Plan::Native, _) => Saving::Native,
         (Plan::Inline | Plan::Call, _) => Saving::Inline,
         (Plan::Copy, _) => Saving::Copy,

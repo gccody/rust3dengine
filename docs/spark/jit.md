@@ -389,6 +389,74 @@ on a mismatch nothing is compiled. A build without the JIT leaves
 `Value`'s layout to the compiler, which is a few percent faster for the
 interpreter on array-heavy code.
 
+### Maps
+
+Map instructions run through lean helpers (`jit/helpers.rs`, "Maps"):
+`jit_map_get` (`m[k]`, `m.get(k, d)`), `jit_map_has` (`has`, `remove`),
+`jit_set_map` (`m[k] = v`) and `jit_for_map` (one step of `for k, v`).
+Machine code writes back only the operand registers (not every dirty
+register, as `jit_step` does), and `has`/`remove` return their bool in a
+machine register. Each helper does the common case first and leaves
+every fault to the interpreter's own functions (`vm::get_map`,
+`vm::map_fault`, `builtins::map_set`), so messages are the
+interpreter's; `m.get` writes the found value straight into its
+register (building it first as an `Option<Value>` and moving it costs a
+store-forwarding stall per call: 18 ns instead of 8.7 per `get`).
+`jit_set_map` is metered like the interpreter's insertion (a new entry
+is an allocation): it takes the fuel and returns what is left, and ends
+a write-back sequence as the interpreter does. `JitStats::map_helpers`
+counts the instructions compiled this way.
+
+Measured on an i9-10900KF (release, 4 M operations on a 1024-entry
+`{int: int}` map, loop overhead subtracted): `get` 8.7 ns per operation
+in machine code against 8.8 in the interpreter, `has` 6.5 against 7,
+insertion 12 against 9.2, a `for k, v` step about 2 ns slower. So the
+cost model counts lookups (`get`, `has`, `remove`) as neutral and
+insertion and loop steps like other lean helpers (−2 ns): a loop that
+does integer arithmetic around its map accesses compiles and runs about
+25% faster (`map.spk`'s integer part: 77 → 59 ms), while one that
+builds string keys (`str`, `+` through `jit_step`, about 13 ns each)
+stays interpreted.
+
+**An inline integer-key path** (no helper call for `get`/`has` on an
+`{int: int}` map) would need `map.rs` to guarantee, and the layout probe
+to verify, a fixed layout of `SparkMap` for integer keys: the offset of
+the storage discriminant that says "integer keys" and whether the
+direct-index or hashed table is in use; for the direct table, its base
+key, slot count and slot array (entry positions, with the "empty"
+encoding); for the hashed table, the slot array, its mask, the 26-bit
+position encoding and the hash function (fixed and simple enough to
+compute in IR); the entry array's pointer and the `Entry<i64>` layout
+(key, then a `Value`, with the encoding of a removed entry); and that a
+lookup never changes any of it (no lazy re-sorting or compaction on
+reads). Plus the `RefCell` borrow flag of the map, as for arrays. None
+of this is promised by `map.rs` today, and the helpers already cost what
+the interpreter does, so the gain would be the call (about 3 ns of
+8.7).
+
+### Allocation
+
+`NewStruct`, `NewVariant` and `NewArray` go through one lean helper,
+`jit_new`, which calls the interpreter's `vm::new_struct`,
+`vm::new_variant` or `vm::new_array`; `push` goes through `jit_push`
+(`builtins::array_push`) and `pop` through `jit_pop`. The allocation is
+charged by the same `Meter::alloc` calls, which also charge the work,
+so `jit_new` and `jit_push` take the fuel and return what is left (like
+`jit_set_index_field`): an allocation or instruction budget runs out at
+the same instruction with the same message, and the memory charged is
+the interpreter's to the byte. `pop` allocates nothing; its faults (empty
+array, host borrow) come from the builtin itself.
+`JitStats::alloc_helpers` counts the instructions compiled this way.
+
+Measured on an i9-10900KF (release, `SPARK_JIT=force` against
+`SPARK_JIT=0`, user+system time): 2 M struct literals 54 against 76 ms,
+1 M three-element array literals 50 against 58 ms, 2 M `push` with 1 M
+`pop` 39 against 56 ms. `alloc.spk` compiles in the default mode now
+and takes 460 ms instead of 515 (user 325 instead of 381; the 130 ms of
+system time are the kernel's page faults while the 200 000-element array
+grows, the same in every mode). The cost model counts these as lean
+helpers (−2 ns per execution).
+
 ### Calls
 
 A native call between compiled functions uses Cranelift's `tail` calling
@@ -885,8 +953,8 @@ function back to the interpreter.
 |---------------|------------------|-------------------|
 | Arithmetic, comparisons and bit operations on `int`/`float` | Element and field accesses of heap values, and any whose guard fails | Faults: div-by-zero, shift range, bounds (the interpreter raises them) |
 | Vector and quaternion math, component get/set | Host calls | Guard mismatches without a slow path |
-| All jumps, `Switch`, numeric `for` | Allocation, maps, strings, `for` over heap elements and maps | Limit hits: budget, depth, registers, native stack |
-| `Call` / `Return` between compiled functions | `print`, messages, `Take`, `Clear*`, `CheckSame` | Calls to functions without code |
+| All jumps, `Switch`, numeric `for` | Allocation, `push`, `pop` and maps (lean helpers), strings, `for` over heap elements | Limit hits: budget, depth, registers, native stack |
+| `Call` / `Return` between compiled functions | `print`, messages, `Take`, `Clear*`, `CheckSame`; calls to functions without code (a nested interpreter run) | Calls to functions without code when no nested run is possible |
 | Plain globals, constants, `self` | Builtins that aren't inlined (`sin`, `random`, float `min`/`max`, ...) | |
 | Element reads/writes of plain arrays, field reads, plain field writes, `len()`, enum tags, `for` over plain arrays | Copies of heap values | |
 | Inlined math builtins | | |

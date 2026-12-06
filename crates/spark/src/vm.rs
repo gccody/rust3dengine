@@ -589,7 +589,7 @@ impl Vm {
     }
 
     /// Reserved capacity of the register stack (for the JIT's tests).
-    #[cfg(test)]
+    #[cfg(all(test, spark_jit))]
     pub(crate) fn regs_capacity(&self) -> usize {
         self.regs.capacity()
     }
