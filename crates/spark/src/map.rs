@@ -23,7 +23,8 @@
 //!   and an insertion one write. It does so while the keys span no more
 //!   slots than the hash index would have (so it never costs more memory),
 //!   stretches the range as keys arrive, and goes back to hashing when a key
-//!   lies too far away (see `Direct`).
+//!   lies too far away (see `Direct`). Its slots are in key order, so a long
+//!   unsorted tail is sorted by reading them off instead of sorting.
 //! * The sorted order is a separate array of entry positions, `order`,
 //!   which covers the first `covered` entries. While keys only ever arrive
 //!   in ascending order (ids counting up, say) the array stays empty and
@@ -1217,6 +1218,22 @@ impl<K: Key> Table<K> {
     /// The positions of all entries in ascending key order: `order` merged
     /// with the sorted tail.
     fn merged_order(&self) -> Vec<u32> {
+        if self.direct.is_active()
+            && self.direct.slots.len() < 16 * (self.entries.len() - self.covered)
+        {
+            // The slots of a directly addressed table are in key order:
+            // reading them all is cheaper than sorting a long tail.
+            took("direct scan");
+            let mut order = Vec::with_capacity(self.entries.len());
+            order.extend(
+                self.direct
+                    .slots
+                    .iter()
+                    .filter(|&&s| s != 0)
+                    .map(|&s| s - 1),
+            );
+            return order;
+        }
         let tail = self.sorted_tail();
         if self.covered == 0 {
             return tail;
@@ -2664,9 +2681,12 @@ mod tests {
         let build = |covered: i64, tail: i64| {
             // Covered keys 1000 + i * gap; tail keys alternately below all
             // of them and between them (all different).
+            // Spread out so that direct addressing (which sorts by a scan of
+            // its slots) is not an option and the merge branches are tested.
+            const SPREAD: i64 = 1 << 12;
             let gap = tail + 2;
             let mut m: SparkMap = (0..covered)
-                .map(|i| (int(1000 + i * gap), Value::Unit))
+                .map(|i| (int((1000 + i * gap) * SPREAD), Value::Unit))
                 .collect();
             let mut rng = crate::rng::Rng::new(5);
             let mut keys: Vec<i64> = (1..tail)
@@ -2683,9 +2703,9 @@ mod tests {
                 keys.swap(i, j);
             }
             // The first key below every covered one starts the tail.
-            m.insert(int(999), Value::Unit);
+            m.insert(int(999 * SPREAD), Value::Unit);
             for k in &keys {
-                m.insert(int(*k), Value::Unit);
+                m.insert(int(*k * SPREAD), Value::Unit);
             }
             m
         };
@@ -3140,5 +3160,46 @@ mod tests {
             }
         }
         assert_same(&mut m, &r, &int_key);
+    }
+
+    #[test]
+    fn a_long_tail_of_dense_keys_is_read_off_the_direct_index_in_order() {
+        // Dense keys inserted in a scrambled order: the sort is a scan.
+        let mut rng = crate::rng::Rng::new(9);
+        let mut keys: Vec<i64> = (-500..2500).collect();
+        for i in (1..keys.len()).rev() {
+            let j = usize::try_from(rng.range_int(0, i as i64 + 1)).unwrap();
+            keys.swap(i, j);
+        }
+        let mut m = SparkMap::new();
+        for k in &keys {
+            m.insert(int(*k), Value::Int(*k));
+        }
+        let t = ints(&m);
+        assert!(t.direct.is_active());
+        assert!(t.entries.len() - t.covered > t.entries.len() / 2);
+        let want: Vec<i64> = (-500..2500).collect();
+        assert_eq!(merged_keys(t), want);
+        assert_eq!(way(), "direct scan");
+        assert_eq!(walk(&mut m), want);
+        assert_eq!(m.keys_sorted().len(), 3000);
+        // A few removed keys (kept in place) are in the scan too, and a loop
+        // skips them.
+        for k in [-500, 0, 2499, 1234] {
+            m.remove(&int(k));
+        }
+        m.assert_consistent();
+        let walked = walk(&mut m);
+        assert_eq!(walked.len(), 2996);
+        assert!(walked.windows(2).all(|w| w[0] < w[1]));
+        // A short tail of a long covered run is merged the usual way.
+        let mut m: SparkMap = (0..2000).map(|i| (int(i), Value::Unit)).collect();
+        m.insert(int(-3), Value::Unit);
+        m.insert(int(-4), Value::Unit);
+        let t = ints(&m);
+        assert!(t.direct.is_active());
+        let _ = merged_keys(t);
+        assert_ne!(way(), "direct scan");
+        assert_eq!(walk(&mut m)[..3], [-4, -3, 0]);
     }
 }
