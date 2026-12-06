@@ -1060,12 +1060,52 @@ pub struct Module<C> {
     pub(crate) jit: crate::jit::JitState<C>,
 }
 
+/// Counters of what the native-code tier did for one module
+/// ([`Module::jit_stats`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JitStats {
+    /// Functions with machine code.
+    pub compiled: usize,
+    /// Functions refused: not worth compiling, too large, or past the
+    /// module's compile budget.
+    pub refused: usize,
+    /// Functions the JIT's analysis accepted that then failed to translate
+    /// (a JIT bug; they run interpreted).
+    pub translation_failures: usize,
+    /// Compiled functions abandoned after frequent side exits.
+    pub abandoned: usize,
+    /// Analysis work units spent, refused functions included.
+    pub analysis_work: u64,
+    /// IR instructions built, refused functions included.
+    pub ir_instructions: usize,
+    /// Bytes of machine code.
+    pub code_bytes: usize,
+    /// Native runs started by the interpreter.
+    pub native_runs: u64,
+    /// Native runs that ended in a side exit.
+    pub side_exits: u64,
+}
+
 impl<C> Module<C> {
     /// Number of the module's functions that the native-code tier has
     /// compiled so far (always 0 without it). For tests and statistics.
     #[must_use]
     pub fn jit_compiled_functions(&self) -> usize {
         crate::jit::compiled_functions(self)
+    }
+
+    /// What the native-code tier has done for the module so far (all 0
+    /// without it). For tests and statistics.
+    #[must_use]
+    pub fn jit_stats(&self) -> JitStats {
+        crate::jit::stats(self)
+    }
+
+    /// Whether the native-code tier has compiled function `name` (and not
+    /// abandoned it since). For tests and statistics.
+    #[must_use]
+    pub fn jit_is_compiled(&self, name: &str) -> bool {
+        crate::jit::is_compiled(self, name)
     }
 
     /// Bytes of machine code and IR instructions the native-code tier has

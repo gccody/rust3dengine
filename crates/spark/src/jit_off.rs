@@ -56,3 +56,13 @@ pub(crate) fn compiled_functions<C>(_module: &Module<C>) -> usize {
 pub(crate) fn code_size<C>(_module: &Module<C>) -> (usize, usize) {
     (0, 0)
 }
+
+/// What the JIT did for `module`: nothing.
+pub(crate) fn stats<C>(_module: &Module<C>) -> crate::bytecode::JitStats {
+    crate::bytecode::JitStats::default()
+}
+
+/// Whether function `name` of `module` has machine code: never.
+pub(crate) fn is_compiled<C>(_module: &Module<C>, _name: &str) -> bool {
+    false
+}

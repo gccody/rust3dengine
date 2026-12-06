@@ -36,6 +36,72 @@ const MAX_REGS: u32 = 4096;
 /// Bound on `code length × registers` (the per-pc liveness sets).
 const MAX_LIVE_BITS: usize = 4 << 20;
 
+/// Work units ([`Work`]) one function's analysis may spend. A unit is
+/// about one register state joined or one bit word merged (a few
+/// nanoseconds); the analysis of the largest real hot functions (the
+/// n-body benchmark's `advance` and its caller) take about 27 000.
+pub(super) const FN_WORK: u64 = 2_000_000;
+
+/// Work units charged per instruction effect computed (an effect is a
+/// match plus a few small vectors).
+const EFFECT: usize = 8;
+
+/// Instructions [`speculate`] looks ahead for the first use of a
+/// container read's result.
+const LOOKAHEAD: usize = 32;
+
+/// IR instructions an entry stub spends per register it loads (tag load,
+/// compare, branch, payload load), a lower bound used to refuse functions
+/// whose entry stubs alone would exceed `translate::MAX_IR`.
+const STUB_IR_PER_REG: usize = 4;
+
+/// A budget of analysis work. Every phase of [`analyze`] charges what it
+/// is about to do *before* doing it, from sizes known at that point, so a
+/// function too large to analyse cheaply is refused after a few
+/// microseconds instead of after the expensive part. What was spent,
+/// refusals included, is charged to the module's budget by the caller.
+#[derive(Debug)]
+pub(super) struct Work {
+    left: u64,
+    used: u64,
+}
+
+impl Work {
+    /// A budget of `limit` units.
+    pub(super) fn new(limit: u64) -> Self {
+        Self {
+            left: limit,
+            used: 0,
+        }
+    }
+
+    /// Units charged so far (also those of a refused charge).
+    pub(super) fn used(&self) -> u64 {
+        self.used
+    }
+
+    /// Fails, without charging anything, if `units` (an estimate of work
+    /// still to come) exceed what is left.
+    pub(super) fn require(&self, units: usize) -> Result<(), String> {
+        if units as u64 > self.left {
+            return Err("too large to analyse".to_string());
+        }
+        Ok(())
+    }
+
+    /// Charges `units`, or fails when they exceed what is left.
+    pub(super) fn charge(&mut self, units: usize) -> Result<(), String> {
+        let u = units as u64;
+        self.used = self.used.saturating_add(u);
+        if u > self.left {
+            self.left = 0;
+            return Err("too large to analyse".to_string());
+        }
+        self.left -= u;
+        Ok(())
+    }
+}
+
 /// The machine representation of a plain value kept in SSA variables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Class {
@@ -714,6 +780,19 @@ fn local_type(f: &Function, r: Reg, pc: usize) -> Option<&Type> {
         .and_then(|l| l.ty.as_ref())
 }
 
+/// Whether [`speculate`] guesses a class for `i`.
+fn is_container_read(i: &Instr) -> bool {
+    matches!(
+        i,
+        Instr::GetIndex { .. }
+            | Instr::GetIndexField { .. }
+            | Instr::GetGlobalIndex { .. }
+            | Instr::GetGlobalIndexField { .. }
+            | Instr::GetField { .. }
+            | Instr::ForEach { .. }
+    )
+}
+
 /// For every container read, the class of the plain value it loads, when
 /// it can be told ahead of time: from the declared type of the container
 /// (a global, or a named local or parameter), or else from how the next
@@ -737,7 +816,10 @@ pub(super) fn speculate<C>(
     // The class the first use of `r` from `from` to the end of its block
     // expects, if that use reads it as a plain value.
     let first_use = |r: Reg, from: usize| -> Option<Class> {
-        let end = blocks.get(*block_of.get(from)?)?.end;
+        let end = blocks
+            .get(*block_of.get(from)?)?
+            .end
+            .min(from.saturating_add(LOOKAHEAD));
         for (q, instr) in f.code.iter().enumerate().take(end).skip(from) {
             let e = effect(&cx, q, instr, &AllMem);
             if let Some(&(_, u)) = e.uses.iter().find(|(x, _)| *x == r) {
@@ -1189,6 +1271,7 @@ pub(super) fn analyze<C>(
     module: &Module<C>,
     fidx: usize,
     inline: bool,
+    work: &mut Work,
 ) -> Result<Analysis, String> {
     let f = module
         .functions
@@ -1212,6 +1295,11 @@ pub(super) fn analyze<C>(
         inline: false,
         spec: &[],
     };
+
+    let words = nregs.div_ceil(64) + 1;
+    // Validation, blocks, the effects for liveness, one liveness pass and
+    // the per-pc sets: a lower bound of what follows.
+    work.charge(n * (3 * EFFECT + 2 * words))?;
 
     // Validate operands, targets and calls.
     for (pc, instr) in f.code.iter().enumerate() {
@@ -1333,9 +1421,22 @@ pub(super) fn analyze<C>(
             live.set(usize::from(r));
         }
     };
+    let nb = blocks.len();
+    // A lower bound of the work to come, checked before any of it: one
+    // liveness pass, the per-pc sets, and the forward pass over the
+    // location states, which visits every block at least once (twice if
+    // there is a loop), each visit joining `nregs` states per edge.
+    let visits = if entries.len() > 1 { 2 } else { 1 };
+    let forward_min: usize = blocks
+        .iter()
+        .map(|b| nregs * (2 + b.succs.len()) + (b.end - b.start) * EFFECT)
+        .sum::<usize>()
+        .saturating_mul(visits);
+    work.require(forward_min.saturating_add(nb * words + n * words))?;
     let mut block_live_in = vec![Bits::new(nregs); blocks.len()];
     let mut changed = true;
     while changed {
+        work.charge(nb * words + n)?;
         changed = false;
         for bi in (0..blocks.len()).rev() {
             let mut live = Bits::new(nregs);
@@ -1380,6 +1481,8 @@ pub(super) fn analyze<C>(
 
     // Container reads in machine code: the classes they load.
     let spec = if inline {
+        let reads = f.code.iter().filter(|i| is_container_read(i)).count();
+        work.charge(reads * (f.locals.len() + LOOKAHEAD * EFFECT))?;
         speculate(module, f, &blocks, &block_of)
     } else {
         Vec::new()
@@ -1392,7 +1495,6 @@ pub(super) fn analyze<C>(
     };
 
     // Forward location classes.
-    let nb = blocks.len();
     // The native-call entry: plain parameters in SSA (their slots may
     // still hold stale heap values of the caller), everything else in
     // memory (possibly holding stale heap values of the caller).
@@ -1402,10 +1504,11 @@ pub(super) fn analyze<C>(
             *slot = Ab::Reg(k);
         }
     }
-    let is_entry: Vec<bool> = (0..nb)
-        .map(|bi| entries.contains(&blocks[bi].start))
-        .collect();
-    let mut entry = forward(&cx, &blocks, &live_in, &start, &is_entry, &[])?;
+    let mut is_entry = vec![false; nb];
+    for &e in &entries {
+        is_entry[block_of[e]] = true;
+    }
+    let mut entry = forward(&cx, &blocks, &live_in, &start, &is_entry, &[], work)?;
     // Second pass: at loop headers, the dead registers that the loop
     // writes, and only as plain values, are made `Plain`: the edges into
     // the loop from outside (and its entry stub) check that they hold no
@@ -1429,6 +1532,8 @@ pub(super) fn analyze<C>(
     for h in 0..nb {
         let Some(last) = loop_end[h] else { continue };
         {
+            let range = blocks[h].start..blocks[block_of[last]].end;
+            work.charge((block_of[last] + 1 - h) * nregs + range.len() * EFFECT + nregs)?;
             if prefer.is_empty() {
                 prefer = vec![Vec::new(); nb];
             }
@@ -1465,7 +1570,23 @@ pub(super) fn analyze<C>(
         }
     }
     if !prefer.is_empty() {
-        entry = forward(&cx, &blocks, &live_in, &start, &is_entry, &prefer)?;
+        entry = forward(&cx, &blocks, &live_in, &start, &is_entry, &prefer, work)?;
+    }
+
+    // The entry stubs load every register cached at their entry point:
+    // refuse here if that alone would exceed the IR budget of a compile.
+    work.charge(entries.len() * nregs)?;
+    let stub_loads: usize = entries
+        .iter()
+        .map(|&e| {
+            entry[block_of[e]]
+                .iter()
+                .filter(|a| matches!(a, Ab::Reg(_)))
+                .count()
+        })
+        .sum();
+    if stub_loads * STUB_IR_PER_REG > super::translate::MAX_IR {
+        return Err(format!("entry stubs too large ({stub_loads} registers)"));
     }
 
     // Fuel segments.
@@ -1504,6 +1625,7 @@ pub(super) fn analyze<C>(
             }
         }
     }
+    work.charge(loops.len() * n + nb * nregs + n * EFFECT)?;
     let mut depth = vec![0u32; n];
     for &(a, b) in &loops {
         depth[a..=b].iter_mut().for_each(|d| *d += 1);
@@ -1569,6 +1691,7 @@ fn forward<C>(
     start: &[Ab],
     is_entry: &[bool],
     prefer: &[Vec<bool>],
+    budget: &mut Work,
 ) -> Result<Vec<Vec<Ab>>, String> {
     let f = cx.f;
     let nb = blocks.len();
@@ -1588,6 +1711,8 @@ fn forward<C>(
     let mut iterations = 0usize;
     while let Some(bi) = work.pop() {
         queued[bi] = false;
+        let block = &blocks[bi];
+        budget.charge(nregs * (2 + block.succs.len()) + (block.end - block.start) * EFFECT)?;
         iterations += 1;
         if iterations > 200_000 {
             return Err("analysis did not converge".to_string());
@@ -1601,7 +1726,6 @@ fn forward<C>(
                 *slot = Ab::Mem;
             }
         }
-        let block = &blocks[bi];
         for (pc, instr) in f.code.iter().enumerate().take(block.end).skip(block.start) {
             let e = effect(cx, pc, instr, &AbState(&mut state));
             apply(&mut state, &e);

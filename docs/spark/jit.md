@@ -359,19 +359,71 @@ compiler spend are bounded:
 | Bytecode per function | 4 000 instructions | not compiled |
 | Liveness table | 4 Mbit per function | not compiled |
 | Registers | 4 096 per function | not compiled |
+| Analysis work | 2 M units per function | not compiled |
+| Entry stubs | 2 000 register loads per function | not compiled |
 | Cranelift IR | 8 000 instructions per function | translation stops at once; not compiled |
+| SSA values | 48 000 per function | translation stops at once; not compiled |
+| Variables × blocks | 4 M per function (Cranelift's SSA maps, 16 MiB) | translation stops at once; not compiled |
 | Native frame | 64 KiB | not compiled |
+| Analysis work per module | 50 M units | nothing more is compiled for the module |
 | IR per module | 400 000 instructions | nothing more is compiled for the module |
 | Functions per module | 2 048 | nothing more is compiled for the module |
+
+**Refusal is decided before the expensive work.** The analysis
+(`analysis::Work`) charges each phase before running it, from sizes
+known at that point, and checks a lower bound of what is still to come
+(one liveness pass, the per-pc sets, and the forward pass over the
+location states: every block visited once, twice if there is a loop,
+`registers × (2 + successors)` per visit) right after building the
+blocks. A function whose estimate exceeds its budget is refused after an
+`O(bytecode)` scan. After the location states are known, it refuses
+functions whose entry stubs alone would load more registers than the IR
+budget allows. A unit is about one register state joined or one bitset
+word merged (2 ns on an i9-10900KF).
+
+**Translation is bounded by the IR limits.** The translator checks the
+IR instruction, SSA value and `variables × blocks` limits at every guard
+and after every instruction and entry-stub load, and stops at the first
+one exceeded. Every scan over all registers happens at most once per
+instruction or block edge (bounded by the liveness table). A side exit
+finds the registers to write back from a bitset of the dirty registers
+(`O(registers / 64 + dirty)`), not by scanning every register.
+
+**Refused work counts.** The analysis work and the IR built for a
+function count against the module's budgets also when the function ends
+up refused. A refused function is never analysed again.
+
+Measured on an i9-10900KF (release build): the worst single compile on
+adversarial shapes (many live registers across many nested loops, just
+under the IR limit) takes about 30 ms and 18 MB peak memory; a function
+refused by the estimates costs well under a millisecond, one refused at
+the IR limit about 1 ms; a module whose 600 functions are all hot spends
+about 1 s compiling in total before its IR budget is spent (the
+reproducer that used to take 0.8 s and 1.1 GB for one refused function
+now costs 0.4 ms). `tests/jit.rs` asserts the work counters
+(`Module::jit_stats`) on these shapes rather than wall-clock times.
+
+**Hot reload.** The budgets belong to a module. Reloading a script
+compiles a new module, which starts with fresh budgets, and the old
+module's code memory is freed when it is dropped. Reloads are made by
+the host (an editor action), never by a script, so a script cannot reset
+its own budget; a host that reloads in a loop pays for each compile like
+for the first.
 
 Code size is linear in the bytecode: guards share their exit stubs
 (one per set of registers to write back, with pc and fuel passed as
 arguments), and at most 16 registers are kept dirty at once, so a stub
-writes back at most 16. The worst single compile measured on adversarial
-shapes is about 15 ms; the module budgets bound the total. A compile
-that fails midway (a Cranelift error or panic) retires the module's
-backend: nothing more is compiled for it, and its existing code keeps
-running.
+writes back at most 16. A compile that fails midway (a Cranelift error
+or panic) retires the module's backend: nothing more is compiled for
+it, and its existing code keeps running.
+
+**Translation failures are bugs.** A function the analysis accepts and
+the translator then rejects is counted (`JitStats::translation_failures`),
+logged as a warning, and trips a `debug_assert!` in debug builds; the
+tests assert the count is 0 after every run. The function stays
+interpreted. Its callers keep their machine code: their native calls to
+it leave machine code softly, and only a caller that does so often
+(the side-exit limit below) is abandoned.
 
 The interpreter enters through a host wrapper in the platform calling
 convention:
@@ -624,7 +676,9 @@ side effects and printed output. It covers:
 - hundreds of modules created and dropped;
 - host panics;
 - compile budgets: code size linear in the number of guards, bounded per
-  function and module; only hot callees compiled by native calls; rare
+  function and module; the work counters of refused functions (wide
+  nested loops, 600 hot functions) and of a spent module budget; only
+  hot callees compiled by native calls; rare
   and soft exits not abandoning functions; a retired backend;
 - profitability decisions in `Auto`;
 - two seeded random program generators: one for arithmetic, one for

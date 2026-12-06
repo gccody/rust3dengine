@@ -98,9 +98,9 @@ pub(super) struct Backend {
 }
 
 /// Most IR instructions of one compiled function. Code generation costs
-/// about 1.5–2.5 µs per IR instruction (register allocation dominates),
+/// about 1.5–3.5 µs per IR instruction (register allocation dominates),
 /// so this bounds one compile (analysis, translation and code generation)
-/// to under 20 ms whatever the script; larger functions stay interpreted.
+/// to about 30 ms whatever the script; larger functions stay interpreted.
 /// Real hot functions are far smaller (the n-body benchmark's `advance`:
 /// 3200).
 pub(super) const MAX_IR: usize = 8_000;
@@ -119,10 +119,24 @@ pub(super) const MODULE_FUNCTIONS: usize = 2048;
 /// `stack::RESERVE`.
 const MAX_FRAME: usize = 64 << 10;
 
+/// Most `variables × blocks` of one compile. Cranelift's SSA builder
+/// keeps, per variable, a map indexed by block (4 bytes per entry), so
+/// this bounds that memory to 16 MiB; the translation stops as soon as it
+/// is exceeded.
+const MAX_VAR_BLOCKS: usize = 4 << 20;
+
+/// Most SSA values of one compile (instruction results and block
+/// parameters; the latter are not counted by [`MAX_IR`]).
+const MAX_VALUES: usize = 6 * MAX_IR;
+
 /// Why [`compile`] produced no code.
 #[derive(Debug)]
 pub(super) enum Refusal {
-    /// The function cannot or should not be compiled; others still can.
+    /// The function is too large, or the module's budget is spent: a
+    /// limit, not a fault.
+    Limit(String),
+    /// The function could not be translated although the analysis
+    /// accepted it (a JIT bug); others still can be.
     Function(String),
     /// The backend failed midway; it must not be used again.
     Backend(String),
@@ -345,7 +359,7 @@ pub(super) fn compile<C>(
         return Err(Refusal::Function("stale analysis".to_string()));
     }
     if be.ir_total >= MODULE_IR || be.functions >= MODULE_FUNCTIONS {
-        return Err(Refusal::Function("module compile budget spent".to_string()));
+        return Err(Refusal::Limit("module compile budget spent".to_string()));
     }
     if f.params.len() > an.nregs {
         return Err("more parameters than registers".to_string().into());
@@ -357,7 +371,7 @@ pub(super) fn compile<C>(
         .map(Class::width)
         .sum();
     if plain_values > MAX_PARAM_VALUES {
-        return Err("too many parameters".to_string().into());
+        return Err(Refusal::Limit("too many parameters".to_string()));
     }
     let sig = internal_sig(f);
     let name = be.fresh_name("fn");
@@ -375,29 +389,39 @@ pub(super) fn compile<C>(
     let built = {
         let self_ref = be.jit.declare_func_in_func(id, &mut be.cx.func);
         let mut b = FunctionBuilder::new(&mut be.cx.func, &mut be.fcx);
-        let r = {
+        let (r, over) = {
             let mut t = Tr::new(&mut b, module, f, fidx, an, h, self_ref, host_cc, lay);
-            t.build()
+            let r = t.build();
+            (r, t.over)
         };
         if r.is_ok() {
             b.seal_all_blocks();
             b.finalize(tcfg);
         }
-        r
+        r.map_err(|e| {
+            if over {
+                Refusal::Limit(e)
+            } else {
+                Refusal::Function(e)
+            }
+        })
     };
+    // Whatever was built counts against the module's budget, also when the
+    // function is refused.
+    let ir_insts = be.cx.func.dfg.num_insts();
+    be.ir_total += ir_insts;
     if let Err(e) = built {
         be.jit.clear_context(&mut be.cx);
+        // Drops the SSA builder's per-variable maps (the context is reused).
         be.fcx = FunctionBuilderContext::new();
-        return Err(Refusal::Function(e));
+        return Err(e);
     }
-    let ir_insts = be.cx.func.dfg.num_insts();
     if ir_insts > MAX_IR {
         be.jit.clear_context(&mut be.cx);
-        return Err(Refusal::Function(format!(
+        return Err(Refusal::Limit(format!(
             "too large ({ir_insts} IR instructions)"
         )));
     }
-    be.ir_total += ir_insts;
     let dump = dump_enabled();
     if dump {
         eprintln!(
@@ -426,9 +450,7 @@ pub(super) fn compile<C>(
     });
     if frame.is_none_or(|f| f > MAX_FRAME) {
         be.jit.clear_context(&mut be.cx);
-        return Err(Refusal::Function(format!(
-            "frame too large ({frame:?} bytes)"
-        )));
+        return Err(Refusal::Limit(format!("frame too large ({frame:?} bytes)")));
     }
     be.code_bytes += size;
     if dump {
@@ -544,6 +566,75 @@ const MEM: Rs = Rs {
     heap: true,
 };
 
+/// The translator states of all registers, with the set of dirty ones
+/// kept alongside (a bit per register), so that what a side exit writes
+/// back is found in `O(registers / 64 + dirty)` rather than by scanning
+/// every register at every guard.
+#[derive(Clone, Debug)]
+struct RegStates {
+    st: Vec<Rs>,
+    /// Bit `r`: `st[r]` is cached and dirty.
+    dirty: Vec<u64>,
+}
+
+impl RegStates {
+    fn new(st: Vec<Rs>) -> Self {
+        let mut dirty = vec![0u64; st.len().div_ceil(64)];
+        for (r, s) in st.iter().enumerate() {
+            if s.k.is_some() && s.dirty {
+                dirty[r / 64] |= 1 << (r % 64);
+            }
+        }
+        Self { st, dirty }
+    }
+
+    fn set(&mut self, r: usize, s: Rs) {
+        if let Some(x) = self.st.get_mut(r) {
+            *x = s;
+            let bit = 1u64 << (r % 64);
+            if s.k.is_some() && s.dirty {
+                self.dirty[r / 64] |= bit;
+            } else {
+                self.dirty[r / 64] &= !bit;
+            }
+        }
+    }
+
+    fn set_dirty(&mut self, r: usize, dirty: bool) {
+        if let Some(&x) = self.st.get(r) {
+            self.set(r, Rs { dirty, ..x });
+        }
+    }
+
+    fn set_heap(&mut self, r: usize, heap: bool) {
+        if let Some(x) = self.st.get_mut(r) {
+            x.heap = heap;
+        }
+    }
+
+    /// The cached dirty registers, ascending.
+    fn dirty_regs(&self) -> impl Iterator<Item = usize> + '_ {
+        self.dirty.iter().enumerate().flat_map(|(i, &w)| {
+            let mut w = w;
+            std::iter::from_fn(move || {
+                if w == 0 {
+                    return None;
+                }
+                let b = w.trailing_zeros() as usize;
+                w &= w - 1;
+                Some(i * 64 + b)
+            })
+        })
+    }
+}
+
+impl std::ops::Index<usize> for RegStates {
+    type Output = Rs;
+    fn index(&self, r: usize) -> &Rs {
+        &self.st[r]
+    }
+}
+
 struct St<'a>(&'a [Rs]);
 impl Locs for St<'_> {
     fn reg_class(&self, r: Reg) -> Option<Class> {
@@ -574,7 +665,7 @@ struct Tr<'a, 'b, 'c, C> {
     basev: ir::Value,
     depthv: ir::Value,
     retpv: ir::Value,
-    st: Vec<Rs>,
+    st: RegStates,
     blocks: Vec<ir::Block>,
     exit_blk: ir::Block,
     fail_blk: ir::Block,
@@ -597,6 +688,11 @@ struct Tr<'a, 'b, 'c, C> {
     /// come from SSA variables, so differing definitions become block
     /// parameters).
     exit_stub: Option<ExitStub>,
+    /// SSA variables declared so far (see [`MAX_VAR_BLOCKS`]).
+    nvars: usize,
+    /// The function went over a size limit of one compile
+    /// ([`Self::over_limit`]): the translation stops at the next check.
+    over: bool,
 }
 
 /// Key and block of a shared side-exit stub (see `Tr::exit_stub`).
@@ -665,7 +761,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             basev: p[1],
             depthv: p[3],
             retpv: p[5],
-            st: vec![MEM; an.nregs],
+            st: RegStates::new(vec![MEM; an.nregs]),
             blocks,
             exit_blk,
             fail_blk,
@@ -676,7 +772,25 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             lay,
             dirty_cut,
             exit_stub: None,
+            nvars: 1,
+            over: false,
         }
+    }
+
+    /// Whether the function under construction is over a size limit of
+    /// one compile (IR instructions, SSA values, `variables × blocks`).
+    /// Checked at every guard and every instruction, so the work and
+    /// memory spent on a function that ends up refused stay bounded by
+    /// those limits (plus one instruction's worth).
+    fn over_limit(&mut self) -> bool {
+        let dfg = &self.b.func.dfg;
+        if dfg.num_insts() > MAX_IR
+            || dfg.num_values() > MAX_VALUES
+            || self.nvars.saturating_mul(dfg.num_blocks()) > MAX_VAR_BLOCKS
+        {
+            self.over = true;
+        }
+        self.over
     }
 
     // ---- small builders ----
@@ -693,6 +807,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             .iter()
             .map(|t| self.b.declare_var(*t))
             .collect();
+        self.nvars += v.len();
         self.vars.insert((r, k), v.clone());
         v
     }
@@ -762,22 +877,17 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
     fn flush(&mut self, r: usize) {
         if self.st[r].k.is_some() && self.st[r].dirty {
             self.store_reg(r);
-            self.st[r].dirty = false;
+            self.st.set_dirty(r, false);
         }
     }
 
     /// The live dirty registers before `pc` (what a side exit there
     /// writes back), with their classes, in register order.
     fn exit_regs(&self, pc: usize) -> Vec<(usize, Class)> {
-        (0..self.an.nregs)
-            .filter_map(|r| match self.st[r] {
-                Rs {
-                    k: Some(k),
-                    dirty: true,
-                    ..
-                } if self.an.live(pc, r) => Some((r, k)),
-                _ => None,
-            })
+        self.st
+            .dirty_regs()
+            .filter(|&r| self.an.live(pc, r))
+            .filter_map(|r| self.st[r].k.map(|k| (r, k)))
             .collect()
     }
 
@@ -888,6 +998,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
     /// machine code before an instruction or takes a slow path; otherwise
     /// continues in a fresh block dominated by the current one.
     fn check(&mut self, fail: ir::Value, on: Fail) {
+        self.over_limit();
         match on {
             Fail::Exit(pc) => {
                 self.limit_dirty(pc);
@@ -978,11 +1089,14 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                     self.b.def_var(*v, x);
                     out.push(x);
                 }
-                self.st[r] = Rs {
-                    k: Some(k),
-                    dirty: false,
-                    heap: false,
-                };
+                self.st.set(
+                    r,
+                    Rs {
+                        k: Some(k),
+                        dirty: false,
+                        heap: false,
+                    },
+                );
                 Some(out)
             }
         }
@@ -1043,18 +1157,19 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         for (v, x) in vars.iter().zip(vals) {
             self.b.def_var(*v, *x);
         }
-        self.st[r] = Rs {
-            k: Some(k),
-            dirty: true,
-            heap: false,
-        };
+        self.st.set(
+            r,
+            Rs {
+                k: Some(k),
+                dirty: true,
+                heap: false,
+            },
+        );
     }
 
     /// Register `r` was written in memory by a helper or callee.
     fn def_mem(&mut self, r: usize) {
-        if let Some(s) = self.st.get_mut(r) {
-            *s = MEM;
-        }
+        self.st.set(r, MEM);
     }
 
     // ---- control flow ----
@@ -1144,7 +1259,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 Ab::Plain => {
                     if self.st[r].heap {
                         clean.push(r);
-                        self.st[r].heap = false;
+                        self.st.set_heap(r, false);
                     }
                 }
                 Ab::Unset => return Err("edge into unanalyzed block".to_string()),
@@ -1241,7 +1356,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 .ins()
                 .load(types::I64, flags(), ctxv, OFF_STACK_FLOOR);
             let low = self.b.ins().icmp(IntCC::UnsignedLessThan, sp, floor);
-            self.st = vec![MEM; self.an.nregs];
+            self.st = RegStates::new(vec![MEM; self.an.nregs]);
             let mut i = 6;
             for (r, ty) in self.f.params.iter().enumerate() {
                 if let Some(k) = Class::of(ty) {
@@ -1252,11 +1367,14 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                     for (v, x) in vars.iter().zip(&vals) {
                         self.b.def_var(*v, *x);
                     }
-                    self.st[r] = Rs {
-                        k: Some(k),
-                        dirty: true,
-                        heap: false,
-                    };
+                    self.st.set(
+                        r,
+                        Rs {
+                            k: Some(k),
+                            dirty: true,
+                            heap: false,
+                        },
+                    );
                 }
             }
             self.raw_fuel = Some(fuelp);
@@ -1282,13 +1400,16 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             self.b.ins().br_table(idx, jt);
             for (epc, blk) in stubs {
                 self.b.switch_to_block(blk);
-                self.st = vec![MEM; self.an.nregs];
+                self.st = RegStates::new(vec![MEM; self.an.nregs]);
                 let bi = self.an.block_of[epc];
                 self.raw_fuel = Some(fuelp);
                 self.pc = epc;
                 for r in 0..self.an.nregs {
                     if let Ab::Reg(k) = self.an.entry[bi][r] {
                         self.get(r, k).ok_or("entry class")?;
+                        if self.over {
+                            return Err("too large".to_string());
+                        }
                     }
                 }
                 self.raw_fuel = None;
@@ -1305,23 +1426,25 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             let blk = self.blocks[bi];
             self.b.switch_to_block(blk);
             let cut = self.dirty_cut[bi];
-            self.st = entry_state
-                .iter()
-                .enumerate()
-                .map(|(r, a)| match a {
-                    Ab::Reg(k) => Rs {
-                        k: Some(*k),
-                        dirty: r < cut,
-                        heap: false,
-                    },
-                    Ab::Plain => Rs {
-                        k: None,
-                        dirty: false,
-                        heap: false,
-                    },
-                    Ab::Mem | Ab::Unset => MEM,
-                })
-                .collect();
+            self.st = RegStates::new(
+                entry_state
+                    .iter()
+                    .enumerate()
+                    .map(|(r, a)| match a {
+                        Ab::Reg(k) => Rs {
+                            k: Some(*k),
+                            dirty: r < cut,
+                            heap: false,
+                        },
+                        Ab::Plain => Rs {
+                            k: None,
+                            dirty: false,
+                            heap: false,
+                        },
+                        Ab::Mem | Ab::Unset => MEM,
+                    })
+                    .collect(),
+            );
             self.dead = false;
             let (start, end) = (self.an.blocks[bi].start, self.an.blocks[bi].end);
             for pc in start..end {
@@ -1330,9 +1453,9 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                     self.charge(pc);
                 }
                 self.instr(pc)?;
-                // Stop translating as soon as the function is over the
-                // IR budget (bounds the work spent on a refused function).
-                if self.b.func.dfg.num_insts() > MAX_IR {
+                // Stop translating as soon as the function is over a
+                // limit (bounds the work spent on a refused function).
+                if self.over_limit() {
                     return Err("too large".to_string());
                 }
                 if self.dead {
@@ -1651,7 +1774,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             },
             pc,
             &instr,
-            &St(&self.st),
+            &St(&self.st.st),
         );
         if e.plan == Plan::Inline {
             return self.inline(pc, &e);
@@ -2003,7 +2126,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                     Some(k @ (K::Vec2 | K::Vec3 | K::Quat)) if usize::from(comp) < k.width() => {
                         let vars = self.var(d, k);
                         self.b.def_var(vars[usize::from(comp)], x);
-                        self.st[d].dirty = true;
+                        self.st.set_dirty(d, true);
                     }
                     Some(_) => self.force_deopt(pc),
                     None => {

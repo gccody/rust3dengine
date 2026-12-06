@@ -407,6 +407,14 @@ fn run(
             messages: vm.take_messages().len(),
         });
     }
+    // A function the JIT's analysis accepts must also translate: a
+    // failure there is a bug that would otherwise only show as lost speed.
+    assert_eq!(
+        module.jit_stats().translation_failures,
+        0,
+        "`{func}` in {mode:?}: a function failed to translate: {:?}",
+        module.jit_stats()
+    );
     out
 }
 
@@ -1057,6 +1065,155 @@ fn code_size_stays_linear_and_bounded() {
         assert!(bytes < 20_000 && ir < 2_000, "{bytes} bytes, {ir} IR");
         same(&guard_heavy(30, 60, containers), "main", &[], 1, &unlimited);
     }
+}
+
+/// `vars` locals updated inside `depth` nested `while` loops: many
+/// registers live across many loop headers (entry points), the shape whose
+/// refusal used to cost a second and a gigabyte (entry stubs, SSA maps).
+fn nested_wide(vars: usize, depth: usize, calls: usize) -> String {
+    let mut f = vec!["fn f0(n: int) -> int {".to_string()];
+    for i in 0..vars {
+        f.push(format!("var v{i} = {i}"));
+    }
+    for d in 0..depth {
+        f.push(format!("var i{d} = 0\nwhile i{d} < n {{\ni{d} += 1"));
+    }
+    for i in 0..vars {
+        f.push(format!("v{i} += v{}", (i * 7 + 1) % vars));
+    }
+    f.push("}".repeat(depth));
+    let sum: Vec<String> = (0..vars)
+        .step_by((vars / 50).max(1))
+        .map(|i| format!("v{i}"))
+        .collect();
+    f.push(format!("return {}\n}}", sum.join(" + ")));
+    f.push(format!(
+        "fn main() -> int {{\nvar s = 0\nfor k in 0..{calls} {{ s += f0(1) }}\nreturn s\n}}"
+    ));
+    f.join("\n")
+}
+
+/// `analysis::FN_WORK` and `translate::MAX_IR` (not public).
+const FN_WORK: u64 = 2_000_000;
+const MAX_IR: usize = 8_000;
+
+#[test]
+fn refusing_large_functions_costs_bounded_work() {
+    if !JitMode::available() {
+        return;
+    }
+    // (locals, loop depth): refused by the analysis' estimates before any
+    // expensive work, or by a translation limit; or compiled.
+    for (vars, depth) in [
+        (1200, 125),
+        (500, 1),
+        (60, 20),
+        (1000, 3),
+        (250, 60),
+        (60, 8),
+    ] {
+        let src = nested_wide(vars, depth, 450);
+        let want = run(&compile_ok(&src), "main", &[], JitMode::Off, 1, &unlimited);
+        for mode in [JitMode::Auto, JitMode::Eager] {
+            let module = compile_ok(&src);
+            let got = run(&module, "main", &[], mode, 1, &unlimited);
+            assert_eq!(want, got, "({vars}, {depth}) {mode:?}");
+            let st = module.jit_stats();
+            let attempts = (st.compiled + st.refused) as u64;
+            assert!(
+                st.analysis_work <= attempts * FN_WORK,
+                "({vars}, {depth}) {mode:?}: {st:?}"
+            );
+            // Refused builds stop just past the IR limit.
+            assert!(
+                st.ir_instructions <= (st.compiled + st.refused) * (MAX_IR + 500),
+                "({vars}, {depth}) {mode:?}: {st:?}"
+            );
+            if vars * depth >= 100_000 {
+                // Refused from the estimates: a small fraction of a
+                // function's analysis budget, and no IR at all for it.
+                assert!(!module.jit_is_compiled("f0"), "{st:?}");
+                assert!(st.analysis_work < FN_WORK / 4, "({vars}, {depth}): {st:?}");
+            }
+            // A refusal is final: once every function was decided (after
+            // a second run in `Auto`), running again costs no compile work.
+            run(&module, "main", &[], mode, 1, &unlimited);
+            let st = module.jit_stats();
+            run(&module, "main", &[], mode, 1, &unlimited);
+            let again = module.jit_stats();
+            assert_eq!(
+                (again.analysis_work, again.ir_instructions, again.refused),
+                (st.analysis_work, st.ir_instructions, st.refused),
+                "({vars}, {depth}) {mode:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn many_hot_functions_are_analysed_once() {
+    if !JitMode::available() {
+        return;
+    }
+    // 600 hot functions, half of them too wide to compile cheaply.
+    let mut src = String::new();
+    for i in 0..600 {
+        let wide = i % 2 == 0;
+        src.push_str(&format!(
+            "fn f{i}(n: int) -> int {{\nvar a = n\nvar b = {i}\n"
+        ));
+        if wide {
+            for k in 0..400 {
+                src.push_str(&format!("var w{k} = a + {k}\n"));
+            }
+        }
+        src.push_str("for k in 0..n {\n");
+        for k in 0..6 {
+            src.push_str(&format!("a = (a * 3 + b + {k}) % 10007\n"));
+            if wide {
+                for w in (k * 60)..(k * 60 + 60) {
+                    src.push_str(&format!("w{w} += a\n"));
+                }
+            }
+        }
+        src.push_str("b = b ^ a\n}\nreturn a + b\n}\n");
+    }
+    src.push_str("fn main(n: int) -> int {\nvar s = 0\nfor r in 0..n {\n");
+    for i in 0..600 {
+        src.push_str(&format!("s += f{i}(4)\n"));
+    }
+    src.push_str("}\nreturn s\n}\n");
+    let module = compile_ok(&src);
+    let want = run(
+        &compile_ok(&src),
+        "main",
+        &[Value::Int(3)],
+        JitMode::Off,
+        1,
+        &unlimited,
+    );
+    let got = run(
+        &module,
+        "main",
+        &[Value::Int(3)],
+        JitMode::Eager,
+        1,
+        &unlimited,
+    );
+    assert_eq!(want, got);
+    let st = module.jit_stats();
+    assert_eq!(st.compiled + st.refused, 601, "{st:?}");
+    assert!(st.refused >= 300, "{st:?}");
+    assert!(st.analysis_work <= 601 * FN_WORK, "{st:?}");
+    run(
+        &module,
+        "main",
+        &[Value::Int(3)],
+        JitMode::Eager,
+        1,
+        &unlimited,
+    );
+    assert_eq!(module.jit_stats().analysis_work, st.analysis_work);
 }
 
 #[test]
