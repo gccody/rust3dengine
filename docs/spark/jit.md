@@ -707,6 +707,42 @@ its own budget; a host that loads untrusted modules in bulk should
 bound how many it loads, or run them with `SPARK_JIT=0`
 (`VmConfig::jit = JitMode::Off`).
 
+**Memory.** What the JIT keeps, measured with `sparkrun`'s `SPARK_RSS=1`
+(Linux `/proc/self/status`; release build, x86-64):
+
+- *Per module, always:* 8 bytes per function (heat counter and status,
+  `FnHot`), read by the interpreter on every call. Everything else per
+  function (entry points, side-exit counts, profitability, the cached
+  analysis, the code table machine code calls through) is made when the
+  first function of the module gets hot (`JitState::lazy`), so a module
+  run with `SPARK_JIT=0` or without hot code costs nothing more.
+- *Per module, once something compiles:* the Cranelift backend (JIT
+  module, two target ISAs, the compiler contexts), made at the first
+  compile. The contexts keep the capacity of the largest function
+  compiled since they were last made, for reuse; a compile that built
+  more than 1 500 IR instructions releases them (`KEEP_CONTEXT_IR`):
+  after compiling eight 700-line functions the live heap is 3.7 MB
+  instead of 10 MB.
+- *Per compiled function:* its code and host wrapper, whole pages (see
+  the code memory budgets above), plus a few hundred bytes of
+  bookkeeping.
+- *Per VM:* the register stack's reserve for nested interpreter runs,
+  only once a compiled function calls another (see Calls).
+- *Per thread:* the cached stack bounds (a few words).
+
+Two things look like JIT memory in RSS but are not held by it. The
+first compile touches about 3.7 MB of Cranelift's own machine code in
+the executable: clean, file-backed pages shared with every process
+running the binary, which the kernel can drop (they show as `RssFile`,
+or `RssShmem` for a binary on tmpfs). And the allocator keeps memory
+the compiler freed: one tiny function adds about 250 KB of anonymous
+memory, eight large ones 5.6 MB, of which only 0.7 MB is still in use
+(`malloc_trim(0)` returns the rest; the JIT does not call it, as it acts
+on the whole process's allocator). The binary's text is 2.2 MB without
+the `jit` feature and 7.3 MB with it. Only the host's backend is built
+(`host-arch`); `unwind` is required by `cranelift-jit` and friends, and
+leaving out the `timing` default would save 13 KB.
+
 **Cold paths do not recompute the hot path.** Each guard branches to
 its own cold block, which computes the exit's pc and fuel and jumps to
 an exit stub shared by consecutive exits that write back the same

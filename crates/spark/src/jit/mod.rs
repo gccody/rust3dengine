@@ -139,11 +139,19 @@ enum Status {
 }
 
 /// Per-function tiering state.
-struct FnState {
+/// What the interpreter reads of a function on every call and loop poll
+/// ([`JitState::call_heat`], [`JitState::never_native`]): kept dense,
+/// and the only per-function state allocated with the module.
+struct FnHot {
     /// Counts down to compilation; stays at or below 0 once compiled so the
     /// interpreter keeps polling (and entering) the function.
     heat: Cell<i32>,
     status: Cell<Status>,
+}
+
+/// The rest of a function's JIT state, allocated for all functions of the
+/// module when the first one gets hot ([`JitState::lazy`]).
+struct FnState {
     /// Address of the host-entry wrapper (see [`translate`]).
     host_entry: Cell<usize>,
     /// Bytecode pcs of the entry points, by entry id - 1 (pc 0 first, then
@@ -179,11 +187,11 @@ const PROFIT_DEPTH: u32 = 24;
 /// The JIT state of one [`Module`]: hotness counters, compiled code and the
 /// code memory (released when the module is dropped).
 pub(crate) struct JitState<C> {
-    funcs: Box<[FnState]>,
-    /// Internal entry address of each function's machine code (0: none).
-    /// Machine code calls through this table, so its address must stay
-    /// fixed for the module's lifetime (it is a boxed slice).
-    table: Box<[Cell<usize>]>,
+    hot: Box<[FnHot]>,
+    /// Everything else per function, made when a function first gets hot:
+    /// a module that never runs machine code (`SPARK_JIT=0`, or no hot
+    /// code) keeps 8 bytes per function.
+    lazy: std::cell::OnceCell<Lazy>,
     backend: RefCell<Option<translate::Backend>>,
     /// The backend could not be created (unsupported CPU): never compile.
     broken: Cell<bool>,
@@ -226,23 +234,26 @@ pub(crate) struct JitState<C> {
     _host: PhantomData<fn(&mut C)>,
 }
 
+/// The per-function state made lazily (see [`JitState::lazy`]).
+struct Lazy {
+    funcs: Box<[FnState]>,
+    /// Internal entry address of each function's machine code (0: none).
+    /// Machine code calls through this table, so its address must stay
+    /// fixed for the module's lifetime (it is a boxed slice, made once).
+    table: Box<[Cell<usize>]>,
+}
+
 impl<C> JitState<C> {
     /// Fresh state for a module with `functions` functions.
     pub(crate) fn new(functions: usize) -> Self {
         Self {
-            funcs: (0..functions)
-                .map(|_| FnState {
+            hot: (0..functions)
+                .map(|_| FnHot {
                     heat: Cell::new(HOT),
                     status: Cell::new(Status::Cold),
-                    host_entry: Cell::new(0),
-                    entries: RefCell::new(Box::new([])),
-                    deopts: Cell::new(0),
-                    profit: Cell::new(Profit::Unknown),
-                    analysis: RefCell::new(None),
-                    frame: Cell::new(0),
                 })
                 .collect(),
-            table: (0..functions).map(|_| Cell::new(0)).collect(),
+            lazy: std::cell::OnceCell::new(),
             backend: RefCell::new(None),
             broken: Cell::new(false),
             eager: Cell::new(false),
@@ -262,12 +273,38 @@ impl<C> JitState<C> {
         }
     }
 
+    /// The lazily made per-function state.
+    fn lazy(&self) -> &Lazy {
+        self.lazy.get_or_init(|| {
+            let n = self.hot.len();
+            Lazy {
+                funcs: (0..n)
+                    .map(|_| FnState {
+                        host_entry: Cell::new(0),
+                        entries: RefCell::new(Box::new([])),
+                        deopts: Cell::new(0),
+                        profit: Cell::new(Profit::Unknown),
+                        analysis: RefCell::new(None),
+                        frame: Cell::new(0),
+                    })
+                    .collect(),
+                table: (0..n).map(|_| Cell::new(0)).collect(),
+            }
+        })
+    }
+
+    /// Function `func`'s state (both parts), if it exists.
+    fn state(&self, func: usize) -> Option<(&FnHot, &FnState)> {
+        let h = self.hot.get(func)?;
+        Some((h, self.lazy().funcs.get(func)?))
+    }
+
     /// Counts a call of `func` made by the interpreter; `true` when the
     /// interpreter should poll the JIT ([`enter`]) for it: the function is
     /// hot or compiled.
     #[inline(always)]
     pub(crate) fn call_heat(&self, func: usize, step: i32) -> bool {
-        match self.funcs.get(func) {
+        match self.hot.get(func) {
             Some(fs) => {
                 let h = fs.heat.get().wrapping_sub(step);
                 fs.heat.set(h);
@@ -283,14 +320,14 @@ impl<C> JitState<C> {
     /// function (one check per batch of back-edges).
     #[inline]
     pub(crate) fn never_native(&self, func: usize) -> bool {
-        self.funcs
+        self.hot
             .get(func)
             .is_some_and(|fs| fs.status.get() == Status::Failed)
     }
 
     /// Number of functions with machine code (for tests and statistics).
     pub(crate) fn compiled_count(&self) -> usize {
-        self.funcs
+        self.hot
             .iter()
             .filter(|f| f.status.get() == Status::Compiled)
             .count()
@@ -299,7 +336,7 @@ impl<C> JitState<C> {
     /// Stops entering `func` (too many side exits): its callers' native
     /// calls deoptimize from now on and the interpreter runs it.
     fn abandon(&self, func: usize) {
-        if let Some(fs) = self.funcs.get(func) {
+        if let Some(fs) = self.hot.get(func) {
             log::debug!("spark jit: abandoning function #{func} after repeated side exits");
             if fs.status.get() == Status::Compiled {
                 self.abandoned.set(self.abandoned.get() + 1);
@@ -307,7 +344,7 @@ impl<C> JitState<C> {
             fs.status.set(Status::Failed);
             fs.heat.set(i32::MAX);
         }
-        if let Some(slot) = self.table.get(func) {
+        if let Some(slot) = self.lazy.get().and_then(|l| l.table.get(func)) {
             slot.set(0);
         }
     }
@@ -363,7 +400,7 @@ impl<C> JitState<C> {
         if self.eager.get() {
             return true;
         }
-        let Some(fs) = self.funcs.get(func) else {
+        let Some((hs, fs)) = self.state(func) else {
             return false;
         };
         match fs.profit.get() {
@@ -373,7 +410,7 @@ impl<C> JitState<C> {
             Profit::Unknown => {}
         }
         // A function already refused or abandoned will not be compiled.
-        if fs.status.get() == Status::Failed {
+        if hs.status.get() == Status::Failed {
             fs.profit.set(Profit::No);
             return false;
         }
@@ -408,18 +445,18 @@ impl<C> JitState<C> {
     /// Compiles `func` unless that was tried before; `true` if machine code
     /// exists afterwards.
     fn ensure_compiled(&self, module: &Module<C>, func: usize) -> bool {
-        let Some(fs) = self.funcs.get(func) else {
+        let Some((hs, fs)) = self.state(func) else {
             return false;
         };
-        match fs.status.get() {
+        match hs.status.get() {
             Status::Compiled => return true,
             Status::Failed => return false,
             Status::Cold => {}
         }
         if self.broken.get() || !self.profitable(module, func, 0) {
             self.refused.set(self.refused.get() + 1);
-            fs.status.set(Status::Failed);
-            fs.heat.set(i32::MAX);
+            hs.status.set(Status::Failed);
+            hs.heat.set(i32::MAX);
             fs.analysis.borrow_mut().take();
             return false;
         }
@@ -436,7 +473,7 @@ impl<C> JitState<C> {
                 Err(e) => {
                     log::debug!("spark jit: disabled ({e})");
                     self.broken.set(true);
-                    fs.status.set(Status::Failed);
+                    hs.status.set(Status::Failed);
                     return false;
                 }
             }
@@ -447,8 +484,8 @@ impl<C> JitState<C> {
         if be.broken {
             // Retired after an earlier failure (already counted).
             self.broken.set(true);
-            fs.status.set(Status::Failed);
-            fs.heat.set(i32::MAX);
+            hs.status.set(Status::Failed);
+            hs.heat.set(i32::MAX);
             return false;
         }
         let helpers = helpers::Helpers::new::<C>();
@@ -471,7 +508,7 @@ impl<C> JitState<C> {
         }
         match r {
             Ok(code) => {
-                if let Some(slot) = self.table.get(func) {
+                if let Some(slot) = self.lazy().table.get(func) {
                     slot.set(code.internal);
                 }
                 fs.host_entry.set(code.host_entry);
@@ -484,8 +521,8 @@ impl<C> JitState<C> {
                     self.calls_others.set(true);
                 }
                 *fs.entries.borrow_mut() = code.entries.into_boxed_slice();
-                fs.status.set(Status::Compiled);
-                fs.heat.set(0);
+                hs.status.set(Status::Compiled);
+                hs.heat.set(0);
                 true
             }
             Err(e) => {
@@ -519,8 +556,8 @@ impl<C> JitState<C> {
                 if translate::dump_enabled() {
                     eprintln!("spark jit: not compiling `{name}` (#{func}): {e}");
                 }
-                fs.status.set(Status::Failed);
-                fs.heat.set(i32::MAX);
+                hs.status.set(Status::Failed);
+                hs.heat.set(i32::MAX);
                 false
             }
         }
@@ -614,12 +651,12 @@ pub(crate) fn enter<C>(
     let module = e.module;
     let st = &module.jit;
     let fidx = cur as usize;
-    let Some(fs) = st.funcs.get(fidx) else {
+    let Some((hs, fs)) = st.state(fidx) else {
         return Outcome::NotEntered;
     };
-    match fs.status.get() {
+    match hs.status.get() {
         Status::Failed => {
-            fs.heat.set(i32::MAX);
+            hs.heat.set(i32::MAX);
             return Outcome::NotEntered;
         }
         Status::Cold => {
@@ -630,8 +667,8 @@ pub(crate) fn enter<C>(
                 (JitMode::Auto, true) => TICKS_AUTO,
                 (JitMode::Auto, false) => 1,
             };
-            let h = fs.heat.get().saturating_sub(cost);
-            fs.heat.set(h);
+            let h = hs.heat.get().saturating_sub(cost);
+            hs.heat.set(h);
             if h > 0 {
                 return Outcome::NotEntered;
             }
@@ -639,14 +676,14 @@ pub(crate) fn enter<C>(
                 // Too little stack to compile, or a stack the platform
                 // does not know (a fiber): try again after another round
                 // of heat, not at every call.
-                fs.heat.set(HOT);
+                hs.heat.set(HOT);
                 return Outcome::NotEntered;
             }
             if !st.ensure_compiled(module, fidx) {
                 return Outcome::NotEntered;
             }
         }
-        Status::Compiled => fs.heat.set(0),
+        Status::Compiled => hs.heat.set(0),
     }
     let Ok(pc32) = u32::try_from(pc) else {
         return Outcome::NotEntered;
@@ -701,7 +738,7 @@ pub(crate) fn enter<C>(
         // Too little stack left, or a foreign one: the interpreter runs
         // the function; polled again after a round of heat, not at every
         // call.
-        fs.heat.set(HOT);
+        hs.heat.set(HOT);
         return Outcome::NotEntered;
     };
     // One budget bounds every native call (see "Calls" in
@@ -736,7 +773,7 @@ pub(crate) fn enter<C>(
     let depth_bias = depth_left - native_depth;
     let mut jctx = JitCtx {
         globals: e.globals.as_mut_ptr(),
-        table: st.table.as_ptr().cast::<usize>(),
+        table: st.lazy().table.as_ptr().cast::<usize>(),
         self_entity: e.self_entity,
         exit_pc: 0,
         exit_kind: 0,
@@ -806,7 +843,7 @@ pub(crate) fn enter<C>(
     let left = if r >= 0 { r } else { jctx.exit_fuel };
     let work = st.work.get() + (native_fuel as i64).saturating_sub(left).max(0) as u64;
     if work >= DEOPT_DECAY {
-        for f in &st.funcs {
+        for f in &st.lazy().funcs {
             f.deopts.set(f.deopts.get() / 2);
         }
         st.work.set(0);
@@ -850,7 +887,7 @@ pub(crate) fn enter<C>(
                     .and_then(|f| f.code.get(jctx.exit_pc as usize))
                     .is_some_and(|i| match i {
                         crate::bytecode::Instr::Call { func, .. } => st
-                            .funcs
+                            .hot
                             .get(usize::from(*func))
                             .is_none_or(|c| c.status.get() == Status::Failed),
                         _ => true,
@@ -860,7 +897,7 @@ pub(crate) fn enter<C>(
     };
     if jctx.exit_kind == ctx::EXIT_DEOPT
         && counts
-        && let Some(xs) = st.funcs.get(jctx.exit_func as usize)
+        && let Some(xs) = st.lazy().funcs.get(jctx.exit_func as usize)
     {
         let n = xs.deopts.get() + 1;
         xs.deopts.set(n);
@@ -928,7 +965,7 @@ pub(crate) fn is_compiled<C>(module: &Module<C>, name: &str) -> bool {
         .functions
         .iter()
         .position(|f| &*f.name == name)
-        .and_then(|i| module.jit.funcs.get(i))
+        .and_then(|i| module.jit.hot.get(i))
         .is_some_and(|fs| fs.status.get() == Status::Compiled)
 }
 
@@ -1162,7 +1199,7 @@ fn other(n: int) -> int {{ return leaf(n) + 1 }}"
             .iter()
             .position(|f| &*f.name == "deep")
             .unwrap();
-        assert!(module.jit.funcs[fidx].frame.get() > super::stack::FRAME_UNIT);
+        assert!(module.jit.lazy().funcs[fidx].frame.get() > super::stack::FRAME_UNIT);
         assert!(vm.regs_capacity() < vm.config().max_registers);
         // A call to another function: reserved from the next native run.
         inst.call(&mut vm, "other", &[Value::Int(5)], &mut ())
@@ -1171,6 +1208,57 @@ fn other(n: int) -> int {{ return leaf(n) + 1 }}"
         inst.call(&mut vm, "other", &[Value::Int(5)], &mut ())
             .unwrap();
         assert!(vm.regs_capacity() >= vm.config().max_registers);
+    }
+
+    /// Per-function state beyond the heat counters exists only once a
+    /// function got hot; the compiler contexts are released after a large
+    /// function and kept after small ones.
+    #[test]
+    fn jit_state_is_lazy_and_large_compiles_release_the_contexts() {
+        let mut big = String::from("fn big(d: int) -> int {\n");
+        for i in 0..40 {
+            big.push_str(&format!("    var a{i} = d + {i}\n"));
+        }
+        for j in 0..400 {
+            big.push_str(&format!(
+                "    a{} = a{} * 3 + a{} - {j}\n",
+                j % 40,
+                (j * 7 + 1) % 40,
+                (j * 13 + 2) % 40
+            ));
+        }
+        big.push_str("    return a0 + a39\n}\n");
+        let src = format!("{big}fn small(n: int) -> int {{ return n * 2 + 1 }}");
+        let reg: HostRegistry<()> = HostRegistry::new();
+        let module = Rc::new(crate::compile(&src, "t.spark", &reg).unwrap());
+        let call = |f: &str, mode: JitMode| {
+            let mut vm = Vm::new();
+            vm.config_mut().jit = mode;
+            let mut inst = Instance::new(Rc::clone(&module), 1);
+            inst.init_globals(&mut vm, &mut ()).unwrap();
+            inst.call(&mut vm, f, &[Value::Int(3)], &mut ()).unwrap()
+        };
+        let want = call("big", JitMode::Off);
+        call("small", JitMode::Off);
+        assert!(module.jit.lazy.get().is_none());
+        assert_eq!(call("small", JitMode::Eager), Value::Int(7));
+        if !module.jit_is_compiled("small") {
+            return; // no JIT on this machine
+        }
+        assert!(module.jit.lazy.get().is_some());
+        let last_ir = || {
+            module
+                .jit
+                .backend
+                .borrow()
+                .as_ref()
+                .map_or(usize::MAX, |be| be.last_ir)
+        };
+        assert!(last_ir() > 0 && last_ir() <= super::translate::KEEP_CONTEXT_IR);
+        assert_eq!(call("big", JitMode::Eager), want);
+        assert!(module.jit_is_compiled("big"));
+        assert!(module.jit_stats().ir_instructions > super::translate::KEEP_CONTEXT_IR);
+        assert_eq!(last_ir(), 0);
     }
 
     fn call_a_off(module: &Rc<crate::Module<()>>) -> i64 {

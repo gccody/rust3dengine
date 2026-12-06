@@ -109,6 +109,9 @@ pub(super) struct Backend {
     pub replans: usize,
     cx: cranelift_codegen::Context,
     fcx: FunctionBuilderContext,
+    /// The largest IR built since the contexts were last made (see
+    /// [`KEEP_CONTEXT_IR`]).
+    pub last_ir: usize,
     host_cc: CallConv,
     next: u64,
     /// Bytes of machine code generated so far.
@@ -326,6 +329,7 @@ impl Backend {
             replans: 0,
             cx,
             fcx: FunctionBuilderContext::new(),
+            last_ir: 0,
             host_cc,
             next: 0,
             code_bytes: 0,
@@ -559,11 +563,23 @@ pub(super) fn compile<C>(
     an: &Analysis,
     h: &Helpers,
 ) -> Result<Compiled, Refusal> {
-    match compile_once(be, module, fidx, an, h, false) {
+    let r = match compile_once(be, module, fidx, an, h, false) {
         Err(Refusal::BigFrame) => compile_once(be, module, fidx, an, h, true),
         r => r,
+    };
+    // The contexts keep the capacity of the largest function compiled so
+    // far, for reuse; after a large one, give it back.
+    if be.last_ir > KEEP_CONTEXT_IR {
+        be.cx = be.jit.make_context();
+        be.fcx = FunctionBuilderContext::new();
+        be.last_ir = 0;
     }
+    r
 }
+
+/// IR instructions up to which a compile keeps the compiler contexts'
+/// memory for the next one (see [`compile`]).
+pub(super) const KEEP_CONTEXT_IR: usize = 1500;
 
 fn compile_once<C>(
     be: &mut Backend,
@@ -647,6 +663,7 @@ fn compile_once<C>(
     // function is refused.
     let ir_insts = be.cx.func.dfg.num_insts();
     be.ir_total += ir_insts;
+    be.last_ir = be.last_ir.max(ir_insts);
     be.fact_hits += hits;
     be.map_helpers += maps;
     be.alloc_helpers += allocs;
