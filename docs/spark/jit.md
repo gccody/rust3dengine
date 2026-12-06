@@ -252,8 +252,10 @@ The drop costs one tag test on the edge. The cold side calls
 facts survive it: the values are dead, so no fact is about them, and a
 container a fact names is still held by that fact's own slot. In the
 swarm combat phase this removes about 40 000 soft exits per run. Default
-mode then runs at force mode's speed (0.23 ms per frame against 0.34 at
-`eb356ff`).
+mode then runs at force mode's speed (0.21 ms per frame against 0.33
+before). The test on the edge costs loops that are entered often and
+mostly run zero or one iteration: swarm's flocking phase is about 1.5%
+slower for it (0.2345 against 0.2295 ms per frame).
 
 Flushes write only live registers. Liveness is computed per pc. A flush
 writes the payload fields and the tag separately, so a later wholesale
@@ -586,6 +588,32 @@ different classes through aliases, a callee or host function changing
 the container between two accesses, shared structs copied mid-loop,
 store slow paths followed by reads) and with the random program
 generators, which mix those shapes into loops.
+
+**Struct shapes (not implemented).** We considered checking a
+struct's type once, with one compare of its `Rc<StructType>` pointer
+against the type the code was compiled for, in place of the field count
+and the per-field tag checks. It was not done, for two reasons:
+
+- **The field count is already almost free.** It is checked once per
+  struct fact, for every field the static type has (`Tr::struct_hint`),
+  not once per field. A pointer compare would cost the same load and
+  compare.
+- **A type does not prove field tags.** A field declared `float` holds
+  `Unit` between a `ClearField` and the store that follows it (an
+  in-place update of a heap field), and the tag of each field is only
+  kept right by the type checker and by every helper that writes fields.
+  Invariant 2 forbids trusting the type checker for memory safety, so
+  machine code would still need a tag check before using a payload.
+
+Making shapes sound would require a VM invariant enforced at run time:
+every field store, inside and outside the JIT, keeps a field's tag
+equal to its declared class whenever machine code can observe it. On
+top of that, a field could never be cleared in place. Every `ClearField`
+and `Take` path in `vm/` would need checking for this, and types that
+are equal by fingerprint but distinct `Rc`s (one per module, so hot
+reload and imports) would always fail the pointer compare. The tag
+checks that remain cost one byte load, one compare and one never-taken
+branch per field read, and a field fact skips the check while it holds.
 
 **Layouts.** `Value` (`repr(C, u8)` with the JIT), `Array` (`repr(C,
 u8)`), and the single-allocation `StructValue`/`EnumValue` have defined
