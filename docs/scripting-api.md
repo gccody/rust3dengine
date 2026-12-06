@@ -113,6 +113,12 @@ that game code uses most:
 | `s.split(sep)` | `[str]` of the parts between the separators. |
 | `parts.join(sep)` | The `[str]` elements joined with `sep`. |
 | `a.copy()`, `m.copy()` | A deep copy of an array or map: changing it never changes the original (assignment shares arrays and maps). |
+
+Arrays of `bool`, `int`, `float`, `vec2`, `vec3`, `quat` and `entity` store
+their elements unboxed (1 to 16 bytes each instead of 24), so a large
+`[bool]` or `[vec3]` grid is cheap in memory and fast to index; arrays of
+other types hold 24-byte values. Scripts see no difference, and the memory
+limit counts the real sizes.
 | `a & b`, `a \| b`, `a ^ b`, `a << n`, `a >> n` | Bitwise operators on `int`s (layer masks, packed flags); `n` must be in `0..=63`. |
 
 ```spark

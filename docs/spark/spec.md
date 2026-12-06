@@ -110,7 +110,7 @@ source ──lexer──▶ tokens ──parser──▶ AST (spans) ──type 
   scripts, which are dominated by host calls and vector math.
 * **Zero-GC memory** — only `str`, arrays, maps, structs and enums live on
   the heap, and they are reference counted (`Rc<str>`,
-  `Rc<RefCell<Vec<Value>>>`, ...). Memory is freed deterministically the
+  `Rc<RefCell<Array>>`, ...). Memory is freed deterministically the
   moment the last reference disappears, so there are no collection pauses and
   no frame-time spikes. Reference cycles — the classic weakness of reference
   counting — cannot occur: an array `[T]` or map `{K: T}` can only contain
@@ -342,10 +342,10 @@ Assignment is a statement, not an expression.
 | `quat` | value | 4 × `f32` (`glam::Quat`) | identity `quat(0, 0, 0, 1)` |
 | `entity` | value | opaque 64-bit handle | the invalid entity (`0`) |
 | `str` | reference (immutable) | `Rc<str>` | `""` |
-| `[T]` | reference (mutable) | `Rc<RefCell<Vec<Value>>>` | a new empty array |
+| `[T]` | reference (mutable) | `Rc<RefCell<Array>>`: unboxed elements for `bool`, `int`, `float`, `vec2`, `vec3`, `quat`, `entity` (1–16 bytes each), boxed `Value`s otherwise | a new empty array |
 | `{K: V}` | reference (mutable) | ordered map (`Rc<RefCell<SparkMap>>`: hashed lookups, ascending-key iteration) | a new empty map |
-| struct | value (copy on write) | `Rc<StructValue>` | every field at its default |
-| enum | value (copy on write) | `Rc<EnumValue>` | the first variant (default payload) |
+| struct | value (copy on write) | `Rc<StructValue>`: one allocation, fields inline | every field at its default |
+| enum | value (copy on write) | `Rc<EnumValue>`: one allocation, payload inline | the first variant (default payload) |
 | `unit` | — | no value; return type of procedures | — |
 
 * **Value types** are copied on assignment: `var b = a; b.x = 1` does not
@@ -995,7 +995,10 @@ strings, `len`, `contains`, `starts_with`, `ends_with`, `to_upper`,
 `int(str)`/`float(str)`, `str(x)`/`print` (by output size),
 array `insert`, `remove`, `contains` and `clear`. Every string or array the
 script creates (including array growth) is charged against the allocation
-budget. Formatting (`str`, `print`) stops as soon as the result would exceed
+budget, array elements at their stored size (1 byte per `bool`, 8 per
+`int`/`float`/`vec2`/`entity`, 12 per `vec3`, 16 per `quat`, 24 per other
+value); the instruction charge for filling or copying arrays counts each
+element as 24 bytes whatever its storage. Formatting (`str`, `print`) stops as soon as the result would exceed
 the string limit, so it never builds an oversized string. Global initializers
 run by one `init_globals` (or hot-reload migration) share a single budget.
 

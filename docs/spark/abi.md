@@ -58,10 +58,10 @@ the thread that created them (one `Vm` per scripting thread).
 | `quat` | `Type::Quat` | `Value::Quat` | `PackedQuat` (see below) |
 | `entity` | `Type::Entity` | `Value::Entity` | `u64` (opaque) |
 | `str` | `Type::Str` | `Value::Str` | `Rc<str>` |
-| `[T]` | `Type::Array(Box<T>)` / `Type::array(T)` | `Value::Array` | `Rc<RefCell<Vec<Value>>>` (`ArrayRef`) |
+| `[T]` | `Type::Array(Box<T>)` / `Type::array(T)` | `Value::Array` | `Rc<RefCell<Array>>` (`ArrayRef`; see **Arrays** below) |
 | `{K: V}` | `Type::Map(K, V)` / `Type::map(K, V)` | `Value::Map` | `Rc<RefCell<SparkMap>>` (`MapRef`; `get`/`insert`/`remove`/`len`, `iter()` in ascending key order) |
-| struct | `Type::Struct(Rc<StructType>)` | `Value::Struct` | `Rc<StructValue>` |
-| enum | `Type::Enum(Rc<EnumType>)` | `Value::Enum` | `Rc<EnumValue>` |
+| struct | `Type::Struct(Rc<StructType>)` | `Value::Struct` | `Rc<StructValue>` (one allocation: type + fields inline) |
+| enum | `Type::Enum(Rc<EnumType>)` | `Value::Enum` | `Rc<EnumValue>` (one allocation: type, tag + payload inline) |
 
 * `Value` implements `Debug`, `Clone`, `PartialEq`, `Display` and `Default`
   (`Unit`). Accessors return `Option`: `as_bool`, `as_int`, `as_float`
@@ -84,6 +84,25 @@ the thread that created them (one `Vm` per scripting thread).
   array the script sees: the host may read it (`borrow()`) or modify it
   (`borrow_mut()`), but must not keep a `RefCell` borrow alive after the host
   function returns.
+* **Arrays** store their elements in an `Array`, an enum over the storage
+  kind (`ArrayKind`): arrays of `bool`, `int`, `float`, `vec2`, `vec3`,
+  `quat` or `entity` keep them unboxed (`Array::Bool(Vec<bool>)`,
+  `Array::Int(Vec<i64>)`, ... at 1/8/8/8/12/16/8 bytes per element), every
+  other element type as `Array::Values(Vec<Value>)`. The kind is invisible
+  to scripts and only an optimization for hosts: `Value::array(vec)` picks
+  it from the elements, an empty array adopts the kind of the first element
+  stored into it, and storing a value of another kind converts the array to
+  `Values` (it never fails). Equality, printing and type checks ignore the
+  kind. Read elements with `len()`, `get(i) -> Option<Value>`, `first()`,
+  `iter()` (yields `Value`s by copy), `to_vec()`, `contains(&v)`, or match
+  the variants for direct slice access (`as_values()` for `Values`); change
+  them with `push`, `pop`, `insert`, `remove`, `set(i, v)`, `clear`, or
+  `values_mut()`, which converts to `Values` and hands out the
+  `&mut Vec<Value>`. Build one with a given kind with
+  `Value::from_array(Array::with_kind(kind, capacity))`. The layout
+  (`repr(C, u8)`: tag byte at offset 0, the `Vec` at offset 8) is
+  documented in the `spark::array` module docs for code that reads arrays
+  directly.
 * **Maps**: `MapKey` is an enum of the key kinds (`Bool`, `Int`, `Str`,
   `Entity`; `MapKey::from_value`, `to_value`); entries are ordered by key.
   Build maps with `Value::map(pairs)` / `Value::empty_map()`, read them with
@@ -91,7 +110,10 @@ the thread that created them (one `Vm` per scripting thread).
 * **Structs and enums** are declared by scripts, so hosts cannot name their
   types in signatures, but they can inspect values: `as_struct()` gives a
   `StructValue` (`ty()`, `fields()`, `field(name)`), `as_enum()` an
-  `EnumValue` (`ty()`, `tag()`, `variant()`, `payload()`). `StructType` and
+  `EnumValue` (`ty()`, `tag()`, `variant()`, `payload()`). Each value is a
+  single allocation holding its type, (tag) and fields inline;
+  `StructValue` is `StructValue<[Value]>`, a dynamically sized type, so
+  hosts take it by reference. `StructType` and
   `EnumType` describe the declaration (`name()`, `module()`, `fields()` /
   `variants()`). Type identity is structural: two descriptors are equal when
   they name the same declaration (module path and name) with the same field
