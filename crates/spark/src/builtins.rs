@@ -931,6 +931,9 @@ fn value_size(v: &Value) -> usize {
 /// failing (without ever building an oversized string) beyond
 /// [`MAX_STRING_LEN`].
 pub(crate) fn format_value(v: &Value, meter: &mut Meter) -> Result<Value, String> {
+    if let Value::Int(i) = v {
+        return int_to_str(*i, meter);
+    }
     let mut out = String::new();
     if !v.write_bounded(&mut out, MAX_STRING_LEN) {
         return Err(format!(
@@ -939,6 +942,60 @@ pub(crate) fn format_value(v: &Value, meter: &mut Meter) -> Result<Value, String
     }
     meter.alloc(out.len())?;
     Ok(Value::Str(Rc::from(out)))
+}
+
+thread_local! {
+    /// The buffer strings are built in before they are copied, once, into
+    /// their final allocation (see [`build_str`]).
+    static SCRATCH: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Builds a string with `f` in a reusable buffer and copies it into an
+/// exactly sized allocation: one heap allocation per string, where
+/// building a `String` and converting it takes two (and a copy of each).
+pub(crate) fn build_str(f: impl FnOnce(&mut String)) -> Rc<str> {
+    SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut buf) => {
+            buf.clear();
+            f(&mut buf);
+            let s: Rc<str> = Rc::from(buf.as_str());
+            if buf.capacity() > 1 << 16 {
+                // Do not hold on to the memory of one huge string.
+                *buf = String::new();
+            }
+            s
+        }
+        Err(_) => {
+            let mut buf = String::new();
+            f(&mut buf);
+            Rc::from(buf)
+        }
+    })
+}
+
+/// `str(i)`: the decimal digits of `i`, charged like any formatted value.
+pub(crate) fn int_to_str(i: i64, meter: &mut Meter) -> Result<Value, String> {
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    let mut n = i.unsigned_abs();
+    loop {
+        at -= 1;
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            digits[at] = b'0' + (n % 10) as u8;
+        }
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if i < 0 {
+        at -= 1;
+        digits[at] = b'-';
+    }
+    let text = std::str::from_utf8(&digits[at..]).unwrap_or_default();
+    meter.alloc(text.len())?;
+    Ok(Value::Str(Rc::from(text)))
 }
 
 fn index_of(i: i64, len: usize, allow_end: bool) -> Result<usize, String> {
@@ -1572,6 +1629,37 @@ mod tests {
         );
         assert!(missing_key(&Value::str("x")).contains("key \"x\" not found"));
         assert!(missing_key(&Value::str(&"y".repeat(500))).len() < 200);
+    }
+
+    #[test]
+    fn ints_format_like_to_string_and_are_charged_their_length() {
+        let mut meter = Meter::unlimited();
+        for i in [0, 7, -7, 10, 99, 100, 12345, i64::MAX, i64::MIN, i64::MIN + 1] {
+            let before = meter.heap;
+            let v = int_to_str(i, &mut meter).unwrap();
+            assert_eq!(v, Value::str(&i.to_string()));
+            assert_eq!(before - meter.heap, i.to_string().len() as u64);
+            assert_eq!(format_value(&Value::Int(i), &mut meter).unwrap(), v);
+        }
+        let mut tight = Meter::unlimited();
+        tight.heap = 3;
+        assert!(int_to_str(1234, &mut tight).is_err());
+    }
+
+    #[test]
+    fn strings_are_built_in_a_shared_buffer_that_may_be_in_use() {
+        let a = build_str(|s| s.push_str("abc"));
+        // Building inside a build does not share the buffer.
+        let b = build_str(|s| {
+            s.push('x');
+            let inner = build_str(|t| t.push_str("inner"));
+            s.push_str(&inner);
+        });
+        assert_eq!((&*a, &*b), ("abc", "xinner"));
+        // A huge string does not leave its buffer behind.
+        let big = build_str(|s| s.push_str(&"z".repeat(1 << 20)));
+        assert_eq!(big.len(), 1 << 20);
+        assert_eq!(&*build_str(|s| s.push('k')), "k");
     }
 
     #[test]

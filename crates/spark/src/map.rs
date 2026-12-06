@@ -576,6 +576,18 @@ impl<K> Default for Table<K> {
     }
 }
 
+impl<K> Table<K> {
+    /// The value of the live entry with `hash` for whose key `eq` holds.
+    #[inline]
+    fn get_where(&self, hash: u64, eq: impl Fn(&K) -> bool) -> Option<&Value> {
+        let entries = &self.entries;
+        let pos = self
+            .index
+            .find(hash, |i| entries.get(i).is_some_and(|e| eq(&e.key)))?;
+        entries.get(pos)?.value.as_ref()
+    }
+}
+
 impl<K: Key> Table<K> {
     /// The position in `entries` of the `i`th entry in key order (`i` below
     /// `covered`).
@@ -1069,6 +1081,24 @@ impl SparkMap {
                 self.store = Store::Mixed(mixed);
             }
         }
+    }
+
+    /// Looks `key` up: `None` if it cannot be a key, else the value stored
+    /// under it. Like [`SparkMap::get_ref`], with the common kinds of key
+    /// matched against the table's kind directly.
+    #[inline]
+    pub(crate) fn lookup(&self, key: &Value) -> Option<Option<&Value>> {
+        Some(match (&self.store, key) {
+            (Store::Int(t), Value::Int(i)) => {
+                #[allow(clippy::cast_sign_loss)]
+                let hash = hash_word(*i as u64 ^ t.salt);
+                t.get_where(hash, |k| k == i)
+            }
+            (Store::Str(t), Value::Str(s)) => {
+                t.get_where(hash_bytes(s.as_bytes(), t.salt), |k| **k == **s)
+            }
+            (_, key) => self.get_ref(KeyRef::from_value(key)?),
+        })
     }
 
     /// The value stored under `key`.

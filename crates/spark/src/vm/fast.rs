@@ -43,8 +43,8 @@
 //! write-back sequence is open and no debugger watches lines.
 
 use super::{
-    Frame, WINDOW, call_host, concat, concat_n, for_each, for_map, get_map, map_has, map_lookup,
-    map_remove, new_array, new_map, new_struct, new_variant, put,
+    Frame, WINDOW, call_host, concat, concat_n, for_each, for_map, map_get_into, map_has_into,
+    map_remove_into, new_array, new_map, new_struct, new_variant, put,
 };
 use crate::builtins::{self, Builtin, Plain};
 use crate::bytecode::{Function, Instr, Module};
@@ -755,26 +755,26 @@ pub(super) fn run<C>(m: &mut Machine<'_, '_, C>) {
                     let v = metered!(new_map(&regs[..], start, count, m.meter));
                     set!(dst, v);
                 }
-                Instr::GetMap { dst, map, key } => match get_map(&reg!(map), &reg!(key)) {
-                    Ok(v) => set!(dst, v),
-                    Err(_) => break,
-                },
-                Instr::MapHas { dst, map, key } => match map_has(&reg!(map), &reg!(key)) {
-                    Some(b) => set_typed!(dst, Bool, b),
-                    None => break,
-                },
-                Instr::MapGetOr { dst, map, key } => match map_lookup(&reg!(map), &reg!(key)) {
-                    Some(Some(v)) => set!(dst, v),
-                    Some(None) => {
-                        let default = reg!(key + 1).clone();
-                        set!(dst, default);
+                Instr::GetMap { dst, map, key } => {
+                    if !map_get_into(&mut regs[..], dst, map, key, false) {
+                        break;
                     }
-                    None => break,
-                },
-                Instr::MapRemove { dst, map, key } => match map_remove(&reg!(map), &reg!(key)) {
-                    Some(b) => set_typed!(dst, Bool, b),
-                    None => break,
-                },
+                }
+                Instr::MapHas { dst, map, key } => {
+                    if !map_has_into(&mut regs[..], dst, map, key) {
+                        break;
+                    }
+                }
+                Instr::MapGetOr { dst, map, key } => {
+                    if !map_get_into(&mut regs[..], dst, map, key, true) {
+                        break;
+                    }
+                }
+                Instr::MapRemove { dst, map, key } => {
+                    if !map_remove_into(&mut regs[..], dst, map, key) {
+                        break;
+                    }
+                }
                 Instr::SetMap { map, key, src } => {
                     let (Value::Map(map), Some(_)) = (&reg!(map), KeyRef::from_value(&reg!(key)))
                     else {
@@ -828,6 +828,9 @@ pub(super) fn run<C>(m: &mut Machine<'_, '_, C>) {
                                 }
                                 Err(_) => break,
                             },
+                            (Builtin::ToStr, Value::Int(i)) => {
+                                metered!(builtins::int_to_str(*i, m.meter))
+                            }
                             (_, arg) => metered!(builtins::exec(
                                 builtin,
                                 std::slice::from_ref(arg),

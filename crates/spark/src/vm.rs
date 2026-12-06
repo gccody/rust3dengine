@@ -2224,10 +2224,10 @@ fn concat(a: &Value, b: &Value, meter: &mut Meter) -> Result<Value, String> {
         ));
     }
     meter.alloc(len)?;
-    let mut s = String::with_capacity(len);
-    s.push_str(x);
-    s.push_str(y);
-    Ok(Value::Str(Rc::from(s)))
+    Ok(Value::Str(builtins::build_str(|s| {
+        s.push_str(x);
+        s.push_str(y);
+    })))
 }
 
 /// The concatenation of the `count` strings from register `start`
@@ -2250,13 +2250,13 @@ fn concat_n(regs: &[Value], start: Reg, count: u16, meter: &mut Meter) -> Result
         ));
     }
     meter.alloc(len)?;
-    let mut out = String::with_capacity(len);
-    for p in parts {
-        if let Value::Str(x) = p {
-            out.push_str(x);
+    Ok(Value::Str(builtins::build_str(|out| {
+        for p in parts {
+            if let Value::Str(x) = p {
+                out.push_str(x);
+            }
         }
-    }
-    Ok(Value::Str(Rc::from(out)))
+    })))
 }
 
 /// An array of the `count` values from register `start` (`NewArray`).
@@ -2347,31 +2347,107 @@ fn get_map(map: &Value, key: &Value) -> Result<Value, String> {
     }
 }
 
+/// `regs[dst] = map.get(key, default)` (`MapGetOr`, with the default in the
+/// register after the key), or `regs[dst] = map[key]` when `default` is
+/// false (`GetMap`). Returns `false`, having changed nothing, when the
+/// instruction needs the full interpreter: a fault (not a map, not a valid
+/// key, map borrowed by the host; [`map_fault`] says which), or a missing
+/// key for `map[key]`. Out of line, so that the lookup does not take
+/// machine registers from the fast loop.
+#[inline(never)]
+fn map_get_into(regs: &mut [Value], dst: Reg, map: Reg, key: Reg, default: bool) -> bool {
+    let found = {
+        let (Some(Value::Map(m)), Some(k)) =
+            (regs.get(usize::from(map)), regs.get(usize::from(key)))
+        else {
+            return false;
+        };
+        let Ok(m) = m.try_borrow() else { return false };
+        match m.lookup(k) {
+            Some(Some(v)) => v.clone(),
+            Some(None) if default => match regs.get(usize::from(key) + 1) {
+                Some(d) => d.clone(),
+                None => return false,
+            },
+            _ => return false,
+        }
+    };
+    match regs.get_mut(usize::from(dst)) {
+        Some(slot) => {
+            put(slot, found);
+            true
+        }
+        None => false,
+    }
+}
+
+/// `regs[dst] = map.has(key)` (`MapHas`); `false` for a fault, as
+/// [`map_get_into`].
+#[inline(never)]
+fn map_has_into(regs: &mut [Value], dst: Reg, map: Reg, key: Reg) -> bool {
+    let has = {
+        let (Some(Value::Map(m)), Some(k)) =
+            (regs.get(usize::from(map)), regs.get(usize::from(key)))
+        else {
+            return false;
+        };
+        let Ok(m) = m.try_borrow() else { return false };
+        match m.lookup(k) {
+            Some(v) => v.is_some(),
+            None => return false,
+        }
+    };
+    match regs.get_mut(usize::from(dst)) {
+        Some(slot) => {
+            put(slot, Value::Bool(has));
+            true
+        }
+        None => false,
+    }
+}
+
+/// `regs[dst] = map.remove(key)` (`MapRemove`); `false` for a fault, as
+/// [`map_get_into`].
+#[inline(never)]
+fn map_remove_into(regs: &mut [Value], dst: Reg, map: Reg, key: Reg) -> bool {
+    let removed = {
+        let (Some(Value::Map(m)), Some(k)) =
+            (regs.get(usize::from(map)), regs.get(usize::from(key)))
+        else {
+            return false;
+        };
+        let (Ok(mut m), Some(k)) = (m.try_borrow_mut(), KeyRef::from_value(k)) else {
+            return false;
+        };
+        m.remove_ref(k).is_some()
+    };
+    match regs.get_mut(usize::from(dst)) {
+        Some(slot) => {
+            put(slot, Value::Bool(removed));
+            true
+        }
+        None => false,
+    }
+}
+
 /// Looks `key` up in `map` without building an owned key. `None` when the
 /// operation would fault (not a map, not a valid key, map borrowed by the
 /// host; [`map_fault`] says which), else the value, if the key has one.
-#[inline(always)]
 fn map_lookup(map: &Value, key: &Value) -> Option<Option<Value>> {
-    let (Value::Map(m), Some(k)) = (map, KeyRef::from_value(key)) else {
-        return None;
-    };
+    let Value::Map(m) = map else { return None };
     let m = m.try_borrow().ok()?;
-    Some(m.get_ref(k).cloned())
+    Some(m.lookup(key)?.cloned())
 }
 
 /// Whether `map` has `key` (`None` for a fault, as [`map_lookup`]).
-#[inline(always)]
 fn map_has(map: &Value, key: &Value) -> Option<bool> {
-    let (Value::Map(m), Some(k)) = (map, KeyRef::from_value(key)) else {
-        return None;
-    };
+    let Value::Map(m) = map else { return None };
     let m = m.try_borrow().ok()?;
-    Some(m.get_ref(k).is_some())
+    Some(m.lookup(key)?.is_some())
 }
 
 /// Removes `key` from `map`, returning whether it was there (`None` for a
 /// fault, as [`map_lookup`]).
-#[inline(always)]
 fn map_remove(map: &Value, key: &Value) -> Option<bool> {
     let (Value::Map(m), Some(k)) = (map, KeyRef::from_value(key)) else {
         return None;
