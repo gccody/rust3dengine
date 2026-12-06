@@ -107,6 +107,16 @@ impl JitMode {
     pub fn available() -> bool {
         crate::jit::ENABLED
     }
+
+    /// `true` if this build's JIT reads and writes arrays and structs in
+    /// machine code. That needs the container layout probe to have matched
+    /// this toolchain (see `docs/spark/jit.md`) and is switched off by
+    /// `SPARK_JIT_INLINE=0`; otherwise every container access goes through
+    /// a helper.
+    #[must_use]
+    pub fn inline_containers() -> bool {
+        crate::jit::inline_containers()
+    }
 }
 
 /// Default for [`Vm::set_message_limit`].

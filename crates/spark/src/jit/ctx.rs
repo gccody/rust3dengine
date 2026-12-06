@@ -130,6 +130,12 @@ pub(super) const TAG_QUAT: u8 = 6;
 pub(super) const TAG_ENTITY: u8 = 7;
 /// Tags at or above this own a heap object (`Value::owns_heap`).
 pub(super) const TAG_FIRST_HEAP: u8 = 8;
+/// `Value::Array`.
+pub(super) const TAG_ARRAY: u8 = 9;
+/// `Value::Struct`.
+pub(super) const TAG_STRUCT: u8 = 11;
+/// `Value::Enum`.
+pub(super) const TAG_ENUM: u8 = 12;
 
 const _: () = assert!(size_of::<Value>() == SLOT as usize);
 const _: () = assert!(align_of::<Value>() == 8);

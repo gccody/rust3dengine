@@ -31,10 +31,11 @@ use super::analysis::{self, Ab, Analysis, Class, Locs, Plan, Use};
 use super::ctx::{
     self, OFF_CRITICAL, OFF_EXIT_BASE, OFF_EXIT_FUEL, OFF_EXIT_FUNC, OFF_EXIT_KIND, OFF_EXIT_PC,
     OFF_GLOBALS, OFF_REGS_LIMIT, OFF_RET, OFF_SCRATCH, OFF_SELF, OFF_STACK_FLOOR, OFF_TABLE,
-    PAYLOAD, SLOT, TAG_BOOL, TAG_ENTITY, TAG_FIRST_HEAP, TAG_FLOAT, TAG_INT, TAG_QUAT, TAG_UNIT,
-    TAG_VEC2, TAG_VEC3,
+    PAYLOAD, SLOT, TAG_ARRAY, TAG_BOOL, TAG_ENTITY, TAG_ENUM, TAG_FIRST_HEAP, TAG_FLOAT, TAG_INT,
+    TAG_QUAT, TAG_STRUCT, TAG_UNIT, TAG_VEC2, TAG_VEC3,
 };
 use super::helpers::Helpers;
+use super::layout::{self, Layout};
 use crate::builtins::Builtin;
 use crate::bytecode::{Function, Instr, Module, Reg};
 use crate::value::Value;
@@ -64,6 +65,11 @@ fn flags() -> MemFlagsData {
 pub(super) fn dump_enabled() -> bool {
     static DUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *DUMP.get_or_init(|| std::env::var("SPARK_JIT_DUMP").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// `SPARK_JIT_DUMP=asm`: the dump also lists the machine code.
+fn dump_asm() -> bool {
+    std::env::var("SPARK_JIT_DUMP").is_ok_and(|v| v == "asm")
 }
 
 /// The Cranelift JIT module of one Spark module, with reusable contexts.
@@ -187,6 +193,52 @@ fn class_tag(k: Class) -> u8 {
     }
 }
 
+/// Offset of machine value `i` of a class in an unboxed array element.
+fn raw_offset(k: Class, i: usize) -> i32 {
+    match k {
+        Class::Vec2 | Class::Vec3 | Class::Quat => 4 * i as i32,
+        _ => 0,
+    }
+}
+
+/// Bytes of an unboxed array element of class `k` (its `ArrayKind`'s
+/// element size).
+fn raw_size(k: Class) -> i64 {
+    match k {
+        Class::Bool => 1,
+        Class::Int | Class::Float | Class::Entity | Class::Vec2 => 8,
+        Class::Vec3 => 12,
+        Class::Quat => 16,
+    }
+}
+
+/// The `ArrayKind` discriminant of arrays storing class `k` unboxed (the
+/// kinds are numbered like the value tags).
+fn raw_kind(k: Class) -> u8 {
+    class_tag(k)
+}
+
+/// The `ArrayKind` discriminant of arrays of boxed values.
+const KIND_VALUES: u8 = 0;
+
+/// Where the array of a container access lives.
+#[derive(Clone, Copy, Debug)]
+enum ArrSrc {
+    /// In a register of the frame.
+    Reg(usize),
+    /// In a global (index checked against the module).
+    Global(u16),
+}
+
+/// What happens when a guard fails.
+#[derive(Clone, Copy, Debug)]
+enum Fail {
+    /// Leave machine code before the instruction at this pc.
+    Exit(usize),
+    /// Branch to this block (a slow path through a helper).
+    Slow(ir::Block),
+}
+
 /// Offset of machine value `i` of a class in a slot.
 fn comp_offset(k: Class, i: usize) -> i32 {
     match k {
@@ -229,7 +281,8 @@ pub(super) fn compile<C>(
         .functions
         .get(fidx)
         .ok_or_else(|| "no such function".to_string())?;
-    let an = analysis::analyze(module, fidx)?;
+    let lay = layout::layout();
+    let an = analysis::analyze(module, fidx, lay.is_some())?;
     if f.params.len() > an.nregs {
         return Err("more parameters than registers".to_string());
     }
@@ -256,7 +309,7 @@ pub(super) fn compile<C>(
         let self_ref = be.jit.declare_func_in_func(id, &mut be.cx.func);
         let mut b = FunctionBuilder::new(&mut be.cx.func, &mut be.fcx);
         let r = {
-            let mut t = Tr::new(&mut b, module, f, fidx, &an, h, self_ref, host_cc);
+            let mut t = Tr::new(&mut b, module, f, fidx, &an, h, self_ref, host_cc, lay);
             t.build()
         };
         if r.is_ok() {
@@ -277,6 +330,7 @@ pub(super) fn compile<C>(
             f.name,
             be.cx.func.display()
         );
+        be.cx.set_disasm(dump_asm());
     }
     if let Err(e) = be.jit.define_function(id, &mut be.cx) {
         be.jit.clear_context(&mut be.cx);
@@ -289,6 +343,9 @@ pub(super) fn compile<C>(
     be.code_bytes += size;
     if dump {
         eprintln!("spark jit: `{}`: {size} bytes of machine code", f.name);
+        if let Some(asm) = be.cx.compiled_code().and_then(|c| c.vcode.as_ref()) {
+            eprintln!("{asm}");
+        }
     }
     be.jit.clear_context(&mut be.cx);
 
@@ -432,6 +489,8 @@ struct Tr<'a, 'b, 'c, C> {
     /// The rest of the current block is unreachable (after a forced exit).
     dead: bool,
     pc: usize,
+    /// Container layout, when container accesses may be inline.
+    lay: Option<&'static Layout>,
 }
 
 type R<T> = Result<T, String>;
@@ -447,6 +506,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         h: &'c Helpers,
         self_ref: ir::FuncRef,
         host_cc: CallConv,
+        lay: Option<&'static Layout>,
     ) -> Self {
         let fuel = b.declare_var(types::I64);
         let blocks = an.blocks.iter().map(|_| b.create_block()).collect();
@@ -483,6 +543,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             raw_fuel: None,
             dead: false,
             pc: 0,
+            lay,
         }
     }
 
@@ -598,12 +659,26 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
 
     /// Leaves machine code before `pc` if `fail` is true.
     fn guard(&mut self, fail: ir::Value, pc: usize) {
-        let d = self.b.create_block();
-        self.b.set_cold_block(d);
+        self.check(fail, Fail::Exit(pc));
+    }
+
+    /// The one function that emits guards: if `fail` is true, leaves
+    /// machine code before an instruction or takes a slow path; otherwise
+    /// continues in a fresh block dominated by the current one.
+    fn check(&mut self, fail: ir::Value, on: Fail) {
         let c = self.b.create_block();
-        self.b.ins().brif(fail, d, NOARGS, c, NOARGS);
-        self.b.switch_to_block(d);
-        self.emit_deopt(pc);
+        match on {
+            Fail::Exit(pc) => {
+                let d = self.b.create_block();
+                self.b.set_cold_block(d);
+                self.b.ins().brif(fail, d, NOARGS, c, NOARGS);
+                self.b.switch_to_block(d);
+                self.emit_deopt(pc);
+            }
+            Fail::Slow(slow) => {
+                self.b.ins().brif(fail, slow, NOARGS, c, NOARGS);
+            }
+        }
         self.b.switch_to_block(c);
     }
 
@@ -1259,10 +1334,16 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             &analysis::Ctx {
                 module: self.module,
                 f: self.f,
+                inline: self.an.inline,
+                spec: &self.an.spec,
             },
+            pc,
             &instr,
             &St(&self.st),
         );
+        if e.plan == Plan::Inline {
+            return self.inline(pc, &e);
+        }
         if matches!(e.plan, Plan::Step | Plan::Copy) {
             if self.lean(pc, &e)? {
                 return Ok(());
@@ -1814,6 +1895,543 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             other => return Err(format!("no translation for {other:?}")),
         }
         Ok(())
+    }
+
+    // ---- container accesses in machine code ----
+    //
+    // Every pointer below is derived, inside the emission of one
+    // instruction, from a `Value` slot of the frame or of the globals that
+    // holds a strong reference for the whole instruction, and is checked
+    // before it is followed: the slot's tag before its payload is used as
+    // an address, the array's borrow flag and storage kind before its
+    // buffer, the index against the length read in the same straight line,
+    // the element's (or field's) tag before its payload. No helper or call
+    // runs between those checks and the access (slow paths branch away
+    // and never come back to use them), so nothing can reallocate, free or
+    // retype the container in between: no pointer outlives the
+    // instruction that loaded it. See `docs/spark/jit.md`, invariants 9-12.
+
+    /// The class a plan defines register `r` as.
+    fn def_class(e: &analysis::Effect, r: Reg) -> R<Class> {
+        e.defs
+            .iter()
+            .find_map(|&(x, d)| match d {
+                analysis::Def::Plain(k) if x == r => Some(k),
+                _ => None,
+            })
+            .ok_or_else(|| "inline plan without a plain result".to_string())
+    }
+
+    /// The base pointer and offset of an array operand's slot; `None` for a
+    /// global index the module does not have.
+    fn arr_slot(&mut self, src: ArrSrc) -> Option<(ir::Value, i32)> {
+        match src {
+            ArrSrc::Reg(r) => Some((self.basev, Self::slot_off(r))),
+            ArrSrc::Global(g) => {
+                if usize::from(g) >= self.module.globals.len() {
+                    return None;
+                }
+                let gp = self
+                    .b
+                    .ins()
+                    .load(types::I64, flags(), self.ctxv, OFF_GLOBALS);
+                Some((gp, i32::from(g) * SLOT))
+            }
+        }
+    }
+
+    /// Checks that the slot at `p + off` holds an array that may be read
+    /// (`write`: written) and stores elements of `kind`, and returns its
+    /// data pointer and length.
+    fn load_array(
+        &mut self,
+        l: &Layout,
+        p: ir::Value,
+        off: i32,
+        kind: u8,
+        write: bool,
+        on: Fail,
+    ) -> (ir::Value, ir::Value) {
+        let tag = self.load_tag(p, off);
+        let bad = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, tag, i64::from(TAG_ARRAY));
+        self.check(bad, on);
+        let inner = self.b.ins().load(types::I64, flags(), p, off + PAYLOAD);
+        // Borrow flag: reads need no exclusive borrow (`try_borrow`),
+        // writes no borrow at all (`try_borrow_mut`).
+        let flag = self.b.ins().load(types::I64, flags(), inner, l.arr_flag);
+        let bad_flag = if write {
+            self.b.ins().icmp_imm_s(IntCC::NotEqual, flag, 0)
+        } else {
+            self.b.ins().icmp_imm_s(IntCC::SignedLessThan, flag, 0)
+        };
+        let k = self.b.ins().load(types::I8, flags(), inner, l.arr_tag);
+        let bad_kind = self.b.ins().icmp_imm_s(IntCC::NotEqual, k, i64::from(kind));
+        let bad = self.b.ins().bor(bad_flag, bad_kind);
+        self.check(bad, on);
+        let len = self.b.ins().load(types::I64, flags(), inner, l.arr_len);
+        let data = self.b.ins().load(types::I64, flags(), inner, l.arr_data);
+        (data, len)
+    }
+
+    /// `data + idx * size` after checking `idx < len` (unsigned, so a
+    /// negative index fails too).
+    fn elem_addr(
+        &mut self,
+        data: ir::Value,
+        len: ir::Value,
+        idx: ir::Value,
+        size: i64,
+        on: Fail,
+    ) -> ir::Value {
+        let oob = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len);
+        self.check(oob, on);
+        // `idx < len <= isize::MAX / size`: no overflow.
+        let o = self.b.ins().imul_imm_s(idx, size);
+        self.b.ins().iadd(data, o)
+    }
+
+    /// Checks that the slot at `p + off` holds a struct (or, with
+    /// `enums`, an enum) with more than `field` fields, and returns the
+    /// address of that field's `Value`. `unique`: the struct must also be
+    /// referenced from nowhere else (`Rc::get_mut` would succeed), so that
+    /// writing it in place is what copy on write would do.
+    #[allow(clippy::too_many_arguments)]
+    fn field_addr(
+        &mut self,
+        l: &Layout,
+        p: ir::Value,
+        off: i32,
+        field: usize,
+        enums: bool,
+        unique: bool,
+        on: Fail,
+    ) -> ir::Value {
+        let tag = self.load_tag(p, off);
+        let is_struct = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, tag, i64::from(TAG_STRUCT));
+        let items = if enums {
+            let is_enum = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, tag, i64::from(TAG_ENUM));
+            let ok = self.b.ins().bor(is_struct, is_enum);
+            let bad = self.b.ins().bxor_imm_s(ok, 1);
+            self.check(bad, on);
+            let st = self.i64c(i64::from(l.st_fields));
+            let en = self.i64c(i64::from(l.en_payload));
+            self.b.ins().select(is_enum, en, st)
+        } else {
+            let bad = self.b.ins().bxor_imm_s(is_struct, 1);
+            self.check(bad, on);
+            self.i64c(i64::from(l.st_fields))
+        };
+        let addr = self.b.ins().load(types::I64, flags(), p, off + l.fat_addr);
+        let len = self.b.ins().load(types::I64, flags(), p, off + l.fat_len);
+        let mut bad = self.b.ins().icmp_imm_s(
+            IntCC::UnsignedLessThanOrEqual,
+            len,
+            i64::try_from(field).unwrap_or(i64::MAX),
+        );
+        if unique {
+            let s = self.b.ins().load(types::I64, flags(), addr, l.st_strong);
+            let w = self.b.ins().load(types::I64, flags(), addr, l.st_weak);
+            let bs = self.b.ins().icmp_imm_s(IntCC::NotEqual, s, l.unique_strong);
+            let bw = self.b.ins().icmp_imm_s(IntCC::NotEqual, w, l.unique_weak);
+            let shared = self.b.ins().bor(bs, bw);
+            bad = self.b.ins().bor(bad, shared);
+        }
+        self.check(bad, on);
+        let base = self.b.ins().iadd(addr, items);
+        self.b.ins().iadd_imm_s(base, 24 * field as i64)
+    }
+
+    /// Loads the plain value of class `k` from the `Value` at `a`, checking
+    /// its tag.
+    fn load_value(&mut self, a: ir::Value, k: Class, on: Fail) -> Vec<ir::Value> {
+        let tag = self.load_tag(a, 0);
+        let bad = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, tag, i64::from(class_tag(k)));
+        self.check(bad, on);
+        class_types(k)
+            .iter()
+            .enumerate()
+            .map(|(i, t)| self.b.ins().load(*t, flags(), a, comp_offset(k, i)))
+            .collect()
+    }
+
+    /// Overwrites the `Value` at `a` with a plain value, after checking that
+    /// it holds no heap value (one would have to be dropped: the slow
+    /// path's helper does that).
+    fn store_value_checked(&mut self, a: ir::Value, k: Class, vals: &[ir::Value], on: Fail) {
+        let tag = self.load_tag(a, 0);
+        let heap = self.b.ins().icmp_imm_s(
+            IntCC::UnsignedGreaterThanOrEqual,
+            tag,
+            i64::from(TAG_FIRST_HEAP),
+        );
+        self.check(heap, on);
+        store_value(self.b, k, vals, a, 0);
+    }
+
+    /// Loads an unboxed array element of class `k` at `a`.
+    fn load_raw(&mut self, a: ir::Value, k: Class) -> Vec<ir::Value> {
+        class_types(k)
+            .iter()
+            .enumerate()
+            .map(|(i, t)| self.b.ins().load(*t, flags(), a, raw_offset(k, i)))
+            .collect()
+    }
+
+    /// Stores an unboxed array element of class `k` at `a`.
+    fn store_raw(&mut self, a: ir::Value, k: Class, vals: &[ir::Value]) {
+        for (i, v) in vals.iter().enumerate() {
+            self.b.ins().store(flags(), *v, a, raw_offset(k, i));
+        }
+    }
+
+    /// After a store that ends a write-back sequence (`end_critical!` in
+    /// the interpreter): if one is open, closes it, raising its deferred
+    /// fault past the instruction at `pc`.
+    fn end_critical_check(&mut self, pc: usize) {
+        let crit = self
+            .b
+            .ins()
+            .load(types::I8, flags(), self.ctxv, OFF_CRITICAL);
+        let cb = self.b.create_block();
+        self.b.set_cold_block(cb);
+        let cont = self.b.create_block();
+        self.b.ins().brif(crit, cb, NOARGS, cont, NOARGS);
+        self.b.switch_to_block(cb);
+        let rest = i64::from(self.an.charged_after[pc]) - 1;
+        let f = self.b.use_var(self.fuel);
+        let f = self.b.ins().iadd_imm_s(f, rest);
+        let fi = self.i64c(self.fidx as i64);
+        let pcv = self.i64c(pc as i64);
+        let (ctxv, base) = (self.ctxv, self.basev);
+        let sig = self.sig("step", &[types::I64; 5], &[types::I64]);
+        let r = self.call_helper(sig, self.h.end_critical, &[ctxv, base, fi, pcv, f])[0];
+        let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r, 0);
+        let fl = self.fail_blk;
+        self.b.ins().brif(neg, fl, NOARGS, cont, NOARGS);
+        self.b.switch_to_block(cont);
+    }
+
+    /// A [`Plan::Inline`] instruction.
+    #[allow(clippy::too_many_lines)]
+    fn inline(&mut self, pc: usize, e: &analysis::Effect) -> R<()> {
+        use Instr as I;
+        let l = *self.lay.ok_or("inline plan without a container layout")?;
+        // Operands read from memory: a register cached as a plain value
+        // (only possible for code that is wrong anyway) is written back so
+        // that the tag guards see what the interpreter would.
+        for &(r, u) in &e.uses {
+            if u == Use::Mem {
+                self.flush(usize::from(r));
+            }
+        }
+        let instr = self.f.code[pc];
+        let exit = Fail::Exit(pc);
+        match instr {
+            I::GetIndex { dst, arr, idx } => {
+                let k = Self::def_class(e, dst)?;
+                self.get_elem(pc, &l, ArrSrc::Reg(usize::from(arr)), idx, None, dst, k);
+            }
+            I::GetIndexField {
+                dst,
+                arr,
+                idx,
+                field,
+            } => {
+                let k = Self::def_class(e, dst)?;
+                let src = ArrSrc::Reg(usize::from(arr));
+                self.get_elem(pc, &l, src, idx, Some(usize::from(field)), dst, k);
+            }
+            I::GetGlobalIndex { dst, glob, idx } => {
+                let k = Self::def_class(e, dst)?;
+                self.get_elem(pc, &l, ArrSrc::Global(glob), idx, None, dst, k);
+            }
+            I::GetGlobalIndexField {
+                dst,
+                glob,
+                idx,
+                field,
+            } => {
+                let k = Self::def_class(e, dst)?;
+                let src = ArrSrc::Global(glob);
+                self.get_elem(pc, &l, src, idx, Some(usize::from(field)), dst, k);
+            }
+            I::GetField { dst, src, field } => {
+                let k = Self::def_class(e, dst)?;
+                let base = self.basev;
+                let off = Self::slot_off(usize::from(src));
+                let a = self.field_addr(&l, base, off, usize::from(field), true, false, exit);
+                let vals = self.load_value(a, k, exit);
+                self.def(usize::from(dst), k, &vals);
+            }
+            I::ForEach { base, target } => {
+                let k = Self::def_class(e, base.wrapping_add(2))?;
+                self.for_each(pc, &l, base, target as usize, k)?;
+            }
+            I::CallBuiltin1 { dst, src, .. } => {
+                let base = self.basev;
+                let off = Self::slot_off(usize::from(src));
+                let tag = self.load_tag(base, off);
+                let bad = self
+                    .b
+                    .ins()
+                    .icmp_imm_s(IntCC::NotEqual, tag, i64::from(TAG_ARRAY));
+                self.check(bad, exit);
+                let inner = self.b.ins().load(types::I64, flags(), base, off + PAYLOAD);
+                let flag = self.b.ins().load(types::I64, flags(), inner, l.arr_flag);
+                let bad = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, flag, 0);
+                self.check(bad, exit);
+                let len = self.b.ins().load(types::I64, flags(), inner, l.arr_len);
+                self.def(usize::from(dst), Class::Int, &[len]);
+            }
+            I::GetTag { dst, src } => {
+                let base = self.basev;
+                let off = Self::slot_off(usize::from(src));
+                let tag = self.load_tag(base, off);
+                let bad = self
+                    .b
+                    .ins()
+                    .icmp_imm_s(IntCC::NotEqual, tag, i64::from(TAG_ENUM));
+                self.check(bad, exit);
+                let addr = self
+                    .b
+                    .ins()
+                    .load(types::I64, flags(), base, off + l.fat_addr);
+                let t = self.b.ins().load(types::I32, flags(), addr, l.en_tag);
+                let t = self.b.ins().uextend(types::I64, t);
+                self.def(usize::from(dst), Class::Int, &[t]);
+            }
+            I::SetIndex { arr, idx, src }
+            | I::SetIndexField { arr, idx, src, .. }
+            | I::SetGlobalIndexField {
+                glob: arr,
+                idx,
+                src,
+                ..
+            } => {
+                let global = matches!(instr, I::SetGlobalIndexField { .. });
+                let field = match instr {
+                    I::SetIndexField { field, .. } | I::SetGlobalIndexField { field, .. } => {
+                        Some(usize::from(field))
+                    }
+                    _ => None,
+                };
+                let asrc = if global {
+                    ArrSrc::Global(arr)
+                } else {
+                    ArrSrc::Reg(usize::from(arr))
+                };
+                let k = e
+                    .uses
+                    .iter()
+                    .find_map(|&(r, u)| match u {
+                        Use::Plain(k) if r == src => Some(k),
+                        _ => None,
+                    })
+                    .ok_or("inline store without a plain source")?;
+                self.set_elem(pc, e, &l, asrc, idx, field, src, k)?;
+            }
+            I::SetField { dst, field, src } => {
+                let k = e
+                    .uses
+                    .iter()
+                    .find_map(|&(r, u)| match u {
+                        Use::Plain(k) if r == src => Some(k),
+                        _ => None,
+                    })
+                    .ok_or("inline store without a plain source")?;
+                let Some(vals) = self.op(src, k) else {
+                    return Ok(());
+                };
+                let slow = self.b.create_block();
+                self.b.set_cold_block(slow);
+                let join = self.b.create_block();
+                let on = Fail::Slow(slow);
+                let base = self.basev;
+                let off = Self::slot_off(usize::from(dst));
+                let a = self.field_addr(&l, base, off, usize::from(field), false, true, on);
+                self.store_value_checked(a, k, &vals, on);
+                self.b.ins().jump(join, NOARGS);
+                // Slow path: the interpreter's handler (copy on write,
+                // dropping the old field value, faults).
+                self.b.switch_to_block(slow);
+                let saved = self.st.clone();
+                self.flush(usize::from(src));
+                self.step(pc, e)?;
+                self.b.ins().jump(join, NOARGS);
+                self.st = saved;
+                self.b.switch_to_block(join);
+            }
+            other => return Err(format!("no inline translation for {other:?}")),
+        }
+        Ok(())
+    }
+
+    /// `dst = arr[idx]` (`field`: `.field` of that element), leaving
+    /// machine code on anything but an in-bounds read of the expected
+    /// class from an array that is not exclusively borrowed.
+    #[allow(clippy::too_many_arguments)]
+    fn get_elem(
+        &mut self,
+        pc: usize,
+        l: &Layout,
+        src: ArrSrc,
+        idx: Reg,
+        field: Option<usize>,
+        dst: Reg,
+        k: Class,
+    ) {
+        let Some(iv) = self.op1(idx, Class::Int) else {
+            return;
+        };
+        let exit = Fail::Exit(pc);
+        let Some((p, off)) = self.arr_slot(src) else {
+            self.force_deopt(pc);
+            return;
+        };
+        let vals = match field {
+            None => {
+                let (data, len) = self.load_array(l, p, off, raw_kind(k), false, exit);
+                let a = self.elem_addr(data, len, iv, raw_size(k), exit);
+                self.load_raw(a, k)
+            }
+            Some(fi) => {
+                let (data, len) = self.load_array(l, p, off, KIND_VALUES, false, exit);
+                let slot = self.elem_addr(data, len, iv, i64::from(SLOT), exit);
+                let a = self.field_addr(l, slot, 0, fi, true, false, exit);
+                self.load_value(a, k, exit)
+            }
+        };
+        self.def(usize::from(dst), k, &vals);
+    }
+
+    /// `arr[idx] = src` (`field`: `arr[idx].field = src`) for a plain
+    /// `src`, in place; anything else (a borrowed or generalized array, a
+    /// shared struct to copy, a heap value to drop, an index out of bounds)
+    /// takes the instruction's helper.
+    #[allow(clippy::too_many_arguments)]
+    fn set_elem(
+        &mut self,
+        pc: usize,
+        e: &analysis::Effect,
+        l: &Layout,
+        asrc: ArrSrc,
+        idx: Reg,
+        field: Option<usize>,
+        src: Reg,
+        k: Class,
+    ) -> R<()> {
+        let Some(iv) = self.op1(idx, Class::Int) else {
+            return Ok(());
+        };
+        let Some(vals) = self.op(src, k) else {
+            return Ok(());
+        };
+        let Some((p, off)) = self.arr_slot(asrc) else {
+            self.force_deopt(pc);
+            return Ok(());
+        };
+        let slow = self.b.create_block();
+        self.b.set_cold_block(slow);
+        let join = self.b.create_block();
+        let on = Fail::Slow(slow);
+        match field {
+            None => {
+                let (data, len) = self.load_array(l, p, off, raw_kind(k), true, on);
+                let a = self.elem_addr(data, len, iv, raw_size(k), on);
+                self.store_raw(a, k, &vals);
+            }
+            Some(fi) => {
+                let (data, len) = self.load_array(l, p, off, KIND_VALUES, true, on);
+                let slot = self.elem_addr(data, len, iv, i64::from(SLOT), on);
+                let a = self.field_addr(l, slot, 0, fi, false, true, on);
+                self.store_value_checked(a, k, &vals, on);
+            }
+        }
+        self.b.ins().jump(join, NOARGS);
+        // Slow path: the instruction's helper, with the source in memory.
+        self.b.switch_to_block(slow);
+        let saved = self.st.clone();
+        self.flush(usize::from(src));
+        if !self.lean(pc, e)? {
+            return Err("no helper for an inline store".to_string());
+        }
+        self.b.ins().jump(join, NOARGS);
+        self.st = saved;
+        self.b.switch_to_block(join);
+        // The helper closes a write-back sequence itself; the fast path
+        // does it here (a no-op after the helper).
+        self.end_critical_check(pc);
+        Ok(())
+    }
+
+    /// One step of `for x in arr` with the index in a machine register:
+    /// the element is stored into the loop variable's slot like the
+    /// interpreter does (dropping what it held), and nothing changes when
+    /// the loop ends.
+    fn for_each(&mut self, pc: usize, l: &Layout, base: Reg, target: usize, k: Class) -> R<()> {
+        let Some(iv) = self.op1(base.wrapping_add(1), Class::Int) else {
+            return Ok(());
+        };
+        let var = usize::from(base) + 2;
+        // The variable's slot must be current: on the loop's exit edge it
+        // is left as it is, and the state there says it lives in memory.
+        self.flush(var);
+        let exit = Fail::Exit(pc);
+        let b0 = self.basev;
+        let off = Self::slot_off(usize::from(base));
+        let (data, len) = self.load_array(l, b0, off, raw_kind(k), false, exit);
+        // A negative index is a huge unsigned one: the loop ends, as in
+        // the interpreter (`usize::try_from` fails there).
+        let done = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, iv, len);
+        let load = self.b.create_block();
+        let fin = self.b.create_block();
+        let merge = self.b.create_block();
+        let taken = self.b.append_block_param(merge, types::I8);
+        let nidx = self.b.append_block_param(merge, types::I64);
+        self.b.ins().brif(done, fin, NOARGS, load, NOARGS);
+        self.b.switch_to_block(load);
+        let o = self.b.ins().imul_imm_s(iv, raw_size(k));
+        let a = self.b.ins().iadd(data, o);
+        let vals = self.load_raw(a, k);
+        let vo = Self::slot_off(var);
+        let st = self.st[var];
+        if st.k.is_none() && st.heap {
+            self.drop_check_at(b0, vo);
+        }
+        store_value(self.b, k, &vals, b0, vo);
+        let n = self.b.ins().iadd_imm_s(iv, 1);
+        let one = self.b.ins().iconst(types::I8, 1);
+        self.b
+            .ins()
+            .jump(merge, &[BlockArg::from(one), BlockArg::from(n)]);
+        self.b.switch_to_block(fin);
+        let zero = self.b.ins().iconst(types::I8, 0);
+        self.b
+            .ins()
+            .jump(merge, &[BlockArg::from(zero), BlockArg::from(iv)]);
+        self.b.switch_to_block(merge);
+        self.def(usize::from(base) + 1, Class::Int, &[nidx]);
+        self.def_mem(var);
+        // Loaded: the body (next pc); done: the loop's end.
+        self.branch(taken, pc + 1, target)
     }
 
     /// The index operand of an element access: `(value, by_value)`.

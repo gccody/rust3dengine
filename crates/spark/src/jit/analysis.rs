@@ -107,6 +107,11 @@ pub(super) enum Plan {
     Copy,
     /// A script call (native, through the code table).
     Call,
+    /// A container access in machine code (array element, struct field,
+    /// `for` over an array, `len`, enum tag): guarded loads and stores on
+    /// the container's memory (see `jit/layout.rs`), leaving machine code
+    /// or calling the instruction's helper when a guard fails.
+    Inline,
     /// The generic one-instruction helper (`step`).
     Step,
 }
@@ -270,11 +275,26 @@ pub(super) trait Locs {
 pub(super) struct Ctx<'a, C> {
     pub module: &'a Module<C>,
     pub f: &'a Function,
+    /// Machine code may read containers ([`Plan::Inline`]).
+    pub inline: bool,
+    /// Per pc: the class of the plain value a container read loads (see
+    /// [`speculate`]); empty when nothing is inline.
+    pub spec: &'a [Option<Class>],
 }
 
-/// The effect of `instr` in state `s`.
+impl<C> Ctx<'_, C> {
+    fn spec(&self, pc: usize) -> Option<Class> {
+        if self.inline {
+            self.spec.get(pc).copied().flatten()
+        } else {
+            None
+        }
+    }
+}
+
+/// The effect of `instr` (at `pc`) in state `s`.
 #[allow(clippy::too_many_lines)]
-pub(super) fn effect<C>(cx: &Ctx<'_, C>, instr: &Instr, s: &dyn Locs) -> Effect {
+pub(super) fn effect<C>(cx: &Ctx<'_, C>, pc: usize, instr: &Instr, s: &dyn Locs) -> Effect {
     use Class as K;
     use Def as D;
     use Instr as I;
@@ -298,6 +318,9 @@ pub(super) fn effect<C>(cx: &Ctx<'_, C>, instr: &Instr, s: &dyn Locs) -> Effect 
             .use_(a, U::Plain(k))
             .use_(b, U::Plain(k))
     };
+    if let Some(e) = inline_effect(cx, pc, instr, s) {
+        return e;
+    }
     match *instr {
         I::Move { dst, src } => {
             if dst == src {
@@ -594,6 +617,159 @@ pub(super) fn effect<C>(cx: &Ctx<'_, C>, instr: &Instr, s: &dyn Locs) -> Effect 
     }
 }
 
+/// The [`Plan::Inline`] effect of a container access, if machine code
+/// performs it: reads need the class of the loaded value ([`speculate`]),
+/// writes a source register already held as a plain value.
+fn inline_effect<C>(cx: &Ctx<'_, C>, pc: usize, instr: &Instr, s: &dyn Locs) -> Option<Effect> {
+    use Def as D;
+    use Instr as I;
+    use Use as U;
+    if !cx.inline {
+        return None;
+    }
+    let e = || Effect::new(Plan::Inline);
+    Some(match *instr {
+        I::GetIndex { dst, arr, idx } | I::GetIndexField { dst, arr, idx, .. } => e()
+            .use_(arr, U::Mem)
+            .use_(idx, U::Plain(Class::Int))
+            .def(dst, D::Plain(cx.spec(pc)?)),
+        I::GetGlobalIndex { dst, idx, .. } | I::GetGlobalIndexField { dst, idx, .. } => e()
+            .use_(idx, U::Plain(Class::Int))
+            .def(dst, D::Plain(cx.spec(pc)?)),
+        I::GetField { dst, src, .. } => e().use_(src, U::Mem).def(dst, D::Plain(cx.spec(pc)?)),
+        // The element goes to the loop variable's slot, as in the
+        // interpreter: when the loop ends, the variable keeps its value.
+        I::ForEach { base, .. } => {
+            cx.spec(pc)?;
+            e().use_(base, U::Mem)
+                .use_(base.wrapping_add(1), U::Plain(Class::Int))
+                .def(base.wrapping_add(1), D::Plain(Class::Int))
+                .def(base.wrapping_add(2), D::Mem)
+        }
+        I::CallBuiltin1 {
+            builtin: Builtin::ArrayLen,
+            dst,
+            src,
+        }
+        | I::GetTag { dst, src } => e().use_(src, U::Mem).def(dst, D::Plain(Class::Int)),
+        I::SetIndex { arr, idx, src } | I::SetIndexField { arr, idx, src, .. } => {
+            let k = s.reg_class(src)?;
+            e().use_(arr, U::Mem)
+                .use_(idx, U::Plain(Class::Int))
+                .use_(src, U::Plain(k))
+        }
+        I::SetGlobalIndexField { idx, src, .. } => {
+            let k = s.reg_class(src)?;
+            e().use_(idx, U::Plain(Class::Int)).use_(src, U::Plain(k))
+        }
+        I::SetField { dst, src, .. } => {
+            let k = s.reg_class(src)?;
+            e().use_(dst, U::Mem)
+                .use_(src, U::Plain(k))
+                .def(dst, D::Mem)
+        }
+        _ => return None,
+    })
+}
+
+/// The class of the plain values in an array of static type `ty`
+/// (`field`: of that field of its struct elements).
+fn elem_class(ty: &Type, field: Option<usize>) -> Option<Class> {
+    let Type::Array(elem) = ty else { return None };
+    match field {
+        None => Class::of(elem),
+        Some(fi) => field_class(elem, fi),
+    }
+}
+
+/// The class of field `fi` of a value of static struct type `ty`.
+fn field_class(ty: &Type, fi: usize) -> Option<Class> {
+    match ty {
+        Type::Struct(st) => st.fields.get(fi).and_then(|f| Class::of(&f.ty)),
+        _ => None,
+    }
+}
+
+/// The declared type of the named local (or parameter) in register `r` at
+/// `pc`, if the function's debug information knows it.
+fn local_type(f: &Function, r: Reg, pc: usize) -> Option<&Type> {
+    f.locals
+        .iter()
+        .filter(|l| l.reg == r && l.start as usize <= pc && pc < l.end as usize)
+        .max_by_key(|l| l.start)
+        .and_then(|l| l.ty.as_ref())
+}
+
+/// For every container read, the class of the plain value it loads, when
+/// it can be told ahead of time: from the declared type of the container
+/// (a global, or a named local or parameter), or else from how the next
+/// instructions of the block use the result. Machine code checks the
+/// value's tag (or the array's storage kind) against this class, so a wrong
+/// guess costs a side exit, never correctness.
+pub(super) fn speculate<C>(
+    module: &Module<C>,
+    f: &Function,
+    blocks: &[Block],
+    block_of: &[usize],
+) -> Vec<Option<Class>> {
+    use Instr as I;
+    let cx = Ctx {
+        module,
+        f,
+        inline: false,
+        spec: &[],
+    };
+    let global_ty = |g: u16| module.globals.get(usize::from(g)).map(|g| &g.ty);
+    // The class the first use of `r` from `from` to the end of its block
+    // expects, if that use reads it as a plain value.
+    let first_use = |r: Reg, from: usize| -> Option<Class> {
+        let end = blocks.get(*block_of.get(from)?)?.end;
+        for (q, instr) in f.code.iter().enumerate().take(end).skip(from) {
+            let e = effect(&cx, q, instr, &AllMem);
+            if let Some(&(_, u)) = e.uses.iter().find(|(x, _)| *x == r) {
+                return match u {
+                    Use::Plain(k) => Some(k),
+                    Use::Mem | Use::Peek => None,
+                };
+            }
+            if e.defs.iter().any(|(x, _)| *x == r) || e.clobber_from.is_some_and(|c| r >= c) {
+                return None;
+            }
+        }
+        None
+    };
+    f.code
+        .iter()
+        .enumerate()
+        .map(|(pc, instr)| match *instr {
+            I::GetIndex { dst, arr, .. } => local_type(f, arr, pc)
+                .and_then(|t| elem_class(t, None))
+                .or_else(|| first_use(dst, pc + 1)),
+            I::GetIndexField {
+                dst, arr, field, ..
+            } => local_type(f, arr, pc)
+                .and_then(|t| elem_class(t, Some(usize::from(field))))
+                .or_else(|| first_use(dst, pc + 1)),
+            I::GetGlobalIndex { dst, glob, .. } => global_ty(glob)
+                .and_then(|t| elem_class(t, None))
+                .or_else(|| first_use(dst, pc + 1)),
+            I::GetGlobalIndexField {
+                dst, glob, field, ..
+            } => global_ty(glob)
+                .and_then(|t| elem_class(t, Some(usize::from(field))))
+                .or_else(|| first_use(dst, pc + 1)),
+            I::GetField { dst, src, field } => local_type(f, src, pc)
+                .and_then(|t| field_class(t, usize::from(field)))
+                .or_else(|| first_use(dst, pc + 1)),
+            I::ForEach { base, .. } => local_type(f, base, pc)
+                .and_then(|t| elem_class(t, None))
+                .or_else(|| local_type(f, base.wrapping_add(2), pc + 1).and_then(Class::of))
+                .or_else(|| first_use(base.wrapping_add(2), pc + 1)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The class of global `idx` if its declared type is plain.
 fn global_class<C>(cx: &Ctx<'_, C>, idx: u16) -> Option<Class> {
     cx.module
@@ -604,9 +780,16 @@ fn global_class<C>(cx: &Ctx<'_, C>, idx: u16) -> Option<Class> {
 
 /// `true` if the instruction may call a helper that charges the meter or
 /// faults after having effects: it ends a fuel segment.
-pub(super) fn ends_segment(instr: &Instr) -> bool {
+pub(super) fn ends_segment(instr: &Instr, inline: bool) -> bool {
     use Instr as I;
     match *instr {
+        // Inline in machine code (leaving it on any failure, before
+        // effects).
+        I::GetTag { .. }
+        | I::CallBuiltin1 {
+            builtin: Builtin::ArrayLen,
+            ..
+        } if inline => false,
         I::Call { .. } | I::SetGlobal { .. } | I::Eq { .. } | I::Ne { .. } => true,
         I::CallBuiltin { builtin, .. } => inline_window(builtin).is_none(),
         I::CallBuiltin1 { builtin, .. } => inline1(builtin).is_none(),
@@ -788,6 +971,10 @@ impl Bits {
 
 /// The analysis result.
 pub(super) struct Analysis {
+    /// Container accesses may be inline ([`Plan::Inline`]).
+    pub inline: bool,
+    /// Classes of container reads (see [`speculate`]).
+    pub spec: Vec<Option<Class>>,
     pub nregs: usize,
     pub blocks: Vec<Block>,
     /// Block index of each pc.
@@ -906,7 +1093,11 @@ fn normalize(x: Ab, live: bool) -> Ab {
 /// Analyzes function `fidx` of `module`, or explains why it cannot be
 /// compiled.
 #[allow(clippy::too_many_lines)]
-pub(super) fn analyze<C>(module: &Module<C>, fidx: usize) -> Result<Analysis, String> {
+pub(super) fn analyze<C>(
+    module: &Module<C>,
+    fidx: usize,
+    inline: bool,
+) -> Result<Analysis, String> {
     let f = module
         .functions
         .get(fidx)
@@ -922,11 +1113,17 @@ pub(super) fn analyze<C>(module: &Module<C>, fidx: usize) -> Result<Analysis, St
     if n.saturating_mul(nregs.max(1)) > MAX_LIVE_BITS {
         return Err("function too large".to_string());
     }
-    let cx = Ctx { module, f };
+    // Register sets (validation, liveness) do not depend on the plans.
+    let cx = Ctx {
+        module,
+        f,
+        inline: false,
+        spec: &[],
+    };
 
     // Validate operands, targets and calls.
     for (pc, instr) in f.code.iter().enumerate() {
-        let e = effect(&cx, instr, &AllMem);
+        let e = effect(&cx, pc, instr, &AllMem);
         for &(r, _) in &e.uses {
             if usize::from(r) >= nregs {
                 return Err(format!("register {r} out of range at {pc}"));
@@ -1025,7 +1222,12 @@ pub(super) fn analyze<C>(module: &Module<C>, fidx: usize) -> Result<Analysis, St
 
     // Liveness (backward), with the uses and defs of the state-independent
     // view of each instruction.
-    let effects: Vec<Effect> = f.code.iter().map(|i| effect(&cx, i, &AllMem)).collect();
+    let effects: Vec<Effect> = f
+        .code
+        .iter()
+        .enumerate()
+        .map(|(pc, i)| effect(&cx, pc, i, &AllMem))
+        .collect();
     let transfer_back = |live: &mut Bits, e: &Effect| {
         for &(r, _) in &e.defs {
             live.clear(usize::from(r));
@@ -1084,6 +1286,19 @@ pub(super) fn analyze<C>(module: &Module<C>, fidx: usize) -> Result<Analysis, St
         }
     }
 
+    // Container reads in machine code: the classes they load.
+    let spec = if inline {
+        speculate(module, f, &blocks, &block_of)
+    } else {
+        Vec::new()
+    };
+    let cx = Ctx {
+        module,
+        f,
+        inline,
+        spec: &spec,
+    };
+
     // Forward location classes.
     let nb = blocks.len();
     let mut entry: Vec<Vec<Ab>> = vec![vec![Ab::Unset; nregs]; nb];
@@ -1123,8 +1338,9 @@ pub(super) fn analyze<C>(module: &Module<C>, fidx: usize) -> Result<Analysis, St
                 *slot = Ab::Mem;
             }
         }
-        for instr in &f.code[blocks[bi].start..blocks[bi].end] {
-            let e = effect(&cx, instr, &AbState(&mut state));
+        let block = &blocks[bi];
+        for (pc, instr) in f.code.iter().enumerate().take(block.end).skip(block.start) {
+            let e = effect(&cx, pc, instr, &AbState(&mut state));
             apply(&mut state, &e);
         }
         for &s in &blocks[bi].succs {
@@ -1167,7 +1383,7 @@ pub(super) fn analyze<C>(module: &Module<C>, fidx: usize) -> Result<Analysis, St
         if leader[pc] {
             seg_start[pc] = true;
         }
-        if ends_segment(instr) && pc + 1 < n {
+        if ends_segment(instr, inline) && pc + 1 < n {
             seg_start[pc + 1] = true;
         }
     }
@@ -1202,7 +1418,7 @@ pub(super) fn analyze<C>(module: &Module<C>, fidx: usize) -> Result<Analysis, St
         }
         for pc in block.start..block.end {
             let instr = &f.code[pc];
-            let e = effect(&cx, instr, &AbState(&mut state));
+            let e = effect(&cx, pc, instr, &AbState(&mut state));
             apply(&mut state, &e);
             if let Instr::Call { func, .. } = instr
                 && !profile.calls.contains(func)
@@ -1214,13 +1430,15 @@ pub(super) fn analyze<C>(module: &Module<C>, fidx: usize) -> Result<Analysis, St
             }
             match (e.plan, instr) {
                 (_, Instr::CallHost { .. }) => {}
-                (Plan::Native | Plan::Call, _) => profile.native += 1,
+                (Plan::Native | Plan::Call | Plan::Inline, _) => profile.native += 1,
                 (Plan::Copy | Plan::Step, _) => profile.helper += 1,
             }
         }
     }
 
     Ok(Analysis {
+        inline,
+        spec,
         nregs,
         blocks,
         block_of,

@@ -50,6 +50,7 @@
 mod analysis;
 mod ctx;
 mod helpers;
+mod layout;
 mod step;
 mod translate;
 
@@ -251,7 +252,7 @@ impl<C> JitState<C> {
             Profit::Unknown => {}
         }
         fs.profit.set(Profit::Visiting);
-        let (yes, profile) = match analysis::analyze(module, func) {
+        let (yes, profile) = match analysis::analyze(module, func, layout::layout().is_some()) {
             Ok(a) => {
                 let p = a.profile;
                 let yes = p.favours_native()
@@ -570,6 +571,11 @@ pub(crate) fn enter<C>(
         fuel,
         fault,
     }
+}
+
+/// Whether machine code reads containers itself ([`layout::layout`]).
+pub(crate) fn inline_containers() -> bool {
+    layout::layout().is_some()
 }
 
 /// Number of functions of `module` with machine code.

@@ -473,9 +473,10 @@ fn f(n: int) -> float { var s = 0.0
         &unlimited,
     );
     assert_eq!(module.jit_compiled_functions(), 2);
-    // ... loops dominated by container accesses stay interpreted (helper
-    // calls from machine code cost more than the interpreter's handlers),
-    // and so do their callers ...
+    // ... and so are loops over containers when machine code reads them
+    // itself; with every access a helper call (the layout probe failed, or
+    // `SPARK_JIT_INLINE=0`) they stay interpreted, and so do their callers
+    // ...
     let heap = "fn g(xs: [int]) -> int { var s = 0
  for i in 0..xs.len() { s += xs[i]
  xs[i] = s }
@@ -493,7 +494,10 @@ fn f(n: int) -> int { var xs: [int] = [1, 2, 3, 4, 5, 6, 7, 8]
         3,
         &unlimited,
     );
-    assert_eq!(module.jit_compiled_functions(), 0);
+    // `g` reads and writes its array in machine code; `f` copies the
+    // array into the argument window through a helper on every call.
+    let expect = if JitMode::inline_containers() { 1 } else { 0 };
+    assert_eq!(module.jit_compiled_functions(), expect);
     // ... unless every function is forced through the JIT.
     let module = compile_ok(heap);
     run(
