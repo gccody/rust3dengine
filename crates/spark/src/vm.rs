@@ -19,9 +19,8 @@ use crate::meter::Meter;
 use crate::rng::{DEFAULT_SEED, Rng};
 use crate::span::Span;
 use crate::value::{MapKey, PackedQuat, StructValue, Value};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
-use std::ops::Bound;
 use std::rc::Rc;
 
 /// Maximum number of messages a [`Vm`] keeps queued until the host drains
@@ -2253,7 +2252,7 @@ fn new_map(regs: &[Value], start: Reg, count: u16, meter: &mut Meter) -> Result<
     let Some(pairs) = regs.get(s..s + 2 * n) else {
         return Err("internal error: map window out of range".to_string());
     };
-    let mut map = BTreeMap::new();
+    let mut map = crate::map::SparkMap::new();
     for [k, v] in pairs.as_chunks::<2>().0 {
         let Some(k) = MapKey::from_value(k) else {
             return Err(TYPE_FAULT.to_string());
@@ -2281,12 +2280,12 @@ fn get_map(map: &Value, key: &Value) -> Result<Value, String> {
 fn for_map(regs: &mut [Value], base: Reg) -> Result<bool, String> {
     let s = usize::from(base);
     let next = match (regs.get(s), regs.get(s + 1)) {
-        (Some(Value::Map(m)), Some(cursor)) => match m.try_borrow() {
-            Ok(m) => {
+        (Some(Value::Map(m)), Some(cursor)) => match m.try_borrow_mut() {
+            Ok(mut m) => {
                 let entry = match cursor {
-                    Value::Bool(false) => m.iter().next(),
+                    Value::Bool(false) => m.next_after(None),
                     cursor => match MapKey::from_value(cursor) {
-                        Some(k) => m.range((Bound::Excluded(k), Bound::Unbounded)).next(),
+                        Some(k) => m.next_after(Some(&k)),
                         None => None,
                     },
                 };

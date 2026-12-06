@@ -3657,6 +3657,7 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "glam 0.34.3",
+ "hashbrown 0.17.2",
 ]
 
 [[package]]

@@ -1146,12 +1146,13 @@ pub(crate) fn exec(
             Value::Bool(m.remove(&k).is_some())
         }
         B::MapKeys | B::MapValues => {
-            let m = map(args, 0)?.try_borrow().map_err(|_| borrow_err())?;
+            let mut m = map(args, 0)?.try_borrow_mut().map_err(|_| borrow_err())?;
             meter.alloc(m.len().saturating_mul(size_of::<Value>()))?;
+            let entries = m.sorted_entries();
             let items: Vec<Value> = if b == B::MapKeys {
-                m.keys().map(MapKey::to_value).collect()
+                entries.map(|(k, _)| k.to_value()).collect()
             } else {
-                m.values().cloned().collect()
+                entries.map(|(_, v)| v.clone()).collect()
             };
             Value::array(items)
         }

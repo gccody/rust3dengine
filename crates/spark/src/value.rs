@@ -17,10 +17,10 @@
 //! strictly smaller type, and the compiler rejects recursive struct and enum
 //! declarations. Reference cycles — and therefore leaks — are impossible.
 
+use crate::map::SparkMap;
 use crate::types::{EnumType, StructType, Type};
 use glam::{Quat, Vec2, Vec3};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::fmt;
 use std::rc::Rc;
 
@@ -115,14 +115,14 @@ pub type ArrayRef = Rc<RefCell<Vec<Value>>>;
 
 /// Shared, mutable map storage. Iteration is in ascending key order, which
 /// keeps every map operation deterministic.
-pub type MapRef = Rc<RefCell<BTreeMap<MapKey, Value>>>;
+pub type MapRef = Rc<RefCell<SparkMap>>;
 
 /// A map key: an `int`, `str`, `bool` or `entity` value.
 ///
 /// Keys of one map always have the same kind (the compiler enforces it);
 /// across kinds the order is bool < int < str < entity. Strings compare
 /// byte-wise.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MapKey {
     /// A `bool` key.
     Bool(bool),
@@ -302,7 +302,7 @@ impl Value {
     /// Creates an empty map value.
     #[must_use]
     pub fn empty_map() -> Value {
-        Value::Map(Rc::new(RefCell::new(BTreeMap::new())))
+        Value::Map(Rc::new(RefCell::new(SparkMap::new())))
     }
 
     /// Creates a map value from `(key, value)` pairs. Pairs whose key is not
@@ -487,7 +487,7 @@ impl Value {
                 Err(_) => false,
             },
             (Value::Map(map), Type::Map(kv)) => match map.try_borrow() {
-                Ok(map) => map.iter().all(|(key, val)| {
+                Ok(map) => map.iter_unordered().all(|(key, val)| {
                     key.to_value().shallow_matches(&kv.0) && val.matches_type(&kv.1)
                 }),
                 Err(_) => false,
@@ -525,7 +525,7 @@ impl Value {
             },
             Value::Map(map) => match map.try_borrow() {
                 Ok(map) => Value::Map(Rc::new(RefCell::new(
-                    map.iter()
+                    map.iter_unordered()
                         .map(|(k, v)| (k.clone(), v.deep_clone()))
                         .collect(),
                 ))),

@@ -60,6 +60,7 @@ pub mod diagnostic;
 mod host;
 mod instance;
 pub mod lexer;
+mod map;
 mod meter;
 mod modules;
 pub mod parser;
@@ -81,6 +82,7 @@ pub use debug::{
 pub use diagnostic::{Diagnostic, Severity, render_all};
 pub use host::{HookDecl, HookId, HostFn, HostFnId, HostRegistry, RegistryError, StandardHooks};
 pub use instance::{Delivery, ExportError, Instance, MigrationReport};
+pub use map::SparkMap;
 pub use modules::{
     Dependency, ImportResolver, MAX_IMPORT_DEPTH, MAX_MODULES, MAX_TOTAL_SOURCE, ResolvedImport,
     SourceMap, source_hash,

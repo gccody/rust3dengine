@@ -59,7 +59,7 @@ the thread that created them (one `Vm` per scripting thread).
 | `entity` | `Type::Entity` | `Value::Entity` | `u64` (opaque) |
 | `str` | `Type::Str` | `Value::Str` | `Rc<str>` |
 | `[T]` | `Type::Array(Box<T>)` / `Type::array(T)` | `Value::Array` | `Rc<RefCell<Vec<Value>>>` (`ArrayRef`) |
-| `{K: V}` | `Type::Map(K, V)` / `Type::map(K, V)` | `Value::Map` | `Rc<RefCell<BTreeMap<MapKey, Value>>>` (`MapRef`) |
+| `{K: V}` | `Type::Map(K, V)` / `Type::map(K, V)` | `Value::Map` | `Rc<RefCell<SparkMap>>` (`MapRef`; `get`/`insert`/`remove`/`len`, `iter()` in ascending key order) |
 | struct | `Type::Struct(Rc<StructType>)` | `Value::Struct` | `Rc<StructValue>` |
 | enum | `Type::Enum(Rc<EnumType>)` | `Value::Enum` | `Rc<EnumValue>` |
 

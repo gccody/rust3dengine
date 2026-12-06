@@ -16,6 +16,7 @@ name = "spark"
 
 [dependencies]
 glam.workspace = true
+hashbrown.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

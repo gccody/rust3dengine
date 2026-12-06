@@ -339,7 +339,7 @@ Assignment is a statement, not an expression.
 | `entity` | value | opaque 64-bit handle | the invalid entity (`0`) |
 | `str` | reference (immutable) | `Rc<str>` | `""` |
 | `[T]` | reference (mutable) | `Rc<RefCell<Vec<Value>>>` | a new empty array |
-| `{K: V}` | reference (mutable) | ordered map (`Rc<RefCell<BTreeMap>>`) | a new empty map |
+| `{K: V}` | reference (mutable) | ordered map (`Rc<RefCell<SparkMap>>`: hashed lookups, ascending-key iteration) | a new empty map |
 | struct | value (copy on write) | `Rc<StructValue>` | every field at its default |
 | enum | value (copy on write) | `Rc<EnumValue>` | the first variant (default payload) |
 | `unit` | — | no value; return type of procedures | — |
