@@ -48,6 +48,22 @@ fn iteration_is_in_key_order_and_tolerates_changes() {
 }
 
 #[test]
+fn bool_keyed_maps_iterate_each_key_once() {
+    // The key `false` must not be mistaken for the loop's start marker.
+    let v = run_body(
+        "str",
+        "let m = {false: 10, true: 20}\n var out = \"\"\n\
+         for k, v in m { out += f\"{k}={v} \" }\n\
+         let only = {false: 1}\n var n = 0\n\
+         for a in only { for b in only { n += 1 } }\n\
+         for k in m { for j in m { n += 10 } }\n\
+         var none: {bool: int} = {}\n for k in none { n += 1000 }\n\
+         return out + str(n)",
+    );
+    assert_eq!(v, Value::str("false=10 true=20 41"));
+}
+
+#[test]
 fn maps_have_reference_semantics() {
     let v = run_body(
         "int",

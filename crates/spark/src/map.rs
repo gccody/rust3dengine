@@ -140,16 +140,23 @@ fn read_half(s: &[u8], i: usize) -> u64 {
 }
 
 /// The hash of a string's bytes: reads of the first and last bytes (a few
-/// instructions for short keys), then a block loop for long ones. The
-/// length goes in too, so `"a"` and `"a\0"` differ.
+/// instructions for short keys), and for long ones a block loop over
+/// everything before the last 16 bytes whose result goes into the final
+/// mix, so every byte counts. The length goes in too, so `"a"` and `"a\0"`
+/// differ.
 #[inline]
 fn hash_bytes(s: &[u8], salt: u64) -> u64 {
     let len = s.len();
+    let mut seed = salt ^ (len as u64);
     let (a, b) = if len >= 16 {
-        let mut seed = K0 ^ salt;
+        seed ^= K0;
         let mut i = 0;
         while i + 16 < len {
-            seed = fold(read_word(s, i) ^ K1, read_word(s, i + 8) ^ seed);
+            let (x, y) = (read_word(s, i), read_word(s, i + 8));
+            // The plain words and the old seed are mixed in beside the
+            // product: a block that makes one factor zero would otherwise
+            // erase the other word and everything before it.
+            seed = fold(x ^ K1, y ^ seed) ^ x ^ y.rotate_left(32) ^ seed.rotate_left(17);
             i += 16;
         }
         (read_word(s, len - 16), read_word(s, len - 8))
@@ -164,7 +171,7 @@ fn hash_bytes(s: &[u8], salt: u64) -> u64 {
     } else {
         (0, 0)
     };
-    fold(a ^ K1 ^ salt ^ (len as u64), b ^ K2)
+    fold(a ^ K1 ^ seed, b ^ K2)
 }
 
 /// The kinds of keys a table stores, and what it needs of each: hashing,
@@ -1817,6 +1824,63 @@ mod tests {
             homes.insert(<Rc<str> as Key>::hash_ref(KeyRef::Str(&s), 0) >> 54);
         }
         assert!(homes.len() > 550, "{} buckets used", homes.len());
+    }
+
+    #[test]
+    fn every_byte_of_a_long_string_key_reaches_its_hash() {
+        // Keys of one length that differ in a single byte anywhere (also
+        // well before the last 16 bytes) must not share a hash.
+        for len in [16usize, 17, 31, 32, 33, 40, 64, 100] {
+            let base = vec![b'a'; len];
+            let mut seen = std::collections::BTreeSet::new();
+            seen.insert(hash_bytes(&base, 0));
+            for at in 0..len {
+                for byte in [b'b', b'z', 0x00, 0xff] {
+                    let mut key = base.clone();
+                    key[at] = byte;
+                    assert!(seen.insert(hash_bytes(&key, 0)), "len {len}, byte {at}");
+                }
+            }
+        }
+        // 10 000 keys with a varying prefix and a long common suffix spread
+        // over the buckets like short keys do.
+        let mut homes = std::collections::BTreeSet::new();
+        let mut hashes = std::collections::BTreeSet::new();
+        for i in 0..10_000 {
+            let s = format!("{i:08}_0123456789abcdefghijklmnopqrstuv");
+            let h = hash_bytes(s.as_bytes(), 0);
+            hashes.insert(h);
+            homes.insert(h >> 54);
+        }
+        assert_eq!(hashes.len(), 10_000);
+        assert!(homes.len() > 1000, "{} buckets used", homes.len());
+        // A block equal to a mixing constant does not erase what came
+        // before or beside it.
+        let mut a = K1.to_le_bytes().to_vec();
+        a.extend_from_slice(&[1; 8]);
+        a.extend_from_slice(&[7; 16]);
+        let mut b = K1.to_le_bytes().to_vec();
+        b.extend_from_slice(&[2; 8]);
+        b.extend_from_slice(&[7; 16]);
+        assert_ne!(hash_bytes(&a, 0), hash_bytes(&b, 0));
+    }
+
+    #[test]
+    fn long_string_keys_with_a_common_suffix_stay_fast() {
+        // Would take minutes if the keys shared one probe chain.
+        let mut m = SparkMap::new();
+        for i in 0..50_000i64 {
+            let key = format!("{i:08}_0123456789abcdefghijklmnopqrstuv");
+            m.insert(MapKey::Str(key.into()), Value::Int(i));
+        }
+        let mut sum = 0;
+        for i in 0..50_000i64 {
+            let key = format!("{i:08}_0123456789abcdefghijklmnopqrstuv");
+            if let Some(Value::Int(v)) = m.get(&MapKey::Str(key.into())) {
+                sum += v;
+            }
+        }
+        assert_eq!(sum, 49_999 * 50_000 / 2);
     }
 
     #[test]

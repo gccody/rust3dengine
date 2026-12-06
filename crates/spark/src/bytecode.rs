@@ -840,7 +840,7 @@ pub(crate) enum Instr {
         key: Reg,
     },
     /// Map `for` loop step. `r[base]` = map, `r[base+1]` = cursor (the last
-    /// key, or `false` before the first step), `r[base+2]` = key,
+    /// key, or `unit` before the first step), `r[base+2]` = key,
     /// `r[base+3]` = value. Loads the next entry in key order or jumps to
     /// `target`.
     ForMap {

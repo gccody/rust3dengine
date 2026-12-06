@@ -2482,14 +2482,14 @@ fn map_fault(map: &Value, key: &Value, write: bool) -> String {
 }
 
 /// One step of `for k, v in map` (`ForMap`): registers `base` to
-/// `base + 3` hold the map, the cursor (the last key, `false` before the
+/// `base + 3` hold the map, the cursor (the last key, `unit` before the
 /// first), the key and the value. `Ok(false)` when the loop is done.
 fn for_map(regs: &mut [Value], base: Reg) -> Result<bool, String> {
     let s = usize::from(base);
     let next = match (regs.get(s), regs.get(s + 1)) {
         (Some(Value::Map(m)), Some(cursor)) => match m.try_borrow_mut() {
             Ok(mut m) => match cursor {
-                Value::Bool(false) => m.entry_after(None),
+                Value::Unit => m.entry_after(None),
                 cursor => KeyRef::from_value(cursor).and_then(|k| m.entry_after(Some(k))),
             },
             Err(_) => return Err("map is currently borrowed by the host".to_string()),

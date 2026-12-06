@@ -788,10 +788,13 @@ impl FnGen {
                 let base = self.alloc_n(4);
                 self.clear = true;
                 self.expr_to(map, base);
+                // The cursor starts as `unit`, which no key can be (a
+                // `false` here would be taken for the key `false`).
+                let idx = self.add_const(&Value::Unit);
                 self.emit(
-                    Instr::LoadBool {
+                    Instr::LoadConst {
                         dst: base.saturating_add(1),
-                        value: false,
+                        idx,
                     },
                     *span,
                 );
