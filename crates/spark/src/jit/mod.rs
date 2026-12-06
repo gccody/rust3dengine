@@ -131,7 +131,23 @@ struct FnState {
     entries: RefCell<Box<[u32]>>,
     /// Side exits so far (see [`DEOPT_LIMIT`]).
     deopts: Cell<u32>,
+    /// Whether compiling pays off ([`JitState::profitable`]), once known.
+    profit: Cell<Profit>,
 }
+
+/// Memo of [`JitState::profitable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Profit {
+    Unknown,
+    /// Being decided (a call cycle): assumed profitable.
+    Visiting,
+    Yes,
+    No,
+}
+
+/// Call-graph depth up to which [`JitState::profitable`] looks into callees;
+/// deeper ones are assumed profitable (bounds the recursion).
+const PROFIT_DEPTH: u32 = 24;
 
 /// The JIT state of one [`Module`]: hotness counters, compiled code and the
 /// code memory (released when the module is dropped).
@@ -144,6 +160,9 @@ pub(crate) struct JitState<C> {
     backend: RefCell<Option<translate::Backend>>,
     /// The backend could not be created (unsupported CPU): never compile.
     broken: Cell<bool>,
+    /// The last VM to enter ran in [`JitMode::Eager`]: compile everything,
+    /// profitable or not (so tests push every function through the JIT).
+    eager: Cell<bool>,
     /// Native runs started, and how many of them ended in a side exit
     /// (`SPARK_JIT_DUMP` prints them when the module is dropped).
     entries: Cell<u64>,
@@ -162,11 +181,13 @@ impl<C> JitState<C> {
                     host_entry: Cell::new(0),
                     entries: RefCell::new(Box::new([])),
                     deopts: Cell::new(0),
+                    profit: Cell::new(Profit::Unknown),
                 })
                 .collect(),
             table: (0..functions).map(|_| Cell::new(0)).collect(),
             backend: RefCell::new(None),
             broken: Cell::new(false),
+            eager: Cell::new(false),
             entries: Cell::new(0),
             exits: Cell::new(0),
             _host: PhantomData,
@@ -211,6 +232,47 @@ impl<C> JitState<C> {
 }
 
 impl<C> JitState<C> {
+    /// Whether machine code for `func` is expected to beat the interpreter:
+    /// its loops are mostly inline machine code rather than helper calls
+    /// ([`analysis::Profile::favours_native`]), and every function it calls
+    /// is profitable too (otherwise its native calls would side-exit to an
+    /// interpreted callee every time). Always `true` in [`JitMode::Eager`].
+    fn profitable(&self, module: &Module<C>, func: usize, depth: u32) -> bool {
+        if self.eager.get() {
+            return true;
+        }
+        let Some(fs) = self.funcs.get(func) else {
+            return false;
+        };
+        match fs.profit.get() {
+            Profit::Yes | Profit::Visiting => return true,
+            Profit::No => return false,
+            Profit::Unknown if depth > PROFIT_DEPTH => return true,
+            Profit::Unknown => {}
+        }
+        fs.profit.set(Profit::Visiting);
+        let (yes, profile) = match analysis::analyze(module, func) {
+            Ok(a) => {
+                let p = a.profile;
+                let yes = p.favours_native()
+                    && p.calls
+                        .iter()
+                        .all(|&c| self.profitable(module, usize::from(c), depth + 1));
+                (yes, p)
+            }
+            Err(_) => (false, analysis::Profile::default()),
+        };
+        if translate::dump_enabled() {
+            let name = module.functions.get(func).map_or("?", |f| &*f.name);
+            eprintln!(
+                "spark jit: `{name}` profitable: {yes} ({} native, {} helper instructions in loops)",
+                profile.native, profile.helper
+            );
+        }
+        fs.profit.set(if yes { Profit::Yes } else { Profit::No });
+        yes
+    }
+
     /// Compiles `func` unless that was tried before; `true` if machine code
     /// exists afterwards.
     fn ensure_compiled(&self, module: &Module<C>, func: usize) -> bool {
@@ -222,8 +284,9 @@ impl<C> JitState<C> {
             Status::Failed => return false,
             Status::Cold => {}
         }
-        if self.broken.get() {
+        if self.broken.get() || !self.profitable(module, func, 0) {
             fs.status.set(Status::Failed);
+            fs.heat.set(i32::MAX);
             return false;
         }
         let Ok(mut backend) = self.backend.try_borrow_mut() else {
@@ -371,6 +434,7 @@ pub(crate) fn enter<C>(
             return Outcome::NotEntered;
         }
         Status::Cold => {
+            st.eager.set(e.mode == JitMode::Eager);
             let cost = match (e.mode, osr) {
                 (JitMode::Off, _) => return Outcome::NotEntered,
                 (JitMode::Eager, _) => EAGER_STEP,

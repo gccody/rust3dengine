@@ -454,6 +454,61 @@ fn the_jit_is_available_and_compiles() {
 }
 
 #[test]
+fn auto_mode_compiles_only_where_machine_code_pays_off() {
+    if !JitMode::available() {
+        return;
+    }
+    // Arithmetic loops and the functions calling them are compiled ...
+    let numeric = "fn sq(x: float) -> float { return x * x }
+fn f(n: int) -> float { var s = 0.0
+ for i in 0..n { s += sq(float(i)) * 0.5 - 1.0 }
+ return s }";
+    let module = compile_ok(numeric);
+    run(
+        &module,
+        "f",
+        &[Value::Int(10_000)],
+        JitMode::Auto,
+        3,
+        &unlimited,
+    );
+    assert_eq!(module.jit_compiled_functions(), 2);
+    // ... loops dominated by container accesses stay interpreted (helper
+    // calls from machine code cost more than the interpreter's handlers),
+    // and so do their callers ...
+    let heap = "fn g(xs: [int]) -> int { var s = 0
+ for i in 0..xs.len() { s += xs[i]
+ xs[i] = s }
+ return s }
+fn f(n: int) -> int { var xs: [int] = [1, 2, 3, 4, 5, 6, 7, 8]
+ var t = 0
+ for i in 0..n { t += g(xs) }
+ return t }";
+    let module = compile_ok(heap);
+    run(
+        &module,
+        "f",
+        &[Value::Int(2_000)],
+        JitMode::Auto,
+        3,
+        &unlimited,
+    );
+    assert_eq!(module.jit_compiled_functions(), 0);
+    // ... unless every function is forced through the JIT.
+    let module = compile_ok(heap);
+    run(
+        &module,
+        "f",
+        &[Value::Int(2_000)],
+        JitMode::Eager,
+        1,
+        &unlimited,
+    );
+    assert_eq!(module.jit_compiled_functions(), 2);
+    same(heap, "f", &[Value::Int(2_000)], 3, &unlimited);
+}
+
+#[test]
 fn ordinary_code_computes_the_same_in_every_mode() {
     let src = program();
     for func in [

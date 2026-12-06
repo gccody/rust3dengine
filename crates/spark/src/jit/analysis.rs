@@ -803,6 +803,32 @@ pub(super) struct Analysis {
     pub seg_start: Vec<bool>,
     /// Instructions charged by the segment from this pc to its end.
     pub charged_after: Vec<u32>,
+    /// Where the hot code's time would go (see [`Profile`]).
+    pub profile: Profile,
+}
+
+/// A static estimate of what compiling a function buys: how many of the
+/// instructions in its loops (or in the whole function if it has none)
+/// would run as inline machine code, how many through helpers, and which
+/// functions those loops call. Helper calls from machine code cost more
+/// than the interpreter's inline handlers for the same instruction, so a
+/// function dominated by them runs faster interpreted.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Profile {
+    /// Inline machine-code instructions (arithmetic, branches, ...).
+    pub native: u32,
+    /// Instructions run by a helper (containers, strings, copies of heap
+    /// values). Host calls are left out: they cost the same either way.
+    pub helper: u32,
+    /// Functions called anywhere in the function (by index), deduplicated.
+    pub calls: Vec<u16>,
+}
+
+impl Profile {
+    /// Whether the function's own instructions favour machine code.
+    pub(super) fn favours_native(&self) -> bool {
+        self.native >= 5 * self.helper
+    }
 }
 
 impl Analysis {
@@ -1155,6 +1181,45 @@ pub(super) fn analyze<C>(module: &Module<C>, fidx: usize) -> Result<Analysis, St
         }
     }
 
+    // Profile: the instructions inside loops (the ranges spanned by
+    // backward branches), with their plans in the final register states.
+    let mut in_loop = vec![false; n];
+    for pc in 0..n {
+        for t in successors(f, pc) {
+            if t <= pc {
+                in_loop[t..=pc].iter_mut().for_each(|x| *x = true);
+            }
+        }
+    }
+    let any_loop = in_loop.iter().any(|&x| x);
+    let mut profile = Profile::default();
+    for (bi, block) in blocks.iter().enumerate() {
+        let mut state = entry[bi].clone();
+        for slot in &mut state {
+            if *slot == Ab::Unset {
+                *slot = Ab::Mem;
+            }
+        }
+        for pc in block.start..block.end {
+            let instr = &f.code[pc];
+            let e = effect(&cx, instr, &AbState(&mut state));
+            apply(&mut state, &e);
+            if let Instr::Call { func, .. } = instr
+                && !profile.calls.contains(func)
+            {
+                profile.calls.push(*func);
+            }
+            if any_loop && !in_loop[pc] {
+                continue;
+            }
+            match (e.plan, instr) {
+                (_, Instr::CallHost { .. }) => {}
+                (Plan::Native | Plan::Call, _) => profile.native += 1,
+                (Plan::Copy | Plan::Step, _) => profile.helper += 1,
+            }
+        }
+    }
+
     Ok(Analysis {
         nregs,
         blocks,
@@ -1164,5 +1229,6 @@ pub(super) fn analyze<C>(module: &Module<C>, fidx: usize) -> Result<Analysis, St
         entries,
         seg_start,
         charged_after,
+        profile,
     })
 }

@@ -31,6 +31,7 @@ Even in `Auto` and `Eager`, the interpreter runs alone in these cases:
 - Functions the JIT declines to compile: too large, too many registers,
   or an unsupported shape.
 - Functions it has abandoned after repeated deopts.
+- In `Auto` only: functions it judges unprofitable (see Tiering).
 
 ## Architecture
 
@@ -62,6 +63,27 @@ every 64th backward branch polls. At 400 the function is compiled. In
 `Eager` mode the first call or the first back-edge is enough. A function
 whose code side-exits more than 64 times is abandoned and stays
 interpreted.
+
+**Profitability (`Auto` only).** Before compiling, `JitState::profitable`
+looks at the function's static profile (`analysis::Profile`). It counts
+the instructions inside loops, or in the whole function if it has none,
+that would run as inline machine code and those that would call a helper.
+Host calls are left out, because they cost the same in both tiers.
+
+The function is compiled only if both conditions hold:
+
+- its inline instructions outnumber its helper instructions at least
+  5 to 1;
+- every function it calls is profitable too. Cycles are assumed
+  profitable, and the check looks at most 24 calls deep.
+
+The reason for the rule: a helper call from machine code costs more than
+the interpreter's inline handler for the same instruction (an indirect
+call, rebuilt references, register flushes). A loop dominated by
+container accesses therefore runs faster interpreted. A caller that
+would side-exit into an interpreted callee on every call would lose too.
+In `Eager` mode every function is compiled regardless, so the tests
+cover all of them.
 
 The interpreter enters machine code in two places:
 
