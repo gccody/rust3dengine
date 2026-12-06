@@ -535,6 +535,44 @@ fn f(n: int) -> int { var items: [Item] = []
     same(heap, "f", &[Value::Int(2_000)], 3, &unlimited);
 }
 
+/// Polls in a function that will never run as machine code are rare
+/// (`TICKS_QUIET`), but a function that becomes current later is still
+/// compiled by on-stack replacement within its single call.
+#[test]
+fn refused_functions_do_not_keep_other_loops_from_compiling() {
+    let src = "struct Item { id: int, x: float }
+fn grow(n: int) -> int { var items: [Item] = []
+ for i in 0..n { items.push(Item { id: i, x: float(i) * 0.5 }) }
+ return items.len() }
+fn spin(n: int) -> int { var t = 0
+ for i in 0..n { t = (t * 3 + i) % 1000003 }
+ return t }
+fn f(n: int) -> int { var k = 0
+ for r in 0..n { k += grow(300) }
+ return k + spin(200000) }";
+    same(src, "f", &[Value::Int(40)], 1, &unlimited);
+    if !JitMode::available() {
+        return;
+    }
+    let module = compile_ok(src);
+    run(
+        &module,
+        "f",
+        &[Value::Int(40)],
+        JitMode::Auto,
+        1,
+        &unlimited,
+    );
+    assert!(!module.jit_is_compiled("grow"), "{:?}", module.jit_stats());
+    assert!(!module.jit_is_compiled("f"), "{:?}", module.jit_stats());
+    assert!(module.jit_is_compiled("spin"), "{:?}", module.jit_stats());
+    assert!(
+        module.jit_stats().native_runs > 0,
+        "{:?}",
+        module.jit_stats()
+    );
+}
+
 #[test]
 fn ordinary_code_computes_the_same_in_every_mode() {
     let src = program();

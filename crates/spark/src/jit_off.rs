@@ -40,6 +40,12 @@ impl<C> JitState<C> {
     pub(crate) fn call_heat(&self, _func: usize, _step: i32) -> bool {
         false
     }
+
+    /// Nothing runs as machine code.
+    #[inline(always)]
+    pub(crate) fn never_native(&self, _func: usize) -> bool {
+        true
+    }
 }
 
 /// Machine code never reads containers: there is none.

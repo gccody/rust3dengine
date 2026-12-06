@@ -244,6 +244,17 @@ impl<C> JitState<C> {
         }
     }
 
+    /// Whether `func` was refused or abandoned: it never runs as machine
+    /// code again, so polling its loops is pointless. Polls leave the
+    /// interpreter's fast loop; the fast loop skips them for such a
+    /// function (one check per batch of back-edges).
+    #[inline]
+    pub(crate) fn never_native(&self, func: usize) -> bool {
+        self.funcs
+            .get(func)
+            .is_some_and(|fs| fs.status.get() == Status::Failed)
+    }
+
     /// Number of functions with machine code (for tests and statistics).
     pub(crate) fn compiled_count(&self) -> usize {
         self.funcs

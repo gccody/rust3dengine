@@ -1241,9 +1241,13 @@ pub(super) fn run<C>(m: &mut Machine<'_, '_, C>) {
                 m.ticks -= 1;
                 if m.ticks <= 0 {
                     m.ticks = m.tick_interval;
-                    m.jit_poll = true;
-                    p = next;
-                    break;
+                    // A refused function's loops are not worth leaving
+                    // this loop for.
+                    if !m.module.jit.never_native(m.at.cur as usize) {
+                        m.jit_poll = true;
+                        p = next;
+                        break;
+                    }
                 }
             }
             p = next;

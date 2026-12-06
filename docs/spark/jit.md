@@ -70,6 +70,15 @@ call to a function without code compiles it only if it is hot too (or in
 `Eager` mode): a cold callee is left to the interpreter, so one hot
 caller cannot compile its whole call graph at once.
 
+A poll leaves the interpreter's fast loop. A function that was refused
+or abandoned never runs as machine code again (that status is never
+reset), so when a batch of back-edges runs out inside such a function,
+the fast loop starts the next batch without polling
+(`JitState::never_native`, one check per 64 back-edges). Otherwise the
+loops of refused functions would pay a fast-loop exit every 64 iterations
+(about 1% on `alloc`). Other functions are unaffected: the check is
+about the function running at that moment.
+
 A function whose code side-exits more than 64 times is abandoned and
 stays interpreted. Only exits that say something about the code count:
 
