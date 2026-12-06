@@ -1069,6 +1069,12 @@ pub struct JitStats {
     /// Functions refused: not worth compiling, too large, or past the
     /// module's compile budget.
     pub refused: usize,
+    /// Times a hot function was left interpreted until compiling it pays
+    /// off (its estimated gain so far below the compile cost; see
+    /// "Compile cost" in `docs/spark/jit.md`). A function counts at most
+    /// twice: as an interpreted callee, and again once machine code calls
+    /// it.
+    pub deferred: usize,
     /// Functions the JIT's analysis accepted that then failed to translate
     /// (a JIT bug; they run interpreted).
     pub translation_failures: usize,
@@ -1103,6 +1109,9 @@ pub struct JitStats {
     /// New structs, enum values and arrays, `push` and `pop` compiled to
     /// calls of their lean helpers, counted at compile time.
     pub alloc_helpers: usize,
+    /// `Move`s of heap values compiled to calls of their lean helper
+    /// (`jit_move`), counted at compile time.
+    pub move_helpers: usize,
 }
 
 impl<C> Module<C> {

@@ -99,19 +99,19 @@ through the JIT:
 
 | Instruction runs as | Saving |
 |---------------------|--------|
-| Inline machine code (arithmetic, branches, plain moves) | +1.5 ns |
-| Inline container access, native call | +3 ns |
-| Host call | 0 (the same work in both tiers) |
-| Lean helper (a container access that cannot be inline) | −2 ns |
-| Copy of a heap value | −1.5 ns |
-| Generic `jit_step` helper | −10 ns |
+| Inline machine code (arithmetic, branches, plain moves) | +1.5 ns (0.3 against 1.7 ns) |
+| Inline container access | +3 ns |
+| Native call to a function with machine code | +11 ns (call and return about 13 ns cheaper) |
+| Host call; map lookup (`get`, `get_or`, `has`, `remove`) through its lean helper | 0 (the same work in both tiers) |
+| Other lean helpers (containers, maps, allocation, copies of heap values) | −2 ns |
+| Generic `jit_step` helper | −12.5 ns (about 14 ns, against 1.5 ns) |
 
 Each level of loop nesting multiplies an instruction's weight by 4 (up to
 three levels), because inner loops run more often. The function is
 compiled only if its own weighted sum is positive. A call to a callee
 that will not get machine code itself (not profitable, refused or
 abandoned; cycles are assumed profitable, and the check looks at most 24
-calls deep) does not save a native call's +3 ns but costs a nested
+calls deep) does not save a native call's +11 ns but costs a nested
 interpreter run (see Calls), about 50 ns more than the interpreter's own
 call (−50 ns, `Saving::Nested`). So a caller is judged on what it
 gains itself; an uncompilable callee no longer keeps its callers
@@ -120,13 +120,35 @@ interpreted, and no longer drags them out of machine code on every call.
 Helper calls cost more than the interpreter's inline handlers because
 machine code writes back the registers it keeps in CPU registers before
 the call and reloads them after it, and `jit_step` also decodes the
-instruction a second time. So a loop dominated by allocation, map access
-or string building runs faster interpreted. Of the cross-language
-benchmarks, `nbody`, `sieve`, `particles`, `mandel` and `fib` compile in
-`Auto`; `alloc`, `map` and `strings` stay interpreted (each is slower
-forced through the JIT). The analysis is done once per function and kept
+instruction a second time. So a loop dominated by map updates or string
+building runs faster interpreted. Of the cross-language benchmarks,
+`nbody`, `sieve`, `particles`, `mandel`, `fib`, `hostcall` and `alloc`
+compile in `Auto`; `map` and `strings` stay interpreted (`strings` is
+slower forced through the JIT, `map` about 6% faster, below what the
+estimate can tell apart). The analysis is done once per function and kept
 for the compiler. In `Eager` mode every function is compiled regardless,
 so the tests cover all of them.
+
+**Compile cost (`Auto` only).** Compiling costs about 250 µs per function
+plus about 1.3 µs per bytecode instruction (Cranelift, the host-entry
+wrapper, code memory; measured by compiling 200 functions of 10 to 650
+instructions). A function that gains a few nanoseconds per call or loop
+iteration earns that back only after tens of thousands of them, far
+beyond the 400 of `HOT`: a program of 1000 small functions, each running
+8000 iterations of a 5-instruction loop, ran 5 times slower compiled. So
+when a profitable function first gets hot, `JitState::pays_off` compares
+the heat it has spent (calls and loop iterations) with the compile cost
+divided by its estimated gain per call or iteration, and lets it run
+interpreted until the two match: the break-even rule of the "ski rental"
+problem, which never loses more than twice what the better choice in
+hindsight would have. Then it is compiled. A loop body gaining 100 ns per
+iteration still compiles at `HOT`; one gaining 5 ns waits for about 50000
+iterations. (Nested loops weight inner instructions by 4 per level, so
+their gain per iteration is an overestimate, which only compiles them
+sooner.) A function that machine code calls while it has none (a nested
+interpreter run, about 50 ns more per call) also saves those runs once
+compiled, so it breaks even sooner (it is looked at again within `HOT`
+calls of the first such call).
 
 The interpreter enters machine code in two places:
 
@@ -211,8 +233,12 @@ load by Rust code does not cause a store-forwarding stall.
   - struct and enum field reads, struct field writes;
   - `len()` of an array, enum tag tests (`match`);
   - `for x in array` over plain elements.
-* **Copy.** A `Move` or global access of a heap or unknown value. The
-  helper clones the `Value` (a reference-count increment for heap values).
+* **Copy.** A `Move` or global access of a heap or unknown value. A
+  `Move` goes to the lean helper `jit_move`, which stores a copy of the
+  source the way the interpreter does (a reference-count increment for
+  heap values, the reference swapped in place when the destination holds
+  the same variant): about 4 ns, against 14 ns through `jit_step`. Global
+  reads and writes of such values go through `jit_step`.
 * **Call.** `Call` to a Spark function runs natively; see below.
 * **Lean helper.** Container accesses that cannot be inline (heap
   elements and fields, a failed guard's slow path, or inline access
@@ -220,6 +246,8 @@ load by Rust code does not cause a store-forwarding stall.
   - field reads;
   - array/element reads and writes (also through globals);
   - indexed field writes;
+  - map access, allocation, `push`/`pop` (see Maps, Allocation);
+  - `Move` of a heap value (see Copy);
   - host calls.
 
   Each helper handles the common case directly (an element of the

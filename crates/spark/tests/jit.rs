@@ -498,7 +498,7 @@ fn f(n: int) -> int { var xs: [int] = [1, 2, 3, 4, 5, 6, 7, 8]
     run(
         &module,
         "f",
-        &[Value::Int(2_000)],
+        &[Value::Int(40_000)],
         JitMode::Auto,
         3,
         &unlimited,
@@ -515,7 +515,7 @@ fn f(n: int) -> int { var items: [Item] = []
     run(
         &module,
         "f",
-        &[Value::Int(2_000)],
+        &[Value::Int(60_000)],
         JitMode::Auto,
         3,
         &unlimited,
@@ -1055,6 +1055,135 @@ fn random_programs_agree_in_every_mode() {
     );
 }
 
+/// Statements over heap values for [`random_heap_program`]: maps,
+/// allocation, `push`/`pop`, moves of strings, arrays and structs
+/// (aliasing included), enum values, and calls between Spark functions.
+fn heap_statement(r: &mut Rng, depth: u32) -> String {
+    match r.below(16) {
+        0 => format!("m[{} & 15] = {}", int_expr(r, 2), int_expr(r, 2)),
+        1 => format!("acc = acc + m.get({} & 15, -1)", int_expr(r, 2)),
+        2 => format!("if m.has({} & 15) {{ acc += 1 }}", int_expr(r, 1)),
+        3 => format!("if m.remove({} & 15) {{ acc += 2 }}", int_expr(r, 1)),
+        4 if depth > 0 => format!(
+            "for kk, vv in m {{ acc = (acc + kk * vv) % 100003\n {} }}",
+            heap_statement(r, depth - 1)
+        ),
+        5 => format!("ws.push(str({} % 10))", int_expr(r, 1)),
+        6 => "if ws.len() > 0 { t = ws.pop() }".to_string(),
+        7 => "u = t\n t = u + \"x\"".to_string(),
+        8 => format!("ys = xs\n ys[{} & 3] = acc", int_expr(r, 1)),
+        9 => format!("items.push(It {{ a: {}, s: t }})", int_expr(r, 1)),
+        10 => "if items.len() > 0 { let q = items[items.len() - 1]\n acc += q.a + q.s.len()\n last = q }"
+            .to_string(),
+        11 => format!(
+            "if {} > 0 {{ sh = Sh.C(f) }} else {{ sh = Sh.N(t, k) }}",
+            int_expr(r, 1)
+        ),
+        12 => "match sh {\n Dot => acc += 1\n C(x) => f = f + x\n N(w, j) => acc += w.len() + j\n }"
+            .to_string(),
+        13 => format!("acc = bump(acc % 1000, {})", int_expr(r, 1)),
+        14 => format!("acc = acc + leaf({})", int_expr(r, 1)),
+        15 if depth > 0 => format!(
+            "if {} < {} {{ {} }} else {{ {} }}",
+            int_expr(r, 1),
+            int_expr(r, 1),
+            heap_statement(r, depth - 1),
+            heap_statement(r, depth - 1)
+        ),
+        _ => format!("acc = {}", int_expr(r, 2)),
+    }
+}
+
+/// A random program over heap values (see [`heap_statement`]).
+fn random_heap_program(seed: u64) -> String {
+    let mut r = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+    let mut body = String::new();
+    for _ in 0..(3 + r.below(6)) {
+        body.push_str("        ");
+        body.push_str(&heap_statement(&mut r, 2));
+        body.push('\n');
+    }
+    format!(
+        "var g = 0.25
+var fs: [float] = [1.0, 2.0, 3.0]
+struct It {{
+    a: int
+    s: str
+}}
+enum Sh {{
+    Dot
+    C(float)
+    N(str, int)
+}}
+fn helper(x: int, y: int) -> int {{ if x > y {{ return x - y }} return y % 5 }}
+fn leaf(x: int) -> int {{ return (x * 3) & 255 }}
+fn bump(x: int, y: int) -> int {{
+    var t = x
+    for j in 0..(y & 7) {{ t = (t * 5 + j) % 10007 }}
+    return t
+}}
+fn run(a: int, b: int, n: int) -> str {{
+    var acc = 0
+    var f = 0.5
+    var k = 1
+    var v = vec2(1.0, 2.0)
+    var xs: [int] = [1, 2, 3, 4]
+    var ys: [int] = []
+    var s = \"\"
+    var t = \"t\"
+    var u = \"\"
+    var m: {{int: int}} = {{}}
+    var ws: [str] = []
+    var items: [It] = []
+    var last = It {{ a: 0, s: \"\" }}
+    var sh = Sh.Dot
+    for i in 0..n {{
+{body}        if ws.len() > 20 {{ ws = [] }}
+        if items.len() > 20 {{ items = [] }}
+        if t.len() > 30 {{ t = \"t\" }}
+    }}
+    return f\"{{acc}} {{f}} {{xs}} {{ys}} {{t}} {{u}} {{m.len()}} {{ws}} {{items.len()}} {{last.a}} {{last.s}}\"
+}}"
+    )
+}
+
+/// [`random_programs_agree_in_every_mode`] over heap values: maps,
+/// allocation, `push`/`pop`, moves and calls, with instruction and
+/// allocation budgets. `SPARK_JIT_FUZZ_SEEDS` sets the number of seeds.
+#[test]
+fn random_heap_programs_agree_in_every_mode() {
+    let seeds = std::env::var("SPARK_JIT_FUZZ_SEEDS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(100);
+    let mut compiled = 0;
+    for seed in 0..seeds {
+        let src = random_heap_program(seed);
+        let (reg, _) = registry();
+        if let Err(d) = spark::compile(&src, "test.spark", &reg) {
+            if seed < 3 {
+                eprintln!("seed {seed} rejected: {d:?}\n{src}");
+            }
+            continue;
+        }
+        compiled += 1;
+        for (a, b, n) in [(3, 5, 40), (-7, 2, 200)] {
+            let args = [Value::Int(a), Value::Int(b), Value::Int(n)];
+            same(&src, "run", &args, 2, &unlimited);
+            same(&src, "run", &args, 1, &|c: &mut VmConfig| {
+                c.instruction_budget = Some(1 + seed * 37 % 3000)
+            });
+            same(&src, "run", &args, 1, &|c: &mut VmConfig| {
+                c.max_allocation_bytes = Some(200 + seed * 53 % 4000)
+            });
+        }
+    }
+    assert!(
+        compiled * 10 >= seeds * 9,
+        "only {compiled} of {seeds} random heap programs compiled"
+    );
+}
+
 /// Facts survive inline field stores, including their slow paths: after
 /// `ps[i].x = ..` the next accesses to `ps[i]` reuse the array and
 /// element guards, whether the store ran in place or through its helper
@@ -1333,7 +1462,7 @@ fn refusing_large_functions_costs_bounded_work() {
             let got = run(&module, "main", &[], mode, 1, &unlimited);
             assert_eq!(want, got, "({vars}, {depth}) {mode:?}");
             let st = module.jit_stats();
-            let attempts = (st.compiled + st.refused) as u64;
+            let attempts = (st.compiled + st.refused + st.deferred) as u64;
             assert!(
                 st.analysis_work <= attempts * FN_WORK,
                 "({vars}, {depth}) {mode:?}: {st:?}"
@@ -1448,7 +1577,7 @@ fn small(i: int) -> int {
 }
 fn main() -> int {
     var t = 0
-    for i in 0..1001 { t += small(i) }
+    for i in 0..100001 { t += small(i) }
     return t
 }";
     let module = compile_ok(src);
@@ -1685,7 +1814,7 @@ fn map_instructions_agree_and_use_their_helpers() {
     run(
         &module,
         "int_loop",
-        &[Value::Int(3000)],
+        &[Value::Int(30_000)],
         JitMode::Auto,
         1,
         &unlimited,
@@ -3905,4 +4034,133 @@ fn budgets_inside_nested_interpreted_calls_end_the_same_way() {
             c.max_allocation_bytes = Some(bytes)
         });
     }
+}
+
+const MOVES: &str = r#"
+struct P {
+    x: int
+    name: str
+}
+enum E {
+    A(int)
+    B(str)
+}
+fn moves(n: int) -> str {
+    var s = "a"
+    var xs: [int] = [1, 2]
+    var m: {int: str} = {1: "one"}
+    var p = P { x: 1, name: "p" }
+    var e = E.A(1)
+    var acc = 0
+    for i in 0..n {
+        let t = s
+        s = t + str(i % 3)
+        if s.len() > 12 { s = "a" }
+        var ys = xs
+        ys[0] = i
+        acc += xs[0]
+        let mm = m
+        mm[i % 4] = s
+        var q = p
+        q.x = i
+        acc += p.x + q.x
+        let f = e
+        if i % 2 == 0 { e = E.B(s) } else { e = E.A(i) }
+        match f {
+            A(k) => acc += k
+            B(w) => acc += w.len()
+        }
+    }
+    return f"{acc} {s} {xs} {m.len()} {p.x}"
+}
+"#;
+
+/// `Move`s of heap values (strings, arrays, maps, structs, enums; the
+/// destination holding the same or another variant) go through
+/// `jit_move` and keep the interpreter's sharing: an array or map moved
+/// into another variable is the same object, a struct is copied on write.
+#[test]
+fn moves_of_heap_values_agree_and_use_their_helper() {
+    for n in [0, 1, 7, 300] {
+        let out = same(MOVES, "moves", &[Value::Int(n)], 3, &unlimited);
+        assert!(out[0].result.starts_with("ok: "), "{}", out[0].result);
+    }
+    let total = same(MOVES, "moves", &[Value::Int(20)], 1, &unlimited)[0].instructions;
+    for budget in (1..=total + 1).step_by(7) {
+        same(MOVES, "moves", &[Value::Int(20)], 1, &|c: &mut VmConfig| {
+            c.instruction_budget = Some(budget)
+        });
+    }
+    if !JitMode::available() {
+        return;
+    }
+    let module = compile_ok(MOVES);
+    run(
+        &module,
+        "moves",
+        &[Value::Int(5)],
+        JitMode::Eager,
+        1,
+        &unlimited,
+    );
+    assert!(module.jit_is_compiled("moves"));
+    let st = module.jit_stats();
+    assert!(st.move_helpers >= 4, "{st:?}");
+}
+
+/// Compiling costs a fixed ~250 µs: a small function or short loop body
+/// gaining a little per call or iteration is compiled only once those
+/// would have paid for that, far later than `HOT`, and sooner when machine
+/// code calls it.
+#[test]
+fn small_functions_wait_until_compiling_pays_off() {
+    if !JitMode::available() {
+        return;
+    }
+    let src = "fn leaf(x: int) -> int { return (x * 3 + 1) & 1023 }
+fn hot(n: int) -> int { var s = 0
+ for i in 0..n { s = (s * 7 + i) & 65535 }
+ return s }
+fn calls(n: int) -> int { var s = 0
+ for i in 0..n { s = leaf(s + i) }
+ return s }";
+    let module = compile_ok(src);
+    let mut vm = Vm::new();
+    vm.config_mut().jit = JitMode::Auto;
+    let mut world = World::new();
+    let mut inst = Instance::new(Rc::clone(&module), SELF);
+    inst.init_globals(&mut vm, &mut world).unwrap();
+    let mut calls = 0;
+    while !module.jit_is_compiled("leaf") && calls < 1_000_000 {
+        inst.call(&mut vm, "leaf", &[Value::Int(calls)], &mut world)
+            .unwrap();
+        calls += 1;
+    }
+    // About 250 µs of compiling against a few ns saved per call.
+    assert!(
+        (10_000..1_000_000).contains(&calls),
+        "`leaf` compiled after {calls} calls"
+    );
+    // A short loop body likewise: not in 5000 iterations, but within one
+    // long call (on-stack replacement).
+    inst.call(&mut vm, "hot", &[Value::Int(5_000)], &mut world)
+        .unwrap();
+    assert!(!module.jit_is_compiled("hot"));
+    inst.call(&mut vm, "hot", &[Value::Int(1_000_000)], &mut world)
+        .unwrap();
+    assert!(module.jit_is_compiled("hot"));
+    // A leaf that machine code calls (through nested interpreter runs
+    // until it has code) breaks even sooner.
+    let module = compile_ok(src);
+    run(
+        &module,
+        "calls",
+        &[Value::Int(calls)],
+        JitMode::Auto,
+        1,
+        &unlimited,
+    );
+    assert!(module.jit_is_compiled("calls"));
+    assert!(module.jit_is_compiled("leaf"), "{:?}", module.jit_stats());
+    same(src, "calls", &[Value::Int(calls)], 2, &unlimited);
 }

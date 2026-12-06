@@ -1207,7 +1207,7 @@ pub(super) struct Profile {
     pub calls: Vec<u16>,
     /// The calls counted in `gain`, by callee, with their summed nesting
     /// weights: if a callee will not have machine code, each such call
-    /// costs [`Saving::Nested`] instead of saving [`Saving::Inline`].
+    /// costs [`Saving::Nested`] instead of saving [`Saving::Call`].
     pub call_weights: Vec<(u16, i64)>,
 }
 
@@ -1224,18 +1224,23 @@ const MAX_NEST: u32 = 3;
 /// [`COST_UNIT`]s (negative: it costs more than in the interpreter).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Saving {
-    /// Plain inline machine code.
+    /// Plain inline machine code (measured: 0.3 ns against 1.7 ns for
+    /// integer arithmetic).
     Native = 3,
-    /// An inline container access, or a native call.
+    /// An inline container access.
     Inline = 6,
+    /// A native call to a function with machine code (measured: a call
+    /// and its return about 13 ns cheaper than the interpreter's; the
+    /// return counts as [`Saving::Native`]).
+    Call = 22,
     /// A host call: the same work either way.
     Neutral = 0,
-    /// A lean helper (see [`has_lean_helper`]).
+    /// A lean helper (see [`has_lean_helper`]): about 2 ns more than the
+    /// interpreter's handler (the flushes and the call).
     Lean = -4,
-    /// A helper that copies or releases a heap value.
-    Copy = -3,
-    /// The generic `jit_step` helper.
-    Step = -20,
+    /// The generic `jit_step` helper (measured: about 14 ns, against
+    /// 1.5 ns for a simple instruction in the interpreter).
+    Step = -25,
     /// A native call to a function without machine code, run by the
     /// interpreter nested under machine code (`helpers::jit_call_interp`):
     /// about 50 ns more than the interpreter's own call.
@@ -1247,7 +1252,8 @@ pub(super) enum Saving {
 pub(super) fn has_lean_helper(instr: &Instr) -> bool {
     matches!(
         instr,
-        Instr::GetField { .. }
+        Instr::Move { .. }
+            | Instr::GetField { .. }
             | Instr::GetIndex { .. }
             | Instr::GetIndexField { .. }
             | Instr::GetGlobalIndex { .. }
@@ -1289,10 +1295,10 @@ pub(super) fn saving(plan: Plan, instr: &Instr) -> Saving {
             | Instr::MapRemove { .. },
         ) => Saving::Neutral,
         (Plan::Native, _) => Saving::Native,
-        (Plan::Inline | Plan::Call, _) => Saving::Inline,
-        (Plan::Copy, _) => Saving::Copy,
-        (Plan::Step, i) if has_lean_helper(i) => Saving::Lean,
-        (Plan::Step, _) => Saving::Step,
+        (Plan::Inline, _) => Saving::Inline,
+        (Plan::Call, _) => Saving::Call,
+        (Plan::Step | Plan::Copy, i) if has_lean_helper(i) => Saving::Lean,
+        (Plan::Step | Plan::Copy, _) => Saving::Step,
     }
 }
 
@@ -1303,7 +1309,7 @@ impl Profile {
         let mut gain = self.gain;
         for &(callee, weight) in &self.call_weights {
             if !compiled(callee) {
-                gain += (Saving::Nested as i64 - Saving::Inline as i64) * weight;
+                gain += (Saving::Nested as i64 - Saving::Call as i64) * weight;
             }
         }
         gain
@@ -1779,8 +1785,8 @@ pub(super) fn analyze<C>(
             }
             match save {
                 Saving::Neutral => {}
-                Saving::Native | Saving::Inline => profile.native += 1,
-                Saving::Lean | Saving::Copy | Saving::Step | Saving::Nested => {
+                Saving::Native | Saving::Inline | Saving::Call => profile.native += 1,
+                Saving::Lean | Saving::Step | Saving::Nested => {
                     profile.helper += 1;
                 }
             }

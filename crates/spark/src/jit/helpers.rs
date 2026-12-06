@@ -60,6 +60,7 @@ pub(super) struct Helpers {
     pub new_value: usize,
     pub push: usize,
     pub pop: usize,
+    pub move_value: usize,
 }
 
 impl Helpers {
@@ -86,6 +87,7 @@ impl Helpers {
             new_value: jit_new::<C> as *const () as usize,
             push: jit_push as *const () as usize,
             pop: jit_pop as *const () as usize,
+            move_value: jit_move as *const () as usize,
         }
     }
 }
@@ -429,6 +431,7 @@ fn call_interp_body<C>(
         .jit
         .nested_calls
         .set(module.jit.nested_calls.get() + 1);
+    module.jit.note_native_caller(fi as usize);
     // The callee's frame is `depth_left` frames below the limit.
     let depth_base = ctx.call_depth_max.saturating_sub(depth);
     let config = crate::vm::VmConfig {
@@ -1504,6 +1507,28 @@ pub(super) extern "C" fn jit_push(
             Ok(()) => left,
             Err(e) => fail(ctx, e),
         }
+    })
+}
+
+/// `Move` of a value without a known class (a string, array, map,
+/// struct or enum): `dst` gets a copy of `src`, the reference swapped in
+/// place when `dst` already holds the same variant (see [`assign`]). The
+/// interpreter's `Move` clones and stores the same way, so nothing but the
+/// path differs; it cannot fault.
+pub(super) extern "C" fn jit_move(ctx: *mut JitCtx, base: *mut Value, dst: i64, src: i64) -> i64 {
+    guarded(ctx, |ctx| {
+        // SAFETY: see `frame`.
+        let Some(regs) = (unsafe { frame(ctx, base) }) else {
+            return fail(ctx, BAD_REG);
+        };
+        let Some([d, s]) = regs_in(regs, [dst, src]) else {
+            return fail(ctx, BAD_REG);
+        };
+        // (`dst == src` is a no-op, and translated inline.)
+        if let Ok([slot, from]) = regs.get_disjoint_mut([d, s]) {
+            assign(slot, from);
+        }
+        0
     })
 }
 

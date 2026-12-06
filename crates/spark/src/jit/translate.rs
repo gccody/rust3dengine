@@ -134,6 +134,9 @@ pub(super) struct Backend {
     /// Allocations, `push` and `pop` translated to calls of their lean
     /// helpers (see `JitStats::alloc_helpers`).
     pub alloc_helpers: usize,
+    /// `Move`s of heap values translated to calls of `jit_move` (see
+    /// `JitStats::move_helpers`).
+    pub move_helpers: usize,
     /// Functions compiled so far (see [`MODULE_FUNCTIONS`]).
     pub functions: usize,
     /// A compile failed midway (or panicked): the contexts may be
@@ -338,6 +341,7 @@ impl Backend {
             fact_hits: 0,
             map_helpers: 0,
             alloc_helpers: 0,
+            move_helpers: 0,
             functions: 0,
             broken: false,
         })
@@ -635,6 +639,7 @@ fn compile_once<C>(
     let hits;
     let maps;
     let allocs;
+    let moves;
     let built = {
         let self_ref = be.jit.declare_func_in_func(id, &mut be.cx.func);
         let mut b = FunctionBuilder::new(&mut be.cx.func, &mut be.fcx);
@@ -645,6 +650,7 @@ fn compile_once<C>(
             hits = t.fact_hits;
             maps = t.map_helpers;
             allocs = t.alloc_helpers;
+            moves = t.move_helpers;
             (r, t.over)
         };
         if r.is_ok() {
@@ -667,6 +673,7 @@ fn compile_once<C>(
     be.fact_hits += hits;
     be.map_helpers += maps;
     be.alloc_helpers += allocs;
+    be.move_helpers += moves;
     if let Err(e) = built {
         be.jit.clear_context(&mut be.cx);
         // Drops the SSA builder's per-variable maps (the context is reused).
@@ -1058,6 +1065,8 @@ struct Tr<'a, 'b, 'c, C> {
     map_helpers: usize,
     /// Allocations, `push` and `pop` sent to their lean helpers.
     alloc_helpers: usize,
+    /// `Move`s sent to `jit_move`.
+    move_helpers: usize,
     /// A zero of each machine type (defined in the entry block).
     zeros: [(ir::Type, ir::Value); 4],
     /// The native-call entry checks the native stack floor itself (a
@@ -1246,6 +1255,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             fact_hits: 0,
             map_helpers: 0,
             alloc_helpers: 0,
+            move_helpers: 0,
             zeros,
             stack_check: false,
             checked_at: None,
@@ -4315,6 +4325,12 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 let sig = self.sig("array_pop", &[i64t; 4], &[i64t]);
                 self.alloc_helpers += 1;
                 self.call_helper(sig, self.h.pop, &a)[0]
+            }
+            I::Move { dst, src } => {
+                let a = [ctxv, base, c(self, i64::from(dst)), c(self, i64::from(src))];
+                let sig = self.sig("move_value", &[i64t; 4], &[i64t]);
+                self.move_helpers += 1;
+                self.call_helper(sig, self.h.move_value, &a)[0]
             }
             I::ForMap { base: b, target } => {
                 let a = [ctxv, base, c(self, i64::from(b))];

@@ -72,6 +72,16 @@ pub(crate) const ENABLED: bool = true;
 /// loop back-edges one unit each (counted in batches of [`TICKS_AUTO`]).
 const HOT: i32 = 400;
 
+/// Estimated fixed cost of compiling a function, in
+/// [`analysis::COST_UNIT`]s: about 250 µs (Cranelift's per-function work,
+/// the host-entry wrapper, code memory), measured on an i9-10900KF by
+/// compiling 200 functions of 10 to 650 instructions.
+const COMPILE_FIXED: i64 = 500_000;
+
+/// Estimated compile cost per bytecode instruction, in
+/// [`analysis::COST_UNIT`]s (about 1.3 µs).
+const COMPILE_PER_INSTR: i64 = 2_600;
+
 /// Loop back-edges between two hotness polls of the fast loop in
 /// [`JitMode::Auto`].
 pub(crate) const TICKS_AUTO: i32 = 64;
@@ -147,6 +157,10 @@ struct FnHot {
     /// interpreter keeps polling (and entering) the function.
     heat: Cell<i32>,
     status: Cell<Status>,
+    /// Machine code has called the function while it had none (a nested
+    /// interpreter run, see [`JitState::note_native_caller`]): compile it
+    /// as soon as it is hot, without waiting for it to pay off on its own.
+    native_caller: Cell<bool>,
 }
 
 /// The rest of a function's JIT state, allocated for all functions of the
@@ -168,6 +182,13 @@ struct FnState {
     /// Native stack bytes one activation of the machine code takes (its
     /// frame, return address and stack arguments), once compiled.
     frame: Cell<usize>,
+    /// The estimated gain per call, or per loop iteration of a function
+    /// with loops, in [`analysis::COST_UNIT`]s, once
+    /// [`JitState::profitable`] knows it.
+    gain: Cell<i64>,
+    /// [`JitState::pays_off`] already looked at the function: 1 as an
+    /// interpreted callee, 2 as one machine code calls.
+    deferred: Cell<u8>,
 }
 
 /// Memo of [`JitState::profitable`].
@@ -209,6 +230,8 @@ pub(crate) struct JitState<C> {
     analysis_work: Cell<u64>,
     /// Functions refused (not profitable, too large, budget spent).
     refused: Cell<u32>,
+    /// Compiles put off by [`JitState::pays_off`].
+    deferred: Cell<u32>,
     /// Functions the analysis accepted that then failed to translate:
     /// always a JIT bug (tests assert that it stays 0).
     failures: Cell<u32>,
@@ -251,6 +274,7 @@ impl<C> JitState<C> {
                 .map(|_| FnHot {
                     heat: Cell::new(HOT),
                     status: Cell::new(Status::Cold),
+                    native_caller: Cell::new(false),
                 })
                 .collect(),
             lazy: std::cell::OnceCell::new(),
@@ -262,6 +286,7 @@ impl<C> JitState<C> {
             work: Cell::new(0),
             analysis_work: Cell::new(0),
             refused: Cell::new(0),
+            deferred: Cell::new(0),
             failures: Cell::new(0),
             abandoned: Cell::new(0),
             nested_calls: Cell::new(0),
@@ -286,6 +311,8 @@ impl<C> JitState<C> {
                         profit: Cell::new(Profit::Unknown),
                         analysis: RefCell::new(None),
                         frame: Cell::new(0),
+                        gain: Cell::new(0),
+                        deferred: Cell::new(0),
                     })
                     .collect(),
                 table: (0..n).map(|_| Cell::new(0)).collect(),
@@ -427,6 +454,7 @@ impl<C> JitState<C> {
             }
             Err(_) => (false, analysis::Profile::default(), 0),
         };
+        fs.gain.set(gain);
         if translate::dump_enabled() {
             let name = module.functions.get(func).map_or("?", |f| &*f.name);
             eprintln!(
@@ -440,6 +468,67 @@ impl<C> JitState<C> {
         }
         fs.profit.set(if yes { Profit::Yes } else { Profit::No });
         yes
+    }
+
+    /// Whether `func`, hot for the first time in [`JitMode::Auto`], should
+    /// be compiled now. Compiling costs about [`COMPILE_FIXED`] plus
+    /// [`COMPILE_PER_INSTR`] per bytecode instruction, which a function
+    /// gaining little per call or loop iteration (a tiny leaf, a short
+    /// loop body) earns back only after tens of thousands of them: such a
+    /// function first runs interpreted until the time it would have saved
+    /// so far (heat spent, which counts calls and loop iterations, times
+    /// its estimated gain per call or iteration) matches the compile cost,
+    /// the break-even rule of "ski rental" (it never loses more than twice
+    /// what the better choice in hindsight would have). `false` sets the
+    /// heat still to go; the next time it runs out the function is
+    /// compiled. A function machine code calls also saves the nested
+    /// interpreter run each such call costs (see
+    /// [`JitState::note_native_caller`]), so it breaks even sooner.
+    /// Unprofitable functions answer `true` (refused by
+    /// [`JitState::ensure_compiled`]).
+    fn pays_off(&self, module: &Module<C>, func: usize) -> bool {
+        let Some((hs, fs)) = self.state(func) else {
+            return true;
+        };
+        let stage = if hs.native_caller.get() { 2 } else { 1 };
+        if fs.deferred.get() >= stage || self.broken.get() {
+            return true;
+        }
+        fs.deferred.set(stage);
+        if !self.profitable(module, func, 0) {
+            return true;
+        }
+        let len = module.functions.get(func).map_or(0, |f| f.code.len()) as i64;
+        let cost = COMPILE_FIXED.saturating_add(COMPILE_PER_INSTR.saturating_mul(len));
+        let gain = fs.gain.get();
+        if gain <= 0 {
+            return true;
+        }
+        let nested = if stage == 2 {
+            analysis::Saving::Call as i64 - analysis::Saving::Nested as i64
+        } else {
+            0
+        };
+        let more = (cost / (gain + nested)).saturating_sub(i64::from(HOT));
+        if more <= 0 {
+            return true;
+        }
+        hs.heat.set(i32::try_from(more).unwrap_or(i32::MAX));
+        self.deferred.set(self.deferred.get() + 1);
+        false
+    }
+
+    /// Machine code called `func`, which has none, through a nested
+    /// interpreter run (about 50 ns more than an interpreted call): if
+    /// [`JitState::pays_off`] deferred it as an interpreted callee, it is
+    /// looked at again within `HOT` calls, as one machine code calls.
+    pub(crate) fn note_native_caller(&self, func: usize) {
+        if let Some(hs) = self.hot.get(func)
+            && !hs.native_caller.replace(true)
+            && hs.status.get() == Status::Cold
+        {
+            hs.heat.set(hs.heat.get().min(HOT));
+        }
     }
 
     /// Compiles `func` unless that was tried before; `true` if machine code
@@ -651,7 +740,7 @@ pub(crate) fn enter<C>(
     let module = e.module;
     let st = &module.jit;
     let fidx = cur as usize;
-    let Some((hs, fs)) = st.state(fidx) else {
+    let Some(hs) = st.hot.get(fidx) else {
         return Outcome::NotEntered;
     };
     match hs.status.get() {
@@ -679,12 +768,19 @@ pub(crate) fn enter<C>(
                 hs.heat.set(HOT);
                 return Outcome::NotEntered;
             }
+            if e.mode == JitMode::Auto && !st.pays_off(module, fidx) {
+                return Outcome::NotEntered;
+            }
             if !st.ensure_compiled(module, fidx) {
                 return Outcome::NotEntered;
             }
         }
         Status::Compiled => hs.heat.set(0),
     }
+    // (The rest of the state exists from here on: the function is hot.)
+    let Some((_, fs)) = st.state(fidx) else {
+        return Outcome::NotEntered;
+    };
     let Ok(pc32) = u32::try_from(pc) else {
         return Outcome::NotEntered;
     };
@@ -931,6 +1027,7 @@ pub(crate) fn stats<C>(module: &Module<C>) -> crate::bytecode::JitStats {
     crate::bytecode::JitStats {
         compiled: st.compiled_count(),
         refused: st.refused.get() as usize,
+        deferred: st.deferred.get() as usize,
         translation_failures: st.failures.get() as usize,
         abandoned: st.abandoned.get() as usize,
         analysis_work: st.analysis_work.get(),
@@ -946,6 +1043,10 @@ pub(crate) fn stats<C>(module: &Module<C>) -> crate::bytecode::JitStats {
         },
         alloc_helpers: match module.jit.backend.try_borrow() {
             Ok(b) => b.as_ref().map_or(0, |be| be.alloc_helpers),
+            Err(_) => 0,
+        },
+        move_helpers: match module.jit.backend.try_borrow() {
+            Ok(b) => b.as_ref().map_or(0, |be| be.move_helpers),
             Err(_) => 0,
         },
         map_helpers: match module.jit.backend.try_borrow() {
