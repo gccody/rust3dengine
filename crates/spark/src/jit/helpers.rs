@@ -85,6 +85,24 @@ fn bad_pointer(what: &str) -> ! {
     std::process::abort()
 }
 
+/// Records a panic caught in a helper: machine code leaves at once, and
+/// `jit::enter` resumes it. The first payload is kept (the panic the
+/// interpreter would have propagated).
+fn record_panic(ctx: &mut JitCtx, payload: Box<dyn std::any::Any + Send>) {
+    keep_first(&mut ctx.panic, payload);
+    ctx.panicked = 1;
+}
+
+/// Stores `payload` in `slot` unless it already holds one.
+fn keep_first(
+    slot: &mut Option<Box<dyn std::any::Any + Send>>,
+    payload: Box<dyn std::any::Any + Send>,
+) {
+    if slot.is_none() {
+        *slot = Some(payload);
+    }
+}
+
 /// Runs helper body `f` with `ctx`, turning a panic into a fault exit
 /// whose payload `jit::enter` resumes (see the module docs): returns what
 /// `f` returns, or -1.
@@ -97,7 +115,7 @@ fn guarded(ctx: *mut JitCtx, f: impl FnOnce(&mut JitCtx) -> i64) -> i64 {
         Err(payload) => {
             // SAFETY: as above; the reference made inside `f` is gone.
             let ctx = unsafe { &mut *ctx };
-            ctx.panic = Some(payload);
+            record_panic(ctx, payload);
             ctx.fault = Some(String::new());
             -1
         }
@@ -307,7 +325,7 @@ pub(super) extern "C" fn jit_step<C>(
         }
         Ok(Step::Deopt) => -2,
         Err(payload) => {
-            ctx.panic = Some(payload);
+            record_panic(ctx, payload);
             fault_exit(ctx, base, func, pc + 1, left, String::new());
             -1
         }
@@ -1181,7 +1199,7 @@ pub(super) extern "C" fn jit_call_host<C>(
         Ok(Ok(v)) => store_result(ctx, regs, dst, &v),
         Ok(Err(e)) => fail(ctx, e),
         Err(payload) => {
-            ctx.panic = Some(payload);
+            record_panic(ctx, payload);
             fail(ctx, String::new())
         }
     }
@@ -1203,5 +1221,15 @@ pub(super) mod tests {
             PANIC_IN.with(|c| c.set(n - 1));
             assert!(n != 1, "injected helper panic");
         }
+    }
+
+    /// A second caught panic does not replace the first one's payload.
+    #[test]
+    fn the_first_panic_payload_is_kept() {
+        let mut slot = None;
+        super::keep_first(&mut slot, Box::new("first"));
+        super::keep_first(&mut slot, Box::new("second"));
+        let got = slot.and_then(|p| p.downcast_ref::<&str>().copied());
+        assert_eq!(got, Some("first"));
     }
 }

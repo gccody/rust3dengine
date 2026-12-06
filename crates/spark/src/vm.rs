@@ -369,11 +369,13 @@ pub(crate) enum Exit {
     /// A debuggable call paused (its state is parked in the VM).
     Pause(Box<PausePoint>),
     /// A nested run (see [`call_nested`]) faulted; the stacks are left as
-    /// they were at the fault.
+    /// they were at the fault. (Read only by the native-code tier.)
+    #[cfg_attr(not(spark_jit), allow(dead_code))]
     Fault(Box<NestedFault>),
 }
 
 /// Where a nested run faulted (see [`Exit::Fault`]).
+#[cfg_attr(not(spark_jit), allow(dead_code))]
 pub(crate) struct NestedFault {
     cur: u32,
     pc: usize,

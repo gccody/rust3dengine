@@ -1090,6 +1090,10 @@ pub struct JitStats {
     /// Side exits at a call because the callee had no machine code and
     /// could not be run from machine code (see `docs/spark/jit.md`).
     pub call_exits: u64,
+    /// Guards the JIT left out of compiled code because a fact proved
+    /// them earlier on the same path (array holder and storage kind,
+    /// struct field count, uniqueness), counted at compile time.
+    pub fact_hits: usize,
 }
 
 impl<C> Module<C> {

@@ -30,26 +30,30 @@
 use super::analysis::{self, Ab, Analysis, Class, Locs, Plan, Use};
 use super::ctx::{
     self, OFF_CRITICAL, OFF_EXIT_BASE, OFF_EXIT_FUEL, OFF_EXIT_FUNC, OFF_EXIT_KIND, OFF_EXIT_PC,
-    OFF_EXIT_SOFT, OFF_GLOBALS, OFF_REGS_LIMIT, OFF_RET, OFF_SCRATCH, OFF_SELF, OFF_STACK_FLOOR,
-    OFF_TABLE, PAYLOAD, PAYLOAD_BOOL, PAYLOAD_F32, SLOT, TAG_ARRAY, TAG_BOOL, TAG_ENTITY, TAG_ENUM,
-    TAG_FIRST_HEAP, TAG_FLOAT, TAG_INT, TAG_QUAT, TAG_STRUCT, TAG_UNIT, TAG_VEC2, TAG_VEC3,
+    OFF_EXIT_SOFT, OFF_GLOBALS, OFF_PANICKED, OFF_REGS_LIMIT, OFF_RET, OFF_SCRATCH, OFF_SELF,
+    OFF_STACK_FLOOR, OFF_TABLE, OFF_ZERO, PAYLOAD, PAYLOAD_BOOL, PAYLOAD_F32, SLOT, TAG_ARRAY,
+    TAG_BOOL, TAG_ENTITY, TAG_ENUM, TAG_FIRST_HEAP, TAG_FLOAT, TAG_INT, TAG_QUAT, TAG_STRUCT,
+    TAG_UNIT, TAG_VEC2, TAG_VEC3,
 };
 use super::helpers::Helpers;
 use super::layout::{self, Layout};
 use crate::builtins::Builtin;
 use crate::bytecode::{Function, Instr, Module, Reg};
 use crate::value::Value;
+use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
     self, AbiParam, BlockArg, InstBuilder, JumpTableData, MemFlagsData, Signature, UserFuncName,
     types,
 };
-use cranelift_codegen::isa::CallConv;
+use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{FuncId, Linkage, Module as _};
-use std::collections::HashMap;
+use cranelift_module::{FuncId, Linkage, Module as _, ModuleReloc};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 const NOARGS: &[BlockArg] = &[];
 
@@ -62,6 +66,14 @@ const MAX_PARAM_VALUES: usize = 48;
 /// back in the hot path instead (each definition at most once), keeping
 /// code size linear in the function's length.
 const MAX_DIRTY: usize = 16;
+
+/// Largest pure expression one cold block recomputes for one value (see
+/// [`Cold`]); a larger one is passed to the cold block. Besides, what all
+/// cold blocks of a function recompute stays below the function's IR
+/// instruction count (see `Tr::anchor_regs`): together, cold blocks at
+/// most double the code, whatever its shape, while values that few cold
+/// blocks need are not forced into registers early.
+const MAX_RECOMPUTE: usize = 64;
 
 fn flags() -> MemFlagsData {
     MemFlagsData::trusted()
@@ -82,6 +94,19 @@ fn dump_asm() -> bool {
 /// The Cranelift JIT module of one Spark module, with reusable contexts.
 pub(super) struct Backend {
     jit: JITModule,
+    /// The same target with Cranelift's optimizations off (see
+    /// [`CODE_PER_IR`], [`SLOW_CODEGEN`]).
+    isa_plain: OwnedTargetIsa,
+    /// Every compile uses `isa_plain` from now on.
+    pub plain: bool,
+    /// Time spent generating code so far (see [`MODULE_CODEGEN`]).
+    pub codegen: Duration,
+    /// Code allowed per function: per IR instruction and besides
+    /// ([`CODE_PER_IR`], [`CODE_SLACK`]; fields so tests can lower them).
+    pub code_cap: (usize, usize),
+    /// Functions compiled again without optimizations because their
+    /// optimized code was too large.
+    pub replans: usize,
     cx: cranelift_codegen::Context,
     fcx: FunctionBuilderContext,
     host_cc: CallConv,
@@ -90,6 +115,10 @@ pub(super) struct Backend {
     pub code_bytes: usize,
     /// IR instructions compiled so far (see [`MODULE_IR`]).
     pub ir_total: usize,
+    /// Guards left out because a fact from earlier in the function
+    /// already proved them (counted while translating, refused functions
+    /// included; see `JitStats::fact_hits`).
+    pub fact_hits: usize,
     /// Functions compiled so far (see [`MODULE_FUNCTIONS`]).
     pub functions: usize,
     /// A compile failed midway (or panicked): the contexts may be
@@ -114,6 +143,39 @@ pub(super) const MODULE_IR: usize = 400_000;
 /// pages (cranelift-jit finalizes every function separately), so this
 /// bounds the memory mappings a script can cause.
 pub(super) const MODULE_FUNCTIONS: usize = 2048;
+
+/// Most bytes of machine code per IR instruction of one function (plus
+/// [`CODE_SLACK`]). Optimized code takes 5–15; past this ratio the
+/// optimizer has duplicated code, and the function is compiled again
+/// without optimizations, whose output is linear in the IR (and
+/// refused if that is still too large).
+pub(super) const CODE_PER_IR: usize = 40;
+
+/// Code any function may have besides [`CODE_PER_IR`].
+const CODE_SLACK: usize = 16 << 10;
+
+/// Most machine code per module over its lifetime; further functions stay
+/// interpreted.
+pub(super) const MODULE_CODE: usize = 16 << 20;
+
+/// Most machine code live in the process (every module of every VM, hot
+/// reloads included: freed with its module); further functions stay
+/// interpreted.
+const PROCESS_CODE: usize = 256 << 20;
+
+/// Machine code live in the process (see [`PROCESS_CODE`]).
+static LIVE_CODE: AtomicUsize = AtomicUsize::new(0);
+
+/// One code generation slower than this switches the module to
+/// unoptimized code generation (`Backend::plain`), whose time is linear in
+/// the IR: optimized code generation takes at most a few milliseconds
+/// for a function within [`MAX_IR`].
+const SLOW_CODEGEN: Duration = Duration::from_millis(50);
+
+/// Most code generation time per module; further functions stay
+/// interpreted. With [`MAX_IR`] and [`SLOW_CODEGEN`] this bounds what any
+/// script can make the compiler spend.
+const MODULE_CODEGEN: Duration = Duration::from_secs(2);
 
 /// Largest native frame of a compiled function (bytes); well below
 /// `stack::RESERVE`.
@@ -190,9 +252,15 @@ impl Backend {
         // jumping over the stack guard; inline, so no libcall is needed.
         let _ = set(&mut fb, "enable_probestack", "true");
         let _ = set(&mut fb, "probestack_strategy", "inline");
+        let mut plain = fb.clone();
+        set(&mut plain, "opt_level", "none")?;
         let isa = cranelift_native::builder()
             .map_err(|e| e.to_string())?
             .finish(settings::Flags::new(fb))
+            .map_err(|e| e.to_string())?;
+        let isa_plain = cranelift_native::builder()
+            .map_err(|e| e.to_string())?
+            .finish(settings::Flags::new(plain))
             .map_err(|e| e.to_string())?;
         let host_cc = isa.default_call_conv();
         let jit = JITModule::new(JITBuilder::with_isa(
@@ -202,12 +270,18 @@ impl Backend {
         let cx = jit.make_context();
         Ok(Self {
             jit,
+            isa_plain,
+            plain: false,
+            codegen: Duration::ZERO,
+            code_cap: (CODE_PER_IR, CODE_SLACK),
+            replans: 0,
             cx,
             fcx: FunctionBuilderContext::new(),
             host_cc,
             next: 0,
             code_bytes: 0,
             ir_total: 0,
+            fact_hits: 0,
             functions: 0,
             broken: false,
         })
@@ -219,8 +293,33 @@ impl Backend {
     ///
     /// No machine code of this backend may run or be called afterwards.
     pub(super) unsafe fn free(self) {
+        LIVE_CODE.fetch_sub(self.code_bytes, Ordering::Relaxed);
         // SAFETY: forwarded to the caller.
         unsafe { self.jit.free_memory() };
+    }
+
+    /// Generates code for the function in `cx` (with `isa_plain` if
+    /// `plain`); returns its size.
+    fn codegen(&mut self, plain: bool) -> Result<usize, String> {
+        let isa: &dyn cranelift_codegen::isa::TargetIsa = if plain {
+            &*self.isa_plain
+        } else {
+            self.jit.isa()
+        };
+        match self.cx.compile(isa, &mut ControlPlane::default()) {
+            Ok(c) => Ok(c.code_info().total_size as usize),
+            Err(e) => Err(format!("code generation failed: {:?}", e.inner)),
+        }
+    }
+
+    /// Reserves `bytes` of the process-wide code budget.
+    fn reserve_code(bytes: usize) -> bool {
+        let before = LIVE_CODE.fetch_add(bytes, Ordering::Relaxed);
+        if before.saturating_add(bytes) > PROCESS_CODE {
+            LIVE_CODE.fetch_sub(bytes, Ordering::Relaxed);
+            return false;
+        }
+        true
     }
 
     fn fresh_name(&mut self, what: &str) -> String {
@@ -305,6 +404,23 @@ enum Fail {
     Exit(usize),
     /// Branch to this block (a slow path through a helper).
     Slow(ir::Block),
+    /// Leave machine code after the instruction at this pc, which its
+    /// helper has already run (before `pc + 1`, with the fuel of a run
+    /// that completed `pc`). Only in a slow path, after the helper.
+    After(usize),
+}
+
+/// Whether Cranelift treats `inst` as pure (free to place anywhere, see
+/// `Cold`): one result, no memory access, call, trap or other effect.
+fn pure_inst(dfg: &ir::DataFlowGraph, inst: ir::Inst) -> bool {
+    let op = dfg.insts[inst].opcode();
+    dfg.inst_results(inst).len() == 1
+        && !op.can_load()
+        && !op.can_store()
+        && !op.is_call()
+        && !op.can_trap()
+        && !op.other_side_effects()
+        && !op.is_branch()
 }
 
 /// Offset of machine value `i` of a class in a slot.
@@ -358,7 +474,11 @@ pub(super) fn compile<C>(
     if an.inline != lay.is_some() {
         return Err(Refusal::Function("stale analysis".to_string()));
     }
-    if be.ir_total >= MODULE_IR || be.functions >= MODULE_FUNCTIONS {
+    if be.ir_total >= MODULE_IR
+        || be.functions >= MODULE_FUNCTIONS
+        || be.code_bytes >= MODULE_CODE
+        || be.codegen >= MODULE_CODEGEN
+    {
         return Err(Refusal::Limit("module compile budget spent".to_string()));
     }
     if f.params.len() > an.nregs {
@@ -386,12 +506,14 @@ pub(super) fn compile<C>(
     be.cx.func.name = UserFuncName::user(0, id.as_u32());
     let host_cc = be.host_cc;
     let tcfg = be.jit.target_config();
+    let hits;
     let built = {
         let self_ref = be.jit.declare_func_in_func(id, &mut be.cx.func);
         let mut b = FunctionBuilder::new(&mut be.cx.func, &mut be.fcx);
         let (r, over) = {
             let mut t = Tr::new(&mut b, module, f, fidx, an, h, self_ref, host_cc, lay);
             let r = t.build();
+            hits = t.fact_hits;
             (r, t.over)
         };
         if r.is_ok() {
@@ -410,6 +532,7 @@ pub(super) fn compile<C>(
     // function is refused.
     let ir_insts = be.cx.func.dfg.num_insts();
     be.ir_total += ir_insts;
+    be.fact_hits += hits;
     if let Err(e) = built {
         be.jit.clear_context(&mut be.cx);
         // Drops the SSA builder's per-variable maps (the context is reused).
@@ -431,18 +554,51 @@ pub(super) fn compile<C>(
         );
         be.cx.set_disasm(dump_asm());
     }
-    let t0 = std::time::Instant::now();
-    if let Err(e) = be.jit.define_function(id, &mut be.cx) {
-        be.jit.clear_context(&mut be.cx);
-        return Err(Refusal::Backend(format!("code generation failed: {e:?}")));
+    // Generate the code into the context, check it against the budgets,
+    // and only then copy it into executable memory.
+    let t0 = Instant::now();
+    let orig = (!be.plain).then(|| be.cx.func.clone());
+    let cap = ir_insts
+        .saturating_mul(be.code_cap.0)
+        .saturating_add(be.code_cap.1);
+    let mut size = match be.codegen(be.plain) {
+        Ok(n) => n,
+        Err(e) => {
+            be.jit.clear_context(&mut be.cx);
+            return Err(Refusal::Backend(e));
+        }
+    };
+    if size > cap
+        && let Some(f) = orig
+    {
+        // The optimizer blew the code up: unoptimized code is linear.
+        be.replans += 1;
+        be.cx.clear();
+        be.cx.func = f;
+        if dump {
+            be.cx.set_disasm(dump_asm());
+        }
+        size = match be.codegen(true) {
+            Ok(n) => n,
+            Err(e) => {
+                be.jit.clear_context(&mut be.cx);
+                return Err(Refusal::Backend(e));
+            }
+        };
     }
-    let size = be
-        .cx
-        .compiled_code()
-        .map_or(0, |c| c.code_info().total_size as usize);
+    let spent = t0.elapsed();
+    be.codegen += spent;
+    if spent > SLOW_CODEGEN {
+        be.plain = true;
+    }
+    if size > cap || be.code_bytes.saturating_add(size) > MODULE_CODE {
+        be.jit.clear_context(&mut be.cx);
+        return Err(Refusal::Limit(format!(
+            "too much machine code ({size} bytes for {ir_insts} IR instructions)"
+        )));
+    }
     // The native stack reserve (`stack::RESERVE`) must hold the frame
-    // that crosses the floor: larger frames stay interpreted (the code
-    // just generated is never called).
+    // that crosses the floor: larger frames stay interpreted.
     let frame = be.cx.compiled_code().and_then(|c| {
         c.buffer
             .frame_layout()
@@ -452,7 +608,31 @@ pub(super) fn compile<C>(
         be.jit.clear_context(&mut be.cx);
         return Err(Refusal::Limit(format!("frame too large ({frame:?} bytes)")));
     }
+    if !Backend::reserve_code(size) {
+        be.jit.clear_context(&mut be.cx);
+        return Err(Refusal::Limit("process code budget spent".to_string()));
+    }
+    // Counted from here on (released with the backend).
     be.code_bytes += size;
+    let defined = match be.cx.compiled_code() {
+        Some(c) => {
+            let relocs: Vec<ModuleReloc> = c
+                .buffer
+                .relocs()
+                .iter()
+                .map(|r| ModuleReloc::from_mach_reloc(r, &be.cx.func, id))
+                .collect();
+            let align = u64::from(c.buffer.min_alignment);
+            be.jit
+                .define_function_bytes(id, align, c.code_buffer(), &relocs)
+                .map_err(|e| format!("defining code failed: {e}"))
+        }
+        None => Err("no compiled code".to_string()),
+    };
+    if let Err(e) = defined {
+        be.jit.clear_context(&mut be.cx);
+        return Err(Refusal::Backend(e));
+    }
     if dump {
         eprintln!(
             "spark jit: `{}`: {size} bytes of machine code, {ir_insts} IR instructions, {} bytecode, codegen {:?}",
@@ -527,8 +707,15 @@ fn host_wrapper(
         eprintln!("{}", be.cx.func.display());
     }
     let r = be.jit.define_function(hid, &mut be.cx);
+    // Small and fixed, but counted like any code.
+    let n = be
+        .cx
+        .compiled_code()
+        .map_or(0, |c| c.code_info().total_size as usize);
     be.jit.clear_context(&mut be.cx);
     r.map_err(|e| format!("code generation failed: {e:?}"))?;
+    LIVE_CODE.fetch_add(n, Ordering::Relaxed);
+    be.code_bytes += n;
     Ok(hid)
 }
 
@@ -682,12 +869,27 @@ struct Tr<'a, 'b, 'c, C> {
     /// there (every incoming edge writes them back), which bounds the
     /// dirty registers at the block's exits by [`MAX_DIRTY`].
     dirty_cut: Vec<usize>,
-    /// The last side-exit stub: its reported fuel (if not the segment's)
-    /// and the registers (with classes) it writes back. A guard with the
-    /// same key branches to it instead of emitting another (the values
-    /// come from SSA variables, so differing definitions become block
-    /// parameters).
-    exit_stub: Option<ExitStub>,
+    /// The last side-exit stub, with the registers (and classes) it
+    /// writes back: the next exits writing back the same registers branch
+    /// to it, passing the pc, the fuel and the register values as block
+    /// arguments (see [`Self::jump_exit`]). Only the last one: a stub
+    /// shared across the whole function measurably worsened register
+    /// allocation of the hot path.
+    exit_stub: Option<(Vec<(usize, Class)>, ir::Block)>,
+    /// Inside a cold block: the values the hot branch into it passed (see
+    /// [`Cold`]).
+    cold: Option<Cold>,
+    /// Values computed in the hot path at the current point (passed to a
+    /// cold block on an earlier branch of this straight line, so placed
+    /// there by Cranelift); see [`Self::anchor_regs`]. Emptied at every
+    /// block switch but a guard's continuation.
+    anchored: HashSet<ir::Value>,
+    /// Pure instructions cold blocks recompute so far (see
+    /// [`MAX_RECOMPUTE`]).
+    recomputed: usize,
+    /// Per slow-path block: what its incoming branches pass (see
+    /// [`Self::slow_block`]).
+    slow_carry: HashMap<ir::Block, Vec<(usize, Class)>>,
     /// Guard facts valid at the current point (see [`Facts`]).
     facts: Facts,
     /// Per register: bumped at every definition, so that facts keyed on
@@ -701,6 +903,11 @@ struct Tr<'a, 'b, 'c, C> {
     /// The function went over a size limit of one compile
     /// ([`Self::over_limit`]): the translation stops at the next check.
     over: bool,
+    /// Guards this function left out thanks to facts (see
+    /// [`Backend::fact_hits`]).
+    fact_hits: usize,
+    /// A zero of each machine type (defined in the entry block).
+    zeros: [(ir::Type, ir::Value); 4],
 }
 
 /// Where an array that facts are about is held: a register (with its
@@ -767,11 +974,32 @@ struct Facts {
     fields: Vec<FieldFact>,
 }
 
-/// Key and block of a shared side-exit stub (see `Tr::exit_stub`).
-struct ExitStub {
-    raw_fuel: Option<ir::Value>,
-    regs: Vec<(usize, Class)>,
-    blk: ir::Block,
+/// The register values a cold block (a side exit, a slow path, a call's
+/// unwind path) received as block parameters from the hot branch into
+/// it, read there in place of the variables they were taken from.
+///
+/// Why: Cranelift's egraph pass removes pure instructions from the layout
+/// and places each again where it is first used, per dominator subtree. A
+/// value the hot path needs only later (say `acc` in a run of
+/// `acc += i << d` lines, each with a guard) was placed in every cold
+/// block that writes it back, recomputing the whole chain each time: code
+/// size and compile time grew quadratically with straight-line guards.
+/// A value passed on the branch itself is computed once, in the hot
+/// block. Passing every value would cost registers in the hot path,
+/// though, so only values too expensive to recompute are passed
+/// (`Tr::anchor_regs`, [`MAX_RECOMPUTE`]); the rest are recomputed, at a
+/// cost bounded per value and per function. The fuel is never passed:
+/// its segment arithmetic folds into one addition.
+///
+/// Parameters alone are not enough: Cranelift removes the parameters of
+/// a block with one predecessor (`remove_constant_phis`) before the
+/// egraph pass, and the values would be placed in the cold block after
+/// all; `Tr::keep_params` gives them a second, never-taken predecessor.
+#[derive(Debug, Default)]
+struct Cold {
+    /// Registers with their class and values at the branch (removed when
+    /// redefined).
+    regs: Vec<(usize, Class, Vec<ir::Value>)>,
 }
 
 type R<T> = Result<T, String>;
@@ -800,6 +1028,9 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         b.append_block_params_for_function_params(entry);
         b.switch_to_block(entry);
         let p = b.block_params(entry).to_vec();
+        // Zeros of every machine type, for `keep_params` (constants are
+        // rematerialized where used).
+        let zeros = [types::I8, types::I64, types::F32, types::F64].map(|t| (t, zero(b, t)));
         let dirty_cut = an
             .blocks
             .iter()
@@ -844,11 +1075,17 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             lay,
             dirty_cut,
             exit_stub: None,
+            cold: None,
+            anchored: HashSet::new(),
+            recomputed: 0,
+            slow_carry: HashMap::new(),
             facts: Facts::default(),
             gens: vec![0; an.nregs],
             nvars: 1,
             after_interp: None,
             over: false,
+            fact_hits: 0,
+            zeros,
         }
     }
 
@@ -888,6 +1125,11 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
     }
 
     fn read_var(&mut self, r: usize, k: Class) -> Vec<ir::Value> {
+        if let Some(c) = &self.cold
+            && let Some((_, _, v)) = c.regs.iter().find(|x| x.0 == r && x.1 == k)
+        {
+            return v.clone();
+        }
         self.var(r, k)
             .into_iter()
             .map(|v| self.b.use_var(v))
@@ -924,14 +1166,27 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
     /// established on.
     fn switch_to(&mut self, blk: ir::Block) {
         self.facts = Facts::default();
+        self.cold = None;
+        self.anchored.clear();
+        self.b.switch_to_block(blk);
+    }
+
+    /// Switches to `blk`, a block whose only predecessor is the current
+    /// cold block, keeping the values it received ([`Cold`]).
+    fn switch_in_cold(&mut self, blk: ir::Block) {
+        self.facts = Facts::default();
+        self.anchored.clear();
         self.b.switch_to_block(blk);
     }
 
     /// Switches to `blk`, a block dominated by the current one whose only
     /// other predecessors (if any) are cold blocks that end in a side
-    /// exit, keeping the guard facts `keep`.
+    /// exit or rejoin without changing any container (a dropped register
+    /// value, a closed write-back sequence), keeping the guard facts
+    /// `keep`.
     fn continue_in(&mut self, blk: ir::Block, keep: Facts) {
         self.b.switch_to_block(blk);
+        self.cold = None;
         self.facts = keep;
     }
 
@@ -1000,92 +1255,313 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         }
     }
 
-    /// The block a side exit before `pc` branches to, with its arguments:
-    /// a stub that writes back the live dirty registers and leaves, shared
-    /// by every exit with the same registers to write back (the pc and the
-    /// fuel adjustment are block arguments, materialized only on the
-    /// taken edge). Call [`Self::limit_dirty`] first, in the hot block,
-    /// and [`Self::fill_exit`] once the branch to the stub ends the
-    /// current block.
-    fn exit_block(&mut self, pc: usize) -> (ir::Block, [BlockArg; 2], Option<Vec<(usize, Class)>>) {
-        let regs = self.exit_regs(pc);
-        debug_assert!(regs.len() <= MAX_DIRTY, "unbounded side exit");
-        let pcv = self.i64c(pc as i64);
-        let extra = i64::from(self.an.charged_after.get(pc).copied().unwrap_or(0));
-        let extrav = self.i64c(extra);
-        let args = [BlockArg::from(pcv), BlockArg::from(extrav)];
-        if let Some(x) = &self.exit_stub
-            && x.raw_fuel == self.raw_fuel
-            && x.regs == regs
-        {
-            return (x.blk, args, None);
+    /// The fuel variable's current value.
+    fn fuel_val(&mut self) -> ir::Value {
+        self.b.use_var(self.fuel)
+    }
+
+    /// Defines the fuel variable.
+    fn set_fuel(&mut self, v: ir::Value) {
+        self.b.def_var(self.fuel, v);
+    }
+
+    /// Defines register `r`'s variables (class `k`) as `vals`.
+    fn def_vars(&mut self, r: usize, k: Class, vals: &[ir::Value]) {
+        let vars = self.var(r, k);
+        for (v, x) in vars.iter().zip(vals) {
+            self.b.def_var(*v, *x);
         }
-        let d = self.b.create_block();
-        self.b.set_cold_block(d);
-        self.b.append_block_param(d, types::I64);
-        self.b.append_block_param(d, types::I64);
-        self.exit_stub = Some(ExitStub {
-            raw_fuel: self.raw_fuel,
-            regs: regs.clone(),
-            blk: d,
-        });
-        (d, args, Some(regs))
+        self.forget_cold(r);
     }
 
-    /// Emits a new stub from [`Self::exit_block`] (the current block must
-    /// be filled); the builder stays in the stub.
-    fn fill_exit(&mut self, d: ir::Block, regs: Option<Vec<(usize, Class)>>) {
-        let Some(regs) = regs else {
-            return;
-        };
-        self.switch_to(d);
-        let p = self.b.block_params(d).to_vec();
-        for &(r, k) in &regs {
-            let vals = self.read_var(r, k);
-            let base = self.basev;
-            store_value(self.b, k, &vals, base, Self::slot_off(r));
+    /// Register `r` was redefined: a cold block's copy is stale.
+    fn forget_cold(&mut self, r: usize) {
+        if let Some(c) = &mut self.cold {
+            c.regs.retain(|x| x.0 != r);
         }
-        let fuel = match self.raw_fuel {
-            Some(v) => v,
-            None => {
-                let f = self.b.use_var(self.fuel);
-                self.b.ins().iadd(f, p[1])
-            }
-        };
-        let ex = self.exit_blk;
-        self.b
-            .ins()
-            .jump(ex, &[BlockArg::from(p[0]), BlockArg::from(fuel)]);
     }
 
-    /// Emits the side exit before instruction `pc` in the current
-    /// (fresh) block: live dirty registers are written back.
-    fn emit_deopt(&mut self, pc: usize) {
-        let regs = self.exit_regs(pc);
-        debug_assert!(regs.len() <= MAX_DIRTY, "unbounded side exit");
-        self.emit_deopt_stores(pc, &regs);
-    }
-
-    /// The body of a side exit before `pc` writing back `regs`.
-    fn emit_deopt_stores(&mut self, pc: usize, regs: &[(usize, Class)]) {
+    /// The registers among `regs` whose values a cold block must receive
+    /// as block arguments rather than recompute: those whose pure
+    /// expression, back to values the hot path has computed (instruction
+    /// results with effects, block parameters, [`Self::anchored`] values),
+    /// is too large to recompute in one more cold block
+    /// ([`MAX_RECOMPUTE`], and the function's budget). Cranelift places a pure value where it is first
+    /// used, so the others are recomputed in the cold block, at a bounded
+    /// cost.
+    fn anchor_regs(&mut self, regs: &[(usize, Class)]) -> Vec<(usize, Class)> {
+        let mut out = Vec::new();
         for &(r, k) in regs {
             let vals = self.read_var(r, k);
-            let base = self.basev;
-            store_value(self.b, k, &vals, base, Self::slot_off(r));
+            let mut size = 0;
+            let mut big = false;
+            for &v in &vals {
+                let n = self.recompute_size(v);
+                big |= n > MAX_RECOMPUTE;
+                size += n;
+            }
+            let budget = self.b.func.dfg.num_insts();
+            if big || self.recomputed + size > budget {
+                out.push((r, k));
+            } else {
+                self.recomputed += size;
+            }
         }
+        out
+    }
+
+    /// The cost of recomputing `v` in a cold block, counted up to about
+    /// `MAX_RECOMPUTE + 1`: the pure instructions computing it back to
+    /// values the hot path has computed, plus those values (the leaves:
+    /// results with effects such as loads, block parameters) that are not
+    /// anchored, since each must stay live (in a register or a spill
+    /// slot) from its definition to the cold block.
+    fn recompute_size(&self, v: ir::Value) -> usize {
+        let dfg = &self.b.func.dfg;
+        // `seen`: the pure instructions and the leaves reached.
+        let mut seen = HashSet::new();
+        let root = dfg.resolve_aliases(v);
+        let mut stack = vec![root];
+        while let Some(x) = stack.pop() {
+            let x = dfg.resolve_aliases(x);
+            if self.anchored.contains(&x) || !seen.insert(x) {
+                continue;
+            }
+            let pure = match dfg.value_def(x) {
+                ir::ValueDef::Result(inst, _) => pure_inst(dfg, inst).then_some(inst),
+                _ => None,
+            };
+            let Some(inst) = pure else {
+                if x == root {
+                    // Passing a computed value costs nothing extra.
+                    seen.remove(&x);
+                }
+                continue;
+            };
+            if seen.len() > MAX_RECOMPUTE {
+                break;
+            }
+            stack.extend(dfg.inst_values(inst));
+        }
+        seen.len()
+    }
+
+    /// Records that the values of `regs` (and the expressions computing
+    /// them) are computed in the hot path from here on: they are passed
+    /// on a branch in the current, hot block.
+    fn mark_anchored(&mut self, regs: &[(usize, Class)]) {
+        let mut stack = Vec::new();
+        for &(r, k) in regs {
+            stack.extend(self.read_var(r, k));
+        }
+        while let Some(x) = stack.pop() {
+            let x = self.b.func.dfg.resolve_aliases(x);
+            if !self.anchored.insert(x) {
+                continue;
+            }
+            let dfg = &self.b.func.dfg;
+            if let ir::ValueDef::Result(inst, _) = dfg.value_def(x)
+                && pure_inst(dfg, inst)
+            {
+                stack.extend(dfg.inst_values(inst));
+            }
+        }
+    }
+
+    /// Appends parameters for the values of `regs` to `blk`; returns the
+    /// branch arguments that pass them from the current block.
+    fn carry_params(&mut self, blk: ir::Block, regs: &[(usize, Class)]) -> Vec<BlockArg> {
+        self.mark_anchored(regs);
+        let mut args = Vec::new();
+        for &(r, k) in regs {
+            for (v, t) in self.read_var(r, k).into_iter().zip(class_types(k)) {
+                self.b.append_block_param(blk, *t);
+                args.push(BlockArg::from(v));
+            }
+        }
+        args
+    }
+
+    /// Enters cold block `blk` (the builder is in it) whose parameters
+    /// from `first` on hold the values of `regs` (see
+    /// [`Self::carry_params`]): they are kept ([`Self::keep_params`]) and
+    /// read in place of the registers' variables ([`Cold`]).
+    fn enter_cold(&mut self, blk: ir::Block, first: usize, regs: &[(usize, Class)]) {
+        let p = self.b.block_params(blk)[first..].to_vec();
+        if p.is_empty() {
+            return;
+        }
+        self.keep_params(blk, first);
+        let mut i = 0;
+        let mut cold = Cold::default();
+        for &(r, k) in regs {
+            let n = class_types(k).len();
+            cold.regs.push((r, k, p[i..i + n].to_vec()));
+            i += n;
+        }
+        self.cold = Some(cold);
+    }
+
+    /// Keeps the parameters of `blk` (the current, just entered, block)
+    /// from `first` on: Cranelift removes a block parameter that receives
+    /// a single value (`remove_constant_phis`), which is every parameter
+    /// of a block with one predecessor, and would then place the values in
+    /// the cold block after all (see [`Cold`]). A branch that is never
+    /// taken (on `ctx.zero`, always 0, a load the compiler cannot fold)
+    /// to a block that passes zeros back gives each parameter a second,
+    /// different value. Continues in a new block (in the same cold
+    /// region).
+    fn keep_params(&mut self, blk: ir::Block, first: usize) {
+        let tys: Vec<ir::Type> = self.b.block_params(blk)[first..]
+            .iter()
+            .map(|v| self.b.func.dfg.value_type(*v))
+            .collect();
+        let head: Vec<ir::Value> = self.b.block_params(blk)[..first].to_vec();
+        let z = self.b.ins().load(types::I8, flags(), self.ctxv, OFF_ZERO);
+        let back = self.b.create_block();
+        self.b.set_cold_block(back);
+        let body = self.b.create_block();
+        self.b.set_cold_block(body);
+        self.b.ins().brif(z, back, NOARGS, body, NOARGS);
+        self.b.switch_to_block(back);
+        let mut args: Vec<BlockArg> = head.into_iter().map(BlockArg::from).collect();
+        for t in tys {
+            let v = match self.zeros.iter().find(|z| z.0 == t) {
+                Some(z) => z.1,
+                None => zero(self.b, t),
+            };
+            args.push(BlockArg::from(v));
+        }
+        self.b.ins().jump(blk, &args);
+        self.b.switch_to_block(body);
+    }
+
+    /// Branches to a new cold block if `cond` is true, passing it `extra`
+    /// and the values of `regs` (see [`Cold`]), and continues there;
+    /// returns the cold block's copies of `extra`, the continuation
+    /// block (for the caller to switch to) and the hot path's
+    /// [`Self::anchored`] values there.
+    fn brif_cold(
+        &mut self,
+        cond: ir::Value,
+        regs: &[(usize, Class)],
+        extra: &[ir::Value],
+    ) -> (Vec<ir::Value>, ir::Block, HashSet<ir::Value>) {
+        let blk = self.b.create_block();
+        self.b.set_cold_block(blk);
+        let mut args: Vec<BlockArg> = Vec::new();
+        for &x in extra {
+            let t = self.b.func.dfg.value_type(x);
+            self.b.append_block_param(blk, t);
+            args.push(BlockArg::from(x));
+        }
+        args.extend(self.carry_params(blk, regs));
+        let cont = self.b.create_block();
+        self.b.ins().brif(cond, blk, &args, cont, NOARGS);
+        let anchored = std::mem::take(&mut self.anchored);
+        self.switch_to(blk);
+        let ex = self.b.block_params(blk)[..extra.len()].to_vec();
+        self.enter_cold(blk, extra.len(), regs);
+        (ex, cont, anchored)
+    }
+
+    /// The registers whose values a cold path before `pc` (an instruction
+    /// with effect `e`) may read: the live dirty ones (what a side exit
+    /// writes back) and the instruction's operands.
+    fn cold_regs(&self, pc: usize, e: &analysis::Effect) -> Vec<(usize, Class)> {
+        let mut regs = Vec::new();
+        for r in 0..self.an.nregs {
+            let Some(k) = self.st[r].k else { continue };
+            let used = e.uses.iter().any(|&(u, _)| usize::from(u) == r);
+            if used || (self.st[r].dirty && self.an.live(pc, r)) {
+                regs.push((r, k));
+            }
+        }
+        regs
+    }
+
+    /// A new slow-path block for the instruction at `pc` with effect `e`:
+    /// every branch to it ([`Fail::Slow`]) passes the values of the
+    /// registers the slow path may read ([`Self::cold_regs`]);
+    /// [`Self::enter_slow`] switches to it.
+    fn slow_block(&mut self, pc: usize, e: &analysis::Effect) -> ir::Block {
+        let all = self.cold_regs(pc, e);
+        let regs = self.anchor_regs(&all);
+        let blk = self.b.create_block();
+        self.b.set_cold_block(blk);
+        for &(_, k) in &regs {
+            for t in class_types(k) {
+                self.b.append_block_param(blk, *t);
+            }
+        }
+        self.slow_carry.insert(blk, regs);
+        blk
+    }
+
+    /// Switches to a block from [`Self::slow_block`].
+    fn enter_slow(&mut self, blk: ir::Block) {
+        self.switch_to(blk);
+        if let Some(regs) = self.slow_carry.get(&blk).cloned() {
+            self.enter_cold(blk, 0, &regs);
+        }
+    }
+
+    /// Jumps from the current block to the side exit before `pc`: the
+    /// stub shared by every exit writing back the same registers (the
+    /// live dirty ones; [`Self::limit_dirty`] must have bounded them),
+    /// passing the pc, the fuel to report and the register values (a stub
+    /// has many predecessors passing different values, so its parameters
+    /// stay). Ends the current block; the builder is left in a new stub,
+    /// if one was made.
+    fn jump_exit(&mut self, pc: usize) {
+        let regs = self.exit_regs(pc);
+        debug_assert!(regs.len() <= MAX_DIRTY, "unbounded side exit");
         let fuel = match self.raw_fuel {
             Some(v) => v,
             None => {
-                let f = self.b.use_var(self.fuel);
+                let f = self.fuel_val();
                 let extra = i64::from(self.an.charged_after.get(pc).copied().unwrap_or(0));
                 self.b.ins().iadd_imm_s(f, extra)
             }
         };
         let pcv = self.i64c(pc as i64);
+        let mut vals = Vec::new();
+        let mut tys = Vec::new();
+        for &(r, k) in &regs {
+            vals.extend(self.read_var(r, k));
+            tys.extend_from_slice(class_types(k));
+        }
+        let mut args = vec![BlockArg::from(pcv), BlockArg::from(fuel)];
+        args.extend(vals.iter().map(|v| BlockArg::from(*v)));
+        if let Some((key, d)) = &self.exit_stub
+            && *key == regs
+        {
+            let d = *d;
+            self.b.ins().jump(d, &args);
+            return;
+        }
+        let d = self.b.create_block();
+        self.b.set_cold_block(d);
+        self.b.append_block_param(d, types::I64);
+        self.b.append_block_param(d, types::I64);
+        for t in &tys {
+            self.b.append_block_param(d, *t);
+        }
+        self.exit_stub = Some((regs.clone(), d));
+        self.b.ins().jump(d, &args);
+        self.switch_to(d);
+        let p = self.b.block_params(d).to_vec();
+        let mut i = 2;
+        for &(r, k) in &regs {
+            let n = class_types(k).len();
+            let base = self.basev;
+            store_value(self.b, k, &p[i..i + n], base, Self::slot_off(r));
+            i += n;
+        }
         let ex = self.exit_blk;
         self.b
             .ins()
-            .jump(ex, &[BlockArg::from(pcv), BlockArg::from(fuel)]);
+            .jump(ex, &[BlockArg::from(p[0]), BlockArg::from(p[1])]);
     }
 
     /// Leaves machine code before `pc` if `fail` is true.
@@ -1099,67 +1575,64 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
     fn check(&mut self, fail: ir::Value, on: Fail) {
         self.over_limit();
         match on {
-            Fail::Exit(pc) => {
-                let keep = self.facts.clone();
-                self.limit_dirty(pc);
-                // The stub's arguments (pc, fuel adjustment) are made and
-                // passed in a cold block of their own: made in the hot
-                // block, or passed on the conditional branch itself, they
-                // would be materialized in the hot path.
-                let e = self.b.create_block();
-                self.b.set_cold_block(e);
-                let c = self.b.create_block();
-                self.b.ins().brif(fail, e, NOARGS, c, NOARGS);
-                self.b.switch_to_block(e);
-                let (d, args, fill) = self.exit_block(pc);
-                self.b.ins().jump(d, &args);
-                self.fill_exit(d, fill);
-                self.continue_in(c, keep);
+            Fail::Exit(pc) => self.exit_if(fail, pc, None),
+            Fail::After(pc) => {
+                // The helper charged `pc`; what the segment charged
+                // beyond it is returned (0 if `pc` ended the segment,
+                // so `pc + 1` may start one: nothing charged for it).
+                let f = self.fuel_val();
+                let rest = i64::from(self.an.charged_after[pc]) - 1;
+                let f = self.b.ins().iadd_imm_s(f, rest);
+                let saved = self.raw_fuel.replace(f);
+                self.exit_if(fail, pc + 1, None);
+                self.raw_fuel = saved;
             }
             Fail::Slow(slow) => {
                 let keep = self.facts.clone();
+                let regs = self.slow_carry.get(&slow).cloned().unwrap_or_default();
+                self.mark_anchored(&regs);
+                let mut args: Vec<BlockArg> = Vec::new();
+                for &(r, k) in &regs {
+                    args.extend(self.read_var(r, k).into_iter().map(BlockArg::from));
+                }
                 let c = self.b.create_block();
-                self.b.ins().brif(fail, slow, NOARGS, c, NOARGS);
+                self.b.ins().brif(fail, slow, &args, c, NOARGS);
+                self.b.seal_block(c);
                 self.continue_in(c, keep);
             }
         }
     }
 
-    /// [`Self::guard`] for a soft exit (`why`: a `ctx::SOFT_*` reason):
-    /// a cold block records the reason and branches to the shared stub.
-    fn guard_soft_shared(&mut self, fail: ir::Value, pc: usize, why: u8) {
+    /// Leaves machine code before `pc` if `fail` is true, through a cold
+    /// block that receives the values the exit writes back (see [`Cold`]),
+    /// flags the exit as soft if `why` (a `ctx::SOFT_*` reason) is given
+    /// (so that it does not count towards abandoning the function), makes
+    /// the pc and the fuel adjustment (constants: only on the taken edge)
+    /// and branches to the shared stub.
+    fn exit_if(&mut self, fail: ir::Value, pc: usize, why: Option<u8>) {
         let keep = self.facts.clone();
         self.limit_dirty(pc);
-        let mark = self.b.create_block();
-        self.b.set_cold_block(mark);
-        let c = self.b.create_block();
-        self.b.ins().brif(fail, mark, NOARGS, c, NOARGS);
-        self.switch_to(mark);
-        let (d, args, fill) = self.exit_block(pc);
-        let w = self.b.ins().iconst(types::I8, i64::from(why));
-        let ctxv = self.ctxv;
-        self.b.ins().store(flags(), w, ctxv, OFF_EXIT_SOFT);
-        self.b.ins().jump(d, &args);
-        self.fill_exit(d, fill);
+        let all = self.exit_regs(pc);
+        let regs = self.anchor_regs(&all);
+        let (_, c, anchored) = self.brif_cold(fail, &regs, &[]);
+        if let Some(why) = why {
+            let w = self.b.ins().iconst(types::I8, i64::from(why));
+            let ctxv = self.ctxv;
+            self.b.ins().store(flags(), w, ctxv, OFF_EXIT_SOFT);
+        }
+        self.jump_exit(pc);
+        // The continuation's only predecessor is known: sealed now, the
+        // SSA builder resolves variables there at once, and
+        // `recompute_size` sees real values rather than placeholders.
+        self.b.seal_block(c);
         self.continue_in(c, keep);
+        self.anchored = anchored;
     }
 
-    /// Leaves machine code before `pc` if `fail` is true, flagging the
-    /// exit as soft (`why`: a `ctx::SOFT_*` reason) so that it does not
-    /// count towards abandoning the function. Not shared: rare.
+    /// [`Self::guard`] for a soft exit (`why`: a `ctx::SOFT_*` reason).
     fn guard_soft(&mut self, fail: ir::Value, pc: usize, why: u8) {
-        let keep = self.facts.clone();
-        self.limit_dirty(pc);
-        let d = self.b.create_block();
-        self.b.set_cold_block(d);
-        let c = self.b.create_block();
-        self.b.ins().brif(fail, d, NOARGS, c, NOARGS);
-        self.switch_to(d);
-        let w = self.b.ins().iconst(types::I8, i64::from(why));
-        let ctxv = self.ctxv;
-        self.b.ins().store(flags(), w, ctxv, OFF_EXIT_SOFT);
-        self.emit_deopt(pc);
-        self.continue_in(c, keep);
+        self.over_limit();
+        self.exit_if(fail, pc, Some(why));
     }
 
     /// Always leaves machine code before `pc` (an instruction that would
@@ -1167,9 +1640,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
     /// for); the rest of the block is unreachable.
     fn force_deopt(&mut self, pc: usize) {
         self.limit_dirty(pc);
-        let (d, args, fill) = self.exit_block(pc);
-        self.b.ins().jump(d, &args);
-        self.fill_exit(d, fill);
+        self.jump_exit(pc);
         self.dead = true;
     }
 
@@ -1200,6 +1671,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                     self.b.def_var(*v, x);
                     out.push(x);
                 }
+                self.forget_cold(r);
                 self.st.set(
                     r,
                     Rs {
@@ -1213,8 +1685,14 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         }
     }
 
-    /// Drops a heap value in the slot at `p + off`, if there is one.
-    fn drop_check_at(&mut self, p: ir::Value, off: i32) {
+    /// Drops a heap value in the slot at `p + off`, if there is one. With
+    /// `keep`, the guard facts survive: the caller has already ended those
+    /// about the slot's value (`Tr::bump`), and dropping one value cannot
+    /// free or change a container another fact's register or global
+    /// still holds.
+    fn drop_check_at(&mut self, p: ir::Value, off: i32, keep: bool) {
+        let facts = keep.then(|| self.facts.clone());
+        let anchored = std::mem::take(&mut self.anchored);
         let tag = self.load_tag(p, off);
         let heap = self.b.ins().icmp_imm_s(
             IntCC::UnsignedGreaterThanOrEqual,
@@ -1234,7 +1712,16 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r, 0);
         let fl = self.fail_blk;
         self.b.ins().brif(neg, fl, NOARGS, c, NOARGS);
-        self.switch_to(c);
+        // Both predecessors are known: sealed, so that variables read
+        // after it resolve to real values (see `recompute_size`).
+        self.b.seal_block(c);
+        match facts {
+            Some(f) => {
+                self.continue_in(c, f);
+                self.anchored = anchored;
+            }
+            None => self.switch_to(c),
+        }
     }
 
     /// Leaves machine code before `pc` (softly) if one of the dead
@@ -1258,7 +1745,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         }
         let Some(acc) = acc else { return };
         let heap = self.b.ins().band_imm_s(acc, i64::from(TAG_FIRST_HEAP));
-        self.guard_soft_shared(heap, pc, ctx::SOFT_LIMIT);
+        self.guard_soft(heap, pc, ctx::SOFT_LIMIT);
     }
 
     /// Defines register `r` as a plain value computed by machine code.
@@ -1266,12 +1753,9 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         self.bump(r);
         if self.st[r].heap {
             let base = self.basev;
-            self.drop_check_at(base, Self::slot_off(r));
+            self.drop_check_at(base, Self::slot_off(r), true);
         }
-        let vars = self.var(r, k);
-        for (v, x) in vars.iter().zip(vals) {
-            self.b.def_var(*v, *x);
-        }
+        self.def_vars(r, k, vals);
         self.st.set(
             r,
             Rs {
@@ -1290,6 +1774,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
 
     /// Register `r` gets a new value: facts keyed on its old one end.
     fn bump(&mut self, r: usize) {
+        self.forget_cold(r);
         if let Some(g) = self.gens.get_mut(r) {
             *g = g.wrapping_add(1);
             let gen_now = *g;
@@ -1371,7 +1856,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                         // Live in memory here, cached at the target: load
                         // it; a mismatch leaves before the target (its
                         // segment is not charged yet).
-                        let f = self.b.use_var(self.fuel);
+                        let f = self.fuel_val();
                         self.raw_fuel = Some(f);
                         let pc = self.pc;
                         self.pc = target_pc;
@@ -1399,7 +1884,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         }
         if !clean.is_empty() {
             // Not charged yet: leaves with the fuel as it is.
-            let f = self.b.use_var(self.fuel);
+            let f = self.fuel_val();
             self.raw_fuel = Some(f);
             self.require_clean(&clean, target_pc);
             self.raw_fuel = saved_raw;
@@ -1448,7 +1933,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         let params = self.b.block_params(entry).to_vec();
         let fuelp = params[2];
         let entryp = params[4];
-        self.b.def_var(self.fuel, fuelp);
+        self.set_fuel(fuelp);
 
         // Shared exits.
         {
@@ -1610,16 +2095,16 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
     /// code.
     fn charge(&mut self, pc: usize) {
         let n = i64::from(self.an.charged_after[pc]);
-        let f = self.b.use_var(self.fuel);
+        let f = self.fuel_val();
         let need = i64::from(self.an.fuel_check[pc]);
         if need > 0 {
             let short = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, f, need);
             self.raw_fuel = Some(f);
-            self.guard_soft_shared(short, pc, ctx::SOFT_LIMIT);
+            self.guard_soft(short, pc, ctx::SOFT_LIMIT);
             self.raw_fuel = None;
         }
         let nf = self.b.ins().iadd_imm_s(f, -n);
-        self.b.def_var(self.fuel, nf);
+        self.set_fuel(nf);
     }
 
     // ---- instructions ----
@@ -1850,7 +2335,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             }
         }
         let rest = i64::from(self.an.charged_after[pc]) - 1;
-        let f = self.b.use_var(self.fuel);
+        let f = self.fuel_val();
         let fin = self.b.ins().iadd_imm_s(f, rest);
         let fi = self.i64c(self.fidx as i64);
         let pcv = self.i64c(pc as i64);
@@ -1861,21 +2346,20 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         let r = res[0];
         // r < 0: -1 fault (recorded), -2 deoptimize (nothing happened).
         let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r, 0);
-        let negb = self.b.create_block();
-        self.b.set_cold_block(negb);
-        let ok = self.b.create_block();
-        self.b.ins().brif(neg, negb, NOARGS, ok, NOARGS);
-        self.switch_to(negb);
+        let all = self.exit_regs(pc);
+        let regs = self.anchor_regs(&all);
+        let (_, ok, _) = self.brif_cold(neg, &regs, &[]);
         let is_deopt = self.b.ins().icmp_imm_s(IntCC::Equal, r, -2);
         let d = self.b.create_block();
         self.b.set_cold_block(d);
         let fl = self.fail_blk;
         self.b.ins().brif(is_deopt, d, NOARGS, fl, NOARGS);
-        self.switch_to(d);
-        self.emit_deopt(pc);
+        self.switch_in_cold(d);
+        self.jump_exit(pc);
+        self.b.seal_block(ok);
         self.switch_to(ok);
         let nf = self.b.ins().iadd_imm_s(r, -rest);
-        self.b.def_var(self.fuel, nf);
+        self.set_fuel(nf);
         if let Some(from) = e.clobber_from {
             for r in usize::from(from)..self.an.nregs {
                 self.def_mem(r);
@@ -1980,19 +2464,15 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                     .ins()
                     .load(types::I64, flags(), self.ctxv, OFF_GLOBALS);
                 let off = i32::from(idx) * SLOT;
-                self.drop_check_at(g, off);
+                self.drop_check_at(g, off, false);
                 store_value(self.b, k, &v, g, off);
                 // End of a write-back sequence: raise a deferred fault.
                 let crit = self
                     .b
                     .ins()
                     .load(types::I8, flags(), self.ctxv, OFF_CRITICAL);
-                let cb = self.b.create_block();
-                self.b.set_cold_block(cb);
-                let cont = self.b.create_block();
-                self.b.ins().brif(crit, cb, NOARGS, cont, NOARGS);
-                self.switch_to(cb);
-                let f = self.b.use_var(self.fuel);
+                let (_, cont, _) = self.brif_cold(crit, &[], &[]);
+                let f = self.fuel_val();
                 let fi = self.i64c(self.fidx as i64);
                 let pcv = self.i64c(pc as i64);
                 let (ctxv, base) = (self.ctxv, self.basev);
@@ -2001,6 +2481,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r, 0);
                 let fl = self.fail_blk;
                 self.b.ins().brif(neg, fl, NOARGS, cont, NOARGS);
+                self.b.seal_block(cont);
                 self.switch_to(cont);
             }
             I::IntToFloat { dst, src } => {
@@ -2258,6 +2739,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                     Some(k @ (K::Vec2 | K::Vec3 | K::Quat)) if usize::from(comp) < k.width() => {
                         let vars = self.var(d, k);
                         self.b.def_var(vars[usize::from(comp)], x);
+                        self.forget_cold(d);
                         self.st.set_dirty(d, true);
                     }
                     Some(_) => self.force_deopt(pc),
@@ -2508,6 +2990,14 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         ElemKey::Index(self.arr_key(src), i, self.gen_of(i))
     }
 
+    /// Whether a struct fact for `key` exists (its guards are skipped:
+    /// counted in `fact_hits`).
+    fn have_elem(&mut self, key: ElemKey) -> bool {
+        let hit = self.elem_fact(key).is_some();
+        self.fact_hits += usize::from(hit);
+        hit
+    }
+
     fn elem_fact(&self, key: ElemKey) -> Option<ElemFact> {
         self.facts.elems.iter().find(|f| f.key == key).copied()
     }
@@ -2539,6 +3029,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             .iter()
             .find(|f| f.key == key && f.kind == kind && (f.write || !write))
         {
+            self.fact_hits += 1;
             return Some((f.data, f.len));
         }
         let (p, off) = self.arr_slot(src)?;
@@ -2630,6 +3121,9 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         }
         let need_len = f.proven <= field;
         let need_unique = unique && !f.unique;
+        if !need_len && !need_unique {
+            self.fact_hits += 1;
+        }
         if need_len || need_unique {
             let mut bad = None;
             if need_len {
@@ -2750,6 +3244,144 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             elems: before.elems.into_iter().filter(|f| keep(&f.key)).collect(),
             fields: before.fields.into_iter().filter(|f| keep(&f.key)).collect(),
         }
+    }
+
+    /// The values a field store's join receives for the stored-to struct
+    /// (`key`) and, for an element store, its array: `[items, nfields,
+    /// addr, slot]` then `[data, len]`. On the fast path they come from
+    /// the facts its guards made.
+    fn store_fact_vals(&self, key: ElemKey, arr: Option<ArrKey>) -> Option<Vec<ir::Value>> {
+        let f = self.elem_fact(key)?;
+        let mut v = vec![f.items, f.nfields, f.addr, f.slot.0];
+        if let Some(a) = arr {
+            let af = self
+                .facts
+                .arrs
+                .iter()
+                .find(|x| x.key == a && x.kind == KIND_VALUES && x.write)?;
+            v.extend([af.data, af.len]);
+        }
+        Some(v)
+    }
+
+    /// In a field store's slow path, after its helper returned: proves
+    /// again what the fast path proved about the stored-to struct (and
+    /// array), so that the join keeps those facts with these values
+    /// ([`Self::store_fact_vals`]'s order). The helper (`set_index_field`,
+    /// the `SetField` handler) returns only after a `try_borrow_mut` of
+    /// the array, an in-bounds index into `Values` storage holding a
+    /// struct with the field, and `StructValue::make_mut` (strong count 1,
+    /// no weak references): these guards cannot fail after it; if one
+    /// did, machine code is left after `pc` ([`Fail::After`]).
+    #[allow(clippy::too_many_arguments)]
+    fn reprove_store(
+        &mut self,
+        l: &Layout,
+        pc: usize,
+        asrc: Option<ArrSrc>,
+        iv: Option<ir::Value>,
+        reg: usize,
+        proven: usize,
+    ) -> Option<Vec<ir::Value>> {
+        let on = Fail::After(pc);
+        let (p, off, arr) = match (asrc, iv) {
+            (Some(src), Some(iv)) => {
+                let (p, off) = self.arr_slot(src)?;
+                let (data, len) = self.load_array(l, p, off, KIND_VALUES, true, on);
+                let slot = self.elem_addr(data, len, iv, i64::from(SLOT), on);
+                (slot, 0, Some((data, len)))
+            }
+            _ => (self.basev, Self::slot_off(reg), None),
+        };
+        let tag = self.load_tag(p, off);
+        let bad = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, tag, i64::from(TAG_STRUCT));
+        self.check(bad, on);
+        let addr = self.b.ins().load(types::I64, flags(), p, off + l.fat_addr);
+        let nfields = self.b.ins().load(types::I64, flags(), p, off + l.fat_len);
+        let short = self.b.ins().icmp_imm_s(
+            IntCC::UnsignedLessThan,
+            nfields,
+            i64::try_from(proven).unwrap_or(i64::MAX),
+        );
+        let s = self.b.ins().load(types::I64, flags(), addr, l.st_strong);
+        let w = self.b.ins().load(types::I64, flags(), addr, l.st_weak);
+        let bs = self.b.ins().icmp_imm_s(IntCC::NotEqual, s, l.unique_strong);
+        let bw = self.b.ins().icmp_imm_s(IntCC::NotEqual, w, l.unique_weak);
+        let shared = self.b.ins().bor(bs, bw);
+        let bad = self.b.ins().bor(short, shared);
+        self.check(bad, on);
+        let items = self.b.ins().iadd_imm_s(addr, i64::from(l.st_fields));
+        // The slot of an element; a register's slot is `basev + off`.
+        let slotp = if arr.is_some() { p } else { self.basev };
+        let mut v = vec![items, nfields, addr, slotp];
+        if let Some((data, len)) = arr {
+            v.extend([data, len]);
+        }
+        Some(v)
+    }
+
+    /// At a field store's join: the facts after its helper
+    /// ([`Self::facts_after_store_helper`]) plus the facts about the
+    /// stored-to struct `key` (and array `arr`) that both paths proved,
+    /// with the join's parameters as values. `fast` are the facts at the
+    /// end of the fast path; `proven` the fields it proved.
+    #[allow(clippy::too_many_arguments)]
+    fn facts_at_store_join(
+        &mut self,
+        before: Facts,
+        fast: &Facts,
+        key: ElemKey,
+        arr: Option<ArrKey>,
+        reg: Option<usize>,
+        params: &[ir::Value],
+        proven: usize,
+        off: i32,
+    ) {
+        let mut f = Self::facts_after_store_helper(before, true, reg);
+        f.elems.retain(|e| e.key != key);
+        f.fields.retain(|x| x.key != key);
+        f.elems.push(ElemFact {
+            key,
+            items: params[0],
+            nfields: params[1],
+            addr: params[2],
+            proven,
+            unique: true,
+            enums: false,
+            slot: (params[3], off),
+        });
+        // The helper wrote the same field with the same class, and a copy
+        // on write copies the other fields: what the fast path knows about
+        // the struct's fields holds on both paths.
+        // A register the helper redefined (its slot now holds the copy)
+        // has a new generation: the facts move to it.
+        let now = match key {
+            ElemKey::Reg(r, _) => ElemKey::Reg(r, self.gen_of(r)),
+            k @ ElemKey::Index(..) => k,
+        };
+        f.fields.extend(
+            fast.fields
+                .iter()
+                .filter(|x| x.key == key)
+                .map(|x| FieldFact { key: now, ..*x }),
+        );
+        if let Some(e) = f.elems.last_mut() {
+            e.key = now;
+        }
+        if let Some(a) = arr {
+            f.arrs.retain(|x| x.key != a);
+            f.arrs.push(ArrFact {
+                key: a,
+                kind: KIND_VALUES,
+                write: true,
+                data: params[4],
+                len: params[5],
+            });
+        }
+        self.facts = f;
     }
 
     /// The base pointer and offset of an array operand's slot; `None` for a
@@ -2875,18 +3507,17 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
     /// After a store that ends a write-back sequence (`end_critical!` in
     /// the interpreter): if one is open, closes it, raising its deferred
     /// fault past the instruction at `pc`.
+    /// The guard facts survive: `jit_end_critical` touches no container
+    /// (it clears the flag, and a deferred fault leaves machine code).
     fn end_critical_check(&mut self, pc: usize) {
+        let keep = self.facts.clone();
         let crit = self
             .b
             .ins()
             .load(types::I8, flags(), self.ctxv, OFF_CRITICAL);
-        let cb = self.b.create_block();
-        self.b.set_cold_block(cb);
-        let cont = self.b.create_block();
-        self.b.ins().brif(crit, cb, NOARGS, cont, NOARGS);
-        self.switch_to(cb);
+        let (_, cont, anchored) = self.brif_cold(crit, &[], &[]);
         let rest = i64::from(self.an.charged_after[pc]) - 1;
-        let f = self.b.use_var(self.fuel);
+        let f = self.fuel_val();
         let f = self.b.ins().iadd_imm_s(f, rest);
         let fi = self.i64c(self.fidx as i64);
         let pcv = self.i64c(pc as i64);
@@ -2896,7 +3527,9 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r, 0);
         let fl = self.fail_blk;
         self.b.ins().brif(neg, fl, NOARGS, cont, NOARGS);
-        self.switch_to(cont);
+        self.b.seal_block(cont);
+        self.continue_in(cont, keep);
+        self.anchored = anchored;
     }
 
     /// A [`Plan::Inline`] instruction.
@@ -2947,7 +3580,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 let k = Self::def_class(e, dst)?;
                 let r = usize::from(src);
                 let key = ElemKey::Reg(r, self.gen_of(r));
-                if self.elem_fact(key).is_none() {
+                if !self.have_elem(key) {
                     let base = self.basev;
                     self.struct_fact(&l, key, base, Self::slot_off(r), true, exit);
                 }
@@ -3046,13 +3679,12 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                     return Ok(());
                 };
                 let before = self.facts.clone();
-                let slow = self.b.create_block();
-                self.b.set_cold_block(slow);
+                let slow = self.slow_block(pc, e);
                 let join = self.b.create_block();
                 let on = Fail::Slow(slow);
                 let r = usize::from(dst);
                 let key = ElemKey::Reg(r, self.gen_of(r));
-                if self.elem_fact(key).is_none() {
+                if !self.have_elem(key) {
                     let base = self.basev;
                     self.struct_fact(&l, key, base, Self::slot_off(r), false, on);
                 }
@@ -3061,17 +3693,31 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                     .fact_field_addr(key, fi, true, on)
                     .ok_or("struct fact")?;
                 self.fact_store_field(key, a, fi, k, &vals, on);
-                self.b.ins().jump(join, NOARGS);
+                let fast = self.facts.clone();
+                let proven = self.elem_fact(key).ok_or("struct fact")?.proven;
+                let fast_vals = self.store_fact_vals(key, None).ok_or("struct fact")?;
+                let args: Vec<BlockArg> = fast_vals.iter().map(|v| BlockArg::from(*v)).collect();
+                for _ in &args {
+                    self.b.append_block_param(join, types::I64);
+                }
+                self.b.ins().jump(join, &args);
                 // Slow path: the interpreter's handler (copy on write,
-                // dropping the old field value, faults).
-                self.switch_to(slow);
+                // dropping the old field value, faults), then the struct's
+                // facts proven again (`reprove_store`).
+                self.enter_slow(slow);
                 let saved = self.st.clone();
                 self.flush(usize::from(src));
                 self.step(pc, e)?;
-                self.b.ins().jump(join, NOARGS);
+                let vals = self
+                    .reprove_store(&l, pc, None, None, r, proven)
+                    .ok_or("struct slot")?;
+                let args: Vec<BlockArg> = vals.iter().map(|v| BlockArg::from(*v)).collect();
+                self.b.ins().jump(join, &args);
                 self.st = saved;
                 self.switch_to(join);
-                self.facts = Self::facts_after_store_helper(before, true, Some(r));
+                let params = self.b.block_params(join).to_vec();
+                let off = Self::slot_off(r);
+                self.facts_at_store_join(before, &fast, key, None, Some(r), &params, proven, off);
             }
             other => return Err(format!("no inline translation for {other:?}")),
         }
@@ -3107,7 +3753,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             }
             Some(fi) => {
                 let key = self.elem_key(src, idx);
-                if self.elem_fact(key).is_none() {
+                if !self.have_elem(key) {
                     let Some((data, len)) = self.fact_array(l, src, KIND_VALUES, false, exit)
                     else {
                         self.force_deopt(pc);
@@ -3153,8 +3799,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             return Ok(());
         }
         let before = self.facts.clone();
-        let slow = self.b.create_block();
-        self.b.set_cold_block(slow);
+        let slow = self.slow_block(pc, e);
         let join = self.b.create_block();
         let on = Fail::Slow(slow);
         match field {
@@ -3170,7 +3815,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 let (data, len) = self
                     .fact_array(l, asrc, KIND_VALUES, true, on)
                     .ok_or("array slot")?;
-                if self.elem_fact(key).is_none() {
+                if !self.have_elem(key) {
                     let slot = self.elem_addr(data, len, iv, i64::from(SLOT), on);
                     self.struct_fact(l, key, slot, 0, false, on);
                 }
@@ -3180,18 +3825,51 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 self.fact_store_field(key, a, fi, k, &vals, on);
             }
         }
-        self.b.ins().jump(join, NOARGS);
+        // A field store keeps its struct's and array's facts across the
+        // slow path (`reprove_store`); the join receives their values.
+        let keep = field.and_then(|_| {
+            let key = self.elem_key(asrc, idx);
+            let arr = self.arr_key(asrc);
+            let fast = self.facts.clone();
+            let proven = self.elem_fact(key)?.proven;
+            let vals = self.store_fact_vals(key, Some(arr))?;
+            Some((key, arr, fast, proven, vals))
+        });
+        let fast_args: Vec<BlockArg> = keep
+            .as_ref()
+            .map(|k| k.4.iter().map(|v| BlockArg::from(*v)).collect())
+            .unwrap_or_default();
+        for _ in &fast_args {
+            self.b.append_block_param(join, types::I64);
+        }
+        self.b.ins().jump(join, &fast_args);
         // Slow path: the instruction's helper, with the source in memory.
-        self.switch_to(slow);
+        self.enter_slow(slow);
         let saved = self.st.clone();
         self.flush(usize::from(src));
         if !self.lean(pc, e)? {
             return Err("no helper for an inline store".to_string());
         }
-        self.b.ins().jump(join, NOARGS);
+        if let Some((_, _, _, proven, _)) = &keep {
+            let vals = self
+                .reprove_store(l, pc, Some(asrc), Some(iv), 0, *proven)
+                .ok_or("array slot")?;
+            let args: Vec<BlockArg> = vals.iter().map(|v| BlockArg::from(*v)).collect();
+            self.b.ins().jump(join, &args);
+        } else {
+            self.b.ins().jump(join, NOARGS);
+        }
         self.st = saved;
         self.switch_to(join);
-        self.facts = Self::facts_after_store_helper(before, field.is_some(), None);
+        match keep {
+            Some((key, arr, fast, proven, _)) => {
+                let params = self.b.block_params(join).to_vec();
+                self.facts_at_store_join(before, &fast, key, Some(arr), None, &params, proven, 0);
+            }
+            None => {
+                self.facts = Self::facts_after_store_helper(before, field.is_some(), None);
+            }
+        }
         // The helper closes a write-back sequence itself; the fast path
         // does it here (a no-op after the helper).
         self.end_critical_check(pc);
@@ -3255,7 +3933,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         let vo = Self::slot_off(var);
         let st = self.st[var];
         if st.k.is_none() && st.heap {
-            self.drop_check_at(b0, vo);
+            self.drop_check_at(b0, vo, false);
         }
         store_value(self.b, k, &vals, b0, vo);
         let n = self.b.ins().iadd_imm_s(iv, 1);
@@ -3289,15 +3967,13 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
 
     /// Leaves with the fault a lean helper recorded if `r < 0`. `fuel`:
     /// the remaining budget to report (`None`: the helper stored it).
-    fn check_fault(&mut self, r: ir::Value, pc: usize, fuel: Option<ir::Value>) {
+    fn check_fault(&mut self, r: ir::Value, pc: usize, fuel: Option<i64>) {
         let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r, 0);
-        let fb = self.b.create_block();
-        self.b.set_cold_block(fb);
-        let ok = self.b.create_block();
-        self.b.ins().brif(neg, fb, NOARGS, ok, NOARGS);
-        self.switch_to(fb);
+        let (_, ok, anchored) = self.brif_cold(neg, &[], &[]);
         let ctxv = self.ctxv;
-        if let Some(f) = fuel {
+        if let Some(rest) = fuel {
+            let f = self.fuel_val();
+            let f = self.b.ins().iadd_imm_s(f, rest);
             self.b.ins().store(flags(), f, ctxv, OFF_EXIT_FUEL);
         }
         let pc32 = self.b.ins().iconst(types::I32, pc as i64 + 1);
@@ -3310,7 +3986,11 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         self.b.ins().store(flags(), fi, ctxv, OFF_EXIT_FUNC);
         let fl = self.fail_blk;
         self.b.ins().jump(fl, NOARGS);
+        // A straight-line continuation: sealed (see `recompute_size`),
+        // with what the hot path computed before it.
+        self.b.seal_block(ok);
         self.switch_to(ok);
+        self.anchored = anchored;
     }
 
     /// The hottest heap instructions, through their lean helpers; `false`
@@ -3417,7 +4097,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 } else {
                     (i64::from(arr), -1)
                 };
-                let f = self.b.use_var(self.fuel);
+                let f = self.fuel_val();
                 let fin = self.b.ins().iadd_imm_s(f, rest);
                 let a = [
                     ctxv,
@@ -3453,11 +4133,9 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         if metered {
             self.check_fault(r, pc, None);
             let nf = self.b.ins().iadd_imm_s(r, -rest);
-            self.b.def_var(self.fuel, nf);
+            self.set_fuel(nf);
         } else {
-            let f = self.b.use_var(self.fuel);
-            let fx = self.b.ins().iadd_imm_s(f, rest);
-            self.check_fault(r, pc, Some(fx));
+            self.check_fault(r, pc, Some(rest));
         }
         for &(r, _) in &e.defs {
             self.def_mem(usize::from(r));
@@ -3718,7 +4396,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             .b
             .ins()
             .iadd_imm_s(self.basev, i64::from(dst) * i64::from(SLOT));
-        let fuel = self.b.use_var(self.fuel);
+        let fuel = self.fuel_val();
         let depth = self.b.ins().iadd_imm_s(self.depthv, -1);
         let zero = self.i64c(0);
         let mut cargs = vec![self.ctxv, cbase, fuel, depth, zero, retp];
@@ -3735,6 +4413,14 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         let after = self.b.create_block();
         let ret_k = Class::of(&callee.ret);
         let before = self.st.clone();
+        // What the unwind path writes back, passed to it as block
+        // arguments (see `Cold`).
+        let ustore: Vec<(usize, Class)> = (0..self.an.nregs)
+            .filter(|&r| r != usize::from(dst) && self.st[r].dirty && self.an.live(pc + 1, r))
+            .filter_map(|r| self.st[r].k.map(|k| (r, k)))
+            .collect();
+        let uregs = self.anchor_regs(&ustore);
+        let uargs = self.carry_params(unwind, &uregs);
         let res: Vec<ir::Value> = if usize::from(func) == self.fidx {
             kill_at_call(self);
             let inst = self.b.ins().call(self.self_ref, &cargs);
@@ -3766,7 +4452,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                     self.flush(usize::from(args) + i);
                 }
             }
-            let fuel = self.b.use_var(self.fuel);
+            let fuel = self.fuel_val();
             let (ctxv, base) = (self.ctxv, self.basev);
             let fi = self.i64c(i64::from(func));
             let av = self.i64c(i64::from(args));
@@ -3784,9 +4470,10 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             self.guard_soft(cannot, pc, ctx::SOFT_NO_CODE);
             let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r, 0);
             let ok = self.b.create_block();
-            self.b.ins().brif(neg, unwind, NOARGS, ok, NOARGS);
+            self.b.ins().brif(neg, unwind, &uargs, ok, NOARGS);
+            self.b.seal_block(ok);
             self.switch_to(ok);
-            self.b.def_var(self.fuel, r);
+            self.set_fuel(r);
             for x in usize::from(args)..self.an.nregs {
                 self.def_mem(x);
             }
@@ -3816,10 +4503,10 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         let r0 = res[0];
         let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r0, 0);
         let cont = self.b.create_block();
-        self.b.ins().brif(neg, unwind, NOARGS, cont, NOARGS);
-
+        self.b.ins().brif(neg, unwind, &uargs, cont, NOARGS);
+        self.b.seal_block(cont);
         self.switch_to(cont);
-        self.b.def_var(self.fuel, r0);
+        self.set_fuel(r0);
         for r in usize::from(args)..self.an.nregs {
             self.def_mem(r);
         }
@@ -3842,14 +4529,20 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         let after_st = self.st.clone();
         self.st = before;
         self.switch_to(unwind);
-        for r in 0..self.an.nregs {
-            if r != usize::from(dst)
-                && self.st[r].k.is_some()
-                && self.st[r].dirty
-                && self.an.live(pc + 1, r)
-            {
-                self.store_reg(r);
-            }
+        self.enter_cold(unwind, 0, &uregs);
+        // After a caught panic, leave at once: `jit::enter` resumes it,
+        // and no frame needs building.
+        let panicked = self
+            .b
+            .ins()
+            .load(types::I8, flags(), self.ctxv, OFF_PANICKED);
+        let go = self.b.create_block();
+        self.b.set_cold_block(go);
+        let fl = self.fail_blk;
+        self.b.ins().brif(panicked, fl, NOARGS, go, NOARGS);
+        self.switch_in_cold(go);
+        for &(r, _) in &ustore {
+            self.store_reg(r);
         }
         let (ctxv, base) = (self.ctxv, self.basev);
         let fi = self.i64c(self.fidx as i64);
@@ -3889,7 +4582,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 let Some(v) = self.op(s, k) else {
                     return Ok(());
                 };
-                let mut f = self.b.use_var(self.fuel);
+                let mut f = self.fuel_val();
                 if clear {
                     let sig = self.sig("release", &[i64t; 4], &[i64t]);
                     let (a, b) = (self.i64c(keep), self.i64c(nregs));
@@ -3916,7 +4609,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 };
                 let retp = self.retpv;
                 let r = self.call_helper(sig, self.h.ret_mem, &[ctxv, base, sv, retp, a, b])[0];
-                let f = self.b.use_var(self.fuel);
+                let f = self.fuel_val();
                 let f = self.unless_panicked(r, f);
                 self.b.ins().return_(&[f]);
             }
@@ -3929,13 +4622,14 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                     let c = self.b.create_block();
                     let fl = self.fail_blk;
                     self.b.ins().brif(neg, fl, NOARGS, c, NOARGS);
+                    self.b.seal_block(c);
                     self.switch_to(c);
                 }
                 let retp = self.retpv;
-                self.drop_check_at(retp, 0);
+                self.drop_check_at(retp, 0, false);
                 let t = self.b.ins().iconst(types::I8, i64::from(TAG_UNIT));
                 self.b.ins().store(flags(), t, retp, 0);
-                let f = self.b.use_var(self.fuel);
+                let f = self.fuel_val();
                 self.b.ins().return_(&[f]);
             }
         }

@@ -72,24 +72,40 @@ enum Bounds {
     Unknown,
     /// Usable addresses `low..high`.
     Known { low: usize, high: usize },
+    /// The platform answered, but the stack pointer was not on the stack
+    /// it described (a fiber, a coroutine or a signal stack): never
+    /// cached, so a later lookup from the thread's own stack succeeds.
+    Foreign,
 }
 
 thread_local! {
-    /// This thread's stack bounds (`None`: not looked up yet).
+    /// This thread's stack bounds (`None`: not looked up yet, or looked
+    /// up from a foreign stack).
     static BOUNDS: Cell<Option<Bounds>> = const { Cell::new(None) };
 }
 
 /// The current thread's stack bounds, looked up once.
 fn bounds() -> Bounds {
-    BOUNDS.with(|c| match c.get() {
-        Some(b) => b,
-        None => {
-            let b = query()
-                .and_then(|(low, high)| plausible(low, high, here()))
-                .map_or(Bounds::Unknown, |(low, high)| Bounds::Known { low, high });
-            c.set(Some(b));
-            b
+    bounds_from(here())
+}
+
+/// [`bounds`] looked up (if not cached yet) with the stack pointer at
+/// `sp`. Only answers that hold for the whole thread are cached: known
+/// bounds, and "the platform cannot tell".
+fn bounds_from(sp: usize) -> Bounds {
+    BOUNDS.with(|c| {
+        if let Some(b) = c.get() {
+            return b;
         }
+        let b = match query() {
+            None => Bounds::Unknown,
+            Some((low, high)) => match plausible(low, high, sp) {
+                Some((low, high)) => Bounds::Known { low, high },
+                None => return Bounds::Foreign,
+            },
+        };
+        c.set(Some(b));
+        b
     })
 }
 
@@ -110,7 +126,7 @@ fn room(sp: usize) -> Room {
             low,
             left: sp - low,
         },
-        Bounds::Known { .. } => Room::Foreign,
+        Bounds::Known { .. } | Bounds::Foreign => Room::Foreign,
     }
 }
 
@@ -119,7 +135,7 @@ fn room(sp: usize) -> Room {
 fn stack_low() -> Option<usize> {
     match bounds() {
         Bounds::Known { low, .. } => Some(low),
-        Bounds::Unknown => None,
+        Bounds::Unknown | Bounds::Foreign => None,
     }
 }
 
@@ -288,6 +304,28 @@ mod tests {
             assert!(!may_compile(sp, true), "{sp:#x}");
         }
         assert!(floor(here()).is_some());
+    }
+
+    /// A first lookup from a foreign stack (a fiber, a signal stack) is
+    /// not cached: the thread's own stack is still recognized afterwards.
+    #[test]
+    fn a_first_lookup_from_a_foreign_stack_is_not_cached() {
+        std::thread::spawn(|| {
+            let Some((low, _)) = query() else {
+                return;
+            };
+            // A fresh thread: nothing cached yet.
+            assert_eq!(bounds_from(low / 2), Bounds::Foreign);
+            assert_eq!(BOUNDS.with(Cell::get), None);
+            // Looked up again from the thread's own stack: known, cached.
+            assert!(matches!(bounds(), Bounds::Known { .. }));
+            assert!(floor(here()).is_some());
+            assert!(matches!(bounds_from(low / 2), Bounds::Known { .. }));
+            // A foreign stack pointer is still refused.
+            assert!(floor(low / 2).is_none());
+        })
+        .join()
+        .unwrap();
     }
 
     /// The main thread's usable low end keeps the kernel's guard gap

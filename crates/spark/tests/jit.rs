@@ -1040,6 +1040,73 @@ fn random_programs_agree_in_every_mode() {
     );
 }
 
+/// Facts survive inline field stores, including their slow paths: after
+/// `ps[i].x = ..` the next accesses to `ps[i]` reuse the array and
+/// element guards, whether the store ran in place or through its helper
+/// (copy on write of a shared element or register struct, then the facts
+/// proven again in the slow path), and results match the interpreter.
+#[test]
+fn facts_survive_field_stores_and_their_slow_paths() {
+    if !JitMode::available() {
+        return;
+    }
+    let src = "struct P {
+    x: float
+    y: float
+    z: float
+}
+fn g(ps: [P], i: int) -> float {
+    ps[i].x = 1.0 + float(i)
+    ps[i].y = ps[i].x + 2.0
+    ps[i].z = ps[i].y * 3.0
+    return ps[i].x + ps[i].y + ps[i].z
+}
+fn r(p: P, d: float) -> P {
+    var q = p
+    q.x = q.x + d
+    q.y = q.x + 1.0
+    q.z = q.y + q.x
+    return q
+}
+fn main(shared: bool) -> float {
+    var ps: [P] = [P { x: 0.0, y: 0.0, z: 0.0 }, P { x: 0.5, y: 0.0, z: 0.0 }]
+    var keep = ps[1]
+    var s = 0.0
+    for k in 0..60 {
+        s += g(ps, k % 2)
+        if shared { keep = ps[1] }
+        let q = r(ps[0], float(k))
+        s += q.x + q.y + q.z + ps[0].x + keep.y
+    }
+    return s + keep.x
+}";
+    for shared in [false, true] {
+        same(src, "main", &[Value::Bool(shared)], 2, &unlimited);
+        let module = compile_ok(src);
+        let out = run(
+            &module,
+            "main",
+            &[Value::Bool(shared)],
+            JitMode::Eager,
+            2,
+            &unlimited,
+        );
+        assert!(out[0].result.starts_with("ok: "), "{}", out[0].result);
+        let st = module.jit_stats();
+        for f in ["g", "r", "main"] {
+            assert!(module.jit_is_compiled(f), "{f}: {st:?}");
+        }
+        if JitMode::inline_containers() {
+            // `g`: the array and element guards of the second and third
+            // store and of the reads after them; `r`: the struct guards
+            // after the first store (a copy on write every call). Without
+            // the element facts proven again after a slow path: 17.
+            assert!(st.fact_hits >= 20, "{st:?}");
+            assert_eq!(st.side_exits, 0, "{st:?}");
+        }
+    }
+}
+
 // ---- Compile budgets and tiering robustness ----
 
 /// `n` int locals updated by `m` lines that each divide (a guard) while
@@ -1086,15 +1153,21 @@ fn code_size_stays_linear_and_bounded() {
     };
     for containers in [false, true] {
         // Code per guarded line does not depend on how many registers are
-        // live: 10x the locals cost well under 2x the code.
-        // (Three functions: `big`, `main` and the globals' initializer.)
-        let m = if containers { 20 } else { 40 };
-        let (n_small, (b_small, ir_small)) = size(&guard_heavy(12, m, containers));
-        let (n_big, (b_big, ir_big)) = size(&guard_heavy(120, m, containers));
-        assert_eq!((n_small, n_big), (3, 3), "containers: {containers}");
+        // live: with 10x the locals, `m` more lines cost well under 2x the
+        // code. (Three functions: `big`, `main` and the globals'
+        // initializer.)
+        let m = if containers { 10 } else { 40 };
+        let slope = |n: usize| {
+            let (n1, (b1, ir1)) = size(&guard_heavy(n, m, containers));
+            let (n2, (b2, ir2)) = size(&guard_heavy(n, 2 * m, containers));
+            assert_eq!((n1, n2), (3, 3), "containers: {containers}");
+            (b2 - b1, ir2 - ir1)
+        };
+        let (b_small, ir_small) = slope(12);
+        let (b_big, ir_big) = slope(120);
         assert!(
             b_big < 2 * b_small && ir_big < 2 * ir_small,
-            "containers: {containers}: {b_small} -> {b_big} bytes, {ir_small} -> {ir_big} IR"
+            "containers: {containers}: per {m} lines: {b_small} -> {b_big} bytes, {ir_small} -> {ir_big} IR"
         );
         // Past the per-function budget, the function stays interpreted
         // and costs (almost) nothing.
@@ -1102,6 +1175,94 @@ fn code_size_stays_linear_and_bounded() {
         assert_eq!(n, 2, "containers: {containers}");
         assert!(bytes < 20_000 && ir < 2_000, "{bytes} bytes, {ir} IR");
         same(&guard_heavy(30, 60, containers), "main", &[], 1, &unlimited);
+    }
+}
+
+/// A function of `n` straight-line lines of one `shape`, each with a
+/// guard (or a helper call, or a fuel check point) while long dependence
+/// chains stay live and dirty: the shapes whose code (and compile time)
+/// used to grow quadratically, each side exit recomputing the chains.
+fn guard_lines(shape: &str, n: usize) -> String {
+    let mut out = vec![
+        "struct P {\n    x: float\n    y: float\n}".to_string(),
+        "fn f(k: int, d: int) -> int {".to_string(),
+        "    var acc = 0\n    var acc2 = 1\n    var fa = 0.5\n    var w = 0".to_string(),
+        "    var xs: [int] = [3, 1, 4, 1]\n    var p = P { x: 1.5, y: 2.5 }".to_string(),
+        "    var t = 0\n    while t < k {".to_string(),
+    ];
+    for i in 0..n {
+        let line = match shape {
+            // A shift guard per line; `acc2` and `fa` are chains with no
+            // guard of their own.
+            "arith" => format!(
+                "        acc += {i} << d\n        acc2 = acc2 * 3 + d\n        fa = fa * 0.5 + 1.0"
+            ),
+            "field" => format!("        fa += p.x * {i}.0 + p.y\n        acc2 = acc2 * 3 + d"),
+            "element" => format!("        acc += xs[(d + {i}) & 3]\n        acc2 = acc2 * 3 + d"),
+            "helper" => format!("        acc2 = acc2 * 3 + d\n        w += str({i} + d).len()"),
+            // A loop (fuel check point at its header) per line.
+            "fuel" => {
+                format!("        acc2 = acc2 * 3 + d\n        for q in 0..2 {{ acc += q + {i} }}")
+            }
+            _ => unreachable!("{shape}"),
+        };
+        out.push(line);
+    }
+    out.push("        t += 1\n    }".to_string());
+    out.push("    return acc + acc2 + w + int(fa)\n}".to_string());
+    out.push(
+        "fn main() -> int {\n    var s = 0\n    for q in 0..3 { s += f(2, 3) }\n    return s\n}"
+            .to_string(),
+    );
+    out.join("\n")
+}
+
+#[test]
+fn guarded_lines_cost_linear_code() {
+    if !JitMode::available() {
+        return;
+    }
+    let size = |shape: &str, n: usize| {
+        let module = compile_ok(&guard_lines(shape, n));
+        let out = run(&module, "main", &[], JitMode::Eager, 1, &unlimited);
+        assert!(out[0].result.starts_with("ok: "), "{}", out[0].result);
+        assert!(
+            module.jit_is_compiled("f"),
+            "{shape} {n}: {:?}",
+            module.jit_stats()
+        );
+        module.jit_code_size()
+    };
+    for shape in ["arith", "field", "element", "helper", "fuel"] {
+        // (Lines with a helper call or a loop take more IR: fewer, to stay
+        // within the per-function limit; so do container accesses without
+        // inline container code.)
+        let inline = JitMode::inline_containers();
+        let n = match shape {
+            "helper" => 20,
+            "fuel" => 15,
+            "field" | "element" if !inline => 10,
+            _ => 40,
+        };
+        let (b1, ir1) = size(shape, n);
+        let (b2, ir2) = size(shape, 2 * n);
+        let (b4, ir4) = size(shape, 4 * n);
+        // Machine code per IR instruction stays in the optimized range.
+        for (b, ir) in [(b1, ir1), (b2, ir2), (b4, ir4)] {
+            assert!(
+                b <= 24 * ir,
+                "{shape}: {b} bytes for {ir} IR instructions ({b1} -> {b2} -> {b4} bytes, {ir1} -> {ir2} -> {ir4} IR)"
+            );
+        }
+        // Code per added line does not grow with the lines before it:
+        // `2n` more lines cost about twice what `n` more did (quadratic
+        // growth would make it four times).
+        let (d1, d2) = (b2 - b1, b4 - b2);
+        assert!(
+            d2 <= d1 * 5 / 2 + 2048,
+            "{shape}: {b1} -> {b2} -> {b4} bytes ({ir1} -> {ir2} -> {ir4} IR)"
+        );
+        same(&guard_lines(shape, 20), "main", &[], 1, &unlimited);
     }
 }
 

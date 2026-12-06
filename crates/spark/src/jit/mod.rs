@@ -648,6 +648,8 @@ pub(crate) fn enter<C>(
         exit_func: 0,
         critical: u8::from(*e.critical),
         exit_soft: 0,
+        zero: 0,
+        panicked: 0,
         stack_floor,
         scratch: [0; 4],
         ret: Value::Unit,
@@ -722,6 +724,10 @@ pub(crate) fn enter<C>(
             fuel: (r as u64).saturating_add(excess),
         };
     }
+    if let Some(payload) = jctx.panic.take() {
+        // Not a side exit: the panic continues as in the interpreter.
+        std::panic::resume_unwind(payload);
+    }
     st.exits.set(st.exits.get() + 1);
     // A side exit: rebuild the interpreter's frames for the native callers
     // (each pushed its frame while unwinding, innermost first).
@@ -732,9 +738,6 @@ pub(crate) fn enter<C>(
         .saturating_add(excess);
     let exit_base = (jctx.exit_base as usize).wrapping_sub(regs_ptr as usize) / size_of::<Value>();
     let fault = jctx.fault.take();
-    if let Some(payload) = jctx.panic.take() {
-        std::panic::resume_unwind(payload);
-    }
     let counts = match jctx.exit_soft {
         0 => true,
         // A native call to a function that is not compiled (yet): only
@@ -800,6 +803,10 @@ pub(crate) fn stats<C>(module: &Module<C>) -> crate::bytecode::JitStats {
         side_exits: st.exits.get(),
         interpreted_calls: st.nested_calls.get(),
         call_exits: st.call_exits.get(),
+        fact_hits: match module.jit.backend.try_borrow() {
+            Ok(b) => b.as_ref().map_or(0, |be| be.fact_hits),
+            Err(_) => 0,
+        },
     }
 }
 
@@ -865,6 +872,76 @@ fn b(n: int) -> int {
         call("a", JitMode::Eager);
     }
 
+    /// Code over the per-function size budget is generated again without
+    /// optimizations, and refused if still over: the function stays
+    /// interpreted, with the same results. Unoptimized code generation
+    /// (what a module switches to after a slow compile) computes the
+    /// same as optimized code.
+    #[test]
+    fn code_budgets_replan_or_refuse_and_plain_code_agrees() {
+        let src = "fn a(n: int) -> int {
+    var s = 0
+    for i in 0..n { s = (s + i * 7) % 1009 }
+    return s
+}
+fn b(n: int) -> int {
+    var s = 1.5
+    var t = 0
+    for i in 0..n {
+        s = s * 0.75 + float(i % 7)
+        if s > 3.0 { t += i } else { t -= 1 }
+    }
+    return t + int(s)
+}
+fn c(n: int) -> int {
+    var s = 1
+    for i in 0..n { s = (s * 3 + i) % 1013 }
+    return s
+}";
+        let reg: HostRegistry<()> = HostRegistry::new();
+        let module = Rc::new(crate::compile(src, "t.spark", &reg).unwrap());
+        let call = |f: &str, mode: JitMode| {
+            let mut vm = Vm::new();
+            vm.config_mut().jit = mode;
+            let mut inst = Instance::new(Rc::clone(&module), 1);
+            inst.init_globals(&mut vm, &mut ()).unwrap();
+            inst.call(&mut vm, f, &[Value::Int(500)], &mut ()).unwrap()
+        };
+        let want: Vec<Value> = ["a", "b", "c"]
+            .iter()
+            .map(|f| call(f, JitMode::Off))
+            .collect();
+        assert_eq!(call("a", JitMode::Eager), want[0]);
+        if module.jit_compiled_functions() == 0 {
+            return; // no JIT on this machine
+        }
+        let set = |cap: (usize, usize), plain: bool| {
+            if let Some(be) = module.jit.backend.borrow_mut().as_mut() {
+                be.code_cap = cap;
+                be.plain = plain;
+            }
+        };
+        let replans = || {
+            module
+                .jit
+                .backend
+                .borrow()
+                .as_ref()
+                .map_or(0, |be| be.replans)
+        };
+        // No room at all: replanned, then refused.
+        set((0, 0), false);
+        assert_eq!(call("b", JitMode::Eager), want[1]);
+        assert!(!module.jit_is_compiled("b"));
+        assert_eq!(replans(), 1);
+        // Unoptimized from the start (no replanning): compiled, the same.
+        set((super::translate::CODE_PER_IR, 1 << 20), true);
+        assert_eq!(call("c", JitMode::Eager), want[2]);
+        assert!(module.jit_is_compiled("c"));
+        assert_eq!(replans(), 1);
+        assert_eq!(call("c", JitMode::Eager), want[2]);
+    }
+
     /// A panic caught in a helper without a result of its own ends the
     /// native run at once (the panic is resumed by `enter`): machine code
     /// does not keep running after it.
@@ -897,6 +974,7 @@ fn outer(n: int) -> int {
             return; // no JIT on this machine
         }
         inst.set_global("g", Value::Int(0)).unwrap();
+        let exits = module.jit_stats().side_exits;
         super::helpers::tests::PANIC_IN.with(|c| c.set(3));
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             inst.call(&mut vm, "outer", &[Value::Int(100)], &mut ())
@@ -906,6 +984,9 @@ fn outer(n: int) -> int {
         // Two iterations completed; the third panicked inside `inner`'s
         // return, before `g += 1`.
         assert_eq!(inst.get_global("g"), Some(&Value::Int(2)));
+        // `outer` left at once, without becoming an interpreter frame: no
+        // side exit was taken.
+        assert_eq!(module.jit_stats().side_exits, exits);
     }
 
     fn call_a_off(module: &Rc<crate::Module<()>>) -> i64 {
