@@ -1031,10 +1031,12 @@ struct FieldFact {
 }
 
 /// What the guards already passed on every path to the current point
-/// prove (see "Guard facts" in `docs/spark/jit.md`). Facts only live
-/// along a straight line of guard continuations: every other block
-/// switch, every helper or call, and every definition of a register they
-/// are keyed on ends them.
+/// prove (see "Guard facts" and "Facts across blocks" in
+/// `docs/spark/jit.md`). They flow forward across block edges and meet
+/// (intersect) at joins; what each instruction ends is
+/// `analysis::fact_kills`, plus every helper or call
+/// (`Tr::call_helper`) and every definition of a register they are keyed
+/// on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Facts {
     arrs: Vec<ArrFact>,
@@ -3499,17 +3501,19 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
 
     // ---- container accesses in machine code ----
     //
-    // Every pointer below is derived, inside the emission of one
-    // instruction, from a `Value` slot of the frame or of the globals that
-    // holds a strong reference for the whole instruction, and is checked
-    // before it is followed: the slot's tag before its payload is used as
-    // an address, the array's borrow flag and storage kind before its
-    // buffer, the index against the length read in the same straight line,
-    // the element's (or field's) tag before its payload. No helper or call
-    // runs between those checks and the access (slow paths branch away
-    // and never come back to use them), so nothing can reallocate, free or
-    // retype the container in between: no pointer outlives the
-    // instruction that loaded it. See `docs/spark/jit.md`, invariants 9-12.
+    // Every pointer below is derived from a `Value` slot of the frame or
+    // of the globals that holds a strong reference, and is checked before
+    // it is followed: the slot's tag before its payload is used as an
+    // address, the array's borrow flag and storage kind before its buffer,
+    // the index against a length loaded with the array, the element's (or
+    // field's) tag before its payload. A pointer is used either in the
+    // instruction that loaded it or, through a guard fact (`Facts`), at a
+    // later point that every path reaches from those checks without
+    // anything that could reallocate, free, re-kind, borrow or share the
+    // container: no helper or call runs in between, except at the joins
+    // `fact_kills` and `Tr::facts_after_store_helper` name, whose helpers
+    // are shown not to (a slow path that does more ends the facts before
+    // it rejoins). See `docs/spark/jit.md`, invariants 9-13.
 
     /// The class a plan defines register `r` as.
     fn def_class(e: &analysis::Effect, r: Reg) -> R<Class> {

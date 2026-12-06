@@ -1097,8 +1097,8 @@ pub struct JitStats {
     /// Loops compiled with loop-invariant guards hoisted into a
     /// pre-header (compile time).
     pub hoisted_loops: usize,
-    /// Loops compiled in two copies (hoisted or drop-checked, and plain),
-    /// with or without hoisted guards (compile time).
+    /// Loops compiled in two copies behind a pre-header, the hoisted one
+    /// and the plain one (compile time).
     pub versioned_loops: usize,
     /// Guard facts that entered a block from its predecessors (the forward
     /// dataflow; compile time).
