@@ -1374,8 +1374,20 @@ pub(crate) fn array_push(a: Option<&Value>, item: Value, meter: &mut Meter) -> R
             "array too large (the limit is {MAX_ARRAY_LEN} elements)"
         ));
     }
-    meter.alloc_elems(1, items.kind_after_store(&item).elem_size())?;
-    items.push(item);
+    match items.push_fitting(item) {
+        // The common case: the element fits the storage. It is charged
+        // after the push, which is undone if the charge fails.
+        Ok(size) => {
+            if let Err(e) = meter.alloc_elems(1, size) {
+                items.pop();
+                return Err(e);
+            }
+        }
+        Err(item) => {
+            meter.alloc_elems(1, items.kind_after_store(&item).elem_size())?;
+            items.push(item);
+        }
+    }
     Ok(())
 }
 
@@ -1501,6 +1513,32 @@ mod tests {
         assert_eq!(
             run(Builtin::ArrayPop, &[a]).unwrap_err(),
             "pop from an empty array"
+        );
+    }
+
+    #[test]
+    fn pushes_over_the_allocation_budget_change_nothing() {
+        let config = crate::vm::VmConfig {
+            max_allocation_bytes: Some(20),
+            ..crate::vm::VmConfig::default()
+        };
+        let mut meter = Meter::new(&config, 0);
+        let a = Value::array(vec![]);
+        for i in 0..2 {
+            array_push(Some(&a), Value::Int(i), &mut meter).unwrap();
+        }
+        // 16 of 20 bytes used: a third int (8 bytes) does not fit.
+        let e = array_push(Some(&a), Value::Int(2), &mut meter).unwrap_err();
+        assert!(e.contains("memory limit"), "{e}");
+        assert_eq!(a.to_string(), "[0, 1]");
+        // Neither does a value that changes the storage kind.
+        let mut meter = Meter::new(&config, 0);
+        let e = array_push(Some(&a), Value::str("x"), &mut meter).unwrap_err();
+        assert!(e.contains("memory limit"), "{e}");
+        assert_eq!(a.to_string(), "[0, 1]");
+        assert_eq!(
+            a.as_array().unwrap().borrow().kind(),
+            crate::array::ArrayKind::Int
         );
     }
 

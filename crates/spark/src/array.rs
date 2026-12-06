@@ -464,18 +464,38 @@ impl Array {
     /// Appends `value`.
     #[inline]
     pub fn push(&mut self, value: Value) {
-        self.prepare(&value);
+        if let Err(value) = self.push_fitting(value) {
+            self.prepare(&value);
+            if let Err(value) = self.push_fitting(value) {
+                // `prepare` made the storage fit; this is not reached.
+                self.values_mut().push(value);
+            }
+        }
+    }
+
+    /// Appends `value` if it fits the storage without a change of kind;
+    /// gives it back otherwise. Returns the bytes the element takes.
+    #[inline]
+    pub(crate) fn push_fitting(&mut self, value: Value) -> Result<usize, Value> {
+        macro_rules! typed {
+            ($v:expr, $x:expr) => {{
+                $v.push($x);
+                Ok(size_of_val(&$x))
+            }};
+        }
         match (self, value) {
-            (Array::Values(v), x) => v.push(x),
-            (Array::Bool(v), Value::Bool(x)) => v.push(x),
-            (Array::Int(v), Value::Int(x)) => v.push(x),
-            (Array::Float(v), Value::Float(x)) => v.push(x),
-            (Array::Vec2(v), Value::Vec2(x)) => v.push(x),
-            (Array::Vec3(v), Value::Vec3(x)) => v.push(x),
-            (Array::Quat(v), Value::Quat(x)) => v.push(x),
-            (Array::Entity(v), Value::Entity(x)) => v.push(x),
-            // `prepare` made the storage fit the value.
-            _ => {}
+            (Array::Values(v), x) if !v.is_empty() || ArrayKind::of(&x) == ArrayKind::Values => {
+                v.push(x);
+                Ok(size_of::<Value>())
+            }
+            (Array::Bool(v), Value::Bool(x)) => typed!(v, x),
+            (Array::Int(v), Value::Int(x)) => typed!(v, x),
+            (Array::Float(v), Value::Float(x)) => typed!(v, x),
+            (Array::Vec2(v), Value::Vec2(x)) => typed!(v, x),
+            (Array::Vec3(v), Value::Vec3(x)) => typed!(v, x),
+            (Array::Quat(v), Value::Quat(x)) => typed!(v, x),
+            (Array::Entity(v), Value::Entity(x)) => typed!(v, x),
+            (_, x) => Err(x),
         }
     }
 
