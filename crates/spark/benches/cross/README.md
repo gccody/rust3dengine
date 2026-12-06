@@ -80,51 +80,50 @@ Spark before and after the interpreter work, from commit `7c70b69` to
 
 ### With the JIT
 
-Spark on 2026-12-06, same machine, after the guard-fact work
-(`docs/spark/jit.md`, "Guard facts"). The three columns are the default
-(`Auto`: only functions the cost model expects to win are compiled), the
-interpreter alone (`SPARK_JIT=0`) and every function compiled at its first
-call (`SPARK_JIT=force`). CPU seconds and peak RSS; LuaJIT with its JIT on
-for comparison.
+Spark on 2026-12-06 (later the same day), same machine, after facts
+survive field stores and cold paths stopped recomputing the hot path
+(`docs/spark/jit.md`, "Guard facts" and "Compile budgets"). The three
+columns are the default (`Auto`: only functions the cost model expects
+to win are compiled), the interpreter alone (`SPARK_JIT=0`) and every
+function compiled at its first call (`SPARK_JIT=force`). CPU seconds and
+peak RSS; LuaJIT with its JIT on for comparison. Other jobs were running
+on the machine (LuaJIT's own `alloc` took 0.50 s against 0.41 s in the
+previous table), so compare within a row.
 
 | Program | Default | `SPARK_JIT=0` | `SPARK_JIT=force` | LuaJIT |
 |---|---|---|---|---|
-| fib | 0.027 s / 10.0 MB | 0.136 s / 6.1 MB | 0.027 s / 10.1 MB | 0.015 s / 2.9 MB |
-| mandel | 0.062 s / 10.4 MB | 0.464 s / 6.2 MB | 0.062 s / 10.4 MB | 0.063 s / 2.8 MB |
-| nbody | 0.195 s / 12.0 MB | 0.903 s / 6.4 MB | 0.198 s / 12.2 MB | 0.076 s / 2.9 MB |
-| sieve | 0.130 s / 15.5 MB | 0.191 s / 11.0 MB | 0.131 s / 15.7 MB | 0.066 s / 66.8 MB |
-| particles | 0.066 s / 11.8 MB | 0.224 s / 7.2 MB | 0.065 s / 12.2 MB | 0.033 s / 5.4 MB |
-| alloc | 0.480 s / 32.2 MB | 0.472 s / 32.4 MB | 0.482 s / 36.3 MB | 0.411 s / 118.8 MB |
-| map | 0.101 s / 28.6 MB | 0.100 s / 28.5 MB | 0.123 s / 32.7 MB | 0.056 s / 23.8 MB |
-| strings | 0.070 s / 39.1 MB | 0.071 s / 38.8 MB | 0.103 s / 43.1 MB | 0.102 s / 38.2 MB |
-| hostcall | 0.131 s / 10.0 MB | 0.143 s / 6.3 MB | 0.132 s / 10.0 MB | 0.123 s / 2.9 MB |
+| fib | 0.028 s / 10.0 MB | 0.142 s / 6.3 MB | 0.028 s / 10.1 MB | 0.015 s / 2.9 MB |
+| mandel | 0.063 s / 10.3 MB | 0.475 s / 6.2 MB | 0.063 s / 10.4 MB | 0.064 s / 2.9 MB |
+| nbody | 0.160 s / 12.1 MB | 0.938 s / 6.5 MB | 0.164 s / 12.5 MB | 0.078 s / 2.9 MB |
+| sieve | 0.132 s / 15.4 MB | 0.196 s / 11.1 MB | 0.133 s / 15.4 MB | 0.084 s / 66.9 MB |
+| particles | 0.052 s / 11.8 MB | 0.232 s / 7.2 MB | 0.051 s / 11.7 MB | 0.035 s / 5.4 MB |
+| alloc | 0.532 s / 32.3 MB | 0.526 s / 32.4 MB | 0.517 s / 36.2 MB | 0.502 s / 118.7 MB |
+| map | 0.129 s / 28.8 MB | 0.129 s / 28.6 MB | 0.132 s / 32.7 MB | 0.075 s / 23.9 MB |
+| strings | 0.074 s / 39.2 MB | 0.074 s / 39.0 MB | 0.104 s / 43.3 MB | 0.155 s / 38.3 MB |
+| hostcall | 0.137 s / 10.1 MB | 0.145 s / 6.5 MB | 0.137 s / 10.0 MB | 0.128 s / 2.8 MB |
 
-Since the previous table, three changes took `nbody` from 0.335 s to
-0.195 s and `particles` from 0.102 s to 0.066 s: one fuel check per loop
-iteration with loop headers that keep their plain state (`nbody` 0.34 →
-0.27 s in isolation, `mandel` 0.104 → 0.062 s, level with LuaJIT), guard
-facts (a guard that passed is not checked again along a straight line of
-code; `nbody` 0.27 → 0.21 s) and side-exit arguments built off the hot
-path (0.21 → 0.19 s). `alloc`, `map` and `strings` stay
-interpreted by default; their loops no longer poll the JIT once it has
-refused them. In 21 alternating runs `alloc` is level with
-`SPARK_JIT=0` (median 475.4 ms vs 474.9 ms); `map` is about 1% slower
-(99.6 ms vs 98.3 ms). That is the heap layout the one-time analysis
-(about 80 µs) leaves behind, not ongoing work: skipping the analysis
-removes it, and with `MALLOC_TOP_PAD_` set the default mode is 2 ms
-faster on `map` instead.
+Since the previous table, facts about a stored-to struct survive the
+store's slow path (it proves them again after its helper and hands the
+pointers to the join): `p[i].x`, `p[i].y`, `p[i].z` check the array, the
+bounds and the element once. That took `nbody` from 0.195 s to 0.160 s
+(about 20%) and `particles` from 0.066 s to 0.052 s (about 25%); the
+other programs did not move beyond noise (`alloc`, interpreted by
+default, measured 525–532 ms in both modes over several runs).
 
-What is left against LuaJIT: `nbody` re-checks the element after every
-field store (the store's slow path may copy the struct, and facts do not
-survive the join), and nothing is hoisted out of loops; `fib` pays a
-fixed cost per native call (frame setup, depth, register-limit and stack
-checks, a fuel check after each call); `sieve` and `particles` check the
-array guards on every iteration; `hostcall` is about 1 ns per call above
-LuaJIT, all of it in the Rust host-function call itself (the boxed
-closure, its `Result<Value, String>` return and the result type check;
-the machine code around the call is about 30 instructions).
+What is left against LuaJIT: `nbody`'s inner loop is still about 270
+machine instructions per iteration for 37 floating-point operations. It
+re-checks the global array (tag, borrow flag, storage kind) and each
+field's count and tag on every iteration, since nothing is hoisted out
+of loops yet, and keeps its loop-invariant floats in spill slots; `fib`
+pays a fixed cost per native call (frame setup, depth, register-limit
+and stack checks, a fuel check after each call); `sieve` and
+`particles` check the array guards on every iteration; `hostcall` is
+about 1 ns per call above LuaJIT, all of it in the Rust host-function
+call itself (the boxed closure, its `Result<Value, String>` return and
+the result type check; the machine code around the call is about 30
+instructions).
 
-The interpreter changes merged just before this table were small:
+The interpreter changes merged before the guard-fact work were small:
 map lookups, `has` and `remove` store their result typed and in place
 (`map_get_into` and friends in `vm/fast.rs`), and a host call's result goes
 straight from the return slot into its register (`call_host_into`), which

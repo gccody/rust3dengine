@@ -1040,6 +1040,73 @@ fn random_programs_agree_in_every_mode() {
     );
 }
 
+/// Facts survive inline field stores, including their slow paths: after
+/// `ps[i].x = ..` the next accesses to `ps[i]` reuse the array and
+/// element guards, whether the store ran in place or through its helper
+/// (copy on write of a shared element or register struct, then the facts
+/// proven again in the slow path), and results match the interpreter.
+#[test]
+fn facts_survive_field_stores_and_their_slow_paths() {
+    if !JitMode::available() {
+        return;
+    }
+    let src = "struct P {
+    x: float
+    y: float
+    z: float
+}
+fn g(ps: [P], i: int) -> float {
+    ps[i].x = 1.0 + float(i)
+    ps[i].y = ps[i].x + 2.0
+    ps[i].z = ps[i].y * 3.0
+    return ps[i].x + ps[i].y + ps[i].z
+}
+fn r(p: P, d: float) -> P {
+    var q = p
+    q.x = q.x + d
+    q.y = q.x + 1.0
+    q.z = q.y + q.x
+    return q
+}
+fn main(shared: bool) -> float {
+    var ps: [P] = [P { x: 0.0, y: 0.0, z: 0.0 }, P { x: 0.5, y: 0.0, z: 0.0 }]
+    var keep = ps[1]
+    var s = 0.0
+    for k in 0..60 {
+        s += g(ps, k % 2)
+        if shared { keep = ps[1] }
+        let q = r(ps[0], float(k))
+        s += q.x + q.y + q.z + ps[0].x + keep.y
+    }
+    return s + keep.x
+}";
+    for shared in [false, true] {
+        same(src, "main", &[Value::Bool(shared)], 2, &unlimited);
+        let module = compile_ok(src);
+        let out = run(
+            &module,
+            "main",
+            &[Value::Bool(shared)],
+            JitMode::Eager,
+            2,
+            &unlimited,
+        );
+        assert!(out[0].result.starts_with("ok: "), "{}", out[0].result);
+        let st = module.jit_stats();
+        for f in ["g", "r", "main"] {
+            assert!(module.jit_is_compiled(f), "{f}: {st:?}");
+        }
+        if JitMode::inline_containers() {
+            // `g`: the array and element guards of the second and third
+            // store and of the reads after them; `r`: the struct guards
+            // after the first store (a copy on write every call). Without
+            // the element facts proven again after a slow path: 17.
+            assert!(st.fact_hits >= 20, "{st:?}");
+            assert_eq!(st.side_exits, 0, "{st:?}");
+        }
+    }
+}
+
 // ---- Compile budgets and tiering robustness ----
 
 /// `n` int locals updated by `m` lines that each divide (a guard) while
@@ -1086,15 +1153,21 @@ fn code_size_stays_linear_and_bounded() {
     };
     for containers in [false, true] {
         // Code per guarded line does not depend on how many registers are
-        // live: 10x the locals cost well under 2x the code.
-        // (Three functions: `big`, `main` and the globals' initializer.)
-        let m = if containers { 20 } else { 40 };
-        let (n_small, (b_small, ir_small)) = size(&guard_heavy(12, m, containers));
-        let (n_big, (b_big, ir_big)) = size(&guard_heavy(120, m, containers));
-        assert_eq!((n_small, n_big), (3, 3), "containers: {containers}");
+        // live: with 10x the locals, `m` more lines cost well under 2x the
+        // code. (Three functions: `big`, `main` and the globals'
+        // initializer.)
+        let m = if containers { 10 } else { 40 };
+        let slope = |n: usize| {
+            let (n1, (b1, ir1)) = size(&guard_heavy(n, m, containers));
+            let (n2, (b2, ir2)) = size(&guard_heavy(n, 2 * m, containers));
+            assert_eq!((n1, n2), (3, 3), "containers: {containers}");
+            (b2 - b1, ir2 - ir1)
+        };
+        let (b_small, ir_small) = slope(12);
+        let (b_big, ir_big) = slope(120);
         assert!(
             b_big < 2 * b_small && ir_big < 2 * ir_small,
-            "containers: {containers}: {b_small} -> {b_big} bytes, {ir_small} -> {ir_big} IR"
+            "containers: {containers}: per {m} lines: {b_small} -> {b_big} bytes, {ir_small} -> {ir_big} IR"
         );
         // Past the per-function budget, the function stays interpreted
         // and costs (almost) nothing.
@@ -1102,6 +1175,94 @@ fn code_size_stays_linear_and_bounded() {
         assert_eq!(n, 2, "containers: {containers}");
         assert!(bytes < 20_000 && ir < 2_000, "{bytes} bytes, {ir} IR");
         same(&guard_heavy(30, 60, containers), "main", &[], 1, &unlimited);
+    }
+}
+
+/// A function of `n` straight-line lines of one `shape`, each with a
+/// guard (or a helper call, or a fuel check point) while long dependence
+/// chains stay live and dirty: the shapes whose code (and compile time)
+/// used to grow quadratically, each side exit recomputing the chains.
+fn guard_lines(shape: &str, n: usize) -> String {
+    let mut out = vec![
+        "struct P {\n    x: float\n    y: float\n}".to_string(),
+        "fn f(k: int, d: int) -> int {".to_string(),
+        "    var acc = 0\n    var acc2 = 1\n    var fa = 0.5\n    var w = 0".to_string(),
+        "    var xs: [int] = [3, 1, 4, 1]\n    var p = P { x: 1.5, y: 2.5 }".to_string(),
+        "    var t = 0\n    while t < k {".to_string(),
+    ];
+    for i in 0..n {
+        let line = match shape {
+            // A shift guard per line; `acc2` and `fa` are chains with no
+            // guard of their own.
+            "arith" => format!(
+                "        acc += {i} << d\n        acc2 = acc2 * 3 + d\n        fa = fa * 0.5 + 1.0"
+            ),
+            "field" => format!("        fa += p.x * {i}.0 + p.y\n        acc2 = acc2 * 3 + d"),
+            "element" => format!("        acc += xs[(d + {i}) & 3]\n        acc2 = acc2 * 3 + d"),
+            "helper" => format!("        acc2 = acc2 * 3 + d\n        w += str({i} + d).len()"),
+            // A loop (fuel check point at its header) per line.
+            "fuel" => {
+                format!("        acc2 = acc2 * 3 + d\n        for q in 0..2 {{ acc += q + {i} }}")
+            }
+            _ => unreachable!("{shape}"),
+        };
+        out.push(line);
+    }
+    out.push("        t += 1\n    }".to_string());
+    out.push("    return acc + acc2 + w + int(fa)\n}".to_string());
+    out.push(
+        "fn main() -> int {\n    var s = 0\n    for q in 0..3 { s += f(2, 3) }\n    return s\n}"
+            .to_string(),
+    );
+    out.join("\n")
+}
+
+#[test]
+fn guarded_lines_cost_linear_code() {
+    if !JitMode::available() {
+        return;
+    }
+    let size = |shape: &str, n: usize| {
+        let module = compile_ok(&guard_lines(shape, n));
+        let out = run(&module, "main", &[], JitMode::Eager, 1, &unlimited);
+        assert!(out[0].result.starts_with("ok: "), "{}", out[0].result);
+        assert!(
+            module.jit_is_compiled("f"),
+            "{shape} {n}: {:?}",
+            module.jit_stats()
+        );
+        module.jit_code_size()
+    };
+    for shape in ["arith", "field", "element", "helper", "fuel"] {
+        // (Lines with a helper call or a loop take more IR: fewer, to stay
+        // within the per-function limit; so do container accesses without
+        // inline container code.)
+        let inline = JitMode::inline_containers();
+        let n = match shape {
+            "helper" => 20,
+            "fuel" => 15,
+            "field" | "element" if !inline => 10,
+            _ => 40,
+        };
+        let (b1, ir1) = size(shape, n);
+        let (b2, ir2) = size(shape, 2 * n);
+        let (b4, ir4) = size(shape, 4 * n);
+        // Machine code per IR instruction stays in the optimized range.
+        for (b, ir) in [(b1, ir1), (b2, ir2), (b4, ir4)] {
+            assert!(
+                b <= 24 * ir,
+                "{shape}: {b} bytes for {ir} IR instructions ({b1} -> {b2} -> {b4} bytes, {ir1} -> {ir2} -> {ir4} IR)"
+            );
+        }
+        // Code per added line does not grow with the lines before it:
+        // `2n` more lines cost about twice what `n` more did (quadratic
+        // growth would make it four times).
+        let (d1, d2) = (b2 - b1, b4 - b2);
+        assert!(
+            d2 <= d1 * 5 / 2 + 2048,
+            "{shape}: {b1} -> {b2} -> {b4} bytes ({ir1} -> {ir2} -> {ir4} IR)"
+        );
+        same(&guard_lines(shape, 20), "main", &[], 1, &unlimited);
     }
 }
 
@@ -1317,9 +1478,10 @@ fn main() -> float {{
     // `deep` (`main` runs once and its loop is short: not hot).
     assert_eq!(module.jit_compiled_functions(), 1);
     same(&src, "main", &[], 1, &cfg);
-    // A native function whose rare call to a function that cannot be
-    // compiled (too large) leaves machine code every time: rarely enough,
-    // it stays compiled; on every call, it is abandoned.
+    // A native function calling a function that cannot be compiled (too
+    // large): the interpreter runs the callee nested, without leaving
+    // machine code, so the caller stays compiled however often it calls
+    // it, and nothing side-exits at those calls.
     let callers = |every: usize| {
         format!(
             "{}
@@ -1338,11 +1500,9 @@ fn run(n: int) -> int {{
         )
     };
     let cfg = |c: &mut VmConfig| c.instruction_budget = Some(1 << 32);
-    for (every, compiled) in [(2000, 3), (1, 1)] {
+    for every in [2000, 1] {
         let src = callers(every);
         let module = compile_ok(&src);
-        // (Eager: in Auto, `f` would not be compiled at all, as a caller
-        // of a function that cannot be.)
         let out = run(
             &module,
             "run",
@@ -1352,9 +1512,14 @@ fn run(n: int) -> int {{
             &cfg,
         );
         assert!(out[0].result.starts_with("ok: "), "{}", out[0].result);
-        // `run`, `f` and the globals' initializer, unless `f` (and with
-        // it `run`, whose native calls to `f` would leave too) gives up.
-        assert_eq!(module.jit_compiled_functions(), compiled, "every {every}");
+        // `run`, `f` and the globals' initializer.
+        assert_eq!(module.jit_compiled_functions(), 3, "every {every}");
+        let st = module.jit_stats();
+        assert_eq!(st.call_exits, 0, "every {every}: {st:?}");
+        assert_eq!(st.abandoned, 0, "every {every}: {st:?}");
+        assert!(st.side_exits <= 2, "every {every}: {st:?}");
+        assert_eq!(st.interpreted_calls, (20_000 / every) as u64, "{st:?}");
+        same(&src, "run", &[Value::Int(20_000)], 1, &cfg);
     }
 }
 
@@ -2691,7 +2856,7 @@ impl Rich<'_> {
     }
 
     fn stmt(&mut self, d: u32) -> String {
-        let r = self.0.below(40);
+        let r = self.0.below(43);
         match r {
             0 | 1 => format!("acc = {}", self.int(3)),
             2 => format!("f = {}", self.float(3)),
@@ -2784,6 +2949,21 @@ impl Rich<'_> {
                 self.float(1)
             ),
             39 => format!("ps[i & 1].bump({})\n f += al[i & 1].x", self.int(1)),
+            // Field stores in a row whose first may copy on write (the
+            // element or register struct is shared), then reads: the
+            // stored-to struct's facts survive the slow path.
+            40 => format!(
+                "if i >= 0 {{ var c3 = pz[i & 1]\n pz[i & 1].x = {}\n pz[i & 1].k = pz[i & 1].k + 1\n f += pz[i & 1].x + c3.x + pw[i & 1].x }}",
+                self.float(1)
+            ),
+            41 => format!(
+                "if i >= 0 {{ var r3 = p\n r3.x = {}\n r3.k = r3.k + 1\n f += r3.x + p.x\n acc += r3.k }}",
+                self.float(1)
+            ),
+            42 => format!(
+                "ps[i & 1].x = {}\n al[(i + 1) & 1].k += 1\n ps[i & 1].k += 1\n f += ps[i & 1].x + al[i & 1].x",
+                self.float(1)
+            ),
             _ => format!("acc += {}", self.int(2)),
         }
     }
@@ -2926,5 +3106,235 @@ fn math_all(a: float, b: float) -> str {
                 &unlimited,
             );
         }
+    }
+}
+
+// ---- calls from machine code to functions without machine code ----
+
+/// A dead branch of more than the JIT's per-function instruction limit:
+/// a function starting with it is never compiled, so machine code calling
+/// it runs it in the interpreter, nested.
+fn uncompilable(cond: &str) -> String {
+    let mut s = format!("    if {cond} {{\n        var zz = 0\n");
+    for _ in 0..4100 {
+        s.push_str("        zz += 1\n");
+    }
+    s.push_str("        calls += zz\n    }\n");
+    s
+}
+
+fn nested_program() -> String {
+    let pad = |v: &str| uncompilable(&format!("{v} == -987654321"));
+    format!(
+        r#"
+struct S {{
+    x: float
+    tags: [str]
+    mut fn bump(d: float) {{
+{bump_pad}        this.x += d
+        this.tags.push("b")
+    }}
+}}
+var gs: [S] = [S {{ x: 1.0 }}, S {{ x: 2.0 }}]
+var calls = 0
+fn fast(a: int) -> float {{
+    var t = 0.0
+    for i in 0..a % 7 {{ t += float(i) }}
+    return t
+}}
+fn slow_add(a: int, b: float, s: S, xs: [int]) -> float {{
+{pa}    calls += 1
+    var ys = xs
+    ys.push(a)
+    gs[0].x += b
+    var t = s
+    t.x += 1.0
+    return t.x + b + float(ys.len()) + fast(a)
+}}
+fn slow_rec(n: int, w: float) -> int {{
+{pn}    if n <= 0 {{ return 0 }}
+    let a = w + 1.0
+    let b = a * 2.0
+    let c = b - w
+    return slow_rec(n - 1, c * 0.5) + 1
+}}
+fn slow_str(n: int) -> str {{
+{pn}    return "s" + str(n)
+}}
+fn slow_unit(n: int) {{
+{pn}    calls += n
+}}
+fn back(n: int) -> int {{
+    var t = 0
+    for i in 0..n {{ t += i }}
+    if n == 9 {{ world.fail("deep boom") }}
+    return t + slow_leaf(n)
+}}
+fn slow_leaf(n: int) -> int {{
+{pn}    if n == 7 {{ return 1 / (n - 7) }}
+    return n * 2
+}}
+fn slow_mid(n: int) -> int {{
+{pn}    return back(n) + 1
+}}
+fn main(n: int) -> str {{
+    var acc = 0.0
+    var xs: [int] = [1, 2]
+    var p = S {{ x: 0.5 }}
+    var k = 0
+    var s = ""
+    for i in 0..n {{
+        acc += slow_add(i, 0.5, p, xs)
+        p.bump(1.0)
+        gs[1].bump(0.25)
+        k += slow_rec(i % 40, acc)
+        if i % 10 == 0 {{ s = slow_str(i) }}
+        slow_unit(i)
+        k += slow_mid(i % 6)
+    }}
+    return f"{{acc}} {{k}} {{s}} {{p.x}} {{p.tags.len()}} {{xs}} {{gs[0].x}} {{gs[1].x}} {{gs[1].tags.len()}} {{calls}}"
+}}
+fn hot(n: int) -> float {{
+    var acc = 0.0
+    var xs: [int] = [1, 2]
+    let p = S {{ x: 0.5 }}
+    for i in 0..n {{
+        for k in 0..30 {{
+            acc += float(k * i % 7) * 0.5
+            acc = acc * 0.999 + float(k) * 0.25
+            acc -= float(k * 3 % 5) * 0.125
+            acc = acc * 1.0001 - 0.5
+        }}
+        acc += slow_add(i, 0.5, p, xs)
+    }}
+    return acc
+}}
+fn deep_rec(n: int) -> int {{
+    var t = 0
+    for i in 0..3 {{ t += i }}
+    return t + slow_rec(n, 0.5)
+}}
+fn faults(n: int) -> int {{
+    var t = 0
+    for i in 0..n {{ t += slow_mid(i) }}
+    return t
+}}
+fn recurse_slow(n: int) -> int {{
+    var t = 0
+    for i in 0..2 {{ t += i }}
+    return slow_rec(n, 1.0) + t
+}}
+"#,
+        bump_pad = uncompilable("d == -987654321.0"),
+        pa = pad("a"),
+        pn = pad("n"),
+    )
+}
+
+#[test]
+fn native_calls_to_interpreted_functions_stay_in_machine_code() {
+    if !JitMode::available() {
+        return;
+    }
+    let src = nested_program();
+    // (In `Auto`, `main` is judged not worth compiling: seven calls to
+    // interpreted functions per iteration and little else; `hot` is.)
+    for (mode, func) in [(JitMode::Auto, "hot"), (JitMode::Eager, "main")] {
+        let module = compile_ok(&src);
+        let out = run(&module, func, &[Value::Int(300)], mode, 2, &unlimited);
+        assert!(out[1].result.starts_with("ok: "), "{}", out[1].result);
+        assert!(module.jit_is_compiled(func), "{mode:?}");
+        assert!(!module.jit_is_compiled("slow_add"), "{mode:?}");
+        let st = module.jit_stats();
+        assert_eq!(st.call_exits, 0, "{mode:?}: {st:?}");
+        assert_eq!(st.abandoned, 0, "{mode:?}: {st:?}");
+        assert_eq!(st.translation_failures, 0, "{mode:?}: {st:?}");
+        assert!(st.interpreted_calls >= 400, "{mode:?}: {st:?}");
+        assert!(st.side_exits <= 4, "{mode:?}: {st:?}");
+    }
+    same(&src, "main", &[Value::Int(300)], 2, &unlimited);
+    same(&src, "hot", &[Value::Int(300)], 2, &unlimited);
+    // Faults inside nested runs, under native frames, under nested runs:
+    // the interpreter's message and full stack trace.
+    let out = same(&src, "faults", &[Value::Int(12)], 1, &unlimited);
+    assert!(
+        out[0].result.contains("division by zero"),
+        "{}",
+        out[0].result
+    );
+    for frame in ["slow_leaf", "back", "slow_mid", "faults"] {
+        assert!(out[0].result.contains(frame), "{}", out[0].result);
+    }
+    // Interpreted recursion deep enough to grow the register stack while
+    // machine code holds pointers into it, and past the call depth limit.
+    for n in [10, 3000, 5000] {
+        same(
+            &src,
+            "deep_rec",
+            &[Value::Int(n)],
+            1,
+            &|c: &mut VmConfig| {
+                c.max_call_depth = 4500;
+            },
+        );
+    }
+    let out = same(&src, "recurse_slow", &[Value::Int(100_000)], 1, &unlimited);
+    assert!(
+        out[0].result.contains("stack overflow"),
+        "{}",
+        out[0].result
+    );
+    // Register limit hit inside a nested run.
+    let out = same(
+        &src,
+        "deep_rec",
+        &[Value::Int(3000)],
+        1,
+        &|c: &mut VmConfig| {
+            c.max_registers = 20_000;
+            c.max_call_depth = 100_000;
+        },
+    );
+    assert!(
+        out[0].result.contains("stack overflow"),
+        "{}",
+        out[0].result
+    );
+    // A register limit too large to reserve: such calls leave machine code
+    // (and still agree).
+    let module = compile_ok(&src);
+    let big = |c: &mut VmConfig| c.max_registers = 1 << 30;
+    let out = run(&module, "main", &[Value::Int(50)], JitMode::Eager, 1, &big);
+    assert!(out[0].result.starts_with("ok: "), "{}", out[0].result);
+    assert!(module.jit_stats().call_exits > 0);
+    same(&src, "main", &[Value::Int(50)], 1, &big);
+}
+
+#[test]
+fn budgets_inside_nested_interpreted_calls_end_the_same_way() {
+    if !JitMode::available() {
+        return;
+    }
+    let src = nested_program();
+    let total = same(&src, "main", &[Value::Int(12)], 1, &unlimited)[0].instructions;
+    let step = (total / 300).max(1);
+    let mut budget = 1;
+    while budget <= total + 1 {
+        let out = same(&src, "main", &[Value::Int(12)], 1, &|c: &mut VmConfig| {
+            c.instruction_budget = Some(budget)
+        });
+        if budget < total {
+            assert!(
+                out[0].result.contains("instruction budget exceeded"),
+                "budget {budget}: {}",
+                out[0].result
+            );
+        }
+        budget += if budget < 200 { 1 } else { step };
+    }
+    for bytes in (0..8000).step_by(64) {
+        same(&src, "main", &[Value::Int(12)], 1, &|c: &mut VmConfig| {
+            c.max_allocation_bytes = Some(bytes)
+        });
     }
 }

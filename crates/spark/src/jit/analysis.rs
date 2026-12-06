@@ -1127,6 +1127,10 @@ pub(super) struct Profile {
     pub gain: i64,
     /// Functions called anywhere in the function (by index), deduplicated.
     pub calls: Vec<u16>,
+    /// The calls counted in `gain`, by callee, with their summed nesting
+    /// weights: if a callee will not have machine code, each such call
+    /// costs [`Saving::Nested`] instead of saving [`Saving::Inline`].
+    pub call_weights: Vec<(u16, i64)>,
 }
 
 /// The unit of [`Profile::gain`]: half a nanosecond.
@@ -1154,6 +1158,10 @@ pub(super) enum Saving {
     Copy = -3,
     /// The generic `jit_step` helper.
     Step = -20,
+    /// A native call to a function without machine code, run by the
+    /// interpreter nested under machine code (`helpers::jit_call_interp`):
+    /// about 50 ns more than the interpreter's own call.
+    Nested = -100,
 }
 
 /// Instructions that machine code runs through a dedicated lean helper
@@ -1186,9 +1194,16 @@ pub(super) fn saving(plan: Plan, instr: &Instr) -> Saving {
 }
 
 impl Profile {
-    /// Whether the function's own instructions favour machine code.
-    pub(super) fn favours_native(&self) -> bool {
-        self.gain > 0
+    /// The estimated gain once it is known which callees get machine code
+    /// (`compiled`): calls to the others cost a nested interpreter run.
+    pub(super) fn gain_with(&self, mut compiled: impl FnMut(u16) -> bool) -> i64 {
+        let mut gain = self.gain;
+        for &(callee, weight) in &self.call_weights {
+            if !compiled(callee) {
+                gain += (Saving::Nested as i64 - Saving::Inline as i64) * weight;
+            }
+        }
+        gain
     }
 }
 
@@ -1652,12 +1667,20 @@ pub(super) fn analyze<C>(
                 continue;
             }
             let save = saving(e.plan, instr);
+            let weight = NEST_WEIGHT.pow(depth[pc].clamp(1, MAX_NEST) - 1);
+            if let Instr::Call { func, .. } = instr {
+                match profile.call_weights.iter_mut().find(|c| c.0 == *func) {
+                    Some(c) => c.1 += weight,
+                    None => profile.call_weights.push((*func, weight)),
+                }
+            }
             match save {
                 Saving::Neutral => {}
                 Saving::Native | Saving::Inline => profile.native += 1,
-                Saving::Lean | Saving::Copy | Saving::Step => profile.helper += 1,
+                Saving::Lean | Saving::Copy | Saving::Step | Saving::Nested => {
+                    profile.helper += 1;
+                }
             }
-            let weight = NEST_WEIGHT.pow(depth[pc].clamp(1, MAX_NEST) - 1);
             profile.gain += save as i64 * weight;
         }
     }

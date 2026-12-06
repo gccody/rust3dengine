@@ -321,7 +321,7 @@ pub(crate) struct Frame {
 pub(crate) const CHECK_SAME_FAULT: &str = "the value holding the receiver of a `mut fn` call was changed while the method ran (the receiver is copied in and written back when the method returns), so the method's changes to `this` were not written back";
 
 /// Registers addressable by one frame: every `u16` register operand.
-const WINDOW: usize = 1 << 16;
+pub(crate) const WINDOW: usize = 1 << 16;
 
 /// The register window of the frame starting at `base`, growing the stack
 /// so that it holds `WINDOW` registers from there. Because the window is a
@@ -368,6 +368,19 @@ pub(crate) enum Exit {
     Done(Value),
     /// A debuggable call paused (its state is parked in the VM).
     Pause(Box<PausePoint>),
+    /// A nested run (see [`call_nested`]) faulted; the stacks are left as
+    /// they were at the fault. (Read only by the native-code tier.)
+    #[cfg_attr(not(spark_jit), allow(dead_code))]
+    Fault(Box<NestedFault>),
+}
+
+/// Where a nested run faulted (see [`Exit::Fault`]).
+#[cfg_attr(not(spark_jit), allow(dead_code))]
+pub(crate) struct NestedFault {
+    cur: u32,
+    pc: usize,
+    base: usize,
+    message: String,
 }
 
 /// Interpreter state at a pause (registers and frames stay in the VM).
@@ -407,6 +420,14 @@ pub struct Vm {
     message_limit: u32,
     debugger: Option<Box<Debugger>>,
     suspended: Option<Box<Suspended>>,
+    /// A run on behalf of machine code ([`call_nested`]): a fault returns
+    /// [`Exit::Fault`] and leaves the register and frame stacks intact
+    /// (machine code further out still uses them).
+    nested: bool,
+    /// Frames below this run's first one that count towards
+    /// `max_call_depth` (native and interpreter frames of a nested run's
+    /// callers; 0 for top-level calls).
+    depth_base: usize,
 }
 
 impl fmt::Debug for Vm {
@@ -451,6 +472,8 @@ impl Vm {
             message_limit: DEFAULT_MESSAGE_LIMIT,
             debugger: None,
             suspended: None,
+            nested: false,
+            depth_base: 0,
         }
     }
 
@@ -613,7 +636,7 @@ impl Vm {
             false,
         )? {
             Exit::Done(v) => Ok(v),
-            Exit::Pause(_) => Err(self.internal_pause_error(module)),
+            Exit::Pause(_) | Exit::Fault(_) => Err(self.internal_pause_error(module)),
         }
     }
 
@@ -785,7 +808,7 @@ impl Vm {
                 }
                 other.map(|e| match e {
                     Exit::Done(v) => CallOutcome::Done(v),
-                    Exit::Pause(_) => CallOutcome::Paused,
+                    Exit::Pause(_) | Exit::Fault(_) => CallOutcome::Paused,
                 })
             }
         }
@@ -938,8 +961,14 @@ impl Vm {
             message_limit: _,
             debugger,
             suspended: _,
+            nested,
+            depth_base,
         } = self;
+        let nested = *nested;
+        // The limit (for messages), and the frames this run may still push
+        // on top of what is below it (for the checks).
         let max_depth = config.max_call_depth.max(1);
+        let depth_limit = max_depth.saturating_sub(*depth_base).max(1);
         // Frame bookkeeping stores register indices as `u32`.
         let max_regs = config.max_registers.min(u32::MAX as usize);
         let mut budget = meter.fuel;
@@ -955,7 +984,10 @@ impl Vm {
         let mut ticks = tick_interval;
         // Poll the JIT at the next loop iteration (a call target that may
         // be hot, or a loop header after enough back-edges).
-        let mut jit_poll = crate::jit::ENABLED && jit_step != 0 && pos.pc == 0;
+        let mut jit_poll = crate::jit::ENABLED
+            && jit_step != 0
+            && pos.pc == 0
+            && !module.jit.never_native(pos.cur as usize);
         // Set while a container slot is emptied for an in-place update
         // (`ClearGlobal`/`ClearIndex`/`ClearMapValue`) until the updated
         // value is written back (`SetGlobal`/`SetIndex`/`SetMap`). Faults
@@ -1012,6 +1044,7 @@ impl Vm {
                     pc,
                     base,
                     pause_on_error,
+                    nested,
                     $msg,
                 );
             }};
@@ -1192,7 +1225,8 @@ impl Vm {
                             output: &mut *output,
                             outbox: &mut *outbox,
                             self_entity,
-                            max_depth,
+                            max_depth: depth_limit,
+                            call_depth_max: max_depth,
                             max_regs,
                             mode: jit_mode,
                             critical: &mut critical,
@@ -1268,7 +1302,7 @@ impl Vm {
                     meter,
                     rng,
                     self_entity,
-                    max_depth,
+                    max_depth: depth_limit,
                     max_regs,
                     at: fast::Cursor {
                         f,
@@ -1830,7 +1864,7 @@ impl Vm {
                     args,
                     dst,
                 } => {
-                    if frames.len() + 1 >= max_depth {
+                    if frames.len() + 1 >= depth_limit {
                         fault!(format!(
                             "stack overflow: maximum call depth of {max_depth} exceeded"
                         ));
@@ -2292,6 +2326,123 @@ impl Vm {
     }
 }
 
+/// The VM state a nested run ([`call_nested`]) works on: the pieces of
+/// the suspended interpreter's [`Vm`] that machine code holds as raw
+/// pointers while it runs.
+#[cfg(spark_jit)]
+pub(crate) struct NestedVm<'a, C> {
+    pub module: &'a Module<C>,
+    pub regs: &'a mut Vec<Value>,
+    pub globals: &'a mut [Value],
+    pub ctx: &'a mut C,
+    pub meter: &'a mut Meter,
+    pub rng: &'a mut Rng,
+    pub print_handler: &'a mut Option<Box<dyn FnMut(&str)>>,
+    pub output: &'a mut OutputBuffer,
+    pub outbox: &'a mut Vec<Message>,
+    pub self_entity: u64,
+}
+
+/// How a nested run ended.
+#[cfg(spark_jit)]
+pub(crate) enum Nested {
+    /// The called function returned this value (its frame is released).
+    Done(Value),
+    /// A fault at `pc` of `cur` (frame `base`), `pc` past the faulting
+    /// instruction as for every interpreter fault; `frames` are the
+    /// interpreter frames of the run's callers below it, outermost first
+    /// (the called function's caller is not among them).
+    Fault {
+        cur: u32,
+        pc: usize,
+        base: usize,
+        message: String,
+        frames: Vec<Frame>,
+    },
+}
+
+/// Runs function `func`, whose frame starts at register `base` and whose
+/// arguments are in place, in the interpreter until it returns, on behalf
+/// of machine code that called it (`jit::helpers::jit_call_interp`).
+///
+/// The run uses the suspended interpreter's register stack, so registers
+/// are dropped and copied on write exactly as if the interpreter had made
+/// the call. It must never reallocate that stack (machine code further out
+/// holds pointers into it): the caller guarantees that its capacity covers
+/// `config.max_registers + WINDOW`, the most `window` can ever grow it to,
+/// and a fault leaves both stacks as they are ([`Vm::nested`]). The
+/// `depth_base` frames below the call count towards
+/// `config.max_call_depth`. Panics are resumed after the borrowed state is put
+/// back.
+#[cfg(spark_jit)]
+pub(crate) fn call_nested<C>(
+    n: NestedVm<'_, C>,
+    func: u32,
+    base: usize,
+    config: VmConfig,
+    depth_base: usize,
+) -> Nested {
+    let mut vm = Vm {
+        regs: std::mem::take(n.regs),
+        frames: Vec::new(),
+        config,
+        rng: std::mem::replace(n.rng, Rng::new(0)),
+        print_handler: n.print_handler.take(),
+        output: std::mem::take(n.output),
+        last_instructions: 0,
+        outbox: std::mem::take(n.outbox),
+        message_limit: DEFAULT_MESSAGE_LIMIT,
+        debugger: None,
+        suspended: None,
+        nested: true,
+        depth_base,
+    };
+    let pos = Pos {
+        cur: func,
+        pc: 0,
+        base,
+        critical: false,
+        line: 0,
+    };
+    let (module, globals, ctx, meter, self_entity) =
+        (n.module, n.globals, n.ctx, n.meter, n.self_entity);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        vm.interpret::<C, false>(module, globals, self_entity, ctx, meter, pos, None, false)
+    }));
+    *n.regs = std::mem::take(&mut vm.regs);
+    *n.rng = std::mem::replace(&mut vm.rng, Rng::new(0));
+    *n.print_handler = vm.print_handler.take();
+    *n.output = std::mem::take(&mut vm.output);
+    *n.outbox = std::mem::take(&mut vm.outbox);
+    match r {
+        Err(payload) => std::panic::resume_unwind(payload),
+        Ok(Ok(Exit::Done(v))) => Nested::Done(v),
+        Ok(Ok(Exit::Fault(f))) => Nested::Fault {
+            cur: f.cur,
+            pc: f.pc,
+            base: f.base,
+            message: f.message,
+            frames: std::mem::take(&mut vm.frames),
+        },
+        // Neither can happen (no debugger, and internal errors are raised
+        // before the run starts); reported as a fault at the call.
+        Ok(Ok(Exit::Pause(_))) => Nested::Fault {
+            cur: func,
+            pc: 0,
+            base,
+            message: "internal error: a nested call paused".to_string(),
+            frames: Vec::new(),
+        },
+        Ok(Err(e)) => Nested::Fault {
+            cur: func,
+            pc: 0,
+            base,
+            message: e.message,
+            frames: Vec::new(),
+        },
+    }
+}
+
 /// Builds the error for a fault and resets the VM stacks, or (debuggable
 /// call with pause-on-error) pauses at the fault with the stacks intact.
 /// Kept out of line so that the interpreter loop stays compact.
@@ -2306,8 +2457,17 @@ fn raise<C>(
     pc: usize,
     base: usize,
     pause_on_error: bool,
+    nested: bool,
     message: impl Into<String>,
 ) -> Result<Exit, RuntimeError> {
+    if nested {
+        return Ok(Exit::Fault(Box::new(NestedFault {
+            cur,
+            pc,
+            base,
+            message: message.into(),
+        })));
+    }
     let at = pc.saturating_sub(1);
     let err = build_error(module, frames, cur, at, message.into());
     if pause_on_error {

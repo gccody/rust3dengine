@@ -42,7 +42,6 @@ use std::rc::Rc;
 pub(super) struct Helpers {
     pub drop_slot: usize,
     pub step: usize,
-    pub resolve: usize,
     pub push_frame: usize,
     pub release: usize,
     pub ret_mem: usize,
@@ -53,6 +52,7 @@ pub(super) struct Helpers {
     pub set_index: usize,
     pub set_index_field: usize,
     pub call_host: usize,
+    pub call_interp: usize,
 }
 
 impl Helpers {
@@ -61,7 +61,6 @@ impl Helpers {
         Self {
             drop_slot: jit_drop_slot as *const () as usize,
             step: jit_step::<C> as *const () as usize,
-            resolve: jit_resolve::<C> as *const () as usize,
             push_frame: jit_push_frame as *const () as usize,
             release: jit_release as *const () as usize,
             ret_mem: jit_ret_mem as *const () as usize,
@@ -72,6 +71,7 @@ impl Helpers {
             set_index: jit_set_index as *const () as usize,
             set_index_field: jit_set_index_field as *const () as usize,
             call_host: jit_call_host::<C> as *const () as usize,
+            call_interp: jit_call_interp::<C> as *const () as usize,
         }
     }
 }
@@ -83,6 +83,24 @@ impl Helpers {
 fn bad_pointer(what: &str) -> ! {
     log::error!("spark jit: internal error: invalid {what} passed to a helper");
     std::process::abort()
+}
+
+/// Records a panic caught in a helper: machine code leaves at once, and
+/// `jit::enter` resumes it. The first payload is kept (the panic the
+/// interpreter would have propagated).
+fn record_panic(ctx: &mut JitCtx, payload: Box<dyn std::any::Any + Send>) {
+    keep_first(&mut ctx.panic, payload);
+    ctx.panicked = 1;
+}
+
+/// Stores `payload` in `slot` unless it already holds one.
+fn keep_first(
+    slot: &mut Option<Box<dyn std::any::Any + Send>>,
+    payload: Box<dyn std::any::Any + Send>,
+) {
+    if slot.is_none() {
+        *slot = Some(payload);
+    }
 }
 
 /// Runs helper body `f` with `ctx`, turning a panic into a fault exit
@@ -97,7 +115,7 @@ fn guarded(ctx: *mut JitCtx, f: impl FnOnce(&mut JitCtx) -> i64) -> i64 {
         Err(payload) => {
             // SAFETY: as above; the reference made inside `f` is gone.
             let ctx = unsafe { &mut *ctx };
-            ctx.panic = Some(payload);
+            record_panic(ctx, payload);
             ctx.fault = Some(String::new());
             -1
         }
@@ -307,29 +325,166 @@ pub(super) extern "C" fn jit_step<C>(
         }
         Ok(Step::Deopt) => -2,
         Err(payload) => {
-            ctx.panic = Some(payload);
+            record_panic(ctx, payload);
             fault_exit(ctx, base, func, pc + 1, left, String::new());
             -1
         }
     }
 }
 
-/// Machine code address of function `func` for a native call, compiling it
-/// if it is still cold; 0 if it has none.
-pub(super) extern "C" fn jit_resolve<C>(ctx: *mut JitCtx, func: i64) -> usize {
-    // SAFETY: see the module docs.
-    let ctx = unsafe { &mut *ctx };
+/// Stack a nested interpreter run needs left (the interpreter's own
+/// frames, and host functions it calls, which get the same room as from
+/// any helper; machine code entered from it checks its own floor).
+const NEST_STACK: usize = 128 << 10;
+
+/// Calls function `func`, which has no machine code, from machine code:
+/// its arguments are in the caller's registers from `args` on (frame
+/// `base`), and the interpreter runs it on the same register stack
+/// ([`vm::call_nested`](crate::vm::call_nested)) with `fuel` and
+/// `depth_left` (the caller's depth budget, already checked to be
+/// positive). Its result goes to the caller's register `dst`.
+///
+/// Returns the fuel left; `-1` when the callee faulted or a panic was
+/// caught (the exit is recorded in `ctx`, with the run's interpreter frames
+/// in `ctx.nested`, and the native caller unwinds like after any callee
+/// that left machine code); `-2` when the call cannot be made here (no
+/// reserved register stack, a write-back sequence open, too little native
+/// stack, or the frame over the register limit), before any effect: the
+/// caller then leaves machine code and the interpreter makes the call.
+#[allow(clippy::too_many_arguments)]
+pub(super) extern "C" fn jit_call_interp<C>(
+    ctx: *mut JitCtx,
+    base: *mut Value,
+    func: i64,
+    args: i64,
+    dst: i64,
+    fuel: i64,
+    depth_left: i64,
+) -> i64 {
+    guarded(ctx, |ctx| {
+        call_interp_body::<C>(ctx, base, func, args, dst, fuel, depth_left)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn call_interp_body<C>(
+    ctx: &mut JitCtx,
+    base: *mut Value,
+    func: i64,
+    args: i64,
+    dst: i64,
+    fuel: i64,
+    depth_left: i64,
+) -> i64 {
     // SAFETY: as in `jit_step`.
     let module = unsafe { &*ctx.module.cast::<Module<C>>() };
-    match usize::try_from(func) {
-        Ok(fi) => std::panic::catch_unwind(AssertUnwindSafe(|| module.jit.resolve(module, fi)))
-            .unwrap_or_else(|payload| {
-                // No code: the native call leaves machine code, and the
-                // panic is resumed when the run ends.
-                ctx.panic = Some(payload);
-                0
-            }),
-        Err(_) => 0,
+    let Some(b) = slot_index(ctx, base) else {
+        bad_pointer("frame base");
+    };
+    let (Ok(fi), Ok(a), Ok(d), Ok(depth)) = (
+        u32::try_from(func),
+        usize::try_from(args),
+        usize::try_from(dst),
+        usize::try_from(depth_left),
+    ) else {
+        return -2;
+    };
+    let Some(callee) = module.functions.get(fi as usize) else {
+        return -2;
+    };
+    let callee_base = b + a;
+    if !ctx.nest
+        || ctx.critical != 0
+        || depth == 0
+        || !super::stack::may_nest(super::stack::here(), NEST_STACK)
+        || callee_base.saturating_add(callee.num_regs as usize) > ctx.max_regs
+        || b.saturating_add(d) >= ctx.regs_len
+    {
+        return -2;
+    }
+    module
+        .jit
+        .nested_calls
+        .set(module.jit.nested_calls.get() + 1);
+    // The callee's frame is `depth_left` frames below the limit.
+    let depth_base = ctx.call_depth_max.saturating_sub(depth);
+    let config = crate::vm::VmConfig {
+        instruction_budget: None,
+        max_call_depth: ctx.call_depth_max,
+        max_registers: ctx.max_regs,
+        max_allocation_bytes: None,
+        jit: ctx.mode,
+    };
+    let regs_ptr = ctx.regs_ptr;
+    let (outcome, left) = {
+        // SAFETY: the register stack (`regs_vec`), the globals and the VM
+        // state behind the other pointers are distinct objects owned by the
+        // suspended interpreter, which does not use them while machine code
+        // runs (see the module docs); no reference to any of them is alive
+        // in this helper. Machine code is suspended for the whole nested
+        // run, and the run never moves the register stack's buffer (its
+        // capacity was reserved by `jit::enter`, `ctx.nest`), so the
+        // pointers machine code keeps into it stay valid.
+        let n = unsafe {
+            crate::vm::NestedVm {
+                module,
+                regs: &mut *ctx.regs_vec,
+                globals: globals(ctx),
+                ctx: &mut *ctx.host.cast::<C>(),
+                meter: &mut *ctx.meter,
+                rng: &mut *ctx.rng,
+                print_handler: &mut *ctx.print_handler,
+                output: &mut *ctx.output,
+                outbox: &mut *ctx.outbox,
+                self_entity: ctx.self_entity,
+            }
+        };
+        let meter: *mut crate::meter::Meter = ctx.meter;
+        // SAFETY: as above (the reference ends before the run).
+        unsafe {
+            (*meter).fuel = u64::try_from(fuel).unwrap_or(0).saturating_add(ctx.excess);
+        }
+        let o = crate::vm::call_nested(n, fi, callee_base, config, depth_base);
+        // SAFETY: as above; the run is over and its references are gone.
+        let left = native_fuel(ctx, unsafe { (*meter).fuel });
+        (o, left)
+    };
+    // SAFETY: as above.
+    let regs = unsafe { &mut *ctx.regs_vec };
+    if regs.as_mut_ptr() != regs_ptr {
+        // The buffer moved under machine code: impossible with the
+        // reserved capacity, and fatal if it ever happened.
+        bad_pointer("register stack (moved by a nested run)");
+    }
+    // The stack may have grown (within its capacity): later native calls
+    // may use the new part.
+    ctx.regs_len = regs.len();
+    ctx.regs_limit = regs_ptr.wrapping_add(regs.len().min(ctx.max_regs));
+    match outcome {
+        crate::vm::Nested::Done(v) => {
+            if let Some(slot) = regs.get_mut(b + d) {
+                put(slot, v);
+            }
+            left
+        }
+        crate::vm::Nested::Fault {
+            cur,
+            pc,
+            base: fb,
+            message,
+            frames,
+        } => {
+            ctx.nested = frames;
+            fault_exit(
+                ctx,
+                regs_ptr.wrapping_add(fb),
+                i64::from(cur),
+                i64::try_from(pc).unwrap_or(0),
+                left,
+                message,
+            );
+            -1
+        }
     }
 }
 
@@ -1044,7 +1199,7 @@ pub(super) extern "C" fn jit_call_host<C>(
         Ok(Ok(v)) => store_result(ctx, regs, dst, &v),
         Ok(Err(e)) => fail(ctx, e),
         Err(payload) => {
-            ctx.panic = Some(payload);
+            record_panic(ctx, payload);
             fail(ctx, String::new())
         }
     }
@@ -1066,5 +1221,15 @@ pub(super) mod tests {
             PANIC_IN.with(|c| c.set(n - 1));
             assert!(n != 1, "injected helper panic");
         }
+    }
+
+    /// A second caught panic does not replace the first one's payload.
+    #[test]
+    fn the_first_panic_payload_is_kept() {
+        let mut slot = None;
+        super::keep_first(&mut slot, Box::new("first"));
+        super::keep_first(&mut slot, Box::new("second"));
+        let got = slot.and_then(|p| p.downcast_ref::<&str>().copied());
+        assert_eq!(got, Some("first"));
     }
 }

@@ -108,12 +108,14 @@ through the JIT:
 
 Each level of loop nesting multiplies an instruction's weight by 4 (up to
 three levels), because inner loops run more often. The function is
-compiled only if
-
-- the weighted sum is positive, and
-- every function it calls is profitable too. Cycles are assumed
-  profitable, and the check looks at most 24 calls deep. A caller that
-  would side-exit into an interpreted callee on every call would lose.
+compiled only if its own weighted sum is positive. A call to a callee
+that will not get machine code itself (not profitable, refused or
+abandoned; cycles are assumed profitable, and the check looks at most 24
+calls deep) does not save a native call's +3 ns but costs a nested
+interpreter run (see Calls), about 50 ns more than the interpreter's own
+call (−50 ns, `Saving::Nested`). So a caller is judged on what it
+gains itself; an uncompilable callee no longer keeps its callers
+interpreted, and no longer drags them out of machine code on every call.
 
 Helper calls cost more than the interpreter's inline handlers because
 machine code writes back the registers it keeps in CPU registers before
@@ -276,8 +278,14 @@ Facts end (the *kill rules*, applied in one place each):
   continuation (`Tr::continue_in`), whose only other predecessors are
   cold blocks that leave machine code. So facts never cross a loop
   header, a join, or the target of any branch: there is nothing to
-  intersect, a join starts empty. The one exception is the rejoin
-  after an inline store's slow path (below);
+  intersect, a join starts empty. The exceptions are joins whose other
+  predecessor changes no container: the rejoin after an inline drop
+  check of a register being redefined (the cold path drops the old
+  value through `jit_drop_slot`; dropping a register's previous value
+  cannot reallocate, re-kind, borrow or share a container a fact names,
+  since each such container is held by its own slot), the rejoin after
+  the end of a write-back sequence, and the rejoin after an inline
+  store's slow path (below);
 * **every helper call** (`Tr::call_helper`: steps, lean container
   helpers, drops, `push`, `pop`, host and builtin calls, the budget
   helpers) and **every Spark call** (native or not). Only `call_pure`
@@ -304,8 +312,28 @@ Facts end (the *kill rules*, applied in one place each):
   one value slot of a `Values` array or a register and may replace the
   element by a copy but never reallocates, re-kinds or borrows an array
   beyond its own call, the array facts stay and the element and field
-  facts of array elements (and of the stored-to register) end; after a
-  whole-element store's helper nothing stays.
+  facts of other array elements (and of the stored-to register) end;
+  after a whole-element store's helper nothing stays. The stored-to
+  struct's own facts survive (`Tr::reprove_store`): after the helper,
+  the slow path proves them again (array tag, storage kind and no
+  borrow, bounds, struct tag, field count, uniqueness) and passes the
+  new pointers to the join as block parameters, the fast path passes its
+  own. These guards cannot fail after the helper returned (it returns
+  only after a `try_borrow_mut`, an in-bounds index into `Values`
+  storage holding a struct with the field, and `StructValue::make_mut`,
+  which leaves the struct with one strong and no weak reference); if one
+  did, the code would leave *after* the store (`Fail::After`: at
+  `pc + 1`, with the fuel of a run that completed `pc`). The stored-to
+  struct's field facts hold on both paths: the helper wrote the same
+  field with the same class, and a copy on write copies the others. So
+  `p[i].x = a` then `p[i].y = b` then `p[i].z = c` checks the array,
+  the bounds and the element once, also when the first store took its
+  slow path; nbody's inner loop runs about 20% faster for it.
+
+`JitStats::fact_hits` counts, at compile time, the guards left out
+because a fact proved them (array lookups and element lookups reused,
+field accesses that needed no check); the tests assert it on the shapes
+above.
 
 Why reusing a pointer is sound: every fact is keyed on a slot that holds
 a strong reference (a register or global) and is dropped when that slot
@@ -313,8 +341,10 @@ is redefined, so the container outlives the fact; and between the guard
 and the reuse no helper, callee or host code ran (they kill all facts),
 so nothing could reallocate the data, change the length or kind, take a
 borrow, or add a reference (in machine code only helpers change
-reference counts; an inline drop check calls its helper on a cold path
-whose join is a block switch). A callee that shrinks, grows, clears,
+reference counts; the joins that keep facts after a helper are the
+three above, whose helpers only drop a value, close a write-back
+sequence, or write one field, and dropping only ever lowers counts and
+releases borrows). A callee that shrinks, grows, clears,
 replaces or shares the array is therefore always seen: the access after
 the call reloads and re-checks everything.
 
@@ -389,10 +419,29 @@ If a check fails, the caller side-exits *before* the call (a soft exit).
 The interpreter then repeats the call and raises the same error, or keeps
 going (the native stack limit is not a language limit).
 
-The callee is found in the module's code table. If the table has no code
-yet, `jit_resolve` compiles the callee when it is hot and enough stack is
-left to run the compiler. Otherwise the caller side-exits and the
-interpreter makes the call.
+The callee is found in the module's code table. If it has no machine
+code (cold, refused or abandoned), the call goes through
+`jit_call_interp`: the interpreter runs the callee *nested* under the
+machine code, on the same register stack (`vm::call_nested`), and
+returns to the native caller with the result in its register and the
+fuel left. `jit::enter` reserves the register stack's capacity up to
+`max_registers` plus one window before it takes pointers into it, so a
+nested run never moves it (checked after every run). Depth limits and
+messages are the interpreter's (`Vm::depth_base` counts the frames below
+a nested run). A fault in the nested run returns with its interpreter
+frames intact: the native callers unwind as after any callee that left
+machine code, and `jit::enter` puts the nested frames on top, so the
+message, trace and instruction count are the interpreter's. A cold
+callee is compiled by the nested run's own hotness poll once it is hot.
+
+The nested run is not possible when the register stack could not be
+reserved (limits too large), inside a write-back sequence, with too
+little native stack (128 KiB), or when the callee's frame would pass the
+register limit; then, before any effect, the caller leaves machine code
+(a soft exit, `ctx::SOFT_NO_CODE`) and the interpreter makes the call.
+`JitStats::interpreted_calls` counts nested runs, `JitStats::call_exits`
+these exits; only exits to a callee that will never get code count
+towards abandoning the caller.
 
 ### Native stack
 
@@ -408,7 +457,10 @@ part of the real thread stack:
   thread.
 - If the stack pointer is not between them (a fiber, a coroutine or a
   signal stack the platform does not report), machine code is not
-  entered and nothing is compiled.
+  entered and nothing is compiled. That answer is not cached: only
+  bounds that hold for the thread's own stack (or that the platform
+  could not report at all) are, so a first call from a foreign stack
+  does not disable machine code for the rest of the thread.
 - On Linux the main thread's stack grows on demand, and the kernel keeps
   a guard gap (`stack_guard_gap`, 256 pages by default) between it and
   the mapping below. With a large stack size limit, glibc reports the low
@@ -449,9 +501,14 @@ compiler spend are bounded:
 | SSA values | 48 000 per function | translation stops at once; not compiled |
 | Variables × blocks | 4 M per function (Cranelift's SSA maps, 16 MiB) | translation stops at once; not compiled |
 | Native frame | 64 KiB | not compiled |
+| Machine code per function | 40 bytes per IR instruction + 16 KiB | compiled again without optimizations; not compiled if still over |
+| Code generation time of one function | 50 ms | this and every later function of the module are generated without optimizations |
 | Analysis work per module | 50 M units | nothing more is compiled for the module |
 | IR per module | 400 000 instructions | nothing more is compiled for the module |
+| Machine code per module | 16 MiB | nothing more is compiled for the module |
+| Code generation time per module | 2 s | nothing more is compiled for the module |
 | Functions per module | 2 048 | nothing more is compiled for the module |
+| Machine code live in the process | 256 MiB (all modules of all VMs; freed with its module) | further functions are not compiled |
 
 **Refusal is decided before the expensive work.** The analysis
 (`analysis::Work`) charges each phase before running it, from sizes
@@ -477,15 +534,28 @@ finds the registers to write back from a bitset of the dirty registers
 function count against the module's budgets also when the function ends
 up refused. A refused function is never analysed again.
 
-Measured on an i9-10900KF (release build): the worst single compile on
-adversarial shapes (many live registers across many nested loops, just
-under the IR limit) takes about 30 ms and 18 MB peak memory; a function
-refused by the estimates costs well under a millisecond, one refused at
-the IR limit about 1 ms; a module whose 600 functions are all hot spends
-about 1 s compiling in total before its IR budget is spent (the
-reproducer that used to take 0.8 s and 1.1 GB for one refused function
-now costs 0.4 ms). `tests/jit.rs` asserts the work counters
-(`Module::jit_stats`) on these shapes rather than wall-clock times.
+**Code size and code generation time are bounded too.** Optimized
+machine code takes 5–15 bytes per IR instruction. Past 40 (plus 16 KiB)
+the optimizer has duplicated code; the function is generated again
+without optimizations (`Backend::plain`, output and time linear in the
+IR) and refused if that is still too large. A code generation slower
+than 50 ms switches the module to unoptimized code generation for good.
+The process-wide limit is an atomic counter of live code bytes, so many
+VMs (or many hot reloads that keep their old modules alive) cannot pin
+more than 256 MiB of code between them.
+
+Measured on an i9-10900KF (release build, `SPARK_JIT=force`, whole
+process): 400 straight-line division guards in one loop (`gq`) compile
+to 57 KB of code in 22 ms and 18 MB peak memory (before the cold-path
+rules below: 2.2 MB, 1.05 s, 300 MB); 800 shift guards are refused at
+the IR limit in 6 ms and 12 MB (1.5 s and 561 MB before); 50 such
+functions take 0.46 s and 33 MB in total (10.5 s and 137 MB before). A
+function refused by the estimates costs well under a millisecond. A
+module whose 600 functions are all hot (`Auto`) compiles 327 of them,
+2.2 MB of code, in about 0.9 s before its IR budget is spent, at 43 MB.
+`tests/jit.rs` asserts the work counters and code sizes
+(`Module::jit_stats`, `Module::jit_code_size`) on these shapes rather
+than wall-clock times.
 
 **Hot reload.** The budgets belong to a module. Reloading a script
 compiles a new module, which starts with fresh budgets, and the old
@@ -494,10 +564,31 @@ the host (an editor action), never by a script, so a script cannot reset
 its own budget; a host that reloads in a loop pays for each compile like
 for the first.
 
-Code size is linear in the bytecode: guards share their exit stubs
-(one per set of registers to write back, with pc and fuel passed as
-arguments), and at most 16 registers are kept dirty at once, so a stub
-writes back at most 16. A compile that fails midway (a Cranelift error
+**Cold paths do not recompute the hot path.** Each guard branches to
+its own cold block, which computes the exit's pc and fuel and jumps to
+an exit stub shared by consecutive exits that write back the same
+registers (at most 16 registers are kept dirty at once, so a stub
+writes back at most 16). Cranelift places a pure value where it is
+first used in dominator order, so a value an exit writes back would be
+recomputed inside the cold block, together with every pure value it
+depends on that the hot path has not placed yet: with `n` guards along
+one chain of arithmetic that is `n²` instructions, and as many live
+ranges kept open to the cold blocks. So a cold block receives such a
+value as a block parameter (*anchored*: `Tr::anchor_regs`) when
+recomputing it would cost more than 64 instructions and leaves (the
+loads and other non-pure values it reads, each kept live up to the cold
+block), or when the function's total recomputation would exceed its IR
+so far; cheaper values are recomputed (passing everything costs about
+10% on `nbody`). Two details make this work. Cranelift removes block
+parameters that receive the same value on every edge, which is every
+parameter of a block with one predecessor, so each cold block has a
+second, never-taken predecessor (`brif` on the always-zero
+`JitCtx::zero` byte) that passes zeros (`Tr::keep_params`). And a guard's
+continuation is sealed as soon as its only predecessor is known, so the
+size walk sees real values rather than SSA placeholders. Code size is
+then linear in the number of guards, helper calls and fuel check
+points, whatever is live across them (`tests/jit.rs`:
+`guarded_lines_cost_linear_code`, `code_size_stays_linear_and_bounded`). A compile that fails midway (a Cranelift error
 or panic) retires the module's backend: nothing more is compiled for
 it, and its existing code keeps running.
 
@@ -543,8 +634,10 @@ much of the segment's charge belongs to instructions not yet executed
 The fuel test is not repeated in every segment. Check points are pc 0,
 every entry, every backward branch target and the segment after a call
 or helper. A check point tests that the fuel covers the longest path of
-segments up to the next check point (at most 256 instructions); the other
-segments only subtract their charge. If the test fails, the code exits
+segments up to the next check point; the other segments only subtract
+their charge. A segment start where that path would exceed 256
+instructions becomes a check point itself, so a check covers its own
+segment (whole, however long) plus at most 256 instructions beyond it. If the test fails, the code exits
 at the check point with the fuel unchanged, as above. So a loop body
 without calls tests the fuel once per iteration, and the fuel never goes
 negative between check points.
@@ -567,7 +660,7 @@ Anything native code cannot finish exactly triggers a side exit:
 - an out-of-bounds index;
 - running out of fuel;
 - depth, register or stack limits;
-- a callee with no code.
+- a callee with no code that cannot be run nested (see Calls).
 
 The protocol:
 
@@ -597,9 +690,15 @@ the interpreter. Unwinding never crosses generated frames. Every helper
 reports a caught panic to the machine code (a negative result), and the
 machine code leaves at once: helpers without a result of their own
 (`jit_drop_slot`, `jit_release`, `jit_ret_mem`, which only move and drop
-values and are not expected to panic) return 0 or -1 too, so no machine
-code runs between a caught panic and its resumption (tested by injecting
-a panic into `jit_release`).
+values and are not expected to panic) return 0 or -1 too. A caught panic
+also sets `JitCtx::panicked`; a native caller that sees a callee fail
+checks it first and then goes straight to the failure return without
+writing back registers or pushing interpreter frames, and `jit::enter`
+resumes the panic before it counts an exit or touches the frame stack.
+So no machine code runs between a caught panic and its resumption
+(tested by injecting a panic into `jit_release` and into a unit helper).
+If a second panic is caught before the first is resumed, the first
+payload is kept (`helpers::record_panic`).
 
 ### Returns
 
@@ -765,9 +864,18 @@ side effects and printed output. It covers:
 - instances sharing a module, a second VM entering the JIT during a host
   call;
 - hundreds of modules created and dropped;
-- host panics;
-- compile budgets: code size linear in the number of guards, bounded per
-  function and module; the work counters of refused functions (wide
+- host panics, including a panic in a helper without a result of its
+  own (no side exit counted, the first payload kept); native-stack
+  bounds looked up first from a foreign stack;
+- calls from machine code to callees without code (cold, refused,
+  abandoned, faulting, recursing) run nested in the interpreter, with
+  the same results, traces and counts, and without exits
+  (`JitStats::interpreted_calls`, `call_exits`);
+- compile budgets: code size linear in the number of guards (arithmetic
+  chains, field reads, element reads, helper-call lines and fuel check
+  points, with long chains live), bounded per function (a function over
+  its code budget is compiled again without optimizations, or refused)
+  and per module; the work counters of refused functions (wide
   nested loops, 600 hot functions) and of a spent module budget; only
   hot callees compiled by native calls; rare
   and soft exits not abandoning functions; a retired backend;
@@ -786,7 +894,8 @@ side effects and printed output. It covers:
   redefined between accesses; whole-element stores followed by field
   writes; bounds at `i64::MIN`, `-1`, the length and `i64::MAX`; long
   loops entered by on-stack replacement; every instruction budget and
-  allocation budgets;
+  allocation budgets; facts surviving field stores whose slow path
+  copies a shared element or register struct (`JitStats::fact_hits`);
 - every inline container path in a hot loop that must compile and run
   without a single side exit (`Module::jit_stats`, `jit_is_compiled`),
   and after every differential run, that no function the analysis

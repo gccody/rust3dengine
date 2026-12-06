@@ -62,6 +62,12 @@ pub(crate) struct JitCtx {
     /// ([`SOFT_LIMIT`], [`SOFT_NO_CODE`]; 0 otherwise). Soft exits do not
     /// count towards abandoning the function.
     pub(super) exit_soft: u8,
+    /// Always 0: the condition of the never-taken branch that keeps a
+    /// cold block's parameters (see `translate::Tr::keep_params`).
+    pub(super) zero: u8,
+    /// A helper caught a panic (`panic` holds the payload): callers leave
+    /// at once instead of becoming interpreter frames.
+    pub(super) panicked: u8,
     /// Native calls deoptimize when the stack pointer is below this.
     pub(super) stack_floor: usize,
     /// Small results of helpers (branch decisions).
@@ -72,6 +78,19 @@ pub(crate) struct JitCtx {
     // ---- Rust side only ----
     pub(super) regs_ptr: *mut Value,
     pub(super) regs_len: usize,
+    /// The register stack itself, for nested interpreter runs
+    /// (`helpers::jit_call_interp`). Its buffer starts at `regs_ptr`.
+    pub(super) regs_vec: *mut Vec<Value>,
+    /// The register stack's capacity covers everything a nested run can
+    /// grow it to (`max_regs + vm::WINDOW`), so a nested run never moves
+    /// it: only then may machine code call interpreted functions.
+    pub(super) nest: bool,
+    /// The VM's register limit (`max_registers`).
+    pub(super) max_regs: usize,
+    /// The VM's call depth limit (`max_call_depth`).
+    pub(super) call_depth_max: usize,
+    /// The VM's JIT mode (for nested runs).
+    pub(super) mode: crate::vm::JitMode,
     pub(super) globals_len: usize,
     /// `*const Module<C>`.
     pub(super) module: *const (),
@@ -91,6 +110,9 @@ pub(crate) struct JitCtx {
     /// Interpreter frames of native callers, pushed while unwinding
     /// (innermost first).
     pub(super) unwind: Vec<Frame>,
+    /// Interpreter frames of a nested run that faulted, outermost first:
+    /// they go above the unwound native frames.
+    pub(super) nested: Vec<Frame>,
     /// A panic caught in a helper, resumed once the interpreter's state is
     /// consistent again.
     pub(super) panic: Option<Box<dyn std::any::Any + Send>>,
@@ -121,6 +143,8 @@ pub(super) const OFF_EXIT_FUEL: i32 = off(offset_of!(JitCtx, exit_fuel));
 pub(super) const OFF_EXIT_FUNC: i32 = off(offset_of!(JitCtx, exit_func));
 pub(super) const OFF_CRITICAL: i32 = off(offset_of!(JitCtx, critical));
 pub(super) const OFF_EXIT_SOFT: i32 = off(offset_of!(JitCtx, exit_soft));
+pub(super) const OFF_ZERO: i32 = off(offset_of!(JitCtx, zero));
+pub(super) const OFF_PANICKED: i32 = off(offset_of!(JitCtx, panicked));
 pub(super) const OFF_STACK_FLOOR: i32 = off(offset_of!(JitCtx, stack_floor));
 pub(super) const OFF_SCRATCH: i32 = off(offset_of!(JitCtx, scratch));
 pub(super) const OFF_RET: i32 = off(offset_of!(JitCtx, ret));
