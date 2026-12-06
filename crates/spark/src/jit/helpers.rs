@@ -1576,11 +1576,32 @@ pub(super) extern "C" fn jit_call_host<C>(
     // SAFETY: the host context pointer is valid and unaliased during the
     // call (see the module docs); `C` is the module's host type.
     let host = unsafe { &mut *ctx.host.cast::<C>() };
+    let Some(d) = usize::try_from(dst).ok().filter(|&d| d < regs.len()) else {
+        return fail(ctx, BAD_REG);
+    };
+    // The result goes into its register inside the closure (what
+    // `vm::call_host` and the interpreter's `set!` do, inlined): returning
+    // the `Result<Value, _>` out of `catch_unwind` moves it twice right
+    // after the host function wrote it piece by piece, which cost a third
+    // of the call (133 against 95 ms for 10 M calls of `host.noop`). A
+    // separate out-of-line function for the store costs 1.2 ns more per
+    // call, a typed in-place store 1.1 ns more than this plain `put`.
     let r = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        crate::vm::call_host(imp, host, regs, args)
+        let start = usize::from(args);
+        let result = match regs.get(start..start + imp.argc) {
+            Some(argv) => (imp.func)(host, argv),
+            None => Err("internal error: argument window out of range".to_string()),
+        };
+        match result {
+            Ok(v) if v.shallow_matches(&imp.ret) => {
+                put(&mut regs[d], v);
+                Ok(())
+            }
+            other => crate::vm::host_result_error(imp, other).map(|_| ()),
+        }
     }));
     match r {
-        Ok(Ok(v)) => store_result(ctx, regs, dst, &v),
+        Ok(Ok(())) => 0,
         Ok(Err(e)) => fail(ctx, e),
         Err(payload) => {
             record_panic(ctx, payload);

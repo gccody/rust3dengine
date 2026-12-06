@@ -457,6 +457,20 @@ system time are the kernel's page faults while the 200 000-element array
 grows, the same in every mode). The cost model counts these as lean
 helpers (−2 ns per execution).
 
+### Host calls
+
+`jit_call_host` calls the host function inside `catch_unwind` and moves
+its result into the destination register inside the same closure. The
+earlier version returned the `Result<Value, String>` out of
+`catch_unwind` and stored it afterwards: two whole-value moves of a
+result the host function had just written piece by piece, each a
+store-forwarding stall, which cost about a third of a call (10 M calls
+of `host.noop`: 133 ms against 95 now; the interpreter takes 141). An
+out-of-line function for the store costs about 1.2 ns more per call and
+a typed in-place store (as the interpreter's `call_host_into` does)
+1.1 ns more than the plain `put`, so a seemingly equivalent move of the
+store "inside the helper" can end up slower than the original.
+
 ### Calls
 
 A native call between compiled functions uses Cranelift's `tail` calling
