@@ -203,6 +203,90 @@ fn map_mix() -> str {
     for k, v in s { text += k + str(v) + "," }
     return f"{acc} {seen} {m.len()} {present} {s.len()} {ids[self]} {ids.get(self, 0)} {ids.has(self)} {b} {text}"
 }
+struct Item {
+    id: int
+    name: str
+    tags: [int]
+    pos: vec3
+}
+enum Tok { Num(float), Word(str), End }
+// Struct, enum and array construction with every kind of field, pushed and
+// read back.
+fn alloc_mix() -> str {
+    var items: [Item] = []
+    var toks: [Tok] = []
+    for i in 0..40 {
+        items.push(Item { id: i, name: "n" + str(i), tags: [i, i * 2], pos: vec3(float(i), 0.0, 1.0) })
+        if i % 3 == 0 {
+            toks.push(Tok.Word("w" + str(i)))
+        } else if i % 3 == 1 {
+            toks.push(Tok.Num(float(i) * 0.5))
+        } else {
+            toks.push(Tok.End)
+        }
+    }
+    var total = 0
+    var words = ""
+    for it in items { total += it.id + it.tags[1] + it.name.len() }
+    for t in toks {
+        match t {
+            Num(x) => total += int(x)
+            Word(w) => words += w
+            End => total += 1
+        }
+    }
+    let first = items[0]
+    var moved = first
+    moved.id = 99
+    let pair = [first, moved]
+    return f"{total} {words} {first.id} {moved.id} {items.len()} {items[39].pos} {pair.len()}"
+}
+// Map lookups, `has`, `remove` and `get` with a default for every kind of
+// value, found and missing.
+fn value_maps() -> str {
+    var a: {int: float} = {}
+    var b: {str: str} = {}
+    var c: {int: [int]} = {}
+    var d: {int: vec3} = {}
+    var e: {int: bool} = {}
+    var f: {int: P} = {}
+    var g: {int: Shape} = {}
+    var h: {int: entity} = {}
+    var i2: {int: quat} = {}
+    for i in 0..12 {
+        a[i] = float(i) * 1.5
+        b["k" + str(i)] = "v" + str(i)
+        c[i] = [i, i + 1]
+        d[i] = vec3(float(i), 1.0, 2.0)
+        e[i] = i % 2 == 0
+        f[i] = P { x: float(i), y: 1.0 }
+        g[i] = Shape.Circle(float(i))
+        h[i] = self
+        i2[i] = quat.from_euler(0.1 * float(i), 0.0, 0.0)
+    }
+    var out = ""
+    for i in 4..16 {
+        let t = i % 7 + 3
+        let ka = a.get(i, -1.0)
+        let kb = b.get("k" + str(i), "none")
+        let kc = c.get(i, [])
+        let kd = d.get(i, vec3(0.0, 0.0, 0.0))
+        let ke = e.get(i, false)
+        let kf = f.get(i, P { x: -1.0, y: -1.0 })
+        let kh = h.get(i, self)
+        let ki = i2.get(i, quat.from_euler(0.0, 0.0, 0.0))
+        out += f"{ka}|{kb}|{kc}|{kd}|{ke}|{kf.x}|{kh == self}|{ki.w > 0.9};"
+        if g.has(i) { out += "g" }
+        out += str(a[t]) + b["k" + str(t)] + str(c[t]) + str(d[t]) + str(e[t]) + str(f[t].y) + ";"
+    }
+    var removed = 0
+    for i in 0..14 {
+        if a.remove(i * 2) { removed += 1 }
+        if b.remove("k" + str(i)) { removed += 10 }
+        if c.remove(i) { removed += 100 }
+    }
+    return f"{out} {removed} {a.len()} {b.len()} {c.len()}"
+}
 fn missing_key() -> int {
     var m: {int: int} = {1: 1}
     var acc = m[1]
@@ -329,6 +413,8 @@ fn ordinary_code_computes_the_same_both_ways() {
         "builtin_mix",
         "typed_mix",
         "map_mix",
+        "alloc_mix",
+        "value_maps",
     ] {
         let out = same(&module, func, &[], unlimited);
         assert!(out.result.starts_with("ok: "), "{func}: {}", out.result);
@@ -411,6 +497,8 @@ fn every_instruction_budget_ends_the_same_way() {
         "builtin_mix",
         "typed_mix",
         "map_mix",
+        "alloc_mix",
+        "value_maps",
     ] {
         let total = same(&module, func, &[], unlimited).instructions;
         for budget in 1..=total + 1 {
@@ -435,7 +523,14 @@ fn every_instruction_budget_ends_the_same_way() {
 #[test]
 fn every_allocation_budget_ends_the_same_way() {
     let module = compile_ok(PROGRAM);
-    for func in ["heap_mix", "math_mix", "typed_mix", "map_mix"] {
+    for func in [
+        "heap_mix",
+        "math_mix",
+        "typed_mix",
+        "map_mix",
+        "alloc_mix",
+        "value_maps",
+    ] {
         for bytes in (0..6000).step_by(8) {
             same(&module, func, &[], |c| c.max_allocation_bytes = Some(bytes));
         }

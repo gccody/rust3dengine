@@ -2359,6 +2359,19 @@ pub(crate) fn call_host<C>(
     };
     match result {
         Ok(v) if v.shallow_matches(&imp.ret) => Ok(v),
+        other => host_result_error(imp, other),
+    }
+}
+
+/// The fault of a host call whose `result` failed or does not have the
+/// declared type (the result of a call that was not fine).
+#[cold]
+#[inline(never)]
+pub(crate) fn host_result_error<C>(
+    imp: &HostImport<C>,
+    result: Result<Value, String>,
+) -> Result<Value, String> {
+    match result {
         Ok(v) => Err(format!(
             "host function `{}` returned a value of type `{}` but is declared to return `{}`",
             imp.name,
@@ -2514,89 +2527,6 @@ pub(crate) fn get_map(map: &Value, key: &Value) -> Result<Value, String> {
             Err(_) => Err("map is currently borrowed by the host".to_string()),
         },
         _ => Err(TYPE_FAULT.to_string()),
-    }
-}
-
-/// `regs[dst] = map.get(key, default)` (`MapGetOr`, with the default in the
-/// register after the key), or `regs[dst] = map[key]` when `default` is
-/// false (`GetMap`). Returns `false`, having changed nothing, when the
-/// instruction needs the full interpreter: a fault (not a map, not a valid
-/// key, map borrowed by the host; [`map_fault`] says which), or a missing
-/// key for `map[key]`. Out of line, so that the lookup does not take
-/// machine registers from the fast loop.
-#[inline(never)]
-fn map_get_into(regs: &mut [Value], dst: Reg, map: Reg, key: Reg, default: bool) -> bool {
-    let found = {
-        let (Some(Value::Map(m)), Some(k)) =
-            (regs.get(usize::from(map)), regs.get(usize::from(key)))
-        else {
-            return false;
-        };
-        let Ok(m) = m.try_borrow() else { return false };
-        match m.lookup(k) {
-            Some(Some(v)) => v.clone(),
-            Some(None) if default => match regs.get(usize::from(key) + 1) {
-                Some(d) => d.clone(),
-                None => return false,
-            },
-            _ => return false,
-        }
-    };
-    match regs.get_mut(usize::from(dst)) {
-        Some(slot) => {
-            put(slot, found);
-            true
-        }
-        None => false,
-    }
-}
-
-/// `regs[dst] = map.has(key)` (`MapHas`); `false` for a fault, as
-/// [`map_get_into`].
-#[inline(never)]
-fn map_has_into(regs: &mut [Value], dst: Reg, map: Reg, key: Reg) -> bool {
-    let has = {
-        let (Some(Value::Map(m)), Some(k)) =
-            (regs.get(usize::from(map)), regs.get(usize::from(key)))
-        else {
-            return false;
-        };
-        let Ok(m) = m.try_borrow() else { return false };
-        match m.lookup(k) {
-            Some(v) => v.is_some(),
-            None => return false,
-        }
-    };
-    match regs.get_mut(usize::from(dst)) {
-        Some(slot) => {
-            put(slot, Value::Bool(has));
-            true
-        }
-        None => false,
-    }
-}
-
-/// `regs[dst] = map.remove(key)` (`MapRemove`); `false` for a fault, as
-/// [`map_get_into`].
-#[inline(never)]
-fn map_remove_into(regs: &mut [Value], dst: Reg, map: Reg, key: Reg) -> bool {
-    let removed = {
-        let (Some(Value::Map(m)), Some(k)) =
-            (regs.get(usize::from(map)), regs.get(usize::from(key)))
-        else {
-            return false;
-        };
-        let (Ok(mut m), Some(k)) = (m.try_borrow_mut(), KeyRef::from_value(k)) else {
-            return false;
-        };
-        m.remove_ref(k).is_some()
-    };
-    match regs.get_mut(usize::from(dst)) {
-        Some(slot) => {
-            put(slot, Value::Bool(removed));
-            true
-        }
-        None => false,
     }
 }
 
