@@ -80,8 +80,7 @@ Spark before and after the interpreter work, from commit `7c70b69` to
 
 ### With the JIT
 
-Spark on 2026-12-06, same machine, at the merge of the container-access
-work (`docs/spark/jit.md`). The three columns are the default (`Auto`:
+Spark on 2026-12-06, same machine, after the container-access work (`docs/spark/jit.md`). The three columns are the default (`Auto`:
 only functions the cost model expects to win are compiled), the
 interpreter alone (`SPARK_JIT=0`) and every function compiled at its first
 call (`SPARK_JIT=force`). CPU seconds; LuaJIT with its JIT on for
@@ -89,15 +88,27 @@ comparison.
 
 | Program | Default | `SPARK_JIT=0` | `SPARK_JIT=force` | LuaJIT |
 |---|---|---|---|---|
-| fib | 0.028 s | 0.134 s | 0.028 s | 0.014 s |
-| mandel | 0.105 s | 0.459 s | 0.104 s | 0.063 s |
-| nbody | 0.333 s | 0.912 s | 0.334 s | 0.075 s |
-| sieve | 0.133 s / 15 MB | 0.189 s / 11 MB | 0.133 s / 15 MB | 0.067 s / 67 MB |
-| particles | 0.102 s | 0.219 s | 0.102 s | 0.033 s |
-| alloc | 0.484 s | 0.479 s | 0.506 s | 0.409 s |
-| map | 0.105 s | 0.103 s | 0.125 s | 0.056 s |
-| strings | 0.072 s | 0.071 s | 0.103 s | 0.102 s |
-| hostcall | 0.141 s | 0.148 s | 0.139 s | 0.123 s |
+| fib | 0.028 s | 0.134 s | 0.027 s | 0.014 s |
+| mandel | 0.104 s | 0.460 s | 0.104 s | 0.063 s |
+| nbody | 0.335 s | 0.901 s | 0.341 s | 0.075 s |
+| sieve | 0.133 s / 15 MB | 0.192 s / 11 MB | 0.135 s / 15 MB | 0.067 s / 67 MB |
+| particles | 0.102 s | 0.226 s | 0.101 s | 0.033 s |
+| alloc | 0.478 s | 0.507 s | 0.530 s | 0.409 s |
+| map | 0.102 s | 0.109 s | 0.135 s | 0.056 s |
+| strings | 0.071 s | 0.070 s | 0.102 s | 0.102 s |
+| hostcall | 0.134 s | 0.142 s | 0.135 s | 0.123 s |
+
+The interpreter changes that came after the table above were small:
+map lookups, `has` and `remove` store their result typed and in place
+(`map_get_into` and friends in `vm/fast.rs`), and a host call's result goes
+straight from the return slot into its register (`call_host_into`), which
+took `hostcall` from 0.148 s to 0.142 s with `SPARK_JIT=0` and from 0.139 s
+to 0.134 s by default. `alloc` did not move: about a quarter of its time is
+glibc returning the freed structs to the operating system and faulting
+them back in on the next round (about 130k page faults a run), which no
+interpreter change reaches. Running it with `MALLOC_TRIM_THRESHOLD_` and
+`MALLOC_MMAP_THRESHOLD_` raised, or with the allocator primed at start, takes
+it to about 0.36 s.
 
 `alloc`, `map` and `strings` stay interpreted in the default mode: their
 loops are dominated by allocation, map access and string building, which

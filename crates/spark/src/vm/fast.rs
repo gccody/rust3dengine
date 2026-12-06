@@ -43,11 +43,11 @@
 //! write-back sequence is open and no debugger watches lines.
 
 use super::{
-    Frame, WINDOW, call_host, concat, concat_n, for_each, for_map, map_get_into, map_has_into,
-    map_remove_into, new_array, new_map, new_struct, new_variant, put,
+    Frame, WINDOW, concat, concat_n, for_each, for_map, host_result_error, new_array, new_map,
+    new_struct, new_variant, put,
 };
 use crate::builtins::{self, Builtin, Plain};
-use crate::bytecode::{Function, Instr, Module};
+use crate::bytecode::{Function, HostImport, Instr, Module, Reg};
 use crate::map::KeyRef;
 use crate::meter::Meter;
 use crate::rng::Rng;
@@ -144,6 +144,32 @@ macro_rules! assign {
             Value::Unit => put(&mut $slot, Value::Unit),
         }
     };
+}
+
+/// Moves `v` into `slot`, typed and in place, like `assign!` does for a
+/// reference: results that come back from out-of-line functions (a
+/// constructor, a host function) sit in memory written piece by piece, and
+/// copying them whole into the register would stall like the `put` of a
+/// clone does (see `assign!`). Matching on the variant reads the tag and
+/// the payload with the widths they were written with, and a reference
+/// moves without a count update.
+#[inline(always)]
+fn put_owned(slot: &mut Value, v: Value) {
+    match v {
+        Value::Int(x) => store_typed!(*slot, Int, x),
+        Value::Float(x) => store_typed!(*slot, Float, x),
+        Value::Bool(x) => store_typed!(*slot, Bool, x),
+        Value::Vec3(x) => store_typed!(*slot, Vec3, x),
+        Value::Vec2(x) => store_typed!(*slot, Vec2, x),
+        Value::Quat(x) => store_typed!(*slot, Quat, x),
+        Value::Entity(x) => store_typed!(*slot, Entity, x),
+        Value::Str(x) => store_typed!(*slot, Str, x),
+        Value::Struct(x) => store_typed!(*slot, Struct, x),
+        Value::Array(x) => store_typed!(*slot, Array, x),
+        Value::Map(x) => store_typed!(*slot, Map, x),
+        Value::Enum(x) => store_typed!(*slot, Enum, x),
+        Value::Unit => put(slot, Value::Unit),
+    }
 }
 
 /// Field `field` of the struct (or enum payload) `v`.
@@ -284,6 +310,129 @@ macro_rules! with_index_field_mut {
             $else
         }
     }};
+}
+
+/// A looked-up value on its way into a register: plain data stays in
+/// machine registers and is stored typed and in place, as `assign!` does
+/// (see its docs); anything else is a cloned [`Value`].
+enum Got {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Other(Value),
+}
+
+impl Got {
+    #[inline(always)]
+    fn of(v: &Value) -> Got {
+        match v {
+            Value::Int(x) => Got::Int(*x),
+            Value::Float(x) => Got::Float(*x),
+            Value::Bool(x) => Got::Bool(*x),
+            v => Got::Other(v.clone()),
+        }
+    }
+}
+
+/// `regs[dst] = map.get(key, default)` (`MapGetOr`, with the default in the
+/// register after the key), or `regs[dst] = map[key]` when `default` is
+/// false (`GetMap`). Returns `false`, having changed nothing, when the
+/// instruction needs the full interpreter: a fault (not a map, not a valid
+/// key, map borrowed by the host; `map_fault` says which), or a missing
+/// key for `map[key]`.
+///
+/// Out of line, so that the lookup does not take machine registers from the
+/// fast loop. The registers are the loop's fixed-size window, so none of
+/// the accesses is bounds checked. The value is copied out of the map
+/// before the result register is written (the map lives in the same file).
+#[inline(never)]
+fn map_get_into(regs: &mut [Value; WINDOW], dst: Reg, map: Reg, key: Reg, default: bool) -> bool {
+    let got = {
+        let Value::Map(m) = &regs[usize::from(map)] else {
+            return false;
+        };
+        let Ok(t) = m.try_borrow() else { return false };
+        match t.lookup(&regs[usize::from(key)]) {
+            Some(Some(v)) => Got::of(v),
+            Some(None) if default => match regs.get(usize::from(key) + 1) {
+                Some(d) => Got::of(d),
+                None => return false,
+            },
+            _ => return false,
+        }
+    };
+    let slot = &mut regs[usize::from(dst)];
+    match got {
+        Got::Int(x) => store_typed!(*slot, Int, x),
+        Got::Float(x) => store_typed!(*slot, Float, x),
+        Got::Bool(x) => store_typed!(*slot, Bool, x),
+        Got::Other(v) => put(slot, v),
+    }
+    true
+}
+
+/// `regs[dst] = map.has(key)` (`MapHas`); `false` for a fault, as
+/// [`map_get_into`].
+#[inline(never)]
+fn map_has_into(regs: &mut [Value; WINDOW], dst: Reg, map: Reg, key: Reg) -> bool {
+    let has = {
+        let Value::Map(m) = &regs[usize::from(map)] else {
+            return false;
+        };
+        let Ok(m) = m.try_borrow() else { return false };
+        match m.lookup(&regs[usize::from(key)]) {
+            Some(v) => v.is_some(),
+            None => return false,
+        }
+    };
+    store_typed!(regs[usize::from(dst)], Bool, has);
+    true
+}
+
+/// `regs[dst] = map.remove(key)` (`MapRemove`); `false` for a fault, as
+/// [`map_get_into`].
+#[inline(never)]
+fn map_remove_into(regs: &mut [Value; WINDOW], dst: Reg, map: Reg, key: Reg) -> bool {
+    let removed = {
+        let Value::Map(m) = &regs[usize::from(map)] else {
+            return false;
+        };
+        let (Ok(mut m), Some(k)) = (
+            m.try_borrow_mut(),
+            KeyRef::from_value(&regs[usize::from(key)]),
+        ) else {
+            return false;
+        };
+        m.remove_ref(k).is_some()
+    };
+    store_typed!(regs[usize::from(dst)], Bool, removed);
+    true
+}
+
+/// Calls host import `imp` with the argument window at `args` and stores
+/// its checked result in register `dst` (`CallHost`; see [`call_host`]).
+/// The result goes from the host function's return slot straight into the
+/// register (`put_owned`), without passing through a second return value.
+#[inline(never)]
+fn call_host_into<C>(
+    imp: &HostImport<C>,
+    ctx: &mut C,
+    regs: &mut [Value; WINDOW],
+    args: Reg,
+    dst: Reg,
+) -> Result<(), String> {
+    let start = usize::from(args);
+    let result = match regs.get(start..start + imp.argc) {
+        Some(argv) => (imp.func)(ctx, argv),
+        None => Err("internal error: argument window out of range".to_string()),
+    };
+    match result {
+        Ok(v) if v.shallow_matches(&imp.ret) => {
+            put_owned(&mut regs[usize::from(dst)], v);
+            Ok(())
+        }
+        other => host_result_error(imp, other).map(|_| ()),
+    }
 }
 
 /// Releases the heap values a returning frame of `f` holds, as
@@ -829,22 +978,22 @@ pub(super) fn run<C>(m: &mut Machine<'_, '_, C>) {
                     set!(dst, v);
                 }
                 Instr::GetMap { dst, map, key } => {
-                    if !map_get_into(&mut regs[..], dst, map, key, false) {
+                    if !map_get_into(regs, dst, map, key, false) {
                         break;
                     }
                 }
                 Instr::MapHas { dst, map, key } => {
-                    if !map_has_into(&mut regs[..], dst, map, key) {
+                    if !map_has_into(regs, dst, map, key) {
                         break;
                     }
                 }
                 Instr::MapGetOr { dst, map, key } => {
-                    if !map_get_into(&mut regs[..], dst, map, key, true) {
+                    if !map_get_into(regs, dst, map, key, true) {
                         break;
                     }
                 }
                 Instr::MapRemove { dst, map, key } => {
-                    if !map_remove_into(&mut regs[..], dst, map, key) {
+                    if !map_remove_into(regs, dst, map, key) {
                         break;
                     }
                 }
@@ -866,9 +1015,8 @@ pub(super) fn run<C>(m: &mut Machine<'_, '_, C>) {
                     let Some(imp) = m.module.imports.get(import as usize) else {
                         break;
                     };
-                    match call_host(imp, m.ctx, &regs[..], args) {
-                        Ok(v) => set!(dst, v),
-                        Err(e) => fail!(e),
+                    if let Err(e) = call_host_into(imp, m.ctx, regs, args, dst) {
+                        fail!(e);
                     }
                 }
                 Instr::CallBuiltin { builtin, args, dst } => {
