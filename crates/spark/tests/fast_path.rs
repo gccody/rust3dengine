@@ -10,7 +10,7 @@
 mod common;
 
 use common::*;
-use spark::{Debugger, Instance, Module, Value, Vm, VmConfig};
+use spark::{Debugger, Instance, JitMode, Module, Value, Vm, VmConfig};
 use std::rc::Rc;
 
 const PROGRAM: &str = r#"
@@ -203,6 +203,90 @@ fn map_mix() -> str {
     for k, v in s { text += k + str(v) + "," }
     return f"{acc} {seen} {m.len()} {present} {s.len()} {ids[self]} {ids.get(self, 0)} {ids.has(self)} {b} {text}"
 }
+struct Item {
+    id: int
+    name: str
+    tags: [int]
+    pos: vec3
+}
+enum Tok { Num(float), Word(str), End }
+// Struct, enum and array construction with every kind of field, pushed and
+// read back.
+fn alloc_mix() -> str {
+    var items: [Item] = []
+    var toks: [Tok] = []
+    for i in 0..40 {
+        items.push(Item { id: i, name: "n" + str(i), tags: [i, i * 2], pos: vec3(float(i), 0.0, 1.0) })
+        if i % 3 == 0 {
+            toks.push(Tok.Word("w" + str(i)))
+        } else if i % 3 == 1 {
+            toks.push(Tok.Num(float(i) * 0.5))
+        } else {
+            toks.push(Tok.End)
+        }
+    }
+    var total = 0
+    var words = ""
+    for it in items { total += it.id + it.tags[1] + it.name.len() }
+    for t in toks {
+        match t {
+            Num(x) => total += int(x)
+            Word(w) => words += w
+            End => total += 1
+        }
+    }
+    let first = items[0]
+    var moved = first
+    moved.id = 99
+    let pair = [first, moved]
+    return f"{total} {words} {first.id} {moved.id} {items.len()} {items[39].pos} {pair.len()}"
+}
+// Map lookups, `has`, `remove` and `get` with a default for every kind of
+// value, found and missing.
+fn value_maps() -> str {
+    var a: {int: float} = {}
+    var b: {str: str} = {}
+    var c: {int: [int]} = {}
+    var d: {int: vec3} = {}
+    var e: {int: bool} = {}
+    var f: {int: P} = {}
+    var g: {int: Shape} = {}
+    var h: {int: entity} = {}
+    var i2: {int: quat} = {}
+    for i in 0..12 {
+        a[i] = float(i) * 1.5
+        b["k" + str(i)] = "v" + str(i)
+        c[i] = [i, i + 1]
+        d[i] = vec3(float(i), 1.0, 2.0)
+        e[i] = i % 2 == 0
+        f[i] = P { x: float(i), y: 1.0 }
+        g[i] = Shape.Circle(float(i))
+        h[i] = self
+        i2[i] = quat.from_euler(0.1 * float(i), 0.0, 0.0)
+    }
+    var out = ""
+    for i in 4..16 {
+        let t = i % 7 + 3
+        let ka = a.get(i, -1.0)
+        let kb = b.get("k" + str(i), "none")
+        let kc = c.get(i, [])
+        let kd = d.get(i, vec3(0.0, 0.0, 0.0))
+        let ke = e.get(i, false)
+        let kf = f.get(i, P { x: -1.0, y: -1.0 })
+        let kh = h.get(i, self)
+        let ki = i2.get(i, quat.from_euler(0.0, 0.0, 0.0))
+        out += f"{ka}|{kb}|{kc}|{kd}|{ke}|{kf.x}|{kh == self}|{ki.w > 0.9};"
+        if g.has(i) { out += "g" }
+        out += str(a[t]) + b["k" + str(t)] + str(c[t]) + str(d[t]) + str(e[t]) + str(f[t].y) + ";"
+    }
+    var removed = 0
+    for i in 0..14 {
+        if a.remove(i * 2) { removed += 1 }
+        if b.remove("k" + str(i)) { removed += 10 }
+        if c.remove(i) { removed += 100 }
+    }
+    return f"{out} {removed} {a.len()} {b.len()} {c.len()}"
+}
 fn missing_key() -> int {
     var m: {int: int} = {1: 1}
     var acc = m[1]
@@ -329,6 +413,8 @@ fn ordinary_code_computes_the_same_both_ways() {
         "builtin_mix",
         "typed_mix",
         "map_mix",
+        "alloc_mix",
+        "value_maps",
     ] {
         let out = same(&module, func, &[], unlimited);
         assert!(out.result.starts_with("ok: "), "{func}: {}", out.result);
@@ -411,6 +497,8 @@ fn every_instruction_budget_ends_the_same_way() {
         "builtin_mix",
         "typed_mix",
         "map_mix",
+        "alloc_mix",
+        "value_maps",
     ] {
         let total = same(&module, func, &[], unlimited).instructions;
         for budget in 1..=total + 1 {
@@ -435,7 +523,14 @@ fn every_instruction_budget_ends_the_same_way() {
 #[test]
 fn every_allocation_budget_ends_the_same_way() {
     let module = compile_ok(PROGRAM);
-    for func in ["heap_mix", "math_mix", "typed_mix", "map_mix"] {
+    for func in [
+        "heap_mix",
+        "math_mix",
+        "typed_mix",
+        "map_mix",
+        "alloc_mix",
+        "value_maps",
+    ] {
         for bytes in (0..6000).step_by(8) {
             same(&module, func, &[], |c| c.max_allocation_bytes = Some(bytes));
         }
@@ -513,4 +608,96 @@ fn outer(a: [int]) -> int {
         // The VM (and its register stack) is still alive.
         assert_eq!(Rc::strong_count(&rc), 1, "general loop: {general}");
     }
+}
+
+/// Registers the VM holds (`Vm`'s debug output lists them).
+fn registers_of(vm: &Vm) -> usize {
+    let text = format!("{vm:?}");
+    let rest = text.split(" registers: ").nth(1).expect("registers field");
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().expect("register count")
+}
+
+/// A function with `n` locals that are all live at the end, and the value
+/// it returns for the argument 1.
+fn many_locals(n: usize) -> (String, i64) {
+    let mut src = String::from("fn f(a: int) -> int {\n");
+    for i in 0..n {
+        src += &format!("    let v{i} = a + {i}\n");
+    }
+    src += "    var sum = 0\n";
+    for i in 0..n {
+        src += &format!("    sum += v{i}\n");
+    }
+    src += "    return sum\n}\n";
+    let n = i64::try_from(n).unwrap();
+    (src, n + n * (n - 1) / 2)
+}
+
+/// The largest register count in the module's disassembly (`[regs: N, ...`).
+fn max_regs(module: &Module<World>) -> usize {
+    module
+        .disassemble()
+        .split("[regs: ")
+        .skip(1)
+        .filter_map(|r| r.split(',').next()?.parse().ok())
+        .max()
+        .expect("a function")
+}
+
+#[test]
+fn the_register_window_follows_the_modules_needs() {
+    // A module of small functions runs in a window of 256 registers and
+    // leaves a small register stack behind; one function with more than 256
+    // registers moves the whole module to the full window. Both loops (the
+    // general one always uses the full window) agree on the results around
+    // the boundary.
+    let module = compile_ok(PROGRAM);
+    assert!(max_regs(&module) <= 256);
+    let mut vm = Vm::new();
+    vm.config_mut().jit = JitMode::Off;
+    let mut world = World::new();
+    let mut inst = Instance::new(Rc::clone(&module), SELF);
+    inst.init_globals(&mut vm, &mut world).unwrap();
+    inst.call(&mut vm, "int_mix", &[], &mut world).unwrap();
+    let small = registers_of(&vm);
+    assert!((256..4096).contains(&small), "{small}");
+    // Machine code gets the full window as soon as it runs (native callees
+    // are called in the register stack without growing it).
+    if cfg!(feature = "jit") && JitMode::from_env() != JitMode::Off {
+        let mut vm = Vm::new();
+        vm.config_mut().jit = JitMode::Eager;
+        let mut inst = Instance::new(Rc::clone(&module), SELF);
+        inst.init_globals(&mut vm, &mut world).unwrap();
+        inst.call(&mut vm, "int_mix", &[], &mut world).unwrap();
+        if module.jit_compiled_functions() > 0 {
+            assert!(registers_of(&vm) >= 65536, "{}", registers_of(&vm));
+        }
+    }
+
+    let mut classes = [false; 2];
+    for n in [
+        1, 100, 230, 250, 253, 254, 255, 256, 257, 258, 260, 300, 600,
+    ] {
+        let (src, expect) = many_locals(n);
+        let module = compile_ok(&src);
+        let out = same(&module, "f", &[Value::Int(1)], unlimited);
+        assert_eq!(out.result, format!("ok: Int({expect})"), "n = {n}");
+        let mut vm = Vm::new();
+        vm.config_mut().jit = JitMode::Off;
+        let mut world = World::new();
+        let mut inst = Instance::new(Rc::clone(&module), SELF);
+        inst.init_globals(&mut vm, &mut world).unwrap();
+        inst.call(&mut vm, "f", &[Value::Int(1)], &mut world)
+            .unwrap();
+        let full = max_regs(&module) > 256;
+        classes[usize::from(full)] = true;
+        let regs = registers_of(&vm);
+        if full {
+            assert!(regs >= 65536, "n = {n}: {regs} registers");
+        } else {
+            assert!(regs < 4096, "n = {n}: {regs} registers");
+        }
+    }
+    assert_eq!(classes, [true, true], "the sizes cover both windows");
 }

@@ -43,11 +43,11 @@
 //! write-back sequence is open and no debugger watches lines.
 
 use super::{
-    Frame, call_host, concat, concat_n, for_each, for_map, new_array, new_map, new_struct,
+    Frame, concat, concat_n, for_each, for_map, host_result_error, new_array, new_map, new_struct,
     new_variant, put,
 };
 use crate::builtins::{self, Builtin, Plain};
-use crate::bytecode::{Function, Instr, Module, Reg};
+use crate::bytecode::{Function, HostImport, Instr, Module, Reg};
 use crate::map::KeyRef;
 use crate::meter::Meter;
 use crate::rng::Rng;
@@ -413,6 +413,32 @@ fn map_remove_into<const W: usize>(regs: &mut [Value; W], dst: Reg, map: Reg, ke
     };
     store_typed!(regs[usize::from(dst) & (W - 1)], Bool, removed);
     true
+}
+
+/// Calls host import `imp` with the argument window at `args` and stores
+/// its checked result in register `dst` (`CallHost`; see [`call_host`]).
+/// The result goes from the host function's return slot straight into the
+/// register (`put_owned`), without passing through a second return value.
+#[inline(never)]
+fn call_host_into<C, const W: usize>(
+    imp: &HostImport<C>,
+    ctx: &mut C,
+    regs: &mut [Value; W],
+    args: Reg,
+    dst: Reg,
+) -> Result<(), String> {
+    let start = usize::from(args);
+    let result = match regs.get(start..start + imp.argc) {
+        Some(argv) => (imp.func)(ctx, argv),
+        None => Err("internal error: argument window out of range".to_string()),
+    };
+    match result {
+        Ok(v) if v.shallow_matches(&imp.ret) => {
+            put_owned(&mut regs[usize::from(dst) & (W - 1)], v);
+            Ok(())
+        }
+        other => host_result_error(imp, other).map(|_| ()),
+    }
 }
 
 /// Releases the heap values a returning frame of `f` holds, as
@@ -1003,9 +1029,8 @@ pub(super) fn run<C, const W: usize>(m: &mut Machine<'_, '_, C>) {
                     let Some(imp) = m.module.imports.get(import as usize) else {
                         break;
                     };
-                    match call_host(imp, m.ctx, &regs[..], args) {
-                        Ok(v) => set_owned!(dst, v),
-                        Err(e) => fail!(e),
+                    if let Err(e) = call_host_into(imp, m.ctx, regs, args, dst) {
+                        fail!(e);
                     }
                 }
                 Instr::CallBuiltin { builtin, args, dst } => {

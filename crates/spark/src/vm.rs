@@ -2409,6 +2409,19 @@ pub(crate) fn call_host<C>(
     };
     match result {
         Ok(v) if v.shallow_matches(&imp.ret) => Ok(v),
+        other => host_result_error(imp, other),
+    }
+}
+
+/// The fault of a host call whose `result` failed or does not have the
+/// declared type (the result of a call that was not fine).
+#[cold]
+#[inline(never)]
+pub(crate) fn host_result_error<C>(
+    imp: &HostImport<C>,
+    result: Result<Value, String>,
+) -> Result<Value, String> {
+    match result {
         Ok(v) => Err(format!(
             "host function `{}` returned a value of type `{}` but is declared to return `{}`",
             imp.name,
