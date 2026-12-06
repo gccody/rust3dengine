@@ -14,7 +14,7 @@
 mod common;
 
 use common::*;
-use spark::{Instance, JitMode, Module, Value, Vm, VmConfig};
+use spark::{Instance, JitMode, Module, Type, Value, Vm, VmConfig};
 use std::rc::Rc;
 
 const PROGRAM: &str = r#"
@@ -351,7 +351,7 @@ fn shapes(n: int) -> float {
 "#;
 
 /// What one call did, rendered for comparison.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Outcome {
     result: String,
     instructions: u64,
@@ -473,9 +473,11 @@ fn f(n: int) -> float { var s = 0.0
         &unlimited,
     );
     assert_eq!(module.jit_compiled_functions(), 2);
-    // ... loops dominated by container accesses stay interpreted (helper
-    // calls from machine code cost more than the interpreter's handlers),
-    // and so do their callers ...
+    // ... and so are loops over containers when machine code reads them
+    // itself, and their callers (a native call beats an interpreted one
+    // even with an argument copied through a helper). With every access a
+    // helper call (the layout probe failed, or `SPARK_JIT_INLINE=0`) the
+    // estimate for `g` is negative and both stay interpreted ...
     let heap = "fn g(xs: [int]) -> int { var s = 0
  for i in 0..xs.len() { s += xs[i]
  xs[i] = s }
@@ -485,6 +487,23 @@ fn f(n: int) -> int { var xs: [int] = [1, 2, 3, 4, 5, 6, 7, 8]
  for i in 0..n { t += g(xs) }
  return t }";
     let module = compile_ok(heap);
+    run(
+        &module,
+        "f",
+        &[Value::Int(2_000)],
+        JitMode::Auto,
+        3,
+        &unlimited,
+    );
+    let expect = if JitMode::inline_containers() { 2 } else { 0 };
+    assert_eq!(module.jit_compiled_functions(), expect);
+    // ... while loops dominated by instructions machine code can only run
+    // through the generic helper (allocation, pushes) stay interpreted.
+    let alloc = "struct Item { id: int, x: float }
+fn f(n: int) -> int { var items: [Item] = []
+ for i in 0..n { items.push(Item { id: i, x: float(i) * 0.5 }) }
+ return items.len() }";
+    let module = compile_ok(alloc);
     run(
         &module,
         "f",
@@ -973,4 +992,1098 @@ fn random_programs_agree_in_every_mode() {
         compiled * 10 >= seeds * 9,
         "only {compiled} of {seeds} random programs compiled"
     );
+}
+
+// ---- Compile budgets and tiering robustness ----
+
+/// `n` int locals updated by `m` lines that each divide (a guard) while
+/// all locals stay live: the shape that made code size grow with guards ×
+/// live registers.
+fn guard_heavy(n: usize, m: usize, containers: bool) -> String {
+    let mut out = vec!["var gs: [int] = [1, 2, 3, 4]".to_string()];
+    out.push("fn big(d: int) -> int {".to_string());
+    out.push("    var xs: [int] = [3, 1, 4, 1, 5]".to_string());
+    for i in 0..n {
+        out.push(format!("    var a{i} = d + {i}"));
+    }
+    for j in 0..m {
+        let (x, y, z) = (j % n, (j * 7 + 1) % n, (j * 13 + 2) % n);
+        if containers {
+            out.push(format!("    a{x} = xs[a{y} & 3] + gs[a{z} & 3]"));
+            out.push(format!("    xs[{}] = a{x}", j % 5));
+        } else {
+            out.push(format!("    a{x} = a{y} / (a{z} + 1)"));
+        }
+    }
+    out.push("    var s = 0".to_string());
+    for i in 0..n {
+        out.push(format!("    s += a{i}"));
+    }
+    out.push("    return s\n}".to_string());
+    out.push(
+        "fn main() -> int {\n    var t = 0\n    for i in 0..3 { t += big(i + 1) }\n    return t\n}"
+            .to_string(),
+    );
+    out.join("\n")
+}
+
+#[test]
+fn code_size_stays_linear_and_bounded() {
+    if !JitMode::available() {
+        return;
+    }
+    let size = |src: &str| {
+        let module = compile_ok(src);
+        let out = run(&module, "main", &[], JitMode::Eager, 1, &unlimited);
+        assert!(out[0].result.starts_with("ok: "), "{}", out[0].result);
+        (module.jit_compiled_functions(), module.jit_code_size())
+    };
+    for containers in [false, true] {
+        // Code per guarded line does not depend on how many registers are
+        // live: 10x the locals cost well under 2x the code.
+        // (Three functions: `big`, `main` and the globals' initializer.)
+        let m = if containers { 20 } else { 40 };
+        let (n_small, (b_small, ir_small)) = size(&guard_heavy(12, m, containers));
+        let (n_big, (b_big, ir_big)) = size(&guard_heavy(120, m, containers));
+        assert_eq!((n_small, n_big), (3, 3), "containers: {containers}");
+        assert!(
+            b_big < 2 * b_small && ir_big < 2 * ir_small,
+            "containers: {containers}: {b_small} -> {b_big} bytes, {ir_small} -> {ir_big} IR"
+        );
+        // Past the per-function budget, the function stays interpreted
+        // and costs (almost) nothing.
+        let (n, (bytes, ir)) = size(&guard_heavy(400, 3000, containers));
+        assert_eq!(n, 2, "containers: {containers}");
+        assert!(bytes < 20_000 && ir < 2_000, "{bytes} bytes, {ir} IR");
+        same(&guard_heavy(30, 60, containers), "main", &[], 1, &unlimited);
+    }
+}
+
+#[test]
+fn native_calls_compile_only_hot_callees() {
+    if !JitMode::available() {
+        return;
+    }
+    // `small` is hot and native; it calls `rare` once. `rare` must not be
+    // compiled on that native call (it is cold).
+    let src = "fn rare(d: int) -> int {
+    var s = 0
+    for i in 0..d { s += i * 3 % 7 }
+    return s
+}
+fn small(i: int) -> int {
+    if i == 500 { return rare(9) }
+    return i * 2 + 1
+}
+fn main() -> int {
+    var t = 0
+    for i in 0..1001 { t += small(i) }
+    return t
+}";
+    let module = compile_ok(src);
+    let out = run(&module, "main", &[], JitMode::Auto, 1, &unlimited);
+    assert!(out[0].result.starts_with("ok: "), "{}", out[0].result);
+    assert_eq!(module.jit_compiled_functions(), 2);
+    same(src, "main", &[], 2, &unlimited);
+}
+
+#[test]
+fn deep_recursion_and_rare_exits_do_not_abandon_functions() {
+    if !JitMode::available() {
+        return;
+    }
+    // Every call recurses past the native stack allowance several times
+    // (soft exits, well over the side-exit limit in total): the function
+    // stays compiled however often that happens.
+    let mut locals = String::new();
+    let mut sum = String::from("a");
+    for i in 0..40 {
+        locals.push_str(&format!("    let v{i} = a + {i}.25\n"));
+        sum.push_str(&format!(" + v{i}"));
+    }
+    let src = format!(
+        "fn deep(n: int, a: float) -> float {{
+    if n == 0 {{ return a }}
+{locals}    return deep(n - 1, ({sum}) * 0.0001)
+}}
+fn main() -> float {{
+    var t = 0.0
+    for i in 0..100 {{ t += deep(4000, float(i)) }}
+    return t
+}}"
+    );
+    let module = compile_ok(&src);
+    let cfg = |c: &mut VmConfig| {
+        c.max_call_depth = 10_000;
+        c.instruction_budget = Some(1 << 30);
+    };
+    let out = run(&module, "main", &[], JitMode::Auto, 1, &cfg);
+    assert!(out[0].result.starts_with("ok: "), "{}", out[0].result);
+    // `deep` (`main` runs once and its loop is short: not hot).
+    assert_eq!(module.jit_compiled_functions(), 1);
+    same(&src, "main", &[], 1, &cfg);
+    // A native function whose rare call to a function that cannot be
+    // compiled (too large) leaves machine code every time: rarely enough,
+    // it stays compiled; on every call, it is abandoned.
+    let callers = |every: usize| {
+        format!(
+            "{}
+fn f(i: int) -> int {{
+    var s = 0
+    for k in 0..20 {{ s += k * i % 7 }}
+    if i % {every} == 0 {{ return s + big(1) }}
+    return s
+}}
+fn run(n: int) -> int {{
+    var t = 0
+    for i in 1..n {{ t = (t + f(i)) % 1000003 }}
+    return t
+}}",
+            guard_heavy(400, 3000, false).replace("fn main()", "fn unused()")
+        )
+    };
+    let cfg = |c: &mut VmConfig| c.instruction_budget = Some(1 << 32);
+    for (every, compiled) in [(2000, 3), (1, 1)] {
+        let src = callers(every);
+        let module = compile_ok(&src);
+        // (Eager: in Auto, `f` would not be compiled at all, as a caller
+        // of a function that cannot be.)
+        let out = run(
+            &module,
+            "run",
+            &[Value::Int(20_000)],
+            JitMode::Eager,
+            1,
+            &cfg,
+        );
+        assert!(out[0].result.starts_with("ok: "), "{}", out[0].result);
+        // `run`, `f` and the globals' initializer, unless `f` (and with
+        // it `run`, whose native calls to `f` would leave too) gives up.
+        assert_eq!(module.jit_compiled_functions(), compiled, "every {every}");
+    }
+}
+
+/// Deep native recursion ending in a call to a function with a large
+/// frame (the shape that overflowed a 256 KiB stack).
+fn stack_hungry() -> String {
+    let mut big = String::from("fn big(d: int) -> int {\n");
+    for i in 0..100 {
+        big.push_str(&format!("    var a{i} = d + {i}\n"));
+    }
+    for j in 0..100 {
+        big.push_str(&format!(
+            "    a{} = a{} * 3 + a{}\n",
+            j % 100,
+            (j * 7 + 1) % 100,
+            (j * 13 + 2) % 100
+        ));
+    }
+    big.push_str("    var s = 0\n");
+    for i in 0..100 {
+        big.push_str(&format!("    s += a{i}\n"));
+    }
+    big.push_str("    return s\n}\n");
+    big + "fn rec(n: int, a: float, b: float, c: float, d: float) -> int {
+    if n == 0 { return big(1) }
+    let x = a * 1.5
+    let y = b + x
+    return rec(n - 1, y, x, c + 1.0, d - y) + int(x + y + c + d) % 3
+}
+fn main() -> int {
+    return rec(1000, 1.0, 2.0, 3.0, 4.0)
+}"
+}
+
+/// Uses about `bytes` of the native stack, then runs `f`.
+#[inline(never)]
+fn with_stack_used(bytes: usize, f: &dyn Fn()) {
+    if bytes < 4096 {
+        f();
+        return;
+    }
+    let pad = std::hint::black_box([0u8; 4096]);
+    with_stack_used(bytes - 4096, f);
+    std::hint::black_box(&pad);
+}
+
+#[test]
+fn small_or_nearly_full_stacks_are_safe() {
+    if !JitMode::available() {
+        return;
+    }
+    let src = stack_hungry();
+    let reference = run(&compile_ok(&src), "main", &[], JitMode::Off, 1, &unlimited);
+    // A thread with little stack: the interpreter alone gets by with it,
+    // so must the JIT (which then does not enter machine code at all).
+    for kib in [192, 320, 640] {
+        let src = src.clone();
+        let reference = reference.clone();
+        std::thread::Builder::new()
+            .stack_size(kib << 10)
+            .spawn(move || {
+                for mode in [JitMode::Auto, JitMode::Eager] {
+                    let got = run(&compile_ok(&src), "main", &[], mode, 1, &unlimited);
+                    assert_eq!(got, reference, "{kib} KiB, {mode:?}");
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    // Entered from deep in the host's own recursion, with little of a
+    // larger stack left.
+    let src2 = src.clone();
+    std::thread::Builder::new()
+        .stack_size(4 << 20)
+        .spawn(move || {
+            for used in [1 << 20, (3 << 20) + (512 << 10), (4 << 20) - (200 << 10)] {
+                with_stack_used(used, &|| {
+                    let got = run(
+                        &compile_ok(&src2),
+                        "main",
+                        &[],
+                        JitMode::Eager,
+                        1,
+                        &unlimited,
+                    );
+                    assert_eq!(got, reference, "{used} bytes used");
+                });
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+thread_local! {
+    /// The module the `nested` host function runs a second VM on.
+    static NESTED: std::cell::RefCell<Option<Rc<Module<World>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[test]
+fn a_second_vm_can_enter_the_jit_during_a_host_call() {
+    if !JitMode::available() {
+        return;
+    }
+    // `outer`, running as machine code, calls the host, which runs
+    // `inner` of the same module on a second VM (compiling it and
+    // entering its machine code) before returning.
+    let src = "fn inner(n: int) -> int {
+    var s = 0
+    for i in 0..n { s = (s * 31 + i) % 10007 }
+    return s
+}
+fn outer(n: int) -> int {
+    var t = 0
+    for i in 0..n { t = t + nested(i) + i * 2 }
+    return t
+}";
+    let (mut reg, _) = registry();
+    reg.global_function("nested", &[Type::Int], Type::Int, |w, args| {
+        let module = NESTED.with(|m| m.borrow().clone()).ok_or("no module")?;
+        let mut vm = Vm::new();
+        vm.config_mut().jit = JitMode::Eager;
+        let mut inst = Instance::new(module, SELF);
+        inst.init_globals(&mut vm, w).map_err(|e| e.to_string())?;
+        let n = args[0].as_int().unwrap_or(0) % 50;
+        inst.call(&mut vm, "inner", &[Value::Int(n)], w)
+            .map_err(|e| e.to_string())
+    })
+    .unwrap();
+    let mut results = Vec::new();
+    for mode in [JitMode::Off, JitMode::Auto, JitMode::Eager] {
+        let module = Rc::new(spark::compile(src, "test.spark", &reg).unwrap());
+        NESTED.with(|m| *m.borrow_mut() = Some(Rc::clone(&module)));
+        let mut vm = Vm::new();
+        vm.config_mut().jit = mode;
+        let mut world = World::new();
+        let mut inst = Instance::new(Rc::clone(&module), SELF);
+        inst.init_globals(&mut vm, &mut world).unwrap();
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            let r = inst.call(&mut vm, "outer", &[Value::Int(600)], &mut world);
+            got.push((format!("{r:?}"), vm.last_instruction_count()));
+        }
+        if mode == JitMode::Eager {
+            assert_eq!(module.jit_compiled_functions(), 2);
+        }
+        results.push(got);
+        NESTED.with(|m| *m.borrow_mut() = None);
+    }
+    assert_eq!(results[0], results[1]);
+    assert_eq!(results[0], results[2]);
+}
+
+// ---- Container access in machine code ----
+//
+// Machine code reads and writes array elements, struct fields and enum
+// tags and payloads itself, behind guards (value tag, array storage kind,
+// borrow state, bounds, element and field tags, copy on write). These
+// programs make every guard fail in the middle of a hot loop — in Eager
+// mode the loop is already native code when it happens — and require the
+// same outcome as the interpreter.
+
+const CONTAINERS: &str = r#"
+struct Item {
+    x: float
+    n: int
+    name: str
+    tags: [str]
+    v: vec3
+}
+enum Cell { Empty, Wall(int), Gate(float, str) }
+var xs: [int] = [1, 2, 3, 4, 5, 6, 7, 8]
+var fs: [float] = [0.5, -0.0, 2.5]
+var items: [Item] = [Item { x: 1.0, n: 1, name: "a" }, Item { x: 2.0, n: 2, name: "b" }]
+var cells: [Cell] = [Cell.Empty, Cell.Wall(3), Cell.Gate(1.5, "g")]
+var log: [str] = []
+
+fn read_at(i: int) -> int {
+    var s = 0
+    for k in 0..40 {
+        s += xs[k % 8]
+        if k == 25 { s += xs[i] }
+    }
+    return s
+}
+fn write_at(i: int) -> int {
+    var s = 0
+    for k in 0..40 {
+        xs[k % 8] = xs[(k + 1) % 8] + k
+        if k == 25 { xs[i] = 99 }
+        s += xs[k % 8]
+    }
+    return s
+}
+fn field_at(i: int) -> float {
+    var s = 0.0
+    for k in 0..40 {
+        s += items[k % 2].x
+        items[k % 2].n += 1
+        if k == 25 { s += items[i].x
+ items[i].x = 7.0 }
+    }
+    return s
+}
+fn local_at(i: int) -> float {
+    var a: [float] = [1.0, 2.0, 3.0]
+    var s = 0.0
+    for k in 0..40 {
+        a[k % 3] = a[(k + 2) % 3] * 0.5 + float(k)
+        s += a[k % 3]
+        if k == 30 { s += a[i] }
+    }
+    return s
+}
+fn shared() -> str {
+    var a: [int] = [0, 0, 0, 0]
+    let b = a
+    var s = 0
+    for k in 0..100 {
+        a[k % 4] = k
+        s += b[(k + 3) % 4]
+        var c = b
+        c[k % 4] += 1
+        s += a[k % 4]
+    }
+    return f"{s} {a} {b}"
+}
+fn shrink(xs2: [int]) -> int { xs2.pop()
+ return 0 }
+fn changes(mode: int) -> str {
+    var a: [int] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    var s = 0
+    var k = 0
+    while k < 60 {
+        s += a[k % a.len()]
+        if k % 7 == 6 {
+            if mode == 0 { shrink(a) }
+            if mode == 1 { a.push(k) }
+            if mode == 2 { a.clear()
+ a.push(k)
+ a.push(k + 1) }
+            if mode == 3 { a.insert(0, -k) }
+            if mode == 4 { a.remove(0) }
+        }
+        a[k % a.len()] = s % 100
+        k += 1
+    }
+    return f"{s} {a}"
+}
+fn shrink_then_read(n: int) -> int {
+    var a: [int] = [1, 2, 3, 4, 5, 6]
+    var s = 0
+    for k in 0..6 {
+        s += a[k]
+        if k == n { a.clear() }
+    }
+    return s
+}
+fn adopt() -> str {
+    var a: [int] = []
+    var f: [float] = []
+    var t: [str] = []
+    var s = 0
+    for k in 0..50 {
+        if k % 10 == 0 { a = []
+ f = []
+ t = [] }
+        a.push(k)
+        f.push(float(k) * 0.5)
+        t.push(str(k))
+        s += a[a.len() - 1] + int(f[f.len() - 1]) + t[t.len() - 1].len()
+    }
+    return f"{s} {a} {f} {t}"
+}
+fn cow() -> str {
+    var p = items[0]
+    var q = p
+    var s = 0.0
+    for k in 0..50 {
+        p.x += 1.0
+        p.n = k
+        s += q.x + p.x
+        if k == 20 { q = p }
+        if k == 30 { items[1] = p }
+        items[0].x += 0.5
+        s += items[1].x
+    }
+    return f"{s} {p.x} {p.n} {q.x} {q.n} {items[0].x} {items[1].x} {items[1].n}"
+}
+fn heap_fields() -> str {
+    var p = Item { x: 0.0, n: 0, name: "p" }
+    var s = 0
+    for k in 0..40 {
+        p.name = p.name + "x"
+        p.tags = ["t", str(k)]
+        p.tags.push("u")
+        s += p.name.len() + p.tags.len() + p.tags[1].len()
+        items[k % 2].name = str(k)
+        items[k % 2].tags = p.tags
+        s += items[k % 2].tags.len()
+    }
+    return f"{s} {p.name.len()} {p.tags} {items[0].name} {items[1].tags}"
+}
+fn kinds() -> str {
+    var b: [bool] = [true, false]
+    var i: [int] = [1, -2]
+    var f: [float] = [0.5, -0.0]
+    var v2: [vec2] = [vec2(1.0, 2.0)]
+    var v3: [vec3] = [vec3(1.0, 2.0, 3.0), vec3(-1.0, 0.0, 1.0)]
+    var q: [quat] = [quat(0.0, 0.0, 0.0, 1.0)]
+    var e: [entity] = [self, self]
+    var st: [str] = ["a", "bb"]
+    var nest: [[int]] = [[1], [2, 3]]
+    var none: [int] = []
+    var nonef: [vec3] = []
+    var acc = 0.0
+    var n = 0
+    for k in 0..60 {
+        b[k % 2] = not b[(k + 1) % 2]
+        i[k % 2] = i[(k + 1) % 2] * 3 % 1000
+        f[k % 2] = f[(k + 1) % 2] * -1.0
+        v2[0] = v2[0] * 0.5 + vec2(1.0, 0.0)
+        v3[k % 2] = v3[(k + 1) % 2] + vec3(0.25, 0.0, -0.25)
+        v3[0].y = v3[1].x
+        q[0] = quat(0.0, 0.0, float(k) * 0.01, 1.0)
+        e[k % 2] = e[(k + 1) % 2]
+        st[k % 2] = st[(k + 1) % 2] + "c"
+        nest[k % 2].push(k)
+        if b[0] { n += 1 }
+        acc += float(i[0]) + f[1] + v2[0].x + v3[1].y + q[0].z
+        if e[0] == self { n += 1 }
+        n += st[0].len() % 7 + nest[1][0] + none.len() + nonef.len()
+        for x in none { n += x }
+        for x in nonef { acc += x.x }
+    }
+    return f"{acc} {n} {b} {i} {f} {v2} {v3} {q[0].z} {st[0].len()} {nest[0].len()}"
+}
+fn floats_edge() -> str {
+    var a: [float] = [0.0 / 0.0, -0.0, 1.0 / 0.0]
+    var s = 0.0
+    var hits = 0
+    for k in 0..30 {
+        let x = a[k % 3]
+        if x == x { hits += 1 }
+        if x == 0.0 { hits += 10 }
+        a[k % 3] = x * -1.0
+        s += math.min(x, 1.0)
+    }
+    return f"{s} {hits} {a} {fs[1]} {1.0 / fs[1]}"
+}
+fn osr(n: int) -> str {
+    var a: [vec3] = [vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)]
+    var p = Item { x: 0.0, n: 0, name: "o" }
+    var t = 0.0
+    var i = 0
+    while i < n {
+        a[i % 2] = a[(i + 1) % 2] * 0.999 + vec3(0.001, 0.0, 0.0)
+        p.x += a[0].x
+        p.n += 1
+        t += p.x * 0.001
+        i += 1
+    }
+    return f"{t} {a} {p.x} {p.n}"
+}
+fn deep3(a: [int], i: int) -> int { return a[i] * 2 }
+fn deep2(a: [int], i: int) -> int { let v = vec3(1.0, 2.0, 3.0)
+ return deep3(a, i) + int(v.y) }
+fn deep1(n: int) -> int {
+    var a: [int] = [5, 6, 7, 8, 9]
+    var t = 0
+    for i in 0..20 { t += deep2(a, n + i)
+ if i % 2 == 0 { a.push(i) } }
+    return t
+}
+fn each() -> str {
+    var a: [int] = [1, 2, 3]
+    var ps: [Item] = [Item { x: 1.0, n: 1, name: "a" }, Item { x: 2.0, n: 2, name: "b" }]
+    var s = 0
+    var f = 0.0
+    for k in 0..20 {
+        for x in a {
+            s += x
+            if x == 2 and k % 5 == 0 { a.push(k) }
+            if a.len() > 12 { a.clear()
+ a.push(1) }
+        }
+        for p in ps {
+            f += p.x
+            s += p.n + p.name.len()
+        }
+        ps[k % 2].x += 0.5
+    }
+    return f"{s} {f} {a}"
+}
+fn tags() -> str {
+    var cs: [Cell] = [Cell.Empty, Cell.Wall(2), Cell.Gate(0.5, "x"), Cell.Wall(-1)]
+    var s = 0
+    var f = 0.0
+    for k in 0..60 {
+        match cs[k % 4] {
+            Empty => s += 1
+            Wall(n) => s += n
+            Gate(x, name) => { f += x
+ s += name.len() }
+        }
+        if k % 9 == 0 { cs[k % 4] = Cell.Gate(float(k), "k") }
+        if k % 13 == 0 { cs[(k + 1) % 4] = Cell.Wall(k) }
+        match cells[k % 3] {
+            Wall(n) => s += n
+            _ => s -= 1
+        }
+    }
+    return f"{s} {f}"
+}
+fn host_borrowed() -> int {
+    var s = 0
+    for k in 0..30 { s += xs[k % 8] }
+    xs[0] = s
+    return s
+}
+fn alloc_loop(n: int) -> str {
+    var ps: [Item] = []
+    var t = 0.0
+    for k in 0..n {
+        ps.push(Item { x: float(k), n: k, name: "i" })
+        var p = ps[k]
+        p.x += 1.0
+        ps[k] = p
+        t += ps[k].x + float(ps[k % 3].n)
+        p.tags = ["a"]
+    }
+    return f"{t} {ps.len()}"
+}
+"#;
+
+fn containers() -> String {
+    format!("{CONTAINERS}\nvar gpad = 0")
+}
+
+#[test]
+fn container_guards_failing_mid_loop_match_the_interpreter() {
+    let src = containers();
+    for i in [0, 3, 7, -1, -9, 8, 9, i64::MAX, i64::MIN] {
+        for func in ["read_at", "write_at"] {
+            same(&src, func, &[Value::Int(i)], 3, &unlimited);
+        }
+    }
+    for i in [0, 1, 2, -1, i64::MAX] {
+        same(&src, "field_at", &[Value::Int(i)], 3, &unlimited);
+        same(&src, "local_at", &[Value::Int(i)], 3, &unlimited);
+    }
+    let out = same(&src, "read_at", &[Value::Int(8)], 1, &unlimited);
+    assert!(
+        out[0]
+            .result
+            .contains("index 8 out of bounds for array of length 8"),
+        "{}",
+        out[0].result
+    );
+    let out = same(&src, "write_at", &[Value::Int(-1)], 1, &unlimited);
+    assert!(out[0].result.contains("out of bounds"), "{}", out[0].result);
+    for mode in 0..5 {
+        same(&src, "changes", &[Value::Int(mode)], 3, &unlimited);
+    }
+    for n in 0..6 {
+        same(&src, "shrink_then_read", &[Value::Int(n)], 3, &unlimited);
+    }
+    for func in [
+        "shared",
+        "adopt",
+        "cow",
+        "heap_fields",
+        "kinds",
+        "floats_edge",
+        "each",
+        "tags",
+    ] {
+        let out = same(&src, func, &[], 3, &unlimited);
+        assert!(
+            out[0].result.starts_with("ok: "),
+            "{func}: {}",
+            out[0].result
+        );
+    }
+    for n in [0, 1, 50, 5000] {
+        same(&src, "osr", &[Value::Int(n)], 2, &unlimited);
+    }
+    for n in [0, 4, 30] {
+        same(&src, "alloc_loop", &[Value::Int(n)], 2, &unlimited);
+    }
+}
+
+#[test]
+fn container_side_exit_three_frames_deep_matches() {
+    let src = containers();
+    // `a` grows every other iteration, so `deep3` reads out of bounds once
+    // `n + i` overtakes it: after several good native iterations for small
+    // `n` (ten for 0), at once for negative or large ones.
+    for n in [-1, 0, 3, 4, 5, 30] {
+        let out = same(&src, "deep1", &[Value::Int(n)], 2, &unlimited);
+        assert!(
+            out[0].result.contains("out of bounds"),
+            "{n}: {}",
+            out[0].result
+        );
+        for frame in ["deep3", "deep2", "deep1"] {
+            assert!(out[0].result.contains(frame), "{n}: {}", out[0].result);
+        }
+    }
+}
+
+#[test]
+fn arrays_borrowed_by_the_host_fail_the_same_way() {
+    let src = containers();
+    let mut seen = Vec::new();
+    for mode in MODES {
+        let module = compile_ok(&src);
+        let mut vm = Vm::new();
+        vm.config_mut().jit = mode;
+        let mut world = World::new();
+        let mut inst = Instance::new(Rc::clone(&module), SELF);
+        inst.init_globals(&mut vm, &mut world).unwrap();
+        let mut out = Vec::new();
+        let call = |inst: &mut Instance<World>, vm: &mut Vm, world: &mut World| match inst.call(
+            vm,
+            "host_borrowed",
+            &[],
+            world,
+        ) {
+            Ok(v) => format!("ok: {v:?} {}", vm.last_instruction_count()),
+            Err(e) => format!("error: {e} {}", vm.last_instruction_count()),
+        };
+        for _ in 0..3 {
+            out.push(call(&mut inst, &mut vm, &mut world));
+        }
+        let Some(Value::Array(a)) = inst.get_global("xs").cloned() else {
+            panic!("xs is not an array");
+        };
+        {
+            let _shared = a.borrow();
+            out.push(call(&mut inst, &mut vm, &mut world));
+        }
+        {
+            let _exclusive = a.borrow_mut();
+            out.push(call(&mut inst, &mut vm, &mut world));
+        }
+        out.push(call(&mut inst, &mut vm, &mut world));
+        seen.push(out);
+    }
+    assert!(seen[0][3].contains("borrowed by the host"), "{:?}", seen[0]);
+    assert!(seen[0][4].contains("borrowed by the host"), "{:?}", seen[0]);
+    assert!(seen[0][5].starts_with("ok: "), "{:?}", seen[0]);
+    assert_eq!(seen[0], seen[1], "Auto disagrees with the interpreter");
+    assert_eq!(seen[0], seen[2], "Eager disagrees with the interpreter");
+}
+
+#[test]
+fn container_budgets_end_the_same_way() {
+    let src = containers();
+    for (func, args) in [
+        ("kinds", vec![]),
+        ("cow", vec![]),
+        ("each", vec![]),
+        ("tags", vec![]),
+        ("changes", vec![Value::Int(2)]),
+    ] {
+        let total = same(&src, func, &args, 1, &unlimited)[0].instructions;
+        let step = (total / 300).max(1);
+        let mut budget = 1;
+        while budget <= total + 1 {
+            same(&src, func, &args, 1, &|c: &mut VmConfig| {
+                c.instruction_budget = Some(budget)
+            });
+            budget += if budget < 200 { 1 } else { step };
+        }
+    }
+    for (func, args) in [
+        ("heap_fields", vec![]),
+        ("alloc_loop", vec![Value::Int(30)]),
+        ("adopt", vec![]),
+        ("kinds", vec![]),
+    ] {
+        for bytes in (0..8000).step_by(40) {
+            same(&src, func, &args, 1, &|c: &mut VmConfig| {
+                c.max_allocation_bytes = Some(bytes)
+            });
+        }
+    }
+}
+
+#[test]
+fn container_programs_compile_in_eager_mode() {
+    if !JitMode::available() {
+        return;
+    }
+    let src = containers();
+    for func in ["kinds", "cow", "each", "tags", "heap_fields", "shared"] {
+        let module = compile_ok(&src);
+        run(&module, func, &[], JitMode::Eager, 1, &unlimited);
+        assert!(module.jit_compiled_functions() >= 1, "{func}");
+    }
+}
+
+/// The whole suite again with every container access through the Rust
+/// helpers (`SPARK_JIT_INLINE=0`, as when the layout probe fails), in a
+/// child process because the setting is read once per process.
+#[test]
+fn the_whole_suite_agrees_with_container_helpers_only() {
+    if !JitMode::available() || std::env::var_os("SPARK_JIT_INLINE").is_some() {
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(exe)
+        .env("SPARK_JIT_INLINE", "0")
+        .args([
+            "--skip",
+            "the_whole_suite_agrees_with_container_helpers_only",
+            "--test-threads=2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "suite failed with SPARK_JIT_INLINE=0:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("test result: ok"), "{stdout}");
+}
+
+// ---- Randomized differential testing, containers and control flow ----
+
+/// Expression and statement generator for [`rich_program`]: structs with
+/// `mut fn`s, arrays of every plain kind and of structs, enums with
+/// `match`, maps, `while` with `break`/`continue`, vectors and
+/// quaternions, globals changed by callees, recursion.
+struct Rich<'a>(&'a mut Rng);
+
+impl Rich<'_> {
+    fn int(&mut self, d: u32) -> String {
+        let leaves = [
+            "a",
+            "b",
+            "i",
+            "n",
+            "gi",
+            "acc",
+            "3",
+            "-1",
+            "7",
+            "0",
+            "xs[i & 3]",
+            "p.k",
+            "sum2(a, i)",
+            "ps[i & 1].k",
+            "ys.len()",
+            "cnt[\"k\"]",
+            "us[i % 5]",
+            "items.len()",
+        ];
+        if d == 0 || self.0.below(10) < 3 {
+            return self.0.pick(&leaves).to_string();
+        }
+        let (x, y) = (self.int(d - 1), self.int(d - 1));
+        match self.0.below(14) {
+            0 => format!("({x} + {y})"),
+            1 => format!("({x} - {y})"),
+            2 => format!("({x} * {y})"),
+            3 => format!("({x} / ({y} | 1))"),
+            4 => format!("({x} % ({y} | 1))"),
+            5 => format!("({x} >> ({y} & 63))"),
+            6 => format!("({x} << ({y} & 15))"),
+            7 => format!("math.max({x}, {y})"),
+            8 => format!("math.clamp({x}, -5, {y})"),
+            9 => format!("int({})", self.float(d - 1)),
+            10 => format!("rec({x} & 7, {y})"),
+            11 => format!("({x} ^ {y})"),
+            12 => format!("ys[math.abs({x}) % math.max(ys.len(), 1)]"),
+            _ => format!("math.abs({x})"),
+        }
+    }
+
+    fn float(&mut self, d: u32) -> String {
+        let leaves = [
+            "f",
+            "gf",
+            "0.5",
+            "-0.0",
+            "1e300",
+            "float(i)",
+            "v.x",
+            "v.z",
+            "q.w",
+            "p.x",
+            "(gf / 0.0)",
+            "ps[i & 1].x",
+            "fs[i % 3]",
+            "vs[i & 1].y",
+            "items[0].x",
+        ];
+        if d == 0 || self.0.below(10) < 3 {
+            return self.0.pick(&leaves).to_string();
+        }
+        let (x, y) = (self.float(d - 1), self.float(d - 1));
+        match self.0.below(12) {
+            0 => format!("({x} + {y})"),
+            1 => format!("({x} - {y})"),
+            2 => format!("({x} * {y})"),
+            3 => format!("({x} / {y})"),
+            4 => format!("({x} % {y})"),
+            5 => format!("math.clamp({x}, {y}, 2.0)"),
+            6 => format!("math.floor({x})"),
+            7 => format!("math.sqrt({x})"),
+            8 => format!("vec3({x}, {y}, 1.0).length()"),
+            9 => format!("vec2({x}, 1.0).dot(vec2({y}, 2.0))"),
+            10 => format!("math.min({x}, {y})"),
+            _ => format!("fget({x})"),
+        }
+    }
+
+    fn cond(&mut self) -> String {
+        let (x, y) = (self.float(1), self.float(1));
+        match self.0.below(9) {
+            0 => format!("{x} < {y}"),
+            1 => format!("not ({x} <= {y})"),
+            2 => format!("{x} == {y}"),
+            3 => format!("{} < {}", self.int(1), self.int(1)),
+            4 => format!("{} == {}", self.int(1), self.int(1)),
+            5 => "gb".to_string(),
+            6 => format!("(gb and {x} > 0.5)"),
+            7 => "bs[i & 1]".to_string(),
+            _ => format!("{x} >= 1.0"),
+        }
+    }
+
+    fn stmt(&mut self, d: u32) -> String {
+        let r = self.0.below(28);
+        match r {
+            0 | 1 => format!("acc = {}", self.int(3)),
+            2 => format!("f = {}", self.float(3)),
+            3 => format!("v = v * {} + vec3({}, 0.5, -1.0)", self.float(1), self.float(1)),
+            4 => format!("v.y = {}", self.float(2)),
+            5 => format!("xs[{} & 3] = {}", self.int(1), self.int(2)),
+            6 => format!("gi = gi + {}", self.int(2)),
+            7 => format!("gb = {}", self.cond()),
+            8 if d > 0 => format!(
+                "if {} {{ {} }} else {{ {} }}",
+                self.cond(),
+                self.stmt(d - 1),
+                self.stmt(d - 1)
+            ),
+            9 if d > 0 => format!(
+                "for k in {}..{} step {} {{ {}\n if k > 40 or k < -40 {{ break }} }}",
+                self.int(1),
+                self.int(1),
+                self.0.pick(&["1", "2", "-1", "-3"]),
+                self.stmt(d - 1)
+            ),
+            10 => format!("p.bump({})", self.int(1)),
+            11 => format!("ps[i & 1].x += {}", self.float(1)),
+            12 => format!("q = q * quat.from_euler({}, 0.1, 0.2)", self.float(1)),
+            13 if d > 0 => "match sh(i) {\n Dot => acc += 1\n Circle(rr) => f += rr\n Rect(w, h) => acc += int(w * h) }".to_string(),
+            14 if d > 0 => format!(
+                "var w = 0\n while w < 3 {{ w += 1\n if {} {{ continue }}\n {} }}",
+                self.cond(),
+                self.stmt(d - 1)
+            ),
+            15 => format!("ys.push({})", self.int(1)),
+            16 => "if ys.len() > 6 { ys.pop() }".to_string(),
+            17 => "if ys.len() > 9 { ys.clear() }".to_string(),
+            18 => format!("fs[{} & 1] = {}", self.int(1), self.float(1)),
+            19 => format!("vs[i & 1] = vs[(i + 1) & 1] + vec3({}, 0.0, 1.0)", self.float(1)),
+            20 => format!("cnt[\"k\"] = cnt[\"k\"] + {}", self.int(1)),
+            21 => format!("items.push(It {{ x: {}, name: str(i) }})", self.float(1)),
+            22 => "if items.len() > 5 { items.remove(0) }".to_string(),
+            23 => format!("items[i % items.len()].x = {}", self.float(1)),
+            24 if d > 0 => format!(
+                "for it in items {{ f += it.x\n acc += it.name.len()\n if {} {{ break }} }}",
+                self.cond()
+            ),
+            25 => "var c = ps[i & 1]\n c.k += 1\n p = P { x: c.x, k: c.k }".to_string(),
+            26 => format!("bs[i & 1] = {}", self.cond()),
+            27 => format!("us[i % 5] = {}", self.int(1)),
+            _ => format!("acc += {}", self.int(2)),
+        }
+    }
+}
+
+fn rich_program(seed: u64) -> String {
+    let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut g = Rich(&mut r);
+    let n = 3 + g.0.below(7);
+    let body = (0..n)
+        .map(|_| format!("        {}\n", g.stmt(2)))
+        .collect::<String>();
+    format!(
+        r#"
+enum Shape {{ Dot, Circle(float), Rect(float, float) }}
+struct P {{
+    x: float
+    k: int
+    mut fn bump(d: int) {{ this.k += d
+ this.x = this.x * 0.5 + float(d) }}
+}}
+struct It {{
+    x: float
+    name: str
+}}
+var gi = 1
+var gf = 0.25
+var gb = false
+var ps: [P] = [P {{ x: 1.0, k: 2 }}, P {{ x: 3.0, k: 4 }}]
+var fs: [float] = [1.0, -0.0, 3.0]
+var cnt: {{str: int}} = {{"k": 1}}
+var us: [int] = [5, 4, 3, 2, 1]
+fn sh(i: int) -> Shape {{
+    if i % 3 == 0 {{ return Shape.Dot }}
+    if i % 3 == 1 {{ return Shape.Circle(float(i)) }}
+    return Shape.Rect(1.5, float(i))
+}}
+fn fget(x: float) -> float {{ gf = gf + 1.0
+ return x * 0.5 }}
+fn sum2(a: int, b: int) -> int {{ gi += 1
+ us[b % 5] = a
+ return a + b }}
+fn rec(d: int, x: int) -> int {{
+    if d <= 0 {{ return x }}
+    return rec(d - 1, x * 3 + d) % 1000003
+}}
+fn run(a: int, b: int, n: int) -> str {{
+    var acc = 0
+    var f = 0.5
+    var v = vec3(1.0, 2.0, 3.0)
+    var q = quat.from_euler(0.1, 0.2, 0.3)
+    var xs: [int] = [1, 2, 3, 4]
+    var ys: [int] = []
+    var bs: [bool] = [true, false]
+    var vs: [vec3] = [vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0)]
+    var items: [It] = [It {{ x: 0.5, name: "a" }}]
+    var p = P {{ x: 0.5, k: 1 }}
+    for i in 0..n {{
+{body}    }}
+    return f"{{acc}} {{f}} {{v}} {{q}} {{xs}} {{ys}} {{bs}} {{vs}} {{items.len()}} {{p.x}} {{p.k}} {{gi}} {{gf}} {{gb}} {{ps[0].x}} {{ps[1].k}} {{fs}} {{us}} {{cnt}}"
+}}"#
+    )
+}
+
+#[test]
+fn random_container_programs_agree_in_every_mode() {
+    let seeds = std::env::var("SPARK_JIT_FUZZ_SEEDS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(120);
+    let mut compiled = 0;
+    for seed in 0..seeds {
+        let src = rich_program(seed);
+        let (reg, _) = registry();
+        if let Err(d) = spark::compile(&src, "test.spark", &reg) {
+            if seed < 3 {
+                eprintln!("seed {seed} rejected: {d:?}\n{src}");
+            }
+            continue;
+        }
+        compiled += 1;
+        for (a, b, n) in [(3, 5, 30), (-7, 2, 300)] {
+            let args = [Value::Int(a), Value::Int(b), Value::Int(n)];
+            same(&src, "run", &args, 2, &unlimited);
+            same(&src, "run", &args, 1, &|c: &mut VmConfig| {
+                c.instruction_budget = Some(1 + seed * 53 % 4000)
+            });
+            same(&src, "run", &args, 1, &|c: &mut VmConfig| {
+                c.max_allocation_bytes = Some(seed * 97 % 6000)
+            });
+        }
+    }
+    assert!(
+        compiled * 10 >= seeds * 9,
+        "only {compiled} of {seeds} random programs compiled"
+    );
+}
+
+#[test]
+fn math_builtins_called_from_machine_code_give_the_same_bits() {
+    let src = r#"
+fn math_all(a: float, b: float) -> str {
+    var out = ""
+    var s = 0.0
+    var x = a
+    for i in 0..20 {
+        let r = [math.sin(x), math.cos(x), math.tan(x), math.asin(x), math.acos(x),
+            math.atan(x), math.round(x), math.exp(x), math.ln(x), math.log10(x),
+            math.sign(x), math.radians(x), math.degrees(x), math.atan2(x, b),
+            math.pow(x, b), math.min(x, b), math.max(x, b), math.min(b, x), math.max(b, x)]
+        for v in r { s += v
+ if i == 0 { out = out + " " + str(v) + " " + str(1.0 / v) } }
+        x = x * -1.5 + b
+    }
+    return out + " " + str(s)
+}"#;
+    let specials = [
+        0.0,
+        -0.0,
+        0.5,
+        -0.5,
+        2.5,
+        -3.5,
+        1e308,
+        -1e-308,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for a in specials {
+        for b in [0.0, -0.0, 1.5, f64::NAN, -2.0] {
+            same(
+                src,
+                "math_all",
+                &[Value::Float(a), Value::Float(b)],
+                2,
+                &unlimited,
+            );
+        }
+    }
 }

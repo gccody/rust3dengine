@@ -3880,7 +3880,9 @@ dependencies = [
  "cranelift-native",
  "criterion",
  "glam 0.34.3",
+ "libc",
  "log",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

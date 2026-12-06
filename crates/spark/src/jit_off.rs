@@ -42,7 +42,17 @@ impl<C> JitState<C> {
     }
 }
 
+/// Machine code never reads containers: there is none.
+pub(crate) fn inline_containers() -> bool {
+    false
+}
+
 /// Number of functions of `module` with machine code: none.
 pub(crate) fn compiled_functions<C>(_module: &Module<C>) -> usize {
     0
+}
+
+/// Machine code bytes and IR instructions generated for `module`.
+pub(crate) fn code_size<C>(_module: &Module<C>) -> (usize, usize) {
+    (0, 0)
 }

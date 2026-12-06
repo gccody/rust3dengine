@@ -1067,6 +1067,14 @@ impl<C> Module<C> {
     pub fn jit_compiled_functions(&self) -> usize {
         crate::jit::compiled_functions(self)
     }
+
+    /// Bytes of machine code and IR instructions the native-code tier has
+    /// generated for the module so far (both 0 without it). Compilation is
+    /// bounded per function and per module; for tests and statistics.
+    #[must_use]
+    pub fn jit_code_size(&self) -> (usize, usize) {
+        crate::jit::code_size(self)
+    }
 }
 
 impl<C> fmt::Debug for Module<C> {

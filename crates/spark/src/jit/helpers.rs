@@ -16,16 +16,26 @@
 //!   interpreter turned its references into these pointers and does not
 //!   use them until the native call returns).
 //!
+//! Every pointer argument is checked again here before it is used (a frame
+//! base or slot must be a `Value` boundary inside the register stack or
+//! the globals, `retp` a register slot or the context's `ret`); a pointer
+//! that fails the check means the translator is broken, and the process
+//! is aborted deliberately ([`bad_pointer`]) rather than risking memory
+//! corruption. Out-of-range register *indices* are faults.
+//!
 //! Helpers never unwind into machine code: panics (from host functions or
-//! print handlers called by [`step`]) are caught, carried in the context and
-//! resumed by `jit::enter` once the interpreter's state is consistent again.
+//! print handlers called by [`step`], or any other) are caught at every
+//! helper boundary ([`guarded`], or `catch_unwind` directly), carried in
+//! the context and resumed by `jit::enter` once the interpreter's state is
+//! consistent again.
 
 use super::ctx::{EXIT_FAULT, JitCtx};
 use super::step::{self, St, Step};
 use crate::bytecode::Module;
-use crate::value::Value;
+use crate::value::{Array, Value};
 use crate::vm::{Frame, put};
 use std::panic::AssertUnwindSafe;
+use std::rc::Rc;
 
 /// Addresses of the helpers, as machine code calls them.
 #[derive(Clone, Copy, Debug)]
@@ -66,6 +76,53 @@ impl Helpers {
     }
 }
 
+/// Ends the process: machine code passed a helper a pointer that is not
+/// where every pointer it can produce must be (a translator bug).
+#[cold]
+#[inline(never)]
+fn bad_pointer(what: &str) -> ! {
+    log::error!("spark jit: internal error: invalid {what} passed to a helper");
+    std::process::abort()
+}
+
+/// Runs helper body `f` with `ctx`, turning a panic into a fault exit
+/// whose payload `jit::enter` resumes (see the module docs): returns what
+/// `f` returns, or -1.
+#[inline(always)]
+fn guarded(ctx: *mut JitCtx, f: impl FnOnce(&mut JitCtx) -> i64) -> i64 {
+    // SAFETY: see the module docs: `ctx` is the live context, unaliased.
+    let r = std::panic::catch_unwind(AssertUnwindSafe(|| f(unsafe { &mut *ctx })));
+    match r {
+        Ok(v) => v,
+        Err(payload) => {
+            // SAFETY: as above; the reference made inside `f` is gone.
+            let ctx = unsafe { &mut *ctx };
+            ctx.panic = Some(payload);
+            ctx.fault = Some(String::new());
+            -1
+        }
+    }
+}
+
+/// Like [`guarded`] for helpers without a result: a panic is carried in
+/// the context and resumed when the native run ends.
+#[inline(always)]
+fn guarded_unit(ctx: *mut JitCtx, f: impl FnOnce(&mut JitCtx)) {
+    guarded(ctx, |c| {
+        f(c);
+        0
+    });
+}
+
+/// Whether `p` is a slot of the globals.
+fn is_global_slot(ctx: &JitCtx, p: *const Value) -> bool {
+    (p as usize)
+        .checked_sub(ctx.globals as usize)
+        .is_some_and(|off| {
+            off % size_of::<Value>() == 0 && off / size_of::<Value>() < ctx.globals_len
+        })
+}
+
 /// Index of the register slot `p` in the register stack, if it is one.
 fn slot_index(ctx: &JitCtx, p: *const Value) -> Option<usize> {
     let off = (p as usize).checked_sub(ctx.regs_ptr as usize)?;
@@ -93,11 +150,75 @@ fn native_fuel(ctx: &JitCtx, meter_fuel: u64) -> i64 {
 
 /// Overwrites a register or global slot holding a heap value with `unit`
 /// (dropping the value), before machine code stores a plain value there.
-pub(super) extern "C" fn jit_drop_slot(slot: *mut Value) {
-    // SAFETY: machine code passes a slot of the register stack or of the
-    // globals (module invariants), which holds an initialized value and is
-    // not referenced elsewhere while machine code runs.
-    unsafe { *slot = Value::Unit };
+pub(super) extern "C" fn jit_drop_slot(ctx: *mut JitCtx, slot: *mut Value) {
+    guarded_unit(ctx, |ctx| {
+        if slot_index(ctx, slot).is_none() && !is_global_slot(ctx, slot) {
+            bad_pointer("slot");
+        }
+        // SAFETY: `slot` is a slot of the register stack or of the globals
+        // (checked), which holds an initialized value and is not
+        // referenced elsewhere while machine code runs.
+        unsafe { *slot = Value::Unit };
+    });
+}
+
+/// Pure float builtins of one argument that machine code calls directly
+/// (no context, no register file, nothing to flush): each runs the
+/// interpreter's own implementation (`builtins::plain1`), so the result
+/// is the same bits. `None` for other builtins.
+pub(super) fn math1(b: crate::builtins::Builtin) -> Option<usize> {
+    use crate::builtins::Builtin as B;
+    macro_rules! f {
+        ($B:ident) => {{
+            extern "C" fn h(x: f64) -> f64 {
+                match crate::builtins::plain1(B::$B, &Value::Float(x)) {
+                    Some(crate::builtins::Plain::Float(r)) => r,
+                    _ => f64::NAN,
+                }
+            }
+            h as *const () as usize
+        }};
+    }
+    Some(match b {
+        B::Sin => f!(Sin),
+        B::Cos => f!(Cos),
+        B::Tan => f!(Tan),
+        B::Asin => f!(Asin),
+        B::Acos => f!(Acos),
+        B::Atan => f!(Atan),
+        B::Round => f!(Round),
+        B::Exp => f!(Exp),
+        B::Ln => f!(Ln),
+        B::Log10 => f!(Log10),
+        B::SignFloat => f!(SignFloat),
+        B::Radians => f!(Radians),
+        B::Degrees => f!(Degrees),
+        _ => return None,
+    })
+}
+
+/// Pure float builtins of two arguments, as [`math1`]
+/// (`builtins::plain2`).
+pub(super) fn math2(b: crate::builtins::Builtin) -> Option<usize> {
+    use crate::builtins::Builtin as B;
+    macro_rules! f {
+        ($B:ident) => {{
+            extern "C" fn h(x: f64, y: f64) -> f64 {
+                match crate::builtins::plain2(B::$B, &Value::Float(x), &Value::Float(y)) {
+                    Some(crate::builtins::Plain::Float(r)) => r,
+                    _ => f64::NAN,
+                }
+            }
+            h as *const () as usize
+        }};
+    }
+    Some(match b {
+        B::Atan2 => f!(Atan2),
+        B::Pow => f!(Pow),
+        B::MinFloat => f!(MinFloat),
+        B::MaxFloat => f!(MaxFloat),
+        _ => return None,
+    })
 }
 
 /// `x % y` on floats (Rust's `%` is C's `fmod`, which Cranelift lacks).
@@ -196,7 +317,12 @@ pub(super) extern "C" fn jit_resolve<C>(ctx: *mut JitCtx, func: i64) -> usize {
     let module = unsafe { &*ctx.module.cast::<Module<C>>() };
     match usize::try_from(func) {
         Ok(fi) => std::panic::catch_unwind(AssertUnwindSafe(|| module.jit.resolve(module, fi)))
-            .unwrap_or(0),
+            .unwrap_or_else(|payload| {
+                // No code: the native call leaves machine code, and the
+                // panic is resumed when the run ends.
+                ctx.panic = Some(payload);
+                0
+            }),
         Err(_) => 0,
     }
 }
@@ -213,7 +339,9 @@ pub(super) extern "C" fn jit_push_frame(
 ) {
     // SAFETY: see the module docs.
     let ctx = unsafe { &mut *ctx };
-    let b = slot_index(ctx, base).unwrap_or(0);
+    let Some(b) = slot_index(ctx, base) else {
+        bad_pointer("frame base");
+    };
     ctx.unwind.push(Frame {
         func: u32::try_from(func).unwrap_or(0),
         pc: u32::try_from(pc).unwrap_or(0),
@@ -226,10 +354,12 @@ pub(super) extern "C" fn jit_push_frame(
 /// (a returning function with `clear_on_return`; plain values may stay,
 /// as in the fast loop).
 pub(super) extern "C" fn jit_release(ctx: *mut JitCtx, base: *mut Value, start: i64, end: i64) {
-    // SAFETY: see the module docs.
-    let ctx = unsafe { &*ctx };
+    guarded_unit(ctx, |ctx| release(ctx, base, start, end));
+}
+
+fn release(ctx: &JitCtx, base: *mut Value, start: i64, end: i64) {
     let Some(b) = slot_index(ctx, base) else {
-        return;
+        bad_pointer("frame base");
     };
     let end = usize::try_from(end).unwrap_or(0).min(ctx.regs_len - b);
     let start = usize::try_from(start).unwrap_or(0).min(end);
@@ -255,24 +385,30 @@ pub(super) extern "C" fn jit_ret_mem(
     start: i64,
     end: i64,
 ) {
-    let v = {
-        // SAFETY: see the module docs.
-        let c = unsafe { &*ctx };
-        match (slot_index(c, base), usize::try_from(src)) {
-            (Some(b), Ok(s)) if s < c.regs_len - b => {
+    guarded_unit(ctx, |c| {
+        let Some(b) = slot_index(c, base) else {
+            bad_pointer("frame base");
+        };
+        let is_ret = std::ptr::eq(retp, &raw const c.ret);
+        if !is_ret && slot_index(c, retp).is_none() {
+            bad_pointer("result slot");
+        }
+        let v = match usize::try_from(src) {
+            Ok(s) if s < c.regs_len - b => {
                 // SAFETY: slot `b + s` is inside the register stack.
                 unsafe { std::mem::take(&mut *base.add(s)) }
             }
             _ => Value::Unit,
+        };
+        if start < end {
+            release(c, base, start, end);
         }
-    };
-    if start < end {
-        jit_release(ctx, base, start, end);
-    }
-    // SAFETY: `retp` is the caller's destination register slot (or the
-    // context's `ret` field for the entered function), initialized and not
-    // referenced elsewhere; no reference into the frame is alive here.
-    unsafe { put(&mut *retp, v) };
+        // SAFETY: `retp` is a register slot (checked: the caller's
+        // destination) or the context's `ret` field (the entered
+        // function), initialized and not referenced elsewhere; no
+        // reference into the frame is alive here.
+        unsafe { put(&mut *retp, v) };
+    });
 }
 
 /// Ends a write-back sequence after machine code stored a global: raises
@@ -285,8 +421,10 @@ pub(super) extern "C" fn jit_end_critical(
     pc: i64,
     fuel: i64,
 ) -> i64 {
-    // SAFETY: see the module docs.
-    let ctx = unsafe { &mut *ctx };
+    guarded(ctx, |ctx| end_critical_body(ctx, base, func, pc, fuel))
+}
+
+fn end_critical_body(ctx: &mut JitCtx, base: *mut Value, func: i64, pc: i64, fuel: i64) -> i64 {
     ctx.critical = 0;
     match ctx.deferred.take() {
         Some(msg) => {
@@ -373,6 +511,15 @@ fn assign(slot: &mut Value, src: &Value) {
             }
         }};
     }
+    macro_rules! shared {
+        ($R:ident, $x:expr) => {{
+            let x = Rc::clone($x);
+            match slot {
+                Value::$R(s) => *s = x,
+                s => put(s, Value::$R(x)),
+            }
+        }};
+    }
     match src {
         Value::Bool(x) => typed!(Bool, x),
         Value::Int(x) => typed!(Int, x),
@@ -381,7 +528,30 @@ fn assign(slot: &mut Value, src: &Value) {
         Value::Vec3(x) => typed!(Vec3, x),
         Value::Quat(x) => typed!(Quat, x),
         Value::Entity(x) => typed!(Entity, x),
-        other => put(slot, other.clone()),
+        // Heap values: a slot that holds the same variant swaps the
+        // reference in place (the old one is released by the assignment);
+        // `Value::clone` would build the copy in a temporary first.
+        Value::Str(x) => shared!(Str, x),
+        Value::Array(x) => shared!(Array, x),
+        Value::Map(x) => shared!(Map, x),
+        Value::Struct(x) => shared!(Struct, x),
+        Value::Enum(x) => shared!(Enum, x),
+        Value::Unit => put(slot, Value::Unit),
+    }
+}
+
+/// Moves `v` into `slot` variant by variant (see [`assign`]).
+#[inline(always)]
+pub(super) fn assign_owned(slot: &mut Value, v: Value) {
+    match v {
+        Value::Bool(_)
+        | Value::Int(_)
+        | Value::Float(_)
+        | Value::Vec2(_)
+        | Value::Vec3(_)
+        | Value::Quat(_)
+        | Value::Entity(_) => assign(slot, &v),
+        other => put(slot, other),
     }
 }
 
@@ -433,21 +603,69 @@ pub(super) extern "C" fn jit_get_field(
     src: i64,
     field: i64,
 ) -> i64 {
-    // SAFETY: see the module docs.
-    let ctx = unsafe { &mut *ctx };
+    guarded(ctx, |ctx| get_field_body(ctx, base, dst, src, field))
+}
+
+fn get_field_body(ctx: &mut JitCtx, base: *mut Value, dst: i64, src: i64, field: i64) -> i64 {
     // SAFETY: see `frame`.
     let Some(regs) = (unsafe { frame(ctx, base) }) else {
         return fail(ctx, BAD_REG);
     };
     let fi = usize::try_from(field).unwrap_or(usize::MAX);
-    let v = match usize::try_from(src).ok().and_then(|s| regs.get(s)) {
-        Some(Value::Struct(s)) => s.fields.get(fi).map(copy_of),
-        Some(Value::Enum(e)) => e.payload.get(fi).map(copy_of),
+    match copy_within(regs, dst, src, |v| match v {
+        Value::Struct(s) => s.fields.get(fi),
+        Value::Enum(e) => e.payload.get(fi),
         _ => None,
+    }) {
+        Copied::Done => 0,
+        Copied::BadReg => fail(ctx, BAD_REG),
+        Copied::Missing => fail(ctx, crate::builtins::TYPE_FAULT),
+    }
+}
+
+/// Outcome of [`copy_within`].
+enum Copied {
+    Done,
+    BadReg,
+    Missing,
+}
+
+/// Copies the value `pick` finds inside register `src` into register
+/// `dst`, writing it straight into the slot (see [`assign`]): a helper
+/// that first builds the result as an `Option<Value>` or `Result<Value,
+/// _>` moves it between misaligned stack slots, and every such move of
+/// bytes just stored piecewise stalls on store forwarding (it was most of
+/// a helper call's cost).
+#[inline(always)]
+fn copy_within(
+    regs: &mut [Value],
+    dst: i64,
+    src: i64,
+    pick: impl FnOnce(&Value) -> Option<&Value>,
+) -> Copied {
+    let (Ok(d), Ok(s)) = (usize::try_from(dst), usize::try_from(src)) else {
+        return Copied::BadReg;
     };
-    match v {
-        Some(v) => store_result(ctx, regs, dst, &v),
-        None => fail(ctx, crate::builtins::TYPE_FAULT),
+    if d == s {
+        let Some(v) = regs.get(s).and_then(pick).map(copy_of) else {
+            return if s < regs.len() {
+                Copied::Missing
+            } else {
+                Copied::BadReg
+            };
+        };
+        put(&mut regs[d], v);
+        return Copied::Done;
+    }
+    match regs.get_disjoint_mut([d, s]) {
+        Ok([slot, from]) => match pick(from) {
+            Some(v) => {
+                assign(slot, v);
+                Copied::Done
+            }
+            None => Copied::Missing,
+        },
+        Err(_) => Copied::BadReg,
     }
 }
 
@@ -464,12 +682,62 @@ pub(super) extern "C" fn jit_get_index(
     by_value: i64,
     field: i64,
 ) -> i64 {
-    // SAFETY: see the module docs.
-    let ctx = unsafe { &mut *ctx };
+    guarded(ctx, |ctx| {
+        get_index_body(ctx, base, dst, arr, glob, idx, by_value, field)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn get_index_body(
+    ctx: &mut JitCtx,
+    base: *mut Value,
+    dst: i64,
+    arr: i64,
+    glob: i64,
+    idx: i64,
+    by_value: i64,
+    field: i64,
+) -> i64 {
     // SAFETY: see `frame`.
     let Some(regs) = (unsafe { frame(ctx, base) }) else {
         return fail(ctx, BAD_REG);
     };
+    // The fast path writes the element straight into `dst` (see
+    // `copy_within`); anything unusual (a fault, `dst` aliasing the array)
+    // takes the interpreter's own function, which also builds the fault.
+    let i = if by_value != 0 {
+        Some(idx)
+    } else {
+        match usize::try_from(idx).ok().and_then(|k| regs.get(k)) {
+            Some(Value::Int(i)) => Some(*i),
+            _ => None,
+        }
+    };
+    let field = u8::try_from(field).ok();
+    if let (Some(i), Ok(d)) = (i, usize::try_from(dst)) {
+        let done = if glob >= 0 {
+            // SAFETY: see `globals`.
+            let g = unsafe { globals(ctx) };
+            match (
+                usize::try_from(glob).ok().and_then(|k| g.get(k)),
+                regs.get_mut(d),
+            ) {
+                (Some(a), Some(slot)) => load_elem(slot, a, i, field),
+                _ => false,
+            }
+        } else {
+            match usize::try_from(arr)
+                .ok()
+                .and_then(|a| regs.get_disjoint_mut([d, a]).ok())
+            {
+                Some([slot, a]) => load_elem(slot, a, i, field),
+                None => false,
+            }
+        };
+        if done {
+            return 0;
+        }
+    }
     let r = {
         let a = if glob >= 0 {
             // SAFETY: see `globals`.
@@ -485,9 +753,9 @@ pub(super) extern "C" fn jit_get_index(
             }
         };
         match a {
-            Ok(a) => with_index(regs, idx, by_value, |i| match u8::try_from(field) {
-                Ok(f) => crate::vm::get_index_field(a, i, f),
-                Err(_) => crate::vm::get_index(a, i),
+            Ok(a) => with_index(regs, idx, by_value, |i| match field {
+                Some(f) => crate::vm::get_index_field(a, i, f),
+                None => crate::vm::get_index(a, i),
             })
             .unwrap_or_else(|| Err(BAD_REG.to_string())),
             Err(e) => Err(e),
@@ -499,6 +767,98 @@ pub(super) extern "C" fn jit_get_index(
     }
 }
 
+/// Copies element `i` of array `a` (field `field` of the struct or enum
+/// there, if given) into `slot`, the way `vm::get_index` /
+/// `vm::get_index_field` read it; `false`, with nothing changed, wherever
+/// those would fault (left to them, to build the message).
+#[inline(always)]
+fn load_elem(slot: &mut Value, a: &Value, i: i64, field: Option<u8>) -> bool {
+    let Value::Array(items) = a else {
+        return false;
+    };
+    let Ok(items) = items.try_borrow() else {
+        return false;
+    };
+    let Ok(k) = usize::try_from(i) else {
+        return false;
+    };
+    macro_rules! typed {
+        ($v:expr, $R:ident) => {{
+            let Some(x) = $v.get(k) else { return false };
+            let x = *x;
+            match slot {
+                Value::$R(s) => *s = x,
+                s => put(s, Value::$R(x)),
+            }
+        }};
+    }
+    match (&*items, field) {
+        (Array::Values(v), None) => match v.get(k) {
+            Some(x) => assign(slot, x),
+            None => return false,
+        },
+        (Array::Values(v), Some(f)) => {
+            let x = match v.get(k) {
+                Some(Value::Struct(s)) => s.fields.get(usize::from(f)),
+                Some(Value::Enum(e)) => e.payload.get(usize::from(f)),
+                _ => None,
+            };
+            match x {
+                Some(x) => assign(slot, x),
+                None => return false,
+            }
+        }
+        (_, Some(_)) => return false,
+        (Array::Bool(v), None) => typed!(v, Bool),
+        (Array::Int(v), None) => typed!(v, Int),
+        (Array::Float(v), None) => typed!(v, Float),
+        (Array::Vec2(v), None) => typed!(v, Vec2),
+        (Array::Vec3(v), None) => typed!(v, Vec3),
+        (Array::Quat(v), None) => typed!(v, Quat),
+        (Array::Entity(v), None) => typed!(v, Entity),
+    }
+    true
+}
+
+/// Stores `v` as element `i` of array `a` if that needs no change of the
+/// storage kind and cannot fail; `false` (nothing changed) otherwise, and
+/// the caller takes the general path with its error messages.
+#[inline(always)]
+fn store_elem(a: &Value, i: i64, v: &Value) -> bool {
+    let Value::Array(items) = a else {
+        return false;
+    };
+    let Ok(mut items) = items.try_borrow_mut() else {
+        return false;
+    };
+    let Ok(k) = usize::try_from(i) else {
+        return false;
+    };
+    macro_rules! typed {
+        ($v:expr, $x:expr) => {{
+            match $v.get_mut(k) {
+                Some(s) => *s = *$x,
+                None => return false,
+            }
+        }};
+    }
+    match (&mut *items, v) {
+        (Array::Values(e), v) => match e.get_mut(k) {
+            Some(s) => assign(s, v),
+            None => return false,
+        },
+        (Array::Bool(e), Value::Bool(x)) => typed!(e, x),
+        (Array::Int(e), Value::Int(x)) => typed!(e, x),
+        (Array::Float(e), Value::Float(x)) => typed!(e, x),
+        (Array::Vec2(e), Value::Vec2(x)) => typed!(e, x),
+        (Array::Vec3(e), Value::Vec3(x)) => typed!(e, x),
+        (Array::Quat(e), Value::Quat(x)) => typed!(e, x),
+        (Array::Entity(e), Value::Entity(x)) => typed!(e, x),
+        _ => return false,
+    }
+    true
+}
+
 /// `SetIndex`.
 pub(super) extern "C" fn jit_set_index(
     ctx: *mut JitCtx,
@@ -508,21 +868,49 @@ pub(super) extern "C" fn jit_set_index(
     by_value: i64,
     src: i64,
 ) -> i64 {
-    // SAFETY: see the module docs.
-    let ctx = unsafe { &mut *ctx };
+    guarded(ctx, |ctx| {
+        set_index_body(ctx, base, arr, idx, by_value, src)
+    })
+}
+
+fn set_index_body(
+    ctx: &mut JitCtx,
+    base: *mut Value,
+    arr: i64,
+    idx: i64,
+    by_value: i64,
+    src: i64,
+) -> i64 {
     // SAFETY: see `frame`.
     let Some(regs) = (unsafe { frame(ctx, base) }) else {
         return fail(ctx, BAD_REG);
     };
     let (Some(v), Some(a)) = (
-        usize::try_from(src)
-            .ok()
-            .and_then(|s| regs.get(s))
-            .map(copy_of),
+        usize::try_from(src).ok().and_then(|s| regs.get(s)),
         usize::try_from(arr).ok().and_then(|k| regs.get(k)),
     ) else {
         return fail(ctx, BAD_REG);
     };
+    // The common case — an element of the array's own kind, in bounds, the
+    // array not borrowed — stores the element in place, without building
+    // a copy of the value first (see `assign`).
+    let i = if by_value != 0 {
+        Some(idx)
+    } else {
+        match usize::try_from(idx).ok().and_then(|r| regs.get(r)) {
+            Some(Value::Int(i)) => Some(*i),
+            _ => None,
+        }
+    };
+    if let Some(i) = i
+        && store_elem(a, i, v)
+    {
+        return match end_critical(ctx) {
+            Ok(()) => 0,
+            Err(e) => fail(ctx, e),
+        };
+    }
+    let v = copy_of(v);
     let r = with_index(regs, idx, by_value, |i| crate::vm::set_index(a, i, v))
         .unwrap_or_else(|| Err(BAD_REG.to_string()));
     match r.and_then(|()| end_critical(ctx)) {
@@ -545,8 +933,23 @@ pub(super) extern "C" fn jit_set_index_field(
     src: i64,
     fuel: i64,
 ) -> i64 {
-    // SAFETY: see the module docs.
-    let ctx = unsafe { &mut *ctx };
+    guarded(ctx, |ctx| {
+        set_index_field_body(ctx, base, arr, glob, idx, by_value, field, src, fuel)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn set_index_field_body(
+    ctx: &mut JitCtx,
+    base: *mut Value,
+    arr: i64,
+    glob: i64,
+    idx: i64,
+    by_value: i64,
+    field: i64,
+    src: i64,
+    fuel: i64,
+) -> i64 {
     // SAFETY: see `frame`.
     let Some(regs) = (unsafe { frame(ctx, base) }) else {
         return fail(ctx, BAD_REG);

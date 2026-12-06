@@ -96,6 +96,12 @@ cranelift-frontend = "0.138.1"
 cranelift-jit = "0.138.1"
 cranelift-module = "0.138.1"
 cranelift-native = "0.138.1"
+# The current thread's stack bounds, so the JIT knows how much native stack
+# it may use (`crates/spark/src/jit/stack.rs`). Both are already in the
+# tree through cranelift-jit; `Win32_System_Threading` adds
+# `GetCurrentThreadStackLimits`.
+libc = "0.2.180"
+windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
 
 # Dev
 tempfile = "3"

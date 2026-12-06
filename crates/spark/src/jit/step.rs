@@ -80,7 +80,7 @@ pub(super) fn exec<C>(s: &mut St<'_, C>, f: &Function, pc: usize) -> Step {
         ($r:expr, $v:expr) => {{
             let v = $v;
             match regs.get_mut($r as usize) {
-                Some(slot) => put(slot, v),
+                Some(slot) => super::helpers::assign_owned(slot, v),
                 None => fault!("internal error: register out of range"),
             }
         }};

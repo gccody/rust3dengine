@@ -25,6 +25,8 @@ jit = [
     "dep:cranelift-module",
     "dep:cranelift-native",
     "dep:log",
+    "dep:libc",
+    "dep:windows-sys",
 ]
 
 [dependencies]
@@ -37,6 +39,12 @@ cranelift-jit = { workspace = true, optional = true }
 cranelift-module = { workspace = true, optional = true }
 cranelift-native = { workspace = true, optional = true }
 log = { workspace = true, optional = true }
+
+[target.'cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+libc = { workspace = true, optional = true }
+
+[target.'cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+windows-sys = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion.workspace = true

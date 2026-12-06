@@ -403,42 +403,49 @@ fn fmt_enum(e: &EnumValue, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 
 /// A Spark runtime value.
 ///
-/// The layout is defined (`repr(C, u8)`): a one-byte tag (the explicit
-/// discriminants below) followed by the payload at offset 8. The JIT tier
-/// (`crate::jit`) reads and writes the tag and the plain-data payloads of
-/// register slots directly, so the discriminants and this layout are part
-/// of its contract; the variants that own a heap object are exactly those
-/// with a tag of 8 or more.
+/// With the native-code tier (`crate::jit`, feature `jit`) the layout is
+/// defined (`repr(C, u8)`): a one-byte tag — the variant's position below,
+/// from `Unit` = 0 to `Enum` = 12 — followed by the payload at offset 8.
+/// Machine code reads and writes tags and plain-data payloads of register
+/// slots directly, so the variant order is part of its contract; the
+/// variants that own a heap object are exactly those with a tag of 8 or
+/// more.
+///
+/// Without the tier the compiler chooses the layout: on array-heavy code
+/// it is several percent faster in the interpreter than `repr(C, u8)`, and
+/// a build without the JIT keeps the interpreter exactly as it was. (With
+/// the tier, `repr(u8)` — vectors at offset 4 — was measured too: faster
+/// on some benchmarks, slower on others; see `docs/spark/jit.md`.)
 #[derive(Clone, Debug, Default)]
-#[repr(C, u8)]
+#[cfg_attr(spark_jit, repr(C, u8))]
 pub enum Value {
     /// The `unit` value.
     #[default]
-    Unit = 0,
+    Unit,
     /// `bool`
-    Bool(bool) = 1,
+    Bool(bool),
     /// `int`
-    Int(i64) = 2,
+    Int(i64),
     /// `float`
-    Float(f64) = 3,
+    Float(f64),
     /// `vec2`
-    Vec2(Vec2) = 4,
+    Vec2(Vec2),
     /// `vec3`
-    Vec3(Vec3) = 5,
+    Vec3(Vec3),
     /// `quat` (see [`PackedQuat`]).
-    Quat(PackedQuat) = 6,
+    Quat(PackedQuat),
     /// `entity` handle (opaque to Spark).
-    Entity(u64) = 7,
+    Entity(u64),
     /// `str` (immutable, shared).
-    Str(Rc<str>) = 8,
+    Str(Rc<str>),
     /// `[T]` (mutable, shared by reference).
-    Array(ArrayRef) = 9,
+    Array(ArrayRef),
     /// `{K: V}` (mutable, shared by reference).
-    Map(MapRef) = 10,
+    Map(MapRef),
     /// A struct (value semantics, copy on write).
-    Struct(Rc<StructValue>) = 11,
+    Struct(Rc<StructValue>),
     /// An enum variant (value semantics, copy on write).
-    Enum(Rc<EnumValue>) = 12,
+    Enum(Rc<EnumValue>),
 }
 
 impl Value {
