@@ -103,11 +103,15 @@ source ──lexer──▶ tokens ──parser──▶ AST (spans) ──type 
   **inline** (quaternions as four unaligned `f32`s, so the 16-byte SIMD
   alignment of `glam::Quat` does not pad every value to 32 bytes); vector
   math never allocates.
-* **Why not a JIT** — a JIT (e.g. Cranelift) adds a large amount of complexity,
-  is unavailable on some platforms (iOS, consoles, hardened runtimes forbid
-  writable+executable memory), and makes hot reload and debugging harder.
-  Typed register bytecode captures most of the achievable speed for gameplay
-  scripts, which are dominated by host calls and vector math.
+* **A JIT tier, but the interpreter is the reference** — typed register
+  bytecode captures most of the achievable speed for gameplay scripts,
+  which are dominated by host calls and vector math, and it is all that
+  runs on platforms that forbid writable+executable memory (iOS, consoles,
+  hardened runtimes) and in debuggable calls. On x86-64 and AArch64 an
+  optional Cranelift tier compiles hot functions to machine code; it never
+  changes what a script computes — results, faults, traces, instruction
+  counts and budget cut-offs are the interpreter's — and falls back to the
+  interpreter whenever anything is unusual. See [`jit.md`](jit.md).
 * **Zero-GC memory** — only `str`, arrays, maps, structs and enums live on
   the heap, and they are reference counted (`Rc<str>`,
   `Rc<RefCell<Array>>`, ...). Memory is freed deterministically the

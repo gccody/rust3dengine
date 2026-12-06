@@ -7,11 +7,19 @@
 //! graph: [`Analysis`] computes, for every basic block, the location class
 //! of each register on entry ([`Ab`]), from the per-instruction
 //! [`Effect`]s that the translator implements. The translator re-checks
-//! every state it relies on and refuses the function on any disagreement,
-//! so a bug here costs performance, never correctness.
+//! the location states it relies on (classes at block boundaries, heap
+//! values in memory) and refuses the function on any disagreement, so a
+//! bug in the location analysis costs performance, not correctness.
 //!
 //! Liveness (registers whose current value may still be read) bounds what a
-//! side exit has to write back and lets dead registers merge freely.
+//! side exit has to write back and lets dead registers merge freely. It is
+//! *trusted*: a register wrongly considered dead would not be written back
+//! on a side exit, and the interpreter would read a stale value (a wrong
+//! result). It is therefore derived from the same [`Effect`]s, which must
+//! list every register an instruction may read — including the windows
+//! that calls, builtins and host calls read — and is exercised by the
+//! differential tests (`tests/jit.rs`), which compare every side exit's
+//! continuation with the interpreter.
 
 use crate::builtins::Builtin;
 use crate::bytecode::{Function, Instr, Module, Reg};

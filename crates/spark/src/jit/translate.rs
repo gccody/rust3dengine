@@ -90,6 +90,8 @@ pub(super) struct Backend {
     pub code_bytes: usize,
     /// IR instructions compiled so far (see [`MODULE_IR`]).
     pub ir_total: usize,
+    /// Functions compiled so far (see [`MODULE_FUNCTIONS`]).
+    pub functions: usize,
     /// A compile failed midway (or panicked): the contexts may be
     /// inconsistent, so nothing is compiled any more.
     pub broken: bool,
@@ -107,6 +109,15 @@ pub(super) const MAX_IR: usize = 8_000;
 /// [`MAX_IR`], bounds the total compile time a script can cause, and the
 /// code memory: roughly 10 bytes of machine code per IR instruction).
 pub(super) const MODULE_IR: usize = 400_000;
+
+/// Most functions compiled per module. Each compile maps its own code
+/// pages (cranelift-jit finalizes every function separately), so this
+/// bounds the memory mappings a script can cause.
+pub(super) const MODULE_FUNCTIONS: usize = 2048;
+
+/// Largest native frame of a compiled function (bytes); well below
+/// `stack::RESERVE`.
+const MAX_FRAME: usize = 64 << 10;
 
 /// Why [`compile`] produced no code.
 #[derive(Debug)]
@@ -183,6 +194,7 @@ impl Backend {
             next: 0,
             code_bytes: 0,
             ir_total: 0,
+            functions: 0,
             broken: false,
         })
     }
@@ -331,7 +343,7 @@ pub(super) fn compile<C>(
     if an.inline != lay.is_some() {
         return Err(Refusal::Function("stale analysis".to_string()));
     }
-    if be.ir_total >= MODULE_IR {
+    if be.ir_total >= MODULE_IR || be.functions >= MODULE_FUNCTIONS {
         return Err(Refusal::Function("module compile budget spent".to_string()));
     }
     if f.params.len() > an.nregs {
@@ -403,6 +415,20 @@ pub(super) fn compile<C>(
         .cx
         .compiled_code()
         .map_or(0, |c| c.code_info().total_size as usize);
+    // The native stack reserve (`stack::RESERVE`) must hold the frame
+    // that crosses the floor: larger frames stay interpreted (the code
+    // just generated is never called).
+    let frame = be.cx.compiled_code().and_then(|c| {
+        c.buffer
+            .frame_layout()
+            .map(|l| l.frame_to_fp_offset as usize)
+    });
+    if frame.is_none_or(|f| f > MAX_FRAME) {
+        be.jit.clear_context(&mut be.cx);
+        return Err(Refusal::Function(format!(
+            "frame too large ({frame:?} bytes)"
+        )));
+    }
     be.code_bytes += size;
     if dump {
         eprintln!(
@@ -421,6 +447,7 @@ pub(super) fn compile<C>(
     be.jit
         .finalize_definitions()
         .map_err(|e| Refusal::Backend(format!("finalizing code failed: {e}")))?;
+    be.functions += 1;
     let internal = be.jit.get_finalized_function(id) as usize;
     let host_entry = be.jit.get_finalized_function(host_id) as usize;
     Ok(Compiled {
@@ -956,8 +983,9 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         self.b.ins().brif(heap, d, NOARGS, c, NOARGS);
         self.b.switch_to_block(d);
         let slot = self.b.ins().iadd_imm_s(p, i64::from(off));
-        let sig = self.sig("drop", &[types::I64], &[]);
-        self.call_helper(sig, self.h.drop_slot, &[slot]);
+        let sig = self.sig("drop", &[types::I64, types::I64], &[]);
+        let ctxv = self.ctxv;
+        self.call_helper(sig, self.h.drop_slot, &[ctxv, slot]);
         self.b.ins().jump(c, NOARGS);
         self.b.switch_to_block(c);
     }
@@ -3197,6 +3225,11 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         let clear = self.f.clear_on_return;
         let (ctxv, base) = (self.ctxv, self.basev);
         let i64t = types::I64;
+        // A `mut fn` hands its receiver back to the caller in register 0
+        // (the interpreter keeps it there): it must be in memory.
+        if self.f.keep_receiver {
+            self.flush(0);
+        }
         match (self.ret, src) {
             (Some(k), Some(s)) => {
                 let Some(v) = self.op(s, k) else {

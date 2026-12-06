@@ -14,7 +14,7 @@
 mod common;
 
 use common::*;
-use spark::{Instance, JitMode, Module, Value, Vm, VmConfig};
+use spark::{Instance, JitMode, Module, Type, Value, Vm, VmConfig};
 use std::rc::Rc;
 
 const PROGRAM: &str = r#"
@@ -351,7 +351,7 @@ fn shapes(n: int) -> float {
 "#;
 
 /// What one call did, rendered for comparison.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Outcome {
     result: String,
     instructions: u64,
@@ -1146,4 +1146,156 @@ fn run(n: int) -> int {{
         // it `run`, whose native calls to `f` would leave too) gives up.
         assert_eq!(module.jit_compiled_functions(), compiled, "every {every}");
     }
+}
+
+/// Deep native recursion ending in a call to a function with a large
+/// frame (the shape that overflowed a 256 KiB stack).
+fn stack_hungry() -> String {
+    let mut big = String::from("fn big(d: int) -> int {\n");
+    for i in 0..100 {
+        big.push_str(&format!("    var a{i} = d + {i}\n"));
+    }
+    for j in 0..100 {
+        big.push_str(&format!(
+            "    a{} = a{} * 3 + a{}\n",
+            j % 100,
+            (j * 7 + 1) % 100,
+            (j * 13 + 2) % 100
+        ));
+    }
+    big.push_str("    var s = 0\n");
+    for i in 0..100 {
+        big.push_str(&format!("    s += a{i}\n"));
+    }
+    big.push_str("    return s\n}\n");
+    big + "fn rec(n: int, a: float, b: float, c: float, d: float) -> int {
+    if n == 0 { return big(1) }
+    let x = a * 1.5
+    let y = b + x
+    return rec(n - 1, y, x, c + 1.0, d - y) + int(x + y + c + d) % 3
+}
+fn main() -> int {
+    return rec(1000, 1.0, 2.0, 3.0, 4.0)
+}"
+}
+
+/// Uses about `bytes` of the native stack, then runs `f`.
+#[inline(never)]
+fn with_stack_used(bytes: usize, f: &dyn Fn()) {
+    if bytes < 4096 {
+        f();
+        return;
+    }
+    let pad = std::hint::black_box([0u8; 4096]);
+    with_stack_used(bytes - 4096, f);
+    std::hint::black_box(&pad);
+}
+
+#[test]
+fn small_or_nearly_full_stacks_are_safe() {
+    if !JitMode::available() {
+        return;
+    }
+    let src = stack_hungry();
+    let reference = run(&compile_ok(&src), "main", &[], JitMode::Off, 1, &unlimited);
+    // A thread with little stack: the interpreter alone gets by with it,
+    // so must the JIT (which then does not enter machine code at all).
+    for kib in [192, 320, 640] {
+        let src = src.clone();
+        let reference = reference.clone();
+        std::thread::Builder::new()
+            .stack_size(kib << 10)
+            .spawn(move || {
+                for mode in [JitMode::Auto, JitMode::Eager] {
+                    let got = run(&compile_ok(&src), "main", &[], mode, 1, &unlimited);
+                    assert_eq!(got, reference, "{kib} KiB, {mode:?}");
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    // Entered from deep in the host's own recursion, with little of a
+    // larger stack left.
+    let src2 = src.clone();
+    std::thread::Builder::new()
+        .stack_size(4 << 20)
+        .spawn(move || {
+            for used in [1 << 20, (3 << 20) + (512 << 10), (4 << 20) - (200 << 10)] {
+                with_stack_used(used, &|| {
+                    let got = run(
+                        &compile_ok(&src2),
+                        "main",
+                        &[],
+                        JitMode::Eager,
+                        1,
+                        &unlimited,
+                    );
+                    assert_eq!(got, reference, "{used} bytes used");
+                });
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+thread_local! {
+    /// The module the `nested` host function runs a second VM on.
+    static NESTED: std::cell::RefCell<Option<Rc<Module<World>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[test]
+fn a_second_vm_can_enter_the_jit_during_a_host_call() {
+    if !JitMode::available() {
+        return;
+    }
+    // `outer`, running as machine code, calls the host, which runs
+    // `inner` of the same module on a second VM (compiling it and
+    // entering its machine code) before returning.
+    let src = "fn inner(n: int) -> int {
+    var s = 0
+    for i in 0..n { s = (s * 31 + i) % 10007 }
+    return s
+}
+fn outer(n: int) -> int {
+    var t = 0
+    for i in 0..n { t = t + nested(i) + i * 2 }
+    return t
+}";
+    let (mut reg, _) = registry();
+    reg.global_function("nested", &[Type::Int], Type::Int, |w, args| {
+        let module = NESTED.with(|m| m.borrow().clone()).ok_or("no module")?;
+        let mut vm = Vm::new();
+        vm.config_mut().jit = JitMode::Eager;
+        let mut inst = Instance::new(module, SELF);
+        inst.init_globals(&mut vm, w).map_err(|e| e.to_string())?;
+        let n = args[0].as_int().unwrap_or(0) % 50;
+        inst.call(&mut vm, "inner", &[Value::Int(n)], w)
+            .map_err(|e| e.to_string())
+    })
+    .unwrap();
+    let mut results = Vec::new();
+    for mode in [JitMode::Off, JitMode::Auto, JitMode::Eager] {
+        let module = Rc::new(spark::compile(src, "test.spark", &reg).unwrap());
+        NESTED.with(|m| *m.borrow_mut() = Some(Rc::clone(&module)));
+        let mut vm = Vm::new();
+        vm.config_mut().jit = mode;
+        let mut world = World::new();
+        let mut inst = Instance::new(Rc::clone(&module), SELF);
+        inst.init_globals(&mut vm, &mut world).unwrap();
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            let r = inst.call(&mut vm, "outer", &[Value::Int(600)], &mut world);
+            got.push((format!("{r:?}"), vm.last_instruction_count()));
+        }
+        if mode == JitMode::Eager {
+            assert_eq!(module.jit_compiled_functions(), 2);
+        }
+        results.push(got);
+        NESTED.with(|m| *m.borrow_mut() = None);
+    }
+    assert_eq!(results[0], results[1]);
+    assert_eq!(results[0], results[2]);
 }

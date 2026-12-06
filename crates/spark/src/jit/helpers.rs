@@ -16,9 +16,18 @@
 //!   interpreter turned its references into these pointers and does not
 //!   use them until the native call returns).
 //!
+//! Every pointer argument is checked again here before it is used (a frame
+//! base or slot must be a `Value` boundary inside the register stack or
+//! the globals, `retp` a register slot or the context's `ret`); a pointer
+//! that fails the check means the translator is broken, and the process
+//! is aborted deliberately ([`bad_pointer`]) rather than risking memory
+//! corruption. Out-of-range register *indices* are faults.
+//!
 //! Helpers never unwind into machine code: panics (from host functions or
-//! print handlers called by [`step`]) are caught, carried in the context and
-//! resumed by `jit::enter` once the interpreter's state is consistent again.
+//! print handlers called by [`step`], or any other) are caught at every
+//! helper boundary ([`guarded`], or `catch_unwind` directly), carried in
+//! the context and resumed by `jit::enter` once the interpreter's state is
+//! consistent again.
 
 use super::ctx::{EXIT_FAULT, JitCtx};
 use super::step::{self, St, Step};
@@ -66,6 +75,53 @@ impl Helpers {
     }
 }
 
+/// Ends the process: machine code passed a helper a pointer that is not
+/// where every pointer it can produce must be (a translator bug).
+#[cold]
+#[inline(never)]
+fn bad_pointer(what: &str) -> ! {
+    log::error!("spark jit: internal error: invalid {what} passed to a helper");
+    std::process::abort()
+}
+
+/// Runs helper body `f` with `ctx`, turning a panic into a fault exit
+/// whose payload `jit::enter` resumes (see the module docs): returns what
+/// `f` returns, or -1.
+#[inline(always)]
+fn guarded(ctx: *mut JitCtx, f: impl FnOnce(&mut JitCtx) -> i64) -> i64 {
+    // SAFETY: see the module docs: `ctx` is the live context, unaliased.
+    let r = std::panic::catch_unwind(AssertUnwindSafe(|| f(unsafe { &mut *ctx })));
+    match r {
+        Ok(v) => v,
+        Err(payload) => {
+            // SAFETY: as above; the reference made inside `f` is gone.
+            let ctx = unsafe { &mut *ctx };
+            ctx.panic = Some(payload);
+            ctx.fault = Some(String::new());
+            -1
+        }
+    }
+}
+
+/// Like [`guarded`] for helpers without a result: a panic is carried in
+/// the context and resumed when the native run ends.
+#[inline(always)]
+fn guarded_unit(ctx: *mut JitCtx, f: impl FnOnce(&mut JitCtx)) {
+    guarded(ctx, |c| {
+        f(c);
+        0
+    });
+}
+
+/// Whether `p` is a slot of the globals.
+fn is_global_slot(ctx: &JitCtx, p: *const Value) -> bool {
+    (p as usize)
+        .checked_sub(ctx.globals as usize)
+        .is_some_and(|off| {
+            off % size_of::<Value>() == 0 && off / size_of::<Value>() < ctx.globals_len
+        })
+}
+
 /// Index of the register slot `p` in the register stack, if it is one.
 fn slot_index(ctx: &JitCtx, p: *const Value) -> Option<usize> {
     let off = (p as usize).checked_sub(ctx.regs_ptr as usize)?;
@@ -93,11 +149,16 @@ fn native_fuel(ctx: &JitCtx, meter_fuel: u64) -> i64 {
 
 /// Overwrites a register or global slot holding a heap value with `unit`
 /// (dropping the value), before machine code stores a plain value there.
-pub(super) extern "C" fn jit_drop_slot(slot: *mut Value) {
-    // SAFETY: machine code passes a slot of the register stack or of the
-    // globals (module invariants), which holds an initialized value and is
-    // not referenced elsewhere while machine code runs.
-    unsafe { *slot = Value::Unit };
+pub(super) extern "C" fn jit_drop_slot(ctx: *mut JitCtx, slot: *mut Value) {
+    guarded_unit(ctx, |ctx| {
+        if slot_index(ctx, slot).is_none() && !is_global_slot(ctx, slot) {
+            bad_pointer("slot");
+        }
+        // SAFETY: `slot` is a slot of the register stack or of the globals
+        // (checked), which holds an initialized value and is not
+        // referenced elsewhere while machine code runs.
+        unsafe { *slot = Value::Unit };
+    });
 }
 
 /// `x % y` on floats (Rust's `%` is C's `fmod`, which Cranelift lacks).
@@ -196,7 +257,12 @@ pub(super) extern "C" fn jit_resolve<C>(ctx: *mut JitCtx, func: i64) -> usize {
     let module = unsafe { &*ctx.module.cast::<Module<C>>() };
     match usize::try_from(func) {
         Ok(fi) => std::panic::catch_unwind(AssertUnwindSafe(|| module.jit.resolve(module, fi)))
-            .unwrap_or(0),
+            .unwrap_or_else(|payload| {
+                // No code: the native call leaves machine code, and the
+                // panic is resumed when the run ends.
+                ctx.panic = Some(payload);
+                0
+            }),
         Err(_) => 0,
     }
 }
@@ -213,7 +279,9 @@ pub(super) extern "C" fn jit_push_frame(
 ) {
     // SAFETY: see the module docs.
     let ctx = unsafe { &mut *ctx };
-    let b = slot_index(ctx, base).unwrap_or(0);
+    let Some(b) = slot_index(ctx, base) else {
+        bad_pointer("frame base");
+    };
     ctx.unwind.push(Frame {
         func: u32::try_from(func).unwrap_or(0),
         pc: u32::try_from(pc).unwrap_or(0),
@@ -226,10 +294,12 @@ pub(super) extern "C" fn jit_push_frame(
 /// (a returning function with `clear_on_return`; plain values may stay,
 /// as in the fast loop).
 pub(super) extern "C" fn jit_release(ctx: *mut JitCtx, base: *mut Value, start: i64, end: i64) {
-    // SAFETY: see the module docs.
-    let ctx = unsafe { &*ctx };
+    guarded_unit(ctx, |ctx| release(ctx, base, start, end));
+}
+
+fn release(ctx: &JitCtx, base: *mut Value, start: i64, end: i64) {
     let Some(b) = slot_index(ctx, base) else {
-        return;
+        bad_pointer("frame base");
     };
     let end = usize::try_from(end).unwrap_or(0).min(ctx.regs_len - b);
     let start = usize::try_from(start).unwrap_or(0).min(end);
@@ -255,24 +325,30 @@ pub(super) extern "C" fn jit_ret_mem(
     start: i64,
     end: i64,
 ) {
-    let v = {
-        // SAFETY: see the module docs.
-        let c = unsafe { &*ctx };
-        match (slot_index(c, base), usize::try_from(src)) {
-            (Some(b), Ok(s)) if s < c.regs_len - b => {
+    guarded_unit(ctx, |c| {
+        let Some(b) = slot_index(c, base) else {
+            bad_pointer("frame base");
+        };
+        let is_ret = std::ptr::eq(retp, &raw const c.ret);
+        if !is_ret && slot_index(c, retp).is_none() {
+            bad_pointer("result slot");
+        }
+        let v = match usize::try_from(src) {
+            Ok(s) if s < c.regs_len - b => {
                 // SAFETY: slot `b + s` is inside the register stack.
                 unsafe { std::mem::take(&mut *base.add(s)) }
             }
             _ => Value::Unit,
+        };
+        if start < end {
+            release(c, base, start, end);
         }
-    };
-    if start < end {
-        jit_release(ctx, base, start, end);
-    }
-    // SAFETY: `retp` is the caller's destination register slot (or the
-    // context's `ret` field for the entered function), initialized and not
-    // referenced elsewhere; no reference into the frame is alive here.
-    unsafe { put(&mut *retp, v) };
+        // SAFETY: `retp` is a register slot (checked: the caller's
+        // destination) or the context's `ret` field (the entered
+        // function), initialized and not referenced elsewhere; no
+        // reference into the frame is alive here.
+        unsafe { put(&mut *retp, v) };
+    });
 }
 
 /// Ends a write-back sequence after machine code stored a global: raises
@@ -285,8 +361,10 @@ pub(super) extern "C" fn jit_end_critical(
     pc: i64,
     fuel: i64,
 ) -> i64 {
-    // SAFETY: see the module docs.
-    let ctx = unsafe { &mut *ctx };
+    guarded(ctx, |ctx| end_critical_body(ctx, base, func, pc, fuel))
+}
+
+fn end_critical_body(ctx: &mut JitCtx, base: *mut Value, func: i64, pc: i64, fuel: i64) -> i64 {
     ctx.critical = 0;
     match ctx.deferred.take() {
         Some(msg) => {
@@ -448,8 +526,10 @@ pub(super) extern "C" fn jit_get_field(
     src: i64,
     field: i64,
 ) -> i64 {
-    // SAFETY: see the module docs.
-    let ctx = unsafe { &mut *ctx };
+    guarded(ctx, |ctx| get_field_body(ctx, base, dst, src, field))
+}
+
+fn get_field_body(ctx: &mut JitCtx, base: *mut Value, dst: i64, src: i64, field: i64) -> i64 {
     // SAFETY: see `frame`.
     let Some(regs) = (unsafe { frame(ctx, base) }) else {
         return fail(ctx, BAD_REG);
@@ -525,8 +605,22 @@ pub(super) extern "C" fn jit_get_index(
     by_value: i64,
     field: i64,
 ) -> i64 {
-    // SAFETY: see the module docs.
-    let ctx = unsafe { &mut *ctx };
+    guarded(ctx, |ctx| {
+        get_index_body(ctx, base, dst, arr, glob, idx, by_value, field)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn get_index_body(
+    ctx: &mut JitCtx,
+    base: *mut Value,
+    dst: i64,
+    arr: i64,
+    glob: i64,
+    idx: i64,
+    by_value: i64,
+    field: i64,
+) -> i64 {
     // SAFETY: see `frame`.
     let Some(regs) = (unsafe { frame(ctx, base) }) else {
         return fail(ctx, BAD_REG);
@@ -658,8 +752,19 @@ pub(super) extern "C" fn jit_set_index(
     by_value: i64,
     src: i64,
 ) -> i64 {
-    // SAFETY: see the module docs.
-    let ctx = unsafe { &mut *ctx };
+    guarded(ctx, |ctx| {
+        set_index_body(ctx, base, arr, idx, by_value, src)
+    })
+}
+
+fn set_index_body(
+    ctx: &mut JitCtx,
+    base: *mut Value,
+    arr: i64,
+    idx: i64,
+    by_value: i64,
+    src: i64,
+) -> i64 {
     // SAFETY: see `frame`.
     let Some(regs) = (unsafe { frame(ctx, base) }) else {
         return fail(ctx, BAD_REG);
@@ -695,8 +800,23 @@ pub(super) extern "C" fn jit_set_index_field(
     src: i64,
     fuel: i64,
 ) -> i64 {
-    // SAFETY: see the module docs.
-    let ctx = unsafe { &mut *ctx };
+    guarded(ctx, |ctx| {
+        set_index_field_body(ctx, base, arr, glob, idx, by_value, field, src, fuel)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn set_index_field_body(
+    ctx: &mut JitCtx,
+    base: *mut Value,
+    arr: i64,
+    glob: i64,
+    idx: i64,
+    by_value: i64,
+    field: i64,
+    src: i64,
+    fuel: i64,
+) -> i64 {
     // SAFETY: see `frame`.
     let Some(regs) = (unsafe { frame(ctx, base) }) else {
         return fail(ctx, BAD_REG);
