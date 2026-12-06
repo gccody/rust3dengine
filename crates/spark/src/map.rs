@@ -851,25 +851,25 @@ impl<K: Key> Table<K> {
         } else {
             Vec::new()
         };
-        let mut write = 0usize;
-        let mut kept_front = 0usize;
-        for read in 0..n {
-            if self.entries[read].value.is_none() {
-                continue;
-            }
-            if read < self.covered {
-                kept_front += 1;
-            }
-            if materialized {
-                #[allow(clippy::cast_possible_truncation)]
-                {
-                    new_pos[read] = write as u32;
+        let (mut read, mut write, mut kept_front) = (0usize, 0usize, 0usize);
+        let covered = self.covered;
+        self.entries.retain(|e| {
+            let keep = e.value.is_some();
+            if keep {
+                if read < covered {
+                    kept_front += 1;
                 }
+                if materialized {
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        new_pos[read] = write as u32;
+                    }
+                }
+                write += 1;
             }
-            self.entries.swap(write, read);
-            write += 1;
-        }
-        self.entries.truncate(write);
+            read += 1;
+            keep
+        });
         if materialized {
             self.order.retain_mut(|p| match new_pos[*p as usize] {
                 u32::MAX => false,
