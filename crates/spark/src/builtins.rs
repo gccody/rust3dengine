@@ -585,62 +585,105 @@ impl Builtin {
     }
 }
 
+/// The result of a plain-data builtin, before it becomes a [`Value`]: the
+/// interpreter stores it into its destination register in place.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Plain {
+    Int(i64),
+    Float(f64),
+    Vec2(Vec2),
+    Vec3(Vec3),
+    Quat(crate::value::PackedQuat),
+}
+
+impl Plain {
+    #[inline(always)]
+    fn quat(q: Quat) -> Plain {
+        Plain::Quat(q.into())
+    }
+
+    /// The result as a value.
+    #[inline(always)]
+    pub(crate) fn value(self) -> Value {
+        match self {
+            Plain::Int(x) => Value::Int(x),
+            Plain::Float(x) => Value::Float(x),
+            Plain::Vec2(x) => Value::Vec2(x),
+            Plain::Vec3(x) => Value::Vec3(x),
+            Plain::Quat(x) => Value::Quat(x),
+        }
+    }
+}
+
+/// [`plain1`] as a value.
+#[inline]
+pub(crate) fn pure1(b: Builtin, x: &Value) -> Option<Value> {
+    plain1(b, x).map(Plain::value)
+}
+
+/// [`plain2`] as a value.
+#[inline]
+pub(crate) fn pure2(b: Builtin, x: &Value, y: &Value) -> Option<Value> {
+    plain2(b, x, y).map(Plain::value)
+}
+
 /// A one-argument builtin of [`Builtin::plain_arity`] 1 applied to `x`;
 /// `None` for other builtins or an argument of the wrong type (the caller
 /// then reports the fault).
 #[inline(always)]
-pub(crate) fn pure1(b: Builtin, x: &Value) -> Option<Value> {
+pub(crate) fn plain1(b: Builtin, x: &Value) -> Option<Plain> {
     use Builtin as B;
+    use Plain as P;
     use Value as V;
     Some(match (b, x) {
         #[allow(clippy::cast_possible_truncation)]
-        (B::FloatToInt, V::Float(x)) => V::Int(*x as i64),
-        (B::BoolToInt, V::Bool(x)) => V::Int(i64::from(*x)),
-        (B::BoolToFloat, V::Bool(x)) => V::Float(if *x { 1.0 } else { 0.0 }),
-        (B::Sin, V::Float(x)) => V::Float(x.sin()),
-        (B::Cos, V::Float(x)) => V::Float(x.cos()),
-        (B::Tan, V::Float(x)) => V::Float(x.tan()),
-        (B::Asin, V::Float(x)) => V::Float(x.asin()),
-        (B::Acos, V::Float(x)) => V::Float(x.acos()),
-        (B::Atan, V::Float(x)) => V::Float(x.atan()),
-        (B::Sqrt, V::Float(x)) => V::Float(x.sqrt()),
-        (B::AbsInt, V::Int(x)) => V::Int(x.wrapping_abs()),
-        (B::AbsFloat, V::Float(x)) => V::Float(x.abs()),
-        (B::Floor, V::Float(x)) => V::Float(x.floor()),
-        (B::Ceil, V::Float(x)) => V::Float(x.ceil()),
-        (B::Round, V::Float(x)) => V::Float(x.round()),
-        (B::Exp, V::Float(x)) => V::Float(x.exp()),
-        (B::Ln, V::Float(x)) => V::Float(x.ln()),
-        (B::Log10, V::Float(x)) => V::Float(x.log10()),
-        (B::SignInt, V::Int(x)) => V::Int(x.signum()),
-        (B::SignFloat, V::Float(x)) => V::Float(if *x > 0.0 {
+        (B::FloatToInt, V::Float(x)) => P::Int(*x as i64),
+        (B::BoolToInt, V::Bool(x)) => P::Int(i64::from(*x)),
+        (B::BoolToFloat, V::Bool(x)) => P::Float(if *x { 1.0 } else { 0.0 }),
+        (B::Sin, V::Float(x)) => P::Float(x.sin()),
+        (B::Cos, V::Float(x)) => P::Float(x.cos()),
+        (B::Tan, V::Float(x)) => P::Float(x.tan()),
+        (B::Asin, V::Float(x)) => P::Float(x.asin()),
+        (B::Acos, V::Float(x)) => P::Float(x.acos()),
+        (B::Atan, V::Float(x)) => P::Float(x.atan()),
+        (B::Sqrt, V::Float(x)) => P::Float(x.sqrt()),
+        (B::AbsInt, V::Int(x)) => P::Int(x.wrapping_abs()),
+        (B::AbsFloat, V::Float(x)) => P::Float(x.abs()),
+        (B::Floor, V::Float(x)) => P::Float(x.floor()),
+        (B::Ceil, V::Float(x)) => P::Float(x.ceil()),
+        (B::Round, V::Float(x)) => P::Float(x.round()),
+        (B::Exp, V::Float(x)) => P::Float(x.exp()),
+        (B::Ln, V::Float(x)) => P::Float(x.ln()),
+        (B::Log10, V::Float(x)) => P::Float(x.log10()),
+        (B::SignInt, V::Int(x)) => P::Int(x.signum()),
+        (B::SignFloat, V::Float(x)) => P::Float(if *x > 0.0 {
             1.0
         } else if *x < 0.0 {
             -1.0
         } else {
             *x
         }),
-        (B::Radians, V::Float(x)) => V::Float(x.to_radians()),
-        (B::Degrees, V::Float(x)) => V::Float(x.to_degrees()),
-        (B::Vec2Length, V::Vec2(v)) => V::Float(f64::from(v.length())),
-        (B::Vec2LengthSq, V::Vec2(v)) => V::Float(f64::from(v.length_squared())),
-        (B::Vec2Normalized, V::Vec2(v)) => V::Vec2(v.normalize_or_zero()),
-        (B::Vec3Length, V::Vec3(v)) => V::Float(f64::from(v.length())),
-        (B::Vec3LengthSq, V::Vec3(v)) => V::Float(f64::from(v.length_squared())),
-        (B::Vec3Normalized, V::Vec3(v)) => V::Vec3(v.normalize_or_zero()),
-        (B::QuatNormalized, V::Quat(q)) => V::from(safe_normalize_quat(q.get())),
+        (B::Radians, V::Float(x)) => P::Float(x.to_radians()),
+        (B::Degrees, V::Float(x)) => P::Float(x.to_degrees()),
+        (B::Vec2Length, V::Vec2(v)) => P::Float(f64::from(v.length())),
+        (B::Vec2LengthSq, V::Vec2(v)) => P::Float(f64::from(v.length_squared())),
+        (B::Vec2Normalized, V::Vec2(v)) => P::Vec2(v.normalize_or_zero()),
+        (B::Vec3Length, V::Vec3(v)) => P::Float(f64::from(v.length())),
+        (B::Vec3LengthSq, V::Vec3(v)) => P::Float(f64::from(v.length_squared())),
+        (B::Vec3Normalized, V::Vec3(v)) => P::Vec3(v.normalize_or_zero()),
+        (B::QuatNormalized, V::Quat(q)) => P::quat(safe_normalize_quat(q.get())),
         (B::QuatInverse, V::Quat(q)) => {
             let quat = q.get();
             let len_sq = quat.length_squared();
             if len_sq > 0.0 && len_sq.is_finite() {
-                V::from(quat.conjugate() * len_sq.recip())
+                P::quat(quat.conjugate() * len_sq.recip())
             } else {
-                V::from(Quat::IDENTITY)
+                P::quat(Quat::IDENTITY)
             }
         }
         (B::QuatToEuler, V::Quat(q)) => {
             let (y, x, z) = q.get().to_euler(EulerRot::YXZ);
-            V::Vec3(Vec3::new(x, y, z))
+            P::Vec3(Vec3::new(x, y, z))
         }
         _ => return None,
     })
@@ -649,23 +692,24 @@ pub(crate) fn pure1(b: Builtin, x: &Value) -> Option<Value> {
 /// A builtin of [`Builtin::plain_arity`] 2 applied to `x` and `y`; `None`
 /// for other builtins or arguments of the wrong type.
 #[inline(always)]
-pub(crate) fn pure2(b: Builtin, x: &Value, y: &Value) -> Option<Value> {
+pub(crate) fn plain2(b: Builtin, x: &Value, y: &Value) -> Option<Plain> {
     use Builtin as B;
+    use Plain as P;
     use Value as V;
     Some(match (b, x, y) {
-        (B::Atan2, V::Float(x), V::Float(y)) => V::Float(x.atan2(*y)),
-        (B::MinInt, V::Int(x), V::Int(y)) => V::Int(*x.min(y)),
-        (B::MinFloat, V::Float(x), V::Float(y)) => V::Float(x.min(*y)),
-        (B::MaxInt, V::Int(x), V::Int(y)) => V::Int(*x.max(y)),
-        (B::MaxFloat, V::Float(x), V::Float(y)) => V::Float(x.max(*y)),
-        (B::Pow, V::Float(x), V::Float(y)) => V::Float(x.powf(*y)),
-        (B::Vec2New, V::Float(x), V::Float(y)) => V::Vec2(Vec2::new(f32_of(*x), f32_of(*y))),
-        (B::Vec2Dot, V::Vec2(a), V::Vec2(b)) => V::Float(f64::from(a.dot(*b))),
-        (B::Vec2Distance, V::Vec2(a), V::Vec2(b)) => V::Float(f64::from(a.distance(*b))),
-        (B::Vec3Dot, V::Vec3(a), V::Vec3(b)) => V::Float(f64::from(a.dot(*b))),
-        (B::Vec3Cross, V::Vec3(a), V::Vec3(b)) => V::Vec3(a.cross(*b)),
-        (B::Vec3Distance, V::Vec3(a), V::Vec3(b)) => V::Float(f64::from(a.distance(*b))),
-        (B::QuatRotate, V::Quat(q), V::Vec3(v)) => V::Vec3(*q * *v),
+        (B::Atan2, V::Float(x), V::Float(y)) => P::Float(x.atan2(*y)),
+        (B::MinInt, V::Int(x), V::Int(y)) => P::Int(*x.min(y)),
+        (B::MinFloat, V::Float(x), V::Float(y)) => P::Float(x.min(*y)),
+        (B::MaxInt, V::Int(x), V::Int(y)) => P::Int(*x.max(y)),
+        (B::MaxFloat, V::Float(x), V::Float(y)) => P::Float(x.max(*y)),
+        (B::Pow, V::Float(x), V::Float(y)) => P::Float(x.powf(*y)),
+        (B::Vec2New, V::Float(x), V::Float(y)) => P::Vec2(Vec2::new(f32_of(*x), f32_of(*y))),
+        (B::Vec2Dot, V::Vec2(a), V::Vec2(b)) => P::Float(f64::from(a.dot(*b))),
+        (B::Vec2Distance, V::Vec2(a), V::Vec2(b)) => P::Float(f64::from(a.distance(*b))),
+        (B::Vec3Dot, V::Vec3(a), V::Vec3(b)) => P::Float(f64::from(a.dot(*b))),
+        (B::Vec3Cross, V::Vec3(a), V::Vec3(b)) => P::Vec3(a.cross(*b)),
+        (B::Vec3Distance, V::Vec3(a), V::Vec3(b)) => P::Float(f64::from(a.distance(*b))),
+        (B::QuatRotate, V::Quat(q), V::Vec3(v)) => P::Vec3(*q * *v),
         _ => return None,
     })
 }

@@ -46,7 +46,7 @@ use super::{
     Frame, WINDOW, call_host, concat, concat_n, for_each, for_map, get_map, new_array, new_map,
     new_struct, new_variant, put,
 };
-use crate::builtins::{self, Builtin};
+use crate::builtins::{self, Builtin, Plain};
 use crate::bytecode::{Function, Instr, Module};
 use crate::meter::Meter;
 use crate::rng::Rng;
@@ -64,6 +64,20 @@ macro_rules! store_typed {
     };
 }
 
+/// Stores the result `$r` of a plain builtin (a [`Plain`]) into the place
+/// `$slot`, typed and in place.
+macro_rules! store_plain {
+    ($slot:expr, $r:expr) => {
+        match $r {
+            Plain::Float(x) => store_typed!($slot, Float, x),
+            Plain::Int(x) => store_typed!($slot, Int, x),
+            Plain::Vec3(x) => store_typed!($slot, Vec3, x),
+            Plain::Vec2(x) => store_typed!($slot, Vec2, x),
+            Plain::Quat(x) => store_typed!($slot, Quat, x),
+        }
+    };
+}
+
 /// Writes a copy of `$src` (a `&Value`) into the place `$slot`.
 ///
 /// `put(slot, src.clone())` builds the copy in a stack temporary, piece by
@@ -71,8 +85,9 @@ macro_rules! store_typed {
 /// loads, which the CPU cannot forward from the narrower stores: every
 /// register move, element read and element write stalled on it. Here plain
 /// data goes through machine registers straight into the slot (typed, so a
-/// slot that already holds that variant is just overwritten); only heap
-/// values are cloned. `$src` may live in the same register file as `$slot`:
+/// slot that already holds that variant is just overwritten), and heap
+/// values have their reference cloned into the slot the same way. `$src`
+/// may live in the same register file as `$slot`:
 /// its borrow ends when the payload has been read.
 macro_rules! assign {
     ($slot:expr, $src:expr) => {
@@ -105,10 +120,27 @@ macro_rules! assign {
                 let x = *x;
                 store_typed!($slot, Entity, x)
             }
-            other => {
-                let v = other.clone();
-                put(&mut $slot, v)
+            Value::Str(x) => {
+                let x = Rc::clone(x);
+                store_typed!($slot, Str, x)
             }
+            Value::Struct(x) => {
+                let x = Rc::clone(x);
+                store_typed!($slot, Struct, x)
+            }
+            Value::Array(x) => {
+                let x = Rc::clone(x);
+                store_typed!($slot, Array, x)
+            }
+            Value::Map(x) => {
+                let x = Rc::clone(x);
+                store_typed!($slot, Map, x)
+            }
+            Value::Enum(x) => {
+                let x = Rc::clone(x);
+                store_typed!($slot, Enum, x)
+            }
+            Value::Unit => put(&mut $slot, Value::Unit),
         }
     };
 }
@@ -761,29 +793,34 @@ pub(super) fn run<C>(m: &mut Machine<'_, '_, C>) {
                 Instr::CallBuiltin2 { builtin, dst, a, b } => {
                     // The plain builtins never fail on well-typed arguments;
                     // anything else is a fault `interpret` reports.
-                    match builtins::pure2(builtin, &reg!(a), &reg!(b)) {
-                        Some(v) => set!(dst, v),
+                    match builtins::plain2(builtin, &reg!(a), &reg!(b)) {
+                        Some(r) => store_plain!(reg!(dst), r),
                         None => break,
                     }
                 }
                 Instr::CallBuiltin1 { builtin, dst, src } => {
-                    let v = match (builtin, &reg!(src)) {
-                        (b, x) if b.plain_arity() == Some(1) => match builtins::pure1(b, x) {
-                            Some(v) => v,
+                    if builtin.plain_arity() == Some(1) {
+                        match builtins::plain1(builtin, &reg!(src)) {
+                            Some(r) => store_plain!(reg!(dst), r),
                             None => break,
-                        },
-                        (Builtin::ArrayLen, Value::Array(items)) => match items.try_borrow() {
-                            Ok(items) => Value::Int(i64::try_from(items.len()).unwrap_or(i64::MAX)),
-                            Err(_) => break,
-                        },
-                        (_, arg) => metered!(builtins::exec(
-                            builtin,
-                            std::slice::from_ref(arg),
-                            m.rng,
-                            m.meter
-                        )),
-                    };
-                    set!(dst, v);
+                        }
+                    } else {
+                        let v = match (builtin, &reg!(src)) {
+                            (Builtin::ArrayLen, Value::Array(items)) => match items.try_borrow() {
+                                Ok(items) => {
+                                    Value::Int(i64::try_from(items.len()).unwrap_or(i64::MAX))
+                                }
+                                Err(_) => break,
+                            },
+                            (_, arg) => metered!(builtins::exec(
+                                builtin,
+                                std::slice::from_ref(arg),
+                                m.rng,
+                                m.meter
+                            )),
+                        };
+                        set!(dst, v);
+                    }
                 }
                 Instr::ArrayPush { arr, src, take } => {
                     let item = if take {
