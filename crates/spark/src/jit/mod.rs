@@ -243,6 +243,12 @@ pub(crate) struct JitState<C> {
     /// Side exits at a native call because the callee had no machine code
     /// and could not be run nested.
     call_exits: Cell<u64>,
+    /// With `SPARK_JIT_DUMP`: side exits by (function, pc, soft reason),
+    /// printed when the module is dropped.
+    exit_sites: RefCell<std::collections::BTreeMap<(String, u32, u8), u64>>,
+    /// Loop entries into hoisted copies and fallbacks to plain copies
+    /// (summed from `JitCtx::loop_counts`).
+    loop_counts: [Cell<u64>; 2],
     /// The most registers any function of the module uses (bounds how far
     /// one native call can move the register window, see [`enter`]).
     max_frame_regs: std::cell::OnceCell<usize>,
@@ -291,6 +297,8 @@ impl<C> JitState<C> {
             abandoned: Cell::new(0),
             nested_calls: Cell::new(0),
             call_exits: Cell::new(0),
+            exit_sites: RefCell::new(std::collections::BTreeMap::new()),
+            loop_counts: [Cell::new(0), Cell::new(0)],
             max_frame_regs: std::cell::OnceCell::new(),
             heap_free: std::cell::OnceCell::new(),
             calls_others: Cell::new(false),
@@ -664,6 +672,16 @@ impl<C> Drop for JitState<C> {
                     self.entries.get(),
                     self.exits.get()
                 );
+                let mut sites: Vec<_> = self
+                    .exit_sites
+                    .borrow()
+                    .iter()
+                    .map(|(k, v)| (*v, k.clone()))
+                    .collect();
+                sites.sort_unstable_by(|a, b| b.cmp(a));
+                for (n, (func, pc, soft)) in sites.iter().take(20) {
+                    eprintln!("spark jit:   {n} exits at `{func}` pc {pc} (soft {soft})");
+                }
             }
             // SAFETY: the module owning this state is being dropped, so no
             // interpreter call can be running its code: the interpreter
@@ -882,6 +900,7 @@ pub(crate) fn enter<C>(
         panicked: 0,
         stack_floor,
         scratch: [0; 4],
+        loop_counts: [0; 2],
         ret: Value::Unit,
         regs_ptr,
         regs_len,
@@ -936,6 +955,8 @@ pub(crate) fn enter<C>(
     };
     *e.critical = jctx.critical != 0;
     *e.deferred = jctx.deferred.take();
+    st.loop_counts[0].set(st.loop_counts[0].get() + jctx.loop_counts[0]);
+    st.loop_counts[1].set(st.loop_counts[1].get() + jctx.loop_counts[1]);
     let left = if r >= 0 { r } else { jctx.exit_fuel };
     let work = st.work.get() + (native_fuel as i64).saturating_sub(left).max(0) as u64;
     if work >= DEOPT_DECAY {
@@ -961,6 +982,19 @@ pub(crate) fn enter<C>(
         std::panic::resume_unwind(payload);
     }
     st.exits.set(st.exits.get() + 1);
+    if translate::dump_enabled() {
+        *st.exit_sites
+            .borrow_mut()
+            .entry((
+                module
+                    .functions
+                    .get(jctx.exit_func as usize)
+                    .map_or_else(String::new, |f| f.name.to_string()),
+                jctx.exit_pc,
+                jctx.exit_soft,
+            ))
+            .or_insert(0) += 1;
+    }
     // A side exit: rebuild the interpreter's frames for the native callers
     // (each pushed its frame while unwinding, innermost first).
     e.frames.extend(jctx.unwind.drain(..).rev());
@@ -1041,6 +1075,20 @@ pub(crate) fn stats<C>(module: &Module<C>) -> crate::bytecode::JitStats {
             Ok(b) => b.as_ref().map_or(0, |be| be.fact_hits),
             Err(_) => 0,
         },
+        hoisted_loops: match module.jit.backend.try_borrow() {
+            Ok(b) => b.as_ref().map_or(0, |be| be.hoisted_loops),
+            Err(_) => 0,
+        },
+        versioned_loops: match module.jit.backend.try_borrow() {
+            Ok(b) => b.as_ref().map_or(0, |be| be.versioned_loops),
+            Err(_) => 0,
+        },
+        facts_carried: match module.jit.backend.try_borrow() {
+            Ok(b) => b.as_ref().map_or(0, |be| be.facts_carried),
+            Err(_) => 0,
+        },
+        hoisted_entries: st.loop_counts[0].get(),
+        loop_fallbacks: st.loop_counts[1].get(),
         alloc_helpers: match module.jit.backend.try_borrow() {
             Ok(b) => b.as_ref().map_or(0, |be| be.alloc_helpers),
             Err(_) => 0,

@@ -80,15 +80,73 @@ Spark before and after the interpreter work, from commit `7c70b69` to
 
 ### With the JIT
 
-Spark on 2026-12-06 (evening), same machine, after the calls, maps,
-allocation and compile-cost work (`docs/spark/jit.md`: "Calls", "Maps",
-"Allocation", "Host calls", "Profitability" and "Compile cost"). The
-three columns are the default (`Auto`: only functions the cost model
-expects to win are compiled, once they have run long enough to pay for
-compiling), the interpreter alone (`SPARK_JIT=0`) and every function
-compiled at its first call (`SPARK_JIT=force`). CPU seconds and peak RSS,
-pinned to one core; LuaJIT with its JIT on for comparison. Other jobs were
-running on the machine; compare within a row.
+Spark on 2026-12-06 (late), same machine, after loop versioning, guard
+facts across blocks and early drops (`docs/spark/jit.md`: "Facts across
+blocks", "Loop versions", "Dropping dead values early"), merged with the
+calls, maps, allocation and compile-cost work. The three columns are the
+default (`Auto`: only functions the cost model expects to win are
+compiled, once they have run long enough to pay for compiling), the
+interpreter alone (`SPARK_JIT=0`) and every function compiled at its
+first call (`SPARK_JIT=force`). CPU seconds, medians of 5 runs pinned to
+one core (`taskset -c 5`); LuaJIT with its JIT on for comparison. Peak
+RSS was not measured again: these changes allocate nothing at run time,
+and the code they add is a few KB per function (see "Compile budgets").
+
+| Program | Default | `SPARK_JIT=0` | `SPARK_JIT=force` | LuaJIT |
+|---|---|---|---|---|
+| fib | 0.022 s | 0.133 s | 0.023 s | 0.015 s |
+| mandel | 0.062 s | 0.458 s | 0.062 s | 0.063 s |
+| nbody | 0.117 s | 0.902 s | 0.120 s | 0.075 s |
+| sieve | 0.080 s | 0.190 s | 0.080 s | 0.066 s |
+| particles | 0.028 s | 0.221 s | 0.028 s | 0.033 s |
+| alloc | 0.424 s | 0.476 s | 0.427 s | 0.399 s |
+| map | 0.106 s | 0.104 s | 0.100 s | 0.057 s |
+| strings | 0.072 s | 0.071 s | 0.099 s | 0.102 s |
+| hostcall | 0.096 s | 0.140 s | 0.095 s | — ¹ |
+
+¹ `hostcall.lua` needs the C host in `luahost.c`, which `run.py` builds.
+
+Against the calls work (`main` at 86d19c2, 7 alternating runs each):
+`nbody` 0.158 → 0.119 s, `sieve` 0.099 → 0.081 s, `particles` 0.050 →
+0.028 s (below LuaJIT); the other programs are unchanged within noise
+(`strings`, which compiles nothing, is 2–3 ms slower in both builds with
+`SPARK_JIT=0` too: binary layout, not the JIT). Machine instructions on
+the hot path of one iteration, read from `SPARK_JIT_DUMP=asm` (the path
+through the loop's blocks taking no guard's cold branch):
+
+| Loop | Before | After | Stack accesses before → after |
+|---|---|---|---|
+| `sieve`, `flags[j] = false` (stepped) | 52 | 21 | 9 → 0 |
+| `nbody`, inner pair loop | 218 | 122 | 54 → 34 |
+| `nbody`, position update | 152 | 68 | 26 → 9 |
+| `particles`, body loop | 156 | 79 | 31 → 5 |
+
+The hoisted copy checks the array's tag, storage kind and borrow flag
+once per loop entry, and for a counted loop one range check replaces
+every bounds check; the fuel counter stays in a register.
+
+What is left against LuaJIT:
+
+* `nbody`'s inner loop still spills its loop-invariant floats (34 stack
+  accesses per iteration) and checks, for every element, the struct's
+  tag, field count, uniqueness and each field's tag. These depend on the
+  element, so a pre-header cannot check them. A type check would not
+  replace the field tags either (see "Struct shapes" in
+  `docs/spark/jit.md`).
+* `sieve`'s stepped loop spends about 12 of its 21 instructions on the
+  overflow-exact `step` arithmetic of `ForLoopStep`.
+* `fib` pays a fixed cost per native call.
+* `map` runs its lookups and updates in Rust helpers.
+
+Swarm (`projects/swarm`, script ms per frame, flocking / combat, medians
+of 3, `taskset -c 5`): default 0.236 / 0.212 (`main` 0.230 / 0.333),
+force 0.227 / 0.214, `SPARK_JIT=0` 0.566 / 0.487. Combat no longer
+leaves machine code about 40 000 times a run. The early drops that allow
+this cost flocking about 1.5% (0.2345 against 0.2295 over 8 alternating
+runs): a tag test on every entry into loops that mostly run zero or one
+iteration.
+
+### Earlier: the calls, maps and allocation work
 
 | Program | Default | `SPARK_JIT=0` | `SPARK_JIT=force` | LuaJIT |
 |---|---|---|---|---|
@@ -98,11 +156,11 @@ running on the machine; compare within a row.
 | sieve | 0.100 s / 15.4 MB | 0.193 s / 10.8 MB | 0.098 s / 15.4 MB | 0.068 s / 66.7 MB |
 | particles | 0.050 s / 11.7 MB | 0.224 s / 7.2 MB | 0.050 s / 11.7 MB | 0.033 s / 5.5 MB |
 | alloc | 0.427 s / 36.3 MB | 0.496 s / 32.2 MB | 0.453 s / 36.4 MB | 0.418 s / 118.7 MB |
-| map | 0.107 s / 28.8 MB ¹ | 0.107 s / 28.5 MB | 0.101 s / 32.5 MB | 0.062 s / 23.9 MB |
+| map | 0.107 s / 28.8 MB ² | 0.107 s / 28.5 MB | 0.101 s / 32.5 MB | 0.062 s / 23.9 MB |
 | strings | 0.074 s / 39.0 MB | 0.073 s / 38.9 MB | 0.101 s / 43.2 MB | 0.124 s / 38.2 MB |
 | hostcall | 0.098 s / 10.1 MB | 0.143 s / 6.3 MB | 0.098 s / 10.2 MB | 0.126 s / 2.9 MB |
 
-¹ `map` is not compiled by default; `run.py` measured 0.133 s during a
+² `map` is not compiled by default; `run.py` measured 0.133 s during a
 burst of background load (LuaJIT's own runs were 15% slower in the same
 pass), and 11 interleaved runs of each mode gave medians of 108 ms
 default and 108 ms with `SPARK_JIT=0`.
@@ -136,17 +194,9 @@ bounds and the element once. That took `nbody` from 0.195 s to 0.160 s
 other programs did not move beyond noise (`alloc`, interpreted by
 default, measured 525–532 ms in both modes over several runs).
 
-What is left against LuaJIT: `nbody`'s inner loop is still about 270
-machine instructions per iteration for 37 floating-point operations. It
-re-checks the global array (tag, borrow flag, storage kind) and each
-field's count and tag on every iteration, since nothing is hoisted out
-of loops yet, and keeps its loop-invariant floats in spill slots; `fib`
-still pays a fixed cost per native call (frame setup, depth and stack
-checks, a fuel check after each call: about 77 instructions per call
-and return); `sieve` and `particles` check the array guards on every
-iteration; `map` runs its lookups and updates in Rust helpers (an
-inline integer-key path would need the layout guarantees listed under
-"Maps" in `docs/spark/jit.md`).
+Then, before loop versioning, `nbody`'s inner loop was about 218 machine
+instructions per iteration (270 before the calls work) and re-checked
+the global array on every iteration.
 
 The interpreter changes merged before the guard-fact work were small:
 map lookups, `has` and `remove` store their result typed and in place

@@ -868,6 +868,39 @@ pub(super) fn speculate<C>(
         .collect()
 }
 
+/// For every struct access, the number of fields of the struct type its
+/// container's static type names (see [`Analysis::struct_fields`]).
+fn struct_counts<C>(module: &Module<C>, f: &Function) -> Vec<u16> {
+    use Instr as I;
+    let count = |ty: Option<&Type>, elem: bool| -> u16 {
+        let ty = match (ty, elem) {
+            (Some(Type::Array(e)), true) => Some(&**e),
+            (t, false) => t,
+            _ => None,
+        };
+        match ty {
+            Some(Type::Struct(st)) => u16::try_from(st.fields.len()).unwrap_or(0),
+            _ => 0,
+        }
+    };
+    let global_ty = |g: u16| module.globals.get(usize::from(g)).map(|g| &g.ty);
+    f.code
+        .iter()
+        .enumerate()
+        .map(|(pc, instr)| match *instr {
+            I::GetIndexField { arr, .. } | I::SetIndexField { arr, .. } => {
+                count(local_type(f, arr, pc), true)
+            }
+            I::GetGlobalIndexField { glob, .. } | I::SetGlobalIndexField { glob, .. } => {
+                count(global_ty(glob), true)
+            }
+            I::GetField { src, .. } => count(local_type(f, src, pc), false),
+            I::SetField { dst, .. } => count(local_type(f, dst, pc), false),
+            _ => 0,
+        })
+        .collect()
+}
+
 /// The class of global `idx` if its declared type is plain.
 fn global_class<C>(cx: &Ctx<'_, C>, idx: u16) -> Option<Class> {
     cx.module
@@ -1130,6 +1163,18 @@ impl Bits {
             *w &= !(1 << (r % 64));
         }
     }
+    fn intersect(&mut self, o: &Bits) -> bool {
+        let mut changed = false;
+        for (a, b) in self.0.iter_mut().zip(&o.0) {
+            let n = *a & *b;
+            changed |= n != *a;
+            *a = n;
+        }
+        changed
+    }
+    fn fill(&mut self, v: bool) {
+        self.0.fill(if v { u64::MAX } else { 0 });
+    }
     fn union(&mut self, o: &Bits) -> bool {
         let mut changed = false;
         for (a, b) in self.0.iter_mut().zip(&o.0) {
@@ -1155,6 +1200,18 @@ pub(super) struct Analysis {
     pub live_in: Vec<Bits>,
     /// Entry state of each block.
     pub entry: Vec<Vec<Ab>>,
+    /// Entry state of each block without the loop-header preference for
+    /// plain states (the first forward pass): the state of the plain copy
+    /// of a versioned loop (see [`LoopPlan`]). Empty when no loop
+    /// preferred anything (then it is `entry`).
+    pub entry_plain: Vec<Vec<Ab>>,
+    /// Per loop header (or entry block), the preferred registers that
+    /// this function's own code may leave a heap value in, and that the
+    /// edges in drop if they do (see [`early_drops`]); empty elsewhere.
+    pub drop_ok: Vec<Bits>,
+    /// The loops compiled in two copies (see [`LoopPlan`]), by header
+    /// block, in block order.
+    pub loops: Vec<LoopPlan>,
     /// Entry points: pc 0, then the loop headers (targets of backward
     /// branches), in pc order.
     pub entries: Vec<usize>,
@@ -1165,6 +1222,17 @@ pub(super) struct Analysis {
     /// At the check points among the segment starts: the fuel the check
     /// must find (see [`fuel_checks`]); 0 elsewhere.
     pub fuel_check: Vec<u32>,
+    /// After an instruction whose helper may spend more fuel than its
+    /// segment charged but whose successor is not a check point (an inline
+    /// store's slow path): the fuel that path must still have, or it
+    /// leaves before the next instruction (see [`fuel_checks`]); 0
+    /// elsewhere.
+    pub fuel_after: Vec<u32>,
+    /// Per container access: the number of fields of the struct its
+    /// static type says the element (or register) holds (0: unknown, or
+    /// not a struct). Machine code checks the field count against it once
+    /// per struct instead of once per field.
+    pub struct_fields: Vec<u16>,
     /// Where the hot code's time would go (see [`Profile`]).
     pub profile: Profile,
 }
@@ -1611,6 +1679,11 @@ pub(super) fn analyze<C>(
     } else {
         Vec::new()
     };
+    let struct_fields = if inline {
+        struct_counts(module, f)
+    } else {
+        Vec::new()
+    };
     let cx = Ctx {
         module,
         f,
@@ -1632,7 +1705,7 @@ pub(super) fn analyze<C>(
     for &e in &entries {
         is_entry[block_of[e]] = true;
     }
-    let mut entry = forward(&cx, &blocks, &live_in, &start, &is_entry, &[], work)?;
+    let mut entry = forward(&cx, &blocks, &live_in, &start, &is_entry, &[], &[], work)?;
     // Second pass: at loop headers, the dead registers that the loop
     // writes, and only as plain values, are made `Plain`: the edges into
     // the loop from outside (and its entry stub) check that they hold no
@@ -1653,6 +1726,33 @@ pub(super) fn analyze<C>(
         }
     }
     let mut prefer: Vec<Vec<bool>> = Vec::new();
+    let mut picks: Vec<Option<(Vec<bool>, Vec<bool>)>> = vec![None; nb];
+    let may_drop = early_drops(&cx, &blocks, &entry, nregs, work)?;
+    let mut drop_ok: Vec<Bits> = vec![Bits::new(0); nb];
+    // Where this function's own code may leave a heap value in a dead
+    // register: the states if no entry stub entered and the caller left
+    // no heap value in the frame (stale values of the caller still reach
+    // the checks, but at most until the first overwrite in each call).
+    let local = if loop_end.iter().any(Option::is_some) {
+        let mut st = start.clone();
+        for (r, a) in st.iter_mut().enumerate() {
+            if *a == Ab::Mem && r >= f.params.len() {
+                *a = Ab::Plain;
+            }
+        }
+        forward(
+            &cx,
+            &blocks,
+            &live_in,
+            &st,
+            &vec![false; nb],
+            &[],
+            &[],
+            work,
+        )?
+    } else {
+        Vec::new()
+    };
     for h in 0..nb {
         let Some(last) = loop_end[h] else { continue };
         {
@@ -1690,11 +1790,121 @@ pub(super) fn analyze<C>(
                     }
                 }
             }
-            prefer[h] = how.iter().map(|&x| x == 1).collect();
+            let pick: Vec<bool> = how.iter().map(|&x| x == 1).collect();
+            let lb = block_of[last];
+            // The candidates an edge from outside the loop may bring a
+            // heap value of this function into: its state at the end of
+            // the predecessor in `local` (without preferences, which only
+            // add plain registers). The others still check, for stale
+            // values of the caller (soft exits, rare).
+            let mut bad = vec![false; nregs];
+            for bi in h..=lb {
+                for &p in &blocks[bi].preds {
+                    if p >= h && p <= lb {
+                        continue;
+                    }
+                    work.charge(nregs + (blocks[p].end - blocks[p].start) * EFFECT)?;
+                    let mut state = local[p].clone();
+                    if state.iter().all(|a| *a == Ab::Unset) {
+                        continue;
+                    }
+                    for slot in &mut state {
+                        if *slot == Ab::Unset {
+                            *slot = Ab::Mem;
+                        }
+                    }
+                    for (q, instr) in f.code[blocks[p].start..blocks[p].end].iter().enumerate() {
+                        let e = effect(&cx, blocks[p].start + q, instr, &AbState(&mut state));
+                        apply(&mut state, &e);
+                    }
+                    for (r, x) in bad.iter_mut().enumerate() {
+                        *x |= state[r] == Ab::Mem;
+                    }
+                }
+            }
+            picks[h] = Some((pick, bad));
         }
     }
+    // The loops compiled in two copies, chosen in the states without
+    // preferences (the plans do not depend on them).
+    let mut loop_plans = plan_loops(&cx, &blocks, &block_of, &entries, &entry, &loop_end, work)?;
+    // Preferences: at the header and wherever the edges from outside
+    // enter (the test of a `while` loop), a register the loop writes,
+    // only as plain values, dead there. An edge that brings a heap value
+    // into one drops it if that cannot be told apart from the
+    // interpreter's later drop (`drop_ok`), else enters the plain copy of
+    // a versioned loop; a loop without one prefers only what an edge from
+    // outside cannot bring a heap value into, or it may drop.
+    for (h, p) in picks.into_iter().enumerate() {
+        let Some((mut pick, bad)) = p else { continue };
+        let plan = loop_plans.iter().find(|lp| lp.header == h);
+        let lb = loop_end[h].map_or(h, |l| block_of[l]);
+        let e = loop_entry(&blocks, h, lb).filter(|&e| e != h);
+        if plan.is_none() {
+            for (r, x) in pick.iter_mut().enumerate() {
+                *x &= !bad[r] || (may_drop[h].get(r) && e.is_none_or(|e| may_drop[e].get(r)));
+            }
+        }
+        for t in std::iter::once(h).chain(e) {
+            let mut d = Bits::new(nregs);
+            for r in 0..nregs {
+                if pick[r] && bad[r] && may_drop[t].get(r) {
+                    d.set(r);
+                }
+            }
+            drop_ok[t] = d;
+        }
+        if let Some(e) = e {
+            prefer[e] = pick.clone();
+        }
+        prefer[h] = pick;
+    }
+    let mut entry_plain = Vec::new();
     if !prefer.is_empty() {
-        entry = forward(&cx, &blocks, &live_in, &start, &is_entry, &prefer, work)?;
+        // The plain copy of a versioned loop runs in these states: its
+        // edges out of the loop bring them along.
+        let mut alt: Vec<Option<(Vec<Ab>, usize, usize)>> = vec![None; nb];
+        for lp in &loop_plans {
+            for bi in lp.header..=lp.last {
+                if blocks[bi]
+                    .succs
+                    .iter()
+                    .all(|&t| t >= lp.header && t <= lp.last)
+                {
+                    continue;
+                }
+                work.charge(nregs + (blocks[bi].end - blocks[bi].start) * EFFECT)?;
+                let mut state = entry[bi].clone();
+                for slot in &mut state {
+                    if *slot == Ab::Unset {
+                        *slot = Ab::Mem;
+                    }
+                }
+                for (q, instr) in f.code[blocks[bi].start..blocks[bi].end].iter().enumerate() {
+                    let e = effect(&cx, blocks[bi].start + q, instr, &AbState(&mut state));
+                    apply(&mut state, &e);
+                }
+                alt[bi] = Some((state, lp.header, lp.last));
+            }
+        }
+        let pass2 = forward(
+            &cx, &blocks, &live_in, &start, &is_entry, &prefer, &alt, work,
+        )?;
+        entry_plain = std::mem::replace(&mut entry, pass2);
+        // Both copies of a versioned loop cache the same registers
+        // (preferences only choose between `Plain` and `Mem`), checked.
+        loop_plans.retain(|lp| {
+            (lp.header..=lp.last).all(|bi| {
+                entry[bi]
+                    .iter()
+                    .zip(&entry_plain[bi])
+                    .all(|(a, b)| match (a, b) {
+                        (Ab::Reg(x), Ab::Reg(y)) => x == y,
+                        (Ab::Reg(_), _) | (_, Ab::Reg(_)) => false,
+                        _ => true,
+                    })
+            })
+        });
     }
 
     // The entry stubs load every register cached at their entry point:
@@ -1732,7 +1942,35 @@ pub(super) fn analyze<C>(
             run = 0;
         }
     }
-    let fuel_check = fuel_checks(f, &seg_start, &charged_after, &entries, inline);
+    // Inline stores: only their slow path (a helper that may charge
+    // allocation work) can spend more fuel than the segment charged, so
+    // that path checks the coverage of what follows (`fuel_after`) and the
+    // next segment need not be a check point.
+    let mut quiet = vec![false; n];
+    work.charge(nb * nregs + n * EFFECT)?;
+    for (bi, block) in blocks.iter().enumerate() {
+        let mut state = entry[bi].clone();
+        for slot in &mut state {
+            if *slot == Ab::Unset {
+                *slot = Ab::Mem;
+            }
+        }
+        for pc in block.start..block.end {
+            let instr = &f.code[pc];
+            let e = effect(&cx, pc, instr, &AbState(&mut state));
+            apply(&mut state, &e);
+            quiet[pc] = e.plan == Plan::Inline
+                && matches!(
+                    instr,
+                    Instr::SetIndex { .. }
+                        | Instr::SetIndexField { .. }
+                        | Instr::SetGlobalIndexField { .. }
+                        | Instr::SetField { .. }
+                );
+        }
+    }
+    let (fuel_check, fuel_after) =
+        fuel_checks(f, &seg_start, &charged_after, &entries, inline, &quiet);
 
     // Profile: the instructions inside loops (the ranges spanned by
     // backward branches), with their plans in the final register states.
@@ -1802,10 +2040,15 @@ pub(super) fn analyze<C>(
         block_of,
         live_in,
         entry,
+        entry_plain,
+        drop_ok,
+        loops: loop_plans,
         entries,
         seg_start,
         charged_after,
         fuel_check,
+        fuel_after,
+        struct_fields,
         profile,
     })
 }
@@ -1815,7 +2058,10 @@ pub(super) fn analyze<C>(
 /// entry stub may find anything there), unless `prefer[b][r]` (if given)
 /// makes dead register `r` `Plain` at the entry of block `b`: the edges
 /// into it, entry stubs included, check that it holds no heap value
-/// (`Tr::require_clean`).
+/// (`Tr::require_clean`). `alt[b]`, for a block `b` of a loop
+/// `h..=last` compiled in two copies, is its state at the end in the
+/// plain copy: its edges out of the loop bring that state too.
+#[allow(clippy::too_many_arguments)]
 fn forward<C>(
     cx: &Ctx<'_, C>,
     blocks: &[Block],
@@ -1823,6 +2069,7 @@ fn forward<C>(
     start: &[Ab],
     is_entry: &[bool],
     prefer: &[Vec<bool>],
+    alt: &[Option<(Vec<Ab>, usize, usize)>],
     budget: &mut Work,
 ) -> Result<Vec<Vec<Ab>>, String> {
     let f = cx.f;
@@ -1865,8 +2112,15 @@ fn forward<C>(
         for &s in &blocks[bi].succs {
             let live = &live_in[blocks[s].start];
             let mut changed_s = false;
+            let other = alt
+                .get(bi)
+                .and_then(Option::as_ref)
+                .filter(|(_, h, last)| s < *h || s > *last);
             for r in 0..nregs {
                 let mut j = join(entry[s][r], state[r], live.get(r));
+                if let Some((st, _, _)) = other {
+                    j = join(j, st[r], live.get(r));
+                }
                 if !live.get(r) {
                     if preferred(s, r) {
                         j = Ab::Plain;
@@ -1929,7 +2183,8 @@ pub(super) fn fuel_checks(
     charged_after: &[u32],
     entries: &[usize],
     inline: bool,
-) -> Vec<u32> {
+    quiet: &[bool],
+) -> (Vec<u32>, Vec<u32>) {
     let n = f.code.len();
     let mut check = vec![false; n];
     if n > 0 {
@@ -1945,7 +2200,8 @@ pub(super) fn fuel_checks(
             if s >= n {
                 continue;
             }
-            if s <= pc || ends_segment(instr, inline) {
+            if s <= pc || (ends_segment(instr, inline) && !quiet.get(pc).copied().unwrap_or(false))
+            {
                 check[s] = true;
             }
         }
@@ -1969,8 +2225,510 @@ pub(super) fn fuel_checks(
             check[pc] = true;
         }
     }
-    need.iter()
+    let after = (0..n)
+        .map(|pc| match quiet.get(pc) {
+            Some(true) if pc + 1 < n && seg_start[pc + 1] && !check[pc + 1] => need[pc + 1],
+            _ => 0,
+        })
+        .collect();
+    let at = need
+        .iter()
         .zip(&check)
         .map(|(&k, &c)| if c { k.max(1) } else { 0 })
-        .collect()
+        .collect();
+    (at, after)
+}
+
+/// What one instruction, as translated under its plan, may invalidate
+/// among the guard facts (see "Guard facts" in `docs/spark/jit.md`).
+/// Besides these, every definition of a register ends the facts keyed on
+/// it (the translator's generations; the loop planner's defined set).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Kills {
+    /// Every fact: arrays (pointer, kind, borrow state, length), structs,
+    /// fields, and "no write-back sequence is open". Anything that runs
+    /// a helper other than the ones below, a callee or host code.
+    pub all: bool,
+    /// The struct and field facts about array elements (a field store's
+    /// helper may replace an element by its copy).
+    pub elements: bool,
+}
+
+impl Kills {
+    fn union(self, o: Kills) -> Kills {
+        Kills {
+            all: self.all || o.all,
+            elements: self.elements || o.elements,
+        }
+    }
+}
+
+/// The one description of what each instruction may invalidate, for
+/// every plan (`covered`: a [`Plan::Inline`] whole-element store whose
+/// guards are all proven by loop facts, so it has no slow path). The
+/// translator applies it after every instruction on top of its own
+/// structural kills (`Tr::call_helper` ends every fact), and the loop
+/// planner ([`plan_loops`]) uses it to decide which facts a loop keeps.
+///
+/// * Plain machine code changes no container. The float remainder and
+///   the two-argument math builtins call pure functions
+///   (`Tr::call_pure`). `SetGlobal` of a plain value may drop what the
+///   global held: everything ends (it never appears in a loop with
+///   hoisted facts).
+/// * Inline reads, `len()` and enum tags leave machine code when a
+///   guard fails: nothing ends.
+/// * An inline field store's slow path (`set_index_field`, the `SetField`
+///   step) writes one field of one struct, possibly copying it: element
+///   facts end; array facts stay (see `Tr::facts_after_store_helper`).
+/// * An inline whole-element store's slow path (`set_index`) may change
+///   the array's storage kind: everything ends, unless the store has no
+///   slow path (`covered`).
+/// * `for x in array` inline drops the loop variable's old value through
+///   a helper and switches blocks: everything ends.
+/// * Copies, steps, lean helpers and calls: everything ends.
+pub(super) fn fact_kills(instr: &Instr, plan: Plan, covered: bool) -> Kills {
+    use Instr as I;
+    let all = Kills {
+        all: true,
+        elements: true,
+    };
+    let none = Kills::default();
+    match plan {
+        Plan::Native => match instr {
+            I::SetGlobal { .. } => all,
+            _ => none,
+        },
+        Plan::Inline => match instr {
+            I::ForEach { .. } => all,
+            I::SetIndex { .. } if covered => none,
+            I::SetIndex { .. } => all,
+            I::SetIndexField { .. } | I::SetGlobalIndexField { .. } | I::SetField { .. } => Kills {
+                all: false,
+                elements: true,
+            },
+            _ => none,
+        },
+        Plan::Copy | Plan::Step | Plan::Call => all,
+    }
+}
+
+/// Where a hoisted array is held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HoistSrc {
+    /// A register the loop never defines.
+    Reg(usize),
+    /// A global.
+    Global(u16),
+}
+
+/// The storage an array's accesses in a loop expect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HoistKind {
+    /// Unboxed elements of this class.
+    Plain(Class),
+    /// `Value` elements (structs).
+    Values,
+}
+
+/// An array whose guards a loop's pre-header checks once (see
+/// [`LoopPlan`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HoistArr {
+    pub src: HoistSrc,
+    pub kind: HoistKind,
+    /// Written in the loop: checked not borrowed at all.
+    pub write: bool,
+    /// Indexed by the loop's counter: the pre-header also checks that
+    /// every value the counter takes is in bounds.
+    pub ranged: bool,
+}
+
+/// A counted loop (`for i in a..b`, with or without `step`): its counter
+/// register `counter` (the end in `counter + 1`, the step in
+/// `counter + 2`) is defined in the loop only by the `ForLoop` at its
+/// end, and the end and step not at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Counted {
+    pub counter: usize,
+    pub step: bool,
+}
+
+/// A loop compiled in two copies behind a pre-header (see "Loop
+/// versions" in `docs/spark/jit.md`): an innermost loop whose body is
+/// the blocks `header..=last` (entered only through `header`), with the
+/// array guards and the write-back check its body keeps true (nothing in
+/// it kills them, by [`fact_kills`]) hoisted.
+#[derive(Clone, Debug)]
+pub(super) struct LoopPlan {
+    pub header: usize,
+    /// The block the edges from outside enter: the header, or for a loop
+    /// with its test at the bottom (`while`), the test's block (the
+    /// header is then reached from outside only by entry stubs, which go
+    /// to the plain copy).
+    pub entry: usize,
+    pub last: usize,
+    pub arrays: Vec<HoistArr>,
+    pub counted: Option<Counted>,
+    /// No write-back sequence can open in the loop and it has inline
+    /// stores: the pre-header checks that none is open, and the stores
+    /// skip their check.
+    pub no_critical: bool,
+}
+
+/// Bytecode instructions of one loop that may be compiled twice.
+const MAX_VERSIONED_LOOP: usize = 400;
+/// Bytecode instructions per function that may be compiled twice.
+const MAX_VERSIONED: usize = 1200;
+
+/// Per block, the registers whose heap value machine code may drop at the
+/// block's entry, although the interpreter would drop it later, when it
+/// overwrites the register (see "Dropping dead values early" in
+/// `docs/spark/jit.md`): those that every path from there overwrites, or
+/// releases by returning from a frame that clears its registers, through
+/// instructions that cannot change the heap (no store, copy, call or
+/// helper step: [`fact_kills`] says they kill no fact). Nothing on such a
+/// path can tell the two drops apart: only a copy on write reads a
+/// reference count, the allocation budget never gives bytes back, and a
+/// drop runs no user code. A path that faults (or ends otherwise) leaves
+/// the value to whoever overwrites the slot later, so it allows nothing.
+/// The greatest fixed point, backwards, in the states `entry`.
+fn early_drops<C>(
+    cx: &Ctx<'_, C>,
+    blocks: &[Block],
+    entry: &[Vec<Ab>],
+    nregs: usize,
+    work: &mut Work,
+) -> Result<Vec<Bits>, String> {
+    let f = cx.f;
+    let nb = blocks.len();
+    // Per block: each instruction's registers it defines, or `None` if
+    // it may change the heap.
+    let mut steps: Vec<Vec<Option<Vec<usize>>>> = Vec::with_capacity(nb);
+    for (bi, b) in blocks.iter().enumerate() {
+        work.charge(nregs + (b.end - b.start) * EFFECT)?;
+        let mut state = entry[bi].clone();
+        for slot in &mut state {
+            if *slot == Ab::Unset {
+                *slot = Ab::Mem;
+            }
+        }
+        let mut v = Vec::with_capacity(b.end - b.start);
+        for (q, instr) in f.code[b.start..b.end].iter().enumerate() {
+            let e = effect(cx, b.start + q, instr, &AbState(&mut state));
+            apply(&mut state, &e);
+            let k = fact_kills(instr, e.plan, false);
+            v.push(
+                (!k.all && !k.elements && e.clobber_from.is_none())
+                    .then(|| e.defs.iter().map(|&(r, _)| usize::from(r)).collect()),
+            );
+        }
+        steps.push(v);
+    }
+    let mut ok = vec![
+        {
+            let mut b = Bits::new(nregs);
+            b.fill(true);
+            b
+        };
+        nb
+    ];
+    let mut changed = true;
+    let mut rounds = 0usize;
+    while changed {
+        changed = false;
+        rounds += 1;
+        if rounds > 1000 {
+            return Err("analysis did not converge".to_string());
+        }
+        for bi in (0..nb).rev() {
+            let b = &blocks[bi];
+            work.charge(nregs / 8 * (b.succs.len() + 1) + (b.end - b.start) * 2)?;
+            let mut cur = Bits::new(nregs);
+            if b.succs.is_empty() {
+                let returns = matches!(
+                    f.code.get(b.end.wrapping_sub(1)),
+                    Some(Instr::Return { .. } | Instr::ReturnUnit)
+                );
+                cur.fill(returns && f.clear_on_return);
+                if f.keep_receiver {
+                    cur.clear(0);
+                }
+            } else {
+                cur.fill(true);
+                for &s in &b.succs {
+                    cur.intersect(&ok[s]);
+                }
+            }
+            for step in steps[bi].iter().rev() {
+                match step {
+                    None => cur.fill(false),
+                    Some(defs) => {
+                        for &r in defs {
+                            cur.set(r);
+                        }
+                    }
+                }
+            }
+            if ok[bi] != cur {
+                ok[bi] = cur;
+                changed = true;
+            }
+        }
+    }
+    Ok(ok)
+}
+
+/// Whether the loop with header block `h` and last block `lb` can be
+/// versioned, and if so, the block the edges from outside enter (see
+/// [`LoopPlan::entry`]): a loop of at most [`MAX_VERSIONED_LOOP`]
+/// instructions with no other loop header inside, entered from outside
+/// either only at its header, or only at one other block (its header then
+/// has no predecessor outside).
+fn versionable(blocks: &[Block], entries: &[usize], h: usize, lb: usize) -> Option<usize> {
+    let (lo, hi) = (blocks[h].start, blocks[lb].end);
+    if hi - lo > MAX_VERSIONED_LOOP || entries.iter().any(|&e| e > lo && e < hi) {
+        return None;
+    }
+    loop_entry(blocks, h, lb)
+}
+
+/// The block that the edges from outside enter the loop with header
+/// block `h` and last block `lb` through: the header, or one other block
+/// if the header has no predecessor outside (a `while` loop, entered at
+/// its test). `None` if there are several.
+fn loop_entry(blocks: &[Block], h: usize, lb: usize) -> Option<usize> {
+    let outside = |bi: usize| blocks[bi].preds.iter().any(|&p| p < h || p > lb);
+    let mut inner = (h + 1..=lb).filter(|&bi| outside(bi));
+    match (inner.next(), inner.next()) {
+        (None, _) => Some(h),
+        (Some(e), None) if !outside(h) => Some(e),
+        _ => None,
+    }
+}
+
+/// Chooses the loops to compile in two copies and what their pre-headers
+/// check (see [`LoopPlan`]), in the block states `entry` without
+/// loop-header preferences.
+#[allow(clippy::too_many_lines)]
+fn plan_loops<C>(
+    cx: &Ctx<'_, C>,
+    blocks: &[Block],
+    block_of: &[usize],
+    entries: &[usize],
+    entry: &[Vec<Ab>],
+    loop_end: &[Option<usize>],
+    work: &mut Work,
+) -> Result<Vec<LoopPlan>, String> {
+    use Instr as I;
+    let f = cx.f;
+    let nregs = entry.first().map_or(0, Vec::len);
+    let mut out = Vec::new();
+    let mut budget = MAX_VERSIONED;
+    for (h, end) in loop_end.iter().enumerate() {
+        let Some(last_pc) = *end else { continue };
+        let lb = block_of[last_pc];
+        let (lo, hi) = (blocks[h].start, blocks[lb].end);
+        let len = hi - lo;
+        if len > budget {
+            continue;
+        }
+        let Some(eb) = versionable(blocks, entries, h, lb) else {
+            continue;
+        };
+        work.charge((lb + 1 - h) * nregs + len * EFFECT)?;
+        // The effects as the hoisted copy plans them.
+        let mut defined = Bits::new(nregs);
+        let mut effects = Vec::with_capacity(len);
+        for bi in h..=lb {
+            let mut state = entry[bi].clone();
+            for slot in &mut state {
+                if *slot == Ab::Unset {
+                    *slot = Ab::Mem;
+                }
+            }
+            let start = blocks[bi].start;
+            for (pc, ins) in f.code[start..blocks[bi].end].iter().enumerate() {
+                let pc = start + pc;
+                let e = effect(cx, pc, ins, &AbState(&mut state));
+                apply(&mut state, &e);
+                if pc != last_pc {
+                    for &(r, _) in &e.defs {
+                        defined.set(usize::from(r));
+                    }
+                    if let Some(from) = e.clobber_from {
+                        for r in usize::from(from)..nregs {
+                            defined.set(r);
+                        }
+                    }
+                }
+                effects.push((pc, e));
+            }
+        }
+        // A counted loop: `ForPrep` just before the header, `ForLoop` at
+        // the end, the counter's registers not defined in between.
+        let counted = match (lo.checked_sub(1).map(|p| f.code[p]), f.code[last_pc]) {
+            (
+                Some(I::ForPrep { counter: a, target }),
+                I::ForLoop {
+                    counter: b,
+                    target: back,
+                },
+            ) if a == b && back as usize == lo && target as usize >= hi => Some(Counted {
+                counter: usize::from(a),
+                step: false,
+            }),
+            (
+                Some(I::ForPrepStep { counter: a, target }),
+                I::ForLoopStep {
+                    counter: b,
+                    target: back,
+                },
+            ) if a == b && back as usize == lo && target as usize >= hi => Some(Counted {
+                counter: usize::from(a),
+                step: true,
+            }),
+            _ => None,
+        }
+        .filter(|c| {
+            let regs = if c.step { 3 } else { 2 };
+            c.counter + regs <= nregs && (0..regs).all(|i| !defined.get(c.counter + i))
+        });
+        // The last instruction's definitions count too for the arrays (a
+        // counted loop's is its counter, never an array).
+        if let Some((_, e)) = effects.last() {
+            for &(r, _) in &e.defs {
+                defined.set(usize::from(r));
+            }
+            if let Some(from) = e.clobber_from {
+                for r in usize::from(from)..nregs {
+                    defined.set(r);
+                }
+            }
+        }
+        // The arrays the inline accesses use.
+        let mut arrays: Vec<HoistArr> = Vec::new();
+        let mut conflict: Vec<HoistSrc> = Vec::new();
+        let mut stores = false;
+        for &(pc, ref e) in &effects {
+            if e.plan != Plan::Inline {
+                continue;
+            }
+            let plain_def = |r: Reg| {
+                e.defs.iter().find_map(|&(x, d)| match d {
+                    Def::Plain(k) if x == r => Some(k),
+                    _ => None,
+                })
+            };
+            let plain_use = |r: Reg| {
+                e.uses.iter().find_map(|&(x, u)| match u {
+                    Use::Plain(k) if x == r => Some(k),
+                    _ => None,
+                })
+            };
+            let access = match f.code[pc] {
+                I::GetIndex { dst, arr, idx } => plain_def(dst).map(|k| {
+                    (
+                        HoistSrc::Reg(usize::from(arr)),
+                        HoistKind::Plain(k),
+                        false,
+                        idx,
+                    )
+                }),
+                I::GetIndexField { arr, idx, .. } => Some((
+                    HoistSrc::Reg(usize::from(arr)),
+                    HoistKind::Values,
+                    false,
+                    idx,
+                )),
+                I::GetGlobalIndex { dst, glob, idx } => plain_def(dst)
+                    .map(|k| (HoistSrc::Global(glob), HoistKind::Plain(k), false, idx)),
+                I::GetGlobalIndexField { glob, idx, .. } => {
+                    Some((HoistSrc::Global(glob), HoistKind::Values, false, idx))
+                }
+                I::SetIndex { arr, idx, src } => {
+                    stores = true;
+                    plain_use(src).map(|k| {
+                        (
+                            HoistSrc::Reg(usize::from(arr)),
+                            HoistKind::Plain(k),
+                            true,
+                            idx,
+                        )
+                    })
+                }
+                I::SetIndexField { arr, idx, .. } => {
+                    stores = true;
+                    Some((
+                        HoistSrc::Reg(usize::from(arr)),
+                        HoistKind::Values,
+                        true,
+                        idx,
+                    ))
+                }
+                I::SetGlobalIndexField { glob, idx, .. } => {
+                    stores = true;
+                    Some((HoistSrc::Global(glob), HoistKind::Values, true, idx))
+                }
+                _ => None,
+            };
+            let Some((src, kind, write, idx)) = access else {
+                continue;
+            };
+            if let HoistSrc::Reg(r) = src
+                && (r >= nregs || defined.get(r))
+            {
+                continue;
+            }
+            if let HoistSrc::Global(g) = src
+                && usize::from(g) >= cx.module.globals.len()
+            {
+                continue;
+            }
+            let ranged = counted.is_some_and(|c| c.counter == usize::from(idx));
+            match arrays.iter_mut().find(|a| a.src == src) {
+                Some(a) if a.kind == kind => {
+                    a.write |= write;
+                    a.ranged |= ranged;
+                }
+                Some(_) => conflict.push(src),
+                None => arrays.push(HoistArr {
+                    src,
+                    kind,
+                    write,
+                    ranged,
+                }),
+            }
+        }
+        arrays.retain(|a| !conflict.contains(&a.src));
+        // What the body kills, with the stores the hoisted facts cover.
+        let mut kills = Kills::default();
+        for &(pc, ref e) in &effects {
+            let covered = match f.code[pc] {
+                I::SetIndex { arr, idx, .. } => arrays.iter().any(|a| {
+                    a.src == HoistSrc::Reg(usize::from(arr))
+                        && a.ranged
+                        && counted.is_some_and(|c| c.counter == usize::from(idx))
+                }),
+                _ => false,
+            };
+            kills = kills.union(fact_kills(&f.code[pc], e.plan, covered));
+        }
+        if kills.all {
+            arrays.clear();
+        }
+        let no_critical = !kills.all && stores;
+        if arrays.is_empty() && !no_critical {
+            continue;
+        }
+        budget -= len;
+        out.push(LoopPlan {
+            header: h,
+            entry: eb,
+            last: lb,
+            arrays,
+            counted,
+            no_critical,
+        });
+    }
+    Ok(out)
 }

@@ -1386,7 +1386,8 @@ fn guarded_lines_cost_linear_code() {
             "{shape} {n}: {:?}",
             module.jit_stats()
         );
-        (module.jit_code_size(), module.jit_stats().analysis_work)
+        let st = module.jit_stats();
+        (module.jit_code_size(), st.analysis_work, st.versioned_loops)
     };
     for shape in [
         "arith", "field", "element", "helper", "fuel", "map", "alloc", "move",
@@ -1402,17 +1403,18 @@ fn guarded_lines_cost_linear_code() {
             "field" | "element" if !inline => 10,
             _ => 40,
         };
-        let ((b1, ir1), w1) = size(shape, n);
-        let ((b2, ir2), w2) = size(shape, 2 * n);
-        let ((b4, ir4), w4) = size(shape, 4 * n);
+        let ((b1, ir1), w1, v1) = size(shape, n);
+        let ((b2, ir2), w2, v2) = size(shape, 2 * n);
+        let ((b4, ir4), w4, v4) = size(shape, 4 * n);
         // So does the analysis' work.
         assert!(
             w4 - w2 <= (w2 - w1) * 5 / 2 + 4096,
             "{shape}: analysis work {w1} -> {w2} -> {w4}"
         );
-        // The IR per added line does not grow with the lines before it.
+        // The IR per added line does not grow with the lines before it
+        // (with the same number of loops compiled twice, see below).
         assert!(
-            ir4 - ir2 <= (ir2 - ir1) * 5 / 2 + 64,
+            v1 != v2 || v2 != v4 || ir4.saturating_sub(ir2) <= (ir2 - ir1) * 5 / 2 + 64,
             "{shape}: {ir1} -> {ir2} -> {ir4} IR"
         );
         // Distinct struct locals (`let q{i} = P { .. }`) make Cranelift's
@@ -1436,11 +1438,23 @@ fn guarded_lines_cost_linear_code() {
         // Code per added line does not grow with the lines before it:
         // `2n` more lines cost about twice what `n` more did (quadratic
         // growth would make it four times).
-        let (d1, d2) = (b2 - b1, b4 - b2);
-        assert!(
-            d2 <= d1 * 5 / 2 + 2048,
-            "{shape}: {b1} -> {b2} -> {b4} bytes ({ir1} -> {ir2} -> {ir4} IR)"
+        let what = format!(
+            "{shape}: {b1} -> {b2} -> {b4} bytes ({ir1} -> {ir2} -> {ir4} IR, \
+             {v1} -> {v2} -> {v4} versioned loops)"
         );
+        // A loop compiled in two copies doubles its code once, within
+        // per-loop and per-function bounds, so the number of versioned
+        // loops changes with the size. With the same number, `2n` more
+        // lines cost about twice what `n` more did (quadratic growth
+        // would make it four times); otherwise four times the lines cost
+        // at most six times as much (quadratic: sixteen, or eight after a
+        // doubling).
+        if v1 == v2 && v2 == v4 {
+            let (d1, d2) = (b2 - b1, b4 - b2);
+            assert!(d2 <= d1 * 5 / 2 + 2048, "{what}");
+        } else {
+            assert!(b4 <= b1 * 6 + 2048 && b4 <= b2 * 3 + 2048, "{what}");
+        }
         same(&guard_lines(shape, 20), "main", &[], 1, &unlimited);
     }
 }
@@ -3482,6 +3496,542 @@ fn reused_guard_facts_end_budgets_the_same_way() {
     }
 }
 
+// ---- Facts across blocks, loop versions and hoisted guards ----
+
+/// Loops the JIT compiles in two copies with their array guards (and,
+/// for counted loops, their bounds checks) hoisted into a pre-header
+/// (see "Loop versions" in `docs/spark/jit.md`), and the ways their
+/// assumptions break: arrays mutated, replaced, re-kinded or borrowed by a
+/// callee, the host or a store through an alias at the first, a middle
+/// or the last iteration; bounds at and past the ends, negative and
+/// `i64` extremes; stepped loops; `break`, `continue` and `return`;
+/// nested `i + 1..n` loops; `while` loops entered at their test (often
+/// running no iteration); a stale temporary array left in a register an
+/// inner loop writes plain values to.
+const HOIST: &str = r#"
+struct Q {
+    x: float
+    n: int
+}
+var gxs: [int] = [1, 2, 3, 4, 5, 6, 7, 8]
+var gfs: [float] = [0.5, 1.5, 2.5, 3.5]
+var gqs: [Q] = [Q { x: 1.0, n: 1 }, Q { x: 2.0, n: 2 }, Q { x: 3.0, n: 3 }]
+var ge: [float] = [0.0, 0.5, 1.0, 0.25]
+fn mk(n: int) -> [int] {
+    var xs: [int] = []
+    for k in 0..n { xs.push(k * 3 + 1) }
+    return xs
+}
+fn mutate(a: [int], how: int) {
+    if how == 1 { a.push(9) }
+    else if how == 2 { if a.len() > 0 { a.pop() } }
+    else if how == 3 { a.clear() }
+    else if how == 4 { arrays.generalize(a) }
+    else if how == 5 { arrays.clear(a) }
+    else if how == 6 { arrays.grow(a, 4) }
+    else if how == 7 { gxs = [10, 20] }
+    else if how == 8 { a[0] = a[0] + 100 }
+}
+fn read_sum(lo: int, hi: int, len: int) -> int {
+    let xs = mk(len)
+    var s = 0
+    for i in lo..hi { s += xs[i] }
+    return s
+}
+fn stepped(lo: int, hi: int, st: int, len: int) -> int {
+    let xs = mk(len)
+    var s = 0
+    for i in lo..hi step st { s += xs[i] * i }
+    return s
+}
+fn write_ranged(n: int, len: int) -> str {
+    let xs = mk(len)
+    for i in 0..n { xs[i] = xs[i] * 2 + i }
+    return f"{xs}"
+}
+fn aliased(n: int) -> str {
+    let xs = mk(n + 1)
+    let ys = xs
+    for i in 0..n { ys[i + 1] = xs[i] + ys[i] }
+    for i in 0..n { ys[i] = xs[i] * 2 }
+    var zs = xs
+    zs = mk(3)
+    for i in 0..3 { zs[i] = xs[i] + zs[i] }
+    return f"{xs} {zs}"
+}
+fn floats(n: int) -> float {
+    var fs: [float] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    var t = 0.0
+    for i in 0..n { fs[i] = fs[i] * 0.5 + 1.0
+ t += fs[i] }
+    return t
+}
+fn fields(n: int) -> str {
+    var qs: [Q] = [Q { x: 1.0, n: 1 }, Q { x: 2.0, n: 2 }, Q { x: 3.0, n: 3 }]
+    let rs = qs
+    var t = 0.0
+    for i in 0..n { qs[i].x += 0.5
+ rs[i].n += 1
+ t += qs[i].x + float(rs[i].n) }
+    var c = qs[0]
+    for i in 0..n { qs[i].x = qs[i].x * 2.0 }
+    return f"{t} {c.x} {qs[0].x} {qs[2].n}"
+}
+fn globals(n: int) -> str {
+    var s = 0
+    for i in 0..n { s += gxs[i] }
+    var t = 0.0
+    for i in 0..n { gfs[i] = gfs[i] + 1.0
+ t += gqs[i % 3].x }
+    return f"{s} {t} {gfs}"
+}
+fn ctrl(n: int, mode: int) -> int {
+    let xs = mk(10)
+    var s = 0
+    for i in 0..n {
+        if mode == 1 and i == 3 { break }
+        if i % 2 == 0 { continue }
+        if mode == 2 and i == 5 { return s * 1000 }
+        s += xs[i]
+    }
+    return s
+}
+fn nested(n: int, len: int) -> int {
+    let xs = mk(len)
+    var s = 0
+    for i in 0..n { for j in (i + 1)..n { s += xs[i] * xs[j] } }
+    return s
+}
+fn chains(cells: int, n: int) -> int {
+    var head: [int] = []
+    var nxt: [int] = []
+    var vals: [int] = []
+    for c in 0..cells { head.push(-1) }
+    for k in 0..n {
+        let c = (k * 7) % (cells * 2 + 1)
+        vals.push(k * k)
+        if c < cells { nxt.push(head[c])
+ head[c] = k } else { nxt.push(-1) }
+    }
+    var s = 0
+    for c in 0..cells { var j = head[c]
+ while j >= 0 { s += vals[j]
+ j = nxt[j] } }
+    return s
+}
+fn stale(n: int) -> float {
+    let vals: [float] = [0.5, 1.5, 2.5, 3.5]
+    let nx: [int] = [1, 2, 3, -1]
+    var acc = 0.0
+    for i in 0..n {
+        if ge[i % 4] < 1.0 { ge[i % 4] = math.min(1.0, ge[i % 4] + 0.25) }
+        for c in 0..2 {
+            var j = c
+            while j >= 0 { let d = vals[j] * 0.5
+ let e = d * d + float(c)
+ acc += e
+ j = nx[j] }
+        }
+    }
+    return acc
+}
+fn callee(how: int, at: int, n: int, len: int) -> str {
+    let xs = mk(len)
+    var s = 0
+    for i in 0..n {
+        if i == at { mutate(xs, how) }
+        s += xs[i]
+    }
+    return f"{s} {xs.len()} {gxs.len()}"
+}
+fn store_then_read(at: int, n: int) -> str {
+    let xs = mk(n)
+    let ys = xs
+    var s = 0
+    for i in 0..n {
+        if i == at { ys[i] = -50 }
+        s += xs[i]
+    }
+    return f"{s}"
+}
+fn carried(n: int) -> int {
+    let xs = mk(8)
+    var s = 0
+    for i in 0..n {
+        s += xs[i & 7]
+        if s > 50 { s -= xs[(i + 1) & 7] } else { s += xs[i & 3] }
+        for k in 0..2 { s += k }
+    }
+    return s
+}
+fn host_borrowed(n: int) -> int {
+    var s = 0
+    for i in 0..n { s += gxs[i % 8] }
+    for i in 0..n { gxs[i] = gxs[i] + 1 }
+    return s
+}
+"#;
+
+#[test]
+fn hoisted_loops_match_the_interpreter() {
+    let ok = |func: &str, args: &[i64]| {
+        let args: Vec<Value> = args.iter().map(|&a| Value::Int(a)).collect();
+        same(HOIST, func, &args, 3, &unlimited)[0].result.clone()
+    };
+    let mut results = std::collections::BTreeSet::new();
+    let ends = [
+        i64::MIN,
+        i64::MIN + 1,
+        -1,
+        0,
+        1,
+        4,
+        5,
+        6,
+        i64::MAX - 1,
+        i64::MAX,
+    ];
+    for lo in ends {
+        for hi in ends {
+            for len in [0, 5] {
+                results.insert(ok("read_sum", &[lo, hi, len]));
+            }
+        }
+    }
+    for (lo, hi) in [
+        (0, 5),
+        (1, 6),
+        (-2, 5),
+        (0, 4),
+        (4, 0),
+        (i64::MAX - 3, i64::MAX),
+    ] {
+        for st in [1, 2, 3, -1, -2, i64::MAX] {
+            results.insert(ok("stepped", &[lo, hi, st, 5]));
+            results.insert(ok("stepped", &[hi, lo, st, 5]));
+        }
+    }
+    for n in [0, 1, 3, 5, 6] {
+        results.insert(ok("write_ranged", &[n, 5]));
+        results.insert(ok("aliased", &[n]));
+        results.insert(ok("floats", &[n]));
+        results.insert(ok("fields", &[n.min(4)]));
+        results.insert(ok("globals", &[n]));
+        results.insert(ok("nested", &[n, 5]));
+        results.insert(ok("chains", &[n, 2 * n + 1]));
+        results.insert(ok("stale", &[n]));
+        results.insert(ok("carried", &[n * 3]));
+        for mode in 0..3 {
+            results.insert(ok("ctrl", &[n * 2, mode]));
+        }
+    }
+    for how in 0..9 {
+        for at in [0, 2, 4, 9] {
+            results.insert(ok("callee", &[how, at, 5, 5]));
+        }
+    }
+    for at in [-1, 0, 2, 4] {
+        results.insert(ok("store_then_read", &[at, 5]));
+    }
+    // Faults (out of bounds, storage changed by the host) are among the
+    // outcomes too.
+    assert!(
+        results.iter().any(|r| r.contains("out of bounds")),
+        "{results:?}"
+    );
+    assert!(results.len() > 60, "{} results: {results:?}", results.len());
+    // Long enough for on-stack replacement into the loops in `Auto`, at
+    // the iteration its thresholds pick.
+    for (func, args) in [
+        ("read_sum", vec![0, 3000, 3000]),
+        ("read_sum", vec![0, 3001, 3000]),
+        ("write_ranged", vec![3000, 3000]),
+        ("nested", vec![120, 120]),
+        ("chains", vec![300, 3000]),
+        ("stale", vec![1500]),
+        ("callee", vec![2, 2500, 3000, 3000]),
+    ] {
+        let args: Vec<Value> = args.into_iter().map(Value::Int).collect();
+        same(HOIST, func, &args, 2, &unlimited);
+    }
+}
+
+/// The hoisted copy runs where its guards hold, the plain copy where one
+/// fails, and neither leaves machine code early: entries, fallbacks and
+/// side exits are counted.
+#[test]
+fn hoisted_loops_run_hoisted_and_fall_back_without_exits() {
+    // (Hoisting is about inline container code.)
+    if !JitMode::available() || !JitMode::inline_containers() {
+        return;
+    }
+    let stats = |func: &str, args: &[i64], calls: usize| {
+        let module = compile_ok(HOIST);
+        let args: Vec<Value> = args.iter().map(|&a| Value::Int(a)).collect();
+        let out = run(&module, func, &args, JitMode::Eager, calls, &unlimited);
+        assert!(
+            module.jit_is_compiled(func),
+            "{func}: {:?}",
+            module.jit_stats()
+        );
+        (out[0].result.clone(), module.jit_stats())
+    };
+    for (func, args) in [
+        ("read_sum", vec![0, 5, 5]),
+        ("stepped", vec![0, 5, 2, 5]),
+        ("write_ranged", vec![5, 5]),
+        ("aliased", vec![5]),
+        ("floats", vec![6]),
+        ("fields", vec![3]),
+        ("globals", vec![4]),
+        ("nested", vec![5, 5]),
+        ("chains", vec![4, 9]),
+        ("stale", vec![8]),
+    ] {
+        let (r, st) = stats(func, &args, 2);
+        assert!(r.starts_with("ok: "), "{func}: {r}");
+        assert!(st.hoisted_loops > 0, "{func}: {st:?}");
+        assert!(st.hoisted_entries > 0, "{func}: {st:?}");
+        assert_eq!(st.loop_fallbacks, 0, "{func}: {st:?}");
+        assert_eq!(st.side_exits, 0, "{func}: {st:?}");
+    }
+    // Facts flow across blocks (the reads of `xs` after the first, in a
+    // loop that is not versioned).
+    let (r, st) = stats("carried", &[20], 1);
+    assert!(r.starts_with("ok: ") && st.facts_carried > 0, "{r} {st:?}");
+    // A range check that fails selects the plain copy, which faults at
+    // the same iteration as the interpreter (a side exit, not a soft one).
+    let (r, st) = stats("read_sum", &[0, 6, 5], 1);
+    assert!(r.contains("out of bounds"), "{r}");
+    assert!(st.loop_fallbacks > 0 && st.hoisted_entries == 0, "{st:?}");
+    let (r, st) = stats("read_sum", &[-1, 3, 5], 1);
+    assert!(r.contains("out of bounds"), "{r}");
+    assert!(st.loop_fallbacks > 0, "{st:?}");
+    // The stale temporary array is dropped on the way into the inner
+    // loop (no side exit), and the plain copy is not needed.
+    let (_, st) = stats("stale", &[40], 3);
+    assert_eq!(st.side_exits, 0, "{st:?}");
+}
+
+/// An array the host holds borrowed fails the pre-header's check: the
+/// plain copy runs and fails exactly where the interpreter does.
+#[test]
+fn hoisted_loops_over_arrays_borrowed_by_the_host_fail_the_same_way() {
+    let mut seen = Vec::new();
+    for mode in MODES {
+        let module = compile_ok(HOIST);
+        let mut vm = Vm::new();
+        vm.config_mut().jit = mode;
+        let mut world = World::new();
+        let mut inst = Instance::new(Rc::clone(&module), SELF);
+        inst.init_globals(&mut vm, &mut world).unwrap();
+        let mut out = Vec::new();
+        let call = |inst: &mut Instance<World>, vm: &mut Vm, world: &mut World| match inst.call(
+            vm,
+            "host_borrowed",
+            &[Value::Int(8)],
+            world,
+        ) {
+            Ok(v) => format!("ok: {v:?} {}", vm.last_instruction_count()),
+            Err(e) => format!("error: {e} {}", vm.last_instruction_count()),
+        };
+        for _ in 0..3 {
+            out.push(call(&mut inst, &mut vm, &mut world));
+        }
+        let Some(Value::Array(a)) = inst.get_global("gxs").cloned() else {
+            panic!("gxs is not an array");
+        };
+        {
+            let _shared = a.borrow();
+            out.push(call(&mut inst, &mut vm, &mut world));
+        }
+        {
+            let _exclusive = a.borrow_mut();
+            out.push(call(&mut inst, &mut vm, &mut world));
+        }
+        out.push(call(&mut inst, &mut vm, &mut world));
+        if mode == JitMode::Eager && JitMode::available() && JitMode::inline_containers() {
+            let st = module.jit_stats();
+            assert!(st.loop_fallbacks > 0 && st.hoisted_entries > 0, "{st:?}");
+        }
+        seen.push(out);
+    }
+    assert!(seen[0][3].contains("borrowed by the host"), "{:?}", seen[0]);
+    assert!(seen[0][4].contains("borrowed by the host"), "{:?}", seen[0]);
+    assert!(seen[0][5].starts_with("ok: "), "{:?}", seen[0]);
+    assert_eq!(seen[0], seen[1], "Auto disagrees with the interpreter");
+    assert_eq!(seen[0], seen[2], "Eager disagrees with the interpreter");
+}
+
+#[test]
+fn hoisted_loops_end_budgets_the_same_way() {
+    for (func, args) in [
+        ("read_sum", vec![0, 5, 5]),
+        ("write_ranged", vec![5, 5]),
+        ("fields", vec![3]),
+        ("chains", vec![3, 7]),
+        ("stale", vec![4]),
+        ("callee", vec![2, 2, 5, 5]),
+    ] {
+        let args: Vec<Value> = args.into_iter().map(Value::Int).collect();
+        let total = same(HOIST, func, &args, 1, &unlimited)[0].instructions;
+        for budget in 1..=total + 1 {
+            same(HOIST, func, &args, 1, &|c: &mut VmConfig| {
+                c.instruction_budget = Some(budget);
+            });
+        }
+        for bytes in (0..2000).step_by(61) {
+            same(HOIST, func, &args, 1, &|c: &mut VmConfig| {
+                c.max_allocation_bytes = Some(bytes);
+            });
+        }
+    }
+}
+
+/// `n` innermost loops, each with hoisted guards: code grows linearly
+/// with the number of versioned loops, and the per-function bound stops
+/// versioning (each copy doubles a loop's code once) at a fixed total.
+fn many_loops(n: usize, body: usize) -> String {
+    let mut f = vec![
+        "fn f(m: int) -> int {".to_string(),
+        "    var xs: [int] = [1, 2, 3, 4, 5, 6, 7, 8]".to_string(),
+        "    var s = 0".to_string(),
+    ];
+    for l in 0..n {
+        let line = (0..body)
+            .map(|b| format!("s += xs[i] * {}", l * body + b + 1))
+            .collect::<Vec<_>>()
+            .join("\n ");
+        f.push(format!("    for i in 0..m {{ {line} }}"));
+    }
+    f.push("    return s\n}".to_string());
+    f.push("fn main() -> int { return f(8) }".to_string());
+    f.join("\n")
+}
+
+#[test]
+fn versioned_loops_cost_linear_code() {
+    if !JitMode::available() || !JitMode::inline_containers() {
+        return;
+    }
+    let size = |n: usize, body: usize| {
+        let src = many_loops(n, body);
+        let module = compile_ok(&src);
+        let out = run(&module, "main", &[], JitMode::Eager, 1, &unlimited);
+        assert!(out[0].result.starts_with("ok: "), "{}", out[0].result);
+        assert!(module.jit_is_compiled("f"), "{n}: {:?}", module.jit_stats());
+        let st = module.jit_stats();
+        (st.code_bytes, st.ir_instructions, st.versioned_loops)
+    };
+    same(&many_loops(3, 2), "main", &[], 1, &unlimited);
+    // Up to the IR limit every loop is versioned, at a constant cost per
+    // loop: doubling the loops doubles the code.
+    let (b4, i4, v4) = size(4, 8);
+    let (b8, i8, v8) = size(8, 8);
+    let (b16, i16, v16) = size(16, 8);
+    let what = format!(
+        "{b4} -> {b8} -> {b16} bytes, {i4} -> {i8} -> {i16} IR, {v4} -> {v8} -> {v16} versioned"
+    );
+    assert_eq!((v4, v8, v16), (4, 8, 16), "{what}");
+    assert!(b16 - b8 <= (b8 - b4) * 5 / 2 + 1024, "{what}");
+    // Past it, the function is compiled once more without versioning
+    // (the first attempt stopped at the limit): not refused, and its code
+    // stays within the same linear bound.
+    let (b32, i32, v32) = size(32, 8);
+    assert_eq!(v32, 0, "{what}; 32 loops: {b32} bytes, {i32} IR");
+    assert!(b32 <= b16 * 5 / 2 + 2048, "{what}; 32 loops: {b32} bytes");
+}
+
+/// Facts the JIT relies on (`docs/spark/jit.md`, "What the JIT relies
+/// on"), checked in the sources so that a change that breaks one fails
+/// here and points at the reasoning to redo: no weak references (a
+/// struct's weak count is always the one of `Rc::new`, and `make_mut`
+/// leaves the stored-to struct unique); no `Value` variant whose drop
+/// could run code (drops of stale values happen early, see "Dropping
+/// dead values early"); reference counts read only to decide a copy on
+/// write, at the sites listed.
+#[test]
+fn the_sources_keep_what_the_jit_relies_on() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    let mut dirs = vec![root.clone()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                files.push(p);
+            }
+        }
+    }
+    files.sort();
+    let mut counts: Vec<(String, &str)> = Vec::new();
+    for p in &files {
+        let rel = p
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = std::fs::read_to_string(p).unwrap();
+        for line in text.lines() {
+            let code = line.split("//").next().unwrap_or("");
+            for pat in [
+                "Rc::downgrade",
+                "Weak<",
+                "Weak::",
+                "strong_count",
+                "weak_count",
+                "Rc::get_mut",
+                "Rc::make_mut",
+                "Rc::try_unwrap",
+                "Rc::into_inner",
+                "Drop for",
+            ] {
+                if code.contains(pat) {
+                    counts.push((rel.clone(), pat));
+                }
+            }
+        }
+    }
+    let allowed = |file: &str, pat: &str| match pat {
+        // The layout probe checks the reference-count words it reads.
+        "Rc::downgrade" | "Weak<" | "Weak::" => file == "jit/layout.rs",
+        // Copy on write of structs (and tests of it).
+        "strong_count" => matches!(file, "vm.rs" | "jit/step.rs" | "jit/layout.rs"),
+        "Rc::get_mut" => matches!(file, "value.rs" | "vm/fast.rs" | "jit/layout.rs"),
+        // The JIT's own state, not a script value.
+        "Drop for" => file == "jit/mod.rs",
+        _ => false,
+    };
+    let bad: Vec<_> = counts.iter().filter(|(f, p)| !allowed(f, p)).collect();
+    assert!(
+        bad.is_empty(),
+        "new uses that the JIT's invariants do not cover (see docs/spark/jit.md, \
+         \"What the JIT relies on\"): {bad:?}"
+    );
+    // The `Value` variants: a new one must be checked against the same
+    // invariants (its drop runs no code, its tag, its layout).
+    let value = std::fs::read_to_string(root.join("value.rs")).unwrap();
+    let start = value.find("pub enum Value {").unwrap();
+    let body = &value[start..start + value[start..].find("\n}").unwrap()];
+    let variants: Vec<&str> = body
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .filter(|l| !l.starts_with("//") && !l.starts_with('#') && !l.is_empty())
+        .map(|l| l.split(['(', ',', ' ']).next().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        variants,
+        [
+            "Unit", "Bool", "Int", "Float", "Vec2", "Vec3", "Quat", "Entity", "Str", "Array",
+            "Map", "Struct", "Enum"
+        ],
+        "a new Value variant: check it against docs/spark/jit.md (\"What the JIT relies on\")"
+    );
+}
+
 // ---- Randomized differential testing, containers and control flow ----
 
 /// Expression and statement generator for [`rich_program`]: structs with
@@ -3588,7 +4138,7 @@ impl Rich<'_> {
     }
 
     fn stmt(&mut self, d: u32) -> String {
-        let r = self.0.below(43);
+        let r = self.0.below(51);
         match r {
             0 | 1 => format!("acc = {}", self.int(3)),
             2 => format!("f = {}", self.float(3)),
@@ -3695,6 +4245,43 @@ impl Rich<'_> {
             42 => format!(
                 "ps[i & 1].x = {}\n al[(i + 1) & 1].k += 1\n ps[i & 1].k += 1\n f += ps[i & 1].x + al[i & 1].x",
                 self.float(1)
+            ),
+            // Innermost loops without calls, which the JIT versions and
+            // hoists guards out of (see "Loop versions" in
+            // `docs/spark/jit.md`): counted loops indexed by their
+            // counter (one range check), with bounds that may be out of
+            // range (a fault at the same iteration), stores, aliases
+            // (`pw` is `pz`, `al` is `ps`), nested `k + 1..`, `while`
+            // loops over chains (entered at their test, often running no
+            // iteration).
+            43 => format!(
+                "for k in {}..{} {{ acc += us[k] }}",
+                self.0.pick(&["0", "1", "-1", "2"]),
+                self.0.pick(&["us.len()", "3", "5", "6", "(i & 7)"])
+            ),
+            44 => format!(
+                "for k in 0..fs.len() {{ fs[k] = fs[k] * 0.5 + {} }}",
+                self.float(1)
+            ),
+            45 => format!(
+                "for k in 0..pz.len() {{ pz[k].x += {}\n acc += pw[k].k }}",
+                self.float(1)
+            ),
+            46 => "for k in 0..us.len() { for m in (k + 1)..us.len() { acc += us[k] * us[m] } }"
+                .to_string(),
+            47 => format!(
+                "var j = ({}) % 5\n while j >= 0 {{ acc += us[j]\n j = j - 2 }}",
+                self.int(1)
+            ),
+            48 => format!(
+                "for k in 0..us.len() step {} {{ us[k] = us[k] + {} }}",
+                self.0.pick(&["1", "2", "3"]),
+                self.int(1)
+            ),
+            49 => "for k in 0..al.len() { al[k].k += 1\n f += ps[k].x }".to_string(),
+            50 => format!(
+                "for k in 0..xs.len() {{ if {} {{ break }}\n if xs[k] < 0 {{ continue }}\n acc += xs[k] }}",
+                self.cond()
             ),
             _ => format!("acc += {}", self.int(2)),
         }

@@ -69,6 +69,10 @@ pub(crate) struct JitCtx {
     pub(super) stack_floor: usize,
     /// Small results of helpers (branch decisions).
     pub(super) scratch: [u64; 4],
+    /// Loop entries through a pre-header (see "Loop versions" in
+    /// `docs/spark/jit.md`): `[0]` entered the hoisted copy, `[1]` fell
+    /// back to the plain copy. Statistics only.
+    pub(super) loop_counts: [u64; 2],
     /// Return value of the entered function (plain values are stored by
     /// the host-entry wrapper, others by the return helper).
     pub(super) ret: Value,
@@ -153,6 +157,7 @@ pub(super) const OFF_ZERO: i32 = off(offset_of!(JitCtx, zero));
 pub(super) const OFF_PANICKED: i32 = off(offset_of!(JitCtx, panicked));
 pub(super) const OFF_STACK_FLOOR: i32 = off(offset_of!(JitCtx, stack_floor));
 pub(super) const OFF_SCRATCH: i32 = off(offset_of!(JitCtx, scratch));
+pub(super) const OFF_LOOP_COUNTS: i32 = off(offset_of!(JitCtx, loop_counts));
 pub(super) const OFF_RET: i32 = off(offset_of!(JitCtx, ret));
 
 // ---- `Value` layout (`repr(C, u8)`, see `value.rs`) ----

@@ -128,6 +128,12 @@ pub(super) struct Backend {
     /// already proved them (counted while translating, refused functions
     /// included; see `JitStats::fact_hits`).
     pub fact_hits: usize,
+    /// Loops compiled with hoisted guards (see `JitStats::hoisted_loops`).
+    pub hoisted_loops: usize,
+    /// Loops compiled in two copies (see `JitStats::versioned_loops`).
+    pub versioned_loops: usize,
+    /// Facts carried into blocks (see `JitStats::facts_carried`).
+    pub facts_carried: usize,
     /// Map instructions translated to calls of their lean helpers
     /// (counted like `fact_hits`; see `JitStats::map_helpers`).
     pub map_helpers: usize,
@@ -339,6 +345,9 @@ impl Backend {
             mem_bytes: 0,
             ir_total: 0,
             fact_hits: 0,
+            hoisted_loops: 0,
+            versioned_loops: 0,
+            facts_carried: 0,
             map_helpers: 0,
             alloc_helpers: 0,
             move_helpers: 0,
@@ -581,6 +590,18 @@ pub(super) fn compile<C>(
     r
 }
 
+/// What one translation attempt counted (see [`Backend`]).
+#[derive(Debug)]
+struct Built {
+    hits: usize,
+    maps: usize,
+    allocs: usize,
+    moves: usize,
+    versioned: usize,
+    hoisted: usize,
+    carried: usize,
+}
+
 /// IR instructions up to which a compile keeps the compiler contexts'
 /// memory for the next one (see [`compile`]).
 pub(super) const KEEP_CONTEXT_IR: usize = 1500;
@@ -636,50 +657,88 @@ fn compile_once<C>(
     be.cx.func.name = UserFuncName::user(0, id.as_u32());
     let host_cc = be.host_cc;
     let tcfg = be.jit.target_config();
-    let hits;
-    let maps;
-    let allocs;
-    let moves;
-    let built = {
-        let self_ref = be.jit.declare_func_in_func(id, &mut be.cx.func);
-        let mut b = FunctionBuilder::new(&mut be.cx.func, &mut be.fcx);
-        let (r, over) = {
-            let mut t = Tr::new(&mut b, module, f, fidx, an, h, self_ref, host_cc, lay);
-            t.stack_check = stack_check;
-            let r = t.build();
-            hits = t.fact_hits;
-            maps = t.map_helpers;
-            allocs = t.alloc_helpers;
-            moves = t.move_helpers;
-            (r, t.over)
-        };
-        if r.is_ok() {
-            b.seal_all_blocks();
-            b.finalize(tcfg);
-        }
-        r.map_err(|e| {
-            if over {
-                Refusal::Limit(e)
-            } else {
-                Refusal::Function(e)
+    // With loop copies first; if that goes over a size limit, once more
+    // without them (both attempts count against the module's budget).
+    let mut versioning = !an.loops.is_empty();
+    let ir_insts = loop {
+        let built = {
+            let self_ref = be.jit.declare_func_in_func(id, &mut be.cx.func);
+            let mut b = FunctionBuilder::new(&mut be.cx.func, &mut be.fcx);
+            let (r, over, stats) = {
+                let mut t = Tr::new(
+                    &mut b, module, f, fidx, an, h, self_ref, host_cc, lay, versioning,
+                );
+                t.stack_check = stack_check;
+                let r = t.build();
+                let hoisted = t
+                    .versions
+                    .iter()
+                    .filter(|v| {
+                        an.loops
+                            .get(v.plan)
+                            .is_some_and(|p| !p.arrays.is_empty() || p.no_critical)
+                    })
+                    .count();
+                let stats = Built {
+                    hits: t.fact_hits,
+                    maps: t.map_helpers,
+                    allocs: t.alloc_helpers,
+                    moves: t.move_helpers,
+                    versioned: t.versions.len(),
+                    hoisted,
+                    carried: t.facts_carried,
+                };
+                (r, t.over, stats)
+            };
+            if r.is_ok() {
+                b.seal_all_blocks();
+                b.finalize(tcfg);
             }
-        })
+            (
+                r.map_err(|e| {
+                    if over {
+                        Refusal::Limit(e)
+                    } else {
+                        Refusal::Function(e)
+                    }
+                }),
+                stats,
+            )
+        };
+        let (built, st) = built;
+        // Whatever was built counts against the module's budget, also when
+        // the function is refused.
+        let ir_insts = be.cx.func.dfg.num_insts();
+        be.ir_total += ir_insts;
+        be.last_ir = be.last_ir.max(ir_insts);
+        be.fact_hits += st.hits;
+        be.map_helpers += st.maps;
+        be.alloc_helpers += st.allocs;
+        be.move_helpers += st.moves;
+        match built {
+            Ok(()) if ir_insts <= MAX_IR || !versioning => {
+                be.versioned_loops += st.versioned;
+                be.hoisted_loops += st.hoisted;
+                be.facts_carried += st.carried;
+                break ir_insts;
+            }
+            Err(Refusal::Limit(_)) | Ok(()) if versioning && be.ir_total < MODULE_IR => {
+                be.jit.clear_context(&mut be.cx);
+                be.fcx = FunctionBuilderContext::new();
+                be.cx.func.signature = sig.clone();
+                be.cx.func.name = UserFuncName::user(0, id.as_u32());
+                versioning = false;
+            }
+            Ok(()) => break ir_insts,
+            Err(e) => {
+                be.jit.clear_context(&mut be.cx);
+                // Drops the SSA builder's per-variable maps (the context is
+                // reused).
+                be.fcx = FunctionBuilderContext::new();
+                return Err(e);
+            }
+        }
     };
-    // Whatever was built counts against the module's budget, also when the
-    // function is refused.
-    let ir_insts = be.cx.func.dfg.num_insts();
-    be.ir_total += ir_insts;
-    be.last_ir = be.last_ir.max(ir_insts);
-    be.fact_hits += hits;
-    be.map_helpers += maps;
-    be.alloc_helpers += allocs;
-    be.move_helpers += moves;
-    if let Err(e) = built {
-        be.jit.clear_context(&mut be.cx);
-        // Drops the SSA builder's per-variable maps (the context is reused).
-        be.fcx = FunctionBuilderContext::new();
-        return Err(e);
-    }
     if ir_insts > MAX_IR {
         be.jit.clear_context(&mut be.cx);
         return Err(Refusal::Limit(format!(
@@ -1069,6 +1128,29 @@ struct Tr<'a, 'b, 'c, C> {
     move_helpers: usize,
     /// A zero of each machine type (defined in the entry block).
     zeros: [(ir::Type, ir::Value); 4],
+    /// The loops compiled in two copies.
+    versions: Vec<Version>,
+    /// The copy being translated: a version index, and `true` for the
+    /// hoisted copy.
+    copy: Option<(usize, bool)>,
+    /// The facts the pre-header of the hoisted copy being translated
+    /// established: they hold everywhere in the copy.
+    base: Facts,
+    /// Per target block: the meet of the facts on the edges into it
+    /// translated so far (see `Tr::entry_facts`).
+    incoming: HashMap<ir::Block, Facts>,
+    /// Edges are recorded in `incoming` (not while filling the pending
+    /// reconciliation blocks, whose edges were recorded already).
+    recording: bool,
+    /// The last whole-element store had no slow path (its guards were all
+    /// proven by loop facts): `analysis::fact_kills` must say so too.
+    covered_store: bool,
+    /// The hoisted copy lost a pre-header fact where
+    /// `analysis::fact_kills` says nothing kills it: the translation is
+    /// refused (an inconsistency, i.e. a bug).
+    base_lost: bool,
+    /// Facts carried into blocks (statistics).
+    facts_carried: usize,
     /// The native-call entry checks the native stack floor itself (a
     /// function with calls and a frame over `stack::FRAME_UNIT`, see
     /// [`compile`]).
@@ -1096,7 +1178,7 @@ enum ElemKey {
 
 /// An array's guards passed: it is an array of storage kind `kind` that
 /// may be read (`write`: written), with this data pointer and length.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ArrFact {
     key: ArrKey,
     kind: u8,
@@ -1108,7 +1190,7 @@ struct ArrFact {
 /// A struct's guards passed: fields `0..proven` exist and start at
 /// `items` (the struct has `nfields` fields); `unique`: nothing else
 /// references it (in-place writes are what copy on write would do).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ElemFact {
     key: ElemKey,
     items: ir::Value,
@@ -1123,7 +1205,7 @@ struct ElemFact {
 }
 
 /// Field `field` of a struct holds a plain value of class `k`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FieldFact {
     key: ElemKey,
     field: usize,
@@ -1131,15 +1213,82 @@ struct FieldFact {
 }
 
 /// What the guards already passed on every path to the current point
-/// prove (see "Guard facts" in `docs/spark/jit.md`). Facts only live
-/// along a straight line of guard continuations: every other block
-/// switch, every helper or call, and every definition of a register they
-/// are keyed on ends them.
-#[derive(Clone, Debug, Default)]
+/// prove (see "Guard facts" and "Facts across blocks" in
+/// `docs/spark/jit.md`). They flow forward across block edges and meet
+/// (intersect) at joins; what each instruction ends is
+/// `analysis::fact_kills`, plus every helper or call
+/// (`Tr::call_helper`) and every definition of a register they are keyed
+/// on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Facts {
     arrs: Vec<ArrFact>,
     elems: Vec<ElemFact>,
     fields: Vec<FieldFact>,
+    ranges: Vec<RangeFact>,
+    /// No write-back sequence is open (`ctx.critical` is 0): inline
+    /// stores need not check it.
+    no_critical: bool,
+}
+
+/// Register `idx` (generation `idx_gen`) holds an index below the length
+/// of the array that array fact `arr` is about: a loop's pre-header
+/// checked it for every value a counted loop's counter takes (see "Loop
+/// versions" in `docs/spark/jit.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RangeFact {
+    arr: ArrKey,
+    idx: usize,
+    idx_gen: u32,
+}
+
+impl Facts {
+    /// The meet of two fact sets at a join: what both say, with the same
+    /// values (so defined in a block dominating both paths).
+    fn meet(&mut self, o: &Facts) {
+        self.arrs.retain(|f| o.arrs.contains(f));
+        self.elems.retain(|f| o.elems.contains(f));
+        self.fields.retain(|f| o.fields.contains(f));
+        self.ranges.retain(|f| o.ranges.contains(f));
+        self.no_critical &= o.no_critical;
+    }
+
+    /// Number of facts (for statistics).
+    fn count(&self) -> usize {
+        self.arrs.len()
+            + self.elems.len()
+            + self.fields.len()
+            + self.ranges.len()
+            + usize::from(self.no_critical)
+    }
+
+    /// Whether every fact of `base` is still here.
+    fn keeps(&self, base: &Facts) -> bool {
+        base.arrs.iter().all(|f| self.arrs.contains(f))
+            && base.ranges.iter().all(|f| self.ranges.contains(f))
+            && (self.no_critical || !base.no_critical)
+    }
+}
+
+/// A loop compiled in two copies (see `analysis::LoopPlan`): the
+/// pre-header that every edge into its header from outside enters, the
+/// blocks of the hoisted copy (`a`) and of the plain copy (`b`) for the
+/// loop's blocks `header..=last`, and `to_b`, the plain copy's way in.
+/// A loop entered at another block `entry` (a `while` loop, entered at
+/// its test) is inverted: the edges from outside enter `test`, one more
+/// copy of that block, whose edge into the loop goes to the pre-header,
+/// so a loop that runs no iteration pays for the test only; `to_b_test`
+/// is the plain copy's way in at `entry`.
+struct Version {
+    plan: usize,
+    header: usize,
+    entry: usize,
+    last: usize,
+    pre: ir::Block,
+    to_b: ir::Block,
+    test: ir::Block,
+    to_b_test: ir::Block,
+    a: Vec<ir::Block>,
+    b: Vec<ir::Block>,
 }
 
 /// The register values a cold block (a side exit, a slow path, a call's
@@ -1184,9 +1333,33 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         self_ref: ir::FuncRef,
         host_cc: CallConv,
         lay: Option<&'static Layout>,
+        versioning: bool,
     ) -> Self {
         let fuel = b.declare_var(types::I64);
         let blocks = an.blocks.iter().map(|_| b.create_block()).collect();
+        let versions = if versioning {
+            an.loops
+                .iter()
+                .enumerate()
+                .map(|(plan, lp)| {
+                    let n = lp.last + 1 - lp.header;
+                    Version {
+                        plan,
+                        header: lp.header,
+                        entry: lp.entry,
+                        last: lp.last,
+                        pre: b.create_block(),
+                        to_b: b.create_block(),
+                        test: b.create_block(),
+                        to_b_test: b.create_block(),
+                        a: (0..n).map(|_| b.create_block()).collect(),
+                        b: (0..n).map(|_| b.create_block()).collect(),
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let exit_blk = b.create_block();
         let fail_blk = b.create_block();
         b.set_cold_block(exit_blk);
@@ -1257,6 +1430,14 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             alloc_helpers: 0,
             move_helpers: 0,
             zeros,
+            versions,
+            copy: None,
+            base: Facts::default(),
+            incoming: HashMap::new(),
+            recording: true,
+            covered_store: false,
+            base_lost: false,
+            facts_carried: 0,
             stack_check: false,
             checked_at: None,
         }
@@ -1913,6 +2094,44 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
     /// together and tested at once: a valid tag is below 16, and the heap
     /// tags are exactly those with bit 3 set.
     fn require_clean(&mut self, regs: &[usize], pc: usize) {
+        if regs.is_empty() {
+            return;
+        }
+        let heap = self.heap_tags(regs);
+        self.guard_soft(heap, pc, ctx::SOFT_LIMIT);
+    }
+
+    /// Drops the heap values that the dead registers `regs` (not empty)
+    /// may hold, on an edge into a block that expects none, where the
+    /// interpreter would drop them later with no difference it could
+    /// tell (`analysis::early_drops`). One test on the hot path; the guard
+    /// facts survive (the values are dead: no fact is about them, and
+    /// dropping one cannot free a container a fact's register or global
+    /// still holds).
+    fn drop_stale(&mut self, regs: &[usize]) {
+        let facts = self.facts.clone();
+        let anchored = std::mem::take(&mut self.anchored);
+        let heap = self.heap_tags(regs);
+        let d = self.b.create_block();
+        self.b.set_cold_block(d);
+        let c = self.b.create_block();
+        self.b.ins().brif(heap, d, NOARGS, c, NOARGS);
+        self.switch_to(d);
+        let base = self.basev;
+        for &r in regs {
+            self.drop_check_at(base, Self::slot_off(r), false);
+        }
+        self.b.ins().jump(c, NOARGS);
+        self.b.seal_block(c);
+        self.continue_in(c, facts);
+        self.anchored = anchored;
+    }
+
+    /// Non-zero if one of the slots of `regs` (not empty) holds a heap
+    /// value: their tags are or-ed together and tested at once (a valid
+    /// tag is below 16, and the heap tags are exactly those with bit 3
+    /// set).
+    fn heap_tags(&mut self, regs: &[usize]) -> ir::Value {
         const _: () = assert!(TAG_FIRST_HEAP == 8 && ctx::TAG_LAST < 16);
         let base = self.basev;
         let mut acc: Option<ir::Value> = None;
@@ -1923,9 +2142,8 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 None => t,
             });
         }
-        let Some(acc) = acc else { return };
-        let heap = self.b.ins().band_imm_s(acc, i64::from(TAG_FIRST_HEAP));
-        self.guard_soft(heap, pc, ctx::SOFT_LIMIT);
+        let acc = acc.unwrap_or_else(|| self.b.ins().iconst(types::I8, 0));
+        self.b.ins().band_imm_s(acc, i64::from(TAG_FIRST_HEAP))
     }
 
     /// Defines register `r` as a plain value computed by machine code.
@@ -1966,6 +2184,9 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             self.facts.arrs.retain(|f| !stale(&f.key));
             self.facts.elems.retain(|f| !stale_e(&f.key));
             self.facts.fields.retain(|f| !stale_e(&f.key));
+            self.facts
+                .ranges
+                .retain(|f| !stale(&f.arr) && !(f.idx == r && f.idx_gen != gen_now));
         }
     }
 
@@ -1976,24 +2197,33 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
     /// `pending`.
     fn edge(&mut self, target_pc: usize, pending: &mut Vec<Pending>) -> R<ir::Block> {
         let bi = self.an.block_of[target_pc];
+        let target = self.target_of(bi);
+        self.record_edge(target);
         if self.needs_reconcile(bi)? {
             let blk = self.b.create_block();
             pending.push(Pending { blk, target_pc });
             Ok(blk)
         } else {
-            Ok(self.blocks[bi])
+            Ok(target)
         }
+    }
+
+    /// Whether register `r`, cached at the entry of block `bi`, must be
+    /// clean there: past the block's dirty cut.
+    fn must_be_clean(&self, bi: usize, r: usize) -> bool {
+        r >= self.dirty_cut[bi]
     }
 
     fn needs_reconcile(&self, bi: usize) -> R<bool> {
         let start = self.an.blocks[bi].start;
+        let state = self.entry_state(bi);
         for r in 0..self.an.nregs {
             let s = self.st[r];
             let live = self.an.live(start, r);
-            match self.an.entry[bi][r] {
+            match state[r] {
                 Ab::Reg(k) => match s.k {
                     Some(c) if c == k => {
-                        if s.dirty && r >= self.dirty_cut[bi] {
+                        if s.dirty && self.must_be_clean(bi, r) {
                             return Ok(true);
                         }
                     }
@@ -2021,14 +2251,16 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
     fn reconcile_and_jump(&mut self, target_pc: usize) -> R<()> {
         let bi = self.an.block_of[target_pc];
         let start = self.an.blocks[bi].start;
+        let state = self.entry_state(bi);
+        let target = self.target_of(bi);
         let saved = self.st.clone();
         let saved_raw = self.raw_fuel;
         let mut clean = Vec::new();
         for r in 0..self.an.nregs {
             let live = self.an.live(start, r);
-            match self.an.entry[bi][r] {
+            match state[r] {
                 Ab::Reg(k) => {
-                    if r >= self.dirty_cut[bi] {
+                    if self.must_be_clean(bi, r) {
                         // Clean on entry (see `dirty_cut`).
                         self.flush(r);
                     }
@@ -2062,24 +2294,55 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 Ab::Unset => return Err("edge into unanalyzed block".to_string()),
             }
         }
-        if !clean.is_empty() {
-            // Not charged yet: leaves with the fuel as it is.
-            let f = self.fuel_val();
-            self.raw_fuel = Some(f);
-            self.require_clean(&clean, target_pc);
-            self.raw_fuel = saved_raw;
+        // Stale heap values the interpreter would drop later, at no
+        // difference it could tell: dropped here.
+        let (drops, clean): (Vec<usize>, Vec<usize>) = clean
+            .into_iter()
+            .partition(|&r| self.an.drop_ok.get(bi).is_some_and(|b| b.get(r)));
+        if !drops.is_empty() {
+            self.drop_stale(&drops);
         }
-        let blk = self.blocks[bi];
-        self.b.ins().jump(blk, NOARGS);
+        let to_b = self.versions.iter().find_map(|v| {
+            if v.pre == target {
+                Some(v.to_b)
+            } else if v.test == target && v.entry != v.header {
+                Some(v.to_b_test)
+            } else {
+                None
+            }
+        });
+        match (clean.is_empty(), to_b) {
+            (true, _) => {}
+            (false, Some(to_b)) => {
+                // Into a versioned loop: a stale heap value in a register
+                // the loop writes as a plain value selects the plain
+                // copy, whose writes drop it at the same instruction as
+                // the interpreter (see "Loop versions").
+                let heap = self.heap_tags(&clean);
+                self.b.ins().brif(heap, to_b, NOARGS, target, NOARGS);
+                self.st = saved;
+                return Ok(());
+            }
+            (false, None) => {
+                // Not charged yet: leaves with the fuel as it is.
+                let f = self.fuel_val();
+                self.raw_fuel = Some(f);
+                self.require_clean(&clean, target_pc);
+                self.raw_fuel = saved_raw;
+            }
+        }
+        self.b.ins().jump(target, NOARGS);
         self.st = saved;
         Ok(())
     }
 
     fn fill_pending(&mut self, pending: Vec<Pending>) -> R<()> {
+        let rec = std::mem::replace(&mut self.recording, false);
         for p in pending {
             self.switch_to(p.blk);
             self.reconcile_and_jump(p.target_pc)?;
         }
+        self.recording = rec;
         Ok(())
     }
 
@@ -2100,6 +2363,8 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
     }
 
     fn jump_to(&mut self, target: usize) -> R<()> {
+        let t = self.target_of(self.an.block_of[target]);
+        self.record_edge(t);
         self.reconcile_and_jump(target)?;
         self.dead = true;
         Ok(())
@@ -2229,57 +2494,325 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             }
         }
 
-        // The body.
-        for bi in 0..self.an.blocks.len() {
-            let entry_state = &self.an.entry[bi];
-            if entry_state.iter().all(|a| *a == Ab::Unset) && self.an.nregs > 0 {
+        // The body: every block in order; a versioned loop as its
+        // pre-header, then its hoisted copy, then its plain copy.
+        let mut bi = 0;
+        while bi < self.an.blocks.len() {
+            if let Some(v) = self.versions.iter().position(|v| v.header == bi) {
+                self.preheader(v)?;
+                let (h, last) = (self.versions[v].header, self.versions[v].last);
+                let (e, test) = (self.versions[v].entry, self.versions[v].test);
+                if e != h {
+                    // The inverted loop's test, entered from outside (no
+                    // hoisted facts there).
+                    self.copy = None;
+                    let base = std::mem::take(&mut self.base);
+                    self.translate_block(e, test)?;
+                    self.base = base;
+                }
+                for hoisted in [true, false] {
+                    if !hoisted {
+                        if self.base_lost {
+                            return Err("a hoisted loop fact was lost".to_string());
+                        }
+                        self.base = Facts::default();
+                    }
+                    self.copy = Some((v, hoisted));
+                    for x in h..=last {
+                        let blk = if hoisted {
+                            self.versions[v].a[x - h]
+                        } else {
+                            self.versions[v].b[x - h]
+                        };
+                        self.translate_block(x, blk)?;
+                    }
+                }
+                self.copy = None;
+                bi = last + 1;
                 continue;
             }
             let blk = self.blocks[bi];
-            self.switch_to(blk);
-            let cut = self.dirty_cut[bi];
-            self.st = RegStates::new(
-                entry_state
-                    .iter()
-                    .enumerate()
-                    .map(|(r, a)| match a {
-                        Ab::Reg(k) => Rs {
-                            k: Some(*k),
-                            dirty: r < cut,
-                            heap: false,
-                        },
-                        Ab::Plain => Rs {
-                            k: None,
-                            dirty: false,
-                            heap: false,
-                        },
-                        Ab::Mem | Ab::Unset => MEM,
-                    })
-                    .collect(),
-            );
-            self.dead = false;
-            let (start, end) = (self.an.blocks[bi].start, self.an.blocks[bi].end);
-            for pc in start..end {
-                self.pc = pc;
-                if self.an.seg_start[pc] {
-                    self.charge(pc);
-                }
-                self.instr(pc)?;
-                // Stop translating as soon as the function is over a
-                // limit (bounds the work spent on a refused function).
-                if self.over_limit() {
-                    return Err("too large".to_string());
-                }
-                if self.dead {
-                    break;
-                }
-            }
-            if !self.dead {
-                // Falls through to the next block.
-                self.jump_to(end)?;
-            }
+            self.translate_block(bi, blk)?;
+            bi += 1;
         }
         Ok(())
+    }
+
+    /// The entry state of block `bi` in the copy being translated: the
+    /// plain copy of a versioned loop uses the states without loop-header
+    /// preferences.
+    fn entry_state(&self, bi: usize) -> &'c [Ab] {
+        let an: &'c Analysis = self.an;
+        if let (false, Some((v, false))) = (an.entry_plain.is_empty(), self.copy) {
+            let ver = &self.versions[v];
+            if (ver.header..=ver.last).contains(&bi) {
+                return &an.entry_plain[bi];
+            }
+        }
+        &an.entry[bi]
+    }
+
+    /// The machine block an edge to block `bi` from the current point
+    /// goes to: inside a loop copy, that copy's block; into a versioned
+    /// loop from outside, its pre-header (or the extra copy of its test,
+    /// for an inverted loop).
+    fn target_of(&self, bi: usize) -> ir::Block {
+        if let Some((v, hoisted)) = self.copy {
+            let ver = &self.versions[v];
+            if (ver.header..=ver.last).contains(&bi) {
+                return if hoisted {
+                    ver.a[bi - ver.header]
+                } else {
+                    ver.b[bi - ver.header]
+                };
+            }
+        }
+        for v in &self.versions {
+            if v.header == bi {
+                return v.pre;
+            }
+            if v.entry == bi {
+                return v.test;
+            }
+        }
+        self.blocks[bi]
+    }
+
+    /// Records the current facts on an edge into `blk` (see
+    /// [`Self::entry_facts`]).
+    fn record_edge(&mut self, blk: ir::Block) {
+        if !self.recording || self.dead {
+            return;
+        }
+        match self.incoming.get_mut(&blk) {
+            Some(f) => {
+                let cur = self.facts.clone();
+                f.meet(&cur);
+            }
+            None => {
+                self.incoming.insert(blk, self.facts.clone());
+            }
+        }
+    }
+
+    /// The guard facts at the entry of block `bi` (machine block `blk`):
+    /// the forward dataflow of `docs/spark/jit.md` ("Facts across
+    /// blocks"). An entry point (reached from entry stubs, which prove
+    /// nothing) or a loop header reached by a back edge starts with the
+    /// facts of the hoisted copy it belongs to, if any (its pre-header
+    /// proved them and nothing in the loop kills them); every other block
+    /// with the meet of the facts on its incoming edges, all of which come
+    /// from blocks translated before it (forward edges).
+    fn entry_facts(&mut self, bi: usize, blk: ir::Block) -> Facts {
+        let b = &self.an.blocks[bi];
+        let entry = self.an.entries.binary_search(&b.start).is_ok();
+        let back = b.preds.iter().any(|&p| p >= bi);
+        let carried = self.incoming.remove(&blk);
+        if entry || back {
+            return self.base.clone();
+        }
+        let f = carried.unwrap_or_default();
+        self.facts_carried += f.count().saturating_sub(self.base.count());
+        f
+    }
+
+    /// Translates block `bi` into machine block `blk`.
+    fn translate_block(&mut self, bi: usize, blk: ir::Block) -> R<()> {
+        let entry_state = self.entry_state(bi);
+        if entry_state.iter().all(|a| *a == Ab::Unset) && self.an.nregs > 0 {
+            return Ok(());
+        }
+        self.switch_to(blk);
+        self.facts = self.entry_facts(bi, blk);
+        let clean: Vec<bool> = (0..self.an.nregs)
+            .map(|r| self.must_be_clean(bi, r))
+            .collect();
+        self.st = RegStates::new(
+            entry_state
+                .iter()
+                .enumerate()
+                .map(|(r, a)| match a {
+                    Ab::Reg(k) => Rs {
+                        k: Some(*k),
+                        dirty: !clean[r],
+                        heap: false,
+                    },
+                    Ab::Plain => Rs {
+                        k: None,
+                        dirty: false,
+                        heap: false,
+                    },
+                    Ab::Mem | Ab::Unset => MEM,
+                })
+                .collect(),
+        );
+        self.dead = false;
+        let (start, end) = (self.an.blocks[bi].start, self.an.blocks[bi].end);
+        for pc in start..end {
+            self.pc = pc;
+            if self.an.seg_start[pc] {
+                self.charge(pc);
+            }
+            self.instr(pc)?;
+            // Stop translating as soon as the function is over a
+            // limit (bounds the work spent on a refused function).
+            if self.over_limit() {
+                return Err("too large".to_string());
+            }
+            if self.dead {
+                break;
+            }
+        }
+        if !self.dead {
+            // Falls through to the next block.
+            self.jump_to(end)?;
+        }
+        Ok(())
+    }
+
+    /// The pre-header of versioned loop `v`: every edge into the loop
+    /// from outside (entry stubs included) arrives here, in the loop
+    /// header's state. It checks, once, the guards the hoisted copy then
+    /// leaves out (each array's tag, storage kind and borrow state; that
+    /// every value a counted loop's counter takes indexes it in bounds;
+    /// that no write-back sequence is open) and enters the hoisted copy
+    /// with those facts, or the plain copy, which checks everything as
+    /// usual, if one fails. Nothing here has an effect the interpreter
+    /// could see: a failed check only selects the slower copy.
+    #[allow(clippy::too_many_lines)]
+    fn preheader(&mut self, v: usize) -> R<()> {
+        let (h, pre, to_b, a0, b0, plan) = {
+            let ver = &self.versions[v];
+            (ver.header, ver.pre, ver.to_b, ver.a[0], ver.b[0], ver.plan)
+        };
+        let lp = self.an.loops.get(plan).ok_or("loop plan")?.clone();
+        // The plain copy's ways in: counted, then its header (or test).
+        self.switch_to(to_b);
+        self.count_loop(1);
+        self.b.ins().jump(b0, NOARGS);
+        let ver = &self.versions[v];
+        if ver.entry != ver.header {
+            let (t, bt) = (ver.to_b_test, ver.b[ver.entry - ver.header]);
+            self.switch_to(t);
+            self.count_loop(1);
+            self.b.ins().jump(bt, NOARGS);
+        }
+        // The pre-header, in the header's state (as `translate_block`).
+        self.switch_to(pre);
+        let cut = self.dirty_cut[h];
+        self.st = RegStates::new(
+            self.an.entry[h]
+                .iter()
+                .enumerate()
+                .map(|(r, a)| match a {
+                    Ab::Reg(k) => Rs {
+                        k: Some(*k),
+                        dirty: r < cut,
+                        heap: false,
+                    },
+                    Ab::Plain => Rs {
+                        k: None,
+                        dirty: false,
+                        heap: false,
+                    },
+                    Ab::Mem | Ab::Unset => MEM,
+                })
+                .collect(),
+        );
+        self.dead = false;
+        self.pc = self.an.blocks[h].start;
+        let on = Fail::Slow(to_b);
+        // The counter's values, if they are in machine registers.
+        let counter = lp.counted.and_then(|c| {
+            let get = |t: &Self, r: usize| match t.st[r].k {
+                Some(Class::Int) => Some(r),
+                _ => None,
+            };
+            let x = get(self, c.counter)?;
+            let end = get(self, c.counter + 1)?;
+            let step = if c.step {
+                Some(get(self, c.counter + 2)?)
+            } else {
+                None
+            };
+            Some((x, end, step))
+        });
+        if let Some(l) = self.lay {
+            let l = *l;
+            for arr in &lp.arrays {
+                let src = match arr.src {
+                    analysis::HoistSrc::Reg(r) => ArrSrc::Reg(r),
+                    analysis::HoistSrc::Global(g) => ArrSrc::Global(g),
+                };
+                let kind = match arr.kind {
+                    analysis::HoistKind::Plain(k) => raw_kind(k),
+                    analysis::HoistKind::Values => KIND_VALUES,
+                };
+                let Some((p, off)) = self.arr_slot(src) else {
+                    continue;
+                };
+                let (data, len) = self.load_array(&l, p, off, kind, arr.write, on);
+                let key = self.arr_key(src);
+                self.facts.arrs.push(ArrFact {
+                    key,
+                    kind,
+                    write: arr.write,
+                    data,
+                    len,
+                });
+                if let (true, Some((x, end, step))) = (arr.ranged, counter) {
+                    // Every value the counter takes at the header lies in
+                    // `[x, max(x + 1, end))` (it only grows, by `ForLoop`,
+                    // and stays below `end`; a positive step for stepped
+                    // loops): all of them are below `len` if `x` is (as
+                    // an unsigned number, so `x >= 0` too) and `end` is at
+                    // most `len`.
+                    let xv = self.read_var(x, Class::Int)[0];
+                    let ev = self.read_var(end, Class::Int)[0];
+                    let mut bad = self
+                        .b
+                        .ins()
+                        .icmp(IntCC::UnsignedGreaterThanOrEqual, xv, len);
+                    let over = self.b.ins().icmp(IntCC::SignedGreaterThan, ev, len);
+                    bad = self.b.ins().bor(bad, over);
+                    if let Some(sr) = step {
+                        let sv = self.read_var(sr, Class::Int)[0];
+                        let down = self.b.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, sv, 0);
+                        bad = self.b.ins().bor(bad, down);
+                    }
+                    self.check(bad, on);
+                    let idx_gen = self.gen_of(x);
+                    self.facts.ranges.push(RangeFact {
+                        arr: key,
+                        idx: x,
+                        idx_gen,
+                    });
+                }
+            }
+        }
+        if lp.no_critical {
+            let crit = self
+                .b
+                .ins()
+                .load(types::I8, flags(), self.ctxv, OFF_CRITICAL);
+            self.check(crit, on);
+            self.facts.no_critical = true;
+        }
+        self.count_loop(0);
+        self.base = self.facts.clone();
+        self.b.ins().jump(a0, NOARGS);
+        self.dead = true;
+        Ok(())
+    }
+
+    /// Counts a loop entry (`which`: 0 hoisted copy, 1 plain copy) in
+    /// `ctx.loop_counts`.
+    fn count_loop(&mut self, which: i32) {
+        let ctxv = self.ctxv;
+        let off = ctx::OFF_LOOP_COUNTS + 8 * which;
+        let n = self.b.ins().load(types::I64, flags(), ctxv, off);
+        let n = self.b.ins().iadd_imm_s(n, 1);
+        self.b.ins().store(flags(), n, ctxv, off);
     }
 
     /// Charges the fuel segment starting at `pc`. At a check point
@@ -2564,6 +3097,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         for &(r, _) in &e.defs {
             self.def_mem(usize::from(r));
         }
+        self.cover_after(pc);
         // Conditional iteration instructions: the helper left the decision.
         if let Instr::ForEach { target, .. } | Instr::ForMap { target, .. } = self.f.code[pc] {
             let s = self.b.ins().load(types::I64, flags(), ctxv, OFF_SCRATCH);
@@ -2572,8 +3106,40 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
+    /// Translates the instruction at `pc`, then ends the facts
+    /// `analysis::fact_kills` says it may invalidate. In a hoisted loop
+    /// copy, checks that the pre-header's facts survived wherever that
+    /// function says nothing kills them.
     fn instr(&mut self, pc: usize) -> R<()> {
+        self.covered_store = false;
+        let instr = self.f.code[pc];
+        let plan = analysis::effect(
+            &analysis::Ctx {
+                module: self.module,
+                f: self.f,
+                inline: self.an.inline,
+                spec: &self.an.spec,
+            },
+            pc,
+            &instr,
+            &St(&self.st.st),
+        )
+        .plan;
+        self.instr_inner(pc)?;
+        let kills = analysis::fact_kills(&self.f.code[pc], plan, self.covered_store);
+        if kills.all {
+            self.facts = Facts::default();
+        } else if matches!(self.copy, Some((_, true)))
+            && !self.dead
+            && !self.facts.keeps(&self.base)
+        {
+            self.base_lost = true;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn instr_inner(&mut self, pc: usize) -> R<()> {
         use Class as K;
         use Instr as I;
         let instr = self.f.code[pc];
@@ -2754,7 +3320,8 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             I::DivFloat { dst, a, b } => self.float2(dst, a, b, |t, x, y| t.b.ins().fdiv(x, y)),
             I::RemFloat { dst, a, b } => self.float2(dst, a, b, |t, x, y| {
                 let sig = t.sig("fmod", &[types::F64, types::F64], &[types::F64]);
-                t.call_helper(sig, t.h.fmod, &[x, y])[0]
+                // `x % y` on two floats: touches no memory.
+                t.call_pure(sig, t.h.fmod, &[x, y])[0]
             }),
             I::LtInt { dst, a, b } => self.cmp_int(dst, a, b, IntCC::SignedLessThan),
             I::LeInt { dst, a, b } => self.cmp_int(dst, a, b, IntCC::SignedLessThanOrEqual),
@@ -3144,17 +3711,19 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
 
     // ---- container accesses in machine code ----
     //
-    // Every pointer below is derived, inside the emission of one
-    // instruction, from a `Value` slot of the frame or of the globals that
-    // holds a strong reference for the whole instruction, and is checked
-    // before it is followed: the slot's tag before its payload is used as
-    // an address, the array's borrow flag and storage kind before its
-    // buffer, the index against the length read in the same straight line,
-    // the element's (or field's) tag before its payload. No helper or call
-    // runs between those checks and the access (slow paths branch away
-    // and never come back to use them), so nothing can reallocate, free or
-    // retype the container in between: no pointer outlives the
-    // instruction that loaded it. See `docs/spark/jit.md`, invariants 9-12.
+    // Every pointer below is derived from a `Value` slot of the frame or
+    // of the globals that holds a strong reference, and is checked before
+    // it is followed: the slot's tag before its payload is used as an
+    // address, the array's borrow flag and storage kind before its buffer,
+    // the index against a length loaded with the array, the element's (or
+    // field's) tag before its payload. A pointer is used either in the
+    // instruction that loaded it or, through a guard fact (`Facts`), at a
+    // later point that every path reaches from those checks without
+    // anything that could reallocate, free, re-kind, borrow or share the
+    // container: no helper or call runs in between, except at the joins
+    // `fact_kills` and `Tr::facts_after_store_helper` name, whose helpers
+    // are shown not to (a slow path that does more ends the facts before
+    // it rejoins). See `docs/spark/jit.md`, invariants 9-13.
 
     /// The class a plan defines register `r` as.
     fn def_class(e: &analysis::Effect, r: Reg) -> R<Class> {
@@ -3320,13 +3889,17 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         if !need_len && !need_unique {
             self.fact_hits += 1;
         }
+        // With a struct type known statically, all its fields at once
+        // (a struct with fewer only fails earlier: the interpreter then
+        // runs the access).
+        let want = (field + 1).max(if f.enums { 0 } else { self.struct_hint() });
         if need_len || need_unique {
             let mut bad = None;
             if need_len {
                 bad = Some(self.b.ins().icmp_imm_s(
-                    IntCC::UnsignedLessThanOrEqual,
+                    IntCC::UnsignedLessThan,
                     f.nfields,
-                    i64::try_from(field).unwrap_or(i64::MAX),
+                    i64::try_from(want).unwrap_or(i64::MAX),
                 ));
             }
             if need_unique {
@@ -3346,7 +3919,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             }
             if let Some(e) = self.facts.elems.iter_mut().find(|e| e.key == key) {
                 if need_len {
-                    e.proven = e.proven.max(field + 1);
+                    e.proven = e.proven.max(want);
                 }
                 if need_unique {
                     e.unique = true;
@@ -3402,12 +3975,18 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         vals: &[ir::Value],
         on: Fail,
     ) {
-        let plain = self
+        let known = self
             .facts
             .fields
             .iter()
-            .any(|f| f.key == key && f.field == field);
-        if plain {
+            .find(|f| f.key == key && f.field == field)
+            .map(|f| f.k);
+        if known == Some(k) {
+            // The tag already says class `k`: only the payload changes.
+            for (i, v) in vals.iter().enumerate() {
+                self.b.ins().store(flags(), *v, a, comp_offset(k, i));
+            }
+        } else if known.is_some() {
             store_value(self.b, k, vals, a, 0);
         } else {
             self.store_value_checked(a, k, vals, on);
@@ -3428,17 +4007,37 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
     /// and field facts of arrays and of `reg` end. A whole-element store
     /// (`set_index`) may change an array's storage kind: nothing stays.
     fn facts_after_store_helper(before: Facts, field_store: bool, reg: Option<usize>) -> Facts {
-        if !field_store {
+        // What `analysis::fact_kills` says the helper may change.
+        let instr = if field_store {
+            Instr::SetIndexField {
+                arr: 0,
+                idx: 0,
+                field: 0,
+                src: 0,
+            }
+        } else {
+            Instr::SetIndex {
+                arr: 0,
+                idx: 0,
+                src: 0,
+            }
+        };
+        let kills = analysis::fact_kills(&instr, Plan::Inline, false);
+        if kills.all {
             return Facts::default();
         }
         let keep = |k: &ElemKey| match *k {
-            ElemKey::Index(..) => false,
+            ElemKey::Index(..) => !kills.elements,
+            // The stored-to register is redefined (its facts move, see
+            // `facts_at_store_join`).
             ElemKey::Reg(r, _) => Some(r) != reg,
         };
         Facts {
             arrs: before.arrs,
             elems: before.elems.into_iter().filter(|f| keep(&f.key)).collect(),
             fields: before.fields.into_iter().filter(|f| keep(&f.key)).collect(),
+            ranges: before.ranges,
+            no_critical: before.no_critical,
         }
     }
 
@@ -3654,6 +4253,34 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         self.b.ins().iadd(data, o)
     }
 
+    /// The field count the static type of the struct accessed at the
+    /// current pc says it has (0: unknown).
+    fn struct_hint(&self) -> usize {
+        usize::from(self.an.struct_fields.get(self.pc).copied().unwrap_or(0))
+    }
+
+    /// Whether a range fact proves that register `idx` (as it is now)
+    /// indexes the array at `src` in bounds; counted as a fact hit.
+    fn in_range(&mut self, src: ArrSrc, idx: Reg) -> bool {
+        let key = self.arr_key(src);
+        let i = usize::from(idx);
+        let g = self.gen_of(i);
+        let hit = self
+            .facts
+            .ranges
+            .iter()
+            .any(|f| f.arr == key && f.idx == i && f.idx_gen == g);
+        self.fact_hits += usize::from(hit);
+        hit
+    }
+
+    /// `data + idx * size` for an index a range fact proved below the
+    /// array's length (`idx < len <= isize::MAX / size`: no overflow).
+    fn elem_addr_proven(&mut self, data: ir::Value, idx: ir::Value, size: i64) -> ir::Value {
+        let o = self.b.ins().imul_imm_s(idx, size);
+        self.b.ins().iadd(data, o)
+    }
+
     /// Loads the plain value of class `k` from the `Value` at `a`, checking
     /// its tag.
     fn load_value(&mut self, a: ir::Value, k: Class, on: Fail) -> Vec<ir::Value> {
@@ -3706,6 +4333,12 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
     /// The guard facts survive: `jit_end_critical` touches no container
     /// (it clears the flag, and a deferred fault leaves machine code).
     fn end_critical_check(&mut self, pc: usize) {
+        if self.facts.no_critical {
+            // The pre-header found no sequence open, and nothing in the
+            // loop opens one.
+            self.fact_hits += 1;
+            return;
+        }
         let keep = self.facts.clone();
         let crit = self
             .b
@@ -3778,7 +4411,8 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 let key = ElemKey::Reg(r, self.gen_of(r));
                 if !self.have_elem(key) {
                     let base = self.basev;
-                    self.struct_fact(&l, key, base, Self::slot_off(r), true, exit);
+                    let enums = self.struct_hint() == 0;
+                    self.struct_fact(&l, key, base, Self::slot_off(r), enums, exit);
                 }
                 let fi = usize::from(field);
                 let a = self
@@ -3944,7 +4578,11 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                     self.force_deopt(pc);
                     return;
                 };
-                let a = self.elem_addr(data, len, iv, raw_size(k), exit);
+                let a = if self.in_range(src, idx) {
+                    self.elem_addr_proven(data, iv, raw_size(k))
+                } else {
+                    self.elem_addr(data, len, iv, raw_size(k), exit)
+                };
                 self.load_raw(a, k)
             }
             Some(fi) => {
@@ -3955,8 +4593,13 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                         self.force_deopt(pc);
                         return;
                     };
-                    let slot = self.elem_addr(data, len, iv, i64::from(SLOT), exit);
-                    self.struct_fact(l, key, slot, 0, true, exit);
+                    let slot = if self.in_range(src, idx) {
+                        self.elem_addr_proven(data, iv, i64::from(SLOT))
+                    } else {
+                        self.elem_addr(data, len, iv, i64::from(SLOT), exit)
+                    };
+                    let enums = self.struct_hint() == 0;
+                    self.struct_fact(l, key, slot, 0, enums, exit);
                 }
                 let Some(a) = self.fact_field_addr(key, fi, false, exit) else {
                     self.force_deopt(pc);
@@ -3994,6 +4637,26 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             self.force_deopt(pc);
             return Ok(());
         }
+        if field.is_none() && self.in_range(asrc, idx) {
+            // Every guard of this store is proven by loop facts (the
+            // array's kind and borrow state, the index): no slow path.
+            let key = self.arr_key(asrc);
+            let kind = raw_kind(k);
+            if let Some(f) = self
+                .facts
+                .arrs
+                .iter()
+                .find(|f| f.key == key && f.kind == kind && f.write)
+                .copied()
+            {
+                self.fact_hits += 1;
+                let a = self.elem_addr_proven(f.data, iv, raw_size(k));
+                self.store_raw(a, k, &vals);
+                self.covered_store = true;
+                self.end_critical_check(pc);
+                return Ok(());
+            }
+        }
         let before = self.facts.clone();
         let slow = self.slow_block(pc, e);
         let join = self.b.create_block();
@@ -4012,7 +4675,11 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                     .fact_array(l, asrc, KIND_VALUES, true, on)
                     .ok_or("array slot")?;
                 if !self.have_elem(key) {
-                    let slot = self.elem_addr(data, len, iv, i64::from(SLOT), on);
+                    let slot = if self.in_range(asrc, idx) {
+                        self.elem_addr_proven(data, iv, i64::from(SLOT))
+                    } else {
+                        self.elem_addr(data, len, iv, i64::from(SLOT), on)
+                    };
                     self.struct_fact(l, key, slot, 0, false, on);
                 }
                 let a = self
@@ -4023,12 +4690,21 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         }
         // A field store keeps its struct's and array's facts across the
         // slow path (`reprove_store`); the join receives their values.
+        // An array fact from before the store holds after the helper too
+        // (it does not change arrays): then the join needs no new one.
+        let arr_before = {
+            let a = self.arr_key(asrc);
+            before
+                .arrs
+                .iter()
+                .any(|f| f.key == a && f.kind == KIND_VALUES && f.write)
+        };
         let keep = field.and_then(|_| {
             let key = self.elem_key(asrc, idx);
-            let arr = self.arr_key(asrc);
+            let arr = (!arr_before).then(|| self.arr_key(asrc));
             let fast = self.facts.clone();
             let proven = self.elem_fact(key)?.proven;
-            let vals = self.store_fact_vals(key, Some(arr))?;
+            let vals = self.store_fact_vals(key, arr)?;
             Some((key, arr, fast, proven, vals))
         });
         let fast_args: Vec<BlockArg> = keep
@@ -4046,10 +4722,13 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         if !self.lean(pc, e)? {
             return Err("no helper for an inline store".to_string());
         }
-        if let Some((_, _, _, proven, _)) = &keep {
-            let vals = self
+        if let Some((_, arr, _, proven, fast_vals)) = &keep {
+            let mut vals = self
                 .reprove_store(l, pc, Some(asrc), Some(iv), 0, *proven)
                 .ok_or("array slot")?;
+            if arr.is_none() {
+                vals.truncate(fast_vals.len());
+            }
             let args: Vec<BlockArg> = vals.iter().map(|v| BlockArg::from(*v)).collect();
             self.b.ins().jump(join, &args);
         } else {
@@ -4060,7 +4739,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         match keep {
             Some((key, arr, fast, proven, _)) => {
                 let params = self.b.block_params(join).to_vec();
-                self.facts_at_store_join(before, &fast, key, Some(arr), None, &params, proven, 0);
+                self.facts_at_store_join(before, &fast, key, arr, None, &params, proven, 0);
             }
             None => {
                 self.facts = Self::facts_after_store_helper(before, field.is_some(), None);
@@ -4471,10 +5150,31 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         for &(r, _) in &e.defs {
             self.def_mem(usize::from(r));
         }
+        self.cover_after(pc);
         if let Some(target) = branch_to {
             self.branch(r, target as usize, pc + 1)?;
         }
         Ok(true)
+    }
+
+    /// After a helper at `pc` whose successor is not a fuel check point
+    /// (`Analysis::fuel_after`): leaves before `pc + 1`, with the fuel as
+    /// it is, unless it still covers every charge up to the next check
+    /// point; the helper may have spent more than its segment charged.
+    fn cover_after(&mut self, pc: usize) {
+        let need = self.an.fuel_after.get(pc).copied().unwrap_or(0);
+        if need == 0 {
+            return;
+        }
+        // `pc` ends its segment, so nothing past it is charged yet.
+        let f = self.fuel_val();
+        let short = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::SignedLessThan, f, i64::from(need));
+        let saved = self.raw_fuel.replace(f);
+        self.guard_soft(short, pc + 1, ctx::SOFT_LIMIT);
+        self.raw_fuel = saved;
     }
 
     fn jint(&mut self, a: Reg, b: Reg, target: u16, cc: IntCC) -> R<()> {
@@ -4633,7 +5333,8 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             b => {
                 let addr = super::helpers::math2(b).ok_or("builtin plan")?;
                 let sig = self.sig("math2", &[types::F64, types::F64], &[types::F64]);
-                vec![self.call_helper(sig, addr, &[x[0], y[0]])[0]]
+                // A float function of two floats: touches no memory.
+                vec![self.call_pure(sig, addr, &[x[0], y[0]])[0]]
             }
         };
         self.def(usize::from(dst), kr, &out);

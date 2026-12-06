@@ -1103,6 +1103,21 @@ pub struct JitStats {
     /// them earlier on the same path (array holder and storage kind,
     /// struct field count, uniqueness), counted at compile time.
     pub fact_hits: usize,
+    /// Loops compiled with loop-invariant guards hoisted into a
+    /// pre-header (compile time).
+    pub hoisted_loops: usize,
+    /// Loops compiled in two copies behind a pre-header, the hoisted one
+    /// and the plain one (compile time).
+    pub versioned_loops: usize,
+    /// Guard facts that entered a block from its predecessors (the forward
+    /// dataflow; compile time).
+    pub facts_carried: usize,
+    /// Loop entries that ran the hoisted (or drop-free) copy of a
+    /// versioned loop.
+    pub hoisted_entries: u64,
+    /// Loop entries whose pre-header checks failed and that ran the plain
+    /// copy.
+    pub loop_fallbacks: u64,
     /// Map instructions (`get`, `has`, `remove`, insertion, `for k, v`)
     /// compiled to calls of their lean helpers, counted at compile time.
     pub map_helpers: usize,

@@ -195,15 +195,67 @@ read the register file:
 header but written only as a plain value inside the loop enters the
 header as *plain* rather than *memory*, so the body writes it without a
 drop check. Edges into such a header (including OSR entry stubs) must
-then guarantee that the slot holds no heap value. They never drop one
-early: the interpreter drops a register's old value exactly when the
-register is overwritten, and dropping a struct reference sooner would
-spare a later copy on write, which the allocation meter counts. Instead
-the edge tests the tags of those slots (one OR of the tag bytes, heap
-tags have bit 3 set) and side-exits softly to the header if any of them
-holds a heap value; the interpreter then runs the loop. Drops in machine
-code therefore always happen at the defining instruction, as in the
-interpreter.
+then guarantee that the slot holds no heap value. One OR of the tag
+bytes of those slots tests that (heap tags have bit 3 set). If one does
+hold a heap value, the edge does one of three things, chosen at compile
+time per register:
+
+- **drops it** on the spot, when that drop cannot be told apart from
+  the interpreter's later one (see "Dropping dead values early" below);
+- **enters the plain copy** of a versioned loop, whose states are
+  computed without preferences, so the body's write drops the value at
+  the same instruction as the interpreter (see "Loop versions");
+- otherwise **side-exits softly** to the header, and the interpreter
+  runs the loop.
+
+Which registers a header prefers is decided in two steps
+(`analysis::analyze`):
+
+1. A first forward pass computes the states with no preferences at all.
+2. A second, local pass starts with every non-parameter register plain
+   and adds no entry stubs. It shows whether a register can arrive at
+   the header holding a heap value along an ordinary path from outside
+   the loop (*at risk*).
+
+A register at risk stays preferred only if it can be dropped early or
+the loop is versioned. Otherwise it enters in memory, because every
+entry would side-exit. The same preferences apply at the block where a
+`while` loop is entered from outside (its test at the bottom).
+
+#### Dropping dead values early
+
+The interpreter drops a register's old value exactly when the register
+is overwritten. Machine code may drop it sooner, on the edge into a loop
+header, if nothing in between could tell. `analysis::early_drops`
+computes this as a backward greatest fixpoint over the plain copy's
+states. A register is droppable at a block's entry if every path from
+there either:
+
+- overwrites it before any instruction that may change the heap (one
+  that `fact_kills` says kills a fact, or a register clobber); or
+- reaches a `Return` of a frame that clears its registers on return
+  (register 0 excluded when the receiver is kept).
+
+A path that faults or ends otherwise allows nothing. Along such a path
+the earlier drop is invisible:
+
+- only a copy on write reads a reference count (`Rc::strong_count` and
+  `Rc::get_mut` in `StructValue::make_mut`), and no instruction on the
+  path copies;
+- the allocation meter is cumulative and never gives bytes back, so
+  freeing sooner changes no budget decision;
+- a `Value` drop runs no user or host code (see "What the JIT relies
+  on").
+
+The drop costs one tag test on the edge. The cold side calls
+`jit_drop_slot` for each register (`Tr::drop_stale`), and the guard
+facts survive it: the values are dead, so no fact is about them, and a
+container a fact names is still held by that fact's own slot. In the
+swarm combat phase this removes about 40 000 soft exits per run. Default
+mode then runs at force mode's speed (0.21 ms per frame against 0.33
+before). The test on the edge costs loops that are entered often and
+mostly run zero or one iteration: swarm's flocking phase is about 1.5%
+slower for it (0.2345 against 0.2295 ms per frame).
 
 Flushes write only live registers. Liveness is computed per pc. A flush
 writes the payload fields and the tag separately, so a later wholesale
@@ -302,18 +354,11 @@ after `idx < n` passed, for that value of `idx`.
 
 Facts end (the *kill rules*, applied in one place each):
 
-* **every block switch** (`Tr::switch_to`) except to a guard's own
-  continuation (`Tr::continue_in`), whose only other predecessors are
-  cold blocks that leave machine code. So facts never cross a loop
-  header, a join, or the target of any branch: there is nothing to
-  intersect, a join starts empty. The exceptions are joins whose other
-  predecessor changes no container: the rejoin after an inline drop
-  check of a register being redefined (the cold path drops the old
-  value through `jit_drop_slot`; dropping a register's previous value
-  cannot reallocate, re-kind, borrow or share a container a fact names,
-  since each such container is held by its own slot), the rejoin after
-  the end of a write-back sequence, and the rejoin after an inline
-  store's slow path (below);
+* **at block boundaries**, by the forward dataflow described in "Facts
+  across blocks" below. A block starts with the meet (intersection) of
+  the facts on its incoming edges. Entry points and loop headers reached
+  by back edges start from nothing, unless they are a hoisted loop copy,
+  which starts from what its pre-header proved;
 * **every helper call** (`Tr::call_helper`: steps, lean container
   helpers, drops, `push`, `pop`, host and builtin calls, the budget
   helpers) and **every Spark call** (native or not). Only `call_pure`
@@ -324,8 +369,9 @@ Facts end (the *kill rules*, applied in one place each):
 * **a definition of a register** a fact is keyed on (the array register,
   the index register, the struct register): its generation changes, and
   facts with the old generation are dropped. A global's array facts end
-  only at calls and block switches: within machine code an array global
-  is written only by helpers;
+  only at helpers, calls, `SetGlobal`, and joins where another incoming
+  edge lacks them: within machine code an array global is written only
+  by helpers;
 * **an inline field store** to field *f* of struct *s* leaves the field
   fact (*s*, *f*, class of the stored value) and drops every other fact
   about field *f* that names a *different* class: another key may be the
@@ -363,18 +409,177 @@ because a fact proved them (array lookups and element lookups reused,
 field accesses that needed no check); the tests assert it on the shapes
 above.
 
-Why reusing a pointer is sound: every fact is keyed on a slot that holds
-a strong reference (a register or global) and is dropped when that slot
-is redefined, so the container outlives the fact; and between the guard
-and the reuse no helper, callee or host code ran (they kill all facts),
-so nothing could reallocate the data, change the length or kind, take a
-borrow, or add a reference (in machine code only helpers change
-reference counts; the joins that keep facts after a helper are the
-three above, whose helpers only drop a value, close a write-back
-sequence, or write one field, and dropping only ever lowers counts and
-releases borrows). A callee that shrinks, grows, clears,
-replaces or shares the array is therefore always seen: the access after
-the call reloads and re-checks everything.
+Why reusing a pointer is sound:
+
+- **The container outlives the fact.** Every fact is keyed on a slot
+  that holds a strong reference (a register or global), and the fact is
+  dropped when that slot is redefined.
+- **Nothing ran in between that could change it.** On every path from
+  the guard to the reuse, no callee or host code ran, and no helper ran
+  except at the joins named above. In machine code only helpers change
+  reference counts or borrow flags. The joins that keep facts after a
+  helper are of three kinds:
+  - **Dropping a value** (a register's previous value, or a dead
+    register on a loop edge). A drop lowers counts and releases
+    borrows. It cannot free a container a fact names, because that
+    fact's own slot still holds the container. Dropping runs no code
+    that could reach one (invariant 13).
+  - **Closing a write-back sequence.** This touches no container.
+  - **A field store's helper.** It writes one field of one struct, and
+    when the struct is shared it first copies it. A copy *raises* the
+    reference counts of the copied struct's heap fields, so "helpers
+    only lower counts" is not the argument. What matters is which facts
+    survive. Element facts end, except for the stored-to element, which
+    is proved again. Array facts stay: no array is reallocated,
+    re-kinded or borrowed beyond the call, and an array whose count
+    rises is a reference type, so sharing it changes nothing. The
+    stored-to struct's uniqueness fact is proved again after the helper.
+    The facts that could be affected are the uniqueness facts of other
+    structs. A struct with a uniqueness fact has a strong count of 1, so
+    the only reference to it is the slot or element the fact is keyed
+    on. It therefore cannot also be a field of the struct being copied:
+    that would be a second reference. So the copy raises no count that a
+    surviving fact relies on. Structs are copied by value elsewhere, so
+    a struct nested in a field is itself shared or copied, never aliased
+    by a uniqueness fact.
+- A callee that shrinks, grows, clears, replaces or shares the array is
+  always seen: a call kills every fact, and the access after the call
+  reloads and re-checks everything.
+
+#### Facts across blocks
+
+Guard facts are a forward dataflow problem over the function's blocks,
+solved in a single pass (`Tr::entry_facts`, `Facts::meet`).
+
+- **Order.** Blocks are translated in bytecode order. Every edge into a
+  block is then either a forward edge from a block already translated,
+  or a back edge.
+- **Forward edges.** Each forward edge records the facts at the jump.
+  The target starts with their meet: the facts present on every edge,
+  with identical keys, generations and values. A fact's values (data
+  pointer, length, struct address) are SSA values. An identical value
+  on every incoming edge was defined in a block that dominates them all,
+  so it is still available at the target.
+- **Entry points and loop headers.** An entry point (reached by entry
+  stubs, which prove nothing) and a loop header reached by a back edge
+  start with no facts. The hoisted copy of a versioned loop is the
+  exception: it starts with what its pre-header proved (below).
+- **No fixpoint is needed.** Facts never flow around a back edge into a
+  plain header. In a hoisted copy, the pre-header facts reach the header
+  from the back edge only if the body never kills them. The planner
+  establishes this beforehand from `fact_kills`, which is the per-loop
+  kill summary, and the translator checks it as it goes.
+
+`JitStats::facts_carried` counts the facts that entered blocks this way.
+
+**What kills what** (`analysis::fact_kills`). This is the one place that
+says which facts an instruction may invalidate under its plan. The
+translator applies it after every instruction, and the loop planner uses
+it to decide which facts a loop keeps:
+
+| Plan | Instruction | Kills |
+|------|-------------|-------|
+| Native | `SetGlobal` (may drop what the global held) | everything |
+| Native | anything else (plain arithmetic, branches, `call_pure`) | nothing |
+| Inline | reads, `len()`, enum tags (a failed guard leaves machine code) | nothing |
+| Inline | field stores (`SetIndexField`, `SetGlobalIndexField`, `SetField`): the slow path writes one field, possibly copying the struct | element facts; array facts stay |
+| Inline | whole-element store `SetIndex` whose guards are all proven by a hoisted range fact (no slow path) | nothing |
+| Inline | any other `SetIndex` (the helper may re-kind the array) | everything |
+| Inline | `ForEach` (drops the loop variable through a helper) | everything |
+| Copy, Step, Call | everything else, including lean helpers for maps, allocation, `push`/`pop` and moves, and every Spark call | everything |
+
+On top of the table, every helper call kills structurally
+(`Tr::call_helper`), and a definition of a register a fact is keyed on
+bumps the register's generation. The table is an over-approximation of
+what the translator kills: a block can only lose facts the planner did
+not count on. If a hoisted copy ever lost a pre-header fact, the
+translator would refuse the function (`base_lost`, a translation
+failure that the tests assert never happens), rather than use a stale
+pointer.
+
+#### Loop versions
+
+An innermost loop can be compiled twice behind a *pre-header*
+(`analysis::plan_loops`, `Tr::preheader`). It qualifies when:
+
+- its body is at most 400 bytecode instructions;
+- it contains no other loop header;
+- it is entered from outside at exactly one block;
+- its body keeps something worth hoisting.
+
+The pre-header checks, once per entry:
+
+- **every array the loop's inline accesses use**, held in a register the
+  loop never defines or in a global: tag, storage kind, and borrow state
+  (not borrowed at all if the loop writes the array);
+- **for a counted loop** (`ForPrep`…`ForLoop`, with or without a step,
+  counter registers not defined in the body) whose counter indexes such
+  an array: `x <u len && end <= len`, plus `step > 0` for a stepped
+  loop. Every value the counter takes at the header then lies in
+  `[x, end)`, so one range check replaces the per-iteration bounds
+  checks (a *range fact*). `<u` is an unsigned comparison, so a negative
+  `x` fails it;
+- **for a loop with inline stores** and nothing that could open a
+  write-back sequence: that none is open (`no_critical`), so the stores
+  skip that check.
+
+If every check passes, the pre-header enters **copy A**, which starts
+with those facts and leaves out the guards they cover. If any check
+fails, it enters **copy B** through `to_b`. Copy B is translated with no
+loop facts and in the states computed without loop-header preferences,
+so it checks everything as usual.
+
+The pre-header has no effect the interpreter could see:
+
+- it writes nothing to the register file;
+- it charges no fuel (the header's segment is charged in either copy);
+- it never leaves machine code;
+- a failed check only selects the slower copy;
+- faults, error messages, instruction counts and budgets are
+  identical, because both copies run the same instructions with the
+  same exits.
+
+`JitStats::hoisted_entries` and `loop_fallbacks` count the entries into
+each copy at run time, and `hoisted_loops` / `versioned_loops` count the
+loops at compile time.
+
+Further rules:
+
+- **Copy A never loses a pre-header fact.** The planner drops every
+  array fact if anything in the body kills everything, and the
+  translator refuses the function if a pre-header fact is lost in
+  copy A (see above).
+- **Edges leaving the loop.** These come from either copy. A block after
+  the loop therefore joins the plain copy's states too (`alt` in
+  `analysis::forward`), and a register that copy B leaves in memory is in
+  memory after the loop.
+- **Loops entered at the bottom.** A `while` loop whose test is at the
+  bottom is entered at its test block. It is inverted: edges from
+  outside enter an extra copy of the test block, whose edge into the
+  body goes through the pre-header. A loop that runs no iteration pays
+  for the test only, not for the pre-header checks. An entry stub at
+  the header of such a loop enters copy B.
+- **OSR.** Entry stubs at the header of a versioned loop enter the
+  pre-header like any edge from outside, so a loop entered by on-stack
+  replacement runs hoisted too.
+- **Stale heap values.** On an edge into the loop, a stale heap value in
+  a register that copy A expects plain selects copy B (see "Loop
+  headers prefer plain state"). Copy B's writes drop it at the same
+  instruction as the interpreter.
+- **Hoisted values in registers.** The hoisted data pointer and length
+  stay SSA values defined in the pre-header. Cranelift's register
+  allocator keeps them in registers across the body, or spills them
+  when registers run out.
+
+Budgets (see "Compile budgets"):
+
+- versioning doubles a loop's code, so at most 1 200 bytecode
+  instructions per function are versioned;
+- a versioned translation that exceeds the IR budget is retried once
+  without versioning, and both attempts count against the module's
+  budgets;
+- code size stays linear in the number of loops (`tests/jit.rs`:
+  `versioned_loops_cost_linear_code`).
 
 `tests/jit.rs` tries to break these rules with differential tests
 against the interpreter (two registers or a global and a register naming
@@ -383,6 +588,32 @@ different classes through aliases, a callee or host function changing
 the container between two accesses, shared structs copied mid-loop,
 store slow paths followed by reads) and with the random program
 generators, which mix those shapes into loops.
+
+**Struct shapes (not implemented).** We considered checking a
+struct's type once, with one compare of its `Rc<StructType>` pointer
+against the type the code was compiled for, in place of the field count
+and the per-field tag checks. It was not done, for two reasons:
+
+- **The field count is already almost free.** It is checked once per
+  struct fact, for every field the static type has (`Tr::struct_hint`),
+  not once per field. A pointer compare would cost the same load and
+  compare.
+- **A type does not prove field tags.** A field declared `float` holds
+  `Unit` between a `ClearField` and the store that follows it (an
+  in-place update of a heap field), and the tag of each field is only
+  kept right by the type checker and by every helper that writes fields.
+  Invariant 2 forbids trusting the type checker for memory safety, so
+  machine code would still need a tag check before using a payload.
+
+Making shapes sound would require a VM invariant enforced at run time:
+every field store, inside and outside the JIT, keeps a field's tag
+equal to its declared class whenever machine code can observe it. On
+top of that, a field could never be cleared in place. Every `ClearField`
+and `Take` path in `vm/` would need checking for this, and types that
+are equal by fingerprint but distinct `Rc`s (one per module, so hot
+reload and imports) would always fail the pointer compare. The tag
+checks that remain cost one byte load, one compare and one never-taken
+branch per field read, and a field fact skips the check while it holds.
 
 **Layouts.** `Value` (`repr(C, u8)` with the JIT), `Array` (`repr(C,
 u8)`), and the single-allocation `StructValue`/`EnumValue` have defined
@@ -657,6 +888,9 @@ compiler spend are bounded:
 | SSA values | 48 000 per function | translation stops at once; not compiled |
 | Variables × blocks | 4 M per function (Cranelift's SSA maps, 16 MiB) | translation stops at once; not compiled |
 | Native frame | 64 KiB | not compiled |
+| Bytecode of one versioned loop | 400 instructions | the loop is compiled once, with every guard |
+| Versioned bytecode per function | 1 200 instructions (each versioned loop is translated twice) | further loops are compiled once |
+| Cranelift IR of a versioned translation | 8 000 instructions | translated again without versioning (both attempts count against the module) |
 | Machine code per function | 40 bytes per IR instruction + 16 KiB | compiled again without optimizations; not compiled if still over |
 | Code generation time of one function | 50 ms | this and every later function of the module are generated without optimizations |
 | Analysis work per module | 50 M units | nothing more is compiled for the module |
@@ -971,9 +1205,21 @@ At the outermost native frame, the host wrapper stores a plain result in
    container's data pointer only after checking its borrow flag and
    storage kind; it reads an element only below the length loaded in the
    same line; it uses a `Value` payload only after checking its tag.
-10. No pointer into a container outlives the instruction that loaded it.
-    Between the guards and the access no helper or call runs; slow paths
-    branch away and never return to use those pointers.
+10. A pointer into a container is used only where the guards that
+    produced it still hold. That is either in the instruction that
+    loaded it, or through a guard fact at a later point. Every path to
+    that point passes the guards, and on every such path nothing could
+    reallocate, free, re-kind, borrow or share the container:
+    - no callee or host code runs;
+    - no helper runs, except the ones whose joins keep facts ("Guard
+      facts": drops, closing a write-back sequence, field-store helpers
+      followed by a re-proof);
+    - no slot the fact is keyed on is redefined.
+
+    A slow path that does more than those helpers ends the facts before
+    it rejoins. Copy A of a versioned loop holds its pre-header's facts
+    only because nothing in the loop kills them (`fact_kills`, checked
+    again by the translator).
 11. Inline writes store plain data only: an element of a plain-kind
     array, or a struct field that holds plain data, in a struct nobody
     else references (strong count 1, no weak references). A write that
@@ -982,6 +1228,39 @@ At the outermost native frame, the host wrapper stores a plain result in
 12. The offsets used for 9–11 come from the layout probe, which uses
     only documented APIs to build its objects; any doubt disables inline
     container access for the process.
+
+13. **What the JIT relies on outside `src/jit/`.** Facts, early drops
+    and hoisting depend on these properties of the rest of the crate.
+    Each is written here with where it is enforced and what would fail
+    if it stopped being true:
+    - **No weak references.** The only `Rc::downgrade` is in the layout
+      probe. So a strong count of 1 means unique, and dropping a value
+      cannot run a destructor that resurrects or observes one. Tripwire:
+      `the_sources_keep_what_the_jit_relies_on` in `tests/jit.rs` scans
+      the crate's sources for `downgrade`/`Weak` outside an allowlist.
+    - **A `Value` drop runs no user or host code, and cannot recurse
+      deeply.** `Value`'s variants hold only plain data, `Rc`s of the
+      crate's own containers and strings, and the host never stores an
+      object with its own `Drop` in a `Value`. Recursive types are
+      rejected by the type checker, so a drop's depth is bounded by the
+      types' nesting. Tripwire: the same test lists `Value`'s variants
+      and fails when one is added, so whoever adds one revisits this
+      list.
+    - **`StructValue::make_mut` leaves the stored-to struct unique**
+      (strong count 1). Copy on write is the only reader of reference
+      counts. `StructValue::new` and `make_mut` are `pub(crate)`, so the
+      host cannot build or share structs behind the VM's back.
+      Tripwire: the same source scan checks for `strong_count` and
+      `get_mut` outside `StructValue` and the probe.
+    - **The field-store helper never reallocates or re-kinds an array**
+      (`vm::set_index_field` only checks the borrow flag and writes one
+      slot). Tripwire: a `debug_assert!` in
+      `helpers::set_index_field_body` compares the array's length and
+      kind before and after.
+    - **The allocation meter is cumulative.** `max_allocation_bytes`
+      counts bytes allocated, never bytes freed, so an earlier drop
+      changes no budget decision. Tripwire: the allocation budget sweeps
+      of the hoisting tests (`hoisted_loops_end_budgets_the_same_way`).
 
 ## Safety argument
 
@@ -1012,7 +1291,7 @@ groups:
   of the owning state, when no activation can exist.
 
 Machine code itself is "unsafe" in the sense that Rust cannot check it.
-Invariants 1–5 and 9–12 are what make it sound. They are enforced
+Invariants 1–5 and 9–13 are what make it sound. They are enforced
 structurally: guards go through `Tr::check`; slot writes go through
 `def`/`flush`; heap overwrites are classified in the analysis; container
 accesses are built from `load_array`, `elem_addr`, `field_addr` and
@@ -1125,6 +1404,30 @@ side effects and printed output. It covers:
   equal, struct copies taken between writes), each also under
   instruction and allocation budgets. `SPARK_JIT_FUZZ_SEEDS=N` raises the
   default of 150 and 120 seeds;
+- hoisted loops (`HOIST` in `tests/jit.rs`): each shape asserts that
+  the function compiled, that the loop was versioned and its hoisted
+  copy ran (`JitStats::hoisted_loops`, `hoisted_entries`), how often it
+  fell back (`loop_fallbacks`), and that no side exit was taken. The
+  shapes are:
+  - two names for one array;
+  - the array grown, shrunk, re-kinded, replaced or borrowed by the host
+    between entries or inside the loop;
+  - counters out of range at either end, negative, and with steps;
+  - nested loops;
+  - `while` loops with the test at the bottom, `break`/`continue`;
+  - float and struct-field bodies;
+  - globals;
+  - stale heap values on the loop edge;
+  - OSR into the loop;
+  - every instruction and allocation budget.
+
+  Further loop-versioning tests:
+  - code size linear in the number of versioned loops, and the retry
+    without versioning when the IR budget is exceeded;
+  - the source scan of invariant 13.
+
+  The random container generator emits counted, stepped, nested,
+  `while`, aliased and break/continue loops over arrays of every kind;
 - the whole suite again with `SPARK_JIT_INLINE=0`, in a child process.
 
 The whole crate's test suite also passes with `SPARK_JIT=0`,

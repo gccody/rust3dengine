@@ -82,13 +82,17 @@ fn main() -> ExitCode {
     #[allow(clippy::cast_precision_loss)]
     let per = run_time.as_secs_f64() * 1e9 / instructions.max(1) as f64;
     let (code_bytes, ir) = module.jit_code_size();
+    let js = module.jit_stats();
     eprintln!(
-        "compile_ms={:.3} run_ms={:.3} instructions={instructions} ns_per_instruction={per:.2} jit_functions={} jit_code_bytes={code_bytes} jit_ir={ir} jit_code_memory={} jit_fact_hits={}",
+        "compile_ms={:.3} run_ms={:.3} instructions={instructions} ns_per_instruction={per:.2} jit_functions={} jit_code_bytes={code_bytes} jit_ir={ir} jit_code_memory={} jit_fact_hits={} jit_hoisted_loops={} jit_hoisted_entries={} jit_loop_fallbacks={}",
         compile_time.as_secs_f64() * 1e3,
         run_time.as_secs_f64() * 1e3,
         module.jit_compiled_functions(),
-        module.jit_stats().code_memory,
-        module.jit_stats().fact_hits,
+        js.code_memory,
+        js.fact_hits,
+        js.hoisted_loops,
+        js.hoisted_entries,
+        js.loop_fallbacks,
     );
     // `SPARK_RSS=1`: where the resident memory is (Linux), for the JIT's
     // memory measurements.
