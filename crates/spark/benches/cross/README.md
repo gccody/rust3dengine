@@ -80,25 +80,51 @@ Spark before and after the interpreter work, from commit `7c70b69` to
 
 ### With the JIT
 
-Spark on 2026-12-06, same machine, after the container-access work (`docs/spark/jit.md`). The three columns are the default (`Auto`:
-only functions the cost model expects to win are compiled), the
+Spark on 2026-12-06, same machine, after the guard-fact work
+(`docs/spark/jit.md`, "Guard facts"). The three columns are the default
+(`Auto`: only functions the cost model expects to win are compiled), the
 interpreter alone (`SPARK_JIT=0`) and every function compiled at its first
-call (`SPARK_JIT=force`). CPU seconds; LuaJIT with its JIT on for
-comparison.
+call (`SPARK_JIT=force`). CPU seconds and peak RSS; LuaJIT with its JIT on
+for comparison.
 
 | Program | Default | `SPARK_JIT=0` | `SPARK_JIT=force` | LuaJIT |
 |---|---|---|---|---|
-| fib | 0.028 s | 0.134 s | 0.027 s | 0.014 s |
-| mandel | 0.104 s | 0.460 s | 0.104 s | 0.063 s |
-| nbody | 0.335 s | 0.901 s | 0.341 s | 0.075 s |
-| sieve | 0.133 s / 15 MB | 0.192 s / 11 MB | 0.135 s / 15 MB | 0.067 s / 67 MB |
-| particles | 0.102 s | 0.226 s | 0.101 s | 0.033 s |
-| alloc | 0.478 s | 0.507 s | 0.530 s | 0.409 s |
-| map | 0.102 s | 0.109 s | 0.135 s | 0.056 s |
-| strings | 0.071 s | 0.070 s | 0.102 s | 0.102 s |
-| hostcall | 0.134 s | 0.142 s | 0.135 s | 0.123 s |
+| fib | 0.027 s / 10.0 MB | 0.136 s / 6.1 MB | 0.027 s / 10.1 MB | 0.015 s / 2.9 MB |
+| mandel | 0.062 s / 10.4 MB | 0.464 s / 6.2 MB | 0.062 s / 10.4 MB | 0.063 s / 2.8 MB |
+| nbody | 0.195 s / 12.0 MB | 0.903 s / 6.4 MB | 0.198 s / 12.2 MB | 0.076 s / 2.9 MB |
+| sieve | 0.130 s / 15.5 MB | 0.191 s / 11.0 MB | 0.131 s / 15.7 MB | 0.066 s / 66.8 MB |
+| particles | 0.066 s / 11.8 MB | 0.224 s / 7.2 MB | 0.065 s / 12.2 MB | 0.033 s / 5.4 MB |
+| alloc | 0.480 s / 32.2 MB | 0.472 s / 32.4 MB | 0.482 s / 36.3 MB | 0.411 s / 118.8 MB |
+| map | 0.101 s / 28.6 MB | 0.100 s / 28.5 MB | 0.123 s / 32.7 MB | 0.056 s / 23.8 MB |
+| strings | 0.070 s / 39.1 MB | 0.071 s / 38.8 MB | 0.103 s / 43.1 MB | 0.102 s / 38.2 MB |
+| hostcall | 0.131 s / 10.0 MB | 0.143 s / 6.3 MB | 0.132 s / 10.0 MB | 0.123 s / 2.9 MB |
 
-The interpreter changes that came after the table above were small:
+Since the previous table, three changes took `nbody` from 0.335 s to
+0.195 s and `particles` from 0.102 s to 0.066 s: one fuel check per loop
+iteration with loop headers that keep their plain state (`nbody` 0.34 →
+0.27 s in isolation, `mandel` 0.104 → 0.062 s, level with LuaJIT), guard
+facts (a guard that passed is not checked again along a straight line of
+code; `nbody` 0.27 → 0.21 s) and side-exit arguments built off the hot
+path (0.21 → 0.19 s). `alloc`, `map` and `strings` stay
+interpreted by default; their loops no longer poll the JIT once it has
+refused them. In 21 alternating runs `alloc` is level with
+`SPARK_JIT=0` (median 475.4 ms vs 474.9 ms); `map` is about 1% slower
+(99.6 ms vs 98.3 ms). That is the heap layout the one-time analysis
+(about 80 µs) leaves behind, not ongoing work: skipping the analysis
+removes it, and with `MALLOC_TOP_PAD_` set the default mode is 2 ms
+faster on `map` instead.
+
+What is left against LuaJIT: `nbody` re-checks the element after every
+field store (the store's slow path may copy the struct, and facts do not
+survive the join), and nothing is hoisted out of loops; `fib` pays a
+fixed cost per native call (frame setup, depth, register-limit and stack
+checks, a fuel check after each call); `sieve` and `particles` check the
+array guards on every iteration; `hostcall` is about 1 ns per call above
+LuaJIT, all of it in the Rust host-function call itself (the boxed
+closure, its `Result<Value, String>` return and the result type check;
+the machine code around the call is about 30 instructions).
+
+The interpreter changes merged just before this table were small:
 map lookups, `has` and `remove` store their result typed and in place
 (`map_get_into` and friends in `vm/fast.rs`), and a host call's result goes
 straight from the return slot into its register (`call_host_into`), which
@@ -113,8 +139,11 @@ it to about 0.36 s.
 `alloc`, `map` and `strings` stay interpreted in the default mode: their
 loops are dominated by allocation, map access and string building, which
 machine code can only hand to helpers, and forcing them through the JIT
-is slower. The JIT adds about 3.5 MB of resident memory (Cranelift and
-code memory) once anything is compiled.
+is slower. The JIT adds 4–6 MB of peak resident memory once anything is
+compiled: about 3.5 MB of Cranelift's own machine code paged in from the
+binary, and up to about 2 MB of compiler heap while the largest function
+compiles (`nbody`'s `advance`). Both are peaks; releasing compiler state
+afterwards cannot lower them.
 
 ## How to read the results
 
