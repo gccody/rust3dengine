@@ -1218,13 +1218,6 @@ impl Vm {
                 jit_poll = false;
                 #[cfg(spark_jit)]
                 {
-                    // Machine code calls native callees in this register
-                    // file without growing it (it side-exits instead), so
-                    // it gets the room of the full window whatever window
-                    // the interpreter runs in.
-                    if W < WINDOW && regs_vec.len().saturating_sub(base) < WINDOW {
-                        let _ = grow_window(regs_vec, base, WINDOW);
-                    }
                     let outcome = crate::jit::enter(
                         crate::jit::Entry {
                             module,
@@ -1250,6 +1243,15 @@ impl Vm {
                         budget,
                         pc != 0,
                     );
+                    let entered = !matches!(outcome, crate::jit::Outcome::NotEntered);
+                    // Machine code calls native callees in the register stack
+                    // without growing it (it side-exits instead), so once it
+                    // has run it gets the room of the full window, whatever
+                    // window the interpreter runs in. (A function that never
+                    // runs natively leaves the stack small.)
+                    if entered && W < WINDOW && regs_vec.len().saturating_sub(base) < WINDOW {
+                        let _ = grow_window(regs_vec, base, WINDOW);
+                    }
                     match outcome {
                         crate::jit::Outcome::NotEntered => {}
                         crate::jit::Outcome::Returned { value, fuel } => {
