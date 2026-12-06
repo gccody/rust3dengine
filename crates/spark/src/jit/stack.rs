@@ -156,6 +156,18 @@ pub(super) fn may_compile(sp: usize, native: bool) -> bool {
     }
 }
 
+/// Whether code at stack pointer `sp` may run the interpreter nested
+/// under machine code (`helpers::jit_call_interp`), which needs `need`
+/// bytes itself on top of what entering machine code again needs. Never
+/// where the bounds are unknown: each nested run may enter machine code
+/// with a fresh allowance, so only known bounds keep the nesting finite.
+pub(super) fn may_nest(sp: usize, need: usize) -> bool {
+    match room(sp) {
+        Room::Left { left, .. } => left >= RESERVE + MIN_NATIVE + need,
+        Room::Foreign | Room::Unknown => false,
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn query() -> Option<(usize, usize)> {
     let mut attr = std::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();

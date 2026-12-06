@@ -1084,6 +1084,12 @@ pub struct JitStats {
     pub native_runs: u64,
     /// Native runs that ended in a side exit.
     pub side_exits: u64,
+    /// Calls from machine code to functions without machine code, run by
+    /// the interpreter without leaving machine code.
+    pub interpreted_calls: u64,
+    /// Side exits at a call because the callee had no machine code and
+    /// could not be run from machine code (see `docs/spark/jit.md`).
+    pub call_exits: u64,
 }
 
 impl<C> Module<C> {

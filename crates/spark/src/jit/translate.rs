@@ -695,6 +695,9 @@ struct Tr<'a, 'b, 'c, C> {
     gens: Vec<u32>,
     /// SSA variables declared so far (see [`MAX_VAR_BLOCKS`]).
     nvars: usize,
+    /// Register states at the end of the nested-interpreter path of the
+    /// call being translated (see `Tr::call`).
+    after_interp: Option<RegStates>,
     /// The function went over a size limit of one compile
     /// ([`Self::over_limit`]): the translation stops at the next check.
     over: bool,
@@ -844,6 +847,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             facts: Facts::default(),
             gens: vec![0; an.nregs],
             nvars: 1,
+            after_interp: None,
             over: false,
         }
     }
@@ -3720,8 +3724,17 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         let mut cargs = vec![self.ctxv, cbase, fuel, depth, zero, retp];
         cargs.extend(argv);
         // The callee may change anything: no guard fact survives the call
-        // (on either path below).
+        // (on any path below).
         let kill_at_call = |t: &mut Self| t.facts = Facts::default();
+        // A callee that left machine code (or a nested run that faulted):
+        // become an interpreter frame that resumes after the call. Built
+        // from the state before the call (the paths below only change
+        // registers from `args` on, which are dead after it).
+        let unwind = self.b.create_block();
+        self.b.set_cold_block(unwind);
+        let after = self.b.create_block();
+        let ret_k = Class::of(&callee.ret);
+        let before = self.st.clone();
         let res: Vec<ir::Value> = if usize::from(func) == self.fidx {
             kill_at_call(self);
             let inst = self.b.ins().call(self.self_ref, &cargs);
@@ -3734,44 +3747,100 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 .b
                 .ins()
                 .load(types::I64, flags(), table, i32::from(func) * 8);
-            let missing = self.b.ins().icmp_imm_s(IntCC::Equal, addr, 0);
-            let resolve = self.b.create_block();
-            self.b.set_cold_block(resolve);
+            // No machine code (yet): the nested path below. A cold callee
+            // is compiled there once it is hot (the nested interpreter
+            // polls the JIT at its first instruction, like any call).
+            let interp = self.b.create_block();
             let docall = self.b.create_block();
             let ap = self.b.append_block_param(docall, types::I64);
             self.b
                 .ins()
-                .brif(missing, resolve, NOARGS, docall, &[BlockArg::from(addr)]);
-            self.switch_to(resolve);
+                .brif(addr, docall, &[BlockArg::from(addr)], interp, NOARGS);
+
+            // A callee without machine code (cold, refused or abandoned):
+            // the interpreter runs it nested, on the same register stack,
+            // and machine code continues after the call.
+            self.switch_to(interp);
+            for (i, ty) in callee.params.iter().enumerate() {
+                if Class::of(ty).is_some() {
+                    self.flush(usize::from(args) + i);
+                }
+            }
+            let fuel = self.b.use_var(self.fuel);
+            let (ctxv, base) = (self.ctxv, self.basev);
             let fi = self.i64c(i64::from(func));
-            let ctxv = self.ctxv;
-            let sig = self.sig("resolve", &[types::I64, types::I64], &[types::I64]);
-            let a2 = self.call_helper(sig, self.h.resolve, &[ctxv, fi])[0];
-            let none = self.b.ins().icmp_imm_s(IntCC::Equal, a2, 0);
-            let have = self.b.create_block();
-            self.b
-                .ins()
-                .brif(none, docall, &[BlockArg::from(zero)], have, NOARGS);
-            // (`docall` with address 0 is never taken: see below.)
-            self.switch_to(have);
-            self.b.ins().jump(docall, &[BlockArg::from(a2)]);
+            let av = self.i64c(i64::from(args));
+            let dv = self.i64c(i64::from(dst));
+            let depthv = self.depthv;
+            let sig = self.sig("call_interp", &[types::I64; 7], &[types::I64]);
+            let r = self.call_helper(
+                sig,
+                self.h.call_interp,
+                &[ctxv, base, fi, av, dv, fuel, depthv],
+            )[0];
+            // -2: not possible here, nothing happened: the interpreter
+            // makes the call (a soft exit before it).
+            let cannot = self.b.ins().icmp_imm_s(IntCC::Equal, r, -2);
+            self.guard_soft(cannot, pc, ctx::SOFT_NO_CODE);
+            let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r, 0);
+            let ok = self.b.create_block();
+            self.b.ins().brif(neg, unwind, NOARGS, ok, NOARGS);
+            self.switch_to(ok);
+            self.b.def_var(self.fuel, r);
+            for x in usize::from(args)..self.an.nregs {
+                self.def_mem(x);
+            }
+            self.def_mem(usize::from(dst));
+            if let Some(k) = ret_k {
+                // The result is in the register file: load it (a tag
+                // mismatch leaves after the call, its segment not charged).
+                self.raw_fuel = Some(r);
+                self.pc = pc + 1;
+                let got = self.get(usize::from(dst), k);
+                self.pc = pc;
+                self.raw_fuel = None;
+                got.ok_or("call result class")?;
+            }
+            self.b.ins().jump(after, NOARGS);
+            let interp_st = self.st.clone();
+            self.st = before.clone();
+
             self.switch_to(docall);
-            // A callee without machine code: leave before the call.
-            let nocode = self.b.ins().icmp_imm_s(IntCC::Equal, ap, 0);
-            self.guard_soft(nocode, pc, ctx::SOFT_NO_CODE);
             kill_at_call(self);
             let inst = self.b.ins().call_indirect(sref, ap, &cargs);
-            self.b.inst_results(inst).to_vec()
+            let res = self.b.inst_results(inst).to_vec();
+            // Checked below: both paths end in the same register states.
+            self.after_interp = Some(interp_st);
+            res
         };
         let r0 = res[0];
         let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r0, 0);
-        let unwind = self.b.create_block();
-        self.b.set_cold_block(unwind);
         let cont = self.b.create_block();
         self.b.ins().brif(neg, unwind, NOARGS, cont, NOARGS);
 
-        // The callee left machine code: become an interpreter frame that
-        // resumes after the call.
+        self.switch_to(cont);
+        self.b.def_var(self.fuel, r0);
+        for r in usize::from(args)..self.an.nregs {
+            self.def_mem(r);
+        }
+        match ret_k {
+            Some(k) => self.def(usize::from(dst), k, &res[1..]),
+            None => self.def_mem(usize::from(dst)),
+        }
+        self.b.ins().jump(after, NOARGS);
+        if let Some(other) = self.after_interp.take() {
+            // The nested path's result is clean in memory where the native
+            // path's is dirty: dirty covers both.
+            for r in 0..self.an.nregs {
+                let (a, b) = (other[r], self.st[r]);
+                if a.k != b.k || (a.heap && !b.heap) || (a.dirty && !b.dirty) {
+                    return Err(format!("call paths disagree on register {r}"));
+                }
+            }
+        }
+
+        let after_st = self.st.clone();
+        self.st = before;
         self.switch_to(unwind);
         for r in 0..self.an.nregs {
             if r != usize::from(dst)
@@ -3791,15 +3860,8 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         let fl = self.fail_blk;
         self.b.ins().jump(fl, NOARGS);
 
-        self.switch_to(cont);
-        self.b.def_var(self.fuel, r0);
-        for r in usize::from(args)..self.an.nregs {
-            self.def_mem(r);
-        }
-        match Class::of(&callee.ret) {
-            Some(k) => self.def(usize::from(dst), k, &res[1..]),
-            None => self.def_mem(usize::from(dst)),
-        }
+        self.st = after_st;
+        self.switch_to(after);
         Ok(())
     }
 

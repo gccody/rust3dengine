@@ -72,6 +72,19 @@ pub(crate) struct JitCtx {
     // ---- Rust side only ----
     pub(super) regs_ptr: *mut Value,
     pub(super) regs_len: usize,
+    /// The register stack itself, for nested interpreter runs
+    /// (`helpers::jit_call_interp`). Its buffer starts at `regs_ptr`.
+    pub(super) regs_vec: *mut Vec<Value>,
+    /// The register stack's capacity covers everything a nested run can
+    /// grow it to (`max_regs + vm::WINDOW`), so a nested run never moves
+    /// it: only then may machine code call interpreted functions.
+    pub(super) nest: bool,
+    /// The VM's register limit (`max_registers`).
+    pub(super) max_regs: usize,
+    /// The VM's call depth limit (`max_call_depth`).
+    pub(super) call_depth_max: usize,
+    /// The VM's JIT mode (for nested runs).
+    pub(super) mode: crate::vm::JitMode,
     pub(super) globals_len: usize,
     /// `*const Module<C>`.
     pub(super) module: *const (),
@@ -91,6 +104,9 @@ pub(crate) struct JitCtx {
     /// Interpreter frames of native callers, pushed while unwinding
     /// (innermost first).
     pub(super) unwind: Vec<Frame>,
+    /// Interpreter frames of a nested run that faulted, outermost first:
+    /// they go above the unwound native frames.
+    pub(super) nested: Vec<Frame>,
     /// A panic caught in a helper, resumed once the interpreter's state is
     /// consistent again.
     pub(super) panic: Option<Box<dyn std::any::Any + Send>>,

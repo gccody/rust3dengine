@@ -99,6 +99,13 @@ const DEOPT_DECAY: u64 = 1 << 20;
 /// in `docs/spark/jit.md`).
 const MODULE_WORK: u64 = 50_000_000;
 
+/// Largest register limit (`VmConfig::max_registers`) for which machine
+/// code calls interpreted functions itself (nested runs, see
+/// `helpers::jit_call_interp`): their register stack is reserved up to
+/// this many slots plus one window (about 100 MB of address space, not
+/// memory). With a larger limit such calls leave machine code instead.
+const MAX_NEST_REGS: usize = 1 << 22;
+
 /// Heat units to subtract per call into `func` in `mode` (0: no counting).
 #[inline]
 #[must_use]
@@ -196,6 +203,12 @@ pub(crate) struct JitState<C> {
     failures: Cell<u32>,
     /// Functions abandoned after repeated side exits.
     abandoned: Cell<u32>,
+    /// Calls machine code made to functions without machine code through
+    /// the interpreter (`helpers::jit_call_interp`).
+    pub(super) nested_calls: Cell<u64>,
+    /// Side exits at a native call because the callee had no machine code
+    /// and could not be run nested.
+    call_exits: Cell<u64>,
     _host: PhantomData<fn(&mut C)>,
 }
 
@@ -225,6 +238,8 @@ impl<C> JitState<C> {
             refused: Cell::new(0),
             failures: Cell::new(0),
             abandoned: Cell::new(0),
+            nested_calls: Cell::new(0),
+            call_exits: Cell::new(0),
             _host: PhantomData,
         }
     }
@@ -297,9 +312,12 @@ impl<C> JitState<C> {
 
     /// Whether machine code for `func` is expected to beat the interpreter:
     /// its loops are mostly inline machine code rather than helper calls
-    /// ([`analysis::Profile::favours_native`]), and every function it calls
-    /// is profitable too (otherwise its native calls would side-exit to an
-    /// interpreted callee every time). Always `true` in [`JitMode::Eager`].
+    /// ([`analysis::Profile`]), counting each call to a function that will
+    /// not be compiled itself at the cost of a nested interpreter run
+    /// (machine code calls such functions without leaving, see
+    /// `helpers::jit_call_interp`). Callees are judged the same way,
+    /// recursively (cycles, and callees deeper than [`PROFIT_DEPTH`], are
+    /// assumed to compile). Always `true` in [`JitMode::Eager`].
     fn profitable(&self, module: &Module<C>, func: usize, depth: u32) -> bool {
         if self.eager.get() {
             return true;
@@ -313,29 +331,33 @@ impl<C> JitState<C> {
             Profit::Unknown if depth > PROFIT_DEPTH => return true,
             Profit::Unknown => {}
         }
+        // A function already refused or abandoned will not be compiled.
+        if fs.status.get() == Status::Failed {
+            fs.profit.set(Profit::No);
+            return false;
+        }
         fs.profit.set(Profit::Visiting);
-        let (yes, profile) = match self.analyze(module, func) {
+        let (yes, profile, gain) = match self.analyze(module, func) {
             Ok(a) => {
                 let p = a.profile.clone();
-                let yes = p.favours_native()
-                    && p.calls
-                        .iter()
-                        .all(|&c| self.profitable(module, usize::from(c), depth + 1));
+                let gain = p.gain_with(|c| self.profitable(module, usize::from(c), depth + 1));
+                let yes = gain > 0;
                 if yes && depth == 0 {
                     *fs.analysis.borrow_mut() = Some(Box::new(a));
                 }
-                (yes, p)
+                (yes, p, gain)
             }
-            Err(_) => (false, analysis::Profile::default()),
+            Err(_) => (false, analysis::Profile::default(), 0),
         };
         if translate::dump_enabled() {
             let name = module.functions.get(func).map_or("?", |f| &*f.name);
             eprintln!(
-                "spark jit: `{name}` profitable: {yes} ({} native, {} helper instructions in loops, estimated gain {} x {})",
+                "spark jit: `{name}` profitable: {yes} ({} native, {} helper instructions in loops, estimated gain {} x {}, {} with calls to interpreted functions)",
                 profile.native,
                 profile.helper,
                 profile.gain,
-                analysis::COST_UNIT
+                analysis::COST_UNIT,
+                gain
             );
         }
         fs.profit.set(if yes { Profit::Yes } else { Profit::No });
@@ -450,30 +472,6 @@ impl<C> JitState<C> {
             }
         }
     }
-
-    /// Internal entry address of `func`, compiling it first if needed (a
-    /// native call to a function that is not compiled yet); 0 if it has
-    /// no machine code.
-    fn resolve(&self, module: &Module<C>, func: usize) -> usize {
-        // Only hot functions are compiled, as from the interpreter (or
-        // every one in `Eager` mode): a native call to a cold function
-        // leaves machine code (a soft exit) and the interpreter makes the
-        // call, counting its heat.
-        // Compiling needs stack (see `stack`).
-        let cold = self
-            .funcs
-            .get(func)
-            .is_none_or(|fs| fs.status.get() == Status::Cold);
-        let hot = self.eager.get() || self.funcs.get(func).is_some_and(|fs| fs.heat.get() <= 0);
-        if cold && !(hot && stack::may_compile(stack::here(), true)) {
-            return 0;
-        }
-        if self.ensure_compiled(module, func) {
-            self.table.get(func).map_or(0, Cell::get)
-        } else {
-            0
-        }
-    }
 }
 
 impl<C> Drop for JitState<C> {
@@ -514,7 +512,10 @@ pub(crate) struct Entry<'a, 'm, C> {
     pub output: &'a mut OutputBuffer,
     pub outbox: &'a mut Vec<Message>,
     pub self_entity: u64,
+    /// Frames the interpreter may still push on top of `frames`.
     pub max_depth: usize,
+    /// The VM's `max_call_depth` (the limit as reported).
+    pub call_depth_max: usize,
     pub max_regs: usize,
     pub mode: JitMode,
     /// Inside a write-back sequence (see `critical` in the interpreter).
@@ -607,9 +608,27 @@ pub(crate) fn enter<C>(
 
     let native_fuel = budget.min(i64::MAX as u64);
     let excess = budget - native_fuel;
-    let regs_ptr = e.regs.as_mut_ptr();
+    // Nested interpreter runs (calls from machine code to functions
+    // without machine code) must never move the register stack: reserve
+    // now, before any pointer into it exists, what the interpreter can
+    // ever grow it to. Capacity is address space; pages are touched only
+    // when the stack really grows.
+    let nest_cap = e.max_regs.checked_add(crate::vm::WINDOW);
+    let nest = match nest_cap {
+        Some(cap) if e.max_regs <= MAX_NEST_REGS => {
+            cap <= e.regs.capacity()
+                || e.regs
+                    .try_reserve_exact(cap.saturating_sub(e.regs.len()))
+                    .is_ok()
+        }
+        _ => false,
+    };
     let regs_len = e.regs.len();
     let limit = regs_len.min(e.max_regs);
+    let regs_ptr = e.regs.as_mut_ptr();
+    // (Made after `regs_ptr`: a pointer to the `Vec` itself, not to its
+    // buffer, for nested runs.)
+    let regs_vec: *mut Vec<Value> = &raw mut *e.regs;
     let depth_left = (e.max_depth as i64)
         .saturating_sub(1)
         .saturating_sub(e.frames.len() as i64);
@@ -634,6 +653,11 @@ pub(crate) fn enter<C>(
         ret: Value::Unit,
         regs_ptr,
         regs_len,
+        regs_vec,
+        nest,
+        max_regs: e.max_regs,
+        call_depth_max: e.call_depth_max,
+        mode: e.mode,
         globals_len: e.globals.len(),
         module: std::ptr::from_ref(module).cast(),
         host: std::ptr::from_mut(e.ctx).cast(),
@@ -646,6 +670,7 @@ pub(crate) fn enter<C>(
         deferred: e.deferred.take(),
         fault: None,
         unwind: Vec::new(),
+        nested: Vec::new(),
         panic: None,
     };
     // `base + num_regs <= len` was checked above.
@@ -701,6 +726,7 @@ pub(crate) fn enter<C>(
     // A side exit: rebuild the interpreter's frames for the native callers
     // (each pushed its frame while unwinding, innermost first).
     e.frames.extend(jctx.unwind.drain(..).rev());
+    e.frames.append(&mut jctx.nested);
     let fuel = u64::try_from(jctx.exit_fuel)
         .unwrap_or(0)
         .saturating_add(excess);
@@ -713,17 +739,20 @@ pub(crate) fn enter<C>(
         0 => true,
         // A native call to a function that is not compiled (yet): only
         // count it if the callee never will be.
-        ctx::SOFT_NO_CODE => module
-            .functions
-            .get(jctx.exit_func as usize)
-            .and_then(|f| f.code.get(jctx.exit_pc as usize))
-            .is_some_and(|i| match i {
-                crate::bytecode::Instr::Call { func, .. } => st
-                    .funcs
-                    .get(usize::from(*func))
-                    .is_none_or(|c| c.status.get() == Status::Failed),
-                _ => true,
-            }),
+        ctx::SOFT_NO_CODE => {
+            st.call_exits.set(st.call_exits.get() + 1);
+            module
+                .functions
+                .get(jctx.exit_func as usize)
+                .and_then(|f| f.code.get(jctx.exit_pc as usize))
+                .is_some_and(|i| match i {
+                    crate::bytecode::Instr::Call { func, .. } => st
+                        .funcs
+                        .get(usize::from(*func))
+                        .is_none_or(|c| c.status.get() == Status::Failed),
+                    _ => true,
+                })
+        }
         _ => false,
     };
     if jctx.exit_kind == ctx::EXIT_DEOPT
@@ -769,6 +798,8 @@ pub(crate) fn stats<C>(module: &Module<C>) -> crate::bytecode::JitStats {
         code_bytes,
         native_runs: st.entries.get(),
         side_exits: st.exits.get(),
+        interpreted_calls: st.nested_calls.get(),
+        call_exits: st.call_exits.get(),
     }
 }
 
