@@ -18,12 +18,15 @@ use crate::bytecode::{Function, Instr, Module, Reg};
 use crate::types::Type;
 use crate::value::Value;
 
-/// Largest function the JIT compiles (instructions).
-const MAX_CODE: usize = 20_000;
+/// Largest function the JIT analyses (instructions). Larger ones would
+/// exceed the IR budget of one compile (`translate::MAX_IR`) anyway; the
+/// bound keeps the analysis and translation work of a refused function
+/// small too.
+const MAX_CODE: usize = 4_000;
 /// Largest frame the JIT compiles (registers).
 const MAX_REGS: u32 = 4096;
 /// Bound on `code length × registers` (the per-pc liveness sets).
-const MAX_LIVE_BITS: usize = 32 << 20;
+const MAX_LIVE_BITS: usize = 4 << 20;
 
 /// The machine representation of a plain value kept in SSA variables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

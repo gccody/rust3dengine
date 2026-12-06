@@ -26,6 +26,13 @@ pub(super) const EXIT_DEOPT: u32 = 0;
 /// faulting instruction.
 pub(super) const EXIT_FAULT: u32 = 1;
 
+/// `exit_soft`: a native call hit the native stack floor, the call depth
+/// or the register limit.
+pub(super) const SOFT_LIMIT: u8 = 1;
+/// `exit_soft`: the callee of a native call has no machine code (it may
+/// simply not be hot yet).
+pub(super) const SOFT_NO_CODE: u8 = 2;
+
 /// State shared by machine code and helpers during one native run.
 #[repr(C)]
 pub(crate) struct JitCtx {
@@ -51,6 +58,10 @@ pub(crate) struct JitCtx {
     pub(super) exit_func: u32,
     /// Inside a write-back sequence (the interpreter's `critical`).
     pub(super) critical: u8,
+    /// Side exit: why, if it says nothing about the function's code
+    /// ([`SOFT_LIMIT`], [`SOFT_NO_CODE`]; 0 otherwise). Soft exits do not
+    /// count towards abandoning the function.
+    pub(super) exit_soft: u8,
     /// Native calls deoptimize when the stack pointer is below this.
     pub(super) stack_floor: usize,
     /// Small results of helpers (branch decisions).
@@ -109,6 +120,7 @@ pub(super) const OFF_EXIT_BASE: i32 = off(offset_of!(JitCtx, exit_base));
 pub(super) const OFF_EXIT_FUEL: i32 = off(offset_of!(JitCtx, exit_fuel));
 pub(super) const OFF_EXIT_FUNC: i32 = off(offset_of!(JitCtx, exit_func));
 pub(super) const OFF_CRITICAL: i32 = off(offset_of!(JitCtx, critical));
+pub(super) const OFF_EXIT_SOFT: i32 = off(offset_of!(JitCtx, exit_soft));
 pub(super) const OFF_STACK_FLOOR: i32 = off(offset_of!(JitCtx, stack_floor));
 pub(super) const OFF_SCRATCH: i32 = off(offset_of!(JitCtx, scratch));
 pub(super) const OFF_RET: i32 = off(offset_of!(JitCtx, ret));

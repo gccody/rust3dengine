@@ -30,9 +30,9 @@
 use super::analysis::{self, Ab, Analysis, Class, Locs, Plan, Use};
 use super::ctx::{
     self, OFF_CRITICAL, OFF_EXIT_BASE, OFF_EXIT_FUEL, OFF_EXIT_FUNC, OFF_EXIT_KIND, OFF_EXIT_PC,
-    OFF_GLOBALS, OFF_REGS_LIMIT, OFF_RET, OFF_SCRATCH, OFF_SELF, OFF_STACK_FLOOR, OFF_TABLE,
-    PAYLOAD, SLOT, TAG_ARRAY, TAG_BOOL, TAG_ENTITY, TAG_ENUM, TAG_FIRST_HEAP, TAG_FLOAT, TAG_INT,
-    TAG_QUAT, TAG_STRUCT, TAG_UNIT, TAG_VEC2, TAG_VEC3,
+    OFF_EXIT_SOFT, OFF_GLOBALS, OFF_REGS_LIMIT, OFF_RET, OFF_SCRATCH, OFF_SELF, OFF_STACK_FLOOR,
+    OFF_TABLE, PAYLOAD, SLOT, TAG_ARRAY, TAG_BOOL, TAG_ENTITY, TAG_ENUM, TAG_FIRST_HEAP, TAG_FLOAT,
+    TAG_INT, TAG_QUAT, TAG_STRUCT, TAG_UNIT, TAG_VEC2, TAG_VEC3,
 };
 use super::helpers::Helpers;
 use super::layout::{self, Layout};
@@ -55,6 +55,13 @@ const NOARGS: &[BlockArg] = &[];
 
 /// Most machine values a function may take as plain parameters.
 const MAX_PARAM_VALUES: usize = 48;
+
+/// Most dirty registers a side exit writes back. Every exit stores the
+/// live dirty registers, so without a bound code size would grow with
+/// (guards × live registers); past it, the translator writes registers
+/// back in the hot path instead (each definition at most once), keeping
+/// code size linear in the function's length.
+const MAX_DIRTY: usize = 16;
 
 fn flags() -> MemFlagsData {
     MemFlagsData::trusted()
@@ -81,6 +88,39 @@ pub(super) struct Backend {
     next: u64,
     /// Bytes of machine code generated so far.
     pub code_bytes: usize,
+    /// IR instructions compiled so far (see [`MODULE_IR`]).
+    pub ir_total: usize,
+    /// A compile failed midway (or panicked): the contexts may be
+    /// inconsistent, so nothing is compiled any more.
+    pub broken: bool,
+}
+
+/// Most IR instructions of one compiled function. Code generation costs
+/// about 1.5–2.5 µs per IR instruction (register allocation dominates),
+/// so this bounds one compile (analysis, translation and code generation)
+/// to under 20 ms whatever the script; larger functions stay interpreted.
+/// Real hot functions are far smaller (the n-body benchmark's `advance`:
+/// 3200).
+pub(super) const MAX_IR: usize = 8_000;
+
+/// Most IR instructions compiled per module over its lifetime (with
+/// [`MAX_IR`], bounds the total compile time a script can cause, and the
+/// code memory: roughly 10 bytes of machine code per IR instruction).
+pub(super) const MODULE_IR: usize = 400_000;
+
+/// Why [`compile`] produced no code.
+#[derive(Debug)]
+pub(super) enum Refusal {
+    /// The function cannot or should not be compiled; others still can.
+    Function(String),
+    /// The backend failed midway; it must not be used again.
+    Backend(String),
+}
+
+impl From<String> for Refusal {
+    fn from(e: String) -> Self {
+        Refusal::Function(e)
+    }
 }
 
 impl std::fmt::Debug for Backend {
@@ -142,6 +182,8 @@ impl Backend {
             host_cc,
             next: 0,
             code_bytes: 0,
+            ir_total: 0,
+            broken: false,
         })
     }
 
@@ -269,22 +311,31 @@ fn internal_sig(f: &Function) -> Signature {
     sig
 }
 
-/// Compiles function `fidx` of `module`.
+/// Compiles function `fidx` of `module` from its analysis `an` (made
+/// with `inline` = [`layout::layout`]`().is_some()`).
 pub(super) fn compile<C>(
     be: &mut Backend,
     module: &Module<C>,
     fidx: usize,
-    _table: *const usize,
+    an: &Analysis,
     h: &Helpers,
-) -> Result<Compiled, String> {
+) -> Result<Compiled, Refusal> {
+    if be.broken {
+        return Err(Refusal::Backend("backend unusable".to_string()));
+    }
     let f = module
         .functions
         .get(fidx)
         .ok_or_else(|| "no such function".to_string())?;
     let lay = layout::layout();
-    let an = analysis::analyze(module, fidx, lay.is_some())?;
+    if an.inline != lay.is_some() {
+        return Err(Refusal::Function("stale analysis".to_string()));
+    }
+    if be.ir_total >= MODULE_IR {
+        return Err(Refusal::Function("module compile budget spent".to_string()));
+    }
     if f.params.len() > an.nregs {
-        return Err("more parameters than registers".to_string());
+        return Err("more parameters than registers".to_string().into());
     }
     let plain_values: usize = f
         .params
@@ -293,14 +344,17 @@ pub(super) fn compile<C>(
         .map(Class::width)
         .sum();
     if plain_values > MAX_PARAM_VALUES {
-        return Err("too many parameters".to_string());
+        return Err("too many parameters".to_string().into());
     }
     let sig = internal_sig(f);
     let name = be.fresh_name("fn");
+    // Past this point a failure may leave the contexts or the code module
+    // half-updated: the backend is retired (`Refusal::Backend`) unless the
+    // failure is a clean refusal before code generation.
     let id = be
         .jit
         .declare_function(&name, Linkage::Local, &sig)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| Refusal::Backend(e.to_string()))?;
     be.cx.func.signature = sig.clone();
     be.cx.func.name = UserFuncName::user(0, id.as_u32());
     let host_cc = be.host_cc;
@@ -309,7 +363,7 @@ pub(super) fn compile<C>(
         let self_ref = be.jit.declare_func_in_func(id, &mut be.cx.func);
         let mut b = FunctionBuilder::new(&mut be.cx.func, &mut be.fcx);
         let r = {
-            let mut t = Tr::new(&mut b, module, f, fidx, &an, h, self_ref, host_cc, lay);
+            let mut t = Tr::new(&mut b, module, f, fidx, an, h, self_ref, host_cc, lay);
             t.build()
         };
         if r.is_ok() {
@@ -321,8 +375,16 @@ pub(super) fn compile<C>(
     if let Err(e) = built {
         be.jit.clear_context(&mut be.cx);
         be.fcx = FunctionBuilderContext::new();
-        return Err(e);
+        return Err(Refusal::Function(e));
     }
+    let ir_insts = be.cx.func.dfg.num_insts();
+    if ir_insts > MAX_IR {
+        be.jit.clear_context(&mut be.cx);
+        return Err(Refusal::Function(format!(
+            "too large ({ir_insts} IR instructions)"
+        )));
+    }
+    be.ir_total += ir_insts;
     let dump = dump_enabled();
     if dump {
         eprintln!(
@@ -332,9 +394,10 @@ pub(super) fn compile<C>(
         );
         be.cx.set_disasm(dump_asm());
     }
+    let t0 = std::time::Instant::now();
     if let Err(e) = be.jit.define_function(id, &mut be.cx) {
         be.jit.clear_context(&mut be.cx);
-        return Err(format!("code generation failed: {e:?}"));
+        return Err(Refusal::Backend(format!("code generation failed: {e:?}")));
     }
     let size = be
         .cx
@@ -342,17 +405,22 @@ pub(super) fn compile<C>(
         .map_or(0, |c| c.code_info().total_size as usize);
     be.code_bytes += size;
     if dump {
-        eprintln!("spark jit: `{}`: {size} bytes of machine code", f.name);
+        eprintln!(
+            "spark jit: `{}`: {size} bytes of machine code, {ir_insts} IR instructions, {} bytecode, codegen {:?}",
+            f.name,
+            f.code.len(),
+            t0.elapsed()
+        );
         if let Some(asm) = be.cx.compiled_code().and_then(|c| c.vcode.as_ref()) {
             eprintln!("{asm}");
         }
     }
     be.jit.clear_context(&mut be.cx);
 
-    let host_id = host_wrapper(be, f, id, &sig)?;
+    let host_id = host_wrapper(be, f, id, &sig).map_err(Refusal::Backend)?;
     be.jit
         .finalize_definitions()
-        .map_err(|e| format!("finalizing code failed: {e}"))?;
+        .map_err(|e| Refusal::Backend(format!("finalizing code failed: {e}")))?;
     let internal = be.jit.get_finalized_function(id) as usize;
     let host_entry = be.jit.get_finalized_function(host_id) as usize;
     Ok(Compiled {
@@ -491,6 +559,23 @@ struct Tr<'a, 'b, 'c, C> {
     pc: usize,
     /// Container layout, when container accesses may be inline.
     lay: Option<&'static Layout>,
+    /// Per block: registers cached on entry from this index on are clean
+    /// there (every incoming edge writes them back), which bounds the
+    /// dirty registers at the block's exits by [`MAX_DIRTY`].
+    dirty_cut: Vec<usize>,
+    /// The last side-exit stub: its reported fuel (if not the segment's)
+    /// and the registers (with classes) it writes back. A guard with the
+    /// same key branches to it instead of emitting another (the values
+    /// come from SSA variables, so differing definitions become block
+    /// parameters).
+    exit_stub: Option<ExitStub>,
+}
+
+/// Key and block of a shared side-exit stub (see `Tr::exit_stub`).
+struct ExitStub {
+    raw_fuel: Option<ir::Value>,
+    regs: Vec<(usize, Class)>,
+    blk: ir::Block,
 }
 
 type R<T> = Result<T, String>;
@@ -519,6 +604,23 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         b.append_block_params_for_function_params(entry);
         b.switch_to_block(entry);
         let p = b.block_params(entry).to_vec();
+        let dirty_cut = an
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(bi, blk)| {
+                let mut n = 0;
+                for r in 0..an.nregs {
+                    if matches!(an.entry[bi][r], Ab::Reg(_)) && an.live(blk.start, r) {
+                        n += 1;
+                        if n == MAX_DIRTY {
+                            return r + 1;
+                        }
+                    }
+                }
+                an.nregs
+            })
+            .collect();
         Self {
             b,
             module,
@@ -544,6 +646,8 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             dead: false,
             pc: 0,
             lay,
+            dirty_cut,
+            exit_stub: None,
         }
     }
 
@@ -634,13 +738,103 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         }
     }
 
+    /// The live dirty registers before `pc` (what a side exit there
+    /// writes back), with their classes, in register order.
+    fn exit_regs(&self, pc: usize) -> Vec<(usize, Class)> {
+        (0..self.an.nregs)
+            .filter_map(|r| match self.st[r] {
+                Rs {
+                    k: Some(k),
+                    dirty: true,
+                    ..
+                } if self.an.live(pc, r) => Some((r, k)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Bounds what a side exit before `pc` writes back: past
+    /// [`MAX_DIRTY`] live dirty registers, the highest are written back
+    /// here, in the current (hot) block.
+    fn limit_dirty(&mut self, pc: usize) {
+        let regs = self.exit_regs(pc);
+        for &(r, _) in regs.iter().skip(MAX_DIRTY) {
+            self.flush(r);
+        }
+    }
+
+    /// The block a side exit before `pc` branches to, with its arguments:
+    /// a stub that writes back the live dirty registers and leaves, shared
+    /// by every exit with the same registers to write back (the pc and the
+    /// fuel adjustment are block arguments, materialized only on the
+    /// taken edge). Call [`Self::limit_dirty`] first, in the hot block,
+    /// and [`Self::fill_exit`] once the branch to the stub ends the
+    /// current block.
+    fn exit_block(&mut self, pc: usize) -> (ir::Block, [BlockArg; 2], Option<Vec<(usize, Class)>>) {
+        let regs = self.exit_regs(pc);
+        debug_assert!(regs.len() <= MAX_DIRTY, "unbounded side exit");
+        let pcv = self.i64c(pc as i64);
+        let extra = i64::from(self.an.charged_after.get(pc).copied().unwrap_or(0));
+        let extrav = self.i64c(extra);
+        let args = [BlockArg::from(pcv), BlockArg::from(extrav)];
+        if let Some(x) = &self.exit_stub
+            && x.raw_fuel == self.raw_fuel
+            && x.regs == regs
+        {
+            return (x.blk, args, None);
+        }
+        let d = self.b.create_block();
+        self.b.set_cold_block(d);
+        self.b.append_block_param(d, types::I64);
+        self.b.append_block_param(d, types::I64);
+        self.exit_stub = Some(ExitStub {
+            raw_fuel: self.raw_fuel,
+            regs: regs.clone(),
+            blk: d,
+        });
+        (d, args, Some(regs))
+    }
+
+    /// Emits a new stub from [`Self::exit_block`] (the current block must
+    /// be filled); the builder stays in the stub.
+    fn fill_exit(&mut self, d: ir::Block, regs: Option<Vec<(usize, Class)>>) {
+        let Some(regs) = regs else {
+            return;
+        };
+        self.b.switch_to_block(d);
+        let p = self.b.block_params(d).to_vec();
+        for &(r, k) in &regs {
+            let vals = self.read_var(r, k);
+            let base = self.basev;
+            store_value(self.b, k, &vals, base, Self::slot_off(r));
+        }
+        let fuel = match self.raw_fuel {
+            Some(v) => v,
+            None => {
+                let f = self.b.use_var(self.fuel);
+                self.b.ins().iadd(f, p[1])
+            }
+        };
+        let ex = self.exit_blk;
+        self.b
+            .ins()
+            .jump(ex, &[BlockArg::from(p[0]), BlockArg::from(fuel)]);
+    }
+
     /// Emits the side exit before instruction `pc` in the current
     /// (fresh) block: live dirty registers are written back.
     fn emit_deopt(&mut self, pc: usize) {
-        for r in 0..self.an.nregs {
-            if self.st[r].k.is_some() && self.st[r].dirty && self.an.live(pc, r) {
-                self.store_reg(r);
-            }
+        let regs = self.exit_regs(pc);
+        debug_assert!(regs.len() <= MAX_DIRTY, "unbounded side exit");
+        self.emit_deopt_stores(pc, &regs);
+    }
+
+    /// The body of a side exit before `pc` writing back `regs`.
+    fn emit_deopt_stores(&mut self, pc: usize, regs: &[(usize, Class)]) {
+        for &(r, k) in regs {
+            let vals = self.read_var(r, k);
+            let base = self.basev;
+            store_value(self.b, k, &vals, base, Self::slot_off(r));
         }
         let fuel = match self.raw_fuel {
             Some(v) => v,
@@ -666,19 +860,37 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
     /// machine code before an instruction or takes a slow path; otherwise
     /// continues in a fresh block dominated by the current one.
     fn check(&mut self, fail: ir::Value, on: Fail) {
-        let c = self.b.create_block();
         match on {
             Fail::Exit(pc) => {
-                let d = self.b.create_block();
-                self.b.set_cold_block(d);
-                self.b.ins().brif(fail, d, NOARGS, c, NOARGS);
-                self.b.switch_to_block(d);
-                self.emit_deopt(pc);
+                self.limit_dirty(pc);
+                let (d, args, fill) = self.exit_block(pc);
+                let c = self.b.create_block();
+                self.b.ins().brif(fail, d, &args, c, NOARGS);
+                self.fill_exit(d, fill);
+                self.b.switch_to_block(c);
             }
             Fail::Slow(slow) => {
+                let c = self.b.create_block();
                 self.b.ins().brif(fail, slow, NOARGS, c, NOARGS);
+                self.b.switch_to_block(c);
             }
         }
+    }
+
+    /// Leaves machine code before `pc` if `fail` is true, flagging the
+    /// exit as soft (`why`: a `ctx::SOFT_*` reason) so that it does not
+    /// count towards abandoning the function. Not shared: rare.
+    fn guard_soft(&mut self, fail: ir::Value, pc: usize, why: u8) {
+        self.limit_dirty(pc);
+        let d = self.b.create_block();
+        self.b.set_cold_block(d);
+        let c = self.b.create_block();
+        self.b.ins().brif(fail, d, NOARGS, c, NOARGS);
+        self.b.switch_to_block(d);
+        let w = self.b.ins().iconst(types::I8, i64::from(why));
+        let ctxv = self.ctxv;
+        self.b.ins().store(flags(), w, ctxv, OFF_EXIT_SOFT);
+        self.emit_deopt(pc);
         self.b.switch_to_block(c);
     }
 
@@ -686,11 +898,10 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
     /// fault, or whose operands are of a class it cannot be compiled
     /// for); the rest of the block is unreachable.
     fn force_deopt(&mut self, pc: usize) {
-        let d = self.b.create_block();
-        self.b.set_cold_block(d);
-        self.b.ins().jump(d, NOARGS);
-        self.b.switch_to_block(d);
-        self.emit_deopt(pc);
+        self.limit_dirty(pc);
+        let (d, args, fill) = self.exit_block(pc);
+        self.b.ins().jump(d, &args);
+        self.fill_exit(d, fill);
         self.dead = true;
     }
 
@@ -798,7 +1009,11 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             let live = self.an.live(start, r);
             match self.an.entry[bi][r] {
                 Ab::Reg(k) => match s.k {
-                    Some(c) if c == k => {}
+                    Some(c) if c == k => {
+                        if s.dirty && r >= self.dirty_cut[bi] {
+                            return Ok(true);
+                        }
+                    }
                     Some(_) => return Err(format!("register {r} class mismatch at {start}")),
                     None => return Ok(true),
                 },
@@ -829,6 +1044,10 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             let live = self.an.live(start, r);
             match self.an.entry[bi][r] {
                 Ab::Reg(k) => {
+                    if r >= self.dirty_cut[bi] {
+                        // Clean on entry (see `dirty_cut`).
+                        self.flush(r);
+                    }
                     if self.st[r].k.is_none() {
                         // Live in memory here, cached at the target: load
                         // it; a mismatch leaves before the target (its
@@ -964,7 +1183,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             }
             self.raw_fuel = Some(fuelp);
             self.pc = 0;
-            self.guard(low, 0);
+            self.guard_soft(low, 0, ctx::SOFT_LIMIT);
             self.raw_fuel = None;
             self.reconcile_and_jump(0)?;
 
@@ -1007,12 +1226,14 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             }
             let blk = self.blocks[bi];
             self.b.switch_to_block(blk);
+            let cut = self.dirty_cut[bi];
             self.st = entry_state
                 .iter()
-                .map(|a| match a {
+                .enumerate()
+                .map(|(r, a)| match a {
                     Ab::Reg(k) => Rs {
                         k: Some(*k),
-                        dirty: true,
+                        dirty: r < cut,
                         heap: false,
                     },
                     Ab::Plain => Rs {
@@ -1031,6 +1252,11 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                     self.charge(pc);
                 }
                 self.instr(pc)?;
+                // Stop translating as soon as the function is over the
+                // IR budget (bounds the work spent on a refused function).
+                if self.b.func.dfg.num_insts() > MAX_IR {
+                    return Err("too large".to_string());
+                }
                 if self.dead {
                     break;
                 }
@@ -1270,6 +1496,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
 
     /// Runs the instruction through the step helper (`plan` Step/Copy).
     fn step(&mut self, pc: usize, e: &analysis::Effect) -> R<()> {
+        self.limit_dirty(pc);
         for &(r, u) in &e.uses {
             if matches!(u, Use::Mem | Use::Peek) {
                 self.flush(usize::from(r));
@@ -2852,13 +3079,17 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 None => self.flush(usize::from(r)),
             }
         }
+        // What the unwind path below writes back is bounded like a side
+        // exit (registers live after the call are live before it, except
+        // `dst`).
+        self.limit_dirty(pc);
         // Limits: anything the interpreter would refuse (or have to grow
         // the stacks for) is left to it.
         let no_depth = self
             .b
             .ins()
             .icmp_imm_s(IntCC::SignedLessThanOrEqual, self.depthv, 0);
-        self.guard(no_depth, pc);
+        self.guard_soft(no_depth, pc, ctx::SOFT_LIMIT);
         let limit = self
             .b
             .ins()
@@ -2866,7 +3097,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         let end_off = (i64::from(args) + i64::from(callee.num_regs)) * i64::from(SLOT);
         let end = self.b.ins().iadd_imm_s(self.basev, end_off);
         let over = self.b.ins().icmp(IntCC::UnsignedGreaterThan, end, limit);
-        self.guard(over, pc);
+        self.guard_soft(over, pc, ctx::SOFT_LIMIT);
 
         let cbase = self
             .b
@@ -2916,7 +3147,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             self.b.switch_to_block(docall);
             // A callee without machine code: leave before the call.
             let nocode = self.b.ins().icmp_imm_s(IntCC::Equal, ap, 0);
-            self.guard(nocode, pc);
+            self.guard_soft(nocode, pc, ctx::SOFT_NO_CODE);
             let inst = self.b.ins().call_indirect(sref, ap, &cargs);
             self.b.inst_results(inst).to_vec()
         };

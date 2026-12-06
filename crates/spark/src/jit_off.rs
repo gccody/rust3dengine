@@ -51,3 +51,8 @@ pub(crate) fn inline_containers() -> bool {
 pub(crate) fn compiled_functions<C>(_module: &Module<C>) -> usize {
     0
 }
+
+/// Machine code bytes and IR instructions generated for `module`.
+pub(crate) fn code_size<C>(_module: &Module<C>) -> (usize, usize) {
+    (0, 0)
+}

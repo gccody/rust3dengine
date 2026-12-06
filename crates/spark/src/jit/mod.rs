@@ -78,9 +78,18 @@ pub(crate) const TICKS_AUTO: i32 = 64;
 /// Heat cost of one call in [`JitMode::Eager`]: compile on the first call.
 const EAGER_STEP: i32 = 1 << 30;
 
-/// Side exits (other than faults) after which a function is abandoned to
-/// the interpreter for good.
+/// Side exits (other than faults and soft exits, see `ctx::SOFT_LIMIT`)
+/// after which a function is abandoned to the interpreter for good. The
+/// counts are halved every [`DEOPT_DECAY`] instructions run as machine
+/// code, so a function is abandoned only if it leaves machine code more
+/// often than about once per 30 000 instructions (where the cost of
+/// leaving and re-entering outweighs what machine code saves), not if it
+/// does so now and then over a long session.
 const DEOPT_LIMIT: u32 = 64;
+
+/// Instructions run as machine code between two halvings of the
+/// side-exit counts.
+const DEOPT_DECAY: u64 = 1 << 20;
 
 /// Bytes of native stack the machine code may use below the entry
 /// trampoline before a call deoptimizes (native recursion is bounded by
@@ -134,6 +143,10 @@ struct FnState {
     deopts: Cell<u32>,
     /// Whether compiling pays off ([`JitState::profitable`]), once known.
     profit: Cell<Profit>,
+    /// The analysis [`JitState::profitable`] made for the function itself
+    /// (not for callees it looked into), kept for its compilation so the
+    /// function is analysed once.
+    analysis: RefCell<Option<Box<analysis::Analysis>>>,
 }
 
 /// Memo of [`JitState::profitable`].
@@ -168,6 +181,9 @@ pub(crate) struct JitState<C> {
     /// (`SPARK_JIT_DUMP` prints them when the module is dropped).
     entries: Cell<u64>,
     exits: Cell<u64>,
+    /// Instructions run as machine code since the side-exit counts were
+    /// last halved (see [`DEOPT_DECAY`]).
+    work: Cell<u64>,
     _host: PhantomData<fn(&mut C)>,
 }
 
@@ -183,6 +199,7 @@ impl<C> JitState<C> {
                     entries: RefCell::new(Box::new([])),
                     deopts: Cell::new(0),
                     profit: Cell::new(Profit::Unknown),
+                    analysis: RefCell::new(None),
                 })
                 .collect(),
             table: (0..functions).map(|_| Cell::new(0)).collect(),
@@ -191,6 +208,7 @@ impl<C> JitState<C> {
             eager: Cell::new(false),
             entries: Cell::new(0),
             exits: Cell::new(0),
+            work: Cell::new(0),
             _host: PhantomData,
         }
     }
@@ -254,11 +272,14 @@ impl<C> JitState<C> {
         fs.profit.set(Profit::Visiting);
         let (yes, profile) = match analysis::analyze(module, func, layout::layout().is_some()) {
             Ok(a) => {
-                let p = a.profile;
+                let p = a.profile.clone();
                 let yes = p.favours_native()
                     && p.calls
                         .iter()
                         .all(|&c| self.profitable(module, usize::from(c), depth + 1));
+                if yes && depth == 0 {
+                    *fs.analysis.borrow_mut() = Some(Box::new(a));
+                }
                 (yes, p)
             }
             Err(_) => (false, analysis::Profile::default()),
@@ -288,6 +309,7 @@ impl<C> JitState<C> {
         if self.broken.get() || !self.profitable(module, func, 0) {
             fs.status.set(Status::Failed);
             fs.heat.set(i32::MAX);
+            fs.analysis.borrow_mut().take();
             return false;
         }
         let Ok(mut backend) = self.backend.try_borrow_mut() else {
@@ -308,8 +330,24 @@ impl<C> JitState<C> {
             return false;
         };
         let helpers = helpers::Helpers::new::<C>();
-        let table = self.table.as_ptr().cast::<usize>();
-        match translate::compile(be, module, func, table, &helpers) {
+        let cached = fs.analysis.borrow_mut().take();
+        let an = match cached {
+            Some(a) => Ok(*a),
+            None => analysis::analyze(module, func, layout::layout().is_some()),
+        };
+        // A panic in Cranelift (or here) leaves the backend in an unknown
+        // state: it is retired, and the function stays interpreted.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &an {
+            Ok(an) => translate::compile(be, module, func, an, &helpers),
+            Err(e) => Err(translate::Refusal::Function(e.clone())),
+        }))
+        .unwrap_or_else(|_| Err(translate::Refusal::Backend("compiler panicked".to_string())));
+        if let Err(translate::Refusal::Backend(e)) = &r {
+            log::debug!("spark jit: disabled for this module ({e})");
+            be.broken = true;
+            self.broken.set(true);
+        }
+        match r {
             Ok(code) => {
                 if let Some(slot) = self.table.get(func) {
                     slot.set(code.internal);
@@ -322,7 +360,11 @@ impl<C> JitState<C> {
             }
             Err(e) => {
                 let name = module.functions.get(func).map_or("?", |f| &*f.name);
+                let (translate::Refusal::Function(e) | translate::Refusal::Backend(e)) = e;
                 log::debug!("spark jit: not compiling `{name}` (#{func}): {e}");
+                if translate::dump_enabled() {
+                    eprintln!("spark jit: not compiling `{name}` (#{func}): {e}");
+                }
                 fs.status.set(Status::Failed);
                 fs.heat.set(i32::MAX);
                 false
@@ -334,7 +376,16 @@ impl<C> JitState<C> {
     /// native call to a function that is not compiled yet); 0 if it has
     /// no machine code.
     fn resolve(&self, module: &Module<C>, func: usize) -> usize {
-        if self.ensure_compiled(module, func) {
+        // Only hot functions are compiled, as from the interpreter (or
+        // every one in `Eager` mode): a native call to a cold function
+        // leaves machine code (a soft exit) and the interpreter makes the
+        // call, counting its heat.
+        let hot = self.eager.get()
+            || self
+                .funcs
+                .get(func)
+                .is_some_and(|fs| fs.status.get() != Status::Cold || fs.heat.get() <= 0);
+        if hot && self.ensure_compiled(module, func) {
             self.table.get(func).map_or(0, Cell::get)
         } else {
             0
@@ -488,6 +539,7 @@ pub(crate) fn enter<C>(
         exit_fuel: 0,
         exit_func: 0,
         critical: u8::from(*e.critical),
+        exit_soft: 0,
         stack_floor: stack_here.saturating_sub(NATIVE_STACK),
         scratch: [0; 4],
         ret: Value::Unit,
@@ -536,6 +588,16 @@ pub(crate) fn enter<C>(
     };
     *e.critical = jctx.critical != 0;
     *e.deferred = jctx.deferred.take();
+    let left = if r >= 0 { r } else { jctx.exit_fuel };
+    let work = st.work.get() + (native_fuel as i64).saturating_sub(left).max(0) as u64;
+    if work >= DEOPT_DECAY {
+        for f in &st.funcs {
+            f.deopts.set(f.deopts.get() / 2);
+        }
+        st.work.set(0);
+    } else {
+        st.work.set(work);
+    }
     if r >= 0 {
         let value = std::mem::take(&mut jctx.ret);
         return Outcome::Returned {
@@ -555,7 +617,25 @@ pub(crate) fn enter<C>(
     if let Some(payload) = jctx.panic.take() {
         std::panic::resume_unwind(payload);
     }
+    let counts = match jctx.exit_soft {
+        0 => true,
+        // A native call to a function that is not compiled (yet): only
+        // count it if the callee never will be.
+        ctx::SOFT_NO_CODE => module
+            .functions
+            .get(jctx.exit_func as usize)
+            .and_then(|f| f.code.get(jctx.exit_pc as usize))
+            .is_some_and(|i| match i {
+                crate::bytecode::Instr::Call { func, .. } => st
+                    .funcs
+                    .get(usize::from(*func))
+                    .is_none_or(|c| c.status.get() == Status::Failed),
+                _ => true,
+            }),
+        _ => false,
+    };
     if jctx.exit_kind == ctx::EXIT_DEOPT
+        && counts
         && let Some(xs) = st.funcs.get(jctx.exit_func as usize)
     {
         let n = xs.deopts.get() + 1;
@@ -581,4 +661,12 @@ pub(crate) fn inline_containers() -> bool {
 /// Number of functions of `module` with machine code.
 pub(crate) fn compiled_functions<C>(module: &Module<C>) -> usize {
     module.jit.compiled_count()
+}
+
+/// Machine code bytes and IR instructions generated for `module`.
+pub(crate) fn code_size<C>(module: &Module<C>) -> (usize, usize) {
+    match module.jit.backend.try_borrow() {
+        Ok(b) => b.as_ref().map_or((0, 0), |be| (be.code_bytes, be.ir_total)),
+        Err(_) => (0, 0),
+    }
 }

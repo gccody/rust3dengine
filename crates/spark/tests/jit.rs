@@ -978,3 +978,172 @@ fn random_programs_agree_in_every_mode() {
         "only {compiled} of {seeds} random programs compiled"
     );
 }
+
+// ---- Compile budgets and tiering robustness ----
+
+/// `n` int locals updated by `m` lines that each divide (a guard) while
+/// all locals stay live: the shape that made code size grow with guards ×
+/// live registers.
+fn guard_heavy(n: usize, m: usize, containers: bool) -> String {
+    let mut out = vec!["var gs: [int] = [1, 2, 3, 4]".to_string()];
+    out.push("fn big(d: int) -> int {".to_string());
+    out.push("    var xs: [int] = [3, 1, 4, 1, 5]".to_string());
+    for i in 0..n {
+        out.push(format!("    var a{i} = d + {i}"));
+    }
+    for j in 0..m {
+        let (x, y, z) = (j % n, (j * 7 + 1) % n, (j * 13 + 2) % n);
+        if containers {
+            out.push(format!("    a{x} = xs[a{y} & 3] + gs[a{z} & 3]"));
+            out.push(format!("    xs[{}] = a{x}", j % 5));
+        } else {
+            out.push(format!("    a{x} = a{y} / (a{z} + 1)"));
+        }
+    }
+    out.push("    var s = 0".to_string());
+    for i in 0..n {
+        out.push(format!("    s += a{i}"));
+    }
+    out.push("    return s\n}".to_string());
+    out.push(
+        "fn main() -> int {\n    var t = 0\n    for i in 0..3 { t += big(i + 1) }\n    return t\n}"
+            .to_string(),
+    );
+    out.join("\n")
+}
+
+#[test]
+fn code_size_stays_linear_and_bounded() {
+    if !JitMode::available() {
+        return;
+    }
+    let size = |src: &str| {
+        let module = compile_ok(src);
+        let out = run(&module, "main", &[], JitMode::Eager, 1, &unlimited);
+        assert!(out[0].result.starts_with("ok: "), "{}", out[0].result);
+        (module.jit_compiled_functions(), module.jit_code_size())
+    };
+    for containers in [false, true] {
+        // Code per guarded line does not depend on how many registers are
+        // live: 10x the locals cost well under 2x the code.
+        // (Three functions: `big`, `main` and the globals' initializer.)
+        let m = if containers { 20 } else { 40 };
+        let (n_small, (b_small, ir_small)) = size(&guard_heavy(12, m, containers));
+        let (n_big, (b_big, ir_big)) = size(&guard_heavy(120, m, containers));
+        assert_eq!((n_small, n_big), (3, 3), "containers: {containers}");
+        assert!(
+            b_big < 2 * b_small && ir_big < 2 * ir_small,
+            "containers: {containers}: {b_small} -> {b_big} bytes, {ir_small} -> {ir_big} IR"
+        );
+        // Past the per-function budget, the function stays interpreted
+        // and costs (almost) nothing.
+        let (n, (bytes, ir)) = size(&guard_heavy(400, 3000, containers));
+        assert_eq!(n, 2, "containers: {containers}");
+        assert!(bytes < 20_000 && ir < 2_000, "{bytes} bytes, {ir} IR");
+        same(&guard_heavy(30, 60, containers), "main", &[], 1, &unlimited);
+    }
+}
+
+#[test]
+fn native_calls_compile_only_hot_callees() {
+    if !JitMode::available() {
+        return;
+    }
+    // `small` is hot and native; it calls `rare` once. `rare` must not be
+    // compiled on that native call (it is cold).
+    let src = "fn rare(d: int) -> int {
+    var s = 0
+    for i in 0..d { s += i * 3 % 7 }
+    return s
+}
+fn small(i: int) -> int {
+    if i == 500 { return rare(9) }
+    return i * 2 + 1
+}
+fn main() -> int {
+    var t = 0
+    for i in 0..1001 { t += small(i) }
+    return t
+}";
+    let module = compile_ok(src);
+    let out = run(&module, "main", &[], JitMode::Auto, 1, &unlimited);
+    assert!(out[0].result.starts_with("ok: "), "{}", out[0].result);
+    assert_eq!(module.jit_compiled_functions(), 2);
+    same(src, "main", &[], 2, &unlimited);
+}
+
+#[test]
+fn deep_recursion_and_rare_exits_do_not_abandon_functions() {
+    if !JitMode::available() {
+        return;
+    }
+    // Every call recurses past the native stack allowance several times
+    // (soft exits, well over the side-exit limit in total): the function
+    // stays compiled however often that happens.
+    let mut locals = String::new();
+    let mut sum = String::from("a");
+    for i in 0..40 {
+        locals.push_str(&format!("    let v{i} = a + {i}.25\n"));
+        sum.push_str(&format!(" + v{i}"));
+    }
+    let src = format!(
+        "fn deep(n: int, a: float) -> float {{
+    if n == 0 {{ return a }}
+{locals}    return deep(n - 1, ({sum}) * 0.0001)
+}}
+fn main() -> float {{
+    var t = 0.0
+    for i in 0..100 {{ t += deep(4000, float(i)) }}
+    return t
+}}"
+    );
+    let module = compile_ok(&src);
+    let cfg = |c: &mut VmConfig| {
+        c.max_call_depth = 10_000;
+        c.instruction_budget = Some(1 << 30);
+    };
+    let out = run(&module, "main", &[], JitMode::Auto, 1, &cfg);
+    assert!(out[0].result.starts_with("ok: "), "{}", out[0].result);
+    // `deep` (`main` runs once and its loop is short: not hot).
+    assert_eq!(module.jit_compiled_functions(), 1);
+    same(&src, "main", &[], 1, &cfg);
+    // A native function whose rare call to a function that cannot be
+    // compiled (too large) leaves machine code every time: rarely enough,
+    // it stays compiled; on every call, it is abandoned.
+    let callers = |every: usize| {
+        format!(
+            "{}
+fn f(i: int) -> int {{
+    var s = 0
+    for k in 0..20 {{ s += k * i % 7 }}
+    if i % {every} == 0 {{ return s + big(1) }}
+    return s
+}}
+fn run(n: int) -> int {{
+    var t = 0
+    for i in 1..n {{ t = (t + f(i)) % 1000003 }}
+    return t
+}}",
+            guard_heavy(400, 3000, false).replace("fn main()", "fn unused()")
+        )
+    };
+    let cfg = |c: &mut VmConfig| c.instruction_budget = Some(1 << 32);
+    for (every, compiled) in [(2000, 3), (1, 1)] {
+        let src = callers(every);
+        let module = compile_ok(&src);
+        // (Eager: in Auto, `f` would not be compiled at all, as a caller
+        // of a function that cannot be.)
+        let out = run(
+            &module,
+            "run",
+            &[Value::Int(20_000)],
+            JitMode::Eager,
+            1,
+            &cfg,
+        );
+        assert!(out[0].result.starts_with("ok: "), "{}", out[0].result);
+        // `run`, `f` and the globals' initializer, unless `f` (and with
+        // it `run`, whose native calls to `f` would leave too) gives up.
+        assert_eq!(module.jit_compiled_functions(), compiled, "every {every}");
+    }
+}
