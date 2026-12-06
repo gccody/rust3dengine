@@ -17,6 +17,13 @@
 //!   kinds (only a host can do that) falls back to storing [`MapKey`]s.
 //!   Lookups take borrowed keys ([`KeyRef`]), so a lookup by a `str` value
 //!   neither copies nor reference-counts the string.
+//! * Integer and entity keys that lie close together (ids counting up,
+//!   grid coordinates) need no hashing: such a table swaps the hash index
+//!   for an array with one slot per possible key, where a lookup is one read
+//!   and an insertion one write. It does so while the keys span no more
+//!   slots than the hash index would have (so it never costs more memory),
+//!   stretches the range as keys arrive, and goes back to hashing when a key
+//!   lies too far away (see `Direct`).
 //! * The sorted order is a separate array of entry positions, `order`,
 //!   which covers the first `covered` entries. While keys only ever arrive
 //!   in ascending order (ids counting up, say) the array stays empty and
@@ -538,12 +545,17 @@ const LONG_PROBE: usize = 96;
 impl Index {
     /// A table with room for `n` entries.
     fn with_capacity(n: usize) -> Index {
-        let size = (n.saturating_mul(2) + 1).max(8).next_power_of_two();
+        let size = Index::slots_for(n);
         Index {
             slots: vec![0; size],
             shift: 64 - size.trailing_zeros(),
             len: 0,
         }
+    }
+
+    /// The number of slots of a table with room for `n` entries.
+    fn slots_for(n: usize) -> usize {
+        (n.saturating_mul(2) + 1).max(8).next_power_of_two()
     }
 
     /// The tag a slot keeps of `hash`.
@@ -657,11 +669,11 @@ impl Direct {
 }
 
 /// The longest range of keys that is addressed directly for a table of `n`
-/// entries: at four slots of four bytes per entry it costs about what the
-/// hash index of the same table does, and a table that fills its range
-/// (half or more of the keys present) costs less.
+/// entries: as many slots as the hash index of the same table would have,
+/// so direct addressing never costs more memory (and a range that is half
+/// full or more costs less).
 fn max_span(n: usize) -> u64 {
-    4 * n as u64 + 64
+    Index::slots_for(n) as u64
 }
 
 /// The smallest table that looks at its keys for dense ranges.
@@ -957,8 +969,10 @@ impl<K: Key> Table<K> {
             return false;
         }
         let span = hi - lo + 1;
+        // A little room above for keys that keep coming, within the limit.
+        let room = (span + span / 8 + 8).min(max_span(n + usize::from(extra.is_some())));
         #[allow(clippy::cast_possible_truncation)]
-        let mut slots = vec![0u32; (span + span / 8 + 8) as usize];
+        let mut slots = vec![0u32; room.max(span) as usize];
         for (i, e) in self.entries.iter().enumerate() {
             #[allow(clippy::cast_possible_truncation)]
             {
@@ -2988,17 +3002,17 @@ mod tests {
         let mut m: SparkMap = (0..500).map(|i| (int(i), Value::Int(i))).collect();
         assert!(ints(&m).direct.is_active());
         // Within reach, the range stretches; out of reach, it does not.
-        m.insert(int(1500), Value::Int(1500));
+        m.insert(int(900), Value::Int(900));
         assert!(
             ints(&m).direct.is_active(),
-            "four slots per entry are allowed"
+            "no more slots than a hash index"
         );
         m.assert_consistent();
         m.insert(int(1 << 40), Value::Int(-1));
         assert_eq!(way(), "direct left");
         assert!(!ints(&m).direct.is_active());
         m.assert_consistent();
-        for i in (0..500).chain([1500]) {
+        for i in (0..500).chain([900]) {
             assert_eq!(m.get(&int(i)), Some(&Value::Int(i)));
         }
         assert_eq!(m.get(&int(1 << 40)), Some(&Value::Int(-1)));
@@ -3073,12 +3087,12 @@ mod tests {
 
     #[test]
     fn a_range_that_fills_up_moves_to_direct_addressing_at_a_check() {
-        // Up to 40 000 of the 100 003 keys of a range: the range costs more
-        // than the 4 slots per entry that are allowed until 25 000 have
-        // arrived, and the table looks again every so often.
+        // Up to 60 000 of the 100 003 keys of a range: the range costs more
+        // than a hash index (131 072 slots from 32 768 entries on) until
+        // enough have arrived, and the table looks again every so often.
         let mut m = SparkMap::new();
         let mut direct_at = None;
-        for i in 0..40_000i64 {
+        for i in 0..60_000i64 {
             m.insert(int(i * 7919 % 100_003), Value::Int(i));
             if direct_at.is_none() && ints(&m).direct.is_active() {
                 direct_at = Some(i);
@@ -3090,9 +3104,9 @@ mod tests {
             }
         }
         let at = direct_at.expect("the keys are dense enough at the end");
-        assert!(at > 25_000, "switched at {at}");
+        assert!(at > 32_000, "switched at {at}");
         m.assert_consistent();
-        for i in 0..40_000i64 {
+        for i in 0..60_000i64 {
             assert_eq!(m.get(&int(i * 7919 % 100_003)), Some(&Value::Int(i)));
         }
     }
