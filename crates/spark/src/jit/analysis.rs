@@ -235,7 +235,8 @@ pub(super) fn builtin_arity(b: Builtin) -> usize {
 }
 
 /// The plain builtins with one argument that machine code computes
-/// inline, with the classes of argument and result.
+/// inline (or by a direct call of a pure function, see
+/// `helpers::math1`), with the classes of argument and result.
 pub(super) fn inline1(b: Builtin) -> Option<(Class, Class)> {
     use Builtin as B;
     use Class as K;
@@ -247,6 +248,7 @@ pub(super) fn inline1(b: Builtin) -> Option<(Class, Class)> {
         B::BoolToFloat => (K::Bool, K::Float),
         B::Vec2Length | B::Vec2LengthSq => (K::Vec2, K::Float),
         B::Vec3Length | B::Vec3LengthSq => (K::Vec3, K::Float),
+        b if super::helpers::math1(b).is_some() => (K::Float, K::Float),
         _ => return None,
     })
 }
@@ -260,6 +262,7 @@ pub(super) fn inline2(b: Builtin) -> Option<(Class, Class, Class)> {
         B::Vec2New => (K::Float, K::Float, K::Vec2),
         B::Vec2Dot => (K::Vec2, K::Vec2, K::Float),
         B::Vec3Dot => (K::Vec3, K::Vec3, K::Float),
+        b if super::helpers::math2(b).is_some() => (K::Float, K::Float, K::Float),
         _ => return None,
     })
 }

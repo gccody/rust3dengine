@@ -3003,7 +3003,11 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 let d = self.dot(&x, &x);
                 self.b.ins().fpromote(types::F64, d)
             }
-            _ => return Err("builtin plan".to_string()),
+            b => {
+                let addr = super::helpers::math1(b).ok_or("builtin plan")?;
+                let sig = self.sig("math1", &[types::F64], &[types::F64]);
+                self.call_helper(sig, addr, &[x[0]])[0]
+            }
         };
         self.def(usize::from(dst), kr, &[v]);
         Ok(())
@@ -3029,7 +3033,11 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 let d = self.dot(&x, &y);
                 vec![self.b.ins().fpromote(types::F64, d)]
             }
-            _ => return Err("builtin plan".to_string()),
+            b => {
+                let addr = super::helpers::math2(b).ok_or("builtin plan")?;
+                let sig = self.sig("math2", &[types::F64, types::F64], &[types::F64]);
+                vec![self.call_helper(sig, addr, &[x[0], y[0]])[0]]
+            }
         };
         self.def(usize::from(dst), kr, &out);
         Ok(())

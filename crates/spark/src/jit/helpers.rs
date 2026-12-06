@@ -162,6 +162,65 @@ pub(super) extern "C" fn jit_drop_slot(ctx: *mut JitCtx, slot: *mut Value) {
     });
 }
 
+/// Pure float builtins of one argument that machine code calls directly
+/// (no context, no register file, nothing to flush): each runs the
+/// interpreter's own implementation (`builtins::plain1`), so the result
+/// is the same bits. `None` for other builtins.
+pub(super) fn math1(b: crate::builtins::Builtin) -> Option<usize> {
+    use crate::builtins::Builtin as B;
+    macro_rules! f {
+        ($B:ident) => {{
+            extern "C" fn h(x: f64) -> f64 {
+                match crate::builtins::plain1(B::$B, &Value::Float(x)) {
+                    Some(crate::builtins::Plain::Float(r)) => r,
+                    _ => f64::NAN,
+                }
+            }
+            h as *const () as usize
+        }};
+    }
+    Some(match b {
+        B::Sin => f!(Sin),
+        B::Cos => f!(Cos),
+        B::Tan => f!(Tan),
+        B::Asin => f!(Asin),
+        B::Acos => f!(Acos),
+        B::Atan => f!(Atan),
+        B::Round => f!(Round),
+        B::Exp => f!(Exp),
+        B::Ln => f!(Ln),
+        B::Log10 => f!(Log10),
+        B::SignFloat => f!(SignFloat),
+        B::Radians => f!(Radians),
+        B::Degrees => f!(Degrees),
+        _ => return None,
+    })
+}
+
+/// Pure float builtins of two arguments, as [`math1`]
+/// (`builtins::plain2`).
+pub(super) fn math2(b: crate::builtins::Builtin) -> Option<usize> {
+    use crate::builtins::Builtin as B;
+    macro_rules! f {
+        ($B:ident) => {{
+            extern "C" fn h(x: f64, y: f64) -> f64 {
+                match crate::builtins::plain2(B::$B, &Value::Float(x), &Value::Float(y)) {
+                    Some(crate::builtins::Plain::Float(r)) => r,
+                    _ => f64::NAN,
+                }
+            }
+            h as *const () as usize
+        }};
+    }
+    Some(match b {
+        B::Atan2 => f!(Atan2),
+        B::Pow => f!(Pow),
+        B::MinFloat => f!(MinFloat),
+        B::MaxFloat => f!(MaxFloat),
+        _ => return None,
+    })
+}
+
 /// `x % y` on floats (Rust's `%` is C's `fmod`, which Cranelift lacks).
 pub(super) extern "C" fn jit_fmod(x: f64, y: f64) -> f64 {
     x % y
