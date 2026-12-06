@@ -395,7 +395,7 @@ A native call between compiled functions uses Cranelift's `tail` calling
 convention on an internal entry:
 
 ```
-internal(ctx, base, fuel, depth_left, entry, retp, plain args...) -> (fuel_out, ret...)
+internal(ctx, base, fuel, depth_left, entry, [retp], plain args...) -> (fuel_out, ret...)
 ```
 
 The fields work like this:
@@ -404,20 +404,51 @@ The fields work like this:
   caller's argument registers exactly as in the interpreter.
 - **Plain arguments** arrive in machine registers and are never written
   to memory unless the callee needs them there.
-- **`retp`** is where a memory-class result goes.
+- **`retp`** is where a memory-class result goes; functions with a plain
+  or unit result have no such parameter, so on x86-64 their first plain
+  argument still travels in a register.
 - **`fuel_out < 0`** means a callee side-exited. The stack is unwinding,
   and every native frame on the way out turns itself into an interpreter
   frame.
 
-The caller checks, before calling:
+Before a call the caller checks one number, `depth_left`, and passes one
+less to the callee. `jit::enter` sets it to the smallest of three
+allowances, so this one check bounds all three:
 
-- the call depth (`depth_left`);
-- the register-window limit (`regs_limit`, including `max_registers`);
-- the native stack (`stack_floor`, see Native stack).
+- the interpreter's call depth (`max_call_depth`; the rest of the
+  interpreter's depth, `depth_bias`, stays in the context for nested
+  runs and traces);
+- the register stack: each native call moves the window up by fewer
+  than `max_frame_regs` slots (the largest `num_regs` of the module; the
+  translator refuses a call whose argument window does not lie inside
+  the caller's frame), so `d` more levels fit below `max_registers` and
+  the reserved register vector if `(d + 1) × max_frame_regs` slots do;
+- the native stack: every level whose frame fits in `stack::FRAME_UNIT`
+  (256 bytes) takes at most that much, so `d` more levels stay above the
+  floor if `d` units fit between the entered function's frame and the
+  floor. A function with a larger frame that makes calls is compiled a
+  second time with a prologue check `sp >= floor + depth_left × 256`
+  (soft exit at pc 0 when it fails), which keeps the invariant below it.
 
-If a check fails, the caller side-exits *before* the call (a soft exit).
-The interpreter then repeats the call and raises the same error, or keeps
-going (the native stack limit is not a language limit).
+When `depth_left` reaches 0 the caller side-exits *before* the call (a
+soft exit). The interpreter then repeats the call and raises the same
+error, or keeps going (the register and stack allowances are not
+language limits: the interpreter checks the real limits and machine
+code is entered again with a fresh allowance).
+
+**After a call.** The callee returns the fuel left. A call that ends a
+fuel segment (the next instruction starts a new one in the same block)
+merges that segment's check into the call's: one `fuel < need` test,
+with a cold path that tells a callee side exit (`fuel < 0`) from a
+budget about to run out (a soft exit at the next instruction, after the
+result is stored). The next instruction then skips its own check.
+Registers above the argument window may hold anything after a call; the
+caller forgets what it knew about them, except that a callee proven not
+to leave heap values in the register stack (`analysis::heap_free_calls`:
+plain parameters, plain or unit result, no allocation, transitively
+over its own calls) leaves the caller's knowledge of which registers
+are heap-free intact, which saves the drop checks before their next
+write.
 
 The callee is found in the module's code table. If it has no machine
 code (cold, refused or abandoned), the call goes through
@@ -434,14 +465,25 @@ machine code, and `jit::enter` puts the nested frames on top, so the
 message, trace and instruction count are the interpreter's. A cold
 callee is compiled by the nested run's own hotness poll once it is hot.
 
-The nested run is not possible when the register stack could not be
-reserved (limits too large), inside a write-back sequence, with too
-little native stack (128 KiB), or when the callee's frame would pass the
+The register stack is reserved only once some compiled function of the
+module calls a function other than itself (the only way machine code
+reaches a nested run): the capacity is address space on Linux with the
+default overcommit, but committed memory on Windows and under strict
+overcommit (about 25 MB at the default limit of 1 M registers).
+
+The nested run is not possible when the register stack was not or could
+not be reserved (no such call compiled yet, limits too large), inside a
+write-back sequence, with too little native stack (128 KiB), at the
+interpreter's depth limit, or when the callee's frame would pass the
 register limit; then, before any effect, the caller leaves machine code
 (a soft exit, `ctx::SOFT_NO_CODE`) and the interpreter makes the call.
 `JitStats::interpreted_calls` counts nested runs, `JitStats::call_exits`
-these exits; only exits to a callee that will never get code count
-towards abandoning the caller.
+these exits. Only exits to a callee that will never get code count
+towards abandoning the caller, and never exits caused by a limit of
+the nested run itself (stack, depth, registers): deep recursion that
+alternates between compiled and interpreted functions runs out of room
+for nested runs at some depth, every time, without that saying anything
+about the caller.
 
 ### Native stack
 
@@ -453,14 +495,18 @@ part of the real thread stack:
 
 - The thread's stack bounds, both ends, come from the platform
   (`pthread_getattr_np` on Linux and Android, `pthread_get_stackaddr_np`
-  on Apple platforms, `GetCurrentThreadStackLimits` on Windows), once per
-  thread.
+  on Apple platforms, `GetCurrentThreadStackLimits` on Windows). The
+  platform's answer is queried once per thread and cached, whatever the
+  stack pointer was at the time; each lookup checks the current stack
+  pointer against the cached bounds, a few comparisons. On Windows the
+  reported limits follow the current fiber, so there a lookup whose
+  stack pointer lies outside the cached bounds queries again.
 - If the stack pointer is not between them (a fiber, a coroutine or a
   signal stack the platform does not report), machine code is not
-  entered and nothing is compiled. That answer is not cached: only
-  bounds that hold for the thread's own stack (or that the platform
-  could not report at all) are, so a first call from a foreign stack
-  does not disable machine code for the rest of the thread.
+  entered and nothing is compiled; the function is polled again only
+  after another round of heat, not at every call. A first call from a
+  foreign stack does not disable machine code for the thread's own
+  stack.
 - On Linux the main thread's stack grows on demand, and the kernel keeps
   a guard gap (`stack_guard_gap`, 256 pages by default) between it and
   the mapping below. With a large stack size limit, glibc reports the low
@@ -505,10 +551,10 @@ compiler spend are bounded:
 | Code generation time of one function | 50 ms | this and every later function of the module are generated without optimizations |
 | Analysis work per module | 50 M units | nothing more is compiled for the module |
 | IR per module | 400 000 instructions | nothing more is compiled for the module |
-| Machine code per module | 16 MiB | nothing more is compiled for the module |
+| Code memory per module | 16 MiB of pages (each function's code and its host wrapper, each rounded up to whole pages) | nothing more is compiled for the module |
 | Code generation time per module | 2 s | nothing more is compiled for the module |
 | Functions per module | 2 048 | nothing more is compiled for the module |
-| Machine code live in the process | 256 MiB (all modules of all VMs; freed with its module) | further functions are not compiled |
+| Code memory live in the process | 256 MiB of pages, counted as per module (all modules of all VMs; freed with its module) | further functions are not compiled |
 
 **Refusal is decided before the expensive work.** The analysis
 (`analysis::Work`) charges each phase before running it, from sizes
@@ -540,9 +586,13 @@ the optimizer has duplicated code; the function is generated again
 without optimizations (`Backend::plain`, output and time linear in the
 IR) and refused if that is still too large. A code generation slower
 than 50 ms switches the module to unoptimized code generation for good.
-The process-wide limit is an atomic counter of live code bytes, so many
+The memory budgets count what the code really takes: Cranelift's JIT
+module maps every finalized function (and its host wrapper) into fresh
+pages, so a 300-byte function costs two pages. `JitStats::code_bytes`
+is the machine code itself, `JitStats::code_memory` the pages charged.
+The process-wide limit is an atomic counter of those pages, so many
 VMs (or many hot reloads that keep their old modules alive) cannot pin
-more than 256 MiB of code between them.
+more than 256 MiB of code memory between them.
 
 Measured on an i9-10900KF (release build, `SPARK_JIT=force`, whole
 process): 400 straight-line division guards in one loop (`gq`) compile
@@ -563,6 +613,17 @@ module's code memory is freed when it is dropped. Reloads are made by
 the host (an editor action), never by a script, so a script cannot reset
 its own budget; a host that reloads in a loop pays for each compile like
 for the first.
+
+**Compile time across modules is not bounded.** Every budget above
+belongs to one module (2 s of code generation, 50 M analysis units),
+except code memory, which is also bounded per process. There is no
+process-wide limit on compile *time*: a host that loads `n` modules
+(or reloads one `n` times) may spend up to `n × 2 s` compiling them,
+and many modules hot at once compile one after another on the thread
+that runs them. Only hosts create modules, so a script cannot multiply
+its own budget; a host that loads untrusted modules in bulk should
+bound how many it loads, or run them with `SPARK_JIT=0`
+(`VmConfig::jit = JitMode::Off`).
 
 **Cold paths do not recompute the hot path.** Each guard branches to
 its own cold block, which computes the exit's pc and fuel and jumps to
@@ -716,9 +777,11 @@ At the outermost native frame, the host wrapper stores a plain result in
 ## Invariants
 
 1. Machine code reads and writes the register file only in slots inside
-   the current window. The window was bounds-checked against the
-   register vector by `jit::enter` (outermost) or by the caller's
-   `regs_limit` guard (nested).
+   the current window. The outermost window was bounds-checked against
+   the register vector by `jit::enter`; a nested window lies inside the
+   register vector because `depth_left` bounds the number of native
+   levels to what fits below the vector's length and `max_registers`
+   (see Calls), and nested interpreter runs only grow the vector.
 2. Any `Value` loaded from memory and used as a plain class is
    tag-checked first. This covers parameters at entry stubs, globals,
    and slots written by helpers. Machine code never trusts the type
@@ -732,9 +795,16 @@ At the outermost native frame, the host wrapper stores a plain result in
    offsets that the generated code bounds-checked. Each helper turns
    them into references for its own duration only, while machine code
    is suspended. So no `&mut` aliases another live reference.
-5. The register vector is never reallocated while machine code runs.
-   `jit::enter` grows it before entry, and nested calls side-exit
-   instead of growing it.
+5. The register vector is never reallocated while machine code runs, so
+   the pointers into it that machine code and helpers hold (the window
+   base, `regs` in the context) stay valid. Machine code itself never
+   grows it. A nested interpreter run (`jit_call_interp`) may grow its
+   length, but only within the capacity `jit::enter` reserved before
+   taking any pointer (`max_registers` plus one window, the most the
+   interpreter can ever grow it to), and `Vec` never reallocates while
+   the length stays within the capacity; the helper checks after every
+   run that the buffer did not move (and aborts if it did). Without that
+   reservation no nested run happens: the call side-exits instead.
 6. The code memory is owned by the module's `JitState`. It outlives
    every activation, because an activation borrows the module (`&Module`
    for the whole of `jit::enter`), so the module cannot be dropped while

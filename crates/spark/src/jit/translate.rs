@@ -30,10 +30,10 @@
 use super::analysis::{self, Ab, Analysis, Class, Locs, Plan, Use};
 use super::ctx::{
     self, OFF_CRITICAL, OFF_EXIT_BASE, OFF_EXIT_FUEL, OFF_EXIT_FUNC, OFF_EXIT_KIND, OFF_EXIT_PC,
-    OFF_EXIT_SOFT, OFF_GLOBALS, OFF_PANICKED, OFF_REGS_LIMIT, OFF_RET, OFF_SCRATCH, OFF_SELF,
-    OFF_STACK_FLOOR, OFF_TABLE, OFF_ZERO, PAYLOAD, PAYLOAD_BOOL, PAYLOAD_F32, SLOT, TAG_ARRAY,
-    TAG_BOOL, TAG_ENTITY, TAG_ENUM, TAG_FIRST_HEAP, TAG_FLOAT, TAG_INT, TAG_QUAT, TAG_STRUCT,
-    TAG_UNIT, TAG_VEC2, TAG_VEC3,
+    OFF_EXIT_SOFT, OFF_GLOBALS, OFF_PANICKED, OFF_RET, OFF_SCRATCH, OFF_SELF, OFF_STACK_FLOOR,
+    OFF_TABLE, OFF_ZERO, PAYLOAD, PAYLOAD_BOOL, PAYLOAD_F32, SLOT, TAG_ARRAY, TAG_BOOL, TAG_ENTITY,
+    TAG_ENUM, TAG_FIRST_HEAP, TAG_FLOAT, TAG_INT, TAG_QUAT, TAG_STRUCT, TAG_UNIT, TAG_VEC2,
+    TAG_VEC3,
 };
 use super::helpers::Helpers;
 use super::layout::{self, Layout};
@@ -113,6 +113,12 @@ pub(super) struct Backend {
     next: u64,
     /// Bytes of machine code generated so far.
     pub code_bytes: usize,
+    /// Code memory taken so far, what the code budgets count
+    /// ([`MODULE_CODE`], [`PROCESS_CODE`]): each function's code and its
+    /// host-entry wrapper are made executable together, which starts a
+    /// fresh page-aligned mapping, so each costs whole pages
+    /// ([`code_charge`]).
+    pub mem_bytes: usize,
     /// IR instructions compiled so far (see [`MODULE_IR`]).
     pub ir_total: usize,
     /// Guards left out because a fact from earlier in the function
@@ -154,16 +160,50 @@ pub(super) const CODE_PER_IR: usize = 40;
 /// Code any function may have besides [`CODE_PER_IR`].
 const CODE_SLACK: usize = 16 << 10;
 
-/// Most machine code per module over its lifetime; further functions stay
-/// interpreted.
+/// Most code memory per module over its lifetime (whole pages, see
+/// [`code_charge`]); further functions stay interpreted.
 pub(super) const MODULE_CODE: usize = 16 << 20;
 
-/// Most machine code live in the process (every module of every VM, hot
-/// reloads included: freed with its module); further functions stay
-/// interpreted.
+/// Most code memory live in the process (whole pages, see [`code_charge`];
+/// every module of every VM, hot reloads included: freed with its module);
+/// further functions stay interpreted.
 const PROCESS_CODE: usize = 256 << 20;
 
-/// Machine code live in the process (see [`PROCESS_CODE`]).
+/// The code memory a function of `size` bytes of machine code costs,
+/// with its host-entry wrapper (at most [`WRAPPER_MAX`] bytes):
+/// cranelift-jit maps each function's code, page-aligned, when it makes
+/// it executable, and the wrapper either fits in the rest of the last page
+/// or takes one more.
+fn code_charge(size: usize) -> usize {
+    let page = page_size();
+    size.next_multiple_of(page) + WRAPPER_MAX.next_multiple_of(page)
+}
+
+/// Most bytes of machine code of a host-entry wrapper (it is a fixed,
+/// short sequence: a call and a store of the result).
+const WRAPPER_MAX: usize = 256;
+
+/// The memory page size (code memory is mapped in whole pages).
+pub(super) fn page_size() -> usize {
+    static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGE.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            // SAFETY: `sysconf` only reads a system constant.
+            let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            usize::try_from(p)
+                .ok()
+                .filter(|p| p.is_power_of_two())
+                .unwrap_or(1 << 16)
+        }
+        #[cfg(not(unix))]
+        {
+            4096
+        }
+    })
+}
+
+/// Code memory live in the process (see [`PROCESS_CODE`]).
 static LIVE_CODE: AtomicUsize = AtomicUsize::new(0);
 
 /// One code generation slower than this switches the module to
@@ -194,6 +234,9 @@ const MAX_VALUES: usize = 6 * MAX_IR;
 /// Why [`compile`] produced no code.
 #[derive(Debug)]
 pub(super) enum Refusal {
+    /// Translate again with a stack check in the prologue (see
+    /// [`compile`]); never leaves this module.
+    BigFrame,
     /// The function is too large, or the module's budget is spent: a
     /// limit, not a fault.
     Limit(String),
@@ -280,6 +323,7 @@ impl Backend {
             host_cc,
             next: 0,
             code_bytes: 0,
+            mem_bytes: 0,
             ir_total: 0,
             fact_hits: 0,
             functions: 0,
@@ -293,7 +337,7 @@ impl Backend {
     ///
     /// No machine code of this backend may run or be called afterwards.
     pub(super) unsafe fn free(self) {
-        LIVE_CODE.fetch_sub(self.code_bytes, Ordering::Relaxed);
+        LIVE_CODE.fetch_sub(self.mem_bytes, Ordering::Relaxed);
         // SAFETY: forwarded to the caller.
         unsafe { self.jit.free_memory() };
     }
@@ -333,6 +377,31 @@ pub(super) struct Compiled {
     pub internal: usize,
     pub host_entry: usize,
     pub entries: Vec<u32>,
+    /// Native stack bytes one activation takes (see [`native_frame`]).
+    pub frame: usize,
+}
+
+/// Whether `f` calls Spark functions (natively, so its frame is not the
+/// last one on the native stack).
+fn makes_calls(f: &Function) -> bool {
+    f.code.iter().any(|i| matches!(i, Instr::Call { .. }))
+}
+
+/// Native stack bytes one activation of a function takes: its frame below
+/// the frame pointer, the frame pointer and return address, and the
+/// stack arguments its caller pushes (integer arguments past the sixth
+/// and float arguments past the eighth, 8 bytes each, 16-byte aligned).
+fn native_frame(to_fp: usize, sig: &Signature) -> usize {
+    let (mut ints, mut floats) = (0usize, 0usize);
+    for p in &sig.params {
+        if p.value_type.is_float() {
+            floats += 1;
+        } else {
+            ints += 1;
+        }
+    }
+    let stack_args = (ints.saturating_sub(6) + floats.saturating_sub(8)) * 8;
+    to_fp + 16 + stack_args.next_multiple_of(16)
 }
 
 /// The Cranelift type of each machine value of a class.
@@ -432,10 +501,24 @@ fn comp_offset(k: Class, i: usize) -> i32 {
     }
 }
 
+/// Whether the internal function of `f` takes a result slot (`retp`): only
+/// functions whose result lives in memory (heap values and `unit`) do. A
+/// plain result comes back in machine registers, so leaving the slot out
+/// keeps one more argument in a machine register (x86-64 passes six).
+fn has_retp(f: &Function) -> bool {
+    Class::of(&f.ret).is_none()
+}
+
+/// Number of fixed (non-argument) parameters of the internal function of
+/// `f`: `ctx, base, fuel, depth_left, entry` and maybe `retp`.
+fn fixed_params(f: &Function) -> usize {
+    5 + usize::from(has_retp(f))
+}
+
 /// Signature of the internal function of `f`.
 fn internal_sig(f: &Function) -> Signature {
     let mut sig = Signature::new(CallConv::Tail);
-    for _ in 0..6 {
+    for _ in 0..fixed_params(f) {
         sig.params.push(AbiParam::new(types::I64));
     }
     for ty in &f.params {
@@ -456,12 +539,31 @@ fn internal_sig(f: &Function) -> Signature {
 
 /// Compiles function `fidx` of `module` from its analysis `an` (made
 /// with `inline` = [`layout::layout`]`().is_some()`).
+///
+/// A function that makes calls and whose native frame is larger than
+/// `stack::FRAME_UNIT` must check the native stack floor in its prologue
+/// (see `jit::enter`); the frame size is only known after code generation,
+/// so such a function is translated a second time with the check.
 pub(super) fn compile<C>(
     be: &mut Backend,
     module: &Module<C>,
     fidx: usize,
     an: &Analysis,
     h: &Helpers,
+) -> Result<Compiled, Refusal> {
+    match compile_once(be, module, fidx, an, h, false) {
+        Err(Refusal::BigFrame) => compile_once(be, module, fidx, an, h, true),
+        r => r,
+    }
+}
+
+fn compile_once<C>(
+    be: &mut Backend,
+    module: &Module<C>,
+    fidx: usize,
+    an: &Analysis,
+    h: &Helpers,
+    stack_check: bool,
 ) -> Result<Compiled, Refusal> {
     if be.broken {
         return Err(Refusal::Backend("backend unusable".to_string()));
@@ -476,7 +578,7 @@ pub(super) fn compile<C>(
     }
     if be.ir_total >= MODULE_IR
         || be.functions >= MODULE_FUNCTIONS
-        || be.code_bytes >= MODULE_CODE
+        || be.mem_bytes >= MODULE_CODE
         || be.codegen >= MODULE_CODEGEN
     {
         return Err(Refusal::Limit("module compile budget spent".to_string()));
@@ -512,6 +614,7 @@ pub(super) fn compile<C>(
         let mut b = FunctionBuilder::new(&mut be.cx.func, &mut be.fcx);
         let (r, over) = {
             let mut t = Tr::new(&mut b, module, f, fidx, an, h, self_ref, host_cc, lay);
+            t.stack_check = stack_check;
             let r = t.build();
             hits = t.fact_hits;
             (r, t.over)
@@ -591,7 +694,8 @@ pub(super) fn compile<C>(
     if spent > SLOW_CODEGEN {
         be.plain = true;
     }
-    if size > cap || be.code_bytes.saturating_add(size) > MODULE_CODE {
+    let charge = code_charge(size);
+    if size > cap || be.mem_bytes.saturating_add(charge) > MODULE_CODE {
         be.jit.clear_context(&mut be.cx);
         return Err(Refusal::Limit(format!(
             "too much machine code ({size} bytes for {ir_insts} IR instructions)"
@@ -602,18 +706,23 @@ pub(super) fn compile<C>(
     let frame = be.cx.compiled_code().and_then(|c| {
         c.buffer
             .frame_layout()
-            .map(|l| l.frame_to_fp_offset as usize)
+            .map(|l| native_frame(l.frame_to_fp_offset as usize, &sig))
     });
-    if frame.is_none_or(|f| f > MAX_FRAME) {
+    let Some(frame) = frame.filter(|&f| f <= MAX_FRAME) else {
         be.jit.clear_context(&mut be.cx);
         return Err(Refusal::Limit(format!("frame too large ({frame:?} bytes)")));
+    };
+    if !stack_check && frame > super::stack::FRAME_UNIT && makes_calls(f) {
+        be.jit.clear_context(&mut be.cx);
+        return Err(Refusal::BigFrame);
     }
-    if !Backend::reserve_code(size) {
+    if !Backend::reserve_code(charge) {
         be.jit.clear_context(&mut be.cx);
         return Err(Refusal::Limit("process code budget spent".to_string()));
     }
     // Counted from here on (released with the backend).
     be.code_bytes += size;
+    be.mem_bytes += charge;
     let defined = match be.cx.compiled_code() {
         Some(c) => {
             let relocs: Vec<ModuleReloc> = c
@@ -657,6 +766,7 @@ pub(super) fn compile<C>(
         internal,
         host_entry,
         entries: an.entries.iter().map(|&p| p as u32).collect(),
+        frame,
     })
 }
 
@@ -688,9 +798,12 @@ fn host_wrapper(
         b.switch_to_block(blk);
         let p = b.block_params(blk).to_vec();
         let ctxv = p[0];
-        let retp = b.ins().iadd_imm_s(ctxv, i64::from(OFF_RET));
-        let mut args = vec![p[0], p[1], p[2], p[3], p[4], retp];
-        for ap in isig.params.iter().skip(6) {
+        let mut args = vec![p[0], p[1], p[2], p[3], p[4]];
+        if has_retp(f) {
+            let retp = b.ins().iadd_imm_s(ctxv, i64::from(OFF_RET));
+            args.push(retp);
+        }
+        for ap in isig.params.iter().skip(fixed_params(f)) {
             let z = zero(&mut b, ap.value_type);
             args.push(z);
         }
@@ -714,7 +827,8 @@ fn host_wrapper(
         .map_or(0, |c| c.code_info().total_size as usize);
     be.jit.clear_context(&mut be.cx);
     r.map_err(|e| format!("code generation failed: {e:?}"))?;
-    LIVE_CODE.fetch_add(n, Ordering::Relaxed);
+    // (Its memory was charged with the function's, `code_charge`.)
+    debug_assert!(n <= WRAPPER_MAX, "host-entry wrapper of {n} bytes");
     be.code_bytes += n;
     Ok(hid)
 }
@@ -851,7 +965,9 @@ struct Tr<'a, 'b, 'c, C> {
     ctxv: ir::Value,
     basev: ir::Value,
     depthv: ir::Value,
-    retpv: ir::Value,
+    /// The result slot (`None` for a function with a plain result, see
+    /// [`has_retp`]).
+    retpv: Option<ir::Value>,
     st: RegStates,
     blocks: Vec<ir::Block>,
     exit_blk: ir::Block,
@@ -908,6 +1024,13 @@ struct Tr<'a, 'b, 'c, C> {
     fact_hits: usize,
     /// A zero of each machine type (defined in the entry block).
     zeros: [(ir::Type, ir::Value); 4],
+    /// The native-call entry checks the native stack floor itself (a
+    /// function with calls and a frame over `stack::FRAME_UNIT`, see
+    /// [`compile`]).
+    stack_check: bool,
+    /// The fuel check point at this pc was already tested by the call
+    /// before it (`Tr::call` merges it into its result test).
+    checked_at: Option<usize>,
 }
 
 /// Where an array that facts are about is held: a register (with its
@@ -1063,7 +1186,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             ctxv: p[0],
             basev: p[1],
             depthv: p[3],
-            retpv: p[5],
+            retpv: has_retp(f).then(|| p[5]),
             st: RegStates::new(vec![MEM; an.nregs]),
             blocks,
             exit_blk,
@@ -1086,6 +1209,8 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             over: false,
             fact_hits: 0,
             zeros,
+            stack_check: false,
+            checked_at: None,
         }
     }
 
@@ -1964,17 +2089,30 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             let z = self.ret_zeros();
             self.b.ins().return_(&z);
 
-            // Native call entry: check the native stack, then start with
-            // the plain parameters in variables.
+            // Native call entry: start with the plain parameters in
+            // variables. The caller's depth budget covers this frame's
+            // native stack if it fits in `stack::FRAME_UNIT` or makes no
+            // calls (see `jit::enter`); a larger one checks that the
+            // budget's levels still fit above the floor below it.
             self.switch_to(normal);
-            let sp = self.b.ins().get_stack_pointer(types::I64);
-            let floor = self
-                .b
-                .ins()
-                .load(types::I64, flags(), ctxv, OFF_STACK_FLOOR);
-            let low = self.b.ins().icmp(IntCC::UnsignedLessThan, sp, floor);
+            let low = if self.stack_check {
+                let sp = self.b.ins().get_stack_pointer(types::I64);
+                let floor = self
+                    .b
+                    .ins()
+                    .load(types::I64, flags(), ctxv, OFF_STACK_FLOOR);
+                let depth = self.depthv;
+                let units = self
+                    .b
+                    .ins()
+                    .ishl_imm_s(depth, i64::from(super::stack::LOG_FRAME_UNIT));
+                let need = self.b.ins().iadd(floor, units);
+                Some(self.b.ins().icmp(IntCC::UnsignedLessThan, sp, need))
+            } else {
+                None
+            };
             self.st = RegStates::new(vec![MEM; self.an.nregs]);
-            let mut i = 6;
+            let mut i = fixed_params(self.f);
             for (r, ty) in self.f.params.iter().enumerate() {
                 if let Some(k) = Class::of(ty) {
                     let n = k.width();
@@ -1994,10 +2132,12 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                     );
                 }
             }
-            self.raw_fuel = Some(fuelp);
-            self.pc = 0;
-            self.guard_soft(low, 0, ctx::SOFT_LIMIT);
-            self.raw_fuel = None;
+            if let Some(low) = low {
+                self.raw_fuel = Some(fuelp);
+                self.pc = 0;
+                self.guard_soft(low, 0, ctx::SOFT_LIMIT);
+                self.raw_fuel = None;
+            }
             self.reconcile_and_jump(0)?;
 
             // Interpreter entries: load the cached registers of the entry
@@ -2097,7 +2237,8 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         let n = i64::from(self.an.charged_after[pc]);
         let f = self.fuel_val();
         let need = i64::from(self.an.fuel_check[pc]);
-        if need > 0 {
+        let tested = self.checked_at.take() == Some(pc);
+        if need > 0 && !tested {
             let short = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, f, need);
             self.raw_fuel = Some(f);
             self.guard_soft(short, pc, ctx::SOFT_LIMIT);
@@ -4349,12 +4490,58 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
 
     /// A script call: native through the code table.
     #[allow(clippy::too_many_lines)]
+    /// The fuel check point right after the call at `pc`, if there is one
+    /// the call can test together with its result (see [`Self::call`]):
+    /// the fuel the check needs, or 0.
+    fn fuel_check_after(&self, pc: usize) -> i64 {
+        let next = pc + 1;
+        let same_block = self.an.block_of.get(next) == self.an.block_of.get(pc);
+        if same_block && self.an.seg_start.get(next) == Some(&true) {
+            i64::from(self.an.fuel_check[next])
+        } else {
+            0
+        }
+    }
+
+    /// The register states after a call that returned normally:
+    /// everything from `args` on is garbage in memory; whether it may hold
+    /// a heap value is what it was before the call if the callee leaves
+    /// no heap value behind (`heap_free`, with `pre` the flags before the
+    /// call), and unknown otherwise. Then the result: `res` (plain values
+    /// in machine registers) or in memory.
+    fn after_call(
+        &mut self,
+        args: Reg,
+        dst: Reg,
+        ret_k: Option<Class>,
+        res: Option<&[ir::Value]>,
+        heap_free: Option<&[bool]>,
+    ) {
+        for r in usize::from(args)..self.an.nregs {
+            self.def_mem(r);
+            if let Some(pre) = heap_free {
+                let h = pre.get(r - usize::from(args)).copied().unwrap_or(true);
+                self.st.set_heap(r, h);
+            }
+        }
+        match (ret_k, res) {
+            (Some(k), Some(v)) => self.def(usize::from(dst), k, v),
+            _ => self.def_mem(usize::from(dst)),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn call(&mut self, pc: usize, func: u16, args: Reg, dst: Reg) -> R<()> {
         let callee = self
             .module
             .functions
             .get(usize::from(func))
             .ok_or("invalid call")?;
+        // The depth budget bounds the register window only if a call moves
+        // it by less than the largest frame (see `jit::enter`).
+        if u32::from(args) >= self.f.num_regs || usize::from(dst) >= self.an.nregs {
+            return Err("call window outside the frame".to_string());
+        }
         let mut argv = Vec::new();
         for (i, ty) in callee.params.iter().enumerate() {
             let r = args + i as Reg;
@@ -4372,34 +4559,30 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         // exit (registers live after the call are live before it, except
         // `dst`).
         self.limit_dirty(pc);
-        // Limits: anything the interpreter would refuse (or have to grow
-        // the stacks for) is left to it.
+        // One budget covers the call depth, the register window and the
+        // native stack (see `jit::enter`): anything the interpreter would
+        // refuse (or have to grow the stacks for) is left to it.
         let no_depth = self
             .b
             .ins()
             .icmp_imm_s(IntCC::SignedLessThanOrEqual, self.depthv, 0);
         self.guard_soft(no_depth, pc, ctx::SOFT_LIMIT);
-        let limit = self
-            .b
-            .ins()
-            .load(types::I64, flags(), self.ctxv, OFF_REGS_LIMIT);
-        let end_off = (i64::from(args) + i64::from(callee.num_regs)) * i64::from(SLOT);
-        let end = self.b.ins().iadd_imm_s(self.basev, end_off);
-        let over = self.b.ins().icmp(IntCC::UnsignedGreaterThan, end, limit);
-        self.guard_soft(over, pc, ctx::SOFT_LIMIT);
 
         let cbase = self
             .b
             .ins()
             .iadd_imm_s(self.basev, i64::from(args) * i64::from(SLOT));
-        let retp = self
-            .b
-            .ins()
-            .iadd_imm_s(self.basev, i64::from(dst) * i64::from(SLOT));
         let fuel = self.fuel_val();
         let depth = self.b.ins().iadd_imm_s(self.depthv, -1);
         let zero = self.i64c(0);
-        let mut cargs = vec![self.ctxv, cbase, fuel, depth, zero, retp];
+        let mut cargs = vec![self.ctxv, cbase, fuel, depth, zero];
+        if has_retp(callee) {
+            let retp = self
+                .b
+                .ins()
+                .iadd_imm_s(self.basev, i64::from(dst) * i64::from(SLOT));
+            cargs.push(retp);
+        }
         cargs.extend(argv);
         // The callee may change anything: no guard fact survives the call
         // (on any path below).
@@ -4413,6 +4596,22 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         let after = self.b.create_block();
         let ret_k = Class::of(&callee.ret);
         let before = self.st.clone();
+        // A callee that leaves no heap value behind (nor do its callees)
+        // leaves the slots from `args` on as they were: those that held no
+        // heap value still hold none, and their next definitions need no
+        // drop check.
+        let heap_free: Option<Vec<bool>> = self
+            .module
+            .jit
+            .heap_free_call(self.module, usize::from(func))
+            .then(|| {
+                (usize::from(args)..self.an.nregs)
+                    .map(|r| self.st[r].heap)
+                    .collect()
+            });
+        // The fuel check point after the call, tested together with the
+        // result: one compare on the hot path.
+        let need = self.fuel_check_after(pc);
         // What the unwind path writes back, passed to it as block
         // arguments (see `Cold`).
         let ustore: Vec<(usize, Class)> = (0..self.an.nregs)
@@ -4474,20 +4673,23 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             self.b.seal_block(ok);
             self.switch_to(ok);
             self.set_fuel(r);
-            for x in usize::from(args)..self.an.nregs {
-                self.def_mem(x);
-            }
-            self.def_mem(usize::from(dst));
+            self.after_call(args, dst, None, None, heap_free.as_deref());
+            // The result and the fuel check point after the call leave
+            // after it (its segment not charged).
+            self.raw_fuel = Some(r);
+            self.pc = pc + 1;
             if let Some(k) = ret_k {
                 // The result is in the register file: load it (a tag
-                // mismatch leaves after the call, its segment not charged).
-                self.raw_fuel = Some(r);
-                self.pc = pc + 1;
+                // mismatch leaves after the call).
                 let got = self.get(usize::from(dst), k);
-                self.pc = pc;
-                self.raw_fuel = None;
                 got.ok_or("call result class")?;
             }
+            if need > 0 {
+                let short = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r, need);
+                self.guard_soft(short, pc + 1, ctx::SOFT_LIMIT);
+            }
+            self.pc = pc;
+            self.raw_fuel = None;
             self.b.ins().jump(after, NOARGS);
             let interp_st = self.st.clone();
             self.st = before.clone();
@@ -4500,20 +4702,45 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             self.after_interp = Some(interp_st);
             res
         };
+        // `r0 < 0`: the callee left machine code; `0 <= r0 < need`: it
+        // returned, but the fuel does not cover the check point after the
+        // call. Both are rare: one compare decides, a cold block tells
+        // them apart.
         let r0 = res[0];
-        let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r0, 0);
         let cont = self.b.create_block();
-        self.b.ins().brif(neg, unwind, &uargs, cont, NOARGS);
+        if need > 0 {
+            let low = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r0, need);
+            let x = self.b.create_block();
+            self.b.set_cold_block(x);
+            self.b.ins().brif(low, x, NOARGS, cont, NOARGS);
+            self.b.seal_block(x);
+            self.switch_to(x);
+            let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r0, 0);
+            let y = self.b.create_block();
+            self.b.set_cold_block(y);
+            self.b.ins().brif(neg, unwind, &uargs, y, NOARGS);
+            self.b.seal_block(y);
+            self.switch_to(y);
+            // Returned, short of fuel: leave before `pc + 1` with the
+            // call's effects done, as the check point would.
+            self.set_fuel(r0);
+            self.after_call(args, dst, ret_k, Some(&res[1..]), heap_free.as_deref());
+            self.limit_dirty(pc + 1);
+            let w = self.b.ins().iconst(types::I8, i64::from(ctx::SOFT_LIMIT));
+            let ctxv = self.ctxv;
+            self.b.ins().store(flags(), w, ctxv, OFF_EXIT_SOFT);
+            self.raw_fuel = Some(r0);
+            self.jump_exit(pc + 1);
+            self.raw_fuel = None;
+            self.st = before.clone();
+        } else {
+            let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r0, 0);
+            self.b.ins().brif(neg, unwind, &uargs, cont, NOARGS);
+        }
         self.b.seal_block(cont);
         self.switch_to(cont);
         self.set_fuel(r0);
-        for r in usize::from(args)..self.an.nregs {
-            self.def_mem(r);
-        }
-        match ret_k {
-            Some(k) => self.def(usize::from(dst), k, &res[1..]),
-            None => self.def_mem(usize::from(dst)),
-        }
+        self.after_call(args, dst, ret_k, Some(&res[1..]), heap_free.as_deref());
         self.b.ins().jump(after, NOARGS);
         if let Some(other) = self.after_interp.take() {
             // The nested path's result is clean in memory where the native
@@ -4555,6 +4782,9 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
 
         self.st = after_st;
         self.switch_to(after);
+        if need > 0 {
+            self.checked_at = Some(pc + 1);
+        }
         Ok(())
     }
 
@@ -4607,7 +4837,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 } else {
                     (self.i64c(0), self.i64c(0))
                 };
-                let retp = self.retpv;
+                let retp = self.retpv.ok_or("no result slot")?;
                 let r = self.call_helper(sig, self.h.ret_mem, &[ctxv, base, sv, retp, a, b])[0];
                 let f = self.fuel_val();
                 let f = self.unless_panicked(r, f);
@@ -4625,7 +4855,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                     self.b.seal_block(c);
                     self.switch_to(c);
                 }
-                let retp = self.retpv;
+                let retp = self.retpv.ok_or("no result slot")?;
                 self.drop_check_at(retp, 0, false);
                 let t = self.b.ins().iconst(types::I8, i64::from(TAG_UNIT));
                 self.b.ins().store(flags(), t, retp, 0);

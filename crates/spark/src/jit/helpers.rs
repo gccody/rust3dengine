@@ -381,11 +381,13 @@ fn call_interp_body<C>(
     let Some(b) = slot_index(ctx, base) else {
         bad_pointer("frame base");
     };
+    // The interpreter's depth budget (machine code counts a smaller one,
+    // see `JitCtx::depth_bias`).
     let (Ok(fi), Ok(a), Ok(d), Ok(depth)) = (
         u32::try_from(func),
         usize::try_from(args),
         usize::try_from(dst),
-        usize::try_from(depth_left),
+        usize::try_from(depth_left.saturating_add(ctx.depth_bias)),
     ) else {
         return -2;
     };
@@ -393,13 +395,20 @@ fn call_interp_body<C>(
         return -2;
     };
     let callee_base = b + a;
-    if !ctx.nest
-        || ctx.critical != 0
+    if !ctx.nest || b.saturating_add(d) >= ctx.regs_len {
+        return -2;
+    }
+    // Limits of this call (depth, native stack, registers) and an open
+    // write-back sequence say nothing about the caller's code: the exit
+    // that follows does not count towards abandoning it, even if the
+    // callee never gets machine code (deep recursion alternating between
+    // machine code and the interpreter ends up here at every level).
+    if ctx.critical != 0
         || depth == 0
         || !super::stack::may_nest(super::stack::here(), NEST_STACK)
         || callee_base.saturating_add(callee.num_regs as usize) > ctx.max_regs
-        || b.saturating_add(d) >= ctx.regs_len
     {
+        ctx.nest_limited = 1;
         return -2;
     }
     module
@@ -456,10 +465,10 @@ fn call_interp_body<C>(
         // reserved capacity, and fatal if it ever happened.
         bad_pointer("register stack (moved by a nested run)");
     }
-    // The stack may have grown (within its capacity): later native calls
-    // may use the new part.
+    // The stack may have grown (within its capacity): helpers may use the
+    // new part. (Native calls stay within the part the depth budget was
+    // computed for at entry.)
     ctx.regs_len = regs.len();
-    ctx.regs_limit = regs_ptr.wrapping_add(regs.len().min(ctx.max_regs));
     match outcome {
         crate::vm::Nested::Done(v) => {
             if let Some(slot) = regs.get_mut(b + d) {

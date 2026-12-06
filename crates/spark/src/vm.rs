@@ -588,6 +588,12 @@ impl Vm {
         Meter::new(&self.config, self.message_limit)
     }
 
+    /// Reserved capacity of the register stack (for the JIT's tests).
+    #[cfg(test)]
+    pub(crate) fn regs_capacity(&self) -> usize {
+        self.regs.capacity()
+    }
+
     /// Number of instructions executed by the most recent top-level call.
     #[must_use]
     pub fn last_instruction_count(&self) -> u64 {

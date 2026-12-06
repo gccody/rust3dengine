@@ -1523,6 +1523,139 @@ fn run(n: int) -> int {{
     }
 }
 
+/// Mutual recursion, self recursion with several arguments, and calls in
+/// loops: the native call path (merged fuel check after a call, depth
+/// check only at the call, results in registers).
+const CALLS: &str = "fn even(n: int) -> bool { if n == 0 { return true } return odd(n - 1) }
+fn odd(n: int) -> bool { if n == 0 { return false } return even(n - 1) }
+fn tri(n: int, acc: int) -> int {
+    if n == 0 { return acc }
+    let a = n * 3
+    return tri(n - 1, acc + a - n - n)
+}
+fn half(x: float, n: int) -> float { if n == 0 { return x } return half(x * 0.5, n - 1) + 1.0 }
+fn main(n: int) -> int {
+    var t = 0
+    for i in 0..n {
+        if even(i) { t += tri(i, 1) } else { t -= 1 }
+        t += int(half(float(i), i % 7))
+    }
+    return t
+}";
+
+#[test]
+fn calls_agree_with_every_depth_register_and_instruction_limit() {
+    let args = [Value::Int(60)];
+    let out = same(CALLS, "main", &args, 3, &unlimited);
+    let total = out[0].instructions;
+    assert!(out[0].result.starts_with("ok: Int("), "{}", out[0].result);
+    if JitMode::available() {
+        let module = compile_ok(CALLS);
+        run(&module, "main", &args, JitMode::Eager, 1, &unlimited);
+        let st = module.jit_stats();
+        // `main`, `even`, `odd`, `tri`, `half` and the globals' initializer.
+        assert!(st.compiled >= 5, "{st:?}");
+        assert_eq!(st.side_exits, 0, "{st:?}");
+    }
+    // Every depth limit, up to deeper than the program goes.
+    for depth in 1..=64 {
+        let out = same(CALLS, "main", &args, 1, &|c: &mut VmConfig| {
+            c.max_call_depth = depth
+        });
+        if depth < 61 {
+            assert!(
+                out[0].result.contains("maximum call depth"),
+                "depth {depth}: {}",
+                out[0].result
+            );
+        }
+    }
+    for regs in (1..400).step_by(3) {
+        same(CALLS, "main", &args, 1, &|c: &mut VmConfig| {
+            c.max_registers = regs
+        });
+    }
+    // Every instruction budget near the start, then a sweep: budgets end
+    // inside callees, right after returns and at loop back edges.
+    let step = (total / 500).max(1);
+    let mut budget = 1;
+    while budget <= total + 1 {
+        let out = same(CALLS, "main", &args, 1, &|c: &mut VmConfig| {
+            c.instruction_budget = Some(budget)
+        });
+        if budget < total {
+            assert!(
+                out[0].result.contains("instruction budget exceeded"),
+                "budget {budget}: {}",
+                out[0].result
+            );
+            assert_eq!(out[0].instructions, budget);
+        }
+        budget += if budget < 400 { 1 } else { step };
+    }
+}
+
+/// `f` (compiled) and `big` (too large to compile, so run by a nested
+/// interpreter run from machine code) recurse through each other.
+fn alternating() -> String {
+    guard_heavy(400, 3000, false)
+        .replace("fn main()", "fn unused()")
+        .replace(
+            "    return s\n}",
+            "    if d <= 0 { return s % 1000 }\n    return s % 1000 + f(d - 1)\n}",
+        )
+        + "
+fn f(d: int) -> int {
+    if d <= 0 { return 1 }
+    let a = d * 2
+    return big(d - 1) % 1000 + a - d - d + 1
+}"
+}
+
+#[test]
+fn recursion_through_interpreted_callees_agrees_and_keeps_its_code() {
+    if !JitMode::available() {
+        return;
+    }
+    let src = alternating();
+    // Deep enough that native → interpreted → native nesting runs out of
+    // room for nested runs long before the call depth limit: the calls
+    // past that point leave machine code (soft exits) without the caller
+    // being abandoned for it.
+    let cfg = |c: &mut VmConfig| {
+        c.max_call_depth = 20_000;
+        c.instruction_budget = Some(1 << 34);
+    };
+    let module = compile_ok(&src);
+    for _ in 0..3 {
+        let out = run(&module, "f", &[Value::Int(3000)], JitMode::Eager, 1, &cfg);
+        assert!(out[0].result.starts_with("ok: "), "{}", out[0].result);
+    }
+    let st = module.jit_stats();
+    assert!(module.jit_is_compiled("f"), "{st:?}");
+    assert!(!module.jit_is_compiled("big"), "{st:?}");
+    assert_eq!(st.abandoned, 0, "{st:?}");
+    assert!(st.interpreted_calls > 0, "{st:?}");
+    same(&src, "f", &[Value::Int(3000)], 2, &cfg);
+    // Limits at every depth of the alternation.
+    for depth in 1..=24 {
+        same(&src, "f", &[Value::Int(20)], 1, &|c: &mut VmConfig| {
+            c.max_call_depth = depth
+        });
+    }
+    let total = same(&src, "f", &[Value::Int(6)], 1, &unlimited)[0].instructions;
+    for budget in (1..total + 2).step_by((total as usize / 300).max(1)) {
+        same(&src, "f", &[Value::Int(6)], 1, &|c: &mut VmConfig| {
+            c.instruction_budget = Some(budget)
+        });
+    }
+    for regs in [5, 50, 500, 1500, 3000, 5000] {
+        same(&src, "f", &[Value::Int(20)], 1, &|c: &mut VmConfig| {
+            c.max_registers = regs
+        });
+    }
+}
+
 /// Deep native recursion ending in a call to a function with a large
 /// frame (the shape that overflowed a 256 KiB stack).
 fn stack_hungry() -> String {

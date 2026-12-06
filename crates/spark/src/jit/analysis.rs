@@ -909,6 +909,80 @@ pub(super) fn ends_segment(instr: &Instr, inline: bool) -> bool {
     }
 }
 
+/// Whether function `f` itself never puts a heap value into one of its
+/// registers: its parameters are all plain, and none of its instructions
+/// defines a register with anything but a plain value (moves only copy
+/// values that exist in the frame, so with no heap source they copy plain
+/// ones; calls return a plain value or `unit`). A conservative syntactic
+/// check: anything else counts as a possible heap value.
+fn makes_no_heap<C>(module: &Module<C>, f: &Function) -> bool {
+    if !f.params.iter().all(|t| Class::of(t).is_some()) {
+        return false;
+    }
+    let cx = Ctx {
+        module,
+        f,
+        inline: false,
+        spec: &[],
+    };
+    f.code.iter().enumerate().all(|(pc, instr)| match *instr {
+        Instr::Move { .. } => true,
+        Instr::Call { func, .. } => module
+            .functions
+            .get(usize::from(func))
+            .is_some_and(|g| g.ret == Type::Unit || Class::of(&g.ret).is_some()),
+        _ => {
+            let e = effect(&cx, pc, instr, &AllMem);
+            e.clobber_from.is_none() && e.defs.iter().all(|&(_, d)| matches!(d, Def::Plain(_)))
+        }
+    })
+}
+
+/// Per function of `module`: a call to it leaves no heap value in any
+/// register slot it or its callees use, other than those that held one
+/// before the call. True when no function reachable from it through calls
+/// puts a heap value into a register ([`makes_no_heap`]): those functions
+/// only ever write plain values to the register stack (their results
+/// included), and every slot nobody writes keeps what it held.
+///
+/// Computed for the whole module at once, in time linear in its code:
+/// the functions that can reach one that makes heap values, found by
+/// walking the call graph backwards from those.
+pub(super) fn heap_free_calls<C>(module: &Module<C>) -> Box<[bool]> {
+    let n = module.functions.len();
+    let mut callers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut bad: Vec<bool> = vec![false; n];
+    let mut todo = Vec::new();
+    for (i, f) in module.functions.iter().enumerate() {
+        for instr in &f.code {
+            if let Instr::Call { func, .. } = *instr {
+                match callers.get_mut(usize::from(func)) {
+                    Some(c) => c.push(i),
+                    // A call to no function: never trusted.
+                    None => bad[i] = true,
+                }
+            }
+        }
+        if !makes_no_heap(module, f) {
+            bad[i] = true;
+        }
+    }
+    for (i, b) in bad.iter().enumerate() {
+        if *b {
+            todo.push(i);
+        }
+    }
+    while let Some(g) = todo.pop() {
+        for &c in &callers[g] {
+            if !bad[c] {
+                bad[c] = true;
+                todo.push(c);
+            }
+        }
+    }
+    bad.into_iter().map(|b| !b).collect()
+}
+
 /// A state where every register is in memory.
 struct AllMem;
 impl Locs for AllMem {

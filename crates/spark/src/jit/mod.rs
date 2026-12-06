@@ -157,6 +157,9 @@ struct FnState {
     /// (not for callees it looked into), kept for its compilation so the
     /// function is analysed once.
     analysis: RefCell<Option<Box<analysis::Analysis>>>,
+    /// Native stack bytes one activation of the machine code takes (its
+    /// frame, return address and stack arguments), once compiled.
+    frame: Cell<usize>,
 }
 
 /// Memo of [`JitState::profitable`].
@@ -209,6 +212,17 @@ pub(crate) struct JitState<C> {
     /// Side exits at a native call because the callee had no machine code
     /// and could not be run nested.
     call_exits: Cell<u64>,
+    /// The most registers any function of the module uses (bounds how far
+    /// one native call can move the register window, see [`enter`]).
+    max_frame_regs: std::cell::OnceCell<usize>,
+    /// Per function: calls to it leave no new heap value in the register
+    /// stack (`analysis::heap_free_calls`), computed when first needed.
+    heap_free: std::cell::OnceCell<Box<[bool]>>,
+    /// Some compiled function calls a function other than itself: machine
+    /// code may then call a function without machine code through a
+    /// nested interpreter run, which needs the register stack reserved
+    /// (see [`enter`]). Until then no native run reserves it.
+    calls_others: Cell<bool>,
     _host: PhantomData<fn(&mut C)>,
 }
 
@@ -225,6 +239,7 @@ impl<C> JitState<C> {
                     deopts: Cell::new(0),
                     profit: Cell::new(Profit::Unknown),
                     analysis: RefCell::new(None),
+                    frame: Cell::new(0),
                 })
                 .collect(),
             table: (0..functions).map(|_| Cell::new(0)).collect(),
@@ -240,6 +255,9 @@ impl<C> JitState<C> {
             abandoned: Cell::new(0),
             nested_calls: Cell::new(0),
             call_exits: Cell::new(0),
+            max_frame_regs: std::cell::OnceCell::new(),
+            heap_free: std::cell::OnceCell::new(),
+            calls_others: Cell::new(false),
             _host: PhantomData,
         }
     }
@@ -296,6 +314,29 @@ impl<C> JitState<C> {
 }
 
 impl<C> JitState<C> {
+    /// The most registers a function of `module` uses.
+    fn max_frame_regs(&self, module: &Module<C>) -> usize {
+        *self.max_frame_regs.get_or_init(|| {
+            module
+                .functions
+                .iter()
+                .map(|f| f.num_regs as usize)
+                .max()
+                .unwrap_or(0)
+                .max(1)
+        })
+    }
+
+    /// Whether a call to `func` leaves no new heap value in the register
+    /// stack (see `analysis::heap_free_calls`).
+    pub(super) fn heap_free_call(&self, module: &Module<C>, func: usize) -> bool {
+        self.heap_free
+            .get_or_init(|| analysis::heap_free_calls(module))
+            .get(func)
+            .copied()
+            .unwrap_or(false)
+    }
+
     /// Analyses `func` within what is left of the module's analysis
     /// budget, and charges what the analysis spent (also when it refuses).
     fn analyze(&self, module: &Module<C>, func: usize) -> Result<analysis::Analysis, String> {
@@ -434,6 +475,14 @@ impl<C> JitState<C> {
                     slot.set(code.internal);
                 }
                 fs.host_entry.set(code.host_entry);
+                fs.frame.set(code.frame);
+                if module.functions.get(func).is_some_and(|f| {
+                    f.code.iter().any(
+                        |i| matches!(i, crate::bytecode::Instr::Call { func: c, .. } if usize::from(*c) != func),
+                    )
+                }) {
+                    self.calls_others.set(true);
+                }
                 *fs.entries.borrow_mut() = code.entries.into_boxed_slice();
                 fs.status.set(Status::Compiled);
                 fs.heat.set(0);
@@ -452,6 +501,10 @@ impl<C> JitState<C> {
                     // tests). Its callers keep their machine code; their
                     // native calls to it leave machine code softly, and
                     // only frequent ones lead to abandoning the caller.
+                    translate::Refusal::BigFrame => {
+                        self.failures.set(self.failures.get() + 1);
+                        "frame size unresolved".to_string()
+                    }
                     translate::Refusal::Function(e) | translate::Refusal::Backend(e) => {
                         self.failures.set(self.failures.get() + 1);
                         log::warn!("spark jit: failed to translate `{name}` (#{func}): {e}");
@@ -579,11 +632,17 @@ pub(crate) fn enter<C>(
             };
             let h = fs.heat.get().saturating_sub(cost);
             fs.heat.set(h);
-            // (Too little stack to compile: try again at a later poll.)
-            if h > 0
-                || !stack::may_compile(stack::here(), false)
-                || !st.ensure_compiled(module, fidx)
-            {
+            if h > 0 {
+                return Outcome::NotEntered;
+            }
+            if !stack::may_compile(stack::here(), false) {
+                // Too little stack to compile, or a stack the platform
+                // does not know (a fiber): try again after another round
+                // of heat, not at every call.
+                fs.heat.set(HOT);
+                return Outcome::NotEntered;
+            }
+            if !st.ensure_compiled(module, fidx) {
                 return Outcome::NotEntered;
             }
         }
@@ -612,9 +671,14 @@ pub(crate) fn enter<C>(
     // without machine code) must never move the register stack: reserve
     // now, before any pointer into it exists, what the interpreter can
     // ever grow it to. Capacity is address space; pages are touched only
-    // when the stack really grows.
+    // when the stack really grows (but on Windows, and under strict
+    // overcommit, it is committed memory: so only once some compiled
+    // function calls another function, the only way machine code reaches
+    // a nested run; functions compiled during this run are compiled by
+    // nested runs, so none can appear while `calls_others` is unset).
     let nest_cap = e.max_regs.checked_add(crate::vm::WINDOW);
     let nest = match nest_cap {
+        Some(_) if !st.calls_others.get() => false,
         Some(cap) if e.max_regs <= MAX_NEST_REGS => {
             cap <= e.regs.capacity()
                 || e.regs
@@ -632,12 +696,45 @@ pub(crate) fn enter<C>(
     let depth_left = (e.max_depth as i64)
         .saturating_sub(1)
         .saturating_sub(e.frames.len() as i64);
-    let Some(stack_floor) = stack::floor(stack::here()) else {
+    let here = stack::here();
+    let Some(stack_floor) = stack::floor(here) else {
+        // Too little stack left, or a foreign one: the interpreter runs
+        // the function; polled again after a round of heat, not at every
+        // call.
+        fs.heat.set(HOT);
         return Outcome::NotEntered;
     };
+    // One budget bounds every native call (see "Calls" in
+    // `docs/spark/jit.md`): machine code only checks that the budget is
+    // positive and passes one less to the callee, so it also bounds
+    //
+    // * the register window: each native call moves it up by fewer than
+    //   `max_frame_regs` slots (`args < num_regs`, checked by the
+    //   translator) and the callee's frame takes at most that many, so
+    //   `depth` more levels fit below `limit` if `(depth + 1) *
+    //   max_frame_regs` slots do;
+    // * the native stack: each level whose frame fits in
+    //   `stack::FRAME_UNIT` takes at most that much, so `depth` more levels
+    //   stay above the floor if `depth` units fit between the entered
+    //   function's frame and the floor. Larger frames of functions that
+    //   make calls check `sp >= floor + depth * FRAME_UNIT` in their
+    //   prologue (`Tr::build`), which keeps this true below them.
+    //
+    // The interpreter's own depth is the budget plus `depth_bias` (for
+    // nested interpreter runs). Running out of the budget before the
+    // interpreter's limit is a soft exit: the interpreter makes the call
+    // and machine code is entered again with a fresh budget.
+    let max_frame = st.max_frame_regs(module);
+    let regs_room = limit.saturating_sub(base) / max_frame;
+    let stack_room = here
+        .saturating_sub(stack_floor)
+        .saturating_sub(stack::ENTRY_SLACK)
+        .saturating_sub(fs.frame.get())
+        / stack::FRAME_UNIT;
+    let room = i64::try_from(regs_room.saturating_sub(1).min(stack_room)).unwrap_or(i64::MAX);
+    let native_depth = depth_left.min(room);
+    let depth_bias = depth_left - native_depth;
     let mut jctx = JitCtx {
-        // `limit <= len`: within or one past the end of the allocation.
-        regs_limit: regs_ptr.wrapping_add(limit),
         globals: e.globals.as_mut_ptr(),
         table: st.table.as_ptr().cast::<usize>(),
         self_entity: e.self_entity,
@@ -656,7 +753,9 @@ pub(crate) fn enter<C>(
         regs_ptr,
         regs_len,
         regs_vec,
+        depth_bias,
         nest,
+        nest_limited: 0,
         max_regs: e.max_regs,
         call_depth_max: e.call_depth_max,
         mode: e.mode,
@@ -685,8 +784,8 @@ pub(crate) fn enter<C>(
     // lives as long as `module`, which outlives this call. The wrapper and
     // everything it calls only access: `jctx` (alive for the call), the
     // frame `base..base + num_regs` of the register stack (checked above)
-    // and the frames of native callees (each checked against
-    // `regs_limit` before the call), the globals (`globals_len` matches
+    // and the frames of native callees (within `limit`: bounded by the
+    // depth budget `native_depth`, see above), the globals (`globals_len` matches
     // the module, so constant global indices validated at compile time are
     // in bounds), and the VM state behind the other pointers, through safe
     // helpers. None of the references those pointers were derived from is
@@ -698,7 +797,7 @@ pub(crate) fn enter<C>(
             &raw mut jctx,
             base_ptr,
             native_fuel as i64,
-            depth_left,
+            native_depth,
             entry_id,
         )
     };
@@ -744,17 +843,18 @@ pub(crate) fn enter<C>(
         // count it if the callee never will be.
         ctx::SOFT_NO_CODE => {
             st.call_exits.set(st.call_exits.get() + 1);
-            module
-                .functions
-                .get(jctx.exit_func as usize)
-                .and_then(|f| f.code.get(jctx.exit_pc as usize))
-                .is_some_and(|i| match i {
-                    crate::bytecode::Instr::Call { func, .. } => st
-                        .funcs
-                        .get(usize::from(*func))
-                        .is_none_or(|c| c.status.get() == Status::Failed),
-                    _ => true,
-                })
+            jctx.nest_limited == 0
+                && module
+                    .functions
+                    .get(jctx.exit_func as usize)
+                    .and_then(|f| f.code.get(jctx.exit_pc as usize))
+                    .is_some_and(|i| match i {
+                        crate::bytecode::Instr::Call { func, .. } => st
+                            .funcs
+                            .get(usize::from(*func))
+                            .is_none_or(|c| c.status.get() == Status::Failed),
+                        _ => true,
+                    })
         }
         _ => false,
     };
@@ -805,6 +905,10 @@ pub(crate) fn stats<C>(module: &Module<C>) -> crate::bytecode::JitStats {
         call_exits: st.call_exits.get(),
         fact_hits: match module.jit.backend.try_borrow() {
             Ok(b) => b.as_ref().map_or(0, |be| be.fact_hits),
+            Err(_) => 0,
+        },
+        code_memory: match module.jit.backend.try_borrow() {
+            Ok(b) => b.as_ref().map_or(0, |be| be.mem_bytes),
             Err(_) => 0,
         },
     }
@@ -987,6 +1091,78 @@ fn outer(n: int) -> int {
         // `outer` left at once, without becoming an interpreter frame: no
         // side exit was taken.
         assert_eq!(module.jit_stats().side_exits, exits);
+    }
+
+    /// The register stack is reserved for nested interpreter runs only
+    /// once a compiled function calls a function other than itself; code
+    /// memory is charged in whole pages per function and wrapper; a
+    /// function with a large frame that makes calls is compiled with a
+    /// stack check in its prologue rather than refused.
+    #[test]
+    fn reservation_code_memory_and_large_frames() {
+        let mut locals = String::new();
+        let mut sum = String::from("a");
+        for i in 0..40 {
+            locals.push_str(&format!("    let v{i} = a + {i}.25\n"));
+            sum.push_str(&format!(" + v{i}"));
+        }
+        let src = format!(
+            "fn fib(n: int) -> int {{ if n < 2 {{ return n }} return fib(n - 1) + fib(n - 2) }}
+fn deep(n: int, a: float) -> float {{
+    if n == 0 {{ return a }}
+{locals}    return deep(n - 1, ({sum}) * 0.0001)
+}}
+fn leaf(n: int) -> int {{ return n * 2 }}
+fn other(n: int) -> int {{ return leaf(n) + 1 }}"
+        );
+        let reg: HostRegistry<()> = HostRegistry::new();
+        let module = Rc::new(crate::compile(&src, "t.spark", &reg).unwrap());
+        let mut vm = Vm::new();
+        vm.config_mut().jit = JitMode::Eager;
+        let mut inst = Instance::new(Rc::clone(&module), 1);
+        inst.init_globals(&mut vm, &mut ()).unwrap();
+        let want = Value::Int(610);
+        assert_eq!(
+            inst.call(&mut vm, "fib", &[Value::Int(15)], &mut ())
+                .unwrap(),
+            want
+        );
+        if !module.jit_is_compiled("fib") {
+            return; // no JIT on this machine
+        }
+        let st = module.jit_stats();
+        let page = super::translate::page_size();
+        assert!(st.code_bytes < page, "{st:?}");
+        // `fib` (no globals to initialize): code and wrapper each.
+        assert_eq!(st.code_memory, 2 * page, "{st:?}");
+        assert!(
+            vm.regs_capacity() < vm.config().max_registers,
+            "{}",
+            vm.regs_capacity()
+        );
+        // Self recursion with a frame larger than a frame unit.
+        inst.call(
+            &mut vm,
+            "deep",
+            &[Value::Int(50), Value::Float(1.0)],
+            &mut (),
+        )
+        .unwrap();
+        assert!(module.jit_is_compiled("deep"));
+        let fidx = module
+            .functions
+            .iter()
+            .position(|f| &*f.name == "deep")
+            .unwrap();
+        assert!(module.jit.funcs[fidx].frame.get() > super::stack::FRAME_UNIT);
+        assert!(vm.regs_capacity() < vm.config().max_registers);
+        // A call to another function: reserved from the next native run.
+        inst.call(&mut vm, "other", &[Value::Int(5)], &mut ())
+            .unwrap();
+        assert!(module.jit_is_compiled("other"));
+        inst.call(&mut vm, "other", &[Value::Int(5)], &mut ())
+            .unwrap();
+        assert!(vm.regs_capacity() >= vm.config().max_registers);
     }
 
     fn call_a_off(module: &Rc<crate::Module<()>>) -> i64 {

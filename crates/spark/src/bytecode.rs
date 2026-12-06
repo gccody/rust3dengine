@@ -1080,6 +1080,9 @@ pub struct JitStats {
     pub ir_instructions: usize,
     /// Bytes of machine code.
     pub code_bytes: usize,
+    /// Code memory charged against the code budgets: every compiled
+    /// function's code and host wrapper, each rounded up to whole pages.
+    pub code_memory: usize,
     /// Native runs started by the interpreter.
     pub native_runs: u64,
     /// Native runs that ended in a side exit.
