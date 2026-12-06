@@ -23,7 +23,7 @@
 use super::ctx::{EXIT_FAULT, JitCtx};
 use super::step::{self, St, Step};
 use crate::bytecode::Module;
-use crate::value::Value;
+use crate::value::{Array, Value};
 use crate::vm::{Frame, put};
 use std::panic::AssertUnwindSafe;
 
@@ -385,6 +385,21 @@ fn assign(slot: &mut Value, src: &Value) {
     }
 }
 
+/// Moves `v` into `slot` variant by variant (see [`assign`]).
+#[inline(always)]
+pub(super) fn assign_owned(slot: &mut Value, v: Value) {
+    match v {
+        Value::Bool(_)
+        | Value::Int(_)
+        | Value::Float(_)
+        | Value::Vec2(_)
+        | Value::Vec3(_)
+        | Value::Quat(_)
+        | Value::Entity(_) => assign(slot, &v),
+        other => put(slot, other),
+    }
+}
+
 /// Copy of `src` read variant by variant (see [`assign`]).
 #[inline(always)]
 fn copy_of(src: &Value) -> Value {
@@ -440,14 +455,60 @@ pub(super) extern "C" fn jit_get_field(
         return fail(ctx, BAD_REG);
     };
     let fi = usize::try_from(field).unwrap_or(usize::MAX);
-    let v = match usize::try_from(src).ok().and_then(|s| regs.get(s)) {
-        Some(Value::Struct(s)) => s.fields.get(fi).map(copy_of),
-        Some(Value::Enum(e)) => e.payload.get(fi).map(copy_of),
+    match copy_within(regs, dst, src, |v| match v {
+        Value::Struct(s) => s.fields.get(fi),
+        Value::Enum(e) => e.payload.get(fi),
         _ => None,
+    }) {
+        Copied::Done => 0,
+        Copied::BadReg => fail(ctx, BAD_REG),
+        Copied::Missing => fail(ctx, crate::builtins::TYPE_FAULT),
+    }
+}
+
+/// Outcome of [`copy_within`].
+enum Copied {
+    Done,
+    BadReg,
+    Missing,
+}
+
+/// Copies the value `pick` finds inside register `src` into register
+/// `dst`, writing it straight into the slot (see [`assign`]): a helper
+/// that first builds the result as an `Option<Value>` or `Result<Value,
+/// _>` moves it between misaligned stack slots, and every such move of
+/// bytes just stored piecewise stalls on store forwarding (it was most of
+/// a helper call's cost).
+#[inline(always)]
+fn copy_within(
+    regs: &mut [Value],
+    dst: i64,
+    src: i64,
+    pick: impl FnOnce(&Value) -> Option<&Value>,
+) -> Copied {
+    let (Ok(d), Ok(s)) = (usize::try_from(dst), usize::try_from(src)) else {
+        return Copied::BadReg;
     };
-    match v {
-        Some(v) => store_result(ctx, regs, dst, &v),
-        None => fail(ctx, crate::builtins::TYPE_FAULT),
+    if d == s {
+        let Some(v) = regs.get(s).and_then(pick).map(copy_of) else {
+            return if s < regs.len() {
+                Copied::Missing
+            } else {
+                Copied::BadReg
+            };
+        };
+        put(&mut regs[d], v);
+        return Copied::Done;
+    }
+    match regs.get_disjoint_mut([d, s]) {
+        Ok([slot, from]) => match pick(from) {
+            Some(v) => {
+                assign(slot, v);
+                Copied::Done
+            }
+            None => Copied::Missing,
+        },
+        Err(_) => Copied::BadReg,
     }
 }
 
@@ -470,6 +531,42 @@ pub(super) extern "C" fn jit_get_index(
     let Some(regs) = (unsafe { frame(ctx, base) }) else {
         return fail(ctx, BAD_REG);
     };
+    // The fast path writes the element straight into `dst` (see
+    // `copy_within`); anything unusual (a fault, `dst` aliasing the array)
+    // takes the interpreter's own function, which also builds the fault.
+    let i = if by_value != 0 {
+        Some(idx)
+    } else {
+        match usize::try_from(idx).ok().and_then(|k| regs.get(k)) {
+            Some(Value::Int(i)) => Some(*i),
+            _ => None,
+        }
+    };
+    let field = u8::try_from(field).ok();
+    if let (Some(i), Ok(d)) = (i, usize::try_from(dst)) {
+        let done = if glob >= 0 {
+            // SAFETY: see `globals`.
+            let g = unsafe { globals(ctx) };
+            match (
+                usize::try_from(glob).ok().and_then(|k| g.get(k)),
+                regs.get_mut(d),
+            ) {
+                (Some(a), Some(slot)) => load_elem(slot, a, i, field),
+                _ => false,
+            }
+        } else {
+            match usize::try_from(arr)
+                .ok()
+                .and_then(|a| regs.get_disjoint_mut([d, a]).ok())
+            {
+                Some([slot, a]) => load_elem(slot, a, i, field),
+                None => false,
+            }
+        };
+        if done {
+            return 0;
+        }
+    }
     let r = {
         let a = if glob >= 0 {
             // SAFETY: see `globals`.
@@ -485,9 +582,9 @@ pub(super) extern "C" fn jit_get_index(
             }
         };
         match a {
-            Ok(a) => with_index(regs, idx, by_value, |i| match u8::try_from(field) {
-                Ok(f) => crate::vm::get_index_field(a, i, f),
-                Err(_) => crate::vm::get_index(a, i),
+            Ok(a) => with_index(regs, idx, by_value, |i| match field {
+                Some(f) => crate::vm::get_index_field(a, i, f),
+                None => crate::vm::get_index(a, i),
             })
             .unwrap_or_else(|| Err(BAD_REG.to_string())),
             Err(e) => Err(e),
@@ -497,6 +594,59 @@ pub(super) extern "C" fn jit_get_index(
         Ok(v) => store_result(ctx, regs, dst, v),
         Err(e) => fail(ctx, e.clone()),
     }
+}
+
+/// Copies element `i` of array `a` (field `field` of the struct or enum
+/// there, if given) into `slot`, the way `vm::get_index` /
+/// `vm::get_index_field` read it; `false`, with nothing changed, wherever
+/// those would fault (left to them, to build the message).
+#[inline(always)]
+fn load_elem(slot: &mut Value, a: &Value, i: i64, field: Option<u8>) -> bool {
+    let Value::Array(items) = a else {
+        return false;
+    };
+    let Ok(items) = items.try_borrow() else {
+        return false;
+    };
+    let Ok(k) = usize::try_from(i) else {
+        return false;
+    };
+    macro_rules! typed {
+        ($v:expr, $R:ident) => {{
+            let Some(x) = $v.get(k) else { return false };
+            let x = *x;
+            match slot {
+                Value::$R(s) => *s = x,
+                s => put(s, Value::$R(x)),
+            }
+        }};
+    }
+    match (&*items, field) {
+        (Array::Values(v), None) => match v.get(k) {
+            Some(x) => assign(slot, x),
+            None => return false,
+        },
+        (Array::Values(v), Some(f)) => {
+            let x = match v.get(k) {
+                Some(Value::Struct(s)) => s.fields.get(usize::from(f)),
+                Some(Value::Enum(e)) => e.payload.get(usize::from(f)),
+                _ => None,
+            };
+            match x {
+                Some(x) => assign(slot, x),
+                None => return false,
+            }
+        }
+        (_, Some(_)) => return false,
+        (Array::Bool(v), None) => typed!(v, Bool),
+        (Array::Int(v), None) => typed!(v, Int),
+        (Array::Float(v), None) => typed!(v, Float),
+        (Array::Vec2(v), None) => typed!(v, Vec2),
+        (Array::Vec3(v), None) => typed!(v, Vec3),
+        (Array::Quat(v), None) => typed!(v, Quat),
+        (Array::Entity(v), None) => typed!(v, Entity),
+    }
+    true
 }
 
 /// `SetIndex`.
