@@ -1634,7 +1634,18 @@ mod tests {
     #[test]
     fn ints_format_like_to_string_and_are_charged_their_length() {
         let mut meter = Meter::unlimited();
-        for i in [0, 7, -7, 10, 99, 100, 12345, i64::MAX, i64::MIN, i64::MIN + 1] {
+        for i in [
+            0,
+            7,
+            -7,
+            10,
+            99,
+            100,
+            12345,
+            i64::MAX,
+            i64::MIN,
+            i64::MIN + 1,
+        ] {
             let before = meter.heap;
             let v = int_to_str(i, &mut meter).unwrap();
             assert_eq!(v, Value::str(&i.to_string()));
