@@ -110,6 +110,70 @@ pub fn registry() -> (HostRegistry<World>, StandardHooks) {
         ))
     })
     .unwrap();
+    // Host functions that change an array's storage behind the script's
+    // back (the JIT's container guards must notice).
+    r.function(
+        "arrays",
+        "generalize",
+        &[Type::array(Type::Int)],
+        Type::Unit,
+        |w, args| {
+            if let Some(Value::Array(a)) = args.first() {
+                a.borrow_mut().generalize();
+            }
+            w.log.push("generalize".into());
+            Ok(Value::Unit)
+        },
+    )
+    .unwrap();
+    r.function(
+        "arrays",
+        "devalue",
+        &[Type::array(Type::Float)],
+        Type::Unit,
+        |w, args| {
+            if let Some(Value::Array(a)) = args.first() {
+                let items = a.borrow().to_vec();
+                let mut v = spark::Array::with_kind(spark::ArrayKind::Values, items.len());
+                for x in items {
+                    v.push(x);
+                }
+                v.generalize();
+                *a.borrow_mut() = v;
+            }
+            w.log.push("devalue".into());
+            Ok(Value::Unit)
+        },
+    )
+    .unwrap();
+    r.function(
+        "arrays",
+        "clear",
+        &[Type::array(Type::Int)],
+        Type::Unit,
+        |w, args| {
+            if let Some(Value::Array(a)) = args.first() {
+                a.borrow_mut().clear();
+            }
+            w.log.push("clear".into());
+            Ok(Value::Unit)
+        },
+    )
+    .unwrap();
+    r.function(
+        "arrays",
+        "grow",
+        &[Type::array(Type::Int), Type::Int],
+        Type::Unit,
+        |w, args| {
+            if let (Some(Value::Array(a)), Some(v)) = (args.first(), args.get(1)) {
+                a.borrow_mut().push(v.clone());
+            }
+            w.log.push("grow".into());
+            Ok(Value::Unit)
+        },
+    )
+    .unwrap();
     r.global_function(
         "make_list",
         &[Type::Int],

@@ -1950,6 +1950,347 @@ fn the_whole_suite_agrees_with_container_helpers_only() {
     assert!(stdout.contains("test result: ok"), "{stdout}");
 }
 
+// ---- `for x in <array>` over plain elements (inline loops) ----
+
+const FOR_EACH: &str = r#"
+struct S {
+    x: float
+    n: int
+}
+var gxs: [int] = [4, 5, 6, 7]
+var gsum = 0
+fn grow(a: [int]) { a.push(a.len() * 10) }
+fn shrink(a: [int]) { if a.len() > 0 { a.pop() } }
+fn wipe(a: [int]) { a.clear() }
+fn touch_global() { gxs.push(gsum % 7) }
+fn ints(mode: int, n: int) -> str {
+    var xs: [int] = []
+    for k in 0..n { xs.push(k * 3 - 4) }
+    var s = 0
+    var cnt = 0
+    var last = -1
+    for x in xs {
+        s += x
+        cnt += 1
+        last = x
+        if mode == 1 and cnt == 3 { xs.push(x * 10) }
+        if mode == 2 and cnt == 2 { xs.pop() }
+        if mode == 3 and cnt == 4 { xs.clear() }
+        if mode == 4 and cnt == 2 { xs = [100, 200, 300] }
+        if mode == 5 and cnt == 3 { grow(xs) }
+        if mode == 6 and cnt == 1 { shrink(xs) }
+        if mode == 7 and cnt == 5 { wipe(xs) }
+        if mode == 8 and x > 10 { break }
+        if mode == 9 and x % 2 == 0 { continue }
+        if mode == 10 { xs[cnt % xs.len()] = x + 1 }
+        if mode == 11 and cnt == 2 { arrays.generalize(xs) }
+        if mode == 12 and cnt == 3 { arrays.clear(xs) }
+        if mode == 13 and cnt < 4 { arrays.grow(xs, x * 2) }
+        if mode == 14 { for y in xs { s += y % 3 } }
+        if mode == 15 and cnt == 2 { xs.remove(0) }
+        if cnt > 60 { break }
+        s += 1
+    }
+    return f"{s} {cnt} {last} {xs}"
+}
+fn kinds(n: int) -> str {
+    var fs: [float] = []
+    var bs: [bool] = []
+    var v2: [vec2] = []
+    var v3: [vec3] = []
+    var qs: [quat] = []
+    var es: [entity] = []
+    for k in 0..n {
+        fs.push(float(k) * 0.5 - 1.0)
+        bs.push(k % 3 == 0)
+        v2.push(vec2(float(k), -1.0))
+        v3.push(vec3(1.0, float(k), 2.0))
+        qs.push(quat.from_euler(float(k) * 0.1, 0.2, 0.3))
+        es.push(self)
+    }
+    var f = 0.0
+    var c = 0
+    var a2 = vec2(0.0, 0.0)
+    var a3 = vec3(0.0, 0.0, 0.0)
+    var q = quat.from_euler(0.0, 0.0, 0.0)
+    var e = self
+    for x in fs { f += x * 1.5 }
+    for b in bs { if b { c += 1 } }
+    for v in v2 { a2 = a2 + v * 0.5 }
+    for v in v3 { a3 = a3 + v }
+    for r in qs { q = q * r }
+    for x in es { if x == self { c += 2 } }
+    return f"{f} {c} {a2} {a3} {q} {e}"
+}
+fn devalued(n: int) -> str {
+    var fs: [float] = [0.5, 1.5, 2.5, 3.5, 4.5]
+    var f = 0.0
+    var cnt = 0
+    for x in fs {
+        f += x
+        cnt += 1
+        if cnt == n { arrays.devalue(fs) }
+    }
+    return f"{f} {cnt}"
+}
+fn structs(n: int) -> str {
+    var ps: [S] = []
+    for k in 0..n { ps.push(S { x: float(k), n: k }) }
+    var t = 0.0
+    for p in ps {
+        t += p.x + float(p.n)
+        if p.n == 2 { ps.push(S { x: 0.5, n: 99 }) }
+        if p.n > 50 { break }
+    }
+    return f"{t} {ps.len()}"
+}
+fn globals(n: int) -> str {
+    var s = 0
+    for r in 0..n {
+        for x in gxs {
+            s += x
+            gsum += x
+            if r == 3 and x == 5 { touch_global() }
+        }
+        if gxs.len() > 12 { gxs = [1, 2] }
+    }
+    return f"{s} {gsum} {gxs}"
+}
+fn long_loop(n: int) -> int {
+    var xs: [int] = []
+    for k in 0..n { xs.push(k % 17) }
+    var s = 0
+    for x in xs { s = (s * 3 + x) % 1000003 }
+    return s
+}
+fn empty(n: int) -> str {
+    var xs: [int] = []
+    var fs: [float] = []
+    var s = 0
+    var f = 0.0
+    for r in 0..n {
+        for x in xs { s += x }
+        for x in fs { f += x }
+        if r % 3 == 2 { xs.push(r) }
+    }
+    return f"{s} {f}"
+}
+"#;
+
+#[test]
+fn for_each_over_plain_arrays_matches_the_interpreter() {
+    let ok = |func: &str, args: &[Value], calls: usize| {
+        let out = same(FOR_EACH, func, args, calls, &unlimited);
+        for o in &out {
+            assert!(o.result.starts_with("ok: "), "{func}{args:?}: {}", o.result);
+        }
+        out[0].result.clone()
+    };
+    let mut results = std::collections::BTreeSet::new();
+    for mode in 0..16 {
+        for n in [0, 1, 2, 5, 9] {
+            results.insert(ok("ints", &[Value::Int(mode), Value::Int(n)], 3));
+        }
+    }
+    // The modes really change what the loop sees.
+    assert!(results.len() > 30, "{results:?}");
+    for n in [0, 1, 4, 30] {
+        ok("kinds", &[Value::Int(n)], 3);
+        ok("structs", &[Value::Int(n)], 3);
+        ok("empty", &[Value::Int(n)], 3);
+        ok("globals", &[Value::Int(n)], 3);
+    }
+    for n in 0..7 {
+        ok("devalued", &[Value::Int(n)], 3);
+    }
+    // Long enough for on-stack replacement into the loop in `Auto`.
+    for n in [0, 1, 100, 20_000] {
+        ok("long_loop", &[Value::Int(n)], 2);
+    }
+    // The inline loops compile, and only the host's storage changes and
+    // the struct loop (helper elements) are expected to leave them.
+    if JitMode::available() && JitMode::inline_containers() {
+        for (func, args) in [
+            ("ints", vec![Value::Int(0), Value::Int(9)]),
+            ("ints", vec![Value::Int(14), Value::Int(9)]),
+            ("kinds", vec![Value::Int(30)]),
+            ("long_loop", vec![Value::Int(2000)]),
+            ("empty", vec![Value::Int(30)]),
+        ] {
+            let module = compile_ok(FOR_EACH);
+            run(&module, func, &args, JitMode::Eager, 2, &unlimited);
+            let st = module.jit_stats();
+            assert!(module.jit_is_compiled(func), "{func}: {st:?}");
+            assert_eq!(st.side_exits, 0, "{func}{args:?}: {st:?}");
+        }
+    }
+}
+
+#[test]
+fn for_each_budgets_end_the_same_way() {
+    for (func, args) in [
+        ("ints", vec![Value::Int(1), Value::Int(9)]),
+        ("ints", vec![Value::Int(13), Value::Int(9)]),
+        ("kinds", vec![Value::Int(6)]),
+        ("structs", vec![Value::Int(5)]),
+        ("devalued", vec![Value::Int(3)]),
+        ("globals", vec![Value::Int(5)]),
+    ] {
+        let total = same(FOR_EACH, func, &args, 1, &unlimited)[0].instructions;
+        for budget in 1..=total + 1 {
+            same(FOR_EACH, func, &args, 1, &|c: &mut VmConfig| {
+                c.instruction_budget = Some(budget)
+            });
+        }
+        for bytes in (0..3000).step_by(64) {
+            same(FOR_EACH, func, &args, 1, &|c: &mut VmConfig| {
+                c.max_allocation_bytes = Some(bytes)
+            });
+        }
+    }
+}
+
+#[test]
+fn arrays_borrowed_by_the_host_end_for_each_loops_the_same_way() {
+    let src = format!(
+        "{FOR_EACH}\nfn each_global() -> int {{ var s = 0\n for x in gxs {{ s += x }}\n return s }}"
+    );
+    let mut seen = Vec::new();
+    for mode in MODES {
+        let module = compile_ok(&src);
+        let mut vm = Vm::new();
+        vm.config_mut().jit = mode;
+        let mut world = World::new();
+        let mut inst = Instance::new(Rc::clone(&module), SELF);
+        inst.init_globals(&mut vm, &mut world).unwrap();
+        let call = |inst: &mut Instance<World>, vm: &mut Vm, world: &mut World| match inst.call(
+            vm,
+            "each_global",
+            &[],
+            world,
+        ) {
+            Ok(v) => format!("ok: {v:?} {}", vm.last_instruction_count()),
+            Err(e) => format!("error: {e} {}", vm.last_instruction_count()),
+        };
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            out.push(call(&mut inst, &mut vm, &mut world));
+        }
+        let Some(Value::Array(a)) = inst.get_global("gxs").cloned() else {
+            panic!("gxs is not an array");
+        };
+        {
+            let _exclusive = a.borrow_mut();
+            out.push(call(&mut inst, &mut vm, &mut world));
+        }
+        out.push(call(&mut inst, &mut vm, &mut world));
+        seen.push(out);
+    }
+    assert!(seen[0][3].contains("borrowed by the host"), "{:?}", seen[0]);
+    assert_eq!(seen[0], seen[1], "Auto disagrees with the interpreter");
+    assert_eq!(seen[0], seen[2], "Eager disagrees with the interpreter");
+}
+
+/// Every inline container path, each in a hot loop that must compile and
+/// run without a single side exit (a function that silently failed to
+/// compile, or kept leaving machine code, would pass the differential
+/// tests while losing all the speed).
+#[test]
+fn every_inline_path_compiles_and_stays_native() {
+    if !JitMode::available() || !JitMode::inline_containers() {
+        return;
+    }
+    let src = r#"
+struct P {
+    x: float
+    v: vec3
+    n: int
+}
+enum E { A, B(int) }
+var gi: [int] = [1, 2, 3, 4]
+var gp: [P] = [P { x: 1.0, v: vec3(1.0, 2.0, 3.0), n: 1 }, P { x: 2.0, v: vec3(0.0, 1.0, 0.0), n: 2 }]
+fn get_index(n: int) -> int { var xs: [int] = [1, 2, 3, 4]
+ var s = 0
+ for i in 0..n { s += xs[i & 3] }
+ return s }
+fn set_index(n: int) -> int { var xs: [float] = [1.0, 2.0, 3.0, 4.0]
+ for i in 0..n { xs[i & 3] = float(i) }
+ return int(xs[1]) }
+fn get_index_field(n: int) -> float { var ps: [P] = [P { x: 1.0, v: vec3(1.0, 1.0, 1.0), n: 3 }]
+ var s = 0.0
+ for i in 0..n { s += ps[0].x + ps[0].v.y }
+ return s }
+fn set_index_field(n: int) -> float { var ps: [P] = [P { x: 1.0, v: vec3(1.0, 1.0, 1.0), n: 3 }]
+ for i in 0..n { ps[0].x = float(i) }
+ return ps[0].x }
+fn get_global_index(n: int) -> int { var s = 0
+ for i in 0..n { s += gi[i & 3] }
+ return s }
+fn global_fields(n: int) -> float { var s = 0.0
+ for i in 0..n { s += gp[i & 1].x
+ gp[i & 1].x = float(i) * 0.5 }
+ return s }
+fn get_field(n: int) -> float { var p = P { x: 2.0, v: vec3(1.0, 2.0, 3.0), n: 1 }
+ var s = 0.0
+ for i in 0..n { s += p.x * p.v.z }
+ return s }
+fn set_field(n: int) -> float { var p = P { x: 2.0, v: vec3(1.0, 2.0, 3.0), n: 1 }
+ for i in 0..n { p.x = float(i) }
+ return p.x }
+fn array_len(n: int) -> int { var xs: [int] = [1, 2, 3]
+ var s = 0
+ for i in 0..n { s += xs.len() }
+ return s }
+fn get_tag(n: int) -> int { var e = E.B(3)
+ var s = 0
+ for i in 0..n { match e {
+ A => s += 1
+ B(k) => s += 2 } }
+ return s }
+fn for_each(n: int) -> float { var fs: [float] = [0.5, 1.5, 2.5]
+ var s = 0.0
+ for i in 0..n { for x in fs { s += x } }
+ return s }
+"#;
+    for func in [
+        "get_index",
+        "set_index",
+        "get_index_field",
+        "set_index_field",
+        "get_global_index",
+        "global_fields",
+        "get_field",
+        "set_field",
+        "array_len",
+        "get_tag",
+        "for_each",
+    ] {
+        let module = compile_ok(src);
+        let want = run(
+            &compile_ok(src),
+            func,
+            &[Value::Int(500)],
+            JitMode::Off,
+            1,
+            &unlimited,
+        );
+        let got = run(
+            &module,
+            func,
+            &[Value::Int(500)],
+            JitMode::Eager,
+            2,
+            &unlimited,
+        );
+        assert_eq!(want[0], got[0], "{func}");
+        let st = module.jit_stats();
+        assert!(module.jit_is_compiled(func), "{func} not compiled: {st:?}");
+        assert!(st.native_runs >= 2, "{func}: {st:?}");
+        assert_eq!(st.side_exits, 0, "{func} left machine code: {st:?}");
+        assert_eq!(st.translation_failures, 0, "{func}: {st:?}");
+    }
+}
+
 // ---- Randomized differential testing, containers and control flow ----
 
 /// Expression and statement generator for [`rich_program`]: structs with
@@ -2056,7 +2397,7 @@ impl Rich<'_> {
     }
 
     fn stmt(&mut self, d: u32) -> String {
-        let r = self.0.below(28);
+        let r = self.0.below(32);
         match r {
             0 | 1 => format!("acc = {}", self.int(3)),
             2 => format!("f = {}", self.float(3)),
@@ -2103,6 +2444,25 @@ impl Rich<'_> {
             25 => "var c = ps[i & 1]\n c.k += 1\n p = P { x: c.x, k: c.k }".to_string(),
             26 => format!("bs[i & 1] = {}", self.cond()),
             27 => format!("us[i % 5] = {}", self.int(1)),
+            // Inline `for` loops over arrays the body or a callee mutates.
+            28 if d > 0 => format!(
+                "for y in ys {{ acc += y\n if {} {{ ys.push(y & 7) }}\n if ys.len() > 12 {{ break }} }}",
+                self.cond()
+            ),
+            29 if d > 0 => format!(
+                "for y in fs {{ f += y\n fs[i & 1] = y * {}\n if {} {{ continue }}\n {} }}",
+                self.float(1),
+                self.cond(),
+                self.stmt(d - 1)
+            ),
+            30 if d > 0 => format!(
+                "for y in us {{ acc += y\n if {} {{ acc += sum2(y, i) }} }}",
+                self.cond()
+            ),
+            31 if d > 0 => format!(
+                "for y in vs {{ v = v + y\n if {} {{ vs = [y, v] }} }}",
+                self.cond()
+            ),
             _ => format!("acc += {}", self.int(2)),
         }
     }

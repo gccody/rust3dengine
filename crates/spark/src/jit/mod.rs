@@ -823,6 +823,49 @@ fn b(n: int) -> int {
         call("a", JitMode::Eager);
     }
 
+    /// A panic caught in a helper without a result of its own ends the
+    /// native run at once (the panic is resumed by `enter`): machine code
+    /// does not keep running after it.
+    #[test]
+    fn a_panic_in_a_unit_helper_stops_machine_code_at_once() {
+        let src = "var g = 0
+fn inner(n: int) -> int {
+    let s = str(n) + \"x\"
+    return s.len()
+}
+fn outer(n: int) -> int {
+    var t = 0
+    for i in 0..n {
+        t += inner(i)
+        g += 1
+    }
+    return t
+}";
+        let reg: HostRegistry<()> = HostRegistry::new();
+        let module = Rc::new(crate::compile(src, "t.spark", &reg).unwrap());
+        let mut vm = Vm::new();
+        vm.config_mut().jit = JitMode::Eager;
+        let mut inst = Instance::new(Rc::clone(&module), 1);
+        inst.init_globals(&mut vm, &mut ()).unwrap();
+        // Warm up: both functions compiled, `inner` releases its string
+        // through `jit_release` on every return.
+        inst.call(&mut vm, "outer", &[Value::Int(3)], &mut ())
+            .unwrap();
+        if !module.jit_is_compiled("inner") || !module.jit_is_compiled("outer") {
+            return; // no JIT on this machine
+        }
+        inst.set_global("g", Value::Int(0)).unwrap();
+        super::helpers::tests::PANIC_IN.with(|c| c.set(3));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            inst.call(&mut vm, "outer", &[Value::Int(100)], &mut ())
+        }));
+        super::helpers::tests::PANIC_IN.with(|c| c.set(0));
+        assert!(r.is_err(), "the injected panic was not resumed");
+        // Two iterations completed; the third panicked inside `inner`'s
+        // return, before `g += 1`.
+        assert_eq!(inst.get_global("g"), Some(&Value::Int(2)));
+    }
+
     fn call_a_off(module: &Rc<crate::Module<()>>) -> i64 {
         let mut vm = Vm::new();
         vm.config_mut().jit = JitMode::Off;

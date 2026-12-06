@@ -1116,10 +1116,13 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         self.b.ins().brif(heap, d, NOARGS, c, NOARGS);
         self.b.switch_to_block(d);
         let slot = self.b.ins().iadd_imm_s(p, i64::from(off));
-        let sig = self.sig("drop", &[types::I64, types::I64], &[]);
+        let sig = self.sig("drop", &[types::I64, types::I64], &[types::I64]);
         let ctxv = self.ctxv;
-        self.call_helper(sig, self.h.drop_slot, &[ctxv, slot]);
-        self.b.ins().jump(c, NOARGS);
+        let r = self.call_helper(sig, self.h.drop_slot, &[ctxv, slot])[0];
+        // -1: the helper caught a panic; leave at once (`fail_blk`).
+        let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r, 0);
+        let fl = self.fail_blk;
+        self.b.ins().brif(neg, fl, NOARGS, c, NOARGS);
         self.b.switch_to_block(c);
     }
 
@@ -2837,7 +2840,22 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         let exit = Fail::Exit(pc);
         let b0 = self.basev;
         let off = Self::slot_off(usize::from(base));
-        let (data, len) = self.load_array(l, b0, off, raw_kind(k), false, exit);
+        // The length is where the layout probe found it for every storage
+        // kind (`layout.rs` probes all of them), so the end of the loop is
+        // decided before the kind is checked: an empty array that has no
+        // typed storage yet (`[]`) ends the loop natively instead of
+        // leaving machine code at every visit.
+        let tag = self.load_tag(b0, off);
+        let bad = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, tag, i64::from(TAG_ARRAY));
+        self.check(bad, exit);
+        let inner = self.b.ins().load(types::I64, flags(), b0, off + PAYLOAD);
+        let flag = self.b.ins().load(types::I64, flags(), inner, l.arr_flag);
+        let bad = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, flag, 0);
+        self.check(bad, exit);
+        let len = self.b.ins().load(types::I64, flags(), inner, l.arr_len);
         // A negative index is a huge unsigned one: the loop ends, as in
         // the interpreter (`usize::try_from` fails there).
         let done = self
@@ -2851,6 +2869,13 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         let nidx = self.b.append_block_param(merge, types::I64);
         self.b.ins().brif(done, fin, NOARGS, load, NOARGS);
         self.b.switch_to_block(load);
+        let kind = self.b.ins().load(types::I8, flags(), inner, l.arr_tag);
+        let bad = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, kind, i64::from(raw_kind(k)));
+        self.check(bad, exit);
+        let data = self.b.ins().load(types::I64, flags(), inner, l.arr_data);
         let o = self.b.ins().imul_imm_s(iv, raw_size(k));
         let a = self.b.ins().iadd(data, o);
         let vals = self.load_raw(a, k);
@@ -3404,6 +3429,14 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         Ok(())
     }
 
+    /// The fuel a return reports: `fuel`, or the helper result `r` if it
+    /// is negative (the helper caught a panic): a negative result makes
+    /// the callers unwind at once, and `jit::enter` resumes the panic.
+    fn unless_panicked(&mut self, r: ir::Value, fuel: ir::Value) -> ir::Value {
+        let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r, 0);
+        self.b.ins().select(neg, r, fuel)
+    }
+
     fn ret(&mut self, pc: usize, src: Option<Reg>) -> R<()> {
         let keep = i64::from(self.f.keep_receiver);
         let nregs = i64::from(self.f.num_regs);
@@ -3420,12 +3453,13 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 let Some(v) = self.op(s, k) else {
                     return Ok(());
                 };
+                let mut f = self.b.use_var(self.fuel);
                 if clear {
-                    let sig = self.sig("release", &[i64t; 4], &[]);
+                    let sig = self.sig("release", &[i64t; 4], &[i64t]);
                     let (a, b) = (self.i64c(keep), self.i64c(nregs));
-                    self.call_helper(sig, self.h.release, &[ctxv, base, a, b]);
+                    let r = self.call_helper(sig, self.h.release, &[ctxv, base, a, b])[0];
+                    f = self.unless_panicked(r, f);
                 }
-                let f = self.b.use_var(self.fuel);
                 let mut out = vec![f];
                 out.extend(v);
                 self.b.ins().return_(&out);
@@ -3437,7 +3471,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             }
             (None, Some(s)) => {
                 self.flush(usize::from(s));
-                let sig = self.sig("retmem", &[i64t; 6], &[]);
+                let sig = self.sig("retmem", &[i64t; 6], &[i64t]);
                 let sv = self.i64c(i64::from(s));
                 let (a, b) = if clear {
                     (self.i64c(keep), self.i64c(nregs))
@@ -3445,15 +3479,21 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                     (self.i64c(0), self.i64c(0))
                 };
                 let retp = self.retpv;
-                self.call_helper(sig, self.h.ret_mem, &[ctxv, base, sv, retp, a, b]);
+                let r = self.call_helper(sig, self.h.ret_mem, &[ctxv, base, sv, retp, a, b])[0];
                 let f = self.b.use_var(self.fuel);
+                let f = self.unless_panicked(r, f);
                 self.b.ins().return_(&[f]);
             }
             (None, None) => {
                 if clear {
-                    let sig = self.sig("release", &[i64t; 4], &[]);
+                    let sig = self.sig("release", &[i64t; 4], &[i64t]);
                     let (a, b) = (self.i64c(keep), self.i64c(nregs));
-                    self.call_helper(sig, self.h.release, &[ctxv, base, a, b]);
+                    let r = self.call_helper(sig, self.h.release, &[ctxv, base, a, b])[0];
+                    let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r, 0);
+                    let c = self.b.create_block();
+                    let fl = self.fail_blk;
+                    self.b.ins().brif(neg, fl, NOARGS, c, NOARGS);
+                    self.b.switch_to_block(c);
                 }
                 let retp = self.retpv;
                 self.drop_check_at(retp, 0);

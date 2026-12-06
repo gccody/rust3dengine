@@ -329,10 +329,18 @@ frame. The interpreter's own frames live in the VM's register stack, so
 it needs none of that. `jit/stack.rs` keeps native code inside a known
 part of the real thread stack:
 
-- The thread's stack bounds come from the platform
+- The thread's stack bounds, both ends, come from the platform
   (`pthread_getattr_np` on Linux and Android, `pthread_get_stackaddr_np`
   on Apple platforms, `GetCurrentThreadStackLimits` on Windows), once per
   thread.
+- If the stack pointer is not between them (a fiber, a coroutine or a
+  signal stack the platform does not report), machine code is not
+  entered and nothing is compiled.
+- On Linux the main thread's stack grows on demand, and the kernel keeps
+  a guard gap (`stack_guard_gap`, 256 pages by default) between it and
+  the mapping below. With a large stack size limit, glibc reports the low
+  end as the end of that mapping, so the usable low end is taken to be
+  256 pages higher.
 - The *floor* is 256 KiB below the stack pointer at entry, but never
   closer than 256 KiB to the end of the stack. A native call below the
   floor side-exits softly and the interpreter makes the call.
@@ -344,10 +352,13 @@ part of the real thread stack:
 - Where the bounds are unknown, the allowance shrinks to 64 KiB and
   native calls never compile.
 
-The reserve covers the frame that crosses the floor plus a helper call
-(a host function runs there with the same Rust frames below it as in the
-interpreter). Tests run native recursion on threads with 192–640 KiB of
-stack and from deep host recursion.
+The reserve covers the frame that crosses the floor plus the helpers it
+calls. Host functions, `print` handlers and the compiler run there, so a
+host function called from machine code may run up to 320 KiB (the
+256 KiB allowance plus one native frame) deeper than the interpreter
+would have called it, but always with at least 192 KiB of stack left.
+Tests run native recursion on threads with 192–640 KiB of stack and from
+deep host recursion.
 
 ### Compile budgets
 
@@ -419,7 +430,8 @@ it, and its existing code keeps running.
 
 **Translation failures are bugs.** A function the analysis accepts and
 the translator then rejects is counted (`JitStats::translation_failures`),
-logged as a warning, and trips a `debug_assert!` in debug builds; the
+logged as a warning, and trips a `debug_assert!` in debug builds (set
+`SPARK_JIT_ALLOW_FAILURES` to silence it while investigating one); the
 tests assert the count is 0 after every run. The function stays
 interpreted. Its callers keep their machine code: their native calls to
 it leave machine code softly, and only a caller that does so often
@@ -508,7 +520,13 @@ caught at every helper boundary with `catch_unwind` (the `guarded`
 wrappers, and `jit_resolve` around the compiler), carried through the
 machine code as a side exit, and resumed with `resume_unwind` in
 `jit::enter`. That puts the panic in the host's hands exactly as with
-the interpreter. Unwinding never crosses generated frames.
+the interpreter. Unwinding never crosses generated frames. Every helper
+reports a caught panic to the machine code (a negative result), and the
+machine code leaves at once: helpers without a result of their own
+(`jit_drop_slot`, `jit_release`, `jit_ret_mem`, which only move and drop
+values and are not expected to panic) return 0 or -1 too, so no machine
+code runs between a caught panic and its resumption (tested by injecting
+a panic into `jit_release`).
 
 ### Returns
 
@@ -681,10 +699,21 @@ side effects and printed output. It covers:
   hot callees compiled by native calls; rare
   and soft exits not abandoning functions; a retired backend;
 - profitability decisions in `Auto`;
+- `for` loops over arrays of every plain kind (and of structs): the
+  array grown, shrunk, cleared, replaced or written in the body, by
+  callees and by host functions (which also change its storage kind),
+  `break`/`continue`, nested loops over the same array, empty arrays,
+  globals, on-stack replacement, a host borrow, every instruction and
+  allocation budget;
+- every inline container path in a hot loop that must compile and run
+  without a single side exit (`Module::jit_stats`, `jit_is_compiled`),
+  and after every differential run, that no function the analysis
+  accepted failed to translate;
 - two seeded random program generators: one for arithmetic, one for
   structs with `mut fn`, arrays of every kind and of structs, enums with
   `match`, maps, `while` with `break`/`continue`, vectors and
-  quaternions, globals changed by callees and recursion, each also under
+  quaternions, globals changed by callees and recursion, `for` loops over
+  arrays the body or a callee mutates, each also under
   instruction and allocation budgets. `SPARK_JIT_FUZZ_SEEDS=N` raises the
   default of 150 and 120 seeds;
 - the whole suite again with `SPARK_JIT_INLINE=0`, in a child process.
