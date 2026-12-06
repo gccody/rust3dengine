@@ -1332,6 +1332,7 @@ fn guard_lines(shape: &str, n: usize) -> String {
         "fn f(k: int, d: int) -> int {".to_string(),
         "    var acc = 0\n    var acc2 = 1\n    var fa = 0.5\n    var w = 0".to_string(),
         "    var xs: [int] = [3, 1, 4, 1]\n    var p = P { x: 1.5, y: 2.5 }".to_string(),
+        "    var m: {int: int} = {1: 2}\n    var ys: [int] = []\n    var sv = \"s\"".to_string(),
         "    var t = 0\n    while t < k {".to_string(),
     ];
     for i in 0..n {
@@ -1344,6 +1345,16 @@ fn guard_lines(shape: &str, n: usize) -> String {
             "field" => format!("        fa += p.x * {i}.0 + p.y\n        acc2 = acc2 * 3 + d"),
             "element" => format!("        acc += xs[(d + {i}) & 3]\n        acc2 = acc2 * 3 + d"),
             "helper" => format!("        acc2 = acc2 * 3 + d\n        w += str({i} + d).len()"),
+            // Lean helpers: maps, allocation and `push`/`pop`, moves.
+            "map" => format!(
+                "        acc += m.get((d + {i}) & 7, 0)\n        m[{i} & 7] = acc2 & 255\n        acc2 = acc2 * 3 + d"
+            ),
+            "alloc" => format!(
+                "        ys.push({i} + d)\n        acc += ys.pop()\n        let q{i} = P {{ x: fa, y: {i}.0 }}\n        fa += q{i}.y\n        acc2 = acc2 * 3 + d"
+            ),
+            "move" => {
+                format!("        let s{i} = sv\n        sv = s{i}\n        acc2 = acc2 * 3 + d")
+            }
             // A loop (fuel check point at its header) per line.
             "fuel" => {
                 format!("        acc2 = acc2 * 3 + d\n        for q in 0..2 {{ acc += q + {i} }}")
@@ -1375,22 +1386,46 @@ fn guarded_lines_cost_linear_code() {
             "{shape} {n}: {:?}",
             module.jit_stats()
         );
-        module.jit_code_size()
+        (module.jit_code_size(), module.jit_stats().analysis_work)
     };
-    for shape in ["arith", "field", "element", "helper", "fuel"] {
+    for shape in [
+        "arith", "field", "element", "helper", "fuel", "map", "alloc", "move",
+    ] {
         // (Lines with a helper call or a loop take more IR: fewer, to stay
         // within the per-function limit; so do container accesses without
         // inline container code.)
         let inline = JitMode::inline_containers();
         let n = match shape {
-            "helper" => 20,
+            "helper" | "map" | "move" => 20,
+            "alloc" => 10,
             "fuel" => 15,
             "field" | "element" if !inline => 10,
             _ => 40,
         };
-        let (b1, ir1) = size(shape, n);
-        let (b2, ir2) = size(shape, 2 * n);
-        let (b4, ir4) = size(shape, 4 * n);
+        let ((b1, ir1), w1) = size(shape, n);
+        let ((b2, ir2), w2) = size(shape, 2 * n);
+        let ((b4, ir4), w4) = size(shape, 4 * n);
+        // So does the analysis' work.
+        assert!(
+            w4 - w2 <= (w2 - w1) * 5 / 2 + 4096,
+            "{shape}: analysis work {w1} -> {w2} -> {w4}"
+        );
+        // The IR per added line does not grow with the lines before it.
+        assert!(
+            ir4 - ir2 <= (ir2 - ir1) * 5 / 2 + 64,
+            "{shape}: {ir1} -> {ir2} -> {ir4} IR"
+        );
+        // Distinct struct locals (`let q{i} = P { .. }`) make Cranelift's
+        // optimized output grow faster than the IR (unoptimized code stays
+        // linear); the code cap (40 bytes per IR instruction plus 16 KiB,
+        // then unoptimized code generation) is all that bounds it.
+        if shape == "alloc" {
+            for (b, ir) in [(b1, ir1), (b2, ir2), (b4, ir4)] {
+                assert!(b <= 40 * ir + (16 << 10), "{shape}: {b} bytes for {ir} IR");
+            }
+            same(&guard_lines(shape, 20), "main", &[], 1, &unlimited);
+            continue;
+        }
         // Machine code per IR instruction stays in the optimized range.
         for (b, ir) in [(b1, ir1), (b2, ir2), (b4, ir4)] {
             assert!(
@@ -4163,4 +4198,21 @@ fn calls(n: int) -> int { var s = 0
     assert!(module.jit_is_compiled("calls"));
     assert!(module.jit_is_compiled("leaf"), "{:?}", module.jit_stats());
     same(src, "calls", &[Value::Int(calls)], 2, &unlimited);
+}
+
+/// A call without arguments whose window starts just past the caller's
+/// last register (`args == num_regs`) compiles and agrees.
+#[test]
+fn calls_with_the_window_at_the_frame_end_compile() {
+    let src = "var g = 1.0
+fn bump() -> float { g = g + 10.0
+ return 5.0 }
+fn f() -> float { return math.max(g, bump()) * 100.0 + g }";
+    same(src, "f", &[], 3, &unlimited);
+    if !JitMode::available() {
+        return;
+    }
+    let module = compile_ok(src);
+    run(&module, "f", &[], JitMode::Eager, 1, &unlimited);
+    assert!(module.jit_is_compiled("f"), "{:?}", module.jit_stats());
 }

@@ -4731,8 +4731,10 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             .get(usize::from(func))
             .ok_or("invalid call")?;
         // The depth budget bounds the register window only if a call moves
-        // it by less than the largest frame (see `jit::enter`).
-        if u32::from(args) >= self.f.num_regs || usize::from(dst) >= self.an.nregs {
+        // it by at most the largest frame (see `jit::enter`). A call
+        // without arguments may put its window just past the last
+        // register (`args == num_regs`).
+        if u32::from(args) > self.f.num_regs || usize::from(dst) >= self.an.nregs {
             return Err("call window outside the frame".to_string());
         }
         let mut argv = Vec::new();

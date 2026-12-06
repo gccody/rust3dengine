@@ -841,8 +841,8 @@ pub(crate) fn enter<C>(
     // `docs/spark/jit.md`): machine code only checks that the budget is
     // positive and passes one less to the callee, so it also bounds
     //
-    // * the register window: each native call moves it up by fewer than
-    //   `max_frame_regs` slots (`args < num_regs`, checked by the
+    // * the register window: each native call moves it up by at most
+    //   `max_frame_regs` slots (`args <= num_regs`, checked by the
     //   translator) and the callee's frame takes at most that many, so
     //   `depth` more levels fit below `limit` if `(depth + 1) *
     //   max_frame_regs` slots do;
