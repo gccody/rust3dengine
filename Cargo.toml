@@ -121,11 +121,19 @@ unimplemented = "warn"
 print_stdout = "warn"
 undocumented_unsafe_blocks = "warn"
 
+# Debug info is ~90% of every dev binary (a full-debuginfo `ember-player`
+# was 921 MB, 851 MB of it debug sections), and each integration test links
+# the whole engine, so `target/` grew to ~200 GB. Workspace crates keep line
+# tables (file:line backtraces, profiler symbols); dependencies get none.
+# For a debugger session inside a dependency, add a
+# `[profile.dev.package.<name>] debug = true` override locally.
 [profile.dev]
 opt-level = 1
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 3
+debug = false
 
 [profile.release]
 lto = "thin"
