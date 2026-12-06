@@ -24,10 +24,22 @@
 //!   (entries `covered..`). A loop that finds more than a few tail entries
 //!   (about the square root of the map's size) merges them into `order`
 //!   first: the entries themselves never move, so the hash table needs no
-//!   rebuilding.
+//!   rebuilding. A tail whose keys arrived in ascending or descending order
+//!   (ids counting up after one stray key) is not sorted at all, and the
+//!   merge copies whichever side is much longer instead of comparing it
+//!   entry by entry.
 //! * Removing a key leaves its entry in place without a value, so nothing
 //!   moves; adding the key again reuses it. Once removed entries outnumber
-//!   live ones they are dropped (order kept) and the table rebuilt.
+//!   live ones they are dropped (order kept) and the table rebuilt to
+//!   exactly the size the survivors need, so a map that shrank gives its
+//!   memory back. A loop that finds many removed entries does the same
+//!   before it sorts.
+//! * A slot of the hash table holds an entry's position in 26 bits, so a
+//!   table takes at most [`SparkMap::MAX_ENTRIES`] live entries (removed
+//!   entries hold positions too, and are dropped when the table needs
+//!   room). Scripts are stopped far earlier (by [`crate::MAX_MAP_LEN`]); a
+//!   host that inserts past the limit gets its value back from
+//!   [`SparkMap::insert`].
 //! * A loop step continues after the key the previous step returned, so it
 //!   sees exactly what a sorted tree would show at that moment, whatever
 //!   the body inserted or removed. Steps find their place through a
@@ -396,34 +408,65 @@ impl Key for MapKey {
 }
 
 /// Sorts `v` by the `bits` bits starting at bit `low` (the rest is payload):
-/// least-significant-digit radix sort, 8 bits at a time, skipping digits on
-/// which every element agrees.
+/// least-significant-digit radix sort with the fewest passes that keep the
+/// digits at 11 bits or less (the counters of a pass stay in the L1 cache),
+/// counting every digit in a single read, and skipping digits on which every
+/// element agrees.
 fn radix_sort(v: &mut Vec<u64>, low: u32, bits: u32) {
-    let mut tmp = vec![0u64; v.len()];
-    let mut shift = low;
-    while shift < low + bits {
-        let mut count = [0usize; 256];
-        for &x in v.iter() {
-            count[((x >> shift) & 255) as usize] += 1;
+    if v.len() < 2 || bits == 0 {
+        return;
+    }
+    let passes = bits.div_ceil(11);
+    let width = bits.div_ceil(passes);
+    let radix = 1usize << width;
+    let mask = (radix - 1) as u64;
+    let digit = |x: u64, pass: u32| ((x >> (low + pass * width)) & mask) as usize;
+    let mut counts = vec![0u32; passes as usize * radix];
+    for &x in v.iter() {
+        for pass in 0..passes {
+            counts[pass as usize * radix + digit(x, pass)] += 1;
         }
-        if count.contains(&v.len()) {
-            shift += 8;
+    }
+    let mut tmp = vec![0u64; v.len()];
+    for pass in 0..passes {
+        let count = &mut counts[pass as usize * radix..][..radix];
+        if count.iter().any(|&c| c as usize == v.len()) {
             continue;
         }
         let mut sum = 0;
-        for c in &mut count {
+        for c in count.iter_mut() {
             let n = *c;
             *c = sum;
             sum += n;
         }
         for &x in v.iter() {
-            let d = ((x >> shift) & 255) as usize;
-            tmp[count[d]] = x;
+            let d = digit(x, pass);
+            tmp[count[d] as usize] = x;
             count[d] += 1;
         }
         std::mem::swap(v, &mut tmp);
-        shift += 8;
     }
+}
+
+// Which way the last sort or merge on this thread took, for the tests that
+// have to show a shortcut was the one taken.
+#[cfg(test)]
+thread_local! {
+    static PATH: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+
+/// Records the way taken (see `PATH`); nothing outside of tests.
+#[inline(always)]
+fn took(_path: &'static str) {
+    #[cfg(test)]
+    PATH.with(|p| p.set(_path));
+}
+
+/// Whether keys spanning `span` (largest minus smallest) fit beside a
+/// position in one 64-bit word: the key part gets the bits above the
+/// position's.
+fn packs(span: u64) -> bool {
+    span < 1 << (64 - POS_BITS)
 }
 
 /// One entry; `value` is `None` once the key was removed.
@@ -465,6 +508,10 @@ impl Default for Index {
         }
     }
 }
+
+/// The most entries (live or removed) a table holds: a slot has room for
+/// the position of one of them plus one.
+const MAX_ENTRIES: usize = POS_MASK as usize;
 
 /// A probe sequence longer than this, on insertion, means the hash function
 /// is being fed keys that collide.
@@ -566,6 +613,9 @@ struct Table<K> {
     salt: u64,
     /// Entries added since the salt last changed.
     added: usize,
+    /// How many entries the table takes before it refuses more (see
+    /// [`MAX_ENTRIES`]; only tests lower it).
+    max_entries: usize,
 }
 
 impl<K> Default for Table<K> {
@@ -579,6 +629,7 @@ impl<K> Default for Table<K> {
             hint: usize::MAX,
             salt: 0,
             added: 0,
+            max_entries: MAX_ENTRIES,
         }
     }
 }
@@ -644,7 +695,25 @@ impl<K: Key> Table<K> {
         self.index = index;
     }
 
-    /// Appends an entry for a key that has none.
+    /// Whether the table has room for one more entry, dropping removed
+    /// entries (which still hold positions) if it has to.
+    #[inline]
+    fn has_room(&mut self) -> bool {
+        self.entries.len() < self.max_entries || self.make_room()
+    }
+
+    /// [`Table::has_room`] for a table at its limit.
+    #[cold]
+    #[inline(never)]
+    fn make_room(&mut self) -> bool {
+        if self.live < self.entries.len() {
+            self.compact();
+        }
+        self.entries.len() < self.max_entries
+    }
+
+    /// Appends an entry for a key that has none (the table must have room,
+    /// see [`Table::has_room`]).
     fn push_new(&mut self, hash: u64, key: K, value: Value) {
         let pos = self.entries.len();
         if self.covered == pos
@@ -685,7 +754,8 @@ impl<K: Key> Table<K> {
         }
     }
 
-    /// Stores `value` under `key`, returning the value it replaced.
+    /// Stores `value` under `key`, returning the value it replaced (or, for
+    /// a table that is full, the value itself, which was not stored).
     fn insert(&mut self, key: K, value: Value) -> Option<Value> {
         let hash = self.hash(key.key_ref());
         if let Some(i) = self.find(hash, key.key_ref()) {
@@ -695,6 +765,9 @@ impl<K: Key> Table<K> {
                 self.live += 1;
             }
             return old;
+        }
+        if !self.has_room() {
+            return Some(value);
         }
         self.push_new(hash, key, value);
         None
@@ -730,6 +803,12 @@ impl<K: Key> Table<K> {
             None => {
                 before_new(self.live)?;
                 let owned = K::from_value(key).ok_or_else(fault)?;
+                if !self.has_room() {
+                    return Err(format!(
+                        "map too large (the limit is {} entries)",
+                        self.max_entries
+                    ));
+                }
                 self.push_new(hash, owned, value);
             }
         }
@@ -748,8 +827,23 @@ impl<K: Key> Table<K> {
         Some(old)
     }
 
-    /// Drops removed entries, keeping the order of the rest.
+    /// Drops removed entries and rebuilds the index for the rest.
     fn compact(&mut self) {
+        self.drop_removed();
+        self.reindex();
+    }
+
+    /// Rebuilds the index, with room for a few more entries, after the
+    /// entries moved.
+    fn reindex(&mut self) {
+        let capacity = self.entries.len() + 1;
+        self.rebuild_index(capacity);
+        self.hint = usize::MAX;
+    }
+
+    /// Drops removed entries, keeping the order of the rest. The index is
+    /// stale afterwards (see [`Table::reindex`]).
+    fn drop_removed(&mut self) {
         let n = self.entries.len();
         let materialized = !self.order.is_empty();
         let mut new_pos: Vec<u32> = if materialized {
@@ -786,13 +880,29 @@ impl<K: Key> Table<K> {
             });
         }
         self.covered = kept_front;
-        if self.entries.capacity() > 2 * self.entries.len() + 16 {
-            self.entries
-                .shrink_to(self.entries.len() + self.entries.len() / 2);
+        let len = self.entries.len();
+        if self.entries.capacity() > len + len / 2 + 16 {
+            self.entries.shrink_to(len + len / 8);
         }
-        let capacity = self.entries.len() + self.entries.len() / 4 + 4;
-        self.rebuild_index(capacity);
-        self.hint = usize::MAX;
+    }
+
+    /// Whether the tail entries (`covered..`) were stored in key order:
+    /// `Some(Less)` for ascending, `Some(Greater)` for descending (a tail of
+    /// one entry counts as ascending), `None` for neither. Ids counting up
+    /// or down are the common case after the first key out of order, and
+    /// need no sort. A scan is cheap next to sorting, and costs the inserts
+    /// nothing (a flag kept up to date on every insert measurably slowed
+    /// them).
+    fn tail_run(&self) -> Option<Ordering> {
+        let keys = &self.entries[self.covered..];
+        let run = |want: Ordering| keys.windows(2).all(|w| w[0].key.cmp_key(&w[1].key) == want);
+        if run(Ordering::Less) {
+            Some(Ordering::Less)
+        } else if run(Ordering::Greater) {
+            Some(Ordering::Greater)
+        } else {
+            None
+        }
     }
 
     /// The positions of the tail entries (`covered..`) in ascending key
@@ -800,6 +910,15 @@ impl<K: Key> Table<K> {
     fn sorted_tail(&self) -> Vec<u32> {
         let start = self.covered;
         let entries = &self.entries;
+        if let Some(run) = self.tail_run() {
+            took("run");
+            #[allow(clippy::cast_possible_truncation)]
+            let mut tail: Vec<u32> = (start as u32..entries.len() as u32).collect();
+            if run == Ordering::Greater {
+                tail.reverse();
+            }
+            return tail;
+        }
         #[allow(clippy::cast_possible_truncation)]
         if K::PREFIX {
             // Plain integers sort without chasing the entry for every
@@ -813,7 +932,8 @@ impl<K: Key> Table<K> {
                 (lo.min(k), hi.max(k))
             });
             let span = max.saturating_sub(min);
-            if span < 1 << (64 - POS_BITS) {
+            if packs(span) {
+                took("packed");
                 let mut packed: Vec<u64> = tail
                     .iter()
                     .enumerate()
@@ -829,6 +949,7 @@ impl<K: Key> Table<K> {
                     .map(|x| (x & u64::from(POS_MASK)) as u32)
                     .collect()
             } else {
+                took("pairs");
                 let mut pairs: Vec<(u64, u32)> = tail
                     .iter()
                     .enumerate()
@@ -838,6 +959,7 @@ impl<K: Key> Table<K> {
                 pairs.into_iter().map(|(_, p)| p).collect()
             }
         } else {
+            took("compare");
             let mut tail: Vec<u32> = (start as u32..entries.len() as u32).collect();
             tail.sort_unstable_by(|&a, &b| {
                 entries[a as usize].key.cmp_key(&entries[b as usize].key)
@@ -869,6 +991,7 @@ impl<K: Key> Table<K> {
         if tail.len() * 16 < self.covered {
             // A few new keys: find each one's place in the covered order by
             // binary search and copy the runs in between.
+            took("few tail");
             let mut lo = 0;
             for &t in &tail {
                 let (mut a, mut b) = (lo, self.covered);
@@ -885,7 +1008,30 @@ impl<K: Key> Table<K> {
                 lo = a;
             }
             self.extend_from(&mut out, lo..self.covered);
+        } else if self.covered * 16 < tail.len() {
+            // A few covered keys in a long sorted tail: the other way
+            // round, so the long side is copied, not compared one by one.
+            took("few covered");
+            let mut lo = 0;
+            for i in 0..self.covered {
+                #[allow(clippy::cast_possible_truncation)]
+                let p = self.at(i) as u32;
+                let (mut a, mut b) = (lo, tail.len());
+                while a < b {
+                    let mid = (a + b) / 2;
+                    if key(tail[mid]).cmp_key(key(p)) == Ordering::Less {
+                        a = mid + 1;
+                    } else {
+                        b = mid;
+                    }
+                }
+                out.extend_from_slice(&tail[lo..a]);
+                out.push(p);
+                lo = a;
+            }
+            out.extend_from_slice(&tail[lo..]);
         } else {
+            took("zip");
             let (mut i, mut j) = (0, 0);
             while i < self.covered && j < tail.len() {
                 #[allow(clippy::cast_possible_truncation)]
@@ -1017,6 +1163,10 @@ pub struct SparkMap {
 }
 
 impl SparkMap {
+    /// The most keys a map can hold: a slot of the hash index has 26 bits
+    /// for an entry's position (plus one).
+    pub const MAX_ENTRIES: usize = MAX_ENTRIES;
+
     /// An empty map.
     #[must_use]
     pub fn new() -> SparkMap {
@@ -1155,6 +1305,13 @@ impl SparkMap {
     }
 
     /// Stores `value` under `key`, returning the value it replaced.
+    ///
+    /// A map holds at most [`SparkMap::MAX_ENTRIES`] entries (scripts stop
+    /// at [`crate::MAX_MAP_LEN`], far below that, but a host can insert
+    /// without such a limit). A new key beyond it is not stored and the
+    /// value comes back as `Some`, so nothing is lost silently and
+    /// [`SparkMap::len`] shows that the map did not grow; a key that is in
+    /// the map is replaced as always.
     #[inline]
     pub fn insert(&mut self, key: MapKey, value: Value) -> Option<Value> {
         self.prepare(KeyRef::of(&key));
@@ -1617,8 +1774,62 @@ mod tests {
         assert_eq!(m.len(), 3);
     }
 
+    /// Steps a loop over `m` and `r` (a `BTreeMap`, the order Spark
+    /// promises) side by side, checking every step, and lets `change` modify
+    /// both between steps.
+    fn walk_both<K: Ord + Clone + fmt::Debug>(
+        m: &mut SparkMap,
+        r: &mut BTreeMap<K, i64>,
+        to_key: &impl Fn(&K) -> MapKey,
+        mut change: impl FnMut(&mut SparkMap, &mut BTreeMap<K, i64>),
+    ) {
+        let mut cursor: Option<K> = None;
+        loop {
+            let want = match &cursor {
+                None => r.iter().next(),
+                Some(c) => r
+                    .range((
+                        std::ops::Bound::Excluded(c.clone()),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .next(),
+            }
+            .map(|(k, v)| (k.clone(), *v));
+            let got = m
+                .next_after(cursor.as_ref().map(to_key).as_ref())
+                .map(|(k, v)| (k, v.clone()));
+            assert_eq!(got, want.clone().map(|(k, v)| (to_key(&k), Value::Int(v))));
+            let Some((k, _)) = want else { break };
+            cursor = Some(k);
+            change(m, r);
+        }
+    }
+
+    /// Everything the map reports about itself equals the tree's.
+    fn assert_same<K: Ord + Clone + fmt::Debug>(
+        m: &mut SparkMap,
+        r: &BTreeMap<K, i64>,
+        to_key: &impl Fn(&K) -> MapKey,
+    ) {
+        assert_eq!(m.len(), r.len());
+        let all: Vec<_> = m.iter().map(|(k, v)| (k, v.clone())).collect();
+        let want: Vec<_> = r.iter().map(|(k, v)| (to_key(k), Value::Int(*v))).collect();
+        assert_eq!(all, want);
+        let keys: Vec<_> = m
+            .keys_sorted()
+            .iter()
+            .map(|k| MapKey::new(k.clone()).unwrap())
+            .collect();
+        assert_eq!(keys, r.keys().map(to_key).collect::<Vec<_>>());
+        let vals: Vec<_> = m.values_sorted();
+        assert_eq!(vals, r.values().map(|v| Value::Int(*v)).collect::<Vec<_>>());
+        for (k, v) in r {
+            assert_eq!(m.get(&to_key(k)), Some(&Value::Int(*v)));
+        }
+    }
+
     /// Random inserts, removals and loops whose bodies change the map,
-    /// against a `BTreeMap` (the order Spark promises) as the reference.
+    /// against a `BTreeMap` as the reference.
     fn against_a_tree<K: Ord + Clone + fmt::Debug>(
         make: impl Fn(i64) -> K,
         to_key: impl Fn(&K) -> MapKey,
@@ -1643,27 +1854,11 @@ mod tests {
                     ),
                     _ => {
                         // A loop that inserts and removes as it goes.
-                        let mut cursor: Option<K> = None;
-                        loop {
-                            let want = match &cursor {
-                                None => r.iter().next(),
-                                Some(c) => r
-                                    .range((
-                                        std::ops::Bound::Excluded(c.clone()),
-                                        std::ops::Bound::Unbounded,
-                                    ))
-                                    .next(),
-                            }
-                            .map(|(k, v)| (k.clone(), *v));
-                            let got = m
-                                .next_after(cursor.as_ref().map(&to_key).as_ref())
-                                .map(|(k, v)| (k, v.clone()));
-                            assert_eq!(got, want.clone().map(|(k, v)| (to_key(&k), Value::Int(v))));
-                            let Some((k, _)) = want else { break };
-                            cursor = Some(k);
-                            for _ in 0..rng.range_int(0, 3) {
-                                let x = make(rng.range_int(0, span));
-                                if rng.range_int(0, 2) == 0 {
+                        let mut local = crate::rng::Rng::new(rng.next_u64());
+                        walk_both(&mut m, &mut r, &to_key, |m, r| {
+                            for _ in 0..local.range_int(0, 3) {
+                                let x = make(local.range_int(0, span));
+                                if local.range_int(0, 2) == 0 {
                                     m.insert(to_key(&x), Value::Int(-1));
                                     r.insert(x, -1);
                                 } else {
@@ -1671,15 +1866,12 @@ mod tests {
                                     r.remove(&x);
                                 }
                             }
-                        }
+                        });
                     }
                 }
                 assert_eq!(m.len(), r.len());
             }
-            let all: Vec<_> = m.iter().map(|(k, v)| (k, v.clone())).collect();
-            let want: Vec<_> = r.iter().map(|(k, v)| (to_key(k), Value::Int(*v))).collect();
-            assert_eq!(all, want);
-            assert_eq!(m.keys_sorted().len(), r.len());
+            assert_same(&mut m, &r, &to_key);
         }
     }
 
@@ -1689,6 +1881,195 @@ mod tests {
         against_a_tree(|n| n - 40, |k| int(*k));
         against_a_tree(|n| format!("k{n}"), |k| text(k));
         against_a_tree(|n| u64::try_from(n).unwrap(), |k| MapKey::Entity(*k));
+        // Keys of every kind in one map: the table for any kind.
+        against_a_tree(
+            |n| match n % 4 {
+                0 => MapKey::Bool(n % 8 == 0),
+                1 => MapKey::Int(n),
+                2 => MapKey::Str(format!("s{n}").into()),
+                _ => MapKey::Entity(n as u64),
+            },
+            MapKey::clone,
+        );
+    }
+
+    /// Where an ordinary key `n` lies among the extremes: near `i64::MIN`
+    /// below -200, near `i64::MAX` from 200 up, else itself. Increasing in
+    /// `n`, so runs of `n` are runs of keys.
+    fn extreme(n: i64) -> i64 {
+        if n < -200 {
+            i64::MIN + (n + 100_000)
+        } else if n < 200 {
+            n
+        } else {
+            i64::MAX - 100_000 + (n - 200)
+        }
+    }
+
+    /// Phases of random keys, runs of keys in ascending or descending order
+    /// (the shortcuts of the tail), bulk removals and loops that change the
+    /// map, against a `BTreeMap`. `make` must be increasing.
+    fn shaped_against_a_tree<K: Ord + Clone + fmt::Debug>(
+        seed: u64,
+        make: impl Fn(i64) -> K,
+        to_key: impl Fn(&K) -> MapKey,
+    ) {
+        let mut rng = crate::rng::Rng::new(seed);
+        for round in 0..30 {
+            let mut m = SparkMap::new();
+            let mut r: BTreeMap<K, i64> = BTreeMap::new();
+            let (mut hi, mut lo) = (300i64, -301i64);
+            for step in 0..100i64 {
+                match rng.range_int(0, 9) {
+                    0 | 1 => {
+                        for _ in 0..rng.range_int(1, 30) {
+                            let k = make(rng.range_int(-300, 300));
+                            assert_eq!(
+                                m.insert(to_key(&k), Value::Int(step)),
+                                r.insert(k, step).map(Value::Int)
+                            );
+                        }
+                    }
+                    2 | 3 => {
+                        for _ in 0..rng.range_int(1, 40) {
+                            let k = make(hi);
+                            hi += 1;
+                            m.insert(to_key(&k), Value::Int(step));
+                            r.insert(k, step);
+                        }
+                    }
+                    4 => {
+                        for _ in 0..rng.range_int(1, 40) {
+                            let k = make(lo);
+                            lo -= 1;
+                            m.insert(to_key(&k), Value::Int(step));
+                            r.insert(k, step);
+                        }
+                    }
+                    5 => {
+                        // Remove a good part of the keys, at random.
+                        let keys: Vec<K> = r.keys().cloned().collect();
+                        for k in keys {
+                            if rng.range_int(0, 3) == 0 {
+                                assert_eq!(m.remove(&to_key(&k)), r.remove(&k).map(Value::Int));
+                            }
+                        }
+                    }
+                    6 => {
+                        // Remove a stretch of neighbours.
+                        let keys: Vec<K> = r.keys().cloned().collect();
+                        if !keys.is_empty() {
+                            let at = usize::try_from(rng.range_int(0, keys.len() as i64)).unwrap();
+                            for k in keys.iter().skip(at).take(50) {
+                                assert_eq!(m.remove(&to_key(k)), r.remove(k).map(Value::Int));
+                            }
+                        }
+                    }
+                    7 => {
+                        let mut local = crate::rng::Rng::new(rng.next_u64());
+                        let (mut up, mut down) = (hi, lo);
+                        walk_both(&mut m, &mut r, &to_key, |m, r| {
+                            let x = match local.range_int(0, 6) {
+                                0 => make(local.range_int(-300, 300)),
+                                1 => {
+                                    up += 1;
+                                    make(up)
+                                }
+                                2 => {
+                                    down -= 1;
+                                    make(down)
+                                }
+                                _ => return,
+                            };
+                            if local.range_int(0, 3) == 0 {
+                                m.remove(&to_key(&x));
+                                r.remove(&x);
+                            } else {
+                                m.insert(to_key(&x), Value::Int(-1));
+                                r.insert(x, -1);
+                            }
+                        });
+                        (hi, lo) = (up, down);
+                    }
+                    _ => assert_same(&mut m, &r, &to_key),
+                }
+                assert_eq!(m.len(), r.len(), "round {round} step {step}");
+            }
+            assert_same(&mut m, &r, &to_key);
+        }
+    }
+
+    #[test]
+    fn runs_removals_and_loops_match_a_sorted_tree() {
+        shaped_against_a_tree(1, |n| n, |k| int(*k));
+        shaped_against_a_tree(2, extreme, |k| int(*k));
+        shaped_against_a_tree(3, |n| format!("k{:08}", n + 100_000), |k| text(k));
+        shaped_against_a_tree(
+            4,
+            |n| u64::try_from(n + 100_000).unwrap(),
+            |k| MapKey::Entity(*k),
+        );
+        // Several kinds: ints, then strings, then entities, as the keys
+        // increase.
+        shaped_against_a_tree(
+            5,
+            |n| match n {
+                ..-100 => MapKey::Int(n),
+                -100..100 => MapKey::Str(format!("s{:05}", n + 1_000).into()),
+                _ => MapKey::Entity(u64::try_from(n).unwrap()),
+            },
+            MapKey::clone,
+        );
+    }
+
+    #[test]
+    fn keys_at_the_extremes_of_int_iterate_in_order_through_changes() {
+        let mut m = SparkMap::new();
+        let mut r: BTreeMap<i64, i64> = BTreeMap::new();
+        for k in [i64::MAX, 0, i64::MIN, 7, -7, i64::MAX - 1, i64::MIN + 1] {
+            m.insert(int(k), Value::Int(k));
+            r.insert(k, k);
+        }
+        let mut step = 0;
+        walk_both(&mut m, &mut r, &int_key, |m, r| {
+            // Keys ahead of the cursor (and the extremes themselves) come
+            // and go while the loop runs.
+            step += 1;
+            if step > 300 {
+                return;
+            }
+            for x in [i64::MIN, i64::MAX, i64::MIN + step, i64::MAX - step, step] {
+                if (x ^ step) & 1 == 0 {
+                    m.insert(int(x), Value::Int(-1));
+                    r.insert(x, -1);
+                } else {
+                    m.remove(&int(x));
+                    r.remove(&x);
+                }
+            }
+        });
+        assert_same(&mut m, &r, &int_key);
+        // Every key at an extreme, in the tail of a map that has a covered
+        // front, sorted both ways.
+        let mut m: SparkMap = (0..50).map(|i| (int(i), Value::Int(i))).collect();
+        let mut r: BTreeMap<i64, i64> = (0..50).map(|i| (i, i)).collect();
+        for k in [
+            i64::MAX,
+            i64::MIN,
+            -1,
+            i64::MAX - 5,
+            i64::MIN + 5,
+            1 << 40,
+            -(1 << 40),
+        ] {
+            m.insert(int(k), Value::Int(k));
+            r.insert(k, k);
+        }
+        assert_same(&mut m, &r, &int_key);
+    }
+
+    fn int_key(k: &i64) -> MapKey {
+        int(*k)
     }
 
     #[test]
@@ -1886,7 +2267,7 @@ mod tests {
     #[test]
     fn radix_sort_orders_by_the_digits_only() {
         let mut rng = crate::rng::Rng::new(11);
-        for bits in [1, 8, 9, 20, 38] {
+        for bits in [1, 8, 9, 11, 12, 20, 22, 23, 33, 38] {
             let mut v: Vec<u64> = (0..3000u64)
                 .map(|i| {
                     let key = u64::try_from(rng.range_int(0, 1 << bits.min(40))).unwrap();
@@ -1923,5 +2304,365 @@ mod tests {
         }
         m.insert(int(1), Value::Unit);
         assert_eq!(walk(&mut m)[0], 1);
+    }
+
+    /// The positions of every entry in key order, as `merged_order` says.
+    fn merged_keys(t: &Table<i64>) -> Vec<i64> {
+        t.merged_order()
+            .iter()
+            .map(|&p| t.entries[p as usize].key)
+            .collect()
+    }
+
+    #[test]
+    fn an_ascending_or_descending_tail_is_not_sorted() {
+        // Keys counting up, one stray key, then counting up again: the tail
+        // (the stray key and what follows) arrived in order.
+        let mut m: SparkMap = (0..100).map(|i| (int(i), Value::Unit)).collect();
+        m.insert(int(-5), Value::Unit);
+        assert_eq!(ints(&m).tail_run(), Some(Ordering::Less), "one entry");
+        for i in 200..300 {
+            m.insert(int(i), Value::Unit);
+        }
+        let t = ints(&m);
+        assert_eq!((t.covered, t.entries.len()), (100, 201));
+        assert_eq!(t.tail_run(), Some(Ordering::Less));
+        // The tail's positions are the identity: no sort needed.
+        assert_eq!(t.sorted_tail(), (100..201).collect::<Vec<u32>>());
+        assert_eq!(PATH.with(std::cell::Cell::get), "run");
+        let want: Vec<i64> = [-5].into_iter().chain(0..100).chain(200..300).collect();
+        assert_eq!(merged_keys(t), want);
+        // Breaking the run midway: the tail is sorted the long way.
+        m.insert(int(150), Value::Unit);
+        assert_eq!(ints(&m).tail_run(), None);
+        let _ = ints(&m).sorted_tail();
+        assert_eq!(PATH.with(std::cell::Cell::get), "packed");
+        let mut want = want;
+        want.push(150);
+        want.sort_unstable();
+        assert_eq!(merged_keys(ints(&m)), want);
+        assert_eq!(walk(&mut m), want);
+        assert_eq!(ints(&m).tail_run(), Some(Ordering::Less), "empty tail");
+
+        // Counting down after the stray key.
+        let mut m: SparkMap = (100..110).map(|i| (int(i), Value::Unit)).collect();
+        for i in (0..100).rev() {
+            m.insert(int(i), Value::Unit);
+        }
+        let t = ints(&m);
+        assert_eq!((t.covered, t.tail_run()), (10, Some(Ordering::Greater)));
+        assert_eq!(t.sorted_tail(), (10..110).rev().collect::<Vec<u32>>());
+        assert_eq!(PATH.with(std::cell::Cell::get), "run");
+        let want: Vec<i64> = (0..110).collect();
+        assert_eq!(merged_keys(t), want);
+        // A run that bends in the middle is neither.
+        m.insert(int(2000), Value::Unit);
+        m.insert(int(500), Value::Unit);
+        assert_eq!(ints(&m).tail_run(), None);
+        let keys = walk(&mut m);
+        assert!(keys.windows(2).all(|w| w[0] < w[1]) && keys.len() == 112);
+
+        // Strings take the same shortcut.
+        let mut m: SparkMap = ["a", "b"]
+            .into_iter()
+            .map(|s| (text(s), Value::Unit))
+            .collect();
+        for s in ["A", "B", "C"] {
+            m.insert(text(s), Value::Unit);
+        }
+        let Store::Str(t) = &m.store else { panic!() };
+        assert_eq!(t.tail_run(), Some(Ordering::Less));
+        let keys: Vec<_> = m.keys().collect();
+        assert_eq!(keys, ["A", "B", "C", "a", "b"].map(text));
+        let mut m: SparkMap = ["m"].into_iter().map(|s| (text(s), Value::Unit)).collect();
+        for s in ["c", "a", "b"] {
+            m.insert(text(s), Value::Unit);
+        }
+        let Store::Str(t) = &m.store else { panic!() };
+        assert_eq!(t.tail_run(), None);
+        let _ = t.sorted_tail();
+        assert_eq!(PATH.with(std::cell::Cell::get), "compare");
+        assert_eq!(m.keys().collect::<Vec<_>>(), ["a", "b", "c", "m"].map(text));
+    }
+
+    #[test]
+    fn merging_copies_whichever_side_is_much_longer() {
+        // Covered keys are the even numbers; the tail holds odd ones in a
+        // scrambled order, so it is neither a run nor already merged.
+        let build = |covered: i64, tail: i64| {
+            // Covered keys 1000 + i * gap; tail keys alternately below all
+            // of them and between them (all different).
+            let gap = tail + 2;
+            let mut m: SparkMap = (0..covered)
+                .map(|i| (int(1000 + i * gap), Value::Unit))
+                .collect();
+            let mut rng = crate::rng::Rng::new(5);
+            let mut keys: Vec<i64> = (1..tail)
+                .map(|j| {
+                    if j % 2 == 0 {
+                        1000 - 1 - j
+                    } else {
+                        1000 + (j % covered) * gap + 1 + j / covered
+                    }
+                })
+                .collect();
+            for i in (1..keys.len()).rev() {
+                let j = usize::try_from(rng.range_int(0, i as i64 + 1)).unwrap();
+                keys.swap(i, j);
+            }
+            // The first key below every covered one starts the tail.
+            m.insert(int(999), Value::Unit);
+            for k in &keys {
+                m.insert(int(*k), Value::Unit);
+            }
+            m
+        };
+        // (covered, tail, the way): few tail entries, few covered entries,
+        // comparable ones.
+        for (covered, tail, way) in [
+            (1000, 10, "few tail"),
+            (5, 400, "few covered"),
+            (100, 100, "zip"),
+            (1, 300, "few covered"),
+            (300, 1, "few tail"),
+        ] {
+            let m = build(covered, tail);
+            let t = ints(&m);
+            assert_eq!(
+                (t.covered as i64, t.entries.len() as i64),
+                (covered, covered + tail)
+            );
+            assert_eq!(
+                t.tail_run(),
+                if tail == 1 {
+                    Some(Ordering::Less)
+                } else {
+                    None
+                }
+            );
+            let mut want: Vec<i64> = t.entries.iter().map(|e| e.key).collect();
+            want.sort_unstable();
+            assert_eq!(
+                merged_keys(t),
+                want,
+                "{covered} covered, {tail} in the tail"
+            );
+            assert_eq!(PATH.with(std::cell::Cell::get), way);
+            let mut m = m;
+            // A short tail is left alone by a loop; sorting merges it.
+            assert_eq!(walk(&mut m), want);
+            let sorted: Vec<_> = m.keys_sorted();
+            assert_eq!(
+                sorted,
+                want.iter().map(|&k| Value::Int(k)).collect::<Vec<_>>()
+            );
+            let t = ints(&m);
+            assert_eq!(t.covered, t.entries.len());
+        }
+    }
+
+    #[test]
+    fn keys_far_apart_sort_without_packing_with_their_positions() {
+        // Keys that differ by 2^38 or more do not fit beside a position in
+        // one word, so the tail sorts as (key, position) pairs.
+        assert!(packs((1 << 38) - 1) && !packs(1 << 38) && !packs(u64::MAX));
+        let far = [
+            i64::MAX,
+            i64::MIN,
+            0,
+            -1,
+            1 << 40,
+            -(1 << 40),
+            12345,
+            7,
+            i64::MAX - 1,
+            i64::MIN + 1,
+            1 << 38,
+        ];
+        let mut m = SparkMap::new();
+        m.insert(int(10), Value::Unit);
+        for k in far {
+            m.insert(int(k), Value::Unit);
+        }
+        let t = ints(&m);
+        let prefixes: Vec<u64> = t.entries[t.covered..]
+            .iter()
+            .map(|e| e.key.prefix())
+            .collect();
+        let span = prefixes.iter().max().unwrap() - prefixes.iter().min().unwrap();
+        assert!(!packs(span), "the far path is the one under test");
+        let _ = t.sorted_tail();
+        assert_eq!(PATH.with(std::cell::Cell::get), "pairs");
+        let mut want: Vec<i64> = far.into_iter().chain([10]).collect();
+        want.sort_unstable();
+        assert_eq!(merged_keys(t), want);
+        assert_eq!(walk(&mut m), want);
+
+        // A long tail (sorted by digits) with the span just under and just
+        // over the limit, and an exactly equal one.
+        for span in [(1u64 << 38) - 1, 1 << 38, (1 << 38) + 1] {
+            let mut rng = crate::rng::Rng::new(span);
+            let mut m = SparkMap::new();
+            // One huge key is covered; every other key is in the tail, which
+            // spans exactly `span`.
+            m.insert(int(i64::MAX), Value::Unit);
+            let mut want = vec![i64::MAX];
+            let low = i64::MIN + 1;
+            for k in [0, span as i64]
+                .into_iter()
+                .chain((0..3000).map(|_| rng.range_int(0, span as i64)))
+            {
+                if m.insert(int(low + k), Value::Unit).is_none() {
+                    want.push(low + k);
+                }
+            }
+            want.sort_unstable();
+            let t = ints(&m);
+            assert!(t.tail_run().is_none());
+            assert_eq!(packs(span), span < 1 << 38);
+            let _ = t.sorted_tail();
+            assert_eq!(
+                PATH.with(std::cell::Cell::get),
+                if packs(span) { "packed" } else { "pairs" }
+            );
+            assert_eq!(merged_keys(t), want, "span {span}");
+            assert_eq!(walk(&mut m), want);
+        }
+    }
+
+    #[test]
+    fn a_position_never_spills_into_the_tag() {
+        // The last position a slot can hold keeps its tag and is found
+        // again, however full the table is claimed to be.
+        let last = MAX_ENTRIES - 1;
+        let mut index = Index::with_capacity(4);
+        for hash in [0u64, u64::MAX, 0x1234_5678_9abc_def0, 0xdead_beef << 20] {
+            index.insert(hash, last);
+            assert_eq!(index.find(hash, |p| p == last), Some(last), "{hash:#x}");
+            assert_eq!(index.find(hash, |p| p == last - 1), None);
+            let tag = Index::tag(hash);
+            assert!(
+                index
+                    .slots
+                    .iter()
+                    .any(|&s| s >> POS_BITS == tag && s & POS_MASK == last as u32 + 1)
+            );
+            index = Index::with_capacity(4);
+        }
+        assert_eq!(SparkMap::MAX_ENTRIES, (1 << POS_BITS) - 1);
+        assert_eq!(MAX_ENTRIES + 1, 1 << POS_BITS);
+    }
+
+    /// A map of `n` int keys whose table takes at most `max` entries.
+    fn limited(n: i64, max: usize) -> SparkMap {
+        let t: Table<i64> = Table {
+            max_entries: max,
+            ..Table::default()
+        };
+        let mut m = SparkMap {
+            store: Store::Int(t),
+        };
+        for i in 0..n {
+            assert_eq!(m.insert(int(i * 10), Value::Int(i)), None);
+        }
+        m
+    }
+
+    #[test]
+    fn a_table_at_its_limit_refuses_new_keys_and_hands_the_value_back() {
+        let mut m = limited(8, 8);
+        // A new key is not stored; its value comes back; nothing else moved.
+        assert_eq!(m.insert(int(5), Value::Int(55)), Some(Value::Int(55)));
+        assert_eq!((m.len(), m.get(&int(5))), (8, None));
+        // Keys already there are replaced as usual.
+        assert_eq!(m.insert(int(30), Value::Int(-3)), Some(Value::Int(3)));
+        assert_eq!(m.get(&int(30)), Some(&Value::Int(-3)));
+        // The script path reports it as an error and stores nothing.
+        let err = m.set_with(&Value::Int(5), Value::Int(1), |_| Ok(()));
+        assert!(err.is_err_and(|e| e.contains("map too large")), "refused");
+        assert_eq!(m.len(), 8);
+        assert!(walk(&mut m).len() == 8);
+        // Removed entries hold positions until dropped: a full table drops
+        // them to make room instead of refusing.
+        assert!(m.remove(&int(20)).is_some());
+        assert_eq!(ints(&m).entries.len(), 8);
+        assert_eq!(m.insert(int(5), Value::Int(55)), None);
+        assert_eq!((m.len(), ints(&m).entries.len()), (8, 8));
+        assert_eq!(m.get(&int(5)), Some(&Value::Int(55)));
+        assert_eq!(m.get(&int(20)), None);
+        assert_eq!(walk(&mut m), [0, 5, 10, 30, 40, 50, 60, 70]);
+        // A removed key coming back needs no room beyond its own entry.
+        assert!(m.remove(&int(70)).is_some());
+        m.set_with(&Value::Int(70), Value::Int(7), |_| Ok(()))
+            .unwrap();
+        assert_eq!(m.get(&int(70)), Some(&Value::Int(7)));
+        // At the limit again, with more removals than the limit allows to
+        // re-add: each insert drops the removed entries once.
+        for k in [0, 5, 10, 30, 40] {
+            assert!(m.remove(&int(k)).is_some());
+        }
+        for k in 100..105 {
+            assert_eq!(m.insert(int(k), Value::Unit), None);
+        }
+        assert_eq!(m.insert(int(105), Value::Unit), Some(Value::Unit));
+        assert_eq!(walk(&mut m), [50, 60, 70, 100, 101, 102, 103, 104]);
+        // The same through a script's insert path on a fresh limited map.
+        let mut m = limited(4, 4);
+        let ok = m.set_with(&Value::Int(1), Value::Unit, |_| Ok(()));
+        assert!(ok.is_err());
+        assert!(
+            m.set_with(&Value::Int(10), Value::Int(9), |_| Ok(()))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn compaction_gives_memory_back_and_keeps_every_lookup() {
+        let mut m = SparkMap::new();
+        for i in 0..10_000i64 {
+            m.insert(int((i * 7919) % 100_003), Value::Int(i));
+        }
+        let before = ints(&m).index.slots.len();
+        for i in 0..10_000i64 {
+            if i % 10 != 0 {
+                m.remove(&int((i * 7919) % 100_003));
+            }
+        }
+        assert_eq!(m.len(), 1000);
+        // Dropping removed entries ran on the way (they never outnumber the
+        // live ones for long); one more makes the sizes exact.
+        let t = ints(&m);
+        assert!(t.entries.len() <= 2 * 1000 + 33, "{} kept", t.entries.len());
+        let Store::Int(t) = &mut m.store else {
+            panic!()
+        };
+        t.compact();
+        let t = ints(&m);
+        assert_eq!(t.entries.len(), 1000);
+        // The index and the entries are sized for the survivors.
+        assert_eq!(
+            t.index.slots.len(),
+            Index::with_capacity(t.entries.len() + 1).slots.len()
+        );
+        assert!(t.index.slots.len() < before);
+        assert!(t.entries.capacity() <= t.entries.len() + t.entries.len() / 2 + 16);
+        for i in (0..10_000i64).step_by(10) {
+            assert_eq!(m.get(&int((i * 7919) % 100_003)), Some(&Value::Int(i)));
+        }
+        // A loop that finds removed entries drops them before it sorts.
+        let mut m: SparkMap = (0..2000).rev().map(|i| (int(i), Value::Int(i))).collect();
+        for i in 0..1900 {
+            m.remove(&int(i * 31 % 2000));
+        }
+        let live = m.len();
+        let keys = walk(&mut m);
+        assert_eq!(keys.len(), live);
+        assert!(keys.windows(2).all(|w| w[0] < w[1]));
+        let t = ints(&m);
+        assert_eq!(t.covered, t.entries.len());
+        assert!(t.entries.len() <= live + live / 8 + 16);
+        for k in &keys {
+            assert_eq!(m.get(&int(*k)), Some(&Value::Int(*k)));
+        }
     }
 }
