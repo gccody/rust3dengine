@@ -540,12 +540,10 @@ impl Vm {
 * **Call depth / registers**: script recursion is bounded by
   `max_call_depth` and `max_registers`; exceeding either is a
   `RuntimeError`, never a native stack overflow. Independently of these
-  limits, a `Vm` keeps a fixed-size window of register slots above the
+  limits, a `Vm` keeps 65,536 register slots (1.5 MB) of slack above the
   deepest frame of the current call, so that register accesses need no
-  bounds checks: 256 slots (6 KB) when every function of the module needs
-  at most 256 registers (nearly always), else 65,536 (1.5 MB). Machine
-  code (the JIT tier) gets the 65,536-slot window as soon as it is
-  entered. The register stack is grown on demand and reused.
+  bounds checks; the register stack is allocated on the first call and
+  reused.
 * **`print`**: if a handler is installed, each `print(...)` call invokes it
   with one line (no trailing newline); otherwise lines are buffered and
   retrieved with `take_output()`. The buffer keeps at most

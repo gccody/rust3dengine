@@ -43,8 +43,8 @@
 //! write-back sequence is open and no debugger watches lines.
 
 use super::{
-    Frame, concat, concat_n, for_each, for_map, host_result_error, new_array, new_map, new_struct,
-    new_variant, put,
+    Frame, WINDOW, concat, concat_n, for_each, for_map, host_result_error, new_array, new_map,
+    new_struct, new_variant, put,
 };
 use crate::builtins::{self, Builtin, Plain};
 use crate::bytecode::{Function, HostImport, Instr, Module, Reg};
@@ -346,19 +346,13 @@ impl Got {
 /// the accesses is bounds checked. The value is copied out of the map
 /// before the result register is written (the map lives in the same file).
 #[inline(never)]
-fn map_get_into<const W: usize>(
-    regs: &mut [Value; W],
-    dst: Reg,
-    map: Reg,
-    key: Reg,
-    default: bool,
-) -> bool {
+fn map_get_into(regs: &mut [Value; WINDOW], dst: Reg, map: Reg, key: Reg, default: bool) -> bool {
     let got = {
-        let Value::Map(m) = &regs[usize::from(map) & (W - 1)] else {
+        let Value::Map(m) = &regs[usize::from(map)] else {
             return false;
         };
         let Ok(t) = m.try_borrow() else { return false };
-        match t.lookup(&regs[usize::from(key) & (W - 1)]) {
+        match t.lookup(&regs[usize::from(key)]) {
             Some(Some(v)) => Got::of(v),
             Some(None) if default => match regs.get(usize::from(key) + 1) {
                 Some(d) => Got::of(d),
@@ -367,7 +361,7 @@ fn map_get_into<const W: usize>(
             _ => return false,
         }
     };
-    let slot = &mut regs[usize::from(dst) & (W - 1)];
+    let slot = &mut regs[usize::from(dst)];
     match got {
         Got::Int(x) => store_typed!(*slot, Int, x),
         Got::Float(x) => store_typed!(*slot, Float, x),
@@ -380,38 +374,38 @@ fn map_get_into<const W: usize>(
 /// `regs[dst] = map.has(key)` (`MapHas`); `false` for a fault, as
 /// [`map_get_into`].
 #[inline(never)]
-fn map_has_into<const W: usize>(regs: &mut [Value; W], dst: Reg, map: Reg, key: Reg) -> bool {
+fn map_has_into(regs: &mut [Value; WINDOW], dst: Reg, map: Reg, key: Reg) -> bool {
     let has = {
-        let Value::Map(m) = &regs[usize::from(map) & (W - 1)] else {
+        let Value::Map(m) = &regs[usize::from(map)] else {
             return false;
         };
         let Ok(m) = m.try_borrow() else { return false };
-        match m.lookup(&regs[usize::from(key) & (W - 1)]) {
+        match m.lookup(&regs[usize::from(key)]) {
             Some(v) => v.is_some(),
             None => return false,
         }
     };
-    store_typed!(regs[usize::from(dst) & (W - 1)], Bool, has);
+    store_typed!(regs[usize::from(dst)], Bool, has);
     true
 }
 
 /// `regs[dst] = map.remove(key)` (`MapRemove`); `false` for a fault, as
 /// [`map_get_into`].
 #[inline(never)]
-fn map_remove_into<const W: usize>(regs: &mut [Value; W], dst: Reg, map: Reg, key: Reg) -> bool {
+fn map_remove_into(regs: &mut [Value; WINDOW], dst: Reg, map: Reg, key: Reg) -> bool {
     let removed = {
-        let Value::Map(m) = &regs[usize::from(map) & (W - 1)] else {
+        let Value::Map(m) = &regs[usize::from(map)] else {
             return false;
         };
         let (Ok(mut m), Some(k)) = (
             m.try_borrow_mut(),
-            KeyRef::from_value(&regs[usize::from(key) & (W - 1)]),
+            KeyRef::from_value(&regs[usize::from(key)]),
         ) else {
             return false;
         };
         m.remove_ref(k).is_some()
     };
-    store_typed!(regs[usize::from(dst) & (W - 1)], Bool, removed);
+    store_typed!(regs[usize::from(dst)], Bool, removed);
     true
 }
 
@@ -420,10 +414,10 @@ fn map_remove_into<const W: usize>(regs: &mut [Value; W], dst: Reg, map: Reg, ke
 /// The result goes from the host function's return slot straight into the
 /// register (`put_owned`), without passing through a second return value.
 #[inline(never)]
-fn call_host_into<C, const W: usize>(
+fn call_host_into<C>(
     imp: &HostImport<C>,
     ctx: &mut C,
-    regs: &mut [Value; W],
+    regs: &mut [Value; WINDOW],
     args: Reg,
     dst: Reg,
 ) -> Result<(), String> {
@@ -434,7 +428,7 @@ fn call_host_into<C, const W: usize>(
     };
     match result {
         Ok(v) if v.shallow_matches(&imp.ret) => {
-            put_owned(&mut regs[usize::from(dst) & (W - 1)], v);
+            put_owned(&mut regs[usize::from(dst)], v);
             Ok(())
         }
         other => host_result_error(imp, other).map(|_| ()),
@@ -498,7 +492,7 @@ pub(super) struct Cursor<'m> {
 /// the module docs).
 #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
 #[inline(never)]
-pub(super) fn run<C, const W: usize>(m: &mut Machine<'_, '_, C>) {
+pub(super) fn run<C>(m: &mut Machine<'_, '_, C>) {
     // Only the state every instruction uses lives in locals: the budget,
     // the position, the code and the register window. Everything else
     // (including the current function) is read through `m`, so that the
@@ -513,7 +507,7 @@ pub(super) fn run<C, const W: usize>(m: &mut Machine<'_, '_, C>) {
         let Some(regs) = m
             .regs
             .get_mut(m.at.base..)
-            .and_then(|s| s.first_chunk_mut::<W>())
+            .and_then(|s| s.first_chunk_mut::<WINDOW>())
         else {
             break;
         };
@@ -525,21 +519,13 @@ pub(super) fn run<C, const W: usize>(m: &mut Machine<'_, '_, C>) {
 
             macro_rules! reg {
                 ($r:expr) => {
-                    regs[($r as usize) & (W - 1)]
+                    regs[$r as usize]
                 };
             }
             macro_rules! set {
                 ($r:expr, $v:expr) => {{
                     let v = $v;
                     put(&mut reg!($r), v);
-                }};
-            }
-            // Like `set!`, for a result that was built out of line (see
-            // `put_owned`).
-            macro_rules! set_owned {
-                ($r:expr, $v:expr) => {{
-                    let v = $v;
-                    put_owned(&mut reg!($r), v);
                 }};
             }
             // Ends the run with a fault, after the instruction had effects.
@@ -657,8 +643,8 @@ pub(super) fn run<C, const W: usize>(m: &mut Machine<'_, '_, C>) {
                 Instr::Move { dst, src } => assign!(reg!(dst), &reg!(src)),
                 Instr::LoadInt { dst, value } => set!(dst, Value::Int(i64::from(value))),
                 Instr::LoadBool { dst, value } => set!(dst, Value::Bool(value)),
-                Instr::LoadConst { dst, idx } => match m.at.f.consts.get(idx as usize) {
-                    Some(v) => assign!(reg!(dst), v),
+                Instr::LoadConst { dst, idx } => match m.at.f.consts.get(idx as usize).cloned() {
+                    Some(v) => set!(dst, v),
                     None => break,
                 },
                 Instr::LoadSelf { dst } => set!(dst, Value::Entity(m.self_entity)),
@@ -963,23 +949,23 @@ pub(super) fn run<C, const W: usize>(m: &mut Machine<'_, '_, C>) {
 
                 Instr::Concat { dst, a, b } => {
                     let v = metered!(concat(&reg!(a), &reg!(b), m.meter));
-                    set_owned!(dst, v);
+                    set!(dst, v);
                 }
                 Instr::ConcatN { dst, start, count } => {
                     let v = metered!(concat_n(&regs[..], start, count, m.meter));
-                    set_owned!(dst, v);
+                    set!(dst, v);
                 }
                 Instr::NewArray { dst, start, count } => {
                     let v = metered!(new_array(&regs[..], start, count, m.meter));
-                    set_owned!(dst, v);
+                    set!(dst, v);
                 }
                 Instr::NewStruct { dst, start, ty } => {
                     let v = metered!(new_struct(m.module, &regs[..], start, ty, m.meter));
-                    set_owned!(dst, v);
+                    set!(dst, v);
                 }
                 Instr::NewVariant { dst, start, ctor } => {
                     let v = metered!(new_variant(m.module, &regs[..], start, ctor, m.meter));
-                    set_owned!(dst, v);
+                    set!(dst, v);
                 }
                 Instr::ForEach { base, target } => match for_each(&mut regs[..], base) {
                     Ok(true) => {}
@@ -1039,7 +1025,7 @@ pub(super) fn run<C, const W: usize>(m: &mut Machine<'_, '_, C>) {
                         Some(v) => v,
                         None => metered!(builtins::exec(builtin, argv, m.rng, m.meter)),
                     };
-                    set_owned!(dst, v);
+                    set!(dst, v);
                 }
                 Instr::CallBuiltin2 { builtin, dst, a, b } => {
                     // The plain builtins never fail on well-typed arguments;
@@ -1073,7 +1059,7 @@ pub(super) fn run<C, const W: usize>(m: &mut Machine<'_, '_, C>) {
                                 m.meter
                             )),
                         };
-                        set_owned!(dst, v);
+                        set!(dst, v);
                     }
                 }
                 Instr::ArrayPush { arr, src, take } => {
@@ -1123,7 +1109,7 @@ pub(super) fn run<C, const W: usize>(m: &mut Machine<'_, '_, C>) {
 
                 Instr::ForPrep { counter, target } => {
                     let c = counter as usize;
-                    match (&regs[c & (W - 1)], regs.get(c + 1)) {
+                    match (&regs[c], regs.get(c + 1)) {
                         (Value::Int(x), Some(Value::Int(end))) => {
                             if x >= end {
                                 next = target as usize;
@@ -1137,9 +1123,7 @@ pub(super) fn run<C, const W: usize>(m: &mut Machine<'_, '_, C>) {
                     let Some(&Value::Int(end)) = regs.get(c + 1) else {
                         break;
                     };
-                    let Value::Int(x) = &mut regs[c & (W - 1)] else {
-                        break;
-                    };
+                    let Value::Int(x) = &mut regs[c] else { break };
                     *x = x.wrapping_add(1);
                     if *x < end {
                         next = target as usize;
@@ -1147,7 +1131,7 @@ pub(super) fn run<C, const W: usize>(m: &mut Machine<'_, '_, C>) {
                 }
                 Instr::ForPrepStep { counter, target } => {
                     let c = counter as usize;
-                    match (&regs[c & (W - 1)], regs.get(c + 1), regs.get(c + 2)) {
+                    match (&regs[c], regs.get(c + 1), regs.get(c + 2)) {
                         (Value::Int(x), Some(Value::Int(end)), Some(Value::Int(step)))
                             if *step != 0 =>
                         {
@@ -1166,9 +1150,7 @@ pub(super) fn run<C, const W: usize>(m: &mut Machine<'_, '_, C>) {
                     else {
                         break;
                     };
-                    let Value::Int(x) = &mut regs[c & (W - 1)] else {
-                        break;
-                    };
+                    let Value::Int(x) = &mut regs[c] else { break };
                     // Overflowing past the end of `int` ends the loop.
                     if let Some(n) = x.checked_add(step) {
                         *x = n;
@@ -1196,7 +1178,7 @@ pub(super) fn run<C, const W: usize>(m: &mut Machine<'_, '_, C>) {
                     if new_base + callee.num_regs as usize > m.max_regs {
                         break;
                     }
-                    if m.regs.len().saturating_sub(new_base) < W {
+                    if m.regs.len().saturating_sub(new_base) < WINDOW {
                         break;
                     }
                     m.frames.push(Frame {

@@ -165,14 +165,8 @@ pub(crate) fn generate<C>(
         }
     }
     let jit = crate::jit::JitState::new(functions.len());
-    let max_registers = functions
-        .iter()
-        .map(|f| f.num_regs as usize)
-        .max()
-        .unwrap_or(1);
     Ok(Module {
         jit,
-        max_registers,
         source_paths: source_paths.into_boxed_slice(),
         path: root_path,
         functions,

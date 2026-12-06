@@ -323,25 +323,18 @@ pub(crate) const CHECK_SAME_FAULT: &str = "the value holding the receiver of a `
 /// Registers addressable by one frame: every `u16` register operand.
 const WINDOW: usize = 1 << 16;
 
-/// The window of a module none of whose functions needs more than this many
-/// registers (the module's largest `num_regs`): `u8` operands.
-const SMALL_WINDOW: usize = 1 << 8;
-
 /// The register window of the frame starting at `base`, growing the stack
-/// so that it holds `W` registers from there. Because the window is a
-/// fixed-size array and register operands are masked to its size, the
-/// interpreter's register accesses are statically in bounds: no per-access
-/// check, and no `unsafe`. `W` is [`WINDOW`] (operands are `u16`, so the
-/// mask is a no-op), or [`SMALL_WINDOW`] for a module whose functions all
-/// fit (the mask is a byte load), which keeps an idle VM from holding
-/// 1.5 MB of registers it never touches. The logical limits
-/// (`max_registers`, each function's register count) are still checked on
-/// every call. `None` only if `base` is beyond any possible stack (an
-/// internal error).
+/// so that it holds `WINDOW` registers from there. Because the window is a
+/// fixed-size array and register operands are `u16`, the interpreter's
+/// register accesses are statically in bounds: no per-access check, and no
+/// `unsafe`. The cost is a constant `WINDOW` slots (1.5 MB) of slack above
+/// the deepest frame. The logical limits (`max_registers`, each function's
+/// register count) are still checked on every call. `None` only if `base`
+/// is beyond any possible stack (an internal error).
 #[inline(always)]
-fn window<const W: usize>(regs: &mut Vec<Value>, base: usize) -> Option<&mut [Value; W]> {
-    if regs.len().saturating_sub(base) < W {
-        grow_window(regs, base, W)?;
+fn window(regs: &mut Vec<Value>, base: usize) -> Option<&mut [Value; WINDOW]> {
+    if regs.len().saturating_sub(base) < WINDOW {
+        grow_window(regs, base)?;
     }
     regs.get_mut(base..)?.first_chunk_mut()
 }
@@ -349,9 +342,8 @@ fn window<const W: usize>(regs: &mut Vec<Value>, base: usize) -> Option<&mut [Va
 /// Grows the register stack for [`window`] (once per new maximum depth).
 #[cold]
 #[inline(never)]
-fn grow_window(regs: &mut Vec<Value>, base: usize, size: usize) -> Option<()> {
-    // Geometric growth: `resize` reserves at least double the capacity.
-    regs.resize(base.checked_add(size)?, Value::Unit);
+fn grow_window(regs: &mut Vec<Value>, base: usize) -> Option<()> {
+    regs.resize(base.checked_add(WINDOW)?, Value::Unit);
     Some(())
 }
 
@@ -610,7 +602,16 @@ impl Vm {
         meter: &mut Meter,
     ) -> Result<Value, RuntimeError> {
         let pos = self.enter(module, func, args)?;
-        match self.interpret_sized(module, globals, self_entity, ctx, meter, pos, None, false)? {
+        match self.interpret::<C, false>(
+            module,
+            globals,
+            self_entity,
+            ctx,
+            meter,
+            pos,
+            None,
+            false,
+        )? {
             Exit::Done(v) => Ok(v),
             Exit::Pause(_) => Err(self.internal_pause_error(module)),
         }
@@ -732,7 +733,7 @@ impl Vm {
             .as_ref()
             .is_some_and(|d| d.arms(&module.source_paths));
         let exit = if armed {
-            self.interpret::<C, true, WINDOW>(
+            self.interpret::<C, true>(
                 module,
                 globals,
                 self_entity,
@@ -743,7 +744,7 @@ impl Vm {
                 pause_on_error,
             )
         } else {
-            self.interpret_sized(
+            self.interpret::<C, false>(
                 module,
                 globals,
                 self_entity,
@@ -907,46 +908,6 @@ impl Vm {
         Some(out)
     }
 
-    /// [`Vm::interpret`] without the debugger, with the register window the
-    /// module's functions need: the small one unless a function uses more
-    /// than [`SMALL_WINDOW`] registers.
-    #[allow(clippy::too_many_arguments)]
-    fn interpret_sized<C>(
-        &mut self,
-        module: &Module<C>,
-        globals: &mut [Value],
-        self_entity: u64,
-        ctx: &mut C,
-        meter: &mut Meter,
-        pos: Pos,
-        deferred: Option<String>,
-        pause_on_error: bool,
-    ) -> Result<Exit, RuntimeError> {
-        if module.max_registers <= SMALL_WINDOW {
-            self.interpret::<C, false, SMALL_WINDOW>(
-                module,
-                globals,
-                self_entity,
-                ctx,
-                meter,
-                pos,
-                deferred,
-                pause_on_error,
-            )
-        } else {
-            self.interpret::<C, false, WINDOW>(
-                module,
-                globals,
-                self_entity,
-                ctx,
-                meter,
-                pos,
-                deferred,
-                pause_on_error,
-            )
-        }
-    }
-
     /// The interpreter loop, starting at `pos`. `DEBUG` selects the copy
     /// that watches source lines for breakpoints and steps.
     #[allow(
@@ -954,7 +915,7 @@ impl Vm {
         clippy::cast_possible_truncation,
         clippy::too_many_arguments
     )]
-    fn interpret<C, const DEBUG: bool, const W: usize>(
+    fn interpret<C, const DEBUG: bool>(
         &mut self,
         module: &Module<C>,
         globals: &mut [Value],
@@ -1024,7 +985,7 @@ impl Vm {
         // The current frame's registers, as a fixed-size window: register
         // operands are `u16`, so indexing it needs no bounds check (see
         // `window`).
-        let Some(mut regs) = window::<W>(regs_vec, base) else {
+        let Some(mut regs) = window(regs_vec, base) else {
             return Err(RuntimeError::new(
                 "internal error: register window out of range",
                 &module.path,
@@ -1098,7 +1059,7 @@ impl Vm {
         }
         macro_rules! reg {
             ($r:expr) => {
-                regs[($r as usize) & (W - 1)]
+                regs[$r as usize]
             };
         }
         // Writes a register (see `put`).
@@ -1243,15 +1204,6 @@ impl Vm {
                         budget,
                         pc != 0,
                     );
-                    let entered = !matches!(outcome, crate::jit::Outcome::NotEntered);
-                    // Machine code calls native callees in the register stack
-                    // without growing it (it side-exits instead), so once it
-                    // has run it gets the room of the full window, whatever
-                    // window the interpreter runs in. (A function that never
-                    // runs natively leaves the stack small.)
-                    if entered && W < WINDOW && regs_vec.len().saturating_sub(base) < WINDOW {
-                        let _ = grow_window(regs_vec, base, WINDOW);
-                    }
                     match outcome {
                         crate::jit::Outcome::NotEntered => {}
                         crate::jit::Outcome::Returned { value, fuel } => {
@@ -1269,11 +1221,11 @@ impl Vm {
                             code = &cf.code;
                             base = caller.base as usize;
                             pc = caller.pc as usize;
-                            regs = match window::<W>(regs_vec, base) {
+                            regs = match window(regs_vec, base) {
                                 Some(w) => w,
                                 None => fault!("internal error: register window out of range"),
                             };
-                            put(&mut regs[usize::from(caller.ret) & (W - 1)], value);
+                            put(&mut regs[usize::from(caller.ret)], value);
                         }
                         crate::jit::Outcome::Exited {
                             func,
@@ -1296,7 +1248,7 @@ impl Vm {
                             }
                         }
                     }
-                    regs = match window::<W>(regs_vec, base) {
+                    regs = match window(regs_vec, base) {
                         Some(w) => w,
                         None => fault!("internal error: register window out of range"),
                     };
@@ -1331,13 +1283,13 @@ impl Vm {
                     tick_interval,
                     jit_poll: false,
                 };
-                fast::run::<C, W>(&mut m);
+                fast::run(&mut m);
                 ticks = m.ticks;
                 let poll = m.jit_poll;
                 let at = m.at;
                 (f, cur, base, pc, budget) = (at.f, at.cur, at.base, at.pc, at.budget);
                 code = &f.code;
-                regs = match window::<W>(regs_vec, base) {
+                regs = match window(regs_vec, base) {
                     Some(w) => w,
                     None => fault!("internal error: register window out of range"),
                 };
@@ -1842,7 +1794,7 @@ impl Vm {
                 Instr::JumpIfGeFloatK { a, k, target } => jk!(a, k, target, true, >=),
                 Instr::ForPrep { counter, target } => {
                     let c = counter as usize;
-                    match (&regs[c & (W - 1)], &regs[(c + 1) & (W - 1)]) {
+                    match (&regs[c], &regs[c + 1]) {
                         (Value::Int(x), Value::Int(end)) => {
                             if x >= end {
                                 pc = target as usize;
@@ -1853,11 +1805,11 @@ impl Vm {
                 }
                 Instr::ForLoop { counter, target } => {
                     let c = counter as usize;
-                    let end = match &regs[(c + 1) & (W - 1)] {
+                    let end = match &regs[c + 1] {
                         Value::Int(end) => *end,
                         _ => fault!(TYPE_FAULT),
                     };
-                    match &mut regs[c & (W - 1)] {
+                    match &mut regs[c] {
                         Value::Int(x) => {
                             *x = x.wrapping_add(1);
                             if *x < end {
@@ -1897,7 +1849,7 @@ impl Vm {
                         base: base as u32,
                         ret: dst,
                     });
-                    regs = match window::<W>(regs_vec, new_base) {
+                    regs = match window(regs_vec, new_base) {
                         Some(w) => w,
                         None => fault!("internal error: register window out of range"),
                     };
@@ -2194,11 +2146,7 @@ impl Vm {
                 },
                 Instr::ForPrepStep { counter, target } => {
                     let c = counter as usize;
-                    match (
-                        &regs[c & (W - 1)],
-                        &regs[(c + 1) & (W - 1)],
-                        &regs[(c + 2) & (W - 1)],
-                    ) {
+                    match (&regs[c], &regs[c + 1], &regs[c + 2]) {
                         (_, _, Value::Int(0)) => {
                             fault!("the step of a `for` loop must not be zero")
                         }
@@ -2213,11 +2161,11 @@ impl Vm {
                 }
                 Instr::ForLoopStep { counter, target } => {
                     let c = counter as usize;
-                    let (end, step) = match (&regs[(c + 1) & (W - 1)], &regs[(c + 2) & (W - 1)]) {
+                    let (end, step) = match (&regs[c + 1], &regs[c + 2]) {
                         (Value::Int(end), Value::Int(step)) => (*end, *step),
                         _ => fault!(TYPE_FAULT),
                     };
-                    match &mut regs[c & (W - 1)] {
+                    match &mut regs[c] {
                         Value::Int(x) => {
                             // Overflowing past the end of `int` ends the loop.
                             if let Some(next) = x.checked_add(step) {
@@ -2237,11 +2185,11 @@ impl Vm {
                 }
                 Instr::Send { args } => {
                     let s = args as usize;
-                    let target = match &regs[s & (W - 1)] {
+                    let target = match &regs[s] {
                         Value::Entity(e) => MessageTarget::Entity(*e),
                         _ => fault!(TYPE_FAULT),
                     };
-                    let value = &regs[(s + 1) & (W - 1)];
+                    let value = &regs[s + 1];
                     metered!(meter.send(value));
                     if outbox.len() >= MAX_PENDING_MESSAGES {
                         fault!(format!(
@@ -2290,11 +2238,11 @@ impl Vm {
                         f = cf;
                         code = &cf.code;
                         base = caller.base as usize;
-                        regs = match window::<W>(regs_vec, base) {
+                        regs = match window(regs_vec, base) {
                             Some(w) => w,
                             None => fault!("internal error: register window out of range"),
                         };
-                        put(&mut regs[usize::from(caller.ret) & (W - 1)], v);
+                        put(&mut regs[usize::from(caller.ret)], v);
                         pc = caller.pc as usize;
                         if DEBUG {
                             // The rest of the calling line does not stop again.
@@ -2319,11 +2267,11 @@ impl Vm {
                         f = cf;
                         code = &cf.code;
                         base = caller.base as usize;
-                        regs = match window::<W>(regs_vec, base) {
+                        regs = match window(regs_vec, base) {
                             Some(w) => w,
                             None => fault!("internal error: register window out of range"),
                         };
-                        put(&mut regs[usize::from(caller.ret) & (W - 1)], Value::Unit);
+                        put(&mut regs[usize::from(caller.ret)], Value::Unit);
                         pc = caller.pc as usize;
                         if DEBUG {
                             // The rest of the calling line does not stop again.

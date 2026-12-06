@@ -10,7 +10,7 @@
 mod common;
 
 use common::*;
-use spark::{Debugger, Instance, JitMode, Module, Value, Vm, VmConfig};
+use spark::{Debugger, Instance, Module, Value, Vm, VmConfig};
 use std::rc::Rc;
 
 const PROGRAM: &str = r#"
@@ -608,96 +608,4 @@ fn outer(a: [int]) -> int {
         // The VM (and its register stack) is still alive.
         assert_eq!(Rc::strong_count(&rc), 1, "general loop: {general}");
     }
-}
-
-/// Registers the VM holds (`Vm`'s debug output lists them).
-fn registers_of(vm: &Vm) -> usize {
-    let text = format!("{vm:?}");
-    let rest = text.split(" registers: ").nth(1).expect("registers field");
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().expect("register count")
-}
-
-/// A function with `n` locals that are all live at the end, and the value
-/// it returns for the argument 1.
-fn many_locals(n: usize) -> (String, i64) {
-    let mut src = String::from("fn f(a: int) -> int {\n");
-    for i in 0..n {
-        src += &format!("    let v{i} = a + {i}\n");
-    }
-    src += "    var sum = 0\n";
-    for i in 0..n {
-        src += &format!("    sum += v{i}\n");
-    }
-    src += "    return sum\n}\n";
-    let n = i64::try_from(n).unwrap();
-    (src, n + n * (n - 1) / 2)
-}
-
-/// The largest register count in the module's disassembly (`[regs: N, ...`).
-fn max_regs(module: &Module<World>) -> usize {
-    module
-        .disassemble()
-        .split("[regs: ")
-        .skip(1)
-        .filter_map(|r| r.split(',').next()?.parse().ok())
-        .max()
-        .expect("a function")
-}
-
-#[test]
-fn the_register_window_follows_the_modules_needs() {
-    // A module of small functions runs in a window of 256 registers and
-    // leaves a small register stack behind; one function with more than 256
-    // registers moves the whole module to the full window. Both loops (the
-    // general one always uses the full window) agree on the results around
-    // the boundary.
-    let module = compile_ok(PROGRAM);
-    assert!(max_regs(&module) <= 256);
-    let mut vm = Vm::new();
-    vm.config_mut().jit = JitMode::Off;
-    let mut world = World::new();
-    let mut inst = Instance::new(Rc::clone(&module), SELF);
-    inst.init_globals(&mut vm, &mut world).unwrap();
-    inst.call(&mut vm, "int_mix", &[], &mut world).unwrap();
-    let small = registers_of(&vm);
-    assert!((256..4096).contains(&small), "{small}");
-    // Machine code gets the full window as soon as it runs (native callees
-    // are called in the register stack without growing it).
-    if cfg!(feature = "jit") && JitMode::from_env() != JitMode::Off {
-        let mut vm = Vm::new();
-        vm.config_mut().jit = JitMode::Eager;
-        let mut inst = Instance::new(Rc::clone(&module), SELF);
-        inst.init_globals(&mut vm, &mut world).unwrap();
-        inst.call(&mut vm, "int_mix", &[], &mut world).unwrap();
-        if module.jit_compiled_functions() > 0 {
-            assert!(registers_of(&vm) >= 65536, "{}", registers_of(&vm));
-        }
-    }
-
-    let mut classes = [false; 2];
-    for n in [
-        1, 100, 230, 250, 253, 254, 255, 256, 257, 258, 260, 300, 600,
-    ] {
-        let (src, expect) = many_locals(n);
-        let module = compile_ok(&src);
-        let out = same(&module, "f", &[Value::Int(1)], unlimited);
-        assert_eq!(out.result, format!("ok: Int({expect})"), "n = {n}");
-        let mut vm = Vm::new();
-        vm.config_mut().jit = JitMode::Off;
-        let mut world = World::new();
-        let mut inst = Instance::new(Rc::clone(&module), SELF);
-        inst.init_globals(&mut vm, &mut world).unwrap();
-        inst.call(&mut vm, "f", &[Value::Int(1)], &mut world)
-            .unwrap();
-        let full = max_regs(&module) > 256;
-        classes[usize::from(full)] = true;
-        let regs = registers_of(&vm);
-        if full {
-            assert!(regs >= 65536, "n = {n}: {regs} registers");
-        } else {
-            assert!(regs < 4096, "n = {n}: {regs} registers");
-        }
-    }
-    assert_eq!(classes, [true, true], "the sizes cover both windows");
 }

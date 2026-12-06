@@ -1026,9 +1026,6 @@ pub struct ExportInfo {
 pub struct Module<C> {
     pub(crate) path: Rc<str>,
     pub(crate) functions: Vec<Function>,
-    /// The most registers any function needs (the largest `num_regs`), which
-    /// picks the interpreter's register window.
-    pub(crate) max_registers: usize,
     /// Indices of the script's own top-level functions (declaration order).
     pub(crate) root_functions: Vec<u32>,
     pub(crate) imports: Vec<HostImport<C>>,
