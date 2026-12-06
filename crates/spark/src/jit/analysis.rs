@@ -1,0 +1,1157 @@
+//! Control flow, liveness and value-location analysis of one bytecode
+//! function, ahead of translation.
+//!
+//! The translator keeps plain values in SSA variables and heap values in
+//! the register file. To know at every block boundary which registers are
+//! in which SSA variable, it needs a fixed point over the control-flow
+//! graph: [`Analysis`] computes, for every basic block, the location class
+//! of each register on entry ([`Ab`]), from the per-instruction
+//! [`Effect`]s that the translator implements. The translator re-checks
+//! every state it relies on and refuses the function on any disagreement,
+//! so a bug here costs performance, never correctness.
+//!
+//! Liveness (registers whose current value may still be read) bounds what a
+//! side exit has to write back and lets dead registers merge freely.
+
+use crate::builtins::Builtin;
+use crate::bytecode::{Function, Instr, Module, Reg};
+use crate::types::Type;
+use crate::value::Value;
+
+/// Largest function the JIT compiles (instructions).
+const MAX_CODE: usize = 20_000;
+/// Largest frame the JIT compiles (registers).
+const MAX_REGS: u32 = 4096;
+/// Bound on `code length × registers` (the per-pc liveness sets).
+const MAX_LIVE_BITS: usize = 32 << 20;
+
+/// The machine representation of a plain value kept in SSA variables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Class {
+    Bool,
+    Int,
+    Float,
+    Vec2,
+    Vec3,
+    Quat,
+    Entity,
+}
+
+impl Class {
+    /// The class of values of static type `ty`, if plain.
+    pub(super) fn of(ty: &Type) -> Option<Class> {
+        Some(match ty {
+            Type::Bool => Class::Bool,
+            Type::Int => Class::Int,
+            Type::Float => Class::Float,
+            Type::Vec2 => Class::Vec2,
+            Type::Vec3 => Class::Vec3,
+            Type::Quat => Class::Quat,
+            Type::Entity => Class::Entity,
+            _ => return None,
+        })
+    }
+
+    /// The class of a constant, if plain.
+    pub(super) fn of_value(v: &Value) -> Option<Class> {
+        Some(match v {
+            Value::Bool(_) => Class::Bool,
+            Value::Int(_) => Class::Int,
+            Value::Float(_) => Class::Float,
+            Value::Vec2(_) => Class::Vec2,
+            Value::Vec3(_) => Class::Vec3,
+            Value::Quat(_) => Class::Quat,
+            Value::Entity(_) => Class::Entity,
+            _ => return None,
+        })
+    }
+
+    /// Number of machine values (SSA variables) of a value of this class.
+    pub(super) fn width(self) -> usize {
+        match self {
+            Class::Bool | Class::Int | Class::Float | Class::Entity => 1,
+            Class::Vec2 => 2,
+            Class::Vec3 => 3,
+            Class::Quat => 4,
+        }
+    }
+}
+
+/// How an instruction reads a register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Use {
+    /// As a plain value of this class: loaded (tag-guarded) into SSA if it
+    /// is in memory.
+    Plain(Class),
+    /// From the register file by a helper: written back first if dirty.
+    Mem,
+    /// Either way, without changing where it lives (`GetComp`, `SetComp`).
+    Peek,
+}
+
+/// How an instruction writes a register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Def {
+    /// A plain value computed by machine code (SSA).
+    Plain(Class),
+    /// A value written to the register file by a helper.
+    Mem,
+}
+
+/// How an instruction is executed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Plan {
+    /// Inline machine code (or no-op).
+    Native,
+    /// `Move`/`GetGlobal`/`SetGlobal` of a value in memory: copy helper.
+    Copy,
+    /// A script call (native, through the code table).
+    Call,
+    /// The generic one-instruction helper (`step`).
+    Step,
+}
+
+/// What an instruction does to register locations.
+#[derive(Clone, Debug)]
+pub(super) struct Effect {
+    pub plan: Plan,
+    pub uses: Vec<(Reg, Use)>,
+    pub defs: Vec<(Reg, Def)>,
+    /// A call: every register from here on is overwritten by the callee's
+    /// frame (and is garbage afterwards).
+    pub clobber_from: Option<Reg>,
+}
+
+impl Effect {
+    fn new(plan: Plan) -> Self {
+        Self {
+            plan,
+            uses: Vec::new(),
+            defs: Vec::new(),
+            clobber_from: None,
+        }
+    }
+    fn use_(mut self, r: Reg, u: Use) -> Self {
+        self.uses.push((r, u));
+        self
+    }
+    fn def(mut self, r: Reg, d: Def) -> Self {
+        self.defs.push((r, d));
+        self
+    }
+    fn use_window(mut self, start: Reg, n: usize) -> Self {
+        for i in 0..n {
+            if let Some(r) = usize::from(start).checked_add(i) {
+                self.uses.push((r as Reg, Use::Mem));
+            }
+        }
+        self
+    }
+}
+
+/// Location class of a register at a block entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ab {
+    /// No predecessor seen yet (unreachable so far).
+    Unset,
+    /// Live, in the SSA variables of this class on every incoming path.
+    Reg(Class),
+    /// Dead, and the register file holds no heap value on any path.
+    Plain,
+    /// In the register file (live), or dead and possibly holding a heap
+    /// value.
+    Mem,
+}
+
+/// Arguments of a builtin called with an argument window (`CallBuiltin`).
+pub(super) fn builtin_arity(b: Builtin) -> usize {
+    use Builtin as B;
+    if let Some(n) = b.plain_arity() {
+        return usize::from(n);
+    }
+    match b {
+        B::Random => 0,
+        B::StrToInt
+        | B::StrToFloat
+        | B::ToStr
+        | B::Assert
+        | B::Seed
+        | B::StrLen
+        | B::StrToUpper
+        | B::StrToLower
+        | B::ArrayLen
+        | B::ArrayPop
+        | B::ArrayClear
+        | B::ArrayCopy
+        | B::MapLen
+        | B::MapKeys
+        | B::MapValues
+        | B::MapClear
+        | B::MapCopy
+        | B::EntityValid => 1,
+        B::ToStrPrec
+        | B::AssertMsg
+        | B::RandomRangeInt
+        | B::RandomRangeFloat
+        | B::QuatFromAxisAngle
+        | B::QuatLookRotation
+        | B::StrContains
+        | B::StrStartsWith
+        | B::StrEndsWith
+        | B::StrFind
+        | B::StrSplit
+        | B::ArrayPush
+        | B::ArrayRemove
+        | B::ArrayContains
+        | B::ArrayJoin
+        | B::MapHas
+        | B::MapRemove => 2,
+        B::QuatFromEuler
+        | B::QuatSlerp
+        | B::StrSubstring
+        | B::StrReplace
+        | B::ArrayInsert
+        | B::MapGet
+        | B::MapSet => 3,
+        // Plain builtins returned above.
+        _ => 0,
+    }
+}
+
+/// The plain builtins with one argument that machine code computes
+/// inline, with the classes of argument and result.
+pub(super) fn inline1(b: Builtin) -> Option<(Class, Class)> {
+    use Builtin as B;
+    use Class as K;
+    Some(match b {
+        B::Sqrt | B::AbsFloat | B::Floor | B::Ceil => (K::Float, K::Float),
+        B::AbsInt => (K::Int, K::Int),
+        B::FloatToInt => (K::Float, K::Int),
+        B::BoolToInt => (K::Bool, K::Int),
+        B::BoolToFloat => (K::Bool, K::Float),
+        B::Vec2Length | B::Vec2LengthSq => (K::Vec2, K::Float),
+        B::Vec3Length | B::Vec3LengthSq => (K::Vec3, K::Float),
+        _ => return None,
+    })
+}
+
+/// The plain builtins with two arguments computed inline.
+pub(super) fn inline2(b: Builtin) -> Option<(Class, Class, Class)> {
+    use Builtin as B;
+    use Class as K;
+    Some(match b {
+        B::MinInt | B::MaxInt => (K::Int, K::Int, K::Int),
+        B::Vec2New => (K::Float, K::Float, K::Vec2),
+        B::Vec2Dot => (K::Vec2, K::Vec2, K::Float),
+        B::Vec3Dot => (K::Vec3, K::Vec3, K::Float),
+        _ => return None,
+    })
+}
+
+/// The window builtins computed inline: argument classes and result.
+pub(super) fn inline_window(b: Builtin) -> Option<(&'static [Class], Class)> {
+    use Builtin as B;
+    use Class as K;
+    Some(match b {
+        B::Vec3New => (&[K::Float, K::Float, K::Float], K::Vec3),
+        B::ClampInt => (&[K::Int, K::Int, K::Int], K::Int),
+        B::ClampFloat | B::Lerp => (&[K::Float, K::Float, K::Float], K::Float),
+        _ => return None,
+    })
+}
+
+/// Reads the location class of a register in a state (`None`: unknown).
+pub(super) trait Locs {
+    /// `Some(class)` if register `r` is in SSA variables of that class.
+    fn reg_class(&self, r: Reg) -> Option<Class>;
+}
+
+/// Everything about a function the effects depend on.
+pub(super) struct Ctx<'a, C> {
+    pub module: &'a Module<C>,
+    pub f: &'a Function,
+}
+
+/// The effect of `instr` in state `s`.
+#[allow(clippy::too_many_lines)]
+pub(super) fn effect<C>(cx: &Ctx<'_, C>, instr: &Instr, s: &dyn Locs) -> Effect {
+    use Class as K;
+    use Def as D;
+    use Instr as I;
+    use Use as U;
+    let native = || Effect::new(Plan::Native);
+    let step = || Effect::new(Plan::Step);
+    let un = |dst: Reg, src: Reg, a: Class, r: Class| {
+        Effect::new(Plan::Native)
+            .use_(src, U::Plain(a))
+            .def(dst, D::Plain(r))
+    };
+    let bin = |dst: Reg, a: Reg, b: Reg, ka: Class, kb: Class, r: Class| {
+        Effect::new(Plan::Native)
+            .use_(a, U::Plain(ka))
+            .use_(b, U::Plain(kb))
+            .def(dst, D::Plain(r))
+    };
+    let jmp1 = |a: Reg, k: Class| Effect::new(Plan::Native).use_(a, U::Plain(k));
+    let jmp2 = |a: Reg, b: Reg, k: Class| {
+        Effect::new(Plan::Native)
+            .use_(a, U::Plain(k))
+            .use_(b, U::Plain(k))
+    };
+    match *instr {
+        I::Move { dst, src } => {
+            if dst == src {
+                native()
+            } else if let Some(k) = s.reg_class(src) {
+                un(dst, src, k, k)
+            } else {
+                Effect::new(Plan::Copy).use_(src, U::Mem).def(dst, D::Mem)
+            }
+        }
+        I::LoadInt { dst, .. } => native().def(dst, D::Plain(K::Int)),
+        I::LoadBool { dst, .. } => native().def(dst, D::Plain(K::Bool)),
+        I::LoadSelf { dst } => native().def(dst, D::Plain(K::Entity)),
+        I::LoadConst { dst, idx } => {
+            match cx.f.consts.get(usize::from(idx)).and_then(Class::of_value) {
+                Some(k) => native().def(dst, D::Plain(k)),
+                None => step().def(dst, D::Mem),
+            }
+        }
+        I::GetGlobal { dst, idx } => match global_class(cx, idx) {
+            Some(k) => native().def(dst, D::Plain(k)),
+            None => Effect::new(Plan::Copy).def(dst, D::Mem),
+        },
+        I::SetGlobal { idx, src } => match global_class(cx, idx) {
+            Some(k) => native().use_(src, U::Plain(k)),
+            None => Effect::new(Plan::Copy).use_(src, U::Mem),
+        },
+        I::IntToFloat { dst, src } => un(dst, src, K::Int, K::Float),
+        I::Not { dst, src } => un(dst, src, K::Bool, K::Bool),
+        I::NegInt { dst, src } => un(dst, src, K::Int, K::Int),
+        I::NegFloat { dst, src } => un(dst, src, K::Float, K::Float),
+        I::NegVec2 { dst, src } => un(dst, src, K::Vec2, K::Vec2),
+        I::NegVec3 { dst, src } => un(dst, src, K::Vec3, K::Vec3),
+        I::AddInt { dst, a, b }
+        | I::SubInt { dst, a, b }
+        | I::MulInt { dst, a, b }
+        | I::DivInt { dst, a, b }
+        | I::RemInt { dst, a, b }
+        | I::BitAnd { dst, a, b }
+        | I::BitOr { dst, a, b }
+        | I::BitXor { dst, a, b }
+        | I::Shl { dst, a, b }
+        | I::Shr { dst, a, b } => bin(dst, a, b, K::Int, K::Int, K::Int),
+        I::AddFloat { dst, a, b }
+        | I::SubFloat { dst, a, b }
+        | I::MulFloat { dst, a, b }
+        | I::DivFloat { dst, a, b }
+        | I::RemFloat { dst, a, b } => bin(dst, a, b, K::Float, K::Float, K::Float),
+        I::LtInt { dst, a, b }
+        | I::LeInt { dst, a, b }
+        | I::EqInt { dst, a, b }
+        | I::NeInt { dst, a, b } => bin(dst, a, b, K::Int, K::Int, K::Bool),
+        I::LtFloat { dst, a, b }
+        | I::LeFloat { dst, a, b }
+        | I::EqFloat { dst, a, b }
+        | I::NeFloat { dst, a, b } => bin(dst, a, b, K::Float, K::Float, K::Bool),
+        I::Eq { dst, a, b } | I::Ne { dst, a, b } => match (s.reg_class(a), s.reg_class(b)) {
+            (Some(x), Some(y)) if x == y => bin(dst, a, b, x, x, K::Bool),
+            _ => step().use_(a, U::Mem).use_(b, U::Mem).def(dst, D::Mem),
+        },
+        I::AddVec2 { dst, a, b }
+        | I::SubVec2 { dst, a, b }
+        | I::MulVec2 { dst, a, b }
+        | I::DivVec2 { dst, a, b } => bin(dst, a, b, K::Vec2, K::Vec2, K::Vec2),
+        I::MulVec2Float { dst, a, b } | I::DivVec2Float { dst, a, b } => {
+            bin(dst, a, b, K::Vec2, K::Float, K::Vec2)
+        }
+        I::AddVec3 { dst, a, b }
+        | I::SubVec3 { dst, a, b }
+        | I::MulVec3 { dst, a, b }
+        | I::DivVec3 { dst, a, b } => bin(dst, a, b, K::Vec3, K::Vec3, K::Vec3),
+        I::MulVec3Float { dst, a, b } | I::DivVec3Float { dst, a, b } => {
+            bin(dst, a, b, K::Vec3, K::Float, K::Vec3)
+        }
+        // glam's quaternion products: run by the helper, bit-identical.
+        I::MulQuat { dst, a, b } | I::MulQuatVec3 { dst, a, b } => {
+            step().use_(a, U::Mem).use_(b, U::Mem).def(dst, D::Mem)
+        }
+        I::Concat { dst, a, b } => step().use_(a, U::Mem).use_(b, U::Mem).def(dst, D::Mem),
+        I::AddIntImm { dst, a, .. } => un(dst, a, K::Int, K::Int),
+        I::LtIntImm { dst, a, .. }
+        | I::LeIntImm { dst, a, .. }
+        | I::GtIntImm { dst, a, .. }
+        | I::GeIntImm { dst, a, .. }
+        | I::EqIntImm { dst, a, .. }
+        | I::NeIntImm { dst, a, .. } => un(dst, a, K::Int, K::Bool),
+        I::AddFloatK { dst, a, .. }
+        | I::SubFloatK { dst, a, .. }
+        | I::MulFloatK { dst, a, .. }
+        | I::DivFloatK { dst, a, .. } => un(dst, a, K::Float, K::Float),
+        I::MulIntK { dst, a, .. } | I::DivIntK { dst, a, .. } | I::RemIntK { dst, a, .. } => {
+            un(dst, a, K::Int, K::Int)
+        }
+        I::MulVec2FloatK { dst, a, .. } | I::DivVec2FloatK { dst, a, .. } => {
+            un(dst, a, K::Vec2, K::Vec2)
+        }
+        I::MulVec3FloatK { dst, a, .. } | I::DivVec3FloatK { dst, a, .. } => {
+            un(dst, a, K::Vec3, K::Vec3)
+        }
+        I::LtFloatK { dst, a, .. }
+        | I::LeFloatK { dst, a, .. }
+        | I::GtFloatK { dst, a, .. }
+        | I::GeFloatK { dst, a, .. } => un(dst, a, K::Float, K::Bool),
+        I::GetComp { dst, src, .. } => native().use_(src, U::Peek).def(dst, D::Plain(K::Float)),
+        I::SetComp { dst, src, .. } => {
+            let e = native().use_(src, U::Plain(K::Float)).use_(dst, U::Peek);
+            match s.reg_class(dst) {
+                Some(k) if dst != src => e.def(dst, D::Plain(k)),
+                _ => e,
+            }
+        }
+        I::NewArray { dst, start, count } => step()
+            .use_window(start, usize::from(count))
+            .def(dst, D::Mem),
+        // The index of the hot element accesses may stay in a machine
+        // register (the lean helpers take it by value).
+        I::GetIndex { dst, arr, idx } => {
+            step().use_(arr, U::Mem).use_(idx, U::Peek).def(dst, D::Mem)
+        }
+        I::SetIndex { arr, idx, src } => step()
+            .use_(arr, U::Mem)
+            .use_(idx, U::Peek)
+            .use_(src, U::Mem),
+        I::GetIndexField { dst, arr, idx, .. } => {
+            step().use_(arr, U::Mem).use_(idx, U::Peek).def(dst, D::Mem)
+        }
+        I::SetIndexField { arr, idx, src, .. } => step()
+            .use_(arr, U::Mem)
+            .use_(idx, U::Peek)
+            .use_(src, U::Mem),
+        I::ClearIndexField { arr, idx, .. } | I::ClearIndex { arr, idx } => {
+            step().use_(arr, U::Mem).use_(idx, U::Mem)
+        }
+        I::GetGlobalIndex { dst, idx, .. } | I::GetGlobalIndexField { dst, idx, .. } => {
+            step().use_(idx, U::Peek).def(dst, D::Mem)
+        }
+        I::SetGlobalIndexField { idx, src, .. } => step().use_(idx, U::Peek).use_(src, U::Mem),
+        I::ClearGlobalIndexField { idx, .. } => step().use_(idx, U::Mem),
+        I::Jump { .. } => native(),
+        I::JumpIfFalse { cond, .. } | I::JumpIfTrue { cond, .. } => jmp1(cond, K::Bool),
+        I::JumpUnlessLtInt { a, b, .. }
+        | I::JumpUnlessLeInt { a, b, .. }
+        | I::JumpUnlessEqInt { a, b, .. }
+        | I::JumpUnlessNeInt { a, b, .. } => jmp2(a, b, K::Int),
+        I::JumpUnlessLtIntImm { a, .. }
+        | I::JumpUnlessLeIntImm { a, .. }
+        | I::JumpUnlessGtIntImm { a, .. }
+        | I::JumpUnlessGeIntImm { a, .. }
+        | I::JumpUnlessEqIntImm { a, .. }
+        | I::JumpUnlessNeIntImm { a, .. } => jmp1(a, K::Int),
+        I::JumpUnlessLtFloat { a, b, .. }
+        | I::JumpUnlessLeFloat { a, b, .. }
+        | I::JumpUnlessEqFloat { a, b, .. }
+        | I::JumpUnlessNeFloat { a, b, .. }
+        | I::JumpIfLtFloat { a, b, .. }
+        | I::JumpIfLeFloat { a, b, .. } => jmp2(a, b, K::Float),
+        I::JumpUnlessLtFloatK { a, .. }
+        | I::JumpUnlessLeFloatK { a, .. }
+        | I::JumpUnlessGtFloatK { a, .. }
+        | I::JumpUnlessGeFloatK { a, .. }
+        | I::JumpIfLtFloatK { a, .. }
+        | I::JumpIfLeFloatK { a, .. }
+        | I::JumpIfGtFloatK { a, .. }
+        | I::JumpIfGeFloatK { a, .. } => jmp1(a, K::Float),
+        I::ForPrep { counter, .. } => jmp2(counter, counter.wrapping_add(1), K::Int),
+        I::ForLoop { counter, .. } => {
+            jmp2(counter, counter.wrapping_add(1), K::Int).def(counter, D::Plain(K::Int))
+        }
+        I::ForPrepStep { counter, .. } => jmp2(counter, counter.wrapping_add(1), K::Int)
+            .use_(counter.wrapping_add(2), U::Plain(K::Int)),
+        I::ForLoopStep { counter, .. } => jmp2(counter, counter.wrapping_add(1), K::Int)
+            .use_(counter.wrapping_add(2), U::Plain(K::Int))
+            .def(counter, D::Plain(K::Int)),
+        I::ForEach { base, .. } => step()
+            .use_(base, U::Mem)
+            .use_(base.wrapping_add(1), U::Mem)
+            .def(base.wrapping_add(1), D::Mem)
+            .def(base.wrapping_add(2), D::Mem),
+        I::ForMap { base, .. } => step()
+            .use_(base, U::Mem)
+            .use_(base.wrapping_add(1), U::Mem)
+            .def(base.wrapping_add(1), D::Mem)
+            .def(base.wrapping_add(2), D::Mem)
+            .def(base.wrapping_add(3), D::Mem),
+        I::Call { func, args, dst } => {
+            let mut e = Effect::new(Plan::Call);
+            if let Some(callee) = cx.module.functions.get(usize::from(func)) {
+                for (i, ty) in callee.params.iter().enumerate() {
+                    let r = usize::from(args) + i;
+                    let r = r as Reg;
+                    e = e.use_(r, Class::of(ty).map_or(U::Mem, U::Plain));
+                }
+                e.clobber_from = Some(args);
+                e = e.def(dst, Class::of(&callee.ret).map_or(D::Mem, D::Plain));
+                if callee.keep_receiver {
+                    e = e.def(args, D::Mem);
+                }
+            }
+            e
+        }
+        I::CallHost { import, args, dst } => {
+            let argc = cx
+                .module
+                .imports
+                .get(usize::from(import))
+                .map_or(0, |i| i.argc);
+            step().use_window(args, argc).def(dst, D::Mem)
+        }
+        I::CallBuiltin { builtin, args, dst } => match inline_window(builtin) {
+            Some((ks, r)) => {
+                let mut e = native();
+                for (i, k) in ks.iter().enumerate() {
+                    e = e.use_(args.wrapping_add(i as Reg), U::Plain(*k));
+                }
+                e.def(dst, D::Plain(r))
+            }
+            None => step()
+                .use_window(args, builtin_arity(builtin))
+                .def(dst, D::Mem),
+        },
+        I::CallBuiltin1 { builtin, dst, src } => match inline1(builtin) {
+            Some((a, r)) => un(dst, src, a, r),
+            None => step().use_(src, U::Mem).def(dst, D::Mem),
+        },
+        I::CallBuiltin2 { builtin, dst, a, b } => match inline2(builtin) {
+            Some((ka, kb, r)) => bin(dst, a, b, ka, kb, r),
+            None => step().use_(a, U::Mem).use_(b, U::Mem).def(dst, D::Mem),
+        },
+        I::ArrayPush { arr, src, take } => {
+            let e = step().use_(arr, U::Mem).use_(src, U::Mem);
+            if take { e.def(src, D::Mem) } else { e }
+        }
+        I::Print { args, count } => step().use_window(args, usize::from(count)),
+        I::Return { src } => {
+            let e = native().use_(src, Class::of(&cx.f.ret).map_or(U::Mem, U::Plain));
+            if cx.f.keep_receiver {
+                e.use_(0, U::Mem)
+            } else {
+                e
+            }
+        }
+        I::ReturnUnit => {
+            if cx.f.keep_receiver {
+                native().use_(0, U::Mem)
+            } else {
+                native()
+            }
+        }
+        I::Take { dst, src } => step().use_(src, U::Mem).def(dst, D::Mem).def(src, D::Mem),
+        I::ClearGlobal { .. } => step(),
+        I::NewStruct { dst, start, ty } => {
+            let n = cx
+                .module
+                .struct_types
+                .get(usize::from(ty))
+                .map_or(0, |t| t.fields.len());
+            step().use_window(start, n).def(dst, D::Mem)
+        }
+        I::GetField { dst, src, .. } | I::GetTag { dst, src } => {
+            step().use_(src, U::Mem).def(dst, D::Mem)
+        }
+        I::SetField { dst, src, .. } => step().use_(dst, U::Mem).use_(src, U::Mem).def(dst, D::Mem),
+        I::ClearField { dst, .. } => step().use_(dst, U::Mem).def(dst, D::Mem),
+        I::NewVariant { dst, start, ctor } => {
+            let n = cx
+                .module
+                .variant_ctors
+                .get(usize::from(ctor))
+                .and_then(|(ty, tag)| ty.variants.get(*tag as usize))
+                .map_or(0, |v| v.fields.len());
+            step().use_window(start, n).def(dst, D::Mem)
+        }
+        I::Switch { src, .. } => jmp1(src, K::Int),
+        I::NewMap { dst, start, count } => step()
+            .use_window(start, 2 * usize::from(count))
+            .def(dst, D::Mem),
+        I::GetMap { dst, map, key } => step().use_(map, U::Mem).use_(key, U::Mem).def(dst, D::Mem),
+        I::SetMap { map, key, src } => step().use_(map, U::Mem).use_(key, U::Mem).use_(src, U::Mem),
+        I::ClearMapValue { map, key } => step().use_(map, U::Mem).use_(key, U::Mem),
+        I::ConcatN { dst, start, count } => step()
+            .use_window(start, usize::from(count))
+            .def(dst, D::Mem),
+        I::Send { args } => step().use_(args, U::Mem).use_(args.wrapping_add(1), U::Mem),
+        I::Broadcast { src } => step().use_(src, U::Mem),
+        I::CheckSame { a, b } => step().use_(a, U::Mem).use_(b, U::Mem),
+    }
+}
+
+/// The class of global `idx` if its declared type is plain.
+fn global_class<C>(cx: &Ctx<'_, C>, idx: u16) -> Option<Class> {
+    cx.module
+        .globals
+        .get(usize::from(idx))
+        .and_then(|g| Class::of(&g.ty))
+}
+
+/// `true` if the instruction may call a helper that charges the meter or
+/// faults after having effects: it ends a fuel segment.
+pub(super) fn ends_segment(instr: &Instr) -> bool {
+    use Instr as I;
+    match *instr {
+        I::Call { .. } | I::SetGlobal { .. } | I::Eq { .. } | I::Ne { .. } => true,
+        I::CallBuiltin { builtin, .. } => inline_window(builtin).is_none(),
+        I::CallBuiltin1 { builtin, .. } => inline1(builtin).is_none(),
+        I::CallBuiltin2 { builtin, .. } => inline2(builtin).is_none(),
+        // Helpers that never charge the meter.
+        I::LoadConst { .. }
+        | I::Move { .. }
+        | I::GetGlobal { .. }
+        | I::GetField { .. }
+        | I::GetIndex { .. }
+        | I::GetIndexField { .. }
+        | I::GetGlobalIndex { .. }
+        | I::GetGlobalIndexField { .. }
+        | I::SetIndex { .. }
+        | I::CallHost { .. } => false,
+        _ => {
+            // Everything executed by the step helper.
+            let all_mem = AllMem;
+            matches!(effect_plan_only(instr, &all_mem), Plan::Step)
+        }
+    }
+}
+
+/// A state where every register is in memory.
+struct AllMem;
+impl Locs for AllMem {
+    fn reg_class(&self, _r: Reg) -> Option<Class> {
+        None
+    }
+}
+
+/// The plan of instructions whose plan does not depend on the module.
+fn effect_plan_only(instr: &Instr, _s: &dyn Locs) -> Plan {
+    use Instr as I;
+    match *instr {
+        I::MulQuat { .. }
+        | I::MulQuatVec3 { .. }
+        | I::Concat { .. }
+        | I::NewArray { .. }
+        | I::GetIndex { .. }
+        | I::SetIndex { .. }
+        | I::GetIndexField { .. }
+        | I::SetIndexField { .. }
+        | I::ClearIndexField { .. }
+        | I::ClearIndex { .. }
+        | I::GetGlobalIndex { .. }
+        | I::GetGlobalIndexField { .. }
+        | I::SetGlobalIndexField { .. }
+        | I::ClearGlobalIndexField { .. }
+        | I::ForEach { .. }
+        | I::ForMap { .. }
+        | I::CallHost { .. }
+        | I::ArrayPush { .. }
+        | I::Print { .. }
+        | I::Take { .. }
+        | I::ClearGlobal { .. }
+        | I::NewStruct { .. }
+        | I::GetField { .. }
+        | I::GetTag { .. }
+        | I::SetField { .. }
+        | I::ClearField { .. }
+        | I::NewVariant { .. }
+        | I::NewMap { .. }
+        | I::GetMap { .. }
+        | I::SetMap { .. }
+        | I::ClearMapValue { .. }
+        | I::ConcatN { .. }
+        | I::Send { .. }
+        | I::Broadcast { .. }
+        | I::CheckSame { .. } => Plan::Step,
+        _ => Plan::Native,
+    }
+}
+
+/// Control-flow successors of the instruction at `pc` (`None` for an
+/// instruction that leaves the function).
+pub(super) fn successors(f: &Function, pc: usize) -> Vec<usize> {
+    use Instr as I;
+    let Some(instr) = f.code.get(pc) else {
+        return Vec::new();
+    };
+    let next = pc + 1;
+    match *instr {
+        I::Jump { target } => vec![target as usize],
+        I::JumpIfFalse { target, .. }
+        | I::JumpIfTrue { target, .. }
+        | I::ForPrep { target, .. }
+        | I::ForLoop { target, .. }
+        | I::ForEach { target, .. }
+        | I::ForMap { target, .. }
+        | I::ForPrepStep { target, .. }
+        | I::ForLoopStep { target, .. } => vec![target as usize, next],
+        I::Switch { table, .. } => {
+            let mut v: Vec<usize> = f
+                .jump_tables
+                .get(usize::from(table))
+                .map(|t| t.iter().map(|&p| p as usize).collect())
+                .unwrap_or_default();
+            v.sort_unstable();
+            v.dedup();
+            v
+        }
+        I::Return { .. } | I::ReturnUnit => Vec::new(),
+        ref other => {
+            let mut copy = *other;
+            match copy.short_target_mut() {
+                Some(t) => vec![usize::from(*t), next],
+                None => vec![next],
+            }
+        }
+    }
+}
+
+/// `true` if the instruction ends a basic block.
+fn ends_block(instr: &Instr) -> bool {
+    use Instr as I;
+    let mut copy = *instr;
+    copy.short_target_mut().is_some()
+        || matches!(
+            instr,
+            I::Jump { .. }
+                | I::JumpIfFalse { .. }
+                | I::JumpIfTrue { .. }
+                | I::ForPrep { .. }
+                | I::ForLoop { .. }
+                | I::ForEach { .. }
+                | I::ForMap { .. }
+                | I::ForPrepStep { .. }
+                | I::ForLoopStep { .. }
+                | I::Switch { .. }
+                | I::Return { .. }
+                | I::ReturnUnit
+        )
+}
+
+/// A basic block: instructions `start..end`.
+#[derive(Clone, Debug)]
+pub(super) struct Block {
+    pub start: usize,
+    pub end: usize,
+    pub succs: Vec<usize>,
+    pub preds: Vec<usize>,
+}
+
+/// A register set (one bit per register).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Bits(Vec<u64>);
+
+impl Bits {
+    fn new(n: usize) -> Self {
+        Bits(vec![0; n.div_ceil(64)])
+    }
+    pub(super) fn get(&self, r: usize) -> bool {
+        self.0.get(r / 64).is_some_and(|w| w >> (r % 64) & 1 == 1)
+    }
+    fn set(&mut self, r: usize) {
+        if let Some(w) = self.0.get_mut(r / 64) {
+            *w |= 1 << (r % 64);
+        }
+    }
+    fn clear(&mut self, r: usize) {
+        if let Some(w) = self.0.get_mut(r / 64) {
+            *w &= !(1 << (r % 64));
+        }
+    }
+    fn union(&mut self, o: &Bits) -> bool {
+        let mut changed = false;
+        for (a, b) in self.0.iter_mut().zip(&o.0) {
+            let n = *a | *b;
+            changed |= n != *a;
+            *a = n;
+        }
+        changed
+    }
+}
+
+/// The analysis result.
+pub(super) struct Analysis {
+    pub nregs: usize,
+    pub blocks: Vec<Block>,
+    /// Block index of each pc.
+    pub block_of: Vec<usize>,
+    /// Live registers before each pc.
+    pub live_in: Vec<Bits>,
+    /// Entry state of each block.
+    pub entry: Vec<Vec<Ab>>,
+    /// Entry points: pc 0, then the loop headers (targets of backward
+    /// branches), in pc order.
+    pub entries: Vec<usize>,
+    /// `true` where a fuel segment starts.
+    pub seg_start: Vec<bool>,
+    /// Instructions charged by the segment from this pc to its end.
+    pub charged_after: Vec<u32>,
+}
+
+impl Analysis {
+    /// Is register `r` live before `pc`?
+    pub(super) fn live(&self, pc: usize, r: usize) -> bool {
+        self.live_in.get(pc).is_some_and(|b| b.get(r))
+    }
+}
+
+/// A state vector for the in-block transfer of [`Ab`].
+struct AbState<'a>(&'a mut [Ab]);
+impl Locs for AbState<'_> {
+    fn reg_class(&self, r: Reg) -> Option<Class> {
+        match self.0.get(usize::from(r)) {
+            Some(Ab::Reg(k)) => Some(*k),
+            _ => None,
+        }
+    }
+}
+
+/// Applies `e` to an abstract state.
+pub(super) fn apply(state: &mut [Ab], e: &Effect) {
+    for &(r, u) in &e.uses {
+        if let (Use::Plain(k), Some(slot)) = (u, state.get_mut(usize::from(r))) {
+            // A mismatching class is a definite type error; the translator
+            // refuses it. Here it just keeps the analysis monotone.
+            *slot = Ab::Reg(k);
+        }
+    }
+    if let Some(from) = e.clobber_from {
+        for slot in state.iter_mut().skip(usize::from(from)) {
+            *slot = Ab::Mem;
+        }
+    }
+    for &(r, d) in &e.defs {
+        if let Some(slot) = state.get_mut(usize::from(r)) {
+            *slot = match d {
+                Def::Plain(k) => Ab::Reg(k),
+                Def::Mem => Ab::Mem,
+            };
+        }
+    }
+}
+
+/// Joins incoming state `x` into `into` for a register that is live or not.
+fn join(into: Ab, x: Ab, live: bool) -> Ab {
+    match (into, x) {
+        (Ab::Unset, x) => normalize(x, live),
+        (a, Ab::Unset) => a,
+        (a, b) => {
+            let (a, b) = (normalize(a, live), normalize(b, live));
+            if live {
+                match (a, b) {
+                    (Ab::Reg(p), Ab::Reg(q)) if p == q => a,
+                    _ => Ab::Mem,
+                }
+            } else if a == Ab::Plain && b == Ab::Plain {
+                Ab::Plain
+            } else {
+                Ab::Mem
+            }
+        }
+    }
+}
+
+/// The state of a register at a block entry given its liveness.
+fn normalize(x: Ab, live: bool) -> Ab {
+    match (x, live) {
+        (Ab::Reg(_) | Ab::Plain, false) => Ab::Plain,
+        (Ab::Plain, true) => Ab::Mem,
+        (x, _) => x,
+    }
+}
+
+/// Analyzes function `fidx` of `module`, or explains why it cannot be
+/// compiled.
+#[allow(clippy::too_many_lines)]
+pub(super) fn analyze<C>(module: &Module<C>, fidx: usize) -> Result<Analysis, String> {
+    let f = module
+        .functions
+        .get(fidx)
+        .ok_or_else(|| "no such function".to_string())?;
+    let n = f.code.len();
+    if n == 0 || n > MAX_CODE {
+        return Err(format!("{n} instructions"));
+    }
+    if f.num_regs > MAX_REGS {
+        return Err(format!("{} registers", f.num_regs));
+    }
+    let nregs = f.num_regs as usize;
+    if n.saturating_mul(nregs.max(1)) > MAX_LIVE_BITS {
+        return Err("function too large".to_string());
+    }
+    let cx = Ctx { module, f };
+
+    // Validate operands, targets and calls.
+    for (pc, instr) in f.code.iter().enumerate() {
+        let e = effect(&cx, instr, &AllMem);
+        for &(r, _) in &e.uses {
+            if usize::from(r) >= nregs {
+                return Err(format!("register {r} out of range at {pc}"));
+            }
+        }
+        for &(r, _) in &e.defs {
+            if usize::from(r) >= nregs {
+                return Err(format!("register {r} out of range at {pc}"));
+            }
+        }
+        for s in successors(f, pc) {
+            if s >= n {
+                return Err(format!("control leaves the function at {pc}"));
+            }
+        }
+        match *instr {
+            Instr::Call { func, args, .. } => {
+                let Some(callee) = module.functions.get(usize::from(func)) else {
+                    return Err(format!("invalid call at {pc}"));
+                };
+                if usize::from(args) + callee.params.len() > nregs {
+                    return Err(format!("argument window out of range at {pc}"));
+                }
+            }
+            Instr::CallHost { import, .. } if module.imports.get(usize::from(import)).is_none() => {
+                return Err(format!("invalid host import at {pc}"));
+            }
+            Instr::GetGlobal { idx, .. } | Instr::SetGlobal { idx, .. }
+                if usize::from(idx) >= module.globals.len() =>
+            {
+                return Err(format!("invalid global at {pc}"));
+            }
+            Instr::GetComp { comp, .. } | Instr::SetComp { comp, .. } if comp > 3 => {
+                return Err(format!("invalid component at {pc}"));
+            }
+            _ => {}
+        }
+    }
+
+    // Blocks.
+    let mut leader = vec![false; n];
+    leader[0] = true;
+    let mut entries = vec![0usize];
+    for (pc, instr) in f.code.iter().enumerate() {
+        let succ = successors(f, pc);
+        if ends_block(instr) {
+            if pc + 1 < n {
+                leader[pc + 1] = true;
+            }
+            for &s in &succ {
+                leader[s] = true;
+                if s <= pc && !matches!(instr, Instr::Switch { .. }) {
+                    entries.push(s);
+                }
+            }
+        }
+    }
+    entries.sort_unstable();
+    entries.dedup();
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut block_of = vec![0usize; n];
+    for pc in 0..n {
+        if leader[pc] {
+            blocks.push(Block {
+                start: pc,
+                end: pc + 1,
+                succs: Vec::new(),
+                preds: Vec::new(),
+            });
+        } else if let Some(b) = blocks.last_mut() {
+            b.end = pc + 1;
+        }
+        block_of[pc] = blocks.len() - 1;
+    }
+    for bi in 0..blocks.len() {
+        let last = blocks[bi].end - 1;
+        let succs: Vec<usize> = if ends_block(&f.code[last]) {
+            successors(f, last)
+                .into_iter()
+                .map(|s| block_of[s])
+                .collect()
+        } else {
+            successors(f, last)
+                .into_iter()
+                .map(|s| block_of[s])
+                .collect()
+        };
+        let mut succs = succs;
+        succs.sort_unstable();
+        succs.dedup();
+        for &s in &succs {
+            blocks[s].preds.push(bi);
+        }
+        blocks[bi].succs = succs;
+    }
+
+    // Liveness (backward), with the uses and defs of the state-independent
+    // view of each instruction.
+    let effects: Vec<Effect> = f.code.iter().map(|i| effect(&cx, i, &AllMem)).collect();
+    let transfer_back = |live: &mut Bits, e: &Effect| {
+        for &(r, _) in &e.defs {
+            live.clear(usize::from(r));
+        }
+        if let Some(from) = e.clobber_from {
+            for r in usize::from(from)..nregs {
+                live.clear(r);
+            }
+        }
+        for &(r, _) in &e.uses {
+            live.set(usize::from(r));
+        }
+    };
+    let mut block_live_in = vec![Bits::new(nregs); blocks.len()];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bi in (0..blocks.len()).rev() {
+            let mut live = Bits::new(nregs);
+            for &s in &blocks[bi].succs {
+                live.union(&block_live_in[s]);
+            }
+            for pc in (blocks[bi].start..blocks[bi].end).rev() {
+                transfer_back(&mut live, &effects[pc]);
+            }
+            if block_live_in[bi].union(&live) {
+                changed = true;
+            }
+        }
+    }
+    let mut live_in = vec![Bits::new(0); n];
+    for (bi, b) in blocks.iter().enumerate() {
+        let _ = bi;
+        let mut live = Bits::new(nregs);
+        for &s in &b.succs {
+            live.union(&block_live_in[s]);
+        }
+        for pc in (b.start..b.end).rev() {
+            // A call's clobbered registers must be dead afterwards (the
+            // callee's machine code does not leave its values there).
+            if let (Instr::Call { args, dst, func }, Some(from)) =
+                (&f.code[pc], effects[pc].clobber_from)
+            {
+                let keep = module
+                    .functions
+                    .get(usize::from(*func))
+                    .is_some_and(|c| c.keep_receiver);
+                for r in usize::from(from)..nregs {
+                    if live.get(r) && r != usize::from(*dst) && !(keep && r == usize::from(*args)) {
+                        return Err(format!("register {r} is read after the call at {pc}"));
+                    }
+                }
+            }
+            transfer_back(&mut live, &effects[pc]);
+            live_in[pc] = live.clone();
+        }
+    }
+
+    // Forward location classes.
+    let nb = blocks.len();
+    let mut entry: Vec<Vec<Ab>> = vec![vec![Ab::Unset; nregs]; nb];
+    let is_entry: Vec<bool> = (0..nb)
+        .map(|bi| entries.contains(&blocks[bi].start))
+        .collect();
+    // The native-call entry: plain parameters in SSA, everything else in
+    // memory (possibly holding stale heap values of the caller).
+    let mut start = vec![Ab::Mem; nregs];
+    for (i, ty) in f.params.iter().enumerate() {
+        if let (Some(k), Some(slot)) = (Class::of(ty), start.get_mut(i)) {
+            *slot = Ab::Reg(k);
+        }
+    }
+    {
+        let live0 = &live_in[0];
+        for (r, slot) in entry[0].iter_mut().enumerate() {
+            *slot = join(Ab::Unset, start[r], live0.get(r));
+        }
+    }
+    let mut work: Vec<usize> = vec![0];
+    let mut queued = vec![false; nb];
+    queued[0] = true;
+    let mut iterations = 0usize;
+    while let Some(bi) = work.pop() {
+        queued[bi] = false;
+        iterations += 1;
+        if iterations > 200_000 {
+            return Err("analysis did not converge".to_string());
+        }
+        let mut state = entry[bi].clone();
+        if state.iter().all(|a| *a == Ab::Unset) && nregs > 0 {
+            continue;
+        }
+        for slot in &mut state {
+            if *slot == Ab::Unset {
+                *slot = Ab::Mem;
+            }
+        }
+        for instr in &f.code[blocks[bi].start..blocks[bi].end] {
+            let e = effect(&cx, instr, &AbState(&mut state));
+            apply(&mut state, &e);
+        }
+        for &s in &blocks[bi].succs {
+            let live = &live_in[blocks[s].start];
+            let mut changed_s = false;
+            for r in 0..nregs {
+                let mut j = join(entry[s][r], state[r], live.get(r));
+                // Entry points are also reached from memory (the stub
+                // reloads plain live registers): dead registers there may
+                // hold anything.
+                if is_entry[s] && !live.get(r) {
+                    j = Ab::Mem;
+                }
+                if j != entry[s][r] {
+                    entry[s][r] = j;
+                    changed_s = true;
+                }
+            }
+            if changed_s && !queued[s] {
+                queued[s] = true;
+                work.push(s);
+            }
+        }
+    }
+    // Entry points: dead registers may hold anything.
+    for bi in 0..nb {
+        if is_entry[bi] {
+            let live = &live_in[blocks[bi].start];
+            for (r, slot) in entry[bi].iter_mut().enumerate().take(nregs) {
+                if !live.get(r) && *slot != Ab::Unset {
+                    *slot = Ab::Mem;
+                }
+            }
+        }
+    }
+
+    // Fuel segments.
+    let mut seg_start = vec![false; n];
+    for (pc, instr) in f.code.iter().enumerate() {
+        if leader[pc] {
+            seg_start[pc] = true;
+        }
+        if ends_segment(instr) && pc + 1 < n {
+            seg_start[pc + 1] = true;
+        }
+    }
+    let mut charged_after = vec![0u32; n];
+    let mut run = 0u32;
+    for pc in (0..n).rev() {
+        run += 1;
+        charged_after[pc] = run;
+        if seg_start[pc] {
+            run = 0;
+        }
+    }
+
+    Ok(Analysis {
+        nregs,
+        blocks,
+        block_of,
+        live_in,
+        entry,
+        entries,
+        seg_start,
+        charged_after,
+    })
+}

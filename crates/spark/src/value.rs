@@ -33,12 +33,14 @@ pub const INVALID_ENTITY: u64 = 0;
 // is the interpreter's memory traffic: numbers, vectors, quaternions and
 // handles stay inline in 24 bytes.
 const _: () = assert!(size_of::<Value>() <= 24);
+const _: () = assert!(align_of::<Value>() == 8);
 
 /// A quaternion as a [`Value`] stores it: `x, y, z, w` without the 16-byte
 /// alignment of the SIMD [`glam::Quat`], which would round every `Value` up
 /// from 24 to 32 bytes. Convert with [`PackedQuat::get`] and `From<Quat>`;
 /// the products scripts use are implemented directly.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
 pub struct PackedQuat {
     /// The `x` component (vector part).
     pub x: f32,
@@ -244,35 +246,43 @@ impl fmt::Debug for EnumValue {
 }
 
 /// A Spark runtime value.
+///
+/// The layout is defined (`repr(C, u8)`): a one-byte tag (the explicit
+/// discriminants below) followed by the payload at offset 8. The JIT tier
+/// (`crate::jit`) reads and writes the tag and the plain-data payloads of
+/// register slots directly, so the discriminants and this layout are part
+/// of its contract; the variants that own a heap object are exactly those
+/// with a tag of 8 or more.
 #[derive(Clone, Debug, Default)]
+#[repr(C, u8)]
 pub enum Value {
     /// The `unit` value.
     #[default]
-    Unit,
+    Unit = 0,
     /// `bool`
-    Bool(bool),
+    Bool(bool) = 1,
     /// `int`
-    Int(i64),
+    Int(i64) = 2,
     /// `float`
-    Float(f64),
+    Float(f64) = 3,
     /// `vec2`
-    Vec2(Vec2),
+    Vec2(Vec2) = 4,
     /// `vec3`
-    Vec3(Vec3),
+    Vec3(Vec3) = 5,
     /// `quat` (see [`PackedQuat`]).
-    Quat(PackedQuat),
+    Quat(PackedQuat) = 6,
     /// `entity` handle (opaque to Spark).
-    Entity(u64),
+    Entity(u64) = 7,
     /// `str` (immutable, shared).
-    Str(Rc<str>),
+    Str(Rc<str>) = 8,
     /// `[T]` (mutable, shared by reference).
-    Array(ArrayRef),
+    Array(ArrayRef) = 9,
     /// `{K: V}` (mutable, shared by reference).
-    Map(MapRef),
+    Map(MapRef) = 10,
     /// A struct (value semantics, copy on write).
-    Struct(Rc<StructValue>),
+    Struct(Rc<StructValue>) = 11,
     /// An enum variant (value semantics, copy on write).
-    Enum(Rc<EnumValue>),
+    Enum(Rc<EnumValue>) = 12,
 }
 
 impl Value {

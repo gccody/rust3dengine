@@ -65,6 +65,47 @@ pub struct VmConfig {
     /// `init_globals`/`migrate` batch) may allocate for strings and arrays;
     /// `None` means unlimited. Exceeding it raises "memory limit exceeded".
     pub max_allocation_bytes: Option<u64>,
+    /// Whether hot functions are compiled to machine code (see
+    /// [`JitMode`]). Defaults to [`JitMode::from_env`]. Results, errors,
+    /// instruction counts and allocation charges are the same in every
+    /// mode; only speed differs.
+    pub jit: JitMode,
+}
+
+/// The native-code tier of the VM (`docs/spark/jit.md`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JitMode {
+    /// Interpret everything.
+    Off,
+    /// Compile functions once they are hot (the default).
+    #[default]
+    Auto,
+    /// Compile every function on its first call and enter loops at their
+    /// first back-edge (for testing the JIT).
+    Eager,
+}
+
+impl JitMode {
+    /// The mode selected by the `SPARK_JIT` environment variable: `0` or
+    /// `off` for [`JitMode::Off`], `force` or `eager` for
+    /// [`JitMode::Eager`], anything else (or unset) for [`JitMode::Auto`].
+    /// Builds without the `jit` feature, or on CPUs it does not support,
+    /// always interpret.
+    #[must_use]
+    pub fn from_env() -> Self {
+        static MODE: std::sync::OnceLock<JitMode> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| match std::env::var("SPARK_JIT").as_deref() {
+            Ok("0" | "off" | "false") => JitMode::Off,
+            Ok("force" | "eager") => JitMode::Eager,
+            _ => JitMode::Auto,
+        })
+    }
+
+    /// `true` if this build contains the native-code tier.
+    #[must_use]
+    pub fn available() -> bool {
+        crate::jit::ENABLED
+    }
 }
 
 /// Default for [`Vm::set_message_limit`].
@@ -77,6 +118,7 @@ impl Default for VmConfig {
             max_call_depth: 1024,
             max_registers: 1 << 20,
             max_allocation_bytes: Some(256 << 20),
+            jit: JitMode::from_env(),
         }
     }
 }
@@ -88,14 +130,14 @@ pub const MAX_BUFFERED_OUTPUT: usize = 4 << 20;
 
 /// Bounded buffer of `print` lines.
 #[derive(Debug, Default)]
-struct OutputBuffer {
+pub(crate) struct OutputBuffer {
     lines: VecDeque<String>,
     bytes: usize,
     dropped: u64,
 }
 
 impl OutputBuffer {
-    fn push(&mut self, mut line: String) {
+    pub(crate) fn push(&mut self, mut line: String) {
         if line.len() > MAX_BUFFERED_OUTPUT {
             let mut cut = MAX_BUFFERED_OUTPUT - 16;
             while !line.is_char_boundary(cut) {
@@ -256,13 +298,16 @@ impl fmt::Display for RuntimeError {
 impl std::error::Error for RuntimeError {}
 
 #[derive(Clone, Copy, Debug)]
-struct Frame {
-    func: u32,
-    pc: u32,
-    base: u32,
+pub(crate) struct Frame {
+    pub(crate) func: u32,
+    pub(crate) pc: u32,
+    pub(crate) base: u32,
     /// Caller register (relative to `base`) that receives the result.
-    ret: Reg,
+    pub(crate) ret: Reg,
 }
+
+/// Fault of `CheckSame`: a `mut fn` receiver was replaced during the call.
+pub(crate) const CHECK_SAME_FAULT: &str = "the value holding the receiver of a `mut fn` call was changed while the method ran (the receiver is copied in and written back when the method returns), so the method's changes to `this` were not written back";
 
 /// Registers addressable by one frame: every `u16` register operand.
 const WINDOW: usize = 1 << 16;
@@ -887,6 +932,19 @@ impl Vm {
         // Frame bookkeeping stores register indices as `u32`.
         let max_regs = config.max_registers.min(u32::MAX as usize);
         let mut budget = meter.fuel;
+        // The native-code tier is off for debuggable calls and calls that
+        // pause on errors (both need every instruction in this loop).
+        let jit_mode = if DEBUG || pause_on_error {
+            JitMode::Off
+        } else {
+            config.jit
+        };
+        let jit_step = crate::jit::call_step(jit_mode);
+        let tick_interval = crate::jit::tick_interval(jit_mode);
+        let mut ticks = tick_interval;
+        // Poll the JIT at the next loop iteration (a call target that may
+        // be hot, or a loop header after enough back-edges).
+        let mut jit_poll = jit_step != 0 && pos.pc == 0;
         // Set while a container slot is emptied for an in-place update
         // (`ClearGlobal`/`ClearIndex`/`ClearMapValue`) until the updated
         // value is written back (`SetGlobal`/`SetIndex`/`SetMap`). Faults
@@ -1103,6 +1161,88 @@ impl Vm {
         }
 
         loop {
+            // Hot functions run as machine code (see `jit`), entered at
+            // their start or at a loop header; they come back here when
+            // they return or at a side exit.
+            if !DEBUG && jit_poll && !critical {
+                jit_poll = false;
+                #[cfg(spark_jit)]
+                {
+                    let outcome = crate::jit::enter(
+                        crate::jit::Entry {
+                            module,
+                            regs: regs_vec,
+                            frames,
+                            globals: &mut *globals,
+                            ctx: &mut *ctx,
+                            meter: &mut *meter,
+                            rng: &mut *rng,
+                            print_handler: &mut *print_handler,
+                            output: &mut *output,
+                            outbox: &mut *outbox,
+                            self_entity,
+                            max_depth,
+                            max_regs,
+                            mode: jit_mode,
+                            critical: &mut critical,
+                            deferred: &mut deferred,
+                        },
+                        cur,
+                        pc,
+                        base,
+                        budget,
+                        pc != 0,
+                    );
+                    match outcome {
+                        crate::jit::Outcome::NotEntered => {}
+                        crate::jit::Outcome::Returned { value, fuel } => {
+                            budget = fuel;
+                            let Some(caller) = frames.pop() else {
+                                meter.fuel = budget;
+                                *last_instructions = meter.used();
+                                return Ok(Exit::Done(value));
+                            };
+                            let Some(cf) = module.functions.get(caller.func as usize) else {
+                                fault!("internal error: invalid return frame");
+                            };
+                            cur = caller.func;
+                            f = cf;
+                            code = &cf.code;
+                            base = caller.base as usize;
+                            pc = caller.pc as usize;
+                            regs = match window(regs_vec, base) {
+                                Some(w) => w,
+                                None => fault!("internal error: register window out of range"),
+                            };
+                            put(&mut regs[usize::from(caller.ret)], value);
+                        }
+                        crate::jit::Outcome::Exited {
+                            func,
+                            pc: at,
+                            base: b,
+                            fuel,
+                            fault,
+                        } => {
+                            budget = fuel;
+                            let Some(cf) = module.functions.get(func as usize) else {
+                                fault!("internal error: invalid side exit");
+                            };
+                            cur = func;
+                            f = cf;
+                            code = &cf.code;
+                            base = b;
+                            pc = at;
+                            if let Some(e) = fault {
+                                fault!(e);
+                            }
+                        }
+                    }
+                    regs = match window(regs_vec, base) {
+                        Some(w) => w,
+                        None => fault!("internal error: register window out of range"),
+                    };
+                }
+            }
             // Ordinary instructions run in the fast loop; it returns at the
             // first one that needs this loop (see `fast`). It does not watch
             // lines, so debuggable calls stay here, and write-back sequences
@@ -1127,8 +1267,14 @@ impl Vm {
                         budget,
                         fault: None,
                     },
+                    jit_step,
+                    ticks,
+                    tick_interval,
+                    jit_poll: false,
                 };
                 fast::run(&mut m);
+                ticks = m.ticks;
+                let poll = m.jit_poll;
                 let at = m.at;
                 (f, cur, base, pc, budget) = (at.f, at.cur, at.base, at.pc, at.budget);
                 code = &f.code;
@@ -1138,6 +1284,10 @@ impl Vm {
                 };
                 if let Some(e) = at.fault {
                     fault!(e);
+                }
+                if poll {
+                    jit_poll = true;
+                    continue;
                 }
             }
             // The implicit return at the end of a function belongs to no
@@ -1465,24 +1615,7 @@ impl Vm {
                 }
                 Instr::SetIndex { arr, idx, src } => {
                     let v = reg!(src).clone();
-                    let r = match (&reg!(arr), &reg!(idx)) {
-                        (Value::Array(items), Value::Int(i)) => match items.try_borrow_mut() {
-                            Ok(mut items) => {
-                                let len = items.len();
-                                match usize::try_from(*i).ok().and_then(|k| items.get_mut(k)) {
-                                    Some(slot) => {
-                                        put(slot, v);
-                                        Ok(())
-                                    }
-                                    None => Err(format!(
-                                        "index {i} out of bounds for array of length {len}"
-                                    )),
-                                }
-                            }
-                            Err(_) => Err("array is currently borrowed by the host".to_string()),
-                        },
-                        _ => Err(TYPE_FAULT.to_string()),
-                    };
+                    let r = set_index(&reg!(arr), &reg!(idx), v);
                     if let Err(e) = r {
                         fault!(e);
                     }
@@ -1714,6 +1847,9 @@ impl Vm {
                     code = &callee.code;
                     base = new_base;
                     pc = 0;
+                    if jit_step != 0 && module.jit.call_heat(usize::from(callee_idx), jit_step) {
+                        jit_poll = true;
+                    }
                     if DEBUG {
                         dbg_line = 0;
                         if !Rc::ptr_eq(bp_path, &f.path) {
@@ -2040,9 +2176,7 @@ impl Vm {
                         _ => false,
                     };
                     if !same {
-                        fault!(
-                            "the value holding the receiver of a `mut fn` call was changed while the method ran (the receiver is copied in and written back when the method returns), so the method's changes to `this` were not written back"
-                        );
+                        fault!(CHECK_SAME_FAULT);
                     }
                 }
 
@@ -2153,7 +2287,7 @@ fn raise<C>(
 /// glue, and the call to it, out of every arithmetic instruction. Heap
 /// values are dropped as usual.
 #[inline(always)]
-fn put(slot: &mut Value, v: Value) {
+pub(crate) fn put(slot: &mut Value, v: Value) {
     if slot.owns_heap() {
         *slot = v;
     } else {
@@ -2164,7 +2298,7 @@ fn put(slot: &mut Value, v: Value) {
 /// Calls host import `imp` with the argument window starting at register
 /// `args` (`CallHost`), checking the result against the declared type.
 #[inline]
-fn call_host<C>(
+pub(crate) fn call_host<C>(
     imp: &HostImport<C>,
     ctx: &mut C,
     regs: &[Value],
@@ -2188,7 +2322,7 @@ fn call_host<C>(
 }
 
 /// `a + b` on strings (`Concat`), charged against the allocation budget.
-fn concat(a: &Value, b: &Value, meter: &mut Meter) -> Result<Value, String> {
+pub(crate) fn concat(a: &Value, b: &Value, meter: &mut Meter) -> Result<Value, String> {
     let (Value::Str(x), Value::Str(y)) = (a, b) else {
         return Err(TYPE_FAULT.to_string());
     };
@@ -2207,7 +2341,12 @@ fn concat(a: &Value, b: &Value, meter: &mut Meter) -> Result<Value, String> {
 
 /// The concatenation of the `count` strings from register `start`
 /// (`ConcatN`, used by format strings).
-fn concat_n(regs: &[Value], start: Reg, count: u16, meter: &mut Meter) -> Result<Value, String> {
+pub(crate) fn concat_n(
+    regs: &[Value],
+    start: Reg,
+    count: u16,
+    meter: &mut Meter,
+) -> Result<Value, String> {
     let s = usize::from(start);
     let Some(parts) = regs.get(s..s + usize::from(count)) else {
         return Err("internal error: format window out of range".to_string());
@@ -2235,7 +2374,12 @@ fn concat_n(regs: &[Value], start: Reg, count: u16, meter: &mut Meter) -> Result
 }
 
 /// An array of the `count` values from register `start` (`NewArray`).
-fn new_array(regs: &[Value], start: Reg, count: u16, meter: &mut Meter) -> Result<Value, String> {
+pub(crate) fn new_array(
+    regs: &[Value],
+    start: Reg,
+    count: u16,
+    meter: &mut Meter,
+) -> Result<Value, String> {
     let s = usize::from(start);
     meter.alloc(usize::from(count) * size_of::<Value>())?;
     match regs.get(s..s + usize::from(count)) {
@@ -2246,7 +2390,7 @@ fn new_array(regs: &[Value], start: Reg, count: u16, meter: &mut Meter) -> Resul
 
 /// A struct of type `ty` with the field values from register `start`
 /// (`NewStruct`).
-fn new_struct<C>(
+pub(crate) fn new_struct<C>(
     module: &Module<C>,
     regs: &[Value],
     start: Reg,
@@ -2270,7 +2414,7 @@ fn new_struct<C>(
 
 /// The enum variant of constructor `ctor` with the payload from register
 /// `start` (`NewVariant`).
-fn new_variant<C>(
+pub(crate) fn new_variant<C>(
     module: &Module<C>,
     regs: &[Value],
     start: Reg,
@@ -2290,7 +2434,12 @@ fn new_variant<C>(
 }
 
 /// A map of the `count` key-value pairs from register `start` (`NewMap`).
-fn new_map(regs: &[Value], start: Reg, count: u16, meter: &mut Meter) -> Result<Value, String> {
+pub(crate) fn new_map(
+    regs: &[Value],
+    start: Reg,
+    count: u16,
+    meter: &mut Meter,
+) -> Result<Value, String> {
     let s = usize::from(start);
     let n = usize::from(count);
     meter.alloc(n * 2 * size_of::<Value>())?;
@@ -2309,7 +2458,7 @@ fn new_map(regs: &[Value], start: Reg, count: u16, meter: &mut Meter) -> Result<
 
 /// `map[key]` (`GetMap`); a missing key is an error.
 #[inline]
-fn get_map(map: &Value, key: &Value) -> Result<Value, String> {
+pub(crate) fn get_map(map: &Value, key: &Value) -> Result<Value, String> {
     match (map, MapKey::from_value(key)) {
         (Value::Map(m), Some(k)) => match m.try_borrow() {
             Ok(m) => m.get(&k).cloned().ok_or_else(|| builtins::missing_key(&k)),
@@ -2322,7 +2471,7 @@ fn get_map(map: &Value, key: &Value) -> Result<Value, String> {
 /// One step of `for k, v in map` (`ForMap`): registers `base` to
 /// `base + 3` hold the map, the cursor (the last key, `false` before the
 /// first), the key and the value. `Ok(false)` when the loop is done.
-fn for_map(regs: &mut [Value], base: Reg) -> Result<bool, String> {
+pub(crate) fn for_map(regs: &mut [Value], base: Reg) -> Result<bool, String> {
     let s = usize::from(base);
     let next = match (regs.get(s), regs.get(s + 1)) {
         (Some(Value::Map(m)), Some(cursor)) => match m.try_borrow_mut() {
@@ -2354,7 +2503,7 @@ fn for_map(regs: &mut [Value], base: Reg) -> Result<bool, String> {
 /// and `base + 2` hold the array, the next index and the loop variable.
 /// `Ok(false)` when the loop is done.
 #[inline]
-fn for_each(regs: &mut [Value], base: Reg) -> Result<bool, String> {
+pub(crate) fn for_each(regs: &mut [Value], base: Reg) -> Result<bool, String> {
     let s = usize::from(base);
     let next = match (regs.get(s), regs.get(s + 1)) {
         (Some(Value::Array(items)), Some(Value::Int(i))) => match items.try_borrow() {
@@ -2376,7 +2525,7 @@ fn for_each(regs: &mut [Value], base: Reg) -> Result<bool, String> {
 
 /// `arr[idx]` (`GetIndex`, `GetGlobalIndex`).
 #[inline]
-fn get_index(arr: &Value, idx: &Value) -> Result<Value, String> {
+pub(crate) fn get_index(arr: &Value, idx: &Value) -> Result<Value, String> {
     let (Value::Array(items), Value::Int(i)) = (arr, idx) else {
         return Err(TYPE_FAULT.to_string());
     };
@@ -2392,7 +2541,27 @@ fn get_index(arr: &Value, idx: &Value) -> Result<Value, String> {
     }
 }
 
-fn get_index_field(arr: &Value, idx: &Value, field: u8) -> Result<Value, String> {
+/// `arr[idx] = value` (`SetIndex`).
+pub(crate) fn set_index(arr: &Value, idx: &Value, value: Value) -> Result<(), String> {
+    match (arr, idx) {
+        (Value::Array(items), Value::Int(i)) => match items.try_borrow_mut() {
+            Ok(mut items) => {
+                let len = items.len();
+                match usize::try_from(*i).ok().and_then(|k| items.get_mut(k)) {
+                    Some(slot) => {
+                        put(slot, value);
+                        Ok(())
+                    }
+                    None => Err(format!("index {i} out of bounds for array of length {len}")),
+                }
+            }
+            Err(_) => Err("array is currently borrowed by the host".to_string()),
+        },
+        _ => Err(TYPE_FAULT.to_string()),
+    }
+}
+
+pub(crate) fn get_index_field(arr: &Value, idx: &Value, field: u8) -> Result<Value, String> {
     let (Value::Array(items), Value::Int(i)) = (arr, idx) else {
         return Err(TYPE_FAULT.to_string());
     };
@@ -2418,7 +2587,7 @@ fn get_index_field(arr: &Value, idx: &Value, field: u8) -> Result<Value, String>
 /// charged against the allocation budget, and inside a write-back sequence
 /// (`critical`) a failed charge is deferred to its end like other faults
 /// there.
-fn set_index_field(
+pub(crate) fn set_index_field(
     arr: &Value,
     idx: &Value,
     field: u8,

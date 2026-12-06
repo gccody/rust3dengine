@@ -138,6 +138,7 @@ fn fuzz_vm() -> Vm {
         max_call_depth: 64,
         max_registers: 1 << 16,
         max_allocation_bytes: Some(64 << 20),
+        ..VmConfig::default()
     })
 }
 

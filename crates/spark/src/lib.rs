@@ -59,6 +59,11 @@ pub mod debug;
 pub mod diagnostic;
 mod host;
 mod instance;
+#[cfg(spark_jit)]
+mod jit;
+#[cfg(not(spark_jit))]
+#[path = "jit_off.rs"]
+mod jit;
 pub mod lexer;
 mod map;
 mod meter;
@@ -96,8 +101,8 @@ pub use value::{
     ArrayRef, EnumValue, INVALID_ENTITY, MapKey, MapRef, PackedQuat, StructValue, Value,
 };
 pub use vm::{
-    DEFAULT_MESSAGE_LIMIT, MAX_BUFFERED_OUTPUT, MAX_PENDING_MESSAGES, Message, MessageTarget,
-    RuntimeError, TRACE_INNER_FRAMES, TRACE_OUTER_FRAMES, TraceFrame, Vm, VmConfig,
+    DEFAULT_MESSAGE_LIMIT, JitMode, MAX_BUFFERED_OUTPUT, MAX_PENDING_MESSAGES, Message,
+    MessageTarget, RuntimeError, TRACE_INNER_FRAMES, TRACE_OUTER_FRAMES, TraceFrame, Vm, VmConfig,
 };
 
 /// Maximum number of diagnostics reported by a single compilation.

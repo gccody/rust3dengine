@@ -263,6 +263,15 @@ pub(super) struct Machine<'a, 'm, C> {
     pub max_regs: usize,
     /// Where execution stands; [`run`] advances it.
     pub at: Cursor<'m>,
+    /// Heat units per call for the JIT's hotness counters (0: off).
+    pub jit_step: i32,
+    /// Loop back-edges left until the next JIT poll.
+    pub ticks: i32,
+    /// Back-edges between JIT polls.
+    pub tick_interval: i32,
+    /// Set when [`run`] stopped so that `interpret` polls the JIT at the
+    /// current position (a hot call target or loop header).
+    pub jit_poll: bool,
 }
 
 /// A position in the program.
@@ -952,6 +961,12 @@ pub(super) fn run<C>(m: &mut Machine<'_, '_, C>) {
                     m.at.base = new_base;
                     m.at.pc = 0;
                     fuel -= 1;
+                    if m.jit_step != 0
+                        && m.module.jit.call_heat(usize::from(callee_idx), m.jit_step)
+                    {
+                        m.jit_poll = true;
+                        break 'frame;
+                    }
                     continue 'frame;
                 }
                 Instr::Return { .. } | Instr::ReturnUnit => {
@@ -989,6 +1004,16 @@ pub(super) fn run<C>(m: &mut Machine<'_, '_, C>) {
                 _ => break,
             }
             fuel -= 1;
+            // Loop back-edges count towards on-stack replacement.
+            if next <= p {
+                m.ticks -= 1;
+                if m.ticks <= 0 {
+                    m.ticks = m.tick_interval;
+                    m.jit_poll = true;
+                    p = next;
+                    break;
+                }
+            }
             p = next;
         }
         m.at.pc = p;
