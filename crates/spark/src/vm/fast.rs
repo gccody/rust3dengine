@@ -43,14 +43,15 @@
 //! write-back sequence is open and no debugger watches lines.
 
 use super::{
-    Frame, WINDOW, call_host, concat, concat_n, for_each, for_map, get_map, new_array, new_map,
-    new_struct, new_variant, put,
+    Frame, WINDOW, call_host, concat, concat_n, for_each, for_map, map_get_into, map_has_into,
+    map_remove_into, new_array, new_map, new_struct, new_variant, put,
 };
 use crate::builtins::{self, Builtin, Plain};
 use crate::bytecode::{Function, Instr, Module};
+use crate::map::KeyRef;
 use crate::meter::Meter;
 use crate::rng::Rng;
-use crate::value::{Array, MapKey, Value};
+use crate::value::{Array, Value};
 use std::rc::Rc;
 
 /// Stores `$x` as a `Value::$R` into the place `$slot`, in place when the
@@ -818,18 +819,33 @@ pub(super) fn run<C>(m: &mut Machine<'_, '_, C>) {
                     let v = metered!(new_map(&regs[..], start, count, m.meter));
                     set!(dst, v);
                 }
-                Instr::GetMap { dst, map, key } => match get_map(&reg!(map), &reg!(key)) {
-                    Ok(v) => set!(dst, v),
-                    Err(_) => break,
-                },
+                Instr::GetMap { dst, map, key } => {
+                    if !map_get_into(&mut regs[..], dst, map, key, false) {
+                        break;
+                    }
+                }
+                Instr::MapHas { dst, map, key } => {
+                    if !map_has_into(&mut regs[..], dst, map, key) {
+                        break;
+                    }
+                }
+                Instr::MapGetOr { dst, map, key } => {
+                    if !map_get_into(&mut regs[..], dst, map, key, true) {
+                        break;
+                    }
+                }
+                Instr::MapRemove { dst, map, key } => {
+                    if !map_remove_into(&mut regs[..], dst, map, key) {
+                        break;
+                    }
+                }
                 Instr::SetMap { map, key, src } => {
-                    let (Value::Map(map), Some(k)) = (&reg!(map), MapKey::from_value(&reg!(key)))
+                    let (Value::Map(map), Some(_)) = (&reg!(map), KeyRef::from_value(&reg!(key)))
                     else {
                         break;
                     };
-                    let map = Rc::clone(map);
                     let v = reg!(src).clone();
-                    metered!(builtins::map_insert(&map, k, v, m.meter));
+                    metered!(builtins::map_set(map, &reg!(key), v, m.meter));
                 }
                 Instr::ForMap { base, target } => match for_map(&mut regs[..], base) {
                     Ok(true) => {}
@@ -876,6 +892,9 @@ pub(super) fn run<C>(m: &mut Machine<'_, '_, C>) {
                                 }
                                 Err(_) => break,
                             },
+                            (Builtin::ToStr, Value::Int(i)) => {
+                                metered!(builtins::int_to_str(*i, m.meter))
+                            }
                             (_, arg) => metered!(builtins::exec(
                                 builtin,
                                 std::slice::from_ref(arg),

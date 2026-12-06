@@ -15,6 +15,7 @@ use crate::debug::{
     CallOutcome, Debugger, PauseReason, Resume, StackFrame, Step, Variable, line_pause,
 };
 use crate::diagnostic::render_snippet;
+use crate::map::KeyRef;
 use crate::meter::Meter;
 use crate::rng::{DEFAULT_SEED, Rng};
 use crate::span::Span;
@@ -1936,21 +1937,45 @@ impl Vm {
                     Ok(v) => set!(dst, v),
                     Err(e) => fault!(e),
                 },
+                Instr::MapHas { dst, map, key } => match map_has(&reg!(map), &reg!(key)) {
+                    Some(b) => set_typed!(dst, Bool, b),
+                    None => {
+                        let e = map_fault(&reg!(map), &reg!(key), false);
+                        fault!(e)
+                    }
+                },
+                Instr::MapGetOr { dst, map, key } => match map_lookup(&reg!(map), &reg!(key)) {
+                    Some(Some(v)) => set!(dst, v),
+                    Some(None) => {
+                        let default = reg!(key + 1).clone();
+                        set!(dst, default);
+                    }
+                    None => {
+                        let e = map_fault(&reg!(map), &reg!(key), false);
+                        fault!(e)
+                    }
+                },
+                Instr::MapRemove { dst, map, key } => match map_remove(&reg!(map), &reg!(key)) {
+                    Some(b) => set_typed!(dst, Bool, b),
+                    None => {
+                        let e = map_fault(&reg!(map), &reg!(key), true);
+                        fault!(e)
+                    }
+                },
                 Instr::SetMap { map, key, src } => {
                     let v = reg!(src).clone();
-                    let (Value::Map(m), Some(k)) = (&reg!(map), MapKey::from_value(&reg!(key)))
-                    else {
+                    let Value::Map(m) = &reg!(map) else {
                         fault!(TYPE_FAULT);
                     };
                     let m = Rc::clone(m);
-                    metered!(builtins::map_insert(&m, k, v, meter));
+                    metered!(builtins::map_set(&m, &reg!(key), v, meter));
                     end_critical!();
                 }
                 Instr::ClearMapValue { map, key } => {
-                    let r = match (&reg!(map), MapKey::from_value(&reg!(key))) {
+                    let r = match (&reg!(map), KeyRef::from_value(&reg!(key))) {
                         (Value::Map(m), Some(k)) => match m.try_borrow_mut() {
                             Ok(mut m) => {
-                                if let Some(slot) = m.get_mut(&k) {
+                                if let Some(slot) = m.get_mut_ref(k) {
                                     *slot = Value::Unit;
                                     critical = true;
                                 }
@@ -2208,10 +2233,10 @@ fn concat(a: &Value, b: &Value, meter: &mut Meter) -> Result<Value, String> {
         ));
     }
     meter.alloc(len)?;
-    let mut s = String::with_capacity(len);
-    s.push_str(x);
-    s.push_str(y);
-    Ok(Value::Str(Rc::from(s)))
+    Ok(Value::Str(builtins::build_str(|s| {
+        s.push_str(x);
+        s.push_str(y);
+    })))
 }
 
 /// The concatenation of the `count` strings from register `start`
@@ -2234,13 +2259,13 @@ fn concat_n(regs: &[Value], start: Reg, count: u16, meter: &mut Meter) -> Result
         ));
     }
     meter.alloc(len)?;
-    let mut out = String::with_capacity(len);
-    for p in parts {
-        if let Value::Str(x) = p {
-            out.push_str(x);
+    Ok(Value::Str(builtins::build_str(|out| {
+        for p in parts {
+            if let Value::Str(x) = p {
+                out.push_str(x);
+            }
         }
-    }
-    Ok(Value::Str(Rc::from(out)))
+    })))
 }
 
 /// An array of the `count` values from register `start` (`NewArray`).
@@ -2317,12 +2342,142 @@ fn new_map(regs: &[Value], start: Reg, count: u16, meter: &mut Meter) -> Result<
 /// `map[key]` (`GetMap`); a missing key is an error.
 #[inline]
 fn get_map(map: &Value, key: &Value) -> Result<Value, String> {
-    match (map, MapKey::from_value(key)) {
+    match (map, KeyRef::from_value(key)) {
         (Value::Map(m), Some(k)) => match m.try_borrow() {
-            Ok(m) => m.get(&k).cloned().ok_or_else(|| builtins::missing_key(&k)),
+            Ok(m) => m
+                .get_ref(k)
+                .cloned()
+                .ok_or_else(|| builtins::missing_key(key)),
             Err(_) => Err("map is currently borrowed by the host".to_string()),
         },
         _ => Err(TYPE_FAULT.to_string()),
+    }
+}
+
+/// `regs[dst] = map.get(key, default)` (`MapGetOr`, with the default in the
+/// register after the key), or `regs[dst] = map[key]` when `default` is
+/// false (`GetMap`). Returns `false`, having changed nothing, when the
+/// instruction needs the full interpreter: a fault (not a map, not a valid
+/// key, map borrowed by the host; [`map_fault`] says which), or a missing
+/// key for `map[key]`. Out of line, so that the lookup does not take
+/// machine registers from the fast loop.
+#[inline(never)]
+fn map_get_into(regs: &mut [Value], dst: Reg, map: Reg, key: Reg, default: bool) -> bool {
+    let found = {
+        let (Some(Value::Map(m)), Some(k)) =
+            (regs.get(usize::from(map)), regs.get(usize::from(key)))
+        else {
+            return false;
+        };
+        let Ok(m) = m.try_borrow() else { return false };
+        match m.lookup(k) {
+            Some(Some(v)) => v.clone(),
+            Some(None) if default => match regs.get(usize::from(key) + 1) {
+                Some(d) => d.clone(),
+                None => return false,
+            },
+            _ => return false,
+        }
+    };
+    match regs.get_mut(usize::from(dst)) {
+        Some(slot) => {
+            put(slot, found);
+            true
+        }
+        None => false,
+    }
+}
+
+/// `regs[dst] = map.has(key)` (`MapHas`); `false` for a fault, as
+/// [`map_get_into`].
+#[inline(never)]
+fn map_has_into(regs: &mut [Value], dst: Reg, map: Reg, key: Reg) -> bool {
+    let has = {
+        let (Some(Value::Map(m)), Some(k)) =
+            (regs.get(usize::from(map)), regs.get(usize::from(key)))
+        else {
+            return false;
+        };
+        let Ok(m) = m.try_borrow() else { return false };
+        match m.lookup(k) {
+            Some(v) => v.is_some(),
+            None => return false,
+        }
+    };
+    match regs.get_mut(usize::from(dst)) {
+        Some(slot) => {
+            put(slot, Value::Bool(has));
+            true
+        }
+        None => false,
+    }
+}
+
+/// `regs[dst] = map.remove(key)` (`MapRemove`); `false` for a fault, as
+/// [`map_get_into`].
+#[inline(never)]
+fn map_remove_into(regs: &mut [Value], dst: Reg, map: Reg, key: Reg) -> bool {
+    let removed = {
+        let (Some(Value::Map(m)), Some(k)) =
+            (regs.get(usize::from(map)), regs.get(usize::from(key)))
+        else {
+            return false;
+        };
+        let (Ok(mut m), Some(k)) = (m.try_borrow_mut(), KeyRef::from_value(k)) else {
+            return false;
+        };
+        m.remove_ref(k).is_some()
+    };
+    match regs.get_mut(usize::from(dst)) {
+        Some(slot) => {
+            put(slot, Value::Bool(removed));
+            true
+        }
+        None => false,
+    }
+}
+
+/// Looks `key` up in `map` without building an owned key. `None` when the
+/// operation would fault (not a map, not a valid key, map borrowed by the
+/// host; [`map_fault`] says which), else the value, if the key has one.
+fn map_lookup(map: &Value, key: &Value) -> Option<Option<Value>> {
+    let Value::Map(m) = map else { return None };
+    let m = m.try_borrow().ok()?;
+    Some(m.lookup(key)?.cloned())
+}
+
+/// Whether `map` has `key` (`None` for a fault, as [`map_lookup`]).
+fn map_has(map: &Value, key: &Value) -> Option<bool> {
+    let Value::Map(m) = map else { return None };
+    let m = m.try_borrow().ok()?;
+    Some(m.lookup(key)?.is_some())
+}
+
+/// Removes `key` from `map`, returning whether it was there (`None` for a
+/// fault, as [`map_lookup`]).
+fn map_remove(map: &Value, key: &Value) -> Option<bool> {
+    let (Value::Map(m), Some(k)) = (map, KeyRef::from_value(key)) else {
+        return None;
+    };
+    let mut m = m.try_borrow_mut().ok()?;
+    Some(m.remove_ref(k).is_some())
+}
+
+/// The fault of a `has`, `get` or `remove` that [`map_lookup`], [`map_has`]
+/// or [`map_remove`] (`write`) refused.
+#[cold]
+fn map_fault(map: &Value, key: &Value, write: bool) -> String {
+    match (map, KeyRef::from_value(key)) {
+        (Value::Map(m), Some(_))
+            if if write {
+                m.try_borrow_mut().is_err()
+            } else {
+                m.try_borrow().is_err()
+            } =>
+        {
+            builtins::borrow_err()
+        }
+        _ => TYPE_FAULT.to_string(),
     }
 }
 
@@ -2333,16 +2488,10 @@ fn for_map(regs: &mut [Value], base: Reg) -> Result<bool, String> {
     let s = usize::from(base);
     let next = match (regs.get(s), regs.get(s + 1)) {
         (Some(Value::Map(m)), Some(cursor)) => match m.try_borrow_mut() {
-            Ok(mut m) => {
-                let entry = match cursor {
-                    Value::Bool(false) => m.next_after(None),
-                    cursor => match MapKey::from_value(cursor) {
-                        Some(k) => m.next_after(Some(&k)),
-                        None => None,
-                    },
-                };
-                entry.map(|(k, v)| (k.to_value(), v.clone()))
-            }
+            Ok(mut m) => match cursor {
+                Value::Bool(false) => m.entry_after(None),
+                cursor => KeyRef::from_value(cursor).and_then(|k| m.entry_after(Some(k))),
+            },
             Err(_) => return Err("map is currently borrowed by the host".to_string()),
         },
         _ => return Err(TYPE_FAULT.to_string()),

@@ -479,7 +479,7 @@ impl VarNode {
                             break;
                         }
                         let key = match k {
-                            MapKey::Str(s) => format!("[{:?}]", &**s),
+                            MapKey::Str(s) => format!("[{:?}]", &*s),
                             other => format!("[{}]", other.to_value()),
                         };
                         push(&mut node, key, v, budget);

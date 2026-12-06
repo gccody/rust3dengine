@@ -809,6 +809,24 @@ pub(crate) enum Instr {
         map: Reg,
         key: Reg,
     },
+    /// `dst = map.has(key)` (a `bool`).
+    MapHas {
+        dst: Reg,
+        map: Reg,
+        key: Reg,
+    },
+    /// `dst = map.get(key, default)`; the default is in `r[key + 1]`.
+    MapGetOr {
+        dst: Reg,
+        map: Reg,
+        key: Reg,
+    },
+    /// `dst = map.remove(key)` (a `bool`: whether the key was there).
+    MapRemove {
+        dst: Reg,
+        map: Reg,
+        key: Reg,
+    },
     /// `map[key] = src` (inserts or replaces).
     SetMap {
         map: Reg,

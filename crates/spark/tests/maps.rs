@@ -184,3 +184,108 @@ fn map_misuse_errors() {
         9,
     );
 }
+
+#[test]
+fn has_get_and_remove_have_their_own_instructions() {
+    let asm = compile_ok(
+        "fn f(m: {int: int}, k: int) -> int {\n var n = m.get(k, 5)\n if m.has(k) { n += 1 }\n if m.remove(k) { n += 1 }\n return n\n}",
+    )
+    .disassemble();
+    for instr in ["MapGetOr", "MapHas", "MapRemove"] {
+        assert!(asm.contains(instr), "{instr} missing:\n{asm}");
+    }
+    assert!(!asm.contains("CallBuiltin"), "{asm}");
+}
+
+#[test]
+fn map_operands_are_evaluated_left_to_right() {
+    // The receiver is read before the key and the default run code that
+    // replaces it.
+    let src = "var g: {int: int} = {1: 10}\n\
+               fn swap() -> int { g = {1: 99}\n return 1 }\n\
+               fn get_first() -> int { return g.get(swap(), 0) }\n\
+               fn has_first() -> bool { return g.has(swap()) }\n\
+               fn default_last() -> int { return g.get(2, swap() + 1000) }\n\
+               fn remove_first() -> bool { return g.remove(swap()) }\n\
+               fn after() -> int { return g[1] }";
+    let mut h = Harness::new(src);
+    assert_eq!(h.call_ok("get_first", &[]), Value::Int(10));
+    assert_eq!(h.call_ok("has_first", &[]), Value::Bool(true));
+    assert_eq!(h.call_ok("default_last", &[]), Value::Int(1001));
+    // `g` is the fresh map now, and `remove` took the old one's key.
+    assert_eq!(h.call_ok("after", &[]), Value::Int(99));
+    assert_eq!(h.call_ok("remove_first", &[]), Value::Bool(true));
+    assert_eq!(h.call_ok("after", &[]), Value::Int(99));
+}
+
+#[test]
+fn string_keys_built_at_runtime_find_their_entries() {
+    let v = run_body(
+        "int",
+        "var m: {str: int} = {}\n\
+         for i in 0..3000 { m[\"key\" + str(i)] = i }\n\
+         for i in 0..3000 { m[f\"k{i % 7}-{i}\"] = -i }\n\
+         for i in 0..3000 { m[f\"n{10000 + i}\"] = i }\n\
+         var acc = 0\n\
+         for i in 0..3000 {\n acc += m.get(\"key\" + str(i), -1)\n if m.has(f\"k{i % 7}-{i}\") { acc += 1 }\n }\n\
+         for i in 0..3000 step 3 { if m.remove(\"key\" + str(i)) { acc += 10000 } }\n\
+         for i in 0..3000 step 3 { if m.has(\"key\" + str(i)) { return -1 } }\n\
+         var last = 0\n var n = 0\n\
+         for k, v in m {\n n += 1\n if k.starts_with(\"n\") {\n if v < last { return -2 }\n last = v\n }\n }\n\
+         return acc * 10 + n % 10 + m.len()",
+    );
+    // 3000 + 3000 + 3000 keys, a third of the first kind removed (the
+    // `n` keys come in ascending order of their numbers).
+    let n = 9000 - 1000;
+    let acc: i64 = (0..3000).sum::<i64>() + 3000 + 1000 * 10_000;
+    assert_eq!(v, Value::Int(acc * 10 + n % 10 + n));
+}
+
+#[test]
+fn big_int_maps_iterate_in_order_through_removal_and_reinsertion() {
+    let v = run_body(
+        "int",
+        "var m: {int: int} = {}\n\
+         for i in 0..5000 { m[(i * 7919) % 100003 - 50000] = i }\n\
+         for i in 0..5000 step 2 { m.remove((i * 7919) % 100003 - 50000) }\n\
+         for i in 0..5000 step 4 { m[(i * 7919) % 100003 - 50000] = -i }\n\
+         var last = -1000000\n var n = 0\n var sum = 0\n\
+         for k, v in m {\n if k <= last { return -1 }\n last = k\n n += 1\n sum += v\n }\n\
+         if n != m.len() { return -2 }\n\
+         return sum * 10000 + n",
+    );
+    let (mut n, mut sum) = (0, 0i64);
+    // Odd i were never removed; every fourth i came back (with -i).
+    for i in 0..5000i64 {
+        if i % 2 == 1 {
+            n += 1;
+            sum += i;
+        } else if i % 4 == 0 {
+            n += 1;
+            sum -= i;
+        }
+    }
+    assert_eq!(v, Value::Int(sum * 10_000 + n));
+}
+
+#[test]
+fn a_cleared_map_takes_any_kind_of_key_again() {
+    let v = run_body(
+        "str",
+        "var m: {int: str} = {1: \"a\", 2: \"b\"}\n m.clear()\n m[5] = \"e\"\n m[3] = \"c\"\n\
+         var e: {entity: int} = {}\n e[self] = 1\n e.clear()\n\
+         return str(m) + str(e.len()) + str(m.has(1)) + str(m.get(3, \"?\"))",
+    );
+    assert_eq!(v, Value::str("{3: \"c\", 5: \"e\"}0falsec"));
+}
+
+#[test]
+fn keys_of_different_kinds_hash_and_order_apart() {
+    let v = run_body(
+        "str",
+        "var a: {int: int} = {7: 1}\n var b: {entity: int} = {}\n b[self] = 2\n\
+         var c: {bool: int} = {true: 3}\n var d: {str: int} = {\"7\": 4}\n\
+         return str(a.get(7, 0)) + str(b.get(self, 0)) + str(c.get(true, 0)) + str(c.get(false, -1)) + str(d.get(\"7\", 0)) + str(d.has(\"8\"))",
+    );
+    assert_eq!(v, Value::str("123-14false"));
+}
