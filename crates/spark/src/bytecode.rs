@@ -350,6 +350,48 @@ pub(crate) enum Instr {
         a: Reg,
         k: u16,
     },
+    /// `dst = a * iconsts[k]` (int, wrapping).
+    MulIntK {
+        dst: Reg,
+        a: Reg,
+        k: u16,
+    },
+    /// `dst = a / iconsts[k]` (int, wrapping; the constant is never 0).
+    DivIntK {
+        dst: Reg,
+        a: Reg,
+        k: u16,
+    },
+    /// `dst = a % iconsts[k]` (int, wrapping; the constant is never 0).
+    RemIntK {
+        dst: Reg,
+        a: Reg,
+        k: u16,
+    },
+    /// `dst = a * fconsts[k]` (vec2 times float).
+    MulVec2FloatK {
+        dst: Reg,
+        a: Reg,
+        k: u16,
+    },
+    /// `dst = a / fconsts[k]` (vec2 by float).
+    DivVec2FloatK {
+        dst: Reg,
+        a: Reg,
+        k: u16,
+    },
+    /// `dst = a * fconsts[k]` (vec3 times float).
+    MulVec3FloatK {
+        dst: Reg,
+        a: Reg,
+        k: u16,
+    },
+    /// `dst = a / fconsts[k]` (vec3 by float).
+    DivVec3FloatK {
+        dst: Reg,
+        a: Reg,
+        k: u16,
+    },
     /// `dst = a < fconsts[k]` (float).
     LtFloatK {
         dst: Reg,
@@ -666,6 +708,14 @@ pub(crate) enum Instr {
         dst: Reg,
         src: Reg,
     },
+    /// Calls a builtin of two plain-data arguments (see
+    /// `Builtin::plain_arity`) read from `a` and `b` in place.
+    CallBuiltin2 {
+        builtin: Builtin,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
     /// `arr.push(src)` as a statement: appends `src` to the array in `arr`
     /// (moved out when `take`, because `src` is a temporary; copied
     /// otherwise). Same limits and charges as the `push` builtin, without an
@@ -862,6 +912,8 @@ pub(crate) struct Function {
     pub(crate) consts: Vec<Value>,
     /// Float constants used directly as instruction operands (`AddFloatK`...).
     pub(crate) fconsts: Vec<f64>,
+    /// Int constants used directly as instruction operands (`MulIntK`...).
+    pub(crate) iconsts: Vec<i64>,
     /// Whether the frame may hold reference-counted values and must be
     /// cleared on return (so memory is released deterministically).
     pub(crate) clear_on_return: bool,
@@ -1144,6 +1196,9 @@ impl<C> Module<C> {
             for (k, c) in func.fconsts.iter().enumerate() {
                 let _ = writeln!(out, "    fconst {k}: {c:?}");
             }
+            for (k, c) in func.iconsts.iter().enumerate() {
+                let _ = writeln!(out, "    iconst {k}: {c}");
+            }
             for (pc, (instr, span)) in func.code.iter().zip(&func.spans).enumerate() {
                 let text = match instr {
                     Instr::CallHost { import, args, dst } => format!(
@@ -1160,6 +1215,10 @@ impl<C> Module<C> {
                     ),
                     Instr::CallBuiltin1 { builtin, dst, src } => format!(
                         "CallBuiltin1 {{ builtin: {builtin:?} ({}), dst: {dst}, src: {src} }}",
+                        builtin.name()
+                    ),
+                    Instr::CallBuiltin2 { builtin, dst, a, b } => format!(
+                        "CallBuiltin2 {{ builtin: {builtin:?} ({}), dst: {dst}, a: {a}, b: {b} }}",
                         builtin.name()
                     ),
                     other => format!("{other:?}"),

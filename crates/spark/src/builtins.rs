@@ -524,6 +524,190 @@ impl Builtin {
     }
 }
 
+impl Builtin {
+    /// The number of arguments of a builtin that computes its result from
+    /// plain-data arguments alone (numbers, vectors, quaternions, bools):
+    /// no allocation, no metering, no random state, no failure for
+    /// well-typed arguments. These are evaluated by [`pure1`], [`pure2`]
+    /// and [`pure_window`], which the interpreter calls inline; `None` for
+    /// every other builtin.
+    pub(crate) fn plain_arity(self) -> Option<u8> {
+        use Builtin as B;
+        Some(match self {
+            B::FloatToInt
+            | B::BoolToInt
+            | B::BoolToFloat
+            | B::Sin
+            | B::Cos
+            | B::Tan
+            | B::Asin
+            | B::Acos
+            | B::Atan
+            | B::Sqrt
+            | B::AbsInt
+            | B::AbsFloat
+            | B::Floor
+            | B::Ceil
+            | B::Round
+            | B::Exp
+            | B::Ln
+            | B::Log10
+            | B::SignInt
+            | B::SignFloat
+            | B::Radians
+            | B::Degrees
+            | B::Vec2Length
+            | B::Vec2LengthSq
+            | B::Vec2Normalized
+            | B::Vec3Length
+            | B::Vec3LengthSq
+            | B::Vec3Normalized
+            | B::QuatNormalized
+            | B::QuatInverse
+            | B::QuatToEuler => 1,
+            B::Atan2
+            | B::MinInt
+            | B::MinFloat
+            | B::MaxInt
+            | B::MaxFloat
+            | B::Pow
+            | B::Vec2New
+            | B::Vec2Dot
+            | B::Vec2Distance
+            | B::Vec3Dot
+            | B::Vec3Cross
+            | B::Vec3Distance
+            | B::QuatRotate => 2,
+            B::Vec3New | B::ClampInt | B::ClampFloat | B::Lerp | B::Vec2Lerp | B::Vec3Lerp => 3,
+            B::QuatNew => 4,
+            _ => return None,
+        })
+    }
+}
+
+/// A one-argument builtin of [`Builtin::plain_arity`] 1 applied to `x`;
+/// `None` for other builtins or an argument of the wrong type (the caller
+/// then reports the fault).
+#[inline(always)]
+pub(crate) fn pure1(b: Builtin, x: &Value) -> Option<Value> {
+    use Builtin as B;
+    use Value as V;
+    Some(match (b, x) {
+        #[allow(clippy::cast_possible_truncation)]
+        (B::FloatToInt, V::Float(x)) => V::Int(*x as i64),
+        (B::BoolToInt, V::Bool(x)) => V::Int(i64::from(*x)),
+        (B::BoolToFloat, V::Bool(x)) => V::Float(if *x { 1.0 } else { 0.0 }),
+        (B::Sin, V::Float(x)) => V::Float(x.sin()),
+        (B::Cos, V::Float(x)) => V::Float(x.cos()),
+        (B::Tan, V::Float(x)) => V::Float(x.tan()),
+        (B::Asin, V::Float(x)) => V::Float(x.asin()),
+        (B::Acos, V::Float(x)) => V::Float(x.acos()),
+        (B::Atan, V::Float(x)) => V::Float(x.atan()),
+        (B::Sqrt, V::Float(x)) => V::Float(x.sqrt()),
+        (B::AbsInt, V::Int(x)) => V::Int(x.wrapping_abs()),
+        (B::AbsFloat, V::Float(x)) => V::Float(x.abs()),
+        (B::Floor, V::Float(x)) => V::Float(x.floor()),
+        (B::Ceil, V::Float(x)) => V::Float(x.ceil()),
+        (B::Round, V::Float(x)) => V::Float(x.round()),
+        (B::Exp, V::Float(x)) => V::Float(x.exp()),
+        (B::Ln, V::Float(x)) => V::Float(x.ln()),
+        (B::Log10, V::Float(x)) => V::Float(x.log10()),
+        (B::SignInt, V::Int(x)) => V::Int(x.signum()),
+        (B::SignFloat, V::Float(x)) => V::Float(if *x > 0.0 {
+            1.0
+        } else if *x < 0.0 {
+            -1.0
+        } else {
+            *x
+        }),
+        (B::Radians, V::Float(x)) => V::Float(x.to_radians()),
+        (B::Degrees, V::Float(x)) => V::Float(x.to_degrees()),
+        (B::Vec2Length, V::Vec2(v)) => V::Float(f64::from(v.length())),
+        (B::Vec2LengthSq, V::Vec2(v)) => V::Float(f64::from(v.length_squared())),
+        (B::Vec2Normalized, V::Vec2(v)) => V::Vec2(v.normalize_or_zero()),
+        (B::Vec3Length, V::Vec3(v)) => V::Float(f64::from(v.length())),
+        (B::Vec3LengthSq, V::Vec3(v)) => V::Float(f64::from(v.length_squared())),
+        (B::Vec3Normalized, V::Vec3(v)) => V::Vec3(v.normalize_or_zero()),
+        (B::QuatNormalized, V::Quat(q)) => V::from(safe_normalize_quat(q.get())),
+        (B::QuatInverse, V::Quat(q)) => {
+            let quat = q.get();
+            let len_sq = quat.length_squared();
+            if len_sq > 0.0 && len_sq.is_finite() {
+                V::from(quat.conjugate() * len_sq.recip())
+            } else {
+                V::from(Quat::IDENTITY)
+            }
+        }
+        (B::QuatToEuler, V::Quat(q)) => {
+            let (y, x, z) = q.get().to_euler(EulerRot::YXZ);
+            V::Vec3(Vec3::new(x, y, z))
+        }
+        _ => return None,
+    })
+}
+
+/// A builtin of [`Builtin::plain_arity`] 2 applied to `x` and `y`; `None`
+/// for other builtins or arguments of the wrong type.
+#[inline(always)]
+pub(crate) fn pure2(b: Builtin, x: &Value, y: &Value) -> Option<Value> {
+    use Builtin as B;
+    use Value as V;
+    Some(match (b, x, y) {
+        (B::Atan2, V::Float(x), V::Float(y)) => V::Float(x.atan2(*y)),
+        (B::MinInt, V::Int(x), V::Int(y)) => V::Int(*x.min(y)),
+        (B::MinFloat, V::Float(x), V::Float(y)) => V::Float(x.min(*y)),
+        (B::MaxInt, V::Int(x), V::Int(y)) => V::Int(*x.max(y)),
+        (B::MaxFloat, V::Float(x), V::Float(y)) => V::Float(x.max(*y)),
+        (B::Pow, V::Float(x), V::Float(y)) => V::Float(x.powf(*y)),
+        (B::Vec2New, V::Float(x), V::Float(y)) => V::Vec2(Vec2::new(f32_of(*x), f32_of(*y))),
+        (B::Vec2Dot, V::Vec2(a), V::Vec2(b)) => V::Float(f64::from(a.dot(*b))),
+        (B::Vec2Distance, V::Vec2(a), V::Vec2(b)) => V::Float(f64::from(a.distance(*b))),
+        (B::Vec3Dot, V::Vec3(a), V::Vec3(b)) => V::Float(f64::from(a.dot(*b))),
+        (B::Vec3Cross, V::Vec3(a), V::Vec3(b)) => V::Vec3(a.cross(*b)),
+        (B::Vec3Distance, V::Vec3(a), V::Vec3(b)) => V::Float(f64::from(a.distance(*b))),
+        (B::QuatRotate, V::Quat(q), V::Vec3(v)) => V::Vec3(*q * *v),
+        _ => return None,
+    })
+}
+
+/// A builtin of [`Builtin::plain_arity`] 3 or 4 applied to the arguments
+/// at the start of `args` (an argument window); `None` for other builtins
+/// or arguments of the wrong type.
+#[inline]
+pub(crate) fn pure_window(b: Builtin, args: &[Value]) -> Option<Value> {
+    use Builtin as B;
+    use Value as V;
+    let clamp = |x, lo, hi| {
+        if x < lo {
+            lo
+        } else if x > hi {
+            hi
+        } else {
+            x
+        }
+    };
+    Some(match (b, args) {
+        (B::Vec3New, [V::Float(x), V::Float(y), V::Float(z), ..]) => {
+            V::Vec3(Vec3::new(f32_of(*x), f32_of(*y), f32_of(*z)))
+        }
+        (B::QuatNew, [V::Float(x), V::Float(y), V::Float(z), V::Float(w), ..]) => V::from(
+            Quat::from_xyzw(f32_of(*x), f32_of(*y), f32_of(*z), f32_of(*w)),
+        ),
+        (B::ClampInt, [V::Int(x), V::Int(lo), V::Int(hi), ..]) => V::Int(clamp(*x, *lo, *hi)),
+        (B::ClampFloat, [V::Float(x), V::Float(lo), V::Float(hi), ..]) => V::Float(if x < lo {
+            *lo
+        } else if x > hi {
+            *hi
+        } else {
+            *x
+        }),
+        (B::Lerp, [V::Float(a), V::Float(b), V::Float(t), ..]) => V::Float(a + (b - a) * t),
+        (B::Vec2Lerp, [V::Vec2(a), V::Vec2(b), V::Float(t), ..]) => V::Vec2(a.lerp(*b, f32_of(*t))),
+        (B::Vec3Lerp, [V::Vec3(a), V::Vec3(b), V::Float(t), ..]) => V::Vec3(a.lerp(*b, f32_of(*t))),
+        _ => return None,
+    })
+}
+
 /// Error used when a register does not hold the type the compiler proved it
 /// holds. This can only happen if a host function violates its declared
 /// signature (e.g. returns an array with elements of the wrong type).
@@ -551,13 +735,6 @@ fn int(args: &[Value], i: usize) -> Result<i64, String> {
 fn boolean(args: &[Value], i: usize) -> Result<bool, String> {
     match args.get(i) {
         Some(Value::Bool(v)) => Ok(*v),
-        _ => fault(),
-    }
-}
-
-fn v2(args: &[Value], i: usize) -> Result<Vec2, String> {
-    match args.get(i) {
-        Some(Value::Vec2(v)) => Ok(*v),
         _ => fault(),
     }
 }
@@ -745,21 +922,18 @@ pub(crate) fn exec(
     meter: &mut Meter,
 ) -> Result<Value, String> {
     use Builtin as B;
+    if let Some(n) = b.plain_arity() {
+        let v = match n {
+            1 => pure1(b, args.first().ok_or_else(|| TYPE_FAULT.to_string())?),
+            2 => match args {
+                [x, y, ..] => pure2(b, x, y),
+                _ => None,
+            },
+            _ => pure_window(b, args),
+        };
+        return v.ok_or_else(|| TYPE_FAULT.to_string());
+    }
     Ok(match b {
-        B::Vec2New => Value::Vec2(Vec2::new(f32_of(f(args, 0)?), f32_of(f(args, 1)?))),
-        B::Vec3New => Value::Vec3(Vec3::new(
-            f32_of(f(args, 0)?),
-            f32_of(f(args, 1)?),
-            f32_of(f(args, 2)?),
-        )),
-        B::QuatNew => Value::from(Quat::from_xyzw(
-            f32_of(f(args, 0)?),
-            f32_of(f(args, 1)?),
-            f32_of(f(args, 2)?),
-            f32_of(f(args, 3)?),
-        )),
-        B::FloatToInt => Value::Int(f(args, 0)? as i64),
-        B::BoolToInt => Value::Int(i64::from(boolean(args, 0)?)),
         B::StrToInt => {
             let text = s(args, 0)?;
             meter.charge_work(text.len())?;
@@ -768,7 +942,6 @@ pub(crate) fn exec(
                 Err(_) => return Err(format!("cannot convert {text:?} to int")),
             }
         }
-        B::BoolToFloat => Value::Float(if boolean(args, 0)? { 1.0 } else { 0.0 }),
         B::StrToFloat => {
             let text = s(args, 0)?;
             meter.charge_work(text.len())?;
@@ -801,64 +974,6 @@ pub(crate) fn exec(
             }
             Value::Unit
         }
-        B::Sin => Value::Float(f(args, 0)?.sin()),
-        B::Cos => Value::Float(f(args, 0)?.cos()),
-        B::Tan => Value::Float(f(args, 0)?.tan()),
-        B::Asin => Value::Float(f(args, 0)?.asin()),
-        B::Acos => Value::Float(f(args, 0)?.acos()),
-        B::Atan => Value::Float(f(args, 0)?.atan()),
-        B::Atan2 => Value::Float(f(args, 0)?.atan2(f(args, 1)?)),
-        B::Sqrt => Value::Float(f(args, 0)?.sqrt()),
-        B::AbsInt => Value::Int(int(args, 0)?.wrapping_abs()),
-        B::AbsFloat => Value::Float(f(args, 0)?.abs()),
-        B::Floor => Value::Float(f(args, 0)?.floor()),
-        B::Ceil => Value::Float(f(args, 0)?.ceil()),
-        B::Round => Value::Float(f(args, 0)?.round()),
-        B::MinInt => Value::Int(int(args, 0)?.min(int(args, 1)?)),
-        B::MinFloat => Value::Float(f(args, 0)?.min(f(args, 1)?)),
-        B::MaxInt => Value::Int(int(args, 0)?.max(int(args, 1)?)),
-        B::MaxFloat => Value::Float(f(args, 0)?.max(f(args, 1)?)),
-        B::ClampInt => {
-            let (x, lo, hi) = (int(args, 0)?, int(args, 1)?, int(args, 2)?);
-            Value::Int(if x < lo {
-                lo
-            } else if x > hi {
-                hi
-            } else {
-                x
-            })
-        }
-        B::ClampFloat => {
-            let (x, lo, hi) = (f(args, 0)?, f(args, 1)?, f(args, 2)?);
-            Value::Float(if x < lo {
-                lo
-            } else if x > hi {
-                hi
-            } else {
-                x
-            })
-        }
-        B::Lerp => {
-            let (a, b, t) = (f(args, 0)?, f(args, 1)?, f(args, 2)?);
-            Value::Float(a + (b - a) * t)
-        }
-        B::Pow => Value::Float(f(args, 0)?.powf(f(args, 1)?)),
-        B::Exp => Value::Float(f(args, 0)?.exp()),
-        B::Ln => Value::Float(f(args, 0)?.ln()),
-        B::Log10 => Value::Float(f(args, 0)?.log10()),
-        B::SignInt => Value::Int(int(args, 0)?.signum()),
-        B::SignFloat => {
-            let x = f(args, 0)?;
-            Value::Float(if x > 0.0 {
-                1.0
-            } else if x < 0.0 {
-                -1.0
-            } else {
-                x
-            })
-        }
-        B::Radians => Value::Float(f(args, 0)?.to_radians()),
-        B::Degrees => Value::Float(f(args, 0)?.to_degrees()),
         B::Random => Value::Float(rng.next_f64()),
         B::RandomRangeInt => {
             let (lo, hi) = (int(args, 0)?, int(args, 1)?);
@@ -877,19 +992,6 @@ pub(crate) fn exec(
             *rng = Rng::new(int(args, 0)?.cast_unsigned());
             Value::Unit
         }
-        B::Vec2Length => Value::Float(f64::from(v2(args, 0)?.length())),
-        B::Vec2LengthSq => Value::Float(f64::from(v2(args, 0)?.length_squared())),
-        B::Vec2Normalized => Value::Vec2(v2(args, 0)?.normalize_or_zero()),
-        B::Vec2Dot => Value::Float(f64::from(v2(args, 0)?.dot(v2(args, 1)?))),
-        B::Vec2Distance => Value::Float(f64::from(v2(args, 0)?.distance(v2(args, 1)?))),
-        B::Vec2Lerp => Value::Vec2(v2(args, 0)?.lerp(v2(args, 1)?, f32_of(f(args, 2)?))),
-        B::Vec3Length => Value::Float(f64::from(v3(args, 0)?.length())),
-        B::Vec3LengthSq => Value::Float(f64::from(v3(args, 0)?.length_squared())),
-        B::Vec3Normalized => Value::Vec3(v3(args, 0)?.normalize_or_zero()),
-        B::Vec3Dot => Value::Float(f64::from(v3(args, 0)?.dot(v3(args, 1)?))),
-        B::Vec3Cross => Value::Vec3(v3(args, 0)?.cross(v3(args, 1)?)),
-        B::Vec3Distance => Value::Float(f64::from(v3(args, 0)?.distance(v3(args, 1)?))),
-        B::Vec3Lerp => Value::Vec3(v3(args, 0)?.lerp(v3(args, 1)?, f32_of(f(args, 2)?))),
         B::QuatFromEuler => {
             let (x, y, z) = (f(args, 0)?, f(args, 1)?, f(args, 2)?);
             Value::from(Quat::from_euler(
@@ -908,26 +1010,11 @@ pub(crate) fn exec(
             }
         }
         B::QuatLookRotation => Value::from(look_rotation(v3(args, 0)?, v3(args, 1)?)),
-        B::QuatNormalized => Value::from(safe_normalize_quat(q(args, 0)?)),
-        B::QuatInverse => {
-            let quat = q(args, 0)?;
-            let len_sq = quat.length_squared();
-            if len_sq > 0.0 && len_sq.is_finite() {
-                Value::from(quat.conjugate() * len_sq.recip())
-            } else {
-                Value::from(Quat::IDENTITY)
-            }
-        }
         B::QuatSlerp => {
             let a = safe_normalize_quat(q(args, 0)?);
             let b = safe_normalize_quat(q(args, 1)?);
             Value::from(a.slerp(b, f32_of(f(args, 2)?)))
         }
-        B::QuatToEuler => {
-            let (y, x, z) = q(args, 0)?.to_euler(EulerRot::YXZ);
-            Value::Vec3(Vec3::new(x, y, z))
-        }
-        B::QuatRotate => Value::Vec3(q(args, 0)? * v3(args, 1)?),
         B::StrLen => {
             let text = s(args, 0)?;
             meter.charge_work(text.len())?;
@@ -1162,6 +1249,58 @@ pub(crate) fn exec(
             m.clear();
             Value::Unit
         }
+        // Handled by `pure1`, `pure2` and `pure_window` above.
+        B::FloatToInt
+        | B::BoolToInt
+        | B::BoolToFloat
+        | B::Sin
+        | B::Cos
+        | B::Tan
+        | B::Asin
+        | B::Acos
+        | B::Atan
+        | B::Sqrt
+        | B::AbsInt
+        | B::AbsFloat
+        | B::Floor
+        | B::Ceil
+        | B::Round
+        | B::Exp
+        | B::Ln
+        | B::Log10
+        | B::SignInt
+        | B::SignFloat
+        | B::Radians
+        | B::Degrees
+        | B::Vec2Length
+        | B::Vec2LengthSq
+        | B::Vec2Normalized
+        | B::Vec3Length
+        | B::Vec3LengthSq
+        | B::Vec3Normalized
+        | B::QuatNormalized
+        | B::QuatInverse
+        | B::QuatToEuler
+        | B::Atan2
+        | B::MinInt
+        | B::MinFloat
+        | B::MaxInt
+        | B::MaxFloat
+        | B::Pow
+        | B::Vec2New
+        | B::Vec2Dot
+        | B::Vec2Distance
+        | B::Vec3Dot
+        | B::Vec3Cross
+        | B::Vec3Distance
+        | B::QuatRotate
+        | B::Vec3New
+        | B::ClampInt
+        | B::ClampFloat
+        | B::Lerp
+        | B::Vec2Lerp
+        | B::Vec3Lerp
+        | B::QuatNew => return fault(),
         B::EntityValid => match args.first() {
             Some(Value::Entity(e)) => Value::Bool(*e != INVALID_ENTITY),
             _ => return fault(),

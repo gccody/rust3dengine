@@ -103,6 +103,47 @@ fn int_mix() -> str {
     }
     return f"{h} {hits} {7.5 % 2.0}"
 }
+var grid: [[int]] = [[1, 2], [3]]
+var ring: [int] = [2, 0, -1]
+fn builtin_mix() -> str {
+    var acc = 0.0
+    var n = 0
+    var v = vec3(0.5, -1.0, 2.0)
+    var w = vec2(3.0, 4.0)
+    var q = quat.from_euler(0.1, 0.2, 0.3)
+    for i in 0..30 {
+        let x = float(i) * 0.25 - 3.0
+        acc += math.sin(x) + math.cos(x) * math.abs(x) + math.floor(x) + math.round(x * 1.5)
+        acc += math.min(x, 1.0) + math.max(x, -1.0) + math.atan2(x, 2.0) + math.pow(1.1, x)
+        acc += math.clamp(x, -1.5, 1.5) + math.lerp(x, 2.0, 0.25) + math.sign(x)
+        n += math.min(i, 7) + math.max(i, 20) + math.abs(i - 15) + math.clamp(i, 3, 9)
+        n += i * 7919 % 1000003 + i / 3 + i % -4 + (i - 17) / -5 + int(x * 10.0)
+        v = v * 1.25 / 2.0 + vec3(x, 1.0, -x).normalized() * 0.5
+        v = v.cross(vec3(0.0, 1.0, 0.0)) + v * v.dot(vec3(1.0, 0.0, 0.0))
+        acc += v.length() + v.length_squared() + v.distance(vec3(1.0, 2.0, 3.0))
+        w = w * 0.5 + vec2(x, 1.0) / 4.0
+        acc += w.length() + w.dot(vec2(1.0, 1.0)) + w.distance(vec2(0.0, 0.0))
+        q = (q * quat.from_euler(0.0, 0.05, 0.0)).normalized()
+        acc += (q * vec3(1.0, 0.0, 0.0)).x + q.inverse().w + q.rotate(v).y
+    }
+    // Index reads into their own index register, and into the array's.
+    var j = 0
+    var hops = 0
+    while j >= 0 {
+        j = ring[j]
+        hops += 1
+    }
+    var g = grid
+    var row = g[0]
+    let nested = g[1][0] + grid[0][1]
+    let moved = row
+    row = g[1]
+    points[1].x = points[0].y
+    points[0].tags = points[1].tags
+    let t = points[0].tags
+    counter = n
+    return f"{acc} {n} {v} {w} {hops} {nested} {moved} {row} {t} {points[1].x} {counter}"
+}
 fn bad_shift(n: int) -> int { return 1 << n }
 fn nested_fail(depth: int) -> int {
     if depth == 0 {
@@ -215,7 +256,7 @@ fn unlimited(_: &mut VmConfig) {}
 #[test]
 fn ordinary_code_computes_the_same_both_ways() {
     let module = compile_ok(PROGRAM);
-    for func in ["math_mix", "heap_mix", "host_mix", "int_mix"] {
+    for func in ["math_mix", "heap_mix", "host_mix", "int_mix", "builtin_mix"] {
         let out = same(&module, func, &[], unlimited);
         assert!(out.result.starts_with("ok: "), "{func}: {}", out.result);
         assert!(out.instructions > 100, "{func}: {}", out.instructions);
@@ -279,7 +320,7 @@ fn faults_are_the_same_both_ways() {
 #[test]
 fn every_instruction_budget_ends_the_same_way() {
     let module = compile_ok(PROGRAM);
-    for func in ["math_mix", "heap_mix", "host_mix", "int_mix"] {
+    for func in ["math_mix", "heap_mix", "host_mix", "int_mix", "builtin_mix"] {
         let total = same(&module, func, &[], unlimited).instructions;
         for budget in 1..=total + 1 {
             let out = same(&module, func, &[], |c| c.instruction_budget = Some(budget));

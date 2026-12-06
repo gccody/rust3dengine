@@ -54,8 +54,12 @@ source ──lexer──▶ tokens ──parser──▶ AST (spans) ──type 
   `AddInt`, `AddFloat`, `MulVec3Float`, `MulQuatVec3`, `LtFloat`, ... Small
   integer and float constants used as the right operand of arithmetic and
   comparisons are encoded directly in the instruction (`AddIntImm`,
-  `LtIntImm`, `MulFloatK`, ...), so `i + 1` or `x * 0.5` is a single
-  instruction. Integer `for` loops compile to a fused increment-compare-branch
+  `LtIntImm`, `MulFloatK`, `MulIntK`, `RemIntK`, `MulVec3FloatK`, ...), so
+  `i + 1`, `i % 8` or `v * 0.5` is a single instruction. Builtins that
+  compute from plain data alone (`math.sin`, `math.min`, `int(x)`,
+  `v.length()`, `a.dot(b)`, `vec3(x, y, z)`, ...) are evaluated inline by
+  the interpreter, with one- and two-argument calls reading their operands
+  in place (`CallBuiltin1`, `CallBuiltin2`). Integer `for` loops compile to a fused increment-compare-branch
   instruction, and the scalar comparisons that decide an `if`, `while` or
   `match` arm compile to fused compare-and-branch instructions
   (`JumpUnlessLtInt`, `JumpUnlessGtFloatK`, ...); `and`, `or` and `not` in a

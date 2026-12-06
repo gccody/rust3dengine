@@ -1081,6 +1081,17 @@ impl Vm {
             }};
         }
 
+        // Operation on an `$A` with a constant from the function's
+        // `$pool` (`fconsts` or `iconsts`).
+        macro_rules! kop {
+            ($pool:ident, $dst:expr, $a:expr, $k:expr, $A:ident, |$x:ident, $c:ident| Value::$R:ident($out:expr)) => {{
+                let Some(&$c) = f.$pool.get($k as usize) else {
+                    fault!("internal error: invalid constant index");
+                };
+                un!($dst, $a, $A, |$x| Value::$R($out))
+            }};
+        }
+
         // Float operation with a constant from the function's float pool.
         macro_rules! fk {
             ($dst:expr, $a:expr, $k:expr, |$x:ident, $c:ident| Value::$R:ident($out:expr)) => {{
@@ -1373,6 +1384,35 @@ impl Vm {
                 Instr::SubFloatK { dst, a, k } => fk!(dst, a, k, |x, c| Value::Float(x - c)),
                 Instr::MulFloatK { dst, a, k } => fk!(dst, a, k, |x, c| Value::Float(x * c)),
                 Instr::DivFloatK { dst, a, k } => fk!(dst, a, k, |x, c| Value::Float(x / c)),
+                Instr::MulIntK { dst, a, k } => {
+                    kop!(iconsts, dst, a, k, Int, |x, c| Value::Int(
+                        x.wrapping_mul(c)
+                    ));
+                }
+                Instr::DivIntK { dst, a, k } => {
+                    kop!(iconsts, dst, a, k, Int, |x, c| Value::Int(match c {
+                        0 => fault!("integer division by zero"),
+                        c => x.wrapping_div(c),
+                    }));
+                }
+                Instr::RemIntK { dst, a, k } => {
+                    kop!(iconsts, dst, a, k, Int, |x, c| Value::Int(match c {
+                        0 => fault!("integer remainder by zero"),
+                        c => x.wrapping_rem(c),
+                    }));
+                }
+                Instr::MulVec2FloatK { dst, a, k } => {
+                    kop!(fconsts, dst, a, k, Vec2, |x, c| Value::Vec2(x * (c as f32)));
+                }
+                Instr::DivVec2FloatK { dst, a, k } => {
+                    kop!(fconsts, dst, a, k, Vec2, |x, c| Value::Vec2(x / (c as f32)));
+                }
+                Instr::MulVec3FloatK { dst, a, k } => {
+                    kop!(fconsts, dst, a, k, Vec3, |x, c| Value::Vec3(x * (c as f32)));
+                }
+                Instr::DivVec3FloatK { dst, a, k } => {
+                    kop!(fconsts, dst, a, k, Vec3, |x, c| Value::Vec3(x / (c as f32)));
+                }
                 Instr::LtFloatK { dst, a, k } => fk!(dst, a, k, |x, c| Value::Bool(x < c)),
                 Instr::LeFloatK { dst, a, k } => fk!(dst, a, k, |x, c| Value::Bool(x <= c)),
                 Instr::GtFloatK { dst, a, k } => fk!(dst, a, k, |x, c| Value::Bool(x > c)),
@@ -1726,6 +1766,11 @@ impl Vm {
                         Ok(v) => set!(dst, v),
                         Err(e) => fault!(e),
                     }
+                }
+                Instr::CallBuiltin2 { builtin, dst, a, b } => {
+                    let argv = [reg!(a).clone(), reg!(b).clone()];
+                    let v = metered!(builtins::exec(builtin, &argv, rng, meter));
+                    set!(dst, v);
                 }
                 Instr::ArrayPush { arr, src, take } => {
                     let item = if take {

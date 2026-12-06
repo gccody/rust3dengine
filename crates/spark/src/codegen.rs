@@ -314,6 +314,8 @@ struct FnGen {
     const_map: HashMap<ConstKey, u16>,
     fconsts: Vec<f64>,
     fconst_map: HashMap<u64, u16>,
+    iconsts: Vec<i64>,
+    iconst_map: HashMap<i64, u16>,
     jump_tables: Vec<Box<[u32]>>,
     next_reg: u32,
     max_reg: u32,
@@ -355,6 +357,8 @@ impl FnGen {
             const_map: HashMap::new(),
             fconsts: Vec::new(),
             fconst_map: HashMap::new(),
+            iconsts: Vec::new(),
+            iconst_map: HashMap::new(),
             jump_tables: Vec::new(),
             next_reg: 0,
             max_reg: 0,
@@ -434,6 +438,7 @@ impl FnGen {
                 spans: self.spans,
                 consts: self.consts,
                 fconsts: self.fconsts,
+                iconsts: self.iconsts,
                 clear_on_return: self.clear,
                 keep_receiver: self.keep_receiver,
                 jump_tables: self.jump_tables,
@@ -1798,6 +1803,31 @@ impl FnGen {
                     self.next_reg = mark;
                     return;
                 }
+                if let [a, b] = args.as_slice()
+                    && builtin.plain_arity() == Some(2)
+                {
+                    // Reading `a` from its local after `b` ran is only the
+                    // same as reading it first if `b` cannot run code.
+                    let ra = if has_effects(b) {
+                        let t = self.alloc();
+                        self.expr_to(a, t);
+                        t
+                    } else {
+                        self.expr_any(a)
+                    };
+                    let rb = self.expr_any(b);
+                    self.emit(
+                        Instr::CallBuiltin2 {
+                            builtin: *builtin,
+                            dst,
+                            a: ra,
+                            b: rb,
+                        },
+                        span,
+                    );
+                    self.next_reg = mark;
+                    return;
+                }
                 let base = self.args_window(args);
                 self.emit(
                     Instr::CallBuiltin {
@@ -1992,6 +2022,16 @@ impl FnGen {
         Some(k)
     }
 
+    fn add_iconst(&mut self, v: i64) -> Option<u16> {
+        if let Some(&k) = self.iconst_map.get(&v) {
+            return Some(k);
+        }
+        let k = u16::try_from(self.iconsts.len()).ok()?;
+        self.iconsts.push(v);
+        self.iconst_map.insert(v, k);
+        Some(k)
+    }
+
     /// Emits `dst = a op rhs`, using an immediate/constant-operand
     /// instruction when `rhs` is a suitable constant.
     fn binop_with(&mut self, op: BinOp, dst: Reg, a: Reg, rhs: &TExpr, span: Span) {
@@ -2007,6 +2047,18 @@ impl FnGen {
         use BinOp as B;
         match &rhs.kind {
             TExprKind::Const(Value::Int(k)) => {
+                // Division by a constant 0 keeps the general instruction,
+                // which raises the error.
+                let pooled: Option<fn(Reg, Reg, u16) -> Instr> = match op {
+                    B::MulInt => Some(|dst, a, k| Instr::MulIntK { dst, a, k }),
+                    B::DivInt if *k != 0 => Some(|dst, a, k| Instr::DivIntK { dst, a, k }),
+                    B::RemInt if *k != 0 => Some(|dst, a, k| Instr::RemIntK { dst, a, k }),
+                    _ => None,
+                };
+                if let Some(make) = pooled {
+                    let idx = self.add_iconst(*k)?;
+                    return Some(make(dst, a, idx));
+                }
                 let imm = i16::try_from(*k).ok()?;
                 Some(match op {
                     B::AddInt => Instr::AddIntImm { dst, a, imm },
@@ -2034,6 +2086,10 @@ impl FnGen {
                     B::LeFloat => |dst, a, k| Instr::LeFloatK { dst, a, k },
                     B::GtFloat => |dst, a, k| Instr::GtFloatK { dst, a, k },
                     B::GeFloat => |dst, a, k| Instr::GeFloatK { dst, a, k },
+                    B::MulVec2Float => |dst, a, k| Instr::MulVec2FloatK { dst, a, k },
+                    B::DivVec2Float => |dst, a, k| Instr::DivVec2FloatK { dst, a, k },
+                    B::MulVec3Float => |dst, a, k| Instr::MulVec3FloatK { dst, a, k },
+                    B::DivVec3Float => |dst, a, k| Instr::DivVec3FloatK { dst, a, k },
                     _ => return None,
                 };
                 let k = self.add_fconst(*v)?;
@@ -2164,7 +2220,9 @@ fn has_effects(e: &TExpr) -> bool {
 fn mirrored(op: BinOp) -> Option<BinOp> {
     use BinOp as B;
     Some(match op {
-        B::AddInt | B::AddFloat | B::MulFloat | B::EqInt | B::NeInt => op,
+        B::AddInt | B::MulInt | B::AddFloat | B::MulFloat | B::EqInt | B::NeInt => op,
+        B::MulFloatVec2 => B::MulVec2Float,
+        B::MulFloatVec3 => B::MulVec3Float,
         B::LtInt => B::GtInt,
         B::LeInt => B::GeInt,
         B::GtInt => B::LtInt,
