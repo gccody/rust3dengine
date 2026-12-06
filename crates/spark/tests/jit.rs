@@ -2856,7 +2856,7 @@ impl Rich<'_> {
     }
 
     fn stmt(&mut self, d: u32) -> String {
-        let r = self.0.below(40);
+        let r = self.0.below(43);
         match r {
             0 | 1 => format!("acc = {}", self.int(3)),
             2 => format!("f = {}", self.float(3)),
@@ -2949,6 +2949,21 @@ impl Rich<'_> {
                 self.float(1)
             ),
             39 => format!("ps[i & 1].bump({})\n f += al[i & 1].x", self.int(1)),
+            // Field stores in a row whose first may copy on write (the
+            // element or register struct is shared), then reads: the
+            // stored-to struct's facts survive the slow path.
+            40 => format!(
+                "if i >= 0 {{ var c3 = pz[i & 1]\n pz[i & 1].x = {}\n pz[i & 1].k = pz[i & 1].k + 1\n f += pz[i & 1].x + c3.x + pw[i & 1].x }}",
+                self.float(1)
+            ),
+            41 => format!(
+                "if i >= 0 {{ var r3 = p\n r3.x = {}\n r3.k = r3.k + 1\n f += r3.x + p.x\n acc += r3.k }}",
+                self.float(1)
+            ),
+            42 => format!(
+                "ps[i & 1].x = {}\n al[(i + 1) & 1].k += 1\n ps[i & 1].k += 1\n f += ps[i & 1].x + al[i & 1].x",
+                self.float(1)
+            ),
             _ => format!("acc += {}", self.int(2)),
         }
     }
