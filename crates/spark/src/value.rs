@@ -297,59 +297,45 @@ impl fmt::Debug for EnumValue {
 /// Largest field (or payload) count a struct (or enum) value can have.
 const MAX_INLINE: usize = 255;
 
-/// A struct of `N` `unit` fields, unsized. Only this allocation depends on
-/// `N`; the fields are filled by [`fill`], so each count costs a few
-/// instructions of code.
-fn sized_struct<const N: usize>(ty: Rc<StructType>) -> Rc<StructValue> {
-    Rc::new(StructValue {
-        ty,
-        fields: [const { Value::Unit }; N],
-    })
+/// A struct of `N` fields, copied from the first `N` values of `src`,
+/// unsized. Only this allocation depends on `N`. The fields are cloned
+/// straight into the new allocation: building the value from a `unit`-filled
+/// array and overwriting it field by field wrote every slot twice.
+fn sized_struct<const N: usize>(ty: Rc<StructType>, src: &[Value]) -> Rc<StructValue> {
+    let fields = match src.first_chunk::<N>() {
+        Some(a) => a.clone(),
+        // `alloc_struct` picks `N` from the slice's length.
+        None => [const { Value::Unit }; N],
+    };
+    Rc::new(StructValue { ty, fields })
 }
 
-/// An enum value of `N` `unit` payload values, unsized (see
+/// An enum value of `N` payload values copied from `src`, unsized (see
 /// [`sized_struct`]).
-fn sized_enum<const N: usize>(ty: Rc<EnumType>, tag: u32) -> Rc<EnumValue> {
-    Rc::new(EnumValue {
-        ty,
-        tag,
-        payload: [const { Value::Unit }; N],
-    })
-}
-
-/// Copies `src` into the freshly allocated `unit` slots `dst`.
-#[inline]
-fn fill(dst: &mut [Value], src: &[Value]) {
-    for (d, s) in dst.iter_mut().zip(src) {
-        // The slot holds `unit`, which has no destructor to run.
-        std::mem::forget(std::mem::replace(d, s.clone()));
-    }
+fn sized_enum<const N: usize>(ty: Rc<EnumType>, tag: u32, src: &[Value]) -> Rc<EnumValue> {
+    let payload = match src.first_chunk::<N>() {
+        Some(a) => a.clone(),
+        None => [const { Value::Unit }; N],
+    };
+    Rc::new(EnumValue { ty, tag, payload })
 }
 
 /// Defines `alloc_struct` and `alloc_enum`, which pick the constructor for
-/// the slice's length (one per count in `0..=MAX_INLINE`) and fill it.
+/// the slice's length (one per count in `0..=MAX_INLINE`) and build it from the slice.
 macro_rules! sized_ctors {
     ($($n:literal)*) => {
         fn alloc_struct(ty: Rc<StructType>, fields: &[Value]) -> Rc<StructValue> {
-            let mut rc = match fields.len() {
-                $($n => sized_struct::<$n>(ty),)*
-                _ => sized_struct::<MAX_INLINE>(ty),
-            };
-            if let Some(s) = Rc::get_mut(&mut rc) {
-                fill(&mut s.fields, fields);
+            match fields.len() {
+                $($n => sized_struct::<$n>(ty, fields),)*
+                _ => sized_struct::<MAX_INLINE>(ty, fields),
             }
-            rc
         }
 
         fn alloc_enum(ty: Rc<EnumType>, tag: u32, payload: &[Value]) -> Rc<EnumValue> {
-            let mut rc = match payload.len() {
-                $($n => sized_enum::<$n>(ty, tag),)*
-                _ => sized_enum::<MAX_INLINE>(ty, tag),
-            };
-            if let Some(e) = Rc::get_mut(&mut rc) {
-                fill(&mut e.payload, payload);
+            match payload.len() {
+                $($n => sized_enum::<$n>(ty, tag, payload),)*
+                _ => sized_enum::<MAX_INLINE>(ty, tag, payload),
             }
-            rc
         }
     };
 }
