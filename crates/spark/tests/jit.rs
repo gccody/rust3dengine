@@ -407,6 +407,14 @@ fn run(
             messages: vm.take_messages().len(),
         });
     }
+    // A function the JIT's analysis accepts must also translate: a
+    // failure there is a bug that would otherwise only show as lost speed.
+    assert_eq!(
+        module.jit_stats().translation_failures,
+        0,
+        "`{func}` in {mode:?}: a function failed to translate: {:?}",
+        module.jit_stats()
+    );
     out
 }
 
@@ -525,6 +533,44 @@ fn f(n: int) -> int { var items: [Item] = []
     );
     assert_eq!(module.jit_compiled_functions(), 2);
     same(heap, "f", &[Value::Int(2_000)], 3, &unlimited);
+}
+
+/// Polls in a function that will never run as machine code are rare
+/// (`TICKS_QUIET`), but a function that becomes current later is still
+/// compiled by on-stack replacement within its single call.
+#[test]
+fn refused_functions_do_not_keep_other_loops_from_compiling() {
+    let src = "struct Item { id: int, x: float }
+fn grow(n: int) -> int { var items: [Item] = []
+ for i in 0..n { items.push(Item { id: i, x: float(i) * 0.5 }) }
+ return items.len() }
+fn spin(n: int) -> int { var t = 0
+ for i in 0..n { t = (t * 3 + i) % 1000003 }
+ return t }
+fn f(n: int) -> int { var k = 0
+ for r in 0..n { k += grow(300) }
+ return k + spin(200000) }";
+    same(src, "f", &[Value::Int(40)], 1, &unlimited);
+    if !JitMode::available() {
+        return;
+    }
+    let module = compile_ok(src);
+    run(
+        &module,
+        "f",
+        &[Value::Int(40)],
+        JitMode::Auto,
+        1,
+        &unlimited,
+    );
+    assert!(!module.jit_is_compiled("grow"), "{:?}", module.jit_stats());
+    assert!(!module.jit_is_compiled("f"), "{:?}", module.jit_stats());
+    assert!(module.jit_is_compiled("spin"), "{:?}", module.jit_stats());
+    assert!(
+        module.jit_stats().native_runs > 0,
+        "{:?}",
+        module.jit_stats()
+    );
 }
 
 #[test]
@@ -1057,6 +1103,155 @@ fn code_size_stays_linear_and_bounded() {
         assert!(bytes < 20_000 && ir < 2_000, "{bytes} bytes, {ir} IR");
         same(&guard_heavy(30, 60, containers), "main", &[], 1, &unlimited);
     }
+}
+
+/// `vars` locals updated inside `depth` nested `while` loops: many
+/// registers live across many loop headers (entry points), the shape whose
+/// refusal used to cost a second and a gigabyte (entry stubs, SSA maps).
+fn nested_wide(vars: usize, depth: usize, calls: usize) -> String {
+    let mut f = vec!["fn f0(n: int) -> int {".to_string()];
+    for i in 0..vars {
+        f.push(format!("var v{i} = {i}"));
+    }
+    for d in 0..depth {
+        f.push(format!("var i{d} = 0\nwhile i{d} < n {{\ni{d} += 1"));
+    }
+    for i in 0..vars {
+        f.push(format!("v{i} += v{}", (i * 7 + 1) % vars));
+    }
+    f.push("}".repeat(depth));
+    let sum: Vec<String> = (0..vars)
+        .step_by((vars / 50).max(1))
+        .map(|i| format!("v{i}"))
+        .collect();
+    f.push(format!("return {}\n}}", sum.join(" + ")));
+    f.push(format!(
+        "fn main() -> int {{\nvar s = 0\nfor k in 0..{calls} {{ s += f0(1) }}\nreturn s\n}}"
+    ));
+    f.join("\n")
+}
+
+/// `analysis::FN_WORK` and `translate::MAX_IR` (not public).
+const FN_WORK: u64 = 2_000_000;
+const MAX_IR: usize = 8_000;
+
+#[test]
+fn refusing_large_functions_costs_bounded_work() {
+    if !JitMode::available() {
+        return;
+    }
+    // (locals, loop depth): refused by the analysis' estimates before any
+    // expensive work, or by a translation limit; or compiled.
+    for (vars, depth) in [
+        (1200, 125),
+        (500, 1),
+        (60, 20),
+        (1000, 3),
+        (250, 60),
+        (60, 8),
+    ] {
+        let src = nested_wide(vars, depth, 450);
+        let want = run(&compile_ok(&src), "main", &[], JitMode::Off, 1, &unlimited);
+        for mode in [JitMode::Auto, JitMode::Eager] {
+            let module = compile_ok(&src);
+            let got = run(&module, "main", &[], mode, 1, &unlimited);
+            assert_eq!(want, got, "({vars}, {depth}) {mode:?}");
+            let st = module.jit_stats();
+            let attempts = (st.compiled + st.refused) as u64;
+            assert!(
+                st.analysis_work <= attempts * FN_WORK,
+                "({vars}, {depth}) {mode:?}: {st:?}"
+            );
+            // Refused builds stop just past the IR limit.
+            assert!(
+                st.ir_instructions <= (st.compiled + st.refused) * (MAX_IR + 500),
+                "({vars}, {depth}) {mode:?}: {st:?}"
+            );
+            if vars * depth >= 100_000 {
+                // Refused from the estimates: a small fraction of a
+                // function's analysis budget, and no IR at all for it.
+                assert!(!module.jit_is_compiled("f0"), "{st:?}");
+                assert!(st.analysis_work < FN_WORK / 4, "({vars}, {depth}): {st:?}");
+            }
+            // A refusal is final: once every function was decided (after
+            // a second run in `Auto`), running again costs no compile work.
+            run(&module, "main", &[], mode, 1, &unlimited);
+            let st = module.jit_stats();
+            run(&module, "main", &[], mode, 1, &unlimited);
+            let again = module.jit_stats();
+            assert_eq!(
+                (again.analysis_work, again.ir_instructions, again.refused),
+                (st.analysis_work, st.ir_instructions, st.refused),
+                "({vars}, {depth}) {mode:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn many_hot_functions_are_analysed_once() {
+    if !JitMode::available() {
+        return;
+    }
+    // 600 hot functions, half of them too wide to compile cheaply.
+    let mut src = String::new();
+    for i in 0..600 {
+        let wide = i % 2 == 0;
+        src.push_str(&format!(
+            "fn f{i}(n: int) -> int {{\nvar a = n\nvar b = {i}\n"
+        ));
+        if wide {
+            for k in 0..400 {
+                src.push_str(&format!("var w{k} = a + {k}\n"));
+            }
+        }
+        src.push_str("for k in 0..n {\n");
+        for k in 0..6 {
+            src.push_str(&format!("a = (a * 3 + b + {k}) % 10007\n"));
+            if wide {
+                for w in (k * 60)..(k * 60 + 60) {
+                    src.push_str(&format!("w{w} += a\n"));
+                }
+            }
+        }
+        src.push_str("b = b ^ a\n}\nreturn a + b\n}\n");
+    }
+    src.push_str("fn main(n: int) -> int {\nvar s = 0\nfor r in 0..n {\n");
+    for i in 0..600 {
+        src.push_str(&format!("s += f{i}(4)\n"));
+    }
+    src.push_str("}\nreturn s\n}\n");
+    let module = compile_ok(&src);
+    let want = run(
+        &compile_ok(&src),
+        "main",
+        &[Value::Int(3)],
+        JitMode::Off,
+        1,
+        &unlimited,
+    );
+    let got = run(
+        &module,
+        "main",
+        &[Value::Int(3)],
+        JitMode::Eager,
+        1,
+        &unlimited,
+    );
+    assert_eq!(want, got);
+    let st = module.jit_stats();
+    assert_eq!(st.compiled + st.refused, 601, "{st:?}");
+    assert!(st.refused >= 300, "{st:?}");
+    assert!(st.analysis_work <= 601 * FN_WORK, "{st:?}");
+    run(
+        &module,
+        "main",
+        &[Value::Int(3)],
+        JitMode::Eager,
+        1,
+        &unlimited,
+    );
+    assert_eq!(module.jit_stats().analysis_work, st.analysis_work);
 }
 
 #[test]
@@ -1793,6 +1988,603 @@ fn the_whole_suite_agrees_with_container_helpers_only() {
     assert!(stdout.contains("test result: ok"), "{stdout}");
 }
 
+// ---- `for x in <array>` over plain elements (inline loops) ----
+
+const FOR_EACH: &str = r#"
+struct S {
+    x: float
+    n: int
+}
+var gxs: [int] = [4, 5, 6, 7]
+var gsum = 0
+fn grow(a: [int]) { a.push(a.len() * 10) }
+fn shrink(a: [int]) { if a.len() > 0 { a.pop() } }
+fn wipe(a: [int]) { a.clear() }
+fn touch_global() { gxs.push(gsum % 7) }
+fn ints(mode: int, n: int) -> str {
+    var xs: [int] = []
+    for k in 0..n { xs.push(k * 3 - 4) }
+    var s = 0
+    var cnt = 0
+    var last = -1
+    for x in xs {
+        s += x
+        cnt += 1
+        last = x
+        if mode == 1 and cnt == 3 { xs.push(x * 10) }
+        if mode == 2 and cnt == 2 { xs.pop() }
+        if mode == 3 and cnt == 4 { xs.clear() }
+        if mode == 4 and cnt == 2 { xs = [100, 200, 300] }
+        if mode == 5 and cnt == 3 { grow(xs) }
+        if mode == 6 and cnt == 1 { shrink(xs) }
+        if mode == 7 and cnt == 5 { wipe(xs) }
+        if mode == 8 and x > 10 { break }
+        if mode == 9 and x % 2 == 0 { continue }
+        if mode == 10 { xs[cnt % xs.len()] = x + 1 }
+        if mode == 11 and cnt == 2 { arrays.generalize(xs) }
+        if mode == 12 and cnt == 3 { arrays.clear(xs) }
+        if mode == 13 and cnt < 4 { arrays.grow(xs, x * 2) }
+        if mode == 14 { for y in xs { s += y % 3 } }
+        if mode == 15 and cnt == 2 { xs.remove(0) }
+        if cnt > 60 { break }
+        s += 1
+    }
+    return f"{s} {cnt} {last} {xs}"
+}
+fn kinds(n: int) -> str {
+    var fs: [float] = []
+    var bs: [bool] = []
+    var v2: [vec2] = []
+    var v3: [vec3] = []
+    var qs: [quat] = []
+    var es: [entity] = []
+    for k in 0..n {
+        fs.push(float(k) * 0.5 - 1.0)
+        bs.push(k % 3 == 0)
+        v2.push(vec2(float(k), -1.0))
+        v3.push(vec3(1.0, float(k), 2.0))
+        qs.push(quat.from_euler(float(k) * 0.1, 0.2, 0.3))
+        es.push(self)
+    }
+    var f = 0.0
+    var c = 0
+    var a2 = vec2(0.0, 0.0)
+    var a3 = vec3(0.0, 0.0, 0.0)
+    var q = quat.from_euler(0.0, 0.0, 0.0)
+    var e = self
+    for x in fs { f += x * 1.5 }
+    for b in bs { if b { c += 1 } }
+    for v in v2 { a2 = a2 + v * 0.5 }
+    for v in v3 { a3 = a3 + v }
+    for r in qs { q = q * r }
+    for x in es { if x == self { c += 2 } }
+    return f"{f} {c} {a2} {a3} {q} {e}"
+}
+fn devalued(n: int) -> str {
+    var fs: [float] = [0.5, 1.5, 2.5, 3.5, 4.5]
+    var f = 0.0
+    var cnt = 0
+    for x in fs {
+        f += x
+        cnt += 1
+        if cnt == n { arrays.devalue(fs) }
+    }
+    return f"{f} {cnt}"
+}
+fn structs(n: int) -> str {
+    var ps: [S] = []
+    for k in 0..n { ps.push(S { x: float(k), n: k }) }
+    var t = 0.0
+    for p in ps {
+        t += p.x + float(p.n)
+        if p.n == 2 { ps.push(S { x: 0.5, n: 99 }) }
+        if p.n > 50 { break }
+    }
+    return f"{t} {ps.len()}"
+}
+fn globals(n: int) -> str {
+    var s = 0
+    for r in 0..n {
+        for x in gxs {
+            s += x
+            gsum += x
+            if r == 3 and x == 5 { touch_global() }
+        }
+        if gxs.len() > 12 { gxs = [1, 2] }
+    }
+    return f"{s} {gsum} {gxs}"
+}
+fn long_loop(n: int) -> int {
+    var xs: [int] = []
+    for k in 0..n { xs.push(k % 17) }
+    var s = 0
+    for x in xs { s = (s * 3 + x) % 1000003 }
+    return s
+}
+fn empty(n: int) -> str {
+    var xs: [int] = []
+    var fs: [float] = []
+    var s = 0
+    var f = 0.0
+    for r in 0..n {
+        for x in xs { s += x }
+        for x in fs { f += x }
+        if r % 3 == 2 { xs.push(r) }
+    }
+    return f"{s} {f}"
+}
+"#;
+
+#[test]
+fn for_each_over_plain_arrays_matches_the_interpreter() {
+    let ok = |func: &str, args: &[Value], calls: usize| {
+        let out = same(FOR_EACH, func, args, calls, &unlimited);
+        for o in &out {
+            assert!(o.result.starts_with("ok: "), "{func}{args:?}: {}", o.result);
+        }
+        out[0].result.clone()
+    };
+    let mut results = std::collections::BTreeSet::new();
+    for mode in 0..16 {
+        for n in [0, 1, 2, 5, 9] {
+            results.insert(ok("ints", &[Value::Int(mode), Value::Int(n)], 3));
+        }
+    }
+    // The modes really change what the loop sees.
+    assert!(results.len() > 30, "{results:?}");
+    for n in [0, 1, 4, 30] {
+        ok("kinds", &[Value::Int(n)], 3);
+        ok("structs", &[Value::Int(n)], 3);
+        ok("empty", &[Value::Int(n)], 3);
+        ok("globals", &[Value::Int(n)], 3);
+    }
+    for n in 0..7 {
+        ok("devalued", &[Value::Int(n)], 3);
+    }
+    // Long enough for on-stack replacement into the loop in `Auto`.
+    for n in [0, 1, 100, 20_000] {
+        ok("long_loop", &[Value::Int(n)], 2);
+    }
+    // The inline loops compile, and only the host's storage changes and
+    // the struct loop (helper elements) are expected to leave them.
+    if JitMode::available() && JitMode::inline_containers() {
+        for (func, args) in [
+            ("ints", vec![Value::Int(0), Value::Int(9)]),
+            ("ints", vec![Value::Int(14), Value::Int(9)]),
+            ("kinds", vec![Value::Int(30)]),
+            ("long_loop", vec![Value::Int(2000)]),
+            ("empty", vec![Value::Int(30)]),
+        ] {
+            let module = compile_ok(FOR_EACH);
+            run(&module, func, &args, JitMode::Eager, 2, &unlimited);
+            let st = module.jit_stats();
+            assert!(module.jit_is_compiled(func), "{func}: {st:?}");
+            assert_eq!(st.side_exits, 0, "{func}{args:?}: {st:?}");
+        }
+    }
+}
+
+#[test]
+fn for_each_budgets_end_the_same_way() {
+    for (func, args) in [
+        ("ints", vec![Value::Int(1), Value::Int(9)]),
+        ("ints", vec![Value::Int(13), Value::Int(9)]),
+        ("kinds", vec![Value::Int(6)]),
+        ("structs", vec![Value::Int(5)]),
+        ("devalued", vec![Value::Int(3)]),
+        ("globals", vec![Value::Int(5)]),
+    ] {
+        let total = same(FOR_EACH, func, &args, 1, &unlimited)[0].instructions;
+        for budget in 1..=total + 1 {
+            same(FOR_EACH, func, &args, 1, &|c: &mut VmConfig| {
+                c.instruction_budget = Some(budget)
+            });
+        }
+        for bytes in (0..3000).step_by(64) {
+            same(FOR_EACH, func, &args, 1, &|c: &mut VmConfig| {
+                c.max_allocation_bytes = Some(bytes)
+            });
+        }
+    }
+}
+
+#[test]
+fn arrays_borrowed_by_the_host_end_for_each_loops_the_same_way() {
+    let src = format!(
+        "{FOR_EACH}\nfn each_global() -> int {{ var s = 0\n for x in gxs {{ s += x }}\n return s }}"
+    );
+    let mut seen = Vec::new();
+    for mode in MODES {
+        let module = compile_ok(&src);
+        let mut vm = Vm::new();
+        vm.config_mut().jit = mode;
+        let mut world = World::new();
+        let mut inst = Instance::new(Rc::clone(&module), SELF);
+        inst.init_globals(&mut vm, &mut world).unwrap();
+        let call = |inst: &mut Instance<World>, vm: &mut Vm, world: &mut World| match inst.call(
+            vm,
+            "each_global",
+            &[],
+            world,
+        ) {
+            Ok(v) => format!("ok: {v:?} {}", vm.last_instruction_count()),
+            Err(e) => format!("error: {e} {}", vm.last_instruction_count()),
+        };
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            out.push(call(&mut inst, &mut vm, &mut world));
+        }
+        let Some(Value::Array(a)) = inst.get_global("gxs").cloned() else {
+            panic!("gxs is not an array");
+        };
+        {
+            let _exclusive = a.borrow_mut();
+            out.push(call(&mut inst, &mut vm, &mut world));
+        }
+        out.push(call(&mut inst, &mut vm, &mut world));
+        seen.push(out);
+    }
+    assert!(seen[0][3].contains("borrowed by the host"), "{:?}", seen[0]);
+    assert_eq!(seen[0], seen[1], "Auto disagrees with the interpreter");
+    assert_eq!(seen[0], seen[2], "Eager disagrees with the interpreter");
+}
+
+/// Every inline container path, each in a hot loop that must compile and
+/// run without a single side exit (a function that silently failed to
+/// compile, or kept leaving machine code, would pass the differential
+/// tests while losing all the speed).
+#[test]
+fn every_inline_path_compiles_and_stays_native() {
+    if !JitMode::available() || !JitMode::inline_containers() {
+        return;
+    }
+    let src = r#"
+struct P {
+    x: float
+    v: vec3
+    n: int
+}
+enum E { A, B(int) }
+var gi: [int] = [1, 2, 3, 4]
+var gp: [P] = [P { x: 1.0, v: vec3(1.0, 2.0, 3.0), n: 1 }, P { x: 2.0, v: vec3(0.0, 1.0, 0.0), n: 2 }]
+fn get_index(n: int) -> int { var xs: [int] = [1, 2, 3, 4]
+ var s = 0
+ for i in 0..n { s += xs[i & 3] }
+ return s }
+fn set_index(n: int) -> int { var xs: [float] = [1.0, 2.0, 3.0, 4.0]
+ for i in 0..n { xs[i & 3] = float(i) }
+ return int(xs[1]) }
+fn get_index_field(n: int) -> float { var ps: [P] = [P { x: 1.0, v: vec3(1.0, 1.0, 1.0), n: 3 }]
+ var s = 0.0
+ for i in 0..n { s += ps[0].x + ps[0].v.y }
+ return s }
+fn set_index_field(n: int) -> float { var ps: [P] = [P { x: 1.0, v: vec3(1.0, 1.0, 1.0), n: 3 }]
+ for i in 0..n { ps[0].x = float(i) }
+ return ps[0].x }
+fn get_global_index(n: int) -> int { var s = 0
+ for i in 0..n { s += gi[i & 3] }
+ return s }
+fn global_fields(n: int) -> float { var s = 0.0
+ for i in 0..n { s += gp[i & 1].x
+ gp[i & 1].x = float(i) * 0.5 }
+ return s }
+fn get_field(n: int) -> float { var p = P { x: 2.0, v: vec3(1.0, 2.0, 3.0), n: 1 }
+ var s = 0.0
+ for i in 0..n { s += p.x * p.v.z }
+ return s }
+fn set_field(n: int) -> float { var p = P { x: 2.0, v: vec3(1.0, 2.0, 3.0), n: 1 }
+ for i in 0..n { p.x = float(i) }
+ return p.x }
+fn array_len(n: int) -> int { var xs: [int] = [1, 2, 3]
+ var s = 0
+ for i in 0..n { s += xs.len() }
+ return s }
+fn get_tag(n: int) -> int { var e = E.B(3)
+ var s = 0
+ for i in 0..n { match e {
+ A => s += 1
+ B(k) => s += 2 } }
+ return s }
+fn for_each(n: int) -> float { var fs: [float] = [0.5, 1.5, 2.5]
+ var s = 0.0
+ for i in 0..n { for x in fs { s += x } }
+ return s }
+"#;
+    for func in [
+        "get_index",
+        "set_index",
+        "get_index_field",
+        "set_index_field",
+        "get_global_index",
+        "global_fields",
+        "get_field",
+        "set_field",
+        "array_len",
+        "get_tag",
+        "for_each",
+    ] {
+        let module = compile_ok(src);
+        let want = run(
+            &compile_ok(src),
+            func,
+            &[Value::Int(500)],
+            JitMode::Off,
+            1,
+            &unlimited,
+        );
+        let got = run(
+            &module,
+            func,
+            &[Value::Int(500)],
+            JitMode::Eager,
+            2,
+            &unlimited,
+        );
+        assert_eq!(want[0], got[0], "{func}");
+        let st = module.jit_stats();
+        assert!(module.jit_is_compiled(func), "{func} not compiled: {st:?}");
+        assert!(st.native_runs >= 2, "{func}: {st:?}");
+        assert_eq!(st.side_exits, 0, "{func} left machine code: {st:?}");
+        assert_eq!(st.translation_failures, 0, "{func}: {st:?}");
+    }
+}
+
+// ---- Guard facts: guards passed once are not checked again ----
+
+/// Shapes that try to make a reused guard fact wrong: two registers or a
+/// global and a register naming one array, `a[i]`/`b[j]` with `i == j`,
+/// callees and host functions changing the container between two
+/// accesses, structs shared mid-loop (copy on write), index registers
+/// redefined between accesses, whole-element stores followed by field
+/// writes.
+const FACTS: &str = r#"
+struct P {
+    x: float
+    y: float
+    n: int
+}
+var gp: [P] = []
+fn mk(n: int) -> [P] {
+    var a: [P] = []
+    for k in 0..n { a.push(P { x: float(k), y: float(k) * 0.5, n: k }) }
+    return a
+}
+fn bump_all(a: [P]) { for k in 0..a.len() { a[k].x += 1.0 } }
+fn swap_ends(a: [P]) {
+    if a.len() > 1 {
+        let t = a[0]
+        a[0] = a[a.len() - 1]
+        a[a.len() - 1] = t
+    }
+}
+fn shrink_p(a: [P]) { if a.len() > 0 { a.pop() } }
+fn grow_p(a: [P]) { a.push(P { x: 9.0, y: 9.0, n: 9 }) }
+fn alias(mode: int, n: int) -> str {
+    var a = mk(n)
+    var b = a
+    var s = 0.0
+    for i in 0..n {
+        let j = (i * mode + mode) % n
+        s += a[i].x + a[i].y
+        b[j].x = s
+        s += a[i].x * 2.0
+        a[j].n = a[i].n + 1
+        s += float(a[i].n) + b[i].y
+        if mode == 3 and i == 2 { b = mk(n + 1) }
+        if mode == 4 and i == 1 { bump_all(b) }
+        if mode == 5 and i == 1 { shrink_p(b) }
+        if mode == 6 { grow_p(a) }
+        if mode == 7 and i % 2 == 1 { swap_ends(b) }
+        s += a[i].x + b[i].x
+    }
+    return f"{s} {a.len()} {b.len()}"
+}
+fn global_alias(mode: int, n: int) -> str {
+    gp = mk(n)
+    var a = gp
+    var s = 0.0
+    for i in 0..n {
+        s += gp[i].x
+        a[i].x = float(i) * 3.0 + s
+        s += gp[i].x
+        gp[i].y = gp[i].x - a[i].y
+        if mode == 1 and i == 2 { gp = mk(3) }
+        if mode == 2 and i == 1 { grow_p(gp) }
+        if mode == 3 and i == 1 { shrink_p(a) }
+        s += a[i].y + gp[i].y
+    }
+    return f"{s} {gp.len()} {a.len()}"
+}
+fn cow(mode: int, n: int) -> str {
+    var a = mk(n)
+    var keep: [P] = []
+    var s = 0.0
+    for i in 0..n {
+        a[i].x = float(i) + 0.25
+        if mode == 1 or i % 3 == mode {
+            let c = a[i]
+            keep.push(c)
+        }
+        a[i].y = a[i].x * 2.0
+        a[i].x += 1.0
+        s += a[i].x + a[i].y
+    }
+    var t = 0.0
+    for p in keep { t += p.x + p.y }
+    return f"{s} {t} {keep.len()}"
+}
+fn regs(n: int) -> str {
+    var s = 0.0
+    var p = P { x: 1.0, y: 2.0, n: 3 }
+    var hist: [P] = []
+    for i in 0..n {
+        p.x = p.x + 1.0
+        p.y = p.x * 0.5
+        if i % 2 == 0 {
+            var q = p
+            hist.push(q)
+        }
+        p.x = p.y + 3.0
+        p.n += i
+        s += p.x + p.y + float(p.n)
+    }
+    var t = 0.0
+    for h in hist { t += h.x + h.y + float(h.n) }
+    return f"{s} {t}"
+}
+fn index_moves(n: int) -> str {
+    var a = mk(n)
+    var s = 0.0
+    var i = 0
+    while i < n {
+        s += a[i].x
+        i += 1
+        if i < n { s += a[i].x * 10.0 }
+        a[i - 1].y = s
+        s += a[i - 1].y * 0.001
+    }
+    return f"{s}"
+}
+fn whole(n: int) -> str {
+    var a = mk(n)
+    var s = 0.0
+    for i in 0..n {
+        let j = (i + 1) % n
+        s += a[i].x + a[j].x
+        a[j] = a[i]
+        a[j].x += 0.5
+        s += a[i].x + a[j].x + a[j].y
+    }
+    return f"{s}"
+}
+fn host_between(mode: int, n: int) -> str {
+    var xs: [int] = []
+    for k in 0..n { xs.push(k) }
+    var ys = xs
+    var s = 0
+    for i in 0..n {
+        s += xs[i]
+        if mode == 1 and i == 2 { arrays.generalize(ys) }
+        if mode == 2 and i == 3 { arrays.clear(ys) }
+        if mode == 3 and i % 2 == 0 { arrays.grow(ys, i) }
+        if mode == 4 and i == 1 { ys.pop() }
+        s += xs[i] * 3
+        ys[i] = s % 1000
+        s += xs[i]
+    }
+    return f"{s} {xs}"
+}
+fn floats_between(n: int) -> str {
+    var fs: [float] = []
+    for k in 0..n { fs.push(float(k) * 0.5) }
+    var s = 0.0
+    for i in 0..n {
+        s += fs[i]
+        if i == 2 { arrays.devalue(fs) }
+        s += fs[i] * 2.0
+        fs[i] = s
+    }
+    return f"{s} {fs}"
+}
+fn bounds(i: int, n: int) -> str {
+    var xs: [int] = []
+    for k in 0..n { xs.push(k * 2) }
+    var s = 0
+    for r in 0..3 {
+        s += xs[i] + xs[i]
+        xs[i] = s + r
+        s += xs[i]
+    }
+    return f"{s} {xs}"
+}
+"#;
+
+#[test]
+fn reused_guard_facts_match_the_interpreter() {
+    let ok = |func: &str, args: &[Value]| same(FACTS, func, args, 3, &unlimited)[0].result.clone();
+    let mut results = std::collections::BTreeSet::new();
+    for mode in 0..8 {
+        for n in [1, 2, 3, 5, 8] {
+            results.insert(ok("alias", &[Value::Int(mode), Value::Int(n)]));
+            results.insert(ok("global_alias", &[Value::Int(mode), Value::Int(n)]));
+            results.insert(ok("cow", &[Value::Int(mode), Value::Int(n)]));
+            results.insert(ok("host_between", &[Value::Int(mode), Value::Int(n)]));
+        }
+    }
+    // Faults (out of bounds after a shrink) are among the outcomes too.
+    assert!(
+        results.iter().any(|r| r.starts_with("error")),
+        "{results:?}"
+    );
+    assert!(results.len() > 60, "{results:?}");
+    for n in [0, 1, 2, 7] {
+        ok("regs", &[Value::Int(n)]);
+        ok("index_moves", &[Value::Int(n)]);
+        ok("whole", &[Value::Int(n)]);
+        ok("floats_between", &[Value::Int(n)]);
+    }
+    for n in [0, 1, 4] {
+        for i in [i64::MIN, -1, 0, 1, 3, 4, 5, i64::MAX] {
+            ok("bounds", &[Value::Int(i), Value::Int(n)]);
+        }
+    }
+    // Long enough for on-stack replacement into the loops in `Auto`.
+    for (func, args) in [
+        ("alias", vec![Value::Int(1), Value::Int(3000)]),
+        ("cow", vec![Value::Int(2), Value::Int(3000)]),
+        ("host_between", vec![Value::Int(3), Value::Int(3000)]),
+    ] {
+        same(FACTS, func, &args, 2, &unlimited);
+    }
+    if JitMode::available() {
+        for func in [
+            "alias",
+            "global_alias",
+            "cow",
+            "regs",
+            "whole",
+            "host_between",
+        ] {
+            let module = compile_ok(FACTS);
+            let args: &[Value] = if matches!(func, "regs" | "whole") {
+                &[Value::Int(4)]
+            } else {
+                &[Value::Int(1), Value::Int(4)]
+            };
+            run(&module, func, args, JitMode::Eager, 2, &unlimited);
+            assert!(
+                module.jit_is_compiled(func),
+                "{func}: {:?}",
+                module.jit_stats()
+            );
+        }
+    }
+}
+
+#[test]
+fn reused_guard_facts_end_budgets_the_same_way() {
+    for (func, args) in [
+        ("alias", vec![Value::Int(1), Value::Int(4)]),
+        ("alias", vec![Value::Int(5), Value::Int(4)]),
+        ("global_alias", vec![Value::Int(1), Value::Int(4)]),
+        ("cow", vec![Value::Int(1), Value::Int(4)]),
+        ("whole", vec![Value::Int(3)]),
+        ("host_between", vec![Value::Int(3), Value::Int(4)]),
+    ] {
+        let total = same(FACTS, func, &args, 1, &unlimited)[0].instructions;
+        for budget in 1..=total + 1 {
+            same(FACTS, func, &args, 1, &|c: &mut VmConfig| {
+                c.instruction_budget = Some(budget);
+            });
+        }
+        for bytes in (0..3000).step_by(97) {
+            same(FACTS, func, &args, 1, &|c: &mut VmConfig| {
+                c.max_allocation_bytes = Some(bytes);
+            });
+        }
+    }
+}
+
 // ---- Randomized differential testing, containers and control flow ----
 
 /// Expression and statement generator for [`rich_program`]: structs with
@@ -1899,7 +2691,7 @@ impl Rich<'_> {
     }
 
     fn stmt(&mut self, d: u32) -> String {
-        let r = self.0.below(28);
+        let r = self.0.below(40);
         match r {
             0 | 1 => format!("acc = {}", self.int(3)),
             2 => format!("f = {}", self.float(3)),
@@ -1946,6 +2738,52 @@ impl Rich<'_> {
             25 => "var c = ps[i & 1]\n c.k += 1\n p = P { x: c.x, k: c.k }".to_string(),
             26 => format!("bs[i & 1] = {}", self.cond()),
             27 => format!("us[i % 5] = {}", self.int(1)),
+            // Inline `for` loops over arrays the body or a callee mutates.
+            28 if d > 0 => format!(
+                "for y in ys {{ acc += y\n if {} {{ ys.push(y & 7) }}\n if ys.len() > 12 {{ break }} }}",
+                self.cond()
+            ),
+            29 if d > 0 => format!(
+                "for y in fs {{ f += y\n fs[i & 1] = y * {}\n if {} {{ continue }}\n {} }}",
+                self.float(1),
+                self.cond(),
+                self.stmt(d - 1)
+            ),
+            30 if d > 0 => format!(
+                "for y in us {{ acc += y\n if {} {{ acc += sum2(y, i) }} }}",
+                self.cond()
+            ),
+            31 if d > 0 => format!(
+                "for y in vs {{ v = v + y\n if {} {{ vs = [y, v] }} }}",
+                self.cond()
+            ),
+            // Aliases: `pw` is `pz`, `al` is the global `ps` (until a
+            // statement rebinds one of them), indices may be equal.
+            32 => format!(
+                "pz[i & 1].x = pw[{} & 1].x + {}",
+                self.int(1),
+                self.float(1)
+            ),
+            33 => format!(
+                "f += pz[{} & 1].x + pw[i & 1].x\n pw[{} & 1].k += 1\n acc += pz[i & 1].k",
+                self.int(1),
+                self.int(1)
+            ),
+            34 => format!("al[i & 1].x = {}\n f += ps[i & 1].x", self.float(1)),
+            35 => "var c2 = pz[i & 1]\n pz[i & 1].k += 1\n acc += c2.k + pw[i & 1].k".to_string(),
+            36 => format!(
+                "if {} {{ pw = [P {{ x: 2.0, k: 5 }}, P {{ x: f, k: acc & 7 }}] }}",
+                self.cond()
+            ),
+            37 => format!(
+                "if {} {{ ps = [P {{ x: 0.25, k: 1 }}, P {{ x: f, k: 3 }}] }}",
+                self.cond()
+            ),
+            38 => format!(
+                "pz[i & 1] = pw[(i + 1) & 1]\n pz[i & 1].x += {}",
+                self.float(1)
+            ),
+            39 => format!("ps[i & 1].bump({})\n f += al[i & 1].x", self.int(1)),
             _ => format!("acc += {}", self.int(2)),
         }
     }
@@ -2003,9 +2841,12 @@ fn run(a: int, b: int, n: int) -> str {{
     var vs: [vec3] = [vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0)]
     var items: [It] = [It {{ x: 0.5, name: "a" }}]
     var p = P {{ x: 0.5, k: 1 }}
+    var pz: [P] = [P {{ x: 1.5, k: 6 }}, P {{ x: -2.0, k: 7 }}]
+    var pw = pz
+    var al = ps
     for i in 0..n {{
 {body}    }}
-    return f"{{acc}} {{f}} {{v}} {{q}} {{xs}} {{ys}} {{bs}} {{vs}} {{items.len()}} {{p.x}} {{p.k}} {{gi}} {{gf}} {{gb}} {{ps[0].x}} {{ps[1].k}} {{fs}} {{us}} {{cnt}}"
+    return f"{{pz[0].x}} {{pz[1].k}} {{pw[0].x}} {{pw[1].k}} {{al[1].x}} {{acc}} {{f}} {{v}} {{q}} {{xs}} {{ys}} {{bs}} {{vs}} {{items.len()}} {{p.x}} {{p.k}} {{gi}} {{gf}} {{gb}} {{ps[0].x}} {{ps[1].k}} {{fs}} {{us}} {{cnt}}"
 }}"#
     )
 }

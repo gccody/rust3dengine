@@ -92,6 +92,13 @@ const DEOPT_LIMIT: u32 = 64;
 /// side-exit counts.
 const DEOPT_DECAY: u64 = 1 << 20;
 
+/// Analysis work units ([`analysis::Work`]) one module may spend over its
+/// lifetime, refused functions included. With [`analysis::FN_WORK`] per
+/// function and the IR budgets of `translate` (`MAX_IR`, `MODULE_IR`),
+/// this bounds the compile work a script can cause (see "Compile budget"
+/// in `docs/spark/jit.md`).
+const MODULE_WORK: u64 = 50_000_000;
+
 /// Heat units to subtract per call into `func` in `mode` (0: no counting).
 #[inline]
 #[must_use]
@@ -180,6 +187,15 @@ pub(crate) struct JitState<C> {
     /// Instructions run as machine code since the side-exit counts were
     /// last halved (see [`DEOPT_DECAY`]).
     work: Cell<u64>,
+    /// Analysis work spent so far (see [`MODULE_WORK`]).
+    analysis_work: Cell<u64>,
+    /// Functions refused (not profitable, too large, budget spent).
+    refused: Cell<u32>,
+    /// Functions the analysis accepted that then failed to translate:
+    /// always a JIT bug (tests assert that it stays 0).
+    failures: Cell<u32>,
+    /// Functions abandoned after repeated side exits.
+    abandoned: Cell<u32>,
     _host: PhantomData<fn(&mut C)>,
 }
 
@@ -205,6 +221,10 @@ impl<C> JitState<C> {
             entries: Cell::new(0),
             exits: Cell::new(0),
             work: Cell::new(0),
+            analysis_work: Cell::new(0),
+            refused: Cell::new(0),
+            failures: Cell::new(0),
+            abandoned: Cell::new(0),
             _host: PhantomData,
         }
     }
@@ -224,6 +244,17 @@ impl<C> JitState<C> {
         }
     }
 
+    /// Whether `func` was refused or abandoned: it never runs as machine
+    /// code again, so polling its loops is pointless. Polls leave the
+    /// interpreter's fast loop; the fast loop skips them for such a
+    /// function (one check per batch of back-edges).
+    #[inline]
+    pub(crate) fn never_native(&self, func: usize) -> bool {
+        self.funcs
+            .get(func)
+            .is_some_and(|fs| fs.status.get() == Status::Failed)
+    }
+
     /// Number of functions with machine code (for tests and statistics).
     pub(crate) fn compiled_count(&self) -> usize {
         self.funcs
@@ -237,6 +268,9 @@ impl<C> JitState<C> {
     fn abandon(&self, func: usize) {
         if let Some(fs) = self.funcs.get(func) {
             log::debug!("spark jit: abandoning function #{func} after repeated side exits");
+            if fs.status.get() == Status::Compiled {
+                self.abandoned.set(self.abandoned.get() + 1);
+            }
             fs.status.set(Status::Failed);
             fs.heat.set(i32::MAX);
         }
@@ -247,6 +281,20 @@ impl<C> JitState<C> {
 }
 
 impl<C> JitState<C> {
+    /// Analyses `func` within what is left of the module's analysis
+    /// budget, and charges what the analysis spent (also when it refuses).
+    fn analyze(&self, module: &Module<C>, func: usize) -> Result<analysis::Analysis, String> {
+        let left = MODULE_WORK.saturating_sub(self.analysis_work.get());
+        if left == 0 {
+            return Err("module compile budget spent".to_string());
+        }
+        let mut work = analysis::Work::new(left.min(analysis::FN_WORK));
+        let r = analysis::analyze(module, func, layout::layout().is_some(), &mut work);
+        self.analysis_work
+            .set(self.analysis_work.get().saturating_add(work.used()));
+        r
+    }
+
     /// Whether machine code for `func` is expected to beat the interpreter:
     /// its loops are mostly inline machine code rather than helper calls
     /// ([`analysis::Profile::favours_native`]), and every function it calls
@@ -266,7 +314,7 @@ impl<C> JitState<C> {
             Profit::Unknown => {}
         }
         fs.profit.set(Profit::Visiting);
-        let (yes, profile) = match analysis::analyze(module, func, layout::layout().is_some()) {
+        let (yes, profile) = match self.analyze(module, func) {
             Ok(a) => {
                 let p = a.profile.clone();
                 let yes = p.favours_native()
@@ -306,6 +354,7 @@ impl<C> JitState<C> {
             Status::Cold => {}
         }
         if self.broken.get() || !self.profitable(module, func, 0) {
+            self.refused.set(self.refused.get() + 1);
             fs.status.set(Status::Failed);
             fs.heat.set(i32::MAX);
             fs.analysis.borrow_mut().take();
@@ -332,17 +381,24 @@ impl<C> JitState<C> {
         let Some(be) = backend.as_mut() else {
             return false;
         };
+        if be.broken {
+            // Retired after an earlier failure (already counted).
+            self.broken.set(true);
+            fs.status.set(Status::Failed);
+            fs.heat.set(i32::MAX);
+            return false;
+        }
         let helpers = helpers::Helpers::new::<C>();
         let cached = fs.analysis.borrow_mut().take();
         let an = match cached {
             Some(a) => Ok(*a),
-            None => analysis::analyze(module, func, layout::layout().is_some()),
+            None => self.analyze(module, func),
         };
         // A panic in Cranelift (or here) leaves the backend in an unknown
         // state: it is retired, and the function stays interpreted.
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &an {
             Ok(an) => translate::compile(be, module, func, an, &helpers),
-            Err(e) => Err(translate::Refusal::Function(e.clone())),
+            Err(e) => Err(translate::Refusal::Limit(e.clone())),
         }))
         .unwrap_or_else(|_| Err(translate::Refusal::Backend("compiler panicked".to_string())));
         if let Err(translate::Refusal::Backend(e)) = &r {
@@ -363,7 +419,27 @@ impl<C> JitState<C> {
             }
             Err(e) => {
                 let name = module.functions.get(func).map_or("?", |f| &*f.name);
-                let (translate::Refusal::Function(e) | translate::Refusal::Backend(e)) = e;
+                let e = match e {
+                    translate::Refusal::Limit(e) => {
+                        self.refused.set(self.refused.get() + 1);
+                        e
+                    }
+                    // The analysis accepted the function, so failing to
+                    // translate it is a bug: loud in logs and counted
+                    // (`JitStats::translation_failures`, asserted 0 by the
+                    // tests). Its callers keep their machine code; their
+                    // native calls to it leave machine code softly, and
+                    // only frequent ones lead to abandoning the caller.
+                    translate::Refusal::Function(e) | translate::Refusal::Backend(e) => {
+                        self.failures.set(self.failures.get() + 1);
+                        log::warn!("spark jit: failed to translate `{name}` (#{func}): {e}");
+                        debug_assert!(
+                            std::env::var_os("SPARK_JIT_ALLOW_FAILURES").is_some(),
+                            "spark jit: failed to translate `{name}` (#{func}): {e}"
+                        );
+                        e
+                    }
+                };
                 log::debug!("spark jit: not compiling `{name}` (#{func}): {e}");
                 if translate::dump_enabled() {
                     eprintln!("spark jit: not compiling `{name}` (#{func}): {e}");
@@ -679,6 +755,33 @@ pub(crate) fn compiled_functions<C>(module: &Module<C>) -> usize {
     module.jit.compiled_count()
 }
 
+/// What the JIT did for `module` so far.
+pub(crate) fn stats<C>(module: &Module<C>) -> crate::bytecode::JitStats {
+    let st = &module.jit;
+    let (code_bytes, ir_instructions) = code_size(module);
+    crate::bytecode::JitStats {
+        compiled: st.compiled_count(),
+        refused: st.refused.get() as usize,
+        translation_failures: st.failures.get() as usize,
+        abandoned: st.abandoned.get() as usize,
+        analysis_work: st.analysis_work.get(),
+        ir_instructions,
+        code_bytes,
+        native_runs: st.entries.get(),
+        side_exits: st.exits.get(),
+    }
+}
+
+/// Whether function `name` of `module` has machine code.
+pub(crate) fn is_compiled<C>(module: &Module<C>, name: &str) -> bool {
+    module
+        .functions
+        .iter()
+        .position(|f| &*f.name == name)
+        .and_then(|i| module.jit.funcs.get(i))
+        .is_some_and(|fs| fs.status.get() == Status::Compiled)
+}
+
 /// Machine code bytes and IR instructions generated for `module`.
 pub(crate) fn code_size<C>(module: &Module<C>) -> (usize, usize) {
     match module.jit.backend.try_borrow() {
@@ -729,5 +832,101 @@ fn b(n: int) -> int {
         assert_eq!(module.jit_compiled_functions(), 1);
         assert!(module.jit.broken.get());
         call("a", JitMode::Eager);
+    }
+
+    /// A panic caught in a helper without a result of its own ends the
+    /// native run at once (the panic is resumed by `enter`): machine code
+    /// does not keep running after it.
+    #[test]
+    fn a_panic_in_a_unit_helper_stops_machine_code_at_once() {
+        let src = "var g = 0
+fn inner(n: int) -> int {
+    let s = str(n) + \"x\"
+    return s.len()
+}
+fn outer(n: int) -> int {
+    var t = 0
+    for i in 0..n {
+        t += inner(i)
+        g += 1
+    }
+    return t
+}";
+        let reg: HostRegistry<()> = HostRegistry::new();
+        let module = Rc::new(crate::compile(src, "t.spark", &reg).unwrap());
+        let mut vm = Vm::new();
+        vm.config_mut().jit = JitMode::Eager;
+        let mut inst = Instance::new(Rc::clone(&module), 1);
+        inst.init_globals(&mut vm, &mut ()).unwrap();
+        // Warm up: both functions compiled, `inner` releases its string
+        // through `jit_release` on every return.
+        inst.call(&mut vm, "outer", &[Value::Int(3)], &mut ())
+            .unwrap();
+        if !module.jit_is_compiled("inner") || !module.jit_is_compiled("outer") {
+            return; // no JIT on this machine
+        }
+        inst.set_global("g", Value::Int(0)).unwrap();
+        super::helpers::tests::PANIC_IN.with(|c| c.set(3));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            inst.call(&mut vm, "outer", &[Value::Int(100)], &mut ())
+        }));
+        super::helpers::tests::PANIC_IN.with(|c| c.set(0));
+        assert!(r.is_err(), "the injected panic was not resumed");
+        // Two iterations completed; the third panicked inside `inner`'s
+        // return, before `g += 1`.
+        assert_eq!(inst.get_global("g"), Some(&Value::Int(2)));
+    }
+
+    fn call_a_off(module: &Rc<crate::Module<()>>) -> i64 {
+        let mut vm = Vm::new();
+        vm.config_mut().jit = JitMode::Off;
+        let mut inst = Instance::new(Rc::clone(module), 1);
+        inst.init_globals(&mut vm, &mut ()).unwrap();
+        match inst.call(&mut vm, "a", &[Value::Int(50)], &mut ()).unwrap() {
+            Value::Int(v) => v,
+            v => panic!("{v:?}"),
+        }
+    }
+
+    /// Once a module's analysis or IR budget is spent, further functions
+    /// are refused at once, without any work charged.
+    #[test]
+    fn a_spent_module_budget_refuses_without_work() {
+        let src = "fn a(n: int) -> int {
+    var s = 0
+    for i in 0..n { s = (s + i * 7) % 1009 }
+    return s
+}
+fn b(n: int) -> int { return a(n) + 1 }
+fn c(n: int) -> int { return b(n) + 1 }";
+        let reg: HostRegistry<()> = HostRegistry::new();
+        let module = Rc::new(crate::compile(src, "t.spark", &reg).unwrap());
+        let call = |f: &str| {
+            let mut vm = Vm::new();
+            vm.config_mut().jit = JitMode::Eager;
+            let mut inst = Instance::new(Rc::clone(&module), 1);
+            inst.init_globals(&mut vm, &mut ()).unwrap();
+            inst.call(&mut vm, f, &[Value::Int(50)], &mut ()).unwrap()
+        };
+        call("a");
+        if module.jit_compiled_functions() == 0 {
+            return; // no JIT on this machine
+        }
+        // IR budget spent: `b` is analysed, then refused before any IR.
+        let ir = module.jit_code_size().1;
+        if let Some(be) = module.jit.backend.borrow_mut().as_mut() {
+            be.ir_total = super::translate::MODULE_IR;
+        }
+        assert_eq!(call("b"), Value::Int(call_a_off(&module) + 1));
+        let st = module.jit_stats();
+        assert_eq!((st.compiled, st.refused), (1, 1), "{st:?}");
+        assert!(st.ir_instructions >= ir);
+        // Analysis budget spent: `c` costs nothing at all.
+        module.jit.analysis_work.set(super::MODULE_WORK);
+        call("c");
+        let st2 = module.jit_stats();
+        assert_eq!((st2.compiled, st2.refused), (1, 2), "{st2:?}");
+        assert_eq!(st2.analysis_work, super::MODULE_WORK);
+        assert_eq!(st2.translation_failures, 0);
     }
 }

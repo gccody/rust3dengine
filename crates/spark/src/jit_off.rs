@@ -40,6 +40,12 @@ impl<C> JitState<C> {
     pub(crate) fn call_heat(&self, _func: usize, _step: i32) -> bool {
         false
     }
+
+    /// Nothing runs as machine code.
+    #[inline(always)]
+    pub(crate) fn never_native(&self, _func: usize) -> bool {
+        true
+    }
 }
 
 /// Machine code never reads containers: there is none.
@@ -55,4 +61,14 @@ pub(crate) fn compiled_functions<C>(_module: &Module<C>) -> usize {
 /// Machine code bytes and IR instructions generated for `module`.
 pub(crate) fn code_size<C>(_module: &Module<C>) -> (usize, usize) {
     (0, 0)
+}
+
+/// What the JIT did for `module`: nothing.
+pub(crate) fn stats<C>(_module: &Module<C>) -> crate::bytecode::JitStats {
+    crate::bytecode::JitStats::default()
+}
+
+/// Whether function `name` of `module` has machine code: never.
+pub(crate) fn is_compiled<C>(_module: &Module<C>, _name: &str) -> bool {
+    false
 }

@@ -104,14 +104,19 @@ fn guarded(ctx: *mut JitCtx, f: impl FnOnce(&mut JitCtx) -> i64) -> i64 {
     }
 }
 
-/// Like [`guarded`] for helpers without a result: a panic is carried in
-/// the context and resumed when the native run ends.
+/// Like [`guarded`] for helpers without a result of their own: returns 0,
+/// or -1 after a panic (carried in the context). Machine code leaves at
+/// once on -1 (`Tr::unless_panicked`, or a branch to its failure exit),
+/// so nothing runs between a caught panic and its resumption by
+/// `jit::enter`. (The helpers using it only move and drop `Value`s, whose
+/// destructors are compiler-generated and run no user code, so they are
+/// not expected to panic at all.)
 #[inline(always)]
-fn guarded_unit(ctx: *mut JitCtx, f: impl FnOnce(&mut JitCtx)) {
+fn guarded_unit(ctx: *mut JitCtx, f: impl FnOnce(&mut JitCtx)) -> i64 {
     guarded(ctx, |c| {
         f(c);
         0
-    });
+    })
 }
 
 /// Whether `p` is a slot of the globals.
@@ -150,7 +155,8 @@ fn native_fuel(ctx: &JitCtx, meter_fuel: u64) -> i64 {
 
 /// Overwrites a register or global slot holding a heap value with `unit`
 /// (dropping the value), before machine code stores a plain value there.
-pub(super) extern "C" fn jit_drop_slot(ctx: *mut JitCtx, slot: *mut Value) {
+/// Returns 0, or -1 after a panic.
+pub(super) extern "C" fn jit_drop_slot(ctx: *mut JitCtx, slot: *mut Value) -> i64 {
     guarded_unit(ctx, |ctx| {
         if slot_index(ctx, slot).is_none() && !is_global_slot(ctx, slot) {
             bad_pointer("slot");
@@ -159,7 +165,7 @@ pub(super) extern "C" fn jit_drop_slot(ctx: *mut JitCtx, slot: *mut Value) {
         // (checked), which holds an initialized value and is not
         // referenced elsewhere while machine code runs.
         unsafe { *slot = Value::Unit };
-    });
+    })
 }
 
 /// Pure float builtins of one argument that machine code calls directly
@@ -352,9 +358,18 @@ pub(super) extern "C" fn jit_push_frame(
 
 /// Drops the heap values in registers `start..end` of the frame at `base`
 /// (a returning function with `clear_on_return`; plain values may stay,
-/// as in the fast loop).
-pub(super) extern "C" fn jit_release(ctx: *mut JitCtx, base: *mut Value, start: i64, end: i64) {
-    guarded_unit(ctx, |ctx| release(ctx, base, start, end));
+/// as in the fast loop). Returns 0, or -1 after a panic.
+pub(super) extern "C" fn jit_release(
+    ctx: *mut JitCtx,
+    base: *mut Value,
+    start: i64,
+    end: i64,
+) -> i64 {
+    guarded_unit(ctx, |ctx| {
+        #[cfg(test)]
+        tests::maybe_panic();
+        release(ctx, base, start, end);
+    })
 }
 
 fn release(ctx: &JitCtx, base: *mut Value, start: i64, end: i64) {
@@ -376,7 +391,8 @@ fn release(ctx: &JitCtx, base: *mut Value, start: i64, end: i64) {
 
 /// `return src` of a function whose result lives in memory: takes register
 /// `src`, releases the frame (`clear` with registers `start..end`) and
-/// stores the value into the caller's slot `retp`.
+/// stores the value into the caller's slot `retp`. Returns 0, or -1 after
+/// a panic.
 pub(super) extern "C" fn jit_ret_mem(
     ctx: *mut JitCtx,
     base: *mut Value,
@@ -384,7 +400,7 @@ pub(super) extern "C" fn jit_ret_mem(
     retp: *mut Value,
     start: i64,
     end: i64,
-) {
+) -> i64 {
     guarded_unit(ctx, |c| {
         let Some(b) = slot_index(c, base) else {
             bad_pointer("frame base");
@@ -408,7 +424,7 @@ pub(super) extern "C" fn jit_ret_mem(
         // function), initialized and not referenced elsewhere; no
         // reference into the frame is alive here.
         unsafe { put(&mut *retp, v) };
-    });
+    })
 }
 
 /// Ends a write-back sequence after machine code stored a global: raises
@@ -1030,6 +1046,25 @@ pub(super) extern "C" fn jit_call_host<C>(
         Err(payload) => {
             ctx.panic = Some(payload);
             fail(ctx, String::new())
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Calls of [`maybe_panic`] left before it panics (0: never).
+        pub(in crate::jit) static PANIC_IN: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// Panics on the `PANIC_IN`-th call (test-only fault injection).
+    pub(super) fn maybe_panic() {
+        let n = PANIC_IN.with(Cell::get);
+        if n > 0 {
+            PANIC_IN.with(|c| c.set(n - 1));
+            assert!(n != 1, "injected helper panic");
         }
     }
 }

@@ -153,6 +153,9 @@ pub(super) const TAG_ARRAY: u8 = 9;
 pub(super) const TAG_STRUCT: u8 = 11;
 /// `Value::Enum`.
 pub(super) const TAG_ENUM: u8 = 12;
+/// The highest tag of a valid `Value`: `Value::Enum` is its last
+/// variant (`layout.rs` checks the enum tag).
+pub(super) const TAG_LAST: u8 = TAG_ENUM;
 
 const _: () = assert!(size_of::<Value>() == SLOT as usize);
 const _: () = assert!(align_of::<Value>() == 8);
@@ -200,6 +203,7 @@ pub(super) fn layout_matches() -> bool {
         (Value::array(Vec::new()), 9),
         (Value::empty_map(), 10),
     ];
+
     if !checks
         .iter()
         .all(|(v, t)| tag_of(v) == *t && v.owns_heap() == (*t >= TAG_FIRST_HEAP))

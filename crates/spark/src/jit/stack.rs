@@ -9,10 +9,13 @@
 //! stack pointer is below it — that keeps a fixed reserve between the
 //! floor and the real end of the thread's stack:
 //!
-//! * the thread's stack bounds come from the platform
+//! * the thread's stack bounds (both ends) come from the platform
 //!   (`pthread_getattr_np` on Linux and Android,
 //!   `pthread_get_stackaddr_np` on Apple platforms,
 //!   `GetCurrentThreadStackLimits` on Windows), once per thread;
+//! * if the stack pointer is not between them (code running on a stack
+//!   the platform does not know about: a fiber, a coroutine, a signal
+//!   stack), machine code is not entered and nothing is compiled;
 //! * the floor is [`NATIVE_STACK`] below the entry point, but never less
 //!   than [`RESERVE`] above the end of the stack; with less than
 //!   [`RESERVE`] + [`MIN_NATIVE`] left at the entry point, machine code is
@@ -21,10 +24,23 @@
 //! * without known bounds (other platforms) the allowance shrinks to
 //!   [`FALLBACK_NATIVE`] and native calls never compile.
 //!
-//! [`RESERVE`] covers one native frame (bounded by the IR budget of a
-//! function, `translate::MAX_IR`) plus a helper call (host functions run
-//! there; the interpreter would run them at a shallower depth, but with
-//! the same Rust frames below them).
+//! [`RESERVE`] covers the native frame that crosses the floor (at most
+//! `translate::MAX_FRAME`, 64 KiB) plus the helper calls below it. Host
+//! functions, `print` handlers and the compiler run there: a host function
+//! called from machine code may run up to [`NATIVE_STACK`] plus one native
+//! frame (320 KiB) deeper than the interpreter would have called it, and
+//! always with at least [`RESERVE`] minus one native frame (192 KiB) of
+//! stack left. Host functions that need more than that on a thread whose
+//! stack is nearly used up must not be called from hot script code.
+//!
+//! On Linux the main thread's stack grows on demand, and `glibc` reports
+//! its low end as the end of the mapping below it (when the stack size
+//! limit is large) or as `limit` below its top. The kernel keeps a guard
+//! gap (`stack_guard_gap`, 256 pages by default) between a growing stack
+//! and the mapping below it, so the usable low end of the main thread's
+//! stack is taken to be [`LINUX_GUARD_GAP_PAGES`] pages above the reported
+//! one. Other threads have fixed stacks whose guard page lies below the
+//! reported range.
 
 use std::cell::Cell;
 
@@ -44,21 +60,67 @@ pub(super) const COMPILE_RESERVE: usize = 1 << 20;
 /// The native allowance when the thread's stack bounds are unknown.
 pub(super) const FALLBACK_NATIVE: usize = 64 << 10;
 
+/// Pages kept free above the reported low end of a Linux main thread's
+/// stack: the kernel's default `stack_guard_gap`.
+#[allow(dead_code)]
+const LINUX_GUARD_GAP_PAGES: usize = 256;
+
+/// What is known about the current thread's stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bounds {
+    /// The platform cannot tell.
+    Unknown,
+    /// Usable addresses `low..high`.
+    Known { low: usize, high: usize },
+}
+
 thread_local! {
-    /// Lowest usable address of this thread's stack (0: not looked up
-    /// yet, 1: unknown).
-    static STACK_LOW: Cell<usize> = const { Cell::new(0) };
+    /// This thread's stack bounds (`None`: not looked up yet).
+    static BOUNDS: Cell<Option<Bounds>> = const { Cell::new(None) };
+}
+
+/// The current thread's stack bounds, looked up once.
+fn bounds() -> Bounds {
+    BOUNDS.with(|c| match c.get() {
+        Some(b) => b,
+        None => {
+            let b = query()
+                .and_then(|(low, high)| plausible(low, high, here()))
+                .map_or(Bounds::Unknown, |(low, high)| Bounds::Known { low, high });
+            c.set(Some(b));
+            b
+        }
+    })
+}
+
+/// What [`floor`] and [`may_compile`] work with at stack pointer `sp`.
+enum Room {
+    /// The bounds are unknown on this platform.
+    Unknown,
+    /// `sp` is not on the thread's known stack.
+    Foreign,
+    /// Bytes between `sp` and the usable low end.
+    Left { low: usize, left: usize },
+}
+
+fn room(sp: usize) -> Room {
+    match bounds() {
+        Bounds::Unknown => Room::Unknown,
+        Bounds::Known { low, high } if low < sp && sp < high => Room::Left {
+            low,
+            left: sp - low,
+        },
+        Bounds::Known { .. } => Room::Foreign,
+    }
 }
 
 /// Lowest usable address of the current thread's stack, if known.
-pub(super) fn stack_low() -> Option<usize> {
-    let low = STACK_LOW.with(|c| {
-        if c.get() == 0 {
-            c.set(query_low().unwrap_or(1));
-        }
-        c.get()
-    });
-    (low > 1).then_some(low)
+#[cfg(test)]
+fn stack_low() -> Option<usize> {
+    match bounds() {
+        Bounds::Known { low, .. } => Some(low),
+        Bounds::Unknown => None,
+    }
 }
 
 /// The current stack pointer (approximately: the address of a local).
@@ -71,15 +133,15 @@ pub(super) fn here() -> usize {
 /// The floor for machine code entered with the stack pointer at `sp`, or
 /// `None` if there is too little stack left to enter it.
 pub(super) fn floor(sp: usize) -> Option<usize> {
-    match stack_low() {
-        Some(low) => {
-            let left = sp.checked_sub(low)?;
+    match room(sp) {
+        Room::Left { low, left } => {
             if left < RESERVE + MIN_NATIVE {
                 return None;
             }
             Some(sp.saturating_sub(NATIVE_STACK).max(low + RESERVE))
         }
-        None => Some(sp.saturating_sub(FALLBACK_NATIVE)),
+        Room::Foreign => None,
+        Room::Unknown => Some(sp.saturating_sub(FALLBACK_NATIVE)),
     }
 }
 
@@ -87,14 +149,15 @@ pub(super) fn floor(sp: usize) -> Option<usize> {
 /// [`COMPILE_RESERVE`] left, or, if the bounds are unknown, only from the
 /// interpreter (`native`: from machine code, whose depth is unknown).
 pub(super) fn may_compile(sp: usize, native: bool) -> bool {
-    match stack_low() {
-        Some(low) => sp.saturating_sub(low) >= COMPILE_RESERVE,
-        None => !native,
+    match room(sp) {
+        Room::Left { left, .. } => left >= COMPILE_RESERVE,
+        Room::Foreign => false,
+        Room::Unknown => !native,
     }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn query_low() -> Option<usize> {
+fn query() -> Option<(usize, usize)> {
     let mut attr = std::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
     // SAFETY: `pthread_getattr_np` initializes `attr` for the calling
     // thread when it returns 0 (and only then is it read or destroyed);
@@ -108,13 +171,35 @@ fn query_low() -> Option<usize> {
         let mut size: libc::size_t = 0;
         let r = libc::pthread_attr_getstack(attr.as_ptr(), &raw mut addr, &raw mut size);
         libc::pthread_attr_destroy(attr.as_mut_ptr());
-        (r == 0 && !addr.is_null() && size > 0).then_some(addr as usize)
+        (r == 0 && !addr.is_null() && size > 0).then_some((addr as usize, size))
     }
-    .and_then(|low| plausible(low, here()))
+    .and_then(|(low, size)| {
+        let high = low.checked_add(size)?;
+        // The main thread (its id is the process id): keep clear of the
+        // kernel's guard gap below its growable stack.
+        // SAFETY: both calls only return ids of the calling process and
+        // thread.
+        let main = unsafe { libc::getpid() == libc::gettid() };
+        // SAFETY: `sysconf` only reads a system constant.
+        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+        Some((usable_low(low, main, page)?, high))
+    })
+}
+
+/// The usable low end of a stack reported to start at `low`: the main
+/// thread's keeps the kernel's guard gap of [`LINUX_GUARD_GAP_PAGES`]
+/// pages of `page` bytes clear.
+#[allow(dead_code)]
+fn usable_low(low: usize, main: bool, page: usize) -> Option<usize> {
+    if main {
+        low.checked_add(LINUX_GUARD_GAP_PAGES.checked_mul(page)?)
+    } else {
+        Some(low)
+    }
 }
 
 #[cfg(target_vendor = "apple")]
-fn query_low() -> Option<usize> {
+fn query() -> Option<(usize, usize)> {
     // SAFETY: both functions only read the calling thread's descriptor.
     let (high, size) = unsafe {
         let t = libc::pthread_self();
@@ -123,12 +208,11 @@ fn query_low() -> Option<usize> {
             libc::pthread_get_stacksize_np(t),
         )
     };
-    high.checked_sub(size)
-        .and_then(|low| plausible(low, here()))
+    high.checked_sub(size).map(|low| (low, high))
 }
 
 #[cfg(windows)]
-fn query_low() -> Option<usize> {
+fn query() -> Option<(usize, usize)> {
     let (mut low, mut high) = (0usize, 0usize);
     // SAFETY: the function writes the two out-parameters, valid locals.
     unsafe {
@@ -139,9 +223,7 @@ fn query_low() -> Option<usize> {
     }
     // The lowest pages are the guard region the stack grows into; keep
     // clear of them (the reserve is far larger anyway).
-    (high > low)
-        .then_some(low)
-        .and_then(|l| plausible(l, here()))
+    (high > low).then_some((low, high))
 }
 
 #[cfg(not(any(
@@ -150,15 +232,14 @@ fn query_low() -> Option<usize> {
     target_vendor = "apple",
     windows
 )))]
-fn query_low() -> Option<usize> {
+fn query() -> Option<(usize, usize)> {
     None
 }
 
-/// `low` if the stack pointer `sp` is above it (the platform answered for
-/// this thread's stack).
-#[allow(dead_code)]
-fn plausible(low: usize, sp: usize) -> Option<usize> {
-    (low < sp).then_some(low)
+/// `(low, high)` if the stack pointer `sp` is between them (the platform
+/// answered for this thread's stack).
+fn plausible(low: usize, high: usize, sp: usize) -> Option<(usize, usize)> {
+    (low < sp && sp < high).then_some((low, high))
 }
 
 #[cfg(test)]
@@ -175,7 +256,42 @@ mod tests {
         )) {
             let low = stack_low().expect("stack bounds should be known here");
             assert!(low < here());
+            let Bounds::Known { high, .. } = bounds() else {
+                panic!("bounds unknown");
+            };
+            assert!(here() < high);
         }
+    }
+
+    /// A stack pointer outside the thread's known stack (as on a fiber or
+    /// signal stack): machine code is not entered and nothing compiles.
+    #[test]
+    fn foreign_stacks_are_not_used() {
+        let Bounds::Known { low, high } = bounds() else {
+            return;
+        };
+        for sp in [low / 2, low.saturating_sub(4 << 20), high + (1 << 20)] {
+            assert!(floor(sp).is_none(), "{sp:#x}");
+            assert!(!may_compile(sp, false), "{sp:#x}");
+            assert!(!may_compile(sp, true), "{sp:#x}");
+        }
+        assert!(floor(here()).is_some());
+    }
+
+    /// The main thread's usable low end keeps the kernel's guard gap
+    /// above the low end `glibc` reports; other threads' do not move.
+    #[test]
+    fn the_main_thread_keeps_the_guard_gap() {
+        assert_eq!(
+            usable_low(0x10_0000, true, 4096),
+            Some(0x10_0000 + (1 << 20))
+        );
+        assert_eq!(
+            usable_low(0x10_0000, true, 65536),
+            Some(0x10_0000 + (16 << 20))
+        );
+        assert_eq!(usable_low(0x10_0000, false, 4096), Some(0x10_0000));
+        assert_eq!(usable_low(usize::MAX - 10, true, 4096), None);
     }
 
     #[test]
