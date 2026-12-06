@@ -1139,19 +1139,34 @@ fn set_index_field_body(
     let meter = unsafe { &mut *ctx.meter };
     meter.fuel = u64::try_from(fuel).unwrap_or(0).saturating_add(ctx.excess);
     let critical = ctx.critical != 0;
+    // Guard facts about the array survive this helper (`docs/spark/jit.md`,
+    // "What the JIT relies on"): it never reallocates, resizes or re-kinds
+    // the array, it only replaces (or copies on write) one element.
+    let shape = |a: &Value| match a {
+        Value::Array(r) => r.try_borrow().ok().map(|x| (x.len(), x.kind())),
+        _ => None,
+    };
     let r = if glob >= 0 {
         // SAFETY: see `globals`.
         let g = unsafe { globals(ctx) };
         match usize::try_from(glob).ok().and_then(|k| g.get(k)) {
             Some(a) => with_index(regs, idx, by_value, |i| {
-                crate::vm::set_index_field(a, i, field, v, meter, critical, &mut ctx.deferred)
+                let before = shape(a);
+                let r =
+                    crate::vm::set_index_field(a, i, field, v, meter, critical, &mut ctx.deferred);
+                debug_assert_eq!(before, shape(a), "the field store changed its array");
+                r
             }),
             None => Some(Err("internal error: invalid global index".to_string())),
         }
     } else {
         match usize::try_from(arr).ok().and_then(|k| regs.get(k)) {
             Some(a) => with_index(regs, idx, by_value, |i| {
-                crate::vm::set_index_field(a, i, field, v, meter, critical, &mut ctx.deferred)
+                let before = shape(a);
+                let r =
+                    crate::vm::set_index_field(a, i, field, v, meter, critical, &mut ctx.deferred);
+                debug_assert_eq!(before, shape(a), "the field store changed its array");
+                r
             }),
             None => Some(Err(BAD_REG.to_string())),
         }
