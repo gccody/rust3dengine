@@ -20,18 +20,21 @@ equivalent, and the safety argument for the `unsafe` code involved.
 | `VmConfig::jit: JitMode` | Per VM: `Off`, `Auto` (default) or `Eager`. The default comes from `SPARK_JIT`. |
 | `SPARK_JIT=0` / `off` / `false` | Default mode `Off`: interpreter only. |
 | `SPARK_JIT=force` / `eager` | Default mode `Eager`: every function is compiled on its first call, and a running loop is entered at its first back-edge (on-stack replacement). Tests use this mode to push every program through native code. |
-| `SPARK_JIT_DUMP=1` | Prints the Cranelift IR and machine-code size of every compiled function to stderr. When a module is dropped, it prints totals: functions compiled, bytes, native entries and side exits. |
-| `JitMode::available()` | Whether this build has a JIT at all. |
+| `SPARK_JIT_DUMP=1` | Prints, to stderr, each function's profitability estimate, the reason for every refusal, and the Cranelift IR, IR size, machine-code size and codegen time of every compiled function. When a module is dropped, it prints totals: functions compiled, bytes, native entries and side exits. |
+| `SPARK_JIT_DUMP=asm` | As `1`, plus the machine code of each function. |
+| `SPARK_JIT_INLINE=0` | Machine code does not read or write containers itself; every container access goes through its Rust helper, as when the layout probe fails (see Container access). Read once per process. |
+| `JitMode::available()` | Whether this build has a JIT at all. `JitMode::inline_containers()`: whether container access is inline in this process. |
 
 Even in `Auto` and `Eager`, the interpreter runs alone in these cases:
 
 - Debug interpretation: breakpoints, stepping, or `pause_on_error`.
 - Critical write-back sequences in progress: the interpreter polls only
   outside them.
-- Functions the JIT declines to compile: too large, too many registers,
-  or an unsupported shape.
+- Functions the JIT declines to compile: over a compile budget (see
+  Compile budgets), too many registers, or an unsupported shape.
 - Functions it has abandoned after repeated deopts.
 - In `Auto` only: functions it judges unprofitable (see Tiering).
+- Calls made with too little native stack left (see Native stack).
 
 ## Architecture
 
@@ -50,9 +53,11 @@ Even in `Auto` and `Eager`, the interpreter runs alone in these cases:
 | File | Role |
 |------|------|
 | `jit/mod.rs` | `JitState` (per module: code table, heat counters, deopt counts, the Cranelift module that owns the code memory) and `enter`, which builds the context, calls the code, and turns a side exit back into interpreter frames. |
-| `jit/analysis.rs` | Decides how each instruction runs (`Plan`): natively, as a plain copy, as a native call, or through a helper. It also computes liveness, block-entry register states, entry points and fuel segments. |
+| `jit/analysis.rs` | Decides how each instruction runs (`Plan`): natively, as an inline container access, as a plain copy, as a native call, or through a helper. It also computes liveness, block-entry register states, entry points, fuel segments and the profitability estimate. |
 | `jit/translate.rs` | Emits Cranelift IR, compiles it, and keeps the code table. |
-| `jit/ctx.rs` | `JitCtx`, the `#[repr(C)]` block the machine code and the helpers share. It also holds the value-layout constants, with compile-time checks against `Value`. |
+| `jit/ctx.rs` | `JitCtx`, the `#[repr(C)]` block the machine code and the helpers share. It also holds the value-layout constants, checked against `Value` at compile time and at startup. |
+| `jit/layout.rs` | The container layout probe (see Container access). |
+| `jit/stack.rs` | The native-stack allowance (see Native stack). |
 | `jit/helpers.rs` | `extern "C"` functions called from machine code. They are thin wrappers that rebuild safe references and call the interpreter's own functions (`vm::get_index`, `vm::set_index_field`, `vm::call_host`, ...). |
 | `jit/step.rs` | Generic helper: runs one instruction exactly like the interpreter, on the register file. |
 
@@ -60,30 +65,57 @@ Even in `Auto` and `Eager`, the interpreter runs alone in these cases:
 
 Each function has a heat counter. Every call adds 1. In the fast loop,
 every 64th backward branch polls. At 400 the function is compiled. In
-`Eager` mode the first call or the first back-edge is enough. A function
-whose code side-exits more than 64 times is abandoned and stays
-interpreted.
+`Eager` mode the first call or the first back-edge is enough. A native
+call to a function without code compiles it only if it is hot too (or in
+`Eager` mode): a cold callee is left to the interpreter, so one hot
+caller cannot compile its whole call graph at once.
+
+A function whose code side-exits more than 64 times is abandoned and
+stays interpreted. Only exits that say something about the code count:
+
+- *Soft* exits do not: running into the native stack floor, the depth or
+  register limit (the interpreter makes the call, and maybe raises the
+  error), or a callee without code — unless that callee will never get
+  code, in which case the call would exit every time and does count.
+- Faults do not (the program ends or the host handles the error).
+- The count decays: it halves after every 2^20 instructions of native
+  work, so rare exits in a long-running function never add up to 64.
 
 **Profitability (`Auto` only).** Before compiling, `JitState::profitable`
-looks at the function's static profile (`analysis::Profile`). It counts
-the instructions inside loops, or in the whole function if it has none,
-that would run as inline machine code and those that would call a helper.
-Host calls are left out, because they cost the same in both tiers.
+estimates what machine code would save (`analysis::Profile`). Each
+instruction inside a loop (or in the whole function if it has none) adds
+its expected saving per execution, in half nanoseconds, measured on an
+i9-10900KF with small loops of each kind run interpreted and forced
+through the JIT:
 
-The function is compiled only if both conditions hold:
+| Instruction runs as | Saving |
+|---------------------|--------|
+| Inline machine code (arithmetic, branches, plain moves) | +1.5 ns |
+| Inline container access, native call | +3 ns |
+| Host call | 0 (the same work in both tiers) |
+| Lean helper (a container access that cannot be inline) | −2 ns |
+| Copy of a heap value | −1.5 ns |
+| Generic `jit_step` helper | −10 ns |
 
-- its inline instructions outnumber its helper instructions at least
-  5 to 1;
+Each level of loop nesting multiplies an instruction's weight by 4 (up to
+three levels), because inner loops run more often. The function is
+compiled only if
+
+- the weighted sum is positive, and
 - every function it calls is profitable too. Cycles are assumed
-  profitable, and the check looks at most 24 calls deep.
+  profitable, and the check looks at most 24 calls deep. A caller that
+  would side-exit into an interpreted callee on every call would lose.
 
-The reason for the rule: a helper call from machine code costs more than
-the interpreter's inline handler for the same instruction (an indirect
-call, rebuilt references, register flushes). A loop dominated by
-container accesses therefore runs faster interpreted. A caller that
-would side-exit into an interpreted callee on every call would lose too.
-In `Eager` mode every function is compiled regardless, so the tests
-cover all of them.
+Helper calls cost more than the interpreter's inline handlers because
+machine code writes back the registers it keeps in CPU registers before
+the call and reloads them after it, and `jit_step` also decodes the
+instruction a second time. So a loop dominated by allocation, map access
+or string building runs faster interpreted. Of the cross-language
+benchmarks, `nbody`, `sieve`, `particles`, `mandel` and `fib` compile in
+`Auto`; `alloc`, `map` and `strings` stay interpreted (each is slower
+forced through the JIT). The analysis is done once per function and kept
+for the compiler. In `Eager` mode every function is compiled regardless,
+so the tests cover all of them.
 
 The interpreter enters machine code in two places:
 
@@ -142,31 +174,103 @@ load by Rust code does not cause a store-forwarding stall.
   - loads of int/bool/self/plain constants;
   - globals of plain class (tag-guarded);
   - `Eq`/`Ne` on plain classes;
-  - inlined builtins: `sqrt`, `abs`, `floor`, `ceil`, `min`, `max`,
-    `clamp`, `lerp`, int↔float conversions, `vec2`/`vec3` constructors,
-    `length`, `length_squared`, `dot`.
+  - inlined builtins: `sqrt`, `abs`, `floor`, `ceil`, `min` and `max` of
+    ints (not of floats: their NaN and signed-zero results would have to
+    match Rust's `f64::min` bit for bit), `clamp`, `lerp`, int↔float
+    conversions, `vec2`/`vec3` constructors, `length`,
+    `length_squared`, `dot`.
+* **Inline.** A container access done by machine code itself, behind
+  guards (see Container access):
+  - element reads and writes of plain kinds, on local and global arrays,
+    including the fused array-of-struct forms (`a[i].x`, `a[i].x = v`);
+  - struct and enum field reads, struct field writes;
+  - `len()` of an array, enum tag tests (`match`);
+  - `for x in array` over plain elements.
 * **Copy.** A `Move` or global access of a heap or unknown value. The
   helper clones the `Value` (a reference-count increment for heap values).
 * **Call.** `Call` to a Spark function runs natively; see below.
-* **Lean helper.** Hot container and host operations get dedicated
-  helpers with few arguments:
+* **Lean helper.** Container accesses that cannot be inline (heap
+  elements and fields, a failed guard's slow path, or inline access
+  switched off) and host calls get dedicated helpers with few arguments:
   - field reads;
   - array/element reads and writes (also through globals);
   - indexed field writes;
   - host calls.
 
-  Each helper wraps the interpreter's function for that instruction.
+  Each helper handles the common case directly (an element of the
+  array's own kind, in bounds) and otherwise calls the interpreter's
+  function for that instruction, which produces the same errors.
 * **Step.** Everything else goes through `jit_step`, which runs the
   instruction with the interpreter's own code on the register file:
   - allocation (`NewArray`/`NewStruct`/`NewVariant`/`NewMap`, `Concat`);
   - map access;
-  - `ForEach`/`ForMap`;
+  - `ForEach` over heap elements, `ForMap`;
   - `Print`, `Send`, `Broadcast`;
   - `Take`, the `Clear*` instructions, `CheckSame`.
 
-Machine code never dereferences a heap pointer. Containers are reached
-only through helpers that call the existing safe Rust functions. Their
-representation is unchanged.
+### Container access
+
+Machine code reads arrays, structs and enums in place. Every access
+starts from a register or global slot and checks, in one straight line
+with no call in between:
+
+| Guard | Fails when |
+|-------|-----------|
+| Value tag of the slot | it is not an array (struct, enum) |
+| Array storage kind | the array stores another kind (the element type the code was compiled for is not what the array holds, e.g. an empty `[]` that has not adopted a kind yet) |
+| `RefCell` borrow flag | a read finds the array mutably borrowed, a write finds it borrowed at all (the host holds a borrow) |
+| Bounds | `idx >= len`, compared unsigned, so negative indices fail too |
+| Element or field tag | a `Value` element or field is not of the expected plain class |
+| Field count | the struct or enum has no such field (never, for well-typed code) |
+| Copy on write | a struct field write finds the struct shared (`Rc` strong count ≠ 1 or any weak reference): the helper copies it |
+| Old value | a field write would overwrite a heap value: the helper drops it |
+
+A failed guard either side-exits (the interpreter re-executes the
+instruction and raises the error, e.g. `index 8 out of bounds for array
+of length 8`) or branches to the instruction's lean helper, which
+completes it with the interpreter's code. Either way the outcome is the
+interpreter's.
+
+**Pointer lifetime.** Nothing is cached across instructions. Each access
+loads the container pointer from the slot, the data pointer and length
+from the container, and the element, then stops using all of them. The
+slot holds a strong reference for the whole instruction; no helper,
+Spark call or host call runs between the guards and the access. After
+any call, every pointer is reloaded and re-checked, so a callee that
+shrinks, grows, clears, replaces or shares the array is always seen.
+
+**Layouts.** `Value` (`repr(C, u8)` with the JIT), `Array` (`repr(C,
+u8)`), and the single-allocation `StructValue`/`EnumValue` have defined
+layouts. The types they are built from do not: where `Vec` keeps its
+pointer and length, where `RefCell` keeps its flag and how it encodes
+borrows, where `Rc` keeps its counts, which word of a fat pointer is the
+length. These are probed instead of hard-coded (`jit/layout.rs`): at
+startup the probe builds known objects with documented APIs only
+(`Vec::as_ptr`/`len`, `RefCell::borrow`/`borrow_mut`, `Rc::clone`/
+`downgrade`/`get_mut`, ...), finds each field by looking at their memory,
+and checks the result on independently built objects of every array kind
+and struct and enum sizes. On any mismatch — a field it cannot locate
+uniquely, two objects that disagree, a borrow encoding other than
+"0 free, positive shared, negative exclusive" — container access stays in
+the Rust helpers for the whole process, exactly as with
+`SPARK_JIT_INLINE=0`. A unit test fails if the probe stops matching on
+the toolchain the crate is built with, and `tests/jit.rs` runs its whole
+suite a second time with `SPARK_JIT_INLINE=0`, so the fallback is
+always tested.
+
+The alternative considered was to own the layouts outright: replace
+`Rc<RefCell<Array>>` and the struct `Rc` with `repr(C)` types of our own
+(a header with count, borrow flag, kind and length, then the elements)
+whose layout the compiler cannot change. That removes the probe and its
+fallback, but every container operation in the interpreter, the host ABI
+and the engine bindings would move to the new types, so it was left for
+later.
+
+The `Value` layout itself is checked at startup too
+(`ctx::layout_matches`: tags and payload offsets of every plain class);
+on a mismatch nothing is compiled. A build without the JIT leaves
+`Value`'s layout to the compiler, which is a few percent faster for the
+interpreter on array-heavy code.
 
 ### Calls
 
@@ -192,16 +296,68 @@ The caller checks, before calling:
 
 - the call depth (`depth_left`);
 - the register-window limit (`regs_limit`, including `max_registers`);
-- the native stack (`stack_floor`, 256 KiB below the entry).
+- the native stack (`stack_floor`, see Native stack).
 
-If a check fails, the caller side-exits *before* the call. The
-interpreter then repeats the call and raises the same error, or keeps
+If a check fails, the caller side-exits *before* the call (a soft exit).
+The interpreter then repeats the call and raises the same error, or keeps
 going (the native stack limit is not a language limit).
 
 The callee is found in the module's code table. If the table has no code
-yet, `jit_resolve` compiles the callee when it is hot. If the callee
-cannot be compiled, the caller side-exits and the interpreter makes the
-call.
+yet, `jit_resolve` compiles the callee when it is hot and enough stack is
+left to run the compiler. Otherwise the caller side-exits and the
+interpreter makes the call.
+
+### Native stack
+
+Native calls between compiled functions recurse on the machine stack;
+helpers, host functions and the compiler run below the deepest native
+frame. The interpreter's own frames live in the VM's register stack, so
+it needs none of that. `jit/stack.rs` keeps native code inside a known
+part of the real thread stack:
+
+- The thread's stack bounds come from the platform
+  (`pthread_getattr_np` on Linux and Android, `pthread_get_stackaddr_np`
+  on Apple platforms, `GetCurrentThreadStackLimits` on Windows), once per
+  thread.
+- The *floor* is 256 KiB below the stack pointer at entry, but never
+  closer than 256 KiB to the end of the stack. A native call below the
+  floor side-exits softly and the interpreter makes the call.
+- With less than 288 KiB left, machine code is not entered at all.
+- Nothing is compiled with less than 1 MiB left (Cranelift's own
+  recursion).
+- Frames are bounded: a function whose native frame exceeds 64 KiB is
+  refused.
+- Where the bounds are unknown, the allowance shrinks to 64 KiB and
+  native calls never compile.
+
+The reserve covers the frame that crosses the floor plus a helper call
+(a host function runs there with the same Rust frames below it as in the
+interpreter). Tests run native recursion on threads with 192–640 KiB of
+stack and from deep host recursion.
+
+### Compile budgets
+
+Scripts are untrusted, so the work and memory a script can make the
+compiler spend are bounded:
+
+| Budget | Limit | When exceeded |
+|--------|-------|---------------|
+| Bytecode per function | 4 000 instructions | not compiled |
+| Liveness table | 4 Mbit per function | not compiled |
+| Registers | 4 096 per function | not compiled |
+| Cranelift IR | 8 000 instructions per function | translation stops at once; not compiled |
+| Native frame | 64 KiB | not compiled |
+| IR per module | 400 000 instructions | nothing more is compiled for the module |
+| Functions per module | 2 048 | nothing more is compiled for the module |
+
+Code size is linear in the bytecode: guards share their exit stubs
+(one per set of registers to write back, with pc and fuel passed as
+arguments), and at most 16 registers are kept dirty at once, so a stub
+writes back at most 16. The worst single compile measured on adversarial
+shapes is about 15 ms; the module budgets bound the total. A compile
+that fails midway (a Cranelift error or panic) retires the module's
+backend: nothing more is compiled for it, and its existing code keeps
+running.
 
 The interpreter enters through a host wrapper in the platform calling
 convention:
@@ -273,7 +429,8 @@ reports faults. The interpreter raises the stored error with the same
 trace it would have built itself.
 
 A Rust panic inside a helper (in practice a panicking host function) is
-caught at the helper boundary with `catch_unwind`, carried through the
+caught at every helper boundary with `catch_unwind` (the `guarded`
+wrappers, and `jit_resolve` around the compiler), carried through the
 machine code as a side exit, and resumed with `resume_unwind` in
 `jit::enter`. That puts the panic in the host's hands exactly as with
 the interpreter. Unwinding never crosses generated frames.
@@ -314,17 +471,36 @@ At the outermost native frame, the host wrapper stores a plain result in
    `jit::enter` grows it before entry, and nested calls side-exit
    instead of growing it.
 6. The code memory is owned by the module's `JitState`. It outlives
-   every activation, because an activation holds an `Rc` of the module.
+   every activation, because an activation borrows the module (`&Module`
+   for the whole of `jit::enter`), so the module cannot be dropped while
+   its code runs.
    Dropping the module frees the memory (`JITModule::free_memory`).
    Hot reload therefore releases old code.
 7. Floating-point arithmetic matches the interpreter bit for bit:
    - no FMA fusion (Cranelift never fuses on its own);
    - `f32` vector arithmetic is done in `f32`;
    - the float remainder calls the same `fmod` the interpreter uses;
-   - min/max/clamp keep the interpreter's NaN behaviour.
+   - `clamp` keeps the interpreter's NaN behaviour (float `min`/`max`
+     are not inlined).
 8. Integer arithmetic wraps exactly like the interpreter's
    `wrapping_*`. The shift-range and divide checks side-exit so that
    the interpreter produces the errors.
+9. Machine code follows a heap pointer only after checking, in the same
+   straight line of code, the tag of the slot it came from; it follows a
+   container's data pointer only after checking its borrow flag and
+   storage kind; it reads an element only below the length loaded in the
+   same line; it uses a `Value` payload only after checking its tag.
+10. No pointer into a container outlives the instruction that loaded it.
+    Between the guards and the access no helper or call runs; slow paths
+    branch away and never return to use those pointers.
+11. Inline writes store plain data only: an element of a plain-kind
+    array, or a struct field that holds plain data, in a struct nobody
+    else references (strong count 1, no weak references). A write that
+    would replace a heap value, or write a shared struct, goes to the
+    helper (which copies or drops).
+12. The offsets used for 9–11 come from the layout probe, which uses
+    only documented APIs to build its objects; any doubt disables inline
+    container access for the process.
 
 ## Safety argument
 
@@ -338,40 +514,47 @@ groups:
   for exactly this call. The arguments satisfy invariants 1 and 5.
 * **Rebuilding references in helpers** (`helpers.rs`, `step.rs`). The
   pointers point into the live `JitCtx`, the register vector and the
-  globals vector, all owned by the suspended `jit::enter` frame. The
-  indices are bounds-checked again in Rust before use, so a corrupted
-  index yields a fault, not undefined behaviour. The host context,
+  globals vector, all owned by the suspended `jit::enter` frame. Register
+  and global indices are bounds-checked again in Rust before use, so a
+  corrupted index yields a fault, not undefined behaviour. The pointers
+  that only generated code can produce are checked too, and a bad one
+  aborts the process rather than being used: the window base of
+  `jit_push_frame` and `jit_release`, the return slot of `jit_ret_mem`
+  (a register slot or the context's return value), and the slot of
+  `jit_drop_slot` (a register or global slot).
+* **The layout probe and stack bounds** (`layout.rs`, `stack.rs`). The
+  probe reads the bytes of objects it has just built and still owns;
+  the stack query calls platform functions with valid out-parameters. The host context,
   meter, RNG and output buffers are reborrowed for the duration of one
   helper call.
 * **Freeing code memory** (`translate.rs`). This happens only in `Drop`
   of the owning state, when no activation can exist.
 
 Machine code itself is "unsafe" in the sense that Rust cannot check it.
-Invariants 1–5 are what make it sound. They are enforced structurally:
-guards are emitted by a single function (`Tr::guard`); slot writes go
-through `def`/`flush`; heap overwrites are classified in the analysis.
-The test suite checks them across all three modes.
+Invariants 1–5 and 9–12 are what make it sound. They are enforced
+structurally: guards go through `Tr::check`; slot writes go through
+`def`/`flush`; heap overwrites are classified in the analysis; container
+accesses are built from `load_array`, `elem_addr`, `field_addr` and
+`load_value`, which emit the guards before returning an address. The
+test suite checks them across all three modes, with and without inline
+container access.
 
 ## What is and isn't compiled
 
-The JIT compiles any function that passes `analysis::analyze`:
-
-- at most 20 000 instructions;
-- at most 4096 registers;
-- a liveness table within the memory cap.
-
+The JIT compiles any function within the compile budgets (see above).
 Within a compiled function, every instruction runs either natively, as a
 lean helper, or through `jit_step`. No instruction forces the whole
 function back to the interpreter.
 
 | Runs natively | Through a helper | Always side-exits |
 |---------------|------------------|-------------------|
-| Arithmetic, comparisons and bit operations on `int`/`float` | Field and element reads/writes | Faults: div-by-zero, shift range, bounds (the interpreter raises them) |
-| Vector and quaternion math, component get/set | Host calls | Guard mismatches |
-| All jumps, `Switch`, numeric `for` | Allocation, maps, strings, `for` over collections and maps | Limit hits: budget, depth, registers, native stack |
-| `Call` / `Return` between compiled functions | `print`, messages, `Take`, `Clear*`, `CheckSame` | |
-| Plain globals, constants, `self` | Builtins that aren't inlined (`sin`, `random`, ...) | |
-| Inlined math builtins | Copies of heap values | |
+| Arithmetic, comparisons and bit operations on `int`/`float` | Element and field accesses of heap values, and any whose guard fails | Faults: div-by-zero, shift range, bounds (the interpreter raises them) |
+| Vector and quaternion math, component get/set | Host calls | Guard mismatches without a slow path |
+| All jumps, `Switch`, numeric `for` | Allocation, maps, strings, `for` over heap elements and maps | Limit hits: budget, depth, registers, native stack |
+| `Call` / `Return` between compiled functions | `print`, messages, `Take`, `Clear*`, `CheckSame` | Calls to functions without code |
+| Plain globals, constants, `self` | Builtins that aren't inlined (`sin`, `random`, float `min`/`max`, ...) | |
+| Element reads/writes of plain arrays, field reads, plain field writes, `len()`, enum tags, `for` over plain arrays | Copies of heap values | |
+| Inlined math builtins | | |
 
 ## Debugging
 
@@ -379,8 +562,11 @@ function back to the interpreter.
   difference disappears, the JIT is at fault.
 * `SPARK_JIT=force` sends everything through native code from the first
   call. Use it to make a JIT bug deterministic.
-* `SPARK_JIT_DUMP=1` prints IR, code sizes and side-exit counts. Many
-  side exits mean the function deopts on a hot path.
+* `SPARK_JIT_DUMP=1` prints profitability estimates, refusals, IR, code
+  sizes and side-exit counts. Many side exits mean the function deopts
+  on a hot path. `SPARK_JIT_DUMP=asm` adds the machine code.
+* `SPARK_JIT_INLINE=0` keeps containers in the helpers. If a difference
+  disappears, an inline container path is at fault.
 * `cargo run --release -p spark-lang --example sparkrun -- file.spk`
   prints `jit_functions=N` on stderr.
 * In debug builds, Cranelift's IR verifier runs on every function.
@@ -395,18 +581,36 @@ side effects and printed output. It covers:
 - every instruction class;
 - integer and float edge cases (wrapping, `MIN / -1`, NaN, infinities,
   signed zero);
+- every container guard failing in the middle of a hot loop: indices
+  negative, equal to the length and huge; arrays borrowed by the host;
+  shared arrays; arrays shrunk, grown, cleared, refilled and re-adopting
+  a kind between two accesses; struct copy on write; struct fields
+  holding heap values being overwritten; every array kind, empty arrays
+  included; `for` over arrays changed while iterating; enum tags and
+  payloads;
 - every instruction budget and allocation budget over several programs;
 - depth and register limits inside native recursion;
-- recursion deeper than the native stack;
-- side exits three native frames deep;
-- OSR with every class live;
+- recursion deeper than the native stack; small thread stacks and deep
+  host recursion;
+- side exits three native frames deep, with and without containers;
+- OSR with every class live, and with containers live;
 - `mut fn` receivers, recursion and mutual recursion;
 - heap values across calls (reference counts checked);
-- instances sharing a module;
+- instances sharing a module, a second VM entering the JIT during a host
+  call;
 - hundreds of modules created and dropped;
 - host panics;
-- a seeded random program generator. `SPARK_JIT_FUZZ_SEEDS=N` raises
-  the default of 150 seeds.
+- compile budgets: code size linear in the number of guards, bounded per
+  function and module; only hot callees compiled by native calls; rare
+  and soft exits not abandoning functions; a retired backend;
+- profitability decisions in `Auto`;
+- two seeded random program generators: one for arithmetic, one for
+  structs with `mut fn`, arrays of every kind and of structs, enums with
+  `match`, maps, `while` with `break`/`continue`, vectors and
+  quaternions, globals changed by callees and recursion, each also under
+  instruction and allocation budgets. `SPARK_JIT_FUZZ_SEEDS=N` raises the
+  default of 150 and 120 seeds;
+- the whole suite again with `SPARK_JIT_INLINE=0`, in a child process.
 
 The whole crate's test suite also passes with `SPARK_JIT=0`,
 `SPARK_JIT=force` and `--no-default-features`.
