@@ -905,6 +905,24 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         }
     }
 
+    /// [`Self::guard`] for a soft exit (`why`: a `ctx::SOFT_*` reason):
+    /// a cold block records the reason and branches to the shared stub.
+    fn guard_soft_shared(&mut self, fail: ir::Value, pc: usize, why: u8) {
+        self.limit_dirty(pc);
+        let (d, args, fill) = self.exit_block(pc);
+        let mark = self.b.create_block();
+        self.b.set_cold_block(mark);
+        let c = self.b.create_block();
+        self.b.ins().brif(fail, mark, NOARGS, c, NOARGS);
+        self.b.switch_to_block(mark);
+        let w = self.b.ins().iconst(types::I8, i64::from(why));
+        let ctxv = self.ctxv;
+        self.b.ins().store(flags(), w, ctxv, OFF_EXIT_SOFT);
+        self.b.ins().jump(d, &args);
+        self.fill_exit(d, fill);
+        self.b.switch_to_block(c);
+    }
+
     /// Leaves machine code before `pc` if `fail` is true, flagging the
     /// exit as soft (`why`: a `ctx::SOFT_*` reason) so that it does not
     /// count towards abandoning the function. Not shared: rare.
@@ -991,6 +1009,30 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         self.b.switch_to_block(c);
     }
 
+    /// Leaves machine code before `pc` (softly) if one of the dead
+    /// registers `regs` holds a heap value: the target block's state says
+    /// they hold none (see `analysis::forward`), and machine code may not
+    /// drop them itself, because the interpreter drops a value exactly
+    /// when it overwrites the register, and dropping it earlier could
+    /// spare a later copy on write, which is metered. Their tags are or-ed
+    /// together and tested at once: a valid tag is below 16, and the heap
+    /// tags are exactly those with bit 3 set.
+    fn require_clean(&mut self, regs: &[usize], pc: usize) {
+        const _: () = assert!(TAG_FIRST_HEAP == 8 && ctx::TAG_LAST < 16);
+        let base = self.basev;
+        let mut acc: Option<ir::Value> = None;
+        for &r in regs {
+            let t = self.load_tag(base, Self::slot_off(r));
+            acc = Some(match acc {
+                Some(a) => self.b.ins().bor(a, t),
+                None => t,
+            });
+        }
+        let Some(acc) = acc else { return };
+        let heap = self.b.ins().band_imm_s(acc, i64::from(TAG_FIRST_HEAP));
+        self.guard_soft_shared(heap, pc, ctx::SOFT_LIMIT);
+    }
+
     /// Defines register `r` as a plain value computed by machine code.
     fn def(&mut self, r: usize, k: Class, vals: &[ir::Value]) {
         if self.st[r].heap {
@@ -1069,6 +1111,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         let start = self.an.blocks[bi].start;
         let saved = self.st.clone();
         let saved_raw = self.raw_fuel;
+        let mut clean = Vec::new();
         for r in 0..self.an.nregs {
             let live = self.an.live(start, r);
             match self.an.entry[bi][r] {
@@ -1100,13 +1143,19 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 }
                 Ab::Plain => {
                     if self.st[r].heap {
-                        let base = self.basev;
-                        self.drop_check_at(base, Self::slot_off(r));
+                        clean.push(r);
                         self.st[r].heap = false;
                     }
                 }
                 Ab::Unset => return Err("edge into unanalyzed block".to_string()),
             }
+        }
+        if !clean.is_empty() {
+            // Not charged yet: leaves with the fuel as it is.
+            let f = self.b.use_var(self.fuel);
+            self.raw_fuel = Some(f);
+            self.require_clean(&clean, target_pc);
+            self.raw_fuel = saved_raw;
         }
         let blk = self.blocks[bi];
         self.b.ins().jump(blk, NOARGS);
@@ -1298,16 +1347,23 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         Ok(())
     }
 
-    /// Charges the fuel segment starting at `pc`, leaving before it if the
-    /// budget does not cover the whole segment.
+    /// Charges the fuel segment starting at `pc`. At a check point
+    /// (`analysis::fuel_checks`) it first leaves before `pc`, with the
+    /// fuel unchanged, unless the budget covers every charge up to the
+    /// next check point; elsewhere a dominating check has covered it.
+    /// Such an exit is soft: running out of budget says nothing about the
+    /// code.
     fn charge(&mut self, pc: usize) {
         let n = i64::from(self.an.charged_after[pc]);
         let f = self.b.use_var(self.fuel);
+        let need = i64::from(self.an.fuel_check[pc]);
+        if need > 0 {
+            let short = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, f, need);
+            self.raw_fuel = Some(f);
+            self.guard_soft_shared(short, pc, ctx::SOFT_LIMIT);
+            self.raw_fuel = None;
+        }
         let nf = self.b.ins().iadd_imm_s(f, -n);
-        let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, nf, 0);
-        self.raw_fuel = Some(f);
-        self.guard(neg, pc);
-        self.raw_fuel = None;
         self.b.def_var(self.fuel, nf);
     }
 
@@ -2435,7 +2491,15 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 self.def(usize::from(dst), k, &vals);
             }
             I::ForEach { base, target } => {
-                let k = Self::def_class(e, base.wrapping_add(2))?;
+                // The element goes to the loop variable's slot (`Def::Mem`
+                // in the plan); its class is the speculated one.
+                let k = self
+                    .an
+                    .spec
+                    .get(pc)
+                    .copied()
+                    .flatten()
+                    .ok_or("inline loop without an element class")?;
                 self.for_each(pc, &l, base, target as usize, k)?;
             }
             I::CallBuiltin1 { dst, src, .. } => {

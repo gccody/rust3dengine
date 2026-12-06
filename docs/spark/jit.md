@@ -158,6 +158,20 @@ read the register file:
 - side exits;
 - block edges whose target expects memory.
 
+**Loop headers prefer plain state.** A register that is dead at a loop
+header but written only as a plain value inside the loop enters the
+header as *plain* rather than *memory*, so the body writes it without a
+drop check. Edges into such a header (including OSR entry stubs) must
+then guarantee that the slot holds no heap value. They never drop one
+early: the interpreter drops a register's old value exactly when the
+register is overwritten, and dropping a struct reference sooner would
+spare a later copy on write, which the allocation meter counts. Instead
+the edge tests the tags of those slots (one OR of the tag bytes, heap
+tags have bit 3 set) and side-exits softly to the header if any of them
+holds a heap value; the interpreter then runs the loop. Drops in machine
+code therefore always happen at the defining instruction, as in the
+interpreter.
+
 Flushes write only live registers. Liveness is computed per pc. A flush
 writes the payload fields and the tag separately, so a later wholesale
 load by Rust code does not cause a store-forwarding stall.
@@ -388,6 +402,15 @@ much of the segment's charge belongs to instructions not yet executed
   the segment's first pc with the fuel unchanged. The interpreter then
   runs the instructions one by one and faults at exactly the instruction
   where it would have.
+
+The fuel test is not repeated in every segment. Check points are pc 0,
+every entry, every backward branch target and the segment after a call
+or helper. A check point tests that the fuel covers the longest path of
+segments up to the next check point (at most 256 instructions); the other
+segments only subtract their charge. If the test fails, the code exits
+at the check point with the fuel unchanged, as above. So a loop body
+without calls tests the fuel once per iteration, and the fuel never goes
+negative between check points.
 
 So `Vm::last_instruction_count`, and the point where
 `instruction budget exceeded` fires, are identical in every mode. This

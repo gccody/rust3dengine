@@ -1004,6 +1004,9 @@ pub(super) struct Analysis {
     pub seg_start: Vec<bool>,
     /// Instructions charged by the segment from this pc to its end.
     pub charged_after: Vec<u32>,
+    /// At the check points among the segment starts: the fuel the check
+    /// must find (see [`fuel_checks`]); 0 elsewhere.
+    pub fuel_check: Vec<u32>,
     /// Where the hot code's time would go (see [`Profile`]).
     pub profile: Profile,
 }
@@ -1390,11 +1393,8 @@ pub(super) fn analyze<C>(
 
     // Forward location classes.
     let nb = blocks.len();
-    let mut entry: Vec<Vec<Ab>> = vec![vec![Ab::Unset; nregs]; nb];
-    let is_entry: Vec<bool> = (0..nb)
-        .map(|bi| entries.contains(&blocks[bi].start))
-        .collect();
-    // The native-call entry: plain parameters in SSA, everything else in
+    // The native-call entry: plain parameters in SSA (their slots may
+    // still hold stale heap values of the caller), everything else in
     // memory (possibly holding stale heap values of the caller).
     let mut start = vec![Ab::Mem; nregs];
     for (i, ty) in f.params.iter().enumerate() {
@@ -1402,68 +1402,70 @@ pub(super) fn analyze<C>(
             *slot = Ab::Reg(k);
         }
     }
-    {
-        let live0 = &live_in[0];
-        for (r, slot) in entry[0].iter_mut().enumerate() {
-            *slot = join(Ab::Unset, start[r], live0.get(r));
-        }
-    }
-    let mut work: Vec<usize> = vec![0];
-    let mut queued = vec![false; nb];
-    queued[0] = true;
-    let mut iterations = 0usize;
-    while let Some(bi) = work.pop() {
-        queued[bi] = false;
-        iterations += 1;
-        if iterations > 200_000 {
-            return Err("analysis did not converge".to_string());
-        }
-        let mut state = entry[bi].clone();
-        if state.iter().all(|a| *a == Ab::Unset) && nregs > 0 {
-            continue;
-        }
-        for slot in &mut state {
-            if *slot == Ab::Unset {
-                *slot = Ab::Mem;
-            }
-        }
-        let block = &blocks[bi];
-        for (pc, instr) in f.code.iter().enumerate().take(block.end).skip(block.start) {
-            let e = effect(&cx, pc, instr, &AbState(&mut state));
-            apply(&mut state, &e);
-        }
-        for &s in &blocks[bi].succs {
-            let live = &live_in[blocks[s].start];
-            let mut changed_s = false;
-            for r in 0..nregs {
-                let mut j = join(entry[s][r], state[r], live.get(r));
-                // Entry points are also reached from memory (the stub
-                // reloads plain live registers): dead registers there may
-                // hold anything.
-                if is_entry[s] && !live.get(r) {
-                    j = Ab::Mem;
-                }
-                if j != entry[s][r] {
-                    entry[s][r] = j;
-                    changed_s = true;
-                }
-            }
-            if changed_s && !queued[s] {
-                queued[s] = true;
-                work.push(s);
+    let is_entry: Vec<bool> = (0..nb)
+        .map(|bi| entries.contains(&blocks[bi].start))
+        .collect();
+    let mut entry = forward(&cx, &blocks, &live_in, &start, &is_entry, &[])?;
+    // Second pass: at loop headers, the dead registers that the loop
+    // writes, and only as plain values, are made `Plain`: the edges into
+    // the loop from outside (and its entry stub) check that they hold no
+    // heap value, and leave machine code before the header if one does
+    // (the interpreter then drops it when it overwrites the register,
+    // exactly when it would have: dropping it any earlier could change a
+    // later copy on write, which is metered). So the loop body needs no
+    // drop check when it writes them. The plans do not depend on that
+    // distinction, so they stay as computed.
+    // Each loop: its header block and the last pc branching back to it.
+    let mut loop_end: Vec<Option<usize>> = vec![None; nb];
+    for pc in 0..n {
+        for t in successors(f, pc) {
+            if t <= pc {
+                let e = &mut loop_end[block_of[t]];
+                *e = Some(e.map_or(pc, |x| x.max(pc)));
             }
         }
     }
-    // Entry points: dead registers may hold anything.
-    for bi in 0..nb {
-        if is_entry[bi] {
-            let live = &live_in[blocks[bi].start];
-            for (r, slot) in entry[bi].iter_mut().enumerate().take(nregs) {
-                if !live.get(r) && *slot != Ab::Unset {
-                    *slot = Ab::Mem;
+    let mut prefer: Vec<Vec<bool>> = Vec::new();
+    for h in 0..nb {
+        let Some(last) = loop_end[h] else { continue };
+        {
+            if prefer.is_empty() {
+                prefer = vec![Vec::new(); nb];
+            }
+            // 0: not written, 1: written as plain values only, 2: also
+            // written by helpers or calls.
+            let mut how = vec![0u8; nregs];
+            for bi in h..=block_of[last] {
+                let mut state = entry[bi].clone();
+                for slot in &mut state {
+                    if *slot == Ab::Unset {
+                        *slot = Ab::Mem;
+                    }
+                }
+                let range = blocks[bi].start..blocks[bi].end;
+                for (q, instr) in f.code[range.clone()].iter().enumerate() {
+                    let q = range.start + q;
+                    let e = effect(&cx, q, instr, &AbState(&mut state));
+                    apply(&mut state, &e);
+                    if let Some(from) = e.clobber_from {
+                        for x in &mut how[usize::from(from)..] {
+                            *x = 2;
+                        }
+                    }
+                    for &(r, d) in &e.defs {
+                        let x = &mut how[usize::from(r)];
+                        *x = match (d, *x) {
+                            (Def::Plain(_), 0 | 1) => 1,
+                            _ => 2,
+                        };
+                    }
                 }
             }
+            prefer[h] = how.iter().map(|&x| x == 1).collect();
         }
+    }
+    if !prefer.is_empty() {
+        entry = forward(&cx, &blocks, &live_in, &start, &is_entry, &prefer)?;
     }
 
     // Fuel segments.
@@ -1485,6 +1487,7 @@ pub(super) fn analyze<C>(
             run = 0;
         }
     }
+    let fuel_check = fuel_checks(f, &seg_start, &charged_after, &entries, inline);
 
     // Profile: the instructions inside loops (the ranges spanned by
     // backward branches), with their plans in the final register states.
@@ -1548,6 +1551,170 @@ pub(super) fn analyze<C>(
         entries,
         seg_start,
         charged_after,
+        fuel_check,
         profile,
     })
+}
+
+/// The forward fixed point of the location classes at block entries,
+/// from `start` at pc 0. Dead registers at entry points are `Mem` (the
+/// entry stub may find anything there), unless `prefer[b][r]` (if given)
+/// makes dead register `r` `Plain` at the entry of block `b`: the edges
+/// into it, entry stubs included, check that it holds no heap value
+/// (`Tr::require_clean`).
+fn forward<C>(
+    cx: &Ctx<'_, C>,
+    blocks: &[Block],
+    live_in: &[Bits],
+    start: &[Ab],
+    is_entry: &[bool],
+    prefer: &[Vec<bool>],
+) -> Result<Vec<Vec<Ab>>, String> {
+    let f = cx.f;
+    let nb = blocks.len();
+    let nregs = start.len();
+    let preferred =
+        |b: usize, r: usize| prefer.get(b).and_then(|p| p.get(r)).copied() == Some(true);
+    let mut entry: Vec<Vec<Ab>> = vec![vec![Ab::Unset; nregs]; nb];
+    {
+        let live0 = &live_in[0];
+        for (r, slot) in entry[0].iter_mut().enumerate() {
+            *slot = join(Ab::Unset, start[r], live0.get(r));
+        }
+    }
+    let mut work: Vec<usize> = vec![0];
+    let mut queued = vec![false; nb];
+    queued[0] = true;
+    let mut iterations = 0usize;
+    while let Some(bi) = work.pop() {
+        queued[bi] = false;
+        iterations += 1;
+        if iterations > 200_000 {
+            return Err("analysis did not converge".to_string());
+        }
+        let mut state = entry[bi].clone();
+        if state.iter().all(|a| *a == Ab::Unset) && nregs > 0 {
+            continue;
+        }
+        for slot in &mut state {
+            if *slot == Ab::Unset {
+                *slot = Ab::Mem;
+            }
+        }
+        let block = &blocks[bi];
+        for (pc, instr) in f.code.iter().enumerate().take(block.end).skip(block.start) {
+            let e = effect(cx, pc, instr, &AbState(&mut state));
+            apply(&mut state, &e);
+        }
+        for &s in &blocks[bi].succs {
+            let live = &live_in[blocks[s].start];
+            let mut changed_s = false;
+            for r in 0..nregs {
+                let mut j = join(entry[s][r], state[r], live.get(r));
+                if !live.get(r) {
+                    if preferred(s, r) {
+                        j = Ab::Plain;
+                    } else if is_entry[s] {
+                        // Entry points are also reached from memory (the
+                        // stub reloads plain live registers): dead
+                        // registers there may hold anything.
+                        j = Ab::Mem;
+                    }
+                }
+                if j != entry[s][r] {
+                    entry[s][r] = j;
+                    changed_s = true;
+                }
+            }
+            if changed_s && !queued[s] {
+                queued[s] = true;
+                work.push(s);
+            }
+        }
+    }
+    for bi in 0..nb {
+        if is_entry[bi] {
+            let live = &live_in[blocks[bi].start];
+            for (r, slot) in entry[bi].iter_mut().enumerate().take(nregs) {
+                if !live.get(r) && *slot != Ab::Unset {
+                    *slot = if preferred(bi, r) { Ab::Plain } else { Ab::Mem };
+                }
+            }
+        }
+    }
+    Ok(entry)
+}
+
+/// Longest run of instructions one fuel check covers (see
+/// [`fuel_checks`]).
+const MAX_COVER: u32 = 256;
+
+/// Where the fuel segments are checked, and for how much.
+///
+/// Every segment is charged when it starts, but only some starts check
+/// that the budget covers the charge: the *check points*, where the
+/// remaining fuel is not known to cover it. Those are pc 0, the entry
+/// points (loop headers, entered with whatever fuel the interpreter has),
+/// the targets of backward branches, and the segment starts after an
+/// instruction that may change the fuel by more than its own charge
+/// (calls, helpers: [`ends_segment`]). A check point checks for the
+/// longest run of charges from it to the next check point along any path
+/// (`fuel_check[pc]`, 0 elsewhere); the starts in between only subtract.
+/// Every cycle of the control-flow graph contains a backward branch, so
+/// those runs are finite. A run longer than [`MAX_COVER`] gets a check
+/// point in the middle, so that a check never asks for much more than the
+/// next few hundred instructions need: when the budget does not cover a
+/// check, the code leaves before the check point with the fuel unchanged
+/// and the interpreter runs on (and faults at exactly the instruction it
+/// would have).
+pub(super) fn fuel_checks(
+    f: &Function,
+    seg_start: &[bool],
+    charged_after: &[u32],
+    entries: &[usize],
+    inline: bool,
+) -> Vec<u32> {
+    let n = f.code.len();
+    let mut check = vec![false; n];
+    if n > 0 {
+        check[0] = true;
+    }
+    for &e in entries {
+        if let Some(c) = check.get_mut(e) {
+            *c = true;
+        }
+    }
+    for (pc, instr) in f.code.iter().enumerate() {
+        for s in successors(f, pc) {
+            if s >= n {
+                continue;
+            }
+            if s <= pc || ends_segment(instr, inline) {
+                check[s] = true;
+            }
+        }
+    }
+    // The pc after each segment's last instruction: its successors.
+    let mut need = vec![0u32; n];
+    for pc in (0..n).rev() {
+        if !seg_start[pc] {
+            continue;
+        }
+        let len = charged_after[pc];
+        let last = pc + len as usize - 1;
+        let mut more = 0u32;
+        for s in successors(f, last) {
+            if s < n && s > pc && !check[s] {
+                more = more.max(need[s]);
+            }
+        }
+        need[pc] = len.saturating_add(more);
+        if !check[pc] && need[pc] > MAX_COVER {
+            check[pc] = true;
+        }
+    }
+    need.iter()
+        .zip(&check)
+        .map(|(&k, &c)| if c { k.max(1) } else { 0 })
+        .collect()
 }
