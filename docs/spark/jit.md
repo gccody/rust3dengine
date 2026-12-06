@@ -245,13 +245,77 @@ of length 8`) or branches to the instruction's lean helper, which
 completes it with the interpreter's code. Either way the outcome is the
 interpreter's.
 
-**Pointer lifetime.** Nothing is cached across instructions. Each access
-loads the container pointer from the slot, the data pointer and length
-from the container, and the element, then stops using all of them. The
-slot holds a strong reference for the whole instruction; no helper,
-Spark call or host call runs between the guards and the access. After
-any call, every pointer is reloaded and re-checked, so a callee that
-shrinks, grows, clears, replaces or shares the array is always seen.
+**Guard facts.** Within one straight line of machine code, a guard that
+passed is not checked again. The translator keeps a table of what the
+guards already passed prove (`Facts` in `jit/translate.rs`):
+
+| Fact | Key | Says |
+|------|-----|------|
+| array | register (with its definition generation) or global | the slot holds an array of storage kind *k*, readable (or writable: not borrowed at all), with data pointer *d* and length *n* |
+| struct | `arr[idx]` (array key + index register and generation) or a register | the value is a struct (or enum) at address *a*; fields `0..p` exist; optionally: nothing else references it (copy on write would write in place) |
+| field | struct key + field number | the field holds a plain value of class *c* |
+
+A later access with the same key reuses the pointers and skips the
+guards the fact covers: `p[i].x` then `p[i].y` then `p[i].z` checks the
+array, the bounds, the element tag and the field count once. Bounds are
+not a fact of their own: a struct fact for `arr[idx]` was only made
+after `idx < n` passed, for that value of `idx`.
+
+Facts end (the *kill rules*, applied in one place each):
+
+* **every block switch** (`Tr::switch_to`) except to a guard's own
+  continuation (`Tr::continue_in`), whose only other predecessors are
+  cold blocks that leave machine code. So facts never cross a loop
+  header, a join, or the target of any branch: there is nothing to
+  intersect, a join starts empty. The one exception is the rejoin
+  after an inline store's slow path (below);
+* **every helper call** (`Tr::call_helper`: steps, lean container
+  helpers, drops, `push`, `pop`, host and builtin calls, the budget
+  helpers) and **every Spark call** (native or not). Only `call_pure`
+  (the libm math functions, which touch no memory) keeps them. Anything
+  that can grow, shrink, clear, reallocate, re-kind, borrow, replace or
+  share a container runs in a helper or a callee, so this covers every
+  way an array or struct can change behind machine code's back;
+* **a definition of a register** a fact is keyed on (the array register,
+  the index register, the struct register): its generation changes, and
+  facts with the old generation are dropped. A global's array facts end
+  only at calls and block switches: within machine code an array global
+  is written only by helpers;
+* **an inline field store** to field *f* of struct *s* leaves the field
+  fact (*s*, *f*, class of the stored value) and drops every other fact
+  about field *f* that names a *different* class: another key may be the
+  same struct (`p[i]` and `p[j]` with `i == j`), so a fact for it is
+  kept only if it still says what the field now holds. Element stores
+  change no fact: the inline store only replaces a plain element by a
+  plain one of the array's kind in place (anything else is the slow
+  path, a helper);
+* **the rejoin after an inline store's slow path** keeps the facts from
+  before the store minus what that helper can change: after a field
+  store's helper (`set_index_field`, the `SetField` step), which writes
+  one value slot of a `Values` array or a register and may replace the
+  element by a copy but never reallocates, re-kinds or borrows an array
+  beyond its own call, the array facts stay and the element and field
+  facts of array elements (and of the stored-to register) end; after a
+  whole-element store's helper nothing stays.
+
+Why reusing a pointer is sound: every fact is keyed on a slot that holds
+a strong reference (a register or global) and is dropped when that slot
+is redefined, so the container outlives the fact; and between the guard
+and the reuse no helper, callee or host code ran (they kill all facts),
+so nothing could reallocate the data, change the length or kind, take a
+borrow, or add a reference (in machine code only helpers change
+reference counts; an inline drop check calls its helper on a cold path
+whose join is a block switch). A callee that shrinks, grows, clears,
+replaces or shares the array is therefore always seen: the access after
+the call reloads and re-checks everything.
+
+`tests/jit.rs` tries to break these rules with differential tests
+against the interpreter (two registers or a global and a register naming
+the same array, `p[i]`/`p[j]` with equal indices, field stores of
+different classes through aliases, a callee or host function changing
+the container between two accesses, shared structs copied mid-loop,
+store slow paths followed by reads) and with the random program
+generators, which mix those shapes into loops.
 
 **Layouts.** `Value` (`repr(C, u8)` with the JIT), `Array` (`repr(C,
 u8)`), and the single-allocation `StructValue`/`EnumValue` have defined
@@ -705,6 +769,15 @@ side effects and printed output. It covers:
   `break`/`continue`, nested loops over the same array, empty arrays,
   globals, on-stack replacement, a host borrow, every instruction and
   allocation budget;
+- reused guard facts: two registers, or a global and a register, naming
+  one array; `a[i]` and `b[j]` with `i == j` written and read in turn;
+  callees and host functions growing, shrinking, re-kinding or
+  replacing the array between two accesses; structs shared mid-loop
+  (copy on write after a fact proved them unique); index registers
+  redefined between accesses; whole-element stores followed by field
+  writes; bounds at `i64::MIN`, `-1`, the length and `i64::MAX`; long
+  loops entered by on-stack replacement; every instruction budget and
+  allocation budgets;
 - every inline container path in a hot loop that must compile and run
   without a single side exit (`Module::jit_stats`, `jit_is_compiled`),
   and after every differential run, that no function the analysis
@@ -713,7 +786,9 @@ side effects and printed output. It covers:
   structs with `mut fn`, arrays of every kind and of structs, enums with
   `match`, maps, `while` with `break`/`continue`, vectors and
   quaternions, globals changed by callees and recursion, `for` loops over
-  arrays the body or a callee mutates, each also under
+  arrays the body or a callee mutates, aliased arrays (a local alias of
+  a local and of a global, rebound at random, indices that may be
+  equal, struct copies taken between writes), each also under
   instruction and allocation budgets. `SPARK_JIT_FUZZ_SEEDS=N` raises the
   default of 150 and 120 seeds;
 - the whole suite again with `SPARK_JIT_INLINE=0`, in a child process.

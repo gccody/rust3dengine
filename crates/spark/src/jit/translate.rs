@@ -688,11 +688,80 @@ struct Tr<'a, 'b, 'c, C> {
     /// come from SSA variables, so differing definitions become block
     /// parameters).
     exit_stub: Option<ExitStub>,
+    /// Guard facts valid at the current point (see [`Facts`]).
+    facts: Facts,
+    /// Per register: bumped at every definition, so that facts keyed on
+    /// an older value of the register no longer match.
+    gens: Vec<u32>,
     /// SSA variables declared so far (see [`MAX_VAR_BLOCKS`]).
     nvars: usize,
     /// The function went over a size limit of one compile
     /// ([`Self::over_limit`]): the translation stops at the next check.
     over: bool,
+}
+
+/// Where an array that facts are about is held: a register (with its
+/// definition generation, see `Tr::gens`) or a global.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArrKey {
+    Reg(usize, u32),
+    Global(u16),
+}
+
+/// A struct that facts are about: element `idx` (a register and its
+/// generation) of an array, or the struct in a register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ElemKey {
+    Index(ArrKey, usize, u32),
+    Reg(usize, u32),
+}
+
+/// An array's guards passed: it is an array of storage kind `kind` that
+/// may be read (`write`: written), with this data pointer and length.
+#[derive(Clone, Copy, Debug)]
+struct ArrFact {
+    key: ArrKey,
+    kind: u8,
+    write: bool,
+    data: ir::Value,
+    len: ir::Value,
+}
+
+/// A struct's guards passed: fields `0..proven` exist and start at
+/// `items` (the struct has `nfields` fields); `unique`: nothing else
+/// references it (in-place writes are what copy on write would do).
+#[derive(Clone, Copy, Debug)]
+struct ElemFact {
+    key: ElemKey,
+    items: ir::Value,
+    nfields: ir::Value,
+    addr: ir::Value,
+    proven: usize,
+    unique: bool,
+    /// Checked as "struct or enum" (`items` depends on which): a write
+    /// first checks the tag at `slot` again for a struct.
+    enums: bool,
+    slot: (ir::Value, i32),
+}
+
+/// Field `field` of a struct holds a plain value of class `k`.
+#[derive(Clone, Copy, Debug)]
+struct FieldFact {
+    key: ElemKey,
+    field: usize,
+    k: Class,
+}
+
+/// What the guards already passed on every path to the current point
+/// prove (see "Guard facts" in `docs/spark/jit.md`). Facts only live
+/// along a straight line of guard continuations: every other block
+/// switch, every helper or call, and every definition of a register they
+/// are keyed on ends them.
+#[derive(Clone, Debug, Default)]
+struct Facts {
+    arrs: Vec<ArrFact>,
+    elems: Vec<ElemFact>,
+    fields: Vec<FieldFact>,
 }
 
 /// Key and block of a shared side-exit stub (see `Tr::exit_stub`).
@@ -772,6 +841,8 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             lay,
             dirty_cut,
             exit_stub: None,
+            facts: Facts::default(),
+            gens: vec![0; an.nregs],
             nvars: 1,
             over: false,
         }
@@ -844,8 +915,32 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         sr
     }
 
-    /// Calls helper at `addr` with signature `sig`.
+    /// Switches to `blk`, ending every guard fact: a block other than a
+    /// guard's continuation may be reached on paths the facts were not
+    /// established on.
+    fn switch_to(&mut self, blk: ir::Block) {
+        self.facts = Facts::default();
+        self.b.switch_to_block(blk);
+    }
+
+    /// Switches to `blk`, a block dominated by the current one whose only
+    /// other predecessors (if any) are cold blocks that end in a side
+    /// exit, keeping the guard facts `keep`.
+    fn continue_in(&mut self, blk: ir::Block, keep: Facts) {
+        self.b.switch_to_block(blk);
+        self.facts = keep;
+    }
+
+    /// Calls helper at `addr` with signature `sig`. Helpers may change
+    /// anything in memory: every guard fact ends.
     fn call_helper(&mut self, sig: ir::SigRef, addr: usize, args: &[ir::Value]) -> Vec<ir::Value> {
+        self.facts = Facts::default();
+        self.call_pure(sig, addr, args)
+    }
+
+    /// Calls a pure function (a math builtin) at `addr`: it touches no
+    /// memory, so the guard facts stay.
+    fn call_pure(&mut self, sig: ir::SigRef, addr: usize, args: &[ir::Value]) -> Vec<ir::Value> {
         let a = self.i64c(addr as i64);
         let inst = self.b.ins().call_indirect(sig, a, args);
         self.b.inst_results(inst).to_vec()
@@ -939,7 +1034,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         let Some(regs) = regs else {
             return;
         };
-        self.b.switch_to_block(d);
+        self.switch_to(d);
         let p = self.b.block_params(d).to_vec();
         for &(r, k) in &regs {
             let vals = self.read_var(r, k);
@@ -1001,17 +1096,27 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         self.over_limit();
         match on {
             Fail::Exit(pc) => {
+                let keep = self.facts.clone();
                 self.limit_dirty(pc);
-                let (d, args, fill) = self.exit_block(pc);
+                // The stub's arguments (pc, fuel adjustment) are made and
+                // passed in a cold block of their own: made in the hot
+                // block, or passed on the conditional branch itself, they
+                // would be materialized in the hot path.
+                let e = self.b.create_block();
+                self.b.set_cold_block(e);
                 let c = self.b.create_block();
-                self.b.ins().brif(fail, d, &args, c, NOARGS);
+                self.b.ins().brif(fail, e, NOARGS, c, NOARGS);
+                self.b.switch_to_block(e);
+                let (d, args, fill) = self.exit_block(pc);
+                self.b.ins().jump(d, &args);
                 self.fill_exit(d, fill);
-                self.b.switch_to_block(c);
+                self.continue_in(c, keep);
             }
             Fail::Slow(slow) => {
+                let keep = self.facts.clone();
                 let c = self.b.create_block();
                 self.b.ins().brif(fail, slow, NOARGS, c, NOARGS);
-                self.b.switch_to_block(c);
+                self.continue_in(c, keep);
             }
         }
     }
@@ -1019,36 +1124,38 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
     /// [`Self::guard`] for a soft exit (`why`: a `ctx::SOFT_*` reason):
     /// a cold block records the reason and branches to the shared stub.
     fn guard_soft_shared(&mut self, fail: ir::Value, pc: usize, why: u8) {
+        let keep = self.facts.clone();
         self.limit_dirty(pc);
-        let (d, args, fill) = self.exit_block(pc);
         let mark = self.b.create_block();
         self.b.set_cold_block(mark);
         let c = self.b.create_block();
         self.b.ins().brif(fail, mark, NOARGS, c, NOARGS);
-        self.b.switch_to_block(mark);
+        self.switch_to(mark);
+        let (d, args, fill) = self.exit_block(pc);
         let w = self.b.ins().iconst(types::I8, i64::from(why));
         let ctxv = self.ctxv;
         self.b.ins().store(flags(), w, ctxv, OFF_EXIT_SOFT);
         self.b.ins().jump(d, &args);
         self.fill_exit(d, fill);
-        self.b.switch_to_block(c);
+        self.continue_in(c, keep);
     }
 
     /// Leaves machine code before `pc` if `fail` is true, flagging the
     /// exit as soft (`why`: a `ctx::SOFT_*` reason) so that it does not
     /// count towards abandoning the function. Not shared: rare.
     fn guard_soft(&mut self, fail: ir::Value, pc: usize, why: u8) {
+        let keep = self.facts.clone();
         self.limit_dirty(pc);
         let d = self.b.create_block();
         self.b.set_cold_block(d);
         let c = self.b.create_block();
         self.b.ins().brif(fail, d, NOARGS, c, NOARGS);
-        self.b.switch_to_block(d);
+        self.switch_to(d);
         let w = self.b.ins().iconst(types::I8, i64::from(why));
         let ctxv = self.ctxv;
         self.b.ins().store(flags(), w, ctxv, OFF_EXIT_SOFT);
         self.emit_deopt(pc);
-        self.b.switch_to_block(c);
+        self.continue_in(c, keep);
     }
 
     /// Always leaves machine code before `pc` (an instruction that would
@@ -1114,7 +1221,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         self.b.set_cold_block(d);
         let c = self.b.create_block();
         self.b.ins().brif(heap, d, NOARGS, c, NOARGS);
-        self.b.switch_to_block(d);
+        self.switch_to(d);
         let slot = self.b.ins().iadd_imm_s(p, i64::from(off));
         let sig = self.sig("drop", &[types::I64, types::I64], &[types::I64]);
         let ctxv = self.ctxv;
@@ -1123,7 +1230,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r, 0);
         let fl = self.fail_blk;
         self.b.ins().brif(neg, fl, NOARGS, c, NOARGS);
-        self.b.switch_to_block(c);
+        self.switch_to(c);
     }
 
     /// Leaves machine code before `pc` (softly) if one of the dead
@@ -1152,6 +1259,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
 
     /// Defines register `r` as a plain value computed by machine code.
     fn def(&mut self, r: usize, k: Class, vals: &[ir::Value]) {
+        self.bump(r);
         if self.st[r].heap {
             let base = self.basev;
             self.drop_check_at(base, Self::slot_off(r));
@@ -1172,7 +1280,24 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
 
     /// Register `r` was written in memory by a helper or callee.
     fn def_mem(&mut self, r: usize) {
+        self.bump(r);
         self.st.set(r, MEM);
+    }
+
+    /// Register `r` gets a new value: facts keyed on its old one end.
+    fn bump(&mut self, r: usize) {
+        if let Some(g) = self.gens.get_mut(r) {
+            *g = g.wrapping_add(1);
+            let gen_now = *g;
+            let stale = |k: &ArrKey| matches!(*k, ArrKey::Reg(x, gn) if x == r && gn != gen_now);
+            let stale_e = |k: &ElemKey| match *k {
+                ElemKey::Index(a, i, gi) => stale(&a) || (i == r && gi != gen_now),
+                ElemKey::Reg(x, gn) => x == r && gn != gen_now,
+            };
+            self.facts.arrs.retain(|f| !stale(&f.key));
+            self.facts.elems.retain(|f| !stale_e(&f.key));
+            self.facts.fields.retain(|f| !stale_e(&f.key));
+        }
     }
 
     // ---- control flow ----
@@ -1283,7 +1408,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
 
     fn fill_pending(&mut self, pending: Vec<Pending>) -> R<()> {
         for p in pending {
-            self.b.switch_to_block(p.blk);
+            self.switch_to(p.blk);
             self.reconcile_and_jump(p.target_pc)?;
         }
         Ok(())
@@ -1332,7 +1457,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             let isz = self.b.ins().icmp_imm_s(IntCC::Equal, entryp, 0);
             self.b.ins().brif(isz, normal, NOARGS, dispatch, NOARGS);
 
-            self.b.switch_to_block(ex);
+            self.switch_to(ex);
             let ctxv = self.ctxv;
             let pc32 = self.b.ins().ireduce(types::I32, pcp);
             self.b.ins().store(flags(), pc32, ctxv, OFF_EXIT_PC);
@@ -1346,13 +1471,13 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             let z = self.ret_zeros();
             self.b.ins().return_(&z);
 
-            self.b.switch_to_block(fl);
+            self.switch_to(fl);
             let z = self.ret_zeros();
             self.b.ins().return_(&z);
 
             // Native call entry: check the native stack, then start with
             // the plain parameters in variables.
-            self.b.switch_to_block(normal);
+            self.switch_to(normal);
             let sp = self.b.ins().get_stack_pointer(types::I64);
             let floor = self
                 .b
@@ -1388,7 +1513,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
 
             // Interpreter entries: load the cached registers of the entry
             // point's state from memory.
-            self.b.switch_to_block(dispatch);
+            self.switch_to(dispatch);
             let mut stubs = Vec::new();
             for &epc in &self.an.entries {
                 stubs.push((epc, self.b.create_block()));
@@ -1402,7 +1527,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             let idx = self.b.ins().ireduce(types::I32, entryp);
             self.b.ins().br_table(idx, jt);
             for (epc, blk) in stubs {
-                self.b.switch_to_block(blk);
+                self.switch_to(blk);
                 self.st = RegStates::new(vec![MEM; self.an.nregs]);
                 let bi = self.an.block_of[epc];
                 self.raw_fuel = Some(fuelp);
@@ -1427,7 +1552,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 continue;
             }
             let blk = self.blocks[bi];
-            self.b.switch_to_block(blk);
+            self.switch_to(blk);
             let cut = self.dirty_cut[bi];
             self.st = RegStates::new(
                 entry_state
@@ -1736,15 +1861,15 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         self.b.set_cold_block(negb);
         let ok = self.b.create_block();
         self.b.ins().brif(neg, negb, NOARGS, ok, NOARGS);
-        self.b.switch_to_block(negb);
+        self.switch_to(negb);
         let is_deopt = self.b.ins().icmp_imm_s(IntCC::Equal, r, -2);
         let d = self.b.create_block();
         self.b.set_cold_block(d);
         let fl = self.fail_blk;
         self.b.ins().brif(is_deopt, d, NOARGS, fl, NOARGS);
-        self.b.switch_to_block(d);
+        self.switch_to(d);
         self.emit_deopt(pc);
-        self.b.switch_to_block(ok);
+        self.switch_to(ok);
         let nf = self.b.ins().iadd_imm_s(r, -rest);
         self.b.def_var(self.fuel, nf);
         if let Some(from) = e.clobber_from {
@@ -1862,7 +1987,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 self.b.set_cold_block(cb);
                 let cont = self.b.create_block();
                 self.b.ins().brif(crit, cb, NOARGS, cont, NOARGS);
-                self.b.switch_to_block(cb);
+                self.switch_to(cb);
                 let f = self.b.use_var(self.fuel);
                 let fi = self.i64c(self.fidx as i64);
                 let pcv = self.i64c(pc as i64);
@@ -1872,7 +1997,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r, 0);
                 let fl = self.fail_blk;
                 self.b.ins().brif(neg, fl, NOARGS, cont, NOARGS);
-                self.b.switch_to_block(cont);
+                self.switch_to(cont);
             }
             I::IntToFloat { dst, src } => {
                 let Some(x) = self.op1(src, K::Int) else {
@@ -2360,6 +2485,269 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             .ok_or_else(|| "inline plan without a plain result".to_string())
     }
 
+    // ---- guard facts (see `Facts`) ----
+
+    fn gen_of(&self, r: usize) -> u32 {
+        self.gens.get(r).copied().unwrap_or(0)
+    }
+
+    fn arr_key(&self, src: ArrSrc) -> ArrKey {
+        match src {
+            ArrSrc::Reg(r) => ArrKey::Reg(r, self.gen_of(r)),
+            ArrSrc::Global(g) => ArrKey::Global(g),
+        }
+    }
+
+    /// The struct element `arr[idx]` as a fact key.
+    fn elem_key(&self, src: ArrSrc, idx: Reg) -> ElemKey {
+        let i = usize::from(idx);
+        ElemKey::Index(self.arr_key(src), i, self.gen_of(i))
+    }
+
+    fn elem_fact(&self, key: ElemKey) -> Option<ElemFact> {
+        self.facts.elems.iter().find(|f| f.key == key).copied()
+    }
+
+    /// Whether `src` names a slot that exists (a global index in range).
+    fn arr_slot_valid(&self, src: ArrSrc) -> Option<()> {
+        match src {
+            ArrSrc::Reg(_) => Some(()),
+            ArrSrc::Global(g) => (usize::from(g) < self.module.globals.len()).then_some(()),
+        }
+    }
+
+    /// [`Self::load_array`] for the array at `src`, unless a fact already
+    /// proves the same guards (same holder, same storage kind, writable
+    /// if `write`); records the fact. `None` if `src` is not a valid
+    /// global.
+    fn fact_array(
+        &mut self,
+        l: &Layout,
+        src: ArrSrc,
+        kind: u8,
+        write: bool,
+        on: Fail,
+    ) -> Option<(ir::Value, ir::Value)> {
+        let key = self.arr_key(src);
+        if let Some(f) = self
+            .facts
+            .arrs
+            .iter()
+            .find(|f| f.key == key && f.kind == kind && (f.write || !write))
+        {
+            return Some((f.data, f.len));
+        }
+        let (p, off) = self.arr_slot(src)?;
+        let (data, len) = self.load_array(l, p, off, kind, write, on);
+        self.facts.arrs.retain(|f| f.key != key);
+        self.facts.arrs.push(ArrFact {
+            key,
+            kind,
+            write,
+            data,
+            len,
+        });
+        Some((data, len))
+    }
+
+    /// Checks that the slot at `p + off` holds a struct (`enums`: or an
+    /// enum) and records it as fact `key` (no fields proven yet).
+    fn struct_fact(
+        &mut self,
+        l: &Layout,
+        key: ElemKey,
+        p: ir::Value,
+        off: i32,
+        enums: bool,
+        on: Fail,
+    ) {
+        let tag = self.load_tag(p, off);
+        let is_struct = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, tag, i64::from(TAG_STRUCT));
+        let items = if enums {
+            let is_enum = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, tag, i64::from(TAG_ENUM));
+            let ok = self.b.ins().bor(is_struct, is_enum);
+            let bad = self.b.ins().bxor_imm_s(ok, 1);
+            self.check(bad, on);
+            let st = self.i64c(i64::from(l.st_fields));
+            let en = self.i64c(i64::from(l.en_payload));
+            self.b.ins().select(is_enum, en, st)
+        } else {
+            let bad = self.b.ins().bxor_imm_s(is_struct, 1);
+            self.check(bad, on);
+            self.i64c(i64::from(l.st_fields))
+        };
+        let addr = self.b.ins().load(types::I64, flags(), p, off + l.fat_addr);
+        let nfields = self.b.ins().load(types::I64, flags(), p, off + l.fat_len);
+        let items = self.b.ins().iadd(addr, items);
+        self.facts.elems.retain(|f| f.key != key);
+        self.facts.fields.retain(|f| f.key != key);
+        self.facts.elems.push(ElemFact {
+            key,
+            items,
+            nfields,
+            addr,
+            proven: 0,
+            unique: false,
+            enums,
+            slot: (p, off),
+        });
+    }
+
+    /// The address of field `field` of struct fact `key`, checking first
+    /// (unless a fact proves it) that the struct has that field and, with
+    /// `unique`, that nothing else references it. `None` without the fact.
+    fn fact_field_addr(
+        &mut self,
+        key: ElemKey,
+        field: usize,
+        unique: bool,
+        on: Fail,
+    ) -> Option<ir::Value> {
+        let mut f = self.elem_fact(key)?;
+        if unique && f.enums {
+            // Writes need a struct (then `items` is the struct's fields).
+            let (p, off) = f.slot;
+            let tag = self.load_tag(p, off);
+            let bad = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::NotEqual, tag, i64::from(TAG_STRUCT));
+            self.check(bad, on);
+            if let Some(e) = self.facts.elems.iter_mut().find(|e| e.key == key) {
+                e.enums = false;
+            }
+            f.enums = false;
+        }
+        let need_len = f.proven <= field;
+        let need_unique = unique && !f.unique;
+        if need_len || need_unique {
+            let mut bad = None;
+            if need_len {
+                bad = Some(self.b.ins().icmp_imm_s(
+                    IntCC::UnsignedLessThanOrEqual,
+                    f.nfields,
+                    i64::try_from(field).unwrap_or(i64::MAX),
+                ));
+            }
+            if need_unique {
+                let l = *self.lay?;
+                let s = self.b.ins().load(types::I64, flags(), f.addr, l.st_strong);
+                let w = self.b.ins().load(types::I64, flags(), f.addr, l.st_weak);
+                let bs = self.b.ins().icmp_imm_s(IntCC::NotEqual, s, l.unique_strong);
+                let bw = self.b.ins().icmp_imm_s(IntCC::NotEqual, w, l.unique_weak);
+                let shared = self.b.ins().bor(bs, bw);
+                bad = Some(match bad {
+                    Some(b) => self.b.ins().bor(b, shared),
+                    None => shared,
+                });
+            }
+            if let Some(bad) = bad {
+                self.check(bad, on);
+            }
+            if let Some(e) = self.facts.elems.iter_mut().find(|e| e.key == key) {
+                if need_len {
+                    e.proven = e.proven.max(field + 1);
+                }
+                if need_unique {
+                    e.unique = true;
+                }
+            }
+        }
+        let items = self.elem_fact(key)?.items;
+        Some(self.b.ins().iadd_imm_s(items, 24 * field as i64))
+    }
+
+    /// Loads field `field` (at `a`) of struct fact `key` as class `k`,
+    /// checking its tag unless a fact proves it.
+    fn fact_load_field(
+        &mut self,
+        key: ElemKey,
+        a: ir::Value,
+        field: usize,
+        k: Class,
+        on: Fail,
+    ) -> Vec<ir::Value> {
+        let known = self
+            .facts
+            .fields
+            .iter()
+            .any(|f| f.key == key && f.field == field && f.k == k);
+        if known {
+            return class_types(k)
+                .iter()
+                .enumerate()
+                .map(|(i, t)| self.b.ins().load(*t, flags(), a, comp_offset(k, i)))
+                .collect();
+        }
+        let v = self.load_value(a, k, on);
+        self.facts
+            .fields
+            .retain(|f| !(f.key == key && f.field == field));
+        self.facts.fields.push(FieldFact { key, field, k });
+        v
+    }
+
+    /// Stores a plain value of class `k` into field `field` (at `a`) of
+    /// struct fact `key`, checking first that the field holds no heap
+    /// value unless a fact proves it holds a plain one. Afterwards the
+    /// field holds class `k`; a fact about the same field of another
+    /// struct survives only if it says the same class (the two may be the
+    /// same struct).
+    fn fact_store_field(
+        &mut self,
+        key: ElemKey,
+        a: ir::Value,
+        field: usize,
+        k: Class,
+        vals: &[ir::Value],
+        on: Fail,
+    ) {
+        let plain = self
+            .facts
+            .fields
+            .iter()
+            .any(|f| f.key == key && f.field == field);
+        if plain {
+            store_value(self.b, k, vals, a, 0);
+        } else {
+            self.store_value_checked(a, k, vals, on);
+        }
+        self.facts
+            .fields
+            .retain(|f| !(f.field == field && (f.key == key || f.k != k)));
+        self.facts.fields.push(FieldFact { key, field, k });
+    }
+
+    /// The facts that still hold after an inline store's slow path (its
+    /// helper) rejoined the fast path: those established before the
+    /// store, minus what the helper may have changed. A field store's
+    /// helper (`set_index_field`, the `SetField` step) writes one value
+    /// slot of a `Values` array (possibly replacing the element by a copy)
+    /// or of a register (`reg`), and never reallocates, reshapes or
+    /// borrows an array beyond its own call: array facts stay, element
+    /// and field facts of arrays and of `reg` end. A whole-element store
+    /// (`set_index`) may change an array's storage kind: nothing stays.
+    fn facts_after_store_helper(before: Facts, field_store: bool, reg: Option<usize>) -> Facts {
+        if !field_store {
+            return Facts::default();
+        }
+        let keep = |k: &ElemKey| match *k {
+            ElemKey::Index(..) => false,
+            ElemKey::Reg(r, _) => Some(r) != reg,
+        };
+        Facts {
+            arrs: before.arrs,
+            elems: before.elems.into_iter().filter(|f| keep(&f.key)).collect(),
+            fields: before.fields.into_iter().filter(|f| keep(&f.key)).collect(),
+        }
+    }
+
     /// The base pointer and offset of an array operand's slot; `None` for a
     /// global index the module does not have.
     fn arr_slot(&mut self, src: ArrSrc) -> Option<(ir::Value, i32)> {
@@ -2434,63 +2822,6 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         self.b.ins().iadd(data, o)
     }
 
-    /// Checks that the slot at `p + off` holds a struct (or, with
-    /// `enums`, an enum) with more than `field` fields, and returns the
-    /// address of that field's `Value`. `unique`: the struct must also be
-    /// referenced from nowhere else (`Rc::get_mut` would succeed), so that
-    /// writing it in place is what copy on write would do.
-    #[allow(clippy::too_many_arguments)]
-    fn field_addr(
-        &mut self,
-        l: &Layout,
-        p: ir::Value,
-        off: i32,
-        field: usize,
-        enums: bool,
-        unique: bool,
-        on: Fail,
-    ) -> ir::Value {
-        let tag = self.load_tag(p, off);
-        let is_struct = self
-            .b
-            .ins()
-            .icmp_imm_s(IntCC::Equal, tag, i64::from(TAG_STRUCT));
-        let items = if enums {
-            let is_enum = self
-                .b
-                .ins()
-                .icmp_imm_s(IntCC::Equal, tag, i64::from(TAG_ENUM));
-            let ok = self.b.ins().bor(is_struct, is_enum);
-            let bad = self.b.ins().bxor_imm_s(ok, 1);
-            self.check(bad, on);
-            let st = self.i64c(i64::from(l.st_fields));
-            let en = self.i64c(i64::from(l.en_payload));
-            self.b.ins().select(is_enum, en, st)
-        } else {
-            let bad = self.b.ins().bxor_imm_s(is_struct, 1);
-            self.check(bad, on);
-            self.i64c(i64::from(l.st_fields))
-        };
-        let addr = self.b.ins().load(types::I64, flags(), p, off + l.fat_addr);
-        let len = self.b.ins().load(types::I64, flags(), p, off + l.fat_len);
-        let mut bad = self.b.ins().icmp_imm_s(
-            IntCC::UnsignedLessThanOrEqual,
-            len,
-            i64::try_from(field).unwrap_or(i64::MAX),
-        );
-        if unique {
-            let s = self.b.ins().load(types::I64, flags(), addr, l.st_strong);
-            let w = self.b.ins().load(types::I64, flags(), addr, l.st_weak);
-            let bs = self.b.ins().icmp_imm_s(IntCC::NotEqual, s, l.unique_strong);
-            let bw = self.b.ins().icmp_imm_s(IntCC::NotEqual, w, l.unique_weak);
-            let shared = self.b.ins().bor(bs, bw);
-            bad = self.b.ins().bor(bad, shared);
-        }
-        self.check(bad, on);
-        let base = self.b.ins().iadd(addr, items);
-        self.b.ins().iadd_imm_s(base, 24 * field as i64)
-    }
-
     /// Loads the plain value of class `k` from the `Value` at `a`, checking
     /// its tag.
     fn load_value(&mut self, a: ir::Value, k: Class, on: Fail) -> Vec<ir::Value> {
@@ -2549,7 +2880,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         self.b.set_cold_block(cb);
         let cont = self.b.create_block();
         self.b.ins().brif(crit, cb, NOARGS, cont, NOARGS);
-        self.b.switch_to_block(cb);
+        self.switch_to(cb);
         let rest = i64::from(self.an.charged_after[pc]) - 1;
         let f = self.b.use_var(self.fuel);
         let f = self.b.ins().iadd_imm_s(f, rest);
@@ -2561,7 +2892,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r, 0);
         let fl = self.fail_blk;
         self.b.ins().brif(neg, fl, NOARGS, cont, NOARGS);
-        self.b.switch_to_block(cont);
+        self.switch_to(cont);
     }
 
     /// A [`Plan::Inline`] instruction.
@@ -2610,10 +2941,17 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             }
             I::GetField { dst, src, field } => {
                 let k = Self::def_class(e, dst)?;
-                let base = self.basev;
-                let off = Self::slot_off(usize::from(src));
-                let a = self.field_addr(&l, base, off, usize::from(field), true, false, exit);
-                let vals = self.load_value(a, k, exit);
+                let r = usize::from(src);
+                let key = ElemKey::Reg(r, self.gen_of(r));
+                if self.elem_fact(key).is_none() {
+                    let base = self.basev;
+                    self.struct_fact(&l, key, base, Self::slot_off(r), true, exit);
+                }
+                let fi = usize::from(field);
+                let a = self
+                    .fact_field_addr(key, fi, false, exit)
+                    .ok_or("struct fact")?;
+                let vals = self.fact_load_field(key, a, fi, k, exit);
                 self.def(usize::from(dst), k, &vals);
             }
             I::ForEach { base, target } => {
@@ -2703,24 +3041,33 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 let Some(vals) = self.op(src, k) else {
                     return Ok(());
                 };
+                let before = self.facts.clone();
                 let slow = self.b.create_block();
                 self.b.set_cold_block(slow);
                 let join = self.b.create_block();
                 let on = Fail::Slow(slow);
-                let base = self.basev;
-                let off = Self::slot_off(usize::from(dst));
-                let a = self.field_addr(&l, base, off, usize::from(field), false, true, on);
-                self.store_value_checked(a, k, &vals, on);
+                let r = usize::from(dst);
+                let key = ElemKey::Reg(r, self.gen_of(r));
+                if self.elem_fact(key).is_none() {
+                    let base = self.basev;
+                    self.struct_fact(&l, key, base, Self::slot_off(r), false, on);
+                }
+                let fi = usize::from(field);
+                let a = self
+                    .fact_field_addr(key, fi, true, on)
+                    .ok_or("struct fact")?;
+                self.fact_store_field(key, a, fi, k, &vals, on);
                 self.b.ins().jump(join, NOARGS);
                 // Slow path: the interpreter's handler (copy on write,
                 // dropping the old field value, faults).
-                self.b.switch_to_block(slow);
+                self.switch_to(slow);
                 let saved = self.st.clone();
                 self.flush(usize::from(src));
                 self.step(pc, e)?;
                 self.b.ins().jump(join, NOARGS);
                 self.st = saved;
-                self.b.switch_to_block(join);
+                self.switch_to(join);
+                self.facts = Self::facts_after_store_helper(before, true, Some(r));
             }
             other => return Err(format!("no inline translation for {other:?}")),
         }
@@ -2745,21 +3092,31 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             return;
         };
         let exit = Fail::Exit(pc);
-        let Some((p, off)) = self.arr_slot(src) else {
-            self.force_deopt(pc);
-            return;
-        };
         let vals = match field {
             None => {
-                let (data, len) = self.load_array(l, p, off, raw_kind(k), false, exit);
+                let Some((data, len)) = self.fact_array(l, src, raw_kind(k), false, exit) else {
+                    self.force_deopt(pc);
+                    return;
+                };
                 let a = self.elem_addr(data, len, iv, raw_size(k), exit);
                 self.load_raw(a, k)
             }
             Some(fi) => {
-                let (data, len) = self.load_array(l, p, off, KIND_VALUES, false, exit);
-                let slot = self.elem_addr(data, len, iv, i64::from(SLOT), exit);
-                let a = self.field_addr(l, slot, 0, fi, true, false, exit);
-                self.load_value(a, k, exit)
+                let key = self.elem_key(src, idx);
+                if self.elem_fact(key).is_none() {
+                    let Some((data, len)) = self.fact_array(l, src, KIND_VALUES, false, exit)
+                    else {
+                        self.force_deopt(pc);
+                        return;
+                    };
+                    let slot = self.elem_addr(data, len, iv, i64::from(SLOT), exit);
+                    self.struct_fact(l, key, slot, 0, true, exit);
+                }
+                let Some(a) = self.fact_field_addr(key, fi, false, exit) else {
+                    self.force_deopt(pc);
+                    return;
+                };
+                self.fact_load_field(key, a, fi, k, exit)
             }
         };
         self.def(usize::from(dst), k, &vals);
@@ -2787,30 +3144,41 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         let Some(vals) = self.op(src, k) else {
             return Ok(());
         };
-        let Some((p, off)) = self.arr_slot(asrc) else {
+        if self.arr_slot_valid(asrc).is_none() {
             self.force_deopt(pc);
             return Ok(());
-        };
+        }
+        let before = self.facts.clone();
         let slow = self.b.create_block();
         self.b.set_cold_block(slow);
         let join = self.b.create_block();
         let on = Fail::Slow(slow);
         match field {
             None => {
-                let (data, len) = self.load_array(l, p, off, raw_kind(k), true, on);
+                let (data, len) = self
+                    .fact_array(l, asrc, raw_kind(k), true, on)
+                    .ok_or("array slot")?;
                 let a = self.elem_addr(data, len, iv, raw_size(k), on);
                 self.store_raw(a, k, &vals);
             }
             Some(fi) => {
-                let (data, len) = self.load_array(l, p, off, KIND_VALUES, true, on);
-                let slot = self.elem_addr(data, len, iv, i64::from(SLOT), on);
-                let a = self.field_addr(l, slot, 0, fi, false, true, on);
-                self.store_value_checked(a, k, &vals, on);
+                let key = self.elem_key(asrc, idx);
+                let (data, len) = self
+                    .fact_array(l, asrc, KIND_VALUES, true, on)
+                    .ok_or("array slot")?;
+                if self.elem_fact(key).is_none() {
+                    let slot = self.elem_addr(data, len, iv, i64::from(SLOT), on);
+                    self.struct_fact(l, key, slot, 0, false, on);
+                }
+                let a = self
+                    .fact_field_addr(key, fi, true, on)
+                    .ok_or("struct fact")?;
+                self.fact_store_field(key, a, fi, k, &vals, on);
             }
         }
         self.b.ins().jump(join, NOARGS);
         // Slow path: the instruction's helper, with the source in memory.
-        self.b.switch_to_block(slow);
+        self.switch_to(slow);
         let saved = self.st.clone();
         self.flush(usize::from(src));
         if !self.lean(pc, e)? {
@@ -2818,7 +3186,8 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         }
         self.b.ins().jump(join, NOARGS);
         self.st = saved;
-        self.b.switch_to_block(join);
+        self.switch_to(join);
+        self.facts = Self::facts_after_store_helper(before, field.is_some(), None);
         // The helper closes a write-back sequence itself; the fast path
         // does it here (a no-op after the helper).
         self.end_critical_check(pc);
@@ -2868,7 +3237,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         let taken = self.b.append_block_param(merge, types::I8);
         let nidx = self.b.append_block_param(merge, types::I64);
         self.b.ins().brif(done, fin, NOARGS, load, NOARGS);
-        self.b.switch_to_block(load);
+        self.switch_to(load);
         let kind = self.b.ins().load(types::I8, flags(), inner, l.arr_tag);
         let bad = self
             .b
@@ -2890,12 +3259,12 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         self.b
             .ins()
             .jump(merge, &[BlockArg::from(one), BlockArg::from(n)]);
-        self.b.switch_to_block(fin);
+        self.switch_to(fin);
         let zero = self.b.ins().iconst(types::I8, 0);
         self.b
             .ins()
             .jump(merge, &[BlockArg::from(zero), BlockArg::from(iv)]);
-        self.b.switch_to_block(merge);
+        self.switch_to(merge);
         self.def(usize::from(base) + 1, Class::Int, &[nidx]);
         self.def_mem(var);
         // Loaded: the body (next pc); done: the loop's end.
@@ -2922,7 +3291,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         self.b.set_cold_block(fb);
         let ok = self.b.create_block();
         self.b.ins().brif(neg, fb, NOARGS, ok, NOARGS);
-        self.b.switch_to_block(fb);
+        self.switch_to(fb);
         let ctxv = self.ctxv;
         if let Some(f) = fuel {
             self.b.ins().store(flags(), f, ctxv, OFF_EXIT_FUEL);
@@ -2937,7 +3306,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         self.b.ins().store(flags(), fi, ctxv, OFF_EXIT_FUNC);
         let fl = self.fail_blk;
         self.b.ins().jump(fl, NOARGS);
-        self.b.switch_to_block(ok);
+        self.switch_to(ok);
     }
 
     /// The hottest heap instructions, through their lean helpers; `false`
@@ -3218,7 +3587,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             b => {
                 let addr = super::helpers::math1(b).ok_or("builtin plan")?;
                 let sig = self.sig("math1", &[types::F64], &[types::F64]);
-                self.call_helper(sig, addr, &[x[0]])[0]
+                self.call_pure(sig, addr, &[x[0]])[0]
             }
         };
         self.def(usize::from(dst), kr, &[v]);
@@ -3350,7 +3719,11 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         let zero = self.i64c(0);
         let mut cargs = vec![self.ctxv, cbase, fuel, depth, zero, retp];
         cargs.extend(argv);
+        // The callee may change anything: no guard fact survives the call
+        // (on either path below).
+        let kill_at_call = |t: &mut Self| t.facts = Facts::default();
         let res: Vec<ir::Value> = if usize::from(func) == self.fidx {
+            kill_at_call(self);
             let inst = self.b.ins().call(self.self_ref, &cargs);
             self.b.inst_results(inst).to_vec()
         } else {
@@ -3369,7 +3742,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             self.b
                 .ins()
                 .brif(missing, resolve, NOARGS, docall, &[BlockArg::from(addr)]);
-            self.b.switch_to_block(resolve);
+            self.switch_to(resolve);
             let fi = self.i64c(i64::from(func));
             let ctxv = self.ctxv;
             let sig = self.sig("resolve", &[types::I64, types::I64], &[types::I64]);
@@ -3380,12 +3753,13 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 .ins()
                 .brif(none, docall, &[BlockArg::from(zero)], have, NOARGS);
             // (`docall` with address 0 is never taken: see below.)
-            self.b.switch_to_block(have);
+            self.switch_to(have);
             self.b.ins().jump(docall, &[BlockArg::from(a2)]);
-            self.b.switch_to_block(docall);
+            self.switch_to(docall);
             // A callee without machine code: leave before the call.
             let nocode = self.b.ins().icmp_imm_s(IntCC::Equal, ap, 0);
             self.guard_soft(nocode, pc, ctx::SOFT_NO_CODE);
+            kill_at_call(self);
             let inst = self.b.ins().call_indirect(sref, ap, &cargs);
             self.b.inst_results(inst).to_vec()
         };
@@ -3398,7 +3772,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
 
         // The callee left machine code: become an interpreter frame that
         // resumes after the call.
-        self.b.switch_to_block(unwind);
+        self.switch_to(unwind);
         for r in 0..self.an.nregs {
             if r != usize::from(dst)
                 && self.st[r].k.is_some()
@@ -3417,7 +3791,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
         let fl = self.fail_blk;
         self.b.ins().jump(fl, NOARGS);
 
-        self.b.switch_to_block(cont);
+        self.switch_to(cont);
         self.b.def_var(self.fuel, r0);
         for r in usize::from(args)..self.an.nregs {
             self.def_mem(r);
@@ -3493,7 +3867,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                     let c = self.b.create_block();
                     let fl = self.fail_blk;
                     self.b.ins().brif(neg, fl, NOARGS, c, NOARGS);
-                    self.b.switch_to_block(c);
+                    self.switch_to(c);
                 }
                 let retp = self.retpv;
                 self.drop_check_at(retp, 0);

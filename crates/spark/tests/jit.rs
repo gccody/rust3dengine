@@ -2291,6 +2291,262 @@ fn for_each(n: int) -> float { var fs: [float] = [0.5, 1.5, 2.5]
     }
 }
 
+// ---- Guard facts: guards passed once are not checked again ----
+
+/// Shapes that try to make a reused guard fact wrong: two registers or a
+/// global and a register naming one array, `a[i]`/`b[j]` with `i == j`,
+/// callees and host functions changing the container between two
+/// accesses, structs shared mid-loop (copy on write), index registers
+/// redefined between accesses, whole-element stores followed by field
+/// writes.
+const FACTS: &str = r#"
+struct P {
+    x: float
+    y: float
+    n: int
+}
+var gp: [P] = []
+fn mk(n: int) -> [P] {
+    var a: [P] = []
+    for k in 0..n { a.push(P { x: float(k), y: float(k) * 0.5, n: k }) }
+    return a
+}
+fn bump_all(a: [P]) { for k in 0..a.len() { a[k].x += 1.0 } }
+fn swap_ends(a: [P]) {
+    if a.len() > 1 {
+        let t = a[0]
+        a[0] = a[a.len() - 1]
+        a[a.len() - 1] = t
+    }
+}
+fn shrink_p(a: [P]) { if a.len() > 0 { a.pop() } }
+fn grow_p(a: [P]) { a.push(P { x: 9.0, y: 9.0, n: 9 }) }
+fn alias(mode: int, n: int) -> str {
+    var a = mk(n)
+    var b = a
+    var s = 0.0
+    for i in 0..n {
+        let j = (i * mode + mode) % n
+        s += a[i].x + a[i].y
+        b[j].x = s
+        s += a[i].x * 2.0
+        a[j].n = a[i].n + 1
+        s += float(a[i].n) + b[i].y
+        if mode == 3 and i == 2 { b = mk(n + 1) }
+        if mode == 4 and i == 1 { bump_all(b) }
+        if mode == 5 and i == 1 { shrink_p(b) }
+        if mode == 6 { grow_p(a) }
+        if mode == 7 and i % 2 == 1 { swap_ends(b) }
+        s += a[i].x + b[i].x
+    }
+    return f"{s} {a.len()} {b.len()}"
+}
+fn global_alias(mode: int, n: int) -> str {
+    gp = mk(n)
+    var a = gp
+    var s = 0.0
+    for i in 0..n {
+        s += gp[i].x
+        a[i].x = float(i) * 3.0 + s
+        s += gp[i].x
+        gp[i].y = gp[i].x - a[i].y
+        if mode == 1 and i == 2 { gp = mk(3) }
+        if mode == 2 and i == 1 { grow_p(gp) }
+        if mode == 3 and i == 1 { shrink_p(a) }
+        s += a[i].y + gp[i].y
+    }
+    return f"{s} {gp.len()} {a.len()}"
+}
+fn cow(mode: int, n: int) -> str {
+    var a = mk(n)
+    var keep: [P] = []
+    var s = 0.0
+    for i in 0..n {
+        a[i].x = float(i) + 0.25
+        if mode == 1 or i % 3 == mode {
+            let c = a[i]
+            keep.push(c)
+        }
+        a[i].y = a[i].x * 2.0
+        a[i].x += 1.0
+        s += a[i].x + a[i].y
+    }
+    var t = 0.0
+    for p in keep { t += p.x + p.y }
+    return f"{s} {t} {keep.len()}"
+}
+fn regs(n: int) -> str {
+    var s = 0.0
+    var p = P { x: 1.0, y: 2.0, n: 3 }
+    var hist: [P] = []
+    for i in 0..n {
+        p.x = p.x + 1.0
+        p.y = p.x * 0.5
+        if i % 2 == 0 {
+            var q = p
+            hist.push(q)
+        }
+        p.x = p.y + 3.0
+        p.n += i
+        s += p.x + p.y + float(p.n)
+    }
+    var t = 0.0
+    for h in hist { t += h.x + h.y + float(h.n) }
+    return f"{s} {t}"
+}
+fn index_moves(n: int) -> str {
+    var a = mk(n)
+    var s = 0.0
+    var i = 0
+    while i < n {
+        s += a[i].x
+        i += 1
+        if i < n { s += a[i].x * 10.0 }
+        a[i - 1].y = s
+        s += a[i - 1].y * 0.001
+    }
+    return f"{s}"
+}
+fn whole(n: int) -> str {
+    var a = mk(n)
+    var s = 0.0
+    for i in 0..n {
+        let j = (i + 1) % n
+        s += a[i].x + a[j].x
+        a[j] = a[i]
+        a[j].x += 0.5
+        s += a[i].x + a[j].x + a[j].y
+    }
+    return f"{s}"
+}
+fn host_between(mode: int, n: int) -> str {
+    var xs: [int] = []
+    for k in 0..n { xs.push(k) }
+    var ys = xs
+    var s = 0
+    for i in 0..n {
+        s += xs[i]
+        if mode == 1 and i == 2 { arrays.generalize(ys) }
+        if mode == 2 and i == 3 { arrays.clear(ys) }
+        if mode == 3 and i % 2 == 0 { arrays.grow(ys, i) }
+        if mode == 4 and i == 1 { ys.pop() }
+        s += xs[i] * 3
+        ys[i] = s % 1000
+        s += xs[i]
+    }
+    return f"{s} {xs}"
+}
+fn floats_between(n: int) -> str {
+    var fs: [float] = []
+    for k in 0..n { fs.push(float(k) * 0.5) }
+    var s = 0.0
+    for i in 0..n {
+        s += fs[i]
+        if i == 2 { arrays.devalue(fs) }
+        s += fs[i] * 2.0
+        fs[i] = s
+    }
+    return f"{s} {fs}"
+}
+fn bounds(i: int, n: int) -> str {
+    var xs: [int] = []
+    for k in 0..n { xs.push(k * 2) }
+    var s = 0
+    for r in 0..3 {
+        s += xs[i] + xs[i]
+        xs[i] = s + r
+        s += xs[i]
+    }
+    return f"{s} {xs}"
+}
+"#;
+
+#[test]
+fn reused_guard_facts_match_the_interpreter() {
+    let ok = |func: &str, args: &[Value]| same(FACTS, func, args, 3, &unlimited)[0].result.clone();
+    let mut results = std::collections::BTreeSet::new();
+    for mode in 0..8 {
+        for n in [1, 2, 3, 5, 8] {
+            results.insert(ok("alias", &[Value::Int(mode), Value::Int(n)]));
+            results.insert(ok("global_alias", &[Value::Int(mode), Value::Int(n)]));
+            results.insert(ok("cow", &[Value::Int(mode), Value::Int(n)]));
+            results.insert(ok("host_between", &[Value::Int(mode), Value::Int(n)]));
+        }
+    }
+    // Faults (out of bounds after a shrink) are among the outcomes too.
+    assert!(
+        results.iter().any(|r| r.starts_with("error")),
+        "{results:?}"
+    );
+    assert!(results.len() > 60, "{results:?}");
+    for n in [0, 1, 2, 7] {
+        ok("regs", &[Value::Int(n)]);
+        ok("index_moves", &[Value::Int(n)]);
+        ok("whole", &[Value::Int(n)]);
+        ok("floats_between", &[Value::Int(n)]);
+    }
+    for n in [0, 1, 4] {
+        for i in [i64::MIN, -1, 0, 1, 3, 4, 5, i64::MAX] {
+            ok("bounds", &[Value::Int(i), Value::Int(n)]);
+        }
+    }
+    // Long enough for on-stack replacement into the loops in `Auto`.
+    for (func, args) in [
+        ("alias", vec![Value::Int(1), Value::Int(3000)]),
+        ("cow", vec![Value::Int(2), Value::Int(3000)]),
+        ("host_between", vec![Value::Int(3), Value::Int(3000)]),
+    ] {
+        same(FACTS, func, &args, 2, &unlimited);
+    }
+    if JitMode::available() {
+        for func in [
+            "alias",
+            "global_alias",
+            "cow",
+            "regs",
+            "whole",
+            "host_between",
+        ] {
+            let module = compile_ok(FACTS);
+            let args: &[Value] = if matches!(func, "regs" | "whole") {
+                &[Value::Int(4)]
+            } else {
+                &[Value::Int(1), Value::Int(4)]
+            };
+            run(&module, func, args, JitMode::Eager, 2, &unlimited);
+            assert!(
+                module.jit_is_compiled(func),
+                "{func}: {:?}",
+                module.jit_stats()
+            );
+        }
+    }
+}
+
+#[test]
+fn reused_guard_facts_end_budgets_the_same_way() {
+    for (func, args) in [
+        ("alias", vec![Value::Int(1), Value::Int(4)]),
+        ("alias", vec![Value::Int(5), Value::Int(4)]),
+        ("global_alias", vec![Value::Int(1), Value::Int(4)]),
+        ("cow", vec![Value::Int(1), Value::Int(4)]),
+        ("whole", vec![Value::Int(3)]),
+        ("host_between", vec![Value::Int(3), Value::Int(4)]),
+    ] {
+        let total = same(FACTS, func, &args, 1, &unlimited)[0].instructions;
+        for budget in 1..=total + 1 {
+            same(FACTS, func, &args, 1, &|c: &mut VmConfig| {
+                c.instruction_budget = Some(budget);
+            });
+        }
+        for bytes in (0..3000).step_by(97) {
+            same(FACTS, func, &args, 1, &|c: &mut VmConfig| {
+                c.max_allocation_bytes = Some(bytes);
+            });
+        }
+    }
+}
+
 // ---- Randomized differential testing, containers and control flow ----
 
 /// Expression and statement generator for [`rich_program`]: structs with
@@ -2397,7 +2653,7 @@ impl Rich<'_> {
     }
 
     fn stmt(&mut self, d: u32) -> String {
-        let r = self.0.below(32);
+        let r = self.0.below(40);
         match r {
             0 | 1 => format!("acc = {}", self.int(3)),
             2 => format!("f = {}", self.float(3)),
@@ -2463,6 +2719,33 @@ impl Rich<'_> {
                 "for y in vs {{ v = v + y\n if {} {{ vs = [y, v] }} }}",
                 self.cond()
             ),
+            // Aliases: `pw` is `pz`, `al` is the global `ps` (until a
+            // statement rebinds one of them), indices may be equal.
+            32 => format!(
+                "pz[i & 1].x = pw[{} & 1].x + {}",
+                self.int(1),
+                self.float(1)
+            ),
+            33 => format!(
+                "f += pz[{} & 1].x + pw[i & 1].x\n pw[{} & 1].k += 1\n acc += pz[i & 1].k",
+                self.int(1),
+                self.int(1)
+            ),
+            34 => format!("al[i & 1].x = {}\n f += ps[i & 1].x", self.float(1)),
+            35 => "var c2 = pz[i & 1]\n pz[i & 1].k += 1\n acc += c2.k + pw[i & 1].k".to_string(),
+            36 => format!(
+                "if {} {{ pw = [P {{ x: 2.0, k: 5 }}, P {{ x: f, k: acc & 7 }}] }}",
+                self.cond()
+            ),
+            37 => format!(
+                "if {} {{ ps = [P {{ x: 0.25, k: 1 }}, P {{ x: f, k: 3 }}] }}",
+                self.cond()
+            ),
+            38 => format!(
+                "pz[i & 1] = pw[(i + 1) & 1]\n pz[i & 1].x += {}",
+                self.float(1)
+            ),
+            39 => format!("ps[i & 1].bump({})\n f += al[i & 1].x", self.int(1)),
             _ => format!("acc += {}", self.int(2)),
         }
     }
@@ -2520,9 +2803,12 @@ fn run(a: int, b: int, n: int) -> str {{
     var vs: [vec3] = [vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0)]
     var items: [It] = [It {{ x: 0.5, name: "a" }}]
     var p = P {{ x: 0.5, k: 1 }}
+    var pz: [P] = [P {{ x: 1.5, k: 6 }}, P {{ x: -2.0, k: 7 }}]
+    var pw = pz
+    var al = ps
     for i in 0..n {{
 {body}    }}
-    return f"{{acc}} {{f}} {{v}} {{q}} {{xs}} {{ys}} {{bs}} {{vs}} {{items.len()}} {{p.x}} {{p.k}} {{gi}} {{gf}} {{gb}} {{ps[0].x}} {{ps[1].k}} {{fs}} {{us}} {{cnt}}"
+    return f"{{pz[0].x}} {{pz[1].k}} {{pw[0].x}} {{pw[1].k}} {{al[1].x}} {{acc}} {{f}} {{v}} {{q}} {{xs}} {{ys}} {{bs}} {{vs}} {{items.len()}} {{p.x}} {{p.k}} {{gi}} {{gf}} {{gb}} {{ps[0].x}} {{ps[1].k}} {{fs}} {{us}} {{cnt}}"
 }}"#
     )
 }
