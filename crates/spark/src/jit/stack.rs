@@ -57,6 +57,19 @@ pub(super) const MIN_NATIVE: usize = 32 << 10;
 /// Stack a native call needs left to compile its callee (Cranelift).
 pub(super) const COMPILE_RESERVE: usize = 1 << 20;
 
+/// Native stack one level of native calls may take without checking the
+/// floor itself: functions whose frame (with return address and stack
+/// arguments) fits, and leaf functions, rely on the depth budget
+/// `jit::enter` computes; others check the floor in their prologue.
+pub(super) const FRAME_UNIT: usize = 1 << LOG_FRAME_UNIT;
+
+/// `log2(FRAME_UNIT)`.
+pub(super) const LOG_FRAME_UNIT: u32 = 8;
+
+/// Stack between `jit::enter`'s stack pointer and the entered function's
+/// frame (the rest of `enter`'s frame and the host-entry wrapper's).
+pub(super) const ENTRY_SLACK: usize = 1 << 10;
+
 /// The native allowance when the thread's stack bounds are unknown.
 pub(super) const FALLBACK_NATIVE: usize = 64 << 10;
 
@@ -79,34 +92,58 @@ enum Bounds {
 }
 
 thread_local! {
-    /// This thread's stack bounds (`None`: not looked up yet, or looked
-    /// up from a foreign stack).
-    static BOUNDS: Cell<Option<Bounds>> = const { Cell::new(None) };
+    /// What the platform reported for this thread's stack (`None`: not
+    /// asked yet; `Some(None)`: it cannot tell). Asked once per thread:
+    /// on Linux the main thread's answer comes from parsing
+    /// `/proc/self/maps`, far too slow for every poll of the JIT.
+    static REPORTED: Cell<Option<Option<(usize, usize)>>> = const { Cell::new(None) };
+    /// Platform queries made by this thread (tests check there is one).
+    #[cfg(test)]
+    static QUERIES: Cell<u32> = const { Cell::new(0) };
 }
+
+/// On Windows the reported bounds are those of the running fiber, read
+/// from the thread's environment block at no cost: they are asked again
+/// whenever the stack pointer is not between the bounds reported before
+/// (another fiber), instead of refusing that fiber for good.
+const REPORT_FOLLOWS_FIBERS: bool = cfg!(windows);
 
 /// The current thread's stack bounds, looked up once.
 fn bounds() -> Bounds {
     bounds_from(here())
 }
 
-/// [`bounds`] looked up (if not cached yet) with the stack pointer at
-/// `sp`. Only answers that hold for the whole thread are cached: known
-/// bounds, and "the platform cannot tell".
-fn bounds_from(sp: usize) -> Bounds {
-    BOUNDS.with(|c| {
-        if let Some(b) = c.get() {
-            return b;
+/// The platform's report for this thread, asked at most once (see
+/// [`REPORTED`]), or again on a fiber where [`REPORT_FOLLOWS_FIBERS`].
+fn reported(sp: usize) -> Option<(usize, usize)> {
+    REPORTED.with(|c| {
+        if let Some(r) = c.get()
+            && !(REPORT_FOLLOWS_FIBERS
+                && r.is_some_and(|(low, high)| plausible(low, high, sp).is_none()))
+        {
+            return r;
         }
-        let b = match query() {
-            None => Bounds::Unknown,
-            Some((low, high)) => match plausible(low, high, sp) {
-                Some((low, high)) => Bounds::Known { low, high },
-                None => return Bounds::Foreign,
-            },
-        };
-        c.set(Some(b));
-        b
+        #[cfg(test)]
+        QUERIES.with(|q| q.set(q.get() + 1));
+        let r = query();
+        c.set(Some(r));
+        r
     })
+}
+
+/// [`bounds`] with the stack pointer at `sp`: the thread's reported
+/// stack (asked once), and whether `sp` is on it. A stack pointer that
+/// is not (a fiber, a coroutine or a signal stack the platform does not
+/// report) is [`Bounds::Foreign`] for this lookup only: a later lookup
+/// from the thread's own stack still finds it.
+fn bounds_from(sp: usize) -> Bounds {
+    match reported(sp) {
+        None => Bounds::Unknown,
+        Some((low, high)) => match plausible(low, high, sp) {
+            Some((low, high)) => Bounds::Known { low, high },
+            None => Bounds::Foreign,
+        },
+    }
 }
 
 /// What [`floor`] and [`may_compile`] work with at stack pointer `sp`.
@@ -306,23 +343,33 @@ mod tests {
         assert!(floor(here()).is_some());
     }
 
-    /// A first lookup from a foreign stack (a fiber, a signal stack) is
-    /// not cached: the thread's own stack is still recognized afterwards.
+    /// A first lookup from a foreign stack (a fiber, a signal stack) does
+    /// not disable machine code for the thread: its own stack is still
+    /// recognized afterwards. And the platform is asked once, however
+    /// often the foreign stack polls (on Linux's main thread every query
+    /// parses `/proc/self/maps`).
     #[test]
     fn a_first_lookup_from_a_foreign_stack_is_not_cached() {
         std::thread::spawn(|| {
             let Some((low, _)) = query() else {
                 return;
             };
-            // A fresh thread: nothing cached yet.
+            // A fresh thread: nothing asked yet.
+            assert_eq!(QUERIES.with(Cell::get), 0);
             assert_eq!(bounds_from(low / 2), Bounds::Foreign);
-            assert_eq!(BOUNDS.with(Cell::get), None);
-            // Looked up again from the thread's own stack: known, cached.
+            for _ in 0..1000 {
+                assert_eq!(bounds_from(low / 2), Bounds::Foreign);
+                assert!(floor(low / 2).is_none());
+                assert!(!may_compile(low / 2, false));
+            }
+            // Looked up again from the thread's own stack: known.
             assert!(matches!(bounds(), Bounds::Known { .. }));
             assert!(floor(here()).is_some());
-            assert!(matches!(bounds_from(low / 2), Bounds::Known { .. }));
             // A foreign stack pointer is still refused.
             assert!(floor(low / 2).is_none());
+            if !REPORT_FOLLOWS_FIBERS {
+                assert_eq!(QUERIES.with(Cell::get), 1);
+            }
         })
         .join()
         .unwrap();

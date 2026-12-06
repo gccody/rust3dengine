@@ -99,19 +99,19 @@ through the JIT:
 
 | Instruction runs as | Saving |
 |---------------------|--------|
-| Inline machine code (arithmetic, branches, plain moves) | +1.5 ns |
-| Inline container access, native call | +3 ns |
-| Host call | 0 (the same work in both tiers) |
-| Lean helper (a container access that cannot be inline) | −2 ns |
-| Copy of a heap value | −1.5 ns |
-| Generic `jit_step` helper | −10 ns |
+| Inline machine code (arithmetic, branches, plain moves) | +1.5 ns (0.3 against 1.7 ns) |
+| Inline container access | +3 ns |
+| Native call to a function with machine code | +11 ns (call and return about 13 ns cheaper) |
+| Host call; map lookup (`get`, `get_or`, `has`, `remove`) through its lean helper | 0 (the same work in both tiers) |
+| Other lean helpers (containers, maps, allocation, copies of heap values) | −2 ns |
+| Generic `jit_step` helper | −12.5 ns (about 14 ns, against 1.5 ns) |
 
 Each level of loop nesting multiplies an instruction's weight by 4 (up to
 three levels), because inner loops run more often. The function is
 compiled only if its own weighted sum is positive. A call to a callee
 that will not get machine code itself (not profitable, refused or
 abandoned; cycles are assumed profitable, and the check looks at most 24
-calls deep) does not save a native call's +3 ns but costs a nested
+calls deep) does not save a native call's +11 ns but costs a nested
 interpreter run (see Calls), about 50 ns more than the interpreter's own
 call (−50 ns, `Saving::Nested`). So a caller is judged on what it
 gains itself; an uncompilable callee no longer keeps its callers
@@ -120,13 +120,35 @@ interpreted, and no longer drags them out of machine code on every call.
 Helper calls cost more than the interpreter's inline handlers because
 machine code writes back the registers it keeps in CPU registers before
 the call and reloads them after it, and `jit_step` also decodes the
-instruction a second time. So a loop dominated by allocation, map access
-or string building runs faster interpreted. Of the cross-language
-benchmarks, `nbody`, `sieve`, `particles`, `mandel` and `fib` compile in
-`Auto`; `alloc`, `map` and `strings` stay interpreted (each is slower
-forced through the JIT). The analysis is done once per function and kept
+instruction a second time. So a loop dominated by map updates or string
+building runs faster interpreted. Of the cross-language benchmarks,
+`nbody`, `sieve`, `particles`, `mandel`, `fib`, `hostcall` and `alloc`
+compile in `Auto`; `map` and `strings` stay interpreted (`strings` is
+slower forced through the JIT, `map` about 6% faster, below what the
+estimate can tell apart). The analysis is done once per function and kept
 for the compiler. In `Eager` mode every function is compiled regardless,
 so the tests cover all of them.
+
+**Compile cost (`Auto` only).** Compiling costs about 250 µs per function
+plus about 1.3 µs per bytecode instruction (Cranelift, the host-entry
+wrapper, code memory; measured by compiling 200 functions of 10 to 650
+instructions). A function that gains a few nanoseconds per call or loop
+iteration earns that back only after tens of thousands of them, far
+beyond the 400 of `HOT`: a program of 1000 small functions, each running
+8000 iterations of a 5-instruction loop, ran 5 times slower compiled. So
+when a profitable function first gets hot, `JitState::pays_off` compares
+the heat it has spent (calls and loop iterations) with the compile cost
+divided by its estimated gain per call or iteration, and lets it run
+interpreted until the two match: the break-even rule of the "ski rental"
+problem, which never loses more than twice what the better choice in
+hindsight would have. Then it is compiled. A loop body gaining 100 ns per
+iteration still compiles at `HOT`; one gaining 5 ns waits for about 50000
+iterations. (Nested loops weight inner instructions by 4 per level, so
+their gain per iteration is an overestimate, which only compiles them
+sooner.) A function that machine code calls while it has none (a nested
+interpreter run, about 50 ns more per call) also saves those runs once
+compiled, so it breaks even sooner (it is looked at again within `HOT`
+calls of the first such call).
 
 The interpreter enters machine code in two places:
 
@@ -211,8 +233,12 @@ load by Rust code does not cause a store-forwarding stall.
   - struct and enum field reads, struct field writes;
   - `len()` of an array, enum tag tests (`match`);
   - `for x in array` over plain elements.
-* **Copy.** A `Move` or global access of a heap or unknown value. The
-  helper clones the `Value` (a reference-count increment for heap values).
+* **Copy.** A `Move` or global access of a heap or unknown value. A
+  `Move` goes to the lean helper `jit_move`, which stores a copy of the
+  source the way the interpreter does (a reference-count increment for
+  heap values, the reference swapped in place when the destination holds
+  the same variant): about 4 ns, against 14 ns through `jit_step`. Global
+  reads and writes of such values go through `jit_step`.
 * **Call.** `Call` to a Spark function runs natively; see below.
 * **Lean helper.** Container accesses that cannot be inline (heap
   elements and fields, a failed guard's slow path, or inline access
@@ -220,6 +246,8 @@ load by Rust code does not cause a store-forwarding stall.
   - field reads;
   - array/element reads and writes (also through globals);
   - indexed field writes;
+  - map access, allocation, `push`/`pop` (see Maps, Allocation);
+  - `Move` of a heap value (see Copy);
   - host calls.
 
   Each helper handles the common case directly (an element of the
@@ -389,13 +417,95 @@ on a mismatch nothing is compiled. A build without the JIT leaves
 `Value`'s layout to the compiler, which is a few percent faster for the
 interpreter on array-heavy code.
 
+### Maps
+
+Map instructions run through lean helpers (`jit/helpers.rs`, "Maps"):
+`jit_map_get` (`m[k]`, `m.get(k, d)`), `jit_map_has` (`has`, `remove`),
+`jit_set_map` (`m[k] = v`) and `jit_for_map` (one step of `for k, v`).
+Machine code writes back only the operand registers (not every dirty
+register, as `jit_step` does), and `has`/`remove` return their bool in a
+machine register. Each helper does the common case first and leaves
+every fault to the interpreter's own functions (`vm::get_map`,
+`vm::map_fault`, `builtins::map_set`), so messages are the
+interpreter's; `m.get` writes the found value straight into its
+register (building it first as an `Option<Value>` and moving it costs a
+store-forwarding stall per call: 18 ns instead of 8.7 per `get`).
+`jit_set_map` is metered like the interpreter's insertion (a new entry
+is an allocation): it takes the fuel and returns what is left, and ends
+a write-back sequence as the interpreter does. `JitStats::map_helpers`
+counts the instructions compiled this way.
+
+Measured on an i9-10900KF (release, 4 M operations on a 1024-entry
+`{int: int}` map, loop overhead subtracted): `get` 8.7 ns per operation
+in machine code against 8.8 in the interpreter, `has` 6.5 against 7,
+insertion 12 against 9.2, a `for k, v` step about 2 ns slower. So the
+cost model counts lookups (`get`, `has`, `remove`) as neutral and
+insertion and loop steps like other lean helpers (−2 ns): a loop that
+does integer arithmetic around its map accesses compiles and runs about
+25% faster (`map.spk`'s integer part: 77 → 59 ms), while one that
+builds string keys (`str`, `+` through `jit_step`, about 13 ns each)
+stays interpreted.
+
+**An inline integer-key path** (no helper call for `get`/`has` on an
+`{int: int}` map) would need `map.rs` to guarantee, and the layout probe
+to verify, a fixed layout of `SparkMap` for integer keys: the offset of
+the storage discriminant that says "integer keys" and whether the
+direct-index or hashed table is in use; for the direct table, its base
+key, slot count and slot array (entry positions, with the "empty"
+encoding); for the hashed table, the slot array, its mask, the 26-bit
+position encoding and the hash function (fixed and simple enough to
+compute in IR); the entry array's pointer and the `Entry<i64>` layout
+(key, then a `Value`, with the encoding of a removed entry); and that a
+lookup never changes any of it (no lazy re-sorting or compaction on
+reads). Plus the `RefCell` borrow flag of the map, as for arrays. None
+of this is promised by `map.rs` today, and the helpers already cost what
+the interpreter does, so the gain would be the call (about 3 ns of
+8.7).
+
+### Allocation
+
+`NewStruct`, `NewVariant` and `NewArray` go through one lean helper,
+`jit_new`, which calls the interpreter's `vm::new_struct`,
+`vm::new_variant` or `vm::new_array`; `push` goes through `jit_push`
+(`builtins::array_push`) and `pop` through `jit_pop`. The allocation is
+charged by the same `Meter::alloc` calls, which also charge the work,
+so `jit_new` and `jit_push` take the fuel and return what is left (like
+`jit_set_index_field`): an allocation or instruction budget runs out at
+the same instruction with the same message, and the memory charged is
+the interpreter's to the byte. `pop` allocates nothing; its faults (empty
+array, host borrow) come from the builtin itself.
+`JitStats::alloc_helpers` counts the instructions compiled this way.
+
+Measured on an i9-10900KF (release, `SPARK_JIT=force` against
+`SPARK_JIT=0`, user+system time): 2 M struct literals 54 against 76 ms,
+1 M three-element array literals 50 against 58 ms, 2 M `push` with 1 M
+`pop` 39 against 56 ms. `alloc.spk` compiles in the default mode now
+and takes 460 ms instead of 515 (user 325 instead of 381; the 130 ms of
+system time are the kernel's page faults while the 200 000-element array
+grows, the same in every mode). The cost model counts these as lean
+helpers (−2 ns per execution).
+
+### Host calls
+
+`jit_call_host` calls the host function inside `catch_unwind` and moves
+its result into the destination register inside the same closure. The
+earlier version returned the `Result<Value, String>` out of
+`catch_unwind` and stored it afterwards: two whole-value moves of a
+result the host function had just written piece by piece, each a
+store-forwarding stall, which cost about a third of a call (10 M calls
+of `host.noop`: 133 ms against 95 now; the interpreter takes 141). An
+out-of-line function for the store costs about 1.2 ns more per call and
+a typed in-place store (as the interpreter's `call_host_into` does)
+1.1 ns more than the plain `put`, so a seemingly equivalent move of the
+store "inside the helper" can end up slower than the original.
+
 ### Calls
 
 A native call between compiled functions uses Cranelift's `tail` calling
 convention on an internal entry:
 
 ```
-internal(ctx, base, fuel, depth_left, entry, retp, plain args...) -> (fuel_out, ret...)
+internal(ctx, base, fuel, depth_left, entry, [retp], plain args...) -> (fuel_out, ret...)
 ```
 
 The fields work like this:
@@ -404,20 +514,51 @@ The fields work like this:
   caller's argument registers exactly as in the interpreter.
 - **Plain arguments** arrive in machine registers and are never written
   to memory unless the callee needs them there.
-- **`retp`** is where a memory-class result goes.
+- **`retp`** is where a memory-class result goes; functions with a plain
+  or unit result have no such parameter, so on x86-64 their first plain
+  argument still travels in a register.
 - **`fuel_out < 0`** means a callee side-exited. The stack is unwinding,
   and every native frame on the way out turns itself into an interpreter
   frame.
 
-The caller checks, before calling:
+Before a call the caller checks one number, `depth_left`, and passes one
+less to the callee. `jit::enter` sets it to the smallest of three
+allowances, so this one check bounds all three:
 
-- the call depth (`depth_left`);
-- the register-window limit (`regs_limit`, including `max_registers`);
-- the native stack (`stack_floor`, see Native stack).
+- the interpreter's call depth (`max_call_depth`; the rest of the
+  interpreter's depth, `depth_bias`, stays in the context for nested
+  runs and traces);
+- the register stack: each native call moves the window up by fewer
+  than `max_frame_regs` slots (the largest `num_regs` of the module; the
+  translator refuses a call whose argument window does not lie inside
+  the caller's frame), so `d` more levels fit below `max_registers` and
+  the reserved register vector if `(d + 1) × max_frame_regs` slots do;
+- the native stack: every level whose frame fits in `stack::FRAME_UNIT`
+  (256 bytes) takes at most that much, so `d` more levels stay above the
+  floor if `d` units fit between the entered function's frame and the
+  floor. A function with a larger frame that makes calls is compiled a
+  second time with a prologue check `sp >= floor + depth_left × 256`
+  (soft exit at pc 0 when it fails), which keeps the invariant below it.
 
-If a check fails, the caller side-exits *before* the call (a soft exit).
-The interpreter then repeats the call and raises the same error, or keeps
-going (the native stack limit is not a language limit).
+When `depth_left` reaches 0 the caller side-exits *before* the call (a
+soft exit). The interpreter then repeats the call and raises the same
+error, or keeps going (the register and stack allowances are not
+language limits: the interpreter checks the real limits and machine
+code is entered again with a fresh allowance).
+
+**After a call.** The callee returns the fuel left. A call that ends a
+fuel segment (the next instruction starts a new one in the same block)
+merges that segment's check into the call's: one `fuel < need` test,
+with a cold path that tells a callee side exit (`fuel < 0`) from a
+budget about to run out (a soft exit at the next instruction, after the
+result is stored). The next instruction then skips its own check.
+Registers above the argument window may hold anything after a call; the
+caller forgets what it knew about them, except that a callee proven not
+to leave heap values in the register stack (`analysis::heap_free_calls`:
+plain parameters, plain or unit result, no allocation, transitively
+over its own calls) leaves the caller's knowledge of which registers
+are heap-free intact, which saves the drop checks before their next
+write.
 
 The callee is found in the module's code table. If it has no machine
 code (cold, refused or abandoned), the call goes through
@@ -434,14 +575,25 @@ machine code, and `jit::enter` puts the nested frames on top, so the
 message, trace and instruction count are the interpreter's. A cold
 callee is compiled by the nested run's own hotness poll once it is hot.
 
-The nested run is not possible when the register stack could not be
-reserved (limits too large), inside a write-back sequence, with too
-little native stack (128 KiB), or when the callee's frame would pass the
+The register stack is reserved only once some compiled function of the
+module calls a function other than itself (the only way machine code
+reaches a nested run): the capacity is address space on Linux with the
+default overcommit, but committed memory on Windows and under strict
+overcommit (about 25 MB at the default limit of 1 M registers).
+
+The nested run is not possible when the register stack was not or could
+not be reserved (no such call compiled yet, limits too large), inside a
+write-back sequence, with too little native stack (128 KiB), at the
+interpreter's depth limit, or when the callee's frame would pass the
 register limit; then, before any effect, the caller leaves machine code
 (a soft exit, `ctx::SOFT_NO_CODE`) and the interpreter makes the call.
 `JitStats::interpreted_calls` counts nested runs, `JitStats::call_exits`
-these exits; only exits to a callee that will never get code count
-towards abandoning the caller.
+these exits. Only exits to a callee that will never get code count
+towards abandoning the caller, and never exits caused by a limit of
+the nested run itself (stack, depth, registers): deep recursion that
+alternates between compiled and interpreted functions runs out of room
+for nested runs at some depth, every time, without that saying anything
+about the caller.
 
 ### Native stack
 
@@ -453,14 +605,18 @@ part of the real thread stack:
 
 - The thread's stack bounds, both ends, come from the platform
   (`pthread_getattr_np` on Linux and Android, `pthread_get_stackaddr_np`
-  on Apple platforms, `GetCurrentThreadStackLimits` on Windows), once per
-  thread.
+  on Apple platforms, `GetCurrentThreadStackLimits` on Windows). The
+  platform's answer is queried once per thread and cached, whatever the
+  stack pointer was at the time; each lookup checks the current stack
+  pointer against the cached bounds, a few comparisons. On Windows the
+  reported limits follow the current fiber, so there a lookup whose
+  stack pointer lies outside the cached bounds queries again.
 - If the stack pointer is not between them (a fiber, a coroutine or a
   signal stack the platform does not report), machine code is not
-  entered and nothing is compiled. That answer is not cached: only
-  bounds that hold for the thread's own stack (or that the platform
-  could not report at all) are, so a first call from a foreign stack
-  does not disable machine code for the rest of the thread.
+  entered and nothing is compiled; the function is polled again only
+  after another round of heat, not at every call. A first call from a
+  foreign stack does not disable machine code for the thread's own
+  stack.
 - On Linux the main thread's stack grows on demand, and the kernel keeps
   a guard gap (`stack_guard_gap`, 256 pages by default) between it and
   the mapping below. With a large stack size limit, glibc reports the low
@@ -505,10 +661,10 @@ compiler spend are bounded:
 | Code generation time of one function | 50 ms | this and every later function of the module are generated without optimizations |
 | Analysis work per module | 50 M units | nothing more is compiled for the module |
 | IR per module | 400 000 instructions | nothing more is compiled for the module |
-| Machine code per module | 16 MiB | nothing more is compiled for the module |
+| Code memory per module | 16 MiB of pages (each function's code and its host wrapper, each rounded up to whole pages) | nothing more is compiled for the module |
 | Code generation time per module | 2 s | nothing more is compiled for the module |
 | Functions per module | 2 048 | nothing more is compiled for the module |
-| Machine code live in the process | 256 MiB (all modules of all VMs; freed with its module) | further functions are not compiled |
+| Code memory live in the process | 256 MiB of pages, counted as per module (all modules of all VMs; freed with its module) | further functions are not compiled |
 
 **Refusal is decided before the expensive work.** The analysis
 (`analysis::Work`) charges each phase before running it, from sizes
@@ -540,9 +696,13 @@ the optimizer has duplicated code; the function is generated again
 without optimizations (`Backend::plain`, output and time linear in the
 IR) and refused if that is still too large. A code generation slower
 than 50 ms switches the module to unoptimized code generation for good.
-The process-wide limit is an atomic counter of live code bytes, so many
+The memory budgets count what the code really takes: Cranelift's JIT
+module maps every finalized function (and its host wrapper) into fresh
+pages, so a 300-byte function costs two pages. `JitStats::code_bytes`
+is the machine code itself, `JitStats::code_memory` the pages charged.
+The process-wide limit is an atomic counter of those pages, so many
 VMs (or many hot reloads that keep their old modules alive) cannot pin
-more than 256 MiB of code between them.
+more than 256 MiB of code memory between them.
 
 Measured on an i9-10900KF (release build, `SPARK_JIT=force`, whole
 process): 400 straight-line division guards in one loop (`gq`) compile
@@ -563,6 +723,53 @@ module's code memory is freed when it is dropped. Reloads are made by
 the host (an editor action), never by a script, so a script cannot reset
 its own budget; a host that reloads in a loop pays for each compile like
 for the first.
+
+**Compile time across modules is not bounded.** Every budget above
+belongs to one module (2 s of code generation, 50 M analysis units),
+except code memory, which is also bounded per process. There is no
+process-wide limit on compile *time*: a host that loads `n` modules
+(or reloads one `n` times) may spend up to `n × 2 s` compiling them,
+and many modules hot at once compile one after another on the thread
+that runs them. Only hosts create modules, so a script cannot multiply
+its own budget; a host that loads untrusted modules in bulk should
+bound how many it loads, or run them with `SPARK_JIT=0`
+(`VmConfig::jit = JitMode::Off`).
+
+**Memory.** What the JIT keeps, measured with `sparkrun`'s `SPARK_RSS=1`
+(Linux `/proc/self/status`; release build, x86-64):
+
+- *Per module, always:* 8 bytes per function (heat counter and status,
+  `FnHot`), read by the interpreter on every call. Everything else per
+  function (entry points, side-exit counts, profitability, the cached
+  analysis, the code table machine code calls through) is made when the
+  first function of the module gets hot (`JitState::lazy`), so a module
+  run with `SPARK_JIT=0` or without hot code costs nothing more.
+- *Per module, once something compiles:* the Cranelift backend (JIT
+  module, two target ISAs, the compiler contexts), made at the first
+  compile. The contexts keep the capacity of the largest function
+  compiled since they were last made, for reuse; a compile that built
+  more than 1 500 IR instructions releases them (`KEEP_CONTEXT_IR`):
+  after compiling eight 700-line functions the live heap is 3.7 MB
+  instead of 10 MB.
+- *Per compiled function:* its code and host wrapper, whole pages (see
+  the code memory budgets above), plus a few hundred bytes of
+  bookkeeping.
+- *Per VM:* the register stack's reserve for nested interpreter runs,
+  only once a compiled function calls another (see Calls).
+- *Per thread:* the cached stack bounds (a few words).
+
+Two things look like JIT memory in RSS but are not held by it. The
+first compile touches about 3.7 MB of Cranelift's own machine code in
+the executable: clean, file-backed pages shared with every process
+running the binary, which the kernel can drop (they show as `RssFile`,
+or `RssShmem` for a binary on tmpfs). And the allocator keeps memory
+the compiler freed: one tiny function adds about 250 KB of anonymous
+memory, eight large ones 5.6 MB, of which only 0.7 MB is still in use
+(`malloc_trim(0)` returns the rest; the JIT does not call it, as it acts
+on the whole process's allocator). The binary's text is 2.2 MB without
+the `jit` feature and 7.3 MB with it. Only the host's backend is built
+(`host-arch`); `unwind` is required by `cranelift-jit` and friends, and
+leaving out the `timing` default would save 13 KB.
 
 **Cold paths do not recompute the hot path.** Each guard branches to
 its own cold block, which computes the exit's pc and fuel and jumps to
@@ -716,9 +923,11 @@ At the outermost native frame, the host wrapper stores a plain result in
 ## Invariants
 
 1. Machine code reads and writes the register file only in slots inside
-   the current window. The window was bounds-checked against the
-   register vector by `jit::enter` (outermost) or by the caller's
-   `regs_limit` guard (nested).
+   the current window. The outermost window was bounds-checked against
+   the register vector by `jit::enter`; a nested window lies inside the
+   register vector because `depth_left` bounds the number of native
+   levels to what fits below the vector's length and `max_registers`
+   (see Calls), and nested interpreter runs only grow the vector.
 2. Any `Value` loaded from memory and used as a plain class is
    tag-checked first. This covers parameters at entry stubs, globals,
    and slots written by helpers. Machine code never trusts the type
@@ -732,9 +941,16 @@ At the outermost native frame, the host wrapper stores a plain result in
    offsets that the generated code bounds-checked. Each helper turns
    them into references for its own duration only, while machine code
    is suspended. So no `&mut` aliases another live reference.
-5. The register vector is never reallocated while machine code runs.
-   `jit::enter` grows it before entry, and nested calls side-exit
-   instead of growing it.
+5. The register vector is never reallocated while machine code runs, so
+   the pointers into it that machine code and helpers hold (the window
+   base, `regs` in the context) stay valid. Machine code itself never
+   grows it. A nested interpreter run (`jit_call_interp`) may grow its
+   length, but only within the capacity `jit::enter` reserved before
+   taking any pointer (`max_registers` plus one window, the most the
+   interpreter can ever grow it to), and `Vec` never reallocates while
+   the length stays within the capacity; the helper checks after every
+   run that the buffer did not move (and aborts if it did). Without that
+   reservation no nested run happens: the call side-exits instead.
 6. The code memory is owned by the module's `JitState`. It outlives
    every activation, because an activation borrows the module (`&Module`
    for the whole of `jit::enter`), so the module cannot be dropped while
@@ -815,8 +1031,8 @@ function back to the interpreter.
 |---------------|------------------|-------------------|
 | Arithmetic, comparisons and bit operations on `int`/`float` | Element and field accesses of heap values, and any whose guard fails | Faults: div-by-zero, shift range, bounds (the interpreter raises them) |
 | Vector and quaternion math, component get/set | Host calls | Guard mismatches without a slow path |
-| All jumps, `Switch`, numeric `for` | Allocation, maps, strings, `for` over heap elements and maps | Limit hits: budget, depth, registers, native stack |
-| `Call` / `Return` between compiled functions | `print`, messages, `Take`, `Clear*`, `CheckSame` | Calls to functions without code |
+| All jumps, `Switch`, numeric `for` | Allocation, `push`, `pop` and maps (lean helpers), strings, `for` over heap elements | Limit hits: budget, depth, registers, native stack |
+| `Call` / `Return` between compiled functions | `print`, messages, `Take`, `Clear*`, `CheckSame`; calls to functions without code (a nested interpreter run) | Calls to functions without code when no nested run is possible |
 | Plain globals, constants, `self` | Builtins that aren't inlined (`sin`, `random`, float `min`/`max`, ...) | |
 | Element reads/writes of plain arrays, field reads, plain field writes, `len()`, enum tags, `for` over plain arrays | Copies of heap values | |
 | Inlined math builtins | | |

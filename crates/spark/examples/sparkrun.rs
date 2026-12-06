@@ -8,7 +8,9 @@
 //! (`SPARK_DISASM=1` also prints the bytecode; `SPARK_JIT=0` interprets
 //! only, `SPARK_JIT=force` compiles every function on its first call, and
 //! `SPARK_JIT_DUMP=1` prints the Cranelift IR and machine-code size of
-//! every compiled function). The host registers one
+//! every compiled function; `SPARK_RSS=1` prints the process's resident
+//! memory by kind at the end, `SPARK_RSS=2` also every mapping with at
+//! least 256 KiB resident; Linux only). The host registers one
 //! import, `host.noop(x: float) -> float`, for the host-call benchmark.
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
@@ -81,11 +83,51 @@ fn main() -> ExitCode {
     let per = run_time.as_secs_f64() * 1e9 / instructions.max(1) as f64;
     let (code_bytes, ir) = module.jit_code_size();
     eprintln!(
-        "compile_ms={:.3} run_ms={:.3} instructions={instructions} ns_per_instruction={per:.2} jit_functions={} jit_code_bytes={code_bytes} jit_ir={ir} jit_fact_hits={}",
+        "compile_ms={:.3} run_ms={:.3} instructions={instructions} ns_per_instruction={per:.2} jit_functions={} jit_code_bytes={code_bytes} jit_ir={ir} jit_code_memory={} jit_fact_hits={}",
         compile_time.as_secs_f64() * 1e3,
         run_time.as_secs_f64() * 1e3,
         module.jit_compiled_functions(),
+        module.jit_stats().code_memory,
         module.jit_stats().fact_hits,
     );
+    // `SPARK_RSS=1`: where the resident memory is (Linux), for the JIT's
+    // memory measurements.
+    if std::env::var_os("SPARK_RSS").is_some()
+        && let Ok(status) = std::fs::read_to_string("/proc/self/status")
+    {
+        let keep = [
+            "VmRSS", "RssAnon", "RssFile", "RssShmem", "VmHWM", "VmData", "VmPTE",
+        ];
+        let line: Vec<&str> = status
+            .lines()
+            .filter(|l| keep.iter().any(|k| l.starts_with(k)))
+            .collect();
+        eprintln!(
+            "{}",
+            line.join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    }
+    if std::env::var_os("SPARK_RSS").is_some_and(|v| v == "2")
+        && let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps")
+    {
+        // Mappings with at least 256 KiB resident.
+        let mut head = "";
+        for l in smaps.lines() {
+            if l.split_whitespace().next().is_some_and(|w| w.contains('-')) {
+                head = l;
+            } else if let Some(kb) = l.strip_prefix("Rss:")
+                && kb
+                    .trim()
+                    .trim_end_matches(" kB")
+                    .parse::<u64>()
+                    .is_ok_and(|k| k >= 256)
+            {
+                eprintln!("{kb:>12}  {head}");
+            }
+        }
+    }
     ExitCode::SUCCESS
 }

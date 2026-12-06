@@ -53,6 +53,14 @@ pub(super) struct Helpers {
     pub set_index_field: usize,
     pub call_host: usize,
     pub call_interp: usize,
+    pub map_get: usize,
+    pub map_has: usize,
+    pub set_map: usize,
+    pub for_map: usize,
+    pub new_value: usize,
+    pub push: usize,
+    pub pop: usize,
+    pub move_value: usize,
 }
 
 impl Helpers {
@@ -72,6 +80,14 @@ impl Helpers {
             set_index_field: jit_set_index_field as *const () as usize,
             call_host: jit_call_host::<C> as *const () as usize,
             call_interp: jit_call_interp::<C> as *const () as usize,
+            map_get: jit_map_get as *const () as usize,
+            map_has: jit_map_has as *const () as usize,
+            set_map: jit_set_map as *const () as usize,
+            for_map: jit_for_map as *const () as usize,
+            new_value: jit_new::<C> as *const () as usize,
+            push: jit_push as *const () as usize,
+            pop: jit_pop as *const () as usize,
+            move_value: jit_move as *const () as usize,
         }
     }
 }
@@ -381,11 +397,13 @@ fn call_interp_body<C>(
     let Some(b) = slot_index(ctx, base) else {
         bad_pointer("frame base");
     };
+    // The interpreter's depth budget (machine code counts a smaller one,
+    // see `JitCtx::depth_bias`).
     let (Ok(fi), Ok(a), Ok(d), Ok(depth)) = (
         u32::try_from(func),
         usize::try_from(args),
         usize::try_from(dst),
-        usize::try_from(depth_left),
+        usize::try_from(depth_left.saturating_add(ctx.depth_bias)),
     ) else {
         return -2;
     };
@@ -393,19 +411,27 @@ fn call_interp_body<C>(
         return -2;
     };
     let callee_base = b + a;
-    if !ctx.nest
-        || ctx.critical != 0
+    if !ctx.nest || b.saturating_add(d) >= ctx.regs_len {
+        return -2;
+    }
+    // Limits of this call (depth, native stack, registers) and an open
+    // write-back sequence say nothing about the caller's code: the exit
+    // that follows does not count towards abandoning it, even if the
+    // callee never gets machine code (deep recursion alternating between
+    // machine code and the interpreter ends up here at every level).
+    if ctx.critical != 0
         || depth == 0
         || !super::stack::may_nest(super::stack::here(), NEST_STACK)
         || callee_base.saturating_add(callee.num_regs as usize) > ctx.max_regs
-        || b.saturating_add(d) >= ctx.regs_len
     {
+        ctx.nest_limited = 1;
         return -2;
     }
     module
         .jit
         .nested_calls
         .set(module.jit.nested_calls.get() + 1);
+    module.jit.note_native_caller(fi as usize);
     // The callee's frame is `depth_left` frames below the limit.
     let depth_base = ctx.call_depth_max.saturating_sub(depth);
     let config = crate::vm::VmConfig {
@@ -456,10 +482,10 @@ fn call_interp_body<C>(
         // reserved capacity, and fatal if it ever happened.
         bad_pointer("register stack (moved by a nested run)");
     }
-    // The stack may have grown (within its capacity): later native calls
-    // may use the new part.
+    // The stack may have grown (within its capacity): helpers may use the
+    // new part. (Native calls stay within the part the depth budget was
+    // computed for at entry.)
     ctx.regs_len = regs.len();
-    ctx.regs_limit = regs_ptr.wrapping_add(regs.len().min(ctx.max_regs));
     match outcome {
         crate::vm::Nested::Done(v) => {
             if let Some(slot) = regs.get_mut(b + d) {
@@ -1165,6 +1191,389 @@ fn set_index_field_body(
     }
 }
 
+// ---- Maps ----
+//
+// The map instructions' lean helpers. Each does what `step::exec` does
+// for its instruction (and so what `vm::interpret` does): the common case
+// first, without building owned keys or intermediate `Result`s; any
+// fault through the interpreter's own functions, which build the
+// message. None of them runs inside a write-back sequence differently
+// from the interpreter: only `SetMap` ends one, as there.
+
+/// The registers `rs` of the frame as indices, if all are in range.
+#[inline(always)]
+fn regs_in<const N: usize>(regs: &[Value], rs: [i64; N]) -> Option<[usize; N]> {
+    let mut out = [0; N];
+    for (o, r) in out.iter_mut().zip(rs) {
+        *o = usize::try_from(r).ok().filter(|&r| r < regs.len())?;
+    }
+    Some(out)
+}
+
+/// `GetMap` (`default == 0`) and `MapGetOr` (the default in register
+/// `key + 1`).
+pub(super) extern "C" fn jit_map_get(
+    ctx: *mut JitCtx,
+    base: *mut Value,
+    dst: i64,
+    map: i64,
+    key: i64,
+    default: i64,
+) -> i64 {
+    guarded(ctx, |ctx| {
+        map_get_body(ctx, base, dst, map, key, default != 0)
+    })
+}
+
+fn map_get_body(
+    ctx: &mut JitCtx,
+    base: *mut Value,
+    dst: i64,
+    map: i64,
+    key: i64,
+    default: bool,
+) -> i64 {
+    // SAFETY: see `frame`.
+    let Some(regs) = (unsafe { frame(ctx, base) }) else {
+        return fail(ctx, BAD_REG);
+    };
+    let dflt = key.saturating_add(1);
+    let Some([d, m, k]) = regs_in(regs, [dst, map, key]) else {
+        return fail(ctx, BAD_REG);
+    };
+    // The common case writes the value straight into `dst` (see
+    // `copy_within`: building it first as an `Option<Value>` and moving
+    // it costs more than the lookup). `dst` aliasing the map or the key
+    // takes the general path below.
+    let hit = if default {
+        let Some([dk]) = regs_in(regs, [dflt]) else {
+            return fail(ctx, BAD_REG);
+        };
+        match regs.get_disjoint_mut([d, m, k, dk]) {
+            Ok([slot, Value::Map(mm), kv, dv]) => match mm.try_borrow() {
+                Ok(t) => match t.lookup(kv) {
+                    Some(Some(v)) => {
+                        assign(slot, v);
+                        true
+                    }
+                    Some(None) => {
+                        assign(slot, dv);
+                        true
+                    }
+                    None => false,
+                },
+                Err(_) => false,
+            },
+            _ => false,
+        }
+    } else {
+        match regs.get_disjoint_mut([d, m, k]) {
+            Ok([slot, Value::Map(mm), kv]) => match mm.try_borrow() {
+                Ok(t) => match t.lookup(kv) {
+                    Some(Some(v)) => {
+                        assign(slot, v);
+                        true
+                    }
+                    _ => false,
+                },
+                Err(_) => false,
+            },
+            _ => false,
+        }
+    };
+    if hit {
+        return 0;
+    }
+    // Faults, a missing key without a default, and aliasing: the
+    // interpreter's own steps.
+    let r = if default {
+        match crate::vm::map_lookup(&regs[m], &regs[k]) {
+            Some(Some(v)) => Ok(v),
+            Some(None) => Ok(regs[k + 1].clone()),
+            None => Err(crate::vm::map_fault(&regs[m], &regs[k], false)),
+        }
+    } else {
+        crate::vm::get_map(&regs[m], &regs[k])
+    };
+    match r {
+        Ok(v) => {
+            assign_owned(&mut regs[d], v);
+            0
+        }
+        Err(e) => fail(ctx, e),
+    }
+}
+
+/// `MapHas` (`remove == 0`) and `MapRemove`: 0 or 1 (the result, which
+/// machine code keeps as a plain bool), -1 for a fault.
+pub(super) extern "C" fn jit_map_has(
+    ctx: *mut JitCtx,
+    base: *mut Value,
+    map: i64,
+    key: i64,
+    remove: i64,
+) -> i64 {
+    guarded(ctx, |ctx| map_has_body(ctx, base, map, key, remove != 0))
+}
+
+fn map_has_body(ctx: &mut JitCtx, base: *mut Value, map: i64, key: i64, remove: bool) -> i64 {
+    // SAFETY: see `frame`.
+    let Some(regs) = (unsafe { frame(ctx, base) }) else {
+        return fail(ctx, BAD_REG);
+    };
+    let Some([m, k]) = regs_in(regs, [map, key]) else {
+        return fail(ctx, BAD_REG);
+    };
+    let r = if remove {
+        crate::vm::map_remove(&regs[m], &regs[k])
+    } else {
+        crate::vm::map_has(&regs[m], &regs[k])
+    };
+    match r {
+        Some(b) => i64::from(b),
+        None => fail(ctx, crate::vm::map_fault(&regs[m], &regs[k], remove)),
+    }
+}
+
+/// `SetMap`. Metered (a new entry is an allocation): takes and returns
+/// the fuel.
+pub(super) extern "C" fn jit_set_map(
+    ctx: *mut JitCtx,
+    base: *mut Value,
+    map: i64,
+    key: i64,
+    src: i64,
+    fuel: i64,
+) -> i64 {
+    guarded(ctx, |ctx| set_map_body(ctx, base, map, key, src, fuel))
+}
+
+fn set_map_body(
+    ctx: &mut JitCtx,
+    base: *mut Value,
+    map: i64,
+    key: i64,
+    src: i64,
+    fuel: i64,
+) -> i64 {
+    // SAFETY: see `frame`.
+    let Some(regs) = (unsafe { frame(ctx, base) }) else {
+        return fail(ctx, BAD_REG);
+    };
+    let Some([m, k, sv]) = regs_in(regs, [map, key, src]) else {
+        return fail(ctx, BAD_REG);
+    };
+    let Value::Map(mm) = &regs[m] else {
+        return fail(ctx, crate::builtins::TYPE_FAULT);
+    };
+    let v = copy_of(&regs[sv]);
+    // SAFETY: the meter pointer is valid and unaliased during the call
+    // (see the module docs).
+    let meter = unsafe { &mut *ctx.meter };
+    meter.fuel = u64::try_from(fuel).unwrap_or(0).saturating_add(ctx.excess);
+    let r = crate::builtins::map_set(mm, &regs[k], v, meter);
+    let left = native_fuel(ctx, meter.fuel);
+    ctx.exit_fuel = left;
+    match r.and_then(|()| end_critical(ctx)) {
+        Ok(()) => left,
+        Err(e) => fail(ctx, e),
+    }
+}
+
+/// `ForMap` with the loop registers at `base_reg`: 0 for another
+/// iteration, 1 when the loop is done, -1 for a fault.
+pub(super) extern "C" fn jit_for_map(ctx: *mut JitCtx, base: *mut Value, base_reg: i64) -> i64 {
+    guarded(ctx, |ctx| {
+        // SAFETY: see `frame`.
+        let Some(regs) = (unsafe { frame(ctx, base) }) else {
+            return fail(ctx, BAD_REG);
+        };
+        let Ok(b) = crate::bytecode::Reg::try_from(base_reg) else {
+            return fail(ctx, BAD_REG);
+        };
+        match crate::vm::for_map(regs, b) {
+            Ok(more) => i64::from(!more),
+            Err(e) => fail(ctx, e),
+        }
+    })
+}
+
+// ---- Allocation ----
+//
+// New structs, enum values and arrays, and `push`/`pop`, through lean
+// helpers that call the interpreter's own functions (`vm::new_struct`,
+// `vm::new_variant`, `vm::new_array`, `builtins::array_push`): the same
+// values, the same allocation charges (`Meter::alloc`, which also charges
+// the work, so the metered ones take and return the fuel like
+// `jit_set_index_field`), the same faults at the same instruction.
+
+/// What [`jit_new`] builds.
+pub(super) const NEW_STRUCT: i64 = 0;
+/// What [`jit_new`] builds.
+pub(super) const NEW_VARIANT: i64 = 1;
+/// What [`jit_new`] builds.
+pub(super) const NEW_ARRAY: i64 = 2;
+
+/// `NewStruct` (`what` = the struct type), `NewVariant` (the constructor)
+/// and `NewArray` (the element count), from the registers at `start`
+/// into `dst`. Metered: takes and returns the fuel.
+#[allow(clippy::too_many_arguments)]
+pub(super) extern "C" fn jit_new<C>(
+    ctx: *mut JitCtx,
+    base: *mut Value,
+    kind: i64,
+    dst: i64,
+    start: i64,
+    what: i64,
+    fuel: i64,
+) -> i64 {
+    guarded(ctx, |ctx| {
+        new_body::<C>(ctx, base, kind, dst, start, what, fuel)
+    })
+}
+
+fn new_body<C>(
+    ctx: &mut JitCtx,
+    base: *mut Value,
+    kind: i64,
+    dst: i64,
+    start: i64,
+    what: i64,
+    fuel: i64,
+) -> i64 {
+    // SAFETY: as in `jit_step`.
+    let module = unsafe { &*ctx.module.cast::<Module<C>>() };
+    // SAFETY: see `frame`.
+    let Some(regs) = (unsafe { frame(ctx, base) }) else {
+        return fail(ctx, BAD_REG);
+    };
+    let (Some([d]), Ok(start), Ok(what)) = (
+        regs_in(regs, [dst]),
+        crate::bytecode::Reg::try_from(start),
+        u16::try_from(what),
+    ) else {
+        return fail(ctx, BAD_REG);
+    };
+    // SAFETY: the meter pointer is valid and unaliased during the call
+    // (see the module docs).
+    let meter = unsafe { &mut *ctx.meter };
+    meter.fuel = u64::try_from(fuel).unwrap_or(0).saturating_add(ctx.excess);
+    let r = match kind {
+        NEW_STRUCT => crate::vm::new_struct(module, regs, start, what, meter),
+        NEW_VARIANT => crate::vm::new_variant(module, regs, start, what, meter),
+        _ => crate::vm::new_array(regs, start, what, meter),
+    };
+    let left = native_fuel(ctx, meter.fuel);
+    ctx.exit_fuel = left;
+    match r {
+        Ok(v) => {
+            put(&mut regs[d], v);
+            left
+        }
+        Err(e) => fail(ctx, e),
+    }
+}
+
+/// `ArrayPush` (`take != 0`: the element is moved out of `src`).
+/// Metered: takes and returns the fuel.
+pub(super) extern "C" fn jit_push(
+    ctx: *mut JitCtx,
+    base: *mut Value,
+    arr: i64,
+    src: i64,
+    take: i64,
+    fuel: i64,
+) -> i64 {
+    guarded(ctx, |ctx| {
+        // SAFETY: see `frame`.
+        let Some(regs) = (unsafe { frame(ctx, base) }) else {
+            return fail(ctx, BAD_REG);
+        };
+        let Some([a, sv]) = regs_in(regs, [arr, src]) else {
+            return fail(ctx, BAD_REG);
+        };
+        let item = if take != 0 {
+            std::mem::take(&mut regs[sv])
+        } else {
+            copy_of(&regs[sv])
+        };
+        // SAFETY: as in `jit_set_map`.
+        let meter = unsafe { &mut *ctx.meter };
+        meter.fuel = u64::try_from(fuel).unwrap_or(0).saturating_add(ctx.excess);
+        let r = crate::builtins::array_push(Some(&regs[a]), item, meter);
+        let left = native_fuel(ctx, meter.fuel);
+        ctx.exit_fuel = left;
+        match r {
+            Ok(()) => left,
+            Err(e) => fail(ctx, e),
+        }
+    })
+}
+
+/// `Move` of a value without a known class (a string, array, map,
+/// struct or enum): `dst` gets a copy of `src`, the reference swapped in
+/// place when `dst` already holds the same variant (see [`assign`]). The
+/// interpreter's `Move` clones and stores the same way, so nothing but the
+/// path differs; it cannot fault.
+pub(super) extern "C" fn jit_move(ctx: *mut JitCtx, base: *mut Value, dst: i64, src: i64) -> i64 {
+    guarded(ctx, |ctx| {
+        // SAFETY: see `frame`.
+        let Some(regs) = (unsafe { frame(ctx, base) }) else {
+            return fail(ctx, BAD_REG);
+        };
+        let Some([d, s]) = regs_in(regs, [dst, src]) else {
+            return fail(ctx, BAD_REG);
+        };
+        // (`dst == src` is a no-op, and translated inline.)
+        if let Ok([slot, from]) = regs.get_disjoint_mut([d, s]) {
+            assign(slot, from);
+        }
+        0
+    })
+}
+
+/// `pop()` (`CallBuiltin1` of `ArrayPop`): the last element into `dst`.
+pub(super) extern "C" fn jit_pop(ctx: *mut JitCtx, base: *mut Value, dst: i64, arr: i64) -> i64 {
+    guarded(ctx, |ctx| {
+        // SAFETY: see `frame`.
+        let Some(regs) = (unsafe { frame(ctx, base) }) else {
+            return fail(ctx, BAD_REG);
+        };
+        let Some([d, a]) = regs_in(regs, [dst, arr]) else {
+            return fail(ctx, BAD_REG);
+        };
+        let popped = match &regs[a] {
+            Value::Array(items) => match items.try_borrow_mut() {
+                Ok(mut items) => items.pop(),
+                Err(_) => None,
+            },
+            _ => None,
+        };
+        let r = match popped {
+            Some(v) => Ok(v),
+            // Faults (and nothing changed): the builtin itself, which
+            // builds the message.
+            None => {
+                // SAFETY: as in `jit_set_map`; the RNG pointer likewise.
+                let (meter, rng) = unsafe { (&mut *ctx.meter, &mut *ctx.rng) };
+                crate::builtins::exec(
+                    crate::builtins::Builtin::ArrayPop,
+                    std::slice::from_ref(&regs[a]),
+                    rng,
+                    meter,
+                )
+            }
+        };
+        match r {
+            Ok(v) => {
+                assign_owned(&mut regs[d], v);
+                0
+            }
+            Err(e) => fail(ctx, e),
+        }
+    })
+}
+
 /// `CallHost`.
 pub(super) extern "C" fn jit_call_host<C>(
     ctx: *mut JitCtx,
@@ -1192,11 +1601,32 @@ pub(super) extern "C" fn jit_call_host<C>(
     // SAFETY: the host context pointer is valid and unaliased during the
     // call (see the module docs); `C` is the module's host type.
     let host = unsafe { &mut *ctx.host.cast::<C>() };
+    let Some(d) = usize::try_from(dst).ok().filter(|&d| d < regs.len()) else {
+        return fail(ctx, BAD_REG);
+    };
+    // The result goes into its register inside the closure (what
+    // `vm::call_host` and the interpreter's `set!` do, inlined): returning
+    // the `Result<Value, _>` out of `catch_unwind` moves it twice right
+    // after the host function wrote it piece by piece, which cost a third
+    // of the call (133 against 95 ms for 10 M calls of `host.noop`). A
+    // separate out-of-line function for the store costs 1.2 ns more per
+    // call, a typed in-place store 1.1 ns more than this plain `put`.
     let r = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        crate::vm::call_host(imp, host, regs, args)
+        let start = usize::from(args);
+        let result = match regs.get(start..start + imp.argc) {
+            Some(argv) => (imp.func)(host, argv),
+            None => Err("internal error: argument window out of range".to_string()),
+        };
+        match result {
+            Ok(v) if v.shallow_matches(&imp.ret) => {
+                put(&mut regs[d], v);
+                Ok(())
+            }
+            other => crate::vm::host_result_error(imp, other).map(|_| ()),
+        }
     }));
     match r {
-        Ok(Ok(v)) => store_result(ctx, regs, dst, &v),
+        Ok(Ok(())) => 0,
         Ok(Err(e)) => fail(ctx, e),
         Err(payload) => {
             record_panic(ctx, payload);

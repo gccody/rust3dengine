@@ -37,9 +37,6 @@ pub(super) const SOFT_NO_CODE: u8 = 2;
 #[repr(C)]
 pub(crate) struct JitCtx {
     // ---- read or written by machine code (fixed offsets) ----
-    /// One past the last register slot a native callee frame may use
-    /// (`min(len, max_registers)` of the register stack).
-    pub(super) regs_limit: *mut Value,
     /// The instance's globals.
     pub(super) globals: *mut Value,
     /// The module's code table (internal entry address per function).
@@ -81,10 +78,20 @@ pub(crate) struct JitCtx {
     /// The register stack itself, for nested interpreter runs
     /// (`helpers::jit_call_interp`). Its buffer starts at `regs_ptr`.
     pub(super) regs_vec: *mut Vec<Value>,
+    /// The interpreter's call depth budget minus the native one: machine
+    /// code counts a budget that may be smaller than the interpreter's
+    /// (it also bounds the register window and the native stack, see
+    /// `jit::enter`), and both drop by one per native call.
+    pub(super) depth_bias: i64,
     /// The register stack's capacity covers everything a nested run can
     /// grow it to (`max_regs + vm::WINDOW`), so a nested run never moves
     /// it: only then may machine code call interpreted functions.
     pub(super) nest: bool,
+    /// The last nested interpreter run was refused for a limit of that
+    /// call (depth, native stack, registers) or an open write-back
+    /// sequence, not because nesting is impossible in this run: the soft
+    /// exit that follows does not count against the caller.
+    pub(super) nest_limited: u8,
     /// The VM's register limit (`max_registers`).
     pub(super) max_regs: usize,
     /// The VM's call depth limit (`max_call_depth`).
@@ -132,7 +139,6 @@ const fn off(n: usize) -> i32 {
     n as i32
 }
 
-pub(super) const OFF_REGS_LIMIT: i32 = off(offset_of!(JitCtx, regs_limit));
 pub(super) const OFF_GLOBALS: i32 = off(offset_of!(JitCtx, globals));
 pub(super) const OFF_TABLE: i32 = off(offset_of!(JitCtx, table));
 pub(super) const OFF_SELF: i32 = off(offset_of!(JitCtx, self_entity));
