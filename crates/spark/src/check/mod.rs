@@ -2900,7 +2900,7 @@ pub(crate) fn const_eval(e: &TExpr) -> Option<Value> {
             let Type::Struct(ty) = &e.ty else {
                 return None;
             };
-            let fields: Option<Box<[Value]>> = fields.iter().map(const_eval).collect();
+            let fields: Option<Vec<Value>> = fields.iter().map(const_eval).collect();
             let fields = fields?;
             if fields
                 .iter()
@@ -2908,17 +2908,14 @@ pub(crate) fn const_eval(e: &TExpr) -> Option<Value> {
             {
                 return None;
             }
-            Some(Value::Struct(Rc::new(crate::value::StructValue {
-                ty: Rc::clone(ty),
-                fields,
-            })))
+            Some(Value::Struct(crate::value::StructValue::new(ty, &fields)))
         }
         TExprKind::NewVariant(_, tag, payload) => {
             let Type::Enum(ty) = &e.ty else {
                 return None;
             };
             let tag = *tag;
-            let payload: Option<Box<[Value]>> = payload.iter().map(const_eval).collect();
+            let payload: Option<Vec<Value>> = payload.iter().map(const_eval).collect();
             let payload = payload?;
             if payload
                 .iter()
@@ -2926,7 +2923,7 @@ pub(crate) fn const_eval(e: &TExpr) -> Option<Value> {
             {
                 return None;
             }
-            Some(ty.make(tag, payload))
+            Some(ty.make(tag, &payload))
         }
         TExprKind::Field(obj, idx) => match const_eval(obj)? {
             Value::Struct(s) => s.fields.get(usize::from(*idx)).cloned(),

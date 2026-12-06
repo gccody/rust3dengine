@@ -876,7 +876,7 @@ fn script_value_json(v: &spark::Value) -> Value {
         V::Quat(q) => json!([q.x, q.y, q.z, q.w]),
         V::Entity(e) => json!({"entity": e}),
         V::Str(s) => json!(s.as_ref()),
-        V::Array(a) => Value::Array(a.borrow().iter().map(script_value_json).collect()),
+        V::Array(a) => Value::Array(a.borrow().iter().map(|v| script_value_json(&v)).collect()),
         // Map keys become object keys in their printed form (`"3"`,
         // `"name"`, `"entity(4)"`), in the map's (sorted) order.
         V::Map(m) => Value::Object(

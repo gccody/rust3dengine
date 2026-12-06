@@ -201,7 +201,7 @@ fn register_rebinding(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let exclude = list
                 .iter()
                 .enumerate()
-                .map(|(i, v)| match v {
+                .map(|(i, v)| match &v {
                     Value::Str(text) => Binding::parse(text).map_err(|e| e.to_string()),
                     _ => Err(format!("element {i} is not a binding string")),
                 })

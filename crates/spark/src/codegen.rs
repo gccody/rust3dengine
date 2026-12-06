@@ -790,10 +790,13 @@ impl FnGen {
                 let base = self.alloc_n(4);
                 self.clear = true;
                 self.expr_to(map, base);
+                // The cursor starts as `unit`, which no key can be (a
+                // `false` here would be taken for the key `false`).
+                let idx = self.add_const(&Value::Unit);
                 self.emit(
-                    Instr::LoadBool {
+                    Instr::LoadConst {
                         dst: base.saturating_add(1),
-                        value: false,
+                        idx,
                     },
                     *span,
                 );
@@ -1830,6 +1833,44 @@ impl FnGen {
                     self.next_reg = mark;
                     return;
                 }
+                if let Some((map, key, default)) = map_access(*builtin, args) {
+                    // Reading the map from its local after the key (and
+                    // default) ran is only the same as reading it first if
+                    // they cannot run code.
+                    let rm = if has_effects(key) || default.is_some_and(has_effects) {
+                        let t = self.alloc();
+                        self.expr_to(map, t);
+                        t
+                    } else {
+                        self.expr_any(map)
+                    };
+                    let rk = self.alloc_n(1 + usize::from(default.is_some()));
+                    self.expr_to(key, rk);
+                    let instr = match (*builtin, default) {
+                        (Builtin::MapHas, _) => Instr::MapHas {
+                            dst,
+                            map: rm,
+                            key: rk,
+                        },
+                        (Builtin::MapRemove, _) => Instr::MapRemove {
+                            dst,
+                            map: rm,
+                            key: rk,
+                        },
+                        _ => Instr::MapGetOr {
+                            dst,
+                            map: rm,
+                            key: rk,
+                        },
+                    };
+                    if let Some(default) = default {
+                        // The default sits right after the key.
+                        self.expr_to(default, rk + 1);
+                    }
+                    self.emit(instr, span);
+                    self.next_reg = mark;
+                    return;
+                }
                 let base = self.args_window(args);
                 self.emit(
                     Instr::CallBuiltin {
@@ -2180,6 +2221,16 @@ fn root_slot(p: &EPlace) -> Option<EPlace> {
         EPlace::GlobalIndexField { .. } => None,
         EPlace::Field { inner, .. } | EPlace::Comp { inner, .. } => root_slot(inner),
         EPlace::Local(_) | EPlace::Prop { .. } => None,
+    }
+}
+
+/// The operands of a map `has`, `remove` or `get` call that have their own
+/// instruction: the map, the key and, for `get`, the default.
+fn map_access(builtin: Builtin, args: &[TExpr]) -> Option<(&TExpr, &TExpr, Option<&TExpr>)> {
+    match (builtin, args) {
+        (Builtin::MapHas | Builtin::MapRemove, [map, key]) => Some((map, key, None)),
+        (Builtin::MapGet, [map, key, default]) => Some((map, key, Some(default))),
+        _ => None,
     }
 }
 

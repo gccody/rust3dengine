@@ -132,7 +132,7 @@ fn store_at(target: &mut Value, path: &[u16], value: Value) -> bool {
             true
         }
         Some((&i, rest)) => match target {
-            Value::Struct(s) => match Rc::make_mut(s).fields.get_mut(usize::from(i)) {
+            Value::Struct(s) => match StructValue::make_mut(s).get_mut(usize::from(i)) {
                 Some(field) => store_at(field, rest, value),
                 None => false,
             },
@@ -230,10 +230,7 @@ impl Migrator {
                             .insert(format!("`{}.{}` was removed", o.name, of.name));
                     }
                 }
-                Some(Value::Struct(Rc::new(StructValue {
-                    ty: Rc::clone(n),
-                    fields: fields.into_boxed_slice(),
-                })))
+                Some(Value::Struct(StructValue::new(n, &fields)))
             }
             (Type::Enum(o), Type::Enum(n), Value::Enum(ev)) if o.name == n.name => {
                 let ov = o.variants.get(ev.tag as usize)?;
@@ -251,17 +248,17 @@ impl Migrator {
                 for (v, (ot, nt)) in ev.payload.iter().zip(ov.fields.iter().zip(&nv.fields)) {
                     payload.push(self.value(v, ot, nt)?);
                 }
-                Some(Value::Enum(Rc::new(EnumValue {
-                    ty: Rc::clone(n),
-                    tag: u32::try_from(tag).ok()?,
-                    payload: payload.into_boxed_slice(),
-                })))
+                Some(Value::Enum(EnumValue::new(
+                    n,
+                    u32::try_from(tag).ok()?,
+                    &payload,
+                )))
             }
             (Type::Array(oe), Type::Array(ne), Value::Array(items)) => {
                 let items = items.try_borrow().ok()?;
                 let out = items
                     .iter()
-                    .map(|v| self.value(v, oe, ne).unwrap_or_else(|| ne.default_value()))
+                    .map(|v| self.value(&v, oe, ne).unwrap_or_else(|| ne.default_value()))
                     .collect();
                 Some(Value::array(out))
             }

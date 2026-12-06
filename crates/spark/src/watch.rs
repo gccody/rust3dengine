@@ -621,7 +621,10 @@ fn type_of(v: &Value) -> Type {
         Value::Entity(_) => Type::Entity,
         Value::Str(_) => Type::Str,
         Value::Array(a) => {
-            let elem = a.try_borrow().ok().and_then(|a| a.first().map(type_of));
+            let elem = a
+                .try_borrow()
+                .ok()
+                .and_then(|a| a.first().map(|v| type_of(&v)));
             Type::Array(Box::new(elem.unwrap_or(Type::Unit)))
         }
         Value::Map(m) => {
@@ -1112,7 +1115,7 @@ fn variant(e: &Rc<EnumType>, name: &str, payload: Option<Vec<Value>>) -> Result<
         Some(vals) => coerce(&format!("{}.{name}", e.name), fields, vals)?,
     };
     let tag = u32::try_from(tag).map_err(|_| "too many variants".to_string())?;
-    Ok(e.make(tag, payload.into_boxed_slice()))
+    Ok(e.make(tag, &payload))
 }
 
 /// How a node reads in an error message (`enemies[…].hp`).
@@ -1177,7 +1180,7 @@ fn index(v: &Value, key: &Value) -> Result<Value, String> {
             let items = a.try_borrow().map_err(|_| "array is in use".to_string())?;
             usize::try_from(*i)
                 .ok()
-                .and_then(|i| items.get(i).cloned())
+                .and_then(|i| items.get(i))
                 .ok_or_else(|| format!("index {i} out of range (length {})", items.len()))
         }
         Value::Map(m) => {
@@ -1380,8 +1383,7 @@ mod tests {
         );
         // Payload indices still read as members.
         let two = enum_type("P", &[("Two", &[Type::Int, Type::Int])]);
-        let pair =
-            |n: &str| (n == "pair").then(|| two.make(0, Box::new([Value::Int(4), Value::Int(5)])));
+        let pair = |n: &str| (n == "pair").then(|| two.make(0, &[Value::Int(4), Value::Int(5)]));
         assert_eq!(eval("pair.1", &pair, &mut host), Ok(Value::Int(5)));
         assert_eq!(eval("pair.0 + pair.1", &pair, &mut host), Ok(Value::Int(9)));
     }
@@ -1402,7 +1404,7 @@ mod tests {
     #[test]
     fn enums_and_purity_come_from_the_language() {
         let state = enum_type("State", &[("Idle", &[]), ("Hit", &[Type::Float])]);
-        let s = state.make(0, Box::new([]));
+        let s = state.make(0, &[]);
         let lookup = |n: &str| (n == "s").then(|| s.clone());
         let enums = [Rc::clone(&state)];
         let e = |x: &str| eval_in(x, &lookup, &mut host, &enums);

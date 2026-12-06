@@ -313,7 +313,7 @@ fn host_functions_can_take_and_return_arrays_and_strings() {
         |_, args| {
             let a = args[0].as_array().ok_or("expected array")?;
             Ok(Value::Float(
-                a.borrow().iter().filter_map(Value::as_float).sum(),
+                a.borrow().iter().filter_map(|v| v.as_float()).sum(),
             ))
         },
     )

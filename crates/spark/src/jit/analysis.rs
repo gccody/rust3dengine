@@ -575,6 +575,14 @@ pub(super) fn effect<C>(cx: &Ctx<'_, C>, instr: &Instr, s: &dyn Locs) -> Effect 
             .use_window(start, 2 * usize::from(count))
             .def(dst, D::Mem),
         I::GetMap { dst, map, key } => step().use_(map, U::Mem).use_(key, U::Mem).def(dst, D::Mem),
+        I::MapHas { dst, map, key } | I::MapRemove { dst, map, key } => {
+            step().use_(map, U::Mem).use_(key, U::Mem).def(dst, D::Mem)
+        }
+        I::MapGetOr { dst, map, key } => step()
+            .use_(map, U::Mem)
+            .use_(key, U::Mem)
+            .use_(key.wrapping_add(1), U::Mem)
+            .def(dst, D::Mem),
         I::SetMap { map, key, src } => step().use_(map, U::Mem).use_(key, U::Mem).use_(src, U::Mem),
         I::ClearMapValue { map, key } => step().use_(map, U::Mem).use_(key, U::Mem),
         I::ConcatN { dst, start, count } => step()
@@ -663,6 +671,9 @@ fn effect_plan_only(instr: &Instr, _s: &dyn Locs) -> Plan {
         | I::NewVariant { .. }
         | I::NewMap { .. }
         | I::GetMap { .. }
+        | I::MapHas { .. }
+        | I::MapGetOr { .. }
+        | I::MapRemove { .. }
         | I::SetMap { .. }
         | I::ClearMapValue { .. }
         | I::ConcatN { .. }

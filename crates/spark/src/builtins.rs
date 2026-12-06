@@ -5,10 +5,11 @@
 //! jump-table `match` with no name lookup. Overloads (e.g. `math.abs` on
 //! `int` vs `float`) are resolved at compile time into distinct variants.
 
+use crate::map::KeyRef;
 use crate::meter::Meter;
 use crate::rng::Rng;
 use crate::types::Type;
-use crate::value::{INVALID_ENTITY, MapKey, Value};
+use crate::value::{Array, INVALID_ENTITY, Value};
 use glam::{EulerRot, Mat3, Quat, Vec2, Vec3};
 use std::rc::Rc;
 
@@ -819,44 +820,41 @@ fn map(args: &[Value], i: usize) -> Result<&crate::value::MapRef, String> {
 }
 
 /// The map key in `args[i]`.
-pub(crate) fn key(args: &[Value], i: usize) -> Result<MapKey, String> {
+pub(crate) fn key(args: &[Value], i: usize) -> Result<KeyRef<'_>, String> {
     args.get(i)
-        .and_then(MapKey::from_value)
+        .and_then(KeyRef::from_value)
         .ok_or_else(|| TYPE_FAULT.to_string())
 }
 
 /// Error for a missing map key (`m[k]` reads).
-pub(crate) fn missing_key(key: &MapKey) -> String {
+pub(crate) fn missing_key(key: &Value) -> String {
     let mut shown = String::new();
-    let full = key.to_value().write_bounded(&mut shown, 64);
+    let full = key.write_bounded(&mut shown, 64);
     let shown = match key {
-        MapKey::Str(_) if full => format!("{shown:?}"),
+        Value::Str(_) if full => format!("{shown:?}"),
         _ if full => shown,
         _ => format!("{shown}..."),
     };
     format!("key {shown} not found in map (use `has` or `get` with a default)")
 }
 
-/// Inserts into a map, charging a new entry and enforcing [`MAX_MAP_LEN`].
-pub(crate) fn map_insert(
+/// Sets `m[key] = value`, charging a new entry and enforcing
+/// [`MAX_MAP_LEN`].
+pub(crate) fn map_set(
     m: &crate::value::MapRef,
-    key: MapKey,
+    key: &Value,
     value: Value,
     meter: &mut Meter,
 ) -> Result<(), String> {
     let mut entries = m.try_borrow_mut().map_err(|_| borrow_err())?;
-    if let Some(slot) = entries.get_mut(&key) {
-        *slot = value;
-        return Ok(());
-    }
-    if entries.len() >= MAX_MAP_LEN {
-        return Err(format!(
-            "map too large (the limit is {MAX_MAP_LEN} entries)"
-        ));
-    }
-    meter.alloc(2 * size_of::<Value>())?;
-    entries.insert(key, value);
-    Ok(())
+    entries.set_with(key, value, |len| {
+        if len >= MAX_MAP_LEN {
+            return Err(format!(
+                "map too large (the limit is {MAX_MAP_LEN} entries)"
+            ));
+        }
+        meter.alloc(2 * size_of::<Value>())
+    })
 }
 
 /// Formats `v` with `digits` decimals for floats and vector components.
@@ -933,6 +931,9 @@ fn value_size(v: &Value) -> usize {
 /// failing (without ever building an oversized string) beyond
 /// [`MAX_STRING_LEN`].
 pub(crate) fn format_value(v: &Value, meter: &mut Meter) -> Result<Value, String> {
+    if let Value::Int(i) = v {
+        return int_to_str(*i, meter);
+    }
     let mut out = String::new();
     if !v.write_bounded(&mut out, MAX_STRING_LEN) {
         return Err(format!(
@@ -941,6 +942,60 @@ pub(crate) fn format_value(v: &Value, meter: &mut Meter) -> Result<Value, String
     }
     meter.alloc(out.len())?;
     Ok(Value::Str(Rc::from(out)))
+}
+
+thread_local! {
+    /// The buffer strings are built in before they are copied, once, into
+    /// their final allocation (see [`build_str`]).
+    static SCRATCH: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Builds a string with `f` in a reusable buffer and copies it into an
+/// exactly sized allocation: one heap allocation per string, where
+/// building a `String` and converting it takes two (and a copy of each).
+pub(crate) fn build_str(f: impl FnOnce(&mut String)) -> Rc<str> {
+    SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut buf) => {
+            buf.clear();
+            f(&mut buf);
+            let s: Rc<str> = Rc::from(buf.as_str());
+            if buf.capacity() > 1 << 16 {
+                // Do not hold on to the memory of one huge string.
+                *buf = String::new();
+            }
+            s
+        }
+        Err(_) => {
+            let mut buf = String::new();
+            f(&mut buf);
+            Rc::from(buf)
+        }
+    })
+}
+
+/// `str(i)`: the decimal digits of `i`, charged like any formatted value.
+pub(crate) fn int_to_str(i: i64, meter: &mut Meter) -> Result<Value, String> {
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    let mut n = i.unsigned_abs();
+    loop {
+        at -= 1;
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            digits[at] = b'0' + (n % 10) as u8;
+        }
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if i < 0 {
+        at -= 1;
+        digits[at] = b'-';
+    }
+    let text = std::str::from_utf8(&digits[at..]).unwrap_or_default();
+    meter.alloc(text.len())?;
+    Ok(Value::Str(Rc::from(text)))
 }
 
 fn index_of(i: i64, len: usize, allow_end: bool) -> Result<usize, String> {
@@ -1149,8 +1204,15 @@ pub(crate) fn exec(
             let a = arr(args, 0)?;
             let sep = s(args, 1)?;
             let items = a.try_borrow().map_err(|_| borrow_err())?;
+            // Strings are always stored as values (an empty array may have
+            // any storage kind).
+            let items: &[Value] = match &*items {
+                Array::Values(v) => v,
+                typed if typed.is_empty() => &[],
+                _ => return fault(),
+            };
             let mut len = sep.len().saturating_mul(items.len().saturating_sub(1));
-            for v in items.iter() {
+            for v in items {
                 match v {
                     Value::Str(p) => len = len.saturating_add(p.len()),
                     _ => return fault(),
@@ -1214,7 +1276,7 @@ pub(crate) fn exec(
                 ));
             }
             meter.charge_work(items.len() - idx)?;
-            meter.alloc(size_of::<Value>())?;
+            meter.alloc_elems(1, items.kind_after_store(&item).elem_size())?;
             items.insert(idx, item);
             Value::Unit
         }
@@ -1224,7 +1286,10 @@ pub(crate) fn exec(
             let mut items = a.try_borrow_mut().map_err(|_| borrow_err())?;
             let idx = index_of(i, items.len(), false)?;
             meter.charge_work(items.len() - idx)?;
-            items.remove(idx)
+            match items.remove(idx) {
+                Some(v) => v,
+                None => return fault(),
+            }
         }
         B::ArrayContains => {
             let a = arr(args, 0)?;
@@ -1234,7 +1299,7 @@ pub(crate) fn exec(
                 // Structured comparisons charge the work as they go.
                 let mut found = false;
                 for v in items.iter() {
-                    if meter.compare(v, needle)? {
+                    if meter.compare(&v, needle)? {
                         found = true;
                         break;
                     }
@@ -1244,7 +1309,7 @@ pub(crate) fn exec(
                 // Each comparison may itself be linear in the needle's size.
                 let per_item = 1 + value_size(needle) / 16;
                 meter.charge_work(items.len().saturating_mul(per_item))?;
-                Value::Bool(items.iter().any(|v| v == needle))
+                Value::Bool(items.contains(needle))
             }
         }
         B::MapLen => {
@@ -1255,35 +1320,34 @@ pub(crate) fn exec(
         B::MapHas => {
             let k = key(args, 1)?;
             let m = map(args, 0)?.try_borrow().map_err(|_| borrow_err())?;
-            Value::Bool(m.contains_key(&k))
+            Value::Bool(m.get_ref(k).is_some())
         }
         B::MapGet => {
             let k = key(args, 1)?;
             let m = map(args, 0)?.try_borrow().map_err(|_| borrow_err())?;
-            match m.get(&k) {
+            match m.get_ref(k) {
                 Some(v) => v.clone(),
                 None => args.get(2).cloned().ok_or_else(|| TYPE_FAULT.to_string())?,
             }
         }
         B::MapSet => {
-            let k = key(args, 1)?;
             let v = args.get(2).cloned().ok_or_else(|| TYPE_FAULT.to_string())?;
-            map_insert(map(args, 0)?, k, v, meter)?;
+            let k = args.get(1).ok_or_else(|| TYPE_FAULT.to_string())?;
+            map_set(map(args, 0)?, k, v, meter)?;
             Value::Unit
         }
         B::MapRemove => {
             let k = key(args, 1)?;
             let mut m = map(args, 0)?.try_borrow_mut().map_err(|_| borrow_err())?;
-            Value::Bool(m.remove(&k).is_some())
+            Value::Bool(m.remove_ref(k).is_some())
         }
         B::MapKeys | B::MapValues => {
             let mut m = map(args, 0)?.try_borrow_mut().map_err(|_| borrow_err())?;
             meter.alloc(m.len().saturating_mul(size_of::<Value>()))?;
-            let entries = m.sorted_entries();
-            let items: Vec<Value> = if b == B::MapKeys {
-                entries.map(|(k, _)| k.to_value()).collect()
+            let items = if b == B::MapKeys {
+                m.keys_sorted()
             } else {
-                entries.map(|(_, v)| v.clone()).collect()
+                m.values_sorted()
             };
             Value::array(items)
         }
@@ -1364,8 +1428,20 @@ pub(crate) fn array_push(a: Option<&Value>, item: Value, meter: &mut Meter) -> R
             "array too large (the limit is {MAX_ARRAY_LEN} elements)"
         ));
     }
-    meter.alloc(size_of::<Value>())?;
-    items.push(item);
+    match items.push_fitting(item) {
+        // The common case: the element fits the storage. It is charged
+        // after the push, which is undone if the charge fails.
+        Ok(size) => {
+            if let Err(e) = meter.alloc_elems(1, size) {
+                items.pop();
+                return Err(e);
+            }
+        }
+        Err(item) => {
+            meter.alloc_elems(1, items.kind_after_store(&item).elem_size())?;
+            items.push(item);
+        }
+    }
     Ok(())
 }
 
@@ -1495,6 +1571,32 @@ mod tests {
     }
 
     #[test]
+    fn pushes_over_the_allocation_budget_change_nothing() {
+        let config = crate::vm::VmConfig {
+            max_allocation_bytes: Some(20),
+            ..crate::vm::VmConfig::default()
+        };
+        let mut meter = Meter::new(&config, 0);
+        let a = Value::array(vec![]);
+        for i in 0..2 {
+            array_push(Some(&a), Value::Int(i), &mut meter).unwrap();
+        }
+        // 16 of 20 bytes used: a third int (8 bytes) does not fit.
+        let e = array_push(Some(&a), Value::Int(2), &mut meter).unwrap_err();
+        assert!(e.contains("memory limit"), "{e}");
+        assert_eq!(a.to_string(), "[0, 1]");
+        // Neither does a value that changes the storage kind.
+        let mut meter = Meter::new(&config, 0);
+        let e = array_push(Some(&a), Value::str("x"), &mut meter).unwrap_err();
+        assert!(e.contains("memory limit"), "{e}");
+        assert_eq!(a.to_string(), "[0, 1]");
+        assert_eq!(
+            a.as_array().unwrap().borrow().kind(),
+            crate::array::ArrayKind::Int
+        );
+    }
+
+    #[test]
     fn quaternion_helpers() {
         let q = look_rotation(Vec3::X, Vec3::Y);
         assert!((q * Vec3::NEG_Z).abs_diff_eq(Vec3::X, 1e-5));
@@ -1573,10 +1675,50 @@ mod tests {
             run(Builtin::MapHas, &[m, Value::Float(1.0)]),
             Err(TYPE_FAULT.into())
         );
-        let k = MapKey::new(Value::str("x")).unwrap();
-        assert!(missing_key(&k).contains("key \"x\" not found"));
-        let long = MapKey::new(Value::str(&"y".repeat(500))).unwrap();
-        assert!(missing_key(&long).len() < 200);
+        assert!(missing_key(&Value::str("x")).contains("key \"x\" not found"));
+        assert!(missing_key(&Value::str(&"y".repeat(500))).len() < 200);
+    }
+
+    #[test]
+    fn ints_format_like_to_string_and_are_charged_their_length() {
+        let mut meter = Meter::unlimited();
+        for i in [
+            0,
+            7,
+            -7,
+            10,
+            99,
+            100,
+            12345,
+            i64::MAX,
+            i64::MIN,
+            i64::MIN + 1,
+        ] {
+            let before = meter.heap;
+            let v = int_to_str(i, &mut meter).unwrap();
+            assert_eq!(v, Value::str(&i.to_string()));
+            assert_eq!(before - meter.heap, i.to_string().len() as u64);
+            assert_eq!(format_value(&Value::Int(i), &mut meter).unwrap(), v);
+        }
+        let mut tight = Meter::unlimited();
+        tight.heap = 3;
+        assert!(int_to_str(1234, &mut tight).is_err());
+    }
+
+    #[test]
+    fn strings_are_built_in_a_shared_buffer_that_may_be_in_use() {
+        let a = build_str(|s| s.push_str("abc"));
+        // Building inside a build does not share the buffer.
+        let b = build_str(|s| {
+            s.push('x');
+            let inner = build_str(|t| t.push_str("inner"));
+            s.push_str(&inner);
+        });
+        assert_eq!((&*a, &*b), ("abc", "xinner"));
+        // A huge string does not leave its buffer behind.
+        let big = build_str(|s| s.push_str(&"z".repeat(1 << 20)));
+        assert_eq!(big.len(), 1 << 20);
+        assert_eq!(&*build_str(|s| s.push('k')), "k");
     }
 
     #[test]

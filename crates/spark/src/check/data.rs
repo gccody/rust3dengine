@@ -105,7 +105,7 @@ impl<'r, C> Checker<'r, C> {
                     return TExpr::error(span);
                 }
                 TExpr {
-                    kind: TExprKind::Const(e.make(tag, Box::new([]))),
+                    kind: TExprKind::Const(e.make(tag, &[])),
                     ty: Type::Enum(e),
                     span,
                 }

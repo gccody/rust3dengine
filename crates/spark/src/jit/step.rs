@@ -13,13 +13,14 @@
 
 use crate::builtins::{self, Builtin, MAX_STRING_LEN, TYPE_FAULT};
 use crate::bytecode::{Function, Instr, Module};
+use crate::map::KeyRef;
 use crate::meter::Meter;
 use crate::rng::Rng;
-use crate::value::{MapKey, Value};
+use crate::value::{Array, StructValue, Value};
 use crate::vm::{
     self, MAX_PENDING_MESSAGES, Message, MessageTarget, OutputBuffer, call_host, concat, concat_n,
-    for_each, for_map, get_index, get_index_field, get_map, new_array, new_map, new_struct,
-    new_variant, put, set_index, set_index_field,
+    for_each, for_map, get_index, get_index_field, get_map, map_fault, map_has, map_lookup,
+    map_remove, new_array, new_map, new_struct, new_variant, put, set_index, set_index_field,
 };
 use std::rc::Rc;
 
@@ -381,9 +382,15 @@ pub(super) fn exec<C>(s: &mut St<'_, C>, f: &Function, pc: usize) -> Step {
                 (Value::Array(items), Value::Int(i)) => match items.try_borrow_mut() {
                     Ok(mut items) => {
                         let len = items.len();
-                        match usize::try_from(*i).ok().and_then(|k| items.get_mut(k)) {
-                            Some(slot) => {
-                                *slot = Value::Unit;
+                        match usize::try_from(*i).ok().filter(|&k| k < len) {
+                            Some(k) => {
+                                // Unboxed elements hold no reference to
+                                // drop: they stay as they are.
+                                if let Array::Values(v) = &mut *items
+                                    && let Some(slot) = v.get_mut(k)
+                                {
+                                    *slot = Value::Unit;
+                                }
                                 Ok(())
                             }
                             None => {
@@ -423,13 +430,15 @@ pub(super) fn exec<C>(s: &mut St<'_, C>, f: &Function, pc: usize) -> Step {
                 charge_cow!(st.fields.len());
             }
             let ok = match regs.get_mut(dst as usize) {
-                Some(Value::Struct(st)) => match Rc::make_mut(st).fields.get_mut(field as usize) {
-                    Some(slot) => {
-                        put(slot, v);
-                        true
+                Some(Value::Struct(st)) => {
+                    match StructValue::make_mut(st).get_mut(field as usize) {
+                        Some(slot) => {
+                            put(slot, v);
+                            true
+                        }
+                        None => false,
                     }
-                    None => false,
-                },
+                }
                 _ => false,
             };
             if !ok {
@@ -443,13 +452,15 @@ pub(super) fn exec<C>(s: &mut St<'_, C>, f: &Function, pc: usize) -> Step {
                 charge_cow!(st.fields.len());
             }
             let ok = match regs.get_mut(dst as usize) {
-                Some(Value::Struct(st)) => match Rc::make_mut(st).fields.get_mut(field as usize) {
-                    Some(slot) => {
-                        *slot = Value::Unit;
-                        true
+                Some(Value::Struct(st)) => {
+                    match StructValue::make_mut(st).get_mut(field as usize) {
+                        Some(slot) => {
+                            *slot = Value::Unit;
+                            true
+                        }
+                        None => false,
                     }
-                    None => false,
-                },
+                }
                 _ => false,
             };
             if !ok {
@@ -475,20 +486,45 @@ pub(super) fn exec<C>(s: &mut St<'_, C>, f: &Function, pc: usize) -> Step {
             let v = metered!(get_map(reg!(map), reg!(key)));
             set!(dst, v);
         }
+        Instr::MapHas { dst, map, key } => match map_has(reg!(map), reg!(key)) {
+            Some(b) => set!(dst, Value::Bool(b)),
+            None => {
+                let e = map_fault(reg!(map), reg!(key), false);
+                fault!(e)
+            }
+        },
+        Instr::MapGetOr { dst, map, key } => match map_lookup(reg!(map), reg!(key)) {
+            Some(Some(v)) => set!(dst, v),
+            Some(None) => {
+                let default = reg!(key.wrapping_add(1)).clone();
+                set!(dst, default);
+            }
+            None => {
+                let e = map_fault(reg!(map), reg!(key), false);
+                fault!(e)
+            }
+        },
+        Instr::MapRemove { dst, map, key } => match map_remove(reg!(map), reg!(key)) {
+            Some(b) => set!(dst, Value::Bool(b)),
+            None => {
+                let e = map_fault(reg!(map), reg!(key), true);
+                fault!(e)
+            }
+        },
         Instr::SetMap { map, key, src } => {
             let v = reg!(src).clone();
-            let (Value::Map(m), Some(k)) = (reg!(map), MapKey::from_value(reg!(key))) else {
+            let Value::Map(m) = reg!(map) else {
                 fault!(TYPE_FAULT);
             };
             let m = Rc::clone(m);
-            metered!(builtins::map_insert(&m, k, v, meter));
+            metered!(builtins::map_set(&m, reg!(key), v, meter));
             end_critical!();
         }
         Instr::ClearMapValue { map, key } => {
-            let r = match (reg!(map), MapKey::from_value(reg!(key))) {
+            let r = match (reg!(map), KeyRef::from_value(reg!(key))) {
                 (Value::Map(m), Some(k)) => match m.try_borrow_mut() {
                     Ok(mut m) => {
-                        if let Some(slot) = m.get_mut(&k) {
+                        if let Some(slot) = m.get_mut_ref(k) {
                             *slot = Value::Unit;
                             *s.critical = true;
                         }

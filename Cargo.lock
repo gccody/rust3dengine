@@ -3880,7 +3880,6 @@ dependencies = [
  "cranelift-native",
  "criterion",
  "glam 0.34.3",
- "hashbrown 0.17.2",
  "log",
 ]
 

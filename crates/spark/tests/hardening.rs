@@ -148,8 +148,9 @@ fn arrays(n: int) -> int {
         call_with(&mut vm, src, "small", &[Value::Int(10)]),
         Ok(Value::Int(10))
     );
+    // `[int]` elements are stored unboxed and charged at 8 bytes each.
     assert!(
-        call_with(&mut vm, src, "small", &[Value::Int(100)])
+        call_with(&mut vm, src, "small", &[Value::Int(200)])
             .unwrap_err()
             .message
             .contains("memory limit")

@@ -809,6 +809,24 @@ pub(crate) enum Instr {
         map: Reg,
         key: Reg,
     },
+    /// `dst = map.has(key)` (a `bool`).
+    MapHas {
+        dst: Reg,
+        map: Reg,
+        key: Reg,
+    },
+    /// `dst = map.get(key, default)`; the default is in `r[key + 1]`.
+    MapGetOr {
+        dst: Reg,
+        map: Reg,
+        key: Reg,
+    },
+    /// `dst = map.remove(key)` (a `bool`: whether the key was there).
+    MapRemove {
+        dst: Reg,
+        map: Reg,
+        key: Reg,
+    },
     /// `map[key] = src` (inserts or replaces).
     SetMap {
         map: Reg,
@@ -822,7 +840,7 @@ pub(crate) enum Instr {
         key: Reg,
     },
     /// Map `for` loop step. `r[base]` = map, `r[base+1]` = cursor (the last
-    /// key, or `false` before the first step), `r[base+2]` = key,
+    /// key, or `unit` before the first step), `r[base+2]` = key,
     /// `r[base+3]` = value. Loads the next entry in key order or jumps to
     /// `target`.
     ForMap {

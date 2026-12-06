@@ -665,6 +665,21 @@ its own instance is temporarily taken out of its slot (while it is paused in
 the debugger it is parked in `GameState::parked`, where its exports stay
 readable).
 
+### Spark value layout
+
+Spark values are 24-byte tagged `Value`s with numbers, vectors,
+quaternions and entity handles inline. Arrays (`spark::Array`) store
+`bool`/`int`/`float`/`vec2`/`vec3`/`quat`/`entity` elements unboxed in a
+`Vec` of the payload type, which cuts memory and cache traffic for the
+large arrays games index in loops (a 5M-element `[bool]` takes 5 MB
+instead of 120 MB) and gives a future JIT one tag to check instead of one
+per element; the kind follows the elements, so the host API sees plain
+values. Structs and enums are one reference-counted allocation each (type,
+tag and fields inline), built at their exact size through const-generic
+unsizing, which halves the allocations per struct and removes a pointer
+hop from every field access. The layouts are documented in
+`crates/spark/src/array.rs` and `value.rs`.
+
 ## Determinism
 
 * Entities are iterated in ascending `EntityId` order everywhere
