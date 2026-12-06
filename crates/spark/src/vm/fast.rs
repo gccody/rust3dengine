@@ -1044,7 +1044,8 @@ pub(super) fn run<C>(m: &mut Machine<'_, '_, C>) {
                     m.at.base = new_base;
                     m.at.pc = 0;
                     fuel -= 1;
-                    if m.jit_step != 0
+                    if crate::jit::ENABLED
+                        && m.jit_step != 0
                         && m.module.jit.call_heat(usize::from(callee_idx), m.jit_step)
                     {
                         m.jit_poll = true;
@@ -1088,7 +1089,7 @@ pub(super) fn run<C>(m: &mut Machine<'_, '_, C>) {
             }
             fuel -= 1;
             // Loop back-edges count towards on-stack replacement.
-            if next <= p {
+            if crate::jit::ENABLED && next <= p {
                 m.ticks -= 1;
                 if m.ticks <= 0 {
                     m.ticks = m.tick_interval;

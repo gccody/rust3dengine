@@ -31,8 +31,8 @@ use super::analysis::{self, Ab, Analysis, Class, Locs, Plan, Use};
 use super::ctx::{
     self, OFF_CRITICAL, OFF_EXIT_BASE, OFF_EXIT_FUEL, OFF_EXIT_FUNC, OFF_EXIT_KIND, OFF_EXIT_PC,
     OFF_EXIT_SOFT, OFF_GLOBALS, OFF_REGS_LIMIT, OFF_RET, OFF_SCRATCH, OFF_SELF, OFF_STACK_FLOOR,
-    OFF_TABLE, PAYLOAD, SLOT, TAG_ARRAY, TAG_BOOL, TAG_ENTITY, TAG_ENUM, TAG_FIRST_HEAP, TAG_FLOAT,
-    TAG_INT, TAG_QUAT, TAG_STRUCT, TAG_UNIT, TAG_VEC2, TAG_VEC3,
+    OFF_TABLE, PAYLOAD, PAYLOAD_BOOL, PAYLOAD_F32, SLOT, TAG_ARRAY, TAG_BOOL, TAG_ENTITY, TAG_ENUM,
+    TAG_FIRST_HEAP, TAG_FLOAT, TAG_INT, TAG_QUAT, TAG_STRUCT, TAG_UNIT, TAG_VEC2, TAG_VEC3,
 };
 use super::helpers::Helpers;
 use super::layout::{self, Layout};
@@ -296,7 +296,8 @@ enum Fail {
 /// Offset of machine value `i` of a class in a slot.
 fn comp_offset(k: Class, i: usize) -> i32 {
     match k {
-        Class::Vec2 | Class::Vec3 | Class::Quat => PAYLOAD + 4 * i as i32,
+        Class::Vec2 | Class::Vec3 | Class::Quat => PAYLOAD_F32 + 4 * i as i32,
+        Class::Bool => PAYLOAD_BOOL,
         _ => PAYLOAD,
     }
 }
@@ -1929,7 +1930,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                             types::F32,
                             flags(),
                             base,
-                            Self::slot_off(s) + PAYLOAD + 4 * i32::from(comp),
+                            Self::slot_off(s) + PAYLOAD_F32 + 4 * i32::from(comp),
                         )
                     }
                 };
@@ -1956,7 +1957,7 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                             flags(),
                             x,
                             base,
-                            Self::slot_off(d) + PAYLOAD + 4 * i32::from(comp),
+                            Self::slot_off(d) + PAYLOAD_F32 + 4 * i32::from(comp),
                         );
                     }
                 }

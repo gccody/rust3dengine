@@ -955,7 +955,7 @@ impl Vm {
         let mut ticks = tick_interval;
         // Poll the JIT at the next loop iteration (a call target that may
         // be hot, or a loop header after enough back-edges).
-        let mut jit_poll = jit_step != 0 && pos.pc == 0;
+        let mut jit_poll = crate::jit::ENABLED && jit_step != 0 && pos.pc == 0;
         // Set while a container slot is emptied for an in-place update
         // (`ClearGlobal`/`ClearIndex`/`ClearMapValue`) until the updated
         // value is written back (`SetGlobal`/`SetIndex`/`SetMap`). Faults
@@ -1175,7 +1175,7 @@ impl Vm {
             // Hot functions run as machine code (see `jit`), entered at
             // their start or at a loop header; they come back here when
             // they return or at a side exit.
-            if !DEBUG && jit_poll && !critical {
+            if crate::jit::ENABLED && !DEBUG && jit_poll && !critical {
                 jit_poll = false;
                 #[cfg(spark_jit)]
                 {
@@ -1858,7 +1858,10 @@ impl Vm {
                     code = &callee.code;
                     base = new_base;
                     pc = 0;
-                    if jit_step != 0 && module.jit.call_heat(usize::from(callee_idx), jit_step) {
+                    if crate::jit::ENABLED
+                        && jit_step != 0
+                        && module.jit.call_heat(usize::from(callee_idx), jit_step)
+                    {
                         jit_poll = true;
                     }
                     if DEBUG {

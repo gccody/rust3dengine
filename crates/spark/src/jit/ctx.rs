@@ -129,8 +129,13 @@ pub(super) const OFF_RET: i32 = off(offset_of!(JitCtx, ret));
 
 /// Size of a register slot.
 pub(super) const SLOT: i32 = 24;
-/// Offset of the payload in a slot.
+/// Offset of a word-sized payload (`int`, `float`, `entity`, heap
+/// pointers) in a slot.
 pub(super) const PAYLOAD: i32 = 8;
+/// Offset of a `bool` payload in a slot.
+pub(super) const PAYLOAD_BOOL: i32 = 8;
+/// Offset of the first `f32` of a `vec2`, `vec3` or `quat` in a slot.
+pub(super) const PAYLOAD_F32: i32 = 8;
 
 pub(super) const TAG_UNIT: u8 = 0;
 pub(super) const TAG_BOOL: u8 = 1;
@@ -160,15 +165,18 @@ fn tag_of(v: &Value) -> u8 {
     unsafe { *std::ptr::from_ref(v).cast::<u8>() }
 }
 
-/// Reads `N` bytes of a value's payload.
-fn payload_of<const N: usize>(v: &Value) -> [u8; N] {
+/// Reads `N` bytes of a value's payload, starting at byte `at`.
+fn payload_of<const N: usize>(v: &Value, at: i32) -> [u8; N] {
     let mut out = [0u8; N];
+    let at = at as usize;
+    assert!(at + N <= SLOT as usize);
     // SAFETY: only called (below) for variants whose payload is `N` bytes
-    // of plain data starting at `PAYLOAD`, so the bytes read are
-    // initialized and inside the 24-byte value.
+    // of plain data starting at `at` (the layout this function checks), so
+    // the bytes read are initialized and inside the 24-byte value (asserted
+    // above).
     unsafe {
         std::ptr::copy_nonoverlapping(
-            std::ptr::from_ref(v).cast::<u8>().add(PAYLOAD as usize),
+            std::ptr::from_ref(v).cast::<u8>().add(at),
             out.as_mut_ptr(),
             N,
         );
@@ -199,6 +207,8 @@ pub(super) fn layout_matches() -> bool {
         return false;
     }
     let int = Value::Int(-0x0123_4567_89ab_cdef);
+    let entity = Value::Entity(0x0123_4567_89ab_cdef);
+    let v2 = Value::Vec2(Vec2::new(-0.5, 7.0));
     let float = Value::Float(-2.5);
     let b = Value::Bool(true);
     let v3 = Value::Vec3(Vec3::new(1.5, -2.0, 3.25));
@@ -216,17 +226,25 @@ pub(super) fn layout_matches() -> bool {
         }
         out
     };
-    i64::from_ne_bytes(payload_of::<8>(&int)) == -0x0123_4567_89ab_cdef
-        && f64::from_ne_bytes(payload_of::<8>(&float)) == -2.5
-        && payload_of::<1>(&b) == [1]
+    i64::from_ne_bytes(payload_of::<8>(&int, PAYLOAD)) == -0x0123_4567_89ab_cdef
+        && f64::from_ne_bytes(payload_of::<8>(&float, PAYLOAD)) == -2.5
+        && u64::from_ne_bytes(payload_of::<8>(&entity, PAYLOAD)) == 0x0123_4567_89ab_cdef
+        && payload_of::<1>(&b, PAYLOAD_BOOL) == [1]
         && f32s({
-            let p = payload_of::<12>(&v3);
+            let p = payload_of::<8>(&v2, PAYLOAD_F32);
+            let mut a = [0u8; 16];
+            a[..8].copy_from_slice(&p);
+            a
+        })[..2]
+            == [-0.5, 7.0]
+        && f32s({
+            let p = payload_of::<12>(&v3, PAYLOAD_F32);
             let mut a = [0u8; 16];
             a[..12].copy_from_slice(&p);
             a
         })[..3]
             == [1.5, -2.0, 3.25]
-        && f32s(payload_of::<16>(&q)) == [1.0, 2.0, 3.0, 4.0]
+        && f32s(payload_of::<16>(&q, PAYLOAD_F32)) == [1.0, 2.0, 3.0, 4.0]
 }
 
 #[cfg(test)]
