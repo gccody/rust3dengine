@@ -5,10 +5,11 @@
 //! jump-table `match` with no name lookup. Overloads (e.g. `math.abs` on
 //! `int` vs `float`) are resolved at compile time into distinct variants.
 
+use crate::map::KeyRef;
 use crate::meter::Meter;
 use crate::rng::Rng;
 use crate::types::Type;
-use crate::value::{INVALID_ENTITY, MapKey, Value};
+use crate::value::{INVALID_ENTITY, Value};
 use glam::{EulerRot, Mat3, Quat, Vec2, Vec3};
 use std::rc::Rc;
 
@@ -819,44 +820,41 @@ fn map(args: &[Value], i: usize) -> Result<&crate::value::MapRef, String> {
 }
 
 /// The map key in `args[i]`.
-pub(crate) fn key(args: &[Value], i: usize) -> Result<MapKey, String> {
+pub(crate) fn key(args: &[Value], i: usize) -> Result<KeyRef<'_>, String> {
     args.get(i)
-        .and_then(MapKey::from_value)
+        .and_then(KeyRef::from_value)
         .ok_or_else(|| TYPE_FAULT.to_string())
 }
 
 /// Error for a missing map key (`m[k]` reads).
-pub(crate) fn missing_key(key: &MapKey) -> String {
+pub(crate) fn missing_key(key: &Value) -> String {
     let mut shown = String::new();
-    let full = key.to_value().write_bounded(&mut shown, 64);
+    let full = key.write_bounded(&mut shown, 64);
     let shown = match key {
-        MapKey::Str(_) if full => format!("{shown:?}"),
+        Value::Str(_) if full => format!("{shown:?}"),
         _ if full => shown,
         _ => format!("{shown}..."),
     };
     format!("key {shown} not found in map (use `has` or `get` with a default)")
 }
 
-/// Inserts into a map, charging a new entry and enforcing [`MAX_MAP_LEN`].
-pub(crate) fn map_insert(
+/// Sets `m[key] = value`, charging a new entry and enforcing
+/// [`MAX_MAP_LEN`].
+pub(crate) fn map_set(
     m: &crate::value::MapRef,
-    key: MapKey,
+    key: &Value,
     value: Value,
     meter: &mut Meter,
 ) -> Result<(), String> {
     let mut entries = m.try_borrow_mut().map_err(|_| borrow_err())?;
-    if let Some(slot) = entries.get_mut(&key) {
-        *slot = value;
-        return Ok(());
-    }
-    if entries.len() >= MAX_MAP_LEN {
-        return Err(format!(
-            "map too large (the limit is {MAX_MAP_LEN} entries)"
-        ));
-    }
-    meter.alloc(2 * size_of::<Value>())?;
-    entries.insert(key, value);
-    Ok(())
+    entries.set_with(key, value, |len| {
+        if len >= MAX_MAP_LEN {
+            return Err(format!(
+                "map too large (the limit is {MAX_MAP_LEN} entries)"
+            ));
+        }
+        meter.alloc(2 * size_of::<Value>())
+    })
 }
 
 /// Formats `v` with `digits` decimals for floats and vector components.
@@ -1255,35 +1253,34 @@ pub(crate) fn exec(
         B::MapHas => {
             let k = key(args, 1)?;
             let m = map(args, 0)?.try_borrow().map_err(|_| borrow_err())?;
-            Value::Bool(m.contains_key(&k))
+            Value::Bool(m.get_ref(k).is_some())
         }
         B::MapGet => {
             let k = key(args, 1)?;
             let m = map(args, 0)?.try_borrow().map_err(|_| borrow_err())?;
-            match m.get(&k) {
+            match m.get_ref(k) {
                 Some(v) => v.clone(),
                 None => args.get(2).cloned().ok_or_else(|| TYPE_FAULT.to_string())?,
             }
         }
         B::MapSet => {
-            let k = key(args, 1)?;
             let v = args.get(2).cloned().ok_or_else(|| TYPE_FAULT.to_string())?;
-            map_insert(map(args, 0)?, k, v, meter)?;
+            let k = args.get(1).ok_or_else(|| TYPE_FAULT.to_string())?;
+            map_set(map(args, 0)?, k, v, meter)?;
             Value::Unit
         }
         B::MapRemove => {
             let k = key(args, 1)?;
             let mut m = map(args, 0)?.try_borrow_mut().map_err(|_| borrow_err())?;
-            Value::Bool(m.remove(&k).is_some())
+            Value::Bool(m.remove_ref(k).is_some())
         }
         B::MapKeys | B::MapValues => {
             let mut m = map(args, 0)?.try_borrow_mut().map_err(|_| borrow_err())?;
             meter.alloc(m.len().saturating_mul(size_of::<Value>()))?;
-            let entries = m.sorted_entries();
-            let items: Vec<Value> = if b == B::MapKeys {
-                entries.map(|(k, _)| k.to_value()).collect()
+            let items = if b == B::MapKeys {
+                m.keys_sorted()
             } else {
-                entries.map(|(_, v)| v.clone()).collect()
+                m.values_sorted()
             };
             Value::array(items)
         }
@@ -1573,10 +1570,8 @@ mod tests {
             run(Builtin::MapHas, &[m, Value::Float(1.0)]),
             Err(TYPE_FAULT.into())
         );
-        let k = MapKey::new(Value::str("x")).unwrap();
-        assert!(missing_key(&k).contains("key \"x\" not found"));
-        let long = MapKey::new(Value::str(&"y".repeat(500))).unwrap();
-        assert!(missing_key(&long).len() < 200);
+        assert!(missing_key(&Value::str("x")).contains("key \"x\" not found"));
+        assert!(missing_key(&Value::str(&"y".repeat(500))).len() < 200);
     }
 
     #[test]

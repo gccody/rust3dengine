@@ -487,9 +487,9 @@ impl Value {
                 Err(_) => false,
             },
             (Value::Map(map), Type::Map(kv)) => match map.try_borrow() {
-                Ok(map) => map.iter_unordered().all(|(key, val)| {
-                    key.to_value().shallow_matches(&kv.0) && val.matches_type(&kv.1)
-                }),
+                Ok(map) => map
+                    .iter_unordered()
+                    .all(|(key, val)| key.fits(&kv.0) && val.matches_type(&kv.1)),
                 Err(_) => false,
             },
             _ => self.shallow_matches(ty),
@@ -524,11 +524,7 @@ impl Value {
                 Err(_) => self.clone(),
             },
             Value::Map(map) => match map.try_borrow() {
-                Ok(map) => Value::Map(Rc::new(RefCell::new(
-                    map.iter_unordered()
-                        .map(|(k, v)| (k.clone(), v.deep_clone()))
-                        .collect(),
-                ))),
+                Ok(map) => Value::Map(Rc::new(RefCell::new(map.map_values(Value::deep_clone)))),
                 Err(_) => self.clone(),
             },
             Value::Struct(s) => Value::Struct(Rc::new(StructValue {
@@ -580,7 +576,7 @@ impl Value {
             }
             Value::Map(map) => {
                 if let Ok(map) = map.try_borrow() {
-                    walk(map.len() * 2, &mut map.values());
+                    walk(map.len() * 2, &mut map.iter_unordered().map(|(_, v)| v));
                 }
             }
             Value::Struct(s) => walk(s.fields.len(), &mut s.fields.iter()),
