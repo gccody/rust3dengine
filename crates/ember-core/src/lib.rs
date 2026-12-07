@@ -63,6 +63,7 @@ pub mod components;
 pub mod decal;
 pub mod finite;
 pub mod fsutil;
+mod global_pass;
 pub mod hierarchy;
 pub mod id;
 pub mod import_settings;
