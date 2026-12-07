@@ -15,12 +15,12 @@ use glam::{Mat3, Mat4, Vec3};
 
 use super::screen_fx::{FxCamera, FxPlan};
 use super::{
-    DeformCapacity, GpuDeform, MAX_DRAW_JOINTS, MAX_MORPH_WEIGHT, Renderer, Scratch,
+    DeformCapacity, DeformCull, GpuDeform, MAX_DRAW_JOINTS, MAX_MORPH_WEIGHT, Renderer, Scratch,
     TILE_VIEW_SLOT, ViewBuffers,
 };
 use crate::color::white_balance_matrix;
 use crate::context::GpuContext;
-use crate::frame::{AlphaMode, DebugView, DrawItem, FrameDesc};
+use crate::frame::{AlphaMode, DebugView, DrawItem, FrameDesc, MaterialParams};
 use crate::gpu_util::{DOF_TILE, LDR_FORMAT};
 use crate::lights::{LocalLightPlan, LocalShadowConfig, directional_lights, plan_local_lights};
 use crate::math::Frustum;
@@ -34,6 +34,9 @@ use crate::uniforms::{
     LineVertex, MAX_HALF, MAX_SSAO_SAMPLES, SkyUniform, SortItem, SsaoUniform, TonemapUniform,
     UvTransformUniform, ViewUniform, build_batches, clamp_radiance, merge_batches,
 };
+
+/// Draws from which the deformation culling data is computed on rayon's thread pool.
+const PARALLEL_CULL_MIN: usize = 256;
 
 /// Tonemapper id of the raw-radiance pass-through used by reflection probe captures.
 const CAPTURE_TONEMAPPER: f32 = 3.0;
@@ -305,7 +308,7 @@ impl Renderer {
         if self.prepare_decals(device, &ctx.queue, frame.decals, size) {
             self.lighting_group = None;
         }
-        self.upload_draws(ctx, scratch);
+        self.upload_draws(ctx, scratch, frame.joint_matrices);
         self.upload_views(ctx, &view, &cascades, &local, frame.time);
         self.upload_lights(
             ctx,
@@ -516,7 +519,30 @@ impl Renderer {
             joints: binding_limit / size_of::<[[f32; 4]; 4]>() / 2,
             weights: binding_limit / size_of::<f32>() / 2,
         };
-        for item in frame.draws {
+        scratch.frame_palettes =
+            !self.copy_palettes && frame.joint_matrices.len() <= capacity.joints;
+        // The deformed draws' bounds and mirrored joints need nothing but the frame's own
+        // palettes, so a crowd's (120,000 joint boxes for 5000 skinned characters) are
+        // computed at once on the thread pool; the loop below then only fills the buffers.
+        let meshes = &self.meshes;
+        let cull = |item: &DrawItem| {
+            let mesh = meshes.get(item.mesh.index, item.mesh.generation)?;
+            Self::deform_cull(frame, item, mesh.deform.as_ref()?, mesh.aabb?)
+        };
+        if frame.draws.len() >= PARALLEL_CULL_MIN {
+            use rayon::prelude::*;
+            frame
+                .draws
+                .par_iter()
+                .map(cull)
+                .collect_into_vec(&mut scratch.deform_cull);
+        } else {
+            scratch.deform_cull.clear();
+            scratch.deform_cull.extend(frame.draws.iter().map(cull));
+        }
+        let deform_cull = std::mem::take(&mut scratch.deform_cull);
+        let mut last_material: Option<(&MaterialParams, usize)> = None;
+        for (item, &culled) in frame.draws.iter().zip(&deform_cull) {
             let Some(mesh) = self.meshes.get(item.mesh.index, item.mesh.generation) else {
                 continue;
             };
@@ -529,13 +555,24 @@ impl Renderer {
             let mut joint_signs = (true, false);
             let (local, deformed) = match (&mesh.deform, item.deform) {
                 (Some(deform), Some(_)) => {
-                    match Self::prepare_deform(frame, item, deform, aabb, scratch, capacity) {
+                    let words = culled.and_then(|culled| {
+                        let words = Self::fill_deform(
+                            frame,
+                            item,
+                            deform,
+                            culled.joints,
+                            scratch,
+                            capacity,
+                        )?;
+                        Some((culled, words))
+                    });
+                    match words {
                         // Nothing to skin or morph (e.g. an empty palette): rigid.
-                        Some((_, [_, 0, _, 0], _)) => (aabb, false),
-                        Some((bounds, words, signs)) => {
+                        Some((_, [_, 0, _, 0])) => (aabb, false),
+                        Some((culled, words)) => {
                             gpu_draw.deform = words;
-                            joint_signs = signs;
-                            (bounds, true)
+                            joint_signs = culled.signs;
+                            (culled.bounds, true)
                         }
                         None => {
                             bad_deform = true;
@@ -558,12 +595,19 @@ impl Renderer {
             }
             let draw_index = scratch.draws.len() as u32;
             scratch.draws.push(gpu_draw);
-            let key = item.material.material_key();
-            let material = *scratch.material_lookup.entry(key).or_insert_with(|| {
-                scratch.material_keys.push(key);
-                uv_uniforms.push(UvTransformUniform::new(&item.material));
-                scratch.material_keys.len() - 1
-            });
+            // Crowds draw runs of one material: compare with the last draw's before hashing.
+            let material = match last_material {
+                Some((params, index)) if *params == item.material => index,
+                _ => {
+                    let key = item.material.material_key();
+                    *scratch.material_lookup.entry(key).or_insert_with(|| {
+                        scratch.material_keys.push(key);
+                        uv_uniforms.push(UvTransformUniform::new(&item.material));
+                        scratch.material_keys.len() - 1
+                    })
+                }
+            };
+            last_material = Some((&item.material, material));
             let blend = item.material.alpha_mode == AlphaMode::Blend;
             let masked = matches!(item.material.alpha_mode, AlphaMode::Mask(_));
             // Mirrored joints (negative scale) flip the winding of the triangles they move. All
@@ -633,7 +677,7 @@ impl Renderer {
                         h.write_u32(v.to_bits());
                     }
                     if masked {
-                        key.hash(&mut h);
+                        scratch.material_keys[material].hash(&mut h);
                         let draw = &scratch.draws[draw_index as usize];
                         h.write_u32(draw.base_color[3].to_bits());
                         h.write_u32(draw.alpha[0].to_bits());
@@ -643,6 +687,7 @@ impl Renderer {
                 scratch.casters.push((caster, world, contents));
             }
         }
+        scratch.deform_cull = deform_cull;
         if bad_deform && !self.warned_bad_deform {
             self.warned_bad_deform = true;
             log::warn!(
@@ -666,90 +711,111 @@ impl Renderer {
         (main, transparent, outlines)
     }
 
-    /// Copies a draw's joint palette and morph weights into the frame buffers. Returns the
-    /// deformed mesh-space bounds and the draw's deform words, or `None` when the joint range
-    /// is invalid or the frame's buffers are full (the draw then renders undeformed).
-    fn prepare_deform(
+    /// A deformed draw's palette (validated: at most [`MAX_DRAW_JOINTS`] matrices, inside
+    /// the frame's slice, all finite; empty for a mesh that is only morphed), or `None` if
+    /// the draw must render undeformed.
+    fn draw_palette<'f>(
+        frame: &FrameDesc<'f>,
+        request: crate::frame::Deform,
+        deform: &GpuDeform,
+    ) -> Option<&'f [Mat4]> {
+        if !deform.skinned || request.joint_count == 0 {
+            return Some(&[]);
+        }
+        if request.joint_count > MAX_DRAW_JOINTS {
+            return None;
+        }
+        let start = request.joint_offset as usize;
+        let end = start.checked_add(request.joint_count as usize)?;
+        let palette = frame.joint_matrices.get(start..end)?;
+        palette.iter().all(Mat4::is_finite).then_some(palette)
+    }
+
+    /// A deformed draw's morph weights (missing ones zero, clamped to
+    /// [`MAX_MORPH_WEIGHT`], non-finite ones zero), one per morph target of the mesh.
+    fn draw_weights<'f>(
+        frame: &FrameDesc<'f>,
+        request: crate::frame::Deform,
+        deform: &GpuDeform,
+    ) -> impl Iterator<Item = f32> + use<'f> {
+        let start = request.weight_offset as usize;
+        let given = start
+            .checked_add(request.weight_count as usize)
+            .and_then(|end| frame.morph_weights.get(start..end))
+            .unwrap_or(&[]);
+        (0..deform.morph_targets as usize).map(move |i| {
+            let w = given.get(i).copied().unwrap_or(0.0);
+            if w.is_finite() {
+                w.clamp(-MAX_MORPH_WEIGHT, MAX_MORPH_WEIGHT)
+            } else {
+                0.0
+            }
+        })
+    }
+
+    /// A deformed draw's culling data, or `None` when its joint range is invalid (it then
+    /// renders undeformed). Reads only the frame, so it runs for many draws in parallel.
+    fn deform_cull(
         frame: &FrameDesc<'_>,
         item: &DrawItem,
         deform: &GpuDeform,
         aabb: Aabb,
+    ) -> Option<DeformCull> {
+        let request = item.deform?;
+        let palette = Self::draw_palette(frame, request, deform)?;
+        let mut cull = deform.cull(aabb, palette, Self::draw_weights(frame, request, deform));
+        if !palette.is_empty() {
+            cull.joints = (request.joint_offset, request.joint_count);
+        }
+        Some(cull)
+    }
+
+    /// Places a draw's joint palette (validated by [`Renderer::deform_cull`]) and morph
+    /// weights in the frame buffers: the palette stays where the frame has it when the
+    /// frame's palettes are uploaded as given (`Scratch::frame_palettes`), else it is
+    /// copied. Returns the draw's deform words, or `None` when the frame's buffers are full
+    /// (the draw then renders undeformed).
+    fn fill_deform(
+        frame: &FrameDesc<'_>,
+        item: &DrawItem,
+        deform: &GpuDeform,
+        joints: (u32, u32),
         scratch: &mut Scratch,
         capacity: DeformCapacity,
-    ) -> Option<(Aabb, [u32; 4], (bool, bool))> {
+    ) -> Option<[u32; 4]> {
         let request = item.deform?;
-        let joints_needed = if deform.skinned {
-            request.joint_count as usize
-        } else {
+        let (offset, count) = joints;
+        let copied = if scratch.frame_palettes {
             0
+        } else {
+            count as usize
         };
-        if scratch.joints.len() + joints_needed > capacity.joints
+        if scratch.joints.len() + copied > capacity.joints
             || scratch.morph_weights.len() + deform.morph_targets as usize > capacity.weights
         {
             return None;
         }
-        let joint_offset = scratch.joints.len();
-        let mut joint_count = 0;
-        if deform.skinned && request.joint_count > 0 {
-            if request.joint_count > MAX_DRAW_JOINTS {
-                return None;
-            }
-            let start = request.joint_offset as usize;
-            let end = start.checked_add(request.joint_count as usize)?;
-            let palette = frame.joint_matrices.get(start..end)?;
-            if !palette.iter().all(Mat4::is_finite) {
-                return None;
-            }
+        let joint_offset = if scratch.frame_palettes || count == 0 {
+            offset
+        } else {
+            let start = offset as usize;
+            let palette = frame.joint_matrices.get(start..start + count as usize)?;
+            let at = scratch.joints.len() as u32;
             scratch
                 .joints
                 .extend(palette.iter().map(Mat4::to_cols_array_2d));
-            joint_count = request.joint_count;
-        }
+            at
+        };
         let weight_offset = scratch.morph_weights.len();
-        let targets = deform.morph_targets as usize;
-        if targets > 0 {
-            let start = request.weight_offset as usize;
-            let given = start
-                .checked_add(request.weight_count as usize)
-                .and_then(|end| frame.morph_weights.get(start..end))
-                .unwrap_or(&[]);
-            scratch.morph_weights.extend((0..targets).map(|i| {
-                let w = given.get(i).copied().unwrap_or(0.0);
-                if w.is_finite() {
-                    w.clamp(-MAX_MORPH_WEIGHT, MAX_MORPH_WEIGHT)
-                } else {
-                    0.0
-                }
-            }));
-        }
-        let palette = &scratch.joints[joint_offset..];
-        let bounds = deform.bounds(aabb, palette, &scratch.morph_weights[weight_offset..]);
-        let mut signs = (palette.is_empty(), false);
-        if let Some(last) = palette.len().checked_sub(1) {
-            for (joint, _) in &deform.joint_bounds {
-                let m = Mat3::from_mat4(Mat4::from_cols_array_2d(
-                    &palette[usize::from(*joint).min(last)],
-                ));
-                if m.determinant() < 0.0 {
-                    signs.1 = true;
-                } else {
-                    signs.0 = true;
-                }
-            }
-            if deform.unbound.is_some() {
-                signs.0 = true;
-            }
-        }
-        Some((
-            bounds,
-            [
-                joint_offset as u32,
-                joint_count,
-                weight_offset as u32,
-                deform.morph_targets,
-            ],
-            signs,
-        ))
+        scratch
+            .morph_weights
+            .extend(Self::draw_weights(frame, request, deform));
+        Some([
+            joint_offset,
+            count,
+            weight_offset as u32,
+            deform.morph_targets,
+        ])
     }
 
     fn material_group(&self, scratch: &Scratch, material: usize) -> &wgpu::BindGroup {
@@ -758,11 +824,15 @@ impl Renderer {
             .expect("material bind groups are created before encoding")
     }
 
-    fn upload_draws(&mut self, ctx: &GpuContext, scratch: &Scratch) {
+    fn upload_draws(&mut self, ctx: &GpuContext, scratch: &Scratch, frame_palettes: &[Mat4]) {
         let (device, queue) = (&ctx.device, &ctx.queue);
         let draw_bytes: &[u8] = bytemuck::cast_slice(&scratch.draws);
         let instance_bytes: &[u8] = bytemuck::cast_slice(&scratch.instances);
-        let joint_bytes: &[u8] = bytemuck::cast_slice(&scratch.joints);
+        let joint_bytes: &[u8] = if scratch.frame_palettes {
+            bytemuck::cast_slice(frame_palettes)
+        } else {
+            bytemuck::cast_slice(&scratch.joints)
+        };
         let weight_bytes: &[u8] = bytemuck::cast_slice(&scratch.morph_weights);
         let grew_draws = self.draw_buffer.ensure(device, draw_bytes.len() as u64);
         let grew_instances = self
