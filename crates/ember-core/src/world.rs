@@ -22,6 +22,7 @@ use crate::lighting::{AreaLight, IrradianceVolume};
 use crate::lod::Lod;
 use crate::lookdev::SpotLight;
 use crate::navigation::{NavAgent, NavArea, NavLink, NavMeshSurface, NavObstacle};
+use crate::par_write::WriteTargets;
 use crate::particles::ParticleEmitter;
 use crate::persistent::Persistent;
 use crate::physics::{CharacterController, Joint, MeshCollider};
@@ -1149,6 +1150,67 @@ impl World {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             limit,
         }
+    }
+
+    /// Calls `write(slot, component)` for the `T` of every entity in `ids`
+    /// (`slot` is its position in `ids`), on rayon's thread pool, and logs
+    /// each target as edited. For systems that write thousands of known
+    /// entities a frame (animation crowds); see [`crate::par_write`].
+    ///
+    /// `targets` keeps the ECS handles of `ids` between calls, rebuilt when
+    /// the list changes. Ids without an entity are skipped. Returns `false`
+    /// (after writing the others) if a target has no `T` or was despawned
+    /// since the list was bound (it is skipped from the next call), and without writing anything if an
+    /// entity appears twice in `ids`: the caller then writes them its
+    /// sequential way.
+    pub fn par_write<T, F>(
+        &mut self,
+        targets: &mut WriteTargets,
+        ids: &[EntityId],
+        write: F,
+    ) -> bool
+    where
+        T: hecs::Component,
+        F: Fn(usize, &mut T) + Sync,
+    {
+        use rayon::prelude::*;
+        /// Entities per parallel work item.
+        const BATCH: u32 = 1024;
+        if !targets.matches(ids) || targets.revived(&self.index) {
+            targets.bind(ids, &self.index);
+        }
+
+        if targets.duplicated {
+            return false;
+        }
+        if TypeId::of::<T>() == TypeId::of::<Parent>() {
+            self.invalidate_children();
+        }
+        let table = &*targets;
+        let visit = |(e, uid, component): (Entity, &Uid, &mut T)| -> usize {
+            table.slot(e, uid.0).map_or(0, |slot| {
+                write(slot, component);
+                1
+            })
+        };
+        let batches: Vec<_> = self
+            .ecs
+            .query_mut::<(Entity, &Uid, &mut T)>()
+            .into_iter_batched(BATCH)
+            .collect();
+        let written: usize = batches
+            .into_par_iter()
+            .map(|batch| batch.map(visit).sum::<usize>())
+            .sum();
+        let limit = self.change_limit();
+        self.changes
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_all(ids, limit);
+        // Ids without an entity are skipped, as by the sequential writers.
+        let complete = written + targets.dead.len() == ids.len();
+        targets.stale = !complete;
+        complete
     }
 
     /// Returns `true` if the entity has a component of type `T`.
@@ -2659,6 +2721,65 @@ mod tests {
         w.component_mut::<Parent>(child).unwrap().0 = other;
         assert_eq!(w.children(parent), Vec::<EntityId>::new());
         assert_eq!(w.children(other), vec![child]);
+    }
+
+    #[test]
+    fn parallel_writes_reach_every_target_once() {
+        let mut w = World::new();
+        let all: Vec<EntityId> = (0..3000).map(|_| w.spawn()).collect();
+        // Every other entity, in reverse: not the order the ECS stores them in.
+        let mut ids: Vec<EntityId> = all.iter().rev().step_by(2).copied().collect();
+        let mut targets = WriteTargets::default();
+        let write = |w: &mut World, targets: &mut WriteTargets, ids: &[EntityId], x: f32| {
+            w.par_write(targets, ids, |slot, t: &mut Transform| {
+                t.translation = Vec3::new(x, slot as f32, 0.0);
+            })
+        };
+        let slot_of = |w: &World, id: EntityId| w.get::<Transform>(id).unwrap().translation;
+        let cursor = w.change_cursor();
+        assert!(write(&mut w, &mut targets, &ids, 1.0));
+        for (slot, &id) in ids.iter().enumerate() {
+            assert_eq!(slot_of(&w, id), Vec3::new(1.0, slot as f32, 0.0));
+        }
+        assert_eq!(slot_of(&w, all[0]), Vec3::ZERO, "not a target");
+        let mut logged = ids.clone();
+        logged.sort_unstable();
+        assert_eq!(w.changes_since(Some(cursor)).0, Changes::Entities(logged));
+
+        // A target without the component is reported (the rest are written); one that was
+        // despawned is skipped, and written again once an entity has its id again.
+        w.remove::<Transform>(ids[3]).unwrap();
+        assert!(!write(&mut w, &mut targets, &ids, 2.0));
+        assert_eq!(slot_of(&w, ids[4]), Vec3::new(2.0, 4.0, 0.0));
+        w.insert(ids[3], Transform::default()).unwrap();
+        assert!(write(&mut w, &mut targets, &ids, 3.0));
+        assert_eq!(slot_of(&w, ids[3]), Vec3::new(3.0, 3.0, 0.0));
+        w.despawn_one(ids[5]).unwrap();
+        assert!(!write(&mut w, &mut targets, &ids, 3.5), "reported once");
+        assert!(write(&mut w, &mut targets, &ids, 3.5));
+        assert_eq!(slot_of(&w, ids[6]), Vec3::new(3.5, 6.0, 0.0));
+        w.spawn_with_id(ids[5]).unwrap();
+        w.insert(ids[5], Transform::default()).unwrap();
+        assert!(write(&mut w, &mut targets, &ids, 4.0));
+        assert_eq!(slot_of(&w, ids[5]), Vec3::new(4.0, 5.0, 0.0));
+
+        // A new list is bound anew; a list naming an entity twice writes nothing.
+        ids.truncate(10);
+        assert!(write(&mut w, &mut targets, &ids, 5.0));
+        assert_eq!(slot_of(&w, ids[9]), Vec3::new(5.0, 9.0, 0.0));
+        let twice = [ids[0], ids[1], ids[0]];
+        assert!(!write(&mut w, &mut targets, &twice, 6.0));
+        assert_eq!(slot_of(&w, ids[1]), Vec3::new(5.0, 1.0, 0.0));
+
+        // After a clear the same ids belong to new entities: the kept handles are refused
+        // and the targets bound again.
+        w.clear();
+        for &id in &ids {
+            w.spawn_with_id(id).unwrap();
+            w.insert(id, Transform::default()).unwrap();
+        }
+        assert!(write(&mut w, &mut targets, &ids, 7.0));
+        assert_eq!(slot_of(&w, ids[2]), Vec3::new(7.0, 2.0, 0.0));
     }
 
     #[test]

@@ -44,7 +44,7 @@ use ember_core::assets::AssetSource;
 use ember_core::glam::{Affine3A, Quat, Vec3};
 use ember_core::{
     AnimationEvent, Animator, ComponentWriter, EntityId, HandleCache, MorphWeights, Skin,
-    Transform, World, world::Uid,
+    Transform, World, WriteTargets, profiler, world::Uid,
 };
 use ember_renderer::gltf_import::{GltfAnimation, GltfAnimationPath, GltfInterpolation, GltfScene};
 use serde::Serialize;
@@ -454,6 +454,11 @@ pub(crate) struct AnimatorRuntime {
     handles: Vec<HandleCache>,
     /// This frame's pose needs [`apply_buffer`] (see [`AnimatorRuntime::write_transforms`]).
     slow_pose: bool,
+    /// The bones this frame's pose moves (bound, with an animated translation, rotation or
+    /// scale) and their nodes: the runtime's part of a crowd's [`PoseTargets`], listed by
+    /// [`AnimatorRuntime::sample`].
+    bones: Vec<EntityId>,
+    bone_nodes: Vec<u32>,
     /// The animator's markers the cache below was built from.
     events: Vec<AnimationEvent>,
     /// Prepared markers per clip.
@@ -516,6 +521,8 @@ pub struct Animations {
     /// Playing animators from which [`update`] samples on the thread pool
     /// ([`PARALLEL_MIN`]; tests lower or raise it to compare both paths).
     parallel_min: usize,
+    /// The parallel pose writes of crowds.
+    pose_targets: PoseTargets,
 }
 
 impl Animations {
@@ -748,6 +755,8 @@ pub(crate) fn ensure_runtime(state: &mut GameState, id: EntityId) -> Result<(), 
         bindings,
         handles: Vec::new(),
         slow_pose: false,
+        bones: Vec::new(),
+        bone_nodes: Vec::new(),
         events: Vec::new(),
         markers: Vec::new(),
         pose: PoseBuffer::new(),
@@ -817,6 +826,7 @@ impl Default for Animations {
             players: BTreeMap::new(),
             ids: Vec::new(),
             parallel_min: PARALLEL_MIN,
+            pose_targets: PoseTargets::default(),
         }
     }
 }
@@ -830,11 +840,13 @@ impl Default for Animations {
 /// settings out of the world; the second advances the players, finds the crossed events
 /// and samples the poses, which needs nothing but each animator's own state and its shared
 /// clip library, so with [`PARALLEL_MIN`] animators or more it runs on rayon's thread pool;
-/// the last collects the events and writes root motion, then the poses (through one
-/// [`ComponentWriter`], which keeps each bone's ECS handle between frames), into the
-/// world, in ascending entity order. Every animator's result is independent of the others, so the
+/// the last collects the events and writes root motion, in ascending entity order, then
+/// the poses: a crowd's on the thread pool too ([`World::par_write`], every bone written
+/// once), a few animators' through one [`ComponentWriter`] (which keeps each bone's ECS
+/// handle between frames). Every animator's result is independent of the others, so the
 /// outcome is the same on any number of threads.
 pub fn update(state: &mut GameState, dt: f64) -> Vec<(EntityId, String)> {
+    let setup_scope = profiler::scope("animation: setup");
     let mut ids = std::mem::take(&mut state.animation.ids);
     ids.clear();
     ids.extend(
@@ -877,28 +889,7 @@ pub fn update(state: &mut GameState, dt: f64) -> Vec<(EntityId, String)> {
         jobs += 1;
     }
     state.animation.ids = ids;
-
-    let players = &mut state.animation.players;
-    if jobs >= state.animation.parallel_min {
-        use rayon::prelude::*;
-        // The list of runtimes to hand out is the one per-frame allocation, crowds only.
-        // A few chunks per thread balance uneven rigs while keeping the pool's own
-        // bookkeeping (and its allocations) the same for any crowd size.
-        let mut stepping: Vec<&mut AnimatorRuntime> = Vec::with_capacity(jobs);
-        stepping.extend(players.values_mut().filter(|r| r.job.is_some()));
-        let chunk = stepping
-            .len()
-            .div_ceil(rayon::current_num_threads().saturating_mul(4).max(1));
-        stepping
-            .par_chunks_mut(chunk.max(1))
-            .for_each(|runtimes| runtimes.iter_mut().for_each(|r| r.sample()));
-    } else {
-        for runtime in players.values_mut() {
-            if runtime.job.is_some() {
-                runtime.sample();
-            }
-        }
-    }
+    drop(setup_scope);
 
     let GameState {
         world,
@@ -906,31 +897,126 @@ pub fn update(state: &mut GameState, dt: f64) -> Vec<(EntityId, String)> {
         log,
         ..
     } = state;
+    let Animations {
+        players,
+        pose_targets,
+        parallel_min,
+        ..
+    } = animation;
     let mut fired = Vec::new();
-    for (&id, runtime) in &mut animation.players {
-        if let Some(job) = runtime.job {
-            runtime.apply_motion(world, log, id, job.settings, &mut fired);
+    if jobs >= *parallel_min {
+        use rayon::prelude::*;
+        // The list of the stepping runtimes is the one per-frame allocation of crowds, with
+        // the thread pool's own. A few sampling chunks per thread balance uneven rigs while
+        // keeping the pool's bookkeeping (and its allocations) the same for any crowd size.
+        let mut stepping: Vec<(EntityId, &mut AnimatorRuntime)> = Vec::with_capacity(jobs);
+        stepping.extend(
+            players
+                .iter_mut()
+                .filter(|(_, r)| r.job.is_some())
+                .map(|(&id, r)| (id, r)),
+        );
+        {
+            let _scope = profiler::scope("animation: sample");
+            let chunk = stepping
+                .len()
+                .div_ceil(rayon::current_num_threads().saturating_mul(4).max(1));
+            stepping
+                .par_chunks_mut(chunk.max(1))
+                .for_each(|runtimes| runtimes.iter_mut().for_each(|(_, r)| r.sample()));
+        }
+        {
+            let _scope = profiler::scope("animation: events & root motion");
+            for (id, runtime) in &mut stepping {
+                if let Some(job) = runtime.job {
+                    runtime.apply_motion(world, log, *id, job.settings, &mut fired);
+                }
+            }
+        }
+        let _scope = profiler::scope("animation: pose writes");
+        if !pose_targets.write(world, &stepping) {
+            // A bone without a `Transform` yet, or one bound twice: bone by bone.
+            let mut writer = world.writer::<Transform>();
+            for (_, runtime) in &mut stepping {
+                runtime.slow_pose = !runtime.write_transforms(&mut writer);
+            }
+        }
+        for (_, runtime) in &mut stepping {
+            runtime.finish_pose(world);
+        }
+        return fired;
+    }
+
+    {
+        let _scope = profiler::scope("animation: sample");
+        for runtime in players.values_mut() {
+            if runtime.job.is_some() {
+                runtime.sample();
+            }
+        }
+    }
+    {
+        let _scope = profiler::scope("animation: events & root motion");
+        for (&id, runtime) in &mut *players {
+            if let Some(job) = runtime.job {
+                runtime.apply_motion(world, log, id, job.settings, &mut fired);
+            }
         }
     }
     if jobs == 0 {
         return fired;
     }
+    let _scope = profiler::scope("animation: pose writes");
     // The poses, through one writer for every bone's local transform (the writer is the
     // one per-frame allocation of small crowds).
     let mut writer = world.writer::<Transform>();
-    for runtime in animation.players.values_mut() {
+    for runtime in players.values_mut() {
         if runtime.job.is_some() {
             runtime.slow_pose = !runtime.write_transforms(&mut writer);
         }
     }
     drop(writer);
-    for runtime in animation.players.values_mut() {
-        if runtime.job.take().is_some() && runtime.slow_pose {
-            // Morph weights, or bones without a `Transform` yet.
-            apply_buffer(world, &runtime.bindings, &runtime.pose);
-        }
+    for runtime in players.values_mut() {
+        runtime.finish_pose(world);
     }
     fired
+}
+
+/// The parallel pose writes of a crowd (see [`World::par_write`]): every bone the stepping
+/// animators move, with the table of their ECS handles kept between frames.
+#[derive(Debug, Default)]
+struct PoseTargets {
+    targets: WriteTargets,
+    /// The bones written this frame, in animator and node order.
+    ids: Vec<EntityId>,
+    /// For each of them, its animator's index in the stepping list and its index in that
+    /// animator's `bones`.
+    owners: Vec<(u32, u32)>,
+}
+
+impl PoseTargets {
+    /// Writes the poses of `stepping` (sampled, so each lists its `bones`) into the bones'
+    /// local transforms on the thread pool; `false` if some were left for the sequential
+    /// writer (see [`World::par_write`]).
+    fn write(&mut self, world: &mut World, stepping: &[(EntityId, &mut AnimatorRuntime)]) -> bool {
+        self.ids.clear();
+        self.owners.clear();
+        for (r, (_, runtime)) in stepping.iter().enumerate() {
+            let (Ok(r), Ok(n)) = (u32::try_from(r), u32::try_from(runtime.bones.len())) else {
+                return false;
+            };
+            self.ids.extend_from_slice(&runtime.bones);
+            self.owners.extend((0..n).map(|i| (r, i)));
+        }
+        let owners = &self.owners;
+        world.par_write(&mut self.targets, &self.ids, |slot, t: &mut Transform| {
+            let (r, i) = owners[slot];
+            let runtime = &stepping[r as usize].1;
+            let node = runtime.bone_nodes[i as usize] as usize;
+            let s = &runtime.pose.nodes()[node];
+            set_trs(t, s.translation, s.rotation, s.scale);
+        })
+    }
 }
 
 /// Sets this frame's job of `id`'s runtime from its animator; `false` if the runtime is
@@ -1029,6 +1115,23 @@ impl AnimatorRuntime {
             },
             &mut self.pose,
         );
+
+        self.bones.clear();
+        self.bone_nodes.clear();
+        self.slow_pose = false;
+        let nodes = self.pose.nodes().iter().zip(&self.bindings);
+        for (node, (slot, &id)) in nodes.enumerate() {
+            if !slot.is_animated() || !id.is_valid() {
+                continue;
+            }
+            self.slow_pose |= slot.has_weights;
+            let moved =
+                slot.translation.is_some() || slot.rotation.is_some() || slot.scale.is_some();
+            if let (true, Ok(node)) = (moved, u32::try_from(node)) {
+                self.bones.push(id);
+                self.bone_nodes.push(node);
+            }
+        }
     }
 
     /// The sequential part of a step: reports the crossed events and moves the animator by
@@ -1069,6 +1172,14 @@ impl AnimatorRuntime {
                     apply_root_motion(world, id, world_delta, yaw);
                 }
             }
+        }
+    }
+
+    /// Ends the frame's step: writes what the pose writers left (morph weights, or bones
+    /// without a `Transform` yet) bone by bone.
+    fn finish_pose(&mut self, world: &mut World) {
+        if self.job.take().is_some() && self.slow_pose {
+            apply_buffer(world, &self.bindings, &self.pose);
         }
     }
 
@@ -1400,7 +1511,6 @@ mod tests {
 
     #[test]
     fn batched_pose_writes_match_the_per_bone_path() {
-        let (mut sim, roots) = crowd(6, usize::MAX);
         let local_transforms = |sim: &crate::Simulation| {
             let world = &sim.state.world;
             world
@@ -1418,28 +1528,32 @@ mod tests {
                 apply_buffer(world, &runtime.bindings, &runtime.pose);
             }
         };
-        for _ in 0..10 {
-            update(&mut sim.state, 1.0 / 60.0);
-        }
-        let written = local_transforms(&sim);
-        rewrite(&mut sim);
-        assert_eq!(local_transforms(&sim), written);
+        // The few-animators writer, then the crowd's parallel writes.
+        for parallel_min in [usize::MAX, 1] {
+            let (mut sim, roots) = crowd(6, parallel_min);
+            for _ in 0..10 {
+                update(&mut sim.state, 1.0 / 60.0);
+            }
+            let written = local_transforms(&sim);
+            rewrite(&mut sim);
+            assert_eq!(local_transforms(&sim), written, "{parallel_min}");
 
-        // A bone that lost its `Transform` gets one back; a despawned bone is skipped
-        // while the rest of its skeleton keeps animating.
-        let bones = sim.state.animation.players[&roots[0]].bindings.clone();
-        let (stripped, gone) = (bones[1], bones[2]);
-        sim.state.world.remove::<Transform>(stripped).unwrap();
-        sim.state.world.despawn_one(gone).unwrap();
-        let before = *sim.state.world.get::<Transform>(bones[0]).unwrap();
-        for _ in 0..5 {
-            update(&mut sim.state, 1.0 / 60.0);
+            // A bone that lost its `Transform` gets one back; a despawned bone is skipped
+            // while the rest of its skeleton keeps animating.
+            let bones = sim.state.animation.players[&roots[0]].bindings.clone();
+            let (stripped, gone) = (bones[1], bones[2]);
+            sim.state.world.remove::<Transform>(stripped).unwrap();
+            sim.state.world.despawn_one(gone).unwrap();
+            let before = *sim.state.world.get::<Transform>(bones[0]).unwrap();
+            for _ in 0..5 {
+                update(&mut sim.state, 1.0 / 60.0);
+            }
+            assert!(sim.state.world.get::<Transform>(stripped).is_some());
+            assert_ne!(*sim.state.world.get::<Transform>(bones[0]).unwrap(), before);
+            let written = local_transforms(&sim);
+            rewrite(&mut sim);
+            assert_eq!(local_transforms(&sim), written, "{parallel_min}");
         }
-        assert!(sim.state.world.get::<Transform>(stripped).is_some());
-        assert_ne!(*sim.state.world.get::<Transform>(bones[0]).unwrap(), before);
-        let written = local_transforms(&sim);
-        rewrite(&mut sim);
-        assert_eq!(local_transforms(&sim), written);
     }
 
     #[test]
