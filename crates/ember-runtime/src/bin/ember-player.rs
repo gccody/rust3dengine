@@ -30,6 +30,10 @@
 //! `EMBER_PROFILE=<trace.json>` records a frame profile of the run and
 //! writes it when the game quits (`ember_runtime::profiling`).
 //!
+//! `--write-movie <dir>` records the game offscreen at a fixed frame rate
+//! into numbered PNG files instead of opening a window
+//! (`ember_runtime::movie`).
+//!
 //! Release builds for Windows use the GUI subsystem (no console window
 //! pops up behind the game), and such programs have no standard output:
 //! `--version` and `--help` print nothing there, even from a terminal.
@@ -67,6 +71,7 @@ use ember_runtime::gamepad::GamepadBackend;
 use ember_runtime::hud::{UiCommand, scale_commands};
 use ember_runtime::input_map::{map_key, map_mouse_button};
 use ember_runtime::logfile;
+use ember_runtime::movie::{self, MovieSettings};
 use ember_runtime::pause_menu::{self, MenuInput, PauseMenu, Routing};
 use ember_runtime::profiling::ProfileSession;
 use ember_runtime::render::{SceneRenderer, game_camera};
@@ -918,7 +923,12 @@ fn open_assets() -> Result<Arc<dyn AssetSource>> {
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "usage: ember-player [--project <dir>] [--version]\n\nWithout arguments the game bundle next to the executable is loaded."
+            "usage: ember-player [--project <dir>] [--version]\n       \
+             ember-player [--project <dir>] --write-movie <dir> [--movie-fps 60] [--movie-frames 600]\n       \
+             \x20            [--movie-size 1280x720] [--movie-scene <scene>] [--movie-input <events.ron>]\n\n\
+             Without arguments the game bundle next to the executable is loaded.\n\
+             --write-movie renders the game offscreen at a fixed frame rate into numbered PNG files\n\
+             (no window; input from the optional event script, audio silent)."
         );
         std::process::exit(0);
     }
@@ -979,12 +989,40 @@ fn main() -> Result<()> {
     }
     // From here on failures also reach the log file (release builds on
     // Windows have no console to print them to).
-    let result = run(assets, manifest, game_dir, &session_env);
+    let args: Vec<String> = std::env::args().collect();
+    let result = match MovieSettings::from_args(&args, &manifest) {
+        Ok(Some(movie)) => record_movie(assets, &manifest, &movie),
+        Ok(None) => run(assets, manifest, game_dir, &session_env),
+        Err(e) => Err(e.into()),
+    };
     if let Err(e) = &result {
         log::error!("{e:#}");
     }
     log::logger().flush();
     result
+}
+
+/// Movie mode: records frames offscreen instead of opening a window.
+fn record_movie(
+    assets: Arc<dyn AssetSource>,
+    manifest: &ProjectManifest,
+    movie: &MovieSettings,
+) -> Result<()> {
+    log::info!(
+        "recording up to {} frames at {} fps ({}x{}) into {}",
+        movie.frames,
+        movie.fps,
+        movie.size.0,
+        movie.size.1,
+        movie.out_dir.display()
+    );
+    let report = movie::record(assets, manifest, movie)?;
+    log::info!(
+        "wrote {} frames{}",
+        report.frames,
+        if report.quit { " (the game quit)" } else { "" }
+    );
+    Ok(())
 }
 
 /// Builds the game and runs the event loop until the window closes.
