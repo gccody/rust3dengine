@@ -705,6 +705,10 @@ pub struct Physics {
     /// colliders instead of every collider in the world.
     body_colliders: BTreeMap<EntityId, BTreeSet<EntityId>>,
     collider_entities: HashMap<rp::ColliderHandle, EntityId>,
+    /// Handles of colliders removed since the last step: their
+    /// `collider_entities` entries are dropped once that step's events
+    /// were resolved (without scanning every collider each step).
+    retired: Vec<rp::ColliderHandle>,
     joints: BTreeMap<EntityId, JointState>,
     characters: BTreeMap<EntityId, CharacterState>,
     motors: BTreeMap<EntityId, MotorState>,
@@ -765,6 +769,7 @@ impl Physics {
             colliders: BTreeMap::new(),
             body_colliders: BTreeMap::new(),
             collider_entities: HashMap::new(),
+            retired: Vec::new(),
             joints: BTreeMap::new(),
             characters: BTreeMap::new(),
             motors: BTreeMap::new(),
@@ -915,6 +920,9 @@ impl Physics {
             // Rapier drops the body's joints with it; their states notice
             // the missing handle on the next joint sync and re-create them
             // with their stored frames.
+            if let Some(body) = self.world.bodies.get(state.handle) {
+                self.retired.extend_from_slice(body.colliders());
+            }
             self.world.remove_body_with_colliders(state.handle, false);
             let attached: Vec<EntityId> = self
                 .body_colliders
@@ -943,6 +951,7 @@ impl Physics {
             self.world.remove_collider(handle);
             // Keep the handle mapping until pending events are drained so
             // "stopped" events for removed colliders can still be resolved.
+            self.retired.push(handle);
         }
     }
 
@@ -1651,6 +1660,7 @@ impl Physics {
                                     format!("entity {id}: collider removed: {message}"),
                                 );
                                 self.world.remove_collider(handle);
+                                self.retired.push(handle);
                                 if let Some(state) = self.colliders.get_mut(&id) {
                                     state.handle = None;
                                     state.authored = authored;
@@ -2062,10 +2072,12 @@ impl Physics {
                 impulse: raw.impulse,
             });
         }
-        // Drop mappings of colliders that no longer exist.
-        let colliders = &self.world.colliders;
-        self.collider_entities
-            .retain(|h, _| colliders.get(*h).is_some());
+        // Drop the mappings of colliders removed before this step.
+        for handle in std::mem::take(&mut self.retired) {
+            if self.world.colliders.get(handle).is_none() {
+                self.collider_entities.remove(&handle);
+            }
+        }
     }
 
     /// Takes the collision events produced since the last call.

@@ -392,6 +392,19 @@ fn assert_body_index(p: &Physics) {
         }
     }
     assert_eq!(p.body_colliders, expected);
+    // After a step, exactly the live colliders map back to entities.
+    let live: BTreeSet<_> = p
+        .world
+        .colliders
+        .iter()
+        .map(|(h, _)| h.into_raw_parts())
+        .collect();
+    let mapped: BTreeSet<_> = p
+        .collider_entities
+        .keys()
+        .map(|h| h.into_raw_parts())
+        .collect();
+    assert_eq!(mapped, live);
 }
 
 #[test]
