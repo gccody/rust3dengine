@@ -1744,8 +1744,15 @@ mod tests {
         }
         assert_eq!(w.global_pass.layouts, 1, "moving keeps the layout");
 
-        // Re-parenting, spawning, despawning and archetype moves rebuild it.
-        let edits: [&dyn Fn(&mut World); 4] = [
+        // So does moving entities to other archetypes.
+        w.insert(roots[2], Name("moved".into())).unwrap();
+        w.remove::<Transform>(roots[0]).unwrap();
+        nudge_all(&mut w, 0.1);
+        w.update_global_transforms();
+        assert_eq!(w.global_pass.layouts, 1, "archetype moves keep the layout");
+        assert_globals_exact(&w);
+        // Re-parenting, spawning and despawning rebuild it.
+        let edits: [&dyn Fn(&mut World); 3] = [
             &|w| w.set_parent(roots[1], Some(roots[0])).unwrap(),
             &|w| {
                 let e = w.spawn();
@@ -1755,7 +1762,6 @@ mod tests {
             &|w| {
                 w.despawn(roots[3]).unwrap();
             },
-            &|w| w.insert(roots[2], Name("moved".into())).unwrap(),
         ];
         for (i, edit) in edits.iter().enumerate() {
             edit(&mut w);
@@ -1767,8 +1773,63 @@ mod tests {
         // Raw ECS access forgets the layout as well.
         let _ = w.ecs_mut();
         w.update_global_transforms();
-        assert_eq!(w.global_pass.layouts, 6);
+        assert_eq!(w.global_pass.layouts, 5);
         assert_globals_exact(&w);
+    }
+
+    /// A forest of `trees` trees of `depth` levels (two children per node
+    /// down to `depth`), spawned leaves first, with a parent cycle on the side.
+    fn forest(trees: usize, depth: usize) -> World {
+        let mut w = World::new();
+        for t in 0..trees {
+            let mut level = vec![w.spawn()];
+            for d in 1..depth {
+                let mut next = Vec::new();
+                for (i, &p) in level.iter().enumerate() {
+                    for c in 0..2 {
+                        let e = w.spawn();
+                        let x = (t + d + i + c) as f32;
+                        w.insert(
+                            e,
+                            Transform::from_translation(Vec3::new(0.1 * x, 1.0, -0.2))
+                                .with_rotation(Quat::from_rotation_y(0.01 * x))
+                                .with_scale(Vec3::splat(1.0 + 0.001 * x)),
+                        )
+                        .unwrap();
+                        w.set_parent(e, Some(p)).unwrap();
+                        next.push(e);
+                    }
+                }
+                level = next;
+            }
+        }
+        let (a, b) = (w.spawn(), w.spawn());
+        w.insert(a, Parent(b)).unwrap();
+        w.insert(b, Parent(a)).unwrap();
+        w
+    }
+
+    #[test]
+    fn the_parallel_pass_matches_the_serial_one_exactly() {
+        let mut serial = forest(6, 9);
+        let mut parallel = forest(6, 9);
+        parallel.global_pass.force_parallel = true;
+        assert!(serial.len() > 3000 && serial.len() < crate::global_pass::PARALLEL_MIN);
+        for frame in 0..3 {
+            for w in [&mut serial, &mut parallel] {
+                nudge_all(w, 0.05 * frame as f32);
+                w.update_global_transforms();
+            }
+            for id in serial.entities() {
+                assert_eq!(
+                    serial.global_transform(id),
+                    parallel.global_transform(id),
+                    "entity {id}, frame {frame}"
+                );
+            }
+        }
+        assert_globals_exact(&parallel);
+        assert_eq!(parallel.global_pass.layouts, 1);
     }
 
     #[test]
