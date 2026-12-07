@@ -19,3 +19,8 @@ log.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "sync"
+harness = false
