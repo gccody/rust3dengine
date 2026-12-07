@@ -46,6 +46,9 @@ cargo run --release -p ember-editor -- --project games/my_game
 # Run a project without the editor
 cargo run --release -p ember-runtime --bin ember-player -- --project projects/sandbox
 
+# Record it offscreen at a fixed 60 fps into PNG frames (docs/movie.md)
+cargo run --release -p ember-runtime --bin ember-player -- --project projects/sandbox --write-movie /tmp/frames
+
 # Export a standalone game
 cargo run --release -p ember-editor -- export --project projects/sandbox --out dist/sandbox
 ./dist/sandbox/ember-sandbox
