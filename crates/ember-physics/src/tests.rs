@@ -1046,6 +1046,39 @@ fn syncs_follow_the_change_log() {
     assert_eq!(p.change_cursor, None);
 }
 
+/// The simulation's own writes (write-back poses and velocities, render
+/// poses) are left out of the next sync, which would otherwise compare every
+/// awake body again each step (and, past a quarter of the world, re-read
+/// everything), while edits made by anything else in between are still
+/// synced.
+#[test]
+fn syncs_skip_the_simulations_own_writes() {
+    let mut w = World::new();
+    let mut p = Physics::new(Vec3::new(0.0, -10.0, 0.0));
+    let balls: Vec<EntityId> = (0..3)
+        .map(|i| ball(&mut w, Vec3::new(i as f32 * 2.0, 5.0, 0.0)))
+        .collect();
+    for b in &balls {
+        w.get_mut::<RigidBody>(*b).unwrap().interpolate = true;
+    }
+    let pending = |p: &Physics, w: &World| {
+        w.changes_since_skipping(p.change_cursor, &p.own_writes, usize::MAX)
+            .0
+    };
+    step(&mut p, &mut w, 2);
+    p.update_interpolation(&mut w, 0.5);
+    assert!(w.has::<InterpolatedPose>(balls[0]));
+    assert_eq!(p.awake_body_count(), 3);
+    assert_eq!(pending(&p, &w), Changes::Entities(vec![]));
+    // An edit between the simulation's writes is synced: the body teleports.
+    w.get_mut::<Transform>(balls[0]).unwrap().translation.x = 10.0;
+    p.update_interpolation(&mut w, 0.7);
+    assert_eq!(pending(&p, &w), Changes::Entities(vec![balls[0]]));
+    step(&mut p, &mut w, 1);
+    assert_eq!(p.body_pose(balls[0]).unwrap().0.x, 10.0);
+    assert_eq!(pending(&p, &w), Changes::Entities(vec![]));
+}
+
 /// Resting and sleeping bodies cost nothing: once everything sleeps a step
 /// writes nothing into the ECS (the change log stays empty) and no body
 /// keeps a render pose.
@@ -1144,6 +1177,30 @@ fn incremental_syncs_match_full_ones() {
                 .unwrap();
                 w.set_parent(part, Some(b)).unwrap();
                 ids.push(part);
+            }
+            if i % 4 == 1 {
+                // A fixed body below a dynamic one: not written back, but
+                // moved by the sync as its parent falls.
+                let pin = w.spawn();
+                w.insert(pin, Transform::from_translation(Vec3::new(0.0, 0.0, 0.7)))
+                    .unwrap();
+                w.insert(
+                    pin,
+                    RigidBody {
+                        body_type: BodyType::Fixed,
+                        ..RigidBody::default()
+                    },
+                )
+                .unwrap();
+                w.insert(
+                    pin,
+                    Collider {
+                        shape: ColliderShape::Sphere { radius: 0.1 },
+                        ..Collider::default()
+                    },
+                )
+                .unwrap();
+                w.set_parent(pin, Some(b)).unwrap();
             }
             ids.push(b);
         }
