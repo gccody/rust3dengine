@@ -1079,6 +1079,49 @@ fn syncs_skip_the_simulations_own_writes() {
     assert_eq!(pending(&p, &w), Changes::Entities(vec![]));
 }
 
+/// A pile of awake bodies is written back with parallel passes over the ECS
+/// (`Physics::write_back_roots`), with bit-identical results to the
+/// sequential write-back, including the first one, which inserts the
+/// missing velocities.
+#[test]
+fn parallel_write_backs_match_sequential_ones() {
+    let run = |sequential: bool| {
+        let mut w = World::new();
+        floor(&mut w);
+        let balls: Vec<EntityId> = (0..600)
+            .map(|i| {
+                ball(
+                    &mut w,
+                    Vec3::new(
+                        (i % 10) as f32 * 1.1,
+                        1.0 + (i / 100) as f32 * 1.1,
+                        ((i / 10) % 10) as f32 * 1.1,
+                    ),
+                )
+            })
+            .collect();
+        let mut p = Physics::new(Vec3::new(0.0, -10.0, 0.0));
+        p.sequential_write_back = sequential;
+        step(&mut p, &mut w, 1);
+        assert!(balls.iter().all(|b| w.has::<Velocity>(*b)));
+        w.get_mut::<Transform>(balls[7]).unwrap().translation.y += 3.0;
+        step(&mut p, &mut w, 40);
+        balls
+            .iter()
+            .map(|b| {
+                let t = *w.get::<Transform>(*b).unwrap();
+                let v = *w.get::<Velocity>(*b).unwrap();
+                (
+                    t.translation.to_array(),
+                    t.rotation.to_array(),
+                    v.linear.to_array(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(run(false), run(true));
+}
+
 /// Resting and sleeping bodies cost nothing: once everything sleeps a step
 /// writes nothing into the ECS (the change log stays empty) and no body
 /// keeps a render pose.

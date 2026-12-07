@@ -274,7 +274,8 @@ up only for entities that have a pose on themselves or an ancestor.
 * **Sleeping bodies are free.** `Physics::step` reads back only the bodies
   rapier keeps awake, the ones the sync moved and the ones that moved in the
   last step; `write_back` writes only those (and child bodies below a
-  written one); `update_interpolation` gives render poses only to bodies
+  written one), with two parallel passes over the ECS (`World::par_write`)
+  when hundreds of root bodies are awake; `update_interpolation` gives render poses only to bodies
   that moved (a resting body is drawn where it is). When most bodies are
   awake one walk over all of them replaces the sorted lists. Together with
   the change-log sync, a step with 20,000 sleeping bodies costs about
