@@ -263,3 +263,32 @@ project README). The fixed problems are listed there; still open:
   them gently; lowering `normalized_max_corrective_velocity` does not help.
   Options: push overlapping spawns apart before the first step, or a
   position-based depenetration pass like Jolt's.
+
+## Bevy comparison (`projects/many_foxes`, 2026-12-07)
+
+The port of Bevy's `many_foxes` stress test compares skeletal animation and
+skinning throughput with Bevy 0.20.1 (see the project README). The fixed
+problems are listed there; still open:
+
+* **No pipelined rendering.** Bevy renders frame N on its own thread while
+  the simulation computes frame N+1, so its frame costs max(simulation,
+  render). Ember's costs their sum: with 5000 foxes ~8 ms of simulation
+  plus ~8 ms of render preparation and submission. Extracting into a render
+  snapshot and recording on a render thread would hide whichever is
+  shorter.
+* **Skinned draws cost ~1 µs of CPU each in the renderer.** At 5000 foxes
+  extraction spends ~2.2 ms outside the (parallel) palettes, half of it on
+  the draw cache's `MeshRenderer` comparison and half reserving each
+  skin's palette, and `collect_draws` ~3 ms copying every palette,
+  checking it for finiteness and fitting deformed bounds joint by joint.
+  The per-draw palette work is independent and could run on the thread
+  pool once each draw's buffer offset is assigned (as `pose_skins` does);
+  a per-component change tick would make the cache check free.
+* **The full transform pass is memory bound at 2.8 ms** for 140,000
+  entities on ten cores: it streams the local transforms into a buffer, the
+  products into another and those into the components. Fusing the gather
+  into the per-subtree multiplication would drop one buffer.
+* **Missing features met while porting:** no flat ambient light (a dim
+  procedural sky stands in), no TonyMcMapface tonemapper (AgX is used), no
+  `env` binding for the shadow distance (the port sets it in the scene) and
+  no array sort in Spark (the port carries a shell sort).
