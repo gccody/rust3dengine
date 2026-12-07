@@ -32,6 +32,7 @@ use crate::ui::{
     UiButton, UiCanvas, UiContentFit, UiGroup, UiImage, UiLayout, UiLayoutElement, UiNavigation,
     UiRect, UiScrollView, UiSlider, UiText, UiTextField, UiToggle,
 };
+use crate::vehicle::{Vehicle, VehicleWheel};
 use crate::{EntityId, IdMap};
 
 /// Errors produced by [`World`] operations.
@@ -390,6 +391,8 @@ define_components! {
     Decal => decal: Decal,
     IrradianceVolume => irradiance_volume: IrradianceVolume,
     AreaLight => area_light: AreaLight,
+    Vehicle => vehicle: Vehicle,
+    VehicleWheel => vehicle_wheel: VehicleWheel,
 }
 
 /// What [`World::instantiate_records`] does with entity references (parent

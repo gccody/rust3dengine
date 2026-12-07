@@ -65,3 +65,8 @@ the contacts stages' average step fell from 8.1–11.9 ms to 3.3–6.4 ms and
 their worst step from 614–1131 ms to 117–542 ms; the islands stages' average
 step from 15.0–22.9 ms to 10.7–19.2 ms and their worst step from 597–1680 ms
 to 297–1412 ms.
+
+Vehicles (`control/ray_cast_vehicle_controller.rs`): a wheel's
+`roll_influence` and `skid_info` are public, so `ember-physics` can set the
+roll influence vehicles are tuned with (Godot's `wheel_roll_influence`) and
+scripts can read how much a wheel slips.

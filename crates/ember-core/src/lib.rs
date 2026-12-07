@@ -89,6 +89,7 @@ pub mod scene;
 pub mod time;
 pub mod ui;
 pub mod userdata;
+pub mod vehicle;
 pub mod world;
 
 pub use activation::Inactive;
@@ -122,6 +123,7 @@ pub use ui::{
     UiButton, UiCanvas, UiContentFit, UiGroup, UiImage, UiLayout, UiLayoutElement, UiNavigation,
     UiRect, UiScrollView, UiSlider, UiText, UiTextField, UiToggle,
 };
+pub use vehicle::{Vehicle, VehicleWheel};
 pub use world::{ComponentKind, ComponentWriter, HandleCache, OutsideRefs, World, WorldError};
 
 /// Re-export of the math library used throughout the engine.

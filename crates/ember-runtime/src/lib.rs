@@ -30,6 +30,7 @@ mod bindings_save;
 mod bindings_scene;
 mod bindings_shaders;
 pub mod bindings_ui;
+mod bindings_vehicle;
 pub mod build_info;
 pub mod crash;
 pub mod decals;

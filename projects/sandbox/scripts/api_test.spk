@@ -743,6 +743,8 @@ var lab_heavy: entity
 var lab_locked: entity
 var lab_mesh_node: entity
 var lab_terrain: entity
+var lab_van: entity
+var lab_van_wheel: entity
 var hero_moved = vec3(0, 0, 0)
 var hero_start = vec3(0, 0, 0)
 let lab_pivot = vec3(58, 6, 0)
@@ -824,6 +826,29 @@ fn physics_lab_setup() {
     lab_hero.set_max_slope(45.0)
     lab_hero.set_snap_to_ground(0.2)
     hero_start = lab_hero.position
+
+    // A raycast vehicle: a 1 kg box chassis on four wheels, driven along +Z.
+    lab_van = world.spawn("Lab Van")
+    lab_van.position = vec3(60, 0.6, -8)
+    lab_van.add_box_collider(vec3(0.5, 0.25, 1.0))
+    lab_van.add_vehicle()
+    lab_van.set_mass(1.0)
+    check(lab_van.has_component("vehicle") and lab_van.has_component("rigid_body"), "add_vehicle")
+    lab_van_wheel = lab_van.add_vehicle_wheel(vec3(0.6, -0.1, 0.8), 0.3, true, true)
+    lab_van.add_vehicle_wheel(vec3(-0.6, -0.1, 0.8), 0.3, true, true)
+    lab_van.add_vehicle_wheel(vec3(0.6, -0.1, -0.8), 0.3, true, false)
+    lab_van.add_vehicle_wheel(vec3(-0.6, -0.1, -0.8), 0.3, true, false)
+    check(lab_van_wheel.has_component("vehicle_wheel") and lab_van_wheel.parent == lab_van, "add_vehicle_wheel")
+    for w in lab_van.children() {
+        w.set_wheel_suspension(40.0, 0.5, 0.15)
+        w.set_wheel_damping(0.88, 0.88)
+        w.set_wheel_friction(1.0, 0.4)
+    }
+    check(not lab_van_wheel.wheel_in_contact and lab_van_wheel.wheel_rpm == 0.0, "wheel readings before the first step")
+    lab_van.engine_force = 1.0
+    lab_van.brake = 0.0
+    lab_van.steering = 0.0
+    check(lab_van.engine_force == 1.0 and lab_van.brake == 0.0 and lab_van.steering == 0.0, "engine_force / brake / steering")
 
     // Mesh colliders: a convex hull that falls, a static triangle mesh from
     // a glTF model, and a heightfield.
@@ -910,6 +935,12 @@ fn physics_lab_results() {
     check(lab_hero.position.x > hero_start.x + 2.5 and near(lab_hero.position.y, hero_start.y), "move_and_slide walks")
     check(hero_moved.distance(lab_hero.position - hero_start) < 0.01, "move_and_slide returns the motion")
     check(math.abs(lab_rock.world_position.y - 0.5) < 0.05, "convex hull rests on the floor")
+    check(lab_van_wheel.wheel_in_contact, "wheel_in_contact")
+    check(lab_van.vehicle_speed > 0.5 and lab_van.world_position.z > -7.0, "engine_force drives the vehicle")
+    check(lab_van_wheel.wheel_rpm > 1.0, "wheel_rpm")
+    check(lab_van_wheel.wheel_skid > 0.0 and lab_van_wheel.wheel_skid <= 1.0, "wheel_skid")
+    lab_van.engine_force = 0.0
+    lab_van.brake = 1.0
     check(math.abs(lab_heavy.mass - 5.0) < 0.01, "set_mass")
     check(math.abs(lab_heavy.center_of_mass.distance(lab_heavy.world_position) - 0.1) < 0.01, "set_center_of_mass")
     lab_heavy.reset_center_of_mass()
