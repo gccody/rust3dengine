@@ -672,6 +672,12 @@ fn on_update(dt: float) {
         check(time.frame() >= 1, "time.frame")
         check(time.unscaled_delta() > 0.0, "time.unscaled_delta")
         check(time.unscaled_elapsed() >= time.unscaled_delta(), "time.unscaled_elapsed")
+        let c0 = time.clock()
+        var spin = 0
+        for i in 0..20000 {
+            spin += i
+        }
+        check(time.clock() > c0 and spin > 0, "time.clock advances within a hook")
     }
     if frames == 3 {
         physics_lab_queries()
