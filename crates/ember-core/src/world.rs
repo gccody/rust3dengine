@@ -1,6 +1,8 @@
 //! The ECS world, addressed through stable [`EntityId`]s.
 
+use std::any::{Any, TypeId};
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use glam::Affine3A;
@@ -200,6 +202,10 @@ macro_rules! define_components {
             /// left untouched. The record's `id` is ignored.
             pub fn apply_record(&mut self, id: EntityId, record: &EntityRecord) -> Result<(), WorldError> {
                 let e = self.handle(id).ok_or(WorldError::NoSuchEntity(id))?;
+                if let Some(p) = &record.parent {
+                    let old = self.raw_parent(id);
+                    self.note_parent(id, old, Some(p.0));
+                }
                 $(
                     if let Some(c) = &record.$field {
                         self.ecs.insert_one(e, c.clone()).map_err(|_| WorldError::NoSuchEntity(id))?;
@@ -258,6 +264,9 @@ macro_rules! define_components {
                     })?;
                     return self.set_parent(id, Some(parent.0));
                 }
+                if kind == ComponentKind::Parent {
+                    self.invalidate_children();
+                }
                 match kind {
                     $(ComponentKind::$variant => {
                         let c: $ty = serde_json::from_value(value).map_err(|err| WorldError::InvalidData {
@@ -294,6 +303,9 @@ macro_rules! define_components {
                 if self.has_component(id, kind) {
                     return Ok(());
                 }
+                if kind == ComponentKind::Parent {
+                    self.invalidate_children();
+                }
                 match kind {
                     $(ComponentKind::$variant => {
                         self.ecs.insert_one(e, <$ty>::default()).map_err(|_| WorldError::NoSuchEntity(id))
@@ -304,6 +316,10 @@ macro_rules! define_components {
             /// Removes one component.
             pub fn remove_component(&mut self, id: EntityId, kind: ComponentKind) -> Result<(), WorldError> {
                 let e = self.handle(id).ok_or(WorldError::NoSuchEntity(id))?;
+                if kind == ComponentKind::Parent {
+                    let old = self.raw_parent(id);
+                    self.note_parent(id, old, None);
+                }
                 match kind {
                     $(ComponentKind::$variant => {
                         self.ecs.remove_one::<$ty>(e).map(|_| ()).map_err(|_| WorldError::MissingComponent(id, kind.name()))
@@ -499,6 +515,23 @@ pub struct World {
     index: IdMap<Entity>,
     next_id: u64,
     generation: u64,
+    /// Parent id -> its children in ascending id order, as the [`Parent`]
+    /// components say (including parents that no longer exist). Kept up to
+    /// date by every method that changes a parent link, so `children` and
+    /// `descendants` cost O(subtree) instead of a scan of every entity
+    /// (spawning or destroying many prefab instances was quadratic).
+    /// `None` after a change the world cannot follow (a parent edited through
+    /// [`World::get_mut`] or [`World::ecs_mut`]): rebuilt on the next query.
+    children: Mutex<Option<ChildMap>>,
+}
+
+/// Parent -> sorted children (see [`World`]'s `children` field).
+type ChildMap = HashMap<EntityId, Vec<EntityId>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Full scans of the `Parent` components on this thread (tests).
+    static CHILD_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Source of [`World::generation`] values.
@@ -532,7 +565,75 @@ impl World {
             index: IdMap::default(),
             next_id: 1,
             generation: next_generation(),
+            children: Mutex::new(Some(ChildMap::new())),
         }
+    }
+
+    /// The raw `Parent` component (live or not).
+    fn raw_parent(&self, id: EntityId) -> Option<EntityId> {
+        self.get::<Parent>(id).map(|p| p.0)
+    }
+
+    /// Records that `child`'s parent link changed from `old` to `new`.
+    fn note_parent(&mut self, child: EntityId, old: Option<EntityId>, new: Option<EntityId>) {
+        if old == new {
+            return;
+        }
+        let Some(map) = self
+            .children
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        else {
+            return;
+        };
+        if let Some(o) = old
+            && let Some(list) = map.get_mut(&o)
+        {
+            if let Ok(i) = list.binary_search(&child) {
+                list.remove(i);
+            }
+            if list.is_empty() {
+                map.remove(&o);
+            }
+        }
+        if let Some(n) = new {
+            let list = map.entry(n).or_default();
+            if let Err(i) = list.binary_search(&child) {
+                list.insert(i, child);
+            }
+        }
+    }
+
+    /// Forgets the children index; the next query rebuilds it.
+    fn invalidate_children(&self) {
+        *self
+            .children
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Runs `f` on the children index, rebuilding it first if needed.
+    fn with_children<R>(&self, f: impl FnOnce(&ChildMap) -> R) -> R {
+        let mut guard = self
+            .children
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let map = guard.get_or_insert_with(|| self.scan_children());
+        f(map)
+    }
+
+    /// Builds the children index from the `Parent` components.
+    fn scan_children(&self) -> ChildMap {
+        #[cfg(test)]
+        CHILD_SCANS.with(|c| c.set(c.get() + 1));
+        let mut map = ChildMap::new();
+        for (u, p) in self.ecs.query::<(&Uid, &Parent)>().iter() {
+            map.entry(p.0).or_default().push(u.0);
+        }
+        for v in map.values_mut() {
+            v.sort_unstable();
+        }
+        map
     }
 
     /// A process-unique number identifying this world's *contents epoch*:
@@ -608,8 +709,10 @@ impl World {
         }
         let mut removed = vec![id];
         removed.extend(self.descendants(id));
-        for r in &removed {
-            if let Some(e) = self.index.remove(r) {
+        for &r in &removed {
+            let old = self.raw_parent(r);
+            self.note_parent(r, old, None);
+            if let Some(e) = self.index.remove(&r) {
                 let _ = self.ecs.despawn(e);
             }
         }
@@ -619,7 +722,9 @@ impl World {
     /// Despawns a single entity without touching its children (they become
     /// roots until re-parented). Used by undo/redo to restore exact states.
     pub fn despawn_one(&mut self, id: EntityId) -> Result<(), WorldError> {
+        let old = self.raw_parent(id);
         let e = self.index.remove(&id).ok_or(WorldError::NoSuchEntity(id))?;
+        self.note_parent(id, old, None);
         let _ = self.ecs.despawn(e);
         Ok(())
     }
@@ -644,6 +749,10 @@ impl World {
     pub fn clear(&mut self) {
         self.ecs.clear();
         self.index.clear();
+        *self
+            .children
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ChildMap::new());
         self.generation = next_generation();
     }
 
@@ -686,7 +795,10 @@ impl World {
 
     /// Write access to the underlying ECS for queries. Do not spawn or
     /// despawn through this handle; use [`World::spawn`] / [`World::despawn`].
+    /// (The children index is rebuilt on its next use, since parent links
+    /// may change through this handle.)
     pub fn ecs_mut(&mut self) -> &mut hecs::World {
+        self.invalidate_children();
         &mut self.ecs
     }
 
@@ -697,6 +809,13 @@ impl World {
         component: T,
     ) -> Result<(), WorldError> {
         let e = self.handle(id).ok_or(WorldError::NoSuchEntity(id))?;
+        if TypeId::of::<T>() == TypeId::of::<Parent>() {
+            let new = (&component as &dyn Any)
+                .downcast_ref::<Parent>()
+                .map(|p| p.0);
+            let old = self.raw_parent(id);
+            self.note_parent(id, old, new);
+        }
         self.ecs
             .insert_one(e, component)
             .map_err(|_| WorldError::NoSuchEntity(id))
@@ -705,6 +824,10 @@ impl World {
     /// Removes a component, returning it.
     pub fn remove<T: hecs::Component>(&mut self, id: EntityId) -> Option<T> {
         let e = self.handle(id)?;
+        if TypeId::of::<T>() == TypeId::of::<Parent>() {
+            let old = self.raw_parent(id);
+            self.note_parent(id, old, None);
+        }
         self.ecs.remove_one::<T>(e).ok()
     }
 
@@ -717,6 +840,9 @@ impl World {
     /// Borrows a component mutably.
     pub fn get_mut<T: hecs::Component>(&self, id: EntityId) -> Option<hecs::RefMut<'_, T>> {
         let e = self.handle(id)?;
+        if TypeId::of::<T>() == TypeId::of::<Parent>() {
+            self.invalidate_children();
+        }
         self.ecs.get::<&mut T>(e).ok()
     }
 
@@ -772,6 +898,8 @@ impl World {
         let e = self.handle(child).ok_or(WorldError::NoSuchEntity(child))?;
         match parent {
             None => {
+                let old = self.raw_parent(child);
+                self.note_parent(child, old, None);
                 let _ = self.ecs.remove_one::<Parent>(e);
                 Ok(())
             }
@@ -789,6 +917,8 @@ impl World {
                     cursor = self.parent(c);
                     guard += 1;
                 }
+                let old = self.raw_parent(child);
+                self.note_parent(child, old, Some(p));
                 self.ecs
                     .insert_one(e, Parent(p))
                     .map_err(|_| WorldError::NoSuchEntity(child))
@@ -831,15 +961,7 @@ impl World {
 
     /// Direct children in ascending id order.
     pub fn children(&self, id: EntityId) -> Vec<EntityId> {
-        let mut ids: Vec<EntityId> = self
-            .ecs
-            .query::<(&Uid, &Parent)>()
-            .iter()
-            .filter(|(_, p)| p.0 == id)
-            .map(|(u, _)| u.0)
-            .collect();
-        ids.sort_unstable();
-        ids
+        self.with_children(|map| map.get(&id).cloned().unwrap_or_default())
     }
 
     /// Entities without a (live) parent, in ascending id order.
@@ -852,7 +974,10 @@ impl World {
 
     /// All descendants (depth-first, children in id order).
     pub fn descendants(&self, id: EntityId) -> Vec<EntityId> {
-        let map = self.children_map();
+        self.with_children(|map| Self::descendants_in(map, id))
+    }
+
+    fn descendants_in(map: &ChildMap, id: EntityId) -> Vec<EntityId> {
         let mut out = Vec::new();
         let mut stack: Vec<EntityId> = map.get(&id).cloned().unwrap_or_default();
         stack.reverse();
@@ -869,17 +994,6 @@ impl World {
             }
         }
         out
-    }
-
-    fn children_map(&self) -> HashMap<EntityId, Vec<EntityId>> {
-        let mut map: HashMap<EntityId, Vec<EntityId>> = HashMap::new();
-        for (u, p) in self.ecs.query::<(&Uid, &Parent)>().iter() {
-            map.entry(p.0).or_default().push(u.0);
-        }
-        for v in map.values_mut() {
-            v.sort_unstable();
-        }
-        map
     }
 
     /// The last computed world transform (identity if never computed).
@@ -1884,5 +1998,112 @@ mod tests {
         assert_eq!(w.spawn(), EntityId(42));
         w.reserve_ids_through(EntityId(u64::MAX));
         assert_eq!(w.spawn(), EntityId(43));
+    }
+
+    /// The children index as the world keeps it, or rebuilt from scratch.
+    fn index_and_scan(w: &World) -> (ChildMap, ChildMap) {
+        (w.with_children(|m| m.clone()), w.scan_children())
+    }
+
+    #[test]
+    fn the_children_index_follows_every_parent_change() {
+        let mut w = World::new();
+        let ids: Vec<EntityId> = (0..24).map(|_| w.spawn()).collect();
+        // A deterministic pseudo-random sequence of every kind of change.
+        let mut seed = 7u64;
+        let mut next = |n: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) as usize) % n
+        };
+        for step in 0..600 {
+            let live = w.entities();
+            if live.len() < 4 {
+                break;
+            }
+            let a = live[next(live.len())];
+            let b = live[next(live.len())];
+            match next(11) {
+                0 => {
+                    let _ = w.insert(a, Parent(b));
+                }
+                1 => {
+                    let _ = w.set_parent(a, Some(b));
+                }
+                2 => {
+                    let _ = w.set_parent(a, None);
+                }
+                3 => {
+                    let _ = w.remove::<Parent>(a);
+                }
+                4 if step % 5 == 0 => {
+                    let _ = w.despawn(a);
+                }
+                5 if step % 3 == 0 => {
+                    let _ = w.despawn_one(a);
+                }
+                6 => {
+                    let mut r = w.record(a).unwrap();
+                    r.parent = Some(Parent(b));
+                    w.apply_record(a, &r).unwrap();
+                }
+                7 => {
+                    let _ = w.set_component_json(a, ComponentKind::Parent, serde_json::json!(b.0));
+                }
+                8 => {
+                    let _ = w.remove_component(a, ComponentKind::Parent);
+                }
+                9 => {
+                    if let Some(mut p) = w.get_mut::<Parent>(a) {
+                        p.0 = b;
+                    }
+                }
+                _ => {
+                    let child = w.spawn();
+                    let _ = w.insert(child, Parent(a));
+                }
+            }
+            let (index, scan) = index_and_scan(&w);
+            assert_eq!(index, scan, "after step {step}");
+            for &id in &w.entities() {
+                let mut expected = scan.get(&id).cloned().unwrap_or_default();
+                expected.sort_unstable();
+                assert_eq!(w.children(id), expected);
+            }
+        }
+        assert!(ids.iter().any(|id| !w.contains(*id)), "some were despawned");
+        w.clear();
+        assert_eq!(index_and_scan(&w), (ChildMap::new(), ChildMap::new()));
+    }
+
+    #[test]
+    fn spawning_and_destroying_a_hierarchy_does_not_rescan_the_world() {
+        let mut w = World::new();
+        let scans = || CHILD_SCANS.with(|c| c.get());
+        let before = scans();
+        let mut roots = Vec::new();
+        for _ in 0..2000 {
+            let root = w.spawn();
+            let child = w.spawn();
+            w.insert(child, Parent(root)).unwrap();
+            let grandchild = w.spawn();
+            w.set_parent(grandchild, Some(child)).unwrap();
+            assert_eq!(w.descendants(root), vec![child, grandchild]);
+            roots.push(root);
+        }
+        for root in roots {
+            assert_eq!(w.despawn(root).unwrap().len(), 3);
+        }
+        assert!(w.is_empty());
+        assert_eq!(scans(), before, "the index was kept up to date");
+        // Changes the world cannot follow cost one rebuild.
+        let a = w.spawn();
+        let b = w.spawn();
+        w.insert(b, Parent(a)).unwrap();
+        drop(w.get_mut::<Parent>(b));
+        assert_eq!(w.children(a), vec![b]);
+        assert_eq!(w.descendants(a), vec![b]);
+        assert_eq!(scans(), before + 1);
     }
 }
