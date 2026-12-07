@@ -653,15 +653,55 @@ impl World {
     /// kept. Costs O(depth) per id plus the size of the result.
     pub fn with_subtrees(&self, ids: &[EntityId]) -> Vec<EntityId> {
         let roots = self.change_roots(ids);
-        let mut out: Vec<EntityId> = ids.to_vec();
+        let mut reached: Vec<EntityId> = Vec::new();
         self.with_children(|map| {
-            for root in roots {
-                out.extend(Self::descendants_in(map, root));
+            // The roots' subtrees are disjoint, so one shared walk visits
+            // each entity once and needs no "seen" set (this runs every
+            // fixed step); only a parent cycle (raw ECS edits) can exceed
+            // the entity count, and then the cycle-safe walk takes over.
+            let mut budget = self.index.len();
+            let mut stack = Vec::new();
+            for (i, &root) in roots.iter().enumerate() {
+                let Some(kids) = map.get(&root) else {
+                    continue;
+                };
+                stack.extend_from_slice(kids);
+                while let Some(c) = stack.pop() {
+                    if budget == 0 {
+                        stack.clear();
+                        for &r in &roots[i..] {
+                            reached.extend(Self::descendants_in(map, r));
+                        }
+                        return;
+                    }
+                    budget -= 1;
+                    reached.push(c);
+                    if let Some(kids) = map.get(&c) {
+                        stack.extend_from_slice(kids);
+                    }
+                }
             }
         });
-        out.sort_unstable();
-        out.dedup();
-        out
+        reached.sort_unstable();
+        reached.dedup();
+        // Every id below a root was reached; one that was not sits in a
+        // parent cycle (all its members have an ancestor in `ids`).
+        let cyclic: Vec<EntityId> = ids
+            .iter()
+            .copied()
+            .filter(|id| roots.binary_search(id).is_err() && reached.binary_search(id).is_err())
+            .collect();
+        if !cyclic.is_empty() {
+            self.with_children(|map| {
+                for id in cyclic {
+                    reached.extend(Self::descendants_in(map, id));
+                }
+            });
+        }
+        reached.extend_from_slice(ids);
+        reached.sort_unstable();
+        reached.dedup();
+        reached
     }
 
     /// The ids of `ids` (ascending) that have no ancestor in `ids`: the tops
@@ -1127,7 +1167,10 @@ impl World {
 
     fn descendants_in(map: &ChildMap, id: EntityId) -> Vec<EntityId> {
         let mut out = Vec::new();
-        let mut stack: Vec<EntityId> = map.get(&id).cloned().unwrap_or_default();
+        let Some(kids) = map.get(&id) else {
+            return out;
+        };
+        let mut stack: Vec<EntityId> = kids.clone();
         stack.reverse();
         // The root counts as seen so a corrupt parent cycle can never list
         // it as its own descendant.
@@ -2514,5 +2557,41 @@ mod tests {
         ids.remove(5);
         w.update_global_transforms();
         check(&w, &ids);
+    }
+
+    #[test]
+    fn inactive_sets_use_the_children_index() {
+        let mut w = World::new();
+        let root = w.spawn();
+        let mid = w.spawn();
+        let leaf = w.spawn();
+        let other = w.spawn();
+        w.set_parent(mid, Some(root)).unwrap();
+        w.set_parent(leaf, Some(mid)).unwrap();
+        w.set_active(mid, false).unwrap();
+        let _ = w.children(root);
+        let scans = CHILD_SCANS.with(|c| c.get());
+        for _ in 0..10 {
+            let inactive = w.inactive_entities();
+            assert_eq!(inactive.len(), 2);
+            assert!(inactive.contains(&mid) && inactive.contains(&leaf));
+            assert!(!inactive.contains(&root) && !inactive.contains(&other));
+        }
+        assert_eq!(CHILD_SCANS.with(|c| c.get()), scans);
+    }
+
+    #[test]
+    fn subtree_walks_survive_parent_cycles() {
+        let mut w = World::new();
+        let a = w.spawn();
+        let b = w.spawn();
+        let c = w.spawn();
+        w.set_parent(b, Some(a)).unwrap();
+        w.set_parent(c, Some(b)).unwrap();
+        // Only raw ECS access can close a cycle.
+        let e = w.handle(a).unwrap();
+        w.ecs_mut().insert_one(e, Parent(c)).unwrap();
+        assert_eq!(w.with_subtrees(&[a]), vec![a, b, c]);
+        assert_eq!(w.with_subtrees(&[b, c]), vec![a, b, c]);
     }
 }
