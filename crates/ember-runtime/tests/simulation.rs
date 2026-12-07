@@ -90,6 +90,38 @@ fn lifecycle_order_and_counts() {
     assert_eq!(s.state.time.frame, 30);
 }
 
+/// What `on_start` moves is in the cached global transforms once `start()`
+/// returns: the renderer, picking and the camera read them before the
+/// first frame.
+#[test]
+fn start_refreshes_global_transforms() {
+    let src = r#"
+        fn on_start() {
+            self.position = vec3(3, 4, 5)
+        }
+    "#;
+    let mut id = EntityId::INVALID;
+    let mut child = EntityId::INVALID;
+    let scene = scene_with(|w| {
+        id = scripted(w, "Mover", "m.spk");
+        child = w.spawn_named("Child");
+        w.set_parent(child, Some(id)).unwrap();
+        w.insert(child, Transform::from_translation(Vec3::new(0.0, 1.0, 0.0)))
+            .unwrap();
+    });
+    let mut s = sim(&scene, &[("m.spk", src)]);
+    s.start();
+    let cached = |e: EntityId| {
+        s.state
+            .world
+            .get::<ember_runtime::core::GlobalTransform>(e)
+            .unwrap()
+            .translation()
+    };
+    assert_eq!(cached(id), Vec3::new(3.0, 4.0, 5.0));
+    assert_eq!(cached(child), Vec3::new(3.0, 5.0, 5.0));
+}
+
 #[test]
 fn fixed_alpha_reports_the_unsimulated_part_of_a_step() {
     let src = r#"
