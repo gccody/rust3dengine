@@ -1046,6 +1046,42 @@ fn syncs_follow_the_change_log() {
     assert_eq!(p.change_cursor, None);
 }
 
+/// Resting and sleeping bodies cost nothing: once everything sleeps a step
+/// writes nothing into the ECS (the change log stays empty) and no body
+/// keeps a render pose.
+#[test]
+fn sleeping_bodies_are_left_alone() {
+    let mut w = World::new();
+    let mut p = Physics::default();
+    floor(&mut w);
+    let balls: Vec<EntityId> = (0..4)
+        .map(|i| ball(&mut w, Vec3::new(i as f32 * 2.0, 1.0, 0.0)))
+        .collect();
+    for b in &balls {
+        w.get_mut::<RigidBody>(*b).unwrap().interpolate = true;
+    }
+    step(&mut p, &mut w, 10);
+    p.update_interpolation(&mut w, 0.5);
+    assert!(balls.iter().all(|b| w.has::<InterpolatedPose>(*b)));
+    step(&mut p, &mut w, 400);
+    assert_eq!(p.awake_body_count(), 0);
+    p.update_interpolation(&mut w, 0.5);
+    assert!(balls.iter().all(|b| !w.has::<InterpolatedPose>(*b)));
+    let rested: Vec<Transform> = balls
+        .iter()
+        .map(|b| *w.get::<Transform>(*b).unwrap())
+        .collect();
+    let quiet = w.change_cursor();
+    step(&mut p, &mut w, 5);
+    assert_eq!(w.changes_since(Some(quiet)).0, Changes::Entities(vec![]));
+    // A push wakes a body; it moves and is written again.
+    p.apply_impulse(balls[2], Vec3::new(0.0, 0.0, 2.0));
+    step(&mut p, &mut w, 1);
+    assert!(p.awake_body_count() > 0);
+    assert_ne!(*w.get::<Transform>(balls[2]).unwrap(), rested[2]);
+    assert_eq!(*w.get::<Transform>(balls[0]).unwrap(), rested[0]);
+}
+
 /// A fixed body parented to a dynamic one follows it, although only the
 /// dynamic body is written back.
 #[test]
@@ -1155,4 +1191,63 @@ fn incremental_syncs_match_full_ones() {
         assert_eq!(a.1.to_array(), b.1.to_array(), "{:?}", a.0);
         assert_eq!(a.2.to_array(), b.2.to_array(), "{:?}", a.0);
     }
+}
+
+/// Among many sleeping bodies, only the few awake ones are visited (the
+/// sparse path of `step` and `write_back`): a pushed body moves, is written
+/// and interpolated, and the others stay exactly as they were.
+#[test]
+fn a_woken_body_among_many_sleeping_ones_moves_alone() {
+    let mut w = World::new();
+    let mut p = Physics::default();
+    floor(&mut w);
+    let balls: Vec<EntityId> = (0..64)
+        .map(|i| {
+            ball(
+                &mut w,
+                Vec3::new((i % 8) as f32 * 2.0, 0.5, (i / 8) as f32 * 2.0),
+            )
+        })
+        .collect();
+    for b in &balls {
+        w.get_mut::<RigidBody>(*b).unwrap().interpolate = true;
+    }
+    for _ in 0..40 {
+        step(&mut p, &mut w, 60);
+        if p.awake_body_count() == 0 {
+            break;
+        }
+    }
+    assert_eq!(p.awake_body_count(), 0);
+    let rested: Vec<Transform> = balls
+        .iter()
+        .map(|b| *w.get::<Transform>(*b).unwrap())
+        .collect();
+    let pushed = balls[27];
+    // Straight up: it hops and lands where it was.
+    p.apply_impulse(pushed, Vec3::new(0.0, 1.5, 0.0));
+    step(&mut p, &mut w, 3);
+    assert_eq!(p.awake_body_count(), 1);
+    p.update_interpolation(&mut w, 0.5);
+    for (b, rest) in balls.iter().zip(&rested) {
+        let now = *w.get::<Transform>(*b).unwrap();
+        if *b == pushed {
+            assert!(now.translation.y > rest.translation.y + 0.05, "{now:?}");
+            assert!(w.has::<InterpolatedPose>(*b));
+            assert!(w.get::<Velocity>(*b).unwrap().linear.y > 0.0);
+        } else {
+            assert_eq!(now, *rest, "{b}");
+            assert!(!w.has::<InterpolatedPose>(*b));
+        }
+    }
+    // It lands and sleeps again: its velocity is written as zero.
+    for _ in 0..40 {
+        step(&mut p, &mut w, 60);
+        if p.awake_body_count() == 0 {
+            break;
+        }
+    }
+    assert_eq!(p.awake_body_count(), 0);
+    assert_eq!(w.get::<Velocity>(pushed).unwrap().linear, Vec3::ZERO);
+    assert!(p.moving.is_empty());
 }

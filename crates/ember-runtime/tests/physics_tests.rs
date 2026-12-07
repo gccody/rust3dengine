@@ -199,6 +199,7 @@ fn the_benchmark_plays_every_stage_and_quits() {
             "test=contact_islands/convex",
             "test=contact_islands/sphere",
             "test=broadphase/add",
+            "test=broadphase/asleep",
             "test=broadphase/move",
             "test=broadphase/remove",
         ],
@@ -207,5 +208,6 @@ fn the_benchmark_plays_every_stage_and_quits() {
     assert!(lines[0].contains(" bodies=22 ticks=11 "), "{}", lines[0]);
     assert!(lines[5].contains(" bodies=82 "), "{}", lines[5]);
     assert!(lines[10].contains(" bodies=27 ticks=61 "), "{}", lines[10]);
+    assert!(lines[11].contains(" bodies=27 ticks=121 "), "{}", lines[11]);
     assert_clean(&sim);
 }

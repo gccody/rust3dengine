@@ -186,7 +186,7 @@ fn timed_start() -> float {
 
 // Stages whose physics steps and frames are recorded.
 fn measuring() -> bool {
-    return stage == "measure" or stage == "settle" or stage == "moved" or stage == "removed"
+    return stage == "measure" or stage == "settle" or stage == "asleep" or stage == "moved" or stage == "removed"
 }
 
 fn on_start() {
@@ -235,6 +235,10 @@ fn on_fixed_update(dt: float) {
         enter("settle", 60)
     } else if stage == "settle" {
         report("broadphase/add")
+        // Two more seconds with every body asleep: what idle bodies cost.
+        enter("asleep", 120)
+    } else if stage == "asleep" {
+        report("broadphase/asleep")
         let t0 = timed_start()
         for b in bodies {
             b.position += vec3(1.0, 1.0, 1.0)
