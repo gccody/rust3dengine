@@ -16,6 +16,7 @@ use crate::changes::{ChangeCursor, ChangeLog, Changes};
 use crate::compact::{CaptureError, Node};
 use crate::components::*;
 use crate::decal::Decal;
+use crate::global_pass::GlobalPass;
 use crate::hierarchy::SiblingOrder;
 use crate::lighting::{AreaLight, IrradianceVolume};
 use crate::lod::Lod;
@@ -534,6 +535,8 @@ pub struct World {
     changes: Mutex<ChangeLog>,
     /// Where [`World::update_global_transforms`] last read `changes`.
     globals_seen: Option<ChangeCursor>,
+    /// Layout and buffers of the full transform pass, kept between frames.
+    global_pass: GlobalPass,
 }
 
 /// Parent -> sorted children (see [`World`]'s `children` field).
@@ -579,6 +582,7 @@ impl World {
             children: Mutex::new(Some(ChildMap::new())),
             changes: Mutex::new(ChangeLog::default()),
             globals_seen: None,
+            global_pass: GlobalPass::default(),
         }
     }
 
@@ -943,6 +947,8 @@ impl World {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .forget_all();
+        // Also releases the pass's buffers, sized for the old scene.
+        self.global_pass = GlobalPass::default();
         self.generation = next_generation();
     }
 
@@ -990,6 +996,7 @@ impl World {
     /// everything: see [`crate::changes`].)
     pub fn ecs_mut(&mut self) -> &mut hecs::World {
         self.invalidate_children();
+        self.global_pass.invalidate();
         self.changes
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1299,114 +1306,12 @@ impl World {
         }
     }
 
-    /// Recomputes [`GlobalTransform`] for every entity from the hierarchy,
-    /// written for throughput: one ECS query gathers the hierarchy into flat
-    /// arrays, each entity's matrix is computed exactly once (walking up to
-    /// the nearest already-computed ancestor), and the results are written
-    /// in place; only entities that have no [`GlobalTransform`] yet get one
-    /// inserted.
+    /// Recomputes [`GlobalTransform`] for every entity from the hierarchy in
+    /// one flat pass that keeps its layout between frames (see the
+    /// `global_pass` module); only entities that have no
+    /// [`GlobalTransform`] yet get one inserted.
     fn update_all_global_transforms(&mut self) {
-        const PENDING: u8 = 0;
-        const VISITING: u8 = 1;
-        const DONE: u8 = 2;
-        // Done, but in or below a cycle: descendants are roots as well.
-        const TRAPPED: u8 = 3;
-        let mut ids: Vec<EntityId> = Vec::with_capacity(self.index.len());
-        let mut entities: Vec<Entity> = Vec::with_capacity(self.index.len());
-        let mut parents: Vec<Option<EntityId>> = Vec::with_capacity(self.index.len());
-        let mut locals: Vec<Affine3A> = Vec::with_capacity(self.index.len());
-        for (e, u, t, p) in self
-            .ecs
-            .query::<(Entity, &Uid, Option<&Transform>, Option<&Parent>)>()
-            .iter()
-        {
-            ids.push(u.0);
-            entities.push(e);
-            parents.push(p.map(|p| p.0));
-            locals.push(t.map(|t| t.to_affine()).unwrap_or(Affine3A::IDENTITY));
-        }
-        // Slots are found by the ECS entity's dense index rather than through a
-        // map of ids: no hashing per entity, and only children look their parent
-        // up in `index`.
-        let mut slot_of = vec![
-            u32::MAX;
-            entities
-                .iter()
-                .map(|e| e.id() as usize + 1)
-                .max()
-                .unwrap_or(0)
-        ];
-        for (i, e) in entities.iter().enumerate() {
-            slot_of[e.id() as usize] = i as u32;
-        }
-        let slot = |e: Entity| match slot_of.get(e.id() as usize) {
-            Some(&i) if i != u32::MAX => Some(i as usize),
-            _ => None,
-        };
-        // A parent that does not exist makes the entity a root.
-        let parent_slot: Vec<Option<usize>> = parents
-            .iter()
-            .map(|p| p.and_then(|p| self.index.get(&p).copied()).and_then(slot))
-            .collect();
-        let mut state = vec![PENDING; ids.len()];
-        let mut world = vec![Affine3A::IDENTITY; ids.len()];
-        let mut chain: Vec<usize> = Vec::new();
-        for start in 0..ids.len() {
-            if state[start] >= DONE {
-                continue;
-            }
-            chain.clear();
-            let mut cur = start;
-            // World matrix of the parent of the last entity in `chain`, or
-            // `None` when the walk ran into a cycle.
-            let base = loop {
-                match state[cur] {
-                    DONE => break Some(world[cur]),
-                    VISITING | TRAPPED => break None,
-                    _ => {}
-                }
-                state[cur] = VISITING;
-                chain.push(cur);
-                match parent_slot[cur] {
-                    Some(p) => cur = p,
-                    None => break Some(Affine3A::IDENTITY),
-                }
-            };
-            match base {
-                Some(mut m) => {
-                    for &i in chain.iter().rev() {
-                        m *= locals[i];
-                        world[i] = m;
-                        state[i] = DONE;
-                    }
-                }
-                None => {
-                    for &i in &chain {
-                        log::warn!(
-                            "entity {} is part of (or below) a parent cycle; treating it as a root",
-                            ids[i]
-                        );
-                        world[i] = locals[i];
-                        state[i] = TRAPPED;
-                    }
-                }
-            }
-        }
-        for (e, g) in self.ecs.query_mut::<(Entity, &mut GlobalTransform)>() {
-            if let Some(i) = slot(e) {
-                g.0 = world[i];
-            }
-        }
-        let missing: Vec<(Entity, Affine3A)> = self
-            .ecs
-            .query::<(Entity, &Uid)>()
-            .without::<&GlobalTransform>()
-            .iter()
-            .filter_map(|(e, _)| slot(e).map(|i| (e, world[i])))
-            .collect();
-        for (e, m) in missing {
-            let _ = self.ecs.insert_one(e, GlobalTransform(m));
-        }
+        self.global_pass.run(&mut self.ecs, &self.index);
     }
 
     /// Computes one entity's world transform from its ancestor chain without
@@ -1709,6 +1614,84 @@ mod tests {
             w.global_transform(fresh).translation(),
             Vec3::new(6.0, 7.0, 8.0)
         );
+    }
+
+    /// Moves every entity a little, so the next update takes the full pass.
+    fn nudge_all(w: &mut World, by: f32) {
+        for id in w.entities() {
+            if let Some(mut t) = w.get_mut::<Transform>(id) {
+                t.translation.x += by;
+                t.rotation *= Quat::from_rotation_y(by);
+            }
+        }
+    }
+
+    fn assert_globals_exact(w: &World) {
+        for id in w.entities() {
+            assert_eq!(
+                w.global_transform(id),
+                w.compute_global_transform(id),
+                "entity {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_full_pass_keeps_its_layout_while_the_hierarchy_holds() {
+        let mut w = World::new();
+        // Chains spawned children first, so slots are not in parent order.
+        let mut roots = Vec::new();
+        for c in 0..4 {
+            let ids: Vec<EntityId> = (0..6).map(|_| w.spawn()).collect();
+            for (i, id) in ids.iter().enumerate() {
+                w.insert(
+                    *id,
+                    Transform::from_translation(Vec3::new(c as f32, i as f32, 0.5))
+                        .with_rotation(Quat::from_rotation_z(0.1 * i as f32)),
+                )
+                .unwrap();
+                if i + 1 < ids.len() {
+                    w.set_parent(*id, Some(ids[i + 1])).unwrap();
+                }
+            }
+            roots.push(ids[5]);
+        }
+        w.update_global_transforms();
+        assert_eq!(w.global_pass.layouts, 1);
+        assert_globals_exact(&w);
+        // Frames that only move things reuse the layout.
+        for frame in 1..4 {
+            nudge_all(&mut w, 0.25 * frame as f32);
+            w.update_global_transforms();
+            assert_globals_exact(&w);
+        }
+        assert_eq!(w.global_pass.layouts, 1, "moving keeps the layout");
+
+        // Re-parenting, spawning, despawning and archetype moves rebuild it.
+        let edits: [&dyn Fn(&mut World); 4] = [
+            &|w| w.set_parent(roots[1], Some(roots[0])).unwrap(),
+            &|w| {
+                let e = w.spawn();
+                w.insert(e, Transform::from_translation(Vec3::Y)).unwrap();
+                w.set_parent(e, Some(roots[2])).unwrap();
+            },
+            &|w| {
+                w.despawn(roots[3]).unwrap();
+            },
+            &|w| w.insert(roots[2], Name("moved".into())).unwrap(),
+        ];
+        for (i, edit) in edits.iter().enumerate() {
+            edit(&mut w);
+            nudge_all(&mut w, 0.1);
+            w.update_global_transforms();
+            assert_eq!(w.global_pass.layouts, 2 + i, "edit {i}");
+            assert_globals_exact(&w);
+        }
+        // Raw ECS access forgets the layout as well.
+        let _ = w.ecs_mut();
+        w.update_global_transforms();
+        assert_eq!(w.global_pass.layouts, 6);
+        assert_globals_exact(&w);
     }
 
     #[test]
