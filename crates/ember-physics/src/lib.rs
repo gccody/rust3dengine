@@ -49,8 +49,8 @@ use std::sync::Arc;
 
 use ember_core::glam::{Affine3A, Quat, Vec3};
 use ember_core::{
-    BodyType, Collider, ColliderShape, CombineRule, EntityId, InterpolatedPose, MeshCollider,
-    MeshColliderShape, Parent, RigidBody, Transform, Velocity, World, world::Uid,
+    BodyType, Collider, ColliderShape, CombineRule, EntityId, IdSet, InterpolatedPose,
+    MeshCollider, MeshColliderShape, Parent, RigidBody, Transform, Velocity, World, world::Uid,
 };
 use rapier3d::prelude as rp;
 
@@ -1151,9 +1151,21 @@ impl Physics {
     /// Creates, updates and removes physics objects to match the ECS. Expects
     /// global transforms to be up to date.
     pub fn sync_from_world(&mut self, world: &World) {
+        self.sync_from_world_except(world, &IdSet::default());
+    }
+
+    /// [`Physics::sync_from_world`], treating the entities in `gone` as if
+    /// they were already removed: their bodies, colliders and joints are
+    /// dropped (and come back if they are synced again later). The runtime
+    /// passes the entities scripts destroyed, which stay in the world until
+    /// the frame ends but must not collide in the fixed steps left in it.
+    /// `gone` must hold whole subtrees (a destroyed entity and its
+    /// descendants).
+    pub fn sync_from_world_except(&mut self, world: &World, gone: &IdSet) {
         let _scope = ember_core::profiler::scope("physics: sync");
         let mut mass_dirty: BTreeSet<EntityId> = BTreeSet::new();
-        let inactive = world.inactive_entities();
+        let mut inactive = world.inactive_entities();
+        inactive.extend(gone.iter().copied());
         {
             let _s = ember_core::profiler::scope("physics sync: bodies");
             self.sync_bodies(world, &inactive, &mut mass_dirty);
@@ -1184,7 +1196,7 @@ impl Physics {
     fn sync_bodies(
         &mut self,
         world: &World,
-        inactive: &ember_core::IdSet,
+        inactive: &IdSet,
         mass_dirty: &mut BTreeSet<EntityId>,
     ) {
         // One query reads everything the sync compares, instead of a few
@@ -1303,7 +1315,7 @@ impl Physics {
     fn sync_colliders(
         &mut self,
         world: &World,
-        inactive: &ember_core::IdSet,
+        inactive: &IdSet,
         mass_dirty: &mut BTreeSet<EntityId>,
     ) {
         // One query reads what the common case needs (a collider on a root

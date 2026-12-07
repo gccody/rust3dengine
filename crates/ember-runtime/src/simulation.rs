@@ -603,7 +603,11 @@ impl Simulation {
             let _s = ember_core::profiler::scope("physics: global transforms");
             state.world.update_global_transforms();
         }
-        state.physics.sync_from_world(&state.world);
+        // Entities destroyed this frame stay in the world until it ends, but
+        // they are gone for scripts (`valid()` is false), so they no longer
+        // collide in the fixed steps left in the frame.
+        let doomed = state.doomed_entities();
+        state.physics.sync_from_world_except(&state.world, &doomed);
         state.physics.step(fixed as f32);
         state.physics.write_back(&mut state.world);
         state.physics_step_seconds = started.elapsed().as_secs_f64();

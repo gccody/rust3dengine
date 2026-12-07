@@ -253,6 +253,18 @@ impl GameState {
         true
     }
 
+    /// The entities scheduled for destruction and their descendants (empty
+    /// almost always, and then cheap).
+    pub fn doomed_entities(&self) -> ember_core::IdSet {
+        let mut out = ember_core::IdSet::default();
+        for &id in &self.pending_destroy {
+            if self.world.contains(id) && out.insert(id) {
+                out.extend(self.world.descendants(id));
+            }
+        }
+        out
+    }
+
     /// Schedules an entity (and its descendants) for destruction at the end
     /// of the current frame.
     pub fn destroy(&mut self, id: EntityId) {
