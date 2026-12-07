@@ -60,12 +60,11 @@ fn bench(c: &mut Criterion) {
     p.write_back(&mut w);
     let mut g = c.benchmark_group("20000 bodies");
     g.sample_size(20);
-    g.bench_function("sync", |b| {
-        b.iter(|| {
-            w.update_global_transforms();
-            p.sync_from_world(&w)
-        })
+    // What the runtime does before every sync (40,000 entities).
+    g.bench_function("global transforms", |b| {
+        b.iter(|| w.update_global_transforms())
     });
+    g.bench_function("sync", |b| b.iter(|| p.sync_from_world(&w)));
     g.bench_function("step", |b| b.iter(|| p.step(DT)));
     g.bench_function("write back", |b| b.iter(|| p.write_back(&mut w)));
     g.sample_size(10);
