@@ -310,7 +310,9 @@ pub fn rest_pose(library: &ClipLibrary) -> Pose {
 }
 
 /// Writes one node's animated properties into its entity (in place, no allocation once the
-/// entity has a `MorphWeights` of the right size).
+/// entity has a `MorphWeights` of the right size). Entities that no longer exist are left
+/// alone. This runs for every animated bone of every character each frame, so it borrows
+/// through [`World::component_mut`]: one id lookup per component, no lock.
 fn write_node(
     world: &mut World,
     id: EntityId,
@@ -331,9 +333,9 @@ fn write_node(
                 t.scale = s;
             }
         };
-        if let Some(mut current) = world.get_mut::<Transform>(id) {
-            update(&mut current);
-        } else {
+        if let Some(current) = world.component_mut::<Transform>(id) {
+            update(current);
+        } else if world.contains(id) {
             let mut t = Transform::default();
             update(&mut t);
             let _ = world.insert(id, t);
@@ -341,10 +343,10 @@ fn write_node(
     }
     if let Some(w) = weights {
         let sanitize = |v: &f32| if v.is_finite() { *v } else { 0.0 };
-        if let Some(mut current) = world.get_mut::<MorphWeights>(id) {
+        if let Some(current) = world.component_mut::<MorphWeights>(id) {
             current.0.clear();
             current.0.extend(w.iter().map(sanitize));
-        } else {
+        } else if world.contains(id) {
             let _ = world.insert(id, MorphWeights(w.iter().map(sanitize).collect()));
         }
     }
@@ -403,7 +405,8 @@ pub fn apply_pose(world: &mut World, nodes: &[EntityId], pose: &Pose) -> usize {
 /// Writes an evaluated [`PoseBuffer`] into the bound entities.
 fn apply_buffer(world: &mut World, nodes: &[EntityId], pose: &PoseBuffer) {
     for (slot, &id) in pose.nodes().iter().zip(nodes) {
-        if !slot.is_animated() || !live(world, id) {
+        // `write_node` skips entities that are gone.
+        if !slot.is_animated() || !id.is_valid() {
             continue;
         }
         write_node(
