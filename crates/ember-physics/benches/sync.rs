@@ -92,5 +92,74 @@ fn bench(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, bench);
+/// A small game's physics: 50 boxes falling onto each other and a floor.
+fn small_world() -> World {
+    let mut w = World::new();
+    let floor = w.spawn();
+    w.insert(
+        floor,
+        Transform::from_translation(Vec3::new(0.0, -0.5, 0.0)),
+    )
+    .unwrap();
+    w.insert(
+        floor,
+        RigidBody {
+            body_type: BodyType::Fixed,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    w.insert(
+        floor,
+        Collider {
+            shape: ColliderShape::Box {
+                half_extents: Vec3::new(50.0, 0.5, 50.0),
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for i in 0..50 {
+        let id = w.spawn();
+        let at = Vec3::new(
+            (i % 5) as f32 * 0.3,
+            1.0 + i as f32 * 0.9,
+            (i % 3) as f32 * 0.2,
+        );
+        w.insert(id, Transform::from_translation(at)).unwrap();
+        w.insert(id, RigidBody::default()).unwrap();
+        w.insert(
+            id,
+            Collider {
+                shape: ColliderShape::Box {
+                    half_extents: Vec3::splat(0.4),
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    w
+}
+
+/// One second (60 full fixed steps: sync, step, write-back) of
+/// [`small_world`].
+fn small_scene(c: &mut Criterion) {
+    c.bench_function("50 bodies/60 fixed steps", |b| {
+        b.iter_batched_ref(
+            || (small_world(), Physics::default()),
+            |(w, p)| {
+                for _ in 0..60 {
+                    w.update_global_transforms();
+                    p.sync_from_world(w);
+                    p.step(DT);
+                    p.write_back(w);
+                }
+            },
+            BatchSize::PerIteration,
+        )
+    });
+}
+
+criterion_group!(benches, bench, small_scene);
 criterion_main!(benches);

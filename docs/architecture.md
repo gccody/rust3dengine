@@ -219,6 +219,12 @@ up only for entities that have a pose on themselves or an ancestor.
   is an edit by a script or the editor (kinematic bodies move there, others
   teleport). There is no tolerance, so arbitrarily slow scripted motion is
   exact, and untouched bodies are never re-teleported.
+* **Parallel steps.** rapier is built with its `parallel` feature: the
+  narrow phase and the solver run on rayon's thread pool. Results are
+  bit-identical to a serial step for any number of threads
+  (`tests/parallel.rs`), so simulations stay deterministic. Heavy contact
+  scenes benefit most: 500 overlapping cylinders went from 5.6 s to 1.2 s
+  for the first step on 20 threads.
 * **Collision layers.** `Collider::layers`/`mask` become rapier interaction
   groups (contacts and sensors); names live in the project manifest
   (`simulation.collision_layers`). Queries take a mask that selects
