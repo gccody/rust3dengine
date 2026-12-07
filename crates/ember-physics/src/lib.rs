@@ -996,10 +996,17 @@ impl Physics {
     /// Creates, updates and removes physics objects to match the ECS. Expects
     /// global transforms to be up to date.
     pub fn sync_from_world(&mut self, world: &World) {
+        let _scope = ember_core::profiler::scope("physics: sync");
         let mut mass_dirty: BTreeSet<EntityId> = BTreeSet::new();
         let inactive = world.inactive_entities();
-        self.sync_bodies(world, &inactive, &mut mass_dirty);
-        self.sync_colliders(world, &inactive, &mut mass_dirty);
+        {
+            let _s = ember_core::profiler::scope("physics sync: bodies");
+            self.sync_bodies(world, &inactive, &mut mass_dirty);
+        }
+        {
+            let _s = ember_core::profiler::scope("physics sync: colliders");
+            self.sync_colliders(world, &inactive, &mut mass_dirty);
+        }
         self.update_mass_properties(&mass_dirty);
         self.sync_joints(world, &inactive);
         self.characters.retain(|id, _| world.contains(*id));
@@ -1015,6 +1022,7 @@ impl Physics {
             self.apply_command(id, cmd);
         }
 
+        let _s = ember_core::profiler::scope("physics sync: query bounds");
         self.refresh_query_aabbs();
     }
 
@@ -1595,13 +1603,17 @@ impl Physics {
         if !(dt.is_finite() && dt > 0.0) {
             return;
         }
+        let _scope = ember_core::profiler::scope("physics: step");
         for state in self.bodies.values_mut() {
             if let Some(b) = self.world.bodies.get(state.handle) {
                 state.previous = (from_rp(b.translation()), quat_from_rp(b.rotation()));
             }
         }
         self.world.integration_parameters.dt = dt;
-        self.world.step_with_events(&(), &self.collector);
+        {
+            let _s = ember_core::profiler::scope("physics: rapier step");
+            self.world.step_with_events(&(), &self.collector);
+        }
         self.collect_events();
         self.age_character_touches(dt);
         self.check_joint_breaks(dt);
@@ -1692,6 +1704,7 @@ impl Physics {
     /// and removes the [`Joint`](ember_core::Joint) component of broken
     /// joints.
     pub fn write_back(&mut self, world: &mut World) {
+        let _scope = ember_core::profiler::scope("physics: write back");
         for id in std::mem::take(&mut self.broken_joints) {
             let _ = world.remove::<ember_core::Joint>(id);
         }

@@ -599,7 +599,10 @@ impl Simulation {
     fn physics_step(&mut self, fixed: f64) -> Vec<flow::Call> {
         let state = &mut self.state;
         let started = std::time::Instant::now();
-        state.world.update_global_transforms();
+        {
+            let _s = ember_core::profiler::scope("physics: global transforms");
+            state.world.update_global_transforms();
+        }
         state.physics.sync_from_world(&state.world);
         state.physics.step(fixed as f32);
         state.physics.write_back(&mut state.world);

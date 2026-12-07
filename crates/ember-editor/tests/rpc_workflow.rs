@@ -3102,7 +3102,15 @@ fn agent_profiles_play_mode_frames() {
     let text = std::fs::read_to_string(out["summary_path"].as_str().unwrap()).unwrap();
     assert!(text.contains("scripts"), "{text}");
     let rows = out["summary"].as_array().unwrap();
-    for name in ["frame", "simulation", "scripts", "sim: physics"] {
+    for name in [
+        "frame",
+        "simulation",
+        "scripts",
+        "sim: physics",
+        "physics: sync",
+        "physics: rapier step",
+        "physics: write back",
+    ] {
         let row = rows
             .iter()
             .find(|r| r["name"] == name)
