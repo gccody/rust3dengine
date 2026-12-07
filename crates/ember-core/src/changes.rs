@@ -1,0 +1,190 @@
+//! Change tracking: which entities were edited since a system last looked.
+//!
+//! Systems that mirror the world into another structure (cached world
+//! transforms, the physics simulation) used to compare every entity on
+//! every update, so a scene of 20,000 resting bodies cost milliseconds per
+//! fixed step while nothing happened. The [`World`](crate::World) instead
+//! appends the id of every entity it hands out for mutation (spawn,
+//! despawn, `insert`, `remove`, `get_mut`, records, JSON edits, parent
+//! changes) to one shared log, and each reader keeps a [`ChangeCursor`]
+//! into it: [`World::changes_since`](crate::World::changes_since) returns
+//! the entities edited after the cursor, so a reader's cost follows what
+//! changed instead of what exists.
+//!
+//! The log is bounded. When it grows past a few times the entity count its
+//! oldest half is dropped, and a reader whose cursor points into the
+//! dropped part gets [`Changes::All`] and re-reads everything, which is
+//! always correct. Readers that look every frame never fall that far
+//! behind. Raw mutable ECS access ([`World::ecs_mut`](crate::World::ecs_mut))
+//! and [`World::clear`](crate::World::clear) cannot be followed, so they
+//! turn every cursor stale the same way.
+//!
+//! Over-reporting is allowed (a `get_mut` that changes nothing is still
+//! logged); missing a change is not. Systems therefore still compare what
+//! they read against what they mirrored, but only for the logged entities.
+
+use crate::EntityId;
+
+/// A reader's position in a world's change log (see the module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChangeCursor {
+    /// [`World::generation`](crate::World::generation) the cursor was taken
+    /// from: a cursor of another (or a cleared) world reads as
+    /// [`Changes::All`].
+    pub(crate) generation: u64,
+    /// Sequence number of the next entry after the cursor.
+    pub(crate) seq: u64,
+}
+
+/// What changed after a [`ChangeCursor`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Changes {
+    /// Anything may have changed: the first read, a different or cleared
+    /// world, raw ECS access, or a reader that fell too far behind. Re-read
+    /// everything.
+    All,
+    /// Only these entities (ascending, without duplicates) were edited. The
+    /// list may hold entities that no longer exist (they were despawned) and
+    /// entities whose edit changed nothing. An entity's descendants are not
+    /// listed when only the entity changed, although their world transforms
+    /// follow it (see [`World::with_subtrees`](crate::World::with_subtrees)).
+    Entities(Vec<EntityId>),
+}
+
+/// The log itself, owned by the world.
+#[derive(Debug, Default)]
+pub(crate) struct ChangeLog {
+    /// Sequence number of `entries[0]`.
+    base: u64,
+    /// Edited entities in edit order (an entity edited several times in a
+    /// row, with no cursor taken in between, appears once).
+    entries: Vec<EntityId>,
+    /// The head when the last cursor was handed out: entries before it may
+    /// be some reader's last one, so a repeat edit is logged again.
+    sealed: u64,
+}
+
+impl ChangeLog {
+    /// Sequence number the next entry will get.
+    pub(crate) fn head(&self) -> u64 {
+        self.base + self.entries.len() as u64
+    }
+
+    /// Logs an edit of `id`, dropping the oldest half of the log first if
+    /// it holds `limit` entries or more.
+    pub(crate) fn push(&mut self, id: EntityId, limit: usize) {
+        if self.head() > self.sealed && self.entries.last() == Some(&id) {
+            return;
+        }
+        let limit = limit.max(2);
+        if self.entries.len() >= limit {
+            let dropped = self.entries.len() / 2;
+            self.entries.drain(..dropped);
+            self.base += dropped as u64;
+        } else if self.entries.len() == self.entries.capacity() {
+            // Grow to the limit at once: logging edits every frame must not
+            // allocate (the animation and particle updates are
+            // allocation-free in steady state).
+            self.entries.reserve_exact(limit - self.entries.len());
+        }
+        self.entries.push(id);
+    }
+
+    /// The head, as a cursor handed to a reader (see `sealed`).
+    pub(crate) fn seal(&mut self) -> u64 {
+        self.sealed = self.head();
+        self.sealed
+    }
+
+    /// Makes every existing cursor stale (they read as [`Changes::All`]).
+    pub(crate) fn forget_all(&mut self) {
+        self.base = self.head() + 1;
+        self.entries.clear();
+    }
+
+    /// The entities logged at or after sequence number `seq`, or `None` if
+    /// that part of the log was dropped.
+    pub(crate) fn since(&self, seq: u64) -> Option<Vec<EntityId>> {
+        let start = usize::try_from(seq.checked_sub(self.base)?).ok()?;
+        let mut ids = self.entries.get(start..)?.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        Some(ids)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn e(n: u64) -> EntityId {
+        EntityId(n)
+    }
+
+    #[test]
+    fn readers_see_what_was_logged_after_their_cursor() {
+        let mut log = ChangeLog::default();
+        log.push(e(3), 100);
+        let cursor = log.seal();
+        log.push(e(5), 100);
+        log.push(e(5), 100);
+        log.push(e(2), 100);
+        log.push(e(5), 100);
+        assert_eq!(log.since(cursor), Some(vec![e(2), e(5)]));
+        assert_eq!(log.since(log.head()), Some(vec![]));
+        assert_eq!(log.since(0), Some(vec![e(2), e(3), e(5)]));
+    }
+
+    #[test]
+    fn repeated_edits_of_one_entity_take_one_entry() {
+        let mut log = ChangeLog::default();
+        for _ in 0..10 {
+            log.push(e(1), 100);
+        }
+        assert_eq!(log.head(), 1);
+        // ... unless a reader looked in between.
+        let cursor = log.seal();
+        log.push(e(1), 100);
+        assert_eq!(log.since(cursor), Some(vec![e(1)]));
+    }
+
+    #[test]
+    fn a_full_log_drops_its_oldest_half() {
+        let mut log = ChangeLog::default();
+        for n in 0..8 {
+            log.push(e(n), 8);
+        }
+        let recent = log.seal();
+        log.push(e(100), 8);
+        // Entries 0..4 were dropped: older cursors are stale, newer ones
+        // still read exactly.
+        assert_eq!(log.since(0), None);
+        assert_eq!(log.since(3), None);
+        assert_eq!(log.since(4), Some(vec![e(4), e(5), e(6), e(7), e(100)]));
+        assert_eq!(log.since(recent), Some(vec![e(100)]));
+    }
+
+    #[test]
+    fn a_log_at_its_limit_never_reallocates() {
+        let mut log = ChangeLog::default();
+        log.push(e(0), 64);
+        let capacity = log.entries.capacity();
+        assert!(capacity >= 64);
+        for n in 1..1000 {
+            log.push(e(n), 64);
+            log.seal();
+        }
+        assert_eq!(log.entries.capacity(), capacity);
+    }
+
+    #[test]
+    fn forgetting_makes_every_cursor_stale() {
+        let mut log = ChangeLog::default();
+        log.push(e(1), 100);
+        let current = log.seal();
+        log.forget_all();
+        assert_eq!(log.since(current), None);
+        assert_eq!(log.since(0), None);
+        assert_eq!(log.since(log.head()), Some(vec![]));
+    }
+}
