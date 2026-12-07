@@ -239,7 +239,12 @@ up only for entities that have a pose on themselves or an ancestor.
   local pose (and parent frame) it stored; any difference at the next sync
   is an edit by a script or the editor (kinematic bodies move there, others
   teleport). There is no tolerance, so arbitrarily slow scripted motion is
-  exact, and untouched bodies are never re-teleported.
+  exact, and untouched bodies are never re-teleported. The sync only
+  compares the entities edited since the last one (and their subtrees),
+  read from the world's change log (see "Change tracking"), so 20,000
+  resting bodies no longer cost milliseconds per step; when the log cannot
+  tell (first sync, raw ECS access) everything is compared, with the same
+  result.
 * **Parallel steps.** rapier is built with its `parallel` feature: the
   narrow phase and the solver run on rayon's thread pool. Results are
   bit-identical to a serial step for any number of threads

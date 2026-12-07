@@ -1009,3 +1009,137 @@ fn awake_bodies_and_contact_pairs_are_counted() {
     step(&mut physics, &mut world, 300);
     assert_eq!(physics.awake_body_count(), 0);
 }
+
+/// Syncs only look at the entities edited since the last sync: a write
+/// that bypasses the world's change log is not seen until the entity is
+/// marked as changed.
+#[test]
+fn syncs_follow_the_change_log() {
+    let mut w = World::new();
+    let mut p = Physics::new(Vec3::ZERO);
+    let b = ball(&mut w, Vec3::ZERO);
+    // Fixed: nothing writes the body back over the raw edits below.
+    w.get_mut::<RigidBody>(b).unwrap().body_type = BodyType::Fixed;
+    step(&mut p, &mut w, 1);
+    let e = w.handle(b).unwrap();
+    w.ecs().get::<&mut Transform>(e).unwrap().translation = Vec3::new(4.0, 0.0, 0.0);
+    step(&mut p, &mut w, 1);
+    assert_eq!(p.body_pose(b).unwrap().0, Vec3::ZERO);
+    w.mark_changed(b);
+    step(&mut p, &mut w, 1);
+    assert_eq!(p.body_pose(b).unwrap().0, Vec3::new(4.0, 0.0, 0.0));
+    // A cleared simulation compares everything at its next sync.
+    p.clear();
+    assert_eq!(p.change_cursor, None);
+}
+
+/// A fixed body parented to a dynamic one follows it, although only the
+/// dynamic body is written back.
+#[test]
+fn fixed_children_follow_their_moving_parent() {
+    let mut w = World::new();
+    let mut p = Physics::new(Vec3::new(0.0, -10.0, 0.0));
+    let parent = ball(&mut w, Vec3::new(0.0, 10.0, 0.0));
+    let child = w.spawn();
+    w.insert(child, Transform::from_translation(Vec3::X))
+        .unwrap();
+    w.insert(
+        child,
+        RigidBody {
+            body_type: BodyType::Fixed,
+            ..RigidBody::default()
+        },
+    )
+    .unwrap();
+    w.set_parent(child, Some(parent)).unwrap();
+    step(&mut p, &mut w, 30);
+    w.update_global_transforms();
+    let (parent_at, _) = p.body_pose(parent).unwrap();
+    assert!(parent_at.y < 9.0, "{parent_at}");
+    // The fixed child is synced one step behind its parent's write-back.
+    let (child_at, _) = p.body_pose(child).unwrap();
+    assert!(
+        (child_at - w.global_transform(child).translation()).length() < 0.2,
+        "{child_at} vs {}",
+        w.global_transform(child).translation()
+    );
+}
+
+/// The same edits give bit-identical results whether each sync compares
+/// only the edited entities or every entity.
+#[test]
+fn incremental_syncs_match_full_ones() {
+    fn scene() -> (World, Vec<EntityId>) {
+        let mut w = World::new();
+        floor(&mut w);
+        let mut ids = Vec::new();
+        for i in 0..12 {
+            let b = ball(
+                &mut w,
+                Vec3::new((i % 4) as f32 * 0.9, 1.0 + (i / 4) as f32, 0.0),
+            );
+            if i % 3 == 0 {
+                // A compound body: a box collider on a child entity.
+                let part = w.spawn();
+                w.insert(part, Transform::from_translation(Vec3::new(0.0, 0.6, 0.0)))
+                    .unwrap();
+                w.insert(
+                    part,
+                    Collider {
+                        shape: ColliderShape::Box {
+                            half_extents: Vec3::splat(0.2),
+                        },
+                        ..Collider::default()
+                    },
+                )
+                .unwrap();
+                w.set_parent(part, Some(b)).unwrap();
+                ids.push(part);
+            }
+            ids.push(b);
+        }
+        (w, ids)
+    }
+    let run = |full: bool| {
+        let (mut w, ids) = scene();
+        let mut p = Physics::default();
+        for t in 0..240 {
+            match t {
+                30 => w.get_mut::<Transform>(ids[1]).unwrap().translation.x += 3.0,
+                60 => w.set_active(ids[4], false).unwrap(),
+                90 => w.set_active(ids[4], true).unwrap(),
+                100 => {
+                    w.get_mut::<Collider>(ids[0]).unwrap().shape =
+                        ColliderShape::Sphere { radius: 0.3 }
+                }
+                120 => {
+                    w.despawn(ids[6]).unwrap();
+                }
+                150 => w.get_mut::<RigidBody>(ids[7]).unwrap().body_type = BodyType::Fixed,
+                _ => {}
+            }
+            if full {
+                p.change_cursor = None;
+            }
+            step(&mut p, &mut w, 1);
+        }
+        let mut poses: Vec<(EntityId, Vec3, Quat)> = p
+            .bodies
+            .keys()
+            .map(|id| {
+                let (t, r) = p.body_pose(*id).unwrap();
+                (*id, t, r)
+            })
+            .collect();
+        poses.sort_by_key(|(id, ..)| *id);
+        poses
+    };
+    let incremental = run(false);
+    let full = run(true);
+    assert_eq!(incremental.len(), full.len());
+    for (a, b) in incremental.iter().zip(&full) {
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.1.to_array(), b.1.to_array(), "{:?}", a.0);
+        assert_eq!(a.2.to_array(), b.2.to_array(), "{:?}", a.0);
+    }
+}
