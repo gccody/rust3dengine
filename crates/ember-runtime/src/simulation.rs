@@ -316,7 +316,7 @@ impl Simulation {
             [
                 Step::StartBegin,
                 Step::Lifecycle(Lifecycle::new()),
-                Step::SyncAudio { dt: 0.0 },
+                Step::StartEnd,
             ]
             .into_iter()
             .chain(then),

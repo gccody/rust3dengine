@@ -83,8 +83,10 @@ pub(super) enum Step {
     Messages(Box<MessagePump>),
     /// Advances the animators and queues `on_animation_event`.
     Animation { dt: f64 },
-    /// Audio sync at the end of `start()`.
-    SyncAudio { dt: f64 },
+    /// The end of `start()`: refreshes the cached global transforms (so
+    /// whatever `on_start` moved is seen by rendering, picking and queries
+    /// before the first frame) and syncs audio.
+    StartEnd,
     /// Transforms, audio, UI drawing and scene switches at the end of a
     /// frame.
     FrameEnd { real_dt: f64 },
@@ -110,7 +112,7 @@ impl Step {
             Self::Lifecycle(_) | Self::RemoveInstance { .. } => "sim: lifecycle",
             Self::Messages(_) => "sim: messages",
             Self::Animation { .. } => "sim: animation",
-            Self::SyncAudio { .. } => "sim: audio",
+            Self::StartEnd => "sim: start end",
             Self::FrameEnd { .. } => "sim: frame end",
             Self::Info(_) => "sim: log",
         }
@@ -372,8 +374,9 @@ impl Simulation {
                 }]);
                 Flow::Done
             }
-            Step::SyncAudio { dt } => {
-                self.sync_audio(dt);
+            Step::StartEnd => {
+                self.state.world.update_global_transforms();
+                self.sync_audio(0.0);
                 Flow::Done
             }
             Step::FrameEnd { real_dt } => {
