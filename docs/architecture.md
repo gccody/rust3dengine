@@ -326,7 +326,10 @@ checked write rather than an id lookup plus a component lookup. The renderer pos
 way: extraction reserves each skinned draw's slice of the joint palette
 buffer, then from 64 skinned draws the palettes
 (`ember_animation::joint_palette_into`) are filled on the thread pool, each
-from its own joints' world transforms. The per-frame animation update
+from its own joints' world transforms. Skinned meshes' resolved draws are
+cached like static ones (only the palette slice is reserved again each
+frame, in a buffer that keeps its length so reserving writes nothing), and
+large scenes validate the draw cache on the thread pool. The per-frame animation update
 allocates at most twice once warmed up, whatever the crowd size (each
 animator keeps its pose buffer, prepared event markers, bindings and their
 handles; the pose writer and, for a crowd sampled in parallel, one list
