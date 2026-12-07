@@ -26,7 +26,9 @@ pub use pose::{
     EvalOptions, NodePose, NodeSlot, Pose, PoseBuffer, RestPose, displacement, evaluate,
     evaluate_into, root_motion_delta, root_motion_yaw_delta, yaw_displacement, yaw_of,
 };
-pub use skin::{SkinError, joint_palette, validate_inverse_binds, validate_joint_indices};
+pub use skin::{
+    SkinError, joint_palette, joint_palette_into, validate_inverse_binds, validate_joint_indices,
+};
 
 /// Re-export of the math library used in the public API.
 pub use glam;

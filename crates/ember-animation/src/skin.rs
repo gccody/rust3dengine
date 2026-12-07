@@ -104,17 +104,37 @@ pub fn joint_palette(
     out: &mut Vec<Mat4>,
 ) {
     let count = joint_world.len().min(inverse_bind.len());
+    let start = out.len();
+    out.resize(start + count, Mat4::IDENTITY);
+    joint_palette_into(
+        mesh_world,
+        inverse_bind,
+        |i| joint_world.get(i).copied().flatten(),
+        &mut out[start..],
+    );
+}
+
+/// [`joint_palette`] into a slice of the palette's length, with the joints' world matrices
+/// read on demand (`joint_world(i)`, `None` for a joint that no longer exists): hosts that
+/// pose many skins in parallel give each one its own slice of a shared palette buffer.
+/// Entries past `inverse_bind.len()` are the identity.
+pub fn joint_palette_into(
+    mesh_world: &Mat4,
+    inverse_bind: &[Mat4],
+    joint_world: impl Fn(usize) -> Option<Mat4>,
+    out: &mut [Mat4],
+) {
     if !is_invertible(mesh_world) {
-        out.extend(std::iter::repeat_n(Mat4::IDENTITY, count));
+        out.fill(Mat4::IDENTITY);
         return;
     }
     let to_mesh = mesh_world.inverse();
-    for (joint, bind) in joint_world.iter().zip(inverse_bind).take(count) {
-        let m = match joint {
-            Some(world) => to_mesh * *world * *bind,
-            None => Mat4::IDENTITY,
+    for (i, slot) in out.iter_mut().enumerate() {
+        let m = match (joint_world(i), inverse_bind.get(i)) {
+            (Some(world), Some(bind)) => to_mesh * world * *bind,
+            _ => Mat4::IDENTITY,
         };
-        out.push(if m.is_finite() { m } else { Mat4::IDENTITY });
+        *slot = if m.is_finite() { m } else { Mat4::IDENTITY };
     }
 }
 
@@ -183,6 +203,39 @@ mod tests {
         out.clear();
         joint_palette(&Mat4::IDENTITY, &[Some(Mat4::IDENTITY)], &binds, &mut out);
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn palettes_into_slices_match_appended_ones() {
+        let mesh = Mat4::from_scale_rotation_translation(
+            Vec3::splat(0.5),
+            Quat::from_rotation_y(0.7),
+            Vec3::new(1.0, 2.0, 3.0),
+        );
+        let joints = [
+            Some(Mat4::from_translation(Vec3::X)),
+            None,
+            Some(Mat4::from_rotation_z(1.1)),
+        ];
+        let binds = [
+            Mat4::IDENTITY,
+            Mat4::from_translation(Vec3::Y),
+            Mat4::from_translation(-Vec3::Z),
+        ];
+        let mut appended = vec![Mat4::ZERO];
+        joint_palette(&mesh, &joints, &binds, &mut appended);
+        let mut slice = [Mat4::ZERO; 4];
+        joint_palette_into(
+            &mesh,
+            &binds,
+            |i| joints.get(i).copied().flatten(),
+            &mut slice,
+        );
+        assert_eq!(appended[1..], slice[..3]);
+        // Past the inverse binds, and for a degenerate mesh, the identity.
+        assert_eq!(slice[3], Mat4::IDENTITY);
+        joint_palette_into(&Mat4::ZERO, &binds, |i| joints[i], &mut slice[..3]);
+        assert_eq!(slice[..3], [Mat4::IDENTITY; 3]);
     }
 
     #[test]
