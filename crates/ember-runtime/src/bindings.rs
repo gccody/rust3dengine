@@ -1263,7 +1263,7 @@ fn register_world(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             s.world
                 .insert(root, Transform::from_translation(pos))
                 .map_err(|e| e.to_string())?;
-            s.world.update_global_transforms();
+            s.world.update_subtree_transforms(root);
             Ok(ent_value(root))
         }
     ));

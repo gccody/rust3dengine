@@ -10,7 +10,8 @@ use super::*;
 use crate::assets::AssetError;
 use crate::scene::SceneFile;
 use crate::{
-    Camera, FieldValue, Material, MeshRenderer, Name, PointLight, Primitive, Script, Tags,
+    Camera, FieldValue, GlobalTransform, Material, MeshRenderer, Name, PointLight, Primitive,
+    Script, Tags,
 };
 
 /// An in-memory asset source whose modification time is a write counter.
@@ -151,6 +152,47 @@ fn instantiate_links_and_maps_every_entity() {
     let plain = cache.instantiate(&mut w, &path, None, None, false).unwrap();
     assert!(!w.has::<PrefabInstance>(plain));
     assert_eq!(w.children(plain).len(), 1);
+}
+
+/// Instantiating computes the instance's world transforms, under its
+/// parent, and touches nothing else: refreshing the whole world per spawn
+/// made spawning N prefabs O(N^2).
+#[test]
+fn instantiate_updates_only_the_instance_transforms() {
+    let (assets, mut cache) = setup();
+    let path = write_lamp(&assets, &mut cache);
+    let mut w = World::new();
+    let holder = w.spawn();
+    w.insert(
+        holder,
+        Transform::from_translation(Vec3::new(0.0, 10.0, 0.0)),
+    )
+    .unwrap();
+    let bystander = w.spawn();
+    w.insert(bystander, Transform::from_translation(Vec3::Z))
+        .unwrap();
+    for linked in [false, true] {
+        let inst = cache
+            .instantiate(
+                &mut w,
+                &path,
+                Some(holder),
+                Some(Transform::from_translation(Vec3::X)),
+                linked,
+            )
+            .unwrap();
+        let bulb = w.children(inst)[0];
+        assert_eq!(
+            w.global_transform(inst).translation(),
+            Vec3::new(1.0, 10.0, 0.0)
+        );
+        assert_eq!(
+            w.global_transform(bulb).translation(),
+            Vec3::new(1.0, 11.0, 0.0)
+        );
+        // The bystander's cached transform was never computed.
+        assert_eq!(w.global_transform(bystander), GlobalTransform::default());
+    }
 }
 
 #[test]
