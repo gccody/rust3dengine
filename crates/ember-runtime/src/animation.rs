@@ -17,9 +17,15 @@
 //! and entity names): a re-exported model whose hierarchy changed is reported in the engine
 //! log and rebound by node name where possible, and the skins under it are rebound too.
 //!
+//! Crowds are sampled in parallel: from 64 playing animators, advancing the players, finding
+//! the crossed event markers and evaluating the poses (everything that needs only an
+//! animator's own state and its shared library) runs on rayon's thread pool, and only
+//! writing the results into the world stays sequential, in ascending entity order, so the
+//! outcome is bit-identical to a serial update.
+//!
 //! The per-frame path is allocation free once warmed up: each runtime keeps its pose buffer,
 //! its sorted event markers per clip and its bindings, and only animation events allocate
-//! (their names).
+//! (their names), plus one list per frame when a crowd is sampled in parallel.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -433,6 +439,16 @@ pub(crate) struct AnimatorRuntime {
     markers: Vec<ClipMarkers>,
     pose: PoseBuffer,
     crossed: Vec<usize>,
+    /// What this frame's update does with the animator: set by the sequential first pass of
+    /// [`update`], consumed by its last pass.
+    job: Option<Job>,
+    /// Events crossed this frame: (layer clip, marker index) pairs, in playback order.
+    fired: Vec<(usize, usize)>,
+    /// A layer crossed more markers than fit in one frame (reported by the last pass).
+    events_dropped: bool,
+    /// The root node's local root motion of this frame (sampled in parallel, converted to
+    /// world space by the last pass).
+    root_local: Option<(usize, Vec3, f32)>,
     /// World-space root-motion displacement of the last update.
     pub(crate) root_delta: Vec3,
     /// Root-motion yaw change (radians about +Y) of the last update.
@@ -469,13 +485,16 @@ impl AnimatorRuntime {
 }
 
 /// Clip libraries and the players of every animator of a running game.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Animations {
     /// Loaded libraries by asset path (`None` after a load error, reported once).
     libraries: HashMap<String, Option<Arc<ClipLibrary>>>,
     players: BTreeMap<EntityId, AnimatorRuntime>,
     /// Scratch list of animator ids, reused every frame.
     ids: Vec<EntityId>,
+    /// Playing animators from which [`update`] samples on the thread pool
+    /// ([`PARALLEL_MIN`]; tests lower or raise it to compare both paths).
+    parallel_min: usize,
 }
 
 impl Animations {
@@ -710,6 +729,10 @@ pub(crate) fn ensure_runtime(state: &mut GameState, id: EntityId) -> Result<(), 
         markers: Vec::new(),
         pose: PoseBuffer::new(),
         crossed: Vec::new(),
+        job: None,
+        fired: Vec::new(),
+        events_dropped: false,
+        root_local: None,
         root_delta: Vec3::ZERO,
         root_yaw: 0.0,
     };
@@ -751,13 +774,42 @@ struct StepSettings {
     root_node: Option<usize>,
     root_yaw: bool,
     manual: bool,
-    unscaled: bool,
+}
+
+/// One animator's work for the frame: its settings and the time it advances by.
+#[derive(Clone, Copy, Debug)]
+struct Job {
+    settings: StepSettings,
+    dt: f32,
+}
+
+/// Below this many playing animators the sampling pass runs on the calling thread: handing
+/// a few small jobs to the thread pool costs more than it saves.
+const PARALLEL_MIN: usize = 64;
+
+impl Default for Animations {
+    fn default() -> Self {
+        Self {
+            libraries: HashMap::new(),
+            players: BTreeMap::new(),
+            ids: Vec::new(),
+            parallel_min: PARALLEL_MIN,
+        }
+    }
 }
 
 /// Advances every animator by `dt` seconds (scaled game time; animators with
 /// `unscaled_time` use the frame's real time instead), applies root motion and poses, and
 /// returns the animation events crossed this frame as `(entity, event name)` in a
 /// deterministic order.
+///
+/// Three passes: the first (sequential) decides which animators step and copies their
+/// settings out of the world; the second advances the players, finds the crossed events
+/// and samples the poses, which needs nothing but each animator's own state and its shared
+/// clip library, so with [`PARALLEL_MIN`] animators or more it runs on rayon's thread pool;
+/// the last writes root motion and poses into the world and collects the events, in
+/// ascending entity order. Every animator's result is independent of the others, so the
+/// outcome is the same on any number of threads.
 pub fn update(state: &mut GameState, dt: f64) -> Vec<(EntityId, String)> {
     let mut ids = std::mem::take(&mut state.animation.ids);
     ids.clear();
@@ -778,7 +830,7 @@ pub fn update(state: &mut GameState, dt: f64) -> Vec<(EntityId, String)> {
     let finite = |v: f64| if v.is_finite() { v as f32 } else { 0.0 };
     let scaled = finite(dt);
     let unscaled = finite(state.time.unscaled_delta);
-    let mut fired = Vec::new();
+    let mut jobs = 0usize;
     for &id in &ids {
         // Inactive animators pause and keep their playback state.
         if !state.is_alive(id) || !state.world.is_active(id) {
@@ -789,133 +841,178 @@ pub fn update(state: &mut GameState, dt: f64) -> Vec<(EntityId, String)> {
             continue;
         }
         let GameState {
-            world,
-            animation,
-            log,
-            ..
+            world, animation, ..
         } = state;
         let Some(runtime) = animation.players.get_mut(&id) else {
             continue;
         };
-        let settings = {
-            let Some(a) = world.get::<Animator>(id) else {
-                continue;
-            };
-            if runtime.events != a.events {
-                runtime.rebuild_markers(&a.events);
-            }
-            StepSettings {
-                speed: sanitize_speed(a.speed),
-                root_motion: a.root_motion,
-                root_node: a.root_node,
-                root_yaw: a.root_motion_yaw,
-                manual: a.root_motion_manual,
-                unscaled: a.unscaled_time,
-            }
+        let Some(a) = world.get::<Animator>(id) else {
+            continue;
         };
-        let dt = if settings.unscaled { unscaled } else { scaled };
-        step_animator(world, log, id, settings, runtime, dt, &mut fired);
+        if runtime.events != a.events {
+            runtime.rebuild_markers(&a.events);
+        }
+        let settings = StepSettings {
+            speed: sanitize_speed(a.speed),
+            root_motion: a.root_motion,
+            root_node: a.root_node,
+            root_yaw: a.root_motion_yaw,
+            manual: a.root_motion_manual,
+        };
+        let dt = if a.unscaled_time { unscaled } else { scaled };
+        runtime.job = Some(Job { settings, dt });
+        jobs += 1;
     }
     state.animation.ids = ids;
+
+    let players = &mut state.animation.players;
+    if jobs >= state.animation.parallel_min {
+        use rayon::prelude::*;
+        // The list of runtimes to hand out is the one per-frame allocation, crowds only.
+        // A few chunks per thread balance uneven rigs while keeping the pool's own
+        // bookkeeping (and its allocations) the same for any crowd size.
+        let mut stepping: Vec<&mut AnimatorRuntime> = Vec::with_capacity(jobs);
+        stepping.extend(players.values_mut().filter(|r| r.job.is_some()));
+        let chunk = stepping
+            .len()
+            .div_ceil(rayon::current_num_threads().saturating_mul(4).max(1));
+        stepping
+            .par_chunks_mut(chunk.max(1))
+            .for_each(|runtimes| runtimes.iter_mut().for_each(|r| r.sample()));
+    } else {
+        for runtime in players.values_mut() {
+            if runtime.job.is_some() {
+                runtime.sample();
+            }
+        }
+    }
+
+    let GameState {
+        world,
+        animation,
+        log,
+        ..
+    } = state;
+    let mut fired = Vec::new();
+    for (&id, runtime) in &mut animation.players {
+        if let Some(job) = runtime.job.take() {
+            runtime.apply(world, log, id, job.settings, &mut fired);
+        }
+    }
     fired
 }
 
-fn step_animator(
-    world: &mut World,
-    log: &mut EngineLog,
-    id: EntityId,
-    settings: StepSettings,
-    runtime: &mut AnimatorRuntime,
-    dt: f32,
-    fired: &mut Vec<(EntityId, String)>,
-) {
-    let library = Arc::clone(&runtime.library);
-    let clips = library.clips();
-    runtime.player.advance(dt * settings.speed, clips);
-
-    // Events: the dominant playback of every audible layer (see `Layer::event_playback`).
-    if !runtime.markers.is_empty() {
-        for layer in runtime.player.layers() {
-            let Some(playback) = layer.event_playback() else {
-                continue;
-            };
-            let (Some(clip), Some(markers)) =
-                (clips.get(playback.clip), runtime.markers.get(playback.clip))
-            else {
-                continue;
-            };
-            let order = &markers.order[usize::from(playback.looping)];
-            if order.is_empty() {
-                continue;
-            }
-            runtime.crossed.clear();
-            let complete = crossed_ordered(
-                order,
-                playback.prev_time,
-                playback.last_delta,
-                clip.duration(),
-                playback.looping,
-                &mut runtime.crossed,
-            );
-            if !complete {
-                log.warn(
-                    LOG_SOURCE,
-                    format!(
-                        "entity {id}: too many animation events in one frame; the rest were dropped"
-                    ),
-                );
-            }
-            fired.extend(
-                runtime
-                    .crossed
-                    .iter()
-                    .map(|&i| (id, markers.names[i].clone())),
-            );
-        }
-    }
-
-    let root = settings
-        .root_motion
-        .then(|| settings.root_node.or(library.default_root_motion_node()))
-        .flatten()
-        .filter(|&n| n < library.node_count());
-    runtime.root_delta = Vec3::ZERO;
-    runtime.root_yaw = 0.0;
-    if let Some(node) = root {
-        let local = root_motion_delta(&runtime.player, clips, node);
-        let yaw = if settings.root_yaw {
-            root_motion_yaw_delta(&runtime.player, clips, node)
-        } else {
-            0.0
+impl AnimatorRuntime {
+    /// The parallel part of a step: advances the player by this frame's job, finds the
+    /// event markers crossed, samples the root motion and evaluates the pose. Touches only
+    /// the runtime and its shared, immutable clip library.
+    fn sample(&mut self) {
+        let Some(Job { settings, dt }) = self.job else {
+            return;
         };
-        let node_entity = runtime
-            .bindings
-            .get(node)
-            .copied()
-            .filter(|e| live(world, *e));
-        let parent_space = node_entity
-            .and_then(|e| world.parent(e))
-            .map_or(Affine3A::IDENTITY, |p| world_affine(world, p));
-        let world_delta = parent_space.transform_vector3(local);
-        if world_delta.is_finite() && yaw.is_finite() {
-            runtime.root_delta = world_delta;
-            runtime.root_yaw = yaw;
-            if !settings.manual {
-                apply_root_motion(world, id, world_delta, yaw);
+        let library = Arc::clone(&self.library);
+        let clips = library.clips();
+        self.player.advance(dt * settings.speed, clips);
+
+        // Events: the dominant playback of every audible layer (see `Layer::event_playback`).
+        self.fired.clear();
+        self.events_dropped = false;
+        if !self.markers.is_empty() {
+            for layer in self.player.layers() {
+                let Some(playback) = layer.event_playback() else {
+                    continue;
+                };
+                let (Some(clip), Some(markers)) =
+                    (clips.get(playback.clip), self.markers.get(playback.clip))
+                else {
+                    continue;
+                };
+                let order = &markers.order[usize::from(playback.looping)];
+                if order.is_empty() {
+                    continue;
+                }
+                self.crossed.clear();
+                let complete = crossed_ordered(
+                    order,
+                    playback.prev_time,
+                    playback.last_delta,
+                    clip.duration(),
+                    playback.looping,
+                    &mut self.crossed,
+                );
+                self.events_dropped |= !complete;
+                self.fired
+                    .extend(self.crossed.iter().map(|&i| (playback.clip, i)));
             }
         }
+
+        let root = settings
+            .root_motion
+            .then(|| settings.root_node.or(library.default_root_motion_node()))
+            .flatten()
+            .filter(|&n| n < library.node_count());
+        self.root_local = root.map(|node| {
+            let local = root_motion_delta(&self.player, clips, node);
+            let yaw = if settings.root_yaw {
+                root_motion_yaw_delta(&self.player, clips, node)
+            } else {
+                0.0
+            };
+            (node, local, yaw)
+        });
+        evaluate_into(
+            &self.player,
+            clips,
+            library.rest(),
+            EvalOptions {
+                root_motion_node: root,
+                root_motion_yaw: settings.root_yaw,
+            },
+            &mut self.pose,
+        );
     }
-    evaluate_into(
-        &runtime.player,
-        clips,
-        library.rest(),
-        EvalOptions {
-            root_motion_node: root,
-            root_motion_yaw: settings.root_yaw,
-        },
-        &mut runtime.pose,
-    );
-    apply_buffer(world, &runtime.bindings, &runtime.pose);
+
+    /// The sequential part of a step: reports the crossed events, moves the animator by its
+    /// root motion and writes the pose into the bound entities.
+    fn apply(
+        &mut self,
+        world: &mut World,
+        log: &mut EngineLog,
+        id: EntityId,
+        settings: StepSettings,
+        fired: &mut Vec<(EntityId, String)>,
+    ) {
+        if self.events_dropped {
+            log.warn(
+                LOG_SOURCE,
+                format!(
+                    "entity {id}: too many animation events in one frame; the rest were dropped"
+                ),
+            );
+        }
+        fired.extend(self.fired.iter().filter_map(|&(clip, i)| {
+            let name = self.markers.get(clip)?.names.get(i)?;
+            Some((id, name.clone()))
+        }));
+
+        self.root_delta = Vec3::ZERO;
+        self.root_yaw = 0.0;
+        if let Some((node, local, yaw)) = self.root_local {
+            let node_entity = self.bindings.get(node).copied().filter(|e| live(world, *e));
+            let parent_space = node_entity
+                .and_then(|e| world.parent(e))
+                .map_or(Affine3A::IDENTITY, |p| world_affine(world, p));
+            let world_delta = parent_space.transform_vector3(local);
+            if world_delta.is_finite() && yaw.is_finite() {
+                self.root_delta = world_delta;
+                self.root_yaw = yaw;
+                if !settings.manual {
+                    apply_root_motion(world, id, world_delta, yaw);
+                }
+            }
+        }
+        apply_buffer(world, &self.bindings, &self.pose);
+    }
 }
 
 /// Moves the animator entity by a world-space root-motion displacement and turns it by `yaw`
@@ -1120,6 +1217,98 @@ mod tests {
     fn arm_library() -> ClipLibrary {
         let glb = ember_renderer::samples::rigged_arm_glb().unwrap();
         ClipLibrary::from_scene(&parse_gltf(&glb, &|_| None).unwrap())
+    }
+
+    /// A running game with `n` rigged arms playing different clips, phases and speeds, with
+    /// root motion, a second layer and event markers; `parallel_min` picks the sampling path.
+    fn crowd(n: usize, parallel_min: usize) -> (crate::Simulation, Vec<EntityId>) {
+        use ember_core::pak::{PakAssetSource, PakWriter};
+        let mut w = PakWriter::new();
+        w.add(
+            "arm.glb",
+            ember_renderer::samples::rigged_arm_glb().unwrap(),
+        )
+        .unwrap();
+        let assets: Arc<dyn AssetSource> =
+            Arc::new(PakAssetSource::from_bytes(w.to_bytes()).unwrap());
+        let layout = crate::render::load_model_nodes(assets.as_ref(), "arm.glb").unwrap();
+        let mut world = World::new();
+        let mut roots = Vec::new();
+        for i in 0..n {
+            let root = crate::render::instantiate_model(
+                &mut world,
+                &layout,
+                "arm.glb",
+                &format!("Arm{i}"),
+            );
+            let mut a = (*world.get::<Animator>(root).unwrap()).clone();
+            a.autoplay = ["wave", "walk", "bend"][i % 3].into();
+            a.root_motion = i % 2 == 0;
+            a.speed = 0.5 + i as f32 * 0.03;
+            a.events.push(AnimationEvent {
+                clip: "wave".into(),
+                name: format!("peak{i}"),
+                time: 0.3,
+            });
+            world.insert(root, a).unwrap();
+            roots.push(root);
+        }
+        let scene = ember_core::scene::SceneFile::from_world(
+            &world,
+            "Crowd",
+            ember_core::scene::SceneSettings::default(),
+        );
+        let mut sim = crate::Simulation::new(
+            &scene,
+            assets,
+            crate::audio::Audio::silent(),
+            &ember_core::project::SimulationSettings::default(),
+        )
+        .unwrap();
+        sim.state.animation.parallel_min = parallel_min;
+        sim.start();
+        for (i, &root) in roots.iter().enumerate() {
+            seek(&mut sim.state, root, "wave", i as f32 * 0.07).unwrap();
+            if i % 4 == 0 {
+                play_on_layer(&mut sim.state, root, 1, "bend", true, 0.5).unwrap();
+            }
+        }
+        (sim, roots)
+    }
+
+    #[test]
+    fn parallel_sampling_matches_the_serial_path_exactly() {
+        let n = 80;
+        let (mut parallel, roots) = crowd(n, 1);
+        let (mut serial, _) = crowd(n, usize::MAX);
+        let mut fired = [Vec::new(), Vec::new()];
+        for _ in 0..90 {
+            fired[0].extend(update(&mut parallel.state, 1.0 / 60.0));
+            fired[1].extend(update(&mut serial.state, 1.0 / 60.0));
+        }
+        assert!(!fired[0].is_empty(), "the markers fire");
+        assert_eq!(fired[0], fired[1], "same events in the same order");
+        let transforms = |sim: &crate::Simulation| {
+            let world = &sim.state.world;
+            let mut out = Vec::new();
+            for e in world.entities() {
+                if let Some(t) = world.get::<Transform>(e) {
+                    out.push((e, t.translation.to_array(), t.rotation.to_array()));
+                }
+            }
+            out
+        };
+        assert_eq!(
+            transforms(&parallel),
+            transforms(&serial),
+            "bit-identical poses"
+        );
+        for &root in &roots {
+            assert_eq!(
+                root_motion(&parallel.state, root),
+                root_motion(&serial.state, root)
+            );
+        }
     }
 
     #[test]
