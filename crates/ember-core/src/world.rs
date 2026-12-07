@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::activation::Inactive;
 use crate::animation::{Animator, MorphWeights, Skin};
 use crate::blockout::Blockout;
+use crate::changes::{ChangeCursor, ChangeLog, Changes};
 use crate::compact::{CaptureError, Node};
 use crate::components::*;
 use crate::decal::Decal;
@@ -202,6 +203,7 @@ macro_rules! define_components {
             /// left untouched. The record's `id` is ignored.
             pub fn apply_record(&mut self, id: EntityId, record: &EntityRecord) -> Result<(), WorldError> {
                 let e = self.handle(id).ok_or(WorldError::NoSuchEntity(id))?;
+                self.note_change_mut(id);
                 if let Some(p) = &record.parent {
                     let old = self.raw_parent(id);
                     self.note_parent(id, old, Some(p.0));
@@ -267,6 +269,7 @@ macro_rules! define_components {
                 if kind == ComponentKind::Parent {
                     self.invalidate_children();
                 }
+                self.note_change_mut(id);
                 match kind {
                     $(ComponentKind::$variant => {
                         let c: $ty = serde_json::from_value(value).map_err(|err| WorldError::InvalidData {
@@ -306,6 +309,7 @@ macro_rules! define_components {
                 if kind == ComponentKind::Parent {
                     self.invalidate_children();
                 }
+                self.note_change_mut(id);
                 match kind {
                     $(ComponentKind::$variant => {
                         self.ecs.insert_one(e, <$ty>::default()).map_err(|_| WorldError::NoSuchEntity(id))
@@ -316,6 +320,7 @@ macro_rules! define_components {
             /// Removes one component.
             pub fn remove_component(&mut self, id: EntityId, kind: ComponentKind) -> Result<(), WorldError> {
                 let e = self.handle(id).ok_or(WorldError::NoSuchEntity(id))?;
+                self.note_change_mut(id);
                 if kind == ComponentKind::Parent {
                     let old = self.raw_parent(id);
                     self.note_parent(id, old, None);
@@ -523,6 +528,12 @@ pub struct World {
     /// `None` after a change the world cannot follow (a parent edited through
     /// [`World::get_mut`] or [`World::ecs_mut`]): rebuilt on the next query.
     children: Mutex<Option<ChildMap>>,
+    /// Every entity handed out for mutation, for the systems that mirror
+    /// the world (see [`crate::changes`]). A `Mutex` because
+    /// [`World::get_mut`] takes `&self`.
+    changes: Mutex<ChangeLog>,
+    /// Where [`World::update_global_transforms`] last read `changes`.
+    globals_seen: Option<ChangeCursor>,
 }
 
 /// Parent -> sorted children (see [`World`]'s `children` field).
@@ -566,7 +577,117 @@ impl World {
             next_id: 1,
             generation: next_generation(),
             children: Mutex::new(Some(ChildMap::new())),
+            changes: Mutex::new(ChangeLog::default()),
+            globals_seen: None,
         }
+    }
+
+    /// Largest change log before its oldest half is dropped: a few edits
+    /// per entity, so readers that look every frame never fall behind.
+    fn change_limit(&self) -> usize {
+        4 * self.index.len() + 4096
+    }
+
+    /// Logs an edit of `id` (see [`crate::changes`]).
+    fn note_change(&self, id: EntityId) {
+        let limit = self.change_limit();
+        self.changes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(id, limit);
+    }
+
+    /// [`World::note_change`] without locking.
+    fn note_change_mut(&mut self, id: EntityId) {
+        let limit = self.change_limit();
+        self.changes
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(id, limit);
+    }
+
+    /// Marks an entity as edited for the systems that follow changes (see
+    /// [`World::changes_since`]). Every `World` method that hands out a
+    /// component for writing does this already; only code that writes
+    /// through a query of [`World::ecs`] needs to call it.
+    pub fn mark_changed(&self, id: EntityId) {
+        self.note_change(id);
+    }
+
+    /// A cursor at the current end of the change log: reading
+    /// [`World::changes_since`] with it later returns only what changed in
+    /// between.
+    pub fn change_cursor(&self) -> ChangeCursor {
+        let mut log = self
+            .changes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ChangeCursor {
+            generation: self.generation,
+            seq: log.seal(),
+        }
+    }
+
+    /// The entities edited since `cursor` (`None` reads as "never looked":
+    /// [`Changes::All`]) and a cursor at the current end of the log, to pass
+    /// next time. See [`crate::changes`] for what is tracked.
+    pub fn changes_since(&self, cursor: Option<ChangeCursor>) -> (Changes, ChangeCursor) {
+        let mut log = self
+            .changes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = ChangeCursor {
+            generation: self.generation,
+            seq: log.seal(),
+        };
+        let changes = cursor
+            .filter(|c| c.generation == self.generation)
+            .and_then(|c| log.since(c.seq))
+            .map_or(Changes::All, Changes::Entities);
+        (changes, now)
+    }
+
+    /// `ids` (ascending) together with all their descendants, ascending and
+    /// without duplicates: everything whose world transform, activation or
+    /// owning body may follow an edit of `ids`. Ids that no longer exist are
+    /// kept. Costs O(depth) per id plus the size of the result.
+    pub fn with_subtrees(&self, ids: &[EntityId]) -> Vec<EntityId> {
+        let roots = self.change_roots(ids);
+        let mut out: Vec<EntityId> = ids.to_vec();
+        self.with_children(|map| {
+            for root in roots {
+                out.extend(Self::descendants_in(map, root));
+            }
+        });
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// The ids of `ids` (ascending) that have no ancestor in `ids`: the tops
+    /// of the edited subtrees.
+    fn change_roots(&self, ids: &[EntityId]) -> Vec<EntityId> {
+        let limit = self.index.len();
+        ids.iter()
+            .copied()
+            .filter(|&id| {
+                let mut cursor = self.parent(id);
+                let mut depth = 0;
+                while let Some(p) = cursor {
+                    if ids.binary_search(&p).is_ok() {
+                        return false;
+                    }
+                    depth += 1;
+                    if depth > limit {
+                        // A parent cycle (only possible through raw ECS
+                        // edits): its members count as roots.
+                        break;
+                    }
+                    cursor = self.parent(p);
+                }
+                true
+            })
+            .collect()
     }
 
     /// The raw `Parent` component (live or not).
@@ -660,6 +781,7 @@ impl World {
         self.next_id += 1;
         let e = self.ecs.spawn((Uid(id), Transform::default()));
         self.index.insert(id, e);
+        self.note_change_mut(id);
         id
     }
 
@@ -681,6 +803,7 @@ impl World {
         let e = self.ecs.spawn((Uid(id),));
         self.index.insert(id, e);
         self.next_id = self.next_id.max(id.0 + 1);
+        self.note_change_mut(id);
         Ok(id)
     }
 
@@ -710,6 +833,7 @@ impl World {
         let mut removed = vec![id];
         removed.extend(self.descendants(id));
         for &r in &removed {
+            self.note_change_mut(r);
             let old = self.raw_parent(r);
             self.note_parent(r, old, None);
             if let Some(e) = self.index.remove(&r) {
@@ -723,6 +847,14 @@ impl World {
     /// roots until re-parented). Used by undo/redo to restore exact states.
     pub fn despawn_one(&mut self, id: EntityId) -> Result<(), WorldError> {
         let old = self.raw_parent(id);
+        if !self.contains(id) {
+            return Err(WorldError::NoSuchEntity(id));
+        }
+        // The children become roots: their world transforms change.
+        for child in self.children(id) {
+            self.note_change_mut(child);
+        }
+        self.note_change_mut(id);
         let e = self.index.remove(&id).ok_or(WorldError::NoSuchEntity(id))?;
         self.note_parent(id, old, None);
         let _ = self.ecs.despawn(e);
@@ -753,6 +885,10 @@ impl World {
             .children
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ChildMap::new());
+        self.changes
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget_all();
         self.generation = next_generation();
     }
 
@@ -796,9 +932,14 @@ impl World {
     /// Write access to the underlying ECS for queries. Do not spawn or
     /// despawn through this handle; use [`World::spawn`] / [`World::despawn`].
     /// (The children index is rebuilt on its next use, since parent links
-    /// may change through this handle.)
+    /// may change through this handle, and every change reader re-reads
+    /// everything: see [`crate::changes`].)
     pub fn ecs_mut(&mut self) -> &mut hecs::World {
         self.invalidate_children();
+        self.changes
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget_all();
         &mut self.ecs
     }
 
@@ -809,6 +950,7 @@ impl World {
         component: T,
     ) -> Result<(), WorldError> {
         let e = self.handle(id).ok_or(WorldError::NoSuchEntity(id))?;
+        self.note_change_mut(id);
         if TypeId::of::<T>() == TypeId::of::<Parent>() {
             let new = (&component as &dyn Any)
                 .downcast_ref::<Parent>()
@@ -824,6 +966,7 @@ impl World {
     /// Removes a component, returning it.
     pub fn remove<T: hecs::Component>(&mut self, id: EntityId) -> Option<T> {
         let e = self.handle(id)?;
+        self.note_change_mut(id);
         if TypeId::of::<T>() == TypeId::of::<Parent>() {
             let old = self.raw_parent(id);
             self.note_parent(id, old, None);
@@ -837,13 +980,16 @@ impl World {
         self.ecs.get::<&T>(e).ok()
     }
 
-    /// Borrows a component mutably.
+    /// Borrows a component mutably (and logs the entity as edited, see
+    /// [`World::changes_since`]).
     pub fn get_mut<T: hecs::Component>(&self, id: EntityId) -> Option<hecs::RefMut<'_, T>> {
         let e = self.handle(id)?;
         if TypeId::of::<T>() == TypeId::of::<Parent>() {
             self.invalidate_children();
         }
-        self.ecs.get::<&mut T>(e).ok()
+        let component = self.ecs.get::<&mut T>(e).ok()?;
+        self.note_change(id);
+        Some(component)
     }
 
     /// Returns `true` if the entity has a component of type `T`.
@@ -898,6 +1044,7 @@ impl World {
         let e = self.handle(child).ok_or(WorldError::NoSuchEntity(child))?;
         match parent {
             None => {
+                self.note_change_mut(child);
                 let old = self.raw_parent(child);
                 self.note_parent(child, old, None);
                 let _ = self.ecs.remove_one::<Parent>(e);
@@ -919,6 +1066,7 @@ impl World {
                 }
                 let old = self.raw_parent(child);
                 self.note_parent(child, old, Some(p));
+                self.note_change_mut(child);
                 self.ecs
                     .insert_one(e, Parent(p))
                     .map_err(|_| WorldError::NoSuchEntity(child))
@@ -1050,17 +1198,39 @@ impl World {
         }
     }
 
-    /// Recomputes [`GlobalTransform`] for every entity from the hierarchy.
+    /// Brings every [`GlobalTransform`] up to date with the hierarchy.
     /// Entities trapped in a parent cycle (only possible through direct ECS
     /// edits), and their descendants, are treated as roots.
     ///
     /// This runs several times per frame (every fixed step and after the
-    /// scripts), so it is written for throughput: one ECS query gathers the
-    /// hierarchy into flat arrays, each entity's matrix is computed exactly
-    /// once (walking up to the nearest already-computed ancestor), and the
-    /// results are written in place; only entities that have no
-    /// [`GlobalTransform`] yet get one inserted.
+    /// scripts), so only the subtrees of the entities edited since the last
+    /// call are recomputed (see [`World::changes_since`]): a frame in which
+    /// nothing moved costs nothing however large the world is. When much of
+    /// the world changed (or the change log cannot tell), every entity is
+    /// recomputed in one pass.
     pub fn update_global_transforms(&mut self) {
+        let (changes, now) = self.changes_since(self.globals_seen);
+        self.globals_seen = Some(now);
+        let ids = match changes {
+            Changes::All => return self.update_all_global_transforms(),
+            Changes::Entities(ids) => ids,
+        };
+        // Past a quarter of the world, one flat pass beats walking subtrees.
+        if ids.len() * 4 > self.index.len() {
+            return self.update_all_global_transforms();
+        }
+        for root in self.change_roots(&ids) {
+            self.update_subtree_transforms(root);
+        }
+    }
+
+    /// Recomputes [`GlobalTransform`] for every entity from the hierarchy,
+    /// written for throughput: one ECS query gathers the hierarchy into flat
+    /// arrays, each entity's matrix is computed exactly once (walking up to
+    /// the nearest already-computed ancestor), and the results are written
+    /// in place; only entities that have no [`GlobalTransform`] yet get one
+    /// inserted.
+    fn update_all_global_transforms(&mut self) {
         const PENDING: u8 = 0;
         const VISITING: u8 = 1;
         const DONE: u8 = 2;
@@ -2185,5 +2355,164 @@ mod tests {
         }
         // Unknown roots are ignored.
         w.update_subtree_transforms(EntityId(9999));
+    }
+
+    fn changed(w: &World, cursor: ChangeCursor) -> Vec<EntityId> {
+        match w.changes_since(Some(cursor)).0 {
+            Changes::Entities(ids) => ids,
+            Changes::All => panic!("expected an exact change list"),
+        }
+    }
+
+    #[test]
+    fn every_kind_of_edit_is_logged() {
+        let mut w = World::new();
+        let a = w.spawn();
+        let b = w.spawn();
+        let c = w.spawn();
+        let d = w.spawn();
+        let start = w.change_cursor();
+        assert!(changed(&w, start).is_empty());
+
+        w.insert(a, Transform::from_translation(Vec3::X)).unwrap();
+        let after_insert = w.change_cursor();
+        assert_eq!(changed(&w, start), vec![a]);
+
+        w.get_mut::<Transform>(b).unwrap().translation.y = 2.0;
+        // Reading does not count.
+        let _ = w.get::<Transform>(c);
+        assert_eq!(changed(&w, after_insert), vec![b]);
+
+        w.set_parent(c, Some(a)).unwrap();
+        w.remove::<Transform>(d);
+        let e = w.spawn();
+        assert_eq!(changed(&w, after_insert), vec![b, c, d, e]);
+
+        let json = w.change_cursor();
+        w.set_component_json(d, ComponentKind::Name, serde_json::json!("dee"))
+            .unwrap();
+        assert_eq!(changed(&w, json), vec![d]);
+
+        // Despawning logs the whole subtree; despawning one entity alone
+        // logs its children too (they become roots).
+        let gone = w.change_cursor();
+        w.despawn(a).unwrap();
+        assert_eq!(changed(&w, gone), vec![a, c]);
+        let parent = w.spawn();
+        let kid = w.spawn();
+        w.set_parent(kid, Some(parent)).unwrap();
+        let one = w.change_cursor();
+        w.despawn_one(parent).unwrap();
+        assert_eq!(changed(&w, one), vec![parent, kid]);
+    }
+
+    #[test]
+    fn stale_cursors_read_as_everything() {
+        let mut w = World::new();
+        w.spawn();
+        assert_eq!(w.changes_since(None).0, Changes::All);
+        let cursor = w.change_cursor();
+        // Another world's cursor means nothing here.
+        assert_eq!(World::new().changes_since(Some(cursor)).0, Changes::All);
+        let _ = w.ecs_mut();
+        assert_eq!(w.changes_since(Some(cursor)).0, Changes::All);
+        let cursor = w.change_cursor();
+        w.clear();
+        assert_eq!(w.changes_since(Some(cursor)).0, Changes::All);
+        // A reader that falls far behind re-reads everything; one that keeps
+        // up never does.
+        let a = w.spawn();
+        let b = w.spawn();
+        let behind = w.change_cursor();
+        let mut recent = w.change_cursor();
+        for i in 0..20_000 {
+            if i % 1000 == 0 {
+                assert!(matches!(
+                    w.changes_since(Some(recent)).0,
+                    Changes::Entities(_)
+                ));
+                recent = w.change_cursor();
+            }
+            let target = if i % 2 == 0 { a } else { b };
+            let _ = w.insert(target, Transform::from_translation(Vec3::splat(i as f32)));
+        }
+        assert_eq!(w.changes_since(Some(behind)).0, Changes::All);
+    }
+
+    #[test]
+    fn subtrees_follow_their_edited_roots() {
+        let mut w = World::new();
+        let root = w.spawn();
+        let mid = w.spawn();
+        let leaf = w.spawn();
+        let other = w.spawn();
+        w.set_parent(mid, Some(root)).unwrap();
+        w.set_parent(leaf, Some(mid)).unwrap();
+        assert_eq!(w.with_subtrees(&[root]), vec![root, mid, leaf]);
+        assert_eq!(w.with_subtrees(&[mid, other]), vec![mid, leaf, other]);
+        assert_eq!(w.with_subtrees(&[root, leaf]), vec![root, mid, leaf]);
+        // Despawned ids are kept (their state must be dropped).
+        assert_eq!(
+            w.with_subtrees(&[EntityId(999), other]),
+            vec![other, EntityId(999)]
+        );
+    }
+
+    #[test]
+    fn global_transforms_recompute_only_edited_subtrees() {
+        let mut w = World::new();
+        let mut ids = Vec::new();
+        for i in 0..40 {
+            let id = w.spawn();
+            w.insert(
+                id,
+                Transform::from_translation(Vec3::new(i as f32, 0.0, 0.0))
+                    .with_rotation(Quat::from_rotation_y(i as f32 * 0.1)),
+            )
+            .unwrap();
+            if i % 4 != 0 {
+                w.set_parent(id, Some(ids[i - 1])).unwrap();
+            }
+            ids.push(id);
+        }
+        w.update_global_transforms();
+        let check = |w: &World, ids: &[EntityId]| {
+            for &id in ids {
+                assert_eq!(
+                    w.global_transform(id),
+                    w.compute_global_transform(id),
+                    "{id}"
+                );
+            }
+        };
+        check(&w, &ids);
+
+        // Edits through the logged API: only their subtrees change, exactly
+        // as a full update would compute them.
+        w.get_mut::<Transform>(ids[1]).unwrap().translation.z = 3.0;
+        w.insert(ids[8], Transform::from_translation(Vec3::Y))
+            .unwrap();
+        w.set_parent(ids[20], Some(ids[3])).unwrap();
+        w.update_global_transforms();
+        check(&w, &ids);
+
+        // A write that bypasses the log is not picked up (nothing is
+        // rescanned) until the entity is marked as changed.
+        let e = w.handle(ids[13]).unwrap();
+        w.ecs().get::<&mut Transform>(e).unwrap().translation.x = 100.0;
+        w.update_global_transforms();
+        assert_ne!(
+            w.global_transform(ids[13]),
+            w.compute_global_transform(ids[13])
+        );
+        w.mark_changed(ids[13]);
+        w.update_global_transforms();
+        check(&w, &ids);
+
+        // Despawning a parent alone turns its children into roots.
+        w.despawn_one(ids[5]).unwrap();
+        ids.remove(5);
+        w.update_global_transforms();
+        check(&w, &ids);
     }
 }

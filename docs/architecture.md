@@ -144,6 +144,27 @@ Input actions (`actions.rs`, loaded from `input.ron`) are evaluated on top of
 `InputState` once per frame and once per fixed step, with the same edge
 semantics. Focus loss and gamepad disconnects release everything held.
 
+## Change tracking
+
+Systems that mirror the world into another structure follow the world's
+change log (`ember_core::changes`) instead of comparing every entity each
+time. Every `World` method that hands out a component for writing (spawn,
+despawn, `insert`, `remove`, `get_mut`, records, JSON edits, parent changes)
+logs the entity; a reader keeps a `ChangeCursor` and
+`World::changes_since(cursor)` returns the entities edited since
+(`World::with_subtrees` adds their descendants, whose world transforms
+follow them). `World::update_global_transforms` recomputes only those
+subtrees, so a frame in which nothing moved costs nothing however large the
+world is.
+
+The log is bounded (a few entries per entity); a reader that falls behind,
+a cleared world, or raw mutable access (`World::ecs_mut`) reads as
+`Changes::All` and the reader compares everything, which is always correct.
+Code that writes components through an `ecs()` query bypasses the log and
+must call `World::mark_changed`. Logging is pessimistic (a `get_mut` that
+changes nothing still counts), so readers still compare, but only the
+logged entities.
+
 ## Activation
 
 The `Inactive` component switches an entity and its subtree off. Systems
