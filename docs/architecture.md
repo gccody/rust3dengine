@@ -286,6 +286,13 @@ up only for entities that have a pose on themselves or an ancestor.
   (`tests/parallel.rs`), so simulations stay deterministic. Heavy contact
   scenes benefit most: 500 overlapping cylinders went from 5.6 s to 1.2 s
   for the first step on 20 threads.
+* **Patched rapier.** Ember builds rapier from `third_party/rapier3d`
+  (`[patch.crates-io]` in the root `Cargo.toml`). The patches remove the
+  serial parts of a pile-up step: contacts beyond the persistent graph's
+  colours are coloured into extra parallel solver stages, large batches of
+  new pairs skip the per-pair adjacency walk, and the contact workers keep
+  their own begin/end-touch lists. `third_party/README.md` lists them and
+  explains how to update rapier.
 * **Collision layers.** `Collider::layers`/`mask` become rapier interaction
   groups (contacts and sensors); names live in the project manifest
   (`simulation.collision_layers`). Queries take a mask that selects

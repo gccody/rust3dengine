@@ -11,6 +11,9 @@ members = [
     "crates/ember-runtime",
     "crates/ember-editor",
 ]
+# Patched third-party crates (see third_party/README.md): not members, so the
+# workspace lints and gates do not apply to them.
+exclude = ["third_party"]
 default-members = [
     "crates/ember-core",
     "crates/ember-renderer",
@@ -158,3 +161,7 @@ strip = true
 
 [profile.bench]
 debug = true
+
+# rapier3d with Ember's patches for pile-ups (see third_party/README.md).
+[patch.crates-io]
+rapier3d = { path = "third_party/rapier3d" }
