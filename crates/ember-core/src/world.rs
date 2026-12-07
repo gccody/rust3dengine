@@ -1046,6 +1046,27 @@ impl World {
         Some(component)
     }
 
+    /// [`World::get_mut`] for callers that hold the world exclusively: a plain
+    /// `&mut` without the runtime borrow flag or the change log's lock, so
+    /// systems writing thousands of components a frame (animation poses)
+    /// pay one id lookup each. The entity is logged as edited all the same.
+    pub fn component_mut<T: hecs::Component>(&mut self, id: EntityId) -> Option<&mut T> {
+        let e = self.handle(id)?;
+        if TypeId::of::<T>() == TypeId::of::<Parent>() {
+            *self
+                .children
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+        let limit = self.change_limit();
+        let component = self.ecs.query_one_mut::<&mut T>(e).ok()?;
+        self.changes
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(id, limit);
+        Some(component)
+    }
+
     /// Returns `true` if the entity has a component of type `T`.
     pub fn has<T: hecs::Component>(&self, id: EntityId) -> bool {
         self.handle(id).is_some_and(|e| self.ecs.satisfies::<&T>(e))
@@ -2491,6 +2512,32 @@ mod tests {
             let _ = w.insert(target, Transform::from_translation(Vec3::splat(i as f32)));
         }
         assert_eq!(w.changes_since(Some(behind)).0, Changes::All);
+    }
+
+    #[test]
+    fn exclusive_component_writes_are_logged() {
+        let mut w = World::new();
+        let parent = w.spawn();
+        let child = w.spawn();
+        let cursor = w.change_cursor();
+        w.component_mut::<Transform>(child).unwrap().translation = Vec3::X;
+        assert_eq!(w.get::<Transform>(child).unwrap().translation, Vec3::X);
+        assert_eq!(
+            w.changes_since(Some(cursor)).0,
+            Changes::Entities(vec![child])
+        );
+        // Missing components and entities give `None` and log nothing.
+        let cursor = w.change_cursor();
+        assert!(w.component_mut::<Camera>(child).is_none());
+        assert!(w.component_mut::<Transform>(EntityId(9999)).is_none());
+        assert_eq!(w.changes_since(Some(cursor)).0, Changes::Entities(vec![]));
+        // Re-parenting through it keeps the children index right.
+        w.set_parent(child, Some(parent)).unwrap();
+        let other = w.spawn();
+        assert_eq!(w.children(parent), vec![child]);
+        w.component_mut::<Parent>(child).unwrap().0 = other;
+        assert_eq!(w.children(parent), Vec::<EntityId>::new());
+        assert_eq!(w.children(other), vec![child]);
     }
 
     #[test]
