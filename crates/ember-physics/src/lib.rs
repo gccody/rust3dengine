@@ -1283,13 +1283,12 @@ impl Physics {
         // Only the entities edited since the last sync (with their subtrees:
         // a parent's edit moves its children's bodies and colliders) can
         // differ from the simulation; `None` compares everything.
-        let (changes, now) = world.changes_since(self.change_cursor);
+        // Past a quarter of the world (every body moving), one pass over
+        // everything beats looking each edited entity up.
+        let (changes, now) = world.changes_since_at_most(self.change_cursor, world.len() / 4);
         self.change_cursor = Some(now);
         let scope = match changes {
             Changes::All => None,
-            // Past a quarter of the world (every body moving), one pass over
-            // everything beats looking each edited entity up.
-            Changes::Entities(ids) if ids.len().saturating_mul(4) > world.len() => None,
             Changes::Entities(mut ids) => {
                 // Entities entering or leaving `gone` change without an edit.
                 ids.extend(gone.iter().copied());

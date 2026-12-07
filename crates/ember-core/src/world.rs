@@ -632,6 +632,20 @@ impl World {
     /// [`Changes::All`]) and a cursor at the current end of the log, to pass
     /// next time. See [`crate::changes`] for what is tracked.
     pub fn changes_since(&self, cursor: Option<ChangeCursor>) -> (Changes, ChangeCursor) {
+        self.changes_since_at_most(cursor, usize::MAX)
+    }
+
+    /// [`World::changes_since`] for readers that re-read everything past
+    /// `max` edited entities anyway: when more than `max` edits were logged
+    /// after `cursor` it returns [`Changes::All`] without collecting them.
+    /// Repeated edits of an entity can count more than once, so it may
+    /// report `All` for fewer than `max` distinct entities, never the
+    /// reverse.
+    pub fn changes_since_at_most(
+        &self,
+        cursor: Option<ChangeCursor>,
+        max: usize,
+    ) -> (Changes, ChangeCursor) {
         let mut log = self
             .changes
             .lock()
@@ -642,7 +656,7 @@ impl World {
         };
         let changes = cursor
             .filter(|c| c.generation == self.generation)
-            .and_then(|c| log.since(c.seq))
+            .and_then(|c| log.since(c.seq, max))
             .map_or(Changes::All, Changes::Entities);
         (changes, now)
     }
@@ -1252,16 +1266,13 @@ impl World {
     /// the world changed (or the change log cannot tell), every entity is
     /// recomputed in one pass.
     pub fn update_global_transforms(&mut self) {
-        let (changes, now) = self.changes_since(self.globals_seen);
+        // Past a quarter of the world, one flat pass beats walking subtrees.
+        let (changes, now) = self.changes_since_at_most(self.globals_seen, self.index.len() / 4);
         self.globals_seen = Some(now);
         let ids = match changes {
             Changes::All => return self.update_all_global_transforms(),
             Changes::Entities(ids) => ids,
         };
-        // Past a quarter of the world, one flat pass beats walking subtrees.
-        if ids.len() * 4 > self.index.len() {
-            return self.update_all_global_transforms();
-        }
         for root in self.change_roots(&ids) {
             self.update_subtree_transforms(root);
         }
@@ -2480,6 +2491,55 @@ mod tests {
             let _ = w.insert(target, Transform::from_translation(Vec3::splat(i as f32)));
         }
         assert_eq!(w.changes_since(Some(behind)).0, Changes::All);
+    }
+
+    #[test]
+    fn capped_reads_give_up_past_their_cap() {
+        let mut w = World::new();
+        let ids: Vec<EntityId> = (0..10).map(|_| w.spawn()).collect();
+        let cursor = w.change_cursor();
+        for &id in &ids[..4] {
+            let _ = w.insert(id, Transform::from_translation(Vec3::ONE));
+        }
+        assert_eq!(
+            w.changes_since_at_most(Some(cursor), 4).0,
+            Changes::Entities(ids[..4].to_vec())
+        );
+        assert_eq!(w.changes_since_at_most(Some(cursor), 3).0, Changes::All);
+        // The cap never hides a stale cursor, and an unread log reads empty.
+        assert_eq!(w.changes_since_at_most(None, 100).0, Changes::All);
+        let now = w.change_cursor();
+        assert_eq!(
+            w.changes_since_at_most(Some(now), 0).0,
+            Changes::Entities(vec![])
+        );
+    }
+
+    #[test]
+    fn animating_most_of_the_world_refreshes_it_in_one_pass() {
+        // Every entity edited: the capped read gives up at once and the
+        // full pass still produces the right world transforms.
+        let mut w = World::new();
+        let root = w.spawn();
+        let kids: Vec<EntityId> = (0..40)
+            .map(|_| {
+                let k = w.spawn();
+                w.set_parent(k, Some(root)).unwrap();
+                k
+            })
+            .collect();
+        w.update_global_transforms();
+        for (i, &k) in kids.iter().enumerate() {
+            w.get_mut::<Transform>(k).unwrap().translation = Vec3::new(i as f32, 0.0, 0.0);
+        }
+        w.get_mut::<Transform>(root).unwrap().translation = Vec3::Y;
+        w.update_global_transforms();
+        for (i, &k) in kids.iter().enumerate() {
+            assert_eq!(
+                w.global_transform(k).translation(),
+                Vec3::new(i as f32, 1.0, 0.0)
+            );
+        }
     }
 
     #[test]

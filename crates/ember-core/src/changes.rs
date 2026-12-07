@@ -19,6 +19,12 @@
 //! and [`World::clear`](crate::World::clear) cannot be followed, so they
 //! turn every cursor stale the same way.
 //!
+//! Readers that re-read everything past some number of edits anyway (the
+//! world's transform refresh, the physics sync) pass that number as a cap
+//! ([`World::changes_since_at_most`](crate::World::changes_since_at_most)):
+//! a frame that animates most of the world then costs them nothing extra to
+//! detect, instead of a sort of every edit.
+//!
 //! Over-reporting is allowed (a `get_mut` that changes nothing is still
 //! logged); missing a change is not. Systems therefore still compare what
 //! they read against what they mirrored, but only for the logged entities.
@@ -103,10 +109,16 @@ impl ChangeLog {
     }
 
     /// The entities logged at or after sequence number `seq`, or `None` if
-    /// that part of the log was dropped.
-    pub(crate) fn since(&self, seq: u64) -> Option<Vec<EntityId>> {
+    /// that part of the log was dropped or holds more than `max` entries
+    /// (repeats included: an over-count, never an under-count, and checked
+    /// before anything is copied or sorted).
+    pub(crate) fn since(&self, seq: u64, max: usize) -> Option<Vec<EntityId>> {
         let start = usize::try_from(seq.checked_sub(self.base)?).ok()?;
-        let mut ids = self.entries.get(start..)?.to_vec();
+        let logged = self.entries.get(start..)?;
+        if logged.len() > max {
+            return None;
+        }
+        let mut ids = logged.to_vec();
         ids.sort_unstable();
         ids.dedup();
         Some(ids)
@@ -130,9 +142,9 @@ mod tests {
         log.push(e(5), 100);
         log.push(e(2), 100);
         log.push(e(5), 100);
-        assert_eq!(log.since(cursor), Some(vec![e(2), e(5)]));
-        assert_eq!(log.since(log.head()), Some(vec![]));
-        assert_eq!(log.since(0), Some(vec![e(2), e(3), e(5)]));
+        assert_eq!(log.since(cursor, usize::MAX), Some(vec![e(2), e(5)]));
+        assert_eq!(log.since(log.head(), usize::MAX), Some(vec![]));
+        assert_eq!(log.since(0, usize::MAX), Some(vec![e(2), e(3), e(5)]));
     }
 
     #[test]
@@ -145,7 +157,7 @@ mod tests {
         // ... unless a reader looked in between.
         let cursor = log.seal();
         log.push(e(1), 100);
-        assert_eq!(log.since(cursor), Some(vec![e(1)]));
+        assert_eq!(log.since(cursor, usize::MAX), Some(vec![e(1)]));
     }
 
     #[test]
@@ -158,10 +170,13 @@ mod tests {
         log.push(e(100), 8);
         // Entries 0..4 were dropped: older cursors are stale, newer ones
         // still read exactly.
-        assert_eq!(log.since(0), None);
-        assert_eq!(log.since(3), None);
-        assert_eq!(log.since(4), Some(vec![e(4), e(5), e(6), e(7), e(100)]));
-        assert_eq!(log.since(recent), Some(vec![e(100)]));
+        assert_eq!(log.since(0, usize::MAX), None);
+        assert_eq!(log.since(3, usize::MAX), None);
+        assert_eq!(
+            log.since(4, usize::MAX),
+            Some(vec![e(4), e(5), e(6), e(7), e(100)])
+        );
+        assert_eq!(log.since(recent, usize::MAX), Some(vec![e(100)]));
     }
 
     #[test]
@@ -178,13 +193,26 @@ mod tests {
     }
 
     #[test]
+    fn readers_can_cap_what_they_read() {
+        let mut log = ChangeLog::default();
+        let cursor = log.seal();
+        for n in 0..10 {
+            log.push(e(n % 3), 100);
+        }
+        // Ten entries, three entities: the cap counts entries.
+        assert_eq!(log.since(cursor, 10), Some(vec![e(0), e(1), e(2)]));
+        assert_eq!(log.since(cursor, 9), None);
+        assert_eq!(log.since(log.head(), 0), Some(vec![]));
+    }
+
+    #[test]
     fn forgetting_makes_every_cursor_stale() {
         let mut log = ChangeLog::default();
         log.push(e(1), 100);
         let current = log.seal();
         log.forget_all();
-        assert_eq!(log.since(current), None);
-        assert_eq!(log.since(0), None);
-        assert_eq!(log.since(log.head()), Some(vec![]));
+        assert_eq!(log.since(current, usize::MAX), None);
+        assert_eq!(log.since(0, usize::MAX), None);
+        assert_eq!(log.since(log.head(), usize::MAX), Some(vec![]));
     }
 }
