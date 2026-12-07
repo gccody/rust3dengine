@@ -105,8 +105,9 @@ fn allocations_per_update(n: usize) -> usize {
 fn steady_state_animation_update_does_not_allocate_per_character() {
     let few = allocations_per_update(2);
     let many = allocations_per_update(40);
-    // From 64 animators the poses are sampled on the thread pool: one more allocation per
-    // update (the list of runtimes handed to it), however large the crowd.
+    // One allocation per update for the pose writer; from 64 animators the poses are
+    // sampled on the thread pool: one more (the list of runtimes handed to it), however
+    // large the crowd.
     let crowd = allocations_per_update(100);
     let bigger = allocations_per_update(300);
     eprintln!(

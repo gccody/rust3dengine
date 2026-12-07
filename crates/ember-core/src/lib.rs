@@ -120,7 +120,7 @@ pub use ui::{
     UiButton, UiCanvas, UiContentFit, UiGroup, UiImage, UiLayout, UiLayoutElement, UiNavigation,
     UiRect, UiScrollView, UiSlider, UiText, UiTextField, UiToggle,
 };
-pub use world::{ComponentKind, OutsideRefs, World, WorldError};
+pub use world::{ComponentKind, ComponentWriter, HandleCache, OutsideRefs, World, WorldError};
 
 /// Re-export of the math library used throughout the engine.
 pub use glam;

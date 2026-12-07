@@ -315,16 +315,20 @@ never sees clips, and the runtime glues the two together.
 Crowds animate in parallel: with 64 or more playing animators, advancing the
 players, finding crossed event markers and sampling the poses runs on rayon's
 thread pool (each animator needs only its own state and its shared clip
-library); root motion, events and pose writes into the world follow
-sequentially in entity-id order, so results are bit-identical to a serial
-update (a unit test compares both paths). The renderer poses skins the same
+library); events and root motion, then the pose writes into the world,
+follow sequentially in entity-id order, so results are bit-identical to a
+serial update (a unit test compares both paths). Poses are written through
+one `World::writer::<Transform>()` per frame, and each animator keeps its
+bones' ECS handles (`HandleCache`) between frames, so a bone costs one
+checked write rather than an id lookup plus a component lookup. The renderer poses skins the same
 way: extraction reserves each skinned draw's slice of the joint palette
 buffer, then from 64 skinned draws the palettes
 (`ember_animation::joint_palette_into`) are filled on the thread pool, each
-from its own joints' world transforms. The per-frame animation update does
-not allocate once warmed up (each animator keeps its pose buffer, prepared
-event markers and bindings; a crowd sampled in parallel adds one list per
-frame; a counting-allocator test enforces it). Known limits:
+from its own joints' world transforms. The per-frame animation update
+allocates at most twice once warmed up, whatever the crowd size (each
+animator keeps its pose buffer, prepared event markers, bindings and their
+handles; the pose writer and, for a crowd sampled in parallel, one list
+allocate per frame; a counting-allocator test enforces it). Known limits:
 
 * Root-motion pinning and extraction use the base layer only; yaw extraction
   wraps each sampled segment to ±180°, so a clip must not turn half a
