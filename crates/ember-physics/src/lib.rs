@@ -33,6 +33,15 @@
 //! motions, and the snapshot comparison never sees rounding noise because it
 //! compares the ECS with itself.
 //!
+//! ## Cost follows what changes
+//!
+//! A scene of thousands of resting bodies must cost nothing per step. The
+//! sync therefore only compares the entities edited since the last one,
+//! read from the world's change log ([`ember_core::changes`]), and the
+//! step, write-back and interpolation only visit the bodies rapier keeps
+//! awake, the ones the sync moved and the ones that moved in the last step.
+//! A sleeping body is never read back, rewritten or re-interpolated.
+//!
 //! ## Problems in authored data
 //!
 //! Invalid mesh colliders, joints without bodies and similar problems never
@@ -595,6 +604,39 @@ impl<'a, V> OrderedLookup<'a, V> {
     }
 }
 
+/// Visiting `n` of `total` map entries: walking the whole map beats
+/// looking each one up once they are more than an eighth of it.
+fn dense(n: usize, total: usize) -> bool {
+    n.saturating_mul(8) >= total
+}
+
+/// Runs `f` on the states of `ids` (ascending, without duplicates) that
+/// exist, walking the map alongside them when they are many.
+fn visit_bodies(
+    bodies: &mut BTreeMap<EntityId, BodyState>,
+    ids: &[EntityId],
+    mut f: impl FnMut(EntityId, &mut BodyState),
+) {
+    if dense(ids.len(), bodies.len()) {
+        let mut wanted = ids.iter().peekable();
+        for (id, state) in bodies.iter_mut() {
+            if wanted.peek().is_none() {
+                break;
+            }
+            while wanted.next_if(|w| **w < *id).is_some() {}
+            if wanted.next_if(|w| **w == *id).is_some() {
+                f(*id, state);
+            }
+        }
+    } else {
+        for id in ids {
+            if let Some(state) = bodies.get_mut(id) {
+                f(*id, state);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct BodyState {
     handle: rp::RigidBodyHandle,
@@ -738,6 +780,22 @@ pub struct Physics {
     /// The entities the last sync was told to treat as gone: synced again
     /// once they are no longer excluded.
     excluded: IdSet,
+    /// Bodies the sync created, moved or gave a velocity since the last
+    /// write-back (unordered, may repeat).
+    touched: Vec<EntityId>,
+    /// Bodies whose pose changed in the last step (`previous != current`),
+    /// ascending.
+    moving: Vec<EntityId>,
+    /// Bodies that were awake in a step since the last write-back
+    /// (unordered, may repeat): with `touched`, the only bodies whose ECS
+    /// pose or velocity can be stale.
+    stepped: Vec<EntityId>,
+    /// The last step visited every body (most were awake): `write_back`
+    /// considers them all instead of `stepped`.
+    stepped_all: bool,
+    /// Bodies whose entity has a parent: the only ones that must follow a
+    /// written parent body (see `write_back`).
+    parented: BTreeSet<EntityId>,
 }
 
 impl std::fmt::Debug for Physics {
@@ -789,6 +847,11 @@ impl Physics {
             dirty_colliders: Vec::new(),
             change_cursor: None,
             excluded: IdSet::default(),
+            touched: Vec::new(),
+            moving: Vec::new(),
+            stepped: Vec::new(),
+            stepped_all: false,
+            parented: BTreeSet::new(),
         }
     }
 
@@ -916,6 +979,7 @@ impl Physics {
     }
 
     fn remove_body(&mut self, id: EntityId) {
+        self.parented.remove(&id);
         if let Some(state) = self.bodies.remove(&id) {
             // Rapier drops the body's joints with it; their states notice
             // the missing handle on the next joint sync and re-create them
@@ -965,6 +1029,7 @@ impl Physics {
     }
 
     fn build_body(
+        id: EntityId,
         authored: &RigidBody,
         translation: Vec3,
         rotation: Quat,
@@ -972,6 +1037,8 @@ impl Physics {
     ) -> rp::RigidBody {
         let finite_vec = |v: Vec3| if v.is_finite() { v } else { Vec3::ZERO };
         let mut body = rp::RigidBodyBuilder::new(Self::rapier_body_type(authored.body_type))
+            // Maps rapier's awake bodies back to entities (see `step`).
+            .user_data(u128::from(id.0))
             .pose(pose(translation, rotation))
             .linvel(to_rp(finite_vec(velocity.linear)))
             .angvel(to_rp(finite_vec(velocity.angular)))
@@ -1331,12 +1398,18 @@ impl Physics {
             Option<EntityId>,
         )| {
             let ecs_pose = EcsPose::from_parts(world, &local, parent);
+            if parent.is_some() {
+                self.parented.insert(id);
+            } else if !self.parented.is_empty() {
+                self.parented.remove(&id);
+            }
             match state {
                 Some(state) if self.world.bodies.contains(state.handle) => {
                     Self::resync_body(
                         world,
                         &mut self.world.bodies,
                         &mut self.dirty_bodies,
+                        &mut self.touched,
                         mass_dirty,
                         (id, state),
                         authored,
@@ -1369,7 +1442,7 @@ impl Physics {
             self.remove_body(id);
             let (translation, rotation) = world_pose(world, id);
             let v = without_locked(&authored, velocity);
-            let body = Self::build_body(&authored, translation, rotation, v);
+            let body = Self::build_body(id, &authored, translation, rotation, v);
             let handle = self.world.insert_body(body);
             let at = (translation, rotation);
             self.bodies.insert(
@@ -1386,6 +1459,7 @@ impl Physics {
             );
             mass_dirty.insert(id);
             self.dirty_bodies.push(handle);
+            self.touched.push(id);
         }
         for id in stale {
             self.remove_body(id);
@@ -1401,6 +1475,7 @@ impl Physics {
         world: &World,
         bodies: &mut rp::RigidBodySet,
         dirty_bodies: &mut Vec<rp::RigidBodyHandle>,
+        touched: &mut Vec<EntityId>,
         mass_dirty: &mut BTreeSet<EntityId>,
         (id, state): (EntityId, &mut BodyState),
         authored: RigidBody,
@@ -1415,6 +1490,7 @@ impl Physics {
                 mass_dirty.insert(id);
             }
             state.authored = authored;
+            touched.push(id);
         }
         if ecs_pose != state.synced_pose
             && let Some(body) = bodies.get_mut(state.handle)
@@ -1431,6 +1507,7 @@ impl Physics {
                 dirty_bodies.push(state.handle);
             }
             state.synced_pose = ecs_pose;
+            touched.push(id);
         }
         if velocity != state.synced_velocity
             && let Some(body) = bodies.get_mut(state.handle)
@@ -1439,6 +1516,7 @@ impl Physics {
             body.set_linvel(to_rp(allowed.linear), true);
             body.set_angvel(to_rp(allowed.angular), true);
             state.synced_velocity = velocity;
+            touched.push(id);
         }
     }
 
@@ -1990,10 +2068,36 @@ impl Physics {
             return;
         }
         let _scope = ember_core::profiler::scope("physics: step");
-        for state in self.bodies.values_mut() {
-            if let Some(b) = self.world.bodies.get(state.handle) {
-                state.previous = (from_rp(b.translation()), quat_from_rp(b.rotation()));
+        // Only bodies that can move are visited: the awake ones, the ones
+        // the sync just moved, and those that moved in the last step (their
+        // previous pose catches up). Every other body is asleep or fixed and
+        // already has `previous == current`, so a world of resting bodies
+        // costs nothing here.
+        // When most bodies are awake, one walk over all of them is cheaper
+        // than collecting and sorting the awake ones.
+        let all = dense(
+            self.world.islands.num_active_bodies() + self.moving.len() + self.touched.len(),
+            self.bodies.len(),
+        );
+        let mut watch = Vec::new();
+        let rapier_bodies = &self.world.bodies;
+        if all {
+            for state in self.bodies.values_mut() {
+                if let Some(b) = rapier_bodies.get(state.handle) {
+                    state.previous = (from_rp(b.translation()), quat_from_rp(b.rotation()));
+                }
             }
+        } else {
+            watch = std::mem::take(&mut self.moving);
+            watch.extend_from_slice(&self.touched);
+            watch.extend(self.awake_entities());
+            watch.sort_unstable();
+            watch.dedup();
+            visit_bodies(&mut self.bodies, &watch, |_, state| {
+                if let Some(b) = rapier_bodies.get(state.handle) {
+                    state.previous = (from_rp(b.translation()), quat_from_rp(b.rotation()));
+                }
+            });
         }
         self.world.integration_parameters.dt = dt;
         {
@@ -2014,11 +2118,43 @@ impl Physics {
                 b.reset_torques(false);
             }
         }
-        for state in self.bodies.values_mut() {
-            if let Some(b) = self.world.bodies.get(state.handle) {
-                state.current = (from_rp(b.translation()), quat_from_rp(b.rotation()));
+        let rapier_bodies = &self.world.bodies;
+        if all {
+            self.moving.clear();
+            for (id, state) in self.bodies.iter_mut() {
+                if let Some(b) = rapier_bodies.get(state.handle) {
+                    state.current = (from_rp(b.translation()), quat_from_rp(b.rotation()));
+                    if state.previous != state.current {
+                        self.moving.push(*id);
+                    }
+                }
             }
+            self.stepped_all = true;
+            return;
         }
+        // Bodies woken during the step moved too.
+        watch.extend(self.awake_entities());
+        watch.sort_unstable();
+        watch.dedup();
+        let moving = &mut self.moving;
+        visit_bodies(&mut self.bodies, &watch, |id, state| {
+            if let Some(b) = rapier_bodies.get(state.handle) {
+                state.current = (from_rp(b.translation()), quat_from_rp(b.rotation()));
+                if state.previous != state.current {
+                    moving.push(id);
+                }
+            }
+        });
+        self.stepped.append(&mut watch);
+    }
+
+    /// The entities of the bodies rapier keeps awake (dynamic and kinematic
+    /// bodies that are not sleeping).
+    fn awake_entities(&self) -> Vec<EntityId> {
+        self.world
+            .active_bodies()
+            .filter_map(|(_, b)| u64::try_from(b.user_data).ok().map(EntityId))
+            .collect()
     }
 
     fn body_of(&self, collider: EntityId) -> EntityId {
@@ -2105,18 +2241,24 @@ impl Physics {
         for id in std::mem::take(&mut self.broken_joints) {
             let _ = world.remove::<ember_core::Joint>(id);
         }
-        // Parents before children so each child is converted against its
-        // parent's already-updated world transform.
+        // Only bodies that were awake in a step or that the sync touched can
+        // hold a pose or velocity the ECS lacks.
+        let all = std::mem::take(&mut self.stepped_all);
+        let mut candidates = std::mem::take(&mut self.stepped);
+        candidates.append(&mut self.touched);
+        candidates.sort_unstable();
+        candidates.dedup();
         let mut ids: Vec<(usize, EntityId)> = Vec::new();
-        for (id, state) in &self.bodies {
+        let rapier_bodies = &self.world.bodies;
+        let parented = &self.parented;
+        let mut consider = |id: EntityId, state: &BodyState| {
             if state.authored.body_type == BodyType::Fixed {
-                continue;
+                return;
             }
-            let parent = world.parent(*id);
-            if parent.is_none()
+            if !parented.contains(&id)
                 && state.written
                 && state.previous == state.current
-                && self.world.bodies.get(state.handle).is_some_and(|b| {
+                && rapier_bodies.get(state.handle).is_some_and(|b| {
                     from_rp(b.linvel()) == state.synced_velocity.linear
                         && from_rp(b.angvel()) == state.synced_velocity.angular
                 })
@@ -2126,18 +2268,62 @@ impl Physics {
                 // would be written (any edit since was synced into the body
                 // first). A child body is always written, since its local
                 // pose depends on its parent, which may have moved.
-                continue;
+                return;
             }
-            let mut depth = 0;
-            let mut cursor = parent;
+            ids.push((0, id));
+        };
+        if all {
+            for (id, state) in &self.bodies {
+                consider(*id, state);
+            }
+        } else {
+            let mut states =
+                OrderedLookup::new(&self.bodies, dense(candidates.len(), self.bodies.len()));
+            for &id in &candidates {
+                if let Some(state) = states.find(id) {
+                    consider(id, state);
+                }
+            }
+        }
+        // A child body's local pose depends on its parent's: one below a
+        // body written now is written too.
+        if !self.parented.is_empty() && !ids.is_empty() {
+            let written: BTreeSet<EntityId> = ids.iter().map(|(_, id)| *id).collect();
+            for &child in &self.parented {
+                if written.contains(&child)
+                    || self
+                        .bodies
+                        .get(&child)
+                        .is_none_or(|s| s.authored.body_type == BodyType::Fixed)
+                {
+                    continue;
+                }
+                let mut cursor = world.parent(child);
+                let mut depth = 0;
+                while let Some(p) = cursor {
+                    if written.contains(&p) {
+                        ids.push((0, child));
+                        break;
+                    }
+                    depth += 1;
+                    if depth > 1024 {
+                        break;
+                    }
+                    cursor = world.parent(p);
+                }
+            }
+        }
+        // Parents before children so each child is converted against its
+        // parent's already-updated world transform.
+        for (depth, id) in &mut ids {
+            let mut cursor = world.parent(*id);
             while let Some(p) = cursor {
-                depth += 1;
-                if depth > 1024 {
+                *depth += 1;
+                if *depth > 1024 {
                     break;
                 }
                 cursor = world.parent(p);
             }
-            ids.push((depth, *id));
         }
         ids.sort_unstable();
         let mut any_written = false;
@@ -2253,7 +2439,12 @@ impl Physics {
     /// are never modified.
     pub fn update_interpolation(&self, world: &mut World, alpha: f32) {
         let mut wanted: Vec<(EntityId, InterpolatedPose)> = Vec::new();
-        for (id, state) in &self.bodies {
+        // A body that did not move in the last step is drawn exactly where it
+        // is and needs no render pose: only moving bodies are visited.
+        for id in &self.moving {
+            let Some(state) = self.bodies.get(id) else {
+                continue;
+            };
             if !state.authored.interpolate || state.authored.body_type == BodyType::Fixed {
                 continue;
             }

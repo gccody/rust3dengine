@@ -275,7 +275,7 @@ func enter(next: String, ticks: int) -> void:
 
 
 func measuring() -> bool:
-	return stage in ["measure", "settle", "moved", "removed"]
+	return stage in ["measure", "settle", "asleep", "moved", "removed"]
 
 
 func report(label: String) -> void:
@@ -327,6 +327,10 @@ func _physics_process(_delta: float) -> void:
 			enter("settle", 60)
 		"settle":
 			report("broadphase/add")
+			# Two more seconds with every body asleep: what idle bodies cost.
+			enter("asleep", 120)
+		"asleep":
+			report("broadphase/asleep")
 			for b in bodies:
 				b.position += Vector3(1, 1, 1)
 			stage_ms = 0.001 * (Time.get_ticks_usec() - t0)

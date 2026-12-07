@@ -246,6 +246,14 @@ up only for entities that have a pose on themselves or an ancestor.
   resting bodies no longer cost milliseconds per step; when the log cannot
   tell (first sync, raw ECS access) everything is compared, with the same
   result.
+* **Sleeping bodies are free.** `Physics::step` reads back only the bodies
+  rapier keeps awake, the ones the sync moved and the ones that moved in the
+  last step; `write_back` writes only those (and child bodies below a
+  written one); `update_interpolation` gives render poses only to bodies
+  that moved (a resting body is drawn where it is). When most bodies are
+  awake one walk over all of them replaces the sorted lists. Together with
+  the change-log sync, a step with 20,000 sleeping bodies costs about
+  0.03 ms, barely more than rapier's own step.
 * **Parallel steps.** rapier is built with its `parallel` feature: the
   narrow phase and the solver run on rayon's thread pool. Results are
   bit-identical to a serial step for any number of threads
