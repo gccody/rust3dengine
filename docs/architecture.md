@@ -168,8 +168,9 @@ logged entities.
 ## Activation
 
 The `Inactive` component switches an entity and its subtree off. Systems
-honour it through `World::inactive_entities()` (cheap when nothing is
-inactive) or `World::is_active`: rendering skips inactive meshes, lights and
+honour it through `World::inactive_entities()` (it walks the world's
+children index from the `Inactive` markers, so it costs the size of the
+inactive subtrees, not of the world) or `World::is_active`: rendering skips inactive meshes, lights and
 cameras; physics removes their bodies and colliders and rebuilds them on
 reactivation from the current transform and `Velocity`; scripts receive no
 hooks and resume without a second `on_start`.

@@ -28,7 +28,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::world::Uid;
-use crate::{EntityId, IdMap, IdSet, Parent, World, WorldError};
+use crate::{EntityId, IdSet, World, WorldError};
 
 /// Marks an entity, and with it its whole subtree, inactive (see the module
 /// docs). Remove it to reactivate.
@@ -83,28 +83,19 @@ impl World {
     /// and all their descendants). Cheap when nothing is inactive, so
     /// per-frame systems call it once and filter against the set.
     pub fn inactive_entities(&self) -> IdSet {
-        let mut stack: Vec<EntityId> = self
+        let mut marked: Vec<EntityId> = self
             .ecs()
             .query::<(&Uid, &Inactive)>()
             .iter()
             .map(|(u, _)| u.0)
             .collect();
-        if stack.is_empty() {
+        if marked.is_empty() {
             return IdSet::default();
         }
-        let mut children: IdMap<Vec<EntityId>> = IdMap::default();
-        for (u, p) in self.ecs().query::<(&Uid, &Parent)>().iter() {
-            children.entry(p.0).or_default().push(u.0);
-        }
-        let mut out = IdSet::default();
-        while let Some(id) = stack.pop() {
-            if out.insert(id)
-                && let Some(kids) = children.get(&id)
-            {
-                stack.extend(kids.iter().copied());
-            }
-        }
-        out
+        // The world's children index: O(inactive subtrees), not a scan of
+        // every entity (this runs every frame and fixed step).
+        marked.sort_unstable();
+        self.with_subtrees(&marked).into_iter().collect()
     }
 }
 
