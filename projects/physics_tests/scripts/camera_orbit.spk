@@ -1,0 +1,32 @@
+// Orbit camera, like the Godot demo's utils/camera_orbit.gd: drag with the
+// right mouse button to turn around the pivot, scroll to zoom.
+
+export var pivot: vec3 = vec3(0, 0, 0)
+export var sensitivity: float = 0.005
+export var zoom_step: float = 0.1
+
+var yaw = 0.0
+var pitch = 0.0
+var distance = 1.0
+
+fn on_start() {
+    let offset = self.position - pivot
+    distance = offset.length()
+    yaw = math.atan2(offset.x, offset.z)
+    pitch = -math.asin(offset.y / distance)
+}
+
+fn on_update(dt: float) {
+    if input.mouse_down(1) {
+        let d = input.mouse_delta()
+        yaw -= d.x * sensitivity
+        pitch = math.clamp(pitch - d.y * sensitivity, -1.5, 1.5)
+    }
+    let wheel = input.scroll().y
+    if wheel != 0.0 {
+        distance = math.clamp(distance * (1.0 - wheel * zoom_step), 2.0, 400.0)
+    }
+    let rot = quat.from_euler(pitch, yaw, 0.0)
+    self.position = pivot + rot.rotate(vec3(0, 0, distance))
+    self.rotation = rot
+}

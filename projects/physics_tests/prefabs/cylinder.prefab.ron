@@ -1,0 +1,23 @@
+#![enable(implicit_some)]
+// Made from the RigidBodyCylinder template of the Godot demo's
+// tests/performance/test_perf_contacts.tscn (see README.md).
+(
+  version: 2,
+  root: 1,
+  entities: [
+    (
+      id: 1,
+      name: "RigidBodyCylinder",
+      transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      rigid_body: (body_type: Dynamic, mass: 1.0),
+      collider: (shape: Cylinder(half_height: 1.0, radius: 0.5), friction: 1.0),
+    ),
+    (
+      id: 2,
+      name: "Mesh",
+      parent: 1,
+      transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 2.0, 1.0)),
+      mesh_renderer: (mesh: Primitive(Cylinder), material: (base_color: (0.85, 0.36, 0.5, 1.0), roughness: 0.6)),
+    ),
+  ],
+)

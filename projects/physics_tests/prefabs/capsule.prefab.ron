@@ -1,0 +1,23 @@
+#![enable(implicit_some)]
+// Made from the RigidBodyCapsule template of the Godot demo's
+// tests/performance/test_perf_contacts.tscn (see README.md).
+(
+  version: 2,
+  root: 1,
+  entities: [
+    (
+      id: 1,
+      name: "RigidBodyCapsule",
+      transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      rigid_body: (body_type: Dynamic, mass: 1.0),
+      collider: (shape: Capsule(half_height: 0.5, radius: 0.5), friction: 1.0),
+    ),
+    (
+      id: 2,
+      name: "Mesh",
+      parent: 1,
+      transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      mesh_renderer: (mesh: Primitive(Capsule), material: (base_color: (0.42, 0.8, 0.38, 1.0), roughness: 0.6)),
+    ),
+  ],
+)

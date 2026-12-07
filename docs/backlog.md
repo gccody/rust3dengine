@@ -244,3 +244,22 @@ the project README). Gaps it showed:
 * **Spark:** there is no `input.vector(left, right, up, down)` over four
   actions (`Input.get_vector`); tests can set only exported script
   variables.
+
+## Physics comparison (`projects/physics_tests`, 2026-12-07)
+
+The port of Godot's 3D physics tests compares rapier with Jolt (see the
+project README). The fixed problems are listed there; still open:
+
+* **Every body is synced every step.** With 20,000 sleeping bodies rapier's
+  step costs 0.02 ms, but `Physics::sync_from_world` and `write_back` still
+  visit every body and collider (about 9 ms in total), because the ECS has no
+  change tracking. Jolt's step is 0.01 ms there. Change ticks on `Transform`,
+  `RigidBody`, `Collider` and `Velocity` (or dirty flags set by `World`'s
+  setters and the bindings) would let the sync skip untouched entities.
+* **Deep pile-ups are slower than Jolt.** The first steps of 500 bodies
+  overlapping in one spot cost 0.6–1.7 s against Jolt's 0.1–0.5 s, in
+  rapier's narrow phase (EPA on round shapes) and its single-island solver.
+  rapier also flings the bodies apart (up to 18 m/s), where Jolt separates
+  them gently; lowering `normalized_max_corrective_velocity` does not help.
+  Options: push overlapping spawns apart before the first step, or a
+  position-based depenetration pass like Jolt's.
