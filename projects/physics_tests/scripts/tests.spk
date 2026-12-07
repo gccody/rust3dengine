@@ -1,0 +1,287 @@
+// Test runner of the Physics Tests port (see README.md).
+//
+// Each test reproduces one scene of the Godot demo (3d/physics_tests) with
+// the same bodies, shapes, spawn points and timings:
+//
+//   1  Contacts          500 bodies of one shape dropped in a 0.2 m cube
+//                        (all five shapes in turn, 5 s each)
+//   2  Contact Islands   16 piles of 200 bodies (all five shapes in turn)
+//   3  Broadphase        20 x 20 x 50 floating 0.8 m boxes: add, move, remove
+//   4  Box Stack         a 10-box tower
+//   5  Box Pyramid       a 10-row pyramid (100 boxes)
+//
+// Keys 1-5 pick a test, R restarts it. With `bench` set, the runner plays
+// the three performance tests once and prints one BENCH line per stage
+// (tools/godot/bench.gd prints the same lines from Godot), then quits.
+
+export var test: int = 1
+export var bench: bool = false
+// Ticks simulated per shape in the contact tests (Godot's 5 s timer).
+export var ticks_per_shape: int = 300
+// Bodies per pile: 500 in Contacts, 200 in each of the 16 Contact Islands.
+export var contact_bodies: int = 500
+export var island_bodies: int = 200
+// Broadphase grid (the demo's test_perf_broadphase.tscn).
+export var grid_x: int = 20
+export var grid_y: int = 20
+export var grid_z: int = 50
+export var finished: bool = false
+
+let NAMES = ["", "Contacts", "Contact Islands", "Broadphase", "Box Stack", "Box Pyramid"]
+let SHAPES = ["box", "capsule", "cylinder", "convex", "sphere"]
+let CONTACT_SPAWNS = [vec3(0.0, 7.06418, -1.24693)]
+let ISLAND_SPAWNS = [
+    vec3(40.0, 7.0, -37.715), vec3(40.0, 7.0, -19.7248), vec3(21.4903, 7.0, -37.715),
+    vec3(21.4903, 7.0, -19.7248), vec3(40.0, 7.0, 10.7172), vec3(40.0, 7.0, 28.7073),
+    vec3(21.4903, 7.0, 10.7172), vec3(21.4903, 7.0, 28.7073), vec3(-19.8583, 7.0, 10.7172),
+    vec3(-19.8583, 7.0, 28.7073), vec3(-38.368, 7.0, 10.7172), vec3(-38.368, 7.0, 28.7073),
+    vec3(-19.8583, 7.0, -38.798), vec3(-19.8583, 7.0, -20.8078), vec3(-38.368, 7.0, -38.798),
+    vec3(-38.368, 7.0, -20.8078),
+]
+
+var bodies: [entity] = []
+// Stage machine: what the current test does next, and ticks left in it.
+var stage = ""
+var stage_ticks = 0
+var shape_index = 0
+var seed = 12345
+// Measurements of the current stage.
+var steps: [float] = []
+var frames_ms: [float] = []
+var stage_ms = 0.0
+var hud_step_ms = 0.0
+var hud_step_avg = 0.0
+
+// The same linear congruential generator as tools/godot/bench.gd, so both
+// engines drop their bodies at identical positions.
+fn rand() -> float {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return float(seed) / 2147483648.0
+}
+
+fn clear_bodies() {
+    for b in bodies {
+        world.destroy(b)
+    }
+    bodies.clear()
+}
+
+fn spawn_piles(shape: str, spawns: [vec3], count: int) {
+    let prefab = "prefabs/" + shape + ".prefab.ron"
+    for s in spawns {
+        for i in 0..count {
+            let offset = vec3(rand() * 0.2, rand() * 0.2, rand() * 0.2)
+            bodies.push(world.instantiate(prefab, s + offset))
+        }
+    }
+}
+
+fn spawn_grid() {
+    let x0 = -0.5 * float(grid_x - 1)
+    let y0 = -0.5 * float(grid_y - 1)
+    let z0 = -0.5 * float(grid_z - 1)
+    for x in 0..grid_x {
+        for y in 0..grid_y {
+            for z in 0..grid_z {
+                let p = vec3(x0 + float(x), y0 + float(y), z0 + float(z))
+                bodies.push(world.instantiate("prefabs/box_float.prefab.ron", p))
+            }
+        }
+    }
+}
+
+fn spawn_tower(rows: int, widest: int) {
+    // Godot's test_stack.gd / test_pyramid.gd: 1 m boxes, no spacing.
+    for level in 0..rows {
+        var count = 1
+        if widest > 1 {
+            count = math.min(2 * (rows - level - 1) + 1, widest)
+        }
+        let y = 0.5 + float(level)
+        var x = -0.5 * float(count - 1)
+        for i in 0..count {
+            bodies.push(world.instantiate("prefabs/box.prefab.ron", vec3(x, y, 0.0)))
+            x += 1.0
+        }
+    }
+}
+
+// Each Godot test scene instances its own static geometry: the contact
+// tests the plane and the robot head (tests/static_scene.tscn), the stack and
+// pyramid only the plane, the broadphase test nothing.
+fn set_static_scene(t: int) {
+    world.find("StaticBodyPlane").active = t != 3
+    world.find("StaticBodyHead").active = t == 1 or t == 2
+}
+
+fn start(t: int) {
+    clear_bodies()
+    set_static_scene(t)
+    test = t
+    seed = 12345
+    shape_index = 0
+    steps.clear()
+    frames_ms.clear()
+    if t == 1 or t == 2 {
+        enter("spawn", 30)
+    } else if t == 3 {
+        enter("grid", 30)
+    } else if t == 4 {
+        spawn_tower(10, 1)
+        enter("watch", 0)
+    } else {
+        spawn_tower(10, 100)
+        enter("watch", 0)
+    }
+}
+
+fn enter(next: str, ticks: int) {
+    stage = next
+    stage_ticks = ticks
+    steps.clear()
+    frames_ms.clear()
+}
+
+fn sorted(values: [float]) -> [float] {
+    var a = values.copy()
+    var gap = a.len() / 2
+    while gap > 0 {
+        for i in gap..a.len() {
+            let v = a[i]
+            var j = i
+            while j >= gap and a[j - gap] > v {
+                a[j] = a[j - gap]
+                j -= gap
+            }
+            a[j] = v
+        }
+        gap = gap / 2
+    }
+    return a
+}
+
+fn average(values: [float]) -> float {
+    if values.len() == 0 {
+        return 0.0
+    }
+    var total = 0.0
+    for v in values {
+        total += v
+    }
+    return total / float(values.len())
+}
+
+fn report(label: str) {
+    if not bench or steps.len() == 0 {
+        return
+    }
+    let s = sorted(steps)
+    let p95 = s[math.min(int(float(s.len()) * 0.95), s.len() - 1)]
+    print(f"BENCH ember test={label} bodies={physics.body_count()} ticks={steps.len()} step_avg_ms={average(steps):.3} step_p50_ms={s[s.len() / 2]:.3} step_p95_ms={p95:.3} step_max_ms={s[s.len() - 1]:.3} frame_avg_ms={average(frames_ms):.3} stage_ms={stage_ms:.3}")
+}
+
+fn timed_start() -> float {
+    return time.clock()
+}
+
+// Stages whose physics steps and frames are recorded.
+fn measuring() -> bool {
+    return stage == "measure" or stage == "settle" or stage == "moved" or stage == "removed"
+}
+
+fn on_start() {
+    if bench {
+        display.set_vsync(false)
+    }
+    start(test)
+}
+
+fn on_fixed_update(dt: float) {
+    // The step that ran before this call is the one being measured.
+    hud_step_ms = physics.step_ms()
+    hud_step_avg = hud_step_avg * 0.95 + hud_step_ms * 0.05
+    if measuring() {
+        steps.push(hud_step_ms)
+    }
+    if stage_ticks > 0 {
+        stage_ticks -= 1
+        return
+    }
+    let shape = SHAPES[shape_index % SHAPES.len()]
+    if stage == "spawn" {
+        let t0 = timed_start()
+        if test == 1 {
+            spawn_piles(shape, CONTACT_SPAWNS, contact_bodies)
+        } else {
+            spawn_piles(shape, ISLAND_SPAWNS, island_bodies)
+        }
+        stage_ms = (time.clock() - t0) * 1000.0
+        enter("measure", ticks_per_shape)
+    } else if stage == "measure" {
+        report(f"{NAMES[test].replace(" ", "_").to_lower()}/{shape}")
+        let t0 = timed_start()
+        clear_bodies()
+        stage_ms = (time.clock() - t0) * 1000.0
+        shape_index += 1
+        if shape_index < SHAPES.len() {
+            enter("spawn", 30)
+        } else {
+            next_test()
+        }
+    } else if stage == "grid" {
+        let t0 = timed_start()
+        spawn_grid()
+        stage_ms = (time.clock() - t0) * 1000.0
+        enter("settle", 60)
+    } else if stage == "settle" {
+        report("broadphase/add")
+        let t0 = timed_start()
+        for b in bodies {
+            b.position += vec3(1.0, 1.0, 1.0)
+        }
+        stage_ms = (time.clock() - t0) * 1000.0
+        enter("moved", 5)
+    } else if stage == "moved" {
+        report("broadphase/move")
+        let t0 = timed_start()
+        clear_bodies()
+        stage_ms = (time.clock() - t0) * 1000.0
+        enter("removed", 5)
+    } else if stage == "removed" {
+        report("broadphase/remove")
+        next_test()
+    }
+}
+
+fn next_test() {
+    if bench and test < 3 {
+        start(test + 1)
+    } else if bench {
+        finished = true
+        enter("done", 0)
+        game.quit()
+    } else {
+        start(test)
+    }
+}
+
+fn on_update(dt: float) {
+    if measuring() {
+        frames_ms.push(time.unscaled_delta() * 1000.0)
+    }
+    for t in 1..6 {
+        if input.key_pressed(str(t)) {
+            start(t)
+        }
+    }
+    if input.key_pressed("R") {
+        start(test)
+    }
+    let pad = vec2(16, 16)
+    // A dark panel keeps the text readable over the bright floor.
+    ui.rect(vec2(8, 8), vec2(560, 108), vec3(0.05, 0.06, 0.08), 0.72)
+    ui.text(f"{test}. {NAMES[test]}", pad, 28.0, vec3(1, 1, 1))
+    ui.text(f"bodies {physics.body_count()}   awake {physics.awake_body_count()}   contact pairs {physics.contact_pair_count()}", pad + vec2(0, 36), 18.0, vec3(0.9, 0.9, 0.9))
+    ui.text(f"physics step {hud_step_ms:.2} ms (avg {hud_step_avg:.2})   frame {time.unscaled_delta() * 1000.0:.2} ms", pad + vec2(0, 60), 18.0, vec3(0.9, 0.9, 0.9))
+    ui.text("1-5: pick a test   R: restart   right drag: orbit   wheel: zoom", pad + vec2(0, 84), 16.0, vec3(0.85, 0.85, 0.85))
+}

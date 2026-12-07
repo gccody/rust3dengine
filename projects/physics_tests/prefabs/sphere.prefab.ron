@@ -1,0 +1,23 @@
+#![enable(implicit_some)]
+// Made from the RigidBodySphere template of the Godot demo's
+// tests/performance/test_perf_contacts.tscn (see README.md).
+(
+  version: 2,
+  root: 1,
+  entities: [
+    (
+      id: 1,
+      name: "RigidBodySphere",
+      transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      rigid_body: (body_type: Dynamic, mass: 1.0),
+      collider: (shape: Sphere(radius: 0.5), friction: 1.0),
+    ),
+    (
+      id: 2,
+      name: "Mesh",
+      parent: 1,
+      transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      mesh_renderer: (mesh: Primitive(Sphere), material: (base_color: (0.3, 0.62, 0.93, 1.0), roughness: 0.6)),
+    ),
+  ],
+)

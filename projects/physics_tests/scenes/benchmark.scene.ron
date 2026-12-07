@@ -1,0 +1,66 @@
+#![enable(implicit_some)]
+// The static scene of the Godot demo (tests/static_scene.tscn: a 100 m plane
+// and the robot head, both triangle meshes) with the test runner and an
+// orbit camera placed like the performance tests' Camera3D.
+//
+// This is scenes/main.scene.ron with the runner in bench mode: it plays
+// the three performance tests once, prints BENCH lines and quits
+// (tools/bench.sh).
+(
+  version: 2,
+  name: "Physics Tests Benchmark",
+  settings: (
+    gravity: (0.0, -9.8, 0.0),
+    environment: (
+      exposure_ev: 0.0,
+      tonemapping: Aces,
+      ibl_intensity: 0.7,
+      sky_intensity: 1.0,
+      show_skybox: true,
+      bloom: (enabled: false),
+      ssao: (enabled: true, radius: 0.5, intensity: 1.0),
+      shadows: (enabled: true, cascades: 4, resolution: 2048, max_distance: 120.0, pcf_radius: 1.5),
+      msaa_samples: 4,
+      fxaa: false,
+    ),
+  ),
+  entities: [
+    (
+      id: 1,
+      name: "Camera",
+      transform: (translation: (0.0, 20.4125, 41.0426), rotation: (-0.24315, 0.0, 0.0, 0.969989), scale: (1.0, 1.0, 1.0)),
+      camera: (fov_y_degrees: 75.0, near: 0.05, far: 4000.0, primary: true),
+      script: (path: "scripts/camera_orbit.spk"),
+    ),
+    (
+      id: 2,
+      name: "Sun",
+      transform: (translation: (0.0, 30.0, 0.0), rotation: (-0.461621, -0.329083, -0.146584, 0.810632), scale: (1.0, 1.0, 1.0)),
+      directional_light: (color: (1.0, 0.97, 0.92), intensity: 3.0, cast_shadows: true),
+    ),
+    (
+      id: 3,
+      name: "StaticBodyPlane",
+      transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      rigid_body: (body_type: Fixed),
+      collider: (friction: 1.0),
+      mesh_collider: (shape: TriMesh(mesh: Gltf(path: "assets/models/ground.glb", node: 0))),
+      mesh_renderer: (mesh: Gltf(path: "assets/models/ground.glb", node: 0)),
+    ),
+    (
+      id: 4,
+      name: "StaticBodyHead",
+      transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      rigid_body: (body_type: Fixed),
+      collider: (friction: 1.0),
+      mesh_collider: (shape: TriMesh(mesh: Gltf(path: "assets/models/robot_head.glb", node: 0))),
+      mesh_renderer: (mesh: Gltf(path: "assets/models/robot_head.glb", node: 0)),
+    ),
+    (
+      id: 5,
+      name: "Tests",
+      transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      script: (path: "scripts/tests.spk", fields: {"bench": Bool(true)}),
+    ),
+  ],
+)
