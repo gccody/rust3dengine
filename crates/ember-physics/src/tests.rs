@@ -442,6 +442,23 @@ fn the_body_collider_index_follows_every_change() {
 }
 
 #[test]
+fn excluded_entities_are_dropped_until_synced_again() {
+    let mut w = World::new();
+    let mut p = Physics::default();
+    floor(&mut w);
+    let b = ball(&mut w, Vec3::new(0.0, 3.0, 0.0));
+    step(&mut p, &mut w, 1);
+    assert!(p.has_body(b));
+    w.update_global_transforms();
+    p.sync_from_world_except(&w, &IdSet::from_iter([b]));
+    assert!(!p.has_body(b));
+    assert_eq!(p.collider_count(), 1, "only the floor");
+    step(&mut p, &mut w, 1);
+    assert!(p.has_body(b));
+    assert_eq!(p.collider_count(), 2);
+}
+
+#[test]
 fn authored_changes_rebuild_body() {
     let mut w = World::new();
     let mut p = Physics::default();

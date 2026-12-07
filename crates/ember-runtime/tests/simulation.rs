@@ -217,6 +217,49 @@ fn spawned_scripts_start_in_the_same_frame() {
     assert!(s.state.world.find_by_name("Child").is_some());
 }
 
+/// A body destroyed in `on_fixed_update` leaves the simulation at the
+/// next physics step, not at the end of the frame: it no longer collides in
+/// the fixed steps left in the frame.
+#[test]
+fn destroyed_bodies_leave_physics_at_the_next_step() {
+    let src = r#"
+        export var tick: int = 0
+        export var after: int = -1
+        fn on_fixed_update(dt: float) {
+            tick += 1
+            if tick == 1 {
+                world.destroy(world.find("Doomed"))
+            } else if tick == 2 {
+                after = physics.body_count()
+            }
+        }
+    "#;
+    let mut id = EntityId::INVALID;
+    let scene = scene_with(|w| {
+        id = scripted(w, "Runner", "r.spk");
+        for (name, x) in [("Doomed", 0.0), ("Other", 3.0)] {
+            let b = w.spawn_named(name);
+            w.insert(b, Transform::from_translation(Vec3::new(x, 0.0, 0.0)))
+                .unwrap();
+            w.insert(b, RigidBody::default()).unwrap();
+            w.insert(b, Collider::default()).unwrap();
+            // A child collider goes with its body.
+            let part = w.spawn_named("Part");
+            w.set_parent(part, Some(b)).unwrap();
+            w.insert(part, Collider::default()).unwrap();
+        }
+    });
+    let mut s = sim(&scene, &[("r.spk", src)]);
+    s.start();
+    assert_eq!(s.state.physics.body_count(), 2);
+    // One frame long enough for three fixed steps.
+    s.frame(3.0 * DT);
+    assert_eq!(export(&s, id, "tick"), Value::Int(3));
+    assert_eq!(export(&s, id, "after"), Value::Int(1));
+    assert_eq!(s.state.physics.collider_count(), 2);
+    assert!(s.state.world.find_by_name("Doomed").is_none());
+}
+
 #[test]
 fn collision_hooks_fire() {
     let src = r#"
