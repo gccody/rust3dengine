@@ -62,7 +62,7 @@ use ember_core::glam::{Affine3A, Quat, Vec3};
 use ember_core::{
     BodyType, ChangeCursor, Changes, Collider, ColliderShape, CombineRule, EntityId, IdSet,
     InterpolatedPose, MeshCollider, MeshColliderShape, Parent, RigidBody, Transform, Velocity,
-    World, world::Uid,
+    World, WriteTargets, world::Uid,
 };
 use rapier3d::prelude as rp;
 
@@ -94,6 +94,11 @@ use convert::{from_rp, pose, quat_from_rp, rigid, to_rp};
 use events::EventCollector;
 use joints::JointState;
 use shapes::{MeshShapeKey, ShapeCache};
+
+/// Fewest awake root bodies the write-back writes with parallel passes over
+/// the ECS (see `Physics::write_back_roots`); below it, a few lookups per
+/// body cost less than visiting every entity.
+const PARALLEL_WRITE_BACK_MIN: usize = 512;
 
 /// Most change-log spans of its own writes the simulation remembers between
 /// two syncs (see `Physics::note_own_writes`).
@@ -804,6 +809,13 @@ pub struct Physics {
     /// simulation's own writes (write-backs, render poses), which the sync
     /// leaves out.
     own_writes: Vec<(ChangeCursor, ChangeCursor)>,
+    /// The bodies of the last parallel write-back with their ECS handles,
+    /// for its pose and velocity writes (see `Physics::write_back_roots`).
+    pose_targets: WriteTargets,
+    velocity_targets: WriteTargets,
+    /// Test hook: always take the sequential write-back.
+    #[cfg(test)]
+    sequential_write_back: bool,
     /// The entities the last sync was told to treat as gone: synced again
     /// once they are no longer excluded.
     excluded: IdSet,
@@ -874,6 +886,10 @@ impl Physics {
             dirty_colliders: Vec::new(),
             change_cursor: None,
             own_writes: Vec::new(),
+            pose_targets: WriteTargets::default(),
+            velocity_targets: WriteTargets::default(),
+            #[cfg(test)]
+            sequential_write_back: false,
             excluded: IdSet::default(),
             touched: Vec::new(),
             moving: Vec::new(),
@@ -2388,6 +2404,14 @@ impl Physics {
             }
         }
         ids.sort_unstable();
+        if ids.last().is_some_and(|(depth, _)| *depth == 0)
+            && ids.len() >= PARALLEL_WRITE_BACK_MIN
+            && ids.len() * 8 >= world.len()
+            && self.write_back_roots(world, &ids)
+        {
+            world.update_global_transforms();
+            return written;
+        }
         let mut any_written = false;
         let mut written_children = Vec::new();
         let mut synced_depth = 0;
@@ -2465,6 +2489,69 @@ impl Physics {
             }
         }
         written
+    }
+
+    /// Writes the poses and velocities of `ids`, all root bodies, with two
+    /// parallel passes over the ECS ([`World::par_write`]) instead of a few
+    /// lookups per body: the write-back of a pile of thousands of awake
+    /// bodies. Returns `false` when a body lacks its [`Transform`] or
+    /// [`Velocity`] (the sequential path inserts them).
+    fn write_back_roots(&mut self, world: &mut World, ids: &[(usize, EntityId)]) -> bool {
+        #[cfg(test)]
+        if self.sequential_write_back {
+            return false;
+        }
+        let rapier_bodies = &self.world.bodies;
+        let mut poses: Vec<(Vec3, Quat, Velocity)> = Vec::with_capacity(ids.len());
+        let mut targets: Vec<EntityId> = Vec::with_capacity(ids.len());
+        // `ids` ascends (sorted by depth, all 0, then id).
+        let mut states = OrderedLookup::new(&self.bodies, dense(ids.len(), self.bodies.len()));
+        for &(_, id) in ids {
+            let Some(body) = states.find(id).and_then(|s| rapier_bodies.get(s.handle)) else {
+                continue;
+            };
+            let translation = from_rp(body.translation());
+            let rotation = quat_from_rp(body.rotation());
+            // Never write a non-finite pose into the ECS (it would stick).
+            if !(translation.is_finite() && rotation.is_finite()) {
+                continue;
+            }
+            let velocity = Velocity {
+                linear: from_rp(body.linvel()),
+                angular: from_rp(body.angvel()),
+            };
+            poses.push((translation, rotation, velocity));
+            targets.push(id);
+        }
+        // Only the pose is simulated: the authored local scale is kept.
+        let posed = world.par_write::<Transform, _>(&mut self.pose_targets, &targets, |i, t| {
+            t.translation = poses[i].0;
+            t.rotation = poses[i].1;
+        });
+        let moved = posed
+            && world.par_write::<Velocity, _>(&mut self.velocity_targets, &targets, |i, v| {
+                *v = poses[i].2;
+            });
+        if !moved {
+            return false;
+        }
+        // `targets` ascends like `ids`.
+        let mut written = targets.iter().zip(&poses).peekable();
+        visit_bodies(&mut self.bodies, &targets, |id, state| {
+            while written.next_if(|(t, _)| **t < id).is_some() {}
+            if let Some((_, &(translation, rotation, velocity))) =
+                written.next_if(|(t, _)| **t == id)
+            {
+                state.synced_velocity = velocity;
+                state.written = true;
+                state.synced_pose = EcsPose {
+                    translation,
+                    rotation,
+                    parent: Affine3A::IDENTITY,
+                };
+            }
+        });
+        true
     }
 
     /// The pose of a body interpolated between the last two steps: `alpha`
