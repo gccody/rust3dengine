@@ -1,0 +1,179 @@
+// Port of Bevy's examples/stress_tests/many_foxes.rs (see README.md).
+//
+// Concentric rings of animated foxes run in opposite directions. The rings
+// are 2 m apart and the foxes in each ring at least 2 m apart around its
+// circumference. Each ring is one parent entity that the script turns; the
+// foxes are its children and play the model's "Run" clip.
+//
+// Keys (as in Bevy): Space pauses and resumes, Up / Down speed up / slow
+// down, Left / Right seek, Enter switches the clip. With `bench_frames`
+// set the runner records that many frame times once every fox plays (after
+// `warmup_frames`), prints one BENCH line and quits.
+
+export var count: int = 1000
+export var sync: bool = false
+export var bench_frames: int = 0
+export var warmup_frames: int = 300
+// The clip the first fox plays (updated when Enter switches it).
+export var playing: str = ""
+
+let RING_SPACING = 2.0
+let FOX_SPACING = 2.0
+let CLIPS = ["Run", "Walk", "Survey"]
+
+var rings: [entity] = []
+var ring_radius: [float] = []
+var ring_sign: [float] = []
+var foxes: [entity] = []
+var speed = 2.0
+var moving = true
+var paused = false
+var clip = 0
+var frames = 0
+var samples: [float] = []
+var ready_s = 0.0
+
+fn on_start() {
+    if bench_frames > 0 {
+        display.set_vsync(false)
+    }
+    let t0 = time.clock()
+    var ring_index = 0
+    var radius = RING_SPACING
+    var remaining = count
+    while remaining > 0 {
+        // Even rings face the other way and turn counter-clockwise.
+        var base = quat.identity()
+        var sign = -1.0
+        if ring_index % 2 == 0 {
+            base = quat.from_euler(0.0, math.pi(), 0.0)
+            sign = 1.0
+        }
+        let ring = world.spawn(f"Ring {ring_index}")
+        rings.push(ring)
+        ring_radius.push(radius)
+        ring_sign.push(sign)
+        let circumference = math.pi() * 2.0 * radius
+        let in_ring = math.min(int(circumference / FOX_SPACING), remaining)
+        let spacing = circumference / (float(in_ring) * radius)
+        for i in 0..in_ring {
+            let angle = float(i) * spacing
+            let fox = world.spawn_model("assets/models/Fox.glb", vec3(radius * math.cos(angle), 0.0, radius * math.sin(angle)))
+            fox.scale = vec3(0.01, 0.01, 0.01)
+            fox.rotation = base * quat.from_euler(0.0, -angle, 0.0)
+            fox.parent = ring
+            fox.play_animation(CLIPS[0])
+            if not sync {
+                fox.animation_time = float(foxes.len()) / 10.0
+            }
+            foxes.push(fox)
+        }
+        remaining -= in_ring
+        radius += RING_SPACING
+        ring_index += 1
+    }
+    playing = foxes[0].animation_clip()
+    // Camera: Bevy's placement, scaled with the outermost radius.
+    let zoom = 0.8
+    let cam = world.find("Camera")
+    let p = vec3(radius * 1.25 * zoom, radius * 0.5 * zoom, radius * 1.5 * zoom)
+    cam.position = p
+    cam.look_at(vec3(p.x, 0.0, p.z) * 0.2)
+    ready_s = time.clock() - t0
+    print(f"spawned {foxes.len()} foxes in {rings.len()} rings ({ready_s * 1000.0:.1} ms)")
+}
+
+fn on_update(dt: float) {
+    controls()
+    if moving {
+        for i in 0..rings.len() {
+            let theta = ring_sign[i] * speed / ring_radius[i] * dt
+            rings[i].rotation = quat.from_euler(0.0, theta, 0.0) * rings[i].rotation
+        }
+    }
+    if bench_frames > 0 {
+        measure()
+    }
+}
+
+fn controls() {
+    if input.key_pressed("Space") {
+        moving = not moving
+        paused = not paused
+        for f in foxes {
+            if paused {
+                f.animation_speed = 0.0
+            } else {
+                f.animation_speed = 1.0
+            }
+        }
+    }
+    if input.key_pressed("Up") {
+        speed *= 1.25
+        for f in foxes {
+            f.animation_speed *= 1.25
+        }
+    }
+    if input.key_pressed("Down") {
+        speed *= 0.8
+        for f in foxes {
+            f.animation_speed *= 0.8
+        }
+    }
+    if input.key_pressed("Left") {
+        for f in foxes {
+            f.animation_time -= 0.1
+        }
+    }
+    if input.key_pressed("Right") {
+        for f in foxes {
+            f.animation_time += 0.1
+        }
+    }
+    if input.key_pressed("Enter") {
+        clip = (clip + 1) % CLIPS.len()
+        for f in foxes {
+            f.crossfade_animation(CLIPS[clip], 0.25)
+        }
+        playing = foxes[0].animation_clip()
+    }
+}
+
+fn sorted(values: [float]) -> [float] {
+    var a = values.copy()
+    var gap = a.len() / 2
+    while gap > 0 {
+        for i in gap..a.len() {
+            let v = a[i]
+            var j = i
+            while j >= gap and a[j - gap] > v {
+                a[j] = a[j - gap]
+                j -= gap
+            }
+            a[j] = v
+        }
+        gap = gap / 2
+    }
+    return a
+}
+
+fn measure() {
+    frames += 1
+    if frames <= warmup_frames {
+        return
+    }
+    samples.push(time.unscaled_delta() * 1000.0)
+    if samples.len() < bench_frames {
+        return
+    }
+    let s = sorted(samples)
+    var total = 0.0
+    for v in s {
+        total += v
+    }
+    let avg = total / float(s.len())
+    let n = s.len()
+    print(f"BENCH ember test=many_foxes/{count} frames={n} frame_avg_ms={avg:.3} frame_p50_ms={s[n / 2]:.3} frame_p95_ms={s[math.min(int(float(n) * 0.95), n - 1)]:.3} frame_p99_ms={s[math.min(int(float(n) * 0.99), n - 1)]:.3} frame_max_ms={s[n - 1]:.3} fps={1000.0 / avg:.1} ready_s={ready_s:.3}")
+    bench_frames = 0
+    game.quit()
+}

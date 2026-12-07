@@ -1,0 +1,56 @@
+#![enable(implicit_some)]
+// Bevy's many_foxes scene: a 5000 m green plane, one shadow-casting sun and
+// the camera; scripts/foxes.spk spawns the fox rings and places the camera.
+// Lighting follows Bevy's defaults: a 10,000 lux sun (intensity 0.2543) seen
+// at EV100 9.7 (exposure_ev 5.3), no sky, and a dim ambient term.
+//
+// scenes/benchmark.scene.ron is this scene with the runner in bench mode.
+(
+  version: 2,
+  name: "Many Foxes",
+  settings: (
+    environment: (
+      exposure_ev: 5.3,
+      tonemapping: AgX,
+      ibl_intensity: 0.01,
+      sky_intensity: 1.0,
+      show_skybox: false,
+      clear_color: (0.000614, 0.000614, 0.000614),
+      bloom: (enabled: false),
+      ssao: (enabled: false),
+      shadows: (enabled: true, cascades: 4, resolution: 2048, max_distance: 106.4, pcf_radius: 1.5),
+      msaa_samples: 4,
+      fxaa: false,
+    ),
+  ),
+  entities: [
+    (
+      id: 1,
+      name: "Camera",
+      transform: (translation: (38.0, 15.2, 45.6), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      camera: (fov_y_degrees: 45.0, near: 0.1, far: 1000.0, primary: true),
+    ),
+    (
+      id: 2,
+      name: "Sun",
+      transform: (translation: (0.0, 10.0, 0.0), rotation: (-0.335836, 0.442931, 0.183468, 0.810781), scale: (1.0, 1.0, 1.0)),
+      directional_light: (color: (1.0, 1.0, 1.0), intensity: 0.2543, cast_shadows: true),
+    ),
+    (
+      id: 3,
+      name: "Plane",
+      transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (5000.0, 1.0, 5000.0)),
+      mesh_renderer: (
+        mesh: Primitive(Plane),
+        material: (base_color: (0.0732, 0.2140, 0.0732, 1.0), metallic: 0.0, roughness: 0.5),
+        cast_shadows: false,
+      ),
+    ),
+    (
+      id: 4,
+      name: "Foxes",
+      transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      script: (path: "scripts/foxes.spk"),
+    ),
+  ],
+)
