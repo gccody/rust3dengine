@@ -268,26 +268,24 @@ project README). The fixed problems are listed there; still open:
 
 The port of Bevy's `many_foxes` stress test compares skeletal animation and
 skinning throughput with Bevy 0.20.1 (see the project README). The fixed
-problems are listed there; still open:
+problems are listed there.
 
-* **No pipelined rendering.** Bevy renders frame N on its own thread while
-  the simulation computes frame N+1, so its frame costs max(simulation,
-  render). Ember's costs their sum: with 5000 foxes ~8 ms of simulation
-  plus ~8 ms of render preparation and submission. Extracting into a render
-  snapshot and recording on a render thread would hide whichever is
-  shorter.
-* **Skinned draws cost ~1 µs of CPU each in the renderer.** At 5000 foxes
-  extraction spends ~2.2 ms outside the (parallel) palettes, half of it on
-  the draw cache's `MeshRenderer` comparison and half reserving each
-  skin's palette, and `collect_draws` ~3 ms copying every palette,
-  checking it for finiteness and fitting deformed bounds joint by joint.
-  The per-draw palette work is independent and could run on the thread
-  pool once each draw's buffer offset is assigned (as `pose_skins` does);
-  a per-component change tick would make the cache check free.
-* **The full transform pass is memory bound at 2.8 ms** for 140,000
+Ember is now faster at both sizes (1.74 against 3.26 ms with 1000 foxes,
+10.85 against 11.54 ms with 5000). What remains of its 5000-fox frame:
+
+* **The full transform pass is memory bound at ~2.5 ms** for 140,000
   entities on ten cores: it streams the local transforms into a buffer, the
   products into another and those into the components. Fusing the gather
   into the per-subtree multiplication would drop one buffer.
+* **Clip sampling costs ~2.3 ms on the thread pool** (100,000 bones,
+  ~150 ns a channel): every channel binary-searches its keyframes and goes
+  through a width-generic scratch buffer. Remembering each playback's last
+  key and specialised translation/rotation/scale paths would cut it.
+* **Extraction is serial apart from the palettes and the cache check**
+  (~1.1 ms of its 2.5 ms): the per-draw loop copies each cached 480-byte
+  `DrawItem` and reserves its palette slice. A per-component change tick
+  would make the cache check free, and cached draws could be copied on the
+  thread pool once their offsets are known.
 * **Missing features met while porting:** no flat ambient light (a dim
   procedural sky stands in), no TonyMcMapface tonemapper (AgX is used), no
   `env` binding for the shadow distance (the port sets it in the scene) and

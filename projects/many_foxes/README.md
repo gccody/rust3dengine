@@ -68,22 +68,22 @@ milliseconds, the better figure in bold.
 
 | Foxes | entities (Ember) | frame avg Bevy | Ember | p50 Bevy | Ember | p95 Bevy | Ember | p99 Bevy | Ember | fps Bevy | Ember |
 |--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| 1000 | 28,000 | 3.28 | **2.72** | 3.28 | **2.69** | 3.63 | **2.97** | 3.90 | **3.16** | 305 | **368** |
-| 5000 | 140,000 | **11.44** | 16.87 | **11.32** | 16.88 | **14.78** | 17.38 | **16.38** | 18.18 | **87** | 59 |
+| 1000 | 28,000 | 3.26 | **1.74** | 3.26 | **1.70** | 3.66 | **2.02** | 3.90 | **2.57** | 307 | **575** |
+| 5000 | 140,000 | 11.54 | **10.85** | 11.41 | **10.71** | 15.08 | **11.92** | 16.65 | **12.93** | 87 | **92** |
 
-With 1000 foxes Ember is 17% faster than Bevy, with steadier frames. With
-5000, Bevy is 1.5 times faster. The difference is how a frame is
-scheduled. Bevy's pipelined rendering prepares and submits frame N on a
-render thread while the main thread simulates frame N+1, so its frame
-costs about the larger of the two. Ember does both on one thread, one
-after the other, so its frame costs their sum. With 5000 foxes Ember
-spends ~8 ms in the simulation (5.2 ms animating 120,000 bones, 2.8 ms of
-transform propagation) and ~8 ms extracting, preparing and submitting the
-render. Each half alone is faster than Bevy's frame, but their sum is
-not. With 1000 foxes both halves are small enough that Ember's lighter
-frame wins.
+Ember is faster at both sizes: 1.9 times Bevy's frame rate with 1000 foxes,
+6% faster on average with 5000, where its worst frames are also 21–22%
+shorter (p95, p99). Both engines now pipeline: the main thread extracts
+what the renderer needs, then simulates frame N+1 while a render thread
+prepares and submits frame N, so a frame costs extraction plus the larger
+of the two. With 5000 foxes Ember spends ~2.5 ms extracting (1.1 ms of it
+filling 120,000 joint matrices on the thread pool), ~7.9 ms simulating
+(0.6 ms scheduling the animators, 2.3 ms sampling their clips and 1.8 ms
+writing 100,000 bone transforms, all but the scheduling on the thread
+pool, and 2.5 ms of transform propagation) and ~4.5 ms preparing and
+submitting on the render thread, which the simulation hides.
 
-The port found eight bottlenecks, each fixed in its own pull request.
+The port found fourteen bottlenecks, each fixed in its own pull request.
 Frame times are the average with 1000 foxes, except where 5000 is marked.
 
 | PR | Fix | Frame before | after |
@@ -95,10 +95,17 @@ Frame times are the average with 1000 foxes, except where 5000 is marked.
 | [#23](https://github.com/gccody/rust3dengine/pull/23) | Keep the full transform pass's layout and buffers between frames | 31.3 (5000) | 24.0 (5000) |
 | [#24](https://github.com/gccody/rust3dengine/pull/24) | Write crowd poses through one ECS writer with cached handles | 24.0 (5000) | 17.8 (5000) |
 | [#25](https://github.com/gccody/rust3dengine/pull/25) | Depth-first, parallel global transforms | 3.22 / 17.8 (5000) | 2.84 / 16.9 (5000) |
+| [#27](https://github.com/gccody/rust3dengine/pull/27) | Cache skinned draws, check the draw cache on the thread pool | 16.9 (5000) | 16.0 (5000) |
+| [#28](https://github.com/gccody/rust3dengine/pull/28) | Pipeline rendering with the simulation (render thread) | 2.72 / 16.0 (5000) | 2.12 / 12.56 (5000) |
+| [#29](https://github.com/gccody/rust3dengine/pull/29) | Cull deformed draws on the thread pool, upload the frame's palettes as given | 12.56 (5000) | 12.39 (5000) |
+| [#30](https://github.com/gccody/rust3dengine/pull/30) | Write crowd poses on the thread pool (`World::par_write`) | 12.39 (5000) | 11.99 (5000) |
+| [#31](https://github.com/gccody/rust3dengine/pull/31) | Schedule animators by walking both id-ordered lists | 11.99 (5000) | 11.68 (5000) |
+| [#32](https://github.com/gccody/rust3dengine/pull/32) | Keep skins' joint handles between frames | 11.68 (5000) | 11.49 (5000) |
+| [#33](https://github.com/gccody/rust3dengine/pull/33) | One lookup per cached draw in extraction | 11.49 (5000) | 10.94 (5000) |
 
-Together they took the 1000-fox frame from 7.33 ms to 2.72 ms (2.7 times
-faster) and the 5000-fox frame from 31.3 ms to 16.9 ms. Still open, in
-`docs/backlog.md`: pipelined rendering, the renderer's CPU cost per
-skinned draw (~1 µs), the memory-bound transform pass, and the missing
-features the port worked around (flat ambient light, TonyMcMapface, a
-shadow-distance binding, sorting arrays in Spark).
+Together they took the 1000-fox frame from 7.33 ms to 1.74 ms (4.2 times
+faster) and the 5000-fox frame from 31.3 ms to 10.9 ms (2.9 times). Still
+open, in `docs/backlog.md`: the memory-bound transform pass, clip
+sampling, the serial part of extraction, and the missing features the port
+worked around (flat ambient light, TonyMcMapface, a shadow-distance
+binding, sorting arrays in Spark).
