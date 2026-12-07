@@ -228,6 +228,19 @@ fn register_settings(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     Ok(())
 }
 
+/// Seconds on a monotonic, high-resolution clock that starts at the first
+/// call (`time.clock()`). Unlike the frame times it advances during a hook,
+/// so scripts can time their own work, like Godot's `Time.get_ticks_usec()`.
+/// Wall-clock time is never deterministic: it is for measuring, not for
+/// gameplay.
+fn clock_seconds() -> f64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f64()
+}
+
 fn register_time(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     reg!(r.function(
         "time",
@@ -242,6 +255,13 @@ fn register_time(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         &[],
         Type::Float,
         |s: &mut GameState, _a: &[Value]| { Ok(Value::Float(s.time.unscaled_elapsed)) }
+    ));
+    reg!(r.function(
+        "time",
+        "clock",
+        &[],
+        Type::Float,
+        |_s: &mut GameState, _a: &[Value]| { Ok(Value::Float(clock_seconds())) }
     ));
     Ok(())
 }

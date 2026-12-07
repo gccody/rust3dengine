@@ -583,6 +583,25 @@ fn on_update(dt: float) {
 }
 ```
 
+`time.clock() -> float` reads a monotonic, high-resolution clock in seconds
+(its zero is arbitrary: subtract two readings). Unlike the frame times it
+moves while a hook runs, so it can time script work, like Godot's
+`Time.get_ticks_usec()`:
+
+```spark
+fn on_start() {
+    let t0 = time.clock()
+    for i in 0..100 {
+        world.spawn_primitive("cube", vec3(float(i), 0, 0))
+    }
+    print(f"spawning took {(time.clock() - t0) * 1000.0:.2} ms")
+}
+```
+
+It is real time, different on every run: use it to measure, never for
+gameplay (which must use `time.delta()` to stay deterministic and pause with
+the time scale).
+
 `time.fixed_alpha() -> float` is the fraction (0..1) of a fixed step that
 has passed since the last physics step. Physics bodies are drawn
 interpolated by this fraction between the last two steps (opt out per body
