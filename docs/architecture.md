@@ -113,13 +113,18 @@ polls gamepads and sets the logical `screen_size` and `scale_factor`; after
 it, it applies rumble and window requests (`state.rumble_requests`,
 `state.window`), mirrors the cursor state and presents.
 
-Presenting is split across two threads. The main thread prepares the frame
-(`SceneRenderer::prepare`: extraction, culling, batching, shadow planning and
-uploads), acquires the swapchain image, records the passes
+Presenting is pipelined across three threads, like Bevy's pipelined
+rendering. At the start of a frame the main thread extracts what the last
+simulation step left (`SceneRenderer::extract_frame`: the draws, lights,
+joint palettes and HUD, the only part that reads the world). Then, while it
+runs the next simulation step, an `ember-render` thread prepares that
+extraction (`SceneRenderer::prepare_extracted`: culling, batching, shadow
+planning and uploads), acquires the swapchain image, records the passes
 (`SceneRenderer::record`) and hands the command encoder and image to a
 `submit::FrameSubmitter`, whose `ember-submit` thread finishes the encoder
-(where wgpu validates and translates every pass), submits and presents it
-while the main thread already simulates and prepares the next frame. Queue
+(where wgpu validates and translates every pass), submits and presents it.
+A frame therefore costs about extraction plus the longer of simulation and
+render preparation, and shows the state one simulation step old. Queue
 writes take effect before any later submission, so the renderer's per-frame
 uploads must not run before the previous frame is submitted: the renderer
 calls a queue gate (`Renderer::set_queue_gate`, `FrameSubmitter::gate`) right

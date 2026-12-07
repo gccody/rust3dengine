@@ -19,6 +19,13 @@
 //! event loop, because some platforms stop delivering redraw requests to
 //! hidden windows and the game must keep simulating.
 //!
+//! Rendering is pipelined: each frame the main thread extracts the scene the last
+//! simulation step left, then simulates the next step while an `ember-render`
+//! thread prepares and records the extracted frame and an `ember-submit` thread
+//! submits and presents the one before (`ember_runtime::submit`). A frame costs
+//! about the extraction plus the longer of the two halves and shows the game
+//! one step old.
+//!
 //! Text input goes through the platform input method (IME) while a UI text
 //! field is edited or a script asked for it (`ember_runtime::text_input`).
 //!
@@ -74,7 +81,7 @@ use ember_runtime::logfile;
 use ember_runtime::movie::{self, MovieSettings};
 use ember_runtime::pause_menu::{self, MenuInput, PauseMenu, Routing};
 use ember_runtime::profiling::ProfileSession;
-use ember_runtime::render::{SceneRenderer, game_camera};
+use ember_runtime::render::{ExtractedScene, SceneRenderer, game_camera};
 use ember_runtime::scene_manager::DEFAULT_UPLOAD_BUDGET;
 use ember_runtime::submit::{FrameSubmitter, Submitted};
 use ember_runtime::surface_recovery::{AcquireOutcome, RecoveryAction, SurfaceRecovery};
@@ -176,6 +183,89 @@ impl ImeTarget for WindowIme<'_> {
             PhysicalSize::new(size.x.max(1.0) as u32, size.y.max(1.0) as u32),
         );
     }
+}
+
+/// A frame for the render thread, extracted from the game state (see
+/// `Player::redraw_frame`).
+struct RenderJob {
+    extracted: ExtractedScene,
+    /// The HUD and pause menu, in logical pixels.
+    ui: Vec<UiCommand>,
+    /// The logical screen size the HUD was laid out for.
+    screen_size: Vec2,
+}
+
+/// What the render thread did with a frame.
+enum Rendered {
+    /// Submitted, or skipped as the surface recovery decided; whether the frame was
+    /// presented.
+    Presented(bool),
+    /// Nothing was drawn: carry out this recovery step (on the main thread).
+    Recover(bool, RecoveryAction, Option<String>),
+}
+
+/// Prepares, records and submits an extracted frame (on the render thread). The
+/// frame is prepared before its swapchain image is acquired: culling, batching and
+/// shadow planning overlap the previous frame's submission on the submit thread
+/// (the renderer's uploads wait for it).
+fn render(
+    gfx: &mut Gfx,
+    recovery: &mut SurfaceRecovery,
+    present_misses: &mut PresentTracker,
+    job: RenderJob,
+) -> Rendered {
+    let render = ember_runtime::core::profiler::scope("render");
+    let (width, height) = gfx.surface.size();
+    let mut prepared = gfx
+        .renderer
+        .prepare_extracted(&gfx.ctx, &job.extracted, width, height);
+    drop(render);
+    // The previous image must be presented before the next is acquired.
+    gfx.settle();
+    let acquire = ember_runtime::core::profiler::scope("acquire");
+    let (outcome, frame) = match gfx.surface.acquire(&gfx.ctx) {
+        Ok(Some(frame)) => (AcquireOutcome::Frame, Some(frame)),
+        Ok(None) => (AcquireOutcome::Skipped, None),
+        Err(e) => (AcquireOutcome::Failed(e.to_string()), None),
+    };
+    drop(acquire);
+    // One outdated or timed-out acquire (after every resize) must not
+    // drop to the idle frame rate; several in a row do.
+    let presenting = present_misses.record(outcome == AcquireOutcome::Frame);
+    let (action, msg) = recovery.on_acquire(&outcome, Instant::now());
+    let frame = match (action, frame) {
+        (RecoveryAction::Render, Some(frame)) => frame,
+        (action, _) => return Rendered::Recover(presenting, action, msg),
+    };
+    if let Some(msg) = msg {
+        log::info!("{msg}");
+    }
+    let (width, height) = gfx.surface.size();
+    let render = ember_runtime::core::profiler::scope("render: record");
+    if prepared.size() != (width, height) {
+        // Acquiring reconfigured the surface to a new size.
+        prepared = gfx
+            .renderer
+            .prepare_extracted(&gfx.ctx, &job.extracted, width, height);
+    }
+    // HUD commands are in logical pixels; scale them to the swapchain on HiDPI
+    // displays.
+    let physical = Vec2::new(width as f32, height as f32);
+    let ui: Cow<'_, [UiCommand]> = if job.screen_size == physical {
+        Cow::Borrowed(&job.ui)
+    } else {
+        Cow::Owned(scale_commands(&job.ui, job.screen_size, physical))
+    };
+    let encoder = gfx.renderer.record(&gfx.ctx, prepared, &ui, frame.view());
+    drop(render);
+    // Finished, submitted and presented on the submit thread.
+    if let Some(done) = gfx.submitter.submit(encoder, Some(frame)) {
+        gfx.submitted(done);
+    }
+    for err in gfx.renderer.take_errors() {
+        log::error!("asset error: {err}");
+    }
+    Rendered::Presented(presenting)
 }
 
 fn fullscreen_mode(window: &Window) -> FullscreenMode {
@@ -375,13 +465,59 @@ impl Player {
             }
         }
         drop(housekeeping);
-        // Script output and errors are forwarded to the `log` crate by the
-        // engine log, so they appear on stderr and in the log file.
-        // While the pause menu is open the game stands still, input given
-        // to it meanwhile is dropped and unpausable audio keeps playing.
-        pause_menu::advance(&mut self.sim, dt);
-        for request in std::mem::take(&mut self.sim.state.rumble_requests) {
-            self.gamepads.rumble(&request);
+        if let Some(reason) = self.gfx.as_ref().and_then(|g| g.health.take_lost()) {
+            let (action, msg) = self.recovery.on_device_lost(&reason, Instant::now());
+            self.recover(event_loop, action, msg);
+            return;
+        }
+        let minimized = self.window.as_ref().and_then(|w| w.is_minimized()) == Some(true);
+        // The frame shown is the state the last simulation step left: it is extracted
+        // here, then prepared, recorded and submitted on a second thread while this one
+        // simulates the next step (one frame of latency, as with Bevy's pipelined
+        // rendering). The two only meet again at the end of the frame.
+        let job = if minimized { None } else { self.extract() };
+        let Player {
+            sim,
+            gfx,
+            recovery,
+            present_misses,
+            gamepads,
+            ..
+        } = self;
+        let rendered = std::thread::scope(|scope| {
+            let render = gfx.as_mut().zip(job).map(|(gfx, job)| {
+                std::thread::Builder::new()
+                    .name("ember-render".into())
+                    .spawn_scoped(scope, move || render(gfx, recovery, present_misses, job))
+            });
+            // Script output and errors are forwarded to the `log` crate by the
+            // engine log, so they appear on stderr and in the log file.
+            // While the pause menu is open the game stands still, input given
+            // to it meanwhile is dropped and unpausable audio keeps playing.
+            pause_menu::advance(sim, dt);
+            for request in std::mem::take(&mut sim.state.rumble_requests) {
+                gamepads.rumble(&request);
+            }
+            match render {
+                Some(Ok(handle)) => Some(
+                    handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                ),
+                Some(Err(e)) => {
+                    log::error!("cannot start the render thread: {e}");
+                    None
+                }
+                None => None,
+            }
+        });
+        match rendered {
+            Some(Rendered::Presented(presenting)) => self.presenting = presenting,
+            Some(Rendered::Recover(presenting, action, msg)) => {
+                self.presenting = presenting;
+                self.recover(event_loop, action, msg);
+            }
+            None => self.presenting = false,
         }
         // Assets decoded by an asynchronous scene load, a budget per frame. New
         // meshes and textures do not touch anything the frame on the render thread
@@ -400,29 +536,15 @@ impl Player {
         self.apply_ime();
         if self.sim.state.quit_requested {
             event_loop.exit();
-            return;
         }
-        if let Some(reason) = self.gfx.as_ref().and_then(|g| g.health.take_lost()) {
-            let (action, msg) = self.recovery.on_device_lost(&reason, Instant::now());
-            self.recover(event_loop, action, msg);
-            return;
-        }
-        if self.window.as_ref().and_then(|w| w.is_minimized()) == Some(true) {
-            self.presenting = false;
-            return;
-        }
-        self.present(event_loop);
     }
 
-    fn present(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(gfx) = &mut self.gfx else { return };
-        // The frame is prepared before its swapchain image is acquired: culling,
-        // batching and shadow planning overlap the previous frame's submission on
-        // the render thread (the renderer's uploads wait for it).
-        let render = ember_runtime::core::profiler::scope("render");
-        let (width, height) = gfx.surface.size();
+    /// Extracts the frame to show (the scene and the HUD, with the pause menu) from the
+    /// current state; `None` without a GPU.
+    fn extract(&mut self) -> Option<RenderJob> {
+        let gfx = self.gfx.as_mut()?;
         let state = &self.sim.state;
-        let mut prepared = gfx.renderer.prepare(
+        let extracted = gfx.renderer.extract_frame(
             &gfx.ctx,
             &state.world,
             &state.settings,
@@ -430,71 +552,14 @@ impl Player {
             game_camera(&state.world),
             &state.debug_lines,
             &[],
-            width,
-            height,
         );
-        drop(render);
-        // The previous image must be presented before the next is acquired.
-        gfx.settle();
-        let acquire = ember_runtime::core::profiler::scope("acquire");
-        let (outcome, frame) = match gfx.surface.acquire(&gfx.ctx) {
-            Ok(Some(frame)) => (AcquireOutcome::Frame, Some(frame)),
-            Ok(None) => (AcquireOutcome::Skipped, None),
-            Err(e) => (AcquireOutcome::Failed(e.to_string()), None),
-        };
-        drop(acquire);
-        // One outdated or timed-out acquire (after every resize) must not
-        // drop to the idle frame rate; several in a row do.
-        self.presenting = self.present_misses.record(outcome == AcquireOutcome::Frame);
-        let (action, msg) = self.recovery.on_acquire(&outcome, Instant::now());
-        match (action, frame) {
-            (RecoveryAction::Render, Some(frame)) => {
-                if let Some(msg) = msg {
-                    log::info!("{msg}");
-                }
-                let (width, height) = gfx.surface.size();
-                let state = &self.sim.state;
-                let render = ember_runtime::core::profiler::scope("render: record");
-                if prepared.size() != (width, height) {
-                    // Acquiring reconfigured the surface to a new size.
-                    prepared = gfx.renderer.prepare(
-                        &gfx.ctx,
-                        &state.world,
-                        &state.settings,
-                        state.assets.as_ref(),
-                        game_camera(&state.world),
-                        &state.debug_lines,
-                        &[],
-                        width,
-                        height,
-                    );
-                }
-                let physical = Vec2::new(width as f32, height as f32);
-                // HUD commands are in logical pixels; scale them to the
-                // swapchain on HiDPI displays.
-                let menu = self.pause_menu.commands(state.screen_size);
-                let logical: Cow<'_, [UiCommand]> = if menu.is_empty() {
-                    Cow::Borrowed(&state.ui)
-                } else {
-                    Cow::Owned(state.ui.iter().cloned().chain(menu).collect())
-                };
-                let ui: Cow<'_, [UiCommand]> = if state.screen_size == physical {
-                    logical
-                } else {
-                    Cow::Owned(scale_commands(&logical, state.screen_size, physical))
-                };
-                let encoder = gfx.renderer.record(&gfx.ctx, prepared, &ui, frame.view());
-                drop(render);
-                // Finished, submitted and presented on the render thread.
-                if let Some(done) = gfx.submitter.submit(encoder, Some(frame)) {
-                    gfx.submitted(done);
-                }
-                for err in gfx.renderer.take_errors() {
-                    log::error!("asset error: {err}");
-                }
-            }
-            (action, _) => self.recover(event_loop, action, msg),
-        }
+        let mut ui = state.ui.clone();
+        ui.extend(self.pause_menu.commands(state.screen_size));
+        Some(RenderJob {
+            extracted,
+            ui,
+            screen_size: state.screen_size,
+        })
     }
 
     /// Carries out a recovery step chosen by [`SurfaceRecovery`].

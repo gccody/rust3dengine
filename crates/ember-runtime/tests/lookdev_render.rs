@@ -500,3 +500,117 @@ fn reused_draws_follow_components_transforms_and_activation() {
     world.despawn(cube).unwrap();
     assert_eq!(shot(&world)[..3], [0, 0, 0], "despawned");
 }
+
+/// Records a prepared frame into a fresh `width`×`height` texture and reads it back (the
+/// path `ember-player` takes with its swapchain image).
+fn record_and_read(
+    renderer: &mut SceneRenderer,
+    ctx: &GpuContext,
+    prepared: ember_runtime::render::PreparedScene,
+) -> Vec<u8> {
+    let (width, height) = prepared.size();
+    let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("test target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut encoder = renderer.record(ctx, prepared, &[], &view);
+    let padded = (width * 4).div_ceil(256) * 256;
+    let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test readback"),
+        size: u64::from(padded * height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let start = std::time::Instant::now();
+    ctx.queue.submit([encoder.finish()]);
+    renderer.submitted(start, start.elapsed());
+    buffer.map_async(wgpu::MapMode::Read, .., |r| r.unwrap());
+    ctx.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    let mapped = buffer.get_mapped_range(..).unwrap();
+    mapped
+        .chunks(padded as usize)
+        .take(height as usize)
+        .flat_map(|row| row[..width as usize * 4].to_vec())
+        .collect()
+}
+
+/// `ember-player` extracts a frame, then prepares and records it on a second thread while
+/// the next simulation step changes the world: the frame shows the world as extracted,
+/// and can be prepared again for another target size.
+#[test]
+fn extracted_frames_show_the_world_as_it_was_extracted() {
+    let Some(ctx) = gpu() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let assets = FsAssetSource::new(dir.path());
+    let settings = dark_settings();
+    let mut world = cube_world(None);
+    let cube = world.find_by_name("Cube").unwrap();
+    world.get_mut::<MeshRenderer>(cube).unwrap().material = Material {
+        base_color: Vec4::new(0.0, 0.0, 0.0, 1.0),
+        emissive: Vec3::X,
+        ..Material::default()
+    };
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    let center = |px: &[u8], w: usize, h: usize| {
+        let i = ((h / 2) * w + w / 2) * 4;
+        [px[i], px[i + 1], px[i + 2]]
+    };
+    for _ in 0..2 {
+        let extracted =
+            renderer.extract_frame(&ctx, &world, &settings, &assets, camera(), &[], &[]);
+        // The simulation moves the cube out of view meanwhile.
+        world
+            .insert(cube, Transform::from_translation(Vec3::new(5.0, 0.0, 0.0)))
+            .unwrap();
+        world.update_global_transforms();
+        let prepared = renderer.prepare_extracted(&ctx, &extracted, 32, 32);
+        let red = center(&record_and_read(&mut renderer, &ctx, prepared), 32, 32);
+        assert!(red[0] > 200 && red[2] < 20, "{red:?}");
+        // The surface was resized: the same extraction, another size.
+        let prepared = renderer.prepare_extracted(&ctx, &extracted, 48, 24);
+        let px = record_and_read(&mut renderer, &ctx, prepared);
+        assert_eq!(px.len(), 48 * 24 * 4);
+        assert!(center(&px, 48, 24)[0] > 200);
+        // The next frame shows the cube moved away; then it comes back.
+        let prepared =
+            renderer.prepare(&ctx, &world, &settings, &assets, camera(), &[], &[], 32, 32);
+        assert_eq!(
+            center(&record_and_read(&mut renderer, &ctx, prepared), 32, 32),
+            [0, 0, 0]
+        );
+        world.insert(cube, Transform::default()).unwrap();
+        world.update_global_transforms();
+    }
+    assert!(renderer.take_errors().is_empty());
+}
