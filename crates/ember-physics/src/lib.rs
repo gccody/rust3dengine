@@ -647,6 +647,24 @@ impl Physics {
         self.bodies.len()
     }
 
+    /// Number of dynamic and kinematic bodies that are awake: the bodies the
+    /// solver integrated in the last step (sleeping bodies cost nothing).
+    /// The counterpart of Godot's "active objects" physics monitor.
+    pub fn awake_body_count(&self) -> usize {
+        self.world.islands.active_bodies().count()
+    }
+
+    /// Number of collider pairs that touched (had at least one active
+    /// contact point) in the last step, sensors not included. The
+    /// counterpart of Godot's "collision pairs" physics monitor.
+    pub fn contact_pair_count(&self) -> usize {
+        self.world
+            .narrow_phase
+            .contact_pairs()
+            .filter(|p| p.has_any_active_contact())
+            .count()
+    }
+
     /// Number of colliders in the simulation (colliders whose shape could
     /// not be built are not counted).
     pub fn collider_count(&self) -> usize {

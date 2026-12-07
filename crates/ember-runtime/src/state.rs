@@ -119,6 +119,9 @@ pub struct GameState {
     pub(crate) last_hit: Option<RayHit>,
     /// Every hit of the last query (`physics.hit_*_at`).
     pub(crate) last_hits: Vec<RayHit>,
+    /// Wall-clock seconds the last physics step took: sync, step and
+    /// write-back (`physics.step_ms()`).
+    pub(crate) physics_step_seconds: f64,
     /// The project's named collision layers.
     pub(crate) collision_layers: CollisionLayers,
     /// Voices started by each entity (several may overlap).
@@ -200,6 +203,7 @@ impl GameState {
             pending_destroy: BTreeSet::new(),
             last_hit: None,
             last_hits: Vec::new(),
+            physics_step_seconds: 0.0,
             collision_layers: CollisionLayers::default(),
             entity_voices: BTreeMap::new(),
             model_cache: HashMap::new(),

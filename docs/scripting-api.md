@@ -619,6 +619,10 @@ simulated pose) to move in step with what is drawn.
 | `physics.mask(names: str)` | `int` | Mask of several layers: `"player\|enemy"` (also `,`), `"all"`, `"none"`. Masks are plain ints: `physics.layer("a") + physics.layer("b")` works too. |
 | `physics.gravity()` / `physics.set_gravity(g: vec3)` | | |
 | `physics.substeps()` | `int` | Solver substeps per physics step (project setting `simulation.physics_substeps`, default 4). A constant force `f` on mass `m` moves a body by `v*dt + (f/m)*dt*dt*(n+1)/(2n)` per step, so trajectory previews can integrate exactly like the engine. With 1 substep the step is symplectic Euler, which keeps orbits under script gravity from gaining energy. |
+| `physics.step_ms()` | `float` | Wall-clock milliseconds the last physics step took (syncing the world into the simulation, the solver step and writing poses back; not the `on_collision` hooks it triggers). For benchmarks and debug HUDs, or to spawn less debris when physics gets expensive. 0 before the first step. |
+| `physics.body_count()` | `int` | Rigid bodies in the simulation (fixed, kinematic and dynamic). |
+| `physics.awake_body_count()` | `int` | Dynamic and kinematic bodies that are awake, i.e. that the last step simulated; resting bodies fall asleep and cost almost nothing. |
+| `physics.contact_pair_count()` | `int` | Collider pairs that touched (at least one contact point) in the last step; sensor overlaps are not counted. |
 
 Query masks select colliders by their *layers* only; a collider's own mask
 only decides what it touches. Overlaps return *collider* entities (the

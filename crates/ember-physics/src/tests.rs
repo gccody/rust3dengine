@@ -863,3 +863,26 @@ fn deactivating_a_parent_removes_child_colliders_and_ends_contacts() {
     let events = step(&mut p, &mut w, 10);
     assert!(events.is_empty(), "no contacts while inactive");
 }
+
+#[test]
+fn awake_bodies_and_contact_pairs_are_counted() {
+    let mut world = World::new();
+    let mut physics = Physics::default();
+    floor(&mut world);
+    let a = ball(&mut world, Vec3::new(0.0, 3.0, 0.0));
+    ball(&mut world, Vec3::new(5.0, 3.0, 0.0));
+    step(&mut physics, &mut world, 1);
+    assert_eq!(physics.body_count(), 3);
+    // Both balls fall; the fixed floor is never "awake".
+    assert_eq!(physics.awake_body_count(), 2);
+    assert_eq!(physics.contact_pair_count(), 0);
+    // Resting on the floor: one touching pair per ball.
+    step(&mut physics, &mut world, 90);
+    assert_eq!(physics.contact_pair_count(), 2);
+    // Removing one ball leaves one pair; at rest, the other falls asleep.
+    world.despawn(a).unwrap();
+    step(&mut physics, &mut world, 1);
+    assert_eq!(physics.contact_pair_count(), 1);
+    step(&mut physics, &mut world, 300);
+    assert_eq!(physics.awake_body_count(), 0);
+}
