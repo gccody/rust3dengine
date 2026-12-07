@@ -75,6 +75,7 @@ pub mod lookdev;
 pub mod material_shader;
 pub mod navigation;
 pub mod pak;
+pub mod par_write;
 pub mod particle_presets;
 pub mod particles;
 pub mod persistent;
@@ -104,6 +105,7 @@ pub use lookdev::SpotLight;
 pub use navigation::{
     NavAgent, NavArea, NavGeometrySource, NavLink, NavMeshSurface, NavObstacle, NavObstacleShape,
 };
+pub use par_write::WriteTargets;
 pub use particle_presets::EffectPreset;
 pub use particles::{
     CurveInterpolation, EmitterShape, Flipbook, FloatRange, MeshParticleAlign, ParticleBlend,

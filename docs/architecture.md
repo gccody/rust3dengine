@@ -322,12 +322,19 @@ never sees clips, and the runtime glues the two together.
 Crowds animate in parallel: with 64 or more playing animators, advancing the
 players, finding crossed event markers and sampling the poses runs on rayon's
 thread pool (each animator needs only its own state and its shared clip
-library); events and root motion, then the pose writes into the world,
-follow sequentially in entity-id order, so results are bit-identical to a
-serial update (a unit test compares both paths). Poses are written through
-one `World::writer::<Transform>()` per frame, and each animator keeps its
-bones' ECS handles (`HandleCache`) between frames, so a bone costs one
-checked write rather than an id lookup plus a component lookup. The renderer poses skins the same
+library), and each animator lists the bones its pose moves; events and
+root motion follow sequentially in entity-id order. A crowd's poses are then
+written on the thread pool too, through `World::par_write`: hecs hands out
+many components mutably only through a query, so the query's batches run in
+parallel and each bone finds its slot in a table from ECS index to target
+(built from the bone list, kept while the list stays the same, every write
+checked against the entity's handle and id; a bone without a `Transform` or
+bound twice sends that frame down the sequential path). Each bone is written
+by exactly one call, so results are bit-identical to a serial update (unit
+tests compare both paths). A few animators write through one
+`World::writer::<Transform>()` per frame instead, keeping their bones' ECS
+handles (`HandleCache`) between frames, so a bone costs one checked write
+rather than an id lookup plus a component lookup. The renderer poses skins the same
 way: extraction reserves each skinned draw's slice of the joint palette
 buffer, then from 64 skinned draws the palettes
 (`ember_animation::joint_palette_into`) are filled on the thread pool, each
@@ -337,8 +344,9 @@ frame, in a buffer that keeps its length so reserving writes nothing), and
 large scenes validate the draw cache on the thread pool. The per-frame animation update
 allocates at most twice once warmed up, whatever the crowd size (each
 animator keeps its pose buffer, prepared event markers, bindings and their
-handles; the pose writer and, for a crowd sampled in parallel, one list
-allocate per frame; a counting-allocator test enforces it). Known limits:
+handles; the pose writer, or for a crowd the list of stepping animators and
+the batches of the parallel write, allocate per frame; a counting-allocator
+test enforces it). Known limits:
 
 * Root-motion pinning and extraction use the base layer only; yaw extraction
   wraps each sampled segment to ±180°, so a clip must not turn half a

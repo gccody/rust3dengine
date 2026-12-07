@@ -96,6 +96,35 @@ impl ChangeLog {
         self.entries.push(id);
     }
 
+    /// Logs edits of every id of `ids`, as [`ChangeLog::push`] on each
+    /// would, but with bulk copies (a crowd's pose writes log 100,000 bones a
+    /// frame). Repeats inside `ids` stay logged: an over-count.
+    pub(crate) fn push_all(&mut self, ids: &[EntityId], limit: usize) {
+        let mut rest = ids;
+        if let Some((first, tail)) = rest.split_first()
+            && self.head() > self.sealed
+            && self.entries.last() == Some(first)
+        {
+            rest = tail;
+        }
+        let limit = limit.max(2);
+        while !rest.is_empty() {
+            if self.entries.len() >= limit {
+                let dropped = self.entries.len() / 2;
+                self.entries.drain(..dropped);
+                self.base += dropped as u64;
+                continue;
+            }
+            if self.entries.capacity() < limit {
+                // As in `push`: grow to the limit at once.
+                self.entries.reserve_exact(limit - self.entries.len());
+            }
+            let (now, later) = rest.split_at((limit - self.entries.len()).min(rest.len()));
+            self.entries.extend_from_slice(now);
+            rest = later;
+        }
+    }
+
     /// The head, as a cursor handed to a reader (see `sealed`).
     pub(crate) fn seal(&mut self) -> u64 {
         self.sealed = self.head();
@@ -131,6 +160,36 @@ mod tests {
 
     fn e(n: u64) -> EntityId {
         EntityId(n)
+    }
+
+    #[test]
+    fn bulk_logging_matches_one_push_per_id() {
+        // Several batches through a small limit: the oldest half is dropped
+        // as often as by single pushes, and a batch repeating the last entry
+        // does not log it twice.
+        let (mut one, mut bulk) = (ChangeLog::default(), ChangeLog::default());
+        let batches: [Vec<EntityId>; 4] = [
+            (1..=7).map(e).collect(),
+            (7..=30).map(e).collect(),
+            Vec::new(),
+            (30..=33).map(e).collect(),
+        ];
+        for (i, batch) in batches.iter().enumerate() {
+            if i == 3 {
+                // A reader's cursor between batches: a repeat is logged again.
+                one.seal();
+                bulk.seal();
+            }
+            for &id in batch {
+                one.push(id, 10);
+            }
+            bulk.push_all(batch, 10);
+            assert_eq!((one.base, &one.entries), (bulk.base, &bulk.entries));
+        }
+        bulk.push_all(&[e(33), e(34)], 10);
+        one.push(e(33), 10);
+        one.push(e(34), 10);
+        assert_eq!((one.base, &one.entries), (bulk.base, &bulk.entries));
     }
 
     #[test]

@@ -90,14 +90,21 @@ impl GlobalPass {
     /// without one get it inserted. `index` maps ids to ECS entities.
     pub(crate) fn run(&mut self, ecs: &mut hecs::World, index: &IdMap<Entity>) {
         let parallel = self.force_parallel || index.len() >= PARALLEL_MIN;
-        let current =
-            self.laid_out && self.entities.len() == index.len() && self.gather(ecs, parallel);
+        let current = {
+            let _scope = crate::profiler::scope("transforms: gather");
+            self.laid_out && self.entities.len() == index.len() && self.gather(ecs, parallel)
+        };
         if !current {
+            let _scope = crate::profiler::scope("transforms: lay out");
             self.lay_out(ecs, index);
             let found = self.gather(ecs, parallel);
             debug_assert!(found, "a fresh layout matches the world");
         }
-        self.compute(parallel);
+        {
+            let _scope = crate::profiler::scope("transforms: compute");
+            self.compute(parallel);
+        }
+        let _scope = crate::profiler::scope("transforms: write");
         self.write(ecs, parallel);
     }
 
