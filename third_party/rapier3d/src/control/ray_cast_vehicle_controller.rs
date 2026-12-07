@@ -1,3 +1,4 @@
+// Modified for Ember: see third_party/README.md.
 //! A vehicle controller based on ray-casting, ported and modified from Bullet’s `btRaycastVehicle`.
 use crate::alloc_prelude::*;
 
@@ -152,7 +153,8 @@ pub struct Wheel {
     /// The wheel’s current rotation on its axle.
     pub rotation: Real,
     delta_rotation: Real,
-    roll_influence: Real, // TODO: make this public?
+    /// How much of the side impulse rolls the chassis (0: none, 1: all).
+    pub roll_influence: Real,
     /// The maximum force applied by the suspension.
     pub max_suspension_force: Real,
 
@@ -172,7 +174,8 @@ pub struct Wheel {
     suspension_relative_velocity: Real,
     /// The force applied by the suspension.
     pub wheel_suspension_force: Real,
-    skid_info: Real,
+    /// How much the wheel grips (1: no slip, 0: sliding), after the last update.
+    pub skid_info: Real,
 }
 
 impl Wheel {

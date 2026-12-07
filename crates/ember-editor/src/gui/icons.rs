@@ -302,3 +302,5 @@ pub const CARET_UP: &str = "\u{E13C}";
 pub const PLAY_CIRCLE: &str = "\u{E3D2}";
 /// Phosphor `stop_circle`.
 pub const STOP_CIRCLE: &str = "\u{E46E}";
+/// Phosphor `steering_wheel`.
+pub const STEERING_WHEEL: &str = "\u{E9AC}";

@@ -738,6 +738,54 @@ motion you give it (add gravity to `velocity` yourself) and is the tool for
 custom movement (wall running, swimming, ladders). Don't mix the two on one
 character in the same step.
 
+### Vehicles
+
+A **Vehicle** is a dynamic body driven by raycast **Vehicle Wheels** on its
+child entities (the model of Godot's `VehicleBody3D`, Bullet's
+`btRaycastVehicle` and rapier's vehicle controller): each wheel casts a ray
+down from its mount, and the suspension, engine, brake and tyre forces push
+the chassis where it touches the ground. Wheels are not bodies; the physics
+poses the wheel entities (suspension, steering, spin), so a wheel mesh on
+them turns and bounces. The vehicle drives along its local +Z with +Y up;
+positive `steering` turns left. Field names, units and defaults are
+Godot's, so a car tuned there drives the same way here.
+
+```spark
+fn on_fixed_update(dt: float) {
+    self.engine_force = input.axis("S", "W") * 40.0
+    self.brake = 0.0
+    if input.key_pressed("Space") {
+        self.brake = 2.0
+    }
+    // Turn the wheels towards the target at 1.5 rad/s.
+    let target = input.axis("D", "A") * 0.4
+    let turn = 1.5 * dt
+    self.steering = math.clamp(target, self.steering - turn, self.steering + turn)
+}
+```
+
+| Member | Type | Description |
+|--------|------|-------------|
+| `add_vehicle()` | | Make the entity a vehicle (its rigid body becomes dynamic; one is added if missing). Give it colliders for the chassis. |
+| `add_vehicle_wheel(position: vec3, radius: float, traction: bool, steering: bool)` | `entity` | Add a wheel entity under the vehicle at `position` (local; the ray goes along the wheel's local −Y). `traction` wheels are driven by `engine_force`, `steering` wheels turn with `steering`. Returns the wheel. |
+| `engine_force` | `float` | Force (N) each traction wheel pushes with; negative reverses. At most 10⁷ in size. |
+| `brake` | `float` | Braking impulse of every wheel (Godot's units: 1–5 for a car), 0 to 10⁷. |
+| `steering` | `float` | Steering angle of the steering wheels (radians, −π/2 to π/2). |
+| `vehicle_speed` | `float` | Read-only: speed along the vehicle's forward axis (m/s, negative reversing). |
+| `set_wheel_suspension(stiffness: float, travel: float, rest_length: float)` | | On a wheel: spring stiffness per kg of chassis (Godot's `suspension_stiffness`), travel each way from rest (m) and rest length (m). |
+| `set_wheel_damping(compression: float, relaxation: float)` | | On a wheel: damping while compressing and extending. |
+| `set_wheel_friction(friction_slip: float, roll_influence: float)` | | On a wheel: tyre grip (low values slide, 10+ grips) and how much side forces roll the chassis (0 keeps it upright, 1 is physical). |
+| `wheel_in_contact` | `bool` | Read-only, on a wheel: its ray touched the ground in the last step. |
+| `wheel_skid` | `float` | Read-only, on a wheel: grip, 1 holding to 0 sliding (0 in the air). Use it for skid marks and tyre sounds. |
+| `wheel_rpm` | `float` | Read-only, on a wheel: spin in revolutions per minute. |
+
+The controls are fields of the Vehicle component, so the inspector shows
+them; the wheel tuning is on each **Vehicle Wheel** (radius, rest length,
+travel, stiffness, damping, friction slip, roll influence, max suspension
+force). A wheel's mount is where it was when the vehicle was first
+simulated, and a wheel must be a direct child of its vehicle. A parked
+vehicle falls asleep like any body; any non-zero control wakes it.
+
 ### Contacts
 
 ```spark

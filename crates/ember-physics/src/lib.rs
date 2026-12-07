@@ -75,6 +75,7 @@ mod events;
 mod joints;
 mod queries;
 mod shapes;
+mod vehicles;
 
 pub use character::{CharacterMove, MAX_CHARACTER_DT, MAX_CHARACTER_MOTION};
 pub use character_motor::MAX_JUMP_HEIGHT;
@@ -86,6 +87,7 @@ pub use shapes::{
     MAX_CACHED_MESH_ELEMENTS, MAX_MESH_TRIANGLES, MAX_MESH_VERTICES, MESH_SCALE_STEP, MeshGeometry,
     MeshProvider,
 };
+pub use vehicles::WheelReading;
 
 use character::CharacterState;
 use character_motor::MotorState;
@@ -781,6 +783,8 @@ pub struct Physics {
     retired: Vec<rp::ColliderHandle>,
     joints: BTreeMap<EntityId, JointState>,
     characters: BTreeMap<EntityId, CharacterState>,
+    /// Raycast vehicles (see `vehicles`).
+    vehicles: vehicles::Vehicles,
     motors: BTreeMap<EntityId, MotorState>,
     /// What characters touch (their collision events).
     touches: Touches,
@@ -869,6 +873,7 @@ impl Physics {
             retired: Vec::new(),
             joints: BTreeMap::new(),
             characters: BTreeMap::new(),
+            vehicles: vehicles::Vehicles::default(),
             motors: BTreeMap::new(),
             touches: Touches::default(),
             world_anchor: None,
@@ -1357,6 +1362,7 @@ impl Physics {
         }
         self.update_mass_properties(&mass_dirty);
         self.sync_joints(world, &inactive);
+        self.sync_vehicles(world, &inactive);
         self.characters.retain(|id, _| world.contains(*id));
         self.motors.retain(|id, _| world.contains(*id));
         self.retain_character_touches(world);
@@ -2150,6 +2156,10 @@ impl Physics {
         }
         self.world.integration_parameters.dt = dt;
         {
+            let _s = ember_core::profiler::scope("physics: vehicles");
+            self.update_vehicles(dt);
+        }
+        {
             let _s = ember_core::profiler::scope("physics: rapier step");
             self.world.step_with_events(&(), &self.collector);
         }
@@ -2297,6 +2307,7 @@ impl Physics {
         // the sync re-reads everything).
         let start = world.change_cursor();
         let written = self.write_back_poses(world);
+        self.write_wheel_poses(world);
         self.note_own_writes(start, world.change_cursor());
         // A fixed body below a written one is not written itself, but its
         // world pose followed its ancestor: the sync must still move it (its

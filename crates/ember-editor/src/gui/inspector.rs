@@ -167,6 +167,18 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
             "Physics",
             "Moves a character from a script (self.walk and self.jump, or move_and_slide): gravity, jumps, steps, slopes, ground snapping, moving platforms.",
         ),
+        "vehicle" => (
+            "Vehicle",
+            icons::STEERING_WHEEL,
+            "Physics",
+            "A car or truck on raycast wheels (child Vehicle Wheel entities): scripts set engine force, brake and steering.",
+        ),
+        "vehicle_wheel" => (
+            "Vehicle Wheel",
+            icons::STEERING_WHEEL,
+            "Physics",
+            "One wheel of the Vehicle on its parent: suspension, grip and whether the engine or steering drives it.",
+        ),
         "particle_emitter" => (
             "Particle Emitter",
             icons::FIRE,

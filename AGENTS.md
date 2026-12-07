@@ -10,7 +10,7 @@ contributor. Read it before changing code.
 |------|------|
 | `crates/ember-core` | ECS world (hecs, stable `EntityId`s), components, scenes/prefabs (RON), input, time, project manifest, asset sources, `.pak` bundles |
 | `crates/spark` (package `spark-lang`, lib `spark`) | Spark lexer → parser → module loader (`import`) → type checker → register bytecode → VM → Cranelift JIT tier (`src/jit/`, feature `jit`). Engine-agnostic (imports are resolved by the host through `ImportResolver`) |
-| `crates/ember-physics` | rapier3d integration (sync, step, write-back, events, queries) |
+| `crates/ember-physics` | rapier3d integration (sync, step, write-back, events, queries, raycast vehicles) |
 | `crates/ember-audio` | kira playback + spatial voices, silent fallback |
 | `crates/ember-renderer` | wgpu PBR renderer (IBL, CSM+PCF, SSAO, bloom, ACES/AgX, GPU skinning and morph targets, instanced particle billboards), glTF import. No ECS knowledge |
 | `crates/ember-animation` | Engine-agnostic animation: clips, sampling, layered players, crossfades, blending, events, root motion, joint palettes, easing. Depends only on glam |
