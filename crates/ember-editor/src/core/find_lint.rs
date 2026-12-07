@@ -123,17 +123,41 @@ struct Snapshot {
 }
 
 /// Cache of the project's entity names and tags (see the module docs).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct NameIndex {
     files: RefCell<BTreeMap<String, Stamped>>,
     snapshot: RefCell<Option<Snapshot>>,
+    /// The counter of project file writes the snapshot follows: the
+    /// process-wide [`PROJECT_GENERATION`], or a test's own counter, so tests
+    /// that write files in parallel cannot invalidate another test's cache.
+    generation: &'static AtomicU64,
+}
+
+impl Default for NameIndex {
+    fn default() -> Self {
+        Self {
+            files: RefCell::default(),
+            snapshot: RefCell::default(),
+            generation: &PROJECT_GENERATION,
+        }
+    }
 }
 
 impl NameIndex {
+    /// An index that follows its own write counter instead of the
+    /// process-wide one (tests).
+    #[cfg(test)]
+    fn with_generation(generation: &'static AtomicU64) -> Self {
+        Self {
+            generation,
+            ..Self::default()
+        }
+    }
+
     /// The project's names and tags: the cached snapshot while it is fresh,
     /// otherwise a new one.
     pub(crate) fn project(&self, assets: &dyn AssetSource) -> Arc<ProjectNames> {
-        let generation = PROJECT_GENERATION.load(Ordering::Relaxed);
+        let generation = self.generation.load(Ordering::Relaxed);
         if let Some(s) = self.snapshot.borrow().as_ref()
             && s.generation == generation
             && s.taken.elapsed() < MAX_AGE
@@ -806,20 +830,18 @@ mod tests {
             inner: FsAssetSource::new(dir.path()),
             lists: AtomicUsize::new(0),
         };
-        let index = NameIndex::default();
+        // Its own write counter: tests running in parallel save project
+        // files, which bumps the process-wide one.
+        static GENERATION: AtomicU64 = AtomicU64::new(0);
+        let index = NameIndex::with_generation(&GENERATION);
         let open = World::new();
         for i in 0..20 {
             let src = format!("fn on_start() {{\n    let w = world.find(\"Wheel_FL{i}\")\n}}\n");
             let d = find_warnings(&index, &assets, &[&open], "scripts/car.spk", &src);
             assert_eq!(d.len(), 1);
         }
-        // Other tests bump the shared generation while this one runs, so a
-        // few walks may happen; twenty keystrokes must not walk twenty times.
-        assert!(
-            assets.lists.load(Ordering::Relaxed) <= 3,
-            "{} walks",
-            assets.lists.load(Ordering::Relaxed)
-        );
+        // Twenty keystrokes within the snapshot's lifetime walk once.
+        assert_eq!(assets.lists.load(Ordering::Relaxed), 1, "project walks");
         // A name every world has needs no walk at all.
         let before = assets.lists.load(Ordering::Relaxed);
         index.invalidate();
