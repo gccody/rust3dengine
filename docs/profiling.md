@@ -87,6 +87,7 @@ count: draw calls                  238.903    248.000    290.000    298.000
 | `renderer: submit`, `present` (thread `ember-submit`) | The player's render thread (`ember_runtime::submit::FrameSubmitter`): finishing the command encoder, `Queue::submit` and presenting, overlapped with the next frame's simulation and preparation |
 | `simulation` | `Simulation::frame` |
 | `sim: frame begin`, `sim: fixed step`, `sim: physics`, `sim: navigation`, `sim: interpolation`, `sim: lifecycle`, `sim: messages`, `sim: animation`, `sim: frame end`, `sim: ui events` | The simulation's frame steps (`simulation/flow.rs`) |
+| `physics: global transforms`, `physics: sync` (`physics sync: bodies`, `physics sync: colliders`, `physics sync: query bounds`), `physics: step` (`physics: rapier step`), `physics: write back` | Inside `sim: physics`: the ECS-to-rapier sync, rapier's step and the pose write-back (`ember-physics`), to tell the engine's share of a physics step from rapier's |
 | `scripts` | Every script hook call (`on_update`, `on_fixed_update`, collision callbacks...) |
 | `render: extract` (`extract: gather`, `extract: meshes`, `extract: lights & effects`), `render: probes`, `hud` | The runtime's scene renderer (`render.rs`) |
 | `renderer: prepare` (`prepare: collect draws`, `prepare: shadow batches`, `prepare: uploads & effects`), `renderer: encode` | The renderer's CPU phases, measured by `ember-renderer` (`FrameStats::cpu`) and forwarded by the runtime (its `renderer: submit` is timed by the runtime's own scope instead) |
