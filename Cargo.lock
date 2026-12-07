@@ -1188,6 +1188,7 @@ dependencies = [
 name = "ember-physics"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "ember-core",
  "glam 0.34.3",
  "log",

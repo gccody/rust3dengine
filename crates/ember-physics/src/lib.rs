@@ -533,6 +533,10 @@ pub struct Physics {
     world: rp::PhysicsWorld,
     bodies: BTreeMap<EntityId, BodyState>,
     colliders: BTreeMap<EntityId, ColliderState>,
+    /// The colliders attached to each body (`ColliderState::body`), so
+    /// removing a body or recomputing its mass visits only its own
+    /// colliders instead of every collider in the world.
+    body_colliders: BTreeMap<EntityId, BTreeSet<EntityId>>,
     collider_entities: HashMap<rp::ColliderHandle, EntityId>,
     joints: BTreeMap<EntityId, JointState>,
     characters: BTreeMap<EntityId, CharacterState>,
@@ -582,6 +586,7 @@ impl Physics {
             world,
             bodies: BTreeMap::new(),
             colliders: BTreeMap::new(),
+            body_colliders: BTreeMap::new(),
             collider_entities: HashMap::new(),
             joints: BTreeMap::new(),
             characters: BTreeMap::new(),
@@ -732,11 +737,10 @@ impl Physics {
             // with their stored frames.
             self.world.remove_body_with_colliders(state.handle, false);
             let attached: Vec<EntityId> = self
-                .colliders
-                .iter()
-                .filter(|(_, c)| c.body == Some(id))
-                .map(|(e, _)| *e)
-                .collect();
+                .body_colliders
+                .get(&id)
+                .map(|set| set.iter().copied().collect())
+                .unwrap_or_default();
             for c in attached {
                 self.remove_collider(c);
             }
@@ -744,9 +748,18 @@ impl Physics {
     }
 
     fn remove_collider(&mut self, id: EntityId) {
-        if let Some(state) = self.colliders.remove(&id)
-            && let Some(handle) = state.handle
+        let Some(state) = self.colliders.remove(&id) else {
+            return;
+        };
+        if let Some(body) = state.body
+            && let Some(set) = self.body_colliders.get_mut(&body)
         {
+            set.remove(&id);
+            if set.is_empty() {
+                self.body_colliders.remove(&body);
+            }
+        }
+        if let Some(handle) = state.handle {
             self.world.remove_collider(handle);
             // Keep the handle mapping until pending events are drained so
             // "stopped" events for removed colliders can still be resolved.
@@ -1236,6 +1249,9 @@ impl Physics {
                             None
                         }
                     };
+                    if let Some(b) = body_entity {
+                        self.body_colliders.entry(b).or_default().insert(id);
+                    }
                     self.colliders.insert(
                         id,
                         ColliderState {
@@ -1369,7 +1385,8 @@ impl Physics {
                 continue;
             }
             let mut props = rp::MassProperties::default();
-            for c in self.colliders.values().filter(|c| c.body == Some(*id)) {
+            let attached = self.body_colliders.get(id).into_iter().flatten();
+            for c in attached.filter_map(|c| self.colliders.get(c)) {
                 let Some(co) = c.handle.and_then(|h| self.world.colliders.get(h)) else {
                     continue;
                 };

@@ -335,6 +335,64 @@ fn removing_components_and_entities_cleans_up() {
     assert_eq!(p.body_count(), 0);
 }
 
+/// `body_colliders` is what a full scan of the collider states says.
+fn assert_body_index(p: &Physics) {
+    let mut expected: BTreeMap<EntityId, BTreeSet<EntityId>> = BTreeMap::new();
+    for (id, c) in &p.colliders {
+        if let Some(b) = c.body {
+            expected.entry(b).or_default().insert(*id);
+        }
+    }
+    assert_eq!(p.body_colliders, expected);
+}
+
+#[test]
+fn the_body_collider_index_follows_every_change() {
+    let mut w = World::new();
+    let mut p = Physics::default();
+    floor(&mut w);
+    let body = ball(&mut w, Vec3::new(0.0, 3.0, 0.0));
+    w.get_mut::<RigidBody>(body).unwrap().mass = 2.0;
+    let part = w.spawn_named("Part");
+    w.insert(part, Parent(body)).unwrap();
+    w.insert(part, Transform::from_translation(Vec3::X))
+        .unwrap();
+    w.insert(part, Collider::default()).unwrap();
+    // A collider that cannot be built is attached without a handle.
+    let broken = w.spawn_named("Broken");
+    w.insert(broken, Parent(body)).unwrap();
+    w.insert(
+        broken,
+        Collider {
+            shape: ColliderShape::Sphere { radius: -1.0 },
+            ..Collider::default()
+        },
+    )
+    .unwrap();
+    step(&mut p, &mut w, 1);
+    assert_eq!(p.body_colliders[&body].len(), 3);
+    assert_body_index(&p);
+    // Explicit mass is spread over every attached collider.
+    assert!((p.world.bodies[p.bodies[&body].handle].mass() - 2.0).abs() < 1e-4);
+    // Moving a collider to another body.
+    let other = ball(&mut w, Vec3::new(5.0, 3.0, 0.0));
+    w.set_parent(part, Some(other)).unwrap();
+    step(&mut p, &mut w, 1);
+    assert_body_index(&p);
+    assert_eq!(p.body_colliders[&other].len(), 2);
+    // The collider of a body that loses its RigidBody becomes static.
+    w.remove::<RigidBody>(other);
+    step(&mut p, &mut w, 1);
+    assert_body_index(&p);
+    assert!(!p.body_colliders.contains_key(&other));
+    // Removing a body removes all of its colliders.
+    w.despawn(body).unwrap();
+    step(&mut p, &mut w, 1);
+    assert_body_index(&p);
+    assert!(!p.body_colliders.contains_key(&body));
+    assert!(!p.colliders.contains_key(&broken));
+}
+
 #[test]
 fn authored_changes_rebuild_body() {
     let mut w = World::new();
