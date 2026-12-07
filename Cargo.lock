@@ -1138,6 +1138,7 @@ dependencies = [
  "glam 0.34.3",
  "hecs",
  "log",
+ "rayon",
  "ron",
  "serde",
  "serde_ignored",

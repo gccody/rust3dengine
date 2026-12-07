@@ -161,11 +161,13 @@ the entities) read through `World::changes_since_at_most(cursor, max)`,
 which answers `Changes::All` as soon as more than `max` edits were logged,
 without collecting and sorting them: a crowd of animated skeletons edits
 most of the world every frame. The transform refresh's full pass keeps its
-flat layout (entities in ECS order, parent slots, a parents-first order)
-and buffers between frames and rebuilds the layout only when an entity was
-spawned, despawned, re-parented or changed archetype, so such a frame costs
-one sweep over the local transforms (5000 animated foxes, 140,000 entities:
-11.3 ms down to 4 ms).
+layout (entities in depth-first order with their parent slots, so each
+skeleton stays together) and buffers between frames and rebuilds the layout
+only when an entity was spawned, despawned or re-parented. From 8192
+entities it runs on rayon's thread pool: the entities above the first depth
+with many subtrees first, then those subtrees (the characters) in parallel,
+with bit-identical results (5000 animated foxes, 140,000 entities: 11.3 ms
+down to 2.8 ms).
 
 The log is bounded (a few entries per entity); a reader that falls behind,
 a cleared world, or raw mutable access (`World::ecs_mut`) reads as
