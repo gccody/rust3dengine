@@ -1020,6 +1020,36 @@ impl World {
         g
     }
 
+    /// Recomputes [`GlobalTransform`] for `root` and its descendants only,
+    /// in O(subtree + depth of `root`) instead of the whole world: what a
+    /// freshly spawned prefab instance or model needs, so spawning many of
+    /// them stays linear (rather than recomputing every entity per spawn).
+    /// Entities outside the subtree keep their cached values.
+    pub fn update_subtree_transforms(&mut self, root: EntityId) {
+        if !self.contains(root) {
+            return;
+        }
+        let top = self.compute_global_transform(root).0;
+        let mut stack: Vec<(EntityId, Affine3A)> = vec![(root, top)];
+        let mut seen = HashSet::new();
+        while let Some((id, global)) = stack.pop() {
+            // A corrupt parent cycle must not loop forever.
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(e) = self.index.get(&id) {
+                let _ = self.ecs.insert_one(*e, GlobalTransform(global));
+            }
+            for child in self.children(id) {
+                let local = self
+                    .get::<Transform>(child)
+                    .map(|t| t.to_affine())
+                    .unwrap_or(Affine3A::IDENTITY);
+                stack.push((child, global * local));
+            }
+        }
+    }
+
     /// Recomputes [`GlobalTransform`] for every entity from the hierarchy.
     /// Entities trapped in a parent cycle (only possible through direct ECS
     /// edits), and their descendants, are treated as roots.
@@ -2105,5 +2135,55 @@ mod tests {
         assert_eq!(w.children(a), vec![b]);
         assert_eq!(w.descendants(a), vec![b]);
         assert_eq!(scans(), before + 1);
+    }
+
+    #[test]
+    fn subtree_transforms_match_a_full_update() {
+        let mut w = World::new();
+        let other = w.spawn();
+        w.insert(other, Transform::from_translation(Vec3::new(9.0, 0.0, 0.0)))
+            .unwrap();
+        let parent = w.spawn();
+        w.insert(
+            parent,
+            Transform::from_translation(Vec3::new(0.0, 5.0, 0.0)),
+        )
+        .unwrap();
+        let root = w.spawn();
+        w.insert(
+            root,
+            Transform::from_translation(Vec3::X).with_rotation(Quat::from_rotation_y(1.0)),
+        )
+        .unwrap();
+        w.set_parent(root, Some(parent)).unwrap();
+        let child = w.spawn();
+        w.insert(
+            child,
+            Transform::from_translation(Vec3::new(0.0, 0.0, 2.0)).with_scale(Vec3::splat(2.0)),
+        )
+        .unwrap();
+        w.set_parent(child, Some(root)).unwrap();
+        let grandchild = w.spawn();
+        w.insert(grandchild, Transform::from_translation(Vec3::Y))
+            .unwrap();
+        w.set_parent(grandchild, Some(child)).unwrap();
+        w.update_subtree_transforms(root);
+        let subtree: Vec<GlobalTransform> = [root, child, grandchild]
+            .iter()
+            .map(|&e| w.global_transform(e))
+            .collect();
+        // Outside the subtree nothing was computed.
+        assert_eq!(w.global_transform(other), GlobalTransform::default());
+        assert_eq!(w.global_transform(parent), GlobalTransform::default());
+        w.update_global_transforms();
+        for (&e, g) in [root, child, grandchild].iter().zip(subtree) {
+            assert!(
+                w.global_transform(e).0.abs_diff_eq(g.0, 1e-5),
+                "{e:?}: subtree {g:?} vs full {:?}",
+                w.global_transform(e)
+            );
+        }
+        // Unknown roots are ignored.
+        w.update_subtree_transforms(EntityId(9999));
     }
 }

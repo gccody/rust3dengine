@@ -958,7 +958,7 @@ impl PrefabCache {
             if let Some(p) = parent {
                 world.insert(root, Parent(p))?;
             }
-            world.update_global_transforms();
+            world.update_subtree_transforms(root);
             return Ok(root);
         }
         let root = world.next_id();
@@ -983,7 +983,7 @@ impl PrefabCache {
             let _ = world.despawn(root);
             return Err(e);
         }
-        world.update_global_transforms();
+        world.update_subtree_transforms(root);
         Ok(root)
     }
 
