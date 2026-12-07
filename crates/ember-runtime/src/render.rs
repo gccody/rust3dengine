@@ -348,6 +348,26 @@ impl PreparedScene {
     }
 }
 
+/// From this many skinned draws in a frame their joint palettes are computed on rayon's
+/// thread pool (see `SceneRenderer::pose_skins`).
+const PARALLEL_SKINS: usize = 64;
+
+/// One skinned draw's joint palette, reserved during extraction and filled afterwards.
+#[derive(Debug)]
+struct SkinJob {
+    /// First entry in `SceneRenderer::joint_matrices`.
+    offset: usize,
+    /// Number of entries (the skin's joints with an inverse bind matrix).
+    count: usize,
+    /// The entity with the `Skin` component.
+    entity: EntityId,
+    /// The mesh's world matrix as drawn.
+    mesh_world: Mat4,
+    model: Arc<ImportedModel>,
+    /// The skin's index in `model.skins`.
+    skin: usize,
+}
+
 /// Renders worlds through a [`Renderer`] with asset caching.
 pub struct SceneRenderer {
     /// The underlying renderer.
@@ -378,6 +398,9 @@ pub struct SceneRenderer {
     directional_lights: Vec<DirectionalLightDesc>,
     lines: Vec<RDebugLine>,
     joint_matrices: Vec<Mat4>,
+    /// The skins whose slices of `joint_matrices` the extraction reserved and
+    /// [`Self::pose_skins`] fills (cleared every frame, capacity reused).
+    skin_jobs: Vec<SkinJob>,
     morph_weights: Vec<f32>,
     /// This frame's projected decals (see [`crate::decals`]).
     decals: Vec<ember_renderer::DecalDesc>,
@@ -502,6 +525,7 @@ impl SceneRenderer {
             directional_lights: Vec::new(),
             lines: Vec::new(),
             joint_matrices: Vec::new(),
+            skin_jobs: Vec::new(),
             morph_weights: Vec::new(),
             decals: Vec::new(),
             particles: crate::particles::ParticleExtraction::default(),
@@ -1126,6 +1150,7 @@ impl SceneRenderer {
         self.directional_lights.clear();
         self.lines.clear();
         self.joint_matrices.clear();
+        self.skin_jobs.clear();
         self.morph_weights.clear();
         self.decals.clear();
 
@@ -1222,6 +1247,7 @@ impl SceneRenderer {
             }
         }
         drop(query);
+        self.pose_skins(world);
         // Entries of entities that were not drawn this time (despawned, hidden) go once
         // they outnumber the rest.
         if self.draw_cache.len() > 64 + 2 * self.draws.len() {
@@ -1489,13 +1515,79 @@ impl SceneRenderer {
         self.renderer.request_gpu_timing();
     }
 
+    /// Fills the joint palettes reserved by [`Self::deformation`] this frame:
+    /// `inverse(mesh_world) · joint_world · inverse_bind` per joint. Each skin reads only
+    /// the world transforms of its own joints and writes only its own slice, so crowds
+    /// (from [`PARALLEL_SKINS`] skins) are posed on rayon's thread pool with the same
+    /// result as one after the other.
+    fn pose_skins(&mut self, world: &World) {
+        let _scope = ember_core::profiler::scope("extract: skin palettes");
+        let jobs = &self.skin_jobs;
+        if jobs.is_empty() {
+            return;
+        }
+        let pose = |job: &SkinJob, out: &mut [Mat4]| {
+            let Some(skin) = job.model.skins.get(job.skin) else {
+                return;
+            };
+            let Some(joints) = world.get::<Skin>(job.entity) else {
+                return;
+            };
+            // One borrow of the world transforms per skin and one id lookup per joint. A
+            // joint without a world transform yet is drawn at the origin of the world, a
+            // dead one in its bind pose (as `joint_palette` documents).
+            let globals = world.ecs().view::<&GlobalTransform>();
+            ember_animation::joint_palette_into(
+                &job.mesh_world,
+                &skin.inverse_bind_matrices,
+                |i| {
+                    let joint = joints.joints.get(i).filter(|e| e.is_valid())?;
+                    let handle = world.handle(*joint)?;
+                    Some(globals.get(handle).map_or(Mat4::IDENTITY, |g| g.matrix()))
+                },
+                out,
+            );
+        };
+        // Carve the buffer into one slice per skin (the jobs are in buffer order).
+        let mut slices: Vec<(&SkinJob, &mut [Mat4])> = Vec::with_capacity(jobs.len());
+        let mut rest: &mut [Mat4] = &mut self.joint_matrices;
+        let mut at = 0;
+        for job in jobs {
+            let Some(skip) = job.offset.checked_sub(at) else {
+                continue;
+            };
+            if skip + job.count > rest.len() {
+                break;
+            }
+            let (mine, tail) = std::mem::take(&mut rest)[skip..].split_at_mut(job.count);
+            slices.push((job, mine));
+            rest = tail;
+            at = job.offset + job.count;
+        }
+        if slices.len() >= PARALLEL_SKINS {
+            use rayon::prelude::*;
+            let chunk = slices
+                .len()
+                .div_ceil(rayon::current_num_threads().saturating_mul(4).max(1));
+            slices.par_chunks_mut(chunk.max(1)).for_each(|part| {
+                for (job, out) in part {
+                    pose(job, out);
+                }
+            });
+        } else {
+            for (job, out) in &mut slices {
+                pose(job, out);
+            }
+        }
+    }
+
     /// The skinning palette and morph weights of a glTF mesh entity, appended to the frame
     /// buffers. `None` for rigid meshes.
     fn deformation(
         &mut self,
         world: &World,
         id: EntityId,
-        model: &ImportedModel,
+        model: &Arc<ImportedModel>,
         node: usize,
         mesh_world: Mat4,
     ) -> Option<Deform> {
@@ -1505,25 +1597,26 @@ impl SceneRenderer {
             weight_offset: self.morph_weights.len() as u32,
             ..Deform::default()
         };
-        let skin = n.skin.and_then(|s| model.skins.get(s));
-        if let (Some(skin), Some(joints)) = (skin, world.get::<Skin>(id)) {
-            let joint_world: Vec<Option<Mat4>> = (0..skin.joints.len())
-                .map(|i| {
-                    joints
-                        .joints
-                        .get(i)
-                        .filter(|e| e.is_valid() && world.contains(**e))
-                        .map(|e| world.global_transform(*e).matrix())
-                })
-                .collect();
-            let before = self.joint_matrices.len();
-            ember_animation::joint_palette(
-                &mesh_world,
-                &joint_world,
-                &skin.inverse_bind_matrices,
-                &mut self.joint_matrices,
-            );
-            deform.joint_count = (self.joint_matrices.len() - before) as u32;
+        if let Some(skin_index) = n.skin.filter(|&s| s < model.skins.len())
+            && let Some(joints) = world.get::<Skin>(id)
+        {
+            // The palette is computed after the extraction loop, many skins at once (see
+            // `pose_skins`); here only its slice of the buffer is reserved.
+            // Joints the `Skin` component lacks stay in their bind pose.
+            drop(joints);
+            let skin = &model.skins[skin_index];
+            let count = skin.joints.len().min(skin.inverse_bind_matrices.len());
+            self.skin_jobs.push(SkinJob {
+                offset: self.joint_matrices.len(),
+                count,
+                entity: id,
+                mesh_world,
+                model: Arc::clone(model),
+                skin: skin_index,
+            });
+            self.joint_matrices
+                .resize(self.joint_matrices.len() + count, Mat4::IDENTITY);
+            deform.joint_count = count as u32;
         }
         if !n.weights.is_empty() {
             // One weight per morph target of the mesh: extra component values are ignored

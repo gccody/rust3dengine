@@ -676,3 +676,90 @@ fn scene_renderer_skins_meshes_from_joint_entities() {
     assert_eq!(broken.len(), (w * h * 4) as usize);
     assert!(renderer.take_errors().is_empty());
 }
+
+/// Crowds take the parallel palette path (GPU; skips without an adapter): 80 arms drawn on
+/// top of each other, every one bent through its own joint entity, show no arm left in its
+/// bind pose, and unbending a single one brings it back.
+#[test]
+fn scene_renderer_poses_crowds_of_skins() {
+    use ember_runtime::render::SceneRenderer;
+    use ember_runtime::renderer::{CameraDesc, GpuContext, wgpu};
+    let ctx = match GpuContext::new_headless() {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            eprintln!("skipping GPU test: {e}");
+            return;
+        }
+    };
+    let assets = assets(&[]);
+    let mut world = World::new();
+    let layout = load_model_nodes(assets.as_ref(), ARM).unwrap();
+    let roots: Vec<_> = (0..80)
+        .map(|i| instantiate_model(&mut world, &layout, ARM, &format!("Arm{i}")))
+        .collect();
+    let sun = world.spawn_named("Sun");
+    world
+        .insert(sun, ember_runtime::core::DirectionalLight::default())
+        .unwrap();
+    let bend = |world: &mut World, root, angle: f32| {
+        let bone1 = world.get::<Animator>(root).unwrap().nodes[BONE1];
+        world.get_mut::<Transform>(bone1).unwrap().rotation = Quat::from_rotation_z(angle);
+    };
+    for &root in &roots {
+        bend(&mut world, root, std::f32::consts::FRAC_PI_2);
+    }
+    world.update_global_transforms();
+    let mut settings = SceneSettings::default();
+    settings.environment.show_skybox = false;
+    settings.environment.clear_color = Vec3::ZERO;
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    let camera = CameraDesc::look_at(
+        Vec3::new(0.0, 1.5, 9.0),
+        Vec3::new(0.0, 1.5, 0.0),
+        0.8,
+        0.1,
+        100.0,
+    );
+    let (w, h) = (96u32, 96u32);
+    let mut shoot = |world: &World| {
+        renderer
+            .render_to_rgba(
+                &ctx,
+                world,
+                &settings,
+                assets.as_ref(),
+                camera,
+                &[],
+                &[],
+                w,
+                h,
+            )
+            .unwrap()
+    };
+    let pixel_luma = |img: &[u8], p: Vec3| {
+        let clip = camera.projection(1.0) * camera.view * p.extend(1.0);
+        let ndc = clip.truncate() / clip.w;
+        let x = ((ndc.x * 0.5 + 0.5) * w as f32) as usize;
+        let y = ((0.5 - ndc.y * 0.5) * h as f32) as usize;
+        let i = (y * w as usize + x) * 4;
+        u32::from(img[i]) + u32::from(img[i + 1]) + u32::from(img[i + 2])
+    };
+    let upper = Vec3::new(0.0, 2.5, 0.2);
+    let bent_spot = Vec3::new(-1.5, 1.0, 0.2);
+    let all_bent = shoot(&world);
+    assert!(pixel_luma(&all_bent, upper) < 10, "no arm left upright");
+    assert!(
+        pixel_luma(&all_bent, bent_spot) > 30,
+        "the arms point along -X"
+    );
+    // Any one of them, first, middle or last, straightens on its own.
+    for &one in &[roots[0], roots[41], roots[79]] {
+        bend(&mut world, one, 0.0);
+        world.update_global_transforms();
+        assert!(pixel_luma(&shoot(&world), upper) > 30, "arm {one} upright");
+        bend(&mut world, one, std::f32::consts::FRAC_PI_2);
+        world.update_global_transforms();
+    }
+    assert!(pixel_luma(&shoot(&world), upper) < 10);
+    assert!(renderer.take_errors().is_empty());
+}

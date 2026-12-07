@@ -312,7 +312,11 @@ players, finding crossed event markers and sampling the poses runs on rayon's
 thread pool (each animator needs only its own state and its shared clip
 library); root motion, events and pose writes into the world follow
 sequentially in entity-id order, so results are bit-identical to a serial
-update (a unit test compares both paths). The per-frame animation update does
+update (a unit test compares both paths). The renderer poses skins the same
+way: extraction reserves each skinned draw's slice of the joint palette
+buffer, then from 64 skinned draws the palettes
+(`ember_animation::joint_palette_into`) are filled on the thread pool, each
+from its own joints' world transforms. The per-frame animation update does
 not allocate once warmed up (each animator keeps its pose buffer, prepared
 event markers and bindings; a crowd sampled in parallel adds one list per
 frame; a counting-allocator test enforces it). Known limits:
