@@ -338,7 +338,9 @@ rather than an id lookup plus a component lookup. The renderer poses skins the s
 way: extraction reserves each skinned draw's slice of the joint palette
 buffer, then from 64 skinned draws the palettes
 (`ember_animation::joint_palette_into`) are filled on the thread pool, each
-from its own joints' world transforms. Skinned meshes' resolved draws are
+from its own joints' world transforms, read through one shared view and the
+joints' ECS handles, which each skinned entity keeps between frames (checked
+against the joint's id, looked up again when stale). Skinned meshes' resolved draws are
 cached like static ones (only the palette slice is reserved again each
 frame, in a buffer that keeps its length so reserving writes nothing), and
 large scenes validate the draw cache on the thread pool. The per-frame animation update

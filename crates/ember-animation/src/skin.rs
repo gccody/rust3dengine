@@ -117,11 +117,12 @@ pub fn joint_palette(
 /// [`joint_palette`] into a slice of the palette's length, with the joints' world matrices
 /// read on demand (`joint_world(i)`, `None` for a joint that no longer exists): hosts that
 /// pose many skins in parallel give each one its own slice of a shared palette buffer.
-/// Entries past `inverse_bind.len()` are the identity.
+/// `joint_world` is called once per joint, in order, so it may keep state (a cache of the
+/// joints' handles). Entries past `inverse_bind.len()` are the identity.
 pub fn joint_palette_into(
     mesh_world: &Mat4,
     inverse_bind: &[Mat4],
-    joint_world: impl Fn(usize) -> Option<Mat4>,
+    mut joint_world: impl FnMut(usize) -> Option<Mat4>,
     out: &mut [Mat4],
 ) {
     if !is_invertible(mesh_world) {

@@ -785,5 +785,35 @@ fn scene_renderer_poses_crowds_of_skins() {
     bend(&mut world, roots[79], 0.0);
     world.update_global_transforms();
     assert!(pixel_luma(&shoot(&world), upper) > 30, "last arm upright");
+    // A joint replaced under its id (as an undone delete does) has a new ECS handle: the
+    // one the renderer kept is refused and the joint looked up again.
+    bend(&mut world, roots[79], std::f32::consts::FRAC_PI_2);
+    world.update_global_transforms();
+    assert!(pixel_luma(&shoot(&world), upper) < 10, "last arm bent");
+    let bone1 = world.get::<Animator>(roots[79]).unwrap().nodes[BONE1];
+    let (transform, parent) = (
+        *world.get::<Transform>(bone1).unwrap(),
+        world.parent(bone1).unwrap(),
+    );
+    world.despawn_one(bone1).unwrap();
+    for i in 0..5 {
+        world.spawn_named(format!("Filler{i}"));
+    }
+    world.spawn_with_id(bone1).unwrap();
+    world
+        .insert(
+            bone1,
+            Transform {
+                rotation: Quat::IDENTITY,
+                ..transform
+            },
+        )
+        .unwrap();
+    world.set_parent(bone1, Some(parent)).unwrap();
+    world.update_global_transforms();
+    assert!(
+        pixel_luma(&shoot(&world), upper) > 30,
+        "replaced joint upright"
+    );
     assert!(renderer.take_errors().is_empty());
 }
