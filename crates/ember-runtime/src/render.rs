@@ -352,6 +352,9 @@ impl PreparedScene {
 /// thread pool (see `SceneRenderer::pose_skins`).
 const PARALLEL_SKINS: usize = 64;
 
+/// Renderables from which the extraction checks its draw cache on the thread pool.
+const PARALLEL_CACHE_CHECK: usize = 512;
+
 /// One skinned draw's joint palette, reserved during extraction and filled afterwards.
 #[derive(Debug)]
 struct SkinJob {
@@ -397,7 +400,16 @@ pub struct SceneRenderer {
     spot_lights: Vec<SpotLightDesc>,
     directional_lights: Vec<DirectionalLightDesc>,
     lines: Vec<RDebugLine>,
+    /// The frame's joint palettes. The vector keeps its length between frames (only the
+    /// first `joint_len` entries are this frame's, it is cut to that after the extraction)
+    /// so reserving a skin's slice rewrites nothing: [`Self::pose_skins`] fills every entry
+    /// reserved.
     joint_matrices: Vec<Mat4>,
+    /// Entries of `joint_matrices` reserved this frame.
+    joint_len: usize,
+    /// Per renderable of the extraction, whether its cached draws are valid (kept for its
+    /// capacity).
+    cache_hits: Vec<bool>,
     /// The skins whose slices of `joint_matrices` the extraction reserved and
     /// [`Self::pose_skins`] fills (cleared every frame, capacity reused).
     skin_jobs: Vec<SkinJob>,
@@ -447,13 +459,19 @@ pub struct SceneRenderer {
 /// The draws a mesh renderer resolved to (meshes and complete material parameters, without
 /// the transform), reused while the component and every asset cache stay unchanged.
 /// Resolving means material layering, asset lookups by path and texture handle lookups for
-/// each primitive, which for a level of hundreds of static props cost more than the rest of
-/// the frame's CPU work; a component comparison is much cheaper. Entities whose draws can
-/// change on their own are never cached: levels of detail (camera distance), skins and morph
-/// targets (poses) and custom shaders (the GPU reports compile errors later).
+/// each primitive, which for a level of hundreds of static props (or a crowd of a thousand
+/// skinned characters) cost more than the rest of the frame's CPU work; a component
+/// comparison is much cheaper, and large scenes compare on the thread pool. Skinned and
+/// morphed meshes are cached without their deformation, which is reserved again every frame
+/// from the current `Skin` and `MorphWeights`. Entities whose draws can change on their own
+/// are never cached: levels of detail (camera distance) and custom shaders (the GPU reports
+/// compile errors later).
 #[derive(Debug)]
 struct CachedDraws {
     mesh_renderer: MeshRenderer,
+    /// The model node whose skin or morph targets deform the draws (see
+    /// [`SceneRenderer::deformation`]); `None` for rigid meshes.
+    deform: Option<(Arc<ImportedModel>, usize)>,
     epoch: u64,
     last_used: u64,
     items: Vec<DrawItem>,
@@ -525,6 +543,8 @@ impl SceneRenderer {
             directional_lights: Vec::new(),
             lines: Vec::new(),
             joint_matrices: Vec::new(),
+            joint_len: 0,
+            cache_hits: Vec::new(),
             skin_jobs: Vec::new(),
             morph_weights: Vec::new(),
             decals: Vec::new(),
@@ -1149,25 +1169,21 @@ impl SceneRenderer {
         self.spot_lights.clear();
         self.directional_lights.clear();
         self.lines.clear();
-        self.joint_matrices.clear();
+        self.joint_len = 0;
         self.skin_jobs.clear();
         self.morph_weights.clear();
         self.decals.clear();
 
         // Borrowed straight from the world: nothing is cloned per frame.
-        let mut query = world.ecs().query::<(
-            &Uid,
-            &MeshRenderer,
-            Option<&GlobalTransform>,
-            (Option<&Lod>, Option<&Skin>, Option<&MorphWeights>),
-        )>();
+        let mut query = world
+            .ecs()
+            .query::<(&Uid, &MeshRenderer, Option<&GlobalTransform>, Option<&Lod>)>();
         let mut renderables: Vec<(EntityId, &MeshRenderer, Mat4, Option<&Lod>, bool)> = query
             .iter()
             .filter(|(u, mr, ..)| mr.visible && !inactive.contains(&u.0))
-            .map(|(u, mr, g, (lod, skin, morph))| {
+            .map(|(u, mr, g, lod)| {
                 let transform = g.map_or(Mat4::IDENTITY, GlobalTransform::matrix);
-                let cacheable = lod.is_none() && skin.is_none() && morph.is_none();
-                (u.0, mr, transform, lod, cacheable)
+                (u.0, mr, transform, lod, lod.is_none())
             })
             .collect();
         renderables.sort_by_key(|r| r.0);
@@ -1193,19 +1209,43 @@ impl SceneRenderer {
         self.lod_views[view as usize].next.clear();
         self.extract_count += 1;
         let meshes = ember_core::profiler::scope("extract: meshes");
-        for (id, mr, transform, lod, cacheable) in renderables {
-            if cacheable
+        // Which cached draws are still valid: a comparison per entity, on the thread pool
+        // for large scenes (it reads only the world and the cache).
+        let (cache, epoch) = (&self.draw_cache, self.draw_epoch);
+        let valid = |&(id, mr, _, _, cacheable): &(EntityId, &MeshRenderer, Mat4, _, bool)| {
+            cacheable
+                && cache
+                    .get(&id)
+                    .is_some_and(|c| c.epoch == epoch && c.mesh_renderer == *mr)
+        };
+        let mut hits = std::mem::take(&mut self.cache_hits);
+        hits.clear();
+        if renderables.len() >= PARALLEL_CACHE_CHECK {
+            use rayon::prelude::*;
+            renderables
+                .par_iter()
+                .map(valid)
+                .collect_into_vec(&mut hits);
+        } else {
+            hits.extend(renderables.iter().map(valid));
+        }
+        for ((id, mr, transform, lod, cacheable), &hit) in renderables.into_iter().zip(&hits) {
+            // Resolving an earlier entity may have replaced an asset (a new epoch).
+            if hit
                 && let Some(cached) = self.draw_cache.get_mut(&id)
                 && cached.epoch == self.draw_epoch
-                && cached.mesh_renderer == *mr
             {
                 cached.last_used = self.extract_count;
-                self.draws.extend(
-                    cached
-                        .items
-                        .iter()
-                        .map(|item| DrawItem { transform, ..*item }),
-                );
+                let source = cached.deform.clone();
+                let deform = source
+                    .and_then(|(model, node)| self.deformation(world, id, &model, node, transform));
+                if let Some(cached) = self.draw_cache.get(&id) {
+                    self.draws.extend(cached.items.iter().map(|item| DrawItem {
+                        transform,
+                        deform,
+                        ..*item
+                    }));
+                }
                 continue;
             }
             let first = self.draws.len();
@@ -1227,16 +1267,26 @@ impl SceneRenderer {
             if let Some(mesh) = mesh {
                 self.push_mesh(ctx, world, assets, id, mr, mesh, transform);
             }
+            // Only entities with a mesh of their own are cached (no level of detail): the
+            // deforming node is the mesh renderer's own.
+            let deform = match mesh {
+                Some(MeshSource::Gltf { path, node }) if cacheable => self
+                    .model(ctx, assets, path)
+                    .filter(|m| {
+                        m.nodes
+                            .get(*node)
+                            .is_some_and(|n| n.skin.is_some() || !n.weights.is_empty())
+                    })
+                    .map(|m| (m, *node)),
+                _ => None,
+            };
             let items = &self.draws[first..];
-            if cacheable
-                && items
-                    .iter()
-                    .all(|d| d.deform.is_none() && d.material.custom.is_none())
-            {
+            if cacheable && items.iter().all(|d| d.material.custom.is_none()) {
                 self.draw_cache.insert(
                     id,
                     CachedDraws {
                         mesh_renderer: mr.clone(),
+                        deform,
                         epoch: self.draw_epoch,
                         last_used: self.extract_count,
                         items: items.to_vec(),
@@ -1247,6 +1297,8 @@ impl SceneRenderer {
             }
         }
         drop(query);
+        self.cache_hits = hits;
+        self.joint_matrices.truncate(self.joint_len);
         self.pose_skins(world);
         // Entries of entities that were not drawn this time (despawned, hidden) go once
         // they outnumber the rest.
@@ -1527,10 +1579,11 @@ impl SceneRenderer {
             return;
         }
         let pose = |job: &SkinJob, out: &mut [Mat4]| {
-            let Some(skin) = job.model.skins.get(job.skin) else {
-                return;
-            };
-            let Some(joints) = world.get::<Skin>(job.entity) else {
+            // The slice holds last frame's values: every entry is written.
+            let (Some(skin), Some(joints)) =
+                (job.model.skins.get(job.skin), world.get::<Skin>(job.entity))
+            else {
+                out.fill(Mat4::IDENTITY);
                 return;
             };
             // One borrow of the world transforms per skin and one id lookup per joint. A
@@ -1593,7 +1646,7 @@ impl SceneRenderer {
     ) -> Option<Deform> {
         let n = model.nodes.get(node)?;
         let mut deform = Deform {
-            joint_offset: self.joint_matrices.len() as u32,
+            joint_offset: self.joint_len as u32,
             weight_offset: self.morph_weights.len() as u32,
             ..Deform::default()
         };
@@ -1607,15 +1660,17 @@ impl SceneRenderer {
             let skin = &model.skins[skin_index];
             let count = skin.joints.len().min(skin.inverse_bind_matrices.len());
             self.skin_jobs.push(SkinJob {
-                offset: self.joint_matrices.len(),
+                offset: self.joint_len,
                 count,
                 entity: id,
                 mesh_world,
                 model: Arc::clone(model),
                 skin: skin_index,
             });
-            self.joint_matrices
-                .resize(self.joint_matrices.len() + count, Mat4::IDENTITY);
+            self.joint_len += count;
+            if self.joint_matrices.len() < self.joint_len {
+                self.joint_matrices.resize(self.joint_len, Mat4::IDENTITY);
+            }
             deform.joint_count = count as u32;
         }
         if !n.weights.is_empty() {

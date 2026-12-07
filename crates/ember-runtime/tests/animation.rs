@@ -761,5 +761,26 @@ fn scene_renderer_poses_crowds_of_skins() {
         world.update_global_transforms();
     }
     assert!(pixel_luma(&shoot(&world), upper) < 10);
+    // The draws are cached between frames, their skinning is not: an arm whose `Skin` goes
+    // away is drawn in its bind pose (upright), and bends again when it comes back.
+    let skinned = world
+        .descendants(roots[41])
+        .into_iter()
+        .find(|e| world.has::<Skin>(*e))
+        .unwrap();
+    let skin = world.remove::<Skin>(skinned).unwrap();
+    assert!(pixel_luma(&shoot(&world), upper) > 30, "unskinned arm upright");
+    world.insert(skinned, skin).unwrap();
+    assert!(pixel_luma(&shoot(&world), upper) < 10, "skinned again");
+    // Fewer skins than last frame: the palettes shrink, the rest stay posed.
+    for &root in &roots[..60] {
+        world.despawn(root).unwrap();
+    }
+    let fewer = shoot(&world);
+    assert!(pixel_luma(&fewer, upper) < 10);
+    assert!(pixel_luma(&fewer, bent_spot) > 30);
+    bend(&mut world, roots[79], 0.0);
+    world.update_global_transforms();
+    assert!(pixel_luma(&shoot(&world), upper) > 30, "last arm upright");
     assert!(renderer.take_errors().is_empty());
 }
