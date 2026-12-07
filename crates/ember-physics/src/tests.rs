@@ -1,6 +1,6 @@
 use super::*;
 use ember_core::glam::Vec3;
-use ember_core::{ColliderShape, Name, Parent};
+use ember_core::{ColliderShape, GlobalTransform, Name, Parent};
 
 const DT: f32 = 1.0 / 60.0;
 
@@ -191,8 +191,56 @@ fn impulses_and_forces() {
     assert!(p.angular_velocity(b).unwrap().y > 0.0);
     p.add_torque(b, Vec3::new(0.0, 0.0, 10.0));
     step(&mut p, &mut w, 1);
-    assert!(p.angular_velocity(b).unwrap().z > 0.0);
+    let spin = p.angular_velocity(b).unwrap().z;
+    assert!(spin > 0.0);
+    // Torques are cleared after the step too: the spin only decays
+    // (angular damping) instead of growing every step.
+    step(&mut p, &mut w, 5);
+    let later = p.angular_velocity(b).unwrap().z;
+    assert!(later <= spin && later > spin * 0.95, "{spin} -> {later}");
     assert!(p.mass(b).unwrap() > 0.0);
+}
+
+/// A step that moved nothing writes nothing: a body at rest is not
+/// rewritten into the ECS and the cached transforms are not refreshed. A
+/// body that never moves is still written once.
+#[test]
+fn bodies_at_rest_are_not_rewritten() {
+    let mut w = World::new();
+    let mut p = Physics::new(Vec3::ZERO);
+    let b = ball(&mut w, Vec3::new(1.0, 2.0, 3.0));
+    step(&mut p, &mut w, 1);
+    assert_eq!(*w.get::<Velocity>(b).unwrap(), Velocity::default());
+    assert_eq!(
+        w.get::<Transform>(b).unwrap().translation,
+        Vec3::new(1.0, 2.0, 3.0)
+    );
+    // A marker that a global transform refresh would overwrite.
+    let marker = w.spawn();
+    w.insert(
+        marker,
+        GlobalTransform(Affine3A::from_translation(Vec3::splat(9.0))),
+    )
+    .unwrap();
+    p.sync_from_world(&w);
+    p.step(DT);
+    p.write_back(&mut w);
+    assert_eq!(w.global_transform(marker).translation(), Vec3::splat(9.0));
+    // Edits are still picked up and written.
+    w.insert(b, Transform::from_translation(Vec3::new(5.0, 0.0, 0.0)))
+        .unwrap();
+    w.insert(
+        b,
+        Velocity {
+            linear: Vec3::X,
+            angular: Vec3::ZERO,
+        },
+    )
+    .unwrap();
+    step(&mut p, &mut w, 1);
+    let x = w.get::<Transform>(b).unwrap().translation.x;
+    assert!(x > 5.0 && x < 5.1, "{x}");
+    assert_eq!(w.global_transform(marker).translation(), Vec3::ZERO);
 }
 
 #[test]
