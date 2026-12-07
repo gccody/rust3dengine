@@ -685,6 +685,10 @@ fn on_update(dt: float) {
     if not lab_checked and fixed_steps >= 100 {
         lab_checked = true
         physics_lab_results()
+        check(physics.step_ms() > 0.0, "physics.step_ms")
+        check(physics.body_count() > 0, "physics.body_count")
+        check(physics.awake_body_count() <= physics.body_count(), "physics.awake_body_count")
+        check(physics.contact_pair_count() > 0, "physics.contact_pair_count")
         motor_lab_results()
     }
     if frames == 2 {

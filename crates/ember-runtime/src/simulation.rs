@@ -598,10 +598,12 @@ impl Simulation {
     /// drawn interpolated between steps.
     fn physics_step(&mut self, fixed: f64) -> Vec<flow::Call> {
         let state = &mut self.state;
+        let started = std::time::Instant::now();
         state.world.update_global_transforms();
         state.physics.sync_from_world(&state.world);
         state.physics.step(fixed as f32);
         state.physics.write_back(&mut state.world);
+        state.physics_step_seconds = started.elapsed().as_secs_f64();
         let events = state.physics.drain_events();
         let impacts = state.physics.drain_impacts();
         let breaks = state.physics.drain_joint_breaks();

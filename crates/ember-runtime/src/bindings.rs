@@ -1651,6 +1651,36 @@ fn register_physics_solver(r: &mut HostRegistry<GameState>) -> Result<(), String
             Ok(Value::Int(i64::from(s.physics.solver_substeps())))
         }
     ));
+    register_physics_stats(r)
+}
+
+/// Cost and load of the simulation, the counterparts of Godot's physics
+/// monitors: benchmark scripts and debug HUDs read them, and a game can
+/// thin out its debris when the step gets expensive.
+fn register_physics_stats(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    reg!(r.function(
+        "physics",
+        "step_ms",
+        &[],
+        Type::Float,
+        |s: &mut GameState, _a: &[Value]| { Ok(Value::Float(s.physics_step_seconds * 1000.0)) }
+    ));
+    let counts: [(&str, fn(&GameState) -> usize); 3] = [
+        ("body_count", |s| s.physics.body_count()),
+        ("awake_body_count", |s| s.physics.awake_body_count()),
+        ("contact_pair_count", |s| s.physics.contact_pair_count()),
+    ];
+    for (name, count) in counts {
+        reg!(r.function(
+            "physics",
+            name,
+            &[],
+            Type::Int,
+            move |s: &mut GameState, _a: &[Value]| {
+                Ok(Value::Int(i64::try_from(count(s)).unwrap_or(i64::MAX)))
+            }
+        ));
+    }
     Ok(())
 }
 
