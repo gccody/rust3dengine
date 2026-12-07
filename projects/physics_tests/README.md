@@ -69,8 +69,8 @@ projects/physics_tests/tools/bench.sh path/to/Godot_v4.7.2-stable_linux.x86_64 /
 
 Results (2026-12-07): i9-10900KF (10 cores, 20 threads), RTX 3080, Linux,
 1280×720, vsync off. Godot 4.7.2-stable with Jolt (multithreaded); Ember
-release player, rapier 0.36 with its `parallel` feature. Each figure is the
-median of three runs, in milliseconds; the better figure (by more than 5%)
+release player, rapier 0.36 with its `parallel` feature and Ember's patches
+(`third_party/rapier3d`). Each figure is the median of three runs, in milliseconds; the better figure (by more than 5%)
 is bold. "step" is one physics step as each engine reports it (Godot:
 `Performance.TIME_PHYSICS_PROCESS`, Ember: `physics.step_ms()`, which
 includes the ECS sync and write-back); "spawn/edit" is the script time to
@@ -78,53 +78,57 @@ add, move or remove the bodies.
 
 | Stage | bodies | step avg Godot | Ember | step p50 Godot | Ember | worst step Godot | Ember | frame avg Godot | Ember | spawn/edit Godot | Ember |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| contacts/box | 502 | **3.76** | 11.72 | 1.41 | **0.87** | **477** | 850 | **0.79** | 0.84 | 8.86 | **1.89** |
-| contacts/capsule | 502 | **2.77** | 7.92 | 1.14 | **0.97** | **224** | 639 | 1.12 | **0.98** | 8.61 | **1.80** |
-| contacts/cylinder | 502 | **4.51** | 10.34 | 1.82 | **1.24** | **309** | 1107 | 0.86 | 0.86 | 8.27 | **1.81** |
-| contacts/convex | 502 | **4.24** | 8.82 | 1.88 | **1.06** | **361** | 765 | 0.82 | 0.86 | 8.72 | **2.24** |
-| contacts/sphere | 502 | **1.77** | 7.94 | **0.66** | 0.85 | **221** | 618 | 1.20 | 1.15 | 6.90 | **1.84** |
-| contact_islands/box | 3202 | **7.54** | 19.28 | **4.83** | 5.16 | **349** | 776 | **5.86** | 7.10 | 57.27 | **15.66** |
-| contact_islands/capsule | 3202 | **6.84** | 14.46 | 5.18 | 5.12 | **165** | 597 | **6.42** | 7.46 | 52.45 | **10.22** |
-| contact_islands/cylinder | 3202 | **13.58** | 22.53 | 10.00 | **6.04** | **329** | 1666 | 13.52 | **8.23** | 50.94 | **10.23** |
-| contact_islands/convex | 3202 | **9.58** | 17.54 | 6.26 | **5.77** | **316** | 818 | 7.31 | 7.56 | 54.56 | **11.22** |
-| contact_islands/sphere | 3202 | **5.15** | 14.58 | **4.07** | 5.12 | **124** | 601 | **5.96** | 7.40 | 42.47 | **10.20** |
-| broadphase/add | 20000 | 7.92 | **4.82** | **0.01** | 4.45 | **69.42** | 74.99 | **11.01** | 17.78 | 353 | **66.73** |
-| broadphase/asleep | 20000 | **0.01** | 0.03 | **0.01** | 0.03 | **0.02** | 0.05 | **4.50** | 11.53 | – | – |
-| broadphase/move | 20000 | 22.38 | **11.13** | 15.83 | **7.66** | 39.40 | **30.55** | 31.89 | **30.12** | 9.99 | **3.31** |
-| broadphase/remove | 0 | 18.64 | **4.13** | **0.01** | 0.01 | 112 | **24.75** | 99.06 | **1.88** | 42.38 | **2.01** |
+| contacts/box | 502 | **3.81** | 4.36 | 1.40 | **1.00** | 480 | **219** | 0.80 | **0.69** | 9.24 | **1.95** |
+| contacts/capsule | 502 | **2.79** | 3.13 | 1.14 | **1.06** | 224 | **115** | 1.13 | **0.92** | 8.36 | **1.76** |
+| contacts/cylinder | 502 | **4.52** | 6.03 | 1.83 | **1.43** | **311** | 526 | 0.87 | **0.72** | 8.21 | **1.77** |
+| contacts/convex | 502 | 4.28 | 4.25 | 1.89 | **1.18** | 364 | **189** | 0.83 | **0.70** | 8.52 | **1.94** |
+| contacts/sphere | 502 | **1.78** | 3.20 | **0.67** | 0.96 | 222 | **123** | 1.21 | **1.07** | 7.16 | **1.77** |
+| contact_islands/box | 3202 | **7.49** | 13.03 | 4.81 | **4.40** | **350** | 458 | 5.80 | **4.65** | 56.08 | **15.85** |
+| contact_islands/capsule | 3202 | **6.78** | 10.37 | 5.21 | **4.89** | **165** | 296 | 6.36 | **5.16** | 51.84 | **10.30** |
+| contact_islands/cylinder | 3202 | **13.55** | 18.06 | 10.02 | **5.00** | **330** | 1345 | 13.55 | **5.24** | 51.84 | **10.35** |
+| contact_islands/convex | 3202 | **9.62** | 12.25 | 6.26 | **4.46** | **317** | 475 | 7.34 | **4.86** | 53.01 | **11.37** |
+| contact_islands/sphere | 3202 | **5.16** | 10.08 | **4.08** | 4.56 | **126** | 289 | 5.95 | **5.06** | 43.54 | **10.25** |
+| broadphase/add | 20000 | 7.97 | **5.25** | **0.01** | 5.97 | **70.33** | 78.25 | **10.55** | 12.35 | 362 | **67.38** |
+| broadphase/asleep | 20000 | **0.01** | 0.03 | **0.01** | 0.03 | **0.02** | 0.06 | **4.58** | 8.70 | – | – |
+| broadphase/move | 20000 | 22.93 | **12.26** | 16.54 | **8.60** | 40.08 | **31.09** | 32.32 | **18.70** | 10.11 | **3.46** |
+| broadphase/remove | 0 | 18.79 | **4.28** | **0.01** | 0.01 | 113 | **25.63** | 99.81 | **1.45** | 43.59 | **2.08** |
 
-What it shows:
+What it shows (43 of the 69 figures are better in Ember, 25 in Godot):
 
-* **Typical steps are on par.** The median step is lower in Ember in 7 of
-  the 10 contact stages, and the step that moves 20,000 bodies at once
-  takes Ember 7.7 ms against Godot's 15.8 ms.
-* **Spawning, moving and removing bodies is 3–21× faster in Ember** (ECS
-  instantiation and rapier's insertion against Godot's scene tree).
-* **The first steps of a pile-up cost Ember about 2–5× more.** 500 bodies
-  dropped into one 0.2 m cube overlap almost completely: about 125,000
-  touching pairs in the first step. rapier's narrow phase (EPA, slowest on
-  round shapes) and solver take 0.6–1.7 s there against Jolt's 0.1–0.5 s, and
-  those few steps dominate the averages.
+* **Typical steps are faster in Ember.** The median step is lower in 8 of
+  the 10 contact stages (5.0 ms against 10.0 ms for the cylinder islands),
+  and the step that moves 20,000 bodies at once takes 8.6 ms against
+  16.5 ms.
+* **Frames are faster in every contact stage**, and spawning, moving and
+  removing bodies is 3–21× faster (ECS instantiation and rapier's insertion
+  against Godot's scene tree).
+* **The worst step of a 500-body pile-up is now lower than Jolt's** for
+  four of the five shapes (219 ms against 480 ms for boxes), after three
+  rapier patches (`third_party/README.md`): contacts beyond rapier's 127
+  persistent colours are solved in parallel, large batches of new pairs
+  skip a quadratic adjacency walk, and the contact workers no longer share
+  one channel. Cylinders (EPA-heavy) still take 526 ms against 311 ms, and
+  the sixteen piles of the islands stages 1.3–4× longer than Jolt.
+* **Pile-up averages stay 1.1–2× higher because the engines separate
+  overlaps differently.** One step after the sixteen sphere piles spawn,
+  Jolt has pushed them apart to 88,500 of their 318,400 overlapping pairs
+  (Jolt moves bodies out of each other with position iterations). rapier
+  pushes them apart through velocity, capped at 3 m/s, so all of them stay
+  overlapped for three steps and take a dozen to separate. Each of those steps solves
+  ~300,000 contacts (130–160 ms against Jolt's 20 ms). Loosening Ember's
+  contacts until piles separate as fast throws boxes of the contacts pile
+  off the 100 m plane, which Jolt does not, so the benchmark keeps the
+  defaults.
 * **Sleeping bodies are (almost) free in both engines.** With the 20,000
   floating boxes of the broadphase test asleep, a step costs Ember 0.03 ms
-  and Jolt 0.01 ms (it was 9 ms in Ember before #14–#18: the ECS sync and
-  write-back visited every body each step). Ember's sync now reads only the
-  entities edited since the last step, and the step, write-back and
-  interpolation visit only rapier's awake bodies. The remaining frame-time
-  gap in that stage (11.5 ms against 4.5 ms) is rendering 20,000 meshes,
-  not physics.
-* **The broadphase test is now faster in Ember on average.** Bodies fall
-  asleep halfway through the add stage, so its median (4.45 ms against
-  0.01 ms) only reflects the awake half; average and worst steps are on par
-  or better, and moving or removing 20,000 bodies costs about half as much
-  as in Godot.
-
-* **Pile-ups look different.** Jolt pushes the 500 overlapping bodies
-  apart gently, while rapier flings them across the floor (up to 18 m/s in
-  the first second; they spread over a 40 m radius instead of a few
-  metres). Lowering rapier's `normalized_max_corrective_velocity` (3 m/s by
-  default) only keeps them overlapped longer: at 0.3 m/s they still reach
-  11 m/s, and the stage costs 6.5× more.
+  and Jolt 0.01 ms (it was 9 ms in Ember before #14–#18). The remaining
+  frame-time gap in that stage (8.7 ms against 4.6 ms) is rendering 20,000
+  meshes, not physics.
+* **The broadphase test is faster in Ember on average.** Jolt puts the
+  floating boxes to sleep sooner, so its median add step is 0.01 ms against
+  Ember's 6.0 ms, but its average is higher (8.0 ms against 5.3 ms), and
+  the steps that move or remove 20,000 bodies cost Ember a half and a
+  quarter of Godot's.
 
 The port found and fixed these engine problems (Ember before → after, same
 benchmark):
@@ -140,3 +144,8 @@ benchmark):
 | Destroyed bodies kept colliding for the rest of the frame | 15 ms steps after removal | removed at the next step | #12 |
 | Cached transforms stale after `on_start` | camera at its scene pose until the first frame ended | refreshed | #5 |
 | Physics step with 20,000 sleeping bodies | 9 ms | 0.03 ms | world change log (#14); sync only edited entities (#15); inactive sets from the children index (#16); forget removed colliders without a scan (#17); step, write back and interpolate only awake bodies (#18) |
+| Pile-up of 500 boxes, worst step | 854 ms | 219 ms | rapier patches: parallel overflow colours, batched pair registration, per-worker touch lists (#37) |
+| Pile-up of 500 boxes, average step | 11.9 ms | 4.4 ms | same |
+| 16 piles of 200 spheres, steps after the first | 176–210 ms | ~133 ms | solve separate islands whole, one worker each, bit-identical (#38) |
+| ECS sync with 3,200 awake bodies | 1.02 ms | 0.01 ms | the sync skips the simulation's own writes (#35) |
+| Write-back of 3,200 awake bodies | 0.77 ms | 0.57 ms | written in parallel (#36) |

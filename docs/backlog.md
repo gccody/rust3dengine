@@ -250,19 +250,34 @@ the project README). Gaps it showed:
 The port of Godot's 3D physics tests compares rapier with Jolt (see the
 project README). The fixed problems are listed there; still open:
 
-* **20,000 idle meshes cost 11.5 ms per frame.** With every body of the
+* **20,000 idle meshes cost 8.7 ms per frame.** With every body of the
   broadphase test asleep the physics step is 0.03 ms, but a frame takes
-  11.5 ms against Godot's 4.5 ms: render extraction and draw preparation
+  8.7 ms against Godot's 4.6 ms: render extraction and draw preparation
   still walk every mesh each frame. Reusing last frame's instance data for
   entities whose transform and renderable did not change (the world's
   change log, `World::changes_since`, already lists them) would close it.
-* **Deep pile-ups are slower than Jolt.** The first steps of 500 bodies
-  overlapping in one spot cost 0.6–1.7 s against Jolt's 0.1–0.5 s, in
-  rapier's narrow phase (EPA on round shapes) and its single-island solver.
-  rapier also flings the bodies apart (up to 18 m/s), where Jolt separates
-  them gently; lowering `normalized_max_corrective_velocity` does not help.
-  Options: push overlapping spawns apart before the first step, or a
-  position-based depenetration pass like Jolt's.
+* **Pile-ups separate more slowly than in Jolt, and every slow step solves
+  ~300,000 contacts.** One step after the sixteen sphere piles of "Contact
+  Islands" spawn, Jolt has 88,500 of 318,400 overlapping pairs left; rapier
+  keeps all of them for three steps (velocity-based correction capped at
+  3 m/s) and takes a dozen to separate them, at 130–160 ms a step against
+  Jolt's 20 ms. That keeps the contact stages' averages 1.1–2× above
+  Jolt's. A Jolt-like contact response (damping ratio 2, 50 m/s cap)
+  separates as fast but flings boxes of the 500-box pile off the 100 m
+  plane; four stabilisation iterations stop that but double the solver
+  passes. What
+  would close it: a position-based depenetration pass (as in Jolt), or
+  pushing overlapping spawns apart before their first step.
+* **The first step of a pile-up is still slower than Jolt's for cylinders
+  and for the sixteen piles** (526 ms against 311 ms for 500 cylinders,
+  289–1345 ms against 126–330 ms for the islands). It is creating ~300,000
+  pairs: rapier's narrow phase (EPA on round shapes: ~12 µs a cylinder pair),
+  applying the begin-touch transitions serially (~90 ms) and the first
+  solve. Ideas: a faster EPA or a cylinder-specific contact, and a parallel
+  transition apply.
+* **Jolt puts the 20,000 floating boxes to sleep sooner** (its median add
+  step is 0.01 ms against Ember's 6.0 ms), and an idle step with every body
+  asleep costs 0.03 ms against 0.01 ms.
 
 ## Bevy comparison (`projects/many_foxes`, 2026-12-07)
 
