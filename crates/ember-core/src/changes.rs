@@ -142,12 +142,46 @@ impl ChangeLog {
     /// (repeats included: an over-count, never an under-count, and checked
     /// before anything is copied or sorted).
     pub(crate) fn since(&self, seq: u64, max: usize) -> Option<Vec<EntityId>> {
+        self.since_skipping(seq, &[], max)
+    }
+
+    /// [`ChangeLog::since`] leaving out the entries logged inside the
+    /// half-open sequence ranges `skip` (ascending, not overlapping; parts
+    /// before `seq` or past the head are ignored). `max` counts the entries
+    /// read, not the skipped ones.
+    pub(crate) fn since_skipping(
+        &self,
+        seq: u64,
+        skip: &[(u64, u64)],
+        max: usize,
+    ) -> Option<Vec<EntityId>> {
         let start = usize::try_from(seq.checked_sub(self.base)?).ok()?;
         let logged = self.entries.get(start..)?;
-        if logged.len() > max {
+        // The kept parts, as index ranges into `logged`.
+        let mut parts: Vec<(usize, usize)> = Vec::with_capacity(skip.len() + 1);
+        let mut at = 0usize;
+        for &(from, to) in skip {
+            let index = |s: u64| {
+                usize::try_from(s.saturating_sub(seq))
+                    .unwrap_or(usize::MAX)
+                    .min(logged.len())
+            };
+            let (from, to) = (index(from), index(to));
+            if from > at {
+                parts.push((at, from));
+            }
+            at = at.max(to);
+        }
+        if at < logged.len() {
+            parts.push((at, logged.len()));
+        }
+        if parts.iter().map(|(a, b)| b - a).sum::<usize>() > max {
             return None;
         }
-        let mut ids = logged.to_vec();
+        let mut ids = Vec::new();
+        for (a, b) in parts {
+            ids.extend_from_slice(&logged[a..b]);
+        }
         ids.sort_unstable();
         ids.dedup();
         Some(ids)
@@ -204,6 +238,37 @@ mod tests {
         assert_eq!(log.since(cursor, usize::MAX), Some(vec![e(2), e(5)]));
         assert_eq!(log.since(log.head(), usize::MAX), Some(vec![]));
         assert_eq!(log.since(0, usize::MAX), Some(vec![e(2), e(3), e(5)]));
+    }
+
+    #[test]
+    fn skipped_spans_are_left_out() {
+        let mut log = ChangeLog::default();
+        log.push(e(1), 100);
+        let cursor = log.seal();
+        log.push(e(2), 100);
+        let own = log.seal();
+        log.push(e(3), 100);
+        log.push(e(2), 100);
+        let own_end = log.seal();
+        log.push(e(4), 100);
+        let skip = [(own, own_end)];
+        assert_eq!(
+            log.since_skipping(cursor, &skip, usize::MAX),
+            Some(vec![e(2), e(4)])
+        );
+        // Only the entries read count towards `max`.
+        assert_eq!(log.since_skipping(cursor, &skip, 2), Some(vec![e(2), e(4)]));
+        assert_eq!(log.since_skipping(cursor, &skip, 1), None);
+        // Spans before the cursor or past the head change nothing.
+        assert_eq!(
+            log.since_skipping(own_end, &[(0, own_end), (log.head(), log.head() + 5)], 9),
+            Some(vec![e(4)])
+        );
+        // A span reaching past the head skips everything after its start.
+        assert_eq!(
+            log.since_skipping(cursor, &[(own, u64::MAX)], 9),
+            Some(vec![e(2)])
+        );
     }
 
     #[test]

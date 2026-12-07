@@ -720,6 +720,38 @@ impl World {
         (changes, now)
     }
 
+    /// [`World::changes_since_at_most`] leaving out the edits logged inside
+    /// the spans of `skip` (each from one [`World::change_cursor`] to a later
+    /// one, ascending and not overlapping): a system skips its own writes
+    /// this way, while every edit made by anything else in between is still
+    /// reported. `max` counts only the edits read. Spans of another world
+    /// generation are ignored (the read is [`Changes::All`] then anyway).
+    pub fn changes_since_skipping(
+        &self,
+        cursor: Option<ChangeCursor>,
+        skip: &[(ChangeCursor, ChangeCursor)],
+        max: usize,
+    ) -> (Changes, ChangeCursor) {
+        let mut log = self
+            .changes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = ChangeCursor {
+            generation: self.generation,
+            seq: log.seal(),
+        };
+        let spans: Vec<(u64, u64)> = skip
+            .iter()
+            .filter(|(a, b)| a.generation == self.generation && b.generation == self.generation)
+            .map(|(a, b)| (a.seq, b.seq))
+            .collect();
+        let changes = cursor
+            .filter(|c| c.generation == self.generation)
+            .and_then(|c| log.since_skipping(c.seq, &spans, max))
+            .map_or(Changes::All, Changes::Entities);
+        (changes, now)
+    }
+
     /// `ids` (ascending) together with all their descendants, ascending and
     /// without duplicates: everything whose world transform, activation or
     /// owning body may follow an edit of `ids`. Ids that no longer exist are

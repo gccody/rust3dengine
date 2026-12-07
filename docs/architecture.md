@@ -165,7 +165,12 @@ changed (the transform refresh and the physics sync, both past a quarter of
 the entities) read through `World::changes_since_at_most(cursor, max)`,
 which answers `Changes::All` as soon as more than `max` edits were logged,
 without collecting and sorting them: a crowd of animated skeletons edits
-most of the world every frame. The transform refresh's full pass keeps its
+most of the world every frame. A reader that writes into the world itself
+skips its own writes with `World::changes_since_skipping(cursor, spans,
+max)`, where each span runs from one `World::change_cursor` to a later one:
+the physics leaves out its write-backs and render poses, so the awake bodies
+it just wrote are not compared again at the next step, while any other edit
+made in between is still seen. The transform refresh's full pass keeps its
 layout (entities in depth-first order with their parent slots, so each
 skeleton stays together) and buffers between frames and rebuilds the layout
 only when an entity was spawned, despawned or re-parented. From 8192
@@ -259,8 +264,11 @@ up only for entities that have a pose on themselves or an ancestor.
   teleport). There is no tolerance, so arbitrarily slow scripted motion is
   exact, and untouched bodies are never re-teleported. The sync only
   compares the entities edited since the last one (and their subtrees),
-  read from the world's change log (see "Change tracking"), so 20,000
-  resting bodies no longer cost milliseconds per step; when the log cannot
+  read from the world's change log (see "Change tracking"), leaving out its
+  own write-backs and render poses (a fixed body below a written one is
+  logged again, since its world pose followed), so neither 20,000 resting
+  bodies nor 3200 awake ones cost a millisecond of sync per step; when the
+  log cannot
   tell (first sync, raw ECS access) everything is compared, with the same
   result.
 * **Sleeping bodies are free.** `Physics::step` reads back only the bodies

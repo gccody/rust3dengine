@@ -37,7 +37,9 @@
 //!
 //! A scene of thousands of resting bodies must cost nothing per step. The
 //! sync therefore only compares the entities edited since the last one,
-//! read from the world's change log ([`ember_core::changes`]), and the
+//! read from the world's change log ([`ember_core::changes`]) without the
+//! simulation's own writes (its write-backs and render poses would otherwise
+//! make every awake body look edited at each step), and the
 //! step, write-back and interpolation only visit the bodies rapier keeps
 //! awake, the ones the sync moved and the ones that moved in the last step.
 //! A sleeping body is never read back, rewritten or re-interpolated.
@@ -92,6 +94,10 @@ use convert::{from_rp, pose, quat_from_rp, rigid, to_rp};
 use events::EventCollector;
 use joints::JointState;
 use shapes::{MeshShapeKey, ShapeCache};
+
+/// Most change-log spans of its own writes the simulation remembers between
+/// two syncs (see `Physics::note_own_writes`).
+const MAX_OWN_WRITE_SPANS: usize = 32;
 
 /// Relative tolerance for collider scale changes: global scales are
 /// decomposed from matrices, so a rotating parent adds rounding noise that
@@ -322,6 +328,23 @@ fn own_body_frame(scale: Vec3, collider: &Collider) -> (Vec3, Quat, Vec3) {
         Vec3::ZERO
     };
     (scale, sanitized_rotation(collider.rotation), scale * offset)
+}
+
+/// Whether one of `id`'s ancestors (at most 1024 levels up) is in `set`.
+fn has_ancestor_in(world: &World, id: EntityId, set: &BTreeSet<EntityId>) -> bool {
+    let mut cursor = world.parent(id);
+    let mut depth = 0;
+    while let Some(p) = cursor {
+        if set.contains(&p) {
+            return true;
+        }
+        depth += 1;
+        if depth > 1024 {
+            return false;
+        }
+        cursor = world.parent(p);
+    }
+    false
 }
 
 /// The rotation of a matrix, or `None` when it is degenerate (zero scale).
@@ -777,6 +800,10 @@ pub struct Physics {
     /// everything next time). Syncs only look at the entities edited since,
     /// so resting bodies cost nothing (see `ember_core::changes`).
     change_cursor: Option<ChangeCursor>,
+    /// Spans of the change log since the last sync that hold only this
+    /// simulation's own writes (write-backs, render poses), which the sync
+    /// leaves out.
+    own_writes: Vec<(ChangeCursor, ChangeCursor)>,
     /// The entities the last sync was told to treat as gone: synced again
     /// once they are no longer excluded.
     excluded: IdSet,
@@ -846,6 +873,7 @@ impl Physics {
             forced: Vec::new(),
             dirty_colliders: Vec::new(),
             change_cursor: None,
+            own_writes: Vec::new(),
             excluded: IdSet::default(),
             touched: Vec::new(),
             moving: Vec::new(),
@@ -1285,8 +1313,10 @@ impl Physics {
         // differ from the simulation; `None` compares everything.
         // Past a quarter of the world (every body moving), one pass over
         // everything beats looking each edited entity up.
-        let (changes, now) = world.changes_since_at_most(self.change_cursor, world.len() / 4);
+        let (changes, now) =
+            world.changes_since_skipping(self.change_cursor, &self.own_writes, world.len() / 4);
         self.change_cursor = Some(now);
+        self.own_writes.clear();
         let scope = match changes {
             Changes::All => None,
             Changes::Entities(mut ids) => {
@@ -1439,6 +1469,10 @@ impl Physics {
         // Bodies to (re)create are built afterwards, still in ascending order.
         for (id, authored, velocity, ecs_pose) in create {
             self.remove_body(id);
+            // `remove_body` forgot whether it has a parent.
+            if world.parent(id).is_some() {
+                self.parented.insert(id);
+            }
             let (translation, rotation) = world_pose(world, id);
             let v = without_locked(&authored, velocity);
             let body = Self::build_body(id, &authored, translation, rotation, v);
@@ -2240,6 +2274,43 @@ impl Physics {
         for id in std::mem::take(&mut self.broken_joints) {
             let _ = world.remove::<ember_core::Joint>(id);
         }
+        // The poses and velocities written below are exactly what the
+        // simulation holds (and `synced_pose`/`synced_velocity` record them),
+        // so the next sync skips these writes: otherwise every awake body
+        // would be compared again next step (and past a quarter of the world
+        // the sync re-reads everything).
+        let start = world.change_cursor();
+        let written = self.write_back_poses(world);
+        self.note_own_writes(start, world.change_cursor());
+        // A fixed body below a written one is not written itself, but its
+        // world pose followed its ancestor: the sync must still move it (its
+        // colliders come along as its subtree).
+        for &child in &self.parented {
+            if self
+                .bodies
+                .get(&child)
+                .is_some_and(|s| s.authored.body_type == BodyType::Fixed)
+                && has_ancestor_in(world, child, &written)
+            {
+                world.mark_changed(child);
+            }
+        }
+    }
+
+    /// Remembers that the change log between `start` and `end` holds only
+    /// this simulation's own writes, which the next sync leaves out. Past a
+    /// few dozen spans (many frames without a step) the rest are not kept:
+    /// the sync then merely compares more than it needs to.
+    fn note_own_writes(&mut self, start: ChangeCursor, end: ChangeCursor) {
+        if start != end && self.own_writes.len() < MAX_OWN_WRITE_SPANS {
+            self.own_writes.push((start, end));
+        }
+    }
+
+    /// The pose and velocity writes of [`Physics::write_back`]. Returns the
+    /// written bodies when some body has a parent (empty otherwise: only
+    /// parented bodies need them).
+    fn write_back_poses(&mut self, world: &mut World) -> BTreeSet<EntityId> {
         // Only bodies that were awake in a step or that the sync touched can
         // hold a pose or velocity the ECS lacks.
         let all = std::mem::take(&mut self.stepped_all);
@@ -2286,8 +2357,9 @@ impl Physics {
         }
         // A child body's local pose depends on its parent's: one below a
         // body written now is written too.
+        let mut written = BTreeSet::new();
         if !self.parented.is_empty() && !ids.is_empty() {
-            let written: BTreeSet<EntityId> = ids.iter().map(|(_, id)| *id).collect();
+            written = ids.iter().map(|(_, id)| *id).collect();
             for &child in &self.parented {
                 if written.contains(&child)
                     || self
@@ -2297,20 +2369,11 @@ impl Physics {
                 {
                     continue;
                 }
-                let mut cursor = world.parent(child);
-                let mut depth = 0;
-                while let Some(p) = cursor {
-                    if written.contains(&p) {
-                        ids.push((0, child));
-                        break;
-                    }
-                    depth += 1;
-                    if depth > 1024 {
-                        break;
-                    }
-                    cursor = world.parent(p);
+                if has_ancestor_in(world, child, &written) {
+                    ids.push((0, child));
                 }
             }
+            written.extend(ids.iter().map(|(_, id)| *id));
         }
         // Parents before children so each child is converted against its
         // parent's already-updated world transform.
@@ -2389,7 +2452,7 @@ impl Physics {
             }
         }
         if !any_written {
-            return;
+            return written;
         }
         world.update_global_transforms();
         // Snapshot the poses of child bodies exactly as the ECS now stores
@@ -2401,6 +2464,7 @@ impl Physics {
                 s.synced_pose = pose;
             }
         }
+        written
     }
 
     /// The pose of a body interpolated between the last two steps: `alpha`
@@ -2436,7 +2500,15 @@ impl Physics {
     /// pose and are drawn where the ECS has them. The [`Transform`] and
     /// [`GlobalTransform`](ember_core::GlobalTransform) that scripts read
     /// are never modified.
-    pub fn update_interpolation(&self, world: &mut World, alpha: f32) {
+    pub fn update_interpolation(&mut self, world: &mut World, alpha: f32) {
+        // Render poses are not read by the sync: it skips these writes.
+        let start = world.change_cursor();
+        self.write_render_poses(world, alpha);
+        self.note_own_writes(start, world.change_cursor());
+    }
+
+    /// The [`InterpolatedPose`] writes of [`Physics::update_interpolation`].
+    fn write_render_poses(&self, world: &mut World, alpha: f32) {
         let mut wanted: Vec<(EntityId, InterpolatedPose)> = Vec::new();
         // A body that did not move in the last step is drawn exactly where it
         // is and needs no render pose: only moving bodies are visited.
