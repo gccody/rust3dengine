@@ -539,6 +539,60 @@ pub struct World {
     global_pass: GlobalPass,
 }
 
+/// An entity's ECS handle, kept by a system between frames for
+/// [`ComponentWriter::get_mut_cached`]. Starts empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HandleCache(Entity);
+
+impl Default for HandleCache {
+    fn default() -> Self {
+        Self(Entity::DANGLING)
+    }
+}
+
+/// Writes one component type of many entities by id (see [`World::writer`]).
+/// Every entity it hands out is logged as edited, like [`World::get_mut`].
+pub struct ComponentWriter<'w, T: hecs::Component> {
+    view: hecs::View<'w, (&'w Uid, &'w mut T)>,
+    index: &'w IdMap<Entity>,
+    changes: &'w mut ChangeLog,
+    limit: usize,
+}
+
+impl<T: hecs::Component> std::fmt::Debug for ComponentWriter<'_, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ComponentWriter")
+            .field("component", &std::any::type_name::<T>())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: hecs::Component> ComponentWriter<'_, T> {
+    /// The entity's component, or `None` if the entity does not exist or
+    /// has no `T`.
+    pub fn get_mut(&mut self, id: EntityId) -> Option<&mut T> {
+        let e = *self.index.get(&id)?;
+        self.write(id, e)
+    }
+
+    /// [`ComponentWriter::get_mut`] through the entity's ECS handle, which
+    /// the caller keeps between frames to skip the id lookup. A handle never
+    /// changes while its entity lives; an empty or stale one (the entity was
+    /// despawned, or the world cleared) is detected and refreshed.
+    pub fn get_mut_cached(&mut self, id: EntityId, handle: &mut HandleCache) -> Option<&mut T> {
+        if !matches!(self.view.get_mut(handle.0), Some((uid, _)) if uid.0 == id) {
+            handle.0 = *self.index.get(&id)?;
+        }
+        self.write(id, handle.0)
+    }
+
+    fn write(&mut self, id: EntityId, e: Entity) -> Option<&mut T> {
+        let (_, component) = self.view.get_mut(e)?;
+        self.changes.push(id, self.limit);
+        Some(component)
+    }
+}
+
 /// Parent -> sorted children (see [`World`]'s `children` field).
 type ChildMap = HashMap<EntityId, Vec<EntityId>>;
 
@@ -1072,6 +1126,29 @@ impl World {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(id, limit);
         Some(component)
+    }
+
+    /// A [`ComponentWriter`] for components of type `T`: for systems that
+    /// write the same component of thousands of entities a frame (animation
+    /// poses), so each write skips the per-call ECS lookup setup of
+    /// [`World::component_mut`] (one allocation per writer).
+    pub fn writer<T: hecs::Component>(&mut self) -> ComponentWriter<'_, T> {
+        if TypeId::of::<T>() == TypeId::of::<Parent>() {
+            *self
+                .children
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+        let limit = self.change_limit();
+        ComponentWriter {
+            view: self.ecs.view_mut::<(&Uid, &mut T)>(),
+            index: &self.index,
+            changes: self
+                .changes
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            limit,
+        }
     }
 
     /// Returns `true` if the entity has a component of type `T`.
@@ -2521,6 +2598,78 @@ mod tests {
         w.component_mut::<Parent>(child).unwrap().0 = other;
         assert_eq!(w.children(parent), Vec::<EntityId>::new());
         assert_eq!(w.children(other), vec![child]);
+    }
+
+    #[test]
+    fn writers_log_their_writes_and_refresh_stale_handles() {
+        let mut w = World::new();
+        let a = w.spawn();
+        let b = w.spawn();
+        let cursor = w.change_cursor();
+        let mut handle = HandleCache::default();
+        {
+            let mut writer = w.writer::<Transform>();
+            writer.get_mut(a).unwrap().translation = Vec3::X;
+            writer.get_mut_cached(b, &mut handle).unwrap().translation = Vec3::Y;
+            // The kept handle is used again, and checked against the id.
+            writer.get_mut_cached(b, &mut handle).unwrap().scale = Vec3::splat(2.0);
+            assert_eq!(
+                writer.get_mut_cached(a, &mut handle).unwrap().translation,
+                Vec3::X,
+                "a handle of another entity is replaced"
+            );
+            // Missing components and entities give `None`.
+            assert!(writer.get_mut(EntityId(9999)).is_none());
+            assert!(
+                writer
+                    .get_mut_cached(EntityId(9999), &mut HandleCache::default())
+                    .is_none()
+            );
+        }
+        assert_eq!(w.get::<Transform>(a).unwrap().translation, Vec3::X);
+        let tb = *w.get::<Transform>(b).unwrap();
+        assert_eq!((tb.translation, tb.scale), (Vec3::Y, Vec3::splat(2.0)));
+        assert_eq!(
+            w.changes_since(Some(cursor)).0,
+            Changes::Entities(vec![a, b])
+        );
+        assert!(w.writer::<Camera>().get_mut(a).is_none());
+
+        // A handle that outlived its entity: the entity is gone, or the world was
+        // cleared and the id spawned again.
+        let mut handle = HandleCache::default();
+        w.writer::<Transform>()
+            .get_mut_cached(b, &mut handle)
+            .unwrap();
+        w.despawn_one(b).unwrap();
+        assert!(
+            w.writer::<Transform>()
+                .get_mut_cached(b, &mut handle)
+                .is_none()
+        );
+        let mut handle = HandleCache::default();
+        w.writer::<Transform>()
+            .get_mut_cached(a, &mut handle)
+            .unwrap();
+        w.clear();
+        let other = w.spawn_with_id(EntityId(77)).unwrap();
+        w.spawn_with_id(a).unwrap();
+        for id in [other, a] {
+            w.insert(id, Transform::default()).unwrap();
+        }
+        let mut writer = w.writer::<Transform>();
+        writer.get_mut_cached(a, &mut handle).unwrap().translation = Vec3::Z;
+        drop(writer);
+        assert_eq!(w.get::<Transform>(a).unwrap().translation, Vec3::Z);
+        assert_eq!(w.get::<Transform>(other).unwrap().translation, Vec3::ZERO);
+
+        // Writing parent links keeps the children index right.
+        let p = w.spawn();
+        w.set_parent(a, Some(p)).unwrap();
+        assert_eq!(w.children(p), vec![a]);
+        w.writer::<Parent>().get_mut(a).unwrap().0 = other;
+        assert_eq!(w.children(p), Vec::<EntityId>::new());
+        assert_eq!(w.children(other), vec![a]);
     }
 
     #[test]
