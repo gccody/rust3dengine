@@ -155,7 +155,12 @@ logs the entity; a reader keeps a `ChangeCursor` and
 (`World::with_subtrees` adds their descendants, whose world transforms
 follow them). `World::update_global_transforms` recomputes only those
 subtrees, so a frame in which nothing moved costs nothing however large the
-world is.
+world is. Readers that switch to one full pass when much of the world
+changed (the transform refresh and the physics sync, both past a quarter of
+the entities) read through `World::changes_since_at_most(cursor, max)`,
+which answers `Changes::All` as soon as more than `max` edits were logged,
+without collecting and sorting them: a crowd of animated skeletons edits
+most of the world every frame.
 
 The log is bounded (a few entries per entity); a reader that falls behind,
 a cleared world, or raw mutable access (`World::ecs_mut`) reads as
