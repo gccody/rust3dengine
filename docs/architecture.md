@@ -342,11 +342,15 @@ from its own joints' world transforms. Skinned meshes' resolved draws are
 cached like static ones (only the palette slice is reserved again each
 frame, in a buffer that keeps its length so reserving writes nothing), and
 large scenes validate the draw cache on the thread pool. The per-frame animation update
-allocates at most twice once warmed up, whatever the crowd size (each
+allocates at most three times once warmed up, whatever the crowd size (each
 animator keeps its pose buffer, prepared event markers, bindings and their
-handles; the pose writer, or for a crowd the list of stepping animators and
-the batches of the parallel write, allocate per frame; a counting-allocator
-test enforces it). Known limits:
+handles; the view that reads the animators, then the pose writer or, for a
+crowd, the list of stepping animators and the batches of the parallel write,
+allocate per frame; a counting-allocator test enforces it). Scheduling the
+animators walks the animator query, sorted by id with each ECS handle, and
+the runtimes' id-ordered map side by side, so a frame costs no id lookups;
+only animators without a matching runtime take the slow path that loads one.
+Known limits:
 
 * Root-motion pinning and extraction use the base layer only; yaw extraction
   wraps each sampled segment to ±180°, so a clip must not turn half a

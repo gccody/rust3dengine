@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 ember-core.workspace = true
+hecs.workspace = true
 ember-renderer.workspace = true
 ember-physics.workspace = true
 ember-audio.workspace = true

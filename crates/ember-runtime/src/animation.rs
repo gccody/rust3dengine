@@ -516,8 +516,10 @@ pub struct Animations {
     /// Loaded libraries by asset path (`None` after a load error, reported once).
     libraries: HashMap<String, Option<Arc<ClipLibrary>>>,
     players: BTreeMap<EntityId, AnimatorRuntime>,
-    /// Scratch list of animator ids, reused every frame.
-    ids: Vec<EntityId>,
+    /// Scratch list of the animators and their ECS handles, reused every frame.
+    animators: Vec<(EntityId, hecs::Entity)>,
+    /// Scratch list of the animators [`update`] schedules the slow way.
+    unscheduled: Vec<EntityId>,
     /// Playing animators from which [`update`] samples on the thread pool
     /// ([`PARALLEL_MIN`]; tests lower or raise it to compare both paths).
     parallel_min: usize,
@@ -824,7 +826,8 @@ impl Default for Animations {
         Self {
             libraries: HashMap::new(),
             players: BTreeMap::new(),
-            ids: Vec::new(),
+            animators: Vec::new(),
+            unscheduled: Vec::new(),
             parallel_min: PARALLEL_MIN,
             pose_targets: PoseTargets::default(),
         }
@@ -847,22 +850,31 @@ impl Default for Animations {
 /// outcome is the same on any number of threads.
 pub fn update(state: &mut GameState, dt: f64) -> Vec<(EntityId, String)> {
     let setup_scope = profiler::scope("animation: setup");
-    let mut ids = std::mem::take(&mut state.animation.ids);
-    ids.clear();
-    ids.extend(
+    // Every animator with its ECS handle, in id order (like the runtimes' map), so the
+    // runtimes are matched by walking both lists once instead of a lookup per animator.
+    let mut animators = std::mem::take(&mut state.animation.animators);
+    animators.clear();
+    animators.extend(
         state
             .world
             .ecs()
-            .query::<(&Uid, &Animator)>()
+            .query::<(hecs::Entity, &Uid)>()
+            .with::<&Animator>()
             .iter()
-            .map(|(u, _)| u.0),
+            .map(|(e, u)| (u.0, e)),
     );
-    ids.sort_unstable();
+    animators.sort_unstable_by_key(|&(id, _)| id);
     // Animators that were removed (or whose entity died) lose their state.
-    state
-        .animation
-        .players
-        .retain(|id, _| ids.binary_search(id).is_ok());
+    let mut at = 0;
+    state.animation.players.retain(|id, _| {
+        while animators.get(at).is_some_and(|&(a, _)| a < *id) {
+            at += 1;
+        }
+        animators.get(at).is_some_and(|&(a, _)| a == *id)
+    });
+    if !state.pending_destroy.is_empty() {
+        animators.retain(|&(id, _)| state.is_alive(id));
+    }
     let finite = |v: f64| if v.is_finite() { v as f32 } else { 0.0 };
     let scaled = finite(dt);
     let unscaled = finite(state.time.unscaled_delta);
@@ -870,25 +882,47 @@ pub fn update(state: &mut GameState, dt: f64) -> Vec<(EntityId, String)> {
     // allocation-free) when nothing is inactive.
     let inactive = state.world.inactive_entities();
     let mut jobs = 0usize;
-    for &id in &ids {
-        // Inactive animators pause and keep their playback state.
-        if !state.is_alive(id) || inactive.contains(&id) {
-            continue;
-        }
-        // Runtimes that exist and match their animator's source (every frame but the first)
-        // are scheduled without the checks of `ensure_runtime`.
-        if !schedule(state, id, scaled, unscaled) {
-            if ensure_runtime(state, id).is_err() {
-                // No source or a broken asset (already reported once): nothing to play.
+    // Animators whose runtime is missing or was made for another source.
+    let mut unscheduled = std::mem::take(&mut state.animation.unscheduled);
+    unscheduled.clear();
+    {
+        let GameState {
+            world, animation, ..
+        } = &mut *state;
+        // Through each animator's ECS handle: no id lookup (the view is one small
+        // allocation per frame, however many animators).
+        let view = world.ecs().view::<&Animator>();
+        let mut runtimes = animation.players.iter_mut().peekable();
+        for &(id, e) in &animators {
+            // Inactive animators pause and keep their playback state.
+            if inactive.contains(&id) {
                 continue;
             }
-            if !schedule(state, id, scaled, unscaled) {
-                continue;
+            while runtimes.next_if(|(r, _)| **r < id).is_some() {}
+            let runtime = runtimes
+                .next_if(|(r, _)| **r == id)
+                .map(|(_, runtime)| runtime);
+            let scheduled = match (view.get(e), runtime) {
+                (Some(animator), Some(runtime)) => {
+                    schedule_runtime(runtime, animator, scaled, unscaled)
+                }
+                _ => false,
+            };
+            if scheduled {
+                jobs += 1;
+            } else {
+                unscheduled.push(id);
             }
         }
-        jobs += 1;
     }
-    state.animation.ids = ids;
+    for &id in &unscheduled {
+        // No source or a broken asset (already reported once): nothing to play.
+        if ensure_runtime(state, id).is_ok() && schedule(state, id, scaled, unscaled) {
+            jobs += 1;
+        }
+    }
+    state.animation.animators = animators;
+    state.animation.unscheduled = unscheduled;
     drop(setup_scope);
 
     let GameState {
@@ -1029,6 +1063,17 @@ fn schedule(state: &mut GameState, id: EntityId, scaled: f32, unscaled: f32) -> 
     else {
         return false;
     };
+    schedule_runtime(runtime, &a, scaled, unscaled)
+}
+
+/// Sets this frame's job of `runtime` from its animator `a`; `false` if the runtime was
+/// made for another source.
+fn schedule_runtime(
+    runtime: &mut AnimatorRuntime,
+    a: &Animator,
+    scaled: f32,
+    unscaled: f32,
+) -> bool {
     if a.source.is_empty() || runtime.source != a.source {
         return false;
     }
@@ -1507,6 +1552,50 @@ mod tests {
                 root_motion(&serial.state, root)
             );
         }
+    }
+
+    #[test]
+    fn setup_follows_added_removed_and_paused_animators() {
+        let (mut sim, roots) = crowd(5, usize::MAX);
+        let time = |sim: &crate::Simulation, id: EntityId| {
+            let player = &sim.state.animation.players[&id].player;
+            player.layers()[0].playbacks().next().unwrap().time
+        };
+        update(&mut sim.state, 1.0 / 60.0);
+        // Removed animator: its runtime goes. Inactive one: paused, kept.
+        sim.state.world.remove::<Animator>(roots[1]).unwrap();
+        sim.state
+            .world
+            .insert(roots[2], ember_core::Inactive::default())
+            .unwrap();
+        let (paused, playing) = (time(&sim, roots[2]), time(&sim, roots[3]));
+        update(&mut sim.state, 1.0 / 60.0);
+        assert!(!sim.state.animation.players.contains_key(&roots[1]));
+        assert_eq!(time(&sim, roots[2]), paused);
+        assert!(time(&sim, roots[3]) > playing);
+        // A source that no longer matches its runtime goes through the slow path: one that
+        // fails to load stops the animator, the model's own plays again, as does an
+        // animator added back.
+        let mut a = (*sim.state.world.get::<Animator>(roots[0]).unwrap()).clone();
+        let model = a.source.clone();
+        a.source = "missing.glb".into();
+        sim.state.world.insert(roots[0], a.clone()).unwrap();
+        let stopped = time(&sim, roots[0]);
+        update(&mut sim.state, 1.0 / 60.0);
+        assert_eq!(time(&sim, roots[0]), stopped, "a source that fails to load");
+        a.source = model;
+        sim.state.world.insert(roots[0], a.clone()).unwrap();
+        sim.state.world.insert(roots[1], a).unwrap();
+        update(&mut sim.state, 1.0 / 60.0);
+        for id in [roots[0], roots[1]] {
+            assert!(sim.state.animation.players[&id].job.is_none(), "stepped");
+            assert!(time(&sim, id) > 0.0, "playing again");
+        }
+        // An entity scheduled for destruction is not stepped.
+        let before = time(&sim, roots[4]);
+        sim.state.pending_destroy.insert(roots[4]);
+        update(&mut sim.state, 1.0 / 60.0);
+        assert_eq!(time(&sim, roots[4]), before);
     }
 
     #[test]
