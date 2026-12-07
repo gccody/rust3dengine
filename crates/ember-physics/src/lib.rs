@@ -49,8 +49,9 @@ use std::sync::Arc;
 
 use ember_core::glam::{Affine3A, Quat, Vec3};
 use ember_core::{
-    BodyType, Collider, ColliderShape, CombineRule, EntityId, IdSet, InterpolatedPose,
-    MeshCollider, MeshColliderShape, Parent, RigidBody, Transform, Velocity, World, world::Uid,
+    BodyType, ChangeCursor, Changes, Collider, ColliderShape, CombineRule, EntityId, IdSet,
+    InterpolatedPose, MeshCollider, MeshColliderShape, Parent, RigidBody, Transform, Velocity,
+    World, world::Uid,
 };
 use rapier3d::prelude as rp;
 
@@ -566,6 +567,34 @@ fn sorted_difference(
     out
 }
 
+/// Finds map values for ascending keys: by walking the map alongside them
+/// when most keys are visited (no lookups), by lookup when only a few are.
+enum OrderedLookup<'a, V> {
+    Walk(std::iter::Peekable<std::collections::btree_map::Iter<'a, EntityId, V>>),
+    Get(&'a BTreeMap<EntityId, V>),
+}
+
+impl<'a, V> OrderedLookup<'a, V> {
+    fn new(map: &'a BTreeMap<EntityId, V>, walk: bool) -> Self {
+        if walk {
+            Self::Walk(map.iter().peekable())
+        } else {
+            Self::Get(map)
+        }
+    }
+
+    /// The value of `id`. Successive calls must pass ascending ids.
+    fn find(&mut self, id: EntityId) -> Option<&'a V> {
+        match self {
+            Self::Walk(states) => {
+                while states.next_if(|(k, _)| **k < id).is_some() {}
+                states.peek().filter(|(k, _)| **k == id).map(|(_, v)| *v)
+            }
+            Self::Get(map) => map.get(&id),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct BodyState {
     handle: rp::RigidBodyHandle,
@@ -698,6 +727,13 @@ pub struct Physics {
     /// Bodies given a force or torque since the last step, which clears
     /// them.
     forced: Vec<rp::RigidBodyHandle>,
+    /// Where the last sync read the world's change log (`None`: compare
+    /// everything next time). Syncs only look at the entities edited since,
+    /// so resting bodies cost nothing (see `ember_core::changes`).
+    change_cursor: Option<ChangeCursor>,
+    /// The entities the last sync was told to treat as gone: synced again
+    /// once they are no longer excluded.
+    excluded: IdSet,
 }
 
 impl std::fmt::Debug for Physics {
@@ -746,6 +782,8 @@ impl Physics {
             dirty_bodies: Vec::new(),
             forced: Vec::new(),
             dirty_colliders: Vec::new(),
+            change_cursor: None,
+            excluded: IdSet::default(),
         }
     }
 
@@ -1166,13 +1204,35 @@ impl Physics {
         let mut mass_dirty: BTreeSet<EntityId> = BTreeSet::new();
         let mut inactive = world.inactive_entities();
         inactive.extend(gone.iter().copied());
+        // Only the entities edited since the last sync (with their subtrees:
+        // a parent's edit moves its children's bodies and colliders) can
+        // differ from the simulation; `None` compares everything.
+        let (changes, now) = world.changes_since(self.change_cursor);
+        self.change_cursor = Some(now);
+        let scope = match changes {
+            Changes::All => None,
+            // Past a quarter of the world (every body moving), one pass over
+            // everything beats looking each edited entity up.
+            Changes::Entities(ids) if ids.len().saturating_mul(4) > world.len() => None,
+            Changes::Entities(mut ids) => {
+                // Entities entering or leaving `gone` change without an edit.
+                ids.extend(gone.iter().copied());
+                ids.extend(self.excluded.iter().copied());
+                ids.sort_unstable();
+                ids.dedup();
+                Some(world.with_subtrees(&ids))
+            }
+        };
+        if self.excluded != *gone {
+            self.excluded = gone.clone();
+        }
         {
             let _s = ember_core::profiler::scope("physics sync: bodies");
-            self.sync_bodies(world, &inactive, &mut mass_dirty);
+            self.sync_bodies(world, &inactive, scope.as_deref(), &mut mass_dirty);
         }
         {
             let _s = ember_core::profiler::scope("physics sync: colliders");
-            self.sync_colliders(world, &inactive, &mut mass_dirty);
+            self.sync_colliders(world, &inactive, scope.as_deref(), &mut mass_dirty);
         }
         self.update_mass_properties(&mass_dirty);
         self.sync_joints(world, &inactive);
@@ -1193,98 +1253,109 @@ impl Physics {
         self.refresh_query_aabbs();
     }
 
+    /// Syncs the bodies of every entity (`scope` `None`) or of the entities
+    /// in `scope` (ascending) only.
     fn sync_bodies(
         &mut self,
         world: &World,
         inactive: &IdSet,
+        scope: Option<&[EntityId]>,
         mass_dirty: &mut BTreeSet<EntityId>,
     ) {
-        // One query reads everything the sync compares, instead of a few
-        // lookups per body: this runs every fixed step for every body.
+        type Row<'a> = (
+            &'a Uid,
+            &'a RigidBody,
+            Option<&'a Velocity>,
+            Option<&'a Transform>,
+            Option<&'a Parent>,
+        );
+        let read = |(u, rb, v, t, p): Row<'_>| {
+            (
+                u.0,
+                *rb,
+                v.copied().unwrap_or_default(),
+                t.copied().unwrap_or_default(),
+                p.map(|p| p.0),
+            )
+        };
+        // One query (or view) reads everything the sync compares, instead
+        // of a few lookups per body.
         let mut body_entities: Vec<(EntityId, RigidBody, Velocity, Transform, Option<EntityId>)> =
-            world
-                .ecs()
-                .query::<(
-                    &Uid,
-                    &RigidBody,
-                    Option<&Velocity>,
-                    Option<&Transform>,
-                    Option<&Parent>,
-                )>()
-                .iter()
-                .filter(|(u, ..)| !inactive.contains(&u.0))
-                .map(|(u, rb, v, t, p)| {
-                    (
-                        u.0,
-                        *rb,
-                        v.copied().unwrap_or_default(),
-                        t.copied().unwrap_or_default(),
-                        p.map(|p| p.0),
-                    )
-                })
-                .collect();
+            match scope {
+                None => world
+                    .ecs()
+                    .query::<Row<'_>>()
+                    .iter()
+                    .filter(|(u, ..)| !inactive.contains(&u.0))
+                    .map(read)
+                    .collect(),
+                Some(ids) => {
+                    let view = world.ecs().view::<Row<'_>>();
+                    ids.iter()
+                        .filter(|id| !inactive.contains(id))
+                        .filter_map(|id| world.handle(*id))
+                        .filter_map(|e| view.get(e).map(read))
+                        .collect()
+                }
+            };
         // Deterministic insertion order keeps the simulation reproducible.
         body_entities.sort_unstable_by_key(|(id, ..)| *id);
-        let stale = sorted_difference(
-            self.bodies.keys().copied(),
-            body_entities.iter().map(|(id, ..)| *id),
-        );
-        // Both sequences ascend: walk the states alongside the entities
-        // instead of looking each one up. Bodies to (re)create are built
-        // afterwards, still in ascending order.
-        let mut states = self.bodies.iter_mut().peekable();
+        let stale = match scope {
+            None => sorted_difference(
+                self.bodies.keys().copied(),
+                body_entities.iter().map(|(id, ..)| *id),
+            ),
+            Some(ids) => sorted_difference(
+                ids.iter()
+                    .copied()
+                    .filter(|id| self.bodies.contains_key(id)),
+                body_entities.iter().map(|(id, ..)| *id),
+            ),
+        };
         let mut create = Vec::new();
-        for (id, authored, velocity, local, parent) in body_entities {
+        let mut resync = |state: Option<&mut BodyState>,
+                          (id, authored, velocity, local, parent): (
+            EntityId,
+            RigidBody,
+            Velocity,
+            Transform,
+            Option<EntityId>,
+        )| {
             let ecs_pose = EcsPose::from_parts(world, &local, parent);
-            while states.next_if(|(k, _)| **k < id).is_some() {}
-            let synced = match states.next_if(|(k, _)| **k == id) {
-                // Rapier's `get_mut` marks a body as modified (rapier then
-                // re-processes it in the next step), so it is only called
-                // for what actually changed.
-                Some((_, state)) if self.world.bodies.contains(state.handle) => {
-                    let bodies = &mut self.world.bodies;
-                    if !same_body(&state.authored, &authored)
-                        && let Some(body) = bodies.get_mut(state.handle)
-                    {
-                        Self::update_body(body, Some(&state.authored), &authored);
-                        if Self::mass_changed(&state.authored, &authored) {
-                            mass_dirty.insert(id);
-                        }
-                        state.authored = authored;
-                    }
-                    if ecs_pose != state.synced_pose
-                        && let Some(body) = bodies.get_mut(state.handle)
-                    {
-                        let (translation, rotation) = world_pose(world, id);
-                        let target = pose(translation, rotation);
-                        if authored.body_type == BodyType::KinematicPosition {
-                            body.set_next_kinematic_position(target);
-                        } else {
-                            body.set_position(target, true);
-                            // A teleport is not motion: never interpolate across it.
-                            state.previous = (translation, rotation);
-                            state.current = state.previous;
-                            self.dirty_bodies.push(state.handle);
-                        }
-                        state.synced_pose = ecs_pose;
-                    }
-                    if velocity != state.synced_velocity
-                        && let Some(body) = bodies.get_mut(state.handle)
-                    {
-                        let allowed = without_locked(&authored, velocity);
-                        body.set_linvel(to_rp(allowed.linear), true);
-                        body.set_angvel(to_rp(allowed.angular), true);
-                        state.synced_velocity = velocity;
-                    }
-                    true
+            match state {
+                Some(state) if self.world.bodies.contains(state.handle) => {
+                    Self::resync_body(
+                        world,
+                        &mut self.world.bodies,
+                        &mut self.dirty_bodies,
+                        mass_dirty,
+                        (id, state),
+                        authored,
+                        velocity,
+                        ecs_pose,
+                    );
                 }
-                _ => false,
-            };
-            if !synced {
-                create.push((id, authored, velocity, ecs_pose));
+                _ => create.push((id, authored, velocity, ecs_pose)),
+            }
+        };
+        match scope {
+            // Both sequences ascend: walk the states alongside the entities
+            // instead of looking each one up.
+            None => {
+                let mut states = self.bodies.iter_mut().peekable();
+                for entry in body_entities {
+                    let id = entry.0;
+                    while states.next_if(|(k, _)| **k < id).is_some() {}
+                    resync(states.next_if(|(k, _)| **k == id).map(|(_, s)| s), entry);
+                }
+            }
+            Some(_) => {
+                for entry in body_entities {
+                    resync(self.bodies.get_mut(&entry.0), entry);
+                }
             }
         }
-        drop(states);
+        // Bodies to (re)create are built afterwards, still in ascending order.
         for (id, authored, velocity, ecs_pose) in create {
             self.remove_body(id);
             let (translation, rotation) = world_pose(world, id);
@@ -1312,38 +1383,117 @@ impl Physics {
         }
     }
 
+    /// Applies the ECS state of one simulated body that may have been
+    /// edited. Rapier's `get_mut` marks a body as modified (rapier then
+    /// re-processes it in the next step), so it is only called for what
+    /// actually changed.
+    #[allow(clippy::too_many_arguments)]
+    fn resync_body(
+        world: &World,
+        bodies: &mut rp::RigidBodySet,
+        dirty_bodies: &mut Vec<rp::RigidBodyHandle>,
+        mass_dirty: &mut BTreeSet<EntityId>,
+        (id, state): (EntityId, &mut BodyState),
+        authored: RigidBody,
+        velocity: Velocity,
+        ecs_pose: EcsPose,
+    ) {
+        if !same_body(&state.authored, &authored)
+            && let Some(body) = bodies.get_mut(state.handle)
+        {
+            Self::update_body(body, Some(&state.authored), &authored);
+            if Self::mass_changed(&state.authored, &authored) {
+                mass_dirty.insert(id);
+            }
+            state.authored = authored;
+        }
+        if ecs_pose != state.synced_pose
+            && let Some(body) = bodies.get_mut(state.handle)
+        {
+            let (translation, rotation) = world_pose(world, id);
+            let target = pose(translation, rotation);
+            if authored.body_type == BodyType::KinematicPosition {
+                body.set_next_kinematic_position(target);
+            } else {
+                body.set_position(target, true);
+                // A teleport is not motion: never interpolate across it.
+                state.previous = (translation, rotation);
+                state.current = state.previous;
+                dirty_bodies.push(state.handle);
+            }
+            state.synced_pose = ecs_pose;
+        }
+        if velocity != state.synced_velocity
+            && let Some(body) = bodies.get_mut(state.handle)
+        {
+            let allowed = without_locked(&authored, velocity);
+            body.set_linvel(to_rp(allowed.linear), true);
+            body.set_angvel(to_rp(allowed.angular), true);
+            state.synced_velocity = velocity;
+        }
+    }
+
+    /// Syncs the colliders of every entity (`scope` `None`) or of the
+    /// entities in `scope` (ascending) only.
     fn sync_colliders(
         &mut self,
         world: &World,
         inactive: &IdSet,
+        scope: Option<&[EntityId]>,
         mass_dirty: &mut BTreeSet<EntityId>,
     ) {
-        // One query reads what the common case needs (a collider on a root
-        // body entity) instead of several lookups per collider.
-        let mut query = world.ecs().query::<(
-            &Uid,
-            Option<&Collider>,
-            Option<&MeshCollider>,
-            Option<&RigidBody>,
-            Option<&Transform>,
-            Option<&Parent>,
-        )>();
-        let mut entities: Vec<(EntityId, Collider, Option<&MeshCollider>, Option<Vec3>)> = query
-            .iter()
-            .filter(|(u, c, m, ..)| (c.is_some() || m.is_some()) && !inactive.contains(&u.0))
-            .map(|(u, c, m, rb, t, p)| {
-                // The world scale of a root body's own frame is its local
-                // scale (see `body_scale`).
-                let root_body_scale =
-                    (rb.is_some() && p.is_none()).then(|| t.map(|t| t.scale).unwrap_or(Vec3::ONE));
-                (u.0, c.copied().unwrap_or_default(), m, root_body_scale)
-            })
-            .collect();
-        entities.sort_unstable_by_key(|(id, ..)| *id);
-        let stale = sorted_difference(
-            self.colliders.keys().copied(),
-            entities.iter().map(|(id, ..)| *id),
+        type Row<'a> = (
+            &'a Uid,
+            Option<&'a Collider>,
+            Option<&'a MeshCollider>,
+            Option<&'a RigidBody>,
+            Option<&'a Transform>,
+            Option<&'a Parent>,
         );
+        let wanted =
+            |(u, c, m, ..): &Row<'_>| (c.is_some() || m.is_some()) && !inactive.contains(&u.0);
+        fn read<'a>(
+            (u, c, m, rb, t, p): Row<'a>,
+        ) -> (EntityId, Collider, Option<&'a MeshCollider>, Option<Vec3>) {
+            // The world scale of a root body's own frame is its local
+            // scale (see `body_scale`).
+            let root_body_scale =
+                (rb.is_some() && p.is_none()).then(|| t.map(|t| t.scale).unwrap_or(Vec3::ONE));
+            (u.0, c.copied().unwrap_or_default(), m, root_body_scale)
+        }
+        // One query (or view) reads what the common case needs (a collider
+        // on a root body entity) instead of several lookups per collider.
+        let mut query;
+        let view;
+        let mut entities: Vec<(EntityId, Collider, Option<&MeshCollider>, Option<Vec3>)> =
+            match scope {
+                None => {
+                    query = world.ecs().query::<Row<'_>>();
+                    query.iter().filter(wanted).map(read).collect()
+                }
+                Some(ids) => {
+                    view = world.ecs().view::<Row<'_>>();
+                    ids.iter()
+                        .filter_map(|id| world.handle(*id))
+                        .filter_map(|e| view.get(e))
+                        .filter(wanted)
+                        .map(read)
+                        .collect()
+                }
+            };
+        entities.sort_unstable_by_key(|(id, ..)| *id);
+        let stale = match scope {
+            None => sorted_difference(
+                self.colliders.keys().copied(),
+                entities.iter().map(|(id, ..)| *id),
+            ),
+            Some(ids) => sorted_difference(
+                ids.iter()
+                    .copied()
+                    .filter(|id| self.colliders.contains_key(id)),
+                entities.iter().map(|(id, ..)| *id),
+            ),
+        };
         for id in stale {
             if let Some(b) = self.colliders.get(&id).and_then(|c| c.body) {
                 mass_dirty.insert(b);
@@ -1352,22 +1502,17 @@ impl Physics {
             self.diagnostics.clear(id, "collider");
         }
 
-        // First pass: walk the body and collider states alongside the
-        // (ascending) entities and keep only the colliders that changed.
-        // Most steps change none, and this pass does no map lookups for
-        // colliders on root bodies (the common case).
+        // First pass: keep only the colliders that changed. Most steps
+        // change none; walking the body and collider states alongside the
+        // (ascending) entities needs no map lookups for colliders on root
+        // bodies (the common case) when every entity is compared.
         let mut work = Vec::new();
         {
-            let mut body_states = self.bodies.iter().peekable();
-            let mut collider_states = self.colliders.iter().peekable();
+            let mut body_states = OrderedLookup::new(&self.bodies, scope.is_none());
+            let mut collider_states = OrderedLookup::new(&self.colliders, scope.is_none());
             for (id, authored, mesh, root_body_scale) in entities {
                 let (body_entity, body_state) = if root_body_scale.is_some() {
-                    while body_states.next_if(|(k, _)| **k < id).is_some() {}
-                    let state = body_states
-                        .peek()
-                        .filter(|(k, _)| **k == id)
-                        .map(|(_, s)| *s);
-                    (Some(id), state)
+                    (Some(id), body_states.find(id))
                 } else {
                     let b = body_entity_for(world, id);
                     (b, b.and_then(|b| self.bodies.get(&b)))
@@ -1381,8 +1526,7 @@ impl Physics {
                     body_entity,
                     body_state,
                 );
-                while collider_states.next_if(|(k, _)| **k < id).is_some() {}
-                let state = collider_states.next_if(|(k, _)| **k == id).map(|(_, s)| s);
+                let state = collider_states.find(id);
                 let unchanged = state.is_some_and(|s| {
                     matches!(
                         collider_action(Some(s), &inputs, &self.world.colliders),
