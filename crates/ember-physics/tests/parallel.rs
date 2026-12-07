@@ -105,13 +105,9 @@ fn parallel_steps_match_a_single_thread_bit_for_bit() {
     }
 }
 
-/// One dense pile: 1000 balls dropped into a 3 m cube, so every ball starts
-/// touching about 150 others at once. This is what Ember's rapier patches
-/// (`third_party/README.md`) are for: tens of thousands of new pairs in one
-/// step (batched registration), bodies with more than 128 contacts (the
-/// overflow colour, coloured into runs big enough to become extra parallel
-/// solver stages) and a flood of begin-touch transitions from every worker.
-fn pile() -> World {
+/// Balls dropped into `piles` cubes of side `size`, `per_pile` each, far enough apart to
+/// stay separate islands.
+fn piles(piles: usize, per_pile: usize, size: f32) -> World {
     let mut w = World::new();
     floor(&mut w);
     let mut seed = 11u32;
@@ -119,33 +115,61 @@ fn pile() -> World {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         (seed >> 8) as f32 / 16_777_216.0
     };
-    for _ in 0..1000 {
-        ball(
-            &mut w,
-            Vec3::new(rnd() * 3.0, 1.0 + rnd() * 3.0, rnd() * 3.0),
-        );
+    for pile in 0..piles {
+        let corner = Vec3::new((pile % 4) as f32 * 12.0, 1.0, (pile / 4) as f32 * 12.0);
+        for _ in 0..per_pile {
+            ball(
+                &mut w,
+                corner + Vec3::new(rnd() * size, rnd() * size, rnd() * size),
+            );
+        }
     }
     w
 }
 
-fn simulate_pile(threads: usize) -> Vec<u32> {
+fn simulate_piles(threads: usize, scene: fn() -> World) -> Vec<u32> {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build()
         .unwrap();
     pool.install(|| {
-        let mut w = pile();
+        let mut w = scene();
         let mut p = Physics::default();
         step(&mut p, &mut w, 30);
         snapshot(&w)
     })
 }
 
+/// One dense pile: 1000 balls dropped into a 3 m cube, so every ball starts touching about
+/// 150 others at once. This is what Ember's rapier patches (`third_party/README.md`) are
+/// for: tens of thousands of new pairs in one step (batched registration), bodies with more
+/// than 128 contacts (the overflow colour, coloured into runs big enough to become extra
+/// parallel solver stages) and a flood of begin-touch transitions from every worker.
 #[test]
 fn dense_piles_match_a_single_thread_bit_for_bit() {
-    let one = simulate_pile(1);
+    let scene = || piles(1, 1000, 3.0);
+    let one = simulate_piles(1, scene);
     assert!(one.iter().all(|b| f32::from_bits(*b).is_finite()));
     for threads in [2, 4, 8] {
-        assert!(simulate_pile(threads) == one, "{threads} threads diverged");
+        assert!(
+            simulate_piles(threads, scene) == one,
+            "{threads} threads diverged"
+        );
+    }
+}
+
+/// Eight separate piles: many colours over independent islands, which the solver solves
+/// island by island on several workers (rapier's island units, see `third_party/README.md`)
+/// but colour by colour on one. Both must give the same bits.
+#[test]
+fn separate_piles_match_a_single_thread_bit_for_bit() {
+    let scene = || piles(8, 150, 2.0);
+    let one = simulate_piles(1, scene);
+    assert!(one.iter().all(|b| f32::from_bits(*b).is_finite()));
+    for threads in [2, 4, 8] {
+        assert!(
+            simulate_piles(threads, scene) == one,
+            "{threads} threads diverged"
+        );
     }
 }

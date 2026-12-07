@@ -1,3 +1,4 @@
+// Modified for Ember: see third_party/README.md.
 //! The stage machine executed by every worker: solver-body init, constraint
 //! generation, the per-group substep loop, and the impulse/rigid-body
 //! writeback stages.
@@ -19,7 +20,7 @@ use crate::math::Real;
 use parry::math::SIMD_WIDTH;
 
 use super::solve::solve_pass;
-use super::{BODY_BATCH, SharedCtx, chunk_at, stage_batch};
+use super::{BODY_BATCH, SharedCtx, chunk_at, contact_stages, stage_batch};
 
 /// Per-full-step angular rotation cap (0.25π ≈ 45°): bodies without
 /// `allow_fast_rotation` get their angular velocity clamped each substep so the full-step
@@ -507,55 +508,27 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
              */
             if params.warmstart_coefficient != 0.0 {
                 let multibodies = unsafe { &*ctx.multibodies };
-                for (_, color) in &ctx.color_ranges[group.colors.clone()] {
-                    let mut done = 0;
-                    while let Some(claimed) = sync.claim(
-                        stage,
-                        color,
-                        stage_batch(color.end - color.start, sync.num_workers),
-                        worker_id,
-                    ) {
-                        let claimed_len = claimed.len();
-                        for chunk_id in claimed {
-                            let solver_bodies =
-                                unsafe { &mut (*ctx.velocity_solver).solver_bodies };
-                            // Fused per-substep constraint update + warmstart: one sweep
-                            // over the constraint memory instead of two.
-                            #[cfg(feature = "dim3")]
-                            if ctx.use_twist {
-                                let builder = unsafe { &*ctx.twist_builders.add(chunk_id) };
-                                let constraint =
-                                    unsafe { &mut *ctx.twist_constraints.add(chunk_id) };
-                                builder.update(
-                                    params,
-                                    solved_dt,
-                                    solver_bodies,
-                                    multibodies,
-                                    constraint,
-                                );
-                                constraint.warmstart(solver_bodies);
-                            }
-                            if !ctx.use_twist {
-                                let builder = unsafe { &*ctx.coulomb_builders.add(chunk_id) };
-                                let constraint =
-                                    unsafe { &mut *ctx.coulomb_constraints.add(chunk_id) };
-                                builder.update(
-                                    params,
-                                    solved_dt,
-                                    solver_bodies,
-                                    multibodies,
-                                    constraint,
-                                );
-                                constraint.warmstart(solver_bodies);
-                            }
-                        }
-                        done += claimed_len;
+                // SAFETY: `contact_stages` hands each chunk to one worker, and concurrent
+                // chunks write disjoint solver bodies.
+                let chunk_op = |chunk_id: usize| {
+                    let solver_bodies = unsafe { &mut (*ctx.velocity_solver).solver_bodies };
+                    // Fused per-substep constraint update + warmstart: one sweep
+                    // over the constraint memory instead of two.
+                    #[cfg(feature = "dim3")]
+                    if ctx.use_twist {
+                        let builder = unsafe { &*ctx.twist_builders.add(chunk_id) };
+                        let constraint = unsafe { &mut *ctx.twist_constraints.add(chunk_id) };
+                        builder.update(params, solved_dt, solver_bodies, multibodies, constraint);
+                        constraint.warmstart(solver_bodies);
                     }
-                    // One completion flush per worker per stage: per-batch RMWs on the
-                    // shared counter measurably throttle scalar builds (4x the chunks).
-                    sync.complete(stage, done, color.len());
-                    stage = sync.sync(stage, color.len());
-                }
+                    if !ctx.use_twist {
+                        let builder = unsafe { &*ctx.coulomb_builders.add(chunk_id) };
+                        let constraint = unsafe { &mut *ctx.coulomb_constraints.add(chunk_id) };
+                        builder.update(params, solved_dt, solver_bodies, multibodies, constraint);
+                        constraint.warmstart(solver_bodies);
+                    }
+                };
+                stage = unsafe { contact_stages(ctx, group, worker_id, stage, chunk_op) };
 
                 // Overflow + generic (multibody) contacts, exclusively on worker 0
                 // (fused update + warmstart, like the colored chunks above).
@@ -734,40 +707,26 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
          * the speculative `dist * inv_dt` slack would truncate the bounce.
          */
         if has_bouncy {
-            for (_, color) in &ctx.color_ranges[group.colors.clone()] {
-                let mut done = 0;
-                while let Some(claimed) = sync.claim(
-                    stage,
-                    color,
-                    stage_batch(color.end - color.start, sync.num_workers),
-                    worker_id,
-                ) {
-                    let claimed_len = claimed.len();
-                    for chunk_id in claimed {
-                        // SAFETY: constraints of a same color touch pairwise-disjoint bodies.
-                        let solver_bodies = unsafe { &mut (*ctx.velocity_solver).solver_bodies };
-                        #[cfg(feature = "dim3")]
-                        if ctx.use_twist {
-                            let builder = unsafe { &*ctx.twist_builders.add(chunk_id) };
-                            builder.apply_restitution(
-                                unsafe { &mut *ctx.twist_constraints.add(chunk_id) },
-                                solver_bodies,
-                            );
-                        }
-                        if !ctx.use_twist {
-                            let builder = unsafe { &*ctx.coulomb_builders.add(chunk_id) };
-                            builder.apply_restitution(
-                                unsafe { &mut *ctx.coulomb_constraints.add(chunk_id) },
-                                solver_bodies,
-                            );
-                        }
-                    }
-                    done += claimed_len;
+            // SAFETY: as for the warmstart stages.
+            let chunk_op = |chunk_id: usize| {
+                let solver_bodies = unsafe { &mut (*ctx.velocity_solver).solver_bodies };
+                #[cfg(feature = "dim3")]
+                if ctx.use_twist {
+                    let builder = unsafe { &*ctx.twist_builders.add(chunk_id) };
+                    builder.apply_restitution(
+                        unsafe { &mut *ctx.twist_constraints.add(chunk_id) },
+                        solver_bodies,
+                    );
                 }
-                // One completion flush per worker per stage (see the warmstart stages).
-                sync.complete(stage, done, color.len());
-                stage = sync.sync(stage, color.len());
-            }
+                if !ctx.use_twist {
+                    let builder = unsafe { &*ctx.coulomb_builders.add(chunk_id) };
+                    builder.apply_restitution(
+                        unsafe { &mut *ctx.coulomb_constraints.add(chunk_id) },
+                        solver_bodies,
+                    );
+                }
+            };
+            stage = unsafe { contact_stages(ctx, group, worker_id, stage, chunk_op) };
 
             // Overflow + generic (multibody) contacts, exclusively on worker 0.
             if worker_id == 0 {

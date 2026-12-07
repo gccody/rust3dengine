@@ -21,8 +21,9 @@ rm third_party/rapier3d/Cargo.lock
 
 Pile-ups: hundreds of bodies dropped onto each other at once
 (`projects/physics_tests`, "contacts" and "islands") create hundreds of
-thousands of contact pairs in one step. Three parts of rapier were serial in
-that step and made its worst step two to three times Jolt's:
+thousands of contact pairs in one step. Parts of rapier were serial or
+synchronised far more often than needed in that step and made its worst
+step two to three times Jolt's:
 
 * **The overflow colour is coloured and solved in parallel**
   (`dynamics/solver/interaction_groups.rs`, `staged_island_solver/{init,mod}.rs`).
@@ -44,7 +45,22 @@ that step and made its worst step two to three times Jolt's:
   serialised on it. Each worker now keeps its own list; the lists are merged
   and sorted before they are applied, as before.
 
-Measured on `projects/physics_tests` (median of 3 runs, see its README):
+* **Island units** (`staged_island_solver/units.rs`, new; `contact_stages` in
+  `mod.rs`, used by `worker.rs` and `solve.rs`; chosen in `init.rs`). The colour
+  layout runs one synchronised stage per colour, and a dense pile needs
+  hundreds of colours, so sixteen separate piles cost thousands of stage
+  synchronisations per step. When the step has no joints, soft bodies or
+  multibodies and a cost estimate favours it, the contacts are instead laid
+  out in units of whole islands (connected through any non-fixed solver
+  body), colour by colour inside each unit, and each pass is one stage in
+  which workers solve whole units. Every body meets its constraints in the
+  same order as in the colour layout and SIMD lanes are independent, so the
+  results are bit-identical (`crates/ember-physics/tests/parallel.rs` checks
+  it on 1 thread, which uses colours, against 2, 4 and 8). Heavy pile-up
+  steps of the islands stage: 176–210 ms → about 133 ms.
+
+Measured on `projects/physics_tests` (median of 3 runs, see its README),
+before island units:
 the contacts stages' average step fell from 8.1–11.9 ms to 3.3–6.4 ms and
 their worst step from 614–1131 ms to 117–542 ms; the islands stages' average
 step from 15.0–22.9 ms to 10.7–19.2 ms and their worst step from 597–1680 ms
