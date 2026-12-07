@@ -1,3 +1,4 @@
+// Modified for Ember: see third_party/README.md.
 //! One solve pass of a substep: soft-body prepare, joint colors, worker-0 joint overflow,
 //! soft-body colors/shape constraints/serial constraints, contact colors, then the worker-0 contact
 //! overflow (all completion-gated stages).
@@ -6,7 +7,7 @@ use crate::dynamics::IntegrationParameters;
 use crate::dynamics::solver::JointConstraintsSet;
 use crate::math::Real;
 
-use super::{SharedCtx, stage_batch};
+use super::{SharedCtx, contact_stages, stage_batch};
 
 /// One solve pass: joints (colored, then overflow + generic on worker 0), soft-body rows, then
 /// contact colors (parallel); returns the updated stage ordinal. `soft_update` updates the soft
@@ -260,26 +261,9 @@ pub(super) unsafe fn solve_pass(
         };
     }
 
-    // Contact color stages (ascending color id).
-    for (_, chunk_range) in &ctx.color_ranges[group.colors.clone()] {
-        let virt = 0..chunk_range.end - chunk_range.start;
-        let mut done = 0;
-        while let Some(claimed) = sync.claim(
-            stage,
-            &virt,
-            stage_batch(virt.end, sync.num_workers),
-            worker_id,
-        ) {
-            let claimed_len = claimed.len();
-            for idx in claimed {
-                solve_chunk(chunk_range.start + idx);
-            }
-            done += claimed_len;
-        }
-        // One completion flush per worker per stage (see the joint stages above).
-        sync.complete(stage, done, virt.end);
-        stage = sync.sync(stage, virt.end);
-    }
+    // Contact color stages (ascending color id), or the island units.
+    // SAFETY: `solve_chunk` only touches its chunk's solver bodies.
+    stage = unsafe { contact_stages(ctx, group, worker_id, stage, solve_chunk) };
 
     // Soft-body surface contact stages (constraints over the surface's particles and the other body),
     // solved in both passes like every contact: one stage per color of chunks holding

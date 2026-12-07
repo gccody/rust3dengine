@@ -9,6 +9,7 @@ mod init;
 mod joints;
 mod solve;
 mod sync;
+mod units;
 mod worker;
 
 use crate::alloc_prelude::*;
@@ -80,6 +81,13 @@ unsafe impl Send for ChunkSegment {}
 unsafe impl Sync for ChunkSegment {}
 
 impl ChunkSegment {
+    /// The refs this segment chunks.
+    #[inline]
+    fn refs(&self) -> &[ContactRef] {
+        // SAFETY: see the struct-level contract.
+        unsafe { core::slice::from_raw_parts(self.refs, self.len as usize) }
+    }
+
     /// Only the lane-disjointness assertion walks a segment chunk by chunk.
     #[cfg(debug_assertions)]
     #[inline]
@@ -225,9 +233,62 @@ struct SharedCtx<'a> {
     /// restitution seed (approaching bouncy contact); gates the end-of-step restitution
     /// pass. Published before the first substep barrier, read after it.
     any_bouncy: *const AtomicBool,
+    /// The island units' chunk ranges when the step uses the unit layout (see `units`):
+    /// the contact stages then claim whole units instead of running color by color.
+    units: &'a [Range<usize>],
 }
 
 unsafe impl Sync for SharedCtx<'_> {}
+
+/// Runs `f` on every chunk of `group`'s parallel contact stages and returns the next stage
+/// ordinal: one stage per color (parallel within a color: its constraints touch pairwise-disjoint
+/// bodies), or, with the unit layout, one stage in which each worker solves whole units, color by
+/// color (units share no body).
+///
+/// # Safety
+/// `f` must only touch the solver bodies of the chunk it is given (see `SharedCtx`).
+unsafe fn contact_stages(
+    ctx: &SharedCtx,
+    group: &GroupLayout,
+    worker_id: usize,
+    mut stage: usize,
+    mut f: impl FnMut(usize),
+) -> usize {
+    let sync = ctx.sync;
+    if !ctx.units.is_empty() {
+        let all_units = 0..ctx.units.len();
+        let mut done = 0;
+        while let Some(claimed) = sync.claim(stage, &all_units, 1, worker_id) {
+            done += claimed.len();
+            for unit in claimed {
+                for chunk_id in ctx.units[unit].clone() {
+                    f(chunk_id);
+                }
+            }
+        }
+        sync.complete(stage, done, all_units.end);
+        return sync.sync(stage, all_units.end);
+    }
+    for (_, color) in &ctx.color_ranges[group.colors.clone()] {
+        let mut done = 0;
+        while let Some(claimed) = sync.claim(
+            stage,
+            color,
+            stage_batch(color.end - color.start, sync.num_workers),
+            worker_id,
+        ) {
+            done += claimed.len();
+            for chunk_id in claimed {
+                f(chunk_id);
+            }
+        }
+        // One completion flush per worker per stage: per-batch RMWs on the
+        // shared counter measurably throttle scalar builds (4x the chunks).
+        sync.complete(stage, done, color.len());
+        stage = sync.sync(stage, color.len());
+    }
+    stage
+}
 
 pub(crate) struct StagedIslandSolver {
     pub contact_constraints: ContactConstraintsSet,
@@ -279,6 +340,8 @@ pub(crate) struct StagedIslandSolver {
     /// Workspace: the `(start, len)` ranges of `overflow_chunk_refs` holding one overflow
     /// sub-color each (see `InteractionGroups::color_manifold_refs`).
     overflow_runs: Vec<(u32, u32)>,
+    /// The island-unit layout, used instead of the color layout when it is cheaper.
+    unit_layout: units::UnitLayout,
     /// Constraint-row range of each scalar joint builder in
     /// `joint_constraints.velocity_constraints` (a joint yields several rows which
     /// must be solved by a same worker since they touch the same bodies).
@@ -328,6 +391,7 @@ impl StagedIslandSolver {
             grouped_chunk_refs: Vec::new(),
             overflow_workspace: Vec::new(),
             overflow_runs: Vec::new(),
+            unit_layout: units::UnitLayout::default(),
             joint_colors: ParallelInteractionGroups::new(),
             joint_color_ranges: Vec::new(),
             joint_chunk_lanes: Vec::new(),

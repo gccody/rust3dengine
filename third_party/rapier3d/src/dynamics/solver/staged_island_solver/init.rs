@@ -388,11 +388,42 @@ impl StagedIslandSolver {
                     push_segment(&mut self.chunk_segments, &mut next_chunk, refs);
                 }
             }
+            // Many independent islands (and nothing that couples them: joints, soft bodies,
+            // multibodies): solve whole islands per worker if that is cheaper (see `units`).
+            let g = &self.groups[0];
+            let couples_islands = !g.joint_colors.is_empty()
+                || !g.joint_chunks.is_empty()
+                || !g.joint_builders.is_empty()
+                || !g.joint_overflow.is_empty()
+                || num_soft_slots > 0
+                || !self.soft_constraints.is_empty()
+                || !graph.generic().is_empty()
+                || !self.velocity_solver.multibody_roots.is_empty();
+            #[cfg(feature = "fem")]
+            let couples_islands = couples_islands || self.soft_fem.num_active() > 0;
+            self.unit_layout.units.clear();
+            if !couples_islands {
+                if let Some(num_chunks) = self.unit_layout.lay_out(
+                    &mut self.chunk_segments,
+                    &self.color_ranges,
+                    overflow_start..next_chunk,
+                    store,
+                    num_workers,
+                ) {
+                    next_chunk = num_chunks;
+                    self.color_ranges.clear();
+                }
+            }
             let g = &mut self.groups[0];
             g.chunks = 0..next_chunk;
             g.colors = 0..self.color_ranges.len();
-            g.overflow = overflow_start..next_chunk;
+            g.overflow = if self.unit_layout.units.is_empty() {
+                overflow_start..next_chunk
+            } else {
+                next_chunk..next_chunk
+            };
         } else {
+            self.unit_layout.units.clear();
             // Multi-group: classify every bucket ref by group (a per-ref pass, only on this
             // gated path), then emit the layout group-major so each group's chunks are
             // contiguous in global chunk-id space. Reserve exact upper bounds up front:
@@ -653,6 +684,7 @@ impl StagedIslandSolver {
             any_gyroscopic: &self.any_gyroscopic as *const _,
             any_ccd_active: &self.any_ccd_active as *const _,
             any_bouncy: &self.any_bouncy as *const _,
+            units: &self.unit_layout.units,
         };
 
         let ctx_ref = &ctx;
