@@ -730,11 +730,13 @@ inside out.
 | Pipelines | every prepass/forward/blend/shadow variant | the same set, created on the first frame with a deformed draw |
 
 Per-frame joint matrices and morph weights live in two growable storage buffers in group 0
-(bindings 3 and 4); the renderer copies each draw's ranges into them, so instanced deformed
-draws of one mesh keep their own palettes. Ranges outside the slices or non-finite matrices
-render the draw undeformed (a warning is logged once); morph weights are clamped to ±16 and
-missing ones count as zero. The per-frame buffers stay within the device's storage binding
-limit; draws beyond it render undeformed. Material bind groups are keyed by textures and UV
+(bindings 3 and 4), so instanced deformed draws of one mesh keep their own palettes. When
+`FrameDesc::joint_matrices` fits the joint buffer's binding limit it is uploaded as given and
+each draw indexes its own range (no per-draw copy: 5000 skinned characters are 7.7 MB of
+palettes a frame); otherwise each draw's range is copied in turn. Ranges outside the slices or
+non-finite matrices render the draw undeformed (a warning is logged once); morph weights are
+clamped to ±16 and missing ones count as zero. The per-frame buffers stay within the device's
+storage binding limit; draws beyond it render undeformed. Material bind groups are keyed by textures and UV
 transforms; the cache is cleared when it exceeds 4,096 entries, so animated texture transforms
 cannot grow it without bound.
 
@@ -743,7 +745,9 @@ vertices that joint influences, and per morph target its largest displacement. A
 mesh-space box is the union of every joint box (grown by `Σ |wᵢ|·max_displacementᵢ`)
 transformed by that joint's palette matrix: each skinned vertex is a convex combination of points
 inside those boxes, so the box is conservative for any pose. It drives frustum culling, shadow
-caster selection and transparent sorting.
+caster selection and transparent sorting. The boxes, the palette checks and the joints'
+mirroring signs read nothing but the frame, so from 256 draws they are computed for all draws
+at once on rayon's thread pool before the (sequential) batching loop.
 
 ### Vertex colors and texture transforms
 
