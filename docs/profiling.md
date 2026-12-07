@@ -71,9 +71,10 @@ count: draw calls                  238.903    248.000    290.000    298.000
 * Nested scopes are included in their parents (`render: extract` is part of `render`).
 * `frame` is the time between frame ends: everything, including waiting for the GPU
   (`acquire`) and for the render thread (`wait for submit`, `wait for present`). In the
-  player, submitting and presenting run on the `ember-submit` thread while the main thread
-  simulates and prepares the next frame, so `renderer: submit` is not part of the main
-  thread's time.
+  player, preparing and recording run on the `ember-render` thread and submitting and
+  presenting on the `ember-submit` thread while the main thread simulates the next step, so
+  only `render: extract` and `simulation` add up on the main thread; the frame costs about
+  `render: extract` plus the longer of `simulation` and `render`.
 * The frame is **GPU-bound** when `gpu: total` is close to `frame` and `acquire` is large (the
   CPU waits for a free swapchain image). It is **CPU-bound** when the CPU scopes add up to the
   frame time and `gpu: total` is well below it.
@@ -82,7 +83,8 @@ count: draw calls                  238.903    248.000    290.000    298.000
 
 | Scope | Where |
 |-------|-------|
-| `player: input & assets`, `render` (scene extraction and the renderer's prepare), `wait for present`, `acquire`, `render: record` | The player's frame (`ember-player`) |
+| `player: input & assets`, `render: extract` | The player's main thread (`ember-player`) |
+| `render` (the renderer's prepare), `wait for present`, `acquire`, `render: record` (thread `ember-render`) | The player's render thread, overlapped with the next simulation step |
 | `wait for submit` | The renderer's first queue write of a frame waiting for the render thread to submit the previous one (`FrameSubmitter::gate`) |
 | `renderer: submit`, `present` (thread `ember-submit`) | The player's render thread (`ember_runtime::submit::FrameSubmitter`): finishing the command encoder, `Queue::submit` and presenting, overlapped with the next frame's simulation and preparation |
 | `simulation` | `Simulation::frame` |

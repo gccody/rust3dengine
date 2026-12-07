@@ -332,7 +332,20 @@ pub fn primitive_mesh(p: Primitive) -> MeshData {
     }
 }
 
-/// A scene frame [prepared](SceneRenderer::prepare) for [recording](SceneRenderer::record).
+/// What [`SceneRenderer::extract_frame`] took from the world besides the renderer's own
+/// buffers: enough to [prepare](SceneRenderer::prepare_extracted) the frame without it.
+#[derive(Debug, Clone)]
+pub struct ExtractedScene {
+    /// The camera, with the scene's color grading applied.
+    camera: CameraDesc,
+    /// The primary sun.
+    sun: Option<DirectionalLightDesc>,
+    /// The environment's render settings.
+    settings: RenderSettings,
+}
+
+/// A frame prepared by [`SceneRenderer::prepare`] or [`SceneRenderer::prepare_extracted`],
+/// ready to [record](SceneRenderer::record).
 #[derive(Debug)]
 pub struct PreparedScene {
     /// The renderer's half; `None` when nothing is drawn (zero-sized target).
@@ -1735,8 +1748,27 @@ impl SceneRenderer {
         width: u32,
         height: u32,
     ) -> PreparedScene {
-        let profiling = ember_core::profiler::is_enabled();
-        if profiling {
+        let extracted = self.extract_frame(ctx, world, settings, assets, camera, lines, overlay);
+        self.prepare_extracted(ctx, &extracted, width, height)
+    }
+
+    /// The part of [`Self::prepare`] that reads the world: extracts the scene into the
+    /// renderer's buffers (and captures due reflection probes). [`Self::prepare_extracted`]
+    /// finishes the frame without the world, so a host can let the simulation advance
+    /// meanwhile (`ember-player` prepares frame N on a second thread while it simulates
+    /// frame N + 1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_frame(
+        &mut self,
+        ctx: &GpuContext,
+        world: &World,
+        settings: &SceneSettings,
+        assets: &dyn AssetSource,
+        camera: CameraDesc,
+        lines: &[DebugLine],
+        overlay: &[RDebugLine],
+    ) -> ExtractedScene {
+        if ember_core::profiler::is_enabled() {
             // GPU pass times feed the profiler; timing stays on while it runs.
             self.renderer.request_gpu_timing();
         }
@@ -1751,6 +1783,23 @@ impl SceneRenderer {
         drop(probes);
         let camera = graded_camera(world, settings, camera);
         self.lines.extend_from_slice(overlay);
+        ExtractedScene {
+            camera,
+            sun,
+            settings: render_settings,
+        }
+    }
+
+    /// Prepares the [extracted](Self::extract_frame) scene for a `width`×`height` target
+    /// (culling, batching, uploads; see [`ember_renderer::Renderer::prepare`]). Can run
+    /// again for another size until the next extraction.
+    pub fn prepare_extracted(
+        &mut self,
+        ctx: &GpuContext,
+        extracted: &ExtractedScene,
+        width: u32,
+        height: u32,
+    ) -> PreparedScene {
         let now = Instant::now();
         let delta_time = self
             .last_render
@@ -1758,14 +1807,14 @@ impl SceneRenderer {
         self.last_render = Some(now);
         self.time = (self.time + delta_time) % SHADER_TIME_WRAP;
         let frame = FrameDesc {
-            camera,
-            sun,
+            camera: extracted.camera,
+            sun: extracted.sun,
             directional_lights: &self.directional_lights,
             point_lights: &self.point_lights,
             spot_lights: &self.spot_lights,
             draws: &self.draws,
             debug_lines: &self.lines,
-            settings: &render_settings,
+            settings: &extracted.settings,
             joint_matrices: &self.joint_matrices,
             morph_weights: &self.morph_weights,
             debug_view: self.debug_view,

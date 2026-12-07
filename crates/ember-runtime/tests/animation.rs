@@ -769,7 +769,10 @@ fn scene_renderer_poses_crowds_of_skins() {
         .find(|e| world.has::<Skin>(*e))
         .unwrap();
     let skin = world.remove::<Skin>(skinned).unwrap();
-    assert!(pixel_luma(&shoot(&world), upper) > 30, "unskinned arm upright");
+    assert!(
+        pixel_luma(&shoot(&world), upper) > 30,
+        "unskinned arm upright"
+    );
     world.insert(skinned, skin).unwrap();
     assert!(pixel_luma(&shoot(&world), upper) < 10, "skinned again");
     // Fewer skins than last frame: the palettes shrink, the rest stay posed.

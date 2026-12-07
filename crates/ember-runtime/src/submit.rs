@@ -5,7 +5,8 @@
 //! `Queue::submit` and presenting it is a large share of a frame's CPU time. None of
 //! it needs the game state, so the player hands the recorded encoder (and the
 //! swapchain image) to a [`FrameSubmitter`], whose thread finishes, submits and
-//! presents it while the main thread already simulates and prepares the next frame.
+//! presents it while the player's render thread prepares the next frame (and its
+//! main thread simulates the one after).
 //!
 //! Two points of the next frame have to wait for the render thread:
 //!
