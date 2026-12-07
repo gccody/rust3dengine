@@ -68,7 +68,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 pollster = "1"
 
 # Physics / audio / gamepads
-rapier3d = "0.36"
+# `parallel`: rayon-parallel narrow phase and solver, bit-identical to the
+# serial step for any thread count (tested in ember-physics).
+rapier3d = { version = "0.36", features = ["parallel"] }
 kira = "0.12"
 gilrs = "0.11"
 # The version kira decodes with (features unify with kira's): Ember's own
@@ -106,6 +108,7 @@ windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
 # Dev
 tempfile = "3"
 criterion = "0.8"
+rayon = "1.12"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
