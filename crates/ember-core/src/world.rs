@@ -598,7 +598,7 @@ impl<T: hecs::Component> ComponentWriter<'_, T> {
 }
 
 /// Parent -> sorted children (see [`World`]'s `children` field).
-type ChildMap = HashMap<EntityId, Vec<EntityId>>;
+type ChildMap = IdMap<Vec<EntityId>>;
 
 #[cfg(test)]
 thread_local! {
@@ -637,7 +637,7 @@ impl World {
             index: IdMap::default(),
             next_id: 1,
             generation: next_generation(),
-            children: Mutex::new(Some(ChildMap::new())),
+            children: Mutex::new(Some(ChildMap::default())),
             changes: Mutex::new(ChangeLog::default()),
             globals_seen: None,
             global_pass: GlobalPass::default(),
@@ -895,7 +895,7 @@ impl World {
     fn scan_children(&self) -> ChildMap {
         #[cfg(test)]
         CHILD_SCANS.with(|c| c.set(c.get() + 1));
-        let mut map = ChildMap::new();
+        let mut map = ChildMap::default();
         for (u, p) in self.ecs.query::<(&Uid, &Parent)>().iter() {
             map.entry(p.0).or_default().push(u.0);
         }
@@ -1032,7 +1032,7 @@ impl World {
         *self
             .children
             .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ChildMap::new());
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ChildMap::default());
         self.changes
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1433,27 +1433,99 @@ impl World {
     /// them stays linear (rather than recomputing every entity per spawn).
     /// Entities outside the subtree keep their cached values.
     pub fn update_subtree_transforms(&mut self, root: EntityId) {
-        if !self.contains(root) {
-            return;
+        self.update_subtrees(&[root], false);
+    }
+
+    /// [`World::update_subtree_transforms`] for several roots at once, none
+    /// below another: one pass over the children index lists every subtree
+    /// breadth first (parents before children), then each entity's world
+    /// transform is its parent's times its local one, written in place.
+    ///
+    /// With `parents_current`, the cached [`GlobalTransform`] of each
+    /// root's parent is known to be up to date (nothing above the roots was
+    /// edited since the last update) and is used instead of walking the
+    /// root's ancestor chain.
+    fn update_subtrees(&mut self, roots: &[EntityId], parents_current: bool) {
+        // (entity, index of its parent in `order`; `NO_PARENT` for a root).
+        const NO_PARENT: u32 = u32::MAX;
+        let limit = self.index.len();
+        let mut order: Vec<(EntityId, u32)> = Vec::new();
+        self.with_children(|map| {
+            for &root in roots {
+                if !self.index.contains_key(&root) {
+                    continue;
+                }
+                let start = order.len();
+                order.push((root, NO_PARENT));
+                let mut i = start;
+                while i < order.len() {
+                    let (id, _) = order[i];
+                    if let Some(kids) = map.get(&id) {
+                        for &k in kids {
+                            // Every entity has one parent, so only the root
+                            // can come round again (a corrupt parent cycle
+                            // through it); the cap bounds anything else.
+                            if k != root && order.len() - start <= limit {
+                                order.push((k, i as u32));
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        });
+        // The roots' world transforms first: reading the hierarchy needs the
+        // whole world, the pass below borrows the ECS.
+        let tops: Vec<Affine3A> = order
+            .iter()
+            .filter(|(_, parent)| *parent == NO_PARENT)
+            .map(|&(id, _)| match self.parent(id) {
+                Some(p) if parents_current => {
+                    let local = self
+                        .get::<Transform>(id)
+                        .map_or(Affine3A::IDENTITY, |t| t.to_affine());
+                    self.global_transform(p).0 * local
+                }
+                _ => self.compute_global_transform(id).0,
+            })
+            .collect();
+        let mut tops = tops.into_iter();
+        let mut globals: Vec<Affine3A> = Vec::with_capacity(order.len());
+        let mut missing: Vec<(Entity, Affine3A)> = Vec::new();
+        {
+            // One prepared view: each entity costs one lookup that reads
+            // its local transform and writes its world transform.
+            let mut view = self
+                .ecs
+                .view_mut::<(Option<&Transform>, Option<&mut GlobalTransform>)>();
+            for &(id, parent) in &order {
+                let top = if parent == NO_PARENT {
+                    tops.next()
+                } else {
+                    None
+                };
+                let entity = self.index.get(&id).copied();
+                let item = entity.and_then(|e| view.get_mut(e));
+                let Some((local, stored)) = item else {
+                    // A child listed under a parent that is gone (cannot
+                    // happen through `World`'s own methods): no transform.
+                    globals.push(top.unwrap_or(Affine3A::IDENTITY));
+                    continue;
+                };
+                let global = top.unwrap_or_else(|| {
+                    let local = local.map_or(Affine3A::IDENTITY, |t| t.to_affine());
+                    globals[parent as usize] * local
+                });
+                globals.push(global);
+                match (stored, entity) {
+                    (Some(g), _) => g.0 = global,
+                    (None, Some(e)) => missing.push((e, global)),
+                    (None, None) => {}
+                }
+            }
         }
-        let top = self.compute_global_transform(root).0;
-        let mut stack: Vec<(EntityId, Affine3A)> = vec![(root, top)];
-        let mut seen = HashSet::new();
-        while let Some((id, global)) = stack.pop() {
-            // A corrupt parent cycle must not loop forever.
-            if !seen.insert(id) {
-                continue;
-            }
-            if let Some(e) = self.index.get(&id) {
-                let _ = self.ecs.insert_one(*e, GlobalTransform(global));
-            }
-            for child in self.children(id) {
-                let local = self
-                    .get::<Transform>(child)
-                    .map(|t| t.to_affine())
-                    .unwrap_or(Affine3A::IDENTITY);
-                stack.push((child, global * local));
-            }
+        for (e, global) in missing {
+            let _ = self.ecs.insert_one(e, GlobalTransform(global));
         }
     }
 
@@ -1475,9 +1547,10 @@ impl World {
             Changes::All => return self.update_all_global_transforms(),
             Changes::Entities(ids) => ids,
         };
-        for root in self.change_roots(&ids) {
-            self.update_subtree_transforms(root);
-        }
+        let roots = self.change_roots(&ids);
+        // Nothing above a change root was edited since the last update, so
+        // its parent's cached world transform is current.
+        self.update_subtrees(&roots, true);
     }
 
     /// Recomputes [`GlobalTransform`] for every entity from the hierarchy in
@@ -2567,7 +2640,10 @@ mod tests {
         }
         assert!(ids.iter().any(|id| !w.contains(*id)), "some were despawned");
         w.clear();
-        assert_eq!(index_and_scan(&w), (ChildMap::new(), ChildMap::new()));
+        assert_eq!(
+            index_and_scan(&w),
+            (ChildMap::default(), ChildMap::default())
+        );
     }
 
     #[test]
@@ -3013,6 +3089,68 @@ mod tests {
         ids.remove(5);
         w.update_global_transforms();
         check(&w, &ids);
+    }
+
+    #[test]
+    fn many_edited_subtrees_update_in_one_pass() {
+        // Vehicles: a static root, a moving body below it, wheels and their
+        // meshes below the body; every body moves every tick.
+        let mut w = World::new();
+        let mut bodies = Vec::new();
+        let mut wheels = Vec::new();
+        for c in 0..8 {
+            let root = w.spawn();
+            w.insert(
+                root,
+                Transform::from_translation(Vec3::new(c as f32, 1.0, 0.0))
+                    .with_rotation(Quat::from_rotation_y(0.3 * c as f32))
+                    .with_scale(Vec3::splat(1.5)),
+            )
+            .unwrap();
+            let body = w.spawn();
+            w.set_parent(body, Some(root)).unwrap();
+            for k in 0..4 {
+                let wheel = w.spawn();
+                w.insert(
+                    wheel,
+                    Transform::from_translation(Vec3::new(k as f32, -0.5, 0.2)),
+                )
+                .unwrap();
+                w.set_parent(wheel, Some(body)).unwrap();
+                let mesh = w.spawn();
+                w.insert(
+                    mesh,
+                    Transform::default().with_rotation(Quat::from_rotation_x(0.2)),
+                )
+                .unwrap();
+                w.set_parent(mesh, Some(wheel)).unwrap();
+                wheels.push(wheel);
+            }
+            bodies.push(body);
+        }
+        w.update_global_transforms();
+        assert_globals_exact(&w);
+        for tick in 1..5 {
+            let t = tick as f32;
+            for &b in &bodies {
+                w.insert(
+                    b,
+                    Transform::from_translation(Vec3::new(t, 0.1 * t, -t))
+                        .with_rotation(Quat::from_rotation_z(0.05 * t)),
+                )
+                .unwrap();
+            }
+            // A wheel below a moved body and one elsewhere move as well.
+            w.get_mut::<Transform>(wheels[tick]).unwrap().rotation = Quat::from_rotation_x(t);
+            // A new entity below a body gets its transform in the same pass.
+            let extra = w.spawn();
+            w.insert(extra, Transform::from_translation(Vec3::Z * t))
+                .unwrap();
+            w.set_parent(extra, Some(bodies[tick])).unwrap();
+            w.update_global_transforms();
+            assert_globals_exact(&w);
+            assert!(w.has::<GlobalTransform>(extra));
+        }
     }
 
     #[test]
