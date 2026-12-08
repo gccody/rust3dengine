@@ -272,7 +272,10 @@ up only for entities that have a pose on themselves or an ancestor.
   is an edit by a script or the editor (kinematic bodies move there, others
   teleport). There is no tolerance, so arbitrarily slow scripted motion is
   exact, and untouched bodies are never re-teleported. The sync only
-  compares the entities edited since the last one (and their subtrees),
+  compares the entities edited since the last one (and the subtrees of
+  those that moved: an edit of local components only, such as a vehicle's
+  controls, concerns the body itself, and a vehicle's wheels are only
+  re-read when something below it moved, was retuned, added or removed),
   read from the world's change log (see "Change tracking"), leaving out its
   own write-backs and render poses (a fixed body below a written one is
   logged again, since its world pose followed), so neither 20,000 resting
@@ -284,7 +287,11 @@ up only for entities that have a pose on themselves or an ancestor.
   rapier keeps awake, the ones the sync moved and the ones that moved in the
   last step; `write_back` writes only those (and child bodies below a
   written one), with two parallel passes over the ECS (`World::par_write`)
-  when hundreds of root bodies are awake; `update_interpolation` gives render poses only to bodies
+  when hundreds of root bodies are awake, and refreshes the world
+  transforms once, after the bodies and the vehicles' wheels (through a
+  `ComponentWriter` with cached handles) are written: a child body is
+  converted against its parent's world transform computed from the current
+  local transforms; `update_interpolation` gives render poses only to bodies
   that moved (a resting body is drawn where it is). When most bodies are
   awake one walk over all of them replaces the sorted lists. Together with
   the change-log sync, a step with 20,000 sleeping bodies costs about

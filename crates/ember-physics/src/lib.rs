@@ -1332,23 +1332,43 @@ impl Physics {
         inactive.extend(gone.iter().copied());
         // Only the entities edited since the last sync (with their subtrees:
         // a parent's edit moves its children's bodies and colliders) can
-        // differ from the simulation; `None` compares everything.
-        // Past a quarter of the world (every body moving), one pass over
-        // everything beats looking each edited entity up.
+        // differ from the simulation; `None` compares everything. An edit
+        // of local components only (a vehicle's controls or a velocity set
+        // by a script every tick) concerns the entity's own body, so the
+        // colliders and the subtrees follow the moves alone.
+        // Past one logged edit per entity (every body moving), one pass over
+        // everything beats looking each edited entity up. The log counts an
+        // entity edited between two readers' looks more than once, so a
+        // tighter cap would give up on a few hundred script edits a tick.
+        let max = world.len();
+        let mut vehicles_dirty: Option<IdSet> = None;
+        let mut collider_scope: Option<Vec<EntityId>> = None;
         let (changes, now) =
-            world.changes_since_skipping(self.change_cursor, &self.own_writes, world.len() / 4);
+            world.changes_since_skipping(self.change_cursor, &self.own_writes, max);
+        let (moves, _) = world.moves_since_skipping(self.change_cursor, &self.own_writes, max);
         self.change_cursor = Some(now);
         self.own_writes.clear();
-        let scope = match changes {
-            Changes::All => None,
-            Changes::Entities(mut ids) => {
+        let scope = match (changes, moves) {
+            (Changes::Entities(edited), Changes::Entities(mut moved)) => {
                 // Entities entering or leaving `gone` change without an edit.
-                ids.extend(gone.iter().copied());
-                ids.extend(self.excluded.iter().copied());
-                ids.sort_unstable();
-                ids.dedup();
-                Some(world.with_subtrees(&ids))
+                moved.extend(gone.iter().copied());
+                moved.extend(self.excluded.iter().copied());
+                moved.sort_unstable();
+                moved.dedup();
+                let moved = world.with_subtrees(&moved);
+                // What a vehicle's wheels depend on: the moved entities and
+                // their parents (a wheel added, removed or retuned).
+                let mut dirty: IdSet = moved.iter().copied().collect();
+                dirty.extend(moved.iter().filter_map(|&id| world.parent(id)));
+                vehicles_dirty = Some(dirty);
+                let mut scope = moved.clone();
+                collider_scope = Some(moved);
+                scope.extend(edited);
+                scope.sort_unstable();
+                scope.dedup();
+                Some(scope)
             }
+            _ => None,
         };
         if self.excluded != *gone {
             self.excluded = gone.clone();
@@ -1359,11 +1379,17 @@ impl Physics {
         }
         {
             let _s = ember_core::profiler::scope("physics sync: colliders");
-            self.sync_colliders(world, &inactive, scope.as_deref(), &mut mass_dirty);
+            self.sync_colliders(world, &inactive, collider_scope.as_deref(), &mut mass_dirty);
         }
         self.update_mass_properties(&mass_dirty);
-        self.sync_joints(world, &inactive);
-        self.sync_vehicles(world, &inactive);
+        {
+            let _s = ember_core::profiler::scope("physics sync: joints");
+            self.sync_joints(world, &inactive);
+        }
+        {
+            let _s = ember_core::profiler::scope("physics sync: vehicles");
+            self.sync_vehicles(world, &inactive, vehicles_dirty.as_ref());
+        }
         self.characters.retain(|id, _| world.contains(*id));
         self.motors.retain(|id, _| world.contains(*id));
         self.retain_character_touches(world);
@@ -2307,9 +2333,31 @@ impl Physics {
         // would be compared again next step (and past a quarter of the world
         // the sync re-reads everything).
         let start = world.change_cursor();
-        let written = self.write_back_poses(world);
-        self.write_wheel_poses(world);
-        self.note_own_writes(start, world.change_cursor());
+        let (written, written_children) = {
+            let _s = ember_core::profiler::scope("physics write back: bodies");
+            self.write_back_poses(world)
+        };
+        {
+            let _s = ember_core::profiler::scope("physics write back: wheels");
+            self.write_wheel_poses(world);
+        }
+        let end = world.change_cursor();
+        if end != start {
+            // One refresh for the bodies and the wheels below them (none
+            // when nothing was written).
+            let _s = ember_core::profiler::scope("physics write back: transforms");
+            world.update_global_transforms();
+        }
+        // Snapshot the poses of child bodies exactly as the ECS now stores
+        // them (after their parents were written too), so the next sync
+        // recognizes them as untouched.
+        for id in written_children {
+            let pose = EcsPose::read(world, id);
+            if let Some(s) = self.bodies.get_mut(&id) {
+                s.synced_pose = pose;
+            }
+        }
+        self.note_own_writes(start, end);
         // A fixed body below a written one is not written itself, but its
         // world pose followed its ancestor: the sync must still move it (its
         // colliders come along as its subtree).
@@ -2335,10 +2383,12 @@ impl Physics {
         }
     }
 
-    /// The pose and velocity writes of [`Physics::write_back`]. Returns the
-    /// written bodies when some body has a parent (empty otherwise: only
-    /// parented bodies need them).
-    fn write_back_poses(&mut self, world: &mut World) -> BTreeSet<EntityId> {
+    /// The pose and velocity writes of [`Physics::write_back`], which
+    /// refreshes the world transforms afterwards. Returns the written bodies
+    /// when some body has a parent (empty otherwise: only parented bodies
+    /// need them) and the written bodies that have a parent, whose synced
+    /// pose is taken after the refresh.
+    fn write_back_poses(&mut self, world: &mut World) -> (BTreeSet<EntityId>, Vec<EntityId>) {
         // Only bodies that were awake in a step or that the sync touched can
         // hold a pose or velocity the ECS lacks.
         let all = std::mem::take(&mut self.stepped_all);
@@ -2421,19 +2471,10 @@ impl Physics {
             && ids.len() * 8 >= world.len()
             && self.write_back_roots(world, &ids)
         {
-            world.update_global_transforms();
-            return written;
+            return (written, Vec::new());
         }
-        let mut any_written = false;
         let mut written_children = Vec::new();
-        let mut synced_depth = 0;
-        for (depth, id) in ids {
-            if depth > synced_depth {
-                // Parents at shallower depths were written; refresh globals
-                // once per level instead of once per body.
-                world.update_global_transforms();
-                synced_depth = depth;
-            }
+        for (_, id) in ids {
             let Some(state) = self.bodies.get_mut(&id) else {
                 continue;
             };
@@ -2454,7 +2495,9 @@ impl Physics {
                 Some(p) => {
                     // A zero-scale parent has no inverse: the body keeps
                     // its local pose until the parent is visible again.
-                    let parent = world.global_transform(p).0;
+                    // From the current local transforms: a parent body
+                    // written just before (parents come first) counts.
+                    let parent = world.live_global_transform(p).0;
                     let Some(parent_rot) = rotation_of(&parent) else {
                         continue;
                     };
@@ -2474,7 +2517,6 @@ impl Physics {
             let _ = world.insert(id, velocity);
             state.synced_velocity = velocity;
             state.written = true;
-            any_written = true;
             match parent {
                 // A root's pose is exactly what was just written.
                 None => {
@@ -2487,20 +2529,7 @@ impl Physics {
                 Some(_) => written_children.push(id),
             }
         }
-        if !any_written {
-            return written;
-        }
-        world.update_global_transforms();
-        // Snapshot the poses of child bodies exactly as the ECS now stores
-        // them (after their parents were written too), so the next sync
-        // recognizes them as untouched.
-        for id in written_children {
-            let pose = EcsPose::read(world, id);
-            if let Some(s) = self.bodies.get_mut(&id) {
-                s.synced_pose = pose;
-            }
-        }
-        written
+        (written, written_children)
     }
 
     /// Writes the poses and velocities of `ids`, all root bodies, with two

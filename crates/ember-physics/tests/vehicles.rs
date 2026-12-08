@@ -343,3 +343,51 @@ fn the_minivan_drives_like_godots_vehicle_body() {
     );
     assert!((yaw - 2.545).abs() < 0.06, "facing {yaw}");
 }
+
+/// While a script sets the controls every step (edits the physics sync
+/// treats as the vehicle's own), wheels deactivated, reactivated, retuned,
+/// added or removed are still followed.
+#[test]
+fn wheel_edits_are_followed_while_the_controls_change_every_step() {
+    let mut w = World::new();
+    let mut p = Physics::default();
+    big_floor(&mut w);
+    let (body, wheels) = van(&mut w, Vec3::new(0.0, 0.3, 0.0));
+    let drive = |p: &mut Physics, w: &mut World, steps: usize| {
+        for i in 0..steps {
+            controls(w, body, 5.0 + (i % 3) as f32, 0.0, 0.0);
+            step(p, w, 1);
+        }
+    };
+    drive(&mut p, &mut w, 60);
+    assert!(p.vehicle_wheel(wheels[0]).is_some());
+    w.set_active(wheels[0], false).unwrap();
+    drive(&mut p, &mut w, 1);
+    assert!(p.vehicle_wheel(wheels[0]).is_none(), "deactivated");
+    w.set_active(wheels[0], true).unwrap();
+    drive(&mut p, &mut w, 1);
+    assert!(p.vehicle_wheel(wheels[0]).is_some(), "reactivated");
+    // Longer springs lift the van.
+    let low = pos(&w, body).y;
+    for &wheel in &wheels {
+        w.get_mut::<VehicleWheel>(wheel).unwrap().rest_length = 0.4;
+    }
+    drive(&mut p, &mut w, 120);
+    let high = pos(&w, body).y;
+    assert!(high > low + 0.15, "retuned springs: {low} -> {high}");
+    // A fifth wheel joins, a removed one leaves.
+    let extra = w.spawn_named("Wheel");
+    w.insert(extra, Parent(body)).unwrap();
+    w.insert(
+        extra,
+        Transform::from_translation(Vec3::new(0.0, 0.115, 0.0)),
+    )
+    .unwrap();
+    w.insert(extra, VehicleWheel::default()).unwrap();
+    drive(&mut p, &mut w, 1);
+    assert!(p.vehicle_wheel(extra).is_some(), "added");
+    w.despawn(wheels[3]).unwrap();
+    drive(&mut p, &mut w, 1);
+    assert!(p.vehicle_wheel(wheels[3]).is_none(), "removed");
+    assert!(p.vehicle_wheel(wheels[2]).is_some());
+}
