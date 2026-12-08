@@ -2469,6 +2469,9 @@ pub struct ModelNode {
     /// parses know them, layouts of GPU-imported models do not). Used to fit generated
     /// colliders.
     pub bounds: Option<(Vec3, Vec3)>,
+    /// Whether the node is shown (false when it or an ancestor is hidden with the glTF
+    /// `KHR_node_visibility` extension): its mesh renderer starts hidden.
+    pub visible: bool,
 }
 
 /// The node structure of a glTF model plus the names of its animation clips.
@@ -2509,6 +2512,7 @@ pub fn model_nodes(model: &ImportedModel) -> ModelLayout {
                     .and_then(|s| model.skins.get(s))
                     .map(|s| s.joints.clone()),
                 bounds: None,
+                visible: n.visible,
             })
             .collect(),
         animations: model.animations.iter().map(|a| a.name.clone()).collect(),
@@ -2556,6 +2560,7 @@ pub fn scene_layout(scene: &ember_renderer::gltf_import::GltfScene) -> ModelLayo
                             .reduce(|a, b| a.union(&b))
                     })
                     .map(|b| (b.min, b.max)),
+                visible: n.visible,
             })
             .collect(),
         animations: scene.animations.iter().map(|a| a.name.clone()).collect(),
@@ -2566,8 +2571,10 @@ pub fn scene_layout(scene: &ember_renderer::gltf_import::GltfScene) -> ModelLayo
 /// geometry gets a [`MeshRenderer`] referencing `path`; skinned meshes get a
 /// [`Skin`] bound to the joint entities, and an animated model's root gets an
 /// [`Animator`] for its clips (nothing plays until a script, the animator's
-/// `autoplay` or an RPC client starts a clip). Returns the new root entity
-/// (all model roots are parented under it).
+/// `autoplay` or an RPC client starts a clip). Meshes of nodes hidden with
+/// `KHR_node_visibility` (or under a hidden node) start with
+/// [`MeshRenderer::visible`] off. Returns the new root entity (all model roots
+/// are parented under it).
 ///
 /// Level-of-detail meshes (siblings named `<name>_LOD0`, `<name>_LOD1`, ...; see
 /// [`crate::lod::lod_groups`]) become one entity: the finest level's node gets the
@@ -2617,6 +2624,7 @@ pub fn instantiate_model(
                         path: path.to_string(),
                         node: i,
                     },
+                    visible: node.visible,
                     ..MeshRenderer::default()
                 },
             );
@@ -2975,6 +2983,7 @@ mod tests {
             primitive_materials: materials,
             skin: None,
             weights: Vec::new(),
+            visible: true,
         };
         let model = ImportedModel {
             nodes: vec![
@@ -3155,9 +3164,16 @@ mod tests {
             has_mesh,
             skin: None,
             bounds: None,
+            visible: true,
         };
+        let mut hidden = node("hidden", Some(0), true);
+        hidden.visible = false;
         let nodes = ModelLayout {
-            nodes: vec![node("root", None, false), node("child", Some(0), true)],
+            nodes: vec![
+                node("root", None, false),
+                node("child", Some(0), true),
+                hidden,
+            ],
             animations: vec![],
         };
         let mut w = World::new();
@@ -3168,6 +3184,12 @@ mod tests {
         assert_eq!(w.name(kids[0]), "root");
         let grand = w.children(kids[0]);
         assert_eq!(w.name(grand[0]), "child");
+        assert!(w.get::<MeshRenderer>(grand[0]).unwrap().visible);
+        assert_eq!(w.name(grand[1]), "hidden");
+        assert!(
+            !w.get::<MeshRenderer>(grand[1]).unwrap().visible,
+            "KHR_node_visibility hides the mesh"
+        );
         assert!(
             w.global_transform(grand[0])
                 .translation()

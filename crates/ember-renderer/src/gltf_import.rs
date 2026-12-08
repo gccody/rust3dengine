@@ -13,6 +13,11 @@
 //! with its own animation library. A skin that cannot be used (non-finite or singular inverse
 //! bind matrices, vertices referencing joints the skin does not have) is reported and ignored,
 //! so the mesh still renders, in its bind pose.
+//!
+//! Animation channels that target a `KHR_animation_pointer` (Godot 4 exports one for every
+//! animated light energy, range or node visibility) have no `node`, which the `gltf` crate
+//! refuses to parse. The importer drops those channels, and animations left without channels,
+//! with a warning, so the model and its skeletal animations still load.
 
 use std::collections::HashMap;
 
@@ -158,6 +163,10 @@ pub struct GltfNode {
     /// Default morph-target weights of the node's mesh (node `weights`, else mesh
     /// `weights`, else zeros; empty without morph targets).
     pub weights: Vec<f32>,
+    /// Whether the node is shown: false when it or one of its ancestors is hidden with
+    /// `KHR_node_visibility` (`"visible": false` hides a whole subtree). True without the
+    /// extension.
+    pub visible: bool,
 }
 
 /// A skin: the joint nodes and their inverse bind matrices.
@@ -262,6 +271,83 @@ impl Default for ParseOptions {
     }
 }
 
+/// Reads the glTF container. A document the `gltf` crate rejects is retried without its
+/// `KHR_animation_pointer` channels and with the extensions Ember handles itself
+/// ([`HANDLED_EXTENSIONS`]) removed from `extensionsRequired` (see the module docs); any other
+/// error is returned as is.
+fn read_document(bytes: &[u8]) -> Result<gltf::Gltf, RenderError> {
+    let first = match gltf::Gltf::from_slice(bytes) {
+        Ok(gltf) => return Ok(gltf),
+        Err(err) => err,
+    };
+    let (json, blob) = if bytes.starts_with(b"glTF") {
+        let glb = gltf::Glb::from_slice(bytes)?;
+        (glb.json, glb.bin.map(std::borrow::Cow::into_owned))
+    } else {
+        (std::borrow::Cow::Borrowed(bytes), None)
+    };
+    let mentions = |name: &str| json.windows(name.len()).any(|w| w == name.as_bytes());
+    if !HANDLED_EXTENSIONS.iter().any(|e| mentions(e)) {
+        return Err(first.into());
+    }
+    let Ok(mut value) = gltf::json::deserialize::from_slice::<gltf::json::Value>(&json) else {
+        return Err(first.into());
+    };
+    let (channels, animations) = drop_pointer_channels(&mut value);
+    let root: gltf::json::Root =
+        gltf::json::deserialize::from_value(value).map_err(|e| RenderError::Gltf(e.to_string()))?;
+    let document = gltf::Document::from_json(root)?;
+    if channels == 0 {
+        return Ok(gltf::Gltf { document, blob });
+    }
+    log::warn!(
+        "glTF: skipped {channels} KHR_animation_pointer animation channel(s){}; only node \
+         transforms and morph weights are animated",
+        if animations > 0 {
+            format!(" and {animations} animation(s) that had no other channel")
+        } else {
+            String::new()
+        }
+    );
+    Ok(gltf::Gltf { document, blob })
+}
+
+/// Extensions the `gltf` crate does not know but the importer handles:
+/// `KHR_node_visibility` is read into [`GltfNode::visible`], and `KHR_animation_pointer`
+/// channels are dropped (the rest of the model does not depend on them).
+const HANDLED_EXTENSIONS: [&str; 2] = ["KHR_node_visibility", "KHR_animation_pointer"];
+
+/// Removes the animation channels without a target node from a glTF JSON document, then the
+/// animations left without channels, and [`HANDLED_EXTENSIONS`] from `extensionsRequired`.
+/// Returns how many channels and animations were removed.
+fn drop_pointer_channels(root: &mut gltf::json::Value) -> (usize, usize) {
+    let mut channels = 0;
+    let mut animations = 0;
+    if let Some(list) = root.get_mut("animations").and_then(|a| a.as_array_mut()) {
+        for animation in list.iter_mut() {
+            if let Some(chans) = animation.get_mut("channels").and_then(|c| c.as_array_mut()) {
+                let before = chans.len();
+                chans.retain(|c| c.get("target").and_then(|t| t.get("node")).is_some());
+                channels += before - chans.len();
+            }
+        }
+        let before = list.len();
+        list.retain(|a| {
+            a.get("channels")
+                .and_then(|c| c.as_array())
+                .is_some_and(|c| !c.is_empty())
+        });
+        animations = before - list.len();
+    }
+    if let Some(required) = root
+        .get_mut("extensionsRequired")
+        .and_then(|r| r.as_array_mut())
+    {
+        required.retain(|e| !e.as_str().is_some_and(|e| HANDLED_EXTENSIONS.contains(&e)));
+    }
+    (channels, animations)
+}
+
 /// Parses a `.gltf` (JSON) or `.glb` document.
 ///
 /// `loader` receives the percent-decoded relative URI of every external buffer or image and
@@ -292,7 +378,7 @@ pub(crate) fn parse_gltf_with_budget(
     budget_bytes: u64,
     options: ParseOptions,
 ) -> Result<GltfScene, RenderError> {
-    let gltf = gltf::Gltf::from_slice(bytes)?;
+    let gltf = read_document(bytes)?;
     let document = &gltf.document;
     let mut budget = Budget {
         remaining: budget_bytes,
@@ -1315,9 +1401,43 @@ fn read_nodes(document: &gltf::Document) -> Result<Vec<GltfNode>, RenderError> {
             mesh: node.mesh().map(|m| m.index()),
             skin: None,
             weights: Vec::new(),
+            visible: node_visible(&node),
         });
     }
+    // A hidden node hides its subtree. The hierarchy has no cycles (checked above). Each
+    // node's answer is computed once: walk up to the first known ancestor, then fill in
+    // the path, so deep chains stay linear.
+    let mut shown: Vec<Option<bool>> = vec![None; nodes.len()];
+    let mut path = Vec::new();
+    for i in 0..nodes.len() {
+        let mut at = Some(i);
+        let mut known = true;
+        while let Some(n) = at {
+            if let Some(v) = shown[n] {
+                known = v;
+                break;
+            }
+            path.push(n);
+            at = parents[n];
+        }
+        for n in path.drain(..).rev() {
+            known = known && nodes[n].visible;
+            shown[n] = Some(known);
+        }
+    }
+    for (node, shown) in nodes.iter_mut().zip(shown) {
+        node.visible = shown.unwrap_or(true);
+    }
     Ok(nodes)
+}
+
+/// A node's `KHR_node_visibility` flag: false only for an explicit `"visible": false`.
+fn node_visible(node: &gltf::Node<'_>) -> bool {
+    node.extensions()
+        .and_then(|e| e.get("KHR_node_visibility"))
+        .and_then(|v| v.get("visible"))
+        .and_then(gltf::json::Value::as_bool)
+        .unwrap_or(true)
 }
 
 #[cfg(test)]
@@ -2000,6 +2120,88 @@ mod tests {
             scene.animations[2].channels[0].path,
             GltfAnimationPath::Translation
         );
+    }
+
+    #[test]
+    fn animation_pointers_are_skipped_and_node_visibility_is_read() {
+        use crate::samples::{ARM_NODES, rigged_arm_glb};
+        // Godot 4 exports animated light energies and node visibility as
+        // KHR_animation_pointer channels, which have no target node.
+        let glb = rigged_arm_glb().unwrap();
+        let parsed = gltf::Glb::from_slice(&glb).unwrap();
+        let mut json: gltf::json::Value =
+            gltf::json::deserialize::from_slice(&parsed.json).unwrap();
+        let (bones, mesh_node, _) = ARM_NODES;
+        json["extensionsUsed"] = gltf::json::Value::Array(vec![
+            "KHR_animation_pointer".into(),
+            "KHR_node_visibility".into(),
+        ]);
+        json["extensionsRequired"] = json["extensionsUsed"].clone();
+        // The middle bone is hidden, and with it the tip bone below it.
+        json["nodes"][bones[1]]["extensions"]["KHR_node_visibility"]["visible"] = false.into();
+        let animations = json["animations"].as_array_mut().unwrap();
+        animations[0]["channels"]
+            .as_array_mut()
+            .unwrap()
+            .push(pointer_channel(
+                "/nodes/0/extensions/KHR_node_visibility/visible",
+            ));
+        let mut flash = animations[0].clone();
+        flash["name"] = "flash".into();
+        flash["channels"] = gltf::json::Value::Array(vec![pointer_channel(
+            "/extensions/KHR_lights_punctual/lights/0/intensity",
+        )]);
+        animations.push(flash);
+        let edited = glb_from_json(
+            &gltf::json::serialize::to_string(&json).unwrap(),
+            parsed.bin.map(|b| b.into_owned()),
+        );
+        assert!(
+            gltf::Gltf::from_slice(&edited).is_err(),
+            "the gltf crate refuses these extensions"
+        );
+
+        let scene = parse_gltf(&edited, &no_loader).unwrap();
+        let names: Vec<&str> = scene.animations.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["wave", "bend", "walk"],
+            "`flash` animated only a light"
+        );
+        assert_eq!(scene.animations[0].channels.len(), 3);
+        assert_eq!(scene.animations[0].channels[0].node, ARM_NODES.0[1]);
+        assert_eq!(scene.skins.len(), 1);
+        let shown: Vec<bool> = scene.nodes.iter().map(|n| n.visible).collect();
+        assert!(shown[bones[0]] && shown[mesh_node], "{shown:?}");
+        assert!(!shown[bones[1]] && !shown[bones[2]], "{shown:?}");
+        // Without the extension every node is shown.
+        let plain = parse_gltf(&glb, &no_loader).unwrap();
+        assert!(plain.nodes.iter().all(|n| n.visible));
+
+        // Other broken documents keep their own error.
+        json_error_is_unchanged();
+    }
+
+    /// A `KHR_animation_pointer` channel of sampler 0 targeting `pointer`.
+    fn pointer_channel(pointer: &str) -> gltf::json::Value {
+        let mut target = gltf::json::Value::Object(Default::default());
+        target["path"] = "pointer".into();
+        target["extensions"] = gltf::json::Value::Object(Default::default());
+        target["extensions"]["KHR_animation_pointer"] =
+            gltf::json::Value::Object(Default::default());
+        target["extensions"]["KHR_animation_pointer"]["pointer"] = pointer.into();
+        let mut channel = gltf::json::Value::Object(Default::default());
+        channel["sampler"] = 0.into();
+        channel["target"] = target;
+        channel
+    }
+
+    fn json_error_is_unchanged() {
+        // Mentions the extension but fails for another reason (a node index out of range).
+        let json = r#"{"asset":{"version":"2.0"},"extensionsUsed":["KHR_animation_pointer"],
+            "scenes":[{"nodes":[7]}]}"#;
+        let err = parse_gltf(json.as_bytes(), &no_loader).unwrap_err();
+        assert!(matches!(err, RenderError::Gltf(_)), "{err}");
     }
 
     #[test]

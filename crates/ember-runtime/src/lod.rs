@@ -171,6 +171,7 @@ mod tests {
             has_mesh,
             skin: None,
             bounds: None,
+            visible: true,
         }
     }
 
