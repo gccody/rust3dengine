@@ -731,6 +731,7 @@ var lab_floor: entity
 var lab_target: entity
 var lab_door: entity
 var lab_bob: entity
+var lab_hitch: entity
 var lab_slider: entity
 var lab_weak: entity
 var lab_rope: entity
@@ -794,6 +795,13 @@ fn physics_lab_setup() {
     lab_bob.add_rigid_body("dynamic")
     lab_bob.add_sphere_collider(0.2)
     lab_bob.add_ball_joint(world.find("No Such Entity"), lab_pivot)
+    // A bob held out sideways on a limited ball joint: it may only swing
+    // 0.3 rad down about Z, so it stays well above where a free ball's falls.
+    lab_hitch = world.spawn_primitive("sphere", lab_pivot + vec3(1, 0, 3))
+    lab_hitch.add_rigid_body("dynamic")
+    lab_hitch.add_sphere_collider(0.2)
+    lab_hitch.add_limited_ball_joint(world.find("No Such Entity"), lab_pivot + vec3(0, 0, 3), vec3(0, 0, -0.3), vec3(0, 0, 0.3))
+    check(lab_hitch.has_component("joint"), "add_limited_ball_joint")
 
     lab_slider = lab_box(vec3(46, 4, 6), vec3(0.5, 0.5, 0.5), "dynamic")
     lab_slider.add_slider_joint(world.find("No Such Entity"), vec3(46, 4, 6), vec3(1, 0, 0))
@@ -922,6 +930,8 @@ fn physics_lab_results() {
     let door_angle = lab_door.joint_position()
     check(math.abs(door_angle) < 0.55 and math.abs(door_angle) > 0.1, "hinge swings within its limits")
     check(math.abs(lab_bob.world_position.distance(lab_pivot) - 1.0) < 0.02, "ball joint keeps its radius")
+    let hitch_drop = lab_pivot.y - lab_hitch.world_position.y
+    check(hitch_drop > 0.1 and hitch_drop < 0.45, "limited ball joint stops at its limit")
     check(lab_slider.world_position.x > 46.5 and math.abs(lab_slider.world_position.y - 4.0) < 0.05, "slider motor drives along its axis")
     check(lab_weak.get_int("breaks") == 1 and not lab_weak.has_component("joint"), "break force and on_joint_break")
     check(lab_weak.world_position.y < 3.0, "broken joint lets go")

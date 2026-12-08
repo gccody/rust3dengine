@@ -700,3 +700,73 @@ fn kinematic_bodies_still_report_contacts_with_fixed_ones() {
         "{started:?}"
     );
 }
+
+/// A bar held out sideways from a world anchor on a limited ball joint.
+fn hitched_bar(w: &mut World, x: [f32; 2], y: [f32; 2], z: [f32; 2]) -> EntityId {
+    let bar = body_box(
+        w,
+        BodyType::Dynamic,
+        Vec3::new(1.0, 5.0, 0.0),
+        Quat::IDENTITY,
+        Vec3::new(1.0, 0.1, 0.1),
+    );
+    w.get_mut::<RigidBody>(bar).unwrap().can_sleep = false;
+    w.insert(
+        bar,
+        Joint {
+            kind: JointKind::LimitedBall { x, y, z },
+            anchor: Vec3::new(-1.0, 0.0, 0.0),
+            ..Joint::default()
+        },
+    )
+    .unwrap();
+    bar
+}
+
+#[test]
+fn limited_ball_joints_stop_at_their_limits_and_lock_zero_ranges() {
+    let mut w = World::new();
+    let mut p = Physics::new(Vec3::new(0.0, -9.81, 0.0));
+    // Swinging down is a rotation about Z: limited to 0.3 rad on one bar,
+    // free (±π) on the other.
+    let limited = hitched_bar(&mut w, [0.0, 0.0], [-1.0, 1.0], [-0.3, 0.3]);
+    let free = hitched_bar(&mut w, [0.0, 0.0], [0.0, 0.0], [-3.1, 3.1]);
+    w.get_mut::<Transform>(free).unwrap().translation.z = 4.0;
+    let tip = |w: &World, id: EntityId| w.get::<Transform>(id).unwrap().rotation * Vec3::X;
+    // The undamped free bar swings like a pendulum: record its lowest point.
+    let mut free_lowest = 1.0f32;
+    for _ in 0..240 {
+        step(&mut p, &mut w, 1);
+        free_lowest = free_lowest.min(tip(&w, free).y);
+    }
+    assert_eq!(p.joint_count(), 2, "{:?}", p.drain_diagnostics());
+    let dropped = -tip(&w, limited).y.asin();
+    assert!(
+        (dropped - 0.3).abs() < 0.05,
+        "limited bar should rest at its 0.3 rad limit, dropped {dropped}"
+    );
+    assert!(
+        free_lowest < -0.99,
+        "free bar should swing through the bottom: {free_lowest}"
+    );
+    // The locked X axis keeps the bar from rolling about its own length.
+    let up = w.get::<Transform>(limited).unwrap().rotation * Vec3::Z;
+    assert!(up.z > 0.99, "locked roll axis moved: {up}");
+}
+
+#[test]
+fn limited_ball_joints_reject_bad_ranges() {
+    let mut w = World::new();
+    let mut p = Physics::new(Vec3::ZERO);
+    hitched_bar(&mut w, [0.5, -0.5], [0.0, 0.0], [0.0, 0.0]);
+    hitched_bar(&mut w, [0.0, 0.0], [-4.0, 0.0], [0.0, 0.0]);
+    hitched_bar(&mut w, [0.0, 0.0], [0.0, 0.0], [0.0, f32::NAN]);
+    step(&mut p, &mut w, 1);
+    assert_eq!(p.joint_count(), 0);
+    let diags = p.drain_diagnostics();
+    assert_eq!(diags.len(), 3, "{diags:?}");
+    assert!(
+        diags.iter().all(|d| d.contains("rotation limits")),
+        "{diags:?}"
+    );
+}

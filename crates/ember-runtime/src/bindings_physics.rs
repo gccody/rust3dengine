@@ -733,6 +733,41 @@ fn register_joints(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             )
         }
     ));
+    reg!(r.method(
+        e.clone(),
+        "add_limited_ball_joint",
+        &[Type::Entity, Type::Vec3, Type::Vec3, Type::Vec3],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let anchor = finite3(vec3(a, 2)?, "anchor")?;
+            let min = finite3(vec3(a, 3)?, "min angles")?;
+            let max = finite3(vec3(a, 4)?, "max angles")?;
+            let pi = std::f32::consts::PI;
+            for (axis, lo, hi) in [
+                ("x", min.x, max.x),
+                ("y", min.y, max.y),
+                ("z", min.z, max.z),
+            ] {
+                if !(-pi <= lo && lo <= hi && hi <= pi) {
+                    return Err(format!(
+                        "{axis} rotation limits [{lo}, {hi}] need -pi <= min <= max <= pi"
+                    ));
+                }
+            }
+            add_joint(
+                s,
+                entity(a, 0)?,
+                entity(a, 1)?,
+                anchor,
+                anchor,
+                JointKind::LimitedBall {
+                    x: [min.x, max.x],
+                    y: [min.y, max.y],
+                    z: [min.z, max.z],
+                },
+            )
+        }
+    ));
     for (name, slider) in [("add_hinge_joint", false), ("add_slider_joint", true)] {
         reg!(r.method(
             e.clone(),

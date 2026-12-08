@@ -79,6 +79,17 @@ fn validate(j: &Joint) -> Result<(), String> {
     };
     match j.kind {
         JointKind::Fixed | JointKind::Ball => Ok(()),
+        JointKind::LimitedBall { x, y, z } => {
+            for (name, [min, max]) in [("x", x), ("y", y), ("z", z)] {
+                let pi = std::f32::consts::PI;
+                if !(min.is_finite() && max.is_finite() && -pi <= min && min <= max && max <= pi) {
+                    return Err(format!(
+                        "invalid {name} rotation limits [{min}, {max}] (need -pi <= min <= max <= pi)"
+                    ));
+                }
+            }
+            Ok(())
+        }
         JointKind::Hinge {
             axis,
             limits,
@@ -175,6 +186,28 @@ fn joint_data(id: EntityId, authored: &Joint, frames: (rp::Pose, rp::Pose)) -> r
     let mut joint = match authored.kind {
         JointKind::Fixed => rp::GenericJoint::new(rp::JointAxesMask::LOCKED_FIXED_AXES),
         JointKind::Ball => rp::GenericJoint::new(rp::JointAxesMask::LOCKED_SPHERICAL_AXES),
+        JointKind::LimitedBall { x, y, z } => {
+            // A zero range locks the axis outright: a hard constraint is
+            // stiffer than a limit pinned shut.
+            let axes = [
+                (rp::JointAxis::AngX, rp::JointAxesMask::ANG_X, x),
+                (rp::JointAxis::AngY, rp::JointAxesMask::ANG_Y, y),
+                (rp::JointAxis::AngZ, rp::JointAxesMask::ANG_Z, z),
+            ];
+            let mut locked = rp::JointAxesMask::LIN_AXES;
+            for (_, mask, [min, max]) in axes {
+                if min == max {
+                    locked |= mask;
+                }
+            }
+            let mut j = rp::GenericJoint::new(locked);
+            for (axis, _, [min, max]) in axes {
+                if min != max {
+                    j.set_limits(axis, [min, max]);
+                }
+            }
+            j
+        }
         JointKind::Hinge { limits, motor, .. } => {
             let mut j = rp::GenericJoint::new(rp::JointAxesMask::LOCKED_REVOLUTE_AXES);
             if let Some(l) = limits {
@@ -454,6 +487,8 @@ impl Physics {
                 let axis = (entity_rot * axis).normalize();
                 Quat::from_rotation_arc(Vec3::X, axis)
             }
+            // Limits are about the joint entity's own axes.
+            JointKind::LimitedBall { .. } => entity_rot,
             _ => Quat::IDENTITY,
         };
         let own = pose(
@@ -546,7 +581,7 @@ impl Physics {
             }
             JointKind::Slider { .. } => (p2 - p1).dot(q1 * Vec3::X),
             JointKind::Distance { .. } | JointKind::Spring { .. } => p1.distance(p2),
-            JointKind::Fixed | JointKind::Ball => 0.0,
+            JointKind::Fixed | JointKind::Ball | JointKind::LimitedBall { .. } => 0.0,
         })
     }
 

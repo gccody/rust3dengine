@@ -282,6 +282,7 @@ nothing matches; check with `e.valid()`.
 | `add_hinge_joint(target: entity, anchor: vec3, axis: vec3)` | | Hinge about a world-space `axis` through `anchor` (doors, wheels, pendulums). |
 | `add_slider_joint(target: entity, anchor: vec3, axis: vec3)` | | Slide along a world-space `axis` only (pistons, elevators). |
 | `add_ball_joint(target: entity, anchor: vec3)` | | Ball-and-socket at `anchor` (ragdoll shoulders, chains). |
+| `add_limited_ball_joint(target: entity, anchor: vec3, min: vec3, max: vec3)` | | Ball-and-socket whose rotation about each of this entity's local axes stays within `[min, max]` radians (x = pitch, y = yaw, z = roll; within ±π; a zero range locks the axis), measured from the pose at creation: trailer hitches, ragdoll joints. Godot's `Generic6DOFJoint3D` with locked linear axes. |
 | `add_distance_joint(target: entity, anchor: vec3, target_anchor: vec3, max: float)` | | A rope: keep the two world anchor points at most `max` apart. (There is no minimum distance — use a spring or a limited slider to keep bodies apart.) |
 | `add_spring_joint(target: entity, anchor: vec3, target_anchor: vec3, rest_length: float, stiffness: float, damping: float)` | | Damped spring between two world anchor points. |
 | `set_joint_limits(min: float, max: float)` / `clear_joint_limits()` | | Hinge angle (radians) or slider travel (m) limits relative to the pose at creation; distance joints take `(0, max)`. |
