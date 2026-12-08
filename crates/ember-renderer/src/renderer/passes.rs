@@ -35,7 +35,7 @@ use crate::uniforms::{
     UvTransformUniform, ViewUniform, build_batches, clamp_radiance, merge_batches,
 };
 
-/// Draws from which the deformation culling data is computed on rayon's thread pool.
+/// Deformed draws from which their culling data is computed on rayon's thread pool.
 const PARALLEL_CULL_MIN: usize = 256;
 
 /// Tonemapper id of the raw-radiance pass-through used by reflection probe captures.
@@ -529,7 +529,10 @@ impl Renderer {
             let mesh = meshes.get(item.mesh.index, item.mesh.generation)?;
             Self::deform_cull(frame, item, mesh.deform.as_ref()?, mesh.aabb?)
         };
-        if frame.draws.len() >= PARALLEL_CULL_MIN {
+        // Only deformed draws have culling data to compute: a level of rigid meshes
+        // stays off the thread pool (waking it costs more than the empty checks).
+        let deformed_draws = frame.draws.iter().filter(|d| d.deform.is_some()).count();
+        if deformed_draws >= PARALLEL_CULL_MIN {
             use rayon::prelude::*;
             frame
                 .draws

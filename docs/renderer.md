@@ -746,8 +746,10 @@ mesh-space box is the union of every joint box (grown by `Σ |wᵢ|·max_displac
 transformed by that joint's palette matrix: each skinned vertex is a convex combination of points
 inside those boxes, so the box is conservative for any pose. It drives frustum culling, shadow
 caster selection and transparent sorting. The boxes, the palette checks and the joints'
-mirroring signs read nothing but the frame, so from 256 draws they are computed for all draws
-at once on rayon's thread pool before the (sequential) batching loop.
+mirroring signs read nothing but the frame, so from 256 deformed draws (a crowd) they are
+computed at once on rayon's thread pool before the (sequential) batching loop. Fewer deformed
+draws, however many rigid ones surround them, are computed on the render thread: waking the
+pool cost a level of 1,200 rigid meshes and two characters 0.2 ms a frame.
 
 ### Vertex colors and texture transforms
 
