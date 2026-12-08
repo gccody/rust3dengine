@@ -199,14 +199,15 @@ fn a_remapped_shortcut_runs_and_every_menu_shows_it() {
     h.idle();
     let label = h.ctx.format_shortcut(&key);
     assert!(
-        h.find_containing(&label).is_some(),
+        h.find(&label).is_some(),
         "{label}: {:?}",
         h.texts_containing("J")
     );
     let old = h
         .ctx
         .format_shortcut(&egui::KeyboardShortcut::new(Modifiers::COMMAND, Key::P));
-    assert!(h.texts_containing(&old).is_empty());
+    // Exactly: on a Mac `⇧⌘P` (another command) contains `⌘P`.
+    assert!(h.find(&old).is_none(), "{old} still shown");
 }
 
 fn view_label() -> String {
