@@ -27,6 +27,7 @@ pub use stats::{CpuTiming, FrameStats, GPU_PASS_GROUPS, GpuTiming, PassTiming};
 pub(crate) const TIMING_FEATURES: wgpu::Features = stats::GpuTimer::FEATURES;
 
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::sync::mpsc;
 
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
@@ -44,6 +45,7 @@ use crate::mesh::{Aabb, MeshData, SkinVertex};
 use crate::pipelines::{Pipelines, Samplers};
 use crate::pool::Pool;
 use crate::shadow::MAX_CASCADES;
+use crate::shadow_cache::FastHasher;
 use crate::targets::{
     Readback, ShadowAtlas, ShadowMap, TargetBuffers, Targets, bind_group, bind_group_with,
 };
@@ -375,7 +377,10 @@ struct Scratch {
     drawn_meshes: Vec<usize>,
     lines: Vec<LineVertex>,
     material_keys: Vec<MaterialKey>,
-    material_lookup: HashMap<MaterialKey, usize>,
+    /// Index of each material key in `material_keys`, looked up for most draws of a
+    /// level whose consecutive draws change material (a fast hasher: the key is ~180
+    /// bytes of handles and bit patterns, nothing an attacker controls).
+    material_lookup: HashMap<MaterialKey, usize, BuildHasherDefault<FastHasher>>,
     /// Culling data of each draw of the frame, in draw order (`None` for rigid draws and
     /// for deformed ones whose palette is invalid).
     deform_cull: Vec<Option<DeformCull>>,

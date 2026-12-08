@@ -271,6 +271,32 @@ fn culling_uses_the_deformed_bounds() {
         img.mean_luma(x, y, 1) > 20.0,
         "the moved arm must not be culled"
     );
+
+    // The culling data is computed on the calling thread for a few deformed draws among
+    // many rigid ones (a level), and on the thread pool for a crowd; both see the moved
+    // arm. The rigid draws stand out of view.
+    let hidden = Mat4::from_translation(Vec3::new(-100.0, 0.0, 0.0));
+    let mut level: Vec<DrawItem> = (0..300)
+        .map(|_| draw(arm, gray(0.8, 0.5), hidden, true))
+        .collect();
+    level.push(skinned(arm, Mat4::IDENTITY, (0, 3)));
+    let crowd: Vec<DrawItem> = (0..300)
+        .map(|_| skinned(arm, Mat4::IDENTITY, (0, 3)))
+        .collect();
+    for draws in [&level, &crowd] {
+        let frame = FrameDesc {
+            sun: Some(sun()),
+            draws,
+            joint_matrices: &moved,
+            ..FrameDesc::new(camera, &settings)
+        };
+        let img = render(&mut renderer, &ctx, &frame, W, H);
+        assert!(
+            img.mean_luma(x, y, 1) > 20.0,
+            "the moved arm must not be culled ({} draws)",
+            draws.len()
+        );
+    }
 }
 
 #[test]
