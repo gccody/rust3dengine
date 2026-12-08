@@ -1,0 +1,8 @@
+// Godot's level/geometry/models/light_shafts.tres (a ShaderMaterial): see shaders/light_shaft.wgsl.
+(
+  base_color: (1.0, 1.0, 1.0, 1.0),
+  base_color_texture: "assets/textures/light_shafts.png",
+  alpha_mode: Blend,
+  shader: "shaders/light_shaft.wgsl",
+  shader_params: { "color": (1.0, 1.0, 1.0, 0.223529), "curve": (5.87, 5.87, 5.87, 5.87), "dp_curve": (0.56, 0.56, 0.56, 0.56) },
+)

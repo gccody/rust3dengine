@@ -1,0 +1,88 @@
+// Engine comparison benchmark (scenes/benchmark.scene.ron), the twin of
+// tools/godot/bench.gd --bench.
+//
+// The level runs as in the game (level.spk spawns the player and the four
+// robots; the forklifts turn), and this entity's camera flies a closed loop
+// through the six reference views of view_camera.spk, looking from one
+// target to the next: one step per rendered frame, so both engines render
+// the same views. After `warmup` frames it records `frames` frame times and
+// prints one line
+//
+//   BENCH ember frames=1800 avg_ms=... p50_ms=... p95_ms=... p99_ms=... max_ms=... fps=...
+//
+// then quits. Run it with tools/bench.sh, or open the scene and press Play.
+
+export var frames: int = 1800
+export var warmup: int = 180
+export var disable_vsync: bool = true
+
+let POINTS = [
+    vec3(64.8, 1.0, 84.0), vec3(60.0, 1.5, 40.0), vec3(40.0, -2.0, 10.0),
+    vec3(10.0, -8.0, 20.0), vec3(-10.0, -8.0, -10.0), vec3(30.0, 5.0, -40.0),
+]
+let TARGETS = [
+    vec3(64.8, -1.0, 60.0), vec3(50.0, -4.0, 20.0), vec3(20.0, -10.0, 15.0),
+    vec3(0.0, -10.0, 0.0), vec3(10.0, -8.0, -20.0), vec3(60.0, -5.0, -20.0),
+]
+// Histogram of frame times in 0.01 ms buckets (the last one collects the rest).
+let BUCKETS = 10000
+
+var frame = 0
+var total_ms = 0.0
+var max_ms = 0.0
+var counts: [int] = []
+export var finished: bool = false
+
+fn on_start() {
+    if disable_vsync {
+        display.set_vsync(false)
+    }
+    for i in 0..BUCKETS {
+        counts.push(0)
+    }
+}
+
+// Position and look-at target `u` of the way (0..1) around the loop.
+fn along(list: [vec3], u: float) -> vec3 {
+    let n = list.len()
+    let x = u * float(n)
+    let i = int(math.floor(x)) % n
+    let t = x - math.floor(x)
+    return list[i].lerp(list[(i + 1) % n], t)
+}
+
+fn percentile(p: float) -> float {
+    let target = int(float(frames) * p)
+    var seen = 0
+    for i in 0..BUCKETS {
+        seen += counts[i]
+        if seen > target {
+            return float(i) * 0.01
+        }
+    }
+    return float(BUCKETS) * 0.01
+}
+
+fn on_update(dt: float) {
+    if finished {
+        return
+    }
+    frame += 1
+    let u = float(frame % frames) / float(frames)
+    self.position = along(POINTS, u)
+    self.look_at(along(TARGETS, u))
+    // The time of the frame that just ended (the first one is the load).
+    if frame > warmup + 1 {
+        let ms = time.unscaled_delta() * 1000.0
+        total_ms += ms
+        max_ms = math.max(max_ms, ms)
+        let b = math.min(int(ms * 100.0), BUCKETS - 1)
+        counts[b] += 1
+    }
+    if frame >= warmup + 1 + frames {
+        let avg = total_ms / float(frames)
+        print(f"BENCH ember frames={frames} avg_ms={avg:.3} p50_ms={percentile(0.5):.3} p95_ms={percentile(0.95):.3} p99_ms={percentile(0.99):.3} max_ms={max_ms:.3} fps={1000.0 / avg:.1} res={int(ui.screen_size().x)}x{int(ui.screen_size().y)}")
+        finished = true
+        game.quit()
+    }
+}

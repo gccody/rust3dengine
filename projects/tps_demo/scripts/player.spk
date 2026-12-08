@@ -1,0 +1,569 @@
+// The player of Godot's TPS demo, ported to Spark: player/player.gd (movement
+// driven by root motion, jumping, aiming, shooting), player/player_input.gd
+// (input, the camera rig and its spring arm, aim toggling, the fall fade) and
+// player/camera_noise_shake_effect.gd (trauma camera shake). MIT, Copyright
+// (c) 2014-present Godot Engine contributors (see ../LICENSE.md).
+//
+// The robot model is spawned under this entity at start; its animator plays
+// what Godot's AnimationTree blends:
+//
+//   layer 0  state: the "walk" / "strafe" blend spaces and the jump clips,
+//            crossfaded over 0.2 s (Godot's Transition node);
+//   layer 1  "AIM-Up", layer 2 "AIM-Down": the aim pose on the neck and right
+//            arm, weighted by the camera pitch (Godot's Add3 "aim");
+//   layer 3  the hard landing one-shot (fade in and out 0.25 s);
+//   layer 4  the eyes, on the eyelids only (Godot's Blend2 "eye_blend").
+//
+// The model's root motion (its "root" bone) is read, not applied: like the
+// demo, the script turns it into the character's velocity and moves the
+// capsule with move_and_slide.
+//
+// `autopilot` replaces the controls with a scripted lap of the level for
+// tests and benchmarks (see on_autopilot).
+
+const MOTION_INTERPOLATE_SPEED = 10.0
+const ROTATION_INTERPOLATE_SPEED = 10.0
+const MIN_AIRBORNE_TIME = 0.1
+const JUMP_SPEED = 5.0
+const FIRE_COOLDOWN = 0.4
+
+const CAMERA_CONTROLLER_ROTATION_SPEED = 3.0
+const CAMERA_MOUSE_ROTATION_SPEED = 0.001
+const CAMERA_X_ROT_MIN = -1.5690509   // -89.9 degrees
+const CAMERA_X_ROT_MAX = 1.2217305    // 70 degrees
+const AIM_HOLD_THRESHOLD = 0.4
+const SPRING_LENGTH = 2.4
+const SPRING_MARGIN = 0.01
+// The spring arm's position while aiming (CameraBase/Animation "shoot").
+const AIM_OFFSET = vec3(-0.6, -0.3, 1.1)
+// The spring arm's downward tilt (its transform in the prefab).
+const ARM_PITCH = 0.34906585
+const CAMERA_ANIM_TIME = 0.5
+const CROSSHAIR_FADE_TIME = 0.2
+
+const SHAKE_DECAY_RATE = 1.5
+const SHAKE_MAX_YAW = 0.05
+const SHAKE_MAX_PITCH = 0.05
+const SHAKE_MAX_ROLL = 0.1
+const SHAKE_MAX_TRAUMA = 1.2
+
+const MODEL = "assets/models/player.glb"
+const BULLET = "prefabs/bullet.prefab.ron"
+const CROSSHAIR = "assets/textures/crosshair.png"
+
+// Collision layers (ember.project.ron): level, player, player only.
+const LAYER_LEVEL = 1
+
+// Scripted input for tests and benchmarks.
+export var autopilot: bool = false
+// The camera rig's yaw and pitch (radians); also set by the level for spawns.
+export var camera_yaw: float = 0.0
+export var camera_pitch: float = 0.0
+export var shots: int = 0
+export var jumps: int = 0
+export var landings: int = 0
+export var respawns: int = 0
+// Robot laser shots that hit the player.
+export var laser_hits: int = 0
+export var aiming: bool = false
+
+var model: entity
+var shoot_from: entity
+var camera_base: entity
+var camera_rot: entity
+var spring_arm: entity
+var view_camera: entity
+var none: entity
+
+var orientation = quat.identity()
+var motion = vec2(0, 0)
+var fall_velocity = 0.0
+var airborne_time = 100.0
+var initial_position = vec3(0, 0, 0)
+var state = ""
+var cooldown = 0.0
+
+// Input of this frame (from the controls or the autopilot).
+var in_motion = vec2(0, 0)
+var in_jump = false
+var in_aim_pressed = false
+var in_aim_released = false
+var in_aim_down = false
+var in_shoot = false
+var in_look = vec2(0, 0)
+
+var toggled_aim = false
+var aiming_timer = 0.0
+// 0: far camera, 1: aiming camera (Godot's "far" / "shoot" animations).
+var aim_blend = 0.0
+var crosshair_alpha = 0.0
+var fade_alpha = 0.0
+var landing = 0.0
+
+var trauma = 0.0
+var shake_time = 0.0
+var shake_seed = 0
+var autopilot_time = 0.0
+
+fn on_start() {
+    initial_position = self.position
+    model = world.spawn_model(MODEL, self.world_position)
+    model.parent = self
+    model.name = "PlayerModel"
+    // The glTF holds the whole player scene: the bullet template is not part of the robot.
+    let cache = find_node(model, "BulletCache")
+    if cache.valid() {
+        cache.active = false
+    }
+    shoot_from = find_node(model, "ShootFrom")
+    camera_base = find_node(self, "CameraBase")
+    camera_rot = find_node(self, "CameraRot")
+    spring_arm = find_node(self, "SpringArm")
+    view_camera = find_node(self, "PlayerCamera")
+    orientation = quat.from_euler(0.0, camera_yaw, 0.0)
+    model.rotation = orientation
+    setup_animation()
+    shake_seed = math.random_range(0, 100000)
+    if not autopilot {
+        input.lock_cursor(true)
+    }
+}
+
+fn find_node(root: entity, name: str) -> entity {
+    for c in root.children() {
+        if c.name == name {
+            return c
+        }
+        let found = find_node(c, name)
+        if found.valid() {
+            return found
+        }
+    }
+    return none
+}
+
+fn setup_animation() {
+    model.root_motion = true
+    model.root_motion_manual = true
+    model.set_root_motion_node("root")
+    model.define_blend_space("walk",
+        ["Idle", "running_nogun", "running_gun", "Idlecombat"],
+        [vec2(0, 0), vec2(1, 0), vec2(1, 1), vec2(0, 1)])
+    model.define_blend_space("strafe",
+        ["strafe_left", "strafe_right", "strafe_back", "strafe_front", "Idlecombat"],
+        [vec2(1, 0), vec2(-1, 0), vec2(0, -1), vec2(0, 1), vec2(0, 0)])
+    model.play_animation("walk")
+    state = "walk"
+    for layer in [1, 2] {
+        var clip = "AIM-Up"
+        if layer == 2 {
+            clip = "AIM-Down"
+        }
+        model.play_animation_layer(layer, clip, true, 0.0)
+        model.set_animation_layer_mask(layer, "neck_001, upper_arm_R")
+        model.set_animation_layer_weight(layer, 0.0)
+    }
+    model.play_animation_layer(4, "eyes2", true, 0.0)
+    model.set_animation_layer_mask(4, "eyelid_d_L, eyelid_d_R, eyelid_u_L, eyelid_u_R, eyes")
+}
+
+// ---------------------------------------------------------------- input
+
+fn read_input(dt: float) {
+    if autopilot {
+        on_autopilot(dt)
+        return
+    }
+    // Godot's motion is (right - left, back - forward); the action's +Y is forward.
+    let m = input.action_vector("move")
+    in_motion = vec2(m.x, -m.y)
+    let view = input.action_vector("view")
+    in_look = view * (dt * CAMERA_CONTROLLER_ROTATION_SPEED)
+    var mouse_speed = CAMERA_MOUSE_ROTATION_SPEED
+    if aiming {
+        in_look = in_look * 0.5
+        mouse_speed = mouse_speed * 0.75
+    }
+    in_look = in_look + input.mouse_delta() * mouse_speed
+    in_jump = input.action_pressed("jump")
+    in_aim_pressed = input.action_pressed("aim")
+    in_aim_released = input.action_released("aim")
+    in_aim_down = input.action_down("aim")
+    in_shoot = input.action_down("shoot")
+    if input.mouse_pressed(0) and not input.cursor_locked() {
+        input.lock_cursor(true)
+    }
+}
+
+// A scripted player for tests and benchmarks: with a robot in sight within
+// FIGHT_RANGE it stands, turns the camera onto the robot, aims and fires;
+// otherwise it walks a lap (forward while turning, a jump, then an aimed
+// burst), again and again.
+const FIGHT_RANGE = 18.0
+var fighting = false
+
+fn on_autopilot(dt: float) {
+    autopilot_time += dt
+    let robot = robot_in_sight()
+    if robot.valid() {
+        fight(dt, robot)
+        return
+    }
+    if fighting {
+        // Let go of the aim button.
+        fighting = false
+        in_aim_released = true
+        in_aim_down = false
+        in_shoot = false
+        in_motion = vec2(0, 0)
+        in_look = vec2(0, 0)
+        return
+    }
+    let t = autopilot_time - math.floor(autopilot_time / 12.0) * 12.0
+    in_jump = false
+    in_aim_pressed = false
+    in_aim_released = false
+    in_look = vec2(0.35 * dt, 0.0)
+    if t < 7.0 {
+        in_motion = vec2(0.0, -1.0)
+        in_aim_down = false
+        in_shoot = false
+        if t >= 3.0 and t - dt < 3.0 {
+            in_jump = true
+        }
+    } else {
+        in_motion = vec2(0.5 * math.sin(autopilot_time), 0.0)
+        in_aim_down = true
+        in_aim_pressed = t - dt < 7.0
+        in_shoot = t > 8.0
+        if t + dt >= 12.0 {
+            in_aim_released = true
+            in_aim_down = false
+        }
+    }
+}
+
+// The nearest live robot within FIGHT_RANGE that the camera can see.
+fn robot_in_sight() -> entity {
+    var best = none
+    var best_d = FIGHT_RANGE
+    let eye = view_camera.world_position
+    for r in world.find_all("robot") {
+        if r.get_bool("dead") {
+            continue
+        }
+        let to = r.world_position + vec3(0, 1.2, 0) - eye
+        let d = to.length()
+        if d < best_d and physics.raycast_from(self, eye, to.normalized(), d + 1.0) {
+            if physics.hit_entity() == r {
+                best = r
+                best_d = d
+            }
+        }
+    }
+    return best
+}
+
+// Wraps an angle difference into -pi..pi.
+fn wrap(a: float) -> float {
+    var x = a
+    while x > 3.14159265 {
+        x -= 6.2831853
+    }
+    while x < -3.14159265 {
+        x += 6.2831853
+    }
+    return x
+}
+
+fn fight(dt: float, robot: entity) {
+    let to = robot.world_position + vec3(0, 1.2, 0) - view_camera.world_position
+    // The spring arm turns the view around: the camera looks along +Z of the
+    // yaw, pitched down by the pitch plus the arm's own 20 degrees.
+    let yaw = math.atan2(to.x, to.z)
+    let pitch = math.atan2(-to.y, vec2(to.x, to.z).length()) - ARM_PITCH
+    let turn = CAMERA_CONTROLLER_ROTATION_SPEED * dt
+    let dyaw = wrap(yaw - camera_yaw)
+    in_look = vec2(-math.clamp(dyaw, -turn, turn), math.clamp(pitch - camera_pitch, -turn, turn))
+    in_motion = vec2(0, 0)
+    in_jump = false
+    in_aim_pressed = not fighting
+    in_aim_released = false
+    in_aim_down = true
+    in_shoot = math.abs(dyaw) < 0.05 and aim_blend >= 1.0
+    fighting = true
+}
+
+fn rotate_camera(move: vec2) {
+    camera_yaw -= move.x
+    camera_pitch = math.clamp(camera_pitch + move.y, CAMERA_X_ROT_MIN, CAMERA_X_ROT_MAX)
+}
+
+fn update_aim_toggle(dt: float) {
+    // A short press toggles aiming; holding the button longer than 0.4 s aims only while held.
+    var current = false
+    if in_aim_released and aiming_timer <= AIM_HOLD_THRESHOLD {
+        current = true
+        toggled_aim = true
+    } else {
+        current = toggled_aim or in_aim_down
+        if in_aim_pressed {
+            toggled_aim = false
+        }
+    }
+    if current {
+        aiming_timer += dt
+    } else {
+        aiming_timer = 0.0
+    }
+    aiming = current
+}
+
+fn aim_rotation() -> float {
+    let x = math.clamp(camera_pitch, CAMERA_X_ROT_MIN, CAMERA_X_ROT_MAX)
+    if x >= 0.0 {
+        return -x / CAMERA_X_ROT_MAX
+    }
+    return x / CAMERA_X_ROT_MIN
+}
+
+// ---------------------------------------------------------------- update
+
+fn on_update(dt: float) {
+    if dt <= 0.0 {
+        return
+    }
+    read_input(dt)
+    rotate_camera(in_look)
+    update_aim_toggle(dt)
+    if in_jump {
+        try_jump()
+    }
+    cooldown = math.max(cooldown - dt, 0.0)
+    apply_input(dt)
+    draw_hud(dt)
+}
+
+fn grounded_check(dt: float) -> bool {
+    airborne_time += dt
+    if self.is_grounded {
+        if airborne_time > 0.5 {
+            land()
+        }
+        airborne_time = 0.0
+    }
+    return airborne_time > MIN_AIRBORNE_TIME
+}
+
+fn try_jump() {
+    if airborne_time <= MIN_AIRBORNE_TIME {
+        fall_velocity = JUMP_SPEED
+        airborne_time = MIN_AIRBORNE_TIME
+        jumps += 1
+        set_state("jump_2_upwards")
+        self.play_clip("assets/sounds/jump.wav")
+    }
+}
+
+fn land() {
+    landings += 1
+    set_state("jump_4_falling")
+    // Godot's "land" OneShot: the hard landing over everything, faded in and out.
+    model.play_animation_layer(3, "jump_5_hardlanding", false, 0.25)
+    landing = model.animation_layer_time(3)
+    self.play_clip("assets/sounds/land.wav")
+}
+
+fn set_state(name: str) {
+    if state != name {
+        state = name
+        model.crossfade_animation(name, 0.2)
+    }
+}
+
+fn apply_input(dt: float) {
+    motion = motion.lerp(in_motion, math.min(MOTION_INTERPOLATE_SPEED * dt, 1.0))
+    let on_air = grounded_check(dt)
+    let base = camera_base_rotation()
+    let camera_z = base.rotate(vec3(0, 0, 1))
+    let camera_x = base.rotate(vec3(1, 0, 0))
+    var aim = 0.0
+    if on_air {
+        if fall_velocity > 0.0 {
+            set_state("jump_2_upwards")
+        } else {
+            set_state("jump_4_falling")
+        }
+    } else if aiming {
+        orientation = orientation.slerp(base, math.min(dt * ROTATION_INTERPOLATE_SPEED, 1.0))
+        set_state("strafe")
+        aim = aim_rotation()
+        // The animation's forward/backward axis is reversed.
+        model.set_blend_position("strafe", vec2(motion.x, -motion.y))
+        if in_shoot and cooldown <= 0.0 {
+            shoot()
+        }
+    } else {
+        let target = camera_x * motion.x + camera_z * motion.y
+        if target.length() > 0.001 {
+            let to = quat.look_rotation(target, vec3(0, 1, 0))
+            orientation = orientation.slerp(to, math.min(dt * ROTATION_INTERPOLATE_SPEED, 1.0))
+        }
+        set_state("walk")
+        model.set_blend_position("walk", vec2(motion.length(), 0.0))
+    }
+    // Add3 "aim": AIM-Up for positive amounts, AIM-Down for negative ones.
+    model.set_animation_layer_weight(1, math.max(aim, 0.0))
+    model.set_animation_layer_weight(2, math.max(-aim, 0.0))
+    if model.animation_layer_playing(3) {
+        let left = model.animation_layer_time(3)
+        if left >= 0.417 - 0.25 {
+            model.stop_animation_layer(3, 0.25)
+        }
+    }
+    model.rotation = orientation
+}
+
+fn on_late_update(dt: float) {
+    if dt <= 0.0 {
+        return
+    }
+    // The animators advanced this frame: their root motion becomes the velocity.
+    let root = model.root_motion_delta()
+    fall_velocity += physics.gravity().y * dt
+    let v = vec3(root.x / dt, fall_velocity, root.z / dt)
+    self.move_and_slide(v, dt)
+    if self.is_grounded and fall_velocity < 0.0 {
+        fall_velocity = 0.0
+    }
+    if self.touching_ceiling and fall_velocity > 0.0 {
+        fall_velocity = 0.0
+    }
+    // Below -40 the player respawns at its start.
+    if self.position.y < -40.0 {
+        self.position = initial_position
+        fall_velocity = 0.0
+        respawns += 1
+    }
+    update_camera(dt)
+}
+
+fn camera_base_rotation() -> quat {
+    return quat.from_euler(0.0, camera_yaw, 0.0)
+}
+
+// ---------------------------------------------------------------- shooting
+
+fn shoot() {
+    cooldown = FIRE_COOLDOWN
+    shots += 1
+    let origin = shoot_from.world_position
+    // Aim at what the crosshair (the view's centre) covers.
+    let from = view_camera.world_position
+    let dir = view_camera.forward
+    var target = from + dir * 1000.0
+    if physics.raycast_from(self, from, dir, 1000.0) {
+        target = physics.hit_point()
+    }
+    let bullet = world.instantiate(BULLET, origin)
+    bullet.look_at(origin + (target - origin).normalized())
+    bullet.set_entity("shooter", self)
+    self.play_clip("assets/sounds/shoot.wav")
+    add_trauma(0.35)
+}
+
+// Called by robots (laser hits) and bullets.
+fn add_trauma(amount: float) {
+    trauma = math.min(trauma + amount, SHAKE_MAX_TRAUMA)
+}
+
+fn on_message(msg: str) {
+    if msg == "hit" {
+        add_trauma(0.75)
+    } else if msg == "laser" {
+        laser_hits += 1
+        add_trauma(13.0)
+    }
+}
+
+// ---------------------------------------------------------------- camera
+
+fn update_camera(dt: float) {
+    // The "far" / "shoot" camera animations move the spring arm over 0.5 s.
+    let step = dt / CAMERA_ANIM_TIME
+    if aiming {
+        aim_blend = math.min(aim_blend + step, 1.0)
+        crosshair_alpha = math.min(crosshair_alpha + dt / CROSSHAIR_FADE_TIME, 1.0)
+    } else {
+        aim_blend = math.max(aim_blend - step, 0.0)
+        crosshair_alpha = math.max(crosshair_alpha - dt / CROSSHAIR_FADE_TIME, 0.0)
+    }
+    camera_base.rotation = camera_base_rotation()
+    camera_rot.rotation = quat.from_euler(camera_pitch, 0.0, 0.0)
+    spring_arm.position = AIM_OFFSET * aim_blend
+    // SpringArm3D: cast along its +Z from its origin, stop short of the level.
+    // Like Godot's ray, it ignores what it starts inside (the aiming arm
+    // reaches 1.1 m ahead, into a crate the player stands against).
+    let arm_origin = spring_arm.world_position
+    let back = -spring_arm.forward
+    var length = SPRING_LENGTH
+    let hits = physics.raycast_all(arm_origin, back, SPRING_LENGTH, LAYER_LEVEL)
+    for i in 0..hits {
+        let d = physics.hit_distance_at(i)
+        if d > 0.0 {
+            length = math.max(d - SPRING_MARGIN, 0.0)
+            break
+        }
+    }
+    // Camera shake: trauma squared drives a smooth noise in yaw, pitch and roll.
+    var shake = quat.identity()
+    if trauma > 0.0 {
+        trauma = math.max(trauma - SHAKE_DECAY_RATE * dt, 0.0)
+        shake_time += dt * 5000.0
+        let s = trauma * trauma
+        let pitch = SHAKE_MAX_PITCH * s * noise(shake_seed + 1, shake_time)
+        let yaw_s = SHAKE_MAX_YAW * s * noise(shake_seed, shake_time)
+        let roll = SHAKE_MAX_ROLL * s * noise(shake_seed + 2, shake_time)
+        shake = quat.from_euler(pitch, yaw_s, roll)
+    }
+    // The camera rides the arm's +Z.
+    view_camera.position = vec3(0, 0, length)
+    view_camera.rotation = shake
+}
+
+// Smooth 1D value noise in -1..1 (Godot uses OpenSimplex; any smooth noise
+// gives the same shake).
+fn noise(seed_value: int, x: float) -> float {
+    let f = x * 0.01
+    let i = math.floor(f)
+    let t = f - i
+    let a = hash(seed_value, int(i))
+    let b = hash(seed_value, int(i) + 1)
+    let s = t * t * (3.0 - 2.0 * t)
+    return a + (b - a) * s
+}
+
+fn hash(seed_value: int, n: int) -> float {
+    let x = math.sin(float(n) * 12.9898 + float(seed_value) * 78.233) * 43758.5453
+    return (x - math.floor(x)) * 2.0 - 1.0
+}
+
+// ---------------------------------------------------------------- HUD
+
+fn draw_hud(dt: float) {
+    let size = ui.screen_size()
+    if crosshair_alpha > 0.0 {
+        let c = vec2(32, 32)
+        ui.image(CROSSHAIR, size * 0.5 - c * 0.5, c, vec3(1, 1, 1), crosshair_alpha)
+    }
+    // Fade to black when falling out of the map (fully black 15 m below -17).
+    let y = self.position.y
+    if y < -17.0 {
+        fade_alpha = math.min((-17.0 - y) / 15.0, 1.0)
+    } else {
+        fade_alpha = fade_alpha * math.max(1.0 - dt * 4.0, 0.0)
+    }
+    if fade_alpha > 0.001 {
+        ui.rect(vec2(0, 0), size, vec3(0, 0, 0), fade_alpha)
+    }
+}

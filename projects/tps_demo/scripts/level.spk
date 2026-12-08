@@ -1,0 +1,67 @@
+// The level of Godot's TPS demo (level/level.gd, MIT, see ../LICENSE.md):
+// spawns the player at a player spawn point and a red robot at every robot
+// spawn point, and brings each destroyed robot back at its spawn point 15 s
+// after it exploded. Spawn points are the entities tagged "player_spawn" and
+// "robot_spawn" (the demo's PlayerSpawnpoints / RobotSpawnpoints markers).
+//
+// With `autopilot` the player plays itself (tests and benchmarks).
+
+const PLAYER = "prefabs/player.prefab.ron"
+const ROBOT = "prefabs/red_robot.prefab.ron"
+const RESPAWN_TIME = 15.0
+
+export var autopilot: bool = false
+export var robots_spawned: int = 0
+export var robots_destroyed: int = 0
+
+var player: entity
+var spawns: [entity] = []
+var robots: [entity] = []
+// Seconds until the robot of each spawn point comes back (-1: it is alive).
+var respawn: [float] = []
+
+fn on_start() {
+    let points = world.find_all("player_spawn")
+    if points.len() > 0 {
+        let p = points[0]
+        player = world.instantiate(PLAYER, p.world_position)
+        // The rig starts looking the way the spawn point faces.
+        player.set_float("camera_yaw", p.rotation.to_euler().y)
+        player.set_bool("autopilot", autopilot)
+    }
+    spawns = world.find_all("robot_spawn")
+    for s in spawns {
+        robots.push(spawn_robot(s))
+        respawn.push(-1.0)
+    }
+}
+
+fn spawn_robot(point: entity) -> entity {
+    let robot = world.instantiate(ROBOT, point.world_position)
+    robot.rotation = point.rotation
+    robots_spawned += 1
+    return robot
+}
+
+fn on_update(dt: float) {
+    var i = 0
+    while i < spawns.len() {
+        if respawn[i] < 0.0 {
+            let r = robots[i]
+            if not r.valid() or r.get_bool("dead") {
+                robots_destroyed += 1
+                respawn[i] = RESPAWN_TIME
+            }
+        } else {
+            respawn[i] = respawn[i] - dt
+            if respawn[i] <= 0.0 {
+                respawn[i] = -1.0
+                robots[i] = spawn_robot(spawns[i])
+            }
+        }
+        i += 1
+    }
+    if input.action_pressed("quit") {
+        input.lock_cursor(false)
+    }
+}

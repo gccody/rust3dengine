@@ -1,0 +1,9 @@
+// Keeps a quad facing the camera (Godot billboards the reactor's plasma in
+// its vertex shader; custom Ember vertex shaders do not see the camera).
+
+fn on_late_update(dt: float) {
+    let cam = camera.position()
+    let p = self.world_position
+    // forward (-Z) away from the camera: the quad's +Z faces it.
+    self.look_at(p + (p - cam))
+}

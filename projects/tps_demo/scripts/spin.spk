@@ -1,0 +1,15 @@
+// The FlyingForklifts pivot of Godot's TPS demo (level/level.tscn, MIT, see
+// ../LICENSE.md): its AnimationPlayer "mawaru" turns it once about +Y every
+// 30 s, clockwise seen from above, carrying the forklifts round the level.
+
+export var period: float = 30.0
+
+var angle = 0.0
+
+fn on_update(dt: float) {
+    angle -= dt * 6.2831853 / period
+    if angle < -6.2831853 {
+        angle += 6.2831853
+    }
+    self.rotation = quat.from_euler(0.0, angle, 0.0)
+}

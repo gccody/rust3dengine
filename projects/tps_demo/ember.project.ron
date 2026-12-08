@@ -1,0 +1,21 @@
+(
+  name: "TPS Demo (Ember port)",
+  version: "0.1.0",
+  identifier: "tps_demo",
+  startup_scene: "scenes/level.scene.ron",
+  window: (
+    title: "TPS Demo (Ember port)",
+    width: 1280,
+    height: 720,
+    vsync: true,
+    fullscreen: false,
+    resizable: true,
+  ),
+  simulation: (
+    fixed_hz: 60.0,
+    max_steps_per_frame: 8,
+    script_instruction_budget: 50000000,
+    // Godot's 3D physics layer names, in the same bit order.
+    collision_layers: ["level", "player", "player_only"],
+  ),
+)

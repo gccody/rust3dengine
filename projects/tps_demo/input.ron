@@ -1,0 +1,20 @@
+// Input actions of the TPS demo port: the demo's project.godot input map
+// (move, view, jump, aim, shoot, quit, fullscreen, debug) with the same keys,
+// mouse buttons and gamepad controls. Mouse look reads input.mouse_delta().
+(
+    version: 1,
+    actions: {
+        "move": (kind: Vector, bindings: [
+            Keys(up: W, down: S, left: A, right: D),
+            Keys(up: Up, down: Down, left: Left, right: Right),
+            Stick(stick: Left, deadzone: 0.2, mode: Radial),
+        ]),
+        "view": (kind: Vector, bindings: [Stick(stick: Right, deadzone: 0.2, mode: Radial)]),
+        "jump": (bindings: [Key(Space), Button(South)]),
+        "aim": (bindings: [Mouse(Right), Axis(axis: LeftTrigger, half: Positive, deadzone: 0.1)], threshold: 0.5),
+        "shoot": (bindings: [Mouse(Left), Axis(axis: RightTrigger, half: Positive, deadzone: 0.1)], threshold: 0.5),
+        "quit": (bindings: [Key(Escape), Button(Start)]),
+        "toggle_fullscreen": (bindings: [Key(F11), Chord(modifier: Alt, key: Enter)]),
+        "toggle_debug": (bindings: [Key(F3)]),
+    },
+)
