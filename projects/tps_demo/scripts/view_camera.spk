@@ -1,0 +1,42 @@
+// Fly-through of the level along `points` (looking at `targets`), used to
+// view and compare the renders of both engines.
+
+export var speed: float = 0.25
+// When above zero: hold each point this many frames (reference shots,
+// Godot's tools/godot/bench.gd --view takes the same six).
+export var shot_frames: int = 0
+
+var t = 0.0
+var frame = 0
+
+fn point(i: int) -> vec3 {
+    let points = [
+        vec3(64.8, 1.0, 84.0), vec3(60.0, 1.5, 40.0), vec3(40.0, -2.0, 10.0),
+        vec3(10.0, -8.0, 20.0), vec3(-10.0, -8.0, -10.0), vec3(30.0, 5.0, -40.0),
+    ]
+    return points[i % points.len()]
+}
+
+fn target(i: int) -> vec3 {
+    let targets = [
+        vec3(64.8, -1.0, 60.0), vec3(50.0, -4.0, 20.0), vec3(20.0, -10.0, 15.0),
+        vec3(0.0, -10.0, 0.0), vec3(10.0, -8.0, -20.0), vec3(60.0, -5.0, -20.0),
+    ]
+    return targets[i % targets.len()]
+}
+
+fn on_update(dt: float) {
+    if shot_frames > 0 {
+        let i = frame / shot_frames
+        frame += 1
+        self.position = point(i)
+        self.look_at(target(i))
+        return
+    }
+    t += dt * speed
+    let i = int(t)
+    let k = t - float(i)
+    let s = k * k * (3.0 - 2.0 * k)
+    self.position = point(i).lerp(point(i + 1), s)
+    self.look_at(target(i).lerp(target(i + 1), s))
+}

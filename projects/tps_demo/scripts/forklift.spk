@@ -1,0 +1,18 @@
+// A flying forklift of Godot's TPS demo (level/forklift/flying_forklift.gd,
+// MIT, see ../LICENSE.md): it shows one of its three cargo models, picked at
+// random.
+
+let VARIANTS = ["RedFlyingForklift", "YellowFlyingForklift", "BlueFlyingForklift"]
+
+fn on_start() {
+    let pick = math.random_range(0, VARIANTS.len())
+    for c in self.children() {
+        var i = 0
+        while i < VARIANTS.len() {
+            if c.name == VARIANTS[i] {
+                c.active = i == pick
+            }
+            i += 1
+        }
+    }
+}

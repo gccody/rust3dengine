@@ -1,0 +1,418 @@
+// The red robot of Godot's TPS demo, ported to Spark from
+// enemies/red_robot/red_robot.gd and part.gd (MIT, see ../LICENSE.md).
+//
+// It idles until the player comes within 20 m (the demo's detection area),
+// then turns towards the player and walks with its root motion. Facing the
+// player it counts down 6 s, checks the line of sight and aims for 1 s; with
+// the player still in sight it charges and fires its laser (the demo's
+// "shoot" animation: 2.25 s of build-up, the shot, back to approaching at
+// 3 s). Five bullet hits destroy it: the model is replaced by its head and
+// shield parts flying off as physics bodies, which vanish after 3-6 s. The
+// level respawns robots (see level.spk).
+//
+// Animation layers (Godot's AnimationTree "state", "aiming", "hit1..3"):
+//   0  Idle / TurnLeft / TurnRight / Walk2, crossfaded over 0.5 s;
+//   1  the "aim" blend space of the cannon poses on the turret bones,
+//      weighted by how far the aim is prepared;
+//   2  the damage one-shots, faded out over 0.5 s.
+
+const PLAYER_AIM_TOLERANCE = 0.2617994   // 15 degrees
+const DETECTION_RADIUS = 20.0
+const SHOOT_WAIT = 6.0
+const AIM_TIME = 1.0
+const AIM_PREPARE_TIME = 0.5
+const BLEND_AIM_SPEED = 0.05
+const SHOOT_TIME = 3.0
+const SHOT_AT = 2.25
+const PART_LIFETIME = 3.0
+const PART_LIFETIME_RANDOM = 3.0
+
+const MODEL = "assets/models/red_robot.glb"
+
+// 0 idle, 1 approach, 2 aim, 3 shooting.
+export var state: int = 0
+export var health: int = 5
+export var dead: bool = false
+export var shots_fired: int = 0
+export var hits_taken: int = 0
+
+var model: entity
+var ray_from: entity
+var ray_mesh: entity
+var player: entity
+var none: entity
+var parts: [entity] = []
+var part_timers: [float] = []
+
+var orientation = quat.identity()
+var anim_state = ""
+var aim_preparing = AIM_PREPARE_TIME
+var shoot_countdown = SHOOT_WAIT
+var aim_countdown = AIM_TIME
+var shoot_time = -1.0
+var aim_position = vec2(0, 0)
+var fall_velocity = 0.0
+var dead_time = 0.0
+
+fn on_start() {
+    self.add_tag("robot")
+    model = world.spawn_model(MODEL, self.world_position)
+    // Re-parenting keeps the world transform: the model sits at the robot's
+    // origin, facing its front.
+    model.parent = self
+    model.position = vec3(0, 0, 0)
+    model.rotation = quat.identity()
+    model.name = "RedRobotModel"
+    orientation = self.rotation
+    // Godot's RayFrom is a bone attachment on the cannon's recoil bone (the
+    // export puts its RayMesh and RayCast under that bone): the laser leaves
+    // along the bone's +Y.
+    ray_from = find_node(model, "CannonAnimRecoil")
+    ray_mesh = find_node(model, "RayMesh")
+    if ray_mesh.valid() {
+        ray_mesh.visible = false
+    }
+    let death = find_node(model, "Death")
+    if death.valid() {
+        death.active = false
+    }
+    for name in ["BlastCache", "PlayerDetectionArea"] {
+        let e = find_node(model, name)
+        if e.valid() {
+            e.active = false
+        }
+    }
+    model.root_motion = true
+    model.root_motion_manual = true
+    model.root_motion_rotation = true
+    model.set_root_motion_node("MASTER")
+    model.define_blend_space("aim",
+        ["Cannon-N", "Cannon-L", "Cannon-R", "Cannon-U", "Cannon-D"],
+        [vec2(0, 0), vec2(-1, 0), vec2(1, 0), vec2(0, 1), vec2(0, -0.9)])
+    model.play_animation("Idle")
+    anim_state = "Idle"
+    model.play_animation_layer(1, "aim", true, 0.0)
+    model.set_animation_layer_mask(1, "Cannon-TrackTurret, CannonAnimRecoil, Cannon_TrackElevation")
+    model.set_animation_layer_weight(1, 0.0)
+}
+
+fn find_node(root: entity, name: str) -> entity {
+    for c in root.children() {
+        if c.name == name {
+            return c
+        }
+        let found = find_node(c, name)
+        if found.valid() {
+            return found
+        }
+    }
+    return none
+}
+
+// Shows every mesh under `root` (the death parts are hidden in the model).
+fn show_tree(root: entity) {
+    if root.has_component("mesh_renderer") {
+        root.visible = true
+    }
+    for c in root.children() {
+        show_tree(c)
+    }
+}
+
+fn on_message(msg: str) {
+    if msg == "hit" {
+        hit()
+    }
+}
+
+fn hit() {
+    if dead {
+        return
+    }
+    hits_taken += 1
+    let n = math.random_range(0, 3)
+    var clip = "Damage_take1"
+    if n == 1 {
+        clip = "Damage_take2"
+    } else if n == 2 {
+        clip = "Damage_heavy"
+    }
+    model.play_animation_layer(2, clip, false, 0.0)
+    self.play_clip("assets/sounds/robot_hit.wav")
+    health -= 1
+    if health == 0 {
+        die()
+    }
+}
+
+fn die() {
+    dead = true
+    self.play_clip("assets/sounds/robot_explosion.wav")
+    let death = find_node(model, "Death")
+    // The parts leave the model and fly off as physics bodies.
+    if death.valid() {
+        death.active = true
+        for part in death.children() {
+            if part.name.starts_with("Part") {
+                show_tree(part)
+                part.parent = none
+                part.add_rigid_body("dynamic")
+                if part.name == "PartHead" {
+                    part.add_sphere_collider(0.6)
+                } else {
+                    part.add_box_collider(vec3(0.43, 0.6, 0.05))
+                }
+                part.collision_layers = 3
+                part.collision_mask = 3
+                part.velocity = vec3(0, 3, 0)
+                let spin = vec3(math.random(), math.random(), math.random()).normalized() * 2.0 - vec3(1, 1, 1)
+                part.angular_velocity = spin * 10.0
+                parts.push(part)
+                part_timers.push(PART_LIFETIME + PART_LIFETIME_RANDOM * math.random())
+            }
+        }
+    }
+    model.active = false
+    self.collision_layers = 0
+    self.collision_mask = 0
+}
+
+fn on_update(dt: float) {
+    if dead {
+        update_parts(dt)
+        return
+    }
+    if dt <= 0.0 {
+        return
+    }
+    find_player()
+    var target = vec3(0, 0, 0)
+    if player.valid() {
+        target = player.world_position
+        think(dt, target)
+    }
+    animate(dt, target)
+    update_shot(dt)
+}
+
+fn find_player() {
+    let p = world.find_tagged("player")
+    if not p.valid() {
+        player = none
+        state = 0
+        return
+    }
+    let near = p.world_position.distance(self.world_position) < DETECTION_RADIUS
+    if near and not player.valid() {
+        player = p
+        state = 1
+    } else if not near and player.valid() {
+        player = none
+        state = 0
+    }
+}
+
+// The angle to the player around +Y in the robot's frame (its front is +Z).
+fn angle_to(target: vec3) -> float {
+    let local = orientation.inverse().rotate(target - self.world_position)
+    return math.atan2(local.x, local.z)
+}
+
+fn in_sight(target: vec3) -> bool {
+    let origin = ray_from.world_position
+    let to = target + vec3(0, 1, 0)
+    let d = to - origin
+    if physics.raycast_from(self, origin, d.normalized(), d.length() + 0.5) {
+        return physics.hit_entity() == player
+    }
+    return false
+}
+
+fn think(dt: float, target: vec3) {
+    if state == 1 {
+        if aim_preparing > 0.0 {
+            aim_preparing = math.max(aim_preparing - dt, 0.0)
+        }
+        let a = angle_to(target)
+        if a > -PLAYER_AIM_TOLERANCE and a < PLAYER_AIM_TOLERANCE {
+            shoot_countdown -= dt
+            if shoot_countdown < 0.0 {
+                if in_sight(target) {
+                    state = 2
+                    aim_countdown = AIM_TIME
+                    aim_preparing = 0.0
+                } else {
+                    shoot_countdown = SHOOT_WAIT
+                }
+            }
+        }
+    } else if state == 2 or state == 3 {
+        if aim_preparing < AIM_PREPARE_TIME {
+            aim_preparing = math.min(aim_preparing + dt, AIM_PREPARE_TIME)
+        }
+        aim_countdown -= dt
+        if aim_countdown < 0.0 and state == 2 {
+            if in_sight(target) {
+                state = 3
+                shoot_countdown = SHOOT_WAIT
+                shoot_time = 0.0
+                self.play_clip("assets/sounds/robot_charge.wav")
+            } else {
+                resume_approach()
+            }
+        }
+    }
+}
+
+fn resume_approach() {
+    state = 1
+    aim_preparing = AIM_PREPARE_TIME
+    shoot_countdown = SHOOT_WAIT
+}
+
+fn set_anim(name: str) {
+    if anim_state != name {
+        anim_state = name
+        model.crossfade_animation(name, 0.5)
+    }
+}
+
+fn animate(dt: float, target: vec3) {
+    if state == 1 and player.valid() {
+        let a = angle_to(target)
+        if a > PLAYER_AIM_TOLERANCE {
+            set_anim("TurnLeft")
+        } else if a < -PLAYER_AIM_TOLERANCE {
+            set_anim("TurnRight")
+        } else {
+            set_anim("Walk2")
+        }
+    } else {
+        set_anim("Idle")
+    }
+    if player.valid() {
+        model.set_animation_layer_weight(1, math.clamp(aim_preparing / AIM_PREPARE_TIME, 0.0, 1.0))
+        // Swing the cannon towards the player's chest, a little each frame
+        // (the angles are measured in the RayMesh's frame, like the demo).
+        var frame = ray_from
+        if ray_mesh.valid() {
+            frame = ray_mesh
+        }
+        let d = target + vec3(0, 1, 0) - frame.world_position
+        let lx = d.dot(frame.right)
+        let ly = d.dot(frame.up)
+        let lz = -d.dot(frame.forward)
+        let h = math.degrees(math.atan2(lx, -lz))
+        let v = math.degrees(math.atan2(ly, -lz))
+        aim_position.x = math.clamp(aim_position.x + BLEND_AIM_SPEED * dt * -h, -1.0, 1.0)
+        aim_position.y = math.clamp(aim_position.y + BLEND_AIM_SPEED * dt * v, -1.0, 1.0)
+        model.set_blend_position("aim", aim_position)
+    }
+}
+
+fn on_late_update(dt: float) {
+    if dead or dt <= 0.0 {
+        return
+    }
+    // Root motion: the walk moves and the turns rotate the robot.
+    let d = model.root_motion_delta()
+    let yaw = model.root_motion_yaw()
+    orientation = (quat.from_euler(0.0, yaw, 0.0) * orientation).normalized()
+    self.rotation = orientation
+    fall_velocity += physics.gravity().y * dt
+    self.move_and_slide(vec3(d.x / dt, fall_velocity, d.z / dt), dt)
+    if self.is_grounded and fall_velocity < 0.0 {
+        fall_velocity = 0.0
+    }
+}
+
+// Piecewise-linear keys of the "shoot" animation's laser tracks.
+let THICKNESS_T = [0.0, 1.0, 1.65, 1.7, 2.1, 2.2, 2.3, 2.4, 2.6]
+let THICKNESS_V = [0.0, 0.0, 0.0, 0.3, 0.3, 1.5, 1.5, 0.3, 0.0]
+let ENERGY_T = [0.0, 1.9, 2.1, 2.2, 2.5, 2.6]
+let ENERGY_V = [1.0, 1.0, 1.0, 5.0, 5.0, 1.0]
+// The RayMesh is an 80 m beam starting 1.25 m out along the cannon.
+const RAY_LENGTH = 80.0
+const RAY_OFFSET = 1.25
+
+fn keyed(times: [float], values: [float], t: float) -> float {
+    if t <= times[0] {
+        return values[0]
+    }
+    var i = 1
+    while i < times.len() {
+        if t <= times[i] {
+            let u = (t - times[i - 1]) / (times[i] - times[i - 1])
+            return values[i - 1] + (values[i] - values[i - 1]) * u
+        }
+        i += 1
+    }
+    return values[values.len() - 1]
+}
+
+// The laser (Godot's LaserShader on the RayMesh): thin while aiming, thick
+// and bright for the shot, clipped where the beam hits something.
+fn draw_laser() {
+    if not ray_mesh.valid() {
+        return
+    }
+    let thickness = keyed(THICKNESS_T, THICKNESS_V, shoot_time)
+    ray_mesh.visible = thickness > 0.001
+    if not ray_mesh.visible {
+        return
+    }
+    var length = RAY_LENGTH
+    if physics.raycast_from(self, ray_from.world_position, ray_from.up, 1000.0) {
+        length = math.clamp(physics.hit_distance() - RAY_OFFSET, 0.01, RAY_LENGTH)
+    }
+    ray_mesh.scale = vec3(thickness, thickness, length / RAY_LENGTH)
+    ray_mesh.emissive = vec3(4.0, 0.0, 0.0) * keyed(ENERGY_T, ENERGY_V, shoot_time)
+}
+
+// The demo's "shoot" animation: charge, fire at 2.25 s, approach again at 3 s.
+fn update_shot(dt: float) {
+    if shoot_time < 0.0 {
+        return
+    }
+    let before = shoot_time
+    shoot_time += dt
+    draw_laser()
+    if before < SHOT_AT and shoot_time >= SHOT_AT {
+        fire()
+    }
+    if before < SHOOT_TIME and shoot_time >= SHOOT_TIME {
+        shoot_time = -1.0
+        if ray_mesh.valid() {
+            ray_mesh.visible = false
+        }
+        resume_approach()
+    }
+}
+
+fn fire() {
+    shots_fired += 1
+    self.play_clip("assets/sounds/robot_shoot.wav")
+    let origin = ray_from.world_position
+    let dir = ray_from.up
+    if physics.raycast_from(self, origin, dir, 1000.0) {
+        let hit = physics.hit_entity()
+        if hit.valid() and hit == player {
+            player.send("laser")
+        }
+    }
+}
+
+fn update_parts(dt: float) {
+    dead_time += dt
+    var i = 0
+    while i < parts.len() {
+        part_timers[i] = part_timers[i] - dt
+        if part_timers[i] <= 0.0 and parts[i].valid() {
+            world.destroy(parts[i])
+        }
+        i += 1
+    }
+    if dead_time > 10.0 {
+        world.destroy(self)
+    }
+}

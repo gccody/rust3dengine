@@ -1,0 +1,81 @@
+// The player's bullet, ported from Godot's TPS demo player/bullet/bullet.gd
+// (MIT, see ../LICENSE.md): flies along its -Z at 20 m/s for at most 5 s and
+// explodes on the first thing it touches; robots it hits get a "hit" message.
+// The explosion (light flash, sound, blast particles) plays for 1.5 s before
+// the bullet is removed, like the demo's "explode" animation.
+
+const BULLET_VELOCITY = 20.0
+const RADIUS = 0.17
+const LIFETIME = 5.0
+const EXPLOSION_TIME = 1.5
+// Collision mask of the demo's bullet: the level and the robots' layer.
+const MASK = 3
+
+export var shooter: entity
+export var exploded: bool = false
+
+var time_alive = 0.0
+var explode_time = 0.0
+var light: entity
+
+fn on_start() {
+    for c in self.children() {
+        if c.name == "OmniLight3D" {
+            light = c
+        }
+    }
+}
+
+fn on_fixed_update(dt: float) {
+    if exploded {
+        explode_time += dt
+        if light.valid() {
+            // The flash fades out with the blast (the demo animates its energy).
+            light.light_intensity = math.max(light.light_intensity - dt * 40.0, 0.0)
+        }
+        if explode_time >= EXPLOSION_TIME {
+            world.destroy(self)
+        }
+        return
+    }
+    time_alive += dt
+    if time_alive > LIFETIME {
+        explode()
+        return
+    }
+    let dir = self.forward
+    let step = BULLET_VELOCITY * dt
+    let from = self.world_position
+    if physics.sphere_cast(from, RADIUS, dir, step, MASK) {
+        let hit = physics.hit_entity()
+        if hit != shooter {
+            self.position = from + dir * physics.hit_distance()
+            if hit.valid() and hit.has_tag("robot") {
+                hit.send("hit")
+            }
+            explode()
+            return
+        }
+    }
+    self.position = from + dir * step
+}
+
+fn explode() {
+    exploded = true
+    self.play_clip("assets/sounds/bullet_explode.wav")
+    if light.valid() {
+        light.light_intensity = 8.0
+        light.light_shadows = true
+    }
+    for c in self.children() {
+        if c.name == "Blast" {
+            c.active = true
+            for p in c.children() {
+                p.stop_particles()
+                p.play_particles()
+            }
+        } else if c.name == "BulletBody" or c.name == "Mesh" {
+            c.active = false
+        }
+    }
+}

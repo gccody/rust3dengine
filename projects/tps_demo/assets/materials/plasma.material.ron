@@ -1,0 +1,6 @@
+// The ShaderMaterial of Godot's reactor plasma (level/geometry/scenes/core.tscn): see shaders/plasma.wgsl.
+(
+  base_color: (1.0, 1.0, 1.0, 1.0),
+  base_color_texture: "assets/textures/core_inner_noise.jpg",
+  shader: "shaders/plasma.wgsl",
+)
