@@ -303,7 +303,8 @@ up only for entities that have a pose on themselves or an ancestor.
   scenes benefit most: 500 overlapping cylinders went from 5.6 s to 1.2 s
   for the first step on 20 threads. Small steps go the other way: rapier
   synchronises its workers several times per step, and with a few dozen
-  bodies waiting for twenty (partly slower) cores costs more than the work.
+  bodies waiting for twenty hardware threads (ten cores) costs more than
+  the work.
   A step with at most 256 awake bodies therefore runs on a dedicated
   4-thread pool (`small_step_pool`, one step at a time; others use their
   own pool), together with the vehicles' update, whose wheel casts run in
