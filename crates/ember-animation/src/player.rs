@@ -9,13 +9,29 @@
 //!
 //! The player stores clip *indices*, not clips, so one immutable clip library can be shared by
 //! any number of players and replaced (e.g. on asset reload) without touching their state.
+//!
+//! A playback may also play one of the player's [`BlendSpace`]s instead of a single clip: its
+//! "clip" index is then [`BLEND_SPACE_BASE`] plus the blend space's index (a *motion* index;
+//! plain clip indices are motions too). Layers, crossfades and masks treat a blend space like
+//! any clip. Its playback time is the normalised phase (`0..=1`) shared by its member clips,
+//! advanced at the rate of their weighted average duration; [`AnimationPlayer::members`]
+//! resolves a playback into the clips, times and weights that pose evaluation, root motion and
+//! events sample.
 
+use glam::Vec2;
+
+use crate::blend::BlendSpace;
 use crate::clip::{Clip, wrap_time};
 
 /// Maximum number of layers per player.
 pub const MAX_LAYERS: usize = 8;
 /// Maximum number of clips fading out on one layer; the faintest are dropped beyond it.
 pub const MAX_FADING: usize = 8;
+/// Motion index of the player's first blend space (see the module documentation): blend space
+/// `k` is played as motion `BLEND_SPACE_BASE + k`. Far beyond any clip library.
+pub const BLEND_SPACE_BASE: usize = 1 << 24;
+/// Maximum number of blend spaces per player.
+pub const MAX_BLEND_SPACES: usize = 64;
 
 /// How a layer combines with the layers below it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -402,22 +418,32 @@ impl Layer {
 
     /// Advances every playback by `dt` seconds (already scaled by any global speed; negative
     /// plays backwards) and the crossfade by `|dt|`. Playbacks whose clip index is not in
-    /// `clips` are dropped.
+    /// `clips` are dropped (blend spaces too: advance them through
+    /// [`AnimationPlayer::advance`], which knows the player's blend spaces).
     pub fn advance(&mut self, dt: f32, clips: &[Clip]) {
+        self.advance_with(dt, |motion| clips.get(motion).map(|c| (c.duration(), 1.0)));
+    }
+
+    /// [`Self::advance`] with `timing(motion)` giving each motion's `(duration, rate)`: its
+    /// playback advances by `dt * rate` within `0..=duration`; `None` drops it.
+    fn advance_with(&mut self, dt: f32, timing: impl Fn(usize) -> Option<(f32, f32)>) {
         let dt = if dt.is_finite() { dt } else { 0.0 };
-        let duration = |p: &Playback| clips.get(p.clip).map(Clip::duration);
-        if self.current.as_ref().is_some_and(|p| duration(p).is_none()) {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|p| timing(p.clip).is_none())
+        {
             self.current = None;
         }
-        self.fading.retain(|f| duration(&f.playback).is_some());
+        self.fading.retain(|f| timing(f.playback.clip).is_some());
         if let Some(p) = &mut self.current
-            && let Some(d) = clips.get(p.clip).map(Clip::duration)
+            && let Some((d, rate)) = timing(p.clip)
         {
-            p.advance(dt, d);
+            p.advance(dt * rate, d);
         }
         for f in &mut self.fading {
-            if let Some(d) = clips.get(f.playback.clip).map(Clip::duration) {
-                f.playback.advance(dt, d);
+            if let Some((d, rate)) = timing(f.playback.clip) {
+                f.playback.advance(dt * rate, d);
             }
         }
         if let Some(fade) = &mut self.fade {
@@ -446,6 +472,31 @@ impl Layer {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AnimationPlayer {
     layers: Vec<Layer>,
+    blend_spaces: Vec<BlendSlot>,
+}
+
+/// A blend space of a player with its parameter and the weights it gives.
+#[derive(Clone, Debug, PartialEq)]
+struct BlendSlot {
+    space: BlendSpace,
+    position: Vec2,
+    weights: Vec<f32>,
+}
+
+/// One clip sampled for a playback (see [`AnimationPlayer::members`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MemberSample {
+    /// Clip index in the library.
+    pub clip: usize,
+    /// Clip time to sample.
+    pub time: f32,
+    /// Clip time before the last advance.
+    pub prev_time: f32,
+    /// Signed clip-time advance of the last advance (before wrapping).
+    pub delta: f32,
+    /// Weight of the clip within the playback (1 for a plain clip; the blend weights, which
+    /// sum to 1, for a blend space). Multiply by the playback weight for the layer weight.
+    pub weight: f32,
 }
 
 impl AnimationPlayer {
@@ -488,8 +539,9 @@ impl AnimationPlayer {
 
     /// Advances every layer by `dt` seconds.
     pub fn advance(&mut self, dt: f32, clips: &[Clip]) {
+        let blend = &self.blend_spaces;
         for layer in &mut self.layers {
-            layer.advance(dt, clips);
+            layer.advance_with(dt, |motion| timing(blend, motion, clips));
         }
     }
 
@@ -497,10 +549,177 @@ impl AnimationPlayer {
     #[must_use]
     pub fn is_playing(&self, clips: &[Clip]) -> bool {
         self.layers.iter().any(|l| {
-            l.current()
-                .is_some_and(|p| clips.get(p.clip).is_some_and(|c| !p.finished(c.duration())))
+            l.current().is_some_and(|p| {
+                self.motion_duration(p.clip, clips)
+                    .is_some_and(|d| !p.finished(d))
+            })
         })
     }
+
+    /// Adds a blend space (at parameter zero) and returns its motion index
+    /// (`BLEND_SPACE_BASE + k`), to [`Layer::play`] or [`Layer::crossfade`] like a clip.
+    /// `None` once the player holds [`MAX_BLEND_SPACES`].
+    pub fn add_blend_space(&mut self, space: BlendSpace) -> Option<usize> {
+        if self.blend_spaces.len() >= MAX_BLEND_SPACES {
+            return None;
+        }
+        let mut weights = Vec::new();
+        space.weights(Vec2::ZERO, &mut weights);
+        self.blend_spaces.push(BlendSlot {
+            space,
+            position: Vec2::ZERO,
+            weights,
+        });
+        Some(BLEND_SPACE_BASE + self.blend_spaces.len() - 1)
+    }
+
+    /// Replaces the blend space of motion index `motion`, keeping its parameter. Returns
+    /// `false` when `motion` is not one of the player's blend spaces.
+    pub fn replace_blend_space(&mut self, motion: usize, space: BlendSpace) -> bool {
+        let Some(slot) = motion
+            .checked_sub(BLEND_SPACE_BASE)
+            .and_then(|k| self.blend_spaces.get_mut(k))
+        else {
+            return false;
+        };
+        space.weights(slot.position, &mut slot.weights);
+        slot.space = space;
+        true
+    }
+
+    /// The blend space of motion index `motion`.
+    #[must_use]
+    pub fn blend_space(&self, motion: usize) -> Option<&BlendSpace> {
+        self.slot(motion).map(|s| &s.space)
+    }
+
+    /// The parameter of blend space `motion`.
+    #[must_use]
+    pub fn blend_position(&self, motion: usize) -> Option<Vec2> {
+        self.slot(motion).map(|s| s.position)
+    }
+
+    /// Sets the parameter of blend space `motion` (non-finite components count as zero).
+    /// Returns `false` when `motion` is not one of the player's blend spaces.
+    pub fn set_blend_position(&mut self, motion: usize, position: Vec2) -> bool {
+        let Some(slot) = motion
+            .checked_sub(BLEND_SPACE_BASE)
+            .and_then(|k| self.blend_spaces.get_mut(k))
+        else {
+            return false;
+        };
+        let position = Vec2::new(
+            if position.x.is_finite() {
+                position.x
+            } else {
+                0.0
+            },
+            if position.y.is_finite() {
+                position.y
+            } else {
+                0.0
+            },
+        );
+        slot.position = position;
+        slot.space.weights(position, &mut slot.weights);
+        true
+    }
+
+    /// The weight of each member clip of blend space `motion` at its current parameter.
+    #[must_use]
+    pub fn blend_weights(&self, motion: usize) -> Option<&[f32]> {
+        self.slot(motion).map(|s| s.weights.as_slice())
+    }
+
+    fn slot(&self, motion: usize) -> Option<&BlendSlot> {
+        motion
+            .checked_sub(BLEND_SPACE_BASE)
+            .and_then(|k| self.blend_spaces.get(k))
+    }
+
+    /// The playback duration of `motion`: the clip's duration, 1 for a blend space (its
+    /// playback time is a phase), `None` for an unknown motion.
+    #[must_use]
+    pub fn motion_duration(&self, motion: usize, clips: &[Clip]) -> Option<f32> {
+        timing(&self.blend_spaces, motion, clips).map(|(d, _)| d)
+    }
+
+    /// Calls `f(clip, sample)` for every clip `playback` samples: its clip, or the member
+    /// clips of its blend space that have weight, at the phase-matched clip times. Unknown
+    /// clips are skipped.
+    pub fn members(
+        &self,
+        playback: &Playback,
+        clips: &[Clip],
+        mut f: impl FnMut(&Clip, MemberSample),
+    ) {
+        if let Some(clip) = clips.get(playback.clip) {
+            f(
+                clip,
+                MemberSample {
+                    clip: playback.clip,
+                    time: playback.time,
+                    prev_time: playback.prev_time,
+                    delta: playback.last_delta,
+                    weight: 1.0,
+                },
+            );
+            return;
+        }
+        let Some(slot) = self.slot(playback.clip) else {
+            return;
+        };
+        for (point, &weight) in slot.space.points().iter().zip(&slot.weights) {
+            if weight <= 0.0 {
+                continue;
+            }
+            let Some(clip) = clips.get(point.clip) else {
+                continue;
+            };
+            let d = clip.duration();
+            f(
+                clip,
+                MemberSample {
+                    clip: point.clip,
+                    time: playback.time * d,
+                    prev_time: playback.prev_time * d,
+                    delta: playback.last_delta * d,
+                    weight,
+                },
+            );
+        }
+    }
+
+    /// The heaviest clip `playback` samples (the first on ties), e.g. the one whose
+    /// animation events fire.
+    #[must_use]
+    pub fn dominant_member(&self, playback: &Playback, clips: &[Clip]) -> Option<MemberSample> {
+        let mut best: Option<MemberSample> = None;
+        self.members(playback, clips, |_, m| {
+            if best.is_none_or(|b| m.weight > b.weight) {
+                best = Some(m);
+            }
+        });
+        best
+    }
+}
+
+/// `(duration, rate)` of `motion`: a clip plays its duration at rate 1; a blend space plays a
+/// phase (duration 1) at the inverse of its members' weighted average duration (0 when they
+/// are all single poses).
+fn timing(blend: &[BlendSlot], motion: usize, clips: &[Clip]) -> Option<(f32, f32)> {
+    if let Some(c) = clips.get(motion) {
+        return Some((c.duration(), 1.0));
+    }
+    let slot = blend.get(motion.checked_sub(BLEND_SPACE_BASE)?)?;
+    let cycle: f32 = slot
+        .space
+        .points()
+        .iter()
+        .zip(&slot.weights)
+        .map(|(p, w)| clips.get(p.clip).map_or(0.0, |c| c.duration() * w))
+        .sum();
+    Some((1.0, if cycle > 1e-6 { 1.0 / cycle } else { 0.0 }))
 }
 
 #[cfg(test)]

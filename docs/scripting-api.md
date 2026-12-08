@@ -1163,6 +1163,45 @@ doubled, and layers with weight 0 are silent. Unknown clips, layers outside
 0–7 and non-finite numbers are errors that name the problem (unknown clips
 list the available ones).
 
+### Blend spaces
+
+A blend space places clips at positions on a line (1D, e.g. walk at speed 1,
+run at speed 4) or a plane (2D, e.g. strafing clips around an idle at the
+origin) and mixes them by a parameter: in 1D the two neighbours of the
+parameter, in 2D the corners of the (Delaunay) triangle containing it with
+barycentric weights; a parameter beyond the points is moved to the nearest
+point of their outline, so nothing extrapolates. Define one on the animator,
+then play it by name like a clip: `play_animation`, `crossfade_animation`
+(between clips and blend spaces alike) and `play_animation_layer` accept blend
+space names, and layers, masks, root motion and events work as with clips.
+Its clips play in step: they share one phase that advances at the rate of
+their weighted average length, so feet stay in sync however the weights move.
+The heaviest clip fires the events. While a blend space plays, `animation_time`
+and `animation_layer_time` are its phase (0–1) and `animation_length()` is 1.
+Blend spaces live on the running animator (define them in `on_start`); changing
+the animator's model drops them.
+
+| Method | Returns | Description |
+|--------|---------|-------------|
+| `define_blend_space(name: str, clips: [str], positions: [vec2])` | | Create blend space `name` (or replace it, keeping its parameter) from one position per clip (at most 32, all different). Points on one line make a 1D space. The name must not be a clip's. |
+| `set_blend_position(name: str, at: vec2)` | | Set the parameter (e.g. the velocity in the character's frame); call it every frame. Starts at (0, 0). |
+| `blend_position(name: str)` | `vec2` | The parameter. |
+| `blend_weight(name: str, clip: str)` | `float` | The weight the parameter gives `clip` (0 when it is not in the space). |
+
+```spark
+fn on_start() {
+    self.define_blend_space("strafe",
+        ["strafe_left", "strafe_right", "strafe_back", "strafe_front", "idle"],
+        [vec2(-1, 0), vec2(1, 0), vec2(0, -1), vec2(0, 1), vec2(0, 0)])
+    self.crossfade_animation("strafe", 0.2)
+}
+
+fn on_update(dt: float) {
+    let v = vec2(input.axis("A", "D"), input.axis("S", "W"))
+    self.set_blend_position("strafe", v)
+}
+```
+
 The `animator` component also has `unscaled_time` (advance with real time, so
 pause-menu animations keep playing while `time.set_scale(0.0)` freezes the
 game). Its node bindings are glTF node indices: when a re-exported model's
