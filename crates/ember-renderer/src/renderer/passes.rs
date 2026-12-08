@@ -15,8 +15,8 @@ use glam::{Mat3, Mat4, Vec3};
 
 use super::screen_fx::{FxCamera, FxPlan};
 use super::{
-    DeformCapacity, DeformCull, GpuDeform, MAX_DRAW_JOINTS, MAX_MORPH_WEIGHT, Renderer, Scratch,
-    TILE_VIEW_SLOT, ViewBuffers,
+    DeformCapacity, DeformCull, Geometry, GpuDeform, GpuMesh, MAX_DRAW_JOINTS, MAX_MORPH_WEIGHT,
+    Renderer, Scratch, TILE_VIEW_SLOT, ViewBuffers,
 };
 use crate::color::white_balance_matrix;
 use crate::context::GpuContext;
@@ -34,6 +34,13 @@ use crate::uniforms::{
     LineVertex, MAX_HALF, MAX_SSAO_SAMPLES, SkyUniform, SortItem, SsaoUniform, TonemapUniform,
     UvTransformUniform, ViewUniform, build_batches, clamp_radiance, merge_batches,
 };
+
+/// The vertex and index buffers bound in a pass: a pool page or one mesh's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Bound {
+    Page(u32),
+    Mesh(u32),
+}
 
 /// Deformed draws from which their culling data is computed on rayon's thread pool.
 const PARALLEL_CULL_MIN: usize = 256;
@@ -408,7 +415,7 @@ impl Renderer {
             if mesh.wire_tried {
                 continue;
             }
-            let Some(source) = &mesh.index else {
+            let Some((source, first_index)) = self.index_source(mesh) else {
                 continue;
             };
             if mesh.index_count == 0 || mesh.index_count > MAX_WIRE_INDICES {
@@ -421,7 +428,7 @@ impl Renderer {
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            encoder.copy_buffer_to_buffer(source, 0, &staging, 0, bytes);
+            encoder.copy_buffer_to_buffer(source, u64::from(first_index) * 4, &staging, 0, bytes);
             pending.push((index, staging, mesh.index_count));
         }
         if pending.is_empty() {
@@ -1408,6 +1415,7 @@ impl Renderer {
         scratch: &Scratch,
     ) {
         let mut current: Option<(bool, bool, u32, usize)> = None;
+        let mut bound = None;
         for batch in batches {
             let Some(set) = self.pipelines.shadow_for(batch.shader, batch.deformed) else {
                 continue;
@@ -1428,7 +1436,7 @@ impl Renderer {
             if batch.masked || batch.shader != 0 {
                 pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
             }
-            self.draw_batch(pass, batch);
+            self.draw_batch(pass, batch, &mut bound);
         }
     }
 
@@ -1524,6 +1532,7 @@ impl Renderer {
             });
             pass.set_bind_group(0, &self.view_group, &[0]);
             let mut current: Option<(bool, bool, usize, u32)> = None;
+            let mut bound = None;
             for batch in &plan.main_batches {
                 let Some(set) =
                     self.pipelines
@@ -1543,7 +1552,7 @@ impl Renderer {
                 if batch.masked || batch.shader != 0 {
                     pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
                 }
-                self.draw_batch(&mut pass, batch);
+                self.draw_batch(&mut pass, batch, &mut bound);
             }
         }
         if let Some(ms) = &targets.msaa
@@ -1708,6 +1717,7 @@ impl Renderer {
         if overdraw {
             // Every surface adds one, opaque or not, with no depth test.
             let mut current_material: Option<usize> = None;
+            let mut bound = None;
             for batch in plan.main_batches.iter().chain(&plan.transparent_batches) {
                 let Some(set) = self.pipelines.overdraw(batch.deformed, plan.samples) else {
                     continue;
@@ -1717,12 +1727,13 @@ impl Renderer {
                     pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
                     current_material = Some(batch.material);
                 }
-                self.draw_batch(&mut pass, batch);
+                self.draw_batch(&mut pass, batch, &mut bound);
             }
             return;
         }
         let mut current_pipeline: Option<(u32, bool, usize)> = None;
         let mut current_material: Option<usize> = None;
+        let mut bound = None;
         for batch in &plan.main_batches {
             let Some(set) = self
                 .pipelines
@@ -1739,12 +1750,13 @@ impl Renderer {
                 pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
                 current_material = Some(batch.material);
             }
-            self.draw_batch(&mut pass, batch);
+            self.draw_batch(&mut pass, batch, &mut bound);
         }
         // Inverted hulls of outlined materials: back faces only, so the surface itself
         // covers the hull everywhere but at the silhouette.
         let mut current_pipeline: Option<(u32, bool, bool)> = None;
         let mut current_material: Option<usize> = None;
+        let mut bound = None;
         for batch in &plan.outline_batches {
             let Some(set) = self
                 .pipelines
@@ -1762,7 +1774,7 @@ impl Renderer {
                 pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
                 current_material = Some(batch.material);
             }
-            self.draw_batch(&mut pass, batch);
+            self.draw_batch(&mut pass, batch, &mut bound);
         }
         if plan.show_skybox
             && let Some(sky) = self.pipelines.sky(plan.samples)
@@ -1779,6 +1791,7 @@ impl Renderer {
         // Alpha-blended surfaces last, back to front over the opaque scene and the sky.
         let mut current_pipeline: Option<(u32, bool, usize)> = None;
         let mut current_material: Option<usize> = None;
+        let mut bound = None;
         for batch in &plan.transparent_batches {
             let Some(set) = self
                 .pipelines
@@ -1795,7 +1808,7 @@ impl Renderer {
                 pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
                 current_material = Some(batch.material);
             }
-            self.draw_batch(&mut pass, batch);
+            self.draw_batch(&mut pass, batch, &mut bound);
         }
     }
 
@@ -1928,12 +1941,60 @@ impl Renderer {
         }
     }
 
-    /// Binds a batch's mesh (and deformation inputs) and draws its instances.
-    fn draw_batch(&self, pass: &mut wgpu::RenderPass<'_>, batch: &Batch) {
+    /// A mesh's index buffer and its first index in it.
+    fn index_source<'a>(&'a self, mesh: &'a GpuMesh) -> Option<(&'a wgpu::Buffer, u32)> {
+        match mesh.geometry.as_ref()? {
+            Geometry::Own { index, .. } => Some((index, 0)),
+            Geometry::Pooled(slot) => {
+                Some((&self.mesh_pool.page(slot.page)?.index, slot.first_index))
+            }
+        }
+    }
+
+    /// Binds the vertex and index buffers of mesh `index` unless `bound` says they already
+    /// are (consecutive meshes of one pool page), and returns its `base_vertex` and first
+    /// index.
+    fn bind_mesh(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        index: u32,
+        mesh: &GpuMesh,
+        bound: &mut Option<Bound>,
+    ) -> Option<(i32, u32)> {
+        match mesh.geometry.as_ref()? {
+            Geometry::Own {
+                vertex,
+                index: indices,
+            } => {
+                if *bound != Some(Bound::Mesh(index)) {
+                    pass.set_vertex_buffer(0, vertex.slice(..));
+                    pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                    *bound = Some(Bound::Mesh(index));
+                }
+                Some((0, 0))
+            }
+            Geometry::Pooled(slot) => {
+                if *bound != Some(Bound::Page(slot.page)) {
+                    let page = self.mesh_pool.page(slot.page)?;
+                    pass.set_vertex_buffer(0, page.vertex.slice(..));
+                    pass.set_index_buffer(page.index.slice(..), wgpu::IndexFormat::Uint32);
+                    *bound = Some(Bound::Page(slot.page));
+                }
+                Some((i32::try_from(slot.base_vertex).ok()?, slot.first_index))
+            }
+        }
+    }
+
+    /// Binds a batch's mesh (and deformation inputs) and draws its instances. `bound`
+    /// tracks the vertex and index buffers bound in this pass (start each batch loop with
+    /// `None`).
+    fn draw_batch(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        batch: &Batch,
+        bound: &mut Option<Bound>,
+    ) {
         let Some(mesh) = self.meshes.get_index(batch.mesh as u32) else {
-            return;
-        };
-        let (Some(vertex), Some(index)) = (&mesh.vertex, &mesh.index) else {
             return;
         };
         if batch.deformed {
@@ -1943,11 +2004,13 @@ impl Renderer {
             pass.set_vertex_buffer(1, deform.skin_stream.slice(..));
             pass.set_bind_group(3, &deform.group, &[]);
         }
-        pass.set_vertex_buffer(0, vertex.slice(..));
-        pass.set_index_buffer(index.slice(..), wgpu::IndexFormat::Uint32);
+        let Some((base_vertex, first_index)) = self.bind_mesh(pass, batch.mesh as u32, mesh, bound)
+        else {
+            return;
+        };
         pass.draw_indexed(
-            0..mesh.index_count,
-            0,
+            first_index..first_index + mesh.index_count,
+            base_vertex,
             batch.first..batch.first + batch.count,
         );
         if !self.capturing {
@@ -1960,8 +2023,21 @@ impl Renderer {
         let Some(mesh) = self.meshes.get_index(batch.mesh as u32) else {
             return;
         };
-        let (Some(vertex), Some((wire, count))) = (&mesh.vertex, &mesh.wire) else {
+        let Some((wire, count)) = &mesh.wire else {
             return;
+        };
+        let (vertex, base_vertex) = match mesh.geometry.as_ref() {
+            Some(Geometry::Own { vertex, .. }) => (vertex, 0),
+            Some(Geometry::Pooled(slot)) => {
+                let Some(page) = self.mesh_pool.page(slot.page) else {
+                    return;
+                };
+                let Ok(base) = i32::try_from(slot.base_vertex) else {
+                    return;
+                };
+                (&page.vertex, base)
+            }
+            None => return,
         };
         if batch.deformed {
             let Some(deform) = &mesh.deform else {
@@ -1972,7 +2048,11 @@ impl Renderer {
         }
         pass.set_vertex_buffer(0, vertex.slice(..));
         pass.set_index_buffer(wire.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..*count, 0, batch.first..batch.first + batch.count);
+        pass.draw_indexed(
+            0..*count,
+            base_vertex,
+            batch.first..batch.first + batch.count,
+        );
     }
 }
 

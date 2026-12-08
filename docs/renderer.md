@@ -119,6 +119,17 @@ strip parsing).
    the faces turned towards the light: the silhouette is the same, half the triangles are
    rasterized and lit faces cannot shadow themselves. Open meshes, cut-out and custom-shaded
    casters render both faces, so a single-sided plane still casts from either side.
+   Rigid meshes share **pooled vertex and index buffers** (`mesh_pool`): each takes a range of a
+   page and draws with a base vertex and a first index, so consecutive draws of one page bind
+   its buffers once per pass instead of twice per draw. A level is mostly unique meshes that
+   instancing cannot merge (Godot's TPS demo: 1,150 meshes, 3,400 draws a frame), and wgpu
+   validates every recorded command when the frame is finished, so the bindings had cost as
+   much as the draws (submit 1.7 -> 0.7 ms). Pages start at 65,536 vertices (4 MiB) and each
+   new one doubles the last up to 2²⁰ vertices; a larger mesh gets a page of its own. Freed
+   ranges are reused (first fit, neighbours merged) and an emptied page is released unless it
+   is the newest. Creating a pooled mesh writes through the queue, so it calls the queue gate
+   (see *Preparing and recording separately*). Deformed meshes keep their own buffers: their
+   skin stream and morph deltas are indexed from vertex 0.
 3. **Uniforms.** A dynamic-offset uniform buffer holds 69 view slots: the camera, one slot per
    cascade and one per local shadow atlas tile. Other uniform blocks are lights (sun, cascades,
    4 extra directional lights, 128 local lights, 64 shadow tiles; ~15 KiB), fog, SSAO, bloom,
