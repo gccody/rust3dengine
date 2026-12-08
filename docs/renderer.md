@@ -1110,6 +1110,18 @@ depth copy is `R16Float`). Rules for shaders, all enforced by the check below:
 - No `textureNumLevels` / `textureNumSamples` (GLSL ES lacks them): mip counts come in
   uniforms, sample counts as pipeline constants (`SAMPLES`, `DEPTH_SAMPLES`), one pipeline per
   count.
+- wgpu's OpenGL backend fixes a texture's GL target from its shape when it is created: one
+  layer makes a 2D texture, a square texture with a multiple of six layers a cube map (array).
+  A texture sampled as a 2D array therefore gets `gpu_util::array_layers` layers (two at least,
+  never six square), and a cube array holds at least two cubes.
+- Cube maps are written one face at a time, through a 2D storage view of one layer and mip,
+  with the face index in a uniform (GL cannot write a cube through a 2D-array image).
+- No mip chain is built in place: GL narrows a texture's base/max level to the view it last
+  sampled, and drops image writes outside that range. The environment chain reads each level
+  from its own staging texture (`ibl_cube_mip.wgsl`).
+- Long single dispatches are avoided (they come out black on Mesa's GL and risk the Windows GPU
+  watchdog on weak GPUs): the irradiance convolution uses 1024 cosine-weighted samples per
+  texel with filtered importance sampling instead of a 16 000-tap grid.
 
 **Shader check.** A test machine only compiles shaders for its own backend. In test builds every
 module `gpu_util::shader` or `create_custom_shader` creates is also translated with naga to

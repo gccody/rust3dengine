@@ -540,7 +540,7 @@ impl ShadowMap {
             size: wgpu::Extent3d {
                 width: resolution,
                 height: resolution,
-                depth_or_array_layers: cascades,
+                depth_or_array_layers: crate::gpu_util::array_layers(cascades, true),
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -552,7 +552,6 @@ impl ShadowMap {
         let array_view = texture.create_view(&wgpu::TextureViewDescriptor {
             label: Some("shadow map array view"),
             dimension: Some(wgpu::TextureViewDimension::D2Array),
-            array_layer_count: Some(cascades),
             ..Default::default()
         });
         let layer_views = (0..cascades)

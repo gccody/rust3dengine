@@ -68,7 +68,8 @@ pub(super) fn capture_faces_texture(
         size: wgpu::Extent3d {
             width: size,
             height: size,
-            depth_or_array_layers: 6,
+            // Six faces, sampled as a 2D array (see `gpu_util::array_layers`).
+            depth_or_array_layers: crate::gpu_util::array_layers(6, true),
         },
         mip_level_count: 1,
         sample_count: 1,
@@ -113,10 +114,13 @@ impl ProbeAtlas {
         irradiance: (u32, u32),
         allocated: bool,
     ) -> Self {
-        let layers = if allocated {
-            6 * MAX_FRAME_PROBES as u32
+        // The placeholder holds two cubes, not one: wgpu's OpenGL backend makes a texture
+        // of exactly six square layers a cube map, which a cube-array binding cannot read
+        // (and sampling it that way also broke the sky lighting there).
+        let layers = 6 * if allocated {
+            MAX_FRAME_PROBES as u32
         } else {
-            6
+            2
         };
         let texture = |label: &str, (size, mips): (u32, u32)| {
             device.create_texture(&wgpu::TextureDescriptor {

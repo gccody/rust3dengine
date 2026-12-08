@@ -6,6 +6,14 @@
 //! cubemap by a compute pass (no read-back, no panorama), filtered like the sky, and only
 //! the irradiance and prefiltered cubes are kept ([`ProbeMaps`]); the source cube is
 //! dropped as soon as the filtering commands are submitted.
+//!
+//! Every pass writes cube maps one face at a time, through a 2D storage view of one layer and
+//! mip (`face_view`), with the face in a uniform (`ibl_face` in `ibl_common.wgsl`), and the
+//! mip chain is built from staging textures rather than from the cube itself
+//! (`ibl_cube_mip.wgsl`). Both are what wgpu's OpenGL backend needs: GL cannot write a cube
+//! map through a 2D-array image, and it drops writes to a mip level outside the range of the
+//! view it last sampled the texture through. Other backends do the same work in more,
+//! smaller dispatches.
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
@@ -31,6 +39,8 @@ pub(crate) const PROBE_PREFILTER_SIZE: u32 = 128;
 pub(crate) const PROBE_PREFILTER_MIPS: u32 = 6;
 /// GGX samples per texel for prefiltering.
 const PREFILTER_SAMPLES: u32 = 512;
+/// Cosine-weighted samples per texel of the irradiance convolution.
+const IRRADIANCE_SAMPLES: u32 = 1024;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -103,9 +113,11 @@ pub(crate) struct IblGenerator {
     equirect_pipeline: wgpu::ComputePipeline,
     faces_layout: wgpu::BindGroupLayout,
     faces_pipeline: wgpu::ComputePipeline,
-    downsample_layout: wgpu::BindGroupLayout,
-    downsample_pipeline: wgpu::ComputePipeline,
+    cube_mip_layout: wgpu::BindGroupLayout,
+    cube_mip_pipeline: wgpu::ComputePipeline,
     convolve_layout: wgpu::BindGroupLayout,
+    /// `ibl_face` uniforms: the face index of each per-face dispatch.
+    face_params: [wgpu::Buffer; 6],
     irradiance_pipeline: wgpu::ComputePipeline,
     prefilter_pipeline: wgpu::ComputePipeline,
     sampler: wgpu::Sampler,
@@ -131,16 +143,43 @@ fn cube_texture(device: &wgpu::Device, label: &str, size: u32, mips: u32) -> wgp
     })
 }
 
-fn array_mip_view(texture: &wgpu::Texture, mip: u32) -> wgpu::TextureView {
+/// A 2D storage view of one `face` of mip `mip` of a cube (or staging) texture.
+fn face_view(texture: &wgpu::Texture, mip: u32, face: u32) -> wgpu::TextureView {
     texture.create_view(&wgpu::TextureViewDescriptor {
-        label: Some("cube mip array view"),
-        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        label: Some("cube face view"),
+        dimension: Some(wgpu::TextureViewDimension::D2),
         base_mip_level: mip,
         mip_level_count: Some(1),
-        base_array_layer: 0,
-        array_layer_count: Some(6),
+        base_array_layer: face,
+        array_layer_count: Some(1),
         ..Default::default()
     })
+}
+
+/// One level of the mip chain's staging: six `size`² faces in a 2D array (with a spare layer,
+/// so OpenGL makes it an array rather than a cube map, see `gpu_util::array_layers`).
+fn stage_texture(device: &wgpu::Device, size: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("cube mip staging"),
+        size: wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: gpu_util::array_layers(6, true),
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: HDR_FORMAT,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+        view_formats: &[],
+    })
+}
+
+fn view_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::TextureView(view),
+    }
 }
 
 fn cube_view(texture: &wgpu::Texture) -> wgpu::TextureView {
@@ -169,37 +208,36 @@ pub(crate) fn env_size_for(width: u32, max_dimension: u32) -> u32 {
 impl IblGenerator {
     pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let cs = wgpu::ShaderStages::COMPUTE;
+        let face_entry = gpu_util::uniform_entry(15, cs, false);
+        let d2 = wgpu::TextureViewDimension::D2;
         let equirect_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ibl equirect layout"),
             entries: &[
                 gpu_util::float_texture(0, cs, false),
-                storage_texture_entry(1, wgpu::TextureViewDimension::D2Array),
+                storage_texture_entry(1, d2),
+                storage_texture_entry(2, d2),
+                face_entry,
             ],
         });
-        let faces_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ibl faces layout"),
-            entries: &[
-                gpu_util::texture_entry(
-                    0,
-                    cs,
-                    wgpu::TextureSampleType::Float { filterable: false },
-                    wgpu::TextureViewDimension::D2Array,
-                ),
-                storage_texture_entry(1, wgpu::TextureViewDimension::D2Array),
-            ],
-        });
-        let downsample_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ibl downsample layout"),
-            entries: &[
-                gpu_util::texture_entry(
-                    0,
-                    cs,
-                    wgpu::TextureSampleType::Float { filterable: false },
-                    wgpu::TextureViewDimension::D2Array,
-                ),
-                storage_texture_entry(1, wgpu::TextureViewDimension::D2Array),
-            ],
-        });
+        // Capture faces -> cube (probes) and staging level -> next cube mip share a layout.
+        let array_source_layout = |label| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(label),
+                entries: &[
+                    gpu_util::texture_entry(
+                        0,
+                        cs,
+                        wgpu::TextureSampleType::Float { filterable: false },
+                        wgpu::TextureViewDimension::D2Array,
+                    ),
+                    storage_texture_entry(1, d2),
+                    storage_texture_entry(2, d2),
+                    face_entry,
+                ],
+            })
+        };
+        let faces_layout = array_source_layout("ibl faces layout");
+        let cube_mip_layout = array_source_layout("ibl cube mip layout");
         let convolve_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ibl convolve layout"),
             entries: &[
@@ -210,8 +248,9 @@ impl IblGenerator {
                     wgpu::TextureViewDimension::Cube,
                 ),
                 gpu_util::sampler_entry(1, cs, wgpu::SamplerBindingType::Filtering),
-                storage_texture_entry(2, wgpu::TextureViewDimension::D2Array),
+                storage_texture_entry(2, d2),
                 gpu_util::uniform_entry(3, cs, false),
+                face_entry,
             ],
         });
         let brdf_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -225,7 +264,11 @@ impl IblGenerator {
             &[src::IBL_COMMON, src::IBL_EQUIRECT],
         );
         let faces_module = shader(device, "ibl faces", &[src::IBL_COMMON, src::IBL_FACES]);
-        let downsample_module = shader(device, "ibl downsample", &[src::IBL_DOWNSAMPLE]);
+        let cube_mip_module = shader(
+            device,
+            "ibl cube mip",
+            &[src::IBL_COMMON, src::IBL_CUBE_MIP],
+        );
         let irradiance_module = shader(
             device,
             "ibl irradiance",
@@ -252,12 +295,12 @@ impl IblGenerator {
             &faces_module,
             "cs_faces_to_cube",
         );
-        let downsample_pipeline = compute_pipeline(
+        let cube_mip_pipeline = compute_pipeline(
             device,
-            "ibl downsample pipeline",
-            &layout(device, "ibl downsample pl", &[&downsample_layout]),
-            &downsample_module,
-            "cs_downsample",
+            "ibl cube mip pipeline",
+            &layout(device, "ibl cube mip pl", &[&cube_mip_layout]),
+            &cube_mip_module,
+            "cs_cube_mip",
         );
         let convolve_pl = layout(device, "ibl convolve pl", &[&convolve_layout]);
         let irradiance_pipeline = compute_pipeline(
@@ -327,9 +370,16 @@ impl IblGenerator {
             equirect_pipeline,
             faces_layout,
             faces_pipeline,
-            downsample_layout,
-            downsample_pipeline,
+            cube_mip_layout,
+            cube_mip_pipeline,
             convolve_layout,
+            face_params: std::array::from_fn(|face| {
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("ibl face"),
+                    contents: bytemuck::bytes_of(&[face as u32, 0, 0, 0]),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                })
+            }),
             irradiance_pipeline,
             prefilter_pipeline,
             sampler,
@@ -361,8 +411,6 @@ impl IblGenerator {
     ) -> ProbeMaps {
         let env_mips = mip_count(size, size);
         let env = cube_texture(device, "probe source cubemap", size, env_mips);
-        let env_mip_views: Vec<wgpu::TextureView> =
-            (0..env_mips).map(|m| array_mip_view(&env, m)).collect();
         let faces_view = faces.create_view(&wgpu::TextureViewDescriptor {
             label: Some("probe faces view"),
             dimension: Some(wgpu::TextureViewDimension::D2Array),
@@ -377,24 +425,13 @@ impl IblGenerator {
                 label: Some("probe faces to cube"),
                 timestamp_writes: None,
             });
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("probe faces bind group"),
-                layout: &self.faces_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&faces_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&env_mip_views[0]),
-                    },
-                ],
-            });
-            pass.set_pipeline(&self.faces_pipeline);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(groups(size), groups(size), 6);
-            self.downsample_chain(device, &mut pass, &env_mip_views, size);
+            self.fill_cube(
+                device,
+                &mut pass,
+                (&self.faces_pipeline, &self.faces_layout),
+                &faces_view,
+                (&env, size, env_mips),
+            );
         }
         let (irradiance, prefiltered) = self.filter(
             device,
@@ -413,33 +450,67 @@ impl IblGenerator {
         }
     }
 
-    /// Fills mips `1..` of a cube from mip 0 (`views`: one 2D-array view per mip).
-    fn downsample_chain(
+    /// The `ibl_face` uniform binding of `face`'s dispatches.
+    fn face_entry(&self, face: u32) -> wgpu::BindGroupEntry<'_> {
+        wgpu::BindGroupEntry {
+            binding: 15,
+            resource: self.face_params[face as usize].as_entire_binding(),
+        }
+    }
+
+    /// Fills every mip of `cube` (`size`², `mips` levels): mip 0 from `source` with `first`
+    /// (the panorama or the probe faces), then each level as the 2x2 box average of the one
+    /// above, read from that level's staging copy (see the module docs).
+    fn fill_cube(
         &self,
         device: &wgpu::Device,
         pass: &mut wgpu::ComputePass<'_>,
-        views: &[wgpu::TextureView],
-        size: u32,
+        (first, first_layout): (&wgpu::ComputePipeline, &wgpu::BindGroupLayout),
+        source: &wgpu::TextureView,
+        (cube, size, mips): (&wgpu::Texture, u32, u32),
     ) {
-        pass.set_pipeline(&self.downsample_pipeline);
-        for mip in 1..views.len() {
+        let mut stage = stage_texture(device, size);
+        pass.set_pipeline(first);
+        for face in 0..6 {
+            let (out, next) = (face_view(cube, 0, face), face_view(&stage, 0, face));
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("env downsample bind group"),
-                layout: &self.downsample_layout,
+                label: Some("env face bind group"),
+                layout: first_layout,
                 entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&views[mip - 1]),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&views[mip]),
-                    },
+                    view_entry(0, source),
+                    view_entry(1, &out),
+                    view_entry(2, &next),
+                    self.face_entry(face),
                 ],
             });
-            let size = (size >> mip).max(1);
             pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(groups(size), groups(size), 6);
+            pass.dispatch_workgroups(groups(size), groups(size), 1);
+        }
+        pass.set_pipeline(&self.cube_mip_pipeline);
+        for mip in 1..mips {
+            let level = (size >> mip).max(1);
+            let next_stage = stage_texture(device, level);
+            let src = stage.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("cube mip source"),
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
+            for face in 0..6 {
+                let (out, next) = (face_view(cube, mip, face), face_view(&next_stage, 0, face));
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("env downsample bind group"),
+                    layout: &self.cube_mip_layout,
+                    entries: &[
+                        view_entry(0, &src),
+                        view_entry(1, &out),
+                        view_entry(2, &next),
+                        self.face_entry(face),
+                    ],
+                });
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(groups(level), groups(level), 1);
+            }
+            stage = next_stage;
         }
     }
 
@@ -462,7 +533,12 @@ impl IblGenerator {
             prefilter_size,
             prefiltered_mips,
         );
-        let convolve_bg = |target: &wgpu::TextureView, roughness: f32, samples: u32| {
+        // One parameter buffer per convolution, one bind group per face it writes.
+        let convolve = |pass: &mut wgpu::ComputePass<'_>,
+                        target: &wgpu::Texture,
+                        (mip, size): (u32, u32),
+                        roughness: f32,
+                        samples: u32| {
             let params = ConvolveParams {
                 params: [roughness, env_size as f32, samples as f32, env_mips as f32],
                 limits: [max_radiance, 0.0, 0.0, 0.0],
@@ -472,38 +548,41 @@ impl IblGenerator {
                 contents: bytemuck::bytes_of(&params),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ibl convolve bind group"),
-                layout: &self.convolve_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(env_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(target),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: buffer.as_entire_binding(),
-                    },
-                ],
-            })
+            for face in 0..6 {
+                let out = face_view(target, mip, face);
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("ibl convolve bind group"),
+                    layout: &self.convolve_layout,
+                    entries: &[
+                        view_entry(0, env_view),
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                        view_entry(2, &out),
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: buffer.as_entire_binding(),
+                        },
+                        self.face_entry(face),
+                    ],
+                });
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(groups(size), groups(size), 1);
+            }
         };
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("ibl convolution pass"),
             timestamp_writes: None,
         });
-        let irr_view = array_mip_view(&irradiance, 0);
-        let bg = convolve_bg(&irr_view, 0.0, 0);
         pass.set_pipeline(&self.irradiance_pipeline);
-        pass.set_bind_group(0, &bg, &[]);
-        pass.dispatch_workgroups(groups(IRRADIANCE_SIZE), groups(IRRADIANCE_SIZE), 6);
+        convolve(
+            &mut pass,
+            &irradiance,
+            (0, IRRADIANCE_SIZE),
+            0.0,
+            IRRADIANCE_SAMPLES,
+        );
 
         pass.set_pipeline(&self.prefilter_pipeline);
         for mip in 0..prefiltered_mips {
@@ -512,11 +591,14 @@ impl IblGenerator {
             } else {
                 0.0
             };
-            let view = array_mip_view(&prefiltered, mip);
-            let bg = convolve_bg(&view, roughness, PREFILTER_SAMPLES);
             let size = (prefilter_size >> mip).max(1);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(groups(size), groups(size), 6);
+            convolve(
+                &mut pass,
+                &prefiltered,
+                (mip, size),
+                roughness,
+                PREFILTER_SAMPLES,
+            );
         }
         drop(pass);
         (irradiance, prefiltered)
@@ -596,32 +678,18 @@ impl IblGenerator {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ibl encoder"),
         });
-        let env_mip_views: Vec<wgpu::TextureView> =
-            (0..env_mips).map(|m| array_mip_view(&env, m)).collect();
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("ibl environment pass"),
                 timestamp_writes: None,
             });
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("equirect bind group"),
-                layout: &self.equirect_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&source_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&env_mip_views[0]),
-                    },
-                ],
-            });
-            pass.set_pipeline(&self.equirect_pipeline);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(groups(env_size), groups(env_size), 6);
-
-            self.downsample_chain(device, &mut pass, &env_mip_views, env_size);
+            self.fill_cube(
+                device,
+                &mut pass,
+                (&self.equirect_pipeline, &self.equirect_layout),
+                &source_view,
+                (&env, env_size, env_mips),
+            );
         }
         let env_view = cube_view(&env);
 
@@ -656,5 +724,138 @@ mod tests {
         assert_eq!(env_size_for(16, 8192), 32);
         assert_eq!(env_size_for(16384, 8192), 1024);
         assert_eq!(env_size_for(16384, 512), 512);
+    }
+
+    /// Half floats of every face of mip `mip` of a `size`² cube.
+    fn read_cube(ctx: &crate::GpuContext, cube: &wgpu::Texture, mip: u32, size: u32) -> Vec<f32> {
+        let row = (size * 8).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(row * size * 6),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = ctx.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: cube,
+                mip_level: mip,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(size),
+                },
+            },
+            wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 6,
+            },
+        );
+        ctx.queue.submit([encoder.finish()]);
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        ctx.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        let data = buffer.slice(..).get_mapped_range().unwrap().to_vec();
+        let halves: &[u16] = bytemuck::cast_slice(&data);
+        let row_halves = (row / 2) as usize;
+        let mut out = Vec::new();
+        for r in 0..(size * 6) as usize {
+            for x in 0..(size * 4) as usize {
+                out.push(half_to_f32(halves[r * row_halves + x]));
+            }
+        }
+        out
+    }
+
+    fn half_to_f32(h: u16) -> f32 {
+        let exp = i32::from((h >> 10) & 0x1f);
+        let mantissa = f32::from(h & 0x3ff);
+        let magnitude = if exp == 0 {
+            mantissa * 2f32.powi(-24)
+        } else {
+            (1.0 + mantissa / 1024.0) * 2f32.powi(exp - 15)
+        };
+        if h & 0x8000 != 0 {
+            -magnitude
+        } else {
+            magnitude
+        }
+    }
+
+    /// White furnace: a constant environment must come out as the same constant in every
+    /// face of the irradiance cube and every mip of the prefiltered cube. Covers the per-face
+    /// writes, the staged mip chain and both estimators.
+    #[test]
+    fn a_constant_environment_filters_to_the_same_constant() {
+        let Ok(ctx) = crate::GpuContext::new_headless() else {
+            log::warn!("no GPU adapter: skipping");
+            return;
+        };
+        let device = &ctx.device;
+        let ibl = IblGenerator::new(device, &ctx.queue);
+        let size = 32;
+        let faces = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: gpu_util::array_layers(6, true),
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: HDR_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        // 2.0 in half floats, alpha 1.
+        let texel = [0x4000u16, 0x4000, 0x4000, 0x3c00];
+        let pixels: Vec<u16> = texel.repeat((size * size * 6) as usize);
+        ctx.queue.write_texture(
+            faces.as_image_copy(),
+            bytemuck::cast_slice(&pixels),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size * 8),
+                rows_per_image: Some(size),
+            },
+            wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 6,
+            },
+        );
+        let maps = ibl.generate_probe(device, &ctx.queue, &faces, size);
+        let check = |what: &str, values: Vec<f32>| {
+            for (i, v) in values.iter().enumerate() {
+                let want = if i % 4 == 3 { 1.0 } else { 2.0 };
+                assert!(
+                    (v - want).abs() < 0.03,
+                    "{what}: value {i} is {v}, want {want}"
+                );
+            }
+        };
+        check(
+            "irradiance",
+            read_cube(&ctx, &maps.irradiance_texture, 0, IRRADIANCE_SIZE),
+        );
+        for mip in 0..PROBE_PREFILTER_MIPS {
+            check(
+                &format!("prefiltered mip {mip}"),
+                read_cube(
+                    &ctx,
+                    &maps.prefiltered_texture,
+                    mip,
+                    PROBE_PREFILTER_SIZE >> mip,
+                ),
+            );
+        }
     }
 }

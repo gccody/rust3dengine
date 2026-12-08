@@ -9,7 +9,7 @@ struct ConvolveParams {
 
 @group(0) @binding(0) var t_env: texture_cube<f32>;
 @group(0) @binding(1) var s_env: sampler;
-@group(0) @binding(2) var t_out: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(2) var t_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(3) var<uniform> convolve: ConvolveParams;
 
 fn d_ggx(n_dot_h: f32, a: f32) -> f32 {
@@ -21,17 +21,17 @@ fn d_ggx(n_dot_h: f32, a: f32) -> f32 {
 @compute @workgroup_size(8, 8, 1)
 fn cs_prefilter(@builtin(global_invocation_id) id: vec3<u32>) {
     let size = textureDimensions(t_out).x;
-    if id.x >= size || id.y >= size || id.z >= 6u {
+    if id.x >= size || id.y >= size {
         return;
     }
-    let n = texel_dir(id, size);
+    let n = texel_dir(id.xy, size);
     let roughness = convolve.params.x;
     // Source mip whose texel density matches this output level (avoids aliasing when the
     // environment cubemap is larger than the prefiltered one).
     let base_lod = clamp(log2(convolve.params.y / f32(size)), 0.0, convolve.params.w - 1.0);
     if roughness <= 0.0 {
         let c = min(textureSampleLevel(t_env, s_env, n, base_lod).rgb, vec3<f32>(convolve.limits.x));
-        textureStore(t_out, vec2<i32>(id.xy), i32(id.z), vec4<f32>(c, 1.0));
+        textureStore(t_out, vec2<i32>(id.xy), vec4<f32>(c, 1.0));
         return;
     }
     let a = roughness * roughness;
@@ -56,5 +56,5 @@ fn cs_prefilter(@builtin(global_invocation_id) id: vec3<u32>) {
             weight += n_dot_l;
         }
     }
-    textureStore(t_out, vec2<i32>(id.xy), i32(id.z), vec4<f32>(sum / max(weight, 1e-4), 1.0));
+    textureStore(t_out, vec2<i32>(id.xy), vec4<f32>(sum / max(weight, 1e-4), 1.0));
 }

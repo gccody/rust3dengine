@@ -49,7 +49,7 @@ pub(crate) mod src {
     pub const IBL_COMMON: &str = include_str!("shaders/ibl_common.wgsl");
     pub const IBL_EQUIRECT: &str = include_str!("shaders/ibl_equirect.wgsl");
     pub const IBL_FACES: &str = include_str!("shaders/ibl_faces.wgsl");
-    pub const IBL_DOWNSAMPLE: &str = include_str!("shaders/ibl_downsample.wgsl");
+    pub const IBL_CUBE_MIP: &str = include_str!("shaders/ibl_cube_mip.wgsl");
     pub const IBL_IRRADIANCE: &str = include_str!("shaders/ibl_irradiance.wgsl");
     pub const IBL_PREFILTER: &str = include_str!("shaders/ibl_prefilter.wgsl");
     pub const IBL_BRDF: &str = include_str!("shaders/ibl_brdf.wgsl");
@@ -69,6 +69,21 @@ pub(crate) mod src {
     /// the mesh pipelines, particles and the fog injection all use): `MESH` alone does
     /// not compile.
     pub const LIT_PRELUDE: [&str; 5] = [COMMON, GI, FX_COMMON, SCREEN_FX, AREA];
+}
+
+/// Layers to allocate for a texture of `layers` layers that shaders sample as a 2D array.
+///
+/// wgpu's OpenGL backend fixes a texture's GL target when the texture is created, from its
+/// shape alone: one layer makes a `GL_TEXTURE_2D` and a square texture with a multiple of six
+/// layers a cube map. Sampling either through a 2D-array binding reads nothing there, so
+/// such textures get one spare layer (two at least) and stay 2D arrays on every backend.
+pub(crate) fn array_layers(layers: u32, square: bool) -> u32 {
+    let layers = layers.max(2);
+    if square && layers.is_multiple_of(6) {
+        layers + 1
+    } else {
+        layers
+    }
 }
 
 /// Creates a shader module from concatenated WGSL sources (WGSL has no includes).
@@ -580,5 +595,17 @@ mod tests {
         assert_eq!(mip_count(256, 256), 9);
         assert_eq!(mip_count(300, 20), 9);
         assert_eq!(mip_count(0, 0), 1);
+    }
+
+    #[test]
+    fn array_textures_never_take_a_shape_opengl_reads_as_2d_or_cube() {
+        // One layer would be a GL_TEXTURE_2D.
+        assert_eq!(array_layers(1, true), 2);
+        assert_eq!(array_layers(4, true), 4);
+        // Six (or twelve) square layers would be a cube map (array).
+        assert_eq!(array_layers(6, true), 7);
+        assert_eq!(array_layers(12, true), 13);
+        // Non-square textures can never be cube maps.
+        assert_eq!(array_layers(6, false), 6);
     }
 }
