@@ -1197,15 +1197,21 @@ pub(crate) mod tests {
             pos("gnu/release") < pos("gnu/debug"),
             "release before debug"
         );
-        // Outside a cargo folder only the shipped layouts are searched.
-        let c = player_candidates(ExportTarget::MacOs, Path::new("/opt/ember"));
-        assert!(
-            c.iter()
-                .all(|p| !p.to_string_lossy().contains("apple-darwin"))
-        );
+        // Outside a cargo folder only the shipped layouts are searched (for
+        // another system than this one; see below for the host's own).
+        let other = if ExportTarget::host() == Some(ExportTarget::MacOs) {
+            ExportTarget::Linux
+        } else {
+            ExportTarget::MacOs
+        };
+        let c = player_candidates(other, Path::new("/opt/ember"));
+        assert!(c.iter().all(|p| {
+            let p = p.to_string_lossy();
+            other.triples().iter().all(|t| !p.contains(t))
+        }));
         assert_eq!(
             c,
-            vec![PathBuf::from("/opt/ember/players/macos/ember-player")]
+            vec![shipped_player_dir(other, Path::new("/opt/ember")).join(other.player_file_name())]
         );
         // The host's own player: shipped, then cargo's release builds,
         // then the (debug) one next to a development editor, then debug.
@@ -1518,7 +1524,9 @@ pub(crate) mod tests {
         let json = serde_json::to_value(&ok).unwrap();
         assert_eq!(json["target"], "windows");
         assert_eq!(json["label"], "Windows");
-        assert!(missing_player_help(ExportTarget::MacOs).contains("Mac"));
+        // "macOS players can only be built on a Mac", or on a Mac "No macOS
+        // player was found".
+        assert!(missing_player_help(ExportTarget::MacOs).contains("macOS"));
     }
 
     #[test]

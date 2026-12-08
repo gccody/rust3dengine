@@ -1821,7 +1821,10 @@ fn agent_exports_for_windows_and_macos() {
         );
         let steps = m["guidance"]["steps"].as_array().unwrap();
         assert!(!steps.is_empty());
-        assert_eq!(m["guidance"]["ready_to_build"], false);
+        // A Mac with Rust installed builds its own player.
+        if !cfg!(target_os = "macos") {
+            assert_eq!(m["guidance"]["ready_to_build"], false);
+        }
 
         // Windows: a folder with the .exe and the .pak.
         let win_out = out_dir.join("windows");

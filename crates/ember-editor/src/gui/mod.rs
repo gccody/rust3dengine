@@ -1537,6 +1537,18 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
     result
 }
 
+/// An egui context that has run one (empty) frame, as the editor's always
+/// has: before that it has no fonts, and formatting a shortcut on macOS
+/// (which checks the font for the ⌘ symbols) panics.
+#[cfg(test)]
+pub(crate) fn ran_context() -> egui::Context {
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+    // No renderer takes the font atlas: dropping it unapplied panics.
+    out.textures_delta.clear();
+    ctx
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
