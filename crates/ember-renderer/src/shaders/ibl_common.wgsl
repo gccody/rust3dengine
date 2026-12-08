@@ -2,6 +2,11 @@
 
 const PI: f32 = 3.14159265358979;
 
+// The cube face being written (x). Cube maps are written one face at a time, through a 2D
+// storage view of that layer: OpenGL cannot write a cube map through a 2D-array image, so
+// a dispatch covers one face and learns which from this uniform.
+@group(0) @binding(15) var<uniform> ibl_face: vec4<u32>;
+
 // Direction through texel `uv` (in [-1, 1], v pointing down) of cube face `face`, following the
 // standard cubemap face orientation used by Vulkan, Metal and D3D.
 fn cube_dir(face: u32, uv: vec2<f32>) -> vec3<f32> {
@@ -15,9 +20,10 @@ fn cube_dir(face: u32, uv: vec2<f32>) -> vec3<f32> {
     }
 }
 
-fn texel_dir(id: vec3<u32>, size: u32) -> vec3<f32> {
-    let uv = (vec2<f32>(id.xy) + vec2<f32>(0.5)) / f32(size) * 2.0 - vec2<f32>(1.0);
-    return cube_dir(id.z, uv);
+// Direction through texel `id` of the face being written (`ibl_face`).
+fn texel_dir(id: vec2<u32>, size: u32) -> vec3<f32> {
+    let uv = (vec2<f32>(id) + vec2<f32>(0.5)) / f32(size) * 2.0 - vec2<f32>(1.0);
+    return cube_dir(ibl_face.x, uv);
 }
 
 fn radical_inverse_vdc(bits_in: u32) -> f32 {

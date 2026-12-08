@@ -328,12 +328,14 @@ ahead on every stage except two numbers:
 ## OpenGL rendering (portability audit, 2026-12-08)
 
 The renderer starts on wgpu's OpenGL backend and passes every shader
-translation check (`src/shader_portability.rs`), but 27 renderer tests
-still fail there (llvmpipe GL, `WGPU_BACKEND=gl`; all pass on lavapipe
-Vulkan): diffuse ambient from the environment is black, a single shadow
-cascade casts nothing, reflection probes, SSAO, volumetric fog and a few
-MSAA tests read wrong values. Suspected cause: wgpu's GL backend fixes a
-texture's GL target from its shape at creation (square with a multiple of
-6 layers: cube map; one layer: 2D), which disagrees with views the
-renderer uses (cubes written through 2D-array storage views, one-layer
-shadow arrays, single-cube probe atlases, 6-layer capture faces).
+translation check (`src/shader_portability.rs`); sky, image-based and
+direct lighting and shadows render as on Vulkan. 17 renderer tests still
+fail there (llvmpipe GL, `WGPU_BACKEND=gl`; all pass on lavapipe Vulkan):
+
+* **MSAA frames come out black** (decals, outlines, particles, the
+  everything-on scene).
+* **Reflection probes**: captures are copied from the filtered cubes into
+  the probe atlas, and wgpu's GL backend cannot copy cube maps (a cube
+  read back to a buffer is all zero too).
+* **Volumetric fog** (3D storage textures) renders nothing.
+* Custom-shader readbacks, soft particles.
