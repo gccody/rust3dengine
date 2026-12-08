@@ -7,16 +7,22 @@
 //! state lives in the running game ([`crate::animation`]). The `on_animation_event(name)` hook
 //! is declared here, and the `tween` module offers easing curves for script-driven motion.
 //!
+//! Blend spaces (`define_blend_space`, `set_blend_position`) are defined by scripts on the
+//! running animator and then played by name like clips.
+//!
 //! Every argument is validated: entities must be alive, floats finite, layers in range and
 //! clip names known (errors list the available clips).
 
-use ember_animation::{Easing, MAX_LAYERS, slerp_shortest, wrap_time};
-use ember_core::glam::{Quat, Vec3};
+use ember_animation::{
+    BlendPoint, BlendSpace, Easing, MAX_BLEND_POINTS, MAX_BLEND_SPACES, MAX_LAYERS, slerp_shortest,
+    wrap_time,
+};
+use ember_core::glam::{Quat, Vec2, Vec3};
 use ember_core::{AnimationEvent, Animator, EntityId, MeshRenderer, MeshSource, MorphWeights};
 use ember_renderer::MAX_MORPH_TARGETS;
 use spark::{HostRegistry, Type, Value};
 
-use crate::animation::{MAX_SPEED, blend_mode, clip_index, with_runtime};
+use crate::animation::{AnimatorRuntime, MAX_SPEED, blend_mode, clip_index, with_runtime};
 use crate::state::GameState;
 
 /// Name of the script hook called when playback crosses an animation event.
@@ -157,7 +163,9 @@ fn play(
         return Err(format!("fade must be >= 0, got {fade}"));
     }
     with_runtime(state, id, |runtime, animator_looping| {
-        let index = clip_index(runtime, clip)?;
+        let index = runtime
+            .motion_index(clip)
+            .ok_or_else(|| runtime.unknown_motion(clip))?;
         let looping = looping.unwrap_or(animator_looping);
         let layer = runtime
             .player
@@ -178,11 +186,11 @@ fn read_layer<T>(
     state: &mut GameState,
     id: EntityId,
     layer: usize,
-    f: impl FnOnce(Option<&ember_animation::Layer>, &[ember_animation::Clip]) -> T,
+    f: impl FnOnce(Option<&ember_animation::Layer>, &AnimatorRuntime) -> T,
 ) -> Result<T, String> {
     alive(state, id)?;
     with_runtime(state, id, |runtime, _| {
-        Ok(f(runtime.player.layer(layer), runtime.library.clips()))
+        Ok(f(runtime.player.layer(layer), runtime))
     })
 }
 
@@ -215,6 +223,7 @@ pub fn register(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     reg!(r.hook(LATE_UPDATE_HOOK, &[Type::Float]));
     register_playback(r)?;
     register_layers(r)?;
+    register_blend_spaces(r)?;
     register_queries(r)?;
     register_settings(r)?;
     register_tween(r)?;
@@ -329,7 +338,10 @@ fn register_playback(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let time = float(a, 1, "animation_time")?;
             alive(s, id)?;
             with_runtime(s, id, |runtime, _| {
-                let clips = runtime.library.clips();
+                let current = runtime.player.layer(0).and_then(|l| l.current());
+                let duration = current
+                    .and_then(|p| runtime.motion_duration(p.clip))
+                    .unwrap_or(0.0);
                 let layer = runtime
                     .player
                     .layer_mut(0)
@@ -337,7 +349,6 @@ fn register_playback(r: &mut HostRegistry<GameState>) -> Result<(), String> {
                 let p = layer
                     .current_mut()
                     .ok_or_else(|| format!("entity {id} is not playing a clip"))?;
-                let duration = clips.get(p.clip).map_or(0.0, |c| c.duration());
                 // A seek: no events fire for the skipped time.
                 p.time = wrap_time(time, duration, p.looping);
                 p.prev_time = p.time;
@@ -404,10 +415,10 @@ fn register_layers(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         Type::Str,
         |s: &mut GameState, a: &[Value]| {
             let layer = layer_index(a, 1)?;
-            let name = read_layer(s, entity(a, 0)?, layer, |l, clips| {
+            let name = read_layer(s, entity(a, 0)?, layer, |l, runtime| {
                 l.and_then(|l| l.current())
-                    .and_then(|p| clips.get(p.clip))
-                    .map(|c| c.name().to_owned())
+                    .and_then(|p| runtime.motion_name(p.clip))
+                    .map(str::to_owned)
                     .unwrap_or_default()
             })?;
             Ok(Value::str(&name))
@@ -433,9 +444,12 @@ fn register_layers(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         Type::Bool,
         |s: &mut GameState, a: &[Value]| {
             let layer = layer_index(a, 1)?;
-            let playing = read_layer(s, entity(a, 0)?, layer, |l, clips| {
-                l.and_then(|l| l.current())
-                    .is_some_and(|p| clips.get(p.clip).is_some_and(|c| !p.finished(c.duration())))
+            let playing = read_layer(s, entity(a, 0)?, layer, |l, runtime| {
+                l.and_then(|l| l.current()).is_some_and(|p| {
+                    runtime
+                        .motion_duration(p.clip)
+                        .is_some_and(|d| !p.finished(d))
+                })
             })?;
             Ok(Value::Bool(playing))
         }
@@ -467,6 +481,199 @@ fn register_layers(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     Ok(())
 }
 
+/// Builds the blend space `name` of `runtime` from clip names and positions, replacing an
+/// existing one of that name (its parameter is kept, so redefining is seamless).
+fn define_blend_space(
+    runtime: &mut AnimatorRuntime,
+    name: &str,
+    clips: &[String],
+    positions: &[Vec2],
+) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("a blend space needs a name".to_string());
+    }
+    if runtime.library.clip_index(name).is_some() {
+        return Err(format!(
+            "`{name}` is a clip of the model; give the blend space another name"
+        ));
+    }
+    if clips.len() != positions.len() {
+        return Err(format!(
+            "{} clips but {} positions: give one position per clip",
+            clips.len(),
+            positions.len()
+        ));
+    }
+    let mut points = Vec::with_capacity(clips.len());
+    for (clip, &position) in clips.iter().zip(positions) {
+        points.push(BlendPoint {
+            clip: clip_index(runtime, clip)?,
+            position,
+        });
+    }
+    let space = BlendSpace::new(points).map_err(|e| format!("blend space `{name}`: {e}"))?;
+    if let Some(motion) = runtime.motion_index(name) {
+        runtime.player.replace_blend_space(motion, space);
+        return Ok(());
+    }
+    runtime
+        .player
+        .add_blend_space(space)
+        .ok_or_else(|| format!("an animator holds at most {MAX_BLEND_SPACES} blend spaces"))?;
+    runtime.blend_names.push(name.to_owned());
+    Ok(())
+}
+
+/// The blend space called `name` (its motion index).
+fn blend_motion(runtime: &AnimatorRuntime, name: &str) -> Result<usize, String> {
+    runtime
+        .motion_index(name)
+        .filter(|&m| runtime.player.blend_space(m).is_some())
+        .ok_or_else(|| {
+            if runtime.blend_names.is_empty() {
+                format!("no blend space `{name}` (define it with define_blend_space)")
+            } else {
+                format!(
+                    "no blend space `{name}` (defined: {})",
+                    runtime.blend_names.join(", ")
+                )
+            }
+        })
+}
+
+fn register_blend_spaces(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    let e = Type::Entity;
+    reg!(r.method(
+        e.clone(),
+        "define_blend_space",
+        &[
+            Type::Str,
+            Type::Array(Box::new(Type::Str)),
+            Type::Array(Box::new(Type::Vec2)),
+        ],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            let name = string(a, 1)?.to_owned();
+            let clips = a
+                .get(2)
+                .and_then(Value::as_array)
+                .ok_or("argument 2 must be a [str]")?;
+            let positions = a
+                .get(3)
+                .and_then(Value::as_array)
+                .ok_or("argument 3 must be a [vec2]")?;
+            let clips = clips
+                .try_borrow()
+                .map_err(|_| "the clip array is in use".to_string())?;
+            let positions = positions
+                .try_borrow()
+                .map_err(|_| "the position array is in use".to_string())?;
+            if clips.len() > MAX_BLEND_POINTS {
+                return Err(format!(
+                    "a blend space holds at most {MAX_BLEND_POINTS} clips, got {}",
+                    clips.len()
+                ));
+            }
+            let mut names = Vec::with_capacity(clips.len());
+            for (i, v) in clips.iter().enumerate() {
+                names.push(
+                    v.as_str()
+                        .ok_or_else(|| format!("clip {i} is not a str"))?
+                        .to_owned(),
+                );
+            }
+            let mut points = Vec::with_capacity(positions.len());
+            for (i, v) in positions.iter().enumerate() {
+                let p = v
+                    .as_vec2()
+                    .ok_or_else(|| format!("position {i} is not a vec2"))?;
+                if !p.is_finite() {
+                    return Err(format!("position {i} must be finite, got {p}"));
+                }
+                points.push(p);
+            }
+            drop((clips, positions));
+            alive(s, id)?;
+            with_runtime(s, id, |runtime, _| {
+                define_blend_space(runtime, &name, &names, &points)
+            })?;
+            unit()
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "set_blend_position",
+        &[Type::Str, Type::Vec2],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            let name = string(a, 1)?.to_owned();
+            let at = a
+                .get(2)
+                .and_then(Value::as_vec2)
+                .ok_or("argument 2 must be a vec2")?;
+            if !at.is_finite() {
+                return Err(format!("blend position must be finite, got {at}"));
+            }
+            alive(s, id)?;
+            with_runtime(s, id, |runtime, _| {
+                let motion = blend_motion(runtime, &name)?;
+                runtime.player.set_blend_position(motion, at);
+                Ok(())
+            })?;
+            unit()
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "blend_position",
+        &[Type::Str],
+        Type::Vec2,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            let name = string(a, 1)?.to_owned();
+            alive(s, id)?;
+            let at = with_runtime(s, id, |runtime, _| {
+                let motion = blend_motion(runtime, &name)?;
+                Ok(runtime.player.blend_position(motion).unwrap_or(Vec2::ZERO))
+            })?;
+            Ok(Value::Vec2(at))
+        }
+    ));
+    reg!(r.method(
+        e,
+        "blend_weight",
+        &[Type::Str, Type::Str],
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            let name = string(a, 1)?.to_owned();
+            let clip = string(a, 2)?.to_owned();
+            alive(s, id)?;
+            let weight = with_runtime(s, id, |runtime, _| {
+                let motion = blend_motion(runtime, &name)?;
+                let index = clip_index(runtime, &clip)?;
+                let (Some(space), Some(weights)) = (
+                    runtime.player.blend_space(motion),
+                    runtime.player.blend_weights(motion),
+                ) else {
+                    return Ok(0.0);
+                };
+                Ok(space
+                    .points()
+                    .iter()
+                    .zip(weights)
+                    .filter(|(p, _)| p.clip == index)
+                    .map(|(_, w)| *w)
+                    .sum::<f32>())
+            })?;
+            Ok(Value::Float(f64::from(weight)))
+        }
+    ));
+    Ok(())
+}
+
 fn register_queries(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     let e = Type::Entity;
     reg!(r.method(
@@ -482,8 +689,8 @@ fn register_queries(r: &mut HostRegistry<GameState>) -> Result<(), String> {
                     .player
                     .layer(0)
                     .and_then(|l| l.current())
-                    .and_then(|p| runtime.library.clips().get(p.clip))
-                    .map_or(0.0, |c| c.duration()))
+                    .and_then(|p| runtime.motion_duration(p.clip))
+                    .unwrap_or(0.0))
             })?;
             Ok(Value::Float(f64::from(length)))
         }
@@ -515,8 +722,8 @@ fn register_queries(r: &mut HostRegistry<GameState>) -> Result<(), String> {
                     .player
                     .layer(0)
                     .and_then(|l| l.current())
-                    .and_then(|p| runtime.library.clips().get(p.clip))
-                    .map(|c| c.name().to_owned())
+                    .and_then(|p| runtime.motion_name(p.clip))
+                    .map(str::to_owned)
                     .unwrap_or_default())
             })?;
             Ok(Value::str(&name))

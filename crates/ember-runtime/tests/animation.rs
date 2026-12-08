@@ -244,6 +244,99 @@ fn on_update(dt: float) {
 }
 
 #[test]
+fn blend_spaces_play_by_name_in_phase_and_fire_member_events() {
+    let src = r#"
+export var peaks: int = 0
+export var weight: float = 0.0
+export var current: str = ""
+export var length: float = 0.0
+fn on_start() {
+    // "wave" lasts 2 s, "bend" 1 s.
+    self.define_blend_space("mix", ["wave", "bend"], [vec2(0, 0), vec2(1, 0)])
+    self.add_animation_event("wave", "peak", 1.0)
+    self.play_animation("mix")
+    current = self.animation_clip()
+    length = self.animation_length()
+}
+fn on_update(dt: float) {
+    if time.frame() == 150 {
+        self.set_blend_position("mix", vec2(0.5, 0.0))
+        weight = self.blend_weight("mix", "bend")
+    }
+}
+fn on_animation_event(name: str) {
+    if name == "peak" {
+        peaks += 1
+    }
+}
+"#;
+    let assets = assets(&[("scripts/b.spk", src)]);
+    let (scene, root) = arm_scene(&assets, Some("scripts/b.spk"), |_| {});
+    let mut s = sim(&scene, assets);
+    // Only "wave" weighs at (0, 0): the phase cycles every 2 s and its marker fires.
+    s.step_frames(90, DT);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+    assert_eq!(export(&s, root, "current"), Value::str("mix"));
+    assert_eq!(export(&s, root, "length"), Value::Float(1.0));
+    assert_eq!(export(&s, root, "peaks").as_int(), Some(1));
+    let snap = ember_runtime::animation::snapshot(&s.state, root).unwrap();
+    let phase = snap.layers[0].clips[0].time;
+    assert!((phase - 0.75).abs() < 0.01, "1.5 s of a 2 s cycle: {phase}");
+    // Half-and-half: the cycle lasts 1.5 s, the bone pose mixes both clips.
+    s.step_frames(60, DT);
+    assert_eq!(export(&s, root, "weight"), Value::Float(0.5));
+    let snap = ember_runtime::animation::snapshot(&s.state, root).unwrap();
+    let before = snap.layers[0].clips[0].time;
+    s.step_frames(45, DT);
+    let snap = ember_runtime::animation::snapshot(&s.state, root).unwrap();
+    let advanced = (snap.layers[0].clips[0].time - before).rem_euclid(1.0);
+    assert!(
+        (advanced - 0.5).abs() < 0.02,
+        "0.75 s of a 1.5 s cycle: {advanced}"
+    );
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}
+
+#[test]
+fn blend_space_errors_name_the_problem() {
+    let cases = [
+        (
+            r#"self.define_blend_space("wave", ["bend"], [vec2(0, 0)])"#,
+            "is a clip of the model",
+        ),
+        (
+            r#"self.define_blend_space("b", ["wave", "bend"], [vec2(0, 0)])"#,
+            "2 clips but 1 positions",
+        ),
+        (
+            r#"self.define_blend_space("b", ["wave", "nope"], [vec2(0, 0), vec2(1, 0)])"#,
+            "unknown animation clip `nope`",
+        ),
+        (
+            r#"self.define_blend_space("b", ["wave", "bend"], [vec2(0, 0), vec2(0, 0)])"#,
+            "are the same",
+        ),
+        (
+            r#"self.set_blend_position("b", vec2(1, 0))"#,
+            "no blend space `b`",
+        ),
+        (r#"self.play_animation("b")"#, "unknown animation clip `b`"),
+    ];
+    for (call, expected) in cases {
+        let src = format!("fn on_start() {{\n    {call}\n}}\n");
+        let assets = assets(&[("scripts/e.spk", &src)]);
+        let (scene, _) = arm_scene(&assets, Some("scripts/e.spk"), |_| {});
+        let mut s = sim(&scene, assets);
+        s.step_frames(1, DT);
+        let errs = errors(&s);
+        assert!(
+            errs.iter().any(|e| e.contains(expected)),
+            "{call}: expected `{expected}` in {errs:?}"
+        );
+    }
+}
+
+#[test]
 fn determinism_under_fixed_steps() {
     let assets = assets(&[("scripts/c.spk", CONTROLLER)]);
     let run = || {

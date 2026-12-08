@@ -2,7 +2,8 @@
 //!
 //! Engine-agnostic animation for the Ember engine: keyframed [`Clip`]s (translation,
 //! rotation, scale and morph-target weight channels with step, linear and cubic-spline
-//! interpolation), an [`AnimationPlayer`] with layers, speed, looping and crossfades, pose
+//! interpolation), an [`AnimationPlayer`] with layers, speed, looping, crossfades and 1D/2D
+//! [`BlendSpace`]s, pose
 //! [`evaluate`]-ion with override and additive blending, exactly-once animation
 //! [`events`], root motion, skinning palettes and easing curves for tweening.
 //!
@@ -11,6 +12,7 @@
 //! ECS and hands joint palettes to the renderer. Keeping the math here makes it testable in
 //! isolation and deterministic (no hidden state, no randomness, no iteration over hash maps).
 
+pub mod blend;
 pub mod clip;
 pub mod easing;
 pub mod events;
@@ -18,10 +20,14 @@ pub mod player;
 pub mod pose;
 pub mod skin;
 
+pub use blend::{BlendPoint, BlendSpace, BlendSpaceError, MAX_BLEND_POINTS};
 pub use clip::{Channel, Clip, ClipError, Interpolation, Property, slerp_shortest, wrap_time};
 pub use easing::Easing;
 pub use events::{EventMarker, MAX_EVENTS_PER_STEP, crossed_events, crossed_ordered, marker_order};
-pub use player::{AnimationPlayer, BlendMode, EVENT_WEIGHT_THRESHOLD, Layer, MAX_LAYERS, Playback};
+pub use player::{
+    AnimationPlayer, BLEND_SPACE_BASE, BlendMode, EVENT_WEIGHT_THRESHOLD, Layer, MAX_BLEND_SPACES,
+    MAX_LAYERS, MemberSample, Playback,
+};
 pub use pose::{
     EvalOptions, NodePose, NodeSlot, Pose, PoseBuffer, RestPose, displacement, evaluate,
     evaluate_into, root_motion_delta, root_motion_yaw_delta, yaw_displacement, yaw_of,

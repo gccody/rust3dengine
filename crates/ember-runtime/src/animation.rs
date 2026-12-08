@@ -36,9 +36,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use ember_animation::{
-    AnimationPlayer, BlendMode, Channel, Clip, ClipError, EvalOptions, EventMarker, Interpolation,
-    Pose, PoseBuffer, Property, RestPose, crossed_ordered, evaluate, evaluate_into, marker_order,
-    root_motion_delta, root_motion_yaw_delta, wrap_time,
+    AnimationPlayer, BLEND_SPACE_BASE, BlendMode, Channel, Clip, ClipError, EvalOptions,
+    EventMarker, Interpolation, Pose, PoseBuffer, Property, RestPose, crossed_ordered, evaluate,
+    evaluate_into, marker_order, root_motion_delta, root_motion_yaw_delta, wrap_time,
 };
 use ember_core::assets::AssetSource;
 use ember_core::glam::{Affine3A, Quat, Vec3};
@@ -479,9 +479,49 @@ pub(crate) struct AnimatorRuntime {
     pub(crate) root_delta: Vec3,
     /// Root-motion yaw change (radians about +Y) of the last update.
     pub(crate) root_yaw: f32,
+    /// Names of the player's blend spaces: entry `k` is motion `BLEND_SPACE_BASE + k`
+    /// (defined by scripts; dropped with the player when the source model changes).
+    pub(crate) blend_names: Vec<String>,
 }
 
 impl AnimatorRuntime {
+    /// The motion (clip or blend space) called `name`.
+    pub(crate) fn motion_index(&self, name: &str) -> Option<usize> {
+        self.library.clip_index(name).or_else(|| {
+            self.blend_names
+                .iter()
+                .position(|n| n == name)
+                .map(|k| BLEND_SPACE_BASE + k)
+        })
+    }
+
+    /// The error for a clip or blend space name the animator does not know.
+    pub(crate) fn unknown_motion(&self, name: &str) -> String {
+        let mut msg = self.library.unknown_clip(name);
+        if !self.blend_names.is_empty() {
+            msg.pop();
+            msg.push_str(&format!("; blend spaces: {})", self.blend_names.join(", ")));
+        }
+        msg
+    }
+
+    /// The name of motion `motion` (clip or blend space).
+    pub(crate) fn motion_name(&self, motion: usize) -> Option<&str> {
+        match self.library.clips().get(motion) {
+            Some(clip) => Some(clip.name()),
+            None => motion
+                .checked_sub(BLEND_SPACE_BASE)
+                .and_then(|k| self.blend_names.get(k))
+                .map(String::as_str),
+        }
+    }
+
+    /// The playback duration of `motion`: a clip's length, 1 for a blend space (whose
+    /// playback time is its phase).
+    pub(crate) fn motion_duration(&self, motion: usize) -> Option<f32> {
+        self.player.motion_duration(motion, self.library.clips())
+    }
+
     fn rebuild_markers(&mut self, events: &[AnimationEvent]) {
         self.events.clear();
         self.events.extend_from_slice(events);
@@ -769,6 +809,7 @@ pub(crate) fn ensure_runtime(state: &mut GameState, id: EntityId) -> Result<(), 
         root_local: None,
         root_delta: Vec3::ZERO,
         root_yaw: 0.0,
+        blend_names: Vec::new(),
     };
     runtime.rebuild_markers(&events);
     state.animation.players.insert(id, runtime);
@@ -1112,8 +1153,12 @@ impl AnimatorRuntime {
                 let Some(playback) = layer.event_playback() else {
                     continue;
                 };
+                // A blend space fires the events of its heaviest member clip.
+                let Some(member) = self.player.dominant_member(playback, clips) else {
+                    continue;
+                };
                 let (Some(clip), Some(markers)) =
-                    (clips.get(playback.clip), self.markers.get(playback.clip))
+                    (clips.get(member.clip), self.markers.get(member.clip))
                 else {
                     continue;
                 };
@@ -1124,15 +1169,15 @@ impl AnimatorRuntime {
                 self.crossed.clear();
                 let complete = crossed_ordered(
                     order,
-                    playback.prev_time,
-                    playback.last_delta,
+                    member.prev_time,
+                    member.delta,
                     clip.duration(),
                     playback.looping,
                     &mut self.crossed,
                 );
                 self.events_dropped |= !complete;
                 self.fired
-                    .extend(self.crossed.iter().map(|&i| (playback.clip, i)));
+                    .extend(self.crossed.iter().map(|&i| (member.clip, i)));
             }
         }
 
@@ -1343,9 +1388,9 @@ pub fn play_on_layer(
 /// A clip being played, as reported by [`snapshot`].
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PlaybackSnapshot {
-    /// Clip name.
+    /// Clip (or blend space) name.
     pub clip: String,
-    /// Current time in seconds.
+    /// Current time in seconds (a blend space's phase in `0..=1`).
     pub time: f32,
     /// Clip length in seconds.
     pub duration: f32,
@@ -1409,15 +1454,15 @@ pub fn snapshot(state: &GameState, id: EntityId) -> Option<AnimatorSnapshot> {
             clips: layer
                 .playbacks()
                 .filter_map(|p| {
-                    let clip = clips.get(p.clip)?;
+                    let duration = runtime.motion_duration(p.clip)?;
                     Some(PlaybackSnapshot {
-                        clip: clip.name().to_owned(),
+                        clip: runtime.motion_name(p.clip)?.to_owned(),
                         time: p.time,
-                        duration: clip.duration(),
+                        duration,
                         speed: p.speed,
                         looping: p.looping,
                         weight: p.weight,
-                        finished: p.finished(clip.duration()),
+                        finished: p.finished(duration),
                     })
                 })
                 .collect(),

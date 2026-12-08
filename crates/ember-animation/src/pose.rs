@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use glam::{Quat, Vec3, Vec4};
 
 use crate::clip::{Channel, Clip, Property, slerp_shortest, wrap_time};
-use crate::player::{AnimationPlayer, BlendMode, Playback};
+use crate::player::{AnimationPlayer, BlendMode, MemberSample, Playback};
 
 /// The rest (bind) transform of a node, the starting point of blending.
 #[derive(Clone, Debug, PartialEq)]
@@ -329,24 +329,24 @@ pub fn evaluate_into(
             if playback.weight <= 0.0 {
                 continue;
             }
-            let Some(clip) = clips.get(playback.clip) else {
-                continue;
-            };
-            for channel in clip.channels() {
-                let node = channel.target();
-                if node >= rest.len() || !layer.includes(node) {
-                    continue;
+            player.members(playback, clips, |clip, member| {
+                let weight = playback.weight * member.weight;
+                for channel in clip.channels() {
+                    let node = channel.target();
+                    if node >= rest.len() || !layer.includes(node) {
+                        continue;
+                    }
+                    scratch.clear();
+                    scratch.resize(channel.width(), 0.0);
+                    let pin = (pin_layer && options.root_motion_node == Some(node))
+                        .then_some(options.root_motion_yaw);
+                    sample(channel, member.time, pin, scratch);
+                    if additive {
+                        additive_delta(channel, scratch, reference);
+                    }
+                    accums[node].add(channel.property(), scratch, weight);
                 }
-                scratch.clear();
-                scratch.resize(channel.width(), 0.0);
-                let pin = (pin_layer && options.root_motion_node == Some(node))
-                    .then_some(options.root_motion_yaw);
-                sample(channel, playback.time, pin, scratch);
-                if additive {
-                    additive_delta(channel, scratch, reference);
-                }
-                accums[node].add(channel.property(), scratch, playback.weight);
-            }
+            });
         }
         for (node, acc) in accums.iter().enumerate() {
             if !acc.active {
@@ -524,10 +524,16 @@ pub fn yaw_displacement(
 #[must_use]
 pub fn root_motion_delta(player: &AnimationPlayer, clips: &[Clip], node: usize) -> Vec3 {
     let mut total = Vec3::ZERO;
-    for_base_playbacks(player, clips, node, Property::Translation, |p, c, d, w| {
-        let from = wrap_time(p.prev_time, d, p.looping);
-        total += displacement(c, from, p.last_delta, d, p.looping) * w;
-    });
+    for_base_playbacks(
+        player,
+        clips,
+        node,
+        Property::Translation,
+        |p, m, c, d, w| {
+            let from = wrap_time(m.prev_time, d, p.looping);
+            total += displacement(c, from, m.delta, d, p.looping) * w;
+        },
+    );
     Vec3::new(total.x, 0.0, total.z)
 }
 
@@ -536,21 +542,22 @@ pub fn root_motion_delta(player: &AnimationPlayer, clips: &[Clip], node: usize) 
 #[must_use]
 pub fn root_motion_yaw_delta(player: &AnimationPlayer, clips: &[Clip], node: usize) -> f32 {
     let mut total = 0.0;
-    for_base_playbacks(player, clips, node, Property::Rotation, |p, c, d, w| {
-        let from = wrap_time(p.prev_time, d, p.looping);
-        total += yaw_displacement(c, from, p.last_delta, d, p.looping) * w;
+    for_base_playbacks(player, clips, node, Property::Rotation, |p, m, c, d, w| {
+        let from = wrap_time(m.prev_time, d, p.looping);
+        total += yaw_displacement(c, from, m.delta, d, p.looping) * w;
     });
     total
 }
 
-/// Calls `f(playback, channel, duration, effective weight)` for every base-layer playback whose
-/// clip animates `property` of `node`.
+/// Calls `f(playback, member, channel, clip duration, effective weight)` for every clip of a
+/// base-layer playback (the clip itself, or a blend space's member clips) that animates
+/// `property` of `node`.
 fn for_base_playbacks(
     player: &AnimationPlayer,
     clips: &[Clip],
     node: usize,
     property: Property,
-    mut f: impl FnMut(&Playback, &Channel, f32, f32),
+    mut f: impl FnMut(&Playback, MemberSample, &Channel, f32, f32),
 ) {
     let Some(layer) = player.layer(0) else {
         return;
@@ -559,17 +566,17 @@ fn for_base_playbacks(
         return;
     }
     for playback in layer.playbacks() {
-        let Some(clip) = clips.get(playback.clip) else {
-            continue;
-        };
-        if let Some(channel) = clip.channel(node, property) {
-            f(
-                playback,
-                channel,
-                clip.duration(),
-                playback.weight * layer.weight(),
-            );
-        }
+        player.members(playback, clips, |clip, member| {
+            if let Some(channel) = clip.channel(node, property) {
+                f(
+                    playback,
+                    member,
+                    channel,
+                    clip.duration(),
+                    playback.weight * member.weight * layer.weight(),
+                );
+            }
+        });
     }
 }
 
@@ -647,6 +654,84 @@ mod tests {
                 .abs_diff_eq(Quat::from_rotation_x(0.5), 1e-5)
         );
         assert!(!pose.contains_key(&2));
+    }
+
+    /// A 2 s clip moving node 0 along +X by `speed` units per second.
+    fn stride(name: &str, duration: f32, speed: f32) -> Clip {
+        let t = Channel::translation(
+            0,
+            Interpolation::Linear,
+            vec![0.0, duration],
+            &[Vec3::ZERO, Vec3::new(speed * duration, 0.0, 0.0)],
+        )
+        .unwrap();
+        Clip::new(name, vec![t], 1).unwrap()
+    }
+
+    #[test]
+    fn blend_spaces_sample_their_members_in_phase() {
+        use crate::blend::{BlendPoint, BlendSpace};
+        use glam::Vec2;
+        // A 1 s walk at 1 u/s and a 0.5 s run at 4 u/s on a 1D speed axis.
+        let clips = vec![stride("walk", 1.0, 1.0), stride("run", 0.5, 4.0)];
+        let mut p = AnimationPlayer::new();
+        let space = BlendSpace::new(vec![
+            BlendPoint {
+                clip: 0,
+                position: Vec2::new(1.0, 0.0),
+            },
+            BlendPoint {
+                clip: 1,
+                position: Vec2::new(4.0, 0.0),
+            },
+        ])
+        .unwrap();
+        let motion = p.add_blend_space(space).unwrap();
+        assert!(p.set_blend_position(motion, Vec2::new(2.5, 0.0)));
+        assert_eq!(p.blend_weights(motion), Some(&[0.5, 0.5][..]));
+        p.layer_mut(0).unwrap().play(motion, true, 1.0);
+        // The cycle lasts 0.5 * 1 + 0.5 * 0.5 = 0.75 s: after 0.375 s both clips are halfway.
+        p.advance(0.375, &clips);
+        let pb = p.layer(0).unwrap().current().unwrap().clone();
+        assert!((pb.time - 0.5).abs() < 1e-5, "{}", pb.time);
+        let mut times = Vec::new();
+        p.members(&pb, &clips, |_, m| times.push((m.clip, m.time, m.weight)));
+        assert_eq!(times.len(), 2);
+        assert!((times[0].1 - 0.5).abs() < 1e-5 && (times[1].1 - 0.25).abs() < 1e-5);
+        let pose = evaluate(&p, &clips, &[RestPose::default()], EvalOptions::default());
+        // Walk at 0.5 u, run at 1.0 u, half each.
+        let x = pose[&0].translation.unwrap().x;
+        assert!((x - 0.75).abs() < 1e-4, "{x}");
+        // Root motion is the weighted member motion (walk moved 0.5 u, run 1.0 u).
+        let opts = EvalOptions {
+            root_motion_node: Some(0),
+            ..EvalOptions::default()
+        };
+        let d = root_motion_delta(&p, &clips, 0);
+        assert!((d.x - 0.75).abs() < 1e-4, "{d}");
+        let pinned = evaluate(&p, &clips, &[RestPose::default()], opts);
+        assert!(pinned[&0].translation.unwrap().x.abs() < 1e-4);
+        // Moving the parameter mid-cycle keeps the phase; the dominant member follows.
+        p.set_blend_position(motion, Vec2::new(4.0, 0.0));
+        assert_eq!(p.dominant_member(&pb, &clips).unwrap().clip, 1);
+        p.advance(0.25, &clips);
+        let t = p.layer(0).unwrap().current().unwrap().time;
+        assert!(
+            t.abs() < 1e-5 || (t - 1.0).abs() < 1e-5,
+            "wrapped at the run's end: {t}"
+        );
+        assert_eq!(p.motion_duration(motion, &clips), Some(1.0));
+        assert!(p.is_playing(&clips));
+        // Crossfading from a blend space to a clip and back keeps the weights normalised.
+        p.layer_mut(0).unwrap().crossfade(0, 0.2, true, 1.0);
+        p.advance(0.1, &clips);
+        p.layer_mut(0).unwrap().crossfade(motion, 0.2, true, 1.0);
+        assert!((p.layer(0).unwrap().total_weight() - 1.0).abs() < 1e-5);
+        // Unknown blend spaces are refused and dropped like unknown clips.
+        assert!(!p.set_blend_position(motion + 1, Vec2::ONE));
+        p.layer_mut(1).unwrap().play(motion + 1, true, 1.0);
+        p.advance(0.1, &clips);
+        assert!(p.layer(1).unwrap().current().is_none());
     }
 
     #[test]
