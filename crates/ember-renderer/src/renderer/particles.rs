@@ -7,7 +7,8 @@
 //! near intersecting geometry) sample a copy of the scene depth: with MSAA the pass draws
 //! into the multisampled color and depth (so silhouettes in front of particles and hard
 //! intersections stay anti-aliased) and the fade reads each pixel's farthest sample, which a
-//! small fullscreen pass copies into an `R32Float` image right before the particle pass
+//! small fullscreen pass copies into a float image (`R32Float`, `R16Float` where that is not
+//! renderable) right before the particle pass
 //! ([`crate::targets::ParticleDepth`]). The pass never samples the depth attachment it
 //! tests against: wgpu stores read-only depth attachments, which Vulkan's synchronisation
 //! validation reports as a hazard against the sampled reads.
@@ -82,7 +83,7 @@ pub(super) struct ParticleDraw {
     depth: f32,
 }
 
-/// Scene depth access of the particle pipelines: the `R32Float` copy of
+/// Scene depth access of the particle pipelines: the float copy of
 /// [`crate::targets::ParticleDepth`].
 const SCENE_DEPTH: &str = "
 @group(3) @binding(1) var t_scene_depth: texture_2d<f32>;
@@ -101,9 +102,9 @@ fn fs_particle_depth(@builtin(position) position: vec4<f32>) -> @location(0) vec
 
 /// Depth copy source without MSAA.
 const DEPTH_SOURCE_SINGLE: &str = "
-@group(0) @binding(1) var t_source_depth: texture_depth_2d;
+@group(0) @binding(1) var t_source_depth: texture_2d<f32>;
 fn source_depth(px: vec2<i32>) -> f32 {
-    return textureLoad(t_source_depth, px, 0);
+    return textureLoad(t_source_depth, px, 0).r;
 }
 ";
 
@@ -112,11 +113,13 @@ fn source_depth(px: vec2<i32>) -> f32 {
 /// silhouette, so the soft fade must not also fade it out over the whole edge pixel because
 /// the nearest sample is the occluder.
 const DEPTH_SOURCE_MSAA: &str = "
-@group(0) @binding(1) var t_source_depth: texture_depth_multisampled_2d;
+// Samples per pixel (GLSL ES has no textureNumSamples).
+override DEPTH_SAMPLES: i32 = 4;
+@group(0) @binding(1) var t_source_depth: texture_multisampled_2d<f32>;
 fn source_depth(px: vec2<i32>) -> f32 {
-    var d = textureLoad(t_source_depth, px, 0);
-    for (var s = 1; s < i32(textureNumSamples(t_source_depth)); s++) {
-        d = min(d, textureLoad(t_source_depth, px, s));
+    var d = textureLoad(t_source_depth, px, 0).r;
+    for (var s = 1; s < DEPTH_SAMPLES; s++) {
+        d = min(d, textureLoad(t_source_depth, px, s).r);
     }
     return d;
 }
@@ -142,7 +145,8 @@ pub(super) struct ParticleRenderer {
     module: Option<wgpu::ShaderModule>,
     layout: Option<wgpu::PipelineLayout>,
     /// Depth copy pipelines, single-sample source (`false`) and MSAA source (`true`).
-    depth_copies: HashMap<bool, wgpu::RenderPipeline>,
+    /// Depth copy pipelines by the scene's sample count.
+    depth_copies: HashMap<u32, wgpu::RenderPipeline>,
     pipelines: HashMap<(DrawKind, ParticleBlendMode, u32), wgpu::RenderPipeline>,
     /// Trails and ribbons of this frame.
     trails: TrailRenderer,
@@ -233,14 +237,17 @@ impl ParticleRenderer {
     }
 
     /// Creates the depth copy pipeline reading the scene depth through `source_layout`
-    /// (multisampled when `msaa`).
+    /// (multisampled when `samples > 1`).
     fn ensure_depth_copy(
         &mut self,
         device: &wgpu::Device,
         source_layout: &wgpu::BindGroupLayout,
-        msaa: bool,
+        samples: u32,
+        format: wgpu::TextureFormat,
     ) {
-        self.depth_copies.entry(msaa).or_insert_with(|| {
+        let msaa = samples > 1;
+        let constants = [("DEPTH_SAMPLES", f64::from(samples))];
+        self.depth_copies.entry(samples).or_insert_with(|| {
             let module = gpu_util::shader(
                 device,
                 "particle depth copy",
@@ -261,19 +268,19 @@ impl ParticleRenderer {
                     layout: &gpu_util::layout(device, "particle depth copy pl", &[source_layout]),
                     module: &module,
                     fragment: "fs_particle_depth",
-                    format: ParticleDepth::FORMAT,
+                    format,
                     blend: None,
                     depth: None,
                     samples: 1,
-                    constants: &[],
+                    constants: &constants[..usize::from(msaa)],
                 },
             )
         });
     }
 
-    /// The depth copy pipeline for a single-sample (`false`) or MSAA (`true`) scene depth.
-    pub(super) fn depth_copy(&self, msaa: bool) -> Option<&wgpu::RenderPipeline> {
-        self.depth_copies.get(&msaa)
+    /// The depth copy pipeline for a scene depth with `samples` per pixel.
+    pub(super) fn depth_copy(&self, samples: u32) -> Option<&wgpu::RenderPipeline> {
+        self.depth_copies.get(&samples)
     }
 
     /// Creates the shader module, layout and the pipeline of `kind` and `blend` at
@@ -570,6 +577,7 @@ impl Renderer {
         let device = &ctx.device;
         let layouts = [&self.pipelines.view_layout, &self.pipelines.lighting_layout];
         let msaa = samples > 1;
+        let depth_format = ParticleDepth::format(&ctx.adapter);
         self.particles.ensure_depth_copy(
             device,
             if msaa {
@@ -577,7 +585,8 @@ impl Renderer {
             } else {
                 &self.pipelines.particle_depth_layout
             },
-            msaa,
+            samples,
+            depth_format,
         );
         if let Some(targets) = self.targets.as_mut()
             && targets.particle_depth.is_none()
@@ -586,6 +595,7 @@ impl Renderer {
                 device,
                 &self.particles.scene_layout,
                 (targets.width, targets.height),
+                depth_format,
             ));
         }
         for blend in [ParticleBlendMode::Additive, ParticleBlendMode::Alpha] {

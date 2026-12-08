@@ -12,14 +12,14 @@ struct PrepareParams {
 };
 
 @group(0) @binding(0) var<uniform> prep: PrepareParams;
-@group(0) @binding(1) var t_depth: texture_depth_2d;
+@group(0) @binding(1) var t_depth: texture_2d<f32>;
 @group(0) @binding(2) var t_normal: texture_2d<f32>;
 
 @fragment
 fn fs_prepare(in: FullscreenOut) -> @location(0) vec4<f32> {
     let size = vec2<i32>(textureDimensions(t_depth));
     let px = min(vec2<i32>(in.position.xy) * 2, size - vec2<i32>(1));
-    let depth = textureLoad(t_depth, px, 0);
+    let depth = textureLoad(t_depth, px, 0).r;
     if depth <= 0.0 {
         // Sky (reversed Z far plane).
         return vec4<f32>(0.0);

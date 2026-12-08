@@ -24,7 +24,15 @@ thiserror.workspace = true
 pollster.workspace = true
 rayon.workspace = true
 
+[features]
+# Translates every shader the renderer builds to HLSL, MSL and GLSL ES and panics when one
+# does not (`src/shader_portability.rs`). For tests: always on in this crate's unit tests,
+# switched on for the rest of the workspace's tests by ember-runtime's dev-dependencies.
+shader-check = ["naga/glsl-out", "naga/hlsl-out", "naga/msl-out"]
+
 [dev-dependencies]
+# The backends of the shader check in this crate's unit tests.
+naga = { workspace = true, features = ["glsl-out", "hlsl-out", "msl-out"] }
 tempfile.workspace = true
 serde_json.workspace = true
 ron.workspace = true

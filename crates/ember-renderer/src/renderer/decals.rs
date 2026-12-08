@@ -159,7 +159,7 @@ impl DecalPass {
                 texture_entry(
                     0,
                     FS,
-                    wgpu::TextureSampleType::Depth,
+                    crate::pipelines::DEPTH_AS_FLOAT,
                     wgpu::TextureViewDimension::D2,
                 ),
                 float_texture(1, FS, false),

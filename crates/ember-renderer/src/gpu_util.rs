@@ -74,6 +74,8 @@ pub(crate) mod src {
 /// Creates a shader module from concatenated WGSL sources (WGSL has no includes).
 pub(crate) fn shader(device: &wgpu::Device, label: &str, parts: &[&str]) -> wgpu::ShaderModule {
     let source = parts.join("\n");
+    #[cfg(any(test, feature = "shader-check"))]
+    crate::shader_portability::check_source(label, &source);
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(source.into()),

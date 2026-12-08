@@ -210,7 +210,10 @@ pub(crate) struct Pipelines {
     pub bloom_downsample: wgpu::RenderPipeline,
     pub bloom_upsample: wgpu::RenderPipeline,
     pub exposure: wgpu::ComputePipeline,
-    pub resolve: wgpu::RenderPipeline,
+    /// The MSAA depth/normal resolve shader; [`Self::resolve_pipeline`] builds its pipeline
+    /// for a sample count.
+    resolve_module: wgpu::ShaderModule,
+    resolve_pl: wgpu::PipelineLayout,
     /// Resets one local shadow atlas tile (set as viewport) to the far depth, so
     /// the atlas can be loaded and only changed tiles rendered again.
     pub shadow_clear: wgpu::RenderPipeline,
@@ -288,6 +291,11 @@ fn depth_state(write: bool, compare: wgpu::CompareFunction) -> wgpu::DepthStenci
         bias: wgpu::DepthBiasState::default(),
     }
 }
+
+/// Sample type of depth buffers that shaders read with `textureLoad` (see the lighting
+/// layouts in `Pipelines::new`): the OpenGL backend cannot load from `texture_depth_*`.
+pub(crate) const DEPTH_AS_FLOAT: wgpu::TextureSampleType =
+    wgpu::TextureSampleType::Float { filterable: false };
 
 fn multisampled_texture(
     binding: u32,
@@ -492,14 +500,12 @@ impl Pipelines {
                 wgpu::TextureViewDimension::Cube,
             )
         };
-        let depth_texture = |binding| {
-            texture_entry(
-                binding,
-                FS,
-                wgpu::TextureSampleType::Depth,
-                wgpu::TextureViewDimension::D2,
-            )
-        };
+        // Depth buffers read with `textureLoad` bind as unfilterable floats (`texture_2d<f32>`)
+        // rather than `texture_depth_2d`: WebGPU allows both, but the OpenGL backend cannot
+        // translate `textureLoad` from depth textures, so the renderer would fail to start on
+        // GL-only machines. Comparison sampling (shadow maps) keeps the depth type.
+        let depth_texture =
+            |binding| texture_entry(binding, FS, DEPTH_AS_FLOAT, wgpu::TextureViewDimension::D2);
         // The lighting group is also read by the volumetric fog's light injection (compute).
         let lit_texture =
             |binding, sample_type, dimension| texture_entry(binding, LIT, sample_type, dimension);
@@ -646,7 +652,7 @@ impl Pipelines {
         let particle_depth_ms_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("particle depth layout (msaa)"),
-                entries: &[multisampled_texture(1, wgpu::TextureSampleType::Depth)],
+                entries: &[multisampled_texture(1, DEPTH_AS_FLOAT)],
             });
         let particle_depth_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -656,7 +662,7 @@ impl Pipelines {
         let resolve_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("msaa resolve layout"),
             entries: &[
-                multisampled_texture(0, wgpu::TextureSampleType::Depth),
+                multisampled_texture(0, DEPTH_AS_FLOAT),
                 multisampled_texture(1, wgpu::TextureSampleType::Float { filterable: false }),
             ],
         });
@@ -785,20 +791,7 @@ impl Pipelines {
             "msaa resolve",
             &[src::FULLSCREEN, src::MSAA_RESOLVE],
         );
-        let resolve = fullscreen_pipeline(
-            device,
-            &FullscreenPipeline {
-                label: "msaa resolve pipeline",
-                layout: &layout(device, "msaa resolve pl", &[&resolve_layout]),
-                module: &resolve_module,
-                fragment: "fs_resolve",
-                format: NORMAL_FORMAT,
-                blend: None,
-                depth: Some(depth_state(true, wgpu::CompareFunction::Always)),
-                constants: &[],
-                samples: 1,
-            },
-        );
+        let resolve_pl = layout(device, "msaa resolve pl", &[&resolve_layout]);
 
         let shadow_clear_module = shader(device, "shadow tile clear", &[SHADOW_CLEAR_WGSL]);
         let shadow_clear = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -890,7 +883,8 @@ impl Pipelines {
             bloom_downsample,
             bloom_upsample,
             exposure,
-            resolve,
+            resolve_module,
+            resolve_pl,
             shadow_clear,
             dof_tile,
             dof_dilate,
@@ -910,6 +904,29 @@ impl Pipelines {
 
     /// Creates the shadow and forward pipelines for a vertex flavour and sample count, and
     /// the sky pipeline for the sample count, if they do not exist yet.
+    /// The MSAA depth/normal resolve pipeline for `samples` per pixel. The count is a
+    /// pipeline constant because GLSL ES cannot query it (`textureNumSamples`).
+    pub(crate) fn resolve_pipeline(
+        &self,
+        device: &wgpu::Device,
+        samples: u32,
+    ) -> wgpu::RenderPipeline {
+        fullscreen_pipeline(
+            device,
+            &FullscreenPipeline {
+                label: "msaa resolve pipeline",
+                layout: &self.resolve_pl,
+                module: &self.resolve_module,
+                fragment: "fs_resolve",
+                format: NORMAL_FORMAT,
+                blend: None,
+                depth: Some(depth_state(true, wgpu::CompareFunction::Always)),
+                constants: &[("SAMPLES", f64::from(samples))],
+                samples: 1,
+            },
+        )
+    }
+
     pub(crate) fn ensure_mesh(&mut self, device: &wgpu::Device, deformed: bool, samples: u32) {
         let flavour = usize::from(deformed);
         if self.shadow[flavour].is_none() {

@@ -12,7 +12,7 @@ struct BlurParams {
 // Half resolution, from `ssao_prepare.wgsl`: xyz normal, w linear view depth (0: sky).
 @group(0) @binding(1) var t_input: texture_2d<f32>;
 @group(0) @binding(2) var<uniform> blur_proj: BlurParams;
-@group(0) @binding(3) var t_blur_depth: texture_depth_2d;
+@group(0) @binding(3) var t_blur_depth: texture_2d<f32>;
 @group(0) @binding(4) var t_blur_normal: texture_2d<f32>;
 
 fn linear_depth(depth: f32) -> f32 {
@@ -60,7 +60,7 @@ fn fs_blur_h(in: FullscreenOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_blur_v(in: FullscreenOut) -> @location(0) vec4<f32> {
     let px = vec2<i32>(in.position.xy);
-    let depth = textureLoad(t_blur_depth, px, 0);
+    let depth = textureLoad(t_blur_depth, px, 0).r;
     if depth <= 0.0 {
         return vec4<f32>(1.0);
     }

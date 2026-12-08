@@ -40,6 +40,8 @@ rayon.workspace = true
 flate2.workspace = true
 
 [dev-dependencies]
+# Every test that renders also proves its shaders translate to every wgpu backend.
+ember-renderer = { workspace = true, features = ["shader-check"] }
 tempfile.workspace = true
 
 [[bin]]

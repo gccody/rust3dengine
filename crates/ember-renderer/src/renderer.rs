@@ -447,6 +447,8 @@ pub struct Renderer {
     warned_msaa: Option<u32>,
 
     targets: Option<Targets>,
+    /// The MSAA resolve pipeline and the sample count it was built for.
+    msaa_resolve: Option<(u32, wgpu::RenderPipeline)>,
     shadow_map: ShadowMap,
     shadow_atlas: ShadowAtlas,
     /// What each local shadow atlas tile was last rendered from.
@@ -698,6 +700,7 @@ impl Renderer {
             frame_index: 0,
             warned_msaa: None,
             targets: None,
+            msaa_resolve: None,
             shadow_map: ShadowMap::new(device, 1024, 1),
             shadow_atlas: ShadowAtlas::new(device, 1),
             shadow_cache: crate::shadow_cache::ShadowTileCache::default(),
@@ -1710,6 +1713,14 @@ impl Renderer {
             .is_some_and(|t| t.width == width && t.height == height && t.samples == samples)
         {
             return;
+        }
+        if samples > 1
+            && self
+                .msaa_resolve
+                .as_ref()
+                .is_none_or(|(s, _)| *s != samples)
+        {
+            self.msaa_resolve = Some((samples, self.pipelines.resolve_pipeline(device, samples)));
         }
         self.targets = Some(Targets::new(
             device,

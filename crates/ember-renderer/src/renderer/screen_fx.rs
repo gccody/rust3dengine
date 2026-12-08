@@ -203,7 +203,7 @@ impl FxPipelines {
                 texture_entry(
                     1,
                     CS,
-                    wgpu::TextureSampleType::Depth,
+                    crate::pipelines::DEPTH_AS_FLOAT,
                     wgpu::TextureViewDimension::D2,
                 ),
                 storage_rw_entry(5, CS),

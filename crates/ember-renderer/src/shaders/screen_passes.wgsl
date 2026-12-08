@@ -8,7 +8,7 @@
 
 @group(0) @binding(0) var<uniform> fx: ScreenFx;
 // Linear depth pass: the single-sample (resolved) scene depth and the output.
-@group(0) @binding(1) var t_scene_depth: texture_depth_2d;
+@group(0) @binding(1) var t_scene_depth: texture_2d<f32>;
 @group(0) @binding(5) var<storage, read_write> linear_depth_out: array<f32>;
 // Composite pass (inside the forward pass, so it cannot read the depth attachment): the
 // integrated fog volume, the linear depth and a linear sampler.
@@ -28,7 +28,7 @@ fn cs_linear_depth(@builtin(global_invocation_id) id: vec3<u32>) {
     if index >= arrayLength(&linear_depth_out) {
         return;
     }
-    let d = textureLoad(t_scene_depth, vec2<i32>(id.xy), 0);
+    let d = textureLoad(t_scene_depth, vec2<i32>(id.xy), 0).r;
     if d <= 0.0 {
         linear_depth_out[index] = FX_FAR_DEPTH;
         return;

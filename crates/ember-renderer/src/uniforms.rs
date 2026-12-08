@@ -329,6 +329,9 @@ pub(crate) struct SkyUniform {
     pub params: [f32; 4],
     /// rgb: tint.
     pub tint: [f32; 4],
+    /// x: the last mip of the prefiltered environment (the fog colour samples it). Passed
+    /// rather than queried with `textureNumLevels`, which GLSL ES cannot express.
+    pub mips: [f32; 4],
 }
 
 #[repr(C)]
@@ -533,7 +536,7 @@ mod tests {
         // Uniform blocks stay below the guaranteed 64 KiB binding size.
         assert!(size_of::<LightsUniform>() <= 65536);
         assert_eq!(size_of::<FogUniform>(), 6 * 16);
-        assert_eq!(size_of::<SkyUniform>(), 2 * 16);
+        assert_eq!(size_of::<SkyUniform>(), 3 * 16);
         assert_eq!(size_of::<SsaoUniform>(), 128 + 2 * 16);
         assert_eq!(size_of::<TonemapUniform>(), 11 * 16);
         assert_eq!(size_of::<BloomUniform>(), 2 * 16);
