@@ -200,23 +200,39 @@ impl ProceduralSky {
     /// Renders the sky into an equirectangular image of the given size.
     #[must_use]
     pub fn to_equirect(&self, width: u32, height: u32) -> RgbaF32Image {
-        let width = width.max(2);
-        let height = height.max(1);
-        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
-        for y in 0..height {
-            let theta = (y as f32 + 0.5) / height as f32 * std::f32::consts::PI;
-            let dir_y = theta.cos();
-            // The gradient is rotationally symmetric, so one value per row suffices.
-            let c = self.radiance(Vec3::new(theta.sin(), dir_y, 0.0));
-            for _ in 0..width {
-                pixels.extend_from_slice(&[c.x, c.y, c.z, 1.0]);
-            }
+        vertical_gradient_equirect(width, height, |dir| self.radiance(dir))
+    }
+}
+
+/// An equirectangular image of a sky that only varies with elevation (a gradient):
+/// `radiance` is called once per row with a unit direction (Y up) and its value fills the
+/// row. Non-finite or negative values become black. Hosts use it for gradient skies
+/// whose parameters live outside the renderer.
+#[must_use]
+pub fn vertical_gradient_equirect(
+    width: u32,
+    height: u32,
+    radiance: impl Fn(Vec3) -> Vec3,
+) -> RgbaF32Image {
+    let width = width.max(2);
+    let height = height.max(1);
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        let theta = (y as f32 + 0.5) / height as f32 * std::f32::consts::PI;
+        let c = radiance(Vec3::new(theta.sin(), theta.cos(), 0.0));
+        let c = if c.is_finite() {
+            c.max(Vec3::ZERO)
+        } else {
+            Vec3::ZERO
+        };
+        for _ in 0..width {
+            pixels.extend_from_slice(&[c.x, c.y, c.z, 1.0]);
         }
-        RgbaF32Image {
-            width,
-            height,
-            pixels,
-        }
+    }
+    RgbaF32Image {
+        width,
+        height,
+        pixels,
     }
 }
 
@@ -388,6 +404,23 @@ mod tests {
         ));
         let huge = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 99999 +X 99999\n".to_vec();
         assert!(matches!(decode_hdr(&huge), Err(RenderError::HdrDecode(_))));
+    }
+
+    #[test]
+    fn gradient_equirect_rows_follow_elevation_and_clean_values() {
+        let img = vertical_gradient_equirect(4, 8, |d| {
+            if d.y > 0.9 {
+                Vec3::splat(f32::NAN)
+            } else {
+                Vec3::splat(d.y)
+            }
+        });
+        assert_eq!((img.width, img.height), (4, 8));
+        // The top row is NaN in, black out; rows go from up (+) to down (-).
+        assert_eq!(&img.pixels[0..4], &[0.0, 0.0, 0.0, 1.0]);
+        let row = |r: usize| img.pixels[r * 16];
+        assert!(row(1) > row(3) && row(3) > 0.0);
+        assert_eq!(row(7), 0.0, "negative radiance clamps to zero");
     }
 
     #[test]
