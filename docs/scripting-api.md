@@ -1150,6 +1150,8 @@ is fading out resumes it from its current time and weight.
 | `clip_length(clip: str)` | `float` | Length of a clip. |
 | `add_animation_event(clip: str, name: str, time: float)` | | Add an event marker; crossing it calls `on_animation_event(name)` on this entity. Markers can also be authored in the scene (`animator.events`). |
 | `root_motion` | `bool` | When on, the root node's horizontal motion (and, with `animator.root_motion_yaw`, its turning) moves this entity instead of the bone (`animator.root_node` picks the node; default: the topmost translated node). With `animator.root_motion_manual` the motion is computed but not applied. |
+| `root_motion_rotation` / `root_motion_manual` | `bool` | The animator's `root_motion_yaw` (also extract turning, read with `root_motion_yaw()`) and `root_motion_manual` (compute the motion without applying it) settings, for characters spawned by scripts. |
+| `set_root_motion_node(node: str)` / `root_motion_node()` | / `str` | The node whose motion is extracted, by name (`animator.root_node`; `""` restores the default, the topmost translated node). Unknown names are errors listing the model's nodes. `root_motion_node()` names the node in use. |
 | `root_motion_delta()` / `root_motion_yaw()` | `vec3` / `float` | This frame's root motion: world-space displacement and yaw change in radians (read them in `on_late_update` and feed your own movement, e.g. a character controller, in manual mode). |
 | `set_morph_weight(index: int, weight: float)` / `morph_weight(index: int)` | `float` | Morph-target weights of a mesh entity (overridden by clips that animate them). |
 

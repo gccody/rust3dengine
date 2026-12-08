@@ -1067,6 +1067,14 @@ fn animation_checks_start() {
     arm.animation_speed = 1.0
     check(near(arm.animation_speed, 1.0), "animation_speed")
     check(not arm.root_motion, "root_motion")
+    arm.root_motion_rotation = true
+    arm.root_motion_manual = true
+    check(arm.root_motion_rotation and arm.root_motion_manual, "root_motion_rotation / root_motion_manual")
+    arm.root_motion_rotation = false
+    arm.root_motion_manual = false
+    arm.set_root_motion_node("Bone1")
+    check(arm.root_motion_node() == "Bone1", "set_root_motion_node / root_motion_node")
+    arm.set_root_motion_node("")
     arm.add_animation_event("bend", "bend_mid", 0.5)
     arm.play_animation_layer(1, "walk", true, 0.0)
     arm.set_animation_layer(1, 0.0, true)

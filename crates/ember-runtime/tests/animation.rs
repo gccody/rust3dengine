@@ -406,6 +406,71 @@ fn root_motion_moves_the_animator_entity() {
 }
 
 #[test]
+fn scripts_configure_manual_root_motion() {
+    let src = r#"
+export var travelled: vec3 = vec3(0, 0, 0)
+export var yaw: bool = false
+export var manual: bool = false
+export var node: str = ""
+fn on_start() {
+    self.root_motion = true
+    self.root_motion_manual = true
+    self.root_motion_rotation = true
+    self.set_root_motion_node("Bone0")
+    yaw = self.root_motion_rotation
+    manual = self.root_motion_manual
+    node = self.root_motion_node()
+    self.play_animation("walk")
+}
+fn on_late_update(dt: float) {
+    travelled = travelled + self.root_motion_delta()
+}
+"#;
+    let assets = assets(&[("scripts/m.spk", src)]);
+    let (scene, root) = arm_scene(&assets, Some("scripts/m.spk"), |_| {});
+    let mut s = sim(&scene, assets.clone());
+    let start = s.state.world.get::<Transform>(root).unwrap().translation;
+    s.step_frames(180, DT);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+    assert_eq!(export(&s, root, "yaw"), Value::Bool(true));
+    assert_eq!(export(&s, root, "manual"), Value::Bool(true));
+    assert_eq!(export(&s, root, "node"), Value::str("Bone0"));
+    // Manual: the motion is reported (three 2-unit loops) but the entity stays put.
+    let Value::Vec3(travelled) = export(&s, root, "travelled") else {
+        panic!("vec3");
+    };
+    assert!(
+        travelled.abs_diff_eq(Vec3::new(0.0, 0.0, 6.0), 0.1),
+        "{travelled}"
+    );
+    assert_eq!(
+        s.state.world.get::<Transform>(root).unwrap().translation,
+        start
+    );
+    let animator = s.state.world.get::<Animator>(root).unwrap().clone();
+    assert_eq!(animator.root_node, Some(BONE0));
+
+    // Unknown nodes are errors naming the model's nodes; "" restores the default.
+    let src = r#"
+fn on_start() {
+    self.set_root_motion_node("")
+    self.set_root_motion_node("Tail")
+}
+"#;
+    let assets = self::assets(&[("scripts/n.spk", src)]);
+    let (scene, root) = arm_scene(&assets, Some("scripts/n.spk"), |a| a.root_node = Some(1));
+    let mut s = sim(&scene, assets);
+    s.step_frames(1, DT);
+    let errs = errors(&s);
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("no node `Tail`") && e.contains("Bone0")),
+        "{errs:?}"
+    );
+    assert_eq!(s.state.world.get::<Animator>(root).unwrap().root_node, None);
+}
+
+#[test]
 fn morph_weight_channels_and_bindings() {
     let src = r#"
 export var read_back: float = -1.0

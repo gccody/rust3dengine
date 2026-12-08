@@ -802,6 +802,94 @@ fn register_settings(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             edit_animator(s, id, |anim| anim.root_motion = on)
         }
     ));
+    reg!(r.property(
+        e.clone(),
+        "root_motion_rotation",
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let on = s
+                .world
+                .get::<Animator>(id)
+                .map(|a| a.root_motion_yaw)
+                .ok_or_else(|| format!("entity {id} has no animator"))?;
+            Ok(Value::Bool(on))
+        },
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            let on = boolean(a, 1)?;
+            edit_animator(s, id, |anim| anim.root_motion_yaw = on)
+        }
+    ));
+    reg!(r.property(
+        e.clone(),
+        "root_motion_manual",
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let on = s
+                .world
+                .get::<Animator>(id)
+                .map(|a| a.root_motion_manual)
+                .ok_or_else(|| format!("entity {id} has no animator"))?;
+            Ok(Value::Bool(on))
+        },
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            let on = boolean(a, 1)?;
+            edit_animator(s, id, |anim| anim.root_motion_manual = on)
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "set_root_motion_node",
+        &[Type::Str],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            let name = string(a, 1)?.to_owned();
+            alive(s, id)?;
+            let node = if name.is_empty() {
+                None
+            } else {
+                Some(with_runtime(s, id, |runtime, _| {
+                    let names = runtime.library.node_names();
+                    names.iter().position(|n| *n == name).ok_or_else(|| {
+                        format!(
+                            "the model has no node `{name}` (nodes: {})",
+                            names.join(", ")
+                        )
+                    })
+                })?)
+            };
+            edit_animator(s, id, |anim| anim.root_node = node)
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "root_motion_node",
+        &[],
+        Type::Str,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let chosen = s
+                .world
+                .get::<Animator>(id)
+                .map(|a| a.root_node)
+                .ok_or_else(|| format!("entity {id} has no animator"))?;
+            let node = with_runtime(s, id, |runtime, _| {
+                let library = &runtime.library;
+                Ok(chosen
+                    .or(library.default_root_motion_node())
+                    .and_then(|n| library.node_names().get(n).cloned())
+                    .unwrap_or_default())
+            })?;
+            Ok(Value::str(&node))
+        }
+    ));
     reg!(r.method(
         e.clone(),
         "add_animation_event",
