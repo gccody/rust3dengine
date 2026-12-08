@@ -1,6 +1,6 @@
 use super::*;
 use ember_core::glam::Vec3;
-use ember_core::{ColliderShape, GlobalTransform, Name, Parent};
+use ember_core::{ColliderShape, GlobalTransform, Name, Parent, Vehicle, VehicleWheel};
 
 const DT: f32 = 1.0 / 60.0;
 
@@ -1350,4 +1350,114 @@ fn a_woken_body_among_many_sleeping_ones_moves_alone() {
     assert_eq!(p.awake_body_count(), 0);
     assert_eq!(w.get::<Velocity>(pushed).unwrap().linear, Vec3::ZERO);
     assert!(p.moving.is_empty());
+}
+
+/// A minivan of four wheels (the front ones steer) at `at`.
+fn test_van(w: &mut World, at: Vec3) -> EntityId {
+    let body = w.spawn_named("Van");
+    w.insert(body, Transform::from_translation(at)).unwrap();
+    w.insert(
+        body,
+        RigidBody {
+            body_type: BodyType::Dynamic,
+            mass: 40.0,
+            ..RigidBody::default()
+        },
+    )
+    .unwrap();
+    w.insert(body, Vehicle::default()).unwrap();
+    w.insert(
+        body,
+        Collider {
+            shape: ColliderShape::Box {
+                half_extents: Vec3::new(0.48, 0.4, 1.16),
+            },
+            ..Collider::default()
+        },
+    )
+    .unwrap();
+    for (x, z) in [(0.57, 1.1), (0.57, -0.78), (-0.57, 1.1), (-0.57, -0.78)] {
+        let wheel = w.spawn_named("Wheel");
+        w.insert(wheel, Parent(body)).unwrap();
+        w.insert(wheel, Transform::from_translation(Vec3::new(x, -0.3, z)))
+            .unwrap();
+        w.insert(
+            wheel,
+            VehicleWheel {
+                radius: 0.25,
+                suspension_stiffness: 40.0,
+                traction: true,
+                steering: z > 0.0,
+                ..VehicleWheel::default()
+            },
+        )
+        .unwrap();
+    }
+    body
+}
+
+/// Twelve vans driving into each other and over a loose plank for four
+/// seconds; returns their final poses.
+fn drive_vans(sequential: bool) -> Vec<([f32; 3], [f32; 4])> {
+    let mut w = World::new();
+    let f = floor(&mut w);
+    w.get_mut::<Collider>(f).unwrap().shape = ColliderShape::Box {
+        half_extents: Vec3::new(100.0, 0.5, 100.0),
+    };
+    let plank = ball(&mut w, Vec3::new(0.0, 0.5, 6.0));
+    w.get_mut::<Collider>(plank).unwrap().shape = ColliderShape::Box {
+        half_extents: Vec3::new(3.0, 0.15, 1.0),
+    };
+    let vans: Vec<EntityId> = (0..12)
+        .map(|i| {
+            let at = Vec3::new((i % 4) as f32 * 1.5 - 2.0, 0.8, (i / 4) as f32 * 3.5);
+            test_van(&mut w, at)
+        })
+        .collect();
+    for (i, &v) in vans.iter().enumerate() {
+        *w.get_mut::<Vehicle>(v).unwrap() = Vehicle {
+            engine_force: 40.0 + 10.0 * i as f32,
+            brake: 0.0,
+            steering: (i as f32 - 6.0) * 0.05,
+        };
+    }
+    let mut p = Physics::new(Vec3::new(0.0, -9.81, 0.0));
+    p.vehicles.sequential = sequential;
+    step(&mut p, &mut w, 240);
+    assert_eq!(p.vehicle_count(), 12);
+    vans.iter()
+        .map(|&v| {
+            let t = *w.get::<Transform>(v).unwrap();
+            (t.translation.to_array(), t.rotation.to_array())
+        })
+        .collect()
+}
+
+/// Many vehicles cast their wheel rays in parallel (`Vehicles::update`),
+/// with bit-identical results to casting one vehicle after another, wheels
+/// on other dynamic bodies included.
+#[test]
+fn parallel_vehicle_casts_match_sequential_ones() {
+    let parallel = drive_vans(false);
+    assert_eq!(parallel, drive_vans(true));
+    // The vans did drive (more than 4 m from the origin).
+    assert!(
+        parallel.iter().all(|(t, _)| t[0].hypot(t[2]) > 4.0),
+        "{parallel:?}"
+    );
+}
+
+/// Small steps of several simulations at once share the small step pool
+/// (one at a time, the others on their own pool) without waiting on each
+/// other forever, and give the same results as one simulation alone.
+#[test]
+fn simultaneous_small_steps_finish_alike() {
+    let alone = drive_vans(false);
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let runs: Vec<_> = (0..6).map(|_| scope.spawn(|| drive_vans(false))).collect();
+        runs.into_iter().map(|r| r.join().unwrap()).collect()
+    });
+    for r in results {
+        assert_eq!(r, alone);
+    }
 }

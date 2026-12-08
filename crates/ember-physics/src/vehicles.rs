@@ -84,12 +84,89 @@ pub(crate) struct Vehicles {
     /// Mount pose (relative to the chassis) of every wheel entity, taken
     /// when the physics first saw it.
     mounts: BTreeMap<EntityId, (Vec3, Quat)>,
+    /// Casts the wheel rays one vehicle after another even when there are
+    /// many (tests compare it with the parallel casts).
+    #[cfg(test)]
+    pub(crate) sequential: bool,
 }
+
+/// Vehicles per parallel batch of wheel casts (and the fewest that are
+/// cast in parallel): about 30 µs of casts, more than handing a batch to
+/// another thread costs.
+const PARALLEL_VEHICLES_MIN: usize = 8;
 
 impl Vehicles {
     /// Number of simulated vehicles.
     pub(crate) fn len(&self) -> usize {
         self.states.len()
+    }
+
+    /// Runs every vehicle's suspension and tyre model for a step of `dt`
+    /// seconds (before rapier integrates). Parked, sleeping vehicles are
+    /// skipped: nothing about them can change.
+    ///
+    /// The wheel rays of many vehicles are cast in parallel on the current
+    /// thread pool ([`vehicle_model::cast`] only reads the scene); the
+    /// impulses follow one vehicle after another in ascending entity order,
+    /// so the result is the same as a fully sequential update.
+    pub(crate) fn update(&mut self, world: &mut rp::PhysicsWorld, dt: f32) {
+        if self.states.is_empty() {
+            return;
+        }
+        let rp::PhysicsWorld {
+            broad_phase,
+            narrow_phase,
+            bodies,
+            colliders,
+            ..
+        } = world;
+        let mut active: Vec<&mut VehicleState> = Vec::with_capacity(self.states.len());
+        for state in self.states.values_mut() {
+            let Some(rb) = bodies.get(state.chassis) else {
+                continue;
+            };
+            if rb.is_sleeping() && !state.driven {
+                continue;
+            }
+            for (spin, wheel) in state.previous_spin.iter_mut().zip(&state.model) {
+                *spin = wheel.rotation;
+            }
+            state.last_dt = dt;
+            active.push(state);
+        }
+        if dt.is_nan() || dt <= 0.0 {
+            return;
+        }
+        {
+            let (bodies, colliders) = (&*bodies, &*colliders);
+            let dispatcher = narrow_phase.query_dispatcher();
+            let cast = |state: &mut &mut VehicleState| {
+                let Some(rb) = bodies.get(state.chassis) else {
+                    return;
+                };
+                let filter = rp::QueryFilter::default()
+                    .exclude_sensors()
+                    .exclude_rigid_body(state.chassis);
+                let queries = broad_phase.as_query_pipeline(dispatcher, bodies, colliders, filter);
+                vehicle_model::cast(&mut state.model, rb, &queries);
+            };
+            #[cfg(test)]
+            let parallel = !self.sequential;
+            #[cfg(not(test))]
+            let parallel = true;
+            if parallel && active.len() >= PARALLEL_VEHICLES_MIN {
+                use rayon::prelude::*;
+                active
+                    .par_iter_mut()
+                    .with_min_len(PARALLEL_VEHICLES_MIN)
+                    .for_each(cast);
+            } else {
+                active.iter_mut().for_each(cast);
+            }
+        }
+        for state in active {
+            vehicle_model::respond(&mut state.model, state.chassis, dt, bodies, colliders);
+        }
     }
 }
 
@@ -236,44 +313,6 @@ impl Physics {
             });
         }
         specs
-    }
-
-    /// Runs every vehicle's suspension and tyre model for a step of `dt`
-    /// seconds (before rapier integrates). Parked, sleeping vehicles are
-    /// skipped: nothing about them can change.
-    pub(crate) fn update_vehicles(&mut self, dt: f32) {
-        if self.vehicles.states.is_empty() {
-            return;
-        }
-        let rp::PhysicsWorld {
-            broad_phase,
-            narrow_phase,
-            bodies,
-            colliders,
-            ..
-        } = &mut self.world;
-        for state in self.vehicles.states.values_mut() {
-            let Some(rb) = bodies.get(state.chassis) else {
-                continue;
-            };
-            if rb.is_sleeping() && !state.driven {
-                continue;
-            }
-            for (spin, wheel) in state.previous_spin.iter_mut().zip(&state.model) {
-                *spin = wheel.rotation;
-            }
-            let filter = rp::QueryFilter::default()
-                .exclude_sensors()
-                .exclude_rigid_body(state.chassis);
-            let queries = broad_phase.as_query_pipeline_mut(
-                narrow_phase.query_dispatcher(),
-                bodies,
-                colliders,
-                filter,
-            );
-            vehicle_model::update(&mut state.model, state.chassis, dt, queries);
-            state.last_dt = dt;
-        }
     }
 
     /// Poses the wheel entities after a step (local transforms under the

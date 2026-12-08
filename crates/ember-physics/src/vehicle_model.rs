@@ -28,7 +28,6 @@
 //! speed, so a braked car overshoots and jitters back and forth; the free
 //! rolling and engine behaviour, which tuned cars depend on, is unchanged.
 
-use rapier3d::pipeline::QueryPipelineMut;
 use rapier3d::prelude as rp;
 
 /// Godot's (and Bullet's) weight of the forward impulse in the friction
@@ -121,42 +120,49 @@ impl Wheel {
     }
 }
 
-/// Runs one step of the vehicle model for `chassis` with `wheels`: ray
-/// casts, suspension, tyre friction and wheel spin, as impulses on the
-/// chassis (Godot's `VehicleBody3D::_body_state_changed`). The query
-/// pipeline's filter must exclude the chassis.
-pub(crate) fn update(
+/// The first half of one step of the vehicle model (Godot's
+/// `VehicleBody3D::_body_state_changed`): places the wheels on the
+/// `chassis` body and casts their rays. The query pipeline's filter must
+/// exclude the chassis.
+///
+/// It reads the chassis and the scene only, and no vehicle's [`respond`]
+/// moves a collider or changes another chassis, so the casts of many
+/// vehicles can run in parallel and give exactly what one vehicle after
+/// another would.
+pub(crate) fn cast(
     wheels: &mut [Wheel],
-    chassis: rp::RigidBodyHandle,
-    dt: f32,
-    queries: QueryPipelineMut<'_>,
+    chassis: &rp::RigidBody,
+    queries: &rapier3d::pipeline::QueryPipeline<'_>,
 ) {
-    if wheels.is_empty() || dt.is_nan() || dt <= 0.0 {
-        return;
-    }
-    let Some(body) = queries.bodies.get(chassis) else {
-        return;
-    };
-    let pose = *body.position();
+    let pose = *chassis.position();
     for wheel in wheels.iter_mut() {
         wheel.hard_point = pose * wheel.params.mount;
         wheel.direction_ws = (pose.rotation * wheel.params.direction).normalize_or_zero();
         wheel.axle_ws = (pose.rotation * wheel.params.axle).normalize_or_zero();
+        ray_cast(wheel, queries, chassis);
     }
-    {
-        let pipeline = queries.as_ref();
-        for wheel in wheels.iter_mut() {
-            ray_cast(wheel, &pipeline, body);
-        }
+}
+
+/// The second half of one step, after [`cast`]: suspension, tyre friction
+/// and wheel spin, as impulses on the chassis. Ground bodies are read, not
+/// pushed.
+pub(crate) fn respond(
+    wheels: &mut [Wheel],
+    chassis: rp::RigidBodyHandle,
+    dt: f32,
+    bodies: &mut rp::RigidBodySet,
+    colliders: &rp::ColliderSet,
+) {
+    if wheels.is_empty() || dt.is_nan() || dt <= 0.0 {
+        return;
     }
+    let Some(body) = bodies.get_mut(chassis) else {
+        return;
+    };
     let mass = body.mass();
     for wheel in wheels.iter_mut() {
         suspension(wheel, mass);
     }
-    let bodies = queries.bodies;
-    let Some(body) = bodies.get_mut(chassis) else {
-        return;
-    };
     for wheel in wheels.iter() {
         let force = wheel.suspension_force.min(wheel.params.max_force);
         if force != 0.0 {
@@ -167,7 +173,7 @@ pub(crate) fn update(
             );
         }
     }
-    friction(wheels, chassis, bodies, queries.colliders, dt);
+    friction(wheels, chassis, bodies, colliders, dt);
     let Some(body) = bodies.get(chassis) else {
         return;
     };
