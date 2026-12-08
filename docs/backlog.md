@@ -339,3 +339,7 @@ fail there (llvmpipe GL, `WGPU_BACKEND=gl`; all pass on lavapipe Vulkan):
   read back to a buffer is all zero too).
 * **Volumetric fog** (3D storage textures) renders nothing.
 * Custom-shader readbacks, soft particles.
+* **NVIDIA's OpenGL driver is skipped.** wgpu asks it for a GL 3.3 core
+  context, which reports no cube-map arrays. Adapter selection skips it
+  with that reason, and the Vulkan adapter of the same GPU is used.
+  Running on it would need wgpu to request a 4.x context.

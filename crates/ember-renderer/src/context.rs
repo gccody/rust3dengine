@@ -1,4 +1,12 @@
 //! GPU device creation and window surface management.
+//!
+//! The engine has to start on whatever machine it lands on, not just the one it was written
+//! on, so the device is not simply "the first adapter wgpu offers". Every adapter of every
+//! backend is checked against what the renderer really needs (limits and the downlevel
+//! capabilities in [`REQUIRED_DOWNLEVEL_FLAGS`]), ranked (hardware before software, native
+//! APIs before OpenGL, the user's `WGPU_ADAPTER_NAME`/`WGPU_POWER_PREF` first), and tried in
+//! that order, so a driver that cannot run the engine (an OpenGL 3.3 context without compute
+//! shaders, say) falls through to the next GPU or backend with its reason logged.
 
 use crate::error::RenderError;
 
@@ -83,32 +91,58 @@ impl GpuContext {
         instance: wgpu::Instance,
         surface: Option<&wgpu::Surface<'_>>,
     ) -> Result<Self, RenderError> {
-        let adapter =
-            pollster::block_on(
-                instance.request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::from_env()
-                        .unwrap_or(wgpu::PowerPreference::HighPerformance),
-                    force_fallback_adapter: false,
-                    compatible_surface: surface,
-                    apply_limit_buckets: false,
-                }),
-            )
-            .map_err(|e| RenderError::NoAdapter(e.to_string()))?;
-
-        let info = adapter.get_info();
-        let defaults = wgpu::Limits::default();
-        let supported = adapter.limits();
-        if supported.max_texture_dimension_2d < defaults.max_texture_dimension_2d
-            || supported.max_storage_buffers_per_shader_stage < 2
-            || supported.max_bind_groups < defaults.max_bind_groups
-        {
-            return Err(RenderError::NoAdapter(format!(
-                "adapter '{}' ({:?}) does not meet the WebGPU default limits",
-                info.name, info.backend
-            )));
+        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+        let preference = AdapterPreference::from_env();
+        let infos: Vec<wgpu::AdapterInfo> = adapters.iter().map(wgpu::Adapter::get_info).collect();
+        let mut rejected = Vec::new();
+        for index in preference.order(&infos) {
+            let adapter = &adapters[index];
+            let info = &infos[index];
+            let mut missing = missing_requirements(
+                &Self::required_limits(adapter),
+                &adapter.limits(),
+                &adapter.get_downlevel_capabilities(),
+            );
+            if surface.is_some_and(|s| !adapter.is_surface_supported(s)) {
+                missing.push("cannot present to the window".to_owned());
+            }
+            if !missing.is_empty() {
+                rejected.push(format!("{}: {}", describe(info), missing.join(", ")));
+                continue;
+            }
+            match Self::open_device(adapter) {
+                Ok((device, queue)) => {
+                    for reason in &rejected {
+                        log::info!("ember-renderer skipped {reason}");
+                    }
+                    log::info!("ember-renderer using {}", describe(info));
+                    if let Some(warning) = software_adapter_warning(info) {
+                        log::warn!("{warning}");
+                    }
+                    return Ok(Self {
+                        instance,
+                        adapter: adapter.clone(),
+                        device,
+                        queue,
+                    });
+                }
+                Err(e) => rejected.push(format!("{}: device creation failed: {e}", describe(info))),
+            }
         }
-        let required_limits = Self::required_limits(&adapter);
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        Err(RenderError::NoAdapter(if rejected.is_empty() {
+            "no graphics adapter found (WGPU_BACKEND may exclude every installed one)".to_owned()
+        } else {
+            format!(
+                "no graphics adapter can run the renderer: {}",
+                rejected.join("; ")
+            )
+        }))
+    }
+
+    fn open_device(
+        adapter: &wgpu::Adapter,
+    ) -> Result<(wgpu::Device, wgpu::Queue), wgpu::RequestDeviceError> {
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("ember device"),
             // Adapter-specific format features unlock MSAA sample counts besides 4 (2x, 8x)
             // where the hardware supports them; timestamp queries (where available) time
@@ -116,28 +150,96 @@ impl GpuContext {
             required_features: adapter.features()
                 & (wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
                     | crate::renderer::TIMING_FEATURES),
-            required_limits,
+            required_limits: Self::required_limits(adapter),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
         }))
-        .map_err(|e| RenderError::DeviceCreation(e.to_string()))?;
-        log::info!(
-            "ember-renderer using '{}' ({:?}, {:?})",
-            info.name,
-            info.backend,
-            info.device_type
-        );
-        if let Some(warning) = software_adapter_warning(&info) {
-            log::warn!("{warning}");
-        }
-        Ok(Self {
-            instance,
-            adapter,
-            device,
-            queue,
-        })
     }
+}
+
+/// Capabilities below full WebGPU that the renderer relies on. Downlevel adapters (OpenGL,
+/// older D3D/Metal hardware) report the ones they lack; an adapter missing any of these is
+/// skipped instead of failing later with a black screen or a lost device.
+///
+/// * compute shaders: image-based lighting, exposure, linear depth, SH projection;
+/// * storage buffers in vertex and fragment shaders: per-draw data, skinning, morph
+///   targets, GI probes;
+/// * cube-map arrays: reflection probes;
+/// * comparison samplers: shadow filtering.
+pub const REQUIRED_DOWNLEVEL_FLAGS: wgpu::DownlevelFlags = wgpu::DownlevelFlags::COMPUTE_SHADERS
+    .union(wgpu::DownlevelFlags::VERTEX_STORAGE)
+    .union(wgpu::DownlevelFlags::FRAGMENT_STORAGE)
+    .union(wgpu::DownlevelFlags::CUBE_ARRAY_TEXTURES)
+    .union(wgpu::DownlevelFlags::COMPARISON_SAMPLERS);
+
+/// Why an adapter cannot run the renderer: every limit below `required` and every
+/// [`REQUIRED_DOWNLEVEL_FLAGS`] capability it lacks. Empty when it can.
+fn missing_requirements(
+    required: &wgpu::Limits,
+    supported: &wgpu::Limits,
+    downlevel: &wgpu::DownlevelCapabilities,
+) -> Vec<String> {
+    let mut missing = Vec::new();
+    required.check_limits_with_fail_fn(supported, false, |name, needed, offered| {
+        missing.push(format!("{name} {offered} < {needed}"));
+    });
+    let lacking = REQUIRED_DOWNLEVEL_FLAGS - downlevel.flags;
+    missing.extend(lacking.iter_names().map(|(name, _)| format!("no {name}")));
+    missing
+}
+
+/// How to order the adapters wgpu finds, from the environment: `WGPU_POWER_PREF` (`high`,
+/// the default, prefers discrete GPUs; `low` integrated ones) and `WGPU_ADAPTER_NAME` (a
+/// case-insensitive part of the adapter name that goes first).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct AdapterPreference {
+    low_power: bool,
+    name: Option<String>,
+}
+
+impl AdapterPreference {
+    fn from_env() -> Self {
+        Self {
+            low_power: wgpu::PowerPreference::from_env() == Some(wgpu::PowerPreference::LowPower),
+            name: std::env::var("WGPU_ADAPTER_NAME")
+                .ok()
+                .map(|n| n.trim().to_lowercase())
+                .filter(|n| !n.is_empty()),
+        }
+    }
+
+    /// Indices of `adapters` from most to least preferred: the named adapter, then real
+    /// GPUs by power preference, then virtual/unknown ones, then software rasterizers; within
+    /// each, native APIs (Vulkan, Metal, D3D12) before OpenGL. Ties keep wgpu's order.
+    fn order(&self, adapters: &[wgpu::AdapterInfo]) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..adapters.len()).collect();
+        order.sort_by_key(|&i| {
+            let info = &adapters[i];
+            let named = self
+                .name
+                .as_ref()
+                .is_some_and(|n| info.name.to_lowercase().contains(n));
+            let kind = match (info.device_type, self.low_power) {
+                (wgpu::DeviceType::DiscreteGpu, false)
+                | (wgpu::DeviceType::IntegratedGpu, true) => 0,
+                (wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu, _) => 1,
+                (wgpu::DeviceType::VirtualGpu, _) => 2,
+                (wgpu::DeviceType::Other, _) => 3,
+                (wgpu::DeviceType::Cpu, _) => 4,
+            };
+            (!named, kind, info.backend == wgpu::Backend::Gl)
+        });
+        order
+    }
+}
+
+/// `'name' (Backend, DeviceType)` for logs and errors.
+fn describe(info: &wgpu::AdapterInfo) -> String {
+    format!(
+        "'{}' ({:?}, {:?})",
+        info.name, info.backend, info.device_type
+    )
 }
 
 /// Explains a software rasterizer (llvmpipe/lavapipe, WARP, SwiftShader), or `None` for real
@@ -372,6 +474,90 @@ mod tests {
             transient_saves_memory: None,
             limit_bucket: None,
         }
+    }
+
+    fn kind(
+        name: &str,
+        device_type: wgpu::DeviceType,
+        backend: wgpu::Backend,
+    ) -> wgpu::AdapterInfo {
+        wgpu::AdapterInfo {
+            backend,
+            ..adapter(name, device_type)
+        }
+    }
+
+    fn names(preference: &AdapterPreference, adapters: &[wgpu::AdapterInfo]) -> Vec<String> {
+        preference
+            .order(adapters)
+            .into_iter()
+            .map(|i| adapters[i].name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn hardware_and_native_apis_are_preferred() {
+        use wgpu::{Backend, DeviceType};
+        let adapters = [
+            kind("llvmpipe", DeviceType::Cpu, Backend::Vulkan),
+            kind("nvidia gl", DeviceType::DiscreteGpu, Backend::Gl),
+            kind("intel", DeviceType::IntegratedGpu, Backend::Vulkan),
+            kind("nvidia", DeviceType::DiscreteGpu, Backend::Vulkan),
+            kind("virtio", DeviceType::VirtualGpu, Backend::Vulkan),
+        ];
+        let high = AdapterPreference::default();
+        assert_eq!(
+            names(&high, &adapters),
+            ["nvidia", "nvidia gl", "intel", "virtio", "llvmpipe"]
+        );
+        let low = AdapterPreference {
+            low_power: true,
+            name: None,
+        };
+        assert_eq!(
+            names(&low, &adapters),
+            ["intel", "nvidia", "nvidia gl", "virtio", "llvmpipe"]
+        );
+        let named = AdapterPreference {
+            low_power: false,
+            name: Some("llvm".into()),
+        };
+        assert_eq!(names(&named, &adapters)[0], "llvmpipe");
+        assert!(high.order(&[]).is_empty());
+    }
+
+    #[test]
+    fn missing_capabilities_are_named() {
+        let full = wgpu::DownlevelCapabilities::default();
+        let limits = wgpu::Limits::default();
+        assert!(missing_requirements(&limits, &limits, &full).is_empty());
+
+        // An OpenGL 3.3 context: no compute shaders, no cube-map arrays, tiny textures.
+        let downlevel = wgpu::DownlevelCapabilities {
+            flags: wgpu::DownlevelFlags::all()
+                - wgpu::DownlevelFlags::COMPUTE_SHADERS
+                - wgpu::DownlevelFlags::CUBE_ARRAY_TEXTURES,
+            ..full.clone()
+        };
+        let small = wgpu::Limits {
+            max_texture_dimension_2d: 2048,
+            ..limits.clone()
+        };
+        let missing = missing_requirements(&limits, &small, &downlevel);
+        assert_eq!(
+            missing,
+            [
+                "max_texture_dimension_2d 2048 < 8192",
+                "no COMPUTE_SHADERS",
+                "no CUBE_ARRAY_TEXTURES"
+            ]
+        );
+        // Capabilities the renderer does not use never reject an adapter.
+        let unused = wgpu::DownlevelCapabilities {
+            flags: REQUIRED_DOWNLEVEL_FLAGS,
+            ..full
+        };
+        assert!(missing_requirements(&limits, &limits, &unused).is_empty());
     }
 
     #[test]
