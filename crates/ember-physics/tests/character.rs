@@ -1,5 +1,5 @@
 //! Kinematic character controller: walking, wall sliding, steps, slopes,
-//! moving platforms and input validation.
+//! moving platforms, falling along walls and input validation.
 
 mod common;
 
@@ -384,4 +384,65 @@ fn several_moves_per_frame_compose_and_respect_layers() {
         "walked through the ignored wall: {}",
         pos(&w, c)
     );
+}
+
+#[test]
+fn falls_down_a_corner_between_two_walls() {
+    // The corner of two crossing boxes the TPS demo's player jumped into: the
+    // capsule touches both, and falling along them must not be blocked.
+    let (mut w, mut p) = world_with_floor();
+    let x0 = 61.88;
+    let z0 = 74.40;
+    body_box(
+        &mut w,
+        BodyType::Fixed,
+        Vec3::new(61.6783 - x0, 0.7, 73.5053 - z0),
+        Quat::from_xyzw(0.0, 0.342022, 0.0, 0.939692),
+        Vec3::new(4.2, 0.7, 0.3),
+    );
+    body_box(
+        &mut w,
+        BodyType::Fixed,
+        Vec3::new(62.7 - x0, 0.7, 73.746 - z0),
+        Quat::from_xyzw(0.0, 0.21644, 0.0, 0.976296),
+        Vec3::new(0.5, 0.7, 0.5),
+    );
+    let c = w.spawn_named("Player");
+    w.insert(c, Transform::from_translation(Vec3::new(0.0, 0.57, 0.0)))
+        .unwrap();
+    w.insert(
+        c,
+        RigidBody {
+            body_type: BodyType::KinematicPosition,
+            ..RigidBody::default()
+        },
+    )
+    .unwrap();
+    w.insert(
+        c,
+        Collider {
+            shape: ColliderShape::Capsule {
+                half_height: 0.5,
+                radius: 0.5,
+            },
+            offset: Vec3::new(0.0, 1.0, 0.0),
+            ..Collider::default()
+        },
+    )
+    .unwrap();
+    w.insert(c, CharacterController::default()).unwrap();
+    step(&mut p, &mut w, 1);
+    // Pressed into the corner, within the controller's skin of both walls.
+    for _ in 0..60 {
+        p.move_character(&mut w, c, Vec3::new(0.0, -5.0, 0.0), DT)
+            .unwrap();
+        step(&mut p, &mut w, 1);
+    }
+    let at = pos(&w, c);
+    assert!(at.y < 0.05, "stuck at {at}");
+    assert!(
+        at.x.abs() < 0.01 && at.z.abs() < 0.01,
+        "fell straight down: {at}"
+    );
+    assert!(p.is_grounded(c));
 }
