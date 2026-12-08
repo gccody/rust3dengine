@@ -8,6 +8,8 @@
 //! that order, so a driver that cannot run the engine (an OpenGL 3.3 context without compute
 //! shaders, say) falls through to the next GPU or backend with its reason logged.
 
+use std::sync::Arc;
+
 use crate::error::RenderError;
 
 /// The wgpu instance, adapter, device and queue shared by the renderer and (optionally) other
@@ -264,18 +266,27 @@ fn software_adapter_warning(info: &wgpu::AdapterInfo) -> Option<String> {
 /// A configured window surface (swapchain).
 #[derive(Debug)]
 pub struct WindowSurface {
-    surface: wgpu::Surface<'static>,
+    /// Shared with every acquired [`SurfaceFrame`], so the surface outlives
+    /// the frames still to be presented (possibly on another thread).
+    surface: Arc<wgpu::Surface<'static>>,
     config: wgpu::SurfaceConfiguration,
     configured: bool,
 }
 
 /// One acquired swapchain image. Render into [`SurfaceFrame::view`], then call
 /// [`WindowSurface::present`].
+///
+/// The frame keeps its surface alive: presenting it after the
+/// [`WindowSurface`] was dropped (a render thread finishing the last frame
+/// while the window closes) presents to a still-valid surface instead of
+/// failing inside wgpu.
 #[derive(Debug)]
 pub struct SurfaceFrame {
     texture: wgpu::SurfaceTexture,
     view: wgpu::TextureView,
     suboptimal: bool,
+    // Declared last: dropped after the swapchain image.
+    _surface: Arc<wgpu::Surface<'static>>,
 }
 
 impl SurfaceFrame {
@@ -353,7 +364,7 @@ impl WindowSurface {
             view_formats: vec![],
         };
         let mut this = Self {
-            surface,
+            surface: Arc::new(surface),
             config,
             configured: false,
         };
@@ -436,6 +447,7 @@ impl WindowSurface {
             texture,
             view,
             suboptimal,
+            _surface: Arc::clone(&self.surface),
         }))
     }
 
