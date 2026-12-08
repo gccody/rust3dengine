@@ -542,8 +542,11 @@ impl EditorCore {
             };
             // Windows cannot rename a folder while a file inside it is open:
             // the lock is let go for the rename and taken again in place. A
-            // fresh heartbeat keeps the folder counting as running meanwhile
-            // (and from then on, should the lock not come back).
+            // fresh heartbeat keeps the folder counting as running meanwhile.
+            // With the lock back it goes again (a crash must be offered for
+            // recovery at once, not once the heartbeat is old); without, the
+            // session runs on heartbeats like one on a file system without
+            // locks.
             #[cfg(windows)]
             let lock = match lock {
                 Some(held) => {
@@ -552,12 +555,16 @@ impl EditorCore {
                         .map_err(|e| io(&beat, e))?;
                     drop(held);
                     std::fs::rename(&starting, &dir).map_err(|e| io(&dir, e))?;
-                    File::options()
+                    let lock = File::options()
                         .read(true)
                         .write(true)
                         .open(dir.join(LOCK))
                         .ok()
-                        .filter(|f| f.try_lock().is_ok())
+                        .filter(|f| f.try_lock().is_ok());
+                    if lock.is_some() {
+                        let _ = std::fs::remove_file(dir.join(HEARTBEAT));
+                    }
+                    lock
                 }
                 None => {
                     std::fs::rename(&starting, &dir).map_err(|e| io(&dir, e))?;
