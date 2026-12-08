@@ -44,6 +44,8 @@ mod pool;
 mod renderer;
 pub mod samples;
 pub mod settings;
+#[cfg(any(test, feature = "shader-check"))]
+mod shader_portability;
 pub mod shadow;
 mod shadow_cache;
 mod targets;

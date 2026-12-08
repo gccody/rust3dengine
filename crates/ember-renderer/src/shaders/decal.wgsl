@@ -21,7 +21,7 @@ struct Decal {
     params2: vec4<f32>,
 };
 
-@group(1) @binding(0) var t_depth: texture_depth_2d;
+@group(1) @binding(0) var t_depth: texture_2d<f32>;
 @group(1) @binding(1) var t_normal: texture_2d<f32>;
 
 @group(2) @binding(0) var<uniform> decal: Decal;
@@ -65,7 +65,7 @@ struct DecalTargets {
 @fragment
 fn fs_decal(in: DecalOut) -> DecalTargets {
     let pixel = vec2<i32>(in.clip.xy);
-    let depth = textureLoad(t_depth, pixel, 0);
+    let depth = textureLoad(t_depth, pixel, 0).r;
     // Reversed Z: 0 is the far plane (nothing drawn there).
     if depth <= 0.0 {
         discard;

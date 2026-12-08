@@ -6,6 +6,8 @@ struct SkyParams {
     params: vec4<f32>,
     // rgb: tint.
     tint: vec4<f32>,
+    // x: last mip of t_sky_prefiltered (GLSL ES has no textureNumLevels).
+    mips: vec4<f32>,
 };
 
 struct SkyFog {
@@ -66,8 +68,7 @@ fn fs_sky(in: FullscreenOut) -> @location(0) vec4<f32> {
     if sky_fog.extra.x > 0.5 {
         let f = sky_fog_opacity(dir);
         if f > 0.0 {
-            let mips = f32(textureNumLevels(t_sky_prefiltered)) - 1.0;
-            let env = textureSampleLevel(t_sky_prefiltered, s_env, sky_env_dir(dir), mips).rgb
+            let env = textureSampleLevel(t_sky_prefiltered, s_env, sky_env_dir(dir), sky.mips.x).rgb
                 * sky.tint.rgb * sky.tint.w;
             var fc = mix(sky_fog.color_mode.rgb, env, clamp(sky_fog.extra.y, 0.0, 1.0));
             if sky_fog.sun_direction.w > 0.5 && sky_fog.extra.z > 0.0 {

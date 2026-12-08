@@ -97,6 +97,8 @@ impl Renderer {
         shader: &CompiledShader,
     ) -> Result<CustomShaderHandle, CustomShaderError> {
         let device = &ctx.device;
+        #[cfg(any(test, feature = "shader-check"))]
+        crate::shader_portability::check_module("custom material shader", &shader.module);
         let (module, error) = scoped(device, || {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("custom material shader"),

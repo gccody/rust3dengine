@@ -324,3 +324,16 @@ ahead on every stage except two numbers:
   `EXT_texture_webp` and `OMI_physics_shape` are not imported (the port's
   `tools/make_assets.py` converts the textures to JPEG and splits the
   collision shapes into their own file).
+
+## OpenGL rendering (portability audit, 2026-12-08)
+
+The renderer starts on wgpu's OpenGL backend and passes every shader
+translation check (`src/shader_portability.rs`), but 27 renderer tests
+still fail there (llvmpipe GL, `WGPU_BACKEND=gl`; all pass on lavapipe
+Vulkan): diffuse ambient from the environment is black, a single shadow
+cascade casts nothing, reflection probes, SSAO, volumetric fog and a few
+MSAA tests read wrong values. Suspected cause: wgpu's GL backend fixes a
+texture's GL target from its shape at creation (square with a multiple of
+6 layers: cube map; one layer: 2D), which disagrees with views the
+renderer uses (cubes written through 2D-array storage views, one-layer
+shadow arrays, single-cube probe atlases, 6-layer capture faces).

@@ -147,7 +147,9 @@ pub(crate) struct Targets {
 
 /// The scene depth as the particle pass samples it for the soft fade: an `R32Float` copy
 /// (each pixel's farthest sample with MSAA) written by a fullscreen pass right before the
-/// particle pass.
+/// particle pass, or `R16Float` where 32-bit float colour targets are not renderable
+/// (OpenGL ES and GL drivers without `EXT_color_buffer_float`; half floats keep about
+/// 0.1 % relative precision, ample for a fade over a few centimetres).
 ///
 /// The particle pass cannot sample the depth texture it tests against: wgpu records a
 /// read-only depth attachment with a *store* operation, which Vulkan's synchronisation
@@ -162,11 +164,31 @@ pub(crate) struct ParticleDepth {
 }
 
 impl ParticleDepth {
-    /// Format of the copy.
-    pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+    /// Format of the copy on `adapter`.
+    pub fn format(adapter: &wgpu::Adapter) -> wgpu::TextureFormat {
+        Self::format_for(
+            adapter
+                .get_texture_format_features(wgpu::TextureFormat::R32Float)
+                .allowed_usages,
+        )
+    }
 
-    pub fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, size: (u32, u32)) -> Self {
-        let view = target(device, "particle scene depth", size, Self::FORMAT, 1, 1)
+    /// `R32Float` when its `usages` allow rendering, `R16Float` otherwise.
+    fn format_for(usages: wgpu::TextureUsages) -> wgpu::TextureFormat {
+        if usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
+            wgpu::TextureFormat::R32Float
+        } else {
+            wgpu::TextureFormat::R16Float
+        }
+    }
+
+    pub fn new(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        size: (u32, u32),
+        format: wgpu::TextureFormat,
+    ) -> Self {
+        let view = target(device, "particle scene depth", size, format, 1, 1)
             .create_view(&wgpu::TextureViewDescriptor::default());
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("particle scene depth group"),
@@ -629,5 +651,24 @@ impl Readback {
             buffer,
             padded_row,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ParticleDepth;
+
+    #[test]
+    fn particle_depth_falls_back_to_half_floats_where_floats_are_not_renderable() {
+        let all = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT;
+        assert_eq!(
+            ParticleDepth::format_for(all),
+            wgpu::TextureFormat::R32Float
+        );
+        // OpenGL ES without `EXT_color_buffer_float` samples but cannot render R32Float.
+        assert_eq!(
+            ParticleDepth::format_for(wgpu::TextureUsages::TEXTURE_BINDING),
+            wgpu::TextureFormat::R16Float
+        );
     }
 }

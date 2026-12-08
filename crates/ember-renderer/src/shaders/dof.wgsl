@@ -33,14 +33,14 @@ struct DofParams {
 };
 
 @group(0) @binding(0) var t_color: texture_2d<f32>;
-@group(0) @binding(1) var t_depth: texture_depth_2d;
+@group(0) @binding(1) var t_depth: texture_2d<f32>;
 @group(0) @binding(2) var<uniform> dof: DofParams;
 // Tile pass: unused. Dilate pass: the tile CoCs. Gather: the dilated tile CoCs.
 @group(0) @binding(3) var t_tiles: texture_2d<f32>;
 
 // Distance from the camera plane of a reversed-Z depth value.
 fn dof_linear_depth(px: vec2<i32>) -> f32 {
-    let d = textureLoad(t_depth, px, 0);
+    let d = textureLoad(t_depth, px, 0).r;
     let v = dof.inv_proj * vec4<f32>(0.0, 0.0, d, 1.0);
     let w = select(v.w, 1e-8, abs(v.w) < 1e-8);
     return max(-v.z / w, 1e-4);

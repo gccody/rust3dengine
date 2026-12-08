@@ -1056,6 +1056,12 @@ impl Renderer {
                     if debug.is_data_view() { 1.0 } else { 0.0 },
                 ],
                 tint: tint.extend(ibl).to_array(),
+                mips: [
+                    self.environment.prefiltered_mips.saturating_sub(1) as f32,
+                    0.0,
+                    0.0,
+                    0.0,
+                ],
             }),
         );
     }
@@ -1271,9 +1277,10 @@ impl Renderer {
         // With MSAA the hulls are only in the multisampled depth: resolve it again so soft
         // particles, depth of field, lines and the wireframe see the outlines.
         if let Some(ms) = &targets.msaa
+            && let Some((_, resolve)) = &self.msaa_resolve
             && !plan.outline_batches.is_empty()
         {
-            Self::encode_depth_resolve(&self.pipelines.resolve, encoder, targets, ms);
+            Self::encode_depth_resolve(resolve, encoder, targets, ms);
         }
         mark(encoder, 3);
         if particles {
@@ -1329,7 +1336,7 @@ impl Renderer {
             .expect("lighting group created");
         let (Some(depth_copy), Some(copy)) = (
             targets.particle_depth.as_ref(),
-            self.particles.depth_copy(targets.msaa.is_some()),
+            self.particles.depth_copy(targets.samples),
         ) else {
             return;
         };
@@ -1536,8 +1543,10 @@ impl Renderer {
                 self.draw_batch(&mut pass, batch);
             }
         }
-        if let Some(ms) = &targets.msaa {
-            Self::encode_depth_resolve(&self.pipelines.resolve, encoder, targets, ms);
+        if let Some(ms) = &targets.msaa
+            && let Some((_, resolve)) = &self.msaa_resolve
+        {
+            Self::encode_depth_resolve(resolve, encoder, targets, ms);
         }
     }
 

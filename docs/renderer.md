@@ -1094,6 +1094,36 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   (65504) on the CPU, and non-finite inputs are sanitized. The forward and bloom shaders also
   clamp their output, so `Rgba16Float` targets never hold inf or NaN.
 
+## Portability
+
+The renderer runs on any adapter that meets the WebGPU default limits, on every wgpu backend:
+Vulkan, DirectX 12, Metal and OpenGL / OpenGL ES (the fallback of GPUs without a modern API;
+on OpenGL some lighting still renders wrong, see `docs/backlog.md`, "OpenGL rendering").
+Optional hardware features only add things: adapter-specific MSAA counts (else 4x),
+timestamp queries (else no GPU pass times), 32-bit float colour targets (else the soft-particle
+depth copy is `R16Float`). Rules for shaders, all enforced by the check below:
+
+- Depth buffers read with `textureLoad` bind as `texture_2d<f32>` /
+  `texture_multisampled_2d<f32>` with an unfilterable-float layout (`DEPTH_AS_FLOAT`), never
+  `texture_depth_*`: GLSL cannot load from depth textures. Shadow maps sample with comparison
+  and keep the depth type.
+- No `textureNumLevels` / `textureNumSamples` (GLSL ES lacks them): mip counts come in
+  uniforms, sample counts as pipeline constants (`SAMPLES`, `DEPTH_SAMPLES`), one pipeline per
+  count.
+
+**Shader check.** A test machine only compiles shaders for its own backend. In test builds every
+module `gpu_util::shader` or `create_custom_shader` creates is also translated with naga to
+HLSL shader model 5.1 (DirectX 12 with FXC), MSL 2.1 (macOS 10.14 / iOS 12) and GLSL ES 3.10, with
+pipeline overrides resolved, and the test panics naming the shader and backend that fail
+(`src/shader_portability.rs`). It is always on in the renderer's unit tests and behind the
+`shader-check` feature elsewhere, which ember-runtime's dev-dependencies switch on, so the
+whole workspace's tests (games, editor, every lazily built pipeline) check their shaders.
+
+**Other backends locally.** Mesa's software drivers render on any Linux machine:
+`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json WGPU_BACKEND=vulkan cargo test -p
+ember-renderer` (lavapipe Vulkan) and `__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
+WGPU_BACKEND=gl cargo test -p ember-renderer` (llvmpipe OpenGL).
+
 ## Testing
 
 - Synchronisation check: run GPU tests on Vulkan with the Khronos validation layer's
