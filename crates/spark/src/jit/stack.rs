@@ -396,7 +396,11 @@ mod tests {
         let t = std::thread::Builder::new()
             .stack_size(RESERVE + MIN_NATIVE / 2)
             .spawn(|| {
-                if stack_low().is_some() {
+                // Windows rounds a thread's stack up (to 64 KiB): judged by
+                // what the thread got, not what it asked for.
+                if let Some(low) = stack_low()
+                    && here() - low < RESERVE + MIN_NATIVE
+                {
                     assert!(floor(here()).is_none());
                     assert!(!may_compile(here(), false));
                 }

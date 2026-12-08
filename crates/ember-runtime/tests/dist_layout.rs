@@ -97,7 +97,13 @@ fn the_export_code_finds_every_player_of_a_dist_folder() {
         .parent()
         .unwrap()
         .to_path_buf();
-    assert_eq!(editor_dir, dist);
+    // Compared canonically: Python spells the temp folder in full, where
+    // Windows' temp path may carry short (8.3) names such as `RUNNER~1`.
+    std::fs::create_dir_all(&dist).unwrap();
+    assert_eq!(
+        std::fs::canonicalize(&editor_dir).unwrap(),
+        std::fs::canonicalize(&dist).unwrap()
+    );
     for (name, path) in players {
         let target = ExportTarget::from_name(name).unwrap();
         let path = PathBuf::from(path.as_str().unwrap());
