@@ -262,6 +262,7 @@ impl Simulation {
             }
             Step::FixedBegin => {
                 let fixed = self.stepper.step();
+                self.state.fixed_hooks_started = Some(std::time::Instant::now());
                 // Everything in a fixed step reads the fixed-step input layer.
                 self.state.input.set_fixed_context(true);
                 self.update_actions(fixed);
@@ -277,6 +278,10 @@ impl Simulation {
                 Flow::Done
             }
             Step::Navigation { dt } => {
+                // Navigation directly follows the fixed hooks.
+                if let Some(started) = self.state.fixed_hooks_started.take() {
+                    self.state.fixed_hooks_seconds = started.elapsed().as_secs_f64();
+                }
                 let calls = crate::navigation::fixed_update(&mut self.state, dt)
                     .into_iter()
                     .map(|id| Call {

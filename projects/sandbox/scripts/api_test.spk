@@ -570,6 +570,14 @@ fn on_fixed_update(dt: float) {
     check(near(dt, time.fixed_delta()), "fixed dt")
     drive_hero(dt)
     drive_walker(dt)
+    if fixed_steps == 1 {
+        // Busy work, timed by time.fixed_update_ms (checked in on_update).
+        var spin = 0
+        for i in 0..20000 {
+            spin += i
+        }
+        check(spin > 0, "spin")
+    }
 }
 
 // ---- retained UI (prefabs/ui_probe.prefab.ron) and immediate UI helpers
@@ -680,6 +688,7 @@ fn on_update(dt: float) {
         check(time.clock() > c0 and spin > 0, "time.clock advances within a hook")
     }
     if frames == 3 {
+        check(time.fixed_update_ms() >= 0.0 and time.fixed_update_ms() < 1000.0, "time.fixed_update_ms")
         physics_lab_queries()
         ui_layout_checks()
     }

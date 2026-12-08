@@ -599,6 +599,12 @@ fn on_start() {
 }
 ```
 
+`time.fixed_update_ms() -> float` is the wall-clock time in milliseconds
+that every script's `on_fixed_update` together took in the last fixed step
+(0 before the first): the script side of a fixed step, next to
+`physics.step_ms()` for the physics side. Benchmarks compare it with
+Godot's `_physics_process` time.
+
 It is real time, different on every run: use it to measure, never for
 gameplay (which must use `time.delta()` to stay deterministic and pause with
 the time scale).
