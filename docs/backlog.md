@@ -305,3 +305,22 @@ Ember is now faster at both sizes (1.74 against 3.26 ms with 1000 foxes,
   procedural sky stands in), no TonyMcMapface tonemapper (AgX is used), no
   `env` binding for the shadow distance (the port sets it in the scene) and
   no array sort in Spark (the port carries a shell sort).
+
+## Godot vehicle comparison (`projects/truck_town`, 2026-12-08)
+
+The port of Godot's Truck Town demo compares raycast vehicles, joints and
+rendering with Godot 4.7.2 and Jolt (see the project README). Ember is
+ahead on every stage except two numbers:
+
+* **Godot's median traffic step is lower** (0.37 against 0.49 ms; the
+  averages are level at 0.50 and 0.49 because Godot's steps spike). Of
+  Ember's step, the wheel casts take 0.13 ms (about 1 µs a ray into the
+  town's triangle mesh), rapier 0.19 ms, the write-back 0.09 ms (the
+  global transforms of 64 car subtrees) and the sync 0.05 ms.
+* **Spawning a trailer or tow truck** takes 0.53–0.59 ms against Godot's
+  0.36–0.42 ms (prefab instancing plus building the joints and wheels).
+* **Missing features met while porting:** decals have no cull mask (the
+  cars' blob shadows also darken their own wheels), and glTF
+  `EXT_texture_webp` and `OMI_physics_shape` are not imported (the port's
+  `tools/make_assets.py` converts the textures to JPEG and splits the
+  collision shapes into their own file).

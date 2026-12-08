@@ -1,0 +1,81 @@
+// Truck Town follow camera: Godot's vehicles/follow_camera.gd.
+//
+// Exterior: stays between `min_distance` and `max_distance` from the car's
+// camera base (2 m above the body), `height` above it, looking at it; the
+// field of view widens with speed. C cycles to the interior and top-down
+// views. The camera is a top-level entity (Godot's set_as_top_level), so it
+// does not swing with the car; it follows the car's interpolated pose.
+
+const FOV_SPEED_FACTOR = 60.0
+const FOV_SMOOTH_FACTOR = 0.2
+const FOV_CHANGE_MIN_SPEED = 0.05
+const PHYSICS_HZ = 120.0
+
+export var min_distance: float = 2.0
+export var max_distance: float = 4.0
+export var height: float = 1.5
+// The car's body (found as the sibling named "Body" when unset).
+export var body: entity
+
+var mode = 0
+var base_fov = 74.0
+var fov = 74.0
+var previous = vec3(0, 0, 0)
+
+fn on_start() {
+    if not body.valid() {
+        for c in self.parent.children() {
+            if c.name == "Body" {
+                body = c
+            }
+        }
+    }
+    base_fov = self.fov
+    fov = base_fov
+    // Detach from the car's root (keeps the world transform).
+    self.parent = world.find("No Such Entity")
+    previous = self.position
+}
+
+fn on_update(dt: float) {
+    if not body.valid() {
+        // The car was removed: so is its camera.
+        world.destroy(self)
+        return
+    }
+    if input.action_pressed("cycle_camera") {
+        mode = (mode + 1) % 3
+    }
+    let rot = body.render_rotation
+    let origin = body.render_position
+    if mode == 0 {
+        let target = origin + rot * vec3(0, 1.97449, 0)
+        var from = self.position - target
+        let d = from.length()
+        if d < min_distance {
+            from = from.normalized() * min_distance
+        } else if d > max_distance {
+            from = from.normalized() * max_distance
+        }
+        from.y = height
+        self.position = target + from
+        self.look_at(target)
+    } else if mode == 1 {
+        // InteriorCameraPosition: the driver's seat, looking ahead.
+        self.position = origin + rot * vec3(0, 0.9, 0.3)
+        self.rotation = rot * quat.from_axis_angle(vec3(0, 1, 0), math.pi())
+    } else {
+        // TopDownCameraPosition: 15.8 m above, looking down.
+        let p = origin + rot * vec3(0.00169557, 15.7771, 0.0955178)
+        self.position = p
+        self.rotation = quat.from_euler(math.radians(270.0), math.radians(180.0), 0.0)
+    }
+    // Wider view at speed: Godot measures the distance moved per physics
+    // tick; scale this frame's motion to one 120 Hz tick.
+    let ticks = math.max(dt * PHYSICS_HZ, 0.001)
+    let moved = math.abs(self.position.length() - previous.length()) / ticks
+    let desired = math.clamp(base_fov + (moved - FOV_CHANGE_MIN_SPEED) * FOV_SPEED_FACTOR, base_fov, 100.0)
+    fov = math.lerp(fov, desired, 1.0 - math.pow(1.0 - FOV_SMOOTH_FACTOR, ticks))
+    self.fov = fov
+    previous = self.position
+}
