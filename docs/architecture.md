@@ -301,7 +301,16 @@ up only for entities that have a pose on themselves or an ancestor.
   bit-identical to a serial step for any number of threads
   (`tests/parallel.rs`), so simulations stay deterministic. Heavy contact
   scenes benefit most: 500 overlapping cylinders went from 5.6 s to 1.2 s
-  for the first step on 20 threads.
+  for the first step on 20 threads. Small steps go the other way: rapier
+  synchronises its workers several times per step, and with a few dozen
+  bodies waiting for twenty (partly slower) cores costs more than the work.
+  A step with at most 256 awake bodies therefore runs on a dedicated
+  4-thread pool (`small_step_pool`, one step at a time; others use their
+  own pool), together with the vehicles' update, whose wheel casts run in
+  parallel there (`vehicle_model::cast` only reads the scene; the impulses
+  follow in entity order, so results are bit-identical). Truck Town's 64-car
+  traffic: vehicles 0.28 → 0.13 ms, rapier 0.25 → 0.19 ms, worst step
+  2.7 → 0.7 ms.
 * **Patched rapier.** Ember builds rapier from `third_party/rapier3d`
   (`[patch.crates-io]` in the root `Cargo.toml`). The patches remove the
   serial parts of a pile-up step: contacts beyond the persistent graph's

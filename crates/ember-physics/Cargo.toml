@@ -17,10 +17,10 @@ rapier3d.workspace = true
 glam.workspace = true
 log.workspace = true
 thiserror.workspace = true
+rayon.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
-rayon.workspace = true
 
 [[bench]]
 name = "sync"

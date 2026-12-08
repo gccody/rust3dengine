@@ -98,6 +98,69 @@ use events::EventCollector;
 use joints::JointState;
 use shapes::{MeshShapeKey, ShapeCache};
 
+/// Most awake bodies a step may have to run on [`small_step_pool`].
+const SMALL_STEP_BODIES: usize = 256;
+
+/// Threads of [`small_step_pool`].
+const SMALL_STEP_THREADS: usize = 4;
+
+/// The thread pool for steps of a few hundred awake bodies or fewer.
+///
+/// Rapier's parallel solver synchronises its workers several times per
+/// step. With a few cars or a few dozen boxes there is little work between
+/// those barriers, and on a machine with many (and partly slower) cores
+/// waiting for every worker of the global pool costs more than the work:
+/// the 64-car traffic of `projects/truck_town` steps in 0.25 ms on 20
+/// threads (worst steps 2 ms) and in 0.20 ms on 4 (worst 1 ms), and its
+/// wheel casts only win in parallel on a pool that is already awake.
+/// Results are the same on any number of threads (`tests/parallel.rs`).
+fn small_step_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(SMALL_STEP_THREADS)
+            .thread_name(|i| format!("ember-physics-{i}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+/// Set while a step runs on [`small_step_pool`]. One step at a time: a
+/// step blocks a worker on work it handed to the pool (rapier's deferred
+/// tree optimisation), so steps of several simulations at once (parallel
+/// tests, several worlds) could take every worker and wait forever. The
+/// others step on their own pool, as before.
+static SMALL_STEP_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Runs `step` on [`small_step_pool`] when the step is small, the caller's
+/// pool is larger and no other step is using it; otherwise in place.
+fn run_step<R: Send>(small: bool, step: impl FnOnce() -> R + Send) -> R {
+    use std::sync::atomic::Ordering;
+    let pool = small
+        .then(small_step_pool)
+        .flatten()
+        .filter(|_| rayon::current_num_threads() > SMALL_STEP_THREADS);
+    let Some(pool) = pool else {
+        return step();
+    };
+    if SMALL_STEP_BUSY
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return step();
+    }
+    /// Frees the pool even if the step panics.
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            SMALL_STEP_BUSY.store(false, Ordering::Release);
+        }
+    }
+    let _release = Release;
+    pool.install(step)
+}
+
 /// Fewest awake root bodies the write-back writes with parallel passes over
 /// the ECS (see `Physics::write_back_roots`); below it, a few lookups per
 /// body cost less than visiting every entity.
@@ -2182,14 +2245,19 @@ impl Physics {
             });
         }
         self.world.integration_parameters.dt = dt;
-        {
-            let _s = ember_core::profiler::scope("physics: vehicles");
-            self.update_vehicles(dt);
-        }
-        {
+        // The vehicles' wheel casts and rapier's step run on the same pool,
+        // which a small step keeps small (see `small_step_pool`).
+        let small = self.world.islands.num_active_bodies() <= SMALL_STEP_BODIES;
+        let (world, vehicles, collector) = (&mut self.world, &mut self.vehicles, &self.collector);
+        let simulate = move || {
+            {
+                let _s = ember_core::profiler::scope("physics: vehicles");
+                vehicles.update(world, dt);
+            }
             let _s = ember_core::profiler::scope("physics: rapier step");
-            self.world.step_with_events(&(), &self.collector);
-        }
+            world.step_with_events(&(), collector);
+        };
+        run_step(small, simulate);
         self.collect_events();
         self.age_character_touches(dt);
         self.check_joint_breaks(dt);
