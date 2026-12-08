@@ -1123,6 +1123,26 @@ depth copy is `R16Float`). Rules for shaders, all enforced by the check below:
   watchdog on weak GPUs): the irradiance convolution uses 1024 cosine-weighted samples per
   texel with filtered importance sampling instead of a 16 000-tap grid.
 
+**Adapter selection.** `GpuContext` does not take the first adapter wgpu offers. It lists the
+adapters of every enabled backend and skips the ones that cannot run the renderer. An adapter
+is skipped when a limit is below the renderer's requirements, when it lacks one of
+`REQUIRED_DOWNLEVEL_FLAGS`, or when it cannot present to the window. The downlevel flags are
+compute shaders, storage buffers in vertex and fragment shaders, cube-map arrays and
+comparison samplers. The remaining adapters are tried in this order:
+
+1. The adapter named by `WGPU_ADAPTER_NAME` (a case-insensitive part of its name).
+2. Hardware GPUs. Discrete GPUs come first, or integrated GPUs first with
+   `WGPU_POWER_PREF=low`.
+3. Virtual and unknown adapters.
+4. Software rasterizers.
+
+Within each group, Vulkan, Metal and DirectX 12 come before OpenGL. If device creation fails,
+the next adapter is tried. Skipped adapters are logged at `info` level with their reasons. When
+none is usable, `RenderError::NoAdapter` lists every adapter and why it was skipped. For
+example, NVIDIA's OpenGL driver gets a GL 3.3 context from wgpu, which has no cube-map arrays.
+`WGPU_BACKEND` (for example `vulkan`, `dx12`, `metal` or `gl`) limits the search to those
+backends.
+
 **Shader check.** A test machine only compiles shaders for its own backend. In test builds every
 module `gpu_util::shader` or `create_custom_shader` creates is also translated with naga to
 HLSL shader model 5.1 (DirectX 12 with FXC), MSL 2.1 (macOS 10.14 / iOS 12) and GLSL ES 3.10, with
