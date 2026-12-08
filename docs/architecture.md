@@ -161,8 +161,8 @@ logs the entity; a reader keeps a `ChangeCursor` and
 follow them). `World::update_global_transforms` recomputes only those
 subtrees, so a frame in which nothing moved costs nothing however large the
 world is. Readers that switch to one full pass when much of the world
-changed (the transform refresh and the physics sync, both past a quarter of
-the entities) read through `World::changes_since_at_most(cursor, max)`,
+changed (the transform refresh past a quarter of the entities, the physics
+sync past one logged edit per entity) read through `World::changes_since_at_most(cursor, max)`,
 which answers `Changes::All` as soon as more than `max` edits were logged,
 without collecting and sorting them: a crowd of animated skeletons edits
 most of the world every frame. A reader that writes into the world itself
@@ -170,7 +170,16 @@ skips its own writes with `World::changes_since_skipping(cursor, spans,
 max)`, where each span runs from one `World::change_cursor` to a later one:
 the physics leaves out its write-backs and render poses, so the awake bodies
 it just wrote are not compared again at the next step, while any other edit
-made in between is still seen. The transform refresh's full pass keeps its
+made in between is still seen. Each entry also records whether the edit was
+*local*: it touched only components nothing below the entity depends on
+(`World::is_local_component`: a vehicle's controls, velocities, lights,
+sounds, particle emitters, animation state; a system marks its own
+per-entity state local with `World::insert_local` / `World::get_mut_local`,
+as the particle simulation does). `World::moves_since_skipping` leaves
+those out: the transform refresh reads only the moves, and the physics sync
+follows only the moves into subtrees and into its collider comparison, so
+64 scripted cars setting their controls every tick do not make both revisit
+the thousand entities below the cars. The transform refresh's full pass keeps its
 layout (entities in depth-first order with their parent slots, so each
 skeleton stays together) and buffers between frames and rebuilds the layout
 only when an entity was spawned, despawned or re-parented. From 8192

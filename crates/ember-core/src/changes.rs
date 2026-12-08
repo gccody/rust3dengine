@@ -25,6 +25,16 @@
 //! a frame that animates most of the world then costs them nothing extra to
 //! detect, instead of a sort of every edit.
 //!
+//! Each entry also says whether the edit was *local*: it touched only
+//! components that nothing below the entity depends on (a vehicle's
+//! controls, a velocity, a light or a sound; see
+//! [`World::is_local_component`](crate::World::is_local_component)).
+//! Readers that follow an edit into the entity's subtree (world transforms,
+//! the physics sync) read only the other edits, the *moves*
+//! ([`World::moves_since_skipping`](crate::World::moves_since_skipping)),
+//! so a script steering 64 cars every tick does not make them revisit
+//! every wheel and mesh below the cars.
+//!
 //! Over-reporting is allowed (a `get_mut` that changes nothing is still
 //! logged); missing a change is not. Systems therefore still compare what
 //! they read against what they mirrored, but only for the logged entities.
@@ -65,6 +75,9 @@ pub(crate) struct ChangeLog {
     /// Edited entities in edit order (an entity edited several times in a
     /// row, with no cursor taken in between, appears once).
     entries: Vec<EntityId>,
+    /// Per entry: the edit was local (see the module docs). An entity
+    /// edited several times in a row is local only if every edit was.
+    local: Vec<bool>,
     /// The head when the last cursor was handed out: entries before it may
     /// be some reader's last one, so a repeat edit is logged again.
     sealed: u64,
@@ -76,53 +89,72 @@ impl ChangeLog {
         self.base + self.entries.len() as u64
     }
 
-    /// Logs an edit of `id`, dropping the oldest half of the log first if
-    /// it holds `limit` entries or more.
-    pub(crate) fn push(&mut self, id: EntityId, limit: usize) {
+    /// Logs an edit of `id` (`local`: see the module docs), dropping the
+    /// oldest half of the log first if it holds `limit` entries or more.
+    pub(crate) fn push(&mut self, id: EntityId, local: bool, limit: usize) {
         if self.head() > self.sealed && self.entries.last() == Some(&id) {
+            if let Some(last) = self.local.last_mut() {
+                *last &= local;
+            }
             return;
         }
         let limit = limit.max(2);
         if self.entries.len() >= limit {
-            let dropped = self.entries.len() / 2;
-            self.entries.drain(..dropped);
-            self.base += dropped as u64;
+            self.drop_oldest_half();
         } else if self.entries.len() == self.entries.capacity() {
             // Grow to the limit at once: logging edits every frame must not
             // allocate (the animation and particle updates are
             // allocation-free in steady state).
-            self.entries.reserve_exact(limit - self.entries.len());
+            self.reserve(limit);
         }
         self.entries.push(id);
+        self.local.push(local);
     }
 
-    /// Logs edits of every id of `ids`, as [`ChangeLog::push`] on each
-    /// would, but with bulk copies (a crowd's pose writes log 100,000 bones a
-    /// frame). Repeats inside `ids` stay logged: an over-count.
+    /// Logs edits (not local) of every id of `ids`, as [`ChangeLog::push`]
+    /// on each would, but with bulk copies (a crowd's pose writes log
+    /// 100,000 bones a frame). Repeats inside `ids` stay logged: an
+    /// over-count.
     pub(crate) fn push_all(&mut self, ids: &[EntityId], limit: usize) {
         let mut rest = ids;
         if let Some((first, tail)) = rest.split_first()
             && self.head() > self.sealed
             && self.entries.last() == Some(first)
         {
+            if let Some(last) = self.local.last_mut() {
+                *last = false;
+            }
             rest = tail;
         }
         let limit = limit.max(2);
         while !rest.is_empty() {
             if self.entries.len() >= limit {
-                let dropped = self.entries.len() / 2;
-                self.entries.drain(..dropped);
-                self.base += dropped as u64;
+                self.drop_oldest_half();
                 continue;
             }
             if self.entries.capacity() < limit {
                 // As in `push`: grow to the limit at once.
-                self.entries.reserve_exact(limit - self.entries.len());
+                self.reserve(limit);
             }
             let (now, later) = rest.split_at((limit - self.entries.len()).min(rest.len()));
             self.entries.extend_from_slice(now);
+            self.local.resize(self.entries.len(), false);
             rest = later;
         }
+    }
+
+    fn drop_oldest_half(&mut self) {
+        let dropped = self.entries.len() / 2;
+        self.entries.drain(..dropped);
+        self.local.drain(..dropped);
+        self.base += dropped as u64;
+    }
+
+    fn reserve(&mut self, limit: usize) {
+        self.entries
+            .reserve_exact(limit.saturating_sub(self.entries.len()));
+        self.local
+            .reserve_exact(limit.saturating_sub(self.local.len()));
     }
 
     /// The head, as a cursor handed to a reader (see `sealed`).
@@ -135,6 +167,7 @@ impl ChangeLog {
     pub(crate) fn forget_all(&mut self) {
         self.base = self.head() + 1;
         self.entries.clear();
+        self.local.clear();
     }
 
     /// The entities logged at or after sequence number `seq`, or `None` if
@@ -142,18 +175,20 @@ impl ChangeLog {
     /// (repeats included: an over-count, never an under-count, and checked
     /// before anything is copied or sorted).
     pub(crate) fn since(&self, seq: u64, max: usize) -> Option<Vec<EntityId>> {
-        self.since_skipping(seq, &[], max)
+        self.since_skipping(seq, &[], max, false)
     }
 
     /// [`ChangeLog::since`] leaving out the entries logged inside the
     /// half-open sequence ranges `skip` (ascending, not overlapping; parts
     /// before `seq` or past the head are ignored). `max` counts the entries
-    /// read, not the skipped ones.
+    /// read, not the skipped ones. With `moves_only`, local edits are left
+    /// out too (they still count towards `max`).
     pub(crate) fn since_skipping(
         &self,
         seq: u64,
         skip: &[(u64, u64)],
         max: usize,
+        moves_only: bool,
     ) -> Option<Vec<EntityId>> {
         let start = usize::try_from(seq.checked_sub(self.base)?).ok()?;
         let logged = self.entries.get(start..)?;
@@ -180,7 +215,18 @@ impl ChangeLog {
         }
         let mut ids = Vec::new();
         for (a, b) in parts {
-            ids.extend_from_slice(&logged[a..b]);
+            if moves_only {
+                let local = &self.local[start + a..start + b];
+                ids.extend(
+                    logged[a..b]
+                        .iter()
+                        .zip(local)
+                        .filter(|(_, local)| !**local)
+                        .map(|(id, _)| *id),
+                );
+            } else {
+                ids.extend_from_slice(&logged[a..b]);
+            }
         }
         ids.sort_unstable();
         ids.dedup();
@@ -215,26 +261,27 @@ mod tests {
                 bulk.seal();
             }
             for &id in batch {
-                one.push(id, 10);
+                one.push(id, false, 10);
             }
             bulk.push_all(batch, 10);
             assert_eq!((one.base, &one.entries), (bulk.base, &bulk.entries));
+            assert_eq!(one.local, bulk.local);
         }
         bulk.push_all(&[e(33), e(34)], 10);
-        one.push(e(33), 10);
-        one.push(e(34), 10);
+        one.push(e(33), false, 10);
+        one.push(e(34), false, 10);
         assert_eq!((one.base, &one.entries), (bulk.base, &bulk.entries));
     }
 
     #[test]
     fn readers_see_what_was_logged_after_their_cursor() {
         let mut log = ChangeLog::default();
-        log.push(e(3), 100);
+        log.push(e(3), false, 100);
         let cursor = log.seal();
-        log.push(e(5), 100);
-        log.push(e(5), 100);
-        log.push(e(2), 100);
-        log.push(e(5), 100);
+        log.push(e(5), false, 100);
+        log.push(e(5), false, 100);
+        log.push(e(2), false, 100);
+        log.push(e(5), false, 100);
         assert_eq!(log.since(cursor, usize::MAX), Some(vec![e(2), e(5)]));
         assert_eq!(log.since(log.head(), usize::MAX), Some(vec![]));
         assert_eq!(log.since(0, usize::MAX), Some(vec![e(2), e(3), e(5)]));
@@ -243,30 +290,38 @@ mod tests {
     #[test]
     fn skipped_spans_are_left_out() {
         let mut log = ChangeLog::default();
-        log.push(e(1), 100);
+        log.push(e(1), false, 100);
         let cursor = log.seal();
-        log.push(e(2), 100);
+        log.push(e(2), false, 100);
         let own = log.seal();
-        log.push(e(3), 100);
-        log.push(e(2), 100);
+        log.push(e(3), false, 100);
+        log.push(e(2), false, 100);
         let own_end = log.seal();
-        log.push(e(4), 100);
+        log.push(e(4), false, 100);
         let skip = [(own, own_end)];
         assert_eq!(
-            log.since_skipping(cursor, &skip, usize::MAX),
+            log.since_skipping(cursor, &skip, usize::MAX, false),
             Some(vec![e(2), e(4)])
         );
         // Only the entries read count towards `max`.
-        assert_eq!(log.since_skipping(cursor, &skip, 2), Some(vec![e(2), e(4)]));
-        assert_eq!(log.since_skipping(cursor, &skip, 1), None);
+        assert_eq!(
+            log.since_skipping(cursor, &skip, 2, false),
+            Some(vec![e(2), e(4)])
+        );
+        assert_eq!(log.since_skipping(cursor, &skip, 1, false), None);
         // Spans before the cursor or past the head change nothing.
         assert_eq!(
-            log.since_skipping(own_end, &[(0, own_end), (log.head(), log.head() + 5)], 9),
+            log.since_skipping(
+                own_end,
+                &[(0, own_end), (log.head(), log.head() + 5)],
+                9,
+                false
+            ),
             Some(vec![e(4)])
         );
         // A span reaching past the head skips everything after its start.
         assert_eq!(
-            log.since_skipping(cursor, &[(own, u64::MAX)], 9),
+            log.since_skipping(cursor, &[(own, u64::MAX)], 9, false),
             Some(vec![e(2)])
         );
     }
@@ -275,12 +330,12 @@ mod tests {
     fn repeated_edits_of_one_entity_take_one_entry() {
         let mut log = ChangeLog::default();
         for _ in 0..10 {
-            log.push(e(1), 100);
+            log.push(e(1), false, 100);
         }
         assert_eq!(log.head(), 1);
         // ... unless a reader looked in between.
         let cursor = log.seal();
-        log.push(e(1), 100);
+        log.push(e(1), false, 100);
         assert_eq!(log.since(cursor, usize::MAX), Some(vec![e(1)]));
     }
 
@@ -288,10 +343,10 @@ mod tests {
     fn a_full_log_drops_its_oldest_half() {
         let mut log = ChangeLog::default();
         for n in 0..8 {
-            log.push(e(n), 8);
+            log.push(e(n), false, 8);
         }
         let recent = log.seal();
-        log.push(e(100), 8);
+        log.push(e(100), false, 8);
         // Entries 0..4 were dropped: older cursors are stale, newer ones
         // still read exactly.
         assert_eq!(log.since(0, usize::MAX), None);
@@ -306,11 +361,11 @@ mod tests {
     #[test]
     fn a_log_at_its_limit_never_reallocates() {
         let mut log = ChangeLog::default();
-        log.push(e(0), 64);
+        log.push(e(0), false, 64);
         let capacity = log.entries.capacity();
         assert!(capacity >= 64);
         for n in 1..1000 {
-            log.push(e(n), 64);
+            log.push(e(n), false, 64);
             log.seal();
         }
         assert_eq!(log.entries.capacity(), capacity);
@@ -321,7 +376,7 @@ mod tests {
         let mut log = ChangeLog::default();
         let cursor = log.seal();
         for n in 0..10 {
-            log.push(e(n % 3), 100);
+            log.push(e(n % 3), false, 100);
         }
         // Ten entries, three entities: the cap counts entries.
         assert_eq!(log.since(cursor, 10), Some(vec![e(0), e(1), e(2)]));
@@ -332,11 +387,50 @@ mod tests {
     #[test]
     fn forgetting_makes_every_cursor_stale() {
         let mut log = ChangeLog::default();
-        log.push(e(1), 100);
+        log.push(e(1), false, 100);
         let current = log.seal();
         log.forget_all();
         assert_eq!(log.since(current, usize::MAX), None);
         assert_eq!(log.since(0, usize::MAX), None);
         assert_eq!(log.since(log.head(), usize::MAX), Some(vec![]));
+    }
+
+    #[test]
+    fn moves_leave_out_local_edits() {
+        let mut log = ChangeLog::default();
+        let cursor = log.seal();
+        log.push(e(1), true, 100);
+        log.push(e(2), false, 100);
+        // Repeats merge: local only if every edit was.
+        log.push(e(3), true, 100);
+        log.push(e(3), true, 100);
+        log.push(e(4), true, 100);
+        log.push(e(4), false, 100);
+        assert_eq!(
+            log.since_skipping(cursor, &[], usize::MAX, false),
+            Some(vec![e(1), e(2), e(3), e(4)])
+        );
+        assert_eq!(
+            log.since_skipping(cursor, &[], usize::MAX, true),
+            Some(vec![e(2), e(4)])
+        );
+        // A bulk write repeating the last (local) entry turns it into a move.
+        let cursor = log.seal();
+        log.push(e(5), true, 100);
+        log.push_all(&[e(5), e(6)], 100);
+        assert_eq!(
+            log.since_skipping(cursor, &[], usize::MAX, true),
+            Some(vec![e(5), e(6)])
+        );
+        // The flags follow their entries when the oldest half is dropped.
+        let mut log = ChangeLog::default();
+        for n in 0..9 {
+            log.push(e(n), n % 2 == 1, 8);
+        }
+        assert_eq!(log.entries.len(), log.local.len());
+        assert_eq!(
+            log.since_skipping(4, &[], usize::MAX, true),
+            Some(vec![e(4), e(6), e(8)])
+        );
     }
 }

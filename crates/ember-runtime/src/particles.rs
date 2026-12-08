@@ -680,11 +680,13 @@ impl ParticleSystem {
                 else {
                     continue;
                 };
-                let _ = world.insert(id, state);
+                let _ = world.insert_local(id, state);
             }
+            // The live particles concern the emitter only: a local edit,
+            // which the transform pass and the physics sync skip.
             let (Some(emitter), Some(mut state)) = (
                 world.get::<ParticleEmitter>(id),
-                world.get_mut::<ParticleState>(id),
+                world.get_mut_local::<ParticleState>(id),
             ) else {
                 continue;
             };
@@ -755,7 +757,7 @@ pub fn ensure_state(world: &mut World, id: EntityId) -> Result<(), String> {
         initial_state(&e, world, id, e.play_on_start)
     };
     world
-        .insert(id, state)
+        .insert_local(id, state)
         .map_err(|e| format!("entity {id}: {e}"))
 }
 
@@ -771,7 +773,7 @@ fn with_state<R>(
         .get::<ParticleEmitter>(id)
         .ok_or_else(|| format!("entity {id} has no particle_emitter component"))?;
     let mut state = world
-        .get_mut::<ParticleState>(id)
+        .get_mut_local::<ParticleState>(id)
         .ok_or_else(|| format!("entity {id} has no particle state"))?;
     Ok(f(&emitter, &mut state, world))
 }
