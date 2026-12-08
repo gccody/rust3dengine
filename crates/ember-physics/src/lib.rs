@@ -75,6 +75,7 @@ mod events;
 mod joints;
 mod queries;
 mod shapes;
+mod vehicle_model;
 mod vehicles;
 
 pub use character::{CharacterMove, MAX_CHARACTER_DT, MAX_CHARACTER_MOTION};

@@ -11,7 +11,8 @@ use ember_core::{
 };
 use ember_physics::Physics;
 
-/// Truck Town's minivan: a 1 kg body with four wheels (front ones steer),
+/// Truck Town's minivan: a 40 kg body (Godot's `VehicleBody3D` default) with
+/// four wheels (front ones steer),
 /// dropped slightly above the floor at `at`.
 fn van(w: &mut World, at: Vec3) -> (EntityId, Vec<EntityId>) {
     let body = w.spawn_named("Van");
@@ -20,7 +21,7 @@ fn van(w: &mut World, at: Vec3) -> (EntityId, Vec<EntityId>) {
         body,
         RigidBody {
             body_type: BodyType::Dynamic,
-            mass: 1.0,
+            mass: 40.0,
             center_of_mass: Some(Vec3::ZERO),
             ..RigidBody::default()
         },
@@ -108,10 +109,12 @@ fn a_parked_van_rests_on_its_springs_where_godot_puts_it() {
     assert_eq!(p.vehicle_count(), 1);
     // Four springs of stiffness 40 per kg hold 9.81 m/s²: each compresses
     // 9.81 / 160 = 0.061 m from its 0.15 m rest length, so the wheel
-    // centres sit 0.089 m below their mounts and the body origin at
-    // 0.25 + 0.089 - 0.115 = 0.224 m (Truck Town places it at 0.223).
+    // centres sit 0.089 m below their mounts. Godot measures that length
+    // along a ray starting one radius higher and scaled by 0.4 / 0.65, so
+    // the mounts end up 0.301 m above the floor and the body origin at
+    // 0.301 - 0.115 = 0.186 m (Godot 4.7 with Jolt: 0.182).
     let y = pos(&w, body).y;
-    assert!((y - 0.224).abs() < 0.01, "body height {y}");
+    assert!((y - 0.184).abs() < 0.006, "body height {y}");
     // The rear wheels, nearer the centre of mass, carry more of it.
     let mut mean = 0.0;
     for &wheel in &wheels {
@@ -284,4 +287,59 @@ fn garbage_controls_never_reach_the_simulation() {
     let t = *w.get::<Transform>(body).unwrap();
     assert!(t.translation.is_finite() && t.rotation.is_finite());
     assert!(t.rotation.angle_between(Quat::IDENTITY) < 0.1);
+}
+
+/// Truck Town's minivan driven the same way in Godot 4.7 (Jolt, 120 Hz,
+/// the project's default damping of 0.1): parked for 3 s, engine force 40
+/// for 2 s, then 20 with the wheels turned 0.4 rad left for 2 s. Godot
+/// reports, measured from where the body started: resting height 0.182,
+/// 3.78 m/s and 1.92 m after one second, 7.22 m/s and 7.46 m after two,
+/// then 6.33 m/s at (8.88, 11.46) facing 2.545 rad about +Y.
+#[test]
+fn the_minivan_drives_like_godots_vehicle_body() {
+    const DT: f32 = 1.0 / 120.0;
+    let mut w = World::new();
+    let mut p = Physics::default();
+    big_floor(&mut w);
+    let (body, _) = van(&mut w, Vec3::new(0.0, 0.3, 0.0));
+    {
+        let mut rb = w.get_mut::<RigidBody>(body).unwrap();
+        rb.linear_damping = 0.1;
+        rb.angular_damping = 0.1;
+        rb.can_sleep = false;
+    }
+    let run = |w: &mut World, p: &mut Physics, steps: usize| {
+        for _ in 0..steps {
+            w.update_global_transforms();
+            p.sync_from_world(w);
+            p.step(DT);
+            p.write_back(w);
+        }
+    };
+    run(&mut w, &mut p, 360);
+    let y = pos(&w, body).y;
+    assert!((y - 0.182).abs() < 0.006, "resting height {y}");
+    controls(&mut w, body, 40.0, 0.0, 0.0);
+    run(&mut w, &mut p, 120);
+    let speed = p.vehicle_speed(body).unwrap();
+    let z = pos(&w, body).z;
+    assert!((speed - 3.78).abs() < 0.1, "speed after 1 s: {speed}");
+    assert!((z - 1.92).abs() < 0.1, "distance after 1 s: {z}");
+    run(&mut w, &mut p, 120);
+    let speed = p.vehicle_speed(body).unwrap();
+    let z = pos(&w, body).z;
+    assert!((speed - 7.22).abs() < 0.15, "speed after 2 s: {speed}");
+    assert!((z - 7.46).abs() < 0.2, "distance after 2 s: {z}");
+    controls(&mut w, body, 20.0, 0.0, 0.4);
+    run(&mut w, &mut p, 240);
+    let at = pos(&w, body);
+    let speed = p.vehicle_speed(body).unwrap();
+    let f = heading(&w, body);
+    let yaw = f.x.atan2(f.z);
+    assert!((speed - 6.33).abs() < 0.15, "speed in the turn: {speed}");
+    assert!(
+        (at.x - 8.88).abs() < 0.3 && (at.z - 11.46).abs() < 0.3,
+        "turned to {at}"
+    );
+    assert!((yaw - 2.545).abs() < 0.06, "facing {yaw}");
 }
