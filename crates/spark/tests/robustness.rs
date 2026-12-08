@@ -316,26 +316,29 @@ fn worst_case_legal_nesting_fits_in_a_small_stack() {
 /// Guards against compile-time regressions without depending on the
 /// machine's speed: compiling must stay within a fixed factor of tokenizing
 /// the same source (both measured as the best of several runs).
+///
+/// The two are timed alternately, not one batch after the other, so both see
+/// the same conditions: on a machine with fewer cores than test threads, a
+/// test running alongside slowed every compile of a batched measurement and
+/// none of the (earlier) lexing runs, doubling the ratio.
 #[test]
 fn compile_time_stays_proportional_to_lexing() {
     let src = generate_script(6000);
     let (reg, _) = registry();
-    let best = |f: &mut dyn FnMut()| {
-        (0..11)
-            .map(|_| {
-                let t = Instant::now();
-                f();
-                t.elapsed()
-            })
-            .min()
-            .unwrap_or_default()
+    let time = |f: &mut dyn FnMut()| {
+        let t = Instant::now();
+        f();
+        t.elapsed()
     };
-    let lex = best(&mut || {
-        std::hint::black_box(spark::lexer::tokenize(&src));
-    });
-    let full = best(&mut || {
-        std::hint::black_box(compile(&src, "big.spark", &reg).expect("compiles"));
-    });
+    let (mut lex, mut full) = (Duration::MAX, Duration::MAX);
+    for _ in 0..21 {
+        lex = lex.min(time(&mut || {
+            std::hint::black_box(spark::lexer::tokenize(&src));
+        }));
+        full = full.min(time(&mut || {
+            std::hint::black_box(compile(&src, "big.spark", &reg).expect("compiles"));
+        }));
+    }
     let ratio = full.as_secs_f64() / lex.as_secs_f64().max(1e-9);
     eprintln!("compile/lex ratio: {ratio:.2} ({full:?} / {lex:?})");
     assert!(
