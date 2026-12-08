@@ -1,0 +1,204 @@
+// Truck Town: car selection, HUD and moods (Godot's car_select.gd,
+// town/town_scene.gd and speedometer.gd).
+//
+// The menu offers the three vehicles; the chosen one is placed at
+// InstancePos. The HUD shows the speed (U cycles m/s, km/h, mph) and the
+// turbo meter, F1 the controls. M cycles the four moods (sun, sky colours,
+// fog, ambient sound; lamps and headlights at sunset and night). Escape
+// goes back to the menu.
+
+var prefabs = ["prefabs/van.prefab.ron", "prefabs/trailer_truck.prefab.ron", "prefabs/tow_truck.prefab.ron"]
+var images = ["assets/textures/choose_van.png", "assets/textures/choose_trailer.png", "assets/textures/choose_tow.png"]
+
+var car: entity
+var body: entity
+var mood = 1
+var unit = 0
+var show_controls = false
+var ambient_voice = -1
+var sun: entity
+var speed_text: entity
+var turbo_fill: entity
+var turbo_label: entity
+var panel: entity
+var panel_text: entity
+var car_ui: entity
+var flash = 0.0
+
+fn on_start() {
+    sun = world.find("DirectionalLight3D")
+    speed_text = world.find("SpeedText")
+    turbo_fill = world.find("TurboFill")
+    turbo_label = world.find("TurboLabel")
+    panel = world.find("ControlsPanel")
+    panel_text = world.find("ControlsText")
+    car_ui = world.find("CarUI")
+    car_ui.active = false
+    panel.active = false
+}
+
+fn choose(i: int) {
+    let spawn = world.find("InstancePos")
+    car = world.instantiate(prefabs[i], spawn.position)
+    car.rotation = spawn.rotation
+    for c in car.children() {
+        if c.name == "Body" {
+            body = c
+        }
+    }
+    car_ui.active = true
+    panel.active = true
+    apply_mood()
+}
+
+fn back_to_menu() {
+    world.destroy(car)
+    car_ui.active = false
+    panel.active = false
+}
+
+// Godot's moods: sun rotation (degrees, YXZ), colour and energy, sky
+// colours (sRGB top, horizon), fog colour, lights on.
+fn apply_mood() {
+    var rot = vec3(-55, -120, -31)
+    var color = vec3(1, 1, 1)
+    var energy = 1.45
+    var top = vec3(0.0000071, 0.6897872, 0.89266914)
+    var horizon = vec3(0.7263382, 0.9167612, 0.99999994)
+    var fog = vec3(0.725, 0.918, 1.0)
+    var lights = false
+    var sound = "day"
+    if mood == 0 {
+        rot = vec3(-20, -150, -137)
+        color = vec3(0.414, 0.377, 0.25)
+        energy = 4.0
+        top = vec3(0.164732, 0.303048, 0.411552)
+        horizon = vec3(0.686775, 0.600323, 0.467043)
+        fog = vec3(0.686, 0.6, 0.467)
+        sound = "sunrise"
+    } else if mood == 2 {
+        rot = vec3(-19, -31, 62)
+        color = vec3(0.488, 0.3, 0.1)
+        energy = 4.0
+        top = vec3(0.252654, 0.288234, 0.368141)
+        horizon = vec3(0.77459, 0.550361, 0.50128)
+        fog = vec3(0.776, 0.549, 0.502)
+        lights = true
+        sound = "sunset"
+    } else if mood == 3 {
+        rot = vec3(-49, 116, -46)
+        color = vec3(0.232, 0.415, 0.413)
+        energy = 0.7
+        top = vec3(0.0964875, 0.114707, 0.155705)
+        horizon = vec3(0.201247, 0.148966, 0.125881)
+        fog = vec3(0.2, 0.149, 0.125)
+        lights = true
+        sound = "night"
+    }
+    sun.rotation = quat.from_euler(math.radians(rot.x), math.radians(rot.y), math.radians(rot.z))
+    sun.light_color = linear(color)
+    sun.light_intensity = energy * 3.2
+    let h = linear(horizon)
+    env.set_sky_colors(linear(top), h, h, linear(vec3(0.2, 0.169, 0.133)))
+    env.set_fog_color(linear(fog))
+    for l in world.find_all("lamp") {
+        l.active = lights
+    }
+    if body.valid() {
+        body.set_bool("headlights", lights)
+    }
+    let ambient = world.find("AmbientSound")
+    ambient.stop_sound()
+    ambient_voice = ambient.play_clip_looped(f"assets/sounds/mood_{sound}.ogg", 1.0)
+}
+
+fn srgb(c: float) -> float {
+    if c <= 0.04045 {
+        return c / 12.92
+    }
+    return math.pow((c + 0.055) / 1.055, 2.4)
+}
+
+fn linear(c: vec3) -> vec3 {
+    return vec3(srgb(c.x), srgb(c.y), srgb(c.z))
+}
+
+fn on_update(dt: float) {
+    if not body.valid() {
+        menu()
+        return
+    }
+    // GameUI's "« Back" button (top left, above the controls panel).
+    let scale = ui.screen_size().y / 648.0
+    if input.action_pressed("back") or ui.button("back", "« Back", vec2(24, 24) * scale, vec2(68, 31) * scale) {
+        back_to_menu()
+        return
+    }
+    if input.action_pressed("cycle_mood") {
+        mood = (mood + 1) % 4
+        apply_mood()
+    }
+    if input.action_pressed("toggle_controls") {
+        show_controls = not show_controls
+    }
+    if input.action_pressed("cycle_speedometer_unit") {
+        unit = (unit + 1) % 3
+    }
+    // Speedometer, tinted from white to red over 0..30 m/s.
+    let speed = body.velocity.length()
+    if unit == 0 {
+        ui.set_text(speed_text, f"Speed: {speed:.1} m/s")
+    } else if unit == 1 {
+        ui.set_text(speed_text, f"Speed: {speed * 3.6:.0} km/h")
+    } else {
+        ui.set_text(speed_text, f"Speed: {speed * 2.23694:.0} mph")
+    }
+    let k = math.clamp(speed / 30.0, 0.0, 1.0)
+    ui.set_color(speed_text, vec3(1.0, 1.0 - k * 0.6, 1.0 - k * 0.8))
+    // Turbo meter and its label (flashes orange while boosting).
+    ui.set_fill(turbo_fill, body.get_float("turbo") / 10.0)
+    if body.get_bool("turbo_active") {
+        flash += dt
+        let phase = flash % 0.2
+        if phase < 0.1 {
+            ui.set_color(turbo_label, vec3(1.0, 0.83, 0.0))
+        } else {
+            ui.set_color(turbo_label, vec3(1.0, 0.12, 0.0))
+        }
+    } else {
+        ui.set_color(turbo_label, vec3(0.487, 0.487, 0.487))
+    }
+    if show_controls {
+        ui.set_text(panel_text, "F1 - Toggle controls\nArrows - Drive\nEnter - Honk\nShift - Turbo\nL - Headlights\nU - Cycle speed units\nC - Cycle camera\nM - Cycle mood")
+        ui.set_size(panel, vec2(190, 172))
+    } else {
+        ui.set_text(panel_text, "F1 - Toggle controls")
+        ui.set_size(panel, vec2(190, 30))
+    }
+}
+
+// The car selection screen (car_select.tscn): the title and three picture
+// buttons on Godot's dark grey clear colour, laid out on its 1024x600
+// control centred in the 1152x648 base resolution (or the keys 1, 2, 3).
+fn menu() {
+    for i in 0..3 {
+        if input.key_pressed(f"{i + 1}") {
+            choose(i)
+            return
+        }
+    }
+    let size = ui.screen_size()
+    let k = size.y / 648.0
+    let origin = size * 0.5 - vec2(512, 300) * k
+    ui.rect(vec2(0, 0), size, vec3(0.133, 0.133, 0.133), 1.0)
+    ui.image("assets/textures/truck_town_title.png", origin + vec2(92, -156) * k, vec2(841.4, 494) * k, vec3(1, 1, 1), 1.0)
+    for i in 0..3 {
+        let center = origin + vec2(1024.0 * (float(i) * 2.0 + 1.0) / 6.0, 300.0) * k
+        let button = vec2(328, 243) * k
+        if ui.button(f"car{i}", "", center - button * 0.5, button) {
+            choose(i)
+            return
+        }
+        ui.image(images[i], center - vec2(160, 117.5) * k, vec2(320, 235) * k, vec3(1, 1, 1), 1.0)
+    }
+}

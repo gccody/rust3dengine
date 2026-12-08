@@ -1,0 +1,19 @@
+// Input actions of Truck Town, from the Godot demo's project.godot [input]:
+// keyboard and gamepad work at the same time.
+(
+    version: 1,
+    actions: {
+        "accelerate": (bindings: [Key(W), Key(Up), Axis(axis: RightTrigger, half: Positive, deadzone: 0.05), Button(South)]),
+        "reverse": (bindings: [Key(S), Key(Down), Key(Space), Axis(axis: LeftTrigger, half: Positive, deadzone: 0.05), Button(West)]),
+        "turn_left": (bindings: [Key(A), Key(Left), Axis(axis: LeftX, half: Negative, deadzone: 0.1)]),
+        "turn_right": (bindings: [Key(D), Key(Right), Axis(axis: LeftX, half: Positive, deadzone: 0.1)]),
+        "boost": (bindings: [Key(Shift), Button(East)]),
+        "honk": (bindings: [Key(H), Key(Enter), Button(North)]),
+        "toggle_headlights": (bindings: [Key(L), Button(RightBumper)]),
+        "cycle_camera": (bindings: [Key(C), Button(Select)]),
+        "cycle_mood": (bindings: [Key(M), Button(LeftBumper)]),
+        "cycle_speedometer_unit": (bindings: [Key(U)]),
+        "toggle_controls": (bindings: [Key(F1)]),
+        "back": (bindings: [Key(Escape), Button(Start)]),
+    },
+)

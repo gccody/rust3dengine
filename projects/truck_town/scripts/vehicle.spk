@@ -1,0 +1,219 @@
+// Truck Town vehicle: Godot's vehicles/vehicle.gd on Ember's raycast
+// vehicle. The engine force curve, steering speed and limit, turbo, engine
+// pitch, impact sound, horn and headlights are the original's.
+//
+// With `autopilot` on, the car drives the benchmark route instead of reading
+// the player's input: the same pure-pursuit driver as the Godot benchmark's
+// tools/godot/bench_vehicle.gd, so both engines simulate the same drive.
+
+const STEER_SPEED = 1.5
+const STEER_LIMIT = 0.4
+const TURBO_MAX = 10.0
+
+export var engine_force_value: float = 40.0
+// Read the player's input (only the car the player drives).
+export var player: bool = true
+// Drive the benchmark route instead of reading input.
+export var autopilot: bool = false
+// Index into ENTRY + LOOP of the end of the route segment being driven.
+export var waypoint: int = 0
+// Headlights wanted on (the town switches them for its moods, L toggles).
+export var headlights: bool = false
+
+// The turbo meter (0..10), read by the town's HUD.
+export var turbo: float = 10.0
+export var turbo_active: bool = false
+
+var previous_speed = 0.0
+var steer_target = 0.0
+var engine_voice = -1
+var pitch = 0.05
+var headlight_level = 0.0
+var lights: [entity]
+var route: [vec2]
+var entry: [vec2]
+var origin = vec2(0, 0)
+// Seconds spent pushing without moving, and seconds left reversing out.
+var stuck = 0.0
+var unstick = 0.0
+
+fn on_start() {
+    route = [
+        vec2(-5, 14.6), vec2(-25, 14.6), vec2(-33, 15.5), vec2(-39.5, 8),
+        vec2(-39.5, -8), vec2(-37, -15), vec2(-32, -18.7), vec2(-24, -20.3),
+        vec2(-19.6, -22.9), vec2(-13.3, -25.2), vec2(-7, -27.1), vec2(0, -27.5),
+        vec2(3, -26), vec2(3.5, -20), vec2(2, -12), vec2(4, -6), vec2(9, -5.5), vec2(12.8, -4.5),
+        vec2(13.6, -1), vec2(13.9, 4), vec2(13.9, 14.6)
+    ]
+    entry = [vec2(28, 14.6), vec2(14, 14.6)]
+    let p = self.world_position
+    origin = vec2(p.x, p.z)
+    previous_speed = self.velocity.length()
+    engine_voice = self.play_sound()
+    for c in self.children() {
+        if c.has_tag("headlight") {
+            lights.push(c)
+        }
+    }
+}
+
+// Route point `i`: the start, then ENTRY, then LOOP forever.
+fn point(i: int) -> vec2 {
+    if i < 0 {
+        return origin
+    }
+    if i < entry.len() {
+        return entry[i]
+    }
+    return route[(i - entry.len()) % route.len()]
+}
+
+fn move_toward(from: float, to: float, delta: float) -> float {
+    if math.abs(to - from) <= delta {
+        return to
+    }
+    return from + math.sign(to - from) * delta
+}
+
+// Signed angle from `a` to `b` (both 2D directions).
+fn angle_between(a: vec2, b: vec2) -> float {
+    return math.atan2(a.x * b.y - a.y * b.x, a.dot(b))
+}
+
+fn on_fixed_update(dt: float) {
+    let speed = self.velocity.length()
+    // Godot's car faces its local +Z; Ember's `forward` is -Z.
+    let fwd = -self.forward
+    var throttle = 0.0
+    var braking = 0.0
+    var steer = 0.0
+    var boost = false
+    if autopilot {
+        // Pure pursuit: steer at a point 5 m ahead along the route, slow
+        // down for sharp turns, before corners and when off the line.
+        let wp = self.world_position
+        let here = vec2(wp.x, wp.z)
+        var a = point(waypoint - 1)
+        var b = point(waypoint)
+        var ab = b - a
+        var t = math.clamp((here - a).dot(ab) / math.max(ab.length_squared(), 0.001), 0.0, 1.0)
+        if t >= 1.0 or here.distance(b) < 3.0 {
+            waypoint += 1
+            a = b
+            b = point(waypoint)
+            ab = b - a
+            t = math.clamp((here - a).dot(ab) / math.max(ab.length_squared(), 0.001), 0.0, 1.0)
+        }
+        let along = a + ab * t
+        let remaining = along.distance(b)
+        let next_dir = (point(waypoint + 1) - b).normalized()
+        var aim = along + ab.normalized() * 5.0
+        if remaining < 5.0 {
+            aim = b + next_dir * (5.0 - remaining)
+        }
+        let to = aim - here
+        let cross = fwd.z * to.x - fwd.x * to.y
+        let dot = fwd.x * to.x + fwd.z * to.y
+        let angle = math.atan2(cross, dot)
+        let corner = math.abs(angle_between(ab.normalized(), next_dir))
+        let off_line = here.distance(along)
+        var wanted = 12.0 - 8.0 * math.min(math.abs(angle), 1.0) - 2.0 * off_line
+        if remaining < 12.0 {
+            wanted = math.min(wanted, 12.0 - 7.0 * corner)
+        }
+        wanted = math.max(wanted, 3.0)
+        throttle = math.clamp((wanted - speed) * 0.5, 0.0, 1.0)
+        braking = math.clamp((speed - wanted - 2.0) * 0.5, 0.0, 1.0)
+        steer = math.clamp(angle * 1.5, -1.0, 1.0)
+        // Wedged against something: back out with the wheels turned the other way.
+        if speed < 0.5 and throttle > 0.0 and unstick <= 0.0 {
+            stuck += dt
+        } else {
+            stuck = 0.0
+        }
+        if stuck > 2.0 {
+            unstick = 1.5
+            stuck = 0.0
+        }
+        if unstick > 0.0 {
+            unstick -= dt
+            throttle = 0.0
+            braking = 1.0
+            steer = -math.sign(angle)
+        }
+    } else if player {
+        steer = input.action_value("turn_left") - input.action_value("turn_right")
+        throttle = input.action_value("accelerate")
+        braking = input.action_value("reverse")
+        boost = input.action_down("boost")
+    }
+    steer_target = steer * STEER_LIMIT
+
+    // Engine sound (no gears or RPM, as in the original).
+    let desired_pitch = 0.05 + speed / (engine_force_value * 0.5)
+    pitch = math.lerp(pitch, desired_pitch, 0.2)
+    if engine_voice >= 0 {
+        audio.set_pitch(engine_voice, math.clamp(pitch, 0.05, 8.0))
+    }
+    // A sudden speed change is a collision.
+    if math.abs(speed - previous_speed) > 1.0 {
+        self.play_clip(f"assets/sounds/impact_{math.random_range(1, 5)}.wav")
+    }
+
+    // Turbo: 3 units per second while boosting, refilled at 1 per second
+    // while the key is up.
+    turbo_active = boost and turbo > 0.0
+    if turbo_active {
+        turbo = math.max(turbo - dt * 3.0, 0.0)
+        self.apply_force(fwd * 400.0)
+    } else if not boost {
+        turbo = math.min(turbo + dt, TURBO_MAX)
+    }
+
+    // Stronger engine at low speed for a quicker start.
+    var force = 0.0
+    if throttle > 0.0 {
+        if speed < 5.0 and speed > 0.00001 {
+            force = math.clamp(engine_force_value * 5.0 / speed, 0.0, 100.0)
+        } else {
+            force = engine_force_value
+        }
+        force *= throttle
+    }
+    if braking > 0.0 {
+        if speed < 5.0 and speed > 0.00001 {
+            force = -math.clamp(engine_force_value * 5.0 / speed, 0.0, 100.0)
+        } else {
+            force = -engine_force_value
+        }
+        force *= braking
+    }
+    self.engine_force = force
+    self.steering = move_toward(self.steering, steer_target, STEER_SPEED * dt)
+    previous_speed = speed
+}
+
+fn on_update(dt: float) {
+    if player and not autopilot {
+        if input.action_pressed("honk") {
+            self.play_clip("assets/sounds/honk_2.wav")
+        }
+        if input.action_pressed("toggle_headlights") {
+            headlights = not headlights
+        }
+    }
+    // Headlights fade over 0.2 s (2 Godot energy units) and are switched
+    // off entirely once dark, as toggle_headlights() does.
+    var goal = 0.0
+    if headlights {
+        goal = 1.0
+    }
+    if lights.len() > 0 and (headlight_level != goal or (goal == 1.0 and not lights[0].active)) {
+        headlight_level = move_toward(headlight_level, goal, dt / 0.2)
+        let eased = 0.5 - 0.5 * math.cos(headlight_level * math.pi())
+        for l in lights {
+            l.active = headlights or headlight_level > 0.0
+            l.light_intensity = 6.0 * eased
+        }
+    }
+}

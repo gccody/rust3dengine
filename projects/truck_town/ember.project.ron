@@ -1,0 +1,19 @@
+(
+  name: "Truck Town (Ember port)",
+  version: "0.1.0",
+  identifier: "truck_town",
+  startup_scene: "scenes/main.scene.ron",
+  window: (
+    title: "Truck Town (Ember port)",
+    width: 1152,
+    height: 648,
+    vsync: true,
+    fullscreen: false,
+    resizable: true,
+  ),
+  simulation: (
+    fixed_hz: 120.0,
+    max_steps_per_frame: 8,
+    script_instruction_budget: 50000000,
+  ),
+)

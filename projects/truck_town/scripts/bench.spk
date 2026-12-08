@@ -1,0 +1,215 @@
+// Truck Town benchmark: the twin of tools/godot/bench.gd (see README.md).
+//
+// Plays four stages back to back, each for `ticks` physics ticks (120 Hz):
+// the minivan, the trailer truck and the tow truck driving the same loop of
+// the town on the autopilot of scripts/vehicle.spk, then `traffic`: many
+// minivans on the loop at once. It prints one BENCH line per stage and
+// quits.
+//
+// The physics step is physics.step_ms() (syncing the world into rapier, the
+// step with its vehicle updates, writing poses back), script time is
+// time.fixed_update_ms() (every script's on_fixed_update of the tick), the
+// same two spans the Godot runner measures.
+
+// Physics ticks per stage.
+export var ticks: int = 3600
+// Vehicles in the traffic stage (the player's van included).
+export var traffic: int = 64
+// Comma-separated stages to run (empty: all of them).
+export var only: str = ""
+
+var stages = ["van", "trailer", "tow", "traffic"]
+var prefabs = ["prefabs/van.prefab.ron", "prefabs/trailer_truck.prefab.ron", "prefabs/tow_truck.prefab.ron", "prefabs/van.prefab.ron"]
+var route: [vec2]
+
+var stage_index = -1
+var stage_ticks = 0
+var cars: [entity]
+var lead: entity
+var lead_last = vec3(0, 0, 0)
+var distance = 0.0
+var spawn_ms = 0.0
+var steps: [float]
+var scripts: [float]
+var frames: [float]
+var speed_text: entity
+
+fn on_start() {
+    display.set_vsync(false)
+    // The same loop as vehicle.spk and bench_vehicle.gd.
+    route = [
+        vec2(-5, 14.6), vec2(-25, 14.6), vec2(-33, 15.5), vec2(-39.5, 8),
+        vec2(-39.5, -8), vec2(-37, -15), vec2(-32, -18.7), vec2(-24, -20.3),
+        vec2(-19.6, -22.9), vec2(-13.3, -25.2), vec2(-7, -27.1), vec2(0, -27.5),
+        vec2(3, -26), vec2(3.5, -20), vec2(2, -12), vec2(4, -6), vec2(9, -5.5), vec2(12.8, -4.5),
+        vec2(13.6, -1), vec2(13.9, 4), vec2(13.9, 14.6)
+    ]
+    speed_text = world.find("SpeedText")
+    world.find("ControlsPanel").active = false
+}
+
+// The car's vehicle body (its child named "Body").
+fn body_of(car: entity) -> entity {
+    for c in car.children() {
+        if c.name == "Body" {
+            return c
+        }
+    }
+    return world.find("No Such Entity")
+}
+
+// Instantiates a prefab driving on the autopilot.
+fn make_car(prefab: str, position: vec3, rotation: quat) -> entity {
+    let car = world.instantiate(prefab, position)
+    car.rotation = rotation
+    body_of(car).set_bool("autopilot", true)
+    cars.push(car)
+    return car
+}
+
+fn next_stage() {
+    for car in cars {
+        world.destroy(car)
+    }
+    cars.clear()
+    stage_index += 1
+    while only != "" and stage_index < stages.len() and not only.split(",").contains(stages[stage_index]) {
+        stage_index += 1
+    }
+    if stage_index >= stages.len() {
+        game.quit()
+        return
+    }
+    let t0 = time.clock()
+    let spawn = world.find("InstancePos")
+    let player = make_car(prefabs[stage_index], spawn.position, spawn.rotation)
+    lead = body_of(player)
+    if stages[stage_index] == "traffic" {
+        spawn_traffic(traffic - 1)
+    }
+    spawn_ms = (time.clock() - t0) * 1000.0
+    lead_last = lead.world_position
+    distance = 0.0
+    stage_ticks = 0
+    steps.clear()
+    scripts.clear()
+    frames.clear()
+}
+
+// Places `count` more minivans along the loop, evenly spaced, each heading
+// for the next waypoint. Only the player's car keeps its camera and
+// listener.
+fn spawn_traffic(count: int) {
+    var lengths: [float]
+    var total = 0.0
+    for i in 0..route.len() {
+        let l = (route[(i + 1) % route.len()] - route[i]).length()
+        lengths.push(l)
+        total += l
+    }
+    for k in 0..count {
+        var along = total * float(k) / float(count)
+        var seg = 0
+        while along > lengths[seg] {
+            along -= lengths[seg]
+            seg += 1
+        }
+        let a = route[seg]
+        let b = route[(seg + 1) % route.len()]
+        let p = a + (b - a) * (along / lengths[seg])
+        var y = 10.0
+        if physics.raycast(vec3(p.x, 40, p.y), vec3(0, -1, 0), 60.0) {
+            y = physics.hit_point().y
+        }
+        let dir = (b - a).normalized()
+        let car = make_car(prefabs[3], vec3(p.x, y + 0.1, p.y), quat.from_axis_angle(vec3(0, 1, 0), math.atan2(dir.x, dir.y)))
+        // Route: two entry points, then the loop; head for the segment's end.
+        body_of(car).set_int("waypoint", 2 + seg + 1)
+        for c in car.children() {
+            if c.name == "Camera" {
+                world.destroy(c)
+            }
+        }
+    }
+}
+
+fn on_fixed_update(dt: float) {
+    // The first stage starts on the first tick, after the exported
+    // settings have been read.
+    if stage_index < 0 {
+        next_stage()
+        return
+    }
+    if stage_index >= stages.len() {
+        return
+    }
+    // The step and the scripts of the previous tick (none before the first).
+    if stage_ticks > 0 {
+        steps.push(physics.step_ms())
+        scripts.push(time.fixed_update_ms())
+    }
+    if lead.valid() {
+        let p = lead.world_position
+        distance += p.distance(lead_last)
+        lead_last = p
+    }
+    stage_ticks += 1
+    if stage_ticks > ticks {
+        report()
+        next_stage()
+    }
+}
+
+fn on_update(dt: float) {
+    if stage_index < 0 or stage_index >= stages.len() {
+        return
+    }
+    if stage_ticks > 0 {
+        frames.push(time.unscaled_delta() * 1000.0)
+    }
+    if lead.valid() {
+        ui.set_text(speed_text, f"Speed: {lead.velocity.length():.1} m/s")
+    }
+}
+
+fn sorted(values: [float]) -> [float] {
+    var a = values.copy()
+    var gap = a.len() / 2
+    while gap > 0 {
+        for i in gap..a.len() {
+            let v = a[i]
+            var j = i
+            while j >= gap and a[j - gap] > v {
+                a[j] = a[j - gap]
+                j -= gap
+            }
+            a[j] = v
+        }
+        gap = gap / 2
+    }
+    return a
+}
+
+fn average(values: [float]) -> float {
+    if values.len() == 0 {
+        return 0.0
+    }
+    var total = 0.0
+    for v in values {
+        total += v
+    }
+    return total / float(values.len())
+}
+
+fn report() {
+    if steps.len() == 0 {
+        return
+    }
+    let s = sorted(steps)
+    let f = sorted(frames)
+    var p99 = 0.0
+    if f.len() > 0 {
+        p99 = f[math.min(int(float(f.len()) * 0.99), f.len() - 1)]
+    }
+    print(f"BENCH ember stage={stages[stage_index]} vehicles={cars.len()} ticks={steps.len()} step_avg_ms={average(steps):.3} step_p50_ms={s[s.len() / 2]:.3} step_max_ms={s[s.len() - 1]:.3} script_avg_ms={average(scripts):.3} frame_avg_ms={average(frames):.3} frame_p99_ms={p99:.3} frames={frames.len()} spawn_ms={spawn_ms:.3} distance_m={distance:.1}")
+}
