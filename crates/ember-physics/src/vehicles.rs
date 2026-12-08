@@ -1,5 +1,5 @@
 //! Raycast vehicles: [`Vehicle`] bodies and their [`VehicleWheel`]s,
-//! simulated by rapier's `DynamicRayCastVehicleController`.
+//! simulated by Godot's `VehicleBody3D` model (`vehicle_model`).
 //!
 //! Wheels are not bodies. Before each rapier step every vehicle casts one
 //! ray per wheel and pushes its chassis with the suspension, engine, brake
@@ -18,9 +18,9 @@ use std::collections::BTreeMap;
 
 use ember_core::glam::{Quat, Vec3};
 use ember_core::{BodyType, EntityId, IdSet, Transform, Vehicle, VehicleWheel, World, world::Uid};
-use rapier3d::control::{DynamicRayCastVehicleController, WheelTuning};
 use rapier3d::prelude as rp;
 
+use crate::vehicle_model::{self, Wheel, WheelParams};
 use crate::{Physics, from_rp, quat_from_rp, to_rp};
 
 /// What a wheel reports after the last step.
@@ -52,7 +52,8 @@ struct WheelSpec {
 
 /// One simulated vehicle.
 pub(crate) struct VehicleState {
-    controller: DynamicRayCastVehicleController,
+    /// The simulated wheels, in the order of `wheels`.
+    model: Vec<Wheel>,
     chassis: rp::RigidBodyHandle,
     wheels: Vec<WheelSpec>,
     /// Spin per wheel at the previous update (for the rpm).
@@ -157,7 +158,7 @@ impl Physics {
             let driven =
                 vehicle.engine_force != 0.0 || vehicle.brake != 0.0 || vehicle.steering != 0.0;
             state.driven = driven;
-            for (wheel, spec) in state.controller.wheels_mut().iter_mut().zip(&state.wheels) {
+            for (wheel, spec) in state.model.iter_mut().zip(&state.wheels) {
                 wheel.engine_force = if spec.tuning.traction {
                     vehicle.engine_force
                 } else {
@@ -241,11 +242,7 @@ impl Physics {
             if rb.is_sleeping() && !state.driven {
                 continue;
             }
-            for (spin, wheel) in state
-                .previous_spin
-                .iter_mut()
-                .zip(state.controller.wheels())
-            {
+            for (spin, wheel) in state.previous_spin.iter_mut().zip(&state.model) {
                 *spin = wheel.rotation;
             }
             let filter = rp::QueryFilter::default()
@@ -257,7 +254,7 @@ impl Physics {
                 colliders,
                 filter,
             );
-            state.controller.update_vehicle(dt, queries);
+            vehicle_model::update(&mut state.model, state.chassis, dt, queries);
             state.last_dt = dt;
         }
     }
@@ -274,14 +271,9 @@ impl Physics {
             if !(parent_scale.is_finite() && parent_scale.min_element().abs() > 1e-9) {
                 continue;
             }
-            for (i, (spec, wheel)) in state
-                .wheels
-                .iter()
-                .zip(state.controller.wheels())
-                .enumerate()
-            {
+            for (i, (spec, wheel)) in state.wheels.iter().zip(&state.model).enumerate() {
                 let down = spec.mount_rotation * Vec3::NEG_Y;
-                let length = wheel.raycast_info().suspension_length;
+                let length = wheel.suspension_length;
                 let translation = spec.mount_translation + down * length;
                 let rotation = spec.mount_rotation
                     * Quat::from_rotation_y(wheel.steering)
@@ -315,8 +307,7 @@ impl Physics {
     pub fn vehicle_wheel(&self, wheel: EntityId) -> Option<WheelReading> {
         self.vehicles.states.values().find_map(|state| {
             let i = state.wheels.iter().position(|s| s.entity == wheel)?;
-            let w = state.controller.wheels().get(i)?;
-            let info = w.raycast_info();
+            let w = state.model.get(i)?;
             let previous = state.previous_spin.get(i).copied().unwrap_or(w.rotation);
             let rpm = if state.last_dt > 0.0 {
                 (w.rotation - previous) / state.last_dt * 60.0 / std::f32::consts::TAU
@@ -324,12 +315,12 @@ impl Physics {
                 0.0
             };
             Some(WheelReading {
-                in_contact: info.is_in_contact,
-                skid: if info.is_in_contact { w.skid_info } else { 0.0 },
+                in_contact: w.in_contact,
+                skid: if w.in_contact { w.skid } else { 0.0 },
                 rpm: if rpm.is_finite() { rpm } else { 0.0 },
-                suspension_length: info.suspension_length,
-                contact_point: from_rp(info.contact_point_ws),
-                contact_normal: from_rp(info.contact_normal_ws),
+                suspension_length: w.suspension_length,
+                contact_point: from_rp(w.contact_point),
+                contact_normal: from_rp(w.contact_normal),
             })
         })
     }
@@ -344,37 +335,33 @@ impl Physics {
     }
 }
 
-/// A controller for `chassis` with `wheels`. The chassis drives along +Z
-/// with +Y up; the axle is −X so that a positive engine force pushes
-/// forward and a positive steering angle turns left (Godot's convention).
+/// The simulation of `chassis` with `wheels`. The chassis drives along +Z
+/// with +Y up; the axle is +X, so a positive engine force pushes forward
+/// and a positive steering angle turns left (Godot's convention).
 fn build(chassis: rp::RigidBodyHandle, wheels: Vec<WheelSpec>) -> VehicleState {
-    let mut controller = DynamicRayCastVehicleController::new(chassis);
-    controller.index_up_axis = 1;
-    controller.index_forward_axis = 2;
-    for spec in &wheels {
-        let w = spec.tuning;
-        let tuning = WheelTuning {
-            suspension_stiffness: w.suspension_stiffness,
-            suspension_compression: w.damping_compression,
-            suspension_damping: w.damping_relaxation,
-            max_suspension_travel: w.suspension_travel,
-            side_friction_stiffness: 1.0,
-            friction_slip: w.friction_slip,
-            max_suspension_force: w.max_suspension_force,
-        };
-        let wheel = controller.add_wheel(
-            to_rp(spec.mount_translation),
-            to_rp(spec.mount_rotation * Vec3::NEG_Y),
-            to_rp(spec.mount_rotation * Vec3::NEG_X),
-            w.rest_length,
-            w.radius,
-            &tuning,
-        );
-        wheel.roll_influence = w.roll_influence;
-    }
+    let model = wheels
+        .iter()
+        .map(|spec| {
+            let w = spec.tuning;
+            Wheel::new(WheelParams {
+                mount: to_rp(spec.mount_translation),
+                direction: to_rp(spec.mount_rotation * Vec3::NEG_Y),
+                axle: to_rp(spec.mount_rotation * Vec3::X),
+                radius: w.radius,
+                rest_length: w.rest_length,
+                travel: w.suspension_travel,
+                stiffness: w.suspension_stiffness,
+                compression: w.damping_compression,
+                relaxation: w.damping_relaxation,
+                max_force: w.max_suspension_force,
+                friction_slip: w.friction_slip,
+                roll_influence: w.roll_influence,
+            })
+        })
+        .collect();
     let n = wheels.len();
     VehicleState {
-        controller,
+        model,
         chassis,
         wheels,
         previous_spin: vec![0.0; n],

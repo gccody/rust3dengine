@@ -748,14 +748,19 @@ character in the same step.
 ### Vehicles
 
 A **Vehicle** is a dynamic body driven by raycast **Vehicle Wheels** on its
-child entities (the model of Godot's `VehicleBody3D`, Bullet's
-`btRaycastVehicle` and rapier's vehicle controller): each wheel casts a ray
-down from its mount, and the suspension, engine, brake and tyre forces push
-the chassis where it touches the ground. Wheels are not bodies; the physics
-poses the wheel entities (suspension, steering, spin), so a wheel mesh on
-them turns and bounces. The vehicle drives along its local +Z with +Y up;
-positive `steering` turns left. Field names, units and defaults are
-Godot's, so a car tuned there drives the same way here.
+child entities: each wheel casts a ray down from its mount, and the
+suspension, engine, brake and tyre forces push the chassis where it touches
+the ground. Wheels are not bodies; the physics poses the wheel entities
+(suspension, steering, spin), so a wheel mesh on them turns and bounces.
+The vehicle drives along its local +Z with +Y up; positive `steering` turns
+left. The model is Godot's `VehicleBody3D` (from Bullet's
+`btRaycastVehicle`), with Godot's field names, units and defaults, so a car
+tuned there drives the same way here: the same tyre grip, friction circle,
+suspension ray and roll influence. The one difference: a braking wheel
+stops only its share of the chassis, so braked cars do not jitter as they
+can in Godot. Godot gives a `VehicleBody3D` a mass of 40 kg unless set;
+give the rigid body the same `mass` when porting a Godot car (the forces
+scale with it).
 
 ```spark
 fn on_fixed_update(dt: float) {
