@@ -1621,7 +1621,15 @@ fn animator_ui(
 fn joint_ui(u: &mut Ui, id: EntityId, j: &mut Joint, ctx: &mut FieldCtx<'_>) -> bool {
     use ember_runtime::core::{JointKind, JointMotor};
     let mut c = false;
-    let names = ["Fixed", "Hinge", "Slider", "Ball", "Distance", "Spring"];
+    let names = [
+        "Fixed",
+        "Hinge",
+        "Slider",
+        "Ball",
+        "Distance",
+        "Spring",
+        "Limited ball",
+    ];
     let cur = match j.kind {
         JointKind::Fixed => 0,
         JointKind::Hinge { .. } => 1,
@@ -1629,6 +1637,7 @@ fn joint_ui(u: &mut Ui, id: EntityId, j: &mut Joint, ctx: &mut FieldCtx<'_>) -> 
         JointKind::Ball => 3,
         JointKind::Distance { .. } => 4,
         JointKind::Spring { .. } => 5,
+        JointKind::LimitedBall { .. } => 6,
     };
     let mut sel = cur;
     if widgets::combo_row(u, "Type", ("jointkind", id.0), &mut sel, &names) && sel != cur {
@@ -1646,6 +1655,11 @@ fn joint_ui(u: &mut Ui, id: EntityId, j: &mut Joint, ctx: &mut FieldCtx<'_>) -> 
             },
             3 => JointKind::Ball,
             4 => JointKind::Distance { min: 0.0, max: 1.0 },
+            6 => JointKind::LimitedBall {
+                x: [-0.5, 0.5],
+                y: [-0.5, 0.5],
+                z: [0.0, 0.0],
+            },
             _ => JointKind::Spring {
                 rest_length: 1.0,
                 stiffness: 50.0,
@@ -1723,6 +1737,20 @@ fn joint_ui(u: &mut Ui, id: EntityId, j: &mut Joint, ctx: &mut FieldCtx<'_>) -> 
             c |= widgets::f32_row(u, "Rest length", rest_length, 0.01, 0.0..=1e6);
             c |= widgets::f32_row(u, "Stiffness", stiffness, 0.5, 0.0..=1e9);
             c |= widgets::f32_row(u, "Damping", damping, 0.05, 0.0..=1e9);
+        }
+        JointKind::LimitedBall { x, y, z } => {
+            let pi = std::f32::consts::PI;
+            for (label, l) in [("Pitch (X)", x), ("Yaw (Y)", y), ("Roll (Z)", z)] {
+                c |= row_with_tip(
+                    u,
+                    label,
+                    Some("Min / max rotation about this local axis, radians. 0 / 0 locks it."),
+                    |u| {
+                        widgets::drag_f32(u, &mut l[0], 0.01, -pi..=pi).changed()
+                            | widgets::drag_f32(u, &mut l[1], 0.01, -pi..=pi).changed()
+                    },
+                );
+            }
         }
         _ => {}
     }

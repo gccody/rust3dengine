@@ -201,6 +201,19 @@ pub enum JointKind {
     /// A ball-and-socket joint: free rotation about the anchor.
     #[default]
     Ball,
+    /// A ball-and-socket joint whose rotation about each local axis of the
+    /// joint entity is limited (Godot's `Generic6DOFJoint3D` with its linear
+    /// axes locked): a trailer hitch that may pitch and yaw but not roll, a
+    /// ragdoll shoulder. Limits are `[min, max]` in radians, measured from
+    /// the pose at creation, within ±π; `[0, 0]` locks the axis.
+    LimitedBall {
+        /// Rotation limits about the entity's local X axis (pitch).
+        x: [f32; 2],
+        /// Rotation limits about the entity's local Y axis (yaw).
+        y: [f32; 2],
+        /// Rotation limits about the entity's local Z axis (roll).
+        z: [f32; 2],
+    },
     /// A rope: keeps the anchors at most `max` metres apart.
     ///
     /// `min` must be 0: rapier does not enforce a minimum on this kind of
