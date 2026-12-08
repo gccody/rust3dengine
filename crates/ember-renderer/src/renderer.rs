@@ -41,7 +41,8 @@ use crate::gpu_util::{self, GpuTexture, MipGenerator};
 use crate::ibl::{Environment, EnvironmentOptions, IblGenerator};
 use crate::image_data::{ProceduralSky, Rgba8Image, RgbaF32Image, decode_hdr, decode_rgba8};
 use crate::lut::ColorLut;
-use crate::mesh::{Aabb, MeshData, SkinVertex};
+use crate::mesh::{Aabb, MeshData, SkinVertex, Vertex};
+use crate::mesh_pool::{MeshPool, PoolSlot};
 use crate::pipelines::{Pipelines, Samplers};
 use crate::pool::Pool;
 use crate::shadow::MAX_CASCADES;
@@ -196,8 +197,8 @@ impl ImportedModel {
 
 #[derive(Debug)]
 struct GpuMesh {
-    vertex: Option<wgpu::Buffer>,
-    index: Option<wgpu::Buffer>,
+    /// Vertices and indices (`None` for empty meshes).
+    geometry: Option<Geometry>,
     index_count: u32,
     aabb: Option<Aabb>,
     /// The mesh encloses a volume ([`MeshData::is_closed`]): only closed meshes get
@@ -210,6 +211,19 @@ struct GpuMesh {
     wire: Option<(wgpu::Buffer, u32)>,
     /// Building the edge list was attempted (it is never retried, even if it failed).
     wire_tried: bool,
+}
+
+/// Where a mesh's vertices and indices are.
+#[derive(Debug)]
+enum Geometry {
+    /// Buffers of its own: deformed meshes (their skin stream and morph deltas are indexed
+    /// from vertex 0) and meshes the pool could not place.
+    Own {
+        vertex: wgpu::Buffer,
+        index: wgpu::Buffer,
+    },
+    /// Ranges of a shared page ([`crate::mesh_pool`]).
+    Pooled(PoolSlot),
 }
 
 /// GPU resources and culling data of a skinned and/or morphed mesh.
@@ -406,6 +420,8 @@ pub struct Renderer {
     environment: Environment,
 
     meshes: Pool<GpuMesh>,
+    /// Shared vertex and index pages of the rigid meshes.
+    mesh_pool: MeshPool,
     textures: Pool<GpuTexture>,
     /// Custom material shaders (their modules and pipelines live in `pipelines`).
     custom_shaders: Pool<custom::CustomShaderEntry>,
@@ -667,6 +683,7 @@ impl Renderer {
             ibl,
             environment,
             meshes: Pool::default(),
+            mesh_pool: MeshPool::default(),
             custom_shaders: Pool::default(),
             custom_jobs: Vec::new(),
             custom_samples: 1,
@@ -805,8 +822,7 @@ impl Renderer {
             Err(e) => {
                 log::error!("create_mesh: {e}; creating an empty mesh instead");
                 self.insert_mesh(GpuMesh {
-                    vertex: None,
-                    index: None,
+                    geometry: None,
                     index_count: 0,
                     aabb: None,
                     closed: false,
@@ -840,32 +856,13 @@ impl Renderer {
         } else {
             None
         };
-        let (vertex, index) = if data.indices.is_empty() {
-            (None, None)
+        let geometry = if data.indices.is_empty() {
+            None
         } else {
-            (
-                Some(
-                    ctx.device
-                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("mesh vertices"),
-                            contents: bytemuck::cast_slice(&data.vertices),
-                            usage: wgpu::BufferUsages::VERTEX,
-                        }),
-                ),
-                Some(
-                    ctx.device
-                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("mesh indices"),
-                            contents: bytemuck::cast_slice(&data.indices),
-                            // COPY_SRC: read back once to build the wireframe edge list.
-                            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_SRC,
-                        }),
-                ),
-            )
+            Some(self.upload_geometry(ctx, data, deform.is_none()))
         };
         Ok(self.insert_mesh(GpuMesh {
-            vertex,
-            index,
+            geometry,
             index_count: if data.indices.is_empty() {
                 0
             } else {
@@ -877,6 +874,50 @@ impl Renderer {
             wire: None,
             wire_tried: false,
         }))
+    }
+
+    /// Uploads a mesh's vertices and indices: into the shared pool when `pooled` (rigid
+    /// meshes; [`crate::mesh_pool`]) and it has room, otherwise into buffers of its own.
+    fn upload_geometry(&mut self, ctx: &GpuContext, data: &MeshData, pooled: bool) -> Geometry {
+        let counts = u32::try_from(data.vertices.len())
+            .ok()
+            .zip(u32::try_from(data.indices.len()).ok());
+        if pooled
+            && let Some((vertices, indices)) = counts
+            && let Some(slot) = self.mesh_pool.alloc(&ctx.device, vertices, indices)
+            && let Some(page) = self.mesh_pool.page(slot.page)
+        {
+            // A recorded frame may still draw from a range a destroyed mesh left behind.
+            self.before_queue_writes();
+            ctx.queue.write_buffer(
+                &page.vertex,
+                u64::from(slot.base_vertex) * size_of::<Vertex>() as u64,
+                bytemuck::cast_slice(&data.vertices),
+            );
+            ctx.queue.write_buffer(
+                &page.index,
+                u64::from(slot.first_index) * 4,
+                bytemuck::cast_slice(&data.indices),
+            );
+            return Geometry::Pooled(slot);
+        }
+        Geometry::Own {
+            vertex: ctx
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("mesh vertices"),
+                    contents: bytemuck::cast_slice(&data.vertices),
+                    usage: wgpu::BufferUsages::VERTEX,
+                }),
+            index: ctx
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("mesh indices"),
+                    contents: bytemuck::cast_slice(&data.indices),
+                    // COPY_SRC: read back once to build the wireframe edge list.
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_SRC,
+                }),
+        }
     }
 
     /// Uploads the skin stream and morph deltas of a deformable mesh.
@@ -961,7 +1002,15 @@ impl Renderer {
 
     /// Frees a mesh. Returns `false` if the handle was already invalid.
     pub fn destroy_mesh(&mut self, mesh: MeshHandle) -> bool {
-        self.meshes.remove(mesh.index, mesh.generation).is_some()
+        match self.meshes.remove(mesh.index, mesh.generation) {
+            Some(removed) => {
+                if let Some(Geometry::Pooled(slot)) = removed.geometry {
+                    self.mesh_pool.free(slot);
+                }
+                true
+            }
+            None => false,
+        }
     }
 
     /// Number of live meshes.
