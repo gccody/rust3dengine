@@ -93,6 +93,9 @@ pub struct ImportedNode {
     pub skin: Option<usize>,
     /// Default morph-target weights of the node's mesh (empty without morph targets).
     pub weights: Vec<f32>,
+    /// Whether the node is shown ([`crate::gltf_import::GltfNode::visible`]: false when it or an
+    /// ancestor is hidden with `KHR_node_visibility`).
+    pub visible: bool,
 }
 
 impl ImportedNode {
@@ -1190,6 +1193,7 @@ impl Renderer {
                     .unwrap_or_default(),
                 skin: n.skin,
                 weights: n.weights.clone(),
+                visible: n.visible,
             })
             .collect();
         model.skins = scene.skins.clone();
@@ -2012,6 +2016,7 @@ mod tests {
             primitive_materials: vec![],
             skin: None,
             weights: vec![],
+            visible: true,
         };
         // Child listed before its parent.
         let model = ImportedModel {
@@ -2054,6 +2059,7 @@ mod tests {
                     primitive_materials: vec![],
                     skin: None,
                     weights: vec![],
+                    visible: true,
                 })
                 .collect(),
             ..ImportedModel::default()

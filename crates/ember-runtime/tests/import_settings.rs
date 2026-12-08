@@ -340,6 +340,7 @@ fn same_named_nodes_with_generated_levels_draw_once_each() {
         mesh: Some(0),
         skin: None,
         weights: Vec::new(),
+        visible: true,
     };
     let mut scene = GltfScene {
         nodes: vec![node(0.0), node(3.0)],

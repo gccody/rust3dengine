@@ -757,6 +757,15 @@ at once on rayon's thread pool before the (sequential) batching loop.
 fragment shader (`MaterialParams::uv_transforms`, order: base color, metallic-roughness,
 normal, occlusion, emissive). A `texCoord` override other than 0 is reported and ignored.
 
+### Node visibility and animation pointers
+
+`KHR_node_visibility` is read at import: a node with `"visible": false` hides its whole
+subtree, and the runtime spawns those nodes' meshes with `MeshRenderer::visible` off (scripts
+can show them). Animation channels that target a `KHR_animation_pointer` (Godot 4 writes one
+for every animated light energy, light range or node visibility) are skipped with a warning,
+along with animations left without channels, so such files still load with their node
+animations; both extensions may be listed in `extensionsRequired`.
+
 ### Import settings
 
 Textures and models can have *import settings* next to them in `<asset>.import.ron`
@@ -1251,6 +1260,8 @@ WGPU_BACKEND=gl cargo test -p ember-renderer` (llvmpipe OpenGL).
   but culling bounds are computed per primitive.
 - One sampler per material (shared by its five textures); glTF sampler settings are not
   imported.
+- `KHR_animation_pointer` channels are not played (only node transforms and morph weights
+  animate).
 - Particles are simulated on the CPU (no GPU simulation, collisions or sub-emitters).
   Trails are CPU-built strips; mesh particles are ordinary mesh draws the runtime
   prepares per particle (about 1 ms per thousand; at most 10 000 drawn per emitter, keep

@@ -1223,6 +1223,7 @@ mod tests {
                 mesh: Some(0),
                 skin: None,
                 weights: Vec::new(),
+                visible: true,
             });
         }
         scene

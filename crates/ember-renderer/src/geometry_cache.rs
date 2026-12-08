@@ -424,6 +424,7 @@ mod tests {
             mesh: Some(mesh),
             skin: None,
             weights: Vec::new(),
+            visible: true,
         };
         GltfScene {
             nodes: vec![node("Ball", 0), node("Crate", 1)],
