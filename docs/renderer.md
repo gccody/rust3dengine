@@ -855,7 +855,9 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   `orthographic`, `ortho_size` (half height), `exposure_compensation` and `override_grading` +
   `grading`. Scene `environment` settings mirror the renderer's (`fog`, `grading`,
   `color_lut`, `auto_exposure`, `msaa_samples`, `fxaa`, `sky_intensity`, `sky_tint`,
-  `hdri_rotation` in degrees, `ssao.direct_lighting`, `shadows.local_*`).
+  `hdri_rotation` in degrees, `sky_gradient` (the colours and curves of the procedural sky
+  used without an HDRI, Godot's `ProceduralSkyMaterial` formula; the runtime renders it
+  with `vertical_gradient_equirect` and uploads it like an HDRI), `ssao.direct_lighting`, `shadows.local_*`).
 - Material assets: a mesh renderer's `material_asset` (`.material.ron`, every `material`
   field optional) replaces its inline material and, for glTF meshes, the model's own
   materials. glTF meshes also have per-primitive `material_slots` (one optional material

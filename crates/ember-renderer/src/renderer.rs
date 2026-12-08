@@ -61,7 +61,7 @@ const VIEW_SLOTS: u64 = 1 + MAX_CASCADES as u64 + MAX_SHADOW_TILES as u64;
 /// First view slot of the local shadow atlas tiles.
 const TILE_VIEW_SLOT: u64 = 1 + MAX_CASCADES as u64;
 /// Resolution of the procedural sky panorama.
-const PROCEDURAL_SKY_SIZE: (u32, u32) = (256, 128);
+pub const PROCEDURAL_SKY_SIZE: (u32, u32) = (256, 128);
 /// Largest joint palette accepted for one draw.
 const MAX_DRAW_JOINTS: u32 = 1 << 16;
 /// Morph weights are clamped to `[-MAX_MORPH_WEIGHT, MAX_MORPH_WEIGHT]`.

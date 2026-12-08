@@ -1,7 +1,9 @@
 //! Sky & Ambient Light: the environment map, its rotation and brightness,
-//! the image-based (ambient) light it gives, and the background.
+//! the procedural sky's colours when there is no map, the image-based
+//! (ambient) light it gives, and the background.
 
 use egui::Ui;
+use ember_runtime::core::scene::SkyGradient;
 
 use super::super::icons;
 use super::super::prop_rows;
@@ -43,6 +45,9 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
             -180.0..=180.0,
             "°",
         );
+    });
+    u.add_enabled_ui(env.hdri.is_none(), |u| {
+        c |= gradient_rows(u, &mut env.sky_gradient);
     });
     c |= prop_rows::slider_typed(
         u,
@@ -92,15 +97,84 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
     c
 }
 
+/// The colours of the procedural sky (used without an environment map).
+fn gradient_rows(u: &mut Ui, gradient: &mut Option<SkyGradient>) -> bool {
+    let mut c = false;
+    let mut custom = gradient.is_some();
+    if prop_rows::toggle(
+        u,
+        "Custom sky colours",
+        "Choose the colours of the procedural sky (Godot's ProceduralSkyMaterial). Off uses Ember's default blue sky.",
+        &mut custom,
+        false,
+    ) {
+        *gradient = custom.then(SkyGradient::default);
+        c = true;
+    }
+    let Some(g) = gradient else { return c };
+    let d = SkyGradient::default();
+    c |= prop_rows::color(u, "Top", "Colour straight up.", &mut g.top, d.top);
+    c |= prop_rows::color(
+        u,
+        "Horizon",
+        "Colour at the horizon.",
+        &mut g.horizon,
+        d.horizon,
+    );
+    c |= prop_rows::slider(
+        u,
+        "Sky curve",
+        "How fast the horizon colour gives way to the top colour (small = thin horizon band).",
+        &mut g.curve,
+        d.curve,
+        0.001..=1.0,
+        "",
+    );
+    c |= prop_rows::color(
+        u,
+        "Ground horizon",
+        "Colour just below the horizon.",
+        &mut g.ground_horizon,
+        d.ground_horizon,
+    );
+    c |= prop_rows::color(
+        u,
+        "Ground",
+        "Colour straight down.",
+        &mut g.ground_bottom,
+        d.ground_bottom,
+    );
+    c |= prop_rows::slider(
+        u,
+        "Ground curve",
+        "How fast the ground horizon colour gives way to the ground colour.",
+        &mut g.ground_curve,
+        d.ground_curve,
+        0.001..=1.0,
+        "",
+    );
+    c |= prop_rows::slider(
+        u,
+        "Sky energy",
+        "Brightness of the whole gradient.",
+        &mut g.energy,
+        d.energy,
+        0.0..=16.0,
+        "×",
+    );
+    c
+}
+
 /// The section.
 pub const SECTION: Section = Section {
     id: "sky",
     title: "Sky & Ambient Light",
     icon: icons::SUN_HORIZON,
-    keywords: "hdri environment map ibl image based lighting rotation sky intensity tint ambient background clear colour color skybox",
+    keywords: "gradient procedural sky colours colors top horizon ground curve hdri environment map ibl image based lighting rotation sky intensity tint ambient background clear colour color skybox",
     owns: &[
         "environment.hdri",
         "environment.hdri_rotation",
+        "environment.sky_gradient",
         "environment.sky_intensity",
         "environment.sky_tint",
         "environment.ibl_intensity",

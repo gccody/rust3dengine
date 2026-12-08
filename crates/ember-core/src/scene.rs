@@ -34,7 +34,9 @@ use ron::ser::PrettyConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::compact::{CaptureError, Node};
-pub use crate::lookdev::{AutoExposureSettings, ColorGradingSettings, FogMode, FogSettings};
+pub use crate::lookdev::{
+    AutoExposureSettings, ColorGradingSettings, FogMode, FogSettings, SkyGradient,
+};
 pub use crate::world::EntityRecord;
 use crate::world::OutsideRefs;
 use crate::{EntityId, Transform, World, WorldError};
@@ -431,6 +433,9 @@ pub struct EnvironmentSettings {
     pub sky_tint: Vec3,
     /// Rotation of the environment around the vertical axis, in degrees.
     pub hdri_rotation: f32,
+    /// Colours of the procedural sky used without an HDRI (`None` keeps Ember's
+    /// default blue gradient). Ignored when `hdri` is set.
+    pub sky_gradient: Option<SkyGradient>,
     /// Draw the environment as the background.
     pub show_skybox: bool,
     /// Background color when the skybox is hidden.
@@ -470,6 +475,7 @@ impl Default for EnvironmentSettings {
             sky_intensity: 1.0,
             sky_tint: Vec3::ONE,
             hdri_rotation: 0.0,
+            sky_gradient: None,
             show_skybox: true,
             clear_color: Vec3::new(0.1, 0.1, 0.12),
             bloom: BloomSettings::default(),

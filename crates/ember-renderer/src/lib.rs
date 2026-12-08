@@ -55,11 +55,12 @@ pub use context::{GpuContext, SurfaceFrame, WindowSurface};
 /// Re-export of the glam version used in the public API.
 pub use glam;
 pub use ibl::EnvironmentOptions;
-pub use image_data::ProceduralSky;
+pub use image_data::{ProceduralSky, vertical_gradient_equirect};
 pub use lut::ColorLut;
 pub use renderer::{
     CpuTiming, FrameStats, GPU_PASS_GROUPS, GPU_TIMING_LEASE_FRAMES, GpuTiming, ImportedModel,
-    ImportedNode, MAX_DECALS, PassTiming, PreparedFrame, QueueGate, Renderer, srgb_to_linear,
+    ImportedNode, MAX_DECALS, PROCEDURAL_SKY_SIZE, PassTiming, PreparedFrame, QueueGate, Renderer,
+    srgb_to_linear,
 };
 pub use texture_options::TextureOptions;
 pub use uniforms::{MAX_DIRECTIONAL_LIGHTS, MAX_POINT_LIGHTS, MAX_SHADOW_TILES, MAX_SPOT_LIGHTS};

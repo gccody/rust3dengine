@@ -253,6 +253,101 @@ impl Default for FogSettings {
     }
 }
 
+/// A procedural gradient sky with its own colours, the sky of a scene without an HDRI
+/// environment map (Godot's `ProceduralSkyMaterial` without the sun disk).
+///
+/// Above the horizon the colour goes from `horizon` to `top`, below it from
+/// `ground_horizon` to `ground_bottom`; the curves shape the transitions as in Godot: with
+/// `c` the elevation angle as a fraction of 90°, the blend is `1 - (1 - c)^(1/curve)`, so
+/// small curves keep the horizon colour in a thin band and spread the top colour over
+/// most of the dome. Colours are linear RGB (convert sRGB values from other tools); the
+/// sky lights the scene like an HDRI would (ambient light and reflections).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkyGradient {
+    /// Linear RGB colour straight up.
+    pub top: Vec3,
+    /// Linear RGB colour at the horizon, seen from above.
+    pub horizon: Vec3,
+    /// Shape of the sky transition (0.001–1; Godot's `sky_curve`).
+    pub curve: f32,
+    /// Linear RGB colour at the horizon, seen from below.
+    pub ground_horizon: Vec3,
+    /// Linear RGB colour straight down.
+    pub ground_bottom: Vec3,
+    /// Shape of the ground transition (0.001–1; Godot's `ground_curve`).
+    pub ground_curve: f32,
+    /// Brightness multiplier of the whole gradient.
+    pub energy: f32,
+}
+
+impl Default for SkyGradient {
+    /// Godot's `ProceduralSkyMaterial` defaults, in linear RGB.
+    fn default() -> Self {
+        Self {
+            top: Vec3::new(0.122, 0.174, 0.263),
+            horizon: Vec3::new(0.375, 0.388, 0.408),
+            curve: 0.15,
+            ground_horizon: Vec3::new(0.375, 0.388, 0.408),
+            ground_bottom: Vec3::new(0.033, 0.024, 0.016),
+            ground_curve: 0.02,
+            energy: 1.0,
+        }
+    }
+}
+
+impl SkyGradient {
+    /// The gradient with every value finite and in range (colours in 0–10000, curves in
+    /// 0.001–1, energy in 0–1000); invalid values fall back to the defaults.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let d = Self::default();
+        let color = |c: Vec3, fallback: Vec3| {
+            if c.is_finite() {
+                c.clamp(Vec3::ZERO, Vec3::splat(1.0e4))
+            } else {
+                fallback
+            }
+        };
+        let num = |v: f32, fallback: f32, min: f32, max: f32| {
+            if v.is_finite() {
+                v.clamp(min, max)
+            } else {
+                fallback
+            }
+        };
+        Self {
+            top: color(self.top, d.top),
+            horizon: color(self.horizon, d.horizon),
+            curve: num(self.curve, d.curve, 0.001, 1.0),
+            ground_horizon: color(self.ground_horizon, d.ground_horizon),
+            ground_bottom: color(self.ground_bottom, d.ground_bottom),
+            ground_curve: num(self.ground_curve, d.ground_curve, 0.001, 1.0),
+            energy: num(self.energy, d.energy, 0.0, 1000.0),
+        }
+    }
+
+    /// Linear radiance of the (sanitized) sky in the unit direction `dir` (Y up).
+    #[must_use]
+    pub fn radiance(&self, dir: Vec3) -> Vec3 {
+        let half_pi = std::f32::consts::FRAC_PI_2;
+        let angle = dir.y.clamp(-1.0, 1.0).acos();
+        let blend = |c: f32, curve: f32| {
+            let curve = curve.max(0.001);
+            (1.0 - (1.0 - c).max(0.0).powf(1.0 / curve)).clamp(0.0, 1.0)
+        };
+        let color = if angle <= half_pi {
+            let c = 1.0 - angle / half_pi;
+            self.horizon.lerp(self.top, blend(c, self.curve))
+        } else {
+            let c = (angle - half_pi) / half_pi;
+            self.ground_horizon
+                .lerp(self.ground_bottom, blend(c, self.ground_curve))
+        };
+        color * self.energy
+    }
+}
+
 /// Color grading and lens effects (neutral by default). The LUT texture itself is a scene
 /// setting ([`crate::scene::EnvironmentSettings::color_lut`]); `lut_strength` blends it.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -533,6 +628,52 @@ pub fn material_to_ron(material: &Material) -> Result<String, MaterialAssetError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sky_gradient_follows_godots_curves() {
+        let sky = SkyGradient {
+            top: Vec3::new(0.0, 0.0, 1.0),
+            horizon: Vec3::new(1.0, 0.0, 0.0),
+            ground_horizon: Vec3::new(0.0, 1.0, 0.0),
+            ground_bottom: Vec3::ZERO,
+            ..SkyGradient::default()
+        };
+        assert!((sky.radiance(Vec3::Y) - sky.top).length() < 1e-5);
+        assert!((sky.radiance(Vec3::X) - sky.horizon).length() < 1e-5);
+        assert!((sky.radiance(-Vec3::Y) - sky.ground_bottom).length() < 1e-5);
+        // A curve of 0.15 is mostly top colour already 30 degrees up.
+        let up30 = sky.radiance(Vec3::new(0.866, 0.5, 0.0));
+        assert!(up30.z > 0.9, "{up30}");
+        // Just below the horizon the ground horizon colour shows.
+        let down = sky.radiance(Vec3::new(1.0, -0.001, 0.0).normalize());
+        assert!(down.y > 0.9, "{down}");
+        let doubled = SkyGradient { energy: 2.0, ..sky };
+        assert!((doubled.radiance(Vec3::Y) - 2.0 * sky.top).length() < 1e-5);
+    }
+
+    #[test]
+    fn sky_gradient_sanitizes_garbage() {
+        let bad = SkyGradient {
+            top: Vec3::new(f32::NAN, 0.0, 0.0),
+            horizon: Vec3::new(-1.0, 2.0, 0.5),
+            curve: 0.0,
+            ground_curve: f32::INFINITY,
+            energy: -3.0,
+            ..SkyGradient::default()
+        }
+        .sanitized();
+        let d = SkyGradient::default();
+        assert_eq!(bad.top, d.top);
+        assert_eq!(bad.horizon, Vec3::new(0.0, 2.0, 0.5));
+        assert_eq!(bad.curve, 0.001);
+        assert_eq!(bad.ground_curve, d.ground_curve);
+        assert_eq!(bad.energy, 0.0);
+        assert_eq!(d.sanitized(), d);
+        assert!(
+            bad.radiance(Vec3::new(0.3, 0.2, 0.1).normalize())
+                .is_finite()
+        );
+    }
 
     #[test]
     fn spot_light_defaults_and_serde() {

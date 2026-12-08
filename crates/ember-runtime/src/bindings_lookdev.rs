@@ -11,7 +11,7 @@
 use ember_core::assets::{extension, normalize_path};
 use ember_core::glam::Vec3;
 use ember_core::lighting::AreaLight;
-use ember_core::lookdev::{self, SpotLight};
+use ember_core::lookdev::{self, SkyGradient, SpotLight};
 use ember_core::{Camera, DirectionalLight, EntityId, MeshRenderer, PointLight};
 use spark::{HostRegistry, Type, Value};
 
@@ -419,6 +419,84 @@ macro_rules! env_color {
     };
 }
 
+/// The procedural sky's colours (`env.set_sky_colors` and friends): a day/night
+/// cycle or mood switch recolours the sky without an HDRI.
+fn register_sky_gradient(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    let color = |a: &[Value], i: usize, what: &str| -> Result<Vec3, String> {
+        Ok(finite3(vec3(a, i)?, what)?.clamp(Vec3::ZERO, Vec3::splat(64.0)))
+    };
+    reg!(r.function(
+        "env",
+        "set_sky_colors",
+        &[Type::Vec3, Type::Vec3, Type::Vec3, Type::Vec3],
+        Type::Unit,
+        move |s: &mut GameState, a: &[Value]| {
+            let top = color(a, 0, "sky top colour")?;
+            let horizon = color(a, 1, "sky horizon colour")?;
+            let ground_horizon = color(a, 2, "ground horizon colour")?;
+            let ground_bottom = color(a, 3, "ground colour")?;
+            let g = s
+                .settings
+                .environment
+                .sky_gradient
+                .get_or_insert_with(SkyGradient::default);
+            g.top = top;
+            g.horizon = horizon;
+            g.ground_horizon = ground_horizon;
+            g.ground_bottom = ground_bottom;
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "env",
+        "set_sky_curves",
+        &[Type::Float, Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let sky = finite(a, 0, "sky curve")?;
+            let ground = finite(a, 1, "ground curve")?;
+            for (what, v) in [("sky curve", sky), ("ground curve", ground)] {
+                if !(0.001..=1.0).contains(&v) {
+                    return Err(format!("{what} must be between 0.001 and 1, got {v}"));
+                }
+            }
+            let g = s
+                .settings
+                .environment
+                .sky_gradient
+                .get_or_insert_with(SkyGradient::default);
+            g.curve = sky;
+            g.ground_curve = ground;
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "env",
+        "sky_top_color",
+        &[],
+        Type::Vec3,
+        |s: &mut GameState, _a: &[Value]| {
+            Ok(Value::Vec3(
+                s.settings
+                    .environment
+                    .sky_gradient
+                    .map_or(Vec3::ZERO, |g| g.top),
+            ))
+        }
+    ));
+    reg!(r.function(
+        "env",
+        "clear_sky_colors",
+        &[],
+        Type::Unit,
+        |s: &mut GameState, _a: &[Value]| {
+            s.settings.environment.sky_gradient = None;
+            unit()
+        }
+    ));
+    Ok(())
+}
+
 fn register_environment(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     // Sky and environment.
     env_float!(r, "sky_intensity", "set_sky_intensity", 0.0, 1000.0, |e| e
@@ -432,6 +510,7 @@ fn register_environment(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         36000.0,
         |e| e.hdri_rotation
     );
+    register_sky_gradient(r)?;
     // Fog.
     env_bool!(r, "fog_enabled", "set_fog_enabled", |e| e.fog.enabled);
     env_float!(r, "fog_density", "set_fog_density", 0.0, 100.0, |e| e

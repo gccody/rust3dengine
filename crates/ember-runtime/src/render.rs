@@ -42,7 +42,7 @@ use ember_core::glam::{Mat4, Vec2, Vec3, Vec4};
 use ember_core::import_settings::settings_path;
 use ember_core::lookdev::{self, TextureFilter, TextureWrap};
 use ember_core::physics::render_transform;
-use ember_core::scene::{EnvironmentSettings, FogMode, SceneSettings, Tonemapping};
+use ember_core::scene::{EnvironmentSettings, FogMode, SceneSettings, SkyGradient, Tonemapping};
 use ember_core::{
     Animator, Camera, DirectionalLight, EntityId, GlobalTransform, IdMap, IdSet, InterpolatedPose,
     Lod, LodChoice, Material, MeshRenderer, MeshSource, MorphWeights, Name, Parent, PointLight,
@@ -72,6 +72,37 @@ const MAX_RELOADED_REPORTS: usize = 64;
 
 /// Modification times of the files a cached asset was built from.
 type FileTimes = Vec<(String, Option<SystemTime>)>;
+
+/// What the uploaded environment was built from: the HDRI (or none), whether its sun
+/// was clamped for a scene sun, and the bits of the gradient sky's values.
+#[derive(Debug, PartialEq)]
+struct EnvironmentKey {
+    hdri: Option<String>,
+    has_sun: bool,
+    gradient: Option<[u32; 15]>,
+}
+
+/// The exact bits of a gradient sky, for change detection.
+fn gradient_bits(g: SkyGradient) -> [u32; 15] {
+    let v = [
+        g.top.x,
+        g.top.y,
+        g.top.z,
+        g.horizon.x,
+        g.horizon.y,
+        g.horizon.z,
+        g.curve,
+        g.ground_horizon.x,
+        g.ground_horizon.y,
+        g.ground_horizon.z,
+        g.ground_bottom.x,
+        g.ground_bottom.y,
+        g.ground_bottom.z,
+        g.ground_curve,
+        g.energy,
+    ];
+    v.map(f32::to_bits)
+}
 
 fn file_times(assets: &dyn AssetSource, paths: impl IntoIterator<Item = String>) -> FileTimes {
     paths
@@ -568,7 +599,7 @@ pub struct SceneRenderer {
     primitives: HashMap<Primitive, MeshHandle>,
     models: HashMap<String, CachedModel>,
     textures: HashMap<(String, bool), CachedTexture>,
-    environment: Option<(Option<String>, bool)>,
+    environment: Option<EnvironmentKey>,
     environment_files: FileTimes,
     /// An environment HDRI decoded ahead of time by an asynchronous scene
     /// load, used (once) when that scene's environment is set up.
@@ -1203,7 +1234,17 @@ impl SceneRenderer {
     ) {
         // With a directional light in the scene the HDRI's own sun is clamped
         // out of the lighting so it is not counted twice.
-        let key = (env.hdri.clone(), has_sun);
+        // The gradient only matters without an HDRI; compared by bits so a
+        // scene can never make the key unequal to itself (NaN).
+        let gradient = env
+            .sky_gradient
+            .filter(|_| env.hdri.is_none())
+            .map(SkyGradient::sanitized);
+        let key = EnvironmentKey {
+            hdri: env.hdri.clone(),
+            has_sun,
+            gradient: gradient.map(gradient_bits),
+        };
         if self.environment.as_ref() == Some(&key) {
             return;
         }
@@ -1211,6 +1252,16 @@ impl SceneRenderer {
         let options = EnvironmentOptions {
             max_radiance: if has_sun { 20.0 } else { f32::INFINITY },
         };
+        if let Some(sky) = gradient {
+            let (w, h) = ember_renderer::PROCEDURAL_SKY_SIZE;
+            let image = ember_renderer::vertical_gradient_equirect(w, h, |d| sky.radiance(d));
+            if let Err(e) = self.renderer.set_environment_image(ctx, &image, &options) {
+                self.errors.push(format!("environment: {e}"));
+                let _ = self.renderer.set_environment_hdr(ctx, None);
+            }
+            self.environment = Some(key);
+            return;
+        }
         let predecoded = self
             .predecoded_environment
             .take()

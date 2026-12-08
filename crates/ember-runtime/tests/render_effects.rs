@@ -435,3 +435,45 @@ fn post_process_volumes_grade_the_view_around_the_camera() {
     let p = pixel(&shoot(&mut renderer, &ctx, &world, &settings, own), c, c);
     assert!(p[0] > p[1] + 60, "{p:?}");
 }
+
+#[test]
+fn gradient_sky_colours_draw_the_background_and_follow_edits() {
+    let Some(ctx) = gpu() else { return };
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    let world = World::new();
+    let mut s = settings();
+    s.environment.show_skybox = true;
+    s.environment.sky_gradient = Some(ember_runtime::core::scene::SkyGradient {
+        top: Vec3::new(0.8, 0.0, 0.0),
+        horizon: Vec3::new(0.8, 0.0, 0.0),
+        ground_horizon: Vec3::new(0.0, 0.8, 0.0),
+        ground_bottom: Vec3::new(0.0, 0.8, 0.0),
+        ..Default::default()
+    });
+    let look = |y: f32| CameraDesc::look_at(Vec3::ZERO, Vec3::new(0.0, y, 0.01), 0.6, 0.1, 100.0);
+    let up = shoot(&mut renderer, &ctx, &world, &s, look(10.0));
+    let [r, g, b, _] = pixel(&up, SIZE / 2, SIZE / 2);
+    assert!(
+        r > 150 && g < 40 && b < 40,
+        "sky should be red: {r} {g} {b}"
+    );
+    let down = shoot(&mut renderer, &ctx, &world, &s, look(-10.0));
+    let [r, g, b, _] = pixel(&down, SIZE / 2, SIZE / 2);
+    assert!(
+        g > 150 && r < 40 && b < 40,
+        "ground should be green: {r} {g} {b}"
+    );
+    // Editing the colours rebuilds the environment.
+    if let Some(sky) = &mut s.environment.sky_gradient {
+        sky.top = Vec3::new(0.0, 0.0, 0.8);
+        sky.horizon = Vec3::new(0.0, 0.0, 0.8);
+    }
+    let up = shoot(&mut renderer, &ctx, &world, &s, look(10.0));
+    let [r, _, b, _] = pixel(&up, SIZE / 2, SIZE / 2);
+    assert!(b > 150 && r < 40, "edited sky should be blue: {r} {b}");
+    // An HDRI wins over the gradient; without the gradient the default sky returns.
+    s.environment.sky_gradient = None;
+    let up = shoot(&mut renderer, &ctx, &world, &s, look(10.0));
+    let [r, g, b, _] = pixel(&up, SIZE / 2, SIZE / 2);
+    assert!(b > r && b > g, "default sky is blue-ish: {r} {g} {b}");
+}

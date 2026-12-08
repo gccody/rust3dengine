@@ -1056,6 +1056,10 @@ any reload cost.
 | `env.sky_intensity()` / `env.set_sky_intensity(v: float)` | `float` | Brightness of the visible sky relative to `ibl_intensity`. |
 | `env.sky_tint()` / `env.set_sky_tint(c: vec3)` | `vec3` | Tint of the sky and of the ambient light it casts. |
 | `env.hdri_rotation()` / `env.set_hdri_rotation(deg: float)` | `float` | Rotation of the environment around the vertical axis in degrees. |
+| `env.set_sky_colors(top: vec3, horizon: vec3, ground_horizon: vec3, ground: vec3)` | — | Colours (linear RGB, 0–64) of the procedural sky used when the scene has no HDRI (Godot's `ProceduralSkyMaterial`); it also lights the scene. Rebuilding the sky's lighting takes a few milliseconds, so change it on events (a mood switch), not every frame. |
+| `env.set_sky_curves(sky: float, ground: float)` | — | How fast the horizon colours give way to the top and ground colours (0.001–1; small = thin horizon band). |
+| `env.sky_top_color()` | `vec3` | The custom sky's top colour (zero without custom colours). |
+| `env.clear_sky_colors()` | — | Back to Ember's default procedural sky. |
 | `env.fog_enabled()` / `env.set_fog_enabled(on: bool)` | `bool` | Distance (and height) fog. |
 | `env.fog_mode()` / `env.set_fog_mode(m: str)` | `str` | `"linear"`, `"exponential"` or `"exponential_squared"`. |
 | `env.fog_density()` / `env.set_fog_density(v: float)` | `float` | Density per world unit (exponential modes, 0–100). |
