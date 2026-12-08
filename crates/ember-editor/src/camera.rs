@@ -548,7 +548,10 @@ mod tests {
         let persp = world_to_screen(&c.desc(), p, size).unwrap();
         c.ortho = true;
         let d = c.desc();
-        assert_eq!(d.ortho_half_height, Some(c.ortho_half_height()));
+        // Not bit-exact: at opt-level 1 LLVM may constant-fold one `tan`
+        // and leave the other to the C library, which rounds differently.
+        let half = d.ortho_half_height.unwrap();
+        assert!((half - c.ortho_half_height()).abs() < 1e-4, "{half}");
         let ortho = world_to_screen(&d, p, size).unwrap();
         assert!(persp.abs_diff_eq(ortho, 0.5), "{persp} vs {ortho}");
         // The eye stays at the orbit position (shadows, LOD and fog measure

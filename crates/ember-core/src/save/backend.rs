@@ -568,6 +568,15 @@ mod tests {
         assert_eq!(writer.join().unwrap(), 0, "no write may fail");
     }
 
+    /// Does the filesystem holding `dir` treat names that differ only by
+    /// case as one file (the default on Windows and macOS)?
+    fn ignores_case(dir: &Path) -> bool {
+        std::fs::write(dir.join("case_probe"), b"").unwrap();
+        let found = dir.join("CASE_PROBE").exists();
+        std::fs::remove_file(dir.join("case_probe")).unwrap();
+        found
+    }
+
     #[test]
     fn slot_names_are_case_insensitive() {
         let dir = tempfile::tempdir().unwrap();
@@ -608,7 +617,10 @@ mod tests {
         // The first write replaces it with the canonical file; the old
         // content becomes the backup.
         backend.write(StoreKind::Saves, "HERO", b"new").unwrap();
-        assert!(!dir.path().join("saves/Hero.sav").exists());
+        if !ignores_case(dir.path()) {
+            // Elsewhere both spellings name the canonical file.
+            assert!(!dir.path().join("saves/Hero.sav").exists());
+        }
         assert_eq!(
             std::fs::read(dir.path().join("saves/hero.sav")).unwrap(),
             b"new"
@@ -627,6 +639,10 @@ mod tests {
         // another spelling next to the canonical file: it is kept as a
         // backup, not deleted.
         let dir = tempfile::tempdir().unwrap();
+        if ignores_case(dir.path()) {
+            // Two such files cannot exist side by side here.
+            return;
+        }
         let backend = FsSaveBackend::new(dir.path());
         let saves = dir.path().join("saves");
         std::fs::create_dir_all(&saves).unwrap();
@@ -649,12 +665,15 @@ mod tests {
     fn writing_keeps_the_old_spelling_of_the_same_file() {
         // A case-insensitive filesystem that kept the old spelling: the
         // directory entry `Slot1.sav` names the file just written (modelled
-        // with a symbolic link). It must not be removed.
+        // with a symbolic link where names are case-sensitive, as is where
+        // they are not). It must not be removed.
         let dir = tempfile::tempdir().unwrap();
         let backend = FsSaveBackend::new(dir.path());
         let saves = dir.path().join("saves");
         backend.write(StoreKind::Saves, "slot1", b"v1").unwrap();
-        std::os::unix::fs::symlink(saves.join("slot1.sav"), saves.join("Slot1.sav")).unwrap();
+        if !ignores_case(dir.path()) {
+            std::os::unix::fs::symlink(saves.join("slot1.sav"), saves.join("Slot1.sav")).unwrap();
+        }
         backend.write(StoreKind::Saves, "slot1", b"v2").unwrap();
         assert_eq!(std::fs::read(saves.join("Slot1.sav")).unwrap(), b"v2");
     }
