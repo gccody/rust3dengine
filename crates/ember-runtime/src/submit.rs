@@ -21,7 +21,9 @@
 //!   changed, after the previous one is presented: callers [`FrameSubmitter::settle`]
 //!   first.
 //!
-//! Dropping the submitter waits for the frame in flight.
+//! Dropping the submitter waits for the frame in flight. The frame keeps its
+//! window surface alive ([`SurfaceFrame`]), so the owner may drop the surface
+//! first: the last frame of a quitting game still presents.
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
