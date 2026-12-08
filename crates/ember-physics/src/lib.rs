@@ -108,8 +108,9 @@ const SMALL_STEP_THREADS: usize = 4;
 ///
 /// Rapier's parallel solver synchronises its workers several times per
 /// step. With a few cars or a few dozen boxes there is little work between
-/// those barriers, and on a machine with many (and partly slower) cores
-/// waiting for every worker of the global pool costs more than the work:
+/// those barriers, and on a machine with many hardware threads (twenty on
+/// ten cores here) waiting for every worker of the global pool costs more
+/// than the work:
 /// the 64-car traffic of `projects/truck_town` steps in 0.25 ms on 20
 /// threads (worst steps 2 ms) and in 0.20 ms on 4 (worst 1 ms), and its
 /// wheel casts only win in parallel on a pool that is already awake.
