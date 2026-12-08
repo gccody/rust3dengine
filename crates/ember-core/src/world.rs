@@ -561,6 +561,8 @@ pub struct ComponentWriter<'w, T: hecs::Component> {
     index: &'w IdMap<Entity>,
     changes: &'w mut ChangeLog,
     limit: usize,
+    /// `T` is a [local component](World::is_local_component).
+    local: bool,
 }
 
 impl<T: hecs::Component> std::fmt::Debug for ComponentWriter<'_, T> {
@@ -592,7 +594,7 @@ impl<T: hecs::Component> ComponentWriter<'_, T> {
 
     fn write(&mut self, id: EntityId, e: Entity) -> Option<&mut T> {
         let (_, component) = self.view.get_mut(e)?;
-        self.changes.push(id, self.limit);
+        self.changes.push(id, self.local, self.limit);
         Some(component)
     }
 }
@@ -652,20 +654,55 @@ impl World {
 
     /// Logs an edit of `id` (see [`crate::changes`]).
     fn note_change(&self, id: EntityId) {
+        self.note_edit(id, false);
+    }
+
+    /// Logs an edit of `id`, `local` if it touched only a
+    /// [local component](World::is_local_component).
+    fn note_edit(&self, id: EntityId, local: bool) {
         let limit = self.change_limit();
         self.changes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(id, limit);
+            .push(id, local, limit);
     }
 
     /// [`World::note_change`] without locking.
     fn note_change_mut(&mut self, id: EntityId) {
+        self.note_edit_mut(id, false);
+    }
+
+    /// [`World::note_edit`] without locking.
+    fn note_edit_mut(&mut self, id: EntityId, local: bool) {
         let limit = self.change_limit();
         self.changes
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(id, limit);
+            .push(id, local, limit);
+    }
+
+    /// Whether `T` is a *local* component: one that nothing below its
+    /// entity depends on, so an edit of it cannot change a descendant's
+    /// world transform, activation or physics body. Edits of local
+    /// components are left out of [`World::moves_since_skipping`], which
+    /// the systems that follow an edit into the subtree read (see
+    /// [`crate::changes`]). Scripts write these every tick: a vehicle's
+    /// controls, velocities, lights, sounds, particle emitters and
+    /// animation state.
+    pub fn is_local_component<T: 'static>() -> bool {
+        let t = TypeId::of::<T>();
+        [
+            TypeId::of::<Vehicle>(),
+            TypeId::of::<Velocity>(),
+            TypeId::of::<AudioSource>(),
+            TypeId::of::<ParticleEmitter>(),
+            TypeId::of::<PointLight>(),
+            TypeId::of::<SpotLight>(),
+            TypeId::of::<DirectionalLight>(),
+            TypeId::of::<Animator>(),
+            TypeId::of::<MorphWeights>(),
+        ]
+        .contains(&t)
     }
 
     /// Marks an entity as edited for the systems that follow changes (see
@@ -735,6 +772,31 @@ impl World {
         skip: &[(ChangeCursor, ChangeCursor)],
         max: usize,
     ) -> (Changes, ChangeCursor) {
+        self.read_changes(cursor, skip, max, false)
+    }
+
+    /// [`World::changes_since_skipping`] without the edits of
+    /// [local components](World::is_local_component) only: the entities
+    /// whose edit may move, (de)activate or re-attach their descendants.
+    /// The systems that follow an edit into the subtree read these, and the
+    /// other edits (from the same cursor) for the entity itself. `max`
+    /// counts local edits too.
+    pub fn moves_since_skipping(
+        &self,
+        cursor: Option<ChangeCursor>,
+        skip: &[(ChangeCursor, ChangeCursor)],
+        max: usize,
+    ) -> (Changes, ChangeCursor) {
+        self.read_changes(cursor, skip, max, true)
+    }
+
+    fn read_changes(
+        &self,
+        cursor: Option<ChangeCursor>,
+        skip: &[(ChangeCursor, ChangeCursor)],
+        max: usize,
+        moves_only: bool,
+    ) -> (Changes, ChangeCursor) {
         let mut log = self
             .changes
             .lock()
@@ -750,7 +812,7 @@ impl World {
             .collect();
         let changes = cursor
             .filter(|c| c.generation == self.generation)
-            .and_then(|c| log.since_skipping(c.seq, &spans, max))
+            .and_then(|c| log.since_skipping(c.seq, &spans, max, moves_only))
             .map_or(Changes::All, Changes::Entities);
         (changes, now)
     }
@@ -1101,7 +1163,7 @@ impl World {
         component: T,
     ) -> Result<(), WorldError> {
         let e = self.handle(id).ok_or(WorldError::NoSuchEntity(id))?;
-        self.note_change_mut(id);
+        self.note_edit_mut(id, Self::is_local_component::<T>());
         if TypeId::of::<T>() == TypeId::of::<Parent>() {
             let new = (&component as &dyn Any)
                 .downcast_ref::<Parent>()
@@ -1117,7 +1179,7 @@ impl World {
     /// Removes a component, returning it.
     pub fn remove<T: hecs::Component>(&mut self, id: EntityId) -> Option<T> {
         let e = self.handle(id)?;
-        self.note_change_mut(id);
+        self.note_edit_mut(id, Self::is_local_component::<T>());
         if TypeId::of::<T>() == TypeId::of::<Parent>() {
             let old = self.raw_parent(id);
             self.note_parent(id, old, None);
@@ -1139,8 +1201,40 @@ impl World {
             self.invalidate_children();
         }
         let component = self.ecs.get::<&mut T>(e).ok()?;
-        self.note_change(id);
+        self.note_edit(id, Self::is_local_component::<T>());
         Some(component)
+    }
+
+    /// [`World::get_mut`] for a component its caller knows to be *local*
+    /// (nothing below the entity depends on it, see
+    /// [`World::is_local_component`]) although the world cannot name its
+    /// type: a system's own per-entity state, such as a particle
+    /// emitter's live particles. The edit is logged as local.
+    pub fn get_mut_local<T: hecs::Component>(&self, id: EntityId) -> Option<hecs::RefMut<'_, T>> {
+        if TypeId::of::<T>() == TypeId::of::<Parent>() {
+            return self.get_mut(id);
+        }
+        let e = self.handle(id)?;
+        let component = self.ecs.get::<&mut T>(e).ok()?;
+        self.note_edit(id, true);
+        Some(component)
+    }
+
+    /// [`World::insert`] of a *local* component (see
+    /// [`World::get_mut_local`]).
+    pub fn insert_local<T: hecs::Component>(
+        &mut self,
+        id: EntityId,
+        component: T,
+    ) -> Result<(), WorldError> {
+        if TypeId::of::<T>() == TypeId::of::<Parent>() {
+            return self.insert(id, component);
+        }
+        let e = self.handle(id).ok_or(WorldError::NoSuchEntity(id))?;
+        self.note_edit_mut(id, true);
+        self.ecs
+            .insert_one(e, component)
+            .map_err(|_| WorldError::NoSuchEntity(id))
     }
 
     /// [`World::get_mut`] for callers that hold the world exclusively: a plain
@@ -1160,7 +1254,7 @@ impl World {
         self.changes
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(id, limit);
+            .push(id, Self::is_local_component::<T>(), limit);
         Some(component)
     }
 
@@ -1184,6 +1278,7 @@ impl World {
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             limit,
+            local: Self::is_local_component::<T>(),
         }
     }
 
@@ -1535,13 +1630,16 @@ impl World {
     ///
     /// This runs several times per frame (every fixed step and after the
     /// scripts), so only the subtrees of the entities edited since the last
-    /// call are recomputed (see [`World::changes_since`]): a frame in which
+    /// call are recomputed (see [`World::moves_since_skipping`]; edits of
+    /// [local components](World::is_local_component) move nothing): a frame in which
     /// nothing moved costs nothing however large the world is. When much of
     /// the world changed (or the change log cannot tell), every entity is
     /// recomputed in one pass.
     pub fn update_global_transforms(&mut self) {
         // Past a quarter of the world, one flat pass beats walking subtrees.
-        let (changes, now) = self.changes_since_at_most(self.globals_seen, self.index.len() / 4);
+        // Only moves: a local edit (a car's controls) changes no transform.
+        let (changes, now) =
+            self.moves_since_skipping(self.globals_seen, &[], self.index.len() / 4);
         self.globals_seen = Some(now);
         let ids = match changes {
             Changes::All => return self.update_all_global_transforms(),
@@ -3151,6 +3249,71 @@ mod tests {
             assert_globals_exact(&w);
             assert!(w.has::<GlobalTransform>(extra));
         }
+    }
+
+    #[test]
+    fn local_edits_move_nothing() {
+        let mut w = World::new();
+        // Enough entities that a few edits stay below the full-pass cap.
+        for _ in 0..40 {
+            w.spawn();
+        }
+        let car = w.spawn();
+        let wheel = w.spawn();
+        w.set_parent(wheel, Some(car)).unwrap();
+        w.insert(car, Vehicle::default()).unwrap();
+        w.update_global_transforms();
+        let cursor = w.change_cursor();
+        // A wheel pose written behind the log's back stays stale while only
+        // local components of the car change...
+        let e = w.handle(wheel).unwrap();
+        w.ecs().get::<&mut Transform>(e).unwrap().translation.x = 3.0;
+        w.insert(
+            car,
+            Vehicle {
+                engine_force: 10.0,
+                ..Vehicle::default()
+            },
+        )
+        .unwrap();
+        w.get_mut::<Vehicle>(car).unwrap().steering = 0.2;
+        w.insert(car, Velocity::default()).unwrap();
+        w.component_mut::<Velocity>(car).unwrap().linear = Vec3::X;
+        w.writer::<Velocity>().get_mut(car).unwrap().angular = Vec3::Y;
+        w.insert_local(car, MorphWeights(vec![1.0])).unwrap();
+        w.get_mut_local::<MorphWeights>(car).unwrap().0[0] = 0.5;
+        w.update_global_transforms();
+        assert_eq!(w.global_transform(wheel).translation().x, 0.0);
+        assert_eq!(
+            w.changes_since(Some(cursor)).0,
+            Changes::Entities(vec![car])
+        );
+        assert_eq!(
+            w.moves_since_skipping(Some(cursor), &[], usize::MAX).0,
+            Changes::Entities(vec![])
+        );
+        // ... and is refreshed by a move of the car.
+        w.get_mut::<Transform>(car).unwrap().translation.y = 1.0;
+        assert_eq!(
+            w.moves_since_skipping(Some(cursor), &[], usize::MAX).0,
+            Changes::Entities(vec![car])
+        );
+        w.update_global_transforms();
+        assert_eq!(
+            w.global_transform(wheel).translation(),
+            Vec3::new(3.0, 1.0, 0.0)
+        );
+        // Local writes of `Parent` are moves all the same.
+        let other = w.spawn();
+        let cursor = w.change_cursor();
+        w.insert_local(wheel, Parent(other)).unwrap();
+        assert_eq!(w.parent(wheel), Some(other));
+        assert_eq!(
+            w.moves_since_skipping(Some(cursor), &[], usize::MAX).0,
+            Changes::Entities(vec![wheel])
+        );
+        assert!(World::is_local_component::<Vehicle>());
+        assert!(!World::is_local_component::<Transform>());
     }
 
     #[test]
