@@ -17,7 +17,8 @@
 use std::collections::BTreeMap;
 
 use ember_core::glam::{Quat, Vec3};
-use ember_core::{BodyType, EntityId, IdSet, Transform, Vehicle, VehicleWheel, World, world::Uid};
+use ember_core::world::{HandleCache, Uid};
+use ember_core::{BodyType, EntityId, IdSet, Transform, Vehicle, VehicleWheel, World};
 use rapier3d::prelude as rp;
 
 use crate::vehicle_model::{self, Wheel, WheelParams};
@@ -62,8 +63,10 @@ pub(crate) struct VehicleState {
     last_dt: f32,
     /// Controls are non-zero: the chassis must stay awake.
     driven: bool,
-    /// The local transforms last written into the wheel entities.
-    written: Vec<Option<Transform>>,
+    /// The local poses last written into the wheel entities.
+    written: Vec<Option<(Vec3, Quat)>>,
+    /// The wheel entities' ECS handles, for writing their poses.
+    handles: Vec<HandleCache>,
 }
 
 impl std::fmt::Debug for VehicleState {
@@ -93,7 +96,13 @@ impl Vehicles {
 impl Physics {
     /// Builds, rebuilds or drops the controllers of every [`Vehicle`] and
     /// copies their controls into the wheels.
-    pub(crate) fn sync_vehicles(&mut self, world: &World, inactive: &IdSet) {
+    ///
+    /// `dirty` (when the sync knows what changed) holds every entity moved,
+    /// (de)activated, added, removed or retuned since the last sync, and
+    /// their parents: a vehicle whose entity and wheels are not in it keeps
+    /// its wheels, and only its controls are copied (scripts set them every
+    /// tick).
+    pub(crate) fn sync_vehicles(&mut self, world: &World, inactive: &IdSet, dirty: Option<&IdSet>) {
         let mut vehicles: Vec<(EntityId, Vehicle)> = world
             .ecs()
             .query::<(&Uid, &Vehicle)>()
@@ -140,18 +149,26 @@ impl Physics {
             let Some(rb) = self.world.bodies.get(chassis) else {
                 continue;
             };
-            let body_pose = (from_rp(rb.translation()), quat_from_rp(rb.rotation()));
-            let wheels = self.wheel_specs(world, id, inactive, body_pose);
-            let vehicle = vehicle.sanitized();
-            let rebuild = self
-                .vehicles
-                .states
-                .get(&id)
-                .is_none_or(|s| s.chassis != chassis || s.wheels != wheels);
-            if rebuild {
-                let state = build(chassis, wheels);
-                self.vehicles.states.insert(id, state);
+            let unchanged = self.vehicles.states.get(&id).is_some_and(|s| {
+                s.chassis == chassis
+                    && dirty.is_some_and(|dirty| {
+                        !dirty.contains(&id) && s.wheels.iter().all(|w| !dirty.contains(&w.entity))
+                    })
+            });
+            if !unchanged {
+                let body_pose = (from_rp(rb.translation()), quat_from_rp(rb.rotation()));
+                let wheels = self.wheel_specs(world, id, inactive, body_pose);
+                let rebuild = self
+                    .vehicles
+                    .states
+                    .get(&id)
+                    .is_none_or(|s| s.chassis != chassis || s.wheels != wheels);
+                if rebuild {
+                    let state = build(chassis, wheels);
+                    self.vehicles.states.insert(id, state);
+                }
             }
+            let vehicle = vehicle.sanitized();
             let Some(state) = self.vehicles.states.get_mut(&id) else {
                 continue;
             };
@@ -262,36 +279,52 @@ impl Physics {
     /// Poses the wheel entities after a step (local transforms under the
     /// vehicle entity). Unchanged wheels are not rewritten.
     pub(crate) fn write_wheel_poses(&mut self, world: &mut World) {
-        for (&vehicle, state) in self.vehicles.states.iter_mut() {
-            let parent_scale = world
-                .global_transform(vehicle)
-                .0
-                .to_scale_rotation_translation()
-                .0;
-            if !(parent_scale.is_finite() && parent_scale.min_element().abs() > 1e-9) {
+        // The vehicles' world scales first: the writer below borrows the
+        // world.
+        let scales: Vec<Option<Vec3>> = self
+            .vehicles
+            .states
+            .keys()
+            .map(|&vehicle| {
+                let scale = world
+                    .global_transform(vehicle)
+                    .0
+                    .to_scale_rotation_translation()
+                    .0;
+                (scale.is_finite() && scale.min_element().abs() > 1e-9).then_some(scale)
+            })
+            .collect();
+        // One writer with each wheel's cached ECS handle: a few hundred
+        // wheel writes a step without an id lookup each.
+        let mut writer = world.writer::<Transform>();
+        for (state, scale) in self.vehicles.states.values_mut().zip(scales) {
+            let Some(parent_scale) = scale else {
                 continue;
-            }
+            };
             for (i, (spec, wheel)) in state.wheels.iter().zip(&state.model).enumerate() {
                 let down = spec.mount_rotation * Vec3::NEG_Y;
                 let length = wheel.suspension_length;
-                let translation = spec.mount_translation + down * length;
-                let rotation = spec.mount_rotation
+                let translation = (spec.mount_translation + down * length) / parent_scale;
+                let rotation = (spec.mount_rotation
                     * Quat::from_rotation_y(wheel.steering)
-                    * Quat::from_rotation_x(wheel.rotation % std::f32::consts::TAU);
-                let Some(mut t) = world.get::<Transform>(spec.entity).map(|t| *t) else {
+                    * Quat::from_rotation_x(wheel.rotation % std::f32::consts::TAU))
+                .normalize();
+                if !(translation.is_finite() && rotation.is_finite()) {
+                    continue;
+                }
+                if state.written.get(i).copied().flatten() == Some((translation, rotation)) {
+                    continue;
+                }
+                let Some(handle) = state.handles.get_mut(i) else {
                     continue;
                 };
-                t.translation = translation / parent_scale;
-                t.rotation = rotation.normalize();
-                if !(t.translation.is_finite() && t.rotation.is_finite()) {
+                let Some(t) = writer.get_mut_cached(spec.entity, handle) else {
                     continue;
-                }
-                if state.written.get(i).copied().flatten() == Some(t) {
-                    continue;
-                }
-                let _ = world.insert(spec.entity, t);
+                };
+                t.translation = translation;
+                t.rotation = rotation;
                 if let Some(slot) = state.written.get_mut(i) {
-                    *slot = Some(t);
+                    *slot = Some((translation, rotation));
                 }
             }
         }
@@ -368,5 +401,6 @@ fn build(chassis: rp::RigidBodyHandle, wheels: Vec<WheelSpec>) -> VehicleState {
         last_dt: 0.0,
         driven: false,
         written: vec![None; n],
+        handles: vec![HandleCache::default(); n],
     }
 }
