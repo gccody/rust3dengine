@@ -137,6 +137,10 @@ struct Resolved {
     grounded: bool,
 }
 
+/// Contact normals within this cosine of horizontal (about 1.1 degrees) are
+/// vertical walls for a falling character (see [`resolve_move`]).
+const WALL_NORMAL_UP: f32 = 0.02;
+
 /// Resolves one character move in up to three sweeps.
 ///
 /// 1. **Walk**: the motion along the ground, with rapier's sliding, step
@@ -148,6 +152,9 @@ struct Resolved {
 ///    climbing a step or slope in the walk pays for the fall, and the fall
 ///    stops at the first contact: sliding it would drag a character resting
 ///    on a step's edge back down, where it could never finish the climb.
+///    Only a vertical wall the character already touches does not stop it
+///    (the sweep reports those as hits at distance zero): the fall is then
+///    swept again sliding along the walls, and kept if it went straight down.
 ///
 /// Hits of the walk go to `collisions` (they push dynamic bodies); hits of
 /// the fall and slide go to `contacts` only: standing on a body is its
@@ -202,7 +209,8 @@ fn resolve_move(
         slide: false,
         ..*kcc
     };
-    let drop = falling.move_shape(
+    let first_contact = contacts.len();
+    let mut drop = falling.move_shape(
         NO_PLATFORM_FRICTION,
         queries,
         &**shape,
@@ -210,6 +218,38 @@ fn resolve_move(
         to_rp(vertical),
         |c| contacts.push(c),
     );
+    // The sweep reports walls the shape already touches (within its skin) as
+    // hits at distance zero, even for motion along them, and without sliding
+    // a fall stops at the first one: a character that jumped against a wall
+    // (or into the corner of two) hung there. When a vertical wall stopped
+    // it, the fall is swept again sliding along the walls, and kept only if
+    // it went (nearly) straight down: sliding off a step's edge it rests on
+    // is still not allowed.
+    let blocked_by_wall = contacts[first_contact..]
+        .last()
+        .is_some_and(|c| from_rp(c.hit.normal1).dot(up).abs() < WALL_NORMAL_UP);
+    if blocked_by_wall && from_rp(drop.translation).dot(up) > vertical.dot(up) * 0.5 {
+        let mut along_walls = Vec::new();
+        let slid = KinematicCharacterController {
+            slide: true,
+            ..falling
+        }
+        .move_shape(
+            NO_PLATFORM_FRICTION,
+            queries,
+            &**shape,
+            &at,
+            to_rp(vertical),
+            |c| along_walls.push(c),
+        );
+        let moved = from_rp(slid.translation);
+        let sideways = moved - up * moved.dot(up);
+        if sideways.length() <= skin * 2.0 {
+            contacts.truncate(first_contact);
+            contacts.extend(along_walls);
+            drop = slid;
+        }
+    }
     let dropped = from_rp(drop.translation);
     translation += dropped;
     grounded = drop.grounded;
