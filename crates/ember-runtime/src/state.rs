@@ -122,6 +122,11 @@ pub struct GameState {
     /// Wall-clock seconds the last physics step took: sync, step and
     /// write-back (`physics.step_ms()`).
     pub(crate) physics_step_seconds: f64,
+    /// When the `on_fixed_update` hooks of the running fixed step started.
+    pub(crate) fixed_hooks_started: Option<std::time::Instant>,
+    /// Wall-clock seconds every script's `on_fixed_update` took in the last
+    /// fixed step (`time.fixed_update_ms()`).
+    pub(crate) fixed_hooks_seconds: f64,
     /// The project's named collision layers.
     pub(crate) collision_layers: CollisionLayers,
     /// Voices started by each entity (several may overlap).
@@ -204,6 +209,8 @@ impl GameState {
             last_hit: None,
             last_hits: Vec::new(),
             physics_step_seconds: 0.0,
+            fixed_hooks_started: None,
+            fixed_hooks_seconds: 0.0,
             collision_layers: CollisionLayers::default(),
             entity_voices: BTreeMap::new(),
             model_cache: HashMap::new(),

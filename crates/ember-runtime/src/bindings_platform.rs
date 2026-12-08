@@ -251,6 +251,13 @@ fn register_time(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     ));
     reg!(r.function(
         "time",
+        "fixed_update_ms",
+        &[],
+        Type::Float,
+        |s: &mut GameState, _a: &[Value]| { Ok(Value::Float(s.fixed_hooks_seconds * 1000.0)) }
+    ));
+    reg!(r.function(
+        "time",
         "unscaled_elapsed",
         &[],
         Type::Float,

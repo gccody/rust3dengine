@@ -123,6 +123,38 @@ fn start_refreshes_global_transforms() {
 }
 
 #[test]
+fn fixed_update_ms_times_every_scripts_fixed_hooks() {
+    // Two scripts busy for at least 2 ms each per fixed step (spinning on
+    // the clock), a third reads the total from on_update.
+    let busy = r#"
+        fn on_fixed_update(dt: float) {
+            let t0 = time.clock()
+            while time.clock() - t0 < 0.002 { }
+        }
+    "#;
+    let reader = r#"
+        export var before: float = -1.0
+        export var ms: float = -1.0
+        fn on_start() { before = time.fixed_update_ms() }
+        fn on_update(dt: float) { ms = time.fixed_update_ms() }
+    "#;
+    let mut id = EntityId::INVALID;
+    let scene = scene_with(|w| {
+        scripted(w, "A", "busy.spk");
+        scripted(w, "B", "busy.spk");
+        id = scripted(w, "R", "reader.spk");
+    });
+    let mut s = sim(&scene, &[("busy.spk", busy), ("reader.spk", reader)]);
+    s.start();
+    s.step_frames(1, 0.0);
+    assert_eq!(export(&s, id, "before").as_float(), Some(0.0));
+    s.step_frames(3, DT);
+    let ms = export(&s, id, "ms").as_float().unwrap();
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+    assert!((4.0..200.0).contains(&ms), "two 2 ms hooks took {ms} ms");
+}
+
+#[test]
 fn fixed_alpha_reports_the_unsimulated_part_of_a_step() {
     let src = r#"
         export var alpha: float = -1.0
