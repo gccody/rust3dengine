@@ -18,16 +18,16 @@ fn sample_material_grad(slot: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) 
             return textureSampleGrad(t_base_color, s_material, uv, dx, dy);
         }
         case 1u: {
-            return textureSampleGrad(t_metallic_roughness, s_material, uv, dx, dy);
+            return textureSampleGrad(t_metallic_roughness, s_metallic_roughness, uv, dx, dy);
         }
         case 2u: {
-            return textureSampleGrad(t_normal, s_material, uv, dx, dy);
+            return textureSampleGrad(t_normal, s_normal, uv, dx, dy);
         }
         case 3u: {
-            return textureSampleGrad(t_occlusion, s_material, uv, dx, dy);
+            return textureSampleGrad(t_occlusion, s_occlusion, uv, dx, dy);
         }
         case 4u: {
-            return textureSampleGrad(t_emissive, s_material, uv, dx, dy);
+            return textureSampleGrad(t_emissive, s_emissive, uv, dx, dy);
         }
         default: {
             return vec4<f32>(0.0);
@@ -43,16 +43,16 @@ fn sample_material_level(slot: u32, uv: vec2<f32>, level: f32) -> vec4<f32> {
             return textureSampleLevel(t_base_color, s_material, uv, lod);
         }
         case 1u: {
-            return textureSampleLevel(t_metallic_roughness, s_material, uv, lod);
+            return textureSampleLevel(t_metallic_roughness, s_metallic_roughness, uv, lod);
         }
         case 2u: {
-            return textureSampleLevel(t_normal, s_material, uv, lod);
+            return textureSampleLevel(t_normal, s_normal, uv, lod);
         }
         case 3u: {
-            return textureSampleLevel(t_occlusion, s_material, uv, lod);
+            return textureSampleLevel(t_occlusion, s_occlusion, uv, lod);
         }
         case 4u: {
-            return textureSampleLevel(t_emissive, s_material, uv, lod);
+            return textureSampleLevel(t_emissive, s_emissive, uv, lod);
         }
         default: {
             return vec4<f32>(0.0);

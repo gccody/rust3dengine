@@ -44,7 +44,8 @@ pub fn pretty(key: &str) -> String {
 /// Known enum variants for string-valued fields, keyed by field name.
 pub fn enum_variants(key: &str) -> Option<&'static [&'static str]> {
     Some(match key {
-        "tonemapping" | "tonemapper" => &["Aces", "AgX", "HuePreserving", "None"],
+        "tonemapping" | "tonemapper" => &["Aces", "AgX", "HuePreserving", "TonyMcMapface", "None"],
+        "color_lut_input" => &["Display", "AcesCct"],
         "body_type" => &["Dynamic", "Fixed", "KinematicPosition", "KinematicVelocity"],
         "friction_combine" | "restitution_combine" => &["Average", "Min", "Multiply", "Max"],
         _ => return None,
@@ -758,11 +759,18 @@ mod tests {
             Tonemapping::AgX,
             Tonemapping::None,
             Tonemapping::HuePreserving,
+            Tonemapping::TonyMcMapface,
         ] {
             let name = serde_json::to_value(t).unwrap();
             assert!(offered.contains(&name.as_str().unwrap()), "{name}");
         }
-        assert_eq!(offered.len(), 4);
+        assert_eq!(offered.len(), 5);
+        use ember_runtime::core::scene::ColorLutInput;
+        let inputs = enum_variants("color_lut_input").unwrap();
+        for i in [ColorLutInput::Display, ColorLutInput::AcesCct] {
+            let name = serde_json::to_value(i).unwrap();
+            assert!(inputs.contains(&name.as_str().unwrap()), "{name}");
+        }
     }
 
     #[test]

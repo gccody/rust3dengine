@@ -12,7 +12,7 @@ use std::io::Cursor;
 use gltf::json::Value;
 
 use crate::error::RenderError;
-use crate::frame::UvTransform;
+use crate::frame::{SamplerOptions, TextureFilter, TextureWrap, UvTransform};
 use crate::gltf_import::{GltfAnimationPath, GltfInterpolation};
 use crate::mesh::MeshData;
 
@@ -160,6 +160,8 @@ pub struct GlbBuilder {
     buffer_views: Vec<Value>,
     accessors: Vec<Value>,
     images: Vec<Value>,
+    /// Sampler of each image's texture ([`GlbBuilder::set_texture_sampler`]).
+    image_samplers: Vec<SamplerOptions>,
     materials: Vec<Value>,
     meshes: Vec<Value>,
     nodes: Vec<Value>,
@@ -267,7 +269,16 @@ impl GlbBuilder {
             ("bufferView", Value::from(view as u64)),
             ("mimeType", Value::from("image/png")),
         ]));
+        self.image_samplers.push(SamplerOptions::default());
         self.images.len() - 1
+    }
+
+    /// Sets the filter and wrap modes of texture `texture` (linear and repeating by default).
+    /// Unknown indices are ignored.
+    pub fn set_texture_sampler(&mut self, texture: usize, sampler: SamplerOptions) {
+        if let Some(s) = self.image_samplers.get_mut(texture) {
+            *s = sampler;
+        }
     }
 
     /// Adds a material and returns its index.
@@ -731,11 +742,44 @@ impl GlbBuilder {
                 Value::Array(roots.into_iter().map(|r| Value::from(r as u64)).collect()),
             )])]),
         );
-        let textures: Vec<Value> = (0..self.images.len())
-            .map(|i| {
+        // One glTF sampler per distinct option set, in first-use order.
+        let mut samplers: Vec<SamplerOptions> = Vec::new();
+        let textures: Vec<Value> = self
+            .image_samplers
+            .iter()
+            .enumerate()
+            .map(|(i, options)| {
+                let sampler = samplers
+                    .iter()
+                    .position(|s| s == options)
+                    .unwrap_or_else(|| {
+                        samplers.push(*options);
+                        samplers.len() - 1
+                    });
                 obj([
                     ("source", Value::from(i as u64)),
-                    ("sampler", Value::from(0u32)),
+                    ("sampler", Value::from(sampler as u64)),
+                ])
+            })
+            .collect();
+        let wrap = |w: TextureWrap| match w {
+            TextureWrap::Repeat => 10497u32,
+            TextureWrap::Clamp => 33071,
+            TextureWrap::Mirror => 33648,
+        };
+        let samplers: Vec<Value> = samplers
+            .iter()
+            .map(|s| {
+                // NEAREST + NEAREST_MIPMAP_NEAREST, or LINEAR + LINEAR_MIPMAP_LINEAR.
+                let (mag, min) = match s.filter {
+                    TextureFilter::Nearest => (9728u32, 9984u32),
+                    TextureFilter::Linear => (9729, 9987),
+                };
+                obj([
+                    ("magFilter", Value::from(mag)),
+                    ("minFilter", Value::from(min)),
+                    ("wrapS", Value::from(wrap(s.wrap_u))),
+                    ("wrapT", Value::from(wrap(s.wrap_v))),
                 ])
             })
             .collect();
@@ -755,16 +799,8 @@ impl GlbBuilder {
                 root.insert(key.into(), Value::Array(values));
             }
         }
-        if !self.images.is_empty() {
-            root.insert(
-                "samplers".into(),
-                Value::Array(vec![obj([
-                    ("magFilter", Value::from(9729u32)),
-                    ("minFilter", Value::from(9987u32)),
-                    ("wrapS", Value::from(10497u32)),
-                    ("wrapT", Value::from(10497u32)),
-                ])]),
-            );
+        if !samplers.is_empty() {
+            root.insert("samplers".into(), Value::Array(samplers));
         }
         if !self.bin.is_empty() {
             root.insert("buffers".into(), Value::Array(vec![buffer.build()]));
@@ -890,5 +926,34 @@ mod tests {
         assert_eq!(gltf.document.default_scene().unwrap().nodes().len(), 1);
         let empty = GlbBuilder::new().to_glb().unwrap();
         assert!(gltf::Gltf::from_slice(&empty).is_ok());
+    }
+
+    #[test]
+    fn texture_samplers_round_trip_through_the_importer() {
+        let mut b = GlbBuilder::new();
+        let png = encode_png(2, 2, &[255; 16]).unwrap();
+        let (a, c) = (b.add_png_image(png.clone()), b.add_png_image(png));
+        let pixel = SamplerOptions {
+            filter: TextureFilter::Nearest,
+            wrap_u: TextureWrap::Clamp,
+            wrap_v: TextureWrap::Mirror,
+        };
+        b.set_texture_sampler(c, pixel);
+        b.set_texture_sampler(99, pixel);
+        b.add_material(GlbMaterial {
+            base_color_texture: Some(a),
+            emissive_texture: Some(c),
+            ..GlbMaterial::default()
+        });
+        let scene = crate::gltf_import::parse_gltf(&b.to_glb().unwrap(), &|_| None).unwrap();
+        let samplers = scene.materials[0].samplers;
+        assert_eq!(samplers[0], SamplerOptions::default());
+        assert_eq!(samplers[4], pixel);
+        let doc = gltf::Gltf::from_slice(&b.to_glb().unwrap()).unwrap();
+        assert_eq!(
+            doc.document.samplers().len(),
+            2,
+            "one per distinct option set"
+        );
     }
 }

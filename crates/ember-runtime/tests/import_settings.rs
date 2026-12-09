@@ -397,7 +397,7 @@ fn external_image_model(dir: &Path) {
 }
 
 /// An image file used by an external `.gltf` keeps its own import settings inside the
-/// model (size and colour space), and editing them reloads the model.
+/// model (size, colour space and mipmaps), and editing them reloads the model.
 #[test]
 fn external_gltf_images_honour_their_settings() {
     use ember_runtime::core::import_settings::ColorSpace;
@@ -407,6 +407,7 @@ fn external_gltf_images_honour_their_settings() {
     let t = &plain.scene.textures[0];
     assert_eq!((t.image.width, t.image.height), (512, 256));
     assert!(t.srgb, "a base colour slot");
+    assert!(t.mipmaps, "mipmaps by default");
     assert_eq!(t.uri.as_deref(), Some("wall color.png"));
     assert!(
         plain
@@ -422,13 +423,14 @@ fn external_gltf_images_honour_their_settings() {
         &TextureImportSettings {
             color_space: ColorSpace::Linear,
             max_size: Some(64),
-            mipmaps: true,
+            mipmaps: false,
         },
     );
     let fitted = parse_model(assets.as_ref(), "m/tri.gltf", ModelDetail::Full).unwrap();
     let t = &fitted.scene.textures[0];
     assert_eq!((t.image.width, t.image.height), (64, 32));
     assert!(!t.srgb, "forced linear");
+    assert!(!t.mipmaps, "the image's mipmap setting");
     assert!(fitted.warnings.is_empty(), "{:?}", fitted.warnings);
 
     write(dir.path(), "m/wall color.png.import.ron", b"((((");

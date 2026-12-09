@@ -15,7 +15,10 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use ember_runtime::core::assets::{AssetSource, normalize_path, resolve_relative};
-use ember_runtime::core::lookdev::{self, TextureTransforms, UvTransform};
+use ember_runtime::core::lookdev::{
+    self, TextureFilter, TextureSamplers, TextureSampling, TextureTransforms, TextureWrap,
+    UvTransform,
+};
 use ember_runtime::core::{AlphaMode, EntityId, Material, MeshRenderer, MeshSource};
 use ember_runtime::renderer::gltf_import::{GltfMaterial, parse_gltf};
 use serde::Serialize;
@@ -154,8 +157,19 @@ fn material_from_json(base: &Material, patch: Value) -> EditorResult<Material> {
         return Err(invalid("`material` must be a JSON object"));
     }
     let mut value = serde_json::to_value(base).map_err(|e| EditorError::Io(e.to_string()))?;
-    let shape =
-        serde_json::to_value(Material::default()).map_err(|e| EditorError::Io(e.to_string()))?;
+    // Every slot sampler set, so the shape lists the fields an empty one does not write.
+    let full = TextureSampling::default();
+    let shape = serde_json::to_value(Material {
+        texture_samplers: TextureSamplers {
+            base_color: Some(full),
+            metallic_roughness: Some(full),
+            normal: Some(full),
+            occlusion: Some(full),
+            emissive: Some(full),
+        },
+        ..Material::default()
+    })
+    .map_err(|e| EditorError::Io(e.to_string()))?;
     check_material_json(&patch, &shape, "")?;
     merge(&mut value, patch);
     let material: Material =
@@ -186,8 +200,64 @@ fn file_stem(name: &str, index: usize) -> String {
     }
 }
 
+/// A glTF texture sampler as scene filter and wrap modes.
+fn texture_sampling(s: &ember_runtime::renderer::SamplerOptions) -> TextureSampling {
+    use ember_runtime::renderer::{TextureFilter as F, TextureWrap as W};
+    let wrap = |w: W| match w {
+        W::Repeat => TextureWrap::Repeat,
+        W::Clamp => TextureWrap::Clamp,
+        W::Mirror => TextureWrap::Mirror,
+    };
+    TextureSampling {
+        filter: match s.filter {
+            F::Linear => TextureFilter::Linear,
+            F::Nearest => TextureFilter::Nearest,
+        },
+        wrap_u: wrap(s.wrap_u),
+        wrap_v: wrap(s.wrap_v),
+    }
+}
+
+/// The material-wide sampling and the slots' own of a glTF material's textures: the
+/// material takes the sampler most of its textures use (the first slot's on a tie), and
+/// only textures that differ get their own, so the usual model (one sampler) extracts
+/// without per-texture entries.
+fn gltf_samplings(m: &GltfMaterial) -> (TextureSampling, TextureSamplers) {
+    let used = [
+        m.base_color_texture,
+        m.metallic_roughness_texture,
+        m.normal_texture,
+        m.occlusion_texture,
+        m.emissive_texture,
+    ]
+    .map(|t| t.is_some());
+    let slots = m.samplers.map(|s| texture_sampling(&s));
+    let candidates: Vec<TextureSampling> = (0..5).filter(|&i| used[i]).map(|i| slots[i]).collect();
+    let common = candidates
+        .iter()
+        .max_by_key(|c| {
+            let count = candidates.iter().filter(|o| o == c).count();
+            // Ties go to the earliest slot (max_by_key keeps the last maximum).
+            let first = candidates.iter().position(|o| o == *c).unwrap_or(0);
+            (count, usize::MAX - first)
+        })
+        .copied()
+        .unwrap_or_default();
+    let mut own = TextureSamplers::default();
+    for (i, s) in slots.iter().enumerate() {
+        if used[i]
+            && *s != common
+            && let Some(slot) = own.slot_mut(i)
+        {
+            *slot = Some(*s);
+        }
+    }
+    (common, own)
+}
+
 /// Converts an imported glTF material to a scene material referencing extracted textures.
 fn gltf_to_material(m: &GltfMaterial, textures: &[Option<String>]) -> Material {
+    let (sampling, texture_samplers) = gltf_samplings(m);
     let tex = |i: Option<usize>| i.and_then(|i| textures.get(i).cloned().flatten());
     let uv = |t: &ember_runtime::renderer::UvTransform| UvTransform {
         scale: t.scale,
@@ -220,6 +290,10 @@ fn gltf_to_material(m: &GltfMaterial, textures: &[Option<String>]) -> Material {
             occlusion: uv(&m.uv_transforms[3]),
             emissive: uv(&m.uv_transforms[4]),
         },
+        filter: sampling.filter,
+        wrap_u: sampling.wrap_u,
+        wrap_v: sampling.wrap_v,
+        texture_samplers,
         ..Material::default()
     }
 }
@@ -908,6 +982,75 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.alpha_mode, AlphaMode::Mask(0.3));
+        // Per-texture samplers: set (sparse), typo-checked, cleared.
+        let m = material_from_json(
+            &base,
+            json!({"texture_samplers": {"normal": {"filter": "Nearest"}}}),
+        )
+        .unwrap();
+        assert_eq!(
+            m.texture_samplers.normal,
+            Some(TextureSampling {
+                filter: TextureFilter::Nearest,
+                ..TextureSampling::default()
+            })
+        );
+        assert!(material_from_json(&base, json!({"texture_samplers": {"normals": {}}})).is_err());
+        assert!(
+            material_from_json(&base, json!({"texture_samplers": {"normal": {"filtr": 1}}}))
+                .is_err()
+        );
+        let cleared =
+            material_from_json(&m, json!({"texture_samplers": {"normal": null}})).unwrap();
+        assert!(cleared.texture_samplers.is_empty());
+    }
+
+    #[test]
+    fn gltf_samplers_fold_into_the_material() {
+        use ember_runtime::renderer::{SamplerOptions, TextureFilter as F, TextureWrap as W};
+        let pixel = SamplerOptions {
+            filter: F::Nearest,
+            ..SamplerOptions::default()
+        };
+        let clamp = SamplerOptions {
+            wrap_u: W::Clamp,
+            wrap_v: W::Clamp,
+            ..SamplerOptions::default()
+        };
+        // Three textures: two pixel-art ones and a clamped normal map. The unused slot's
+        // sampler does not count.
+        let m = GltfMaterial {
+            base_color_texture: Some(0),
+            normal_texture: Some(1),
+            emissive_texture: Some(0),
+            samplers: [pixel, clamp, clamp, clamp, pixel],
+            ..GltfMaterial::default()
+        };
+        let out = gltf_to_material(&m, &[]);
+        assert_eq!(out.filter, TextureFilter::Nearest);
+        assert_eq!(out.wrap_u, TextureWrap::Repeat);
+        assert_eq!(
+            out.texture_samplers.slots(),
+            [None, None, Some(texture_sampling(&clamp)), None, None]
+        );
+        assert_eq!(out.slot_samplings()[2].wrap_v, TextureWrap::Clamp);
+        assert_eq!(out.slot_samplings()[4].filter, TextureFilter::Nearest);
+        // One sampler everywhere (the usual model): no per-texture entries.
+        let plain = gltf_to_material(
+            &GltfMaterial {
+                base_color_texture: Some(0),
+                normal_texture: Some(1),
+                samplers: [clamp; 5],
+                ..GltfMaterial::default()
+            },
+            &[],
+        );
+        assert!(plain.texture_samplers.is_empty());
+        assert_eq!(plain.wrap_u, TextureWrap::Clamp);
+        // No textures: the defaults.
+        let bare = gltf_to_material(&GltfMaterial::default(), &[]);
+        assert_eq!(bare.sampling(), TextureSampling::default());
+        assert!(bare.texture_samplers.is_empty());
     }
 
     /// Entities with a mesh renderer below (and including) `root`, ascending.

@@ -3,25 +3,66 @@
 //!
 //! Local lights are shaded in one forward loop, so the renderer bounds how many reach the
 //! GPU ([`MAX_POINT_LIGHTS`] + [`MAX_SPOT_LIGHTS`], nearest first). Shadows for local lights
-//! share one depth atlas of equally sized tiles: a spot light needs one perspective tile, a
-//! point light six (one per cube face, rendered as 2D frusta so a single comparison sampler
-//! and texture serve both). Shadow maps are expensive, so each frame only the most
-//! *important* shadow-casting lights get tiles, within the budget of
-//! [`crate::ShadowSettings::max_local_shadows`] lights and the atlas capacity; the others are
-//! shaded unshadowed. Importance is the light's luminous intensity attenuated by the squared
-//! distance from the camera to its influence sphere, so the light the camera stands in and
-//! bright nearby lights win, and the choice is stable while nothing moves. Everything here is
-//! deterministic (ties keep submission order).
+//! share one depth atlas: a spot light needs one perspective tile, a point light six (one per
+//! cube face, rendered as 2D frusta so a single comparison sampler and texture serve both).
+//! Shadow maps are expensive, so each frame only the most *important* shadow-casting lights
+//! get tiles, within the budget of [`crate::ShadowSettings::max_local_shadows`] lights and
+//! the atlas capacity; the others are shaded unshadowed. Importance is the light's luminous
+//! intensity attenuated by the squared distance from the camera to its influence sphere, so
+//! the light the camera stands in and bright nearby lights win, and the choice is stable
+//! while nothing moves.
+//!
+//! Tiles come in up to three sizes (the configured tile edge, its half and its quarter; see
+//! `shadow_atlas`), chosen per light from how large its influence sphere appears on screen:
+//! a light gets the smallest size with at least as many texels as the sphere's diameter in
+//! pixels, so distant lights stop costing as much as the one the camera stands under. The
+//! size changes with hysteresis (a quarter of a size step either way) so a light near a
+//! threshold does not flip sizes, and with them its cached depth, every frame. When the atlas
+//! is full, less important lights take smaller tiles before they lose their shadow.
+//! Everything here is deterministic (ties keep submission order).
 
 use glam::{Mat4, Vec3};
 
 use crate::color::luminance;
 use crate::frame::{DirectionalLightDesc, PointLightDesc, SpotLightDesc};
 use crate::math::Frustum;
+use crate::shadow_atlas::{AtlasAllocator, AtlasRect};
 use crate::uniforms::{
     GpuDirLight, GpuLocalLight, GpuShadowTile, MAX_DIRECTIONAL_LIGHTS, MAX_POINT_LIGHTS,
     MAX_SHADOW_TILES, MAX_SPOT_LIGHTS, clamp_radiance,
 };
+
+/// How the frame's camera projects onto the screen (to size shadow tiles by coverage).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ScreenProjection {
+    /// Camera position.
+    pub position: Vec3,
+    /// Height of the view in pixels.
+    pub height: f32,
+    /// Vertical scale of the projection: `1 / tan(fov_y / 2)` for a perspective camera,
+    /// `1 / half height` for an orthographic one.
+    pub scale_y: f32,
+    /// Orthographic projection (coverage does not shrink with distance).
+    pub orthographic: bool,
+}
+
+impl ScreenProjection {
+    /// Diameter in pixels of the sphere `(center, radius)` on screen (infinite when the
+    /// camera is inside it).
+    fn sphere_pixels(&self, center: Vec3, radius: f32) -> f32 {
+        let half = if self.orthographic {
+            radius * self.scale_y
+        } else {
+            let d2 = (center - self.position).length_squared();
+            let r2 = radius * radius;
+            if d2 <= r2 {
+                return f32::INFINITY;
+            }
+            radius * self.scale_y / (d2 - r2).sqrt()
+        };
+        half * self.height
+    }
+}
 
 /// Local shadow configuration of a frame (`None` disables local shadows).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -30,21 +71,71 @@ pub(crate) struct LocalShadowConfig {
     pub budget: u32,
     /// Atlas edge in texels.
     pub atlas: u32,
-    /// Tile edge in texels.
+    /// Largest tile edge in texels.
     pub tile: u32,
-    /// Tiles per atlas row.
-    pub per_row: u32,
     /// PCF radius in texels (widens the projections so filtering stays inside a tile).
     pub pcf_radius: f32,
     /// Receiver depth bias in texels.
     pub depth_bias: f32,
     /// Receiver normal offset in texels.
     pub normal_bias: f32,
+    /// The camera, for sizing tiles by screen coverage.
+    pub screen: ScreenProjection,
 }
 
+/// Smallest tile edge the atlas hands out.
+const MIN_TILE: u32 = 64;
+/// Most tile sizes (the largest and its halvings).
+const MAX_LEVELS: u32 = 3;
+/// How far (in size steps) a light's coverage must pass a threshold before its tile
+/// changes size.
+const SIZE_HYSTERESIS: f32 = 0.25;
+
 impl LocalShadowConfig {
-    fn tile_count(&self) -> usize {
-        ((self.per_row * self.per_row) as usize).min(MAX_SHADOW_TILES)
+    /// Number of tile sizes: the largest tile halved while it stays at least [`MIN_TILE`].
+    fn levels(&self) -> u32 {
+        let mut levels = 1;
+        while levels < MAX_LEVELS && self.tile >> levels >= MIN_TILE {
+            levels += 1;
+        }
+        levels
+    }
+
+    /// Edge of the smallest tile, the atlas grid cell.
+    fn cell(&self) -> u32 {
+        (self.tile >> (self.levels() - 1)).max(1)
+    }
+
+    /// Tile edge of size level `level` (0 = largest).
+    fn tile_size(&self, level: u32) -> u32 {
+        self.cell() << (self.levels() - 1 - level.min(self.levels() - 1))
+    }
+
+    /// The size level for a light whose influence sphere covers `pixels` on screen: the
+    /// smallest tile with at least that many texels, kept at `previous` while the coverage
+    /// stays within [`SIZE_HYSTERESIS`] of its range.
+    fn level_for(&self, pixels: f32, previous: Option<u32>) -> u32 {
+        let last = self.levels() - 1;
+        // Continuous level: 0 at the largest tile's edge, +1 per halving.
+        let f = if pixels.is_finite() && pixels > 0.0 {
+            (self.tile_size(0) as f32 / pixels).log2()
+        } else if pixels > 0.0 {
+            f32::NEG_INFINITY
+        } else {
+            f32::INFINITY
+        };
+        if let Some(p) = previous.filter(|p| *p <= last) {
+            let lo_ok = p == 0 || f > p as f32 - SIZE_HYSTERESIS;
+            let hi_ok = p == last || f < (p + 1) as f32 + SIZE_HYSTERESIS;
+            if lo_ok && hi_ok {
+                return p;
+            }
+        }
+        if f.is_nan() || f <= 0.0 {
+            0
+        } else {
+            (f.floor() as u32).min(last)
+        }
     }
 }
 
@@ -58,10 +149,8 @@ pub(crate) struct ShadowTileView {
     /// Light position and range (casters outside the sphere are skipped).
     pub light_position: Vec3,
     pub light_range: f32,
-    /// Pixel viewport `(x, y, size)` in the atlas.
-    pub viewport: (u32, u32, u32),
-    /// Tile index in the atlas.
-    pub tile: u32,
+    /// Where the tile lies in the atlas.
+    pub rect: AtlasRect,
 }
 
 /// Result of [`plan_local_lights`].
@@ -69,10 +158,10 @@ pub(crate) struct ShadowTileView {
 pub(crate) struct LocalLightPlan {
     /// Lights in GPU order.
     pub lights: Vec<GpuLocalLight>,
-    /// GPU description of the atlas tiles up to the last used one (index = tile index;
-    /// unused tiles in between are zeroed).
+    /// GPU description of the tiles, light by light (a point light's six faces are
+    /// consecutive; a light's `color_shadow.w` is the index of its first).
     pub tiles: Vec<GpuShadowTile>,
-    /// Render information of every used atlas tile, light by light.
+    /// Render information of every tile, in the same order as `tiles`.
     pub views: Vec<ShadowTileView>,
 }
 
@@ -162,14 +251,15 @@ const CUBE_FACES: [Vec3; 6] = [
 ];
 
 /// Selects the local lights of a frame and assigns shadow tiles. `previous` holds the
-/// view-projection last rendered into each atlas tile (see [`assign_shadows`]).
+/// tiles of the atlas with the view-projection last rendered into each (see
+/// [`assign_shadows`]).
 pub(crate) fn plan_local_lights(
     points: &[PointLightDesc],
     spots: &[SpotLightDesc],
     frustum: &Frustum,
     camera: Vec3,
     shadows: Option<&LocalShadowConfig>,
-    previous: &[Option<Mat4>],
+    previous: &[(AtlasRect, Mat4)],
 ) -> LocalLightPlan {
     let point_candidates: Vec<(usize, Candidate)> = points
         .iter()
@@ -248,18 +338,54 @@ pub(crate) fn plan_local_lights(
     plan
 }
 
+/// One shadowed light's faces at its chosen tile size.
+#[derive(Clone, Debug)]
+struct ChosenLight {
+    candidate: usize,
+    /// Tile edge of every face.
+    size: u32,
+    /// View-projection and field of view of each face.
+    faces: Vec<(Mat4, f32)>,
+}
+
+/// The faces of a shadowed light rendered into tiles of `size` texels: each projection is
+/// widened so a PCF kernel at the cone/face edge stays inside the tile.
+fn shadow_faces(c: &Candidate, shape: ShadowShape, size: u32, pcf_radius: f32) -> Vec<(Mat4, f32)> {
+    let margin = 2.0 * (pcf_radius.max(0.0) + 1.5) / size as f32;
+    let near = shadow_near(c.range);
+    let face = |dir: Vec3, fov: f32| {
+        let proj = glam::camera::rh::proj::directx::perspective(fov, 1.0, near, c.range);
+        (proj * look_to(c.position, dir), fov)
+    };
+    match shape {
+        ShadowShape::Point => CUBE_FACES
+            .iter()
+            .map(|d| face(*d, 2.0 * (1.0 + margin).atan()))
+            .collect(),
+        ShadowShape::Spot { direction, outer } => {
+            let half = (outer.tan() * (1.0 + margin)).atan();
+            vec![face(direction, (2.0 * half).min(170f32.to_radians()))]
+        }
+    }
+}
+
 /// Gives the most important shadow casters atlas tiles (in importance order) until the
 /// light budget or the atlas runs out.
 ///
-/// Tile placement is stable: a light whose tiles would show exactly what tiles of the
-/// previous frame showed (`previous[i]`, the view-projection last rendered into tile `i`)
+/// Each light's tile size follows its screen coverage ([`LocalShadowConfig::level_for`]);
+/// when the atlas cannot hold that size any more, the light takes a smaller one, and only
+/// when even the smallest does not fit does it go unshadowed (a spot light may still fit
+/// after a point light did not).
+///
+/// Tile placement is stable: a light whose faces would show exactly what tiles of the
+/// previous frame showed (`previous`: tile and the view-projection last rendered into it)
 /// keeps those tiles, so the renderer can reuse their depth instead of rendering them again
-/// (see `shadow_cache`). The other lights take the first free run of tiles; if the free
-/// space is too fragmented, everything is packed from tile 0 again.
+/// (see `shadow_cache`). The other lights take free tiles, largest first; if the free space
+/// is too fragmented for one of them, everything is placed again from an empty atlas.
 fn assign_shadows(
     candidates: &mut [Candidate],
     cfg: &LocalShadowConfig,
-    previous: &[Option<Mat4>],
+    previous: &[(AtlasRect, Mat4)],
     plan: &mut LocalLightPlan,
 ) {
     let mut order: Vec<usize> = (0..candidates.len())
@@ -271,134 +397,156 @@ fn assign_shadows(
             .total_cmp(&candidates[a].importance)
             .then(a.cmp(&b))
     });
-    let capacity = cfg.tile_count();
-    // Widen each projection so a PCF kernel at the cone/face edge stays in the tile.
-    let margin = 2.0 * (cfg.pcf_radius.max(0.0) + 1.5) / cfg.tile as f32;
-    // (candidate, faces as (view-projection, field of view)) of the shadowed lights.
-    let mut chosen: Vec<(usize, Vec<(Mat4, f32)>)> = Vec::new();
-    let mut tiles_needed = 0;
+    let levels = cfg.levels();
+    let mut allocator = AtlasAllocator::new(cfg.atlas, cfg.cell());
+    let capacity = allocator.capacity();
+    let was_rendered = |size: u32, view_proj: &Mat4| {
+        previous
+            .iter()
+            .any(|(rect, vp)| rect.size == size && vp == view_proj)
+    };
+    let mut chosen: Vec<ChosenLight> = Vec::new();
+    let (mut cells_used, mut tiles_used) = (0, 0);
     for i in order {
         if chosen.len() as u32 >= cfg.budget {
             break;
         }
         let c = candidates[i];
         let Some(shape) = c.shadow else { continue };
-        let needed = match shape {
+        let face_count = match shape {
             ShadowShape::Point => 6,
             ShadowShape::Spot { .. } => 1,
         };
-        if tiles_needed + needed > capacity {
-            // A spot light may still fit after a point light did not.
+        if tiles_used + face_count > MAX_SHADOW_TILES {
             continue;
         }
-        tiles_needed += needed;
-        let near = shadow_near(c.range);
-        let faces: Vec<(Vec3, f32)> = match shape {
-            ShadowShape::Point => CUBE_FACES
-                .iter()
-                .map(|d| (*d, 2.0 * (1.0 + margin).atan()))
-                .collect(),
-            ShadowShape::Spot { direction, outer } => {
-                let half = (outer.tan() * (1.0 + margin)).atan();
-                vec![(direction, (2.0 * half).min(170f32.to_radians()))]
-            }
+        // The size this light was rendered at last frame (its first face's view at that
+        // size is in the previous tiles), for hysteresis.
+        let previous_level = (0..levels).find(|&level| {
+            let size = cfg.tile_size(level);
+            shadow_faces(&c, shape, size, cfg.pcf_radius)
+                .first()
+                .is_some_and(|(vp, _)| was_rendered(size, vp))
+        });
+        let wanted = cfg.level_for(cfg.screen.sphere_pixels(c.center, c.radius), previous_level);
+        let Some(level) = (wanted..levels).find(|&level| {
+            cells_used + face_count as u32 * allocator.cells(cfg.tile_size(level)) <= capacity
+        }) else {
+            continue;
         };
-        let faces = faces
-            .into_iter()
-            .map(|(dir, fov)| {
-                let proj = glam::camera::rh::proj::directx::perspective(fov, 1.0, near, c.range);
-                (proj * look_to(c.position, dir), fov)
-            })
-            .collect();
-        chosen.push((i, faces));
+        let size = cfg.tile_size(level);
+        cells_used += face_count as u32 * allocator.cells(size);
+        tiles_used += face_count;
+        chosen.push(ChosenLight {
+            candidate: i,
+            size,
+            faces: shadow_faces(&c, shape, size, cfg.pcf_radius),
+        });
     }
 
-    let firsts = place_tiles(&chosen, capacity, previous);
-    let used = chosen
-        .iter()
-        .zip(&firsts)
-        .map(|((_, faces), first)| first + faces.len())
-        .max()
-        .unwrap_or(0);
-    plan.tiles = vec![GpuShadowTile::default(); used];
+    let rects = place_tiles(&chosen, &mut allocator, previous);
     let atlas = cfg.atlas as f32;
-    for ((i, faces), &first) in chosen.iter().zip(&firsts) {
-        let c = &candidates[*i];
-        for (face, &(view_proj, fov)) in faces.iter().enumerate() {
-            let index = (first + face) as u32;
-            let (tx, ty) = (index % cfg.per_row, index / cfg.per_row);
-            plan.tiles[index as usize] = GpuShadowTile {
+    for (light, rects) in chosen.iter().zip(rects) {
+        let Some(rects) = rects else { continue };
+        let c = &candidates[light.candidate];
+        let first = plan.tiles.len();
+        for (&(view_proj, fov), rect) in light.faces.iter().zip(rects) {
+            plan.tiles.push(GpuShadowTile {
                 view_proj: view_proj.to_cols_array_2d(),
                 rect: [
-                    (tx * cfg.tile) as f32 / atlas,
-                    (ty * cfg.tile) as f32 / atlas,
-                    cfg.tile as f32 / atlas,
+                    rect.x as f32 / atlas,
+                    rect.y as f32 / atlas,
+                    rect.size as f32 / atlas,
                     0.0,
                 ],
                 params: [
-                    2.0 * (fov * 0.5).tan() / cfg.tile as f32,
+                    2.0 * (fov * 0.5).tan() / rect.size as f32,
                     cfg.depth_bias,
                     cfg.normal_bias,
                     0.0,
                 ],
-            };
+            });
             plan.views.push(ShadowTileView {
                 view_proj,
                 frustum: Frustum::from_view_proj(&view_proj),
                 light_position: c.position,
                 light_range: c.range,
-                viewport: (tx * cfg.tile, ty * cfg.tile, cfg.tile),
-                tile: index,
+                rect,
             });
         }
-        candidates[*i].light.color_shadow[3] = first as f32;
+        candidates[light.candidate].light.color_shadow[3] = first as f32;
     }
 }
 
-/// The first tile of every chosen light (see [`assign_shadows`]): lights whose faces match
-/// a run of `previous` tiles keep it, the rest take the first free run that fits.
+/// The atlas tiles of every chosen light's faces (see [`assign_shadows`]): lights whose
+/// faces all match tiles of `previous` keep them, the rest take free tiles largest first;
+/// when one does not fit, all are placed again on an empty atlas. `None`: the light could
+/// not be placed even then (only possible when the atlas edge is not a power-of-two multiple
+/// of the smallest tile), it goes unshadowed.
 fn place_tiles(
-    chosen: &[(usize, Vec<(Mat4, f32)>)],
-    capacity: usize,
-    previous: &[Option<Mat4>],
-) -> Vec<usize> {
-    let mut used = vec![false; capacity];
-    let mut firsts: Vec<Option<usize>> = vec![None; chosen.len()];
-    for (slot, (_, faces)) in firsts.iter_mut().zip(chosen) {
-        let n = faces.len();
-        *slot = (0..(capacity + 1).saturating_sub(n)).find(|&start| {
-            (0..n).all(|f| {
-                !used[start + f] && previous.get(start + f).copied().flatten() == Some(faces[f].0)
-            })
-        });
-        if let Some(start) = *slot {
-            used[start..start + n].fill(true);
+    chosen: &[ChosenLight],
+    allocator: &mut AtlasAllocator,
+    previous: &[(AtlasRect, Mat4)],
+) -> Vec<Option<Vec<AtlasRect>>> {
+    let mut placed: Vec<Option<Vec<AtlasRect>>> = vec![None; chosen.len()];
+    // Lights whose faces are all where they were keep them.
+    for (slot, light) in placed.iter_mut().zip(chosen) {
+        let mut kept = Vec::with_capacity(light.faces.len());
+        for (vp, _) in &light.faces {
+            let tile = previous
+                .iter()
+                .find(|(r, p)| r.size == light.size && p == vp)
+                .map(|(r, _)| *r);
+            match tile {
+                Some(r) if allocator.reserve(&r) => kept.push(r),
+                _ => break,
+            }
         }
-    }
-    for (slot, (_, faces)) in firsts.iter_mut().zip(chosen) {
-        if slot.is_some() {
-            continue;
-        }
-        let n = faces.len();
-        *slot = (0..(capacity + 1).saturating_sub(n))
-            .find(|&start| used[start..start + n].iter().all(|u| !u));
-        match *slot {
-            Some(start) => used[start..start + n].fill(true),
-            None => {
-                // Fragmented: pack everything again (the total always fits).
-                let mut next = 0;
-                return chosen
-                    .iter()
-                    .map(|(_, faces)| {
-                        let first = next;
-                        next += faces.len();
-                        first
-                    })
-                    .collect();
+        if kept.len() == light.faces.len() {
+            *slot = Some(kept);
+        } else {
+            for r in &kept {
+                allocator.release(r);
             }
         }
     }
-    firsts.into_iter().map(|f| f.unwrap_or(0)).collect()
+    // The others, largest tiles first.
+    let mut rest: Vec<usize> = (0..chosen.len()).filter(|&i| placed[i].is_none()).collect();
+    rest.sort_by(|&a, &b| chosen[b].size.cmp(&chosen[a].size).then(a.cmp(&b)));
+    let fits = rest.iter().all(|&i| {
+        let tiles: Option<Vec<AtlasRect>> = chosen[i]
+            .faces
+            .iter()
+            .map(|_| allocator.allocate(chosen[i].size))
+            .collect();
+        placed[i] = tiles;
+        placed[i].is_some()
+    });
+    if fits {
+        return placed;
+    }
+    // Fragmented: place everything again, largest first.
+    allocator.clear();
+    let mut all: Vec<usize> = (0..chosen.len()).collect();
+    all.sort_by(|&a, &b| chosen[b].size.cmp(&chosen[a].size).then(a.cmp(&b)));
+    let mut placed = vec![None; chosen.len()];
+    for i in all {
+        let mut tiles = Vec::with_capacity(chosen[i].faces.len());
+        for _ in &chosen[i].faces {
+            match allocator.allocate(chosen[i].size) {
+                Some(r) => tiles.push(r),
+                None => break,
+            }
+        }
+        if tiles.len() == chosen[i].faces.len() {
+            placed[i] = Some(tiles);
+        } else {
+            for r in &tiles {
+                allocator.release(r);
+            }
+        }
+    }
+    placed
 }
 
 /// Packs the additional directional lights (invalid ones are skipped, at most
@@ -447,10 +595,36 @@ mod tests {
             budget,
             atlas: 2048,
             tile: 512,
-            per_row: 4,
             pcf_radius: 1.5,
             depth_bias: 1.0,
             normal_bias: 1.5,
+            // A 90° camera at the origin, 1000 pixels high.
+            screen: ScreenProjection {
+                position: Vec3::ZERO,
+                height: 1000.0,
+                scale_y: 1.0,
+                orthographic: false,
+            },
+        }
+    }
+
+    /// The tile edge of every shadowed light, in light order (`None`: unshadowed).
+    fn tile_sizes(plan: &LocalLightPlan) -> Vec<Option<u32>> {
+        plan.lights
+            .iter()
+            .map(|l| {
+                let first = l.color_shadow[3];
+                (first >= 0.0).then(|| plan.views[first as usize].rect.size)
+            })
+            .collect()
+    }
+
+    fn assert_disjoint(plan: &LocalLightPlan, atlas: u32) {
+        for (i, a) in plan.views.iter().enumerate() {
+            assert!(a.rect.x + a.rect.size <= atlas && a.rect.y + a.rect.size <= atlas);
+            for b in &plan.views[i + 1..] {
+                assert!(!a.rect.overlaps(&b.rect), "{:?} {:?}", a.rect, b.rect);
+            }
         }
     }
 
@@ -559,48 +733,138 @@ mod tests {
         assert_eq!(shadowed, vec![0, 3], "the nearest and the brightest");
         assert_eq!(plan.tiles.len(), 12, "two point lights, six faces each");
         assert_eq!(plan.views.len(), 12);
-        // Tiles are laid out row by row without overlap.
-        assert_eq!(plan.views[5].viewport, (512, 512, 512));
-        assert_eq!(plan.tiles[5].rect[..3], [0.25, 0.25, 0.25]);
+        // Tiles are listed light by light, most important first; the GPU rectangles match
+        // the render viewports.
+        assert_eq!(plan.lights[3].color_shadow[3], 0.0);
+        assert_eq!(plan.lights[0].color_shadow[3], 6.0);
+        for (tile, view) in plan.tiles.iter().zip(&plan.views) {
+            let r = view.rect;
+            assert_eq!(
+                tile.rect[..3],
+                [
+                    r.x as f32 / 2048.0,
+                    r.y as f32 / 2048.0,
+                    r.size as f32 / 2048.0
+                ]
+            );
+            // Texel footprint at unit distance: the widened face's 2·tan(fov / 2) over the
+            // tile's texels (tan(atan(1 + margin)) = 1 + margin, margin = 2 · (1.5 + 1.5)).
+            let expected = 2.0 * (1.0 + 6.0 / r.size as f32) / r.size as f32;
+            assert!(
+                (tile.params[0] - expected).abs() < 1e-6,
+                "{}",
+                tile.params[0]
+            );
+        }
+        assert_disjoint(&plan, 2048);
+        // The light 5 m away covers ~440 pixels and gets the largest tile, the one 35 m away
+        // ~57 pixels and the smallest.
+        assert_eq!(tile_sizes(&plan), vec![Some(512), None, None, Some(128)]);
         // A zero budget shadows nothing.
         let none = plan_local_lights(&lights, &[], &frustum(), Vec3::ZERO, Some(&config(0)), &[]);
         assert!(none.tiles.is_empty());
     }
 
     #[test]
-    fn atlas_capacity_limits_shadows_and_spots_fill_gaps() {
-        // 2x2 tiles: one point light (6) does not fit, two spots do.
+    fn tile_sizes_follow_screen_coverage_with_hysteresis() {
+        let cfg = config(8);
+        assert_eq!(cfg.levels(), 3);
+        assert_eq!(
+            (cfg.cell(), cfg.tile_size(0), cfg.tile_size(2)),
+            (128, 512, 128)
+        );
+        // At least as many texels as pixels covered, down to the smallest tile.
+        assert_eq!(cfg.level_for(f32::INFINITY, None), 0);
+        assert_eq!(cfg.level_for(2000.0, None), 0);
+        assert_eq!(cfg.level_for(300.0, None), 0);
+        assert_eq!(cfg.level_for(250.0, None), 1);
+        assert_eq!(cfg.level_for(100.0, None), 2);
+        assert_eq!(cfg.level_for(1.0, None), 2);
+        assert_eq!(cfg.level_for(0.0, None), 2);
+        assert_eq!(cfg.level_for(f32::NAN, None), 2);
+        // Near a threshold the previous size stays (a quarter step either way).
+        assert_eq!(cfg.level_for(250.0, Some(0)), 0);
+        assert_eq!(cfg.level_for(200.0, Some(0)), 1);
+        assert_eq!(cfg.level_for(270.0, Some(1)), 1);
+        assert_eq!(cfg.level_for(330.0, Some(1)), 0);
+        assert_eq!(cfg.level_for(110.0, Some(1)), 1);
+        assert_eq!(cfg.level_for(1.0, Some(2)), 2);
+        assert_eq!(cfg.level_for(5000.0, Some(2)), 0);
+        // Small largest tiles have fewer sizes, never below 64 texels.
+        let small = LocalShadowConfig { tile: 128, ..cfg };
+        assert_eq!((small.levels(), small.cell()), (2, 64));
+        assert_eq!(small.level_for(1.0, None), 1);
+        let tiny = LocalShadowConfig { tile: 64, ..cfg };
+        assert_eq!((tiny.levels(), tiny.tile_size(0)), (1, 64));
+        // Screen coverage: inside the sphere is everything; orthographic ignores distance.
+        let s = cfg.screen;
+        assert_eq!(s.sphere_pixels(Vec3::ZERO, 1.0), f32::INFINITY);
+        let far = s.sphere_pixels(Vec3::new(0.0, 0.0, -10.0), 1.0);
+        assert!((far - 1000.0 / 99f32.sqrt()).abs() < 1e-3, "{far}");
+        let ortho = ScreenProjection {
+            orthographic: true,
+            scale_y: 0.1,
+            ..s
+        };
+        assert_eq!(ortho.sphere_pixels(Vec3::new(0.0, 0.0, -100.0), 2.0), 200.0);
+    }
+
+    #[test]
+    fn full_atlases_shrink_less_important_tiles_before_dropping_shadows() {
+        // 1024² atlas of 128-texel cells (64): a near point light wants six 512 tiles
+        // (96 cells) and takes 256s; the spots behind it fill the rest.
         let cfg = LocalShadowConfig {
             atlas: 1024,
-            tile: 512,
-            per_row: 2,
             ..config(8)
         };
         let p = PointLightDesc {
             cast_shadows: true,
             intensity: 100.0,
-            ..point(-4.0)
+            range: 3.0,
+            ..point(-2.0)
         };
         let s = SpotLightDesc {
-            position: Vec3::new(0.0, 3.0, -6.0),
+            position: Vec3::new(0.0, 1.0, -3.0),
+            direction: Vec3::NEG_Y,
+            range: 3.0,
+            cast_shadows: true,
             ..SpotLightDesc::default()
         };
-        let plan = plan_local_lights(&[p], &[s, s], &frustum(), Vec3::ZERO, Some(&cfg), &[]);
+        let spots = vec![s; 10];
+        let plan = plan_local_lights(&[p], &spots, &frustum(), Vec3::ZERO, Some(&cfg), &[]);
+        let sizes = tile_sizes(&plan);
+        assert_eq!(sizes[0], Some(256), "the point light shrank to fit");
+        // 64 cells - 24: two spots at 512 (32 cells), two at 256 (8); the rest go
+        // unshadowed.
         assert_eq!(
-            plan.lights[0].color_shadow[3], -1.0,
-            "point light does not fit"
+            &sizes[1..6],
+            &[Some(512), Some(512), Some(256), Some(256), None]
         );
-        assert_eq!(plan.lights[1].color_shadow[3], 0.0);
-        assert_eq!(plan.lights[2].color_shadow[3], 1.0);
+        let cells: u32 = plan.views.iter().map(|v| (v.rect.size / 128).pow(2)).sum();
+        assert_eq!(cells, 64);
+        assert_disjoint(&plan, 1024);
+        // A smaller atlas: the point light's faces shrink further.
+        let tight = LocalShadowConfig {
+            atlas: 512,
+            tile: 256,
+            ..cfg
+        };
+        let plan = plan_local_lights(&[p], &[s, s], &frustum(), Vec3::ZERO, Some(&tight), &[]);
+        assert_eq!(tile_sizes(&plan), vec![Some(128), Some(256), Some(256)]);
+        assert_disjoint(&plan, 512);
+        // Room for four tiles only: the point light goes unshadowed, the spots still fit.
+        let tiny = LocalShadowConfig {
+            atlas: 128,
+            tile: 64,
+            ..cfg
+        };
+        let plan = plan_local_lights(&[p], &[s, s], &frustum(), Vec3::ZERO, Some(&tiny), &[]);
+        assert_eq!(tile_sizes(&plan), vec![None, Some(64), Some(64)]);
         assert_eq!(plan.tiles.len(), 2);
     }
 
-    fn previous_tiles(plan: &LocalLightPlan) -> Vec<Option<Mat4>> {
-        let mut v = vec![None; 16];
-        for view in &plan.views {
-            v[view.tile as usize] = Some(view.view_proj);
-        }
-        v
+    fn previous_tiles(plan: &LocalLightPlan) -> Vec<(AtlasRect, Mat4)> {
+        plan.views.iter().map(|v| (v.rect, v.view_proj)).collect()
     }
 
     #[test]
@@ -614,48 +878,127 @@ mod tests {
             ..point(-8.0)
         };
         let cfg = config(8);
-        let plan = |lights: &[PointLightDesc], camera: Vec3, previous: &[Option<Mat4>]| {
+        let plan = |lights: &[PointLightDesc], camera: Vec3, previous: &[(AtlasRect, Mat4)]| {
+            let cfg = LocalShadowConfig {
+                screen: ScreenProjection {
+                    position: camera,
+                    ..cfg.screen
+                },
+                ..cfg
+            };
             plan_local_lights(lights, &[], &frustum(), camera, Some(&cfg), previous)
+        };
+        let rects = |plan: &LocalLightPlan, first: usize| -> Vec<AtlasRect> {
+            plan.views[first..first + 6]
+                .iter()
+                .map(|v| v.rect)
+                .collect()
         };
         let first = plan(&[a, b], Vec3::ZERO, &[]);
         assert_eq!(first.lights[0].color_shadow[3], 0.0);
         assert_eq!(first.lights[1].color_shadow[3], 6.0);
-        // Next to `b` it becomes the most important light, but both keep their tiles.
-        let moved = plan(&[a, b], Vec3::new(0.0, 0.0, -8.0), &previous_tiles(&first));
-        assert_eq!(moved.lights[0].color_shadow[3], 0.0);
-        assert_eq!(moved.lights[1].color_shadow[3], 6.0);
-        assert_eq!(moved.views[0].tile, 6, "views are listed light by light");
+        let (a_tiles, b_tiles) = (rects(&first, 0), rects(&first, 6));
+        // Brighter, `b` becomes the most important light (listed first), but both keep
+        // their tiles and sizes.
+        let bright_b = PointLightDesc {
+            intensity: 100.0,
+            ..b
+        };
+        let brighter = plan(&[a, bright_b], Vec3::ZERO, &previous_tiles(&first));
+        assert_eq!(brighter.lights[1].color_shadow[3], 0.0);
+        assert_eq!(brighter.lights[0].color_shadow[3], 6.0);
+        assert_eq!(rects(&brighter, 0), b_tiles);
+        assert_eq!(rects(&brighter, 6), a_tiles);
         // A light that moved takes free tiles; the unchanged one stays put.
         let a2 = PointLightDesc {
             position: Vec3::new(0.0, 0.0, -4.5),
             ..a
         };
         let next = plan(&[a2, b], Vec3::ZERO, &previous_tiles(&first));
-        assert_eq!(next.lights[0].color_shadow[3], 0.0);
-        assert_eq!(next.lights[1].color_shadow[3], 6.0);
-        // Tiles before a kept light are zeroed when nothing uses them.
-        let only_b = plan(&[b], Vec3::ZERO, &previous_tiles(&first));
-        assert_eq!(only_b.lights[0].color_shadow[3], 6.0);
-        assert_eq!(only_b.tiles.len(), 12);
-        assert_eq!(only_b.tiles[0], GpuShadowTile::default());
-        assert_eq!(only_b.views.len(), 6);
+        assert_eq!(rects(&next, 6), b_tiles);
+        assert!(rects(&next, 0).iter().all(|r| !b_tiles.contains(r)));
+        assert_disjoint(&next, 2048);
+        // Alone, `a` keeps its tiles; the list is compact.
+        let only_a = plan(&[a], Vec3::ZERO, &previous_tiles(&first));
+        assert_eq!(only_a.lights[0].color_shadow[3], 0.0);
+        assert_eq!(only_a.tiles.len(), 6);
+        assert_eq!(rects(&only_a, 0), a_tiles);
+        // `a` covers ~258 pixels, just over half its 512 tile. A little further away it
+        // would take a 256 tile, but within the hysteresis keeps its size; further still it
+        // shrinks.
+        assert_eq!(a_tiles[0].size, 512);
+        let away = plan(&[a], Vec3::new(0.0, 0.0, 0.2), &previous_tiles(&only_a));
+        assert_eq!(rects(&away, 0), a_tiles);
+        let gone = plan(&[a], Vec3::new(0.0, 0.0, 3.0), &previous_tiles(&only_a));
+        assert_eq!(gone.views[0].rect.size, 256);
+        // The camera inside the light's sphere takes the largest tile.
+        let inside = plan(&[b], Vec3::new(0.0, 0.0, -7.5), &previous_tiles(&first));
+        assert_eq!(inside.views[0].rect.size, 512);
     }
 
     #[test]
     fn fragmented_atlases_are_packed_again() {
         let m = |x: f32| Mat4::from_translation(Vec3::splat(x));
-        let spot = (0, vec![(m(1.0), 1.0)]);
-        let point = (1, (0..6).map(|i| (m(10.0 + i as f32), 1.0)).collect());
-        let mut previous = vec![None; 8];
-        previous[3] = Some(m(1.0));
-        // The spot keeps tile 3; the point light fits neither before nor after it.
+        let light = |candidate: usize, size: u32, faces: usize, base: f32| ChosenLight {
+            candidate,
+            size,
+            faces: (0..faces).map(|i| (m(base + i as f32), 1.0)).collect(),
+        };
+        let spot = light(0, 256, 1, 1.0);
+        let big = light(1, 512, 1, 10.0);
+        // A 1024 atlas of 256 cells: a spot kept from last frame blocks one 512 block.
+        let kept = AtlasRect {
+            x: 256,
+            y: 0,
+            size: 256,
+        };
+        let previous = vec![(kept, m(1.0))];
+        let mut allocator = AtlasAllocator::new(1024, 256);
+        let placed = place_tiles(&[spot.clone(), big.clone()], &mut allocator, &previous);
+        assert_eq!(placed[0].as_ref().unwrap()[0], kept, "kept");
+        let big_tile = AtlasRect {
+            x: 512,
+            y: 0,
+            size: 512,
+        };
+        assert_eq!(placed[1].as_ref().unwrap()[0], big_tile);
+        // Two kept spots in different 512 blocks leave room for two big tiles, not three
+        // (though the area fits): everything is placed again, big tiles first.
+        let other = AtlasRect {
+            x: 512,
+            y: 512,
+            size: 256,
+        };
+        let previous = vec![(kept, m(1.0)), (other, m(2.0))];
+        let mut chosen = vec![spot.clone(), light(4, 256, 1, 2.0)];
+        chosen.extend((0..3).map(|i| light(i + 1, 512, 1, 10.0 + i as f32)));
+        let mut allocator = AtlasAllocator::new(1024, 256);
+        let placed: Vec<AtlasRect> = place_tiles(&chosen, &mut allocator, &previous)
+            .into_iter()
+            .map(|p| p.unwrap()[0])
+            .collect();
+        assert_eq!(placed[2].size, 512);
         assert_eq!(
-            place_tiles(&[spot.clone(), point.clone()], 8, &previous),
-            vec![0, 1]
+            placed[2],
+            AtlasRect {
+                x: 0,
+                y: 0,
+                size: 512
+            }
         );
-        previous[3] = None;
-        previous[7] = Some(m(1.0));
-        assert_eq!(place_tiles(&[spot, point], 8, &previous), vec![7, 0]);
+        assert_eq!(
+            placed[0],
+            AtlasRect {
+                x: 512,
+                y: 512,
+                size: 256
+            }
+        );
+        for (i, a) in placed.iter().enumerate() {
+            for b in &placed[i + 1..] {
+                assert!(!a.overlaps(b));
+            }
+        }
     }
 
     #[test]

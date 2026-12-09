@@ -21,7 +21,7 @@ mod stats;
 mod trails;
 mod wire;
 
-pub use stats::{CpuTiming, FrameStats, GPU_PASS_GROUPS, GpuTiming, PassTiming};
+pub use stats::{CpuTiming, FrameStats, GPU_PASS_GROUPS, GpuTiming, PassTiming, ShadowTileStats};
 
 /// Device features the renderer uses for GPU pass timing when the adapter has them.
 pub(crate) const TIMING_FEATURES: wgpu::Features = stats::GpuTimer::FEATURES;
@@ -519,6 +519,8 @@ pub struct Renderer {
     /// The 3D color LUT (`None`: no LUT, an identity placeholder is bound).
     lut: Option<LutInfo>,
     lut_view: wgpu::TextureView,
+    /// Tony McMapface's LUT, uploaded when a frame first uses that tone mapper.
+    tony_lut_view: Option<wgpu::TextureView>,
     /// Frame counter (animates film grain).
     frame_index: u32,
     /// Sample count requested but unsupported, already reported.
@@ -558,6 +560,8 @@ pub struct Renderer {
     draw_counter: stats::DrawCounter,
     /// Draw calls and triangles of the last finished frame.
     last_counts: (u32, u64),
+    /// The local shadow tiles of the last planned frame.
+    last_shadow_tiles: Vec<ShadowTileStats>,
     /// CPU phases of the last frame (see [`FrameStats::cpu`]).
     cpu_timings: Vec<CpuTiming>,
     /// GPU pass timing (`None` while timing is off or unsupported).
@@ -621,6 +625,7 @@ struct LutInfo {
     size: u32,
     domain_min: Vec3,
     domain_max: Vec3,
+    input: crate::lut::LutInput,
 }
 
 fn uniform_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
@@ -779,6 +784,7 @@ impl Renderer {
             view_group,
             lut: None,
             lut_view,
+            tony_lut_view: None,
             frame_index: 0,
             warned_msaa: None,
             targets: None,
@@ -807,6 +813,7 @@ impl Renderer {
             fx: screen_fx::ScreenFxState::new(device),
             draw_counter: stats::DrawCounter::default(),
             last_counts: (0, 0),
+            last_shadow_tiles: Vec::new(),
             cpu_timings: Vec::new(),
             gpu_timer: None,
             gpu_timing: GpuTiming::Off,
@@ -1182,6 +1189,15 @@ impl Renderer {
             .map(|t| (t.texture.width(), t.texture.height()))
     }
 
+    /// Mip levels of a texture (`None` for unknown handles): 1 for textures uploaded without
+    /// mipmaps.
+    #[must_use]
+    pub fn texture_mip_levels(&self, texture: TextureHandle) -> Option<u32> {
+        self.textures
+            .get(texture.index, texture.generation)
+            .map(|t| t.texture.mip_level_count())
+    }
+
     /// Number of live textures.
     #[must_use]
     pub fn texture_count(&self) -> usize {
@@ -1234,12 +1250,13 @@ impl Renderer {
         model: &mut ImportedModel,
     ) -> Result<(), RenderError> {
         for tex in &scene.textures {
-            let handle = self.create_texture_rgba8(
+            let handle = self.upload_texture(
                 ctx,
                 tex.image.width,
                 tex.image.height,
                 &tex.image.pixels,
                 tex.srgb,
+                tex.mipmaps,
             )?;
             model.textures.push(handle);
         }
@@ -1263,6 +1280,7 @@ impl Renderer {
             uv_transforms: m.uv_transforms,
             uv_transform: crate::frame::UvTransform::IDENTITY,
             sampler: crate::frame::SamplerOptions::default(),
+            texture_samplers: m.samplers.map(Some),
             stylized: crate::effects::StylizedShading::default(),
             custom: None,
         };
@@ -1529,6 +1547,7 @@ impl Renderer {
             triangles: self.last_counts.1,
             gpu_passes: self.gpu_timer.as_ref().and_then(stats::GpuTimer::latest),
             cpu: self.cpu_timings.clone(),
+            local_shadow_tiles: self.last_shadow_tiles.clone(),
         }
     }
 
@@ -1737,7 +1756,9 @@ impl Renderer {
     // Color grading LUT
 
     /// Sets the 3D color LUT applied by the tonemap pass (blended by
-    /// [`crate::ColorGradingSettings::lut_strength`]), or removes it with `None`.
+    /// [`crate::ColorGradingSettings::lut_strength`]), or removes it with `None`. A
+    /// [`crate::lut::LutInput::Display`] LUT grades after the tone mapper, a
+    /// [`crate::lut::LutInput::AcesCct`] (HDR) LUT replaces it.
     pub fn set_color_lut(&mut self, ctx: &GpuContext, lut: Option<&ColorLut>) {
         self.before_queue_writes();
         let info = lut.map(|l| {
@@ -1746,6 +1767,7 @@ impl Renderer {
                 size: l.size(),
                 domain_min,
                 domain_max,
+                input: l.input(),
             }
         });
         self.lut_view = Self::upload_lut(ctx, lut.unwrap_or(&ColorLut::identity(2)));
@@ -1766,6 +1788,37 @@ impl Renderer {
     #[must_use]
     pub fn has_color_lut(&self) -> bool {
         self.lut.is_some()
+    }
+
+    /// Uploads the Tony McMapface LUT the first time a frame uses that tone mapper (the
+    /// tonemap bind groups then pick it up).
+    pub(super) fn ensure_tony_lut(&mut self, ctx: &GpuContext) {
+        if self.tony_lut_view.is_some() {
+            return;
+        }
+        let n = crate::lut::TONY_MC_MAPFACE_SIZE;
+        let texture = ctx.device.create_texture_with_data(
+            &ctx.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("tony mc mapface lut"),
+                size: wgpu::Extent3d {
+                    width: n,
+                    height: n,
+                    depth_or_array_layers: n,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D3,
+                format: wgpu::TextureFormat::Rgb9e5Ufloat,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            crate::lut::TONY_MC_MAPFACE_RGB9E5,
+        );
+        self.tony_lut_view = Some(texture.create_view(&wgpu::TextureViewDescriptor::default()));
+        self.tonemap_group = None;
+        self.tonemap_dof_group = None;
     }
 
     fn upload_lut(ctx: &GpuContext, lut: &ColorLut) -> wgpu::TextureView {
@@ -1967,6 +2020,9 @@ impl Renderer {
                         self.tonemap_buffer.as_entire_binding(),
                         wgpu::BindingResource::TextureView(&self.lut_view),
                         self.exposure_state_buffer.as_entire_binding(),
+                        wgpu::BindingResource::TextureView(
+                            self.tony_lut_view.as_ref().unwrap_or(&self.lut_view),
+                        ),
                     ],
                 )
             };
@@ -2028,26 +2084,38 @@ impl Renderer {
             self.texture_view(t[3], &self.white),
             self.texture_view(t[4], &self.white),
         ];
-        let sampler = self.samplers.material(device, key.sampler);
+        let samplers = key
+            .slot_samplers()
+            .map(|o| self.samplers.material(device, o));
         let uv_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("material uv transforms"),
             contents: bytemuck::bytes_of(uv),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let group = bind_group(
-            device,
-            "material bind group",
-            &self.pipelines.material_layout,
-            &[
-                wgpu::BindingResource::TextureView(&views[0]),
-                wgpu::BindingResource::TextureView(&views[1]),
-                wgpu::BindingResource::TextureView(&views[2]),
-                wgpu::BindingResource::TextureView(&views[3]),
-                wgpu::BindingResource::TextureView(&views[4]),
-                wgpu::BindingResource::Sampler(&sampler),
-                uv_buffer.as_entire_binding(),
-            ],
-        );
+        let mut entries: Vec<wgpu::BindGroupEntry<'_>> = views
+            .iter()
+            .enumerate()
+            .map(|(i, view)| wgpu::BindGroupEntry {
+                binding: i as u32,
+                resource: wgpu::BindingResource::TextureView(view),
+            })
+            .collect();
+        entries.push(wgpu::BindGroupEntry {
+            binding: 6,
+            resource: uv_buffer.as_entire_binding(),
+        });
+        // Base colour's sampler at 5 (`s_material`), the other slots' at 11..=14.
+        for (slot, sampler) in samplers.iter().enumerate() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: if slot == 0 { 5 } else { 10 + slot as u32 },
+                resource: wgpu::BindingResource::Sampler(sampler),
+            });
+        }
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("material bind group"),
+            layout: &self.pipelines.material_layout,
+            entries: &entries,
+        });
         self.material_groups.insert(key, group);
     }
 }

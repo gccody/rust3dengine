@@ -158,6 +158,22 @@ fn xy_to_lms(x: f32, y: f32) -> Vec3 {
     )
 }
 
+/// Tony McMapface (Tomasz Stachowiak), the CPU twin of the shader's: the exposed
+/// scene-linear color mapped through [`crate::lut::tony_mc_mapface_lut`] at `x / (x + 1)`
+/// per channel. Returns display-linear values in `0..=1`. Middle grey (0.18) maps to about
+/// 0.17; very bright saturated colours approach white without changing hue on the way.
+#[must_use]
+pub fn tony_mc_mapface(color: Vec3) -> Vec3 {
+    let c = Vec3::from_array(color.to_array().map(|v| {
+        if v.is_nan() {
+            0.0
+        } else {
+            v.clamp(0.0, 65504.0)
+        }
+    }));
+    crate::lut::tony_mc_mapface_lut().sample(c / (c + Vec3::ONE))
+}
+
 /// The white balance matrix (linear RGB → linear RGB) for a temperature and tint shift in
 /// `-100..=100` (values are clamped; non-finite values count as 0). It is a von Kries
 /// adaptation in LMS space from the shifted white point to D65; `(0, 0)` returns the exact
