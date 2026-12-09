@@ -160,7 +160,7 @@ benchmark):
 | ECS sync with 3,200 awake bodies | 1.02 ms | 0.01 ms | the sync skips the simulation's own writes (#35) |
 | Write-back of 3,200 awake bodies | 0.77 ms | 0.57 ms | written in parallel (#36) |
 | Frame with 20,000 resting boxes | 8.7 ms | 0.96 ms | the renderer keeps the draws of unchanged entities, their prepared draw data and the still view's culled lists (#66) |
-| Frame that spawns, despawns, hides or deactivates one of 20,000 resting boxes (CPU: extraction and preparation, `layout_change_cost` in `crates/ember-runtime/tests/render_reuse.rs`) | 10.5 ms | 1.3–1.6 ms | entities that start or stop being drawn are spliced into the kept draw list: holes the renderer skips, refilled by later spawns |
+| Frame that spawns, despawns, hides or deactivates one of 20,000 resting boxes (CPU: extraction and preparation, `layout_change_cost` in `crates/ember-runtime/tests/render_reuse.rs`) | 10.5 ms | 0.18–0.28 ms | entities that start or stop being drawn are spliced into the kept draw list: holes the renderer skips, refilled by later spawns (1.3–1.6 ms); the still view's culled lists, batches and cascade caster lists are patched with the changed draws instead of culled again (cull 0.72 → 0.04–0.09 ms, cascade casters 0.59 → 0.08 ms) |
 | Overlapping pairs one step after 16 sphere piles spawn | 318,400 (all) | 32,800 | rapier patch: position iterations, only in steps with a contact deeper than 2 cm (#72) |
 | Average step of the pile-ups | 3.3–25.3 ms | 2.2–14.3 ms | same |
 | First step of a pile-up (500 cylinders / 16 cylinder piles) | 1372 / 3518 ms | 535 / 1364 ms | a step counts the bodies it just spawned when choosing between the 4-thread small-step pool and all threads (#72) |
