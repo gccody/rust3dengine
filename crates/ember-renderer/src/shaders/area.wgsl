@@ -17,13 +17,16 @@
 // light their whole length.
 //
 // Shadowed lights have a perspective tile in the local shadow atlas per emitting face,
-// rendered from the light's centre (`lights.rs`). `area_shadow` filters it with
-// percentage-closer soft shadows (Fernando, 2005): a blocker search finds how far the
-// casters between the point and the light are (their median, by bisection over depth
-// comparisons), similar triangles give the penumbra that a light of this size casts from
-// there, and a PCF kernel of that width does the filtering. One depth map from the centre
-// cannot see around casters as the light's edges do, so wide penumbrae of large lights are
-// approximate (they spread around the hard shadow's edge, inwards as well as outwards).
+// rendered from the light's centre, or for strips one per segment along the strip from the
+// segment's centre (`lights.rs`). `area_shadow` filters each with percentage-closer soft
+// shadows (Fernando, 2005): a blocker search finds how far the casters between the point
+// and the light (segment) are (their median, by bisection over depth comparisons), similar
+// triangles give the penumbra that a light of this size casts from there, and a PCF kernel
+// of that width, stretched to the light's (segment's) shape, does the filtering; segments
+// are weighted by how much light they bring. One depth map per centre cannot see around
+// casters as the light's edges do, so wide penumbrae of large lights are approximate (they
+// spread around the hard shadow's edge, inwards as well as outwards); on the strips and
+// casters of `tests/lighting.rs` they stay within 0.07 of ray-cast visibility.
 
 struct AreaLight {
     // xyz: centre, w: range.
@@ -201,26 +204,89 @@ const AREA_MAX_PENUMBRA: f32 = 24.0;
 const AREA_SEARCH_TAPS: u32 = 8u;
 const AREA_SEARCH_STEPS: u32 = 4u;
 
+// Vector form factor of the rectangle with centre `c` and half vectors `hr`, `hu` (wound as
+// the light's corners) seen from `p`, oriented towards it (see `area_form_factor`).
+fn area_rect_form_factor(c: vec3<f32>, hr: vec3<f32>, hu: vec3<f32>, p: vec3<f32>, front: bool) -> vec3<f32> {
+    let a = area_dir(c - hr - hu - p);
+    let b = area_dir(c + hr - hu - p);
+    let d = area_dir(c + hr + hu - p);
+    let e = area_dir(c - hr + hu - p);
+    let f = (area_edge(a, b) + area_edge(b, d) + area_edge(d, e) + area_edge(e, a)) / (2.0 * PI);
+    return select(f, -f, front);
+}
+
+// Most segments of a strip light (`lights.rs`, AREA_MAX_SEGMENTS).
+const AREA_MAX_SEGMENTS: u32 = 4u;
+
 // Visibility (0..1) of area light `light` from `p` (on the side `front` says), with the
-// geometric normal `geo_n`: 1 for unshadowed lights and points outside the tile's view.
-// The sample pattern is turned by a noise angle of the framebuffer position `pixel`: wide
-// kernels of a fixed pattern would show as copies of the hard shadow, a turned one as fine
-// noise. Without `soft`, one bilinear comparison (the volumetric fog's light shafts).
+// geometric normal `geo_n`: 1 for unshadowed lights and points outside the tiles' views.
+//
+// A strip light is cut into segments along its length, each with its own tile from its own
+// centre (`lights.rs`; the count travels in the light's first tile index as
+// `first + 64 · (segments − 1)`). Each segment's visibility is filtered on its own and
+// weighted by how much of the light it is from `p` (its form factor along the normal), so
+// a caster near one end darkens what that end lights, and the shadow stretches along the
+// strip as far as the strip reaches. Segments that bring less than 2 % of the light are
+// skipped (taken as visible as the others). Without `soft` (the volumetric fog's light
+// shafts) every segment counts the same with one comparison.
 fn area_shadow(light: AreaLight, p: vec3<f32>, geo_n: vec3<f32>, front: bool, pixel: vec2<f32>, soft: bool) -> f32 {
-    let first = light.radiance.w;
-    if first < 0.0 {
+    let code = light.radiance.w;
+    if code < 0.0 {
         return 1.0;
     }
-    // Two-sided lights render their back face's view into the next tile.
-    let tile = lights.shadow_tiles[min(u32(first) + select(1u, 0u, front), 63u)];
+    let packed = u32(code + 0.5);
+    let first = packed % 64u;
+    let segments = min(packed / 64u + 1u, AREA_MAX_SEGMENTS);
+    // Two-sided lights render their back faces' views after the front ones.
+    let base = first + select(segments, 0u, front);
+    let r = light.right.xyz;
+    let u = light.up.xyz;
+    let along_right = dot(r, r) >= dot(u, u);
+    let long = select(u, r, along_right) / f32(segments);
+    let hr = select(r, long, along_right);
+    let hu = select(long, u, along_right);
+    var weights = array<f32, AREA_MAX_SEGMENTS>(1.0, 1.0, 1.0, 1.0);
+    var total = f32(segments);
+    if soft && segments > 1u {
+        total = 0.0;
+        for (var i = 0u; i < segments; i++) {
+            let c = light.position_range.xyz + long * (f32(2u * i + 1u) - f32(segments));
+            weights[i] = max(dot(area_rect_form_factor(c, hr, hu, p, front), geo_n), 0.0);
+            total += weights[i];
+        }
+    }
+    // Segmented lights filter each segment with half the taps: the segments' patterns
+    // average out to as many samples as one view's, at about the same cost.
+    let stride = select(1u, 2u, segments > 1u);
+    var sum = 0.0;
+    var used = 0.0;
+    for (var i = 0u; i < segments; i++) {
+        if weights[i] <= total * 0.02 {
+            continue;
+        }
+        let c = light.position_range.xyz + long * (f32(2u * i + 1u) - f32(segments));
+        let tile = lights.shadow_tiles[min(base + i, 63u)];
+        sum += weights[i] * area_shadow_view(light, tile, c, hr, hu, p, geo_n, front, pixel, soft, stride);
+        used += weights[i];
+    }
+    return select(1.0, sum / used, used > 0.0);
+}
+
+// Visibility of the part of an area light with centre `centre` and half vectors `hr`, `hu`
+// (a segment, or the whole light) through its shadow tile `tile`, whose x and y axes follow
+// `hr` and `hu`. The sample pattern is turned by a noise angle of the framebuffer position
+// `pixel`: wide kernels of a fixed pattern would show as copies of the hard shadow, a
+// turned one as fine noise. Without `soft`, one bilinear comparison. `stride` 2 (segmented
+// lights) halves the blocker search's taps, its bisection by a step, and the kernel's taps.
+fn area_shadow_view(light: AreaLight, tile: ShadowTile, centre: vec3<f32>, hr: vec3<f32>, hu: vec3<f32>, p: vec3<f32>, geo_n: vec3<f32>, front: bool, pixel: vec2<f32>, soft: bool, stride: u32) -> f32 {
     let ln = normalize(cross(light.right.xyz, light.up.xyz));
     let axis = select(-ln, ln, front);
-    let to_frag = p - light.position_range.xyz;
+    let to_frag = p - centre;
     let axis_dist = dot(to_frag, axis);
     if axis_dist <= 1e-4 {
         return 1.0;
     }
-    // Biased like the point and spot lights' shadows, towards the light's centre.
+    // Biased like the point and spot lights' shadows, towards the view's centre.
     let l = -to_frag * inverseSqrt(max(dot(to_frag, to_frag), 1e-12));
     let texel = tile.params.x * axis_dist;
     let n_dot_l = clamp(dot(geo_n, l), 0.0, 1.0);
@@ -247,9 +313,12 @@ fn area_shadow(light: AreaLight, p: vec3<f32>, geo_n: vec3<f32>, front: bool, pi
     let z_r = clip.w;
     // A world length `s` across the view at depth `z` covers `s * k / z` of the atlas.
     let k = atlas_texel / max(tile.params.x, 1e-9);
-    // The light's radius (a rectangle's half diagonal is too generous: the larger half
-    // side).
-    let size = max(length(light.right.xyz), length(light.up.xyz));
+    // The penumbra is the light's shape seen through the blocker's edge: as wide along the
+    // tile's x as the light (segment) is wide, as tall along y as it is tall. `size` is the
+    // larger, `shape` scales it to each axis.
+    let half = vec2<f32>(length(hr), length(hu));
+    let size = max(max(half.x, half.y), 1e-6);
+    let shape = half / size;
     let min_radius = lights.local_shadow.x * atlas_texel;
     let max_radius = AREA_MAX_PENUMBRA * atlas_texel;
 
@@ -261,13 +330,15 @@ fn area_shadow(light: AreaLight, p: vec3<f32>, geo_n: vec3<f32>, front: bool, pi
     // a - b / z`) and so is the penumbra (similar triangles: radius `size * k * (1 / z_b -
     // 1 / z_r)`), so the bisection runs over the penumbra's width, from the narrowest kernel
     // to the widest.
-    let search = clamp(size * k / z_r, min_radius, max_radius);
+    let search = clamp(half * (k / z_r), vec2<f32>(min_radius), vec2<f32>(max_radius));
     let angle = 2.0 * PI * fx_noise(pixel);
     let turn = mat2x2<f32>(cos(angle), sin(angle), -sin(angle), cos(angle));
+    let search_taps = AREA_SEARCH_TAPS / stride;
     var taps: array<vec2<f32>, AREA_SEARCH_TAPS>;
     var blocked = 0.0;
-    for (var i = 0u; i < AREA_SEARCH_TAPS; i++) {
-        taps[i] = clamp(uv + turn * POISSON[i * 2u] * search, lo, hi);
+    for (var i = 0u; i < search_taps; i++) {
+        // Every other point of the pattern, or (halved) the first four, one per quadrant.
+        taps[i] = clamp(uv + (turn * POISSON[select(i * 2u, i, stride > 1u)]) * search, lo, hi);
         blocked += 1.0 - textureSampleCompareLevel(t_local_shadow, s_shadow, taps[i], ndc.z);
     }
     if blocked <= 0.0 {
@@ -277,11 +348,11 @@ fn area_shadow(light: AreaLight, p: vec3<f32>, geo_n: vec3<f32>, front: bool, pi
     let depth_per_width = far * near / max(far - near, 1e-6) * (max_radius - min_radius) / max(size * k, 1e-12);
     var narrow = 0.0;
     var wide = 1.0;
-    for (var step = 0u; step < AREA_SEARCH_STEPS; step++) {
+    for (var step = stride - 1u; step < AREA_SEARCH_STEPS; step++) {
         let mid = 0.5 * (narrow + wide);
         let t = ndc.z - depth_per_width * mid;
         var nearer = 0.0;
-        for (var i = 0u; i < AREA_SEARCH_TAPS; i++) {
+        for (var i = 0u; i < search_taps; i++) {
             nearer += 1.0 - textureSampleCompareLevel(t_local_shadow, s_shadow, taps[i], t);
         }
         if nearer * 2.0 >= blocked {
@@ -290,18 +361,21 @@ fn area_shadow(light: AreaLight, p: vec3<f32>, geo_n: vec3<f32>, front: bool, pi
             wide = mid;
         }
     }
-    let radius = mix(min_radius, max_radius, 0.5 * (narrow + wide));
+    // The penumbra along the larger side, then per axis.
+    let widest = mix(min_radius, max_radius, 0.5 * (narrow + wide));
+    let radius = clamp(shape * widest, vec2<f32>(min_radius), vec2<f32>(max_radius));
+    let kernel = 16u / stride;
     var sum = 0.0;
     for (var i = 0u; i < 5u; i++) {
-        sum += textureSampleCompareLevel(t_local_shadow, s_shadow, clamp(uv + turn * POISSON[i] * radius, lo, hi), ndc.z);
+        sum += textureSampleCompareLevel(t_local_shadow, s_shadow, clamp(uv + (turn * POISSON[i]) * radius, lo, hi), ndc.z);
     }
-    if shadow_early_out(sum, 16u) {
+    if shadow_early_out(sum, kernel) {
         return sum * 0.2;
     }
-    for (var i = 5u; i < 16u; i++) {
-        sum += textureSampleCompareLevel(t_local_shadow, s_shadow, clamp(uv + turn * POISSON[i] * radius, lo, hi), ndc.z);
+    for (var i = 5u; i < kernel; i++) {
+        sum += textureSampleCompareLevel(t_local_shadow, s_shadow, clamp(uv + (turn * POISSON[i]) * radius, lo, hi), ndc.z);
     }
-    return sum / 16.0;
+    return sum / f32(kernel);
 }
 
 // Reflected radiance of all area lights at a surface point (PBR materials) with shading

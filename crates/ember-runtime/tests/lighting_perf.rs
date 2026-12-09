@@ -11,7 +11,8 @@ use ember_runtime::core::assets::FsAssetSource;
 use ember_runtime::core::lighting::{AreaLight, LightingQuality};
 use ember_runtime::core::scene::{SceneFile, SceneSettings};
 use ember_runtime::render::{SceneRenderer, game_camera};
-use ember_runtime::renderer::{BakeStatus, GpuContext, wgpu};
+use ember_runtime::renderer::glam::Vec3;
+use ember_runtime::renderer::{BakeStatus, CameraDesc, GpuContext, wgpu};
 
 const WIDTH: u32 = 1920;
 const HEIGHT: u32 = 1080;
@@ -25,7 +26,9 @@ fn sandbox() -> (FsAssetSource, ember_runtime::core::World, SceneSettings) {
     (FsAssetSource::new(&dir), world, scene.settings)
 }
 
-/// Median wall time of `frames` live frames, each waited for on the GPU.
+/// Median wall time of `frames` live frames, each waited for on the GPU, and their median
+/// GPU time (the timed passes' sum; `None` without timestamp queries). The wall time is
+/// mostly the CPU's on a busy machine; the GPU time shows the cost of shading features.
 fn frame_time(
     renderer: &mut SceneRenderer,
     ctx: &GpuContext,
@@ -33,10 +36,11 @@ fn frame_time(
     settings: &SceneSettings,
     assets: &FsAssetSource,
     view: &wgpu::TextureView,
+    camera: CameraDesc,
     frames: usize,
-) -> Duration {
-    let camera = game_camera(world);
+) -> (Duration, Option<f32>) {
     let mut times = Vec::new();
+    let mut gpu = Vec::new();
     for _ in 0..frames {
         let t = Instant::now();
         renderer.render(
@@ -56,9 +60,11 @@ fn frame_time(
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
         times.push(t.elapsed());
+        gpu.extend(renderer.frame_stats().gpu_total_ms());
     }
     times.sort();
-    times[times.len() / 2]
+    gpu.sort_by(f32::total_cmp);
+    (times[times.len() / 2], gpu.get(gpu.len() / 2).copied())
 }
 
 #[test]
@@ -96,9 +102,29 @@ fn lighting_feature_costs() {
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
     let mut configs = vec![("all lighting features off".to_string(), base.clone())];
-    // Measured on the shadowed world (see below).
-    configs.push(("area light shadows".to_string(), base.clone()));
-    let shadowed_config = 1;
+    // The area light is in the Light Lab, out of the game camera's view: these two look
+    // into the lab (filled by its floor and walls), with the light unshadowed and casting
+    // shadows (on the shadowed world, see below), and compare with each other.
+    configs.push(("Light Lab, area light".to_string(), base.clone()));
+    configs.push(("Light Lab, area light shadows".to_string(), base.clone()));
+    let (lab_config, shadowed_config) = (1, 2);
+    let lab_camera = CameraDesc::look_at(
+        Vec3::new(50.0, 1.6, 3.0),
+        Vec3::new(50.0, 0.8, -1.5),
+        60f32.to_radians(),
+        0.1,
+        500.0,
+    );
+    let camera = |i: usize| {
+        if i == lab_config || i == shadowed_config {
+            lab_camera
+        } else {
+            game_camera(&world)
+        }
+    };
+    let baseline = |i: usize| {
+        if i == shadowed_config { lab_config } else { 0 }
+    };
     for q in LightingQuality::ALL {
         let mut s = base.clone();
         s.environment.volumetric_fog.enabled = true;
@@ -131,11 +157,13 @@ fn lighting_feature_costs() {
                 &world
             };
             let mut r = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
-            frame_time(&mut r, &ctx, w, s, &assets, &view, 5);
+            r.set_gpu_timing(ember_runtime::renderer::GpuTiming::On);
+            frame_time(&mut r, &ctx, w, s, &assets, &view, camera(i), 5);
             r
         })
         .collect();
     let mut best = vec![Duration::MAX; configs.len()];
+    let mut best_gpu = vec![f32::MAX; configs.len()];
     for _ in 0..10 {
         for (i, (_, s)) in configs.iter().enumerate() {
             let w = if i == shadowed_config {
@@ -143,18 +171,30 @@ fn lighting_feature_costs() {
             } else {
                 &world
             };
-            let t = frame_time(&mut renderers[i], &ctx, w, s, &assets, &view, 10);
+            let (t, gpu) = frame_time(&mut renderers[i], &ctx, w, s, &assets, &view, camera(i), 10);
             best[i] = best[i].min(t);
+            best_gpu[i] = best_gpu[i].min(gpu.unwrap_or(f32::NAN));
         }
     }
     println!("sandbox at {WIDTH}x{HEIGHT}, best of 10 interleaved rounds (median of 10 frames):");
-    for ((name, _), t) in configs.iter().zip(&best) {
+    println!("(differences from all features off; the shadows' from the Light Lab's)");
+    for (i, (name, _)) in configs.iter().enumerate() {
+        let b = baseline(i);
         println!(
-            "{name}: {:.2} ms ({:+.2} ms)",
-            t.as_secs_f64() * 1e3,
-            (t.as_secs_f64() - best[0].as_secs_f64()) * 1e3
+            "{name}: {:.2} ms ({:+.2} ms), GPU {:.2} ms ({:+.2} ms)",
+            best[i].as_secs_f64() * 1e3,
+            (best[i].as_secs_f64() - best[b].as_secs_f64()) * 1e3,
+            best_gpu[i],
+            best_gpu[i] - best_gpu[b]
         );
     }
+    let tiles = renderers[shadowed_config]
+        .frame_stats()
+        .local_shadow_tiles
+        .len()
+        .saturating_sub(renderers[lab_config].frame_stats().local_shadow_tiles.len());
+    assert!(tiles > 0, "the area light casts shadows");
+    println!("area light shadow tiles: {tiles}");
 
     // Bake steps under the editor's GUI budget.
     let renderer = &mut renderers[0];

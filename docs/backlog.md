@@ -120,13 +120,14 @@ Remaining after the r4-gameplay fixes:
   `OnChange` sees only edits inside the probe's box (any despawn counts).
   Screen-space reflections only cover what is on screen. Irradiance
   volumes are static bakes (no dynamic GI).
-* Area light shadows (2026-12-09) are PCSS from one depth map at the
-  light's centre, so for strips much longer than their distance to a
-  caster the penumbra is the larger half side's everywhere (an accurate
-  one needs several views along the strip, or a per-light projection
-  along it), contacts stay hard, penumbrae are clamped to 24 atlas texels,
-  and points more than 75° off the normal stay unshadowed (the tile is a
-  150° perspective view; wider wastes its resolution at the rim).
+* Area light shadows (2026-12-09) are PCSS from one view per face, strips
+  from up to 4 views along their length (within 0.07 of ray casting in
+  `tests/lighting.rs`). Deliberate limits: penumbrae are clamped to 24
+  atlas texels per axis (a 16-tap kernel shows its taps beyond), and
+  points more than 75° off the normal stay unshadowed (the tile is a 150°
+  perspective view; wider wastes its resolution at the rim, and the light
+  is at a quarter there). Hard contact shadows are correct (PCSS hardens
+  them as real ones do).
 * Custom shaders (r6): WGSL hooks only (no node graph, by design).
 * Particles: trails are expanded on the CPU (in parallel since 2026-12-09:
   0.58 ms per 32k points, 11.7 ms at the 2¹⁹-point cap, memory bound).

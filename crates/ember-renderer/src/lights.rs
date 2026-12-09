@@ -22,9 +22,15 @@
 //! Everything here is deterministic (ties keep submission order).
 //!
 //! Shadowed area lights ([`AreaShadowRequest`]) compete for the same budget and atlas: each
-//! takes one wide perspective tile from its centre (two for two-sided lights, one per face),
-//! which the area shader filters with a penumbra that grows with the light's size (PCSS).
-//! The forward shader has no texture slot left, so they share the point and spot lights'
+//! takes a wide perspective tile per emitting face (two faces for two-sided lights), which
+//! the area shader filters with a penumbra that grows with the light's size (PCSS). A strip
+//! light is cut into up to [`AREA_MAX_SEGMENTS`] segments along its length, each with its
+//! own tiles from its own centre ([`area_segments`]): one view from the middle of a long
+//! strip cannot see around a caster as its ends do, and its penumbra along the strip would
+//! be far wider than the kernel can reach. Every tile is turned so its axes follow the
+//! light's width and height, which lets the shader stretch the kernel along the strip. When
+//! the atlas or the tile table has no room for the segments, the light takes one view. The
+//! forward shader has no texture slot left, so area lights share the point and spot lights'
 //! atlas texture and 64-entry tile table.
 
 use glam::{Mat4, Vec3};
@@ -168,6 +174,13 @@ pub(crate) struct AreaShadowRequest {
     pub position: Vec3,
     /// Unit normal of the emitting face.
     pub normal: Vec3,
+    /// Half the light's width, along its width (the shader's `right`).
+    pub right: Vec3,
+    /// Half the light's height, along its height (the shader's `up`, perpendicular to
+    /// `right`).
+    pub up: Vec3,
+    /// A disc (never cut into segments).
+    pub disc: bool,
     /// Emits (and so shadows) on both faces.
     pub two_sided: bool,
     /// How far the light reaches from its centre (range plus half diagonal).
@@ -181,12 +194,39 @@ pub(crate) struct AreaShadowRequest {
 /// tile wastes its resolution at the edges).
 pub(crate) const AREA_SHADOW_HALF_ANGLE: f32 = 75.0 * std::f32::consts::PI / 180.0;
 
+/// Most segments (shadow views per face) of one strip light. The shader decodes the count
+/// from the light's first tile (`first + 64 · (segments − 1)`), and filters each segment
+/// it sees.
+pub(crate) const AREA_MAX_SEGMENTS: usize = 4;
+
+/// The segments a rectangle light of half sizes `right` and `up` is cut into along its
+/// longer side: one per two lengths of its shorter side, so each segment is at most twice
+/// as long as it is wide up to [`AREA_MAX_SEGMENTS`] (a square light takes one view, a
+/// 1 × 8 strip four). The shader's kernel follows the rest of the segment's elongation.
+pub(crate) fn area_segments(right: f32, up: f32, disc: bool) -> usize {
+    let (long, short) = (right.max(up), right.min(up));
+    if disc || !long.is_finite() || long <= 0.0 {
+        return 1;
+    }
+    if short <= 0.0 {
+        return AREA_MAX_SEGMENTS;
+    }
+    let n = (long / (2.0 * short)).ceil();
+    if n.is_finite() {
+        (n as usize).clamp(1, AREA_MAX_SEGMENTS)
+    } else {
+        AREA_MAX_SEGMENTS
+    }
+}
+
 /// Result of [`plan_local_lights`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct LocalLightPlan {
     /// Lights in GPU order.
     pub lights: Vec<GpuLocalLight>,
-    /// Shadowed area lights: (uniform slot, index of the first tile).
+    /// Shadowed area lights: (uniform slot, index of the first tile + 64 × (segments −
+    /// 1)). A light's tiles are its segments' front faces along its length, then their back
+    /// faces when it is two-sided.
     pub area_tiles: Vec<(usize, usize)>,
     /// GPU description of the tiles, light by light (a point light's six faces are
     /// consecutive; a light's `color_shadow.w` is the index of its first).
@@ -203,10 +243,16 @@ enum ShadowShape {
         direction: Vec3,
         outer: f32,
     },
-    /// An area light: a wide tile in front, and one behind when two-sided.
+    /// An area light: a wide tile in front of each segment, and one behind when
+    /// two-sided.
     Area {
         normal: Vec3,
+        /// Half the light's length along the axis it is cut along (zero for one segment).
+        along: Vec3,
+        /// The light's height direction (the tiles' up).
+        up: Vec3,
         two_sided: bool,
+        segments: usize,
     },
 }
 
@@ -382,11 +428,31 @@ pub(crate) fn plan_local_lights(
                 a.position.is_finite()
                     && a.normal.is_finite()
                     && a.normal.length_squared() > 1e-12
+                    && a.right.is_finite()
+                    && a.up.is_finite()
                     && a.reach.is_finite()
                     && a.reach > 0.0
                     && a.color.is_finite()
             })
-            .map(|a| Candidate {
+            .map(|a| {
+                let normal = a.normal.normalize();
+                // The tiles' up: the light's height, square to the normal (any direction
+                // square to it for a degenerate light).
+                let up = (a.up - normal * a.up.dot(normal))
+                    .try_normalize()
+                    .unwrap_or_else(|| normal.any_orthonormal_vector());
+                let (r, u) = (a.right.length(), a.up.length());
+                let segments = area_segments(r, u, a.disc);
+                let along = if segments == 1 {
+                    Vec3::ZERO
+                } else if r >= u {
+                    a.right
+                } else {
+                    a.up
+                };
+                (a, normal, up, along, segments)
+            })
+            .map(|(a, normal, up, along, segments)| Candidate {
                 light: GpuLocalLight {
                     position_range: [0.0; 4],
                     color_shadow: [0.0, 0.0, 0.0, -1.0],
@@ -399,8 +465,11 @@ pub(crate) fn plan_local_lights(
                 radius: a.reach,
                 importance: importance(a.color.max(Vec3::ZERO), a.position, a.reach, camera),
                 shadow: Some(ShadowShape::Area {
-                    normal: a.normal.normalize(),
+                    normal,
+                    along,
+                    up,
                     two_sided: a.two_sided,
+                    segments,
                 }),
                 area: Some(a.slot),
             }),
@@ -414,8 +483,14 @@ pub(crate) fn plan_local_lights(
         if let Some(slot) = c.area
             && c.light.color_shadow[3] >= 0.0
         {
-            plan.area_tiles
-                .push((slot, c.light.color_shadow[3] as usize));
+            let segments = match c.shadow {
+                Some(ShadowShape::Area { segments, .. }) => segments,
+                _ => 1,
+            };
+            plan.area_tiles.push((
+                slot,
+                c.light.color_shadow[3] as usize + 64 * (segments.max(1) - 1),
+            ));
         }
     }
     plan.lights = candidates
@@ -441,10 +516,8 @@ struct ChosenLight {
 fn shadow_faces(c: &Candidate, shape: ShadowShape, size: u32, pcf_radius: f32) -> Vec<(Mat4, f32)> {
     let margin = 2.0 * (pcf_radius.max(0.0) + 1.5) / size as f32;
     let near = shadow_near(c.range);
-    let face = |dir: Vec3, fov: f32| {
-        let proj = glam::camera::rh::proj::directx::perspective(fov, 1.0, near, c.range);
-        (proj * look_to(c.position, dir), fov)
-    };
+    let proj = |fov: f32| glam::camera::rh::proj::directx::perspective(fov, 1.0, near, c.range);
+    let face = |dir: Vec3, fov: f32| (proj(fov) * look_to(c.position, dir), fov);
     match shape {
         ShadowShape::Point => CUBE_FACES
             .iter()
@@ -454,14 +527,31 @@ fn shadow_faces(c: &Candidate, shape: ShadowShape, size: u32, pcf_radius: f32) -
             let half = (outer.tan() * (1.0 + margin)).atan();
             vec![face(direction, (2.0 * half).min(170f32.to_radians()))]
         }
-        ShadowShape::Area { normal, two_sided } => {
+        ShadowShape::Area {
+            normal,
+            along,
+            up,
+            two_sided,
+            segments,
+        } => {
             let half = (AREA_SHADOW_HALF_ANGLE.tan() * (1.0 + margin)).atan();
             let fov = (2.0 * half).min(170f32.to_radians());
-            let mut faces = vec![face(normal, fov)];
-            if two_sided {
-                faces.push(face(-normal, fov));
-            }
-            faces
+            // Each segment's centre; the tiles' x follows the light's width, y its height
+            // (the shader stretches its kernel along them).
+            let segments = segments.max(1);
+            let centre =
+                |i: usize| c.position + along * ((2 * i + 1) as f32 / segments as f32 - 1.0);
+            let sides: &[f32] = if two_sided { &[1.0, -1.0] } else { &[1.0] };
+            sides
+                .iter()
+                .flat_map(|side| {
+                    (0..segments).map(move |i| {
+                        let view =
+                            glam::camera::rh::view::look_to_mat4(centre(i), normal * *side, up);
+                        (proj(fov) * view, fov)
+                    })
+                })
+                .collect()
         }
     }
 }
@@ -509,37 +599,63 @@ fn assign_shadows(
             break;
         }
         let c = candidates[i];
-        let Some(shape) = c.shadow else { continue };
-        let face_count = match shape {
-            ShadowShape::Point => 6,
-            ShadowShape::Spot { .. } => 1,
-            ShadowShape::Area { two_sided, .. } => 1 + usize::from(two_sided),
+        let Some(full) = c.shadow else { continue };
+        // A strip light that does not fit with its segments takes one view.
+        let one_view = match full {
+            ShadowShape::Area {
+                normal,
+                up,
+                two_sided,
+                segments,
+                ..
+            } if segments > 1 => Some(ShadowShape::Area {
+                normal,
+                along: Vec3::ZERO,
+                up,
+                two_sided,
+                segments: 1,
+            }),
+            _ => None,
         };
-        if tiles_used + face_count > MAX_SHADOW_TILES {
-            continue;
-        }
-        // The size this light was rendered at last frame (its first face's view at that
-        // size is in the previous tiles), for hysteresis.
-        let previous_level = (0..levels).find(|&level| {
+        for shape in std::iter::once(full).chain(one_view) {
+            let face_count = match shape {
+                ShadowShape::Point => 6,
+                ShadowShape::Spot { .. } => 1,
+                ShadowShape::Area {
+                    two_sided,
+                    segments,
+                    ..
+                } => segments.max(1) * (1 + usize::from(two_sided)),
+            };
+            if tiles_used + face_count > MAX_SHADOW_TILES {
+                continue;
+            }
+            // The size this light was rendered at last frame (its first face's view at
+            // that size is in the previous tiles), for hysteresis.
+            let previous_level = (0..levels).find(|&level| {
+                let size = cfg.tile_size(level);
+                shadow_faces(&c, shape, size, cfg.pcf_radius)
+                    .first()
+                    .is_some_and(|(vp, _)| was_rendered(size, vp))
+            });
+            let wanted =
+                cfg.level_for(cfg.screen.sphere_pixels(c.center, c.radius), previous_level);
+            let Some(level) = (wanted..levels).find(|&level| {
+                cells_used + face_count as u32 * allocator.cells(cfg.tile_size(level)) <= capacity
+            }) else {
+                continue;
+            };
             let size = cfg.tile_size(level);
-            shadow_faces(&c, shape, size, cfg.pcf_radius)
-                .first()
-                .is_some_and(|(vp, _)| was_rendered(size, vp))
-        });
-        let wanted = cfg.level_for(cfg.screen.sphere_pixels(c.center, c.radius), previous_level);
-        let Some(level) = (wanted..levels).find(|&level| {
-            cells_used + face_count as u32 * allocator.cells(cfg.tile_size(level)) <= capacity
-        }) else {
-            continue;
-        };
-        let size = cfg.tile_size(level);
-        cells_used += face_count as u32 * allocator.cells(size);
-        tiles_used += face_count;
-        chosen.push(ChosenLight {
-            candidate: i,
-            size,
-            faces: shadow_faces(&c, shape, size, cfg.pcf_radius),
-        });
+            cells_used += face_count as u32 * allocator.cells(size);
+            tiles_used += face_count;
+            candidates[i].shadow = Some(shape);
+            chosen.push(ChosenLight {
+                candidate: i,
+                size,
+                faces: shadow_faces(&c, shape, size, cfg.pcf_radius),
+            });
+            break;
+        }
     }
 
     let rects = place_tiles(&chosen, &mut allocator, previous);
@@ -1183,6 +1299,10 @@ mod tests {
             slot,
             position: Vec3::new(0.0, 3.0, z),
             normal: Vec3::NEG_Y,
+            // right × up = −Y.
+            right: Vec3::X * 0.5,
+            up: Vec3::Z * 0.5,
+            disc: false,
             two_sided,
             reach: 8.0,
             color: Vec3::splat(10.0),
@@ -1268,6 +1388,127 @@ mod tests {
         assert_eq!(plan.area_tiles.len(), 1);
         assert_eq!(plan.area_tiles[0].0, 0);
         assert!(plan.lights[0].color_shadow[3] >= 0.0);
+    }
+
+    #[test]
+    fn strips_are_cut_into_segments_of_at_most_two_to_one() {
+        assert_eq!(area_segments(0.5, 0.5, false), 1);
+        assert_eq!(area_segments(1.0, 0.5, false), 1);
+        assert_eq!(area_segments(1.5, 0.5, false), 2);
+        assert_eq!(area_segments(0.5, 1.5, false), 2);
+        assert_eq!(area_segments(4.0, 0.5, false), 4);
+        assert_eq!(area_segments(40.0, 0.01, false), AREA_MAX_SEGMENTS);
+        // A line light, a disc and nonsense.
+        assert_eq!(area_segments(2.0, 0.0, false), AREA_MAX_SEGMENTS);
+        assert_eq!(area_segments(4.0, 0.5, true), 1);
+        assert_eq!(area_segments(f32::NAN, 0.5, false), 1);
+        assert_eq!(area_segments(f32::INFINITY, 0.5, false), 1);
+        assert_eq!(area_segments(0.0, 0.0, false), 1);
+    }
+
+    #[test]
+    fn strip_lights_take_a_tile_per_segment_turned_along_the_strip() {
+        // A 4 × 0.5 strip along X, 3 m above the floor.
+        let strip = AreaShadowRequest {
+            right: Vec3::X * 2.0,
+            up: Vec3::Z * 0.25,
+            ..area(5, -4.0, true)
+        };
+        let plan = plan_local_lights(
+            &[],
+            &[],
+            &[strip],
+            &frustum(),
+            Vec3::ZERO,
+            Some(&config(8)),
+            &[],
+        );
+        // Four segments, front then back faces, and the count encoded with the first tile.
+        assert_eq!(plan.views.len(), 8);
+        assert_disjoint(&plan, 2048);
+        assert_eq!(plan.area_tiles.len(), 1);
+        let (slot, code) = plan.area_tiles[0];
+        assert_eq!(slot, 5);
+        let (first, segments) = (code % 64, code / 64 + 1);
+        assert_eq!(segments, 4);
+        for i in 0..4 {
+            // The floor below each segment's centre is the middle of its front tile, the
+            // ceiling above it the middle of its back tile.
+            let x = -1.5 + i as f32;
+            let below = Vec3::new(x, 0.0, -4.0);
+            let front = plan.views[first + i].view_proj;
+            let q = front.project_point3(below);
+            assert!(
+                q.truncate().length() < 1e-4 && q.z > 0.0 && q.z < 1.0,
+                "{i}: {q}"
+            );
+            let above = Vec3::new(x, 6.0, -4.0);
+            let q = plan.views[first + 4 + i].view_proj.project_point3(above);
+            assert!(
+                q.truncate().length() < 1e-4 && q.z > 0.0 && q.z < 1.0,
+                "{i}: {q}"
+            );
+            // The tile's x follows the strip, its y the strip's width.
+            let along = front.project_point3(below + Vec3::X * 0.5) - front.project_point3(below);
+            let across = front.project_point3(below + Vec3::Z * 0.5) - front.project_point3(below);
+            assert!(along.x.abs() > 0.01 && along.y.abs() < 1e-5, "{along}");
+            assert!(across.y.abs() > 0.01 && across.x.abs() < 1e-5, "{across}");
+        }
+        // Square lights and discs keep one view per face.
+        let square = plan_local_lights(
+            &[],
+            &[],
+            &[AreaShadowRequest {
+                disc: true,
+                ..strip
+            }],
+            &frustum(),
+            Vec3::ZERO,
+            Some(&config(8)),
+            &[],
+        );
+        assert_eq!(square.views.len(), 2);
+        assert!(square.area_tiles[0].1 < 64);
+    }
+
+    #[test]
+    fn strip_lights_fall_back_to_one_view_when_the_tiles_run_out() {
+        // Ten shadowed point lights take 60 of the 64 tiles (in an atlas large enough for
+        // all); the farther two-sided strip needs 8 and takes one view per face instead of
+        // going unshadowed.
+        let points: Vec<PointLightDesc> = (0..10)
+            .map(|i| PointLightDesc {
+                cast_shadows: true,
+                ..point(-2.0 - i as f32)
+            })
+            .collect();
+        let strip = AreaShadowRequest {
+            right: Vec3::X * 2.0,
+            up: Vec3::Z * 0.25,
+            color: Vec3::splat(0.01),
+            ..area(0, -40.0, true)
+        };
+        let plan = plan_local_lights(
+            &points,
+            &[],
+            &[strip],
+            &frustum(),
+            Vec3::ZERO,
+            Some(&LocalShadowConfig {
+                atlas: 8192,
+                ..config(16)
+            }),
+            &[],
+        );
+        assert!(plan.lights.iter().all(|l| l.color_shadow[3] >= 0.0));
+        assert_eq!(plan.area_tiles.len(), 1);
+        assert_eq!(plan.views.len(), 60 + 2);
+        assert!(
+            plan.area_tiles[0].1 < 64,
+            "one segment: {:?}",
+            plan.area_tiles
+        );
+        assert_disjoint(&plan, 8192);
     }
 
     #[test]

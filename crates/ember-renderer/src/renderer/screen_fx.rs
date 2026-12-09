@@ -514,6 +514,9 @@ pub(super) fn area_shadow_requests(
                 position: l.position,
                 // The shader's emitting side.
                 normal: right.cross(up).normalize_or_zero(),
+                right,
+                up,
+                disc: gpu.right[3] > 0.5,
                 two_sided: l.two_sided,
                 reach: gpu.position_range[3] + right.length().hypot(up.length()),
                 color: l.color.max(Vec3::ZERO) * l.intensity,
