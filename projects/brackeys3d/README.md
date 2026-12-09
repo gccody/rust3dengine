@@ -157,8 +157,13 @@ these changes, in order:
   multisampled normal target.
 
 Presentation also matters. Through Ember's native Wayland path the same run
-averages 1.07 ms. Godot cannot turn vsync off on wlroots' Wayland at all, which
-is why both engines are measured through X11.
+averages 1.04 ms (0.83 ms through Xwayland; 2026-12-09, median of three).
+The GPU work is identical; the difference is that cage offers no explicit
+sync (`wp_linux_drm_syncobj_manager_v1`), so NVIDIA's driver blocks in
+`vkQueuePresentKHR` until each frame has finished rendering and the next
+frame reaches the GPU late (details in `docs/backlog.md`). Godot cannot
+turn vsync off on wlroots' Wayland at all, which is why both engines are
+measured through X11.
 
 ## What porting it was like
 
