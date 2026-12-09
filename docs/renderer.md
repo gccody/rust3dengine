@@ -1498,8 +1498,14 @@ of the lights uniform, so they cost nothing per draw.
 ## Portability
 
 The renderer runs on any adapter that meets the WebGPU default limits, on every wgpu backend:
-Vulkan, DirectX 12, Metal and OpenGL / OpenGL ES (the fallback of GPUs without a modern API;
-on OpenGL some lighting still renders wrong, see `docs/backlog.md`, "OpenGL rendering").
+Vulkan, DirectX 12, Metal and OpenGL / OpenGL ES (the fallback of GPUs without a modern API).
+On OpenGL Ember builds a patched wgpu-hal (`third_party/wgpu-hal`, see its README): upstream
+cannot sample multisampled textures there (MSAA frames were black), copies only the first layer
+of a multi-layer copy and no cube map (reflection probes), binds 3D storage textures one slice
+deep (volumetric fog rendered nothing), panics when two devices of one instance are used from
+two threads (and stops drawing once another device of the instance is created), and asks desktop drivers for exactly OpenGL 3.3, which NVIDIA's driver returns
+without cube-map arrays. The patch fixes all of these; `tests/opengl.rs` checks each fix with a
+readback on an OpenGL-only instance, whatever backend the machine prefers.
 Optional hardware features only add things: adapter-specific MSAA counts (else 4x),
 timestamp queries (else no GPU pass times), 32-bit float colour targets (else the soft-particle
 depth copy is `R16Float`). Rules for shaders, all enforced by the check below:
@@ -1539,8 +1545,10 @@ comparison samplers. The remaining adapters are tried in this order:
 
 Within each group, Vulkan, Metal and DirectX 12 come before OpenGL. If device creation fails,
 the next adapter is tried. Skipped adapters are logged at `info` level with their reasons. When
-none is usable, `RenderError::NoAdapter` lists every adapter and why it was skipped. For
-example, NVIDIA's OpenGL driver gets a GL 3.3 context from wgpu, which has no cube-map arrays.
+none is usable, `RenderError::NoAdapter` lists every adapter and why it was skipped (an OpenGL ES
+3.0 driver without compute shaders, say). Desktop OpenGL contexts are requested newest first
+(4.6, 4.5, 4.3, then 3.3), so drivers that return exactly the version asked for (NVIDIA's) run
+the renderer too.
 `WGPU_BACKEND` (for example `vulkan`, `dx12`, `metal` or `gl`) limits the search to those
 backends.
 
@@ -1574,7 +1582,9 @@ whole workspace's tests (games, editor, every lazily built pipeline) check their
 **Other backends locally.** Mesa's software drivers render on any Linux machine:
 `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json WGPU_BACKEND=vulkan cargo test -p
 ember-renderer` (lavapipe Vulkan) and `__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
-WGPU_BACKEND=gl cargo test -p ember-renderer` (llvmpipe OpenGL).
+WGPU_BACKEND=gl cargo test -p ember-renderer` (llvmpipe OpenGL); `WGPU_BACKEND=gl` alone uses the
+GPU vendor's OpenGL driver. Every renderer test passes on all three, and on NVIDIA's OpenGL
+driver (580.x), in parallel.
 
 ## Testing
 
