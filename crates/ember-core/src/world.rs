@@ -207,6 +207,9 @@ macro_rules! define_components {
             pub fn apply_record(&mut self, id: EntityId, record: &EntityRecord) -> Result<(), WorldError> {
                 let e = self.handle(id).ok_or(WorldError::NoSuchEntity(id))?;
                 self.note_change_mut(id);
+                if record.animator.is_some() {
+                    self.note_kind_edit(ComponentKind::Animator);
+                }
                 if let Some(p) = &record.parent {
                     let old = self.raw_parent(id);
                     self.note_parent(id, old, Some(p.0));
@@ -272,6 +275,7 @@ macro_rules! define_components {
                 if kind == ComponentKind::Parent {
                     self.invalidate_children();
                 }
+                self.note_kind_edit(kind);
                 self.note_change_mut(id);
                 match kind {
                     $(ComponentKind::$variant => {
@@ -312,6 +316,7 @@ macro_rules! define_components {
                 if kind == ComponentKind::Parent {
                     self.invalidate_children();
                 }
+                self.note_kind_edit(kind);
                 self.note_change_mut(id);
                 match kind {
                     $(ComponentKind::$variant => {
@@ -324,6 +329,7 @@ macro_rules! define_components {
             pub fn remove_component(&mut self, id: EntityId, kind: ComponentKind) -> Result<(), WorldError> {
                 let e = self.handle(id).ok_or(WorldError::NoSuchEntity(id))?;
                 self.note_change_mut(id);
+                self.note_kind_edit(kind);
                 if kind == ComponentKind::Parent {
                     let old = self.raw_parent(id);
                     self.note_parent(id, old, None);
@@ -551,6 +557,12 @@ pub struct World {
     globals_seen: Option<ChangeCursor>,
     /// Layout and buffers of the full transform pass, kept between frames.
     global_pass: GlobalPass,
+    /// Changes whenever a parent link may have changed (see
+    /// [`World::note_type_edit`]): while it holds, the full transform pass
+    /// trusts its layout's ids and parent links without reading them.
+    hierarchy_epoch: AtomicU64,
+    /// [`World::edit_epoch`] of [`Animator`].
+    animator_epoch: AtomicU64,
 }
 
 /// An entity's ECS handle, kept by a system between frames for
@@ -653,7 +665,60 @@ impl World {
             changes: Mutex::new(ChangeLog::default()),
             globals_seen: None,
             global_pass: GlobalPass::default(),
+            hierarchy_epoch: AtomicU64::new(next_generation()),
+            animator_epoch: AtomicU64::new(next_generation()),
         }
+    }
+
+    /// A number that changes whenever a component of type `T` may have been
+    /// added, edited or removed through the world, for the types the world
+    /// keeps one for (currently [`Animator`]; `None` for the others): a
+    /// system that mirrors those components compares it with the value it
+    /// last saw and skips re-reading them while it holds (the animation
+    /// system's per-frame check of thousands of animators' source paths).
+    ///
+    /// Every `World` method that hands out, inserts or removes a `T` changes
+    /// it (including JSON edits, records, [`World::ecs_mut`] and
+    /// [`World::clear`]); values are unique across worlds, so one seen in
+    /// another world never matches. Like the change log (see
+    /// [`crate::changes`]) it cannot see writes made through a query of
+    /// [`World::ecs`]. It may change without an edit, never the reverse.
+    pub fn edit_epoch<T: 'static>(&self) -> Option<u64> {
+        (TypeId::of::<T>() == TypeId::of::<Animator>())
+            .then(|| self.animator_epoch.load(Ordering::Relaxed))
+    }
+
+    /// Notes that a `T` of some entity may change (see
+    /// [`World::edit_epoch`]); parent links also change the hierarchy epoch.
+    #[inline]
+    fn note_type_edit<T: 'static>(&self) {
+        if TypeId::of::<T>() == TypeId::of::<Animator>() {
+            self.animator_epoch
+                .store(next_generation(), Ordering::Relaxed);
+        } else if TypeId::of::<T>() == TypeId::of::<Parent>() {
+            self.note_hierarchy_edit();
+        }
+    }
+
+    /// [`World::note_type_edit`] by component kind.
+    fn note_kind_edit(&self, kind: ComponentKind) {
+        match kind {
+            ComponentKind::Animator => self.note_type_edit::<Animator>(),
+            ComponentKind::Parent => self.note_type_edit::<Parent>(),
+            _ => {}
+        }
+    }
+
+    /// Notes that parent links may change.
+    fn note_hierarchy_edit(&self) {
+        self.hierarchy_epoch
+            .store(next_generation(), Ordering::Relaxed);
+    }
+
+    /// Notes that anything may change (raw ECS access, clearing).
+    fn note_every_edit(&self) {
+        self.note_type_edit::<Animator>();
+        self.note_hierarchy_edit();
     }
 
     /// Largest change log before its oldest half is dropped: a few edits
@@ -940,6 +1005,7 @@ impl World {
         if old == new {
             return;
         }
+        self.note_hierarchy_edit();
         let Some(map) = self
             .children
             .get_mut()
@@ -967,6 +1033,7 @@ impl World {
 
     /// Forgets the children index; the next query rebuilds it.
     fn invalidate_children(&self) {
+        self.note_hierarchy_edit();
         *self
             .children
             .lock()
@@ -1132,6 +1199,7 @@ impl World {
         // Also releases the pass's buffers, sized for the old scene.
         self.global_pass = GlobalPass::default();
         self.generation = next_generation();
+        self.note_every_edit();
     }
 
     /// Returns `true` if the entity exists.
@@ -1166,7 +1234,11 @@ impl World {
         self.ecs.get::<&Uid>(entity).ok().map(|u| u.0)
     }
 
-    /// Read access to the underlying ECS for queries.
+    /// Read access to the underlying ECS for queries. hecs also hands out
+    /// components for writing through it: such writes must be reported with
+    /// [`World::mark_changed`], and parent links and animators must not be
+    /// written this way at all (the children index, the transform pass and
+    /// [`World::edit_epoch`] would not see them); use [`World::get_mut`].
     pub fn ecs(&self) -> &hecs::World {
         &self.ecs
     }
@@ -1178,6 +1250,7 @@ impl World {
     /// everything: see [`crate::changes`].)
     pub fn ecs_mut(&mut self) -> &mut hecs::World {
         self.invalidate_children();
+        self.note_every_edit();
         self.global_pass.invalidate();
         self.changes
             .get_mut()
@@ -1194,6 +1267,7 @@ impl World {
     ) -> Result<(), WorldError> {
         let e = self.handle(id).ok_or(WorldError::NoSuchEntity(id))?;
         self.note_edit_mut(id, Self::is_local_component::<T>());
+        self.note_type_edit::<T>();
         if TypeId::of::<T>() == TypeId::of::<Parent>() {
             let new = (&component as &dyn Any)
                 .downcast_ref::<Parent>()
@@ -1210,6 +1284,7 @@ impl World {
     pub fn remove<T: hecs::Component>(&mut self, id: EntityId) -> Option<T> {
         let e = self.handle(id)?;
         self.note_edit_mut(id, Self::is_local_component::<T>());
+        self.note_type_edit::<T>();
         if TypeId::of::<T>() == TypeId::of::<Parent>() {
             let old = self.raw_parent(id);
             self.note_parent(id, old, None);
@@ -1232,6 +1307,7 @@ impl World {
         }
         let component = self.ecs.get::<&mut T>(e).ok()?;
         self.note_edit(id, Self::is_local_component::<T>());
+        self.note_type_edit::<T>();
         Some(component)
     }
 
@@ -1247,6 +1323,7 @@ impl World {
         let e = self.handle(id)?;
         let component = self.ecs.get::<&mut T>(e).ok()?;
         self.note_edit(id, true);
+        self.note_type_edit::<T>();
         Some(component)
     }
 
@@ -1262,6 +1339,7 @@ impl World {
         }
         let e = self.handle(id).ok_or(WorldError::NoSuchEntity(id))?;
         self.note_edit_mut(id, true);
+        self.note_type_edit::<T>();
         self.ecs
             .insert_one(e, component)
             .map_err(|_| WorldError::NoSuchEntity(id))
@@ -1279,6 +1357,7 @@ impl World {
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
+        self.note_type_edit::<T>();
         let limit = self.change_limit();
         let component = self.ecs.query_one_mut::<&mut T>(e).ok()?;
         self.changes
@@ -1299,6 +1378,7 @@ impl World {
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
+        self.note_type_edit::<T>();
         let limit = self.change_limit();
         ComponentWriter {
             view: self.ecs.view_mut::<(&Uid, &mut T)>(),
@@ -1318,7 +1398,9 @@ impl World {
     /// entities a frame (animation crowds); see [`crate::par_write`].
     ///
     /// `targets` keeps the ECS handles of `ids` between calls, rebuilt when
-    /// the list changes. Ids without an entity are skipped. Returns `false`
+    /// the list changes. Ids without an entity are skipped. A list of more
+    /// than half the world's entities is logged as a change of everything
+    /// (every change cursor turns stale) instead of entity by entity. Returns `false`
     /// (after writing the others) if a target has no `T` or was despawned
     /// since the list was bound (it is skipped from the next call), and without writing anything if an
     /// entity appears twice in `ids`: the caller then writes them its
@@ -1346,6 +1428,7 @@ impl World {
         if TypeId::of::<T>() == TypeId::of::<Parent>() {
             self.invalidate_children();
         }
+        self.note_type_edit::<T>();
         let table = &*targets;
         let visit = |(e, uid, component): (Entity, &Uid, &mut T)| -> usize {
             table.slot(e, uid.0).map_or(0, |slot| {
@@ -1363,10 +1446,18 @@ impl World {
             .map(|batch| batch.map(visit).sum::<usize>())
             .sum();
         let limit = self.change_limit();
-        self.changes
+        let log = self
+            .changes
             .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push_all(ids, limit);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if ids.len() > self.index.len() / 2 {
+            // Most of the world moved (a crowd's bones): every reader re-reads
+            // everything past far fewer edits anyway, so the log just turns
+            // every cursor stale instead of taking 100,000 ids a frame.
+            log.forget_all();
+        } else {
+            log.push_all(ids, limit);
+        }
         // Ids without an entity are skipped, as by the sequential writers.
         let complete = written + targets.dead.len() == ids.len();
         targets.stale = !complete;
@@ -1686,7 +1777,8 @@ impl World {
     /// `global_pass` module); only entities that have no
     /// [`GlobalTransform`] yet get one inserted.
     fn update_all_global_transforms(&mut self) {
-        self.global_pass.run(&mut self.ecs, &self.index);
+        let epoch = self.hierarchy_epoch.load(Ordering::Relaxed);
+        self.global_pass.run(&mut self.ecs, &self.index, epoch);
     }
 
     /// Computes one entity's world transform from its ancestor chain without
@@ -3084,6 +3176,168 @@ mod tests {
         }
         assert!(write(&mut w, &mut targets, &ids, 7.0));
         assert_eq!(slot_of(&w, ids[2]), Vec3::new(7.0, 2.0, 0.0));
+    }
+
+    #[test]
+    fn parallel_writes_of_most_of_the_world_mark_everything_changed() {
+        let mut w = World::new();
+        let all: Vec<EntityId> = (0..100).map(|_| w.spawn()).collect();
+        let mut targets = WriteTargets::default();
+        let before = w.change_cursor();
+        // Half the world is logged entity by entity, more than half as "everything".
+        assert!(
+            w.par_write(&mut targets, &all[..50], |_, t: &mut Transform| t.scale =
+                Vec3::ONE)
+        );
+        assert_eq!(
+            w.changes_since(Some(before)).0,
+            Changes::Entities(all[..50].to_vec())
+        );
+        let half = w.change_cursor();
+        assert!(
+            w.par_write(&mut targets, &all[..51], |_, t: &mut Transform| t.scale =
+                Vec3::ONE)
+        );
+        assert_eq!(w.changes_since(Some(before)).0, Changes::All);
+        assert_eq!(w.changes_since(Some(half)).0, Changes::All);
+        // Cursors taken afterwards read precise lists again.
+        let after = w.change_cursor();
+        w.get_mut::<Transform>(all[7]).unwrap().translation = Vec3::X;
+        assert_eq!(
+            w.changes_since(Some(after)).0,
+            Changes::Entities(vec![all[7]])
+        );
+        // The transforms follow: the bulk edit reaches the full pass.
+        w.update_global_transforms();
+        let moved = w.change_cursor();
+        assert!(
+            w.par_write(&mut targets, &all[..51], |slot, t: &mut Transform| {
+                t.translation = Vec3::new(slot as f32, 1.0, 2.0);
+            })
+        );
+        assert_eq!(w.changes_since(Some(moved)).0, Changes::All);
+        w.update_global_transforms();
+        assert_eq!(
+            w.global_transform(all[50]).0.translation,
+            Vec3::new(50.0, 1.0, 2.0).into()
+        );
+    }
+
+    #[test]
+    fn edit_epochs_follow_every_animator_edit() {
+        let mut w = World::new();
+        let e = w.spawn();
+        assert_eq!(
+            w.edit_epoch::<Transform>(),
+            None,
+            "not kept for other types"
+        );
+        let epoch = |w: &World| w.edit_epoch::<Animator>().unwrap();
+        let mut last = epoch(&w);
+        let mut changed = |w: &World, what: &str, expected: bool| {
+            let now = epoch(w);
+            assert_eq!(now != last, expected, "{what}");
+            last = now;
+        };
+        // Edits of other components leave it.
+        w.get_mut::<Transform>(e).unwrap().translation = Vec3::X;
+        w.insert(e, Name("a".into())).unwrap();
+        let other = w.spawn();
+        w.set_parent(other, Some(e)).unwrap();
+        changed(&w, "other components", false);
+        // Every way to add, write or remove an animator changes it.
+        w.insert(e, Animator::default()).unwrap();
+        changed(&w, "insert", true);
+        w.get_mut::<Animator>(e).unwrap().speed = 2.0;
+        changed(&w, "get_mut", true);
+        w.component_mut::<Animator>(e).unwrap().speed = 3.0;
+        changed(&w, "component_mut", true);
+        w.writer::<Animator>().get_mut(e).unwrap().speed = 4.0;
+        changed(&w, "writer", true);
+        w.get_mut_local::<Animator>(e).unwrap().speed = 5.0;
+        changed(&w, "get_mut_local", true);
+        let mut targets = WriteTargets::default();
+        w.par_write(&mut targets, &[e], |_, a: &mut Animator| a.speed = 6.0);
+        changed(&w, "par_write", true);
+        let json = w.get_component_json(e, ComponentKind::Animator).unwrap();
+        w.set_component_json(e, ComponentKind::Animator, json)
+            .unwrap();
+        changed(&w, "JSON", true);
+        w.remove_component(e, ComponentKind::Animator).unwrap();
+        changed(&w, "remove_component", true);
+        w.add_default_component(e, ComponentKind::Animator).unwrap();
+        changed(&w, "add_default_component", true);
+        let record = w.record(e).unwrap();
+        w.apply_record(other, &record).unwrap();
+        changed(&w, "apply_record", true);
+        w.spawn_record(&record);
+        changed(&w, "spawn_record", true);
+        w.remove::<Animator>(e).unwrap();
+        changed(&w, "remove", true);
+        let _ = w.ecs_mut();
+        changed(&w, "raw access", true);
+        w.clear();
+        changed(&w, "clear", true);
+        // Values are unique across worlds.
+        assert_ne!(epoch(&World::new()), epoch(&w));
+    }
+
+    #[test]
+    fn the_full_pass_follows_parent_links_edited_through_any_method() {
+        let mut w = World::new();
+        let ids: Vec<EntityId> = (0..12).map(|_| w.spawn()).collect();
+        for (i, &id) in ids.iter().enumerate() {
+            w.insert(
+                id,
+                Transform::from_translation(Vec3::new(i as f32, 1.0, 0.0))
+                    .with_rotation(Quat::from_rotation_z(0.2 * i as f32)),
+            )
+            .unwrap();
+        }
+        for pair in ids.windows(2).step_by(2) {
+            w.set_parent(pair[1], Some(pair[0])).unwrap();
+        }
+        // Moving everything takes the full pass every time.
+        let refresh = |w: &mut World| {
+            nudge_all(w, 0.1);
+            w.update_global_transforms();
+            assert_globals_exact(w);
+        };
+        refresh(&mut w);
+        refresh(&mut w);
+        let layouts = w.global_pass.layouts;
+        let edits: [(&str, &dyn Fn(&mut World)); 7] = [
+            ("get_mut", &|w| {
+                w.get_mut::<Parent>(ids[1]).unwrap().0 = ids[2]
+            }),
+            ("component_mut", &|w| {
+                w.component_mut::<Parent>(ids[3]).unwrap().0 = ids[4];
+            }),
+            ("writer", &|w| {
+                w.writer::<Parent>().get_mut(ids[5]).unwrap().0 = ids[0];
+            }),
+            ("par_write", &|w| {
+                let mut targets = WriteTargets::default();
+                w.par_write(&mut targets, &[ids[7]], |_, p: &mut Parent| p.0 = ids[2]);
+            }),
+            ("JSON", &|w| {
+                let json = serde_json::to_value(Parent(ids[6])).unwrap();
+                w.set_component_json(ids[9], ComponentKind::Parent, json)
+                    .unwrap();
+            }),
+            ("insert", &|w| w.insert(ids[11], Parent(ids[0])).unwrap()),
+            ("remove", &|w| {
+                w.remove::<Parent>(ids[1]);
+            }),
+        ];
+        for (i, (what, edit)) in edits.iter().enumerate() {
+            edit(&mut w);
+            refresh(&mut w);
+            assert_eq!(w.global_pass.layouts, layouts + 1 + i, "{what}");
+            // Back to trusting the layout.
+            refresh(&mut w);
+            assert_eq!(w.global_pass.layouts, layouts + 1 + i, "{what}");
+        }
     }
 
     #[test]

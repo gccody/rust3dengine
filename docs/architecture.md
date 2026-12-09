@@ -204,13 +204,26 @@ with bit-identical results (5000 animated foxes, 140,000 entities: 11.3 ms
 down to 2.8 ms). Each slot's local transform is read as the walk reaches
 it rather than gathered into a buffer first: the pass is memory bound, and
 that buffer was written and read again for every entity (2.6 down to
-2.0 ms).
+2.0 ms). Each slot's id and parent link are only checked against the layout
+after the world's hierarchy epoch moved (any edit that may change a parent
+link, or raw ECS access, changes it); otherwise only the handle is checked
+to be alive, which saves reading two components per entity, and the world
+transforms wait to be stored in a buffer of 48-byte packed columns rather
+than 64-byte `Affine3A`s (5000 foxes on a loaded machine: 2.23 down to
+1.74 ms for the pass).
 
 The log is bounded (a few entries per entity); a reader that falls behind,
 a cleared world, or raw mutable access (`World::ecs_mut`) reads as
 `Changes::All` and the reader compares everything, which is always correct.
 Code that writes components through an `ecs()` query bypasses the log and
-must call `World::mark_changed`. Logging is pessimistic (a `get_mut` that
+must call `World::mark_changed` (and must not write parent links or
+animators that way). A parallel write of more than half the world
+(`World::par_write`, a crowd's bones) turns every cursor stale instead of
+logging 100,000 ids a frame. Systems that mirror one component type poll
+`World::edit_epoch::<T>()` (kept for `Animator`): it changes whenever a `T`
+may have been added, edited or removed, so the animation system compares
+an animator's source path and events with its runtime's only after it
+moved. Logging is pessimistic (a `get_mut` that
 changes nothing still counts), so readers still compare, but only the
 logged entities.
 
@@ -456,8 +469,12 @@ never sees clips, and the runtime glues the two together.
 Crowds animate in parallel: with 64 or more playing animators, advancing the
 players, finding crossed event markers and sampling the poses runs on rayon's
 thread pool (each animator needs only its own state and its shared clip
-library), and each animator lists the bones its pose moves; events and
-root motion follow sequentially in entity-id order. The pose evaluation's
+library), and each animator lists the bones its pose moves (only when the
+set of animated nodes changed); events and root motion follow sequentially
+in entity-id order, for the animators that have any. Pose slots are 48
+bytes (`NodeSlot`: values and a bit per animated property, morph weights
+kept apart), half their former size: a crowd's poses are written by sampling
+and read back by the pose writes. The pose evaluation's
 working storage (`ember_animation::PoseScratch`: per-node weighted sums and
 sampling buffers) is shared by the animators of a work item rather than
 kept by each, so a crowd's per-character memory is its pose alone (5000

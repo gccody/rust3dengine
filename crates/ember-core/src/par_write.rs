@@ -21,6 +21,12 @@
 //! anything.
 //! Nothing in the outcome depends on the thread count: each target is
 //! written by exactly one call of the caller's function.
+//!
+//! The targets are logged as edited (see [`crate::changes`]), except that a
+//! list of more than half the world's entities turns every change cursor
+//! stale instead: every reader re-reads everything past far fewer edits
+//! anyway, and copying 100,000 ids into the log a frame cost a crowd 0.1 to
+//! 0.2 ms.
 
 use hecs::Entity;
 

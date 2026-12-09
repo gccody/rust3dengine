@@ -27,6 +27,13 @@
 //! its bones' ECS handles between frames, so a bone costs one checked write instead of an id
 //! lookup and a component lookup (5000 foxes, 120,000 bones: 7.5 ms down to 2.2 ms).
 //!
+//! A crowd's frame is bound by memory traffic (5000 foxes touch more per-character state than
+//! the processor's caches hold), so the steady state avoids reading what did not change:
+//! scheduling compares an animator's source and events with its runtime's only after the
+//! world's [`World::edit_epoch`] of animators moved; a runtime lists the bones its pose moves
+//! only when the set of animated nodes changed (`node_masks`); and the sequential passes
+//! after sampling visit only the runtimes with events, root motion or morph weights.
+//!
 //! The per-frame path allocates at most twice once warmed up, however many animators play:
 //! each runtime keeps its pose buffer, its sorted event markers per clip, its bindings and
 //! their handles, and only the pose writer, the list of runtimes handed to the thread pool
@@ -37,8 +44,9 @@ use std::sync::Arc;
 
 use ember_animation::{
     AnimationPlayer, BLEND_SPACE_BASE, BlendMode, Channel, Clip, ClipError, EvalOptions,
-    EventMarker, Interpolation, Pose, PoseBuffer, PoseScratch, Property, RestPose, crossed_ordered,
-    evaluate, evaluate_with, marker_order, root_motion_delta, root_motion_yaw_delta, wrap_time,
+    EventMarker, Interpolation, NodeSlot, Pose, PoseBuffer, PoseScratch, Property, RestPose,
+    crossed_ordered, evaluate, evaluate_with, marker_order, root_motion_delta,
+    root_motion_yaw_delta, wrap_time,
 };
 use ember_core::assets::AssetSource;
 use ember_core::glam::{Affine3A, Quat, Vec3};
@@ -418,7 +426,7 @@ pub fn apply_pose(world: &mut World, nodes: &[EntityId], pose: &Pose) -> usize {
 
 /// Writes an evaluated [`PoseBuffer`] into the bound entities.
 fn apply_buffer(world: &mut World, nodes: &[EntityId], pose: &PoseBuffer) {
-    for (slot, &id) in pose.nodes().iter().zip(nodes) {
+    for (node, (slot, &id)) in pose.nodes().iter().zip(nodes).enumerate() {
         // `write_node` skips entities that are gone.
         if !slot.is_animated() || !id.is_valid() {
             continue;
@@ -426,10 +434,10 @@ fn apply_buffer(world: &mut World, nodes: &[EntityId], pose: &PoseBuffer) {
         write_node(
             world,
             id,
-            slot.translation,
-            slot.rotation,
-            slot.scale,
-            slot.has_weights.then_some(slot.weights.as_slice()),
+            slot.translation(),
+            slot.rotation(),
+            slot.scale(),
+            pose.weights(node),
         );
     }
 }
@@ -461,10 +469,19 @@ pub(crate) struct AnimatorRuntime {
     bone_nodes: Vec<u32>,
     /// [`Self::bones`] or [`Self::bone_nodes`] differ from the last frame's.
     bones_changed: bool,
+    /// The [`node_masks`] of the pose the bone lists were made for (`None`: not made yet, or
+    /// too many nodes to tell).
+    listed_masks: Option<(u64, u64)>,
+    /// That pose animated morph-target weights of a bound node.
+    listed_weights: bool,
     /// The animator's markers the cache below was built from.
     events: Vec<AnimationEvent>,
     /// Prepared markers per clip.
     markers: Vec<ClipMarkers>,
+    /// The world's [`World::edit_epoch`] of animators when `source` and `events` were last
+    /// found to match the animator's: while it holds, scheduling skips comparing them
+    /// (two scattered heap reads per animator, a third of a crowd's scheduling).
+    checked: Option<u64>,
     pose: PoseBuffer,
     crossed: Vec<usize>,
     /// What this frame's update does with the animator: set by the sequential first pass of
@@ -805,8 +822,11 @@ pub(crate) fn ensure_runtime(state: &mut GameState, id: EntityId) -> Result<(), 
         bones: Vec::new(),
         bone_nodes: Vec::new(),
         bones_changed: true,
+        listed_masks: None,
+        listed_weights: false,
         events: Vec::new(),
         markers: Vec::new(),
+        checked: None,
         pose: PoseBuffer::new(),
         crossed: Vec::new(),
         job: None,
@@ -939,6 +959,7 @@ pub fn update(state: &mut GameState, dt: f64) -> Vec<(EntityId, String)> {
         } = &mut *state;
         // Through each animator's ECS handle: no id lookup (the view is one small
         // allocation per frame, however many animators).
+        let epoch = world.edit_epoch::<Animator>();
         let view = world.ecs().view::<&Animator>();
         let mut runtimes = animation.players.iter_mut().peekable();
         for &(id, e) in &animators {
@@ -952,7 +973,7 @@ pub fn update(state: &mut GameState, dt: f64) -> Vec<(EntityId, String)> {
                 .map(|(_, runtime)| runtime);
             let scheduled = match (view.get(e), runtime) {
                 (Some(animator), Some(runtime)) => {
-                    schedule_runtime(runtime, animator, scaled, unscaled)
+                    schedule_runtime(runtime, animator, scaled, unscaled, epoch)
                 }
                 _ => false,
             };
@@ -992,13 +1013,17 @@ pub fn update(state: &mut GameState, dt: f64) -> Vec<(EntityId, String)> {
         // The list of the stepping runtimes is the one per-frame allocation of crowds, with
         // the thread pool's own. A few sampling chunks per thread balance uneven rigs while
         // keeping the pool's bookkeeping (and its allocations) the same for any crowd size.
-        let mut stepping: Vec<(EntityId, &mut AnimatorRuntime)> = Vec::with_capacity(jobs);
-        stepping.extend(
-            players
-                .iter_mut()
-                .filter(|(_, r)| r.job.is_some())
-                .map(|(&id, r)| (id, r)),
-        );
+        let mut stepping: Vec<Stepping<'_>> = Vec::with_capacity(jobs);
+        stepping.extend(players.iter_mut().filter(|(_, r)| r.job.is_some()).map(
+            |(&id, runtime)| Stepping {
+                id,
+                runtime,
+                job: None,
+                motion: false,
+                bones_changed: true,
+                slow: false,
+            },
+        ));
         {
             let _scope = profiler::scope("animation: sample");
             let chunk = stepping
@@ -1015,16 +1040,22 @@ pub fn update(state: &mut GameState, dt: f64) -> Vec<(EntityId, String)> {
                 .par_chunks_mut(chunk)
                 .zip(scratch.par_iter_mut())
                 .for_each(|(runtimes, scratch)| {
-                    for (_, r) in runtimes {
+                    for s in runtimes {
+                        let r = &mut *s.runtime;
                         r.sample(scratch);
+                        s.job = r.job.take();
+                        s.motion = r.has_motion();
+                        s.bones_changed = r.bones_changed;
+                        s.slow = r.slow_pose;
                     }
                 });
         }
         {
             let _scope = profiler::scope("animation: events & root motion");
-            for (id, runtime) in &mut stepping {
-                if let Some(job) = runtime.job {
-                    runtime.apply_motion(world, log, *id, job.settings, &mut fired);
+            for s in &mut stepping {
+                if let (true, Some(job)) = (s.motion, s.job) {
+                    s.runtime
+                        .apply_motion(world, log, s.id, job.settings, &mut fired);
                 }
             }
         }
@@ -1032,12 +1063,14 @@ pub fn update(state: &mut GameState, dt: f64) -> Vec<(EntityId, String)> {
         if !pose_targets.write(world, &stepping) {
             // A bone without a `Transform` yet, or one bound twice: bone by bone.
             let mut writer = world.writer::<Transform>();
-            for (_, runtime) in &mut stepping {
-                runtime.slow_pose = !runtime.write_transforms(&mut writer);
+            for s in &mut stepping {
+                s.slow = !s.runtime.write_transforms(&mut writer);
             }
         }
-        for (_, runtime) in &mut stepping {
-            runtime.finish_pose(world);
+        for s in &stepping {
+            if s.slow {
+                apply_buffer(world, &s.runtime.bindings, &s.runtime.pose);
+            }
         }
         return fired;
     }
@@ -1081,6 +1114,24 @@ pub fn update(state: &mut GameState, dt: f64) -> Vec<(EntityId, String)> {
     fired
 }
 
+/// A runtime stepping on the parallel path of [`update`], with what its sampling found:
+/// the sequential passes after it read this list, and visit only the runtimes that have
+/// something to do, instead of every runtime of the crowd again.
+#[derive(Debug)]
+struct Stepping<'a> {
+    id: EntityId,
+    runtime: &'a mut AnimatorRuntime,
+    /// The frame's job, taken from the runtime when it was sampled.
+    job: Option<Job>,
+    /// It has events to report or root motion to apply or reset
+    /// ([`AnimatorRuntime::has_motion`]).
+    motion: bool,
+    /// Its bone lists changed ([`AnimatorRuntime::bones_changed`]).
+    bones_changed: bool,
+    /// Its pose is (partly) left for [`apply_buffer`].
+    slow: bool,
+}
+
 /// The parallel pose writes of a crowd (see [`World::par_write`]): every bone the stepping
 /// animators move, with the table of their ECS handles kept between frames.
 #[derive(Debug, Default)]
@@ -1101,33 +1152,34 @@ impl PoseTargets {
     /// Writes the poses of `stepping` (sampled, so each lists its `bones`) into the bones'
     /// local transforms on the thread pool; `false` if some were left for the sequential
     /// writer (see [`World::par_write`]).
-    fn write(&mut self, world: &mut World, stepping: &[(EntityId, &mut AnimatorRuntime)]) -> bool {
+    fn write(&mut self, world: &mut World, stepping: &[Stepping<'_>]) -> bool {
         let same = self.listed.len() == stepping.len()
             && stepping
                 .iter()
                 .zip(&self.listed)
-                .all(|((id, runtime), listed)| id == listed && !runtime.bones_changed);
+                .all(|(s, listed)| s.id == *listed && !s.bones_changed);
         if !same {
             self.ids.clear();
             self.owners.clear();
             self.listed.clear();
-            for (r, (id, runtime)) in stepping.iter().enumerate() {
-                let (Ok(r), Ok(n)) = (u32::try_from(r), u32::try_from(runtime.bones.len())) else {
+            for (r, s) in stepping.iter().enumerate() {
+                let (Ok(r), Ok(n)) = (u32::try_from(r), u32::try_from(s.runtime.bones.len()))
+                else {
                     self.listed.clear();
                     return false;
                 };
-                self.ids.extend_from_slice(&runtime.bones);
+                self.ids.extend_from_slice(&s.runtime.bones);
                 self.owners.extend((0..n).map(|i| (r, i)));
-                self.listed.push(*id);
+                self.listed.push(s.id);
             }
         }
         let owners = &self.owners;
         world.par_write(&mut self.targets, &self.ids, |slot, t: &mut Transform| {
             let (r, i) = owners[slot];
-            let runtime = &stepping[r as usize].1;
+            let runtime = &stepping[r as usize].runtime;
             let node = runtime.bone_nodes[i as usize] as usize;
             let s = &runtime.pose.nodes()[node];
-            set_trs(t, s.translation, s.rotation, s.scale);
+            set_trs(t, s.translation(), s.rotation(), s.scale());
         })
     }
 }
@@ -1138,26 +1190,33 @@ fn schedule(state: &mut GameState, id: EntityId, scaled: f32, unscaled: f32) -> 
     let GameState {
         world, animation, ..
     } = state;
+    let epoch = world.edit_epoch::<Animator>();
     let (Some(a), Some(runtime)) = (world.get::<Animator>(id), animation.players.get_mut(&id))
     else {
         return false;
     };
-    schedule_runtime(runtime, &a, scaled, unscaled)
+    schedule_runtime(runtime, &a, scaled, unscaled, epoch)
 }
 
 /// Sets this frame's job of `runtime` from its animator `a`; `false` if the runtime was
-/// made for another source.
+/// made for another source. `epoch` is the world's [`World::edit_epoch`] of animators: the
+/// source and events are only compared when an animator may have changed since they last
+/// matched.
 fn schedule_runtime(
     runtime: &mut AnimatorRuntime,
     a: &Animator,
     scaled: f32,
     unscaled: f32,
+    epoch: Option<u64>,
 ) -> bool {
-    if a.source.is_empty() || runtime.source != a.source {
-        return false;
-    }
-    if runtime.events != a.events {
-        runtime.rebuild_markers(&a.events);
+    if epoch.is_none() || runtime.checked != epoch {
+        if a.source.is_empty() || runtime.source != a.source {
+            return false;
+        }
+        if runtime.events != a.events {
+            runtime.rebuild_markers(&a.events);
+        }
+        runtime.checked = epoch;
     }
     let settings = StepSettings {
         speed: sanitize_speed(a.speed),
@@ -1248,6 +1307,15 @@ impl AnimatorRuntime {
             scratch,
         );
 
+        // The lists follow from the bindings (fixed for the runtime's life) and the set of
+        // nodes the pose animates: while that set holds they are not read again (they are
+        // memory a crowd's sampling would otherwise fetch for every character).
+        let masks = node_masks(self.pose.nodes());
+        if masks.is_some() && masks == self.listed_masks {
+            self.slow_pose = self.listed_weights;
+            self.bones_changed = false;
+            return;
+        }
         // Rewritten in place: a crowd's lists rarely change, and when none did the pose
         // writes keep theirs (see `PoseTargets::write`).
         let mut listed = 0;
@@ -1258,13 +1326,11 @@ impl AnimatorRuntime {
             if !slot.is_animated() || !id.is_valid() {
                 continue;
             }
-            self.slow_pose |= slot.has_weights;
-            let moved =
-                slot.translation.is_some() || slot.rotation.is_some() || slot.scale.is_some();
+            self.slow_pose |= slot.has_weights();
             let Ok(node) = u32::try_from(node) else {
                 continue;
             };
-            if !moved {
+            if !slot.moves() {
                 continue;
             }
             if self.bones.get(listed) == Some(&id) && self.bone_nodes.get(listed) == Some(&node) {
@@ -1282,6 +1348,19 @@ impl AnimatorRuntime {
         self.bones.truncate(listed);
         self.bone_nodes.truncate(listed);
         self.bones_changed = changed;
+        self.listed_masks = masks;
+        self.listed_weights = self.slow_pose;
+    }
+
+    /// Whether [`AnimatorRuntime::apply_motion`] has anything to do after
+    /// [`AnimatorRuntime::sample`]: events to report, root motion to apply, or the last
+    /// frame's root motion to reset.
+    fn has_motion(&self) -> bool {
+        !self.fired.is_empty()
+            || self.events_dropped
+            || self.root_local.is_some()
+            || self.root_delta != Vec3::ZERO
+            || self.root_yaw != 0.0
     }
 
     /// The sequential part of a step: reports the crossed events and moves the animator by
@@ -1350,17 +1429,36 @@ impl AnimatorRuntime {
             if !slot.is_animated() || !id.is_valid() {
                 continue;
             }
-            complete &= !slot.has_weights;
-            if slot.translation.is_none() && slot.rotation.is_none() && slot.scale.is_none() {
+            complete &= !slot.has_weights();
+            if !slot.moves() {
                 continue;
             }
             match writer.get_mut_cached(id, handle) {
-                Some(t) => set_trs(t, slot.translation, slot.rotation, slot.scale),
+                Some(t) => set_trs(t, slot.translation(), slot.rotation(), slot.scale()),
                 None => complete = false,
             }
         }
         complete
     }
+}
+
+/// Which nodes of a pose move (animated translation, rotation or scale) and which have
+/// animated morph-target weights, as bit masks; `None` past 64 nodes.
+fn node_masks(nodes: &[NodeSlot]) -> Option<(u64, u64)> {
+    if nodes.len() > 64 {
+        return None;
+    }
+    Some(
+        nodes
+            .iter()
+            .enumerate()
+            .fold((0, 0), |(moves, weights), (i, slot)| {
+                (
+                    moves | u64::from(slot.moves()) << i,
+                    weights | u64::from(slot.has_weights()) << i,
+                )
+            }),
+    )
 }
 
 /// Moves the animator entity by a world-space root-motion displacement and turns it by `yaw`
@@ -1701,6 +1799,38 @@ mod tests {
         sim.state.pending_destroy.insert(roots[4]);
         update(&mut sim.state, 1.0 / 60.0);
         assert_eq!(time(&sim, roots[4]), before);
+    }
+
+    /// On the crowd path, an animator edited after many unchanged frames is read again (its
+    /// events here), and a runtime with nothing to report still has its last root motion
+    /// reset.
+    #[test]
+    fn crowds_follow_animator_edits_and_reset_root_motion() {
+        let (mut sim, roots) = crowd(70, 1);
+        for _ in 0..5 {
+            update(&mut sim.state, 1.0 / 60.0);
+        }
+        sim.state
+            .world
+            .get_mut::<Animator>(roots[0])
+            .unwrap()
+            .events[0]
+            .name = "renamed".into();
+        let mut fired = Vec::new();
+        for _ in 0..150 {
+            fired.extend(update(&mut sim.state, 1.0 / 60.0));
+        }
+        assert!(fired.contains(&(roots[0], "renamed".to_string())));
+        assert!(!fired.contains(&(roots[0], "peak0".to_string())));
+        assert!(fired.contains(&(roots[3], "peak3".to_string())));
+
+        let still = roots[1];
+        assert!(!sim.state.world.get::<Animator>(still).unwrap().root_motion);
+        let runtime = sim.state.animation.players.get_mut(&still).unwrap();
+        runtime.root_delta = Vec3::ONE;
+        runtime.root_yaw = 1.0;
+        update(&mut sim.state, 1.0 / 60.0);
+        assert_eq!(root_motion(&sim.state, still), (Vec3::ZERO, 0.0));
     }
 
     #[test]
