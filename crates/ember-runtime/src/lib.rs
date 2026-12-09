@@ -51,6 +51,7 @@ pub mod messages;
 pub mod model_physics;
 pub mod movie;
 pub mod navigation;
+pub mod particle_collisions;
 pub mod particle_meshes;
 pub mod particle_trails;
 pub mod particles;

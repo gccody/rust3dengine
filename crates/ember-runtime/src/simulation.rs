@@ -394,11 +394,15 @@ impl Simulation {
         self.state.world.update_global_transforms();
         // Particles spawn where their emitters end the frame. This runs only
         // when the frame finishes, so particles freeze while a script is
-        // paused in the debugger.
+        // paused in the debugger. They collide with the physics world as the
+        // last step left it.
         let (dt, unscaled) = (self.state.time.delta, self.state.time.unscaled_delta);
-        self.state
-            .particles
-            .update(&mut self.state.world, dt, unscaled);
+        self.state.particles.update_with(
+            &mut self.state.world,
+            dt,
+            unscaled,
+            Some(&self.state.physics),
+        );
         // Audio runs on real time, unclamped (a device kept playing through
         // a hitch): fades and menu sounds continue while the game is paused;
         // pausable buses freeze instead.

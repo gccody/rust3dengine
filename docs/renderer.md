@@ -1174,14 +1174,46 @@ of the lights uniform, so they cost nothing per draw.
   2²⁰ points, so recording and extraction do not allocate in a steady state either; a
   trail ends with its particle. The emitter's blend mode, soft fade and lit amount apply to
   its trails.
+- Collisions: `particle_emitter.collision` (off by default): `enabled`, `planes` (up to 8
+  infinite world-space planes `{point, normal}`; particles stay on the side the normal
+  points to, and one spawned behind a plane is pushed out), `colliders` (also hit the
+  physics colliders on `layers`, a physics layer mask), `radius` (how far from a surface a
+  particle rests), `bounce` (0–1: share of the speed into the surface kept), `friction`
+  (0–1: share of the speed along the surface lost per hit), `lifetime_loss` (0–1: share of
+  the lifetime lost per impact) and `kill_on_hit`. Each step tests the segment a particle
+  travelled (`ember_runtime::particle_collisions`), so fast particles do not tunnel
+  through thin walls: planes analytically, colliders with one rapier ray cast per particle
+  (deterministic for the same physics world; at most `MAX_COLLISION_QUERIES` = 4096 per
+  emitter and step, taken round robin so every particle is tested in turn when there are
+  more). The earliest surface wins; the particle is placed `radius` in front of it and its
+  velocity reflected. Contacts slower than `MIN_IMPACT_SPEED` (0.5 m/s, e.g. a particle
+  resting on the floor) are not impacts: they cost no lifetime and fire no collision
+  sub-emitters. The game loop collides with the physics world as the frame's last step
+  left it; the editor's preview, script prewarms and other updates without a physics world
+  (`ParticleSystem::update`) collide with the planes only. A depth-buffer collision tier
+  was not chosen: it would depend on the camera and the GPU, and miss what is off screen.
+- Sub-emitters: `particle_emitter.sub_emitters` (up to 8): `trigger` (`Birth`, `Death` of
+  age or by a hit, `Collision` impacts), `emitter` (the entity whose `particle_emitter`
+  spawns, usually a child with `play_on_start` off; the edit-mode preview does not auto-play
+  targets either), `count` (particles per event, at most 100), `inherit_velocity` (0–1) and
+  `inherit_color` (multiplies the start colour). The target emits from its own shape,
+  rotated like its entity, centred on the event, in its own space. Each emitter records at
+  most `MAX_SUB_EMITTER_EVENTS` (1024) events per frame; once every emitter has stepped, the
+  events are applied emitter by emitter in ascending entity id, so runs stay reproducible.
+  Particles a sub-emitter spawns fire their own sub-emitters a frame later (a chain, even
+  an emitter targeting itself, advances one hop per frame and is capped by
+  `max_particles`). Script bursts fire birth sub-emitters at the next update. Events of
+  inactive targets, or targets that never ran, are dropped. Sub-emitter references are
+  entity references: prefab instantiation and scene copies remap them like joint targets.
 - Editing particles: the inspector's Particle Emitter card edits curves in a graph (drag a
   key, or drag the line to add a key there and move it; click selects a key, whose exact
   age and value are in the row below, and ‹ › in the toolbar step through the keys; double-click adds or
   removes; right-click and Delete remove; the toolbar sets Linear/Smooth and applies presets:
   Constant, Grow, Shrink, Fade in, Fade out, Pulse, Ease in, Ease out) and gradients on a bar
   with draggable key markers (same selection, add and remove gestures, presets such as
-  Fire, Smoke, Sparks, Magic and Rainbow). *Mesh particles* and *Trails* each start with one
-  checkbox and show their settings once switched on.
+  Fire, Smoke, Sparks, Magic and Rainbow). *Mesh particles*, *Trails* and *Collision* each
+  start with one checkbox and show their settings once switched on; *Sub-emitters* is a
+  list with an entity picker per entry.
 - Level of detail: a `lod` component lists coarser meshes for an entity's mesh renderer
   (`levels: [{mesh, screen_size}]`, at most 8; the mesh renderer's own mesh is LOD 0 and its
   material applies to every level), plus `cull_screen_size`, `cull_distance`, `hysteresis`
@@ -1490,8 +1522,9 @@ WGPU_BACKEND=gl cargo test -p ember-renderer` (llvmpipe OpenGL).
   imported.
 - `KHR_animation_pointer` channels are not played (only node transforms and morph weights
   animate).
-- Particles are simulated on the CPU (no GPU simulation, collisions or sub-emitters).
-  Trails are CPU-built strips; mesh particles are ordinary mesh draws the runtime
+- Particles are simulated on the CPU by design (see *Scene integration*: scripts drive and
+  count them deterministically, headless runs need no GPU, collisions use the physics
+  world). Trails are CPU-built strips; mesh particles are ordinary mesh draws the runtime
   prepares per particle (about 1 ms per thousand; at most 10 000 drawn per emitter, keep
   an emitter at 2 000 or fewer). Alpha particles are sorted within a
   batch; separate alpha emitters that overlap in depth are ordered per batch. Lit

@@ -1845,7 +1845,7 @@ fn camera_buttons(u: &mut Ui, core: &EditorCore, actions: &mut Vec<InspectorActi
 }
 
 /// A row of per-layer checkboxes editing a 32-bit layer mask.
-fn layer_mask_row(
+pub(super) fn layer_mask_row(
     u: &mut Ui,
     label: &str,
     tip: &str,

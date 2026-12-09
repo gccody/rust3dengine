@@ -1453,7 +1453,8 @@ sparks, dust, magic): a rate per second plus bursts per cycle, from a point,
 sphere, cone or box, with lifetime, speed, size, rotation and colour ranges,
 gravity and drag, size and colour curves over each particle's life, an
 optional texture or flipbook, additive or alpha blending and world or local
-simulation space. Author emitters in the editor (the inspector previews them
+simulation space, collisions with planes and physics colliders, and
+sub-emitters fired by births, deaths and impacts. Author emitters in the editor (the inspector previews them
 live in edit mode) or with `set_component`; see [renderer.md](renderer.md#particles)
 for every field. Emitters with `play_on_start` (the default) start with the
 game; the others wait for `play_particles()`. Particles simulate on game time
@@ -1467,7 +1468,7 @@ These methods require a live entity with a `particle_emitter`:
 | `play_particles()` | | Start emitting from the beginning of the cycle; live particles stay. Does nothing while the emitter is already playing (safe to call every frame; `stop_particles()` first to restart). A prewarmed looping emitter without live particles starts fully developed. |
 | `stop_particles()` | | Stop emitting; live particles finish their lives. |
 | `clear_particles()` | | Remove every live particle (emission continues if playing). |
-| `burst_particles(count: int)` | `int` | Emit `count` (0–10000) particles at once, even while stopped; returns how many fit under `max_particles`. |
+| `burst_particles(count: int)` | `int` | Emit `count` (0–10000) particles at once, even while stopped; returns how many fit under `max_particles`. Birth sub-emitters fire at the end of the frame. |
 | `particles_playing()` | `bool` | The emitter is emitting (a non-looping emitter stops after one cycle). |
 | `particle_count()` | `int` | Live particles. |
 | `particle_rate` | `float` | Particles per second (0–100000; writes `particle_emitter.rate`). |
