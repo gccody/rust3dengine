@@ -193,6 +193,9 @@ strip = "debuginfo"
 [profile.bench]
 debug = true
 
-# rapier3d with Ember's patches for pile-ups (see third_party/README.md).
+# Patched upstream crates (see third_party/README.md).
+# rapier3d: pile-up performance.
 [patch.crates-io]
 rapier3d = { path = "third_party/rapier3d" }
+# wgpu-hal: OpenGL fixes (sampled MSAA textures, cube and array copies).
+wgpu-hal = { path = "third_party/wgpu-hal" }
