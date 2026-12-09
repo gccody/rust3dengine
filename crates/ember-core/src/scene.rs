@@ -309,6 +309,23 @@ pub enum Tonemapping {
     /// colour scaled along: saturated highlights (emissive, neon, fire) keep
     /// their hue instead of turning white.
     HuePreserving,
+    /// Tony McMapface (Tomasz Stachowiak's LUT-based display transform, Bevy's
+    /// default): neutral and close to linear in the mid-tones, bright saturated
+    /// colours desaturate smoothly towards white without hue skews.
+    TonyMcMapface,
+}
+
+/// What the values a colour LUT ([`EnvironmentSettings::color_lut`]) was authored
+/// against are, and so where it applies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ColorLutInput {
+    /// Display colours after tone mapping (a LUT made over a screenshot): a final
+    /// grade on top of the tone mapper.
+    #[default]
+    Display,
+    /// The HDR scene in ACEScct (a LUT exported from an ACEScct grading timeline):
+    /// it maps the scene to display colours and replaces the tone mapper.
+    AcesCct,
 }
 
 /// Bloom post-process settings.
@@ -469,6 +486,9 @@ pub struct EnvironmentSettings {
     pub grading: ColorGradingSettings,
     /// Optional 3D color LUT asset: a `.cube` file or a PNG strip (size² × size pixels).
     pub color_lut: Option<String>,
+    /// What [`Self::color_lut`] was authored against (display colours, or the HDR scene in
+    /// ACEScct).
+    pub color_lut_input: ColorLutInput,
     /// Eye adaptation.
     pub auto_exposure: AutoExposureSettings,
     /// MSAA samples: 1 (off), 2, 4 or 8 (unsupported counts fall back).
@@ -505,6 +525,7 @@ impl Default for EnvironmentSettings {
             fog: FogSettings::default(),
             grading: ColorGradingSettings::default(),
             color_lut: None,
+            color_lut_input: ColorLutInput::Display,
             auto_exposure: AutoExposureSettings::default(),
             msaa_samples: 1,
             fxaa: true,

@@ -79,10 +79,8 @@ file.
   fix that. Saving model settings rewrites the `Lod` of instances in the
   open scene only; other scenes and prefab files keep their components
   (missing levels draw the next finer one, new levels stay unused) until
-  saved with the scene open or placed again. No GPU texture compression and
-  no per-texture filter/wrap (samplers are per material); textures embedded
-  in a GLB follow the model's slots, and external `.gltf` images ignore the
-  `mipmaps` setting inside the model.
+  saved with the scene open or placed again. No GPU texture compression;
+  textures embedded in a GLB follow the model's slots.
 * Asset previews render with the procedural sky and a fixed key light; a
   file changed outside the editor gets a new thumbnail on the next repaint
   (within about a second of activity), not while the editor is idle.
@@ -161,8 +159,7 @@ Remaining after the r4-gameplay fixes:
 
 ## Engine (from merged branches' own notes)
 
-* Rendering: equal-size shadow atlas tiles, no HDR LUTs, glTF samplers not
-  imported. Reflection probes are static captures (they refresh on load,
+* Rendering: reflection probes are static captures (they refresh on load,
   when moved and on *Bake Reflection Probes*, not when their surroundings
   change; at most 4 per frame; captures use the main camera's culling and
   LOD); screen-space reflections only cover what is on screen. Irradiance
@@ -291,8 +288,6 @@ remains of those (player profile, ten cores):
 * **The render thread follows at 4.7 ms** (collecting the draws 2.2 ms,
   uploads 2.1 ms; the 120,000-matrix palette alone is 7.7 MB a frame):
   once the simulation drops below it, it bounds the frame.
-* **Missing feature met while porting:** no TonyMcMapface tonemapper (AgX
-  is used).
 
 ## Godot vehicle comparison (`projects/truck_town`, 2026-12-08)
 

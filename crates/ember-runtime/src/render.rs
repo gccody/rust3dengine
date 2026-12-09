@@ -48,7 +48,9 @@ use ember_core::glam::{Mat4, Vec2, Vec3, Vec4};
 use ember_core::import_settings::settings_path;
 use ember_core::lookdev::{self, TextureFilter, TextureWrap};
 use ember_core::physics::render_transform;
-use ember_core::scene::{EnvironmentSettings, FogMode, SceneSettings, SkyGradient, Tonemapping};
+use ember_core::scene::{
+    ColorLutInput, EnvironmentSettings, FogMode, SceneSettings, SkyGradient, Tonemapping,
+};
 use ember_core::{
     Animator, Camera, DirectionalLight, EntityId, GlobalTransform, IdMap, IdSet, InterpolatedPose,
     Lod, LodChoice, Material, MeshRenderer, MeshSource, MorphWeights, Name, Parent, PointLight,
@@ -58,7 +60,7 @@ use ember_renderer::color::kelvin_to_linear_rgb;
 use ember_renderer::{
     Aabb, BakeProgress, BakeStatus, CameraDesc, ColorLut, DebugLine as RDebugLine, DebugView,
     Deform, DirectionalLightDesc, DrawItem, EnvironmentOptions, FrameDesc, GpuContext,
-    ImportedModel, MaterialParams, MeshData, MeshHandle, PointLightDesc, RenderError,
+    ImportedModel, LutInput, MaterialParams, MeshData, MeshHandle, PointLightDesc, RenderError,
     RenderSettings, Renderer, SamplerOptions, SpotLightDesc, TextureHandle, Tonemapper,
     UvTransform,
 };
@@ -152,6 +154,7 @@ pub fn render_settings(env: &EnvironmentSettings) -> RenderSettings {
             Tonemapping::AgX => Tonemapper::AgX,
             Tonemapping::None => Tonemapper::None,
             Tonemapping::HuePreserving => Tonemapper::HuePreserving,
+            Tonemapping::TonyMcMapface => Tonemapper::TonyMcMapface,
         },
         ibl_intensity: env.ibl_intensity,
         show_skybox: env.show_skybox,
@@ -715,8 +718,8 @@ pub struct SceneRenderer {
     reloaded: Vec<String>,
     /// Parsed `.material.ron` assets by normalized path, with the file time they were read at.
     material_assets: HashMap<String, CachedMaterial>,
-    /// Path of the color LUT currently uploaded (`Some(None)`: no LUT).
-    lut: Option<Option<String>>,
+    /// Path and input of the color LUT currently uploaded (`Some((None, _))`: no LUT).
+    lut: Option<(Option<String>, ColorLutInput)>,
     /// Modification time of the uploaded LUT file.
     lut_files: FileTimes,
     debug_view: DebugView,
@@ -1082,11 +1085,17 @@ impl SceneRenderer {
     }
 
     /// Uploads the color LUT named by the environment when it changed.
-    fn sync_lut(&mut self, ctx: &GpuContext, assets: &dyn AssetSource, path: Option<&String>) {
+    fn sync_lut(
+        &mut self,
+        ctx: &GpuContext,
+        assets: &dyn AssetSource,
+        path: Option<&String>,
+        input: ColorLutInput,
+    ) {
         if self
             .lut
             .as_ref()
-            .is_some_and(|current| current.as_ref() == path)
+            .is_some_and(|(current, i)| current.as_ref() == path && *i == input)
         {
             return;
         }
@@ -1095,7 +1104,14 @@ impl SceneRenderer {
                 if bytes.len() > MAX_LUT_BYTES {
                     return Err(format!("LUT file is larger than {MAX_LUT_BYTES} bytes"));
                 }
-                ColorLut::from_file_bytes(p, &bytes).map_err(|e| e.to_string())
+                ColorLut::from_file_bytes(p, &bytes)
+                    .map(|l| {
+                        l.with_input(match input {
+                            ColorLutInput::Display => LutInput::Display,
+                            ColorLutInput::AcesCct => LutInput::AcesCct,
+                        })
+                    })
+                    .map_err(|e| e.to_string())
             });
             match result {
                 Ok(l) => Some(l),
@@ -1106,7 +1122,7 @@ impl SceneRenderer {
             }
         });
         self.renderer.set_color_lut(ctx, lut.as_ref());
-        self.lut = Some(path.cloned());
+        self.lut = Some((path.cloned(), input));
         self.lut_files = file_times(assets, path.cloned());
     }
 
@@ -1477,6 +1493,7 @@ impl SceneRenderer {
             uv_transforms: m.texture_transforms.slots().map(|t| uv_transform(&t)),
             uv_transform: uv_transform(&m.uv_transform),
             sampler: sampler_options(m),
+            texture_samplers: slot_samplers(m),
             stylized: crate::render_effects::stylized(&m.stylized),
             custom: None,
         };
@@ -2307,7 +2324,12 @@ impl SceneRenderer {
         }
         let extract = ember_core::profiler::scope("render: extract");
         let sun = self.extract(ctx, world, settings, assets, &camera, lines, LodView::Live);
-        self.sync_lut(ctx, assets, settings.environment.color_lut.as_ref());
+        self.sync_lut(
+            ctx,
+            assets,
+            settings.environment.color_lut.as_ref(),
+            settings.environment.color_lut_input,
+        );
         drop(extract);
         let render_settings = render_settings(&settings.environment);
         let mode = crate::render_effects::CaptureMode::Live;
@@ -2454,7 +2476,12 @@ impl SceneRenderer {
             lines,
             LodView::Offscreen,
         );
-        self.sync_lut(ctx, assets, settings.environment.color_lut.as_ref());
+        self.sync_lut(
+            ctx,
+            assets,
+            settings.environment.color_lut.as_ref(),
+            settings.environment.color_lut_input,
+        );
         let render_settings = render_settings(&settings.environment);
         // Screenshots capture every due probe now: never a stale or missing reflection.
         let mode = crate::render_effects::CaptureMode::Immediate;
@@ -3163,21 +3190,31 @@ fn uv_transform(t: &lookdev::UvTransform) -> UvTransform {
     }
 }
 
-/// The renderer sampler for a material's filter and wrap modes.
-fn sampler_options(m: &Material) -> SamplerOptions {
+/// The renderer sampler for filter and wrap modes.
+fn sampler_from(s: lookdev::TextureSampling) -> SamplerOptions {
     let wrap = |w: TextureWrap| match w {
         TextureWrap::Repeat => ember_renderer::TextureWrap::Repeat,
         TextureWrap::Clamp => ember_renderer::TextureWrap::Clamp,
         TextureWrap::Mirror => ember_renderer::TextureWrap::Mirror,
     };
     SamplerOptions {
-        filter: match m.filter {
+        filter: match s.filter {
             TextureFilter::Linear => ember_renderer::TextureFilter::Linear,
             TextureFilter::Nearest => ember_renderer::TextureFilter::Nearest,
         },
-        wrap_u: wrap(m.wrap_u),
-        wrap_v: wrap(m.wrap_v),
+        wrap_u: wrap(s.wrap_u),
+        wrap_v: wrap(s.wrap_v),
     }
+}
+
+/// The renderer sampler for a material's filter and wrap modes.
+fn sampler_options(m: &Material) -> SamplerOptions {
+    sampler_from(m.sampling())
+}
+
+/// The renderer samplers of the texture slots that have their own.
+fn slot_samplers(m: &Material) -> [Option<SamplerOptions>; 5] {
+    m.texture_samplers.slots().map(|s| s.map(sampler_from))
 }
 
 /// A glTF model's own material with the entity's overrides and inline tint layered on, the
@@ -3548,6 +3585,13 @@ mod tests {
         assert_eq!(s.filter, ember_renderer::TextureFilter::Nearest);
         assert_eq!(s.wrap_u, ember_renderer::TextureWrap::Clamp);
         assert_eq!(s.wrap_v, ember_renderer::TextureWrap::Mirror);
+        // Slots with their own sampler keep it; the others follow the material.
+        let mut own = m.clone();
+        own.texture_samplers.normal = Some(lookdev::TextureSampling::default());
+        let slots = slot_samplers(&own);
+        assert_eq!(slots[2], Some(SamplerOptions::default()));
+        assert!(slots[0].is_none() && slots[4].is_none());
+        assert_eq!(slot_samplers(&m), [None; 5]);
     }
 
     #[test]

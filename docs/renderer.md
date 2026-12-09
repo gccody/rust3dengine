@@ -41,12 +41,13 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
 | `render_to_rgba(ctx, frame, w, h)` | Offscreen render and readback: tightly packed sRGB RGBA8 |
 | `frame_stats()` | `FrameStats { draw_calls, triangles, gpu_passes }` of the last frame (see *Frame statistics*) |
 | `set_gpu_timing(GpuTiming)` / `request_gpu_timing()` / `gpu_timing_active()` | GPU pass timing: off by default, on while asked for (see *Frame statistics*) |
-| `set_color_lut(ctx, Option<&ColorLut>)` | The 3D LUT of the color grading (`ColorLut::from_cube`, `from_strip_image`, `from_file_bytes`, `identity`) |
+| `set_color_lut(ctx, Option<&ColorLut>)` | The 3D LUT of the color grading (`ColorLut::from_cube`, `from_strip_image`, `from_file_bytes`, `identity`; `with_input(LutInput::AcesCct)` makes it an HDR LUT, see *Color grading*) |
 | `FrameDesc::{sun, directional_lights, point_lights, spot_lights}` | Lights (see *Lights and shadows*) |
 | `FrameDesc::debug_view` | `DebugView` of this call (see *Debug views*); `DebugView::{ALL, name, from_name}` |
 | `FrameDesc::delta_time` | Seconds since the last frame of the view (eye adaptation; 0 adapts instantly) |
 | `CameraDesc::{ortho_half_height, exposure_compensation, grading}` | Orthographic projection and per-camera post overrides; `CameraDesc::orthographic(..)` |
-| `MaterialParams::{uv_transform, sampler}` | Material-wide UV tiling/offset/rotation and `SamplerOptions { filter, wrap_u, wrap_v }` |
+| `MaterialParams::{uv_transform, sampler, texture_samplers}` | Material-wide UV tiling/offset/rotation and `SamplerOptions { filter, wrap_u, wrap_v }`; `texture_samplers[slot]` overrides the sampler of one texture (base colour, metallic-roughness, normal, occlusion, emissive; glTF imports fill it from the model) |
+| `texture_mip_levels(texture)` | Mip levels of an uploaded texture (`None` for unknown handles) |
 | `FrameDesc::{particle_batches, particles}` | Camera-facing particle billboards (see *Particles*): `ParticleInstance` slices grouped by `ParticleBatch` (texture, flipbook grid, `ParticleBlendMode`) |
 | `drawn_particle_count()` | Particles drawn by the last frame after culling |
 | `FrameDesc::{trail_batches, trail_strips, trail_points}` | Particle trails and ribbons as camera-facing strips (see *Particles*): `TrailPoint { position, width, color, u }` slices, `TrailStrip { first, count }` ranges of them (head first) and `TrailBatch` ranges of strips sharing a texture, blend mode, soft distance and lit amount |
@@ -147,20 +148,23 @@ strip parsing).
    cascade and one per local shadow atlas tile. Other uniform blocks are lights (sun, cascades,
    4 extra directional lights, 128 local lights, 64 shadow tiles; ~15 KiB), fog, SSAO, bloom,
    eye adaptation, tonemap/grading and sky.
-4. **Material bind groups.** Each distinct combination of the 5 material textures, the sampler
-   options and the texture transforms gets one cached bind group (textures, sampler and a
+4. **Material bind groups.** Each distinct combination of the 5 material textures, their
+   samplers and the texture transforms gets one cached bind group (textures, one sampler per
+   texture and a
    160-byte uniform with the five final UV matrices: each slot's `KHR_texture_transform`
    followed by the material-wide transform). Missing textures use 1×1 defaults (white, or flat
    normal for the normal map), so the shader has no branches for them. Samplers are cached per
    `SamplerOptions` (linear trilinear 8× anisotropic or nearest; repeat, clamp or mirror per
-   axis).
+   axis), so a per-texture sampler costs nothing per draw: the key packs the five slot samplers
+   into one word, and materials with the same samplers share them. Each slot uses
+   `texture_samplers[slot]` when set, else the material's `sampler`.
 
 ## Passes
 
 | # | Pass | Target(s) | Notes |
 |---|------|-----------|-------|
 | 1 | Shadow cascades (1–4) | `Depth16Unorm` 2D array, `resolution²` per layer | Primary sun only. Shadow maps are 16-bit (like Godot's default): half the bandwidth of 32-bit depth, which is most of their cost, and ample precision for the biases used (a cascade's depth range over 65536 steps is far below its texel size). Depth-only, slope-scaled bias; closed meshes render only their faces turned away from the light, open ones both faces (single-sided planes still cast shadows). Cascades are fitted with bounding spheres of practical-split frustum slices (boxes for orthographic cameras), so their size does not change when the camera rotates. Centers are snapped to whole texels in light space, which stops shimmering. Depth range extends toward the light to include off-screen casters |
-| 1b | Local shadow atlas | `Depth16Unorm`, `local_atlas_resolution²`, allocated on first use | One pass; every tile is a viewport. Spot lights: one perspective tile; point lights: six 90°+ tiles (cube faces). Casters are culled by the light sphere and the tile frustum (see *Lights and shadows*) |
+| 1b | Local shadow atlas | `Depth16Unorm`, `local_atlas_resolution²`, allocated on first use | One pass; every tile is a viewport. Spot lights: one perspective tile; point lights: six 90°+ tiles (cube faces), sized by the light's screen coverage. Casters are culled by the light sphere and the tile frustum (see *Lights and shadows*) |
 | 2 | Depth + normal prepass | Reversed-Z depth, `Rgb10a2Unorm` target: view-space normal octahedron-encoded in RG, the draw's decal layers (8 bits) in B (`normal_pack.wgsl`; multisampled with MSAA; ten bits per axis are plenty for SSAO and decals at half the bandwidth of half floats) | Same vertex shader as the main pass (`@invariant` position) |
 | 2b | MSAA resolve | Single-sample depth + normals | Only with MSAA: a fullscreen pass keeps each pixel's nearest sample (and its normal) for SSAO, the blur, debug lines and the wireframe overlay (hardware depth resolve is not portable). When outlines are drawn, the depth is resolved again after the forward pass, so their hulls reach depth of field and the debug lines |
 | 3a | SSAO input | `Rgba16Float`, half resolution | Packs the normal and linear view depth of the top-left full-resolution pixel of each 2×2 block into one texel. The occlusion spiral and both blurs read this instead of the full-resolution depth and normal targets: one small fetch per tap from a texture a quarter the size (it stays in cache), and depth is unprojected once per pixel instead of once per tap |
@@ -189,20 +193,36 @@ strip parsing).
   They are ranked by importance = `luminance(color × intensity) / (1 + d²)`, `d` being the
   distance from the camera to the light's influence sphere (0 inside it), ties in submission
   order. In that order a spot light takes one tile and a point light six, until
-  `ShadowSettings::max_local_shadows` lights (default 8, at most 32) are shadowed or the atlas
-  (`local_atlas_resolution / local_tile_resolution` squared tiles, at most 64) is full; a spot
-  light may still take a tile a point light could not. The rest are shaded unshadowed. The atlas
-  is allocated the first time a shadowed light is visible (4096² `Depth16Unorm` = 32 MiB by
-  default) and released when local shadows are disabled.
+  `ShadowSettings::max_local_shadows` lights (default 8, at most 32) are shadowed, 64 tiles
+  are used or the atlas is full; a spot light may still take a tile a point light could not.
+  The rest are shaded unshadowed. The atlas is allocated the first time a shadowed light is
+  visible (4096² `Depth16Unorm` = 32 MiB by default) and released when local shadows are
+  disabled.
+- **Tile sizes.** A torch across the hall covers a few dozen pixels, the lamp the camera stands
+  under the whole screen, so tiles come in three sizes: `local_tile_resolution` (default 512)
+  and its half and quarter (never below 64). A light gets the smallest size with at least as
+  many texels as its influence sphere covers pixels on screen (its projected diameter; any
+  size inside the sphere). Sizes have hysteresis: a light keeps last frame's size until its
+  coverage leaves that size's range by a quarter of a size step (×2^0.25), so a camera
+  hovering at a boundary does not make the shadow switch resolution every frame. When the
+  atlas cannot hold a light's size any more, it takes a smaller one, and only when even the
+  smallest does not fit is it unshadowed. Tiles are placed in a quadtree on a grid of the
+  smallest size (`shadow_atlas.rs`): free aligned blocks are searched in Morton order and new
+  tiles are placed largest first, so any set of tiles whose area fits the atlas fits.
+  `FrameStats::local_shadow_tiles` lists each tile's size and whether it was rendered this
+  frame. In `projects/tps_demo` (a large lit level) the frame and GPU shadow times are
+  unchanged against equal-size tiles (benchmark 2.010 ms before, 2.014 ms after; GPU shadows
+  0.187 → 0.185 ms; sandbox GPU shadows 0.051 → 0.052 ms).
 - **Reused shadow tiles.** A local light's shadow does not depend on the camera, and in most
   frames nothing in its range moves, so each tile remembers what it was rendered from: its
   view-projection and a hash of the casters it saw (mesh and generation, transform, and for
   cut-out casters their material and alpha). A tile whose light and casters are unchanged keeps
   its depth; the atlas pass loads the atlas, resets only the changed tiles to the far depth (a
   depth-only triangle in the tile viewport) and renders them again, and is skipped when no tile
-  changed. Lights keep their tiles while their view is unchanged, even when importance
-  reorders them (a light that moved takes the first free run of tiles; a fragmented atlas is
-  packed again). Skinned or morphed casters and casters with a custom shader make a tile
+  changed. Lights keep their tiles while their view and tile size are unchanged, even when
+  importance reorders them (a light that moved or changed size takes free tiles, and small
+  tiles fill the holes left between the ones that stayed; an atlas too fragmented for a light
+  is packed again from empty). Rendering a tile forgets the cached tiles it overlaps. Skinned or morphed casters and casters with a custom shader make a tile
   render every frame (their depth can change while the draw does not). A five-torch dungeon
   (`projects/brackeys3d`) went from 30 cube faces per frame to none once the level settled.
 - **Shadow filtering.** Tiles are widened by the PCF kernel so filtering never leaves a tile
@@ -263,29 +283,44 @@ exposure (`exposure × 2^(grading.exposure_compensation + camera.exposure_compen
 `2^−EV` with eye adaptation) + bloom → white balance (von Kries in LMS from a white point
 shifted by `temperature`/`tint`, matrix built on the CPU, exact identity when neutral) →
 contrast (log space around 0.18) → saturation → tonemapper (see below) → lift/gamma/gain
-(`gain · (c + lift · (1 − c))`, then `c^(1/gamma)`, display-linear) → 3D LUT on sRGB-encoded
-values (`lut_strength` blend; an identity LUT is a no-op within 1/255, tested) → vignette
+(`gain · (c + lift · (1 − c))`, then `c^(1/gamma)`, display-linear) → display 3D LUT on
+sRGB-encoded values (`lut_strength` blend; an identity LUT is a no-op within 1/255, tested) → vignette
 (corners darkened by `vignette_intensity`, falloff width `vignette_smoothness`) → film grain
 (interleaved gradient noise animated per frame, strongest in mid-tones). LUTs come from `.cube`
 files (sizes 2–65, `DOMAIN_MIN/MAX` honoured, values clamped to 0–1) or PNG/JPEG strips of
 `size² × size` pixels (red along x, green along y, blue selecting the slice) and are stored as a
 `Rgb10a2Unorm` 3D texture. `CameraDesc::grading` replaces the settings' grading for that view.
 
+A LUT has one of two inputs (`ColorLut::with_input`, scene setting
+`environment.color_lut_input`):
+
+| `LutInput` | Indexed by | Output | Where |
+|------------|------------|--------|-------|
+| `Display` (default) | the tone-mapped, graded sRGB-encoded colour (0–1) | sRGB-encoded colour | after lift/gamma/gain, as above. Look LUTs exported by most grading tools (and the PNG strips) are this kind |
+| `AcesCct` | the scene-referred HDR colour (after exposure, white balance, contrast and saturation), converted from linear Rec.709 to ACES AP1 (Bradford) and encoded with the ACEScct log curve, which maps 0 to 0.073 and covers up to 222 in the 0–1 cube | the final sRGB-encoded display colour | replaces the tonemapper: the LUT is the whole HDR-to-display transform (a film emulation, a show LUT, or an ACES output transform baked by OpenColorIO). `lut_strength` blends it with the selected tonemapper's output. Lift/gamma/gain, vignette and grain still apply after it |
+
+`lut::acescct_from_linear` and `linear_from_acescct` are the CPU encodings and
+`ColorLut::apply` samples a LUT on the CPU; `tests/tonemapping.rs` renders a wall through an
+ACES output transform baked into a 65³ ACEScct LUT and checks it against the built-in ACES
+tonemapper (within 4/255) and the CPU reference (within 3/255), at full and half strength.
+
 ### Tonemappers
 
-`Tonemapper::{Aces, AgX, HuePreserving, None}` (scene setting `environment.tonemapping`,
-`Tonemapping::{Aces, AgX, HuePreserving, None}`):
+`Tonemapper::{Aces, AgX, HuePreserving, TonyMcMapface, None}` (scene setting
+`environment.tonemapping`, `Tonemapping::{Aces, AgX, HuePreserving, TonyMcMapface, None}`):
 
 | Tonemapper | Curve | Use |
 |------------|-------|-----|
 | `Aces` (default) | Stephen Hill's fitted ACES RRT+ODT, per channel | Filmic contrast. Bright saturated colours shift towards yellow/white (an orange emissive of 20 ends near-white) because every channel saturates on its own |
 | `AgX` | AgX base with the punchy look | Neutral highlights; saturated colours desaturate gracefully instead of skewing in hue |
 | `HuePreserving` | The ACES curve applied to the brightest channel, the colour scaled with it | Emissives, neon, fire and lasers keep their hue at any brightness; past a peak of 4 (exposed scene units) the colour blends at most half way towards white (`1 − e^−(peak−4)/64`) so extreme highlights still read as bright. Grey maps exactly like ACES |
+| `TonyMcMapface` | Tomasz Stachowiak's 48³ LUT (Bevy's default), indexed by `c / (c + 1)` with trilinear filtering | Neutral, hue-stable highlights that roll off to white without the "Notorious Six" hue skews; matches Bevy renders (`projects/many_foxes` uses it). The LUT (`src/luts/tony_mc_mapface.rgb9e5`, 432 KiB of `Rgb9e5Ufloat` texels taken from Bevy's KTX2 copy) is MIT-licensed (`src/luts/LICENSE-tony-mc-mapface`), uploaded the first time the tonemapper is selected, and costs one 3D texture fetch per pixel (tone map pass 0.025 ms against AgX's 0.026 ms at 1280×720) |
 | `None` | Clamp | Unlit or UI-like looks, debugging |
 
 `color::hue_preserving_tonemap` and `color::aces_fitted` are CPU twins of the shader
 functions; a GPU test (`tests/tonemapping.rs`) renders an orange (20, 5, 0.5) emissive wall
-under ACES and hue-preserving tonemapping and checks the shader against the CPU reference.
+under ACES and hue-preserving tonemapping and checks the shader against the CPU reference;
+`color::tony_mc_mapface` is the CPU twin of the LUT lookup and is checked the same way.
 The editor's Tone Mapping section explains the trade-off next to the menu.
 
 ### Eye adaptation
@@ -831,12 +866,25 @@ over RPC `texture.import_settings` / `texture.set_import_settings`):
 | `mipmaps` | `true` (default) | Off: one level (pixel art, UI images shown at their size) |
 
 Not implemented: GPU block compression (BC7/ASTC would need an encoder and per-platform
-format selection; textures stay RGBA8, which `max_size` keeps in check), and per-texture
-filter and wrap modes (the sampler is chosen per material, `MaterialParams::sampler`).
-Textures embedded in a glTF model (GLB buffers, `data:` URIs) follow the model's material
-slots. Image files referenced by an external `.gltf` are assets of their own: when one has an
-`.import.ron`, its `color_space` and `max_size` apply inside the model too (model textures always
-get mipmaps), and editing it reloads the model.
+format selection; textures stay RGBA8, which `max_size` keeps in check). Filter and wrap are
+sampler settings, not image settings: they live on the material (`filter`, `wrap_u`,
+`wrap_v`, and `texture_samplers` per slot) and glTF models bring their own (see *glTF
+samplers*). Textures embedded in a glTF model (GLB buffers, `data:` URIs) follow the model's
+material slots. Image files referenced by an external `.gltf` are assets of their own: when one
+has an `.import.ron`, its `color_space`, `max_size` and `mipmaps` apply inside the model too,
+and editing it reloads the model.
+
+**glTF samplers.** Each glTF texture's sampler is imported into `GltfMaterial::samplers` (one
+per slot) and from there into `MaterialParams::texture_samplers`: the magnification filter
+decides between linear and nearest (the minification filter when the sampler has none; a
+nearest mag filter with mipmapped minification still reads as pixel art), and `wrapS`/`wrapT`
+map to repeat, clamp or mirror. Textures without a sampler use glTF's defaults (linear,
+repeat). Materials extracted from a model (`.material.ron`) keep them: the sampler most of the
+textured slots share becomes the material's `filter`/`wrap_u`/`wrap_v`, and slots that differ
+get an entry in `texture_samplers` (omitted from the file when empty, so older material assets
+load and save unchanged). The material inspector shows a *<slot> sampling* switch under the
+material's filter and wrap for every textured slot, off by default (the slot follows the
+material); on, the slot gets its own filter and wrap rows.
 
 **Models** (`.glb`/`.gltf`; the *Import settings…* dialog of the asset's context menu, over RPC
 `model.import_settings` / `model.set_import_settings`). Placement settings are applied when the
@@ -917,7 +965,7 @@ of the lights uniform, so they cost nothing per draw.
   `use_temperature` + `temperature` (Kelvin) and `cast_shadows`; the `camera` component has
   `orthographic`, `ortho_size` (half height), `exposure_compensation` and `override_grading` +
   `grading`. Scene `environment` settings mirror the renderer's (`fog`, `grading`,
-  `color_lut`, `auto_exposure`, `msaa_samples`, `fxaa`, `sky_intensity`, `sky_tint`,
+  `color_lut` and `color_lut_input` (`Display` or `AcesCct`), `auto_exposure`, `msaa_samples`, `fxaa`, `sky_intensity`, `sky_tint`,
   `ibl_tint`, `flat_ambient_color` × `flat_ambient_intensity` (the renderer's
   `ambient_light`), `ibl_max_radiance` (unset: the HDRI is clamped to 20 when the scene has
   a shadow-casting sun, otherwise not at all; set: that limit, sun or not),

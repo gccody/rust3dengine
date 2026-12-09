@@ -148,7 +148,9 @@ pub enum TextureWrap {
     Mirror,
 }
 
-/// Sampler state of a material (shared by its five textures).
+/// Sampler state of a material's textures (material-wide in
+/// [`MaterialParams::sampler`], per texture in [`MaterialParams::texture_samplers`]).
+/// Samplers are created once per distinct value and shared by every material using it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SamplerOptions {
     /// Minification/magnification filter.
@@ -157,6 +159,44 @@ pub struct SamplerOptions {
     pub wrap_u: TextureWrap,
     /// Wrapping along V.
     pub wrap_v: TextureWrap,
+}
+
+impl SamplerOptions {
+    /// Bits a sampler packs into ([`Self::bits`]).
+    const BITS: u32 = 5;
+
+    /// The options packed into the low five bits, so a material key holds the samplers of
+    /// its five slots in one word (hashed once per draw instead of fifteen enums).
+    #[must_use]
+    pub(crate) fn bits(self) -> u32 {
+        let wrap = |w: TextureWrap| match w {
+            TextureWrap::Repeat => 0,
+            TextureWrap::Clamp => 1,
+            TextureWrap::Mirror => 2,
+        };
+        u32::from(self.filter == TextureFilter::Nearest)
+            | wrap(self.wrap_u) << 1
+            | wrap(self.wrap_v) << 3
+    }
+
+    /// The options of [`Self::bits`] (higher bits are ignored).
+    #[must_use]
+    pub(crate) fn from_bits(bits: u32) -> Self {
+        let wrap = |w: u32| match w & 3 {
+            1 => TextureWrap::Clamp,
+            2 => TextureWrap::Mirror,
+            _ => TextureWrap::Repeat,
+        };
+        Self {
+            filter: if bits & 1 == 1 {
+                TextureFilter::Nearest
+            } else {
+                TextureFilter::Linear
+            },
+            wrap_u: wrap(bits >> 1),
+            wrap_v: wrap(bits >> 3),
+        }
+    }
 }
 
 /// PBR metallic-roughness material parameters, passed inline with every draw.
@@ -201,6 +241,9 @@ pub struct MaterialParams {
     pub uv_transform: UvTransform,
     /// Filtering and wrapping of the material's textures.
     pub sampler: SamplerOptions,
+    /// Per-texture filtering and wrapping, in the order of [`Self::uv_transforms`]; `None`
+    /// uses [`Self::sampler`]. glTF imports fill these from the model's samplers.
+    pub texture_samplers: [Option<SamplerOptions>; 5],
     /// Toon bands, rim light and outline (plain PBR by default).
     pub stylized: StylizedShading,
     /// A custom material shader and its parameters (`None`: the built-in shading). A
@@ -229,6 +272,7 @@ impl Default for MaterialParams {
             uv_transforms: [UvTransform::IDENTITY; 5],
             uv_transform: UvTransform::IDENTITY,
             sampler: SamplerOptions::default(),
+            texture_samplers: [None; 5],
             stylized: StylizedShading::default(),
             custom: None,
         }
@@ -257,12 +301,24 @@ impl MaterialParams {
         ]
     }
 
-    /// Key of the material bind group: the texture set, the sampler and the bit patterns of
+    /// The sampler of each texture slot: its own, else the material's.
+    #[must_use]
+    pub fn slot_samplers(&self) -> [SamplerOptions; 5] {
+        self.texture_samplers.map(|s| s.unwrap_or(self.sampler))
+    }
+
+    /// Key of the material bind group: the texture set, the samplers and the bit patterns of
     /// the UV transform rows (identical transforms share a bind group).
     pub(crate) fn material_key(&self) -> MaterialKey {
         MaterialKey {
             textures: self.texture_key(),
-            sampler: self.sampler,
+            samplers: self
+                .slot_samplers()
+                .iter()
+                .enumerate()
+                .fold(0, |acc, (i, o)| {
+                    acc | o.bits() << (i as u32 * SamplerOptions::BITS)
+                }),
             uv: self
                 .slot_uv_rows()
                 .map(|[a, b]| [a[0], a[1], a[2], b[0], b[1], b[2]].map(f32::to_bits)),
@@ -292,8 +348,18 @@ impl MaterialParams {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct MaterialKey {
     pub textures: [Option<TextureHandle>; 5],
-    pub sampler: SamplerOptions,
+    /// The five slot samplers, [`SamplerOptions::bits`] each, slot `i` at bit `5 i`.
+    pub samplers: u32,
     pub uv: [[u32; 6]; 5],
+}
+
+impl MaterialKey {
+    /// The sampler of each texture slot.
+    pub(crate) fn slot_samplers(&self) -> [SamplerOptions; 5] {
+        std::array::from_fn(|i| {
+            SamplerOptions::from_bits(self.samplers >> (i as u32 * SamplerOptions::BITS))
+        })
+    }
 }
 
 /// A perspective or orthographic camera.
@@ -928,10 +994,50 @@ mod tests {
         assert_eq!(rows[0], [[2.0, 0.0, 1.0], [0.0, 2.0, 0.0]]);
         assert_eq!(rows[1], [[2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]);
         assert_ne!(m.material_key(), b.material_key());
-        // Sampler options are part of the key too.
+        // Sampler options are part of the key too, per slot.
         let mut s = MaterialParams::default();
         s.sampler.filter = TextureFilter::Nearest;
         assert_ne!(s.material_key(), b.material_key());
+        assert_eq!(s.slot_samplers()[3].filter, TextureFilter::Nearest);
+        let mut t = MaterialParams::default();
+        t.texture_samplers[2] = Some(SamplerOptions {
+            wrap_u: TextureWrap::Clamp,
+            ..SamplerOptions::default()
+        });
+        assert_ne!(t.material_key(), b.material_key());
+        assert_eq!(t.slot_samplers()[2].wrap_u, TextureWrap::Clamp);
+        assert_eq!(t.slot_samplers()[1], SamplerOptions::default());
+        // A slot sampler equal to the material's shares its bind group.
+        let mut u = MaterialParams::default();
+        u.texture_samplers[0] = Some(SamplerOptions::default());
+        assert_eq!(u.material_key(), b.material_key());
+        // The key packs every slot's sampler and unpacks it unchanged.
+        let v = MaterialParams {
+            texture_samplers: [
+                Some(SamplerOptions {
+                    filter: TextureFilter::Nearest,
+                    wrap_u: TextureWrap::Mirror,
+                    wrap_v: TextureWrap::Clamp,
+                }),
+                None,
+                Some(SamplerOptions {
+                    wrap_v: TextureWrap::Mirror,
+                    ..SamplerOptions::default()
+                }),
+                None,
+                Some(SamplerOptions {
+                    filter: TextureFilter::Nearest,
+                    wrap_u: TextureWrap::Clamp,
+                    wrap_v: TextureWrap::Repeat,
+                }),
+            ],
+            sampler: SamplerOptions {
+                wrap_u: TextureWrap::Clamp,
+                ..SamplerOptions::default()
+            },
+            ..MaterialParams::default()
+        };
+        assert_eq!(v.material_key().slot_samplers(), v.slot_samplers());
     }
 
     #[test]

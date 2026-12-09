@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::EntityId;
 use crate::audio::AudioRolloff;
 use crate::lookdev::{
-    ColorGradingSettings, DEFAULT_TEMPERATURE, MaterialOverrides, TextureFilter, TextureTransforms,
-    TextureWrap, UvTransform,
+    ColorGradingSettings, DEFAULT_TEMPERATURE, MaterialOverrides, TextureFilter, TextureSamplers,
+    TextureSampling, TextureTransforms, TextureWrap, UvTransform,
 };
 use crate::render_features::{DepthOfField, StylizedShading};
 
@@ -358,6 +358,11 @@ pub struct Material {
     pub wrap_u: TextureWrap,
     /// Texture wrapping along V.
     pub wrap_v: TextureWrap,
+    /// Texture slots with their own filter and wrap modes (the others use `filter`,
+    /// `wrap_u` and `wrap_v`). Not written when empty, so materials without them keep
+    /// their files unchanged.
+    #[serde(skip_serializing_if = "TextureSamplers::is_empty")]
+    pub texture_samplers: TextureSamplers,
     /// Toon bands, rim light and outlines (plain PBR by default).
     pub stylized: StylizedShading,
     /// Custom material shader: `builtin:<id>` (a preset such as `builtin:dissolve`) or a
@@ -392,6 +397,7 @@ impl Default for Material {
             filter: TextureFilter::Linear,
             wrap_u: TextureWrap::Repeat,
             wrap_v: TextureWrap::Repeat,
+            texture_samplers: TextureSamplers::default(),
             stylized: StylizedShading::default(),
             shader: None,
             shader_params: BTreeMap::new(),
@@ -400,6 +406,21 @@ impl Default for Material {
 }
 
 impl Material {
+    /// The material-wide filter and wrap modes (what slots without their own use).
+    pub fn sampling(&self) -> TextureSampling {
+        TextureSampling {
+            filter: self.filter,
+            wrap_u: self.wrap_u,
+            wrap_v: self.wrap_v,
+        }
+    }
+
+    /// The filter and wrap modes of each texture slot: its own, else the material's.
+    pub fn slot_samplings(&self) -> [TextureSampling; 5] {
+        let own = self.sampling();
+        self.texture_samplers.slots().map(|s| s.unwrap_or(own))
+    }
+
     /// A plain colored dielectric material.
     pub fn color(rgb: Vec3) -> Self {
         Self {

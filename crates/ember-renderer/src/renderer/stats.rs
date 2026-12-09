@@ -70,6 +70,15 @@ pub struct CpuTiming {
     pub duration: std::time::Duration,
 }
 
+/// One local-light shadow tile of a frame (see `docs/renderer.md`, *Lights and shadows*).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShadowTileStats {
+    /// Edge length in texels (lights covering less of the screen get smaller tiles).
+    pub size: u32,
+    /// Whether its depth was rendered this frame (`false`: reused from an earlier frame).
+    pub rendered: bool,
+}
+
 /// What the last rendered frame cost.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FrameStats {
@@ -83,6 +92,8 @@ pub struct FrameStats {
     pub gpu_passes: Option<Vec<PassTiming>>,
     /// CPU time of the renderer's phases in the last frame.
     pub cpu: Vec<CpuTiming>,
+    /// The local-light shadow tiles of the last frame, light by light.
+    pub local_shadow_tiles: Vec<ShadowTileStats>,
 }
 
 impl FrameStats {

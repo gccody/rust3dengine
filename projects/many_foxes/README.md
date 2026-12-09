@@ -23,9 +23,10 @@ all foxes run in sync are `export` fields of the `Foxes` entity's script
 |---|---|
 | ![1000 foxes in Ember](media/ember.jpg) | ![1000 foxes in Bevy](media/bevy.jpg) |
 
-Both after 300 frames at 1920×1080. Bevy's foxes come out a little more
-saturated (TonyMcMapface against AgX) and its horizon reaches further (an
-infinite projection against Ember's 1000 m far plane).
+Both after 300 frames at 1920×1080, both tone mapped with TonyMcMapface (the
+ground comes out (108, 162, 106) in Ember and (108, 163, 106) in Bevy). Bevy's
+horizon reaches further (an infinite projection against Ember's 1000 m far
+plane).
 
 ## How it was ported
 
@@ -36,11 +37,7 @@ infinite projection against Ember's 1000 m far plane).
 | `update_fox_rings`: rotate each ring by `±speed / radius · dt` (speed 2 m/s) | `on_update`: the same rotation | ported by hand |
 | `keyboard_animation_control` | `controls()` | ported by hand |
 | Camera at `(1.25, 0.5, 1.5) · 0.8 · r` looking at `0.2 · (x, 0, z)`; 5000 m plane `srgb(0.3, 0.5, 0.3)`; shadow-casting sun `from_euler(ZYX, 0, 1, -π/4)`, cascades to `0.9 r` / `2.8 r` | the same camera (placed by the script for any fox count), plane and sun in `scenes/main.scene.ron`; shadows to 2.8 r, set by the script (`env.set_shadow_distance`; the scenes keep 106.4 m, the 1000-fox value, for the editor) | by hand |
-| Bevy's defaults: 10,000 lux sun, exposure EV100 9.7, ambient light 80, TonyMcMapface, MSAA 4x | sun intensity 0.2543 (10,000 lux), `exposure_ev` 5.3 (EV100 9.7), a flat white ambient light of 80 cd/m² (`flat_ambient_intensity` 0.0020345 = 80 / 39,321.6) and no sky light (`ibl_intensity` 0), AgX, MSAA 4x | by hand |
-
-One thing is not exact: Ember has no TonyMcMapface, so AgX, the closest of
-its tonemappers, is used. The scene is a stress test either way: the foxes, their clips,
-their rings and the lights are the same.
+| Bevy's defaults: 10,000 lux sun, exposure EV100 9.7, ambient light 80, TonyMcMapface, MSAA 4x | sun intensity 0.2543 (10,000 lux), `exposure_ev` 5.3 (EV100 9.7), a flat white ambient light of 80 cd/m² (`flat_ambient_intensity` 0.0020345 = 80 / 39,321.6) and no sky light (`ibl_intensity` 0), TonyMcMapface (the same 48³ LUT), MSAA 4x | by hand |
 
 ## Benchmark
 
@@ -113,7 +110,6 @@ is marked.
 Together they took the 1000-fox frame from 7.33 ms to 1.43 ms (5.1 times
 faster) and the 5000-fox frame from 31.3 ms to 8.9 ms (3.5 times). Still
 open, in `docs/backlog.md`: the memory-bound pose writes, transform pass and
-skin palettes, the rest of sampling and extraction, and the missing
-tonemapper the port worked around (TonyMcMapface). The script fits the
+skin palettes and the rest of sampling and extraction. The script fits the
 shadow distance to the crowd as Bevy does (`env.set_shadow_distance(2.8 *
 radius)`) and sorts its frame times with `sort()`.

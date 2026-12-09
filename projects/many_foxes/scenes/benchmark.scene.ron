@@ -12,7 +12,7 @@
   settings: (
     environment: (
       exposure_ev: 5.3,
-      tonemapping: AgX,
+      tonemapping: TonyMcMapface,
       ibl_intensity: 0.0,
       flat_ambient_intensity: 0.0020345,
       sky_intensity: 1.0,

@@ -11,7 +11,7 @@
 
 use egui::Ui;
 use ember_runtime::core::glam::{Mat4, Vec3, Vec4};
-use ember_runtime::core::lookdev::{TextureFilter, TextureWrap};
+use ember_runtime::core::lookdev::{TextureFilter, TextureSampling, TextureWrap};
 use ember_runtime::core::render_features::{PostProcessVolume, ReflectionProbe};
 use ember_runtime::core::{EntityId, Material, MeshRenderer, World};
 
@@ -104,6 +104,104 @@ pub fn sampler_rows(u: &mut Ui, salt: u64, m: &mut Material) -> bool {
         &mut m.wrap_v,
         &WRAPS,
     );
+    c
+}
+
+/// Labels of a material's texture slots, in renderer slot order (the order of
+/// [`ember_runtime::core::lookdev::TextureSamplers::slots`]).
+pub const TEXTURE_SLOTS: [&str; 5] = [
+    "Base color",
+    "Metal / rough",
+    "Normal",
+    "Occlusion",
+    "Emissive",
+];
+
+/// Which texture slots of `m` have a texture.
+pub fn textured_slots(m: &Material) -> [bool; 5] {
+    [
+        &m.base_color_texture,
+        &m.metallic_roughness_texture,
+        &m.normal_texture,
+        &m.occlusion_texture,
+        &m.emissive_texture,
+    ]
+    .map(Option::is_some)
+}
+
+/// Gives texture slot `slot` its own sampling (starting from the material's, so switching it
+/// on changes nothing until a mode is picked) or returns it to the material's. Returns
+/// whether anything changed.
+pub fn set_own_sampling(m: &mut Material, slot: usize, own: bool) -> bool {
+    let material = m.sampling();
+    let Some(entry) = m.texture_samplers.slot_mut(slot) else {
+        return false;
+    };
+    match (own, entry.is_some()) {
+        (true, false) => *entry = Some(material),
+        (false, true) => *entry = None,
+        _ => return false,
+    }
+    true
+}
+
+/// Rows for the texture slots' own filter and wrap modes, under the material-wide ones:
+/// for every slot with a texture (or a leftover setting), a switch and, when on, its three
+/// modes. Returns true when one changed.
+pub fn slot_sampler_rows(u: &mut Ui, salt: u64, m: &mut Material) -> bool {
+    let textured = textured_slots(m);
+    let mut c = false;
+    for (slot, label) in TEXTURE_SLOTS.iter().enumerate() {
+        let current = m.texture_samplers.slots()[slot];
+        if !textured[slot] && current.is_none() {
+            continue;
+        }
+        let mut own = current.is_some();
+        let switched = row_with_tip(
+            u,
+            &format!("{label} sampling"),
+            Some(
+                "Give this texture its own filter and wrap modes instead of the material's (an imported model can mix pixel-art and smooth textures, or clamp one texture while another tiles).",
+            ),
+            |u| u.checkbox(&mut own, "Own").changed(),
+        );
+        if switched {
+            c |= set_own_sampling(m, slot, own);
+        }
+        let Some(Some(sampling)) = m.texture_samplers.slot_mut(slot) else {
+            continue;
+        };
+        let salt = salt ^ ((slot as u64 + 1) << 56);
+        let mut edit: TextureSampling = *sampling;
+        let mut changed = enum_row(
+            u,
+            "   Filter",
+            "This texture's filtering between texels.",
+            ("slot_filter", salt),
+            &mut edit.filter,
+            &FILTERS,
+        );
+        changed |= enum_row(
+            u,
+            "   Wrap U",
+            "This texture's wrapping outside 0–1 horizontally.",
+            ("slot_wrap_u", salt),
+            &mut edit.wrap_u,
+            &WRAPS,
+        );
+        changed |= enum_row(
+            u,
+            "   Wrap V",
+            "This texture's wrapping outside 0–1 vertically.",
+            ("slot_wrap_v", salt),
+            &mut edit.wrap_v,
+            &WRAPS,
+        );
+        if changed {
+            *sampling = edit;
+            c = true;
+        }
+    }
     c
 }
 
@@ -320,5 +418,30 @@ mod tests {
         });
         out.textures_delta.clear();
         assert_eq!(m, Material::default());
+    }
+
+    #[test]
+    fn slots_get_and_drop_their_own_sampling() {
+        let mut m = Material {
+            filter: TextureFilter::Nearest,
+            normal_texture: Some("t/n.png".into()),
+            ..Material::default()
+        };
+        assert_eq!(textured_slots(&m), [false, false, true, false, false]);
+        // Switching on starts from the material's modes: nothing renders differently.
+        assert!(set_own_sampling(&mut m, 2, true));
+        assert_eq!(m.texture_samplers.normal, Some(m.sampling()));
+        assert!(!set_own_sampling(&mut m, 2, true), "already on");
+        assert!(!set_own_sampling(&mut m, 9, true), "no such slot");
+        assert!(set_own_sampling(&mut m, 2, false));
+        assert!(m.texture_samplers.is_empty());
+        // Rows are drawn for textured slots only; an idle frame changes nothing.
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |u| {
+            assert!(!slot_sampler_rows(u, 1, &mut m));
+        });
+        out.textures_delta.clear();
+        assert!(m.texture_samplers.is_empty());
+        assert_eq!(TEXTURE_SLOTS.len(), m.texture_samplers.slots().len());
     }
 }

@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 
 use crate::error::RenderError;
-use crate::frame::{AlphaMode, UvTransform};
+use crate::frame::{AlphaMode, SamplerOptions, TextureFilter, TextureWrap, UvTransform};
 use crate::gltf_physics::{self, GltfNodePhysics};
 use crate::image_data::{Rgba8Image, decode_base64, decode_rgba8_limited};
 use crate::mesh::{MAX_MORPH_TARGETS, MeshData, MorphTarget, SkinVertex, Vertex};
@@ -95,6 +95,9 @@ pub struct GltfMaterial {
     /// `KHR_texture_transform` of each texture slot (base color, metallic-roughness, normal,
     /// occlusion, emissive).
     pub uv_transforms: [UvTransform; 5],
+    /// Filtering and wrapping of each texture slot, from its texture's glTF sampler (same
+    /// order as `uv_transforms`; slots without a texture keep the default).
+    pub samplers: [SamplerOptions; 5],
 }
 
 impl Default for GltfMaterial {
@@ -117,6 +120,7 @@ impl Default for GltfMaterial {
             double_sided: false,
             alpha_mode: AlphaMode::Opaque,
             uv_transforms: [UvTransform::IDENTITY; 5],
+            samplers: [SamplerOptions::default(); 5],
         }
     }
 }
@@ -133,6 +137,9 @@ pub struct GltfTexture {
     /// image's own import settings; `None` for images embedded in a buffer or a `data:`
     /// URI.
     pub uri: Option<String>,
+    /// Upload with a mipmap chain (always `true` from the importer; the host may turn it off
+    /// from the external image's import settings).
+    pub mipmaps: bool,
 }
 
 /// One triangle-list primitive.
@@ -454,6 +461,7 @@ pub(crate) fn parse_gltf_with_budget(
             image: decoded,
             srgb,
             uri,
+            mipmaps: true,
         });
         texture_slots.insert(key, textures.len() - 1);
         Ok(Some(textures.len() - 1))
@@ -489,10 +497,12 @@ pub(crate) fn parse_gltf_with_budget(
         if let Some(info) = pbr.base_color_texture() {
             m.base_color_texture = texture_index(info.texture(), true, info.tex_coord())?;
             m.uv_transforms[0] = info_transform(&info);
+            m.samplers[0] = sampler_options(&info.texture());
         }
         if let Some(info) = pbr.metallic_roughness_texture() {
             m.metallic_roughness_texture = texture_index(info.texture(), false, info.tex_coord())?;
             m.uv_transforms[1] = info_transform(&info);
+            m.samplers[1] = sampler_options(&info.texture());
         }
         if let Some(normal) = material.normal_texture() {
             m.normal_scale = if normal.scale().is_finite() {
@@ -501,6 +511,7 @@ pub(crate) fn parse_gltf_with_budget(
                 1.0
             };
             m.normal_texture = texture_index(normal.texture(), false, normal.tex_coord())?;
+            m.samplers[2] = sampler_options(&normal.texture());
             m.uv_transforms[2] = extension_transform(
                 normal
                     .extensions()
@@ -510,6 +521,7 @@ pub(crate) fn parse_gltf_with_budget(
         if let Some(occlusion) = material.occlusion_texture() {
             m.occlusion_strength = finite_unit(occlusion.strength(), 1.0);
             m.occlusion_texture = texture_index(occlusion.texture(), false, occlusion.tex_coord())?;
+            m.samplers[3] = sampler_options(&occlusion.texture());
             m.uv_transforms[3] = extension_transform(
                 occlusion
                     .extensions()
@@ -519,6 +531,7 @@ pub(crate) fn parse_gltf_with_budget(
         if let Some(info) = material.emissive_texture() {
             m.emissive_texture = texture_index(info.texture(), true, info.tex_coord())?;
             m.uv_transforms[4] = info_transform(&info);
+            m.samplers[4] = sampler_options(&info.texture());
         }
         materials.push(m);
     }
@@ -578,6 +591,38 @@ fn uv_transform(
         offset: finite2(offset, Vec2::ZERO),
         rotation: if rotation.is_finite() { rotation } else { 0.0 },
         scale: finite2(scale, Vec2::ONE),
+    }
+}
+
+/// The filter and wrap modes of a texture's glTF sampler (the default sampler, linear and
+/// repeating, when it names none). The magnification filter decides the filter (the
+/// minification filter when only it is given): `NEAREST` samples nearest texels and mips,
+/// `LINEAR` trilinearly with anisotropy; mip selection modes of the minification filter
+/// are not distinguished.
+fn sampler_options(texture: &gltf::Texture<'_>) -> SamplerOptions {
+    use gltf::texture::{MagFilter, MinFilter, WrappingMode};
+    let sampler = texture.sampler();
+    let nearest = match (sampler.mag_filter(), sampler.min_filter()) {
+        (Some(mag), _) => mag == MagFilter::Nearest,
+        (None, Some(min)) => matches!(
+            min,
+            MinFilter::Nearest | MinFilter::NearestMipmapNearest | MinFilter::NearestMipmapLinear
+        ),
+        (None, None) => false,
+    };
+    let wrap = |mode: WrappingMode| match mode {
+        WrappingMode::ClampToEdge => TextureWrap::Clamp,
+        WrappingMode::MirroredRepeat => TextureWrap::Mirror,
+        WrappingMode::Repeat => TextureWrap::Repeat,
+    };
+    SamplerOptions {
+        filter: if nearest {
+            TextureFilter::Nearest
+        } else {
+            TextureFilter::Linear
+        },
+        wrap_u: wrap(sampler.wrap_s()),
+        wrap_v: wrap(sampler.wrap_t()),
     }
 }
 
@@ -2391,6 +2436,61 @@ mod tests {
         let total: f32 = skin[0].weights.iter().sum();
         assert!((total - 1.0).abs() < 1e-6);
         assert!((skin[0].weights[0] - 0.3 / 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn samplers_are_imported_per_texture() {
+        // NEAREST = 9728, NEAREST_MIPMAP_NEAREST = 9984, NEAREST_MIPMAP_LINEAR = 9986,
+        // LINEAR_MIPMAP_LINEAR = 9987, CLAMP_TO_EDGE = 33071, MIRRORED_REPEAT = 33648.
+        let json = r#"{"asset":{"version":"2.0"},
+            "images":[{"uri":"data:image/png;base64,AAAA"}],
+            "samplers":[{"magFilter":9728,"minFilter":9984,"wrapS":33071,"wrapT":33648},
+                        {"minFilter":9986},{"minFilter":9987,"wrapT":33071}],
+            "textures":[{"source":0,"sampler":0},{"source":0,"sampler":1},
+                        {"source":0,"sampler":2},{"source":0}],
+            "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},
+                            "metallicRoughnessTexture":{"index":1}},
+                          "normalTexture":{"index":2},"occlusionTexture":{"index":3},
+                          "emissiveTexture":{"index":0}},{}]}"#;
+        // Samplers are read without decoding the (broken) image.
+        let scene = parse_gltf_with_options(
+            json.as_bytes(),
+            &no_loader,
+            ParseOptions {
+                decode_textures: false,
+                ..ParseOptions::default()
+            },
+        )
+        .unwrap();
+        let s = scene.materials[0].samplers;
+        let pixel = SamplerOptions {
+            filter: TextureFilter::Nearest,
+            wrap_u: TextureWrap::Clamp,
+            wrap_v: TextureWrap::Mirror,
+        };
+        assert_eq!(s[0], pixel, "base colour");
+        assert_eq!(s[4], pixel, "emissive shares the texture");
+        assert_eq!(
+            s[1],
+            SamplerOptions {
+                filter: TextureFilter::Nearest,
+                ..SamplerOptions::default()
+            },
+            "only a nearest minification filter"
+        );
+        assert_eq!(
+            s[2],
+            SamplerOptions {
+                wrap_v: TextureWrap::Clamp,
+                ..SamplerOptions::default()
+            }
+        );
+        assert_eq!(
+            s[3],
+            SamplerOptions::default(),
+            "no sampler: glTF's default"
+        );
+        assert_eq!(scene.materials[1].samplers, [SamplerOptions::default(); 5]);
     }
 
     #[test]

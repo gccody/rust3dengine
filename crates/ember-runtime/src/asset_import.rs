@@ -21,9 +21,9 @@
 //! load.
 //!
 //! Images referenced by an external `.gltf` file are separate assets: when one has its own
-//! `.import.ron`, its colour space and size settings apply to the model's textures too (the
-//! model's textures always get mipmaps); without one the model's material slots decide, as
-//! for images embedded in the model.
+//! `.import.ron`, its colour space, size and mipmap settings apply to the model's textures
+//! too; without one the model's material slots decide (with mipmaps), as for images
+//! embedded in the model.
 
 use ember_core::assets::{AssetSource, resolve_relative};
 use ember_core::import_settings::{
@@ -241,8 +241,8 @@ fn process_geometry(
 }
 
 /// Applies the import settings of the external image files a `.gltf` model uses (colour
-/// space and largest size; see the module docs) to its decoded textures, and records the
-/// settings files for hot reload.
+/// space, largest size and mipmaps; see the module docs) to its decoded textures, and
+/// records the settings files for hot reload.
 fn apply_image_settings(
     assets: &dyn AssetSource,
     path: &str,
@@ -279,6 +279,7 @@ fn apply_image_settings(
         };
         let options = texture_options_for(&settings, &image, texture.srgb);
         texture.srgb = options.srgb;
+        texture.mipmaps = options.mipmaps;
         let empty = Rgba8Image {
             width: 0,
             height: 0,

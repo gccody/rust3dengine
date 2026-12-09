@@ -28,7 +28,9 @@ use crate::color::white_balance_matrix;
 use crate::context::GpuContext;
 use crate::frame::{AlphaMode, DebugView, DrawItem, FrameDesc, MaterialParams};
 use crate::gpu_util::{DOF_TILE, LDR_FORMAT};
-use crate::lights::{LocalLightPlan, LocalShadowConfig, directional_lights, plan_local_lights};
+use crate::lights::{
+    LocalLightPlan, LocalShadowConfig, ScreenProjection, directional_lights, plan_local_lights,
+};
 use crate::math::Frustum;
 use crate::mesh::Aabb;
 use crate::pipelines::OutputPipelines;
@@ -223,15 +225,20 @@ impl Renderer {
         let local_config = (shadow_settings.local_shadows
             && shadow_settings.local_shadow_budget() > 0)
             .then(|| {
-                let (atlas, tile, per_row) = shadow_settings.local_atlas_layout(max_dimension);
+                let (atlas, tile) = shadow_settings.local_atlas_layout(max_dimension);
                 LocalShadowConfig {
                     budget: shadow_settings.local_shadow_budget(),
                     atlas,
                     tile,
-                    per_row,
                     pcf_radius: finite_or(shadow_settings.pcf_radius, 1.5).clamp(0.0, 16.0),
                     depth_bias: finite_or(shadow_settings.depth_bias, 1.0).clamp(0.0, 64.0),
                     normal_bias: finite_or(shadow_settings.normal_bias, 1.5).clamp(0.0, 64.0),
+                    screen: ScreenProjection {
+                        position: view.position,
+                        height: view.height as f32,
+                        scale_y: finite_or(view.proj.y_axis.y.abs(), 1.0),
+                        orthographic: view.ortho_half_height.is_some(),
+                    },
                 }
             });
         if let Some(cfg) = &local_config {
@@ -360,9 +367,23 @@ impl Renderer {
             let contents = (!volatile).then(|| contents.finish());
             tile_batches.push(
                 self.shadow_cache
-                    .needs_render(tile.tile, tile.view_proj, contents)
+                    .needs_render(tile.rect, tile.view_proj, contents)
                     .then(|| build_batches(&mut scratch.cascade_items, &mut scratch.instances)),
             );
+        }
+        if !self.capturing {
+            self.last_shadow_tiles.clear();
+            self.last_shadow_tiles
+                .extend(
+                    local
+                        .views
+                        .iter()
+                        .zip(&tile_batches)
+                        .map(|(view, batches)| super::ShadowTileStats {
+                            size: view.rect.size,
+                            rendered: batches.is_some(),
+                        }),
+                );
         }
         self.cpu_phase("prepare: shadow batches", shadow_start);
 
@@ -383,6 +404,9 @@ impl Renderer {
                 atlas_size,
             },
         );
+        if frame.settings.tonemapper == crate::settings::Tonemapper::TonyMcMapface {
+            self.ensure_tony_lut(ctx);
+        }
         let post = self.upload_post_params(ctx, frame, &view);
         let dof_active = self.upload_dof(ctx, frame, &view);
         self.prepare_probes(ctx, frame, view.position, &view.frustum);
@@ -424,7 +448,11 @@ impl Renderer {
             fx,
             cascade_batches,
             tile_batches,
-            tile_viewports: local.views.iter().map(|v| v.viewport).collect(),
+            tile_viewports: local
+                .views
+                .iter()
+                .map(|v| (v.rect.x, v.rect.y, v.rect.size))
+                .collect(),
             ssao_enabled: settings.ssao.enabled,
             bloom_active: post.bloom_active,
             auto_exposure: post.auto_exposure,
@@ -1417,14 +1445,18 @@ impl Renderer {
         }
         let wb = white_balance_matrix(grading.temperature, grading.tint);
         let col = |i: usize| wb.col(i).extend(0.0).to_array();
-        let (lut_strength, lut_size, lut_min, lut_scale) = match self.lut {
+        let (lut_strength, lut_size, lut_min, lut_scale, lut_input) = match self.lut {
             Some(info) => (
                 finite_or(grading.lut_strength, 1.0).clamp(0.0, 1.0),
                 info.size as f32,
                 info.domain_min,
                 Vec3::ONE / (info.domain_max - info.domain_min).max(Vec3::splat(1e-6)),
+                match info.input {
+                    crate::lut::LutInput::Display => 0.0,
+                    crate::lut::LutInput::AcesCct => 1.0,
+                },
             ),
-            None => (0.0, 2.0, Vec3::ZERO, Vec3::ONE),
+            None => (0.0, 2.0, Vec3::ZERO, Vec3::ONE, 0.0),
         };
         let clamp3 = |v: Vec3, lo: f32, hi: f32, fallback: f32| {
             Vec3::from_array(v.to_array().map(|c| finite_or(c, fallback).clamp(lo, hi)))
@@ -1463,7 +1495,7 @@ impl Renderer {
                 if auto_exposure { 1.0 } else { 0.0 },
                 debug.shader_id() as f32,
             ],
-            lut_min: lut_min.extend(0.0).to_array(),
+            lut_min: lut_min.extend(lut_input).to_array(),
             lut_scale: lut_scale.extend(0.0).to_array(),
         };
         queue.write_buffer(&self.tonemap_buffer, 0, bytemuck::bytes_of(&tonemap));

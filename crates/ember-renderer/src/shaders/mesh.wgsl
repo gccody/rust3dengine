@@ -246,10 +246,16 @@ fn fs_prepass(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0)
 @group(1) @binding(2) var t_normal: texture_2d<f32>;
 @group(1) @binding(3) var t_occlusion: texture_2d<f32>;
 @group(1) @binding(4) var t_emissive: texture_2d<f32>;
+// One sampler per texture (glTF samplers and material slots choose filter and wrap per
+// texture); `s_material` is the base colour's.
 @group(1) @binding(5) var s_material: sampler;
 // KHR_texture_transform rows per texture (base color, metallic-roughness, normal, occlusion,
 // emissive): uv' = (dot(row0.xyz, (uv, 1)), dot(row1.xyz, (uv, 1))).
 @group(1) @binding(6) var<uniform> uv_transforms: array<vec4<f32>, 10>;
+@group(1) @binding(11) var s_metallic_roughness: sampler;
+@group(1) @binding(12) var s_normal: sampler;
+@group(1) @binding(13) var s_occlusion: sampler;
+@group(1) @binding(14) var s_emissive: sampler;
 
 fn material_uv(slot: u32, uv: vec2<f32>) -> vec2<f32> {
     let h = vec3<f32>(uv, 1.0);
@@ -860,10 +866,10 @@ fn sanitize_surface(s: Surface, fallback: Surface) -> Surface {
 fn surface_at(in: VertexOut, front: bool) -> Surface {
     let d = draws[in.draw];
     let base_tex = textureSample(t_base_color, s_material, material_uv(0u, in.uv));
-    let mr_tex = textureSample(t_metallic_roughness, s_material, material_uv(1u, in.uv));
-    let normal_tex = textureSample(t_normal, s_material, material_uv(2u, in.uv)).xyz;
-    let occlusion_tex = textureSample(t_occlusion, s_material, material_uv(3u, in.uv)).r;
-    let emissive_tex = textureSample(t_emissive, s_material, material_uv(4u, in.uv)).rgb;
+    let mr_tex = textureSample(t_metallic_roughness, s_metallic_roughness, material_uv(1u, in.uv));
+    let normal_tex = textureSample(t_normal, s_normal, material_uv(2u, in.uv)).xyz;
+    let occlusion_tex = textureSample(t_occlusion, s_occlusion, material_uv(3u, in.uv)).r;
+    let emissive_tex = textureSample(t_emissive, s_emissive, material_uv(4u, in.uv)).rgb;
     let frame = geometric_frame(in, front);
     var n = frame.normal;
     if any(frame.tangent != vec3<f32>(0.0)) {

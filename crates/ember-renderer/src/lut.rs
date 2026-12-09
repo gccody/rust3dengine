@@ -1,11 +1,27 @@
-//! 3D color lookup tables for color grading.
+//! 3D color lookup tables for color grading, and the Tony McMapface display transform.
 //!
 //! Grading LUTs are authored in a color grading tool (Resolve's `.cube` export) or painted
 //! over a neutral PNG strip (the Unreal/Unity convention: `size` slices of `size × size`
-//! texels laid out horizontally, red along x, green along y, blue selecting the slice). Both
-//! map sRGB-encoded display values to sRGB-encoded display values, which is where the tonemap
-//! pass applies them. Parsing is CPU-only and bounded so untrusted files cannot allocate
-//! unbounded memory or panic.
+//! texels laid out horizontally, red along x, green along y, blue selecting the slice).
+//! Parsing is CPU-only and bounded so untrusted files cannot allocate unbounded memory or
+//! panic.
+//!
+//! A LUT's [`LutInput`] says what it was authored against, and so where the tonemap pass
+//! applies it:
+//!
+//! * [`LutInput::Display`] (the default; what a LUT painted over a screenshot is): sRGB-encoded
+//!   display values in, display values out, applied after the tone mapper as a final grade;
+//! * [`LutInput::AcesCct`] (an *HDR* LUT): the exposed scene-linear image, converted to ACES
+//!   AP1 primaries and encoded as ACEScct, in; sRGB-encoded display values out. ACEScct is a
+//!   log encoding covering scene values up to 222 (+10 stops over middle grey) with even
+//!   precision per stop, so a 33³ LUT holds a whole film look including its highlight
+//!   rolloff. Such a LUT replaces the tone mapper (Unity HDRP's "External" tonemapping uses
+//!   the same convention; Resolve exports it from an ACEScct timeline).
+//!
+//! [`tony_mc_mapface_lut`] is the 48³ table of Tomasz Stachowiak's Tony McMapface tone
+//! mapper (MIT, see `luts/LICENSE-tony-mc-mapface`), stored as the RGB9E5 texels Bevy ships
+//! and uploaded unchanged. Its input is `x / (x + 1)` of the exposed scene-linear color, its
+//! output display-linear.
 
 use glam::Vec3;
 
@@ -17,6 +33,123 @@ pub const MIN_LUT_SIZE: u32 = 2;
 /// Largest supported LUT edge (65 is the largest size common grading tools export).
 pub const MAX_LUT_SIZE: u32 = 65;
 
+/// What a LUT's input values are (see the module docs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LutInput {
+    /// sRGB-encoded display values after tonemapping: a grade on top of the tone mapper.
+    #[default]
+    Display,
+    /// Exposed scene-linear color in ACEScct (AP1 primaries): an HDR LUT that replaces the
+    /// tone mapper. Its output is sRGB-encoded display values.
+    AcesCct,
+}
+
+/// Edge of the Tony McMapface LUT.
+pub const TONY_MC_MAPFACE_SIZE: u32 = 48;
+
+/// The Tony McMapface LUT as RGB9E5 texels (red fastest), as uploaded to the GPU.
+pub(crate) const TONY_MC_MAPFACE_RGB9E5: &[u8] = include_bytes!("luts/tony_mc_mapface.rgb9e5");
+
+/// Linear Rec.709 / sRGB primaries (D65) to ACES AP1 (D60, Bradford adaptation), rows.
+const REC709_TO_AP1: [[f32; 3]; 3] = [
+    [0.613_097_4, 0.339_523_1, 0.047_379_45],
+    [0.070_193_72, 0.916_353_9, 0.013_452_4],
+    [0.020_615_59, 0.109_569_8, 0.869_814_6],
+];
+
+/// The inverse of [`REC709_TO_AP1`], rows.
+const AP1_TO_REC709: [[f32; 3]; 3] = [
+    [1.705_051, -0.621_792_1, -0.083_258_87],
+    [-0.130_256_42, 1.140_804_7, -0.010_548_32],
+    [-0.024_003_357, -0.128_968_98, 1.152_972_3],
+];
+
+fn mul3(m: &[[f32; 3]; 3], v: Vec3) -> Vec3 {
+    Vec3::new(
+        m[0][0] * v.x + m[0][1] * v.y + m[0][2] * v.z,
+        m[1][0] * v.x + m[1][1] * v.y + m[1][2] * v.z,
+        m[2][0] * v.x + m[2][1] * v.y + m[2][2] * v.z,
+    )
+}
+
+/// ACEScct of a linear Rec.709 color (the encoding of [`LutInput::AcesCct`] LUTs; the shader
+/// does the same). Negative AP1 components clamp to 0.
+#[must_use]
+pub fn acescct_from_linear(color: Vec3) -> Vec3 {
+    let ap1 = mul3(&REC709_TO_AP1, color).max(Vec3::ZERO);
+    Vec3::from_array(ap1.to_array().map(|x| {
+        if x <= 0.007_812_5 {
+            10.540_237 * x + 0.072_905_53
+        } else {
+            (x.log2() + 9.72) / 17.52
+        }
+    }))
+}
+
+/// Linear Rec.709 of an ACEScct color (the inverse of [`acescct_from_linear`] for colors
+/// inside the Rec.709 gamut).
+#[must_use]
+pub fn linear_from_acescct(cct: Vec3) -> Vec3 {
+    let ap1 = Vec3::from_array(cct.to_array().map(|c| {
+        if c <= 0.155_251_14 {
+            (c - 0.072_905_53) / 10.540_237
+        } else {
+            (c * 17.52 - 9.72).exp2()
+        }
+    }));
+    mul3(&AP1_TO_REC709, ap1)
+}
+
+/// sRGB encoding of a linear value in `0..=1`.
+#[must_use]
+pub fn srgb_encode(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Linear value of an sRGB-encoded one in `0..=1`.
+#[must_use]
+pub fn srgb_decode(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.040_45 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Decodes one RGB9E5 texel (shared 5-bit exponent, 9-bit mantissas, red in the low bits).
+fn rgb9e5_decode(v: u32) -> Vec3 {
+    let scale = 2f32.powi((v >> 27) as i32 - 15 - 9);
+    Vec3::new(
+        (v & 0x1ff) as f32,
+        ((v >> 9) & 0x1ff) as f32,
+        ((v >> 18) & 0x1ff) as f32,
+    ) * scale
+}
+
+/// The Tony McMapface LUT (decoded once). Its input is `x / (x + 1)` per channel of the
+/// exposed scene-linear color, its output display-linear; see
+/// [`crate::color::tony_mc_mapface`].
+#[must_use]
+pub fn tony_mc_mapface_lut() -> &'static ColorLut {
+    static LUT: std::sync::OnceLock<ColorLut> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let n = TONY_MC_MAPFACE_SIZE;
+        let entries: Vec<Vec3> = TONY_MC_MAPFACE_RGB9E5
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| rgb9e5_decode(u32::from_le_bytes(*b)))
+            .collect();
+        ColorLut::from_entries(n, entries).unwrap_or_else(|_| ColorLut::identity(n))
+    })
+}
+
 /// A 3D color lookup table with `size³` entries.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ColorLut {
@@ -25,6 +158,7 @@ pub struct ColorLut {
     data: Vec<Vec3>,
     domain_min: Vec3,
     domain_max: Vec3,
+    input: LutInput,
 }
 
 fn invalid(msg: impl Into<String>) -> RenderError {
@@ -50,6 +184,7 @@ impl ColorLut {
             data,
             domain_min: Vec3::ZERO,
             domain_max: Vec3::ONE,
+            input: LutInput::Display,
         }
     }
 
@@ -84,6 +219,7 @@ impl ColorLut {
             data,
             domain_min: Vec3::ZERO,
             domain_max: Vec3::ONE,
+            input: LutInput::Display,
         })
     }
 
@@ -209,6 +345,33 @@ impl ColorLut {
     #[must_use]
     pub fn size(&self) -> u32 {
         self.size
+    }
+
+    /// The same table read as `input` values (parsing cannot tell: `.cube` files and strips
+    /// do not record what they were authored against).
+    #[must_use]
+    pub fn with_input(mut self, input: LutInput) -> Self {
+        self.input = input;
+        self
+    }
+
+    /// What the table's input values are.
+    #[must_use]
+    pub fn input(&self) -> LutInput {
+        self.input
+    }
+
+    /// The table applied the way the tonemap pass applies it at full strength: a
+    /// [`LutInput::Display`] LUT to a display-linear color (after tonemapping), a
+    /// [`LutInput::AcesCct`] LUT to an exposed scene-linear color (instead of tonemapping).
+    /// Returns display-linear values.
+    #[must_use]
+    pub fn apply(&self, color: Vec3) -> Vec3 {
+        let encoded = match self.input {
+            LutInput::Display => Vec3::from_array(color.to_array().map(srgb_encode)),
+            LutInput::AcesCct => acescct_from_linear(color),
+        };
+        Vec3::from_array(self.sample(encoded).to_array().map(srgb_decode))
     }
 
     /// Input domain `(min, max)`: inputs are remapped from it to `0..1` before lookup.
@@ -377,5 +540,77 @@ mod tests {
         assert_eq!(lut.packed_rgb10a2()[0], (1023 << 10) | (3 << 30));
         let id = ColorLut::identity(2).packed_rgb10a2();
         assert_eq!(id[7], 1023 | (1023 << 10) | (1023 << 20) | (3 << 30));
+    }
+
+    #[test]
+    fn acescct_encodes_scene_values_like_the_spec() {
+        // Middle grey and black (AP1 has the same white, so greys stay grey).
+        let grey = acescct_from_linear(Vec3::splat(0.18));
+        assert!(grey.abs_diff_eq(Vec3::splat(0.413_588_4), 1e-5), "{grey}");
+        assert!(acescct_from_linear(Vec3::ZERO).abs_diff_eq(Vec3::splat(0.072_905_53), 1e-6));
+        // The linear toe meets the log segment at 0.0078125.
+        let toe = acescct_from_linear(Vec3::splat(0.007_812_5)).x;
+        assert!((toe - (0.007_812_5f32.log2() + 9.72) / 17.52).abs() < 1e-4);
+        // Out-of-gamut negatives clamp; the top of the range is ~222.
+        assert!(acescct_from_linear(Vec3::new(-1.0, 0.0, 0.0)).min_element() > 0.0);
+        assert!((linear_from_acescct(Vec3::ONE).x - 222.861).abs() < 0.01);
+        for c in [
+            Vec3::new(0.01, 0.5, 2.0),
+            Vec3::new(4.0, 0.2, 0.05),
+            Vec3::splat(100.0),
+        ] {
+            let back = linear_from_acescct(acescct_from_linear(c));
+            assert!(
+                back.abs_diff_eq(c, 1e-4 * (1.0 + c.max_element())),
+                "{c} {back}"
+            );
+        }
+        // The matrices are inverses.
+        let id = mul3(
+            &AP1_TO_REC709,
+            mul3(&REC709_TO_AP1, Vec3::new(0.3, 0.6, 0.9)),
+        );
+        assert!(id.abs_diff_eq(Vec3::new(0.3, 0.6, 0.9), 1e-5));
+    }
+
+    #[test]
+    fn lut_inputs_select_where_the_table_applies() {
+        let lut = ColorLut::identity(17);
+        assert_eq!(lut.input(), LutInput::Display);
+        // A display identity LUT changes nothing (through sRGB encoding and back).
+        let c = Vec3::new(0.05, 0.4, 0.9);
+        assert!(lut.apply(c).abs_diff_eq(c, 2e-3), "{}", lut.apply(c));
+        // Read as an HDR LUT it maps ACEScct codes to themselves as display values.
+        let hdr = lut.with_input(LutInput::AcesCct);
+        assert_eq!(hdr.input(), LutInput::AcesCct);
+        let grey = hdr.apply(Vec3::splat(0.18));
+        assert!((srgb_encode(grey.x) - 0.413_588_4).abs() < 1e-3, "{grey}");
+        assert!((srgb_decode(srgb_encode(0.25)) - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tony_mc_mapface_lut_decodes() {
+        assert_eq!(TONY_MC_MAPFACE_RGB9E5.len(), 48 * 48 * 48 * 4);
+        let lut = tony_mc_mapface_lut();
+        assert_eq!(lut.size(), TONY_MC_MAPFACE_SIZE);
+        // Black stays black, the white corner is white, a pure infinite red ends near white.
+        assert!(lut.entry(0, 0, 0).max_element() < 1e-3);
+        assert!(lut.entry(47, 47, 47).min_element() > 0.99);
+        assert!(lut.entry(47, 0, 0).min_element() > 0.95);
+        assert_eq!(
+            rgb9e5_decode((15 + 9) << 27 | 256),
+            Vec3::new(256.0, 0.0, 0.0)
+        );
+        // Greys map monotonically and stay neutral.
+        let mut last = -1.0;
+        for i in 0..=40 {
+            let x = 0.01 * 1.3f32.powi(i);
+            let y = crate::color::tony_mc_mapface(Vec3::splat(x));
+            assert!(y.x > last, "{x}: {y}");
+            assert!((y.x - y.z).abs() < 0.01, "{x}: {y}");
+            last = y.x;
+        }
+        let bad = crate::color::tony_mc_mapface(Vec3::new(f32::NAN, f32::INFINITY, -1.0));
+        assert!(bad.is_finite(), "{bad}");
     }
 }

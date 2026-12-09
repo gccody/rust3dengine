@@ -747,6 +747,7 @@ pub fn material_fields(u: &mut Ui, salt: u64, m: &mut Material, ctx: &mut FieldC
         );
         c |= uv_rows(u, &mut m.uv_transform);
         c |= super::render_tools::sampler_rows(u, salt, m);
+        c |= super::render_tools::slot_sampler_rows(u, salt, m);
     });
     c |= widgets::bool_row(u, "Double sided", &mut m.double_sided);
     c |= alpha_rows(u, salt, m);

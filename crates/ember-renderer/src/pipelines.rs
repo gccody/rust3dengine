@@ -490,9 +490,15 @@ impl Pipelines {
                 float_texture(2, VS_FS, true),
                 float_texture(3, VS_FS, true),
                 float_texture(4, VS_FS, true),
+                // The base colour sampler (`s_material`), then the other slots' (11..=14;
+                // 7 and 8 are the particle texture's in the particle shader).
                 sampler_entry(5, VS_FS, wgpu::SamplerBindingType::Filtering),
                 // Texture-coordinate transforms of the five textures.
                 uniform_entry(6, FS, false),
+                sampler_entry(11, VS_FS, wgpu::SamplerBindingType::Filtering),
+                sampler_entry(12, VS_FS, wgpu::SamplerBindingType::Filtering),
+                sampler_entry(13, VS_FS, wgpu::SamplerBindingType::Filtering),
+                sampler_entry(14, VS_FS, wgpu::SamplerBindingType::Filtering),
             ],
         });
         let cube = |binding| {
@@ -628,6 +634,12 @@ impl Pipelines {
                     wgpu::TextureViewDimension::D3,
                 ),
                 storage_entry(5, FS),
+                texture_entry(
+                    6,
+                    FS,
+                    wgpu::TextureSampleType::Float { filterable: true },
+                    wgpu::TextureViewDimension::D3,
+                ),
             ],
         });
         let exposure_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1502,7 +1514,8 @@ impl Samplers {
         samplers
     }
 
-    /// The sampler for a material's options (created on first use; at most 18 exist).
+    /// The sampler for a texture's options (created on first use and shared; at most 18
+    /// exist, so a material with a different sampler per texture costs no new objects).
     pub(crate) fn material(
         &mut self,
         device: &wgpu::Device,

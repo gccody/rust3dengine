@@ -1,12 +1,14 @@
 // Final composite: chromatic aberration, exposure (manual, compensation and eye
 // adaptation), bloom, white balance, contrast, saturation, tonemapping (ACES fitted / AgX /
-// hue-preserving / clamp), lift/gamma/gain, 3D LUT, vignette, film grain and optional sRGB encoding for
-// non-sRGB output formats. Debug views bypass everything but the encoding.
+// hue-preserving / Tony McMapface / clamp, or an HDR LUT in ACEScct), lift/gamma/gain,
+// display 3D LUT, vignette, film grain and optional sRGB encoding for non-sRGB output
+// formats. Debug views bypass everything but the encoding.
 
 override ENCODE_SRGB: bool = false;
 
 struct TonemapParams {
-    // x: exposure, y: tonemapper (0 ACES, 1 AgX, 2 none, 3 probe capture, 4 hue-preserving), z: bloom intensity divided by the
+    // x: exposure, y: tonemapper (0 ACES, 1 AgX, 2 none, 3 probe capture, 4 hue-preserving,
+    // 5 Tony McMapface), z: bloom intensity divided by the
     // number of bloom mips (the upsample chain sums all levels), w: bloom enabled.
     params: vec4<f32>,
     // Columns of the white balance matrix.
@@ -23,7 +25,7 @@ struct TonemapParams {
     gain: vec4<f32>,
     // x: grain intensity, y: frame seed, z: auto exposure, w: debug view id.
     misc: vec4<f32>,
-    // rgb: LUT domain minimum.
+    // rgb: LUT domain minimum, w: LUT input (0 display values, 1 ACEScct scene values).
     lut_min: vec4<f32>,
     // rgb: 1 / LUT domain size.
     lut_scale: vec4<f32>,
@@ -36,6 +38,8 @@ struct TonemapParams {
 @group(0) @binding(4) var t_lut: texture_3d<f32>;
 // x: adapted EV (eye adaptation).
 @group(0) @binding(5) var<storage, read> exposure_state: array<f32, 4>;
+// Tony McMapface's 48³ LUT (a 2³ placeholder until the tone mapper is first used).
+@group(0) @binding(6) var t_tony: texture_3d<f32>;
 
 const VIEW_OVERDRAW: u32 = 8u;
 
@@ -100,6 +104,36 @@ fn hue_preserving(color: vec3<f32>) -> vec3<f32> {
     let white = 1.0 - exp(-max(peak - 4.0, 0.0) / 64.0);
     let ratio = mix(c / peak, vec3<f32>(1.0), white * 0.5);
     return clamp(ratio * mapped, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// Tony McMapface (Tomasz Stachowiak): the 48³ LUT indexed by x / (x + 1) of the exposed
+// scene-linear color, display-linear output. Mirrors `color::tony_mc_mapface`.
+fn tony_mc_mapface(color: vec3<f32>) -> vec3<f32> {
+    let c = max(color, vec3<f32>(0.0));
+    let encoded = c / (c + vec3<f32>(1.0));
+    let n = 48.0;
+    return textureSampleLevel(t_tony, s_linear, encoded * ((n - 1.0) / n) + vec3<f32>(0.5 / n), 0.0).rgb;
+}
+
+// ACEScct of a linear Rec.709 color: AP1 primaries (Bradford D65 -> D60), log encoding.
+// Mirrors `lut::acescct_from_linear`.
+fn acescct(color: vec3<f32>) -> vec3<f32> {
+    let rec709_to_ap1 = mat3x3<f32>(
+        vec3<f32>(0.6130974024, 0.0701937225, 0.0206155929),
+        vec3<f32>(0.3395231462, 0.9163538791, 0.1095697729),
+        vec3<f32>(0.0473794514, 0.0134523985, 0.8698146342),
+    );
+    let ap1 = max(rec709_to_ap1 * color, vec3<f32>(0.0));
+    let toe = 10.5402377416545 * ap1 + vec3<f32>(0.0729055341958355);
+    let lg = (log2(max(ap1, vec3<f32>(1e-10))) + vec3<f32>(9.72)) / 17.52;
+    return select(lg, toe, ap1 <= vec3<f32>(0.0078125));
+}
+
+// The grading LUT at `coord` (in its domain), with texel-center addressing.
+fn sample_grading_lut(coord: vec3<f32>) -> vec3<f32> {
+    let n = tonemap.grade.w;
+    let uvw = clamp((coord - tonemap.lut_min.xyz) * tonemap.lut_scale.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
+    return textureSampleLevel(t_lut, s_linear, uvw * ((n - 1.0) / n) + vec3<f32>(0.5 / n), 0.0).rgb;
 }
 
 fn tm_srgb_decode(c: vec3<f32>) -> vec3<f32> {
@@ -181,27 +215,35 @@ fn fs_tonemap(in: FullscreenOut) -> @location(0) vec4<f32> {
     let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
     c = max(vec3<f32>(luma) + (c - vec3<f32>(luma)) * tonemap.grade.y, vec3<f32>(0.0));
 
+    let lut_strength = clamp(tonemap.grade.z, 0.0, 1.0);
+    let hdr_lut = lut_strength > 0.0 && tonemap.lut_min.w > 0.5;
+    let scene = c;
     if mode == 0u {
         c = aces_fitted(c);
     } else if mode == 1u {
         c = agx(c);
     } else if mode == 4u {
         c = hue_preserving(c);
+    } else if mode == 5u {
+        c = tony_mc_mapface(c);
     } else {
         c = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    if hdr_lut {
+        // An HDR LUT maps the scene (in ACEScct) to sRGB-encoded display values, replacing
+        // the tone mapper (blended with it by the strength).
+        let graded = sample_grading_lut(acescct(scene));
+        c = tm_srgb_decode(mix(linear_to_srgb(c), graded, lut_strength));
     }
 
     // Display-linear lift / gamma / gain.
     c = gain_lift(c);
     c = pow(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), tonemap.inv_gamma.xyz);
 
-    // 3D LUT on sRGB-encoded values.
-    if tonemap.grade.z > 0.0 {
-        let n = tonemap.grade.w;
+    // Display LUT on sRGB-encoded values.
+    if lut_strength > 0.0 && !hdr_lut {
         let enc = linear_to_srgb(c);
-        let coord = clamp((enc - tonemap.lut_min.xyz) * tonemap.lut_scale.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
-        let lut = textureSampleLevel(t_lut, s_linear, coord * ((n - 1.0) / n) + vec3<f32>(0.5 / n), 0.0).rgb;
-        c = tm_srgb_decode(mix(enc, lut, clamp(tonemap.grade.z, 0.0, 1.0)));
+        c = tm_srgb_decode(mix(enc, sample_grading_lut(enc), lut_strength));
     }
 
     // Vignette: corners darken by `intensity`, the falloff width is the smoothness.
