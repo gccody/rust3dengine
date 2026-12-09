@@ -46,7 +46,9 @@ struct DrawData {
 @group(0) @binding(0) var<uniform> view: View;
 @group(0) @binding(1) var<storage, read> draws: array<DrawData>;
 @group(0) @binding(2) var<storage, read> instance_indices: array<u32>;
-@group(0) @binding(3) var<storage, read> joint_matrices: array<mat4x4<f32>>;
+// Joint palettes (`JointMatrix`): the top three rows of each affine matrix, one per
+// "column" of the mat3x4, so `vec4(p, 1.0) * m` transforms a point.
+@group(0) @binding(3) var<storage, read> joint_matrices: array<mat3x4<f32>>;
 @group(0) @binding(4) var<storage, read> morph_weights: array<f32>;
 
 // Level-of-detail cross-fade (`DrawItem::fade`): whether a draw fading by `fade` covers the

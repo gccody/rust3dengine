@@ -64,9 +64,9 @@ use ember_renderer::texture_options::BlockCompression;
 use ember_renderer::{
     Aabb, BakeProgress, BakeStatus, CameraDesc, ColorLut, DebugLine as RDebugLine, DebugView,
     Deform, DirectionalLightDesc, DrawItem, EnvironmentOptions, FilteredEnvironment, FrameDesc,
-    GpuContext, ImportedModel, LutInput, MaterialParams, MeshData, MeshHandle, PointLightDesc,
-    RenderError, RenderSettings, Renderer, SamplerOptions, SpotLightDesc, TextureHandle,
-    Tonemapper, UvTransform,
+    GpuContext, ImportedModel, JointMatrix, LutInput, MaterialParams, MeshData, MeshHandle,
+    PointLightDesc, RenderError, RenderSettings, Renderer, SamplerOptions, SpotLightDesc,
+    TextureHandle, Tonemapper, UvTransform,
 };
 
 mod model_loads;
@@ -472,6 +472,36 @@ struct SkinJob {
     handles: Vec<hecs::Entity>,
 }
 
+/// [`ember_animation::joint_palette_into`] in the renderer's layout: fills `out` with
+/// `inverse(mesh_world) · joint_world(i) · inverse_bind[i]` as [`JointMatrix`]es (the top
+/// three rows; a crowd's palette is written, read and uploaded every frame, and the bottom
+/// row is always the same). Entries without a joint or bind matrix, non-finite ones, and
+/// all of them when `mesh_world` is not invertible, are the identity. `joint_world` is
+/// called once per joint, in order.
+fn joint_palette_into(
+    mesh_world: &Mat4,
+    inverse_bind: &[Mat4],
+    mut joint_world: impl FnMut(usize) -> Option<Mat4>,
+    out: &mut [JointMatrix],
+) {
+    if !ember_animation::skin::is_invertible(mesh_world) {
+        out.fill(JointMatrix::IDENTITY);
+        return;
+    }
+    let to_mesh = mesh_world.inverse();
+    for (i, slot) in out.iter_mut().enumerate() {
+        let m = match (joint_world(i), inverse_bind.get(i)) {
+            (Some(world), Some(bind)) => to_mesh * world * *bind,
+            _ => Mat4::IDENTITY,
+        };
+        *slot = if m.is_finite() {
+            JointMatrix::from_mat4(&m)
+        } else {
+            JointMatrix::IDENTITY
+        };
+    }
+}
+
 /// One entity to draw, as the extraction gathers it: id, mesh renderer, world matrix
 /// (render pose), level of detail, and whether it has a `Skin`.
 type Renderable<'w> = (EntityId, &'w MeshRenderer, Mat4, Option<&'w Lod>, bool);
@@ -484,7 +514,7 @@ struct DeformFrame {
     /// first `joint_len` entries are this frame's, it is cut to that after the extraction)
     /// so reserving a skin's slice rewrites nothing: [`Self::pose`] fills every entry
     /// reserved.
-    joint_matrices: Vec<Mat4>,
+    joint_matrices: Vec<JointMatrix>,
     /// Entries of `joint_matrices` reserved this frame.
     joint_len: usize,
     /// The skins whose slices of `joint_matrices` the extraction reserved and
@@ -542,7 +572,8 @@ impl DeformFrame {
             });
             self.joint_len += count;
             if self.joint_matrices.len() < self.joint_len {
-                self.joint_matrices.resize(self.joint_len, Mat4::IDENTITY);
+                self.joint_matrices
+                    .resize(self.joint_len, JointMatrix::IDENTITY);
             }
             deform.joint_count = count as u32;
         }
@@ -580,11 +611,11 @@ impl DeformFrame {
         // each, which every thread of the pool would contend for.
         let globals = world.ecs().view::<(&Uid, &GlobalTransform)>();
         let skins = world.ecs().view::<&Skin>();
-        let pose = |job: &mut SkinJob, out: &mut [Mat4]| {
+        let pose = |job: &mut SkinJob, out: &mut [JointMatrix]| {
             // The slice holds last frame's values: every entry is written.
             let joints = world.handle(job.entity).and_then(|e| skins.get(e));
             let (Some(skin), Some(joints)) = (job.model.skins.get(job.skin), joints) else {
-                out.fill(Mat4::IDENTITY);
+                out.fill(JointMatrix::IDENTITY);
                 return;
             };
             job.handles
@@ -592,7 +623,7 @@ impl DeformFrame {
             let handles = &mut job.handles;
             // A joint without a world transform yet is drawn at the origin of the world, a
             // dead one in its bind pose (as `joint_palette` documents).
-            ember_animation::joint_palette_into(
+            joint_palette_into(
                 &job.mesh_world,
                 &skin.inverse_bind_matrices,
                 |i| {
@@ -614,8 +645,9 @@ impl DeformFrame {
             );
         };
         // Carve the buffer into one slice per skin (the jobs are in buffer order).
-        let mut slices: Vec<(&mut SkinJob, &mut [Mat4])> = Vec::with_capacity(self.skin_jobs.len());
-        let mut rest: &mut [Mat4] = &mut self.joint_matrices;
+        let mut slices: Vec<(&mut SkinJob, &mut [JointMatrix])> =
+            Vec::with_capacity(self.skin_jobs.len());
+        let mut rest: &mut [JointMatrix] = &mut self.joint_matrices;
         let mut at = 0;
         for job in &mut self.skin_jobs {
             let Some(skip) = job.offset.checked_sub(at) else {
@@ -3829,6 +3861,47 @@ fn record_frame_stats(stats: &ember_renderer::FrameStats) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joint_palettes_match_the_reference_palette() {
+        use ember_core::glam::{EulerRot, Quat};
+        let mesh = Mat4::from_scale_rotation_translation(
+            Vec3::splat(0.01),
+            Quat::from_rotation_y(0.7),
+            Vec3::new(3.0, 0.0, -2.0),
+        );
+        let joints: Vec<Option<Mat4>> = (0..6)
+            .map(|i| {
+                let i = i as f32;
+                (i != 3.0).then(|| {
+                    mesh * Mat4::from_scale_rotation_translation(
+                        Vec3::new(1.0, 1.0 + 0.1 * i, 0.9),
+                        Quat::from_euler(EulerRot::XYZ, 0.2 * i, -0.4, 0.1 * i),
+                        Vec3::new(i, 20.0 * i, -5.0),
+                    )
+                })
+            })
+            .collect();
+        let binds: Vec<Mat4> = (0..5)
+            .map(|i| Mat4::from_translation(Vec3::new(0.0, -10.0 * i as f32, 1.0)))
+            .collect();
+        let mut reference = Vec::new();
+        ember_animation::joint_palette(&mesh, &joints, &binds, &mut reference);
+        let mut rows = vec![JointMatrix::default(); joints.len()];
+        joint_palette_into(&mesh, &binds, |i| joints[i], &mut rows);
+        // A missing joint (3) and a joint without a bind matrix (5) are the identity.
+        reference.push(Mat4::IDENTITY);
+        assert_eq!(rows.len(), reference.len());
+        for (row, m) in rows.iter().zip(&reference) {
+            assert_eq!(row.to_mat4(), *m);
+        }
+        let mut flat = vec![JointMatrix::default(); 2];
+        joint_palette_into(&Mat4::ZERO, &binds, |i| joints[i], &mut flat);
+        assert_eq!(flat, vec![JointMatrix::IDENTITY; 2]);
+        let mut bad = vec![JointMatrix::default(); 1];
+        joint_palette_into(&mesh, &binds, |_| Some(Mat4::NAN), &mut bad);
+        assert_eq!(bad, vec![JointMatrix::IDENTITY]);
+    }
 
     #[test]
     fn alpha_modes_map_to_the_renderer() {

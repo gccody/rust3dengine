@@ -225,15 +225,33 @@ remains of those (player profile, ten cores):
   would halve the arithmetic). The cache check is a hash lookup and a full
   `MeshRenderer` comparison per entity (per-component change ticks would
   skip it). The palettes are bound by reading the joints' scattered
-  `GlobalTransform`s, not by the arithmetic: computing them with affine
-  (3×4) products measured the same (1.21–1.37 against 1.29–1.33 ms,
-  three interleaved runs each). The draws are copied on the thread pool when every entity hits
+  `GlobalTransform`s, not by the arithmetic or the writes: computing them
+  with affine (3×4) products measured the same (1.21–1.37 against
+  1.29–1.33 ms, three interleaved runs each), and so did writing 48 instead
+  of 64 bytes a joint (1.16 ms both, 2026-12-09). The draws are copied on the thread pool when every entity hits
   the cache, but reserving each palette slice stays serial (~60 ns an
   entity), and a crowd standing in place still extracts in full: its bone
   edits outnumber the change log's limit.
-* **The render thread follows at 4.7 ms** (collecting the draws 2.2 ms,
-  uploads 2.1 ms; the 120,000-matrix palette alone is 7.7 MB a frame):
-  once the simulation drops below it, it bounds the frame.
+* **The render thread follows at ~4.5 ms**: once the simulation drops below
+  it, it bounds the frame. Without the simulation beside it
+  (`crowd_render_profile` in `crates/ember-runtime/tests/many_foxes.rs`,
+  medians of three interleaved runs, 2026-12-09) preparing takes 2.46 ms:
+  collecting the draws 1.18 ms (culling the deformed draws on the thread
+  pool ~0.3 ms, preparing the 5000 draws one after the other ~0.6 ms) and
+  the uploads 1.13 ms. The uploads are bound by the bus: the staging memory
+  wgpu writes into is written at ~4.5 GB/s from one thread or from ten (a
+  parallel copy, one staging view per thread since wgpu's write-only views
+  cannot be shared, measured the same), so only fewer bytes help. Joint
+  matrices are 48 bytes since 2026-12-09 (5.8 MB a frame, the uploads
+  1.40 → 1.13 ms); 32 would need quaternion, translation and uniform scale
+  (exact only for similarity transforms, so a second per-draw format for
+  sheared or non-uniformly scaled palettes) or half floats for the linear
+  part (an error of up to ~4·10⁻⁴ of the mesh's size: about a pixel on a
+  character filling a 1080p screen). The draw data is 320 bytes a draw,
+  all of it rewritten and uploaded for every deformed draw (1.6 MB). Preparing the draws
+  on the thread pool saved 0.2 ms with the pool otherwise idle, but in the
+  player the render thread's jobs queue behind the simulation's (rayon's
+  pool is shared) and slowed the 1000-fox frame, so it was dropped.
 
 ## Godot vehicle comparison (`projects/truck_town`, 2026-12-08)
 

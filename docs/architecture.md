@@ -477,8 +477,9 @@ tests compare both paths). A few animators write through one
 handles (`HandleCache`) between frames, so a bone costs one checked write
 rather than an id lookup plus a component lookup. The renderer poses skins the same
 way: extraction reserves each skinned draw's slice of the joint palette
-buffer, then from 64 skinned draws the palettes
-(`ember_animation::joint_palette_into`) are filled on the thread pool, each
+buffer, then from 64 skinned draws the palettes (the renderer's 3×4
+`JointMatrix` rows of `ember_animation::joint_palette_into`'s products) are
+filled on the thread pool, each
 from its own joints' world transforms, read through one shared view and the
 joints' ECS handles, which each skinned entity keeps between frames (checked
 against the joint's id, looked up again when stale). Skinned meshes' resolved draws are

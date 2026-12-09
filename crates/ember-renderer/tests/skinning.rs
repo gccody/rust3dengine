@@ -7,8 +7,8 @@ use common::*;
 use ember_renderer::glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use ember_renderer::samples::{ARM_BONE_LENGTH, ARM_BONES, arm_mesh, morph_cube_mesh};
 use ember_renderer::{
-    CameraDesc, Deform, DirectionalLightDesc, DrawItem, FrameDesc, MaterialParams, MeshData,
-    RenderSettings, Tonemapper, UvTransform,
+    CameraDesc, Deform, DirectionalLightDesc, DrawItem, FrameDesc, JointMatrix, MaterialParams,
+    MeshData, RenderSettings, Tonemapper, UvTransform,
 };
 
 const W: u32 = 128;
@@ -52,7 +52,7 @@ fn arm_transform() -> Mat4 {
 
 /// Palette of the arm with `Bone1` rotated by `bend` radians about Z, relative to the mesh:
 /// `inverse(mesh) · joint_world · inverse_bind`.
-fn arm_palette(mesh_world: Mat4, bend: f32) -> Vec<Mat4> {
+fn arm_palette(mesh_world: Mat4, bend: f32) -> Vec<JointMatrix> {
     let up = Mat4::from_translation(Vec3::new(0.0, ARM_BONE_LENGTH, 0.0));
     let j0 = mesh_world;
     let j1 = j0 * up * Mat4::from_quat(Quat::from_rotation_z(bend));
@@ -63,7 +63,7 @@ fn arm_palette(mesh_world: Mat4, bend: f32) -> Vec<Mat4> {
     [j0, j1, j2]
         .iter()
         .zip(&binds)
-        .map(|(j, b)| mesh_world.inverse() * *j * *b)
+        .map(|(j, b)| JointMatrix::from_mat4(&(mesh_world.inverse() * *j * *b)))
         .collect()
 }
 
@@ -254,9 +254,13 @@ fn culling_uses_the_deformed_bounds() {
         0.1,
         100.0,
     );
-    let moved: Vec<Mat4> = arm_palette(Mat4::IDENTITY, 0.0)
+    let moved: Vec<JointMatrix> = arm_palette(Mat4::IDENTITY, 0.0)
         .iter()
-        .map(|m| Mat4::from_translation(Vec3::new(30.0, 0.0, 0.0)) * *m)
+        .map(|m| {
+            JointMatrix::from_mat4(
+                &(Mat4::from_translation(Vec3::new(30.0, 0.0, 0.0)) * m.to_mat4()),
+            )
+        })
         .collect();
     let draws = [skinned(arm, Mat4::IDENTITY, (0, 3))];
     let frame = FrameDesc {
@@ -347,7 +351,7 @@ fn invalid_deformation_input_renders_the_bind_pose() {
         render(&mut renderer, &ctx, &frame, W, H)
     };
     let mut nan = arm_palette(Mat4::IDENTITY, 0.5);
-    nan[1] = Mat4::NAN;
+    nan[1] = JointMatrix::from_mat4(&Mat4::NAN);
     for (palette, range) in [
         (arm_palette(Mat4::IDENTITY, 0.5), (2, 3)),
         (arm_palette(Mat4::IDENTITY, 0.5), (u32::MAX, 3)),
@@ -514,7 +518,7 @@ fn mirrored_joints_render_front_faces() {
     let settings = settings(false);
     let camera = front_camera();
     let flip = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
-    let mut shoot = |palette: &[Mat4]| {
+    let mut shoot = |palette: &[JointMatrix]| {
         let draws = [skinned(arm, Mat4::IDENTITY, (0, 3))];
         let frame = FrameDesc {
             sun: Some(sun()),
@@ -526,11 +530,14 @@ fn mirrored_joints_render_front_faces() {
     };
     let normal = arm_palette(Mat4::IDENTITY, 0.0);
     // Every joint mirrored (the whole arm flipped about its own axis).
-    let all: Vec<Mat4> = normal.iter().map(|m| flip * *m).collect();
+    let all: Vec<JointMatrix> = normal
+        .iter()
+        .map(|m| JointMatrix::from_mat4(&(flip * m.to_mat4())))
+        .collect();
     // Only the tip joint mirrored about its pivot: the winding flips for its vertices alone.
     let mut mixed = normal.clone();
     let tip = Mat4::from_translation(Vec3::new(0.0, 2.0, 0.0));
-    mixed[2] = tip * flip * tip.inverse() * normal[2];
+    mixed[2] = JointMatrix::from_mat4(&(tip * flip * tip.inverse() * normal[2].to_mat4()));
     let reference = shoot(&normal);
     let (x, y) = project(&camera, W, H, Vec3::new(0.0, 2.5, 0.2));
     let lit = reference.mean_luma(x, y, 1);

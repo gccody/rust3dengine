@@ -79,8 +79,10 @@ animators, 1.4 ms sampling their clips and 1.5 ms writing 100,000 bone
 transforms, all but the scheduling on the thread pool, and 2.0 ms of
 transform propagation) and ~4.7 ms preparing and submitting on the render
 thread, which the simulation hides. `cargo test --release -p ember-runtime
---test many_foxes -- --ignored --nocapture` prints the simulation's share
-of that profile without a GPU (`FOXES` sets the count).
+--test many_foxes -- --ignored --nocapture crowd_simulation` prints the
+simulation's share of that profile without a GPU (`FOXES` sets the count),
+and `... crowd_render` the extraction's and the render thread's on a
+headless GPU, without the simulation running beside them.
 
 The port found these bottlenecks; the table lists the pull request that
 fixed each. Frame times are the average with 1000 foxes, except where 5000
@@ -106,6 +108,12 @@ is marked.
 | [#70](https://github.com/gccody/rust3dengine/pull/70) | One keyframe search per clip timeline and typed channel sampling; the transform pass reads the local transforms as it multiplies; cached draws copied on the thread pool | 1.80 / 11.0 (5000) | 1.61 / 10.2 (5000) |
 | [#70](https://github.com/gccody/rust3dengine/pull/70) | Pose evaluation scratch shared per work item instead of kept by each character | 1.61 / 10.2 (5000) | 1.46 / 9.27 (5000) |
 | [#70](https://github.com/gccody/rust3dengine/pull/70) | Crowds keep their list of bones to write while it stays the same | 1.46 / 9.27 (5000) | 1.43 / 8.90 (5000) |
+
+Joint palettes were then cut to 48 bytes a joint (3×4 rows, the bottom row
+of a palette matrix is always the same; [#125](https://github.com/gccody/rust3dengine/pull/125)): the render thread's
+uploads of 5000 foxes took 1.40 ms and take 1.13 ms (`crowd_render`,
+medians of three interleaved runs; the upload is bound by the bus, so
+copying on more threads did not help).
 
 Together they took the 1000-fox frame from 7.33 ms to 1.43 ms (5.1 times
 faster) and the 5000-fox frame from 31.3 ms to 8.9 ms (3.5 times). Still
