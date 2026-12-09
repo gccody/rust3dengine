@@ -100,6 +100,7 @@ player's instance), so a test can check bindings without a script.
 `input.ron` with the same validation the game applies (a running game
 hot-reloads it). `input.rebind` / `input.reset_bindings` change the running
 game's bindings the way its controls menu would, leaving the file alone.
+The editor's **File > Input Actions…** dialog makes the same edits.
 
 ### Save games in play mode
 

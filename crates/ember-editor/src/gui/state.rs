@@ -120,6 +120,8 @@ pub enum Dialog {
     Preferences,
     /// Keyboard shortcut reference.
     Shortcuts,
+    /// The project's input actions and bindings.
+    InputActions,
     /// About Ember.
     About,
     /// Starting play mode with script errors.
@@ -603,6 +605,8 @@ pub struct UiState {
     pub keymap: super::keymap::KeymapCache,
     /// The shortcut editor's state (key capture, pending conflict).
     pub keymap_edit: super::keymap_ui::KeymapEditState,
+    /// The Input Actions dialog's state.
+    pub input_actions: super::input_actions_ui::InputActionsEdit,
     /// The documentation viewer window, when open.
     pub doc_viewer: Option<super::doc_viewer::DocViewer>,
     /// The exported game being zipped (or the last zip made); outlives the
@@ -767,6 +771,7 @@ impl Default for UiState {
             focus: Default::default(),
             keymap: Default::default(),
             keymap_edit: Default::default(),
+            input_actions: Default::default(),
             doc_viewer: None,
             export_zip: None,
             previews: Default::default(),

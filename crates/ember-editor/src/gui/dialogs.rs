@@ -969,6 +969,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
             }
         }
         Dialog::Shortcuts => super::keymap_ui::dialog(ctx, ui),
+        Dialog::InputActions => super::input_actions_ui::dialog(ctx, core, ui),
         Dialog::About => {
             let (done, esc) = modal(ctx, "about", "About Ember", icons::FIRE, 380.0, |u| {
                 u.label(format!("Ember Editor {}", env!("CARGO_PKG_VERSION")));

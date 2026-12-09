@@ -395,7 +395,10 @@ fn on_fixed_update(dt: float) {
 Actions name what the player wants to do ("jump", "move") instead of which
 key does it. They are defined in the project's `input.ron` (path set by
 `simulation.input_actions` in `ember.project.ron`); a malformed file stops
-the game from starting with the file, line and column of the problem. Every
+the game from starting with the file, line and column of the problem. In
+the editor, **File > Input Actions…** lists and edits them (bindings typed
+in their text form or recorded from a key press, kind, context,
+interaction, threshold and the contexts themselves). Every
 binding of an action is live at once, so keyboard, mouse and every connected
 gamepad all work without a settings menu.
 
