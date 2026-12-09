@@ -197,5 +197,8 @@ debug = true
 # rapier3d: pile-up performance.
 [patch.crates-io]
 rapier3d = { path = "third_party/rapier3d" }
+# parry3d: exact contacts between parallel cylinders, allocation-free
+# contact generation (reused EPA buffers).
+parry3d = { path = "third_party/parry3d" }
 # wgpu-hal: OpenGL fixes (sampled MSAA textures, cube and array copies).
 wgpu-hal = { path = "third_party/wgpu-hal" }
