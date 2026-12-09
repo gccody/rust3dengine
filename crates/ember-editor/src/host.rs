@@ -285,8 +285,12 @@ impl FrameCapture for HeadlessCapture {
         preview_with(&self.ctx, &mut self.previews, core, job)
     }
 
-    fn frame_stats(&mut self) -> Option<ember_runtime::renderer::FrameStats> {
-        self.renderer.request_gpu_timing();
+    fn frame_stats(&mut self, draws: bool) -> Option<ember_runtime::renderer::FrameStats> {
+        if draws {
+            self.renderer.request_draw_timing();
+        } else {
+            self.renderer.request_gpu_timing();
+        }
         Some(self.renderer.frame_stats())
     }
 }

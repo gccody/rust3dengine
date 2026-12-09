@@ -1557,8 +1557,40 @@ pub fn stats_text(
             }
             _ => text.push_str("\nGPU pass timing: not supported by this GPU"),
         }
+        if let Some(draws) = &r.gpu_draws {
+            text.push_str("\nCostliest draws");
+            if draws.is_empty() {
+                text.push_str("\n  (none timed yet)");
+            }
+            for d in draws.iter().take(OVERLAY_DRAWS) {
+                let name = shorten(&d.label, 22);
+                let blend = if d.transparent { " (blend)" } else { "" };
+                text.push_str(&format!(
+                    "\n  {:<28}{:>6.2}\n    ×{} · {} tris{blend}",
+                    name,
+                    d.ms,
+                    d.instances,
+                    compact_count(d.triangles),
+                ));
+            }
+        }
     }
     text
+}
+
+/// The costliest draws the statistics overlay lists.
+const OVERLAY_DRAWS: usize = 5;
+
+/// `text` cut to `max` characters, with an ellipsis in front (paths end in the
+/// interesting part).
+fn shorten(text: &str, max: usize) -> String {
+    let n = text.chars().count();
+    if n <= max {
+        text.to_owned()
+    } else {
+        let tail: String = text.chars().skip(n + 1 - max).collect();
+        format!("…{tail}")
+    }
 }
 
 fn stats_overlay(ctx: &egui::Context, core: &EditorCore, ui: &UiState, rect: Rect) {
@@ -2082,6 +2114,57 @@ mod tests {
             lines[at("Shadow cascade 1")].starts_with("    "),
             "indented: {text}"
         );
+    }
+
+    #[test]
+    fn the_stats_overlay_lists_the_costliest_draws() {
+        use ember_runtime::renderer::{DrawTiming, FrameStats, GPU_PASS_GROUPS, PassTiming};
+        let passes = GPU_PASS_GROUPS
+            .iter()
+            .map(|name| PassTiming { name, ms: 1.0 })
+            .collect();
+        let draw = |label: &str, ms: f32, transparent: bool| DrawTiming {
+            mesh: ember_runtime::renderer::MeshHandle::NONE,
+            label: label.to_owned(),
+            instances: 64,
+            triangles: 2_500_000,
+            transparent,
+            ms,
+        };
+        let mut draws = vec![
+            draw("models/some/very/long/path/crate.glb: Lid", 0.8, false),
+            draw("Cube", 0.1, true),
+        ];
+        draws.extend((0..10).map(|i| draw(&format!("Rock{i}"), 0.01, false)));
+        let stats = FrameStats {
+            gpu_passes: Some(passes),
+            gpu_draws: Some(draws),
+            ..FrameStats::default()
+        };
+        let text = stats_text(16.0, [1.0, 2.0, 3.0], 3, 0, Some(&stats));
+        let lines: Vec<&str> = text.lines().collect();
+        let head = lines
+            .iter()
+            .position(|l| *l == "Costliest draws")
+            .expect(&text);
+        assert!(lines[head + 1].starts_with("  …") && lines[head + 1].contains("crate.glb: Lid"));
+        assert!(lines[head + 1].trim_end().ends_with("0.80"), "{text}");
+        assert!(lines[head + 2].contains("×64 · 2.50M tris"), "{text}");
+        assert!(lines[head + 4].contains("(blend)"), "{text}");
+        assert_eq!(
+            lines.len() - head - 1,
+            2 * OVERLAY_DRAWS,
+            "only the costliest: {text}"
+        );
+        // Asked for, nothing measured yet.
+        let stats = FrameStats {
+            gpu_draws: Some(Vec::new()),
+            ..FrameStats::default()
+        };
+        let text = stats_text(16.0, [1.0, 2.0, 3.0], 3, 0, Some(&stats));
+        assert!(text.contains("(none timed yet)"), "{text}");
+        assert_eq!(shorten("Cube", 22), "Cube");
+        assert_eq!(shorten("abcdefgh", 5).chars().count(), 5);
     }
 
     #[test]

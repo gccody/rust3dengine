@@ -2306,7 +2306,7 @@ impl Renderer {
                 pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
                 current_material = Some(batch.material);
             }
-            self.draw_batch(&mut pass, batch, &mut bound);
+            self.draw_timed_batch(&mut pass, batch, &mut bound, timer, false);
         }
         if let Some(t) = timer {
             t.pass_detail_end(&mut pass, timed);
@@ -2402,7 +2402,7 @@ impl Renderer {
                 pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
                 current_material = Some(batch.material);
             }
-            self.draw_batch(&mut pass, batch, &mut bound);
+            self.draw_timed_batch(&mut pass, batch, &mut bound, timer, true);
         }
         if let Some(t) = timer {
             t.pass_detail_end(&mut pass, timed);
@@ -2618,6 +2618,35 @@ impl Renderer {
                 }
                 Some((i32::try_from(slot.base_vertex).ok()?, slot.first_index))
             }
+        }
+    }
+
+    /// [`Self::draw_batch`] of a forward draw, bracketed by timestamps when draw timing is
+    /// on (see [`stats`]); with timing off this is one `Option` check.
+    fn draw_timed_batch(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        batch: &Batch,
+        bound: &mut Option<Bound>,
+        timer: Option<&stats::GpuTimer>,
+        transparent: bool,
+    ) {
+        let mark = timer.filter(|t| t.times_draws()).and_then(|t| {
+            let mesh = self.meshes.get_index(batch.mesh as u32)?;
+            let info = stats::DrawInfo {
+                mesh: crate::frame::MeshHandle {
+                    index: batch.mesh as u32,
+                    generation: self.meshes.generation(batch.mesh as u32)?,
+                },
+                instances: batch.count,
+                triangles: u64::from(mesh.index_count / 3) * u64::from(batch.count),
+                transparent,
+            };
+            t.draw_start(pass, info)
+        });
+        self.draw_batch(pass, batch, bound);
+        if let Some(t) = timer {
+            t.draw_end(pass, mark);
         }
     }
 

@@ -180,8 +180,12 @@ impl FrameCapture for GuiCapture<'_> {
         crate::host::preview_with(self.ctx, self.previews, core, job)
     }
 
-    fn frame_stats(&mut self) -> Option<ember_runtime::renderer::FrameStats> {
-        self.scene.request_gpu_timing();
+    fn frame_stats(&mut self, draws: bool) -> Option<ember_runtime::renderer::FrameStats> {
+        if draws {
+            self.scene.request_draw_timing();
+        } else {
+            self.scene.request_gpu_timing();
+        }
         Some(self.scene.frame_stats())
     }
 }
@@ -1315,6 +1319,8 @@ impl App {
             // a while on its own).
             gpu.scene
                 .set_gpu_timing(viewport::stats_timing(self.ui.view.stats));
+            gpu.scene
+                .set_draw_timing(self.ui.view.stats && self.ui.view.draw_timing);
             gpu.scene.set_lod_overrides(self.core.lod_previews());
             gpu.scene
                 .sync_probe_bakes(self.core.probe_bake_generation());

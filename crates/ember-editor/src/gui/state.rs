@@ -412,6 +412,9 @@ pub struct ViewOptions {
     pub game_camera: bool,
     /// Frame-time / entity statistics.
     pub stats: bool,
+    /// Time each forward draw while the statistics show (the overlay lists the
+    /// costliest).
+    pub draw_timing: bool,
     /// Render mode of the edit view: an index into
     /// `ember_runtime::renderer::DebugView::ALL` (0 = lit).
     pub debug_view: u8,
@@ -440,6 +443,7 @@ impl Default for ViewOptions {
             icons: true,
             game_camera: true,
             stats: false,
+            draw_timing: false,
             debug_view: 0,
             game_ui: true,
             fade_game_ui: true,

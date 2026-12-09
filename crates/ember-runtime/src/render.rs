@@ -2664,9 +2664,46 @@ impl SceneRenderer {
     }
 
     /// Draw calls, triangles and GPU pass timings of the last frame (see
-    /// [`ember_renderer::FrameStats`]).
+    /// [`ember_renderer::FrameStats`]), with the timed draws named after their meshes
+    /// ([`Self::mesh_label`]).
     pub fn frame_stats(&self) -> ember_renderer::FrameStats {
-        self.renderer.frame_stats()
+        let mut stats = self.renderer.frame_stats();
+        for d in stats.gpu_draws.iter_mut().flatten() {
+            d.label = self
+                .mesh_label(d.mesh)
+                .unwrap_or_else(|| "(generated mesh)".to_owned());
+        }
+        stats
+    }
+
+    /// A name for a mesh this renderer loaded: the primitive (`Cube`), or the model's path
+    /// and node (`models/crate.glb: Lid`, with the primitive's index when the node has
+    /// several). `None` for meshes made elsewhere (terrain, text, meshes the host created).
+    /// A linear search, meant for reports.
+    pub fn mesh_label(&self, mesh: MeshHandle) -> Option<String> {
+        if let Some((p, _)) = self.primitives.iter().find(|(_, h)| **h == mesh) {
+            return Some(format!("{p:?}"));
+        }
+        let mut models: Vec<(&String, &Arc<ImportedModel>)> = self
+            .models
+            .iter()
+            .filter_map(|(path, c)| c.model.as_ref().map(|m| (path, m)))
+            .collect();
+        // Several paths can share a mesh only through reloads; report the first by name.
+        models.sort_by(|a, b| a.0.cmp(b.0));
+        for (path, model) in models {
+            for node in &model.nodes {
+                let Some(i) = node.primitives.iter().position(|(h, _)| *h == mesh) else {
+                    continue;
+                };
+                return Some(if node.primitives.len() > 1 {
+                    format!("{path}: {} [{i}]", node.name)
+                } else {
+                    format!("{path}: {}", node.name)
+                });
+            }
+        }
+        None
     }
 
     /// Turns GPU pass timing on or off (off by default; see
@@ -2687,6 +2724,18 @@ impl SceneRenderer {
     /// [`ember_renderer::Renderer::request_gpu_timing`]).
     pub fn request_gpu_timing(&mut self) {
         self.renderer.request_gpu_timing();
+    }
+
+    /// Times each forward draw too while GPU timing is on (off by default; see
+    /// [`ember_renderer::Renderer::set_draw_timing`]).
+    pub fn set_draw_timing(&mut self, on: bool) {
+        self.renderer.set_draw_timing(on);
+    }
+
+    /// Keeps GPU pass and draw timing on for the next frames (see
+    /// [`ember_renderer::Renderer::request_draw_timing`]).
+    pub fn request_draw_timing(&mut self) {
+        self.renderer.request_draw_timing();
     }
 
     /// Renders `world` from `camera` into `target` (a `width`×`height` view
