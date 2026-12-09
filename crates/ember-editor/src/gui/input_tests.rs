@@ -193,15 +193,21 @@ fn a_remapped_shortcut_runs_and_every_menu_shows_it() {
     assert!(h.core.is_playing());
     h.key(Key::J, Modifiers::COMMAND | Modifiers::ALT);
     assert!(!h.core.is_playing());
-    // The Play menu shows the effective binding.
+    // The Play menu shows the effective binding (as the platform writes it:
+    // `Ctrl+Alt+J`, or `⌥⌘J` on a Mac).
     h.click(h.find("Play").expect("Play menu").center());
     h.idle();
+    let label = h.ctx.format_shortcut(&key);
     assert!(
-        h.find_containing("Ctrl+Alt+J").is_some(),
-        "{:?}",
-        h.texts_containing("Ctrl")
+        h.find(&label).is_some(),
+        "{label}: {:?}",
+        h.texts_containing("J")
     );
-    assert!(h.texts_containing("Ctrl+P").is_empty());
+    let old = h
+        .ctx
+        .format_shortcut(&egui::KeyboardShortcut::new(Modifiers::COMMAND, Key::P));
+    // Exactly: on a Mac `⇧⌘P` (another command) contains `⌘P`.
+    assert!(h.find(&old).is_none(), "{old} still shown");
 }
 
 fn view_label() -> String {
@@ -352,7 +358,10 @@ fn the_shortcut_editor_lists_bindings_on_one_line() {
     h.ui.dialog = Some(super::state::Dialog::Shortcuts);
     h.idle();
     h.idle();
-    let save = h.find("Ctrl+S").expect("Save binding shown");
+    let label = h
+        .ctx
+        .format_shortcut(&egui::KeyboardShortcut::new(Modifiers::COMMAND, Key::S));
+    let save = h.find(&label).expect("Save binding shown");
     assert!(save.height() < 24.0, "binding wrapped: {save:?}");
     assert!(save.width() > save.height(), "binding wrapped: {save:?}");
 }

@@ -966,8 +966,15 @@ mod tests {
 
     #[test]
     fn missing_player_path_is_explained() {
+        // A target this computer cannot build for (on a Mac, macOS players
+        // are built right here).
+        let target = if ExportTarget::host() == Some(ExportTarget::MacOs) {
+            ExportTarget::Linux
+        } else {
+            ExportTarget::MacOs
+        };
         let mut d = ExportDialog::with_toolchain("out".into(), &Prefs::default(), no_tools());
-        d.set_target(ExportTarget::MacOs, &Prefs::default());
+        d.set_target(target, &Prefs::default());
         d.player = "/definitely/not/here/ember-player".into();
         d.refresh();
         assert!(!d.can_export());
@@ -979,7 +986,7 @@ mod tests {
                 .contains("does not exist")
         );
         let g = d.status.guidance.clone().unwrap();
-        assert!(g.summary.contains("Mac"), "{}", g.summary);
+        assert!(g.summary.contains(target.label()), "{}", g.summary);
         assert!(g.build_command.is_none());
     }
 

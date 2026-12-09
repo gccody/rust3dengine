@@ -371,8 +371,14 @@ impl Capture {
         for frame in &self.frames {
             let mut per_frame: Vec<(String, f64)> = Vec::new();
             let mut spans: Vec<&Span> = frame.spans.iter().collect();
-            // Completion order lists children before their parents.
-            spans.sort_by(|a, b| a.start_us.total_cmp(&b.start_us));
+            // Completion order lists children before their parents. A child
+            // can start in the parent's clock tick (Windows' timer is coarse):
+            // the parent still comes first.
+            spans.sort_by(|a, b| {
+                a.start_us
+                    .total_cmp(&b.start_us)
+                    .then(a.depth.cmp(&b.depth))
+            });
             per_frame.extend(spans.iter().map(|s| (s.name.to_owned(), s.dur_us / 1000.0)));
             per_frame.extend(
                 frame

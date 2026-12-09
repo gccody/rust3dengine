@@ -198,8 +198,11 @@ fn code_charge(size: usize) -> usize {
 }
 
 /// Most bytes of machine code of a host-entry wrapper (it is a fixed,
-/// short sequence: a call and a store of the result).
-const WRAPPER_MAX: usize = 256;
+/// short sequence: a call and a store of the result). The Windows x64
+/// calling convention passes only four arguments in registers and makes the
+/// wrapper spill the rest to the stack: CI measured up to 279 bytes there,
+/// within 256 elsewhere. Either way it costs one page of code memory.
+const WRAPPER_MAX: usize = 512;
 
 /// The memory page size (code memory is mapped in whole pages).
 pub(super) fn page_size() -> usize {

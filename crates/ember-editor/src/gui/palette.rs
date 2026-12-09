@@ -210,7 +210,7 @@ mod tests {
     #[test]
     fn finds_every_kind_of_asset() {
         let (_d, core, ui) = setup();
-        let ctx = egui::Context::default();
+        let ctx = crate::gui::ran_context();
         let e = entries(&ctx, &core, &ui, "jump");
         assert_eq!(
             e.first().map(|e| &e.action),
@@ -243,7 +243,7 @@ mod tests {
             "scripts/nav_patrol.spk".into(),
             "scripts/snapshot.spk".into(),
         ];
-        let ctx = egui::Context::default();
+        let ctx = crate::gui::ran_context();
         let e = entries(&ctx, &core, &ui, "snap");
         let first_asset = e
             .iter()

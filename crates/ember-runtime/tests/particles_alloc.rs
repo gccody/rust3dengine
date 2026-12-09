@@ -203,26 +203,28 @@ fn allocations(n: usize, frames: usize) -> usize {
     total
 }
 
+/// Every measurement lives in this one test. The counter is process-wide, and with a second
+/// test in the binary the harness's main thread records that test's result (allocating) while
+/// this one measures: a stray count that failed CI now and then.
 #[test]
 fn steady_state_particle_update_does_not_allocate() {
-    let _serial = MEASURE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let few = allocations(4, 120);
     let many = allocations(64, 120);
     eprintln!("allocations over 120 frames: 4 emitters {few}, 64 emitters {many}");
     assert_eq!(few, 0, "4 emitters allocate {few} times in 120 frames");
     assert_eq!(many, 0, "64 emitters allocate {many} times in 120 frames");
+    let scan = activation_scan_allocations();
+    assert_eq!(
+        scan, 0,
+        "{scan} allocations in 100 frames of probe and volume gathering"
+    );
 }
 
-/// Before the review fixes every view scanned the hierarchy for inactive entities twice per
-/// frame (probes and volumes) even in scenes without either; that scan allocates as soon as
-/// any entity is inactive.
-#[test]
-fn scenes_without_probes_or_volumes_skip_the_activation_scan() {
-    let _serial = MEASURE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+/// Allocations of 100 frames of reflection probe and post-process volume gathering in a scene
+/// with inactive entities but neither probes nor volumes. Before the review fixes every view
+/// scanned the hierarchy for inactive entities twice per frame (probes and volumes) even in
+/// scenes without either; that scan allocates as soon as any entity is inactive.
+fn activation_scan_allocations() -> usize {
     let mut world = World::new();
     let parent = world.spawn();
     for _ in 0..8 {
@@ -241,6 +243,5 @@ fn scenes_without_probes_or_volumes_skip_the_activation_scan() {
         assert!(render_effects::gather_probes(&world).is_empty());
         assert!(render_effects::volume_grading(&world, &base, Vec3::ZERO).is_none());
     }
-    let allocated = ALLOCATIONS.load(Ordering::Relaxed) - before;
-    assert_eq!(allocated, 0, "{allocated} allocations in 100 frames");
+    ALLOCATIONS.load(Ordering::Relaxed) - before
 }

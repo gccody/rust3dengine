@@ -913,13 +913,18 @@ mod tests {
         .unwrap();
         assert_eq!(report.executable_bytes, 128);
         assert!(report.notes[0].contains("debug"), "{:?}", report.notes);
-        // A release-looking player elsewhere: no warning.
+        // A release-looking player elsewhere: no warning (a Windows host still notes the
+        // executable permission it cannot record).
         let report = export_game(
             &options(proj, tmp.path().join("out2"), fake_player(tmp.path())),
             |_| Vec::new(),
         )
         .unwrap();
-        assert!(report.notes.is_empty(), "{:?}", report.notes);
+        assert!(
+            !report.notes.iter().any(|n| n.contains("debug")),
+            "{:?}",
+            report.notes
+        );
     }
 
     #[test]

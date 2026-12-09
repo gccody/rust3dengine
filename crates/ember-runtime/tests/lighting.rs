@@ -169,6 +169,9 @@ fn bake(
             BakeStatus::Running(p) => {
                 assert!(p.done >= last, "progress never goes back");
                 last = p.done;
+                // Steps never wait for the GPU; the test does, or a slow adapter
+                // (Windows' software WARP) is still reading back when the loop ends.
+                let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
             }
             BakeStatus::Finished(data) => return data,
             BakeStatus::Idle => panic!("the bake stopped without a result"),

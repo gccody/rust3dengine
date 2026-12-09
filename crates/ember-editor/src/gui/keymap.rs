@@ -1091,7 +1091,7 @@ mod tests {
             clipboard_chord(&KeyboardShortcut::new(Modifiers::COMMAND, Key::D)),
             None
         );
-        let ctx = egui::Context::default();
+        let ctx = crate::gui::ran_context();
         assert!(unbindable_reason(&ctx, &ctrl_c).is_some());
         let up = KeyboardShortcut::new(Modifiers::NONE, Key::ArrowUp);
         assert!(unbindable_reason(&ctx, &up).is_some());
@@ -1222,7 +1222,7 @@ mod tests {
 
     #[test]
     fn the_context_keymap_falls_back_to_the_defaults() {
-        let ctx = egui::Context::default();
+        let ctx = crate::gui::ran_context();
         assert_eq!(*current(&ctx), Keymap::default());
         let mut prefs = KeymapPrefs::default();
         prefs.set(Command::Frame, &[]);

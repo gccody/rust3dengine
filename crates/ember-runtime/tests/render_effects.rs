@@ -253,6 +253,7 @@ fn live_frames_spread_captures_and_screenshots_capture_everything_due() {
     assert!(!renderer.reflection_probe_bake_pending());
     // A screenshot finishes a whole bake at once.
     renderer.bake_reflection_probes();
+    let captured_after = std::time::Instant::now();
     shoot(&mut renderer, &ctx, &world, &settings, camera());
     assert!(!renderer.reflection_probe_bake_pending());
     assert_eq!(renderer.reflection_probe_count(), count);
@@ -267,11 +268,19 @@ fn live_frames_spread_captures_and_screenshots_capture_everything_due() {
         .unwrap();
     world.update_global_transforms();
     live_frame(&mut renderer, &ctx, &world, &settings);
-    assert_eq!(
-        renderer.reflection_probe_capture_position(moved),
-        Some(before),
-        "live frames throttle a moving probe"
-    );
+    // The throttle runs on the wall clock. On a slow adapter (CI's software Vulkan) the
+    // screenshot and this frame can outlast the interval, and the recapture is then due;
+    // `render_effects`' unit tests check the throttle itself with injected times.
+    let elapsed = captured_after.elapsed();
+    if elapsed < ember_runtime::render_effects::RECAPTURE_INTERVAL {
+        assert_eq!(
+            renderer.reflection_probe_capture_position(moved),
+            Some(before),
+            "live frames throttle a moving probe"
+        );
+    } else {
+        eprintln!("throttle check skipped: the frames took {elapsed:?}");
+    }
     shoot(&mut renderer, &ctx, &world, &settings, camera());
     assert_eq!(
         renderer.reflection_probe_capture_position(moved),

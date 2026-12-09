@@ -774,7 +774,43 @@ mod tests {
             let shipped = std::fs::read(&path).expect(
                 "sandbox animated model missing: run `cargo run -p ember-renderer --example generate_sample_assets`",
             );
-            assert_eq!(shipped, generated, "regenerate {name}");
+            assert_same_model(&shipped, &generated, name);
+        }
+    }
+
+    /// The shipped model is the generated one. Bytes may differ in the last bit of a
+    /// float: the generators call `sin`/`cos`, which the C libraries of Windows and macOS
+    /// round differently from Linux (where the assets are generated). Anything beyond
+    /// that rounding means the asset needs regenerating.
+    fn assert_same_model(shipped: &[u8], generated: &[u8], name: &str) {
+        if shipped == generated {
+            return;
+        }
+        let a = parse_gltf(shipped, &|_| None).unwrap();
+        let b = parse_gltf(generated, &|_| None).unwrap();
+        let names = |s: &crate::gltf_import::GltfScene| {
+            s.nodes.iter().map(|n| n.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&a), names(&b), "regenerate {name}");
+        assert_eq!(a.meshes.len(), b.meshes.len(), "regenerate {name}");
+        let close = |x: &[f32], y: &[f32]| x.iter().zip(y).all(|(p, q)| (p - q).abs() <= 1e-4);
+        for (ma, mb) in a.meshes.iter().zip(&b.meshes) {
+            assert_eq!(ma.len(), mb.len(), "regenerate {name}");
+            for (pa, pb) in ma.iter().zip(mb) {
+                let (va, vb) = (&pa.mesh.vertices, &pb.mesh.vertices);
+                assert_eq!(pa.mesh.indices, pb.mesh.indices, "regenerate {name}");
+                assert_eq!(va.len(), vb.len(), "regenerate {name}");
+                for (x, y) in va.iter().zip(vb) {
+                    assert!(
+                        close(&x.position, &y.position)
+                            && close(&x.normal, &y.normal)
+                            && close(&x.uv, &y.uv)
+                            && close(&x.tangent, &y.tangent)
+                            && close(&x.color, &y.color),
+                        "regenerate {name}: {x:?} vs {y:?}"
+                    );
+                }
+            }
         }
     }
 
