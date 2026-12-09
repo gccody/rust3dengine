@@ -1,3 +1,4 @@
+// Modified for Ember: see third_party/README.md.
 use crate::alloc_prelude::*;
 use crate::data::Coarena;
 use crate::dynamics::IntegrationParameters;
@@ -55,6 +56,10 @@ pub struct BroadPhaseBvh {
     /// The boolean indicates if a `DeletePair` event must be emitted for the pair.
     #[cfg_attr(feature = "serde-serialize", serde(skip))]
     stale_pairs: Vec<(ColliderHandle, ColliderHandle, bool)>,
+    /// Ember: workspace holding the colliders whose adjacency lists a large batch of stale
+    /// pairs touched (see `update`).
+    #[cfg_attr(feature = "serde-serialize", serde(skip))]
+    stale_touched: Vec<ColliderHandle>,
     /// Leaves updated at the previous `update` call — (a superset of) the leaves whose
     /// change flag the previous refit set; partial refitting needs it to clear those flags.
     ///
@@ -328,6 +333,65 @@ mod test {
                 (y - 1.0).abs() < 0.02,
                 "ball did not rest on the floor: y = {y}"
             );
+        }
+    }
+
+    /// Ember: the adjacency lists hold exactly the pairs of the pair map, from both sides,
+    /// after small and large batches of stale pairs (the large ones are removed list by
+    /// list, see `update`).
+    #[test]
+    fn adjacency_lists_follow_large_batches_of_stale_pairs() {
+        use crate::pipeline::PhysicsWorld;
+        let mut world = PhysicsWorld::new();
+        world.gravity = Vector::ZERO;
+        let bodies: Vec<_> = (0..100)
+            .map(|_| {
+                world
+                    .insert(RigidBodyBuilder::dynamic(), ColliderBuilder::ball(0.5))
+                    .0
+            })
+            .collect();
+        // Together, a quarter pulled away (1875 stale pairs), a few more (225), scattered
+        // (all that are left), gathered again.
+        let phases: [fn(usize) -> Vector; 5] = [
+            |_| Vector::ZERO,
+            |i| Vector::new(if i < 25 { 100.0 } else { 0.0 }, 0.0, 0.0),
+            |i| Vector::new(if i < 34 { 100.0 } else { 0.0 }, 0.0, 0.0),
+            |i| Vector::new((i % 10) as f32, 5.0, (i / 10) as f32) * 10.0,
+            |_| Vector::ZERO,
+        ];
+        for (phase, place) in phases.iter().enumerate() {
+            for (i, body) in bodies.iter().enumerate() {
+                let jitter = Vector::new(i as f32, (i * 7 % 13) as f32, (i * 3 % 11) as f32);
+                world.bodies[*body].set_translation(place(i) + jitter * 0.01, true);
+            }
+            world.step();
+
+            let bp = &world.broad_phase;
+            let mut listed = 0;
+            for (handle, _) in world.colliders.iter() {
+                let mut others: Vec<_> = bp
+                    .pair_adjacency
+                    .get(handle.0)
+                    .map(|l| l.iter().map(|h| h.0).collect())
+                    .unwrap_or_default();
+                others.sort_unstable_by_key(|h| h.into_raw_parts());
+                let len = others.len();
+                others.dedup();
+                assert_eq!(others.len(), len, "phase {phase}: an entry listed twice");
+                for other in &others {
+                    let a = handle.0.into_raw_parts().0;
+                    let b = other.into_raw_parts().0;
+                    let key = if a < b {
+                        (handle, crate::geometry::ColliderHandle(*other))
+                    } else {
+                        (crate::geometry::ColliderHandle(*other), handle)
+                    };
+                    assert!(bp.pairs.contains_key(&key), "phase {phase}: stale entry");
+                }
+                listed += len;
+            }
+            assert_eq!(listed, 2 * bp.pairs.len(), "phase {phase}: missing entries");
         }
     }
 }

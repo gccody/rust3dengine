@@ -339,12 +339,9 @@ pub struct NarrowPhase {
     /// the per-step loops don’t have to iterate on the whole interaction graphs.
     #[cfg_attr(feature = "serde-serialize", serde(skip))]
     update_candidates: Vec<u32>,
-    /// Workspaces of `register_pairs`' batched lookup: the contact edges (as node-pair keys)
-    /// around the nodes a large batch of new pairs touches, and those nodes.
+    /// Workspaces of `register_pairs`' large batches of pair additions and removals.
     #[cfg_attr(feature = "serde-serialize", serde(skip))]
-    known_contact_edges: parry::utils::hashmap::HashMap<u64, ()>,
-    #[cfg_attr(feature = "serde-serialize", serde(skip))]
-    known_contact_nodes: Vec<u32>,
+    pair_batch: pair_management::PairBatch,
     /// Solver graph coloring masks: per rigid-body (arena index), the set of solver colors
     /// used by its active contact pairs. Maintained incrementally on contact start/stop,
     /// so the solver never recolors its constraint graph from scratch.
@@ -442,8 +439,7 @@ impl NarrowPhase {
             intersection_graph: InteractionGraph::new(),
             graph_indices: Coarena::new(),
             update_candidates: Vec::new(),
-            known_contact_edges: Default::default(),
-            known_contact_nodes: Vec::new(),
+            pair_batch: Default::default(),
             retired_pairs: Vec::new(),
             body_solver_color_masks: Vec::new(),
             body_qualify_info: Vec::new(),

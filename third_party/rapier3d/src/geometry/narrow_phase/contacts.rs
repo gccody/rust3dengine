@@ -351,7 +351,9 @@ impl NarrowPhase {
         colliders: &ColliderSet,
         events: &dyn EventHandler,
     ) {
-        transitions.sort_unstable_by_key(|&(edge_id, ..)| edge_id);
+        // Each edge changes touching state at most once per update: the ids are distinct,
+        // so the parallel sort gives the same order.
+        par_sort_unstable_by_key(transitions, |&(edge_id, ..)| edge_id);
 
         let mut color_todo = core::mem::take(&mut self.solver_color_todo);
         color_todo.clear();
@@ -414,7 +416,8 @@ impl NarrowPhase {
     /// making the coloring discovery-order independent (first-fit packs ≈ Δ colors, not ≈ 2Δ).
     fn apply_deferred_solver_coloring(&mut self, color_todo: &mut [(u32, u32, u32)]) {
         let color_id = |i: u32| if i == u32::MAX { u32::MAX } else { i >> 1 };
-        color_todo.sort_unstable_by_key(|&(edge, i1, i2)| {
+        // The keys are distinct (they end with the edge id).
+        par_sort_unstable_by_key(color_todo, |&(edge, i1, i2)| {
             let (a, b) = (color_id(i1), color_id(i2));
             (((a.min(b) as u64) << 32) | a.max(b) as u64, edge)
         });
@@ -429,4 +432,17 @@ impl NarrowPhase {
             );
         }
     }
+}
+
+/// Ember: sorts `items` by a key no two items share, on the thread pool when there are
+/// many (a pile-up begins ~125,000 contacts in one step): with distinct keys any sort gives
+/// the same order.
+fn par_sort_unstable_by_key<T: Send, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K + Sync) {
+    #[cfg(feature = "parallel")]
+    if items.len() >= 4096 {
+        use rayon::prelude::*;
+        items.par_sort_unstable_by_key(key);
+        return;
+    }
+    items.sort_unstable_by_key(key);
 }

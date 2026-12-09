@@ -524,9 +524,9 @@ impl<N, E> Graph<N, E> {
         }
     }
 
-    /// Calls `f` with the other endpoint of every edge connected to `a` (once per edge; a
-    /// self-loop reports `a` twice). Nothing if `a` doesn't exist.
-    pub(crate) fn for_each_neighbor(&self, a: NodeIndex, mut f: impl FnMut(NodeIndex)) {
+    /// Calls `f` with the index and the other endpoint of every edge connected to `a` (once
+    /// per edge; a self-loop is reported twice). Nothing if `a` doesn't exist.
+    pub(crate) fn for_each_edge(&self, a: NodeIndex, mut f: impl FnMut(EdgeIndex, NodeIndex)) {
         let Some(node) = self.nodes.get(a.index()) else {
             return;
         };
@@ -534,7 +534,7 @@ impl<N, E> Graph<N, E> {
             let k = d as usize;
             let mut edix = node.next[k];
             while let Some(edge) = self.edges.get(edix.index()) {
-                f(edge.node[1 - k]);
+                f(edix, edge.node[1 - k]);
                 edix = edge.next[k];
             }
         }

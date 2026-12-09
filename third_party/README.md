@@ -35,11 +35,31 @@ step two to three times Jolt's:
   body-disjoint runs: big runs become parallel solver stages after the
   persistent colours, small ones join the serial tail. Deterministic: the
   colouring depends only on the order of the overflow refs.
-* **Batched pair registration** (`geometry/narrow_phase/{pair_management,mod}.rs`,
-  `data/graph.rs`). Adding a pair looked for an existing edge by walking the
-  node's adjacency list, which is O(degree) and quadratic for a pile. A
-  batch of 256 or more new pairs first collects the existing edges around
-  the touched nodes into a hash set and checks it instead.
+* **Batched pair registration and removal** (`geometry/narrow_phase/{pair_management,mod}.rs`,
+  `geometry/interaction_graph.rs`, `data/graph.rs`). Adding a pair looked for
+  an existing edge, and removing one found its edge, by walking a node's
+  adjacency list, which is O(degree) and quadratic for a pile. A batch of 256
+  or more new or removed pairs first maps the existing edges around the
+  touched nodes (all edges, in one pass over the edges vec, when the batch
+  touches most nodes) to their indices and looks the pairs up there; the map
+  follows the edges vec's swap-removes, so the edges end exactly as before.
+  A batch that removes at least half of the pairs (a pile coming apart:
+  ~109,000 of ~125,000) skips the per-removal upkeep of the solver graph and
+  the force-event list and lets the next maintenance rebuild both from the
+  pairs left; the rebuilt graph orders contacts by edge, so that step's
+  results differ from the incremental path's but still not with the thread
+  count. Removed pairs the retired-pair pool has no room for are freed
+  together on the thread pool. `tests/pile_up_batches.rs` checks that only the
+  overlapping pairs are left, findable from both colliders, on 1, 3 and 8
+  threads alike. Removing the 109,000 pairs: 160–230 → 95–105 ms.
+* **Large batches of stale broad-phase pairs** (`geometry/broad_phase_bvh/{update,mod}.rs`).
+  Each stale pair was removed from both colliders' adjacency lists by a linear
+  search (O(degree)), 27–64 ms for the 109,000 pairs of a pile coming apart.
+  From 1024 stale pairs on, they are sorted on the thread pool and every list
+  they touched keeps the entries whose pair is still in the pair map (only
+  the lists' order changes, which nothing reads: the stale pairs are sorted
+  before use): ~9 ms. A unit test (`adjacency_lists_follow_large_batches_of_stale_pairs`)
+  checks the lists against the map.
 * **Per-worker begin/end-touch lists** (`geometry/narrow_phase/{contacts,pair_update}.rs`).
   The parallel contact update sent every touch transition through one mpsc
   channel; in a pile-up every new pair starts touching and the workers
@@ -53,6 +73,18 @@ step two to three times Jolt's:
   block is now at most 64 and at least 8 pairs, small enough for four
   blocks per worker; the results are unchanged (the workers' lists are
   sorted as before). Truck Town's rapier step: 0.20 → 0.18 ms.
+
+* **Begin-touch transitions sort on the thread pool** (`geometry/narrow_phase/contacts.rs`).
+  The transitions (sorted by edge id) and the colouring list (sorted by body
+  pair, then edge) have distinct keys, so a parallel sort gives the same
+  order; from 4096 entries they are sorted in parallel. The first step of a
+  pile-up applies ~125,000 transitions: the sorts fell from ~12 to ~7 ms. The
+  apply loop itself (events, wake-ups, island merges, colours) stays serial.
+* **Grown solver buffers are zeroed on the thread pool** (`dynamics/solver/mod.rs`).
+  The first step of a pile-up grows the SIMD contact constraint buffers from
+  nothing to ~100 MB, and zero-filling them (page faults included) took
+  ~30 ms on one thread; from 4 MB, the fill runs in 256 KB blocks on the
+  pool: ~3.5 ms.
 
 * **Island units** (`staged_island_solver/units.rs`, new; `contact_stages` in
   `mod.rs`, used by `worker.rs` and `solve.rs`; chosen in `init.rs`). The colour
