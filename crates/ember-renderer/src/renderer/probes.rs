@@ -390,6 +390,15 @@ impl Renderer {
         self.draws_prepared
     }
 
+    /// Draws culled against a view (and sorted into its lists and shadow casters) since
+    /// the renderer was created, by regular frames, probe captures and bakes alike. A
+    /// still view over unchanged draws culls none; over a few changed draws it culls only
+    /// those (see [`crate::DrawChanges`]): this shows what keeping the lists saves.
+    #[must_use]
+    pub fn draws_culled(&self) -> u64 {
+        self.draws_culled
+    }
+
     /// Frees a captured probe. Returns `false` if the handle was already invalid.
     pub fn destroy_reflection_probe(&mut self, probe: ProbeHandle) -> bool {
         self.probe_refresh.remove(&probe);

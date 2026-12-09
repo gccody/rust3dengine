@@ -812,8 +812,10 @@ pub const DEFAULT_DECAL_LAYERS: u8 = 1;
 /// Which of a frame's [draws](FrameDesc::draws) are the same as in an earlier frame, so
 /// the renderer reuses what it derived from them (world bounds, packed draw data, sort
 /// keys, shadow-cache hashes and the uploaded draw buffer) instead of preparing every draw
-/// again. A level of 20,000 static props then costs its culling and batching per frame,
-/// not 20,000 matrix inverses, material comparisons and a 7 MB upload.
+/// again. A level of 20,000 static props then costs nothing to prepare for a still
+/// camera (the culled lists stand), and a frame that changes a few of them under a still
+/// camera culls only those, not 20,000 matrix inverses, material comparisons, culling
+/// tests and a 7 MB upload.
 ///
 /// A host that keeps its draw list between frames numbers each list it hands over
 /// (`revision`) and says how it differs from one handed over before (`base`). The renderer
