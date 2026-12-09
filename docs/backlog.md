@@ -274,26 +274,41 @@ The port of Bevy's `many_foxes` stress test compares skeletal animation and
 skinning throughput with Bevy 0.20.1 (see the project README). The fixed
 problems are listed there.
 
-Ember is now faster at both sizes (1.74 against 3.26 ms with 1000 foxes,
-10.85 against 11.54 ms with 5000). What remains of its 5000-fox frame:
+Ember is faster at both sizes (1.43 against 3.26 ms with 1000 foxes,
+8.90 against 11.54 ms with 5000). Its 5000-fox frame is extraction (2.3 ms)
+plus the simulation (6.0 ms), which hides the render thread (4.7 ms); what
+remains of those (player profile, ten cores):
 
-* **The full transform pass is memory bound at ~2.5 ms** for 140,000
-  entities on ten cores: it streams the local transforms into a buffer, the
-  products into another and those into the components. Fusing the gather
-  into the per-subtree multiplication would drop one buffer.
-* **Clip sampling costs ~2.3 ms on the thread pool** (100,000 bones,
-  ~150 ns a channel): every channel binary-searches its keyframes and goes
-  through a width-generic scratch buffer. Remembering each playback's last
-  key and specialised translation/rotation/scale paths would cut it.
-* **Animated crowds still extract every draw each frame**
-  (~1.1 ms of the 5000 foxes' 2.5 ms extraction is a serial loop copying
-  each cached 480-byte `DrawItem` and reserving its palette slice). Their
-  bone edits outnumber the change-log limit (a quarter of the drawn
-  entities), so the retained path that idle scenes take falls back to the
-  full one; and skinned draws are re-extracted anyway, as volatile. Reading
-  only the renderers' own edits from the log (bones reach a draw through
-  its palette, not its `DrawItem`) and copying unchanged draws on the
-  thread pool would leave the palettes as the per-frame cost.
+* **Writing the poses costs 1.5 ms and the transform pass 2.0 ms, both
+  memory bound.** The pose writes visit the 140,000 `Transform`s in ECS
+  order and find each bone's slot and pose; the transform pass reads each
+  local transform through its ECS handle while multiplying (1.2 ms) and
+  stores the 140,000 results in ECS order through its slot table (0.8 ms).
+  What is left is the traffic itself: storing the world transforms in the
+  order they are computed needs mutable access to components by handle
+  from many threads, which hecs offers only unsafely.
+* **Sampling costs 1.2–1.4 ms** (105,000 channels, ~47 ns a channel on one
+  thread): the shortest-arc slerp (an `acos` and three `sin` per rotation)
+  and the pose's per-node
+  slots (`NodeSlot`, 96 bytes with an `Option<Quat>` padded to 32 and a
+  weights `Vec`, written, read and written again per frame). A cheaper
+  slerp changes the poses' bits; slimmer slots change `ember-animation`'s
+  public pose type.
+* **Scheduling the animators costs 0.6 ms**: the runtimes live in a
+  `BTreeMap` of large values, walked twice (scheduling, then the stepping
+  list).
+* **Extraction: 1.1 ms of skin palettes, 0.56 ms finding and checking the
+  renderables, 0.58 ms writing the draws.** The palettes take a checked
+  ECS lookup and two `Mat4` products per joint (120,000; affine products
+  would halve the arithmetic). The cache check is a hash lookup and a full
+  `MeshRenderer` comparison per entity (per-component change ticks would
+  skip it). The draws are copied on the thread pool when every entity hits
+  the cache, but reserving each palette slice stays serial (~60 ns an
+  entity), and a crowd standing in place still extracts in full: its bone
+  edits outnumber the change log's limit.
+* **The render thread follows at 4.7 ms** (collecting the draws 2.2 ms,
+  uploads 2.1 ms; the 120,000-matrix palette alone is 7.7 MB a frame):
+  once the simulation drops below it, it bounds the frame.
 * **Missing feature met while porting:** no TonyMcMapface tonemapper (AgX
   is used).
 

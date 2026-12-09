@@ -674,6 +674,15 @@ impl EcsPose {
     }
 }
 
+/// The most logged edits the sync follows one by one in a world of
+/// `entities` entities holding `objects` bodies and colliders; past it, one
+/// pass compares every object. Following an edit walks the entity's subtree
+/// and looks it up, so it is worth it only while the edits do not outnumber
+/// (a few times) the objects that pass would compare.
+fn sync_edit_cap(entities: usize, objects: usize) -> usize {
+    entities.min(objects.saturating_mul(4).saturating_add(256))
+}
+
 /// The ids of the ascending sequence `have` that are missing from the
 /// ascending sequence `keep`, by one merge walk (no set is built).
 fn sorted_difference(
@@ -1442,7 +1451,11 @@ impl Physics {
         // everything beats looking each edited entity up. The log counts an
         // entity edited between two readers' looks more than once, so a
         // tighter cap would give up on a few hundred script edits a tick.
-        let max = world.len();
+        // The full pass costs what the physics objects cost, so a world with
+        // few of them takes it as soon as the edits outnumber them: an
+        // animated crowd writes 100,000 bones a frame, and following each
+        // into its subtree cost 45 ms where the full pass costs 0.2.
+        let max = sync_edit_cap(world.len(), self.bodies.len() + self.colliders.len());
         let mut vehicles_dirty: Option<IdSet> = None;
         let mut collider_scope: Option<Vec<EntityId>> = None;
         let (changes, now) =

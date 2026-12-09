@@ -233,3 +233,40 @@ fn the_benchmark_records_frames_and_quits() {
     );
     assert_clean(&sim);
 }
+
+/// Where a large crowd's simulation time goes, without a GPU or a window: 5000 foxes
+/// (`FOXES` overrides the count) step 300 frames of 1/120 s after a warm-up, and the
+/// profiler's summary is printed (animation scheduling, sampling and pose writes, the
+/// transform pass, physics sync). Run in release:
+/// `cargo test --release -p ember-runtime --test many_foxes -- --ignored --nocapture`.
+/// The player's own profile (`EMBER_PROFILE`, see `docs/profiling.md`) adds extraction and
+/// the render thread.
+#[test]
+#[ignore = "performance measurement; run in release"]
+fn crowd_simulation_profile() {
+    use ember_runtime::core::profiler;
+    use ember_runtime::core::{FieldValue, Script};
+    let mut sim = load_scene("scenes/main.scene.ron");
+    let count = std::env::var("FOXES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5000);
+    let runner = named(&sim, "Foxes");
+    sim.state
+        .world
+        .get_mut::<Script>(runner)
+        .unwrap()
+        .fields
+        .insert("count".into(), FieldValue::Int(count));
+    sim.start();
+    sim.step_frames(60, DT);
+    assert_eq!(foxes(&sim).len(), count as usize);
+    profiler::start(300);
+    for _ in 0..300 {
+        sim.step_frames(1, 1.0 / 120.0);
+        profiler::end_frame();
+    }
+    let capture = profiler::stop().unwrap();
+    eprintln!("{count} foxes:\n{}", capture.summary_text());
+    assert_clean(&sim);
+}

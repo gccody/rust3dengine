@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 use glam::{Quat, Vec3, Vec4};
 
-use crate::clip::{Channel, Clip, Property, slerp_shortest, wrap_time};
+use crate::clip::{Channel, Clip, KeyPos, Property, slerp_shortest, wrap_time};
 use crate::player::{AnimationPlayer, BlendMode, MemberSample, Playback};
 
 /// The rest (bind) transform of a node, the starting point of blending.
@@ -135,6 +135,32 @@ impl NodeAccum {
         self.active = false;
     }
 
+    /// [`Self::add`] for a translation or scale sample.
+    #[inline]
+    fn add_vec3(&mut self, property: Property, value: Vec3, weight: f32) {
+        self.active = true;
+        if property == Property::Scale {
+            self.s += value * weight;
+            self.s_w += weight;
+        } else {
+            self.t += value * weight;
+            self.t_w += weight;
+        }
+    }
+
+    /// [`Self::add`] for a rotation sample.
+    #[inline]
+    fn add_quat(&mut self, mut q: Quat, weight: f32) {
+        self.active = true;
+        match self.r_ref {
+            Some(r) if r.dot(q) < 0.0 => q = -q,
+            Some(_) => {}
+            None => self.r_ref = Some(q),
+        }
+        self.r += Vec4::from(q) * weight;
+        self.r_w += weight;
+    }
+
     fn add(&mut self, property: Property, value: &[f32], weight: f32) {
         self.active = true;
         match property {
@@ -173,9 +199,31 @@ impl NodeAccum {
 #[derive(Clone, Debug, Default)]
 pub struct PoseBuffer {
     nodes: Vec<NodeSlot>,
+    /// Scratch of [`evaluate_into`] (left empty by [`evaluate_with`]).
+    scratch: PoseScratch,
+}
+
+/// Working storage of a pose evaluation that does not outlive it: the per-node weighted
+/// sums of a layer and sampling buffers. [`evaluate_into`] keeps one in each
+/// [`PoseBuffer`]; a crowd evaluated with [`evaluate_with`] shares a few (one per thread
+/// of work) instead, so each character keeps only its pose: the sums are written and read
+/// again for every node of every character, and a crowd's worth of them does not fit in
+/// the processor's caches.
+#[derive(Clone, Debug, Default)]
+pub struct PoseScratch {
     accums: Vec<NodeAccum>,
     sample: Vec<f32>,
     reference: Vec<f32>,
+    /// The sampled clip's keyframe positions, per timeline (see [`Clip::keys_at`]).
+    keys: Vec<KeyPos>,
+}
+
+impl PoseScratch {
+    /// Empty scratch (it grows to the largest node count evaluated with it).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
 }
 
 impl PoseBuffer {
@@ -211,16 +259,6 @@ impl PoseBuffer {
             })
             .collect()
     }
-
-    fn reset(&mut self, node_count: usize) {
-        if self.nodes.len() != node_count {
-            self.nodes.resize_with(node_count, NodeSlot::default);
-            self.accums.resize_with(node_count, NodeAccum::default);
-        }
-        for n in &mut self.nodes {
-            n.clear();
-        }
-    }
 }
 
 /// The yaw (rotation about +Y) of a rotation, in radians.
@@ -240,49 +278,37 @@ fn with_yaw(q: Quat, yaw: f32) -> Quat {
     (Quat::from_rotation_y(yaw) * twist.inverse() * q).normalize()
 }
 
-/// Samples `channel` at `time` into `out`, holding the root-motion node's X/Z (and optionally
-/// its yaw) at the first frame when `pin` is set.
-fn sample(channel: &Channel, time: f32, pin: Option<bool>, out: &mut [f32]) {
-    channel.sample_into(time, out);
-    let Some(pin_yaw) = pin else {
-        return;
-    };
-    match channel.property() {
-        Property::Translation if out.len() >= 3 => {
-            let start = channel.sample_vec3(0.0);
-            out[0] = start.x;
-            out[2] = start.z;
-        }
-        Property::Rotation if pin_yaw && out.len() >= 4 => {
-            let start = yaw_of(channel.sample_quat(0.0));
-            let q = with_yaw(Quat::from_slice(out), start);
-            out[..4].copy_from_slice(&q.to_array());
-        }
-        _ => {}
+/// The additive delta of a translation or scale sample `value` relative to the clip's
+/// first frame `reference` ([`additive_delta`] on its own type).
+fn additive_vec3(property: Property, value: Vec3, reference: Vec3) -> Vec3 {
+    if property == Property::Scale {
+        let delta = |v: f32, r: f32| if r.abs() > 1e-6 { v / r - 1.0 } else { 0.0 };
+        Vec3::new(
+            delta(value.x, reference.x),
+            delta(value.y, reference.y),
+            delta(value.z, reference.z),
+        )
+    } else {
+        value - reference
     }
 }
 
-/// Additive delta of a sample relative to the clip's first frame (`reference` is scratch).
+/// The additive delta of a rotation sample relative to the clip's first frame
+/// ([`additive_delta`] on its own type).
+fn additive_quat(value: Quat, reference: Quat) -> Quat {
+    let q = value * reference.inverse();
+    let q = if q.w < 0.0 { -q } else { q };
+    q.normalize()
+}
+
+/// Additive delta of a morph-weights sample relative to the clip's first frame (`reference`
+/// is scratch).
 fn additive_delta(channel: &Channel, value: &mut [f32], reference: &mut Vec<f32>) {
     reference.clear();
     reference.resize(channel.width(), 0.0);
     channel.sample_into(0.0, reference);
-    match channel.property() {
-        Property::Rotation => {
-            let q = Quat::from_slice(value) * Quat::from_slice(reference).inverse();
-            let q = if q.w < 0.0 { -q } else { q };
-            value[..4].copy_from_slice(&q.normalize().to_array());
-        }
-        Property::Scale => {
-            for (v, r) in value.iter_mut().zip(reference.iter()) {
-                *v = if r.abs() > 1e-6 { *v / *r - 1.0 } else { 0.0 };
-            }
-        }
-        Property::Translation | Property::Weights => {
-            for (v, r) in value.iter_mut().zip(reference.iter()) {
-                *v -= r;
-            }
-        }
+    for (v, r) in value.iter_mut().zip(reference.iter()) {
+        *v -= r;
     }
 }
 
@@ -309,13 +335,49 @@ pub fn evaluate_into(
     options: EvalOptions,
     buffer: &mut PoseBuffer,
 ) {
-    buffer.reset(rest.len());
-    let PoseBuffer {
-        nodes,
+    let PoseBuffer { nodes, scratch } = buffer;
+    evaluate_nodes(player, clips, rest, options, nodes, scratch);
+}
+
+/// [`evaluate_into`] with working storage of the caller's (see [`PoseScratch`]): the same
+/// pose, written into `buffer`, which then holds nothing but the pose. A scratch can serve
+/// any number of evaluations, one at a time.
+pub fn evaluate_with(
+    player: &AnimationPlayer,
+    clips: &[Clip],
+    rest: &[RestPose],
+    options: EvalOptions,
+    buffer: &mut PoseBuffer,
+    scratch: &mut PoseScratch,
+) {
+    evaluate_nodes(player, clips, rest, options, &mut buffer.nodes, scratch);
+}
+
+fn evaluate_nodes(
+    player: &AnimationPlayer,
+    clips: &[Clip],
+    rest: &[RestPose],
+    options: EvalOptions,
+    nodes: &mut Vec<NodeSlot>,
+    scratch: &mut PoseScratch,
+) {
+    let node_count = rest.len();
+    if nodes.len() != node_count {
+        nodes.resize_with(node_count, NodeSlot::default);
+    }
+    for n in nodes.iter_mut() {
+        n.clear();
+    }
+    if scratch.accums.len() < node_count {
+        scratch.accums.resize_with(node_count, NodeAccum::default);
+    }
+    let PoseScratch {
         accums,
         sample: scratch,
         reference,
-    } = buffer;
+        keys,
+    } = scratch;
+    let accums = &mut accums[..node_count];
     for (layer_index, layer) in player.layers().iter().enumerate() {
         if layer.weight() <= 0.0 {
             continue;
@@ -331,20 +393,54 @@ pub fn evaluate_into(
             }
             player.members(playback, clips, |clip, member| {
                 let weight = playback.weight * member.weight;
-                for channel in clip.channels() {
+                // One keyframe search per timeline; translations and rotations (nearly
+                // every channel of a skeleton) are sampled into their own types.
+                clip.keys_at(member.time, keys);
+                for (index, channel) in clip.channels().iter().enumerate() {
                     let node = channel.target();
                     if node >= rest.len() || !layer.includes(node) {
                         continue;
                     }
-                    scratch.clear();
-                    scratch.resize(channel.width(), 0.0);
+                    let key = keys
+                        .get(clip.timeline_of(index))
+                        .copied()
+                        .unwrap_or_else(|| channel.key_at(member.time));
                     let pin = (pin_layer && options.root_motion_node == Some(node))
                         .then_some(options.root_motion_yaw);
-                    sample(channel, member.time, pin, scratch);
-                    if additive {
-                        additive_delta(channel, scratch, reference);
+                    let property = channel.property();
+                    match property {
+                        Property::Translation | Property::Scale => {
+                            let mut v = channel.vec3_at(key);
+                            if pin.is_some() && property == Property::Translation {
+                                let start = channel.sample_vec3(0.0);
+                                v.x = start.x;
+                                v.z = start.z;
+                            }
+                            if additive {
+                                v = additive_vec3(property, v, channel.sample_vec3(0.0));
+                            }
+                            accums[node].add_vec3(property, v, weight);
+                        }
+                        Property::Rotation => {
+                            let mut q = channel.quat_at(key);
+                            if pin == Some(true) {
+                                q = with_yaw(q, yaw_of(channel.sample_quat(0.0)));
+                            }
+                            if additive {
+                                q = additive_quat(q, channel.sample_quat(0.0));
+                            }
+                            accums[node].add_quat(q, weight);
+                        }
+                        Property::Weights => {
+                            scratch.clear();
+                            scratch.resize(channel.width(), 0.0);
+                            channel.sample_key_into(key, scratch);
+                            if additive {
+                                additive_delta(channel, scratch, reference);
+                            }
+                            accums[node].add(property, scratch, weight);
+                        }
                     }
-                    accums[node].add(channel.property(), scratch, weight);
                 }
             });
         }
@@ -922,5 +1018,48 @@ mod tests {
         assert!(d.abs_diff_eq(Vec3::new(0.0, -0.2, 1.0), 1e-5), "{d}");
         assert_eq!(displacement(ch, 0.5, 0.0, 1.0, true), Vec3::ZERO);
         assert_eq!(displacement(ch, 0.5, f32::NAN, 1.0, true), Vec3::ZERO);
+    }
+
+    /// One scratch shared by evaluations of different players and models (as a crowd's
+    /// chunk shares one) gives exactly the poses each buffer's own scratch gives, with
+    /// crossfades, additive layers, morph weights and root-motion pinning.
+    #[test]
+    fn a_shared_scratch_gives_the_same_poses() {
+        let clips = vec![walk(), wave()];
+        let wide_rest: Vec<RestPose> = rest().into_iter().chain([RestPose::default()]).collect();
+        let mut crossfading = AnimationPlayer::new();
+        crossfading.layer_mut(0).unwrap().play(0, true, 1.0);
+        crossfading.advance(0.3, &clips);
+        crossfading
+            .layer_mut(0)
+            .unwrap()
+            .crossfade(1, 1.0, true, 1.0);
+        crossfading.advance(0.4, &clips);
+        let mut additive = AnimationPlayer::new();
+        additive.layer_mut(0).unwrap().play(1, true, 1.0);
+        let add = additive.layer_mut(1).unwrap();
+        add.set_mode(BlendMode::Additive);
+        add.set_weight(0.7);
+        add.play(0, true, 1.0);
+        additive.advance(0.55, &clips);
+        let pinned = EvalOptions {
+            root_motion_node: Some(0),
+            root_motion_yaw: true,
+        };
+        let cases = [
+            (&crossfading, rest(), EvalOptions::default()),
+            (&additive, wide_rest.clone(), pinned),
+            (&crossfading, wide_rest, pinned),
+            (&additive, rest(), EvalOptions::default()),
+        ];
+        let mut scratch = PoseScratch::new();
+        for (i, (player, rest, options)) in cases.iter().enumerate() {
+            let mut own = PoseBuffer::new();
+            evaluate_into(player, &clips, rest, *options, &mut own);
+            let mut shared = PoseBuffer::new();
+            evaluate_with(player, &clips, rest, *options, &mut shared, &mut scratch);
+            assert_eq!(shared.nodes(), own.nodes(), "case {i}");
+            assert!(own.nodes().iter().any(NodeSlot::is_animated), "case {i}");
+        }
     }
 }

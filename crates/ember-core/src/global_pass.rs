@@ -11,16 +11,21 @@
 //! memory), each entity's parent slot, and the subtrees to share out. A
 //! frame then
 //!
-//! 1. reads every local transform through its handle, checking that the
-//!    entity and its parent link are still the ones laid out;
-//! 2. multiplies down the hierarchy in slot order;
-//! 3. stores the results.
+//! 1. walks the slots in order, reading each local transform through its
+//!    handle (checking that the entity and its parent link are still the
+//!    ones laid out) and multiplying it by its parent's world transform,
+//!    computed earlier in the walk;
+//! 2. stores the results.
 //!
 //! The layout (an id lookup per parent and a cycle-safe walk) is only
 //! rebuilt when something was spawned, despawned or re-parented. In a large
-//! world (from [`PARALLEL_MIN`] entities) each step runs on rayon's thread
-//! pool: the second computes the few entities above the first depth that
+//! world (from [`PARALLEL_MIN`] entities) both steps run on rayon's thread
+//! pool: the first computes the few entities above the first depth that
 //! holds many subtrees, then those subtrees (the characters) in parallel.
+//! The pass is memory bound (a crowd's bones are read and written once a
+//! frame), so the local transforms are read as they are needed instead of
+//! being gathered into a buffer first: that buffer was written and read
+//! again for every entity.
 //! Every result is a product of the same factors in the same order on any
 //! number of threads, so the output is identical. The buffers are kept as
 //! well: allocating them anew made every frame touch fresh memory (20 MB at
@@ -48,6 +53,9 @@ pub(crate) const PARALLEL_MIN: usize = 8192;
 const CHUNK: usize = 1024;
 /// Subtrees per thread that make a depth worth splitting the computation at.
 const SUBTREES_PER_THREAD: usize = 4;
+/// Fewest subtrees per parallel work item (a character is a few dozen
+/// entities: one item each would cost more in scheduling than it computes).
+const SUBTREES_PER_JOB: usize = 8;
 
 /// Layout and buffers of the full transform pass (see the module docs).
 #[derive(Debug, Default)]
@@ -67,8 +75,6 @@ pub(crate) struct GlobalPass {
     subtrees: Vec<(u32, u32)>,
     /// ECS entity index -> slot, or [`NO_SLOT`].
     slot_of: Vec<u32>,
-    /// The local transforms this frame.
-    locals: Vec<Affine3A>,
     /// The world transforms this frame.
     worlds: Vec<Affine3A>,
     /// The layout describes the world's current entities.
@@ -91,56 +97,17 @@ impl GlobalPass {
     pub(crate) fn run(&mut self, ecs: &mut hecs::World, index: &IdMap<Entity>) {
         let parallel = self.force_parallel || index.len() >= PARALLEL_MIN;
         let current = {
-            let _scope = crate::profiler::scope("transforms: gather");
-            self.laid_out && self.entities.len() == index.len() && self.gather(ecs, parallel)
+            let _scope = crate::profiler::scope("transforms: compute");
+            self.laid_out && self.entities.len() == index.len() && self.compute(ecs, parallel)
         };
         if !current {
             let _scope = crate::profiler::scope("transforms: lay out");
             self.lay_out(ecs, index);
-            let found = self.gather(ecs, parallel);
+            let found = self.compute(ecs, parallel);
             debug_assert!(found, "a fresh layout matches the world");
-        }
-        {
-            let _scope = crate::profiler::scope("transforms: compute");
-            self.compute(parallel);
         }
         let _scope = crate::profiler::scope("transforms: write");
         self.write(ecs, parallel);
-    }
-
-    /// Reads every local transform into its slot; `false` if an entity of
-    /// the layout is gone or has another id or parent link.
-    fn gather(&mut self, ecs: &mut hecs::World, parallel: bool) -> bool {
-        let view = ecs.view_mut::<(&Uid, Option<&Transform>, Option<&Parent>)>();
-        let read = |locals: &mut [Affine3A],
-                    entities: &[Entity],
-                    ids: &[EntityId],
-                    parents: &[Option<EntityId>]|
-         -> bool {
-            let mut found = true;
-            let slots = locals.iter_mut().zip(entities).zip(ids).zip(parents);
-            for (((local, &e), &id), &parent) in slots {
-                match view.get(e) {
-                    Some((uid, t, p)) if uid.0 == id && p.map(|p| p.0) == parent => {
-                        *local = t.map_or(Affine3A::IDENTITY, Transform::to_affine);
-                    }
-                    _ => found = false,
-                }
-            }
-            found
-        };
-        self.locals.resize(self.entities.len(), Affine3A::IDENTITY);
-        if parallel {
-            self.locals
-                .par_chunks_mut(CHUNK)
-                .zip(self.entities.par_chunks(CHUNK))
-                .zip(self.ids.par_chunks(CHUNK))
-                .zip(self.parents.par_chunks(CHUNK))
-                .map(|(((l, e), i), p)| read(l, e, i, p))
-                .reduce(|| true, |a, b| a && b)
-        } else {
-            read(&mut self.locals, &self.entities, &self.ids, &self.parents)
-        }
     }
 
     fn slot(&self, e: Entity) -> Option<usize> {
@@ -329,33 +296,52 @@ impl GlobalPass {
         self.laid_out = true;
     }
 
-    /// World transforms from the local ones, parents first.
-    fn compute(&mut self, parallel: bool) {
-        self.worlds.resize(self.entities.len(), Affine3A::IDENTITY);
-        let (links, locals) = (&self.links, &self.locals);
-        if !parallel || self.subtrees.is_empty() {
-            for k in 0..self.worlds.len() {
-                self.worlds[k] = world_at(links, locals, k, |p| self.worlds[p]);
+    /// World transforms from the local ones, parents first, reading each
+    /// local transform as its slot is reached; `false` if an entity of the
+    /// layout is gone or has another id or parent link (the results are then
+    /// incomplete).
+    fn compute(&mut self, ecs: &mut hecs::World, parallel: bool) -> bool {
+        let view = ecs.view_mut::<(&Uid, Option<&Transform>, Option<&Parent>)>();
+        let (entities, ids, parents, links) =
+            (&self.entities, &self.ids, &self.parents, &self.links);
+        // The local transform of slot `k`, if its entity is the one laid out.
+        let local = |k: usize| match view.get(entities[k]) {
+            Some((uid, t, p)) if uid.0 == ids[k] && p.map(|p| p.0) == parents[k] => {
+                Some(t.map_or(Affine3A::IDENTITY, Transform::to_affine))
             }
-            return;
+            _ => None,
+        };
+        self.worlds.resize(entities.len(), Affine3A::IDENTITY);
+        let worlds = &mut self.worlds;
+        if !parallel || self.subtrees.is_empty() {
+            for k in 0..worlds.len() {
+                let Some(l) = local(k) else {
+                    return false;
+                };
+                worlds[k] = world_at(links[k], l, |p| worlds[p]);
+            }
+            return true;
         }
         for &k in &self.top {
             let k = k as usize;
-            self.worlds[k] = world_at(links, locals, k, |p| self.worlds[p]);
+            let Some(l) = local(k) else {
+                return false;
+            };
+            worlds[k] = world_at(links[k], l, |p| worlds[p]);
         }
         // Each subtree's slice, with the world transform of its root's
         // parent (a top entity, computed above).
+        let mut jobs: Vec<(usize, Affine3A, &mut [Affine3A])> =
+            Vec::with_capacity(self.subtrees.len());
         let bases: Vec<Affine3A> = self
             .subtrees
             .iter()
             .map(|&(start, _)| match links[start as usize] {
                 ROOT | TRAPPED => Affine3A::IDENTITY,
-                p => self.worlds[p as usize],
+                p => worlds[p as usize],
             })
             .collect();
-        let mut jobs: Vec<(usize, Affine3A, &mut [Affine3A])> =
-            Vec::with_capacity(self.subtrees.len());
-        let mut rest: &mut [Affine3A] = &mut self.worlds;
+        let mut rest: &mut [Affine3A] = worlds;
         let mut at = 0;
         for (&(start, end), &base) in self.subtrees.iter().zip(&bases) {
             let (start, end) = (start as usize, end as usize);
@@ -365,13 +351,19 @@ impl GlobalPass {
             at = end;
             jobs.push((start, base, mine));
         }
-        jobs.into_par_iter().for_each(|(start, base, out)| {
-            for j in 0..out.len() {
-                out[j] = world_at(links, locals, start + j, |p| {
-                    p.checked_sub(start).map_or(base, |i| out[i])
-                });
-            }
-        });
+        jobs.into_par_iter()
+            .with_min_len(SUBTREES_PER_JOB)
+            .all(|(start, base, out)| {
+                for j in 0..out.len() {
+                    let Some(l) = local(start + j) else {
+                        return false;
+                    };
+                    out[j] = world_at(links[start + j], l, |p| {
+                        p.checked_sub(start).map_or(base, |i| out[i])
+                    });
+                }
+                true
+            })
     }
 
     /// Stores the world transforms (and inserts the missing ones).
@@ -406,19 +398,15 @@ impl GlobalPass {
     }
 }
 
-/// The world transform of slot `k`, given the world transform of any
-/// parent slot. Roots multiply the identity, as this pass always has:
-/// results stay bit-identical to earlier versions.
+/// The world transform of a slot with parent link `link` and local
+/// transform `local`, given the world transform of any parent slot. Roots
+/// multiply the identity, as this pass always has: results stay
+/// bit-identical to earlier versions.
 #[inline]
-fn world_at(
-    links: &[u32],
-    locals: &[Affine3A],
-    k: usize,
-    parent: impl FnOnce(usize) -> Affine3A,
-) -> Affine3A {
-    match links[k] {
-        ROOT => Affine3A::IDENTITY * locals[k],
-        TRAPPED => locals[k],
-        p => parent(p as usize) * locals[k],
+fn world_at(link: u32, local: Affine3A, parent: impl FnOnce(usize) -> Affine3A) -> Affine3A {
+    match link {
+        ROOT => Affine3A::IDENTITY * local,
+        TRAPPED => local,
+        p => parent(p as usize) * local,
     }
 }

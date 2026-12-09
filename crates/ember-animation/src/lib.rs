@@ -21,7 +21,9 @@ pub mod pose;
 pub mod skin;
 
 pub use blend::{BlendPoint, BlendSpace, BlendSpaceError, MAX_BLEND_POINTS};
-pub use clip::{Channel, Clip, ClipError, Interpolation, Property, slerp_shortest, wrap_time};
+pub use clip::{
+    Channel, Clip, ClipError, Interpolation, KeyPos, Property, slerp_shortest, wrap_time,
+};
 pub use easing::Easing;
 pub use events::{EventMarker, MAX_EVENTS_PER_STEP, crossed_events, crossed_ordered, marker_order};
 pub use player::{
@@ -29,8 +31,9 @@ pub use player::{
     MAX_LAYERS, MemberSample, Playback,
 };
 pub use pose::{
-    EvalOptions, NodePose, NodeSlot, Pose, PoseBuffer, RestPose, displacement, evaluate,
-    evaluate_into, root_motion_delta, root_motion_yaw_delta, yaw_displacement, yaw_of,
+    EvalOptions, NodePose, NodeSlot, Pose, PoseBuffer, PoseScratch, RestPose, displacement,
+    evaluate, evaluate_into, evaluate_with, root_motion_delta, root_motion_yaw_delta,
+    yaw_displacement, yaw_of,
 };
 pub use skin::{
     SkinError, joint_palette, joint_palette_into, validate_inverse_binds, validate_joint_indices,
