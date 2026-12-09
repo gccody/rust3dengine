@@ -665,7 +665,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "model.set_import_settings",
         params: "path: string, settings: {scale?, up_axis?, materials?, collision?, normals?, smoothing_angle?, tangents?, optimize?, lod_count?, lod_reduction?}",
-        doc: "Change a model's import settings (missing fields keep their values; values are clamped: smoothing_angle 0-180, lod_count 0-4, lod_reduction 0.1-0.9). Placement settings affect placements made afterwards, geometry settings reload the model everywhere. Returns the stored settings.",
+        doc: "Change a model's import settings (missing fields keep their values; values are clamped: smoothing_angle 0-180, lod_count 0-4, lod_reduction 0.1-0.9). Placement settings affect placements made afterwards, geometry settings reload the model everywhere and rewrite the `lod` of its instances in the open scene (one undo step) and in other scenes and prefabs (on disk). Returns the stored settings.",
     },
     MethodDoc {
         name: "texture.import_settings",
@@ -680,7 +680,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "export.game",
         params: "out_dir: string, target?: string, player?: string, zip?: bool",
-        doc: "Export a standalone game (player executable + .pak bundle; a .app for macOS) for `target` (linux, windows or macos; default: this system). `player` is an ember-player built for the target (default: found next to the editor or in cargo's target folder). With `zip`, the game is also zipped for sharing as `<game>-<target>.zip` (executable permission recorded): next to `out_dir` when that folder is named after the target (`my-game-build/linux`), else inside it. Returns {target, package, executable, bundle, asset_count, bundle_bytes, signed, notes, zip?: {path, bytes, files}, zip_error?: string}; a zip that fails leaves the export in place and comes back as `zip_error`. Notes say what to do before sharing (macOS signing, lost executable permissions).",
+        doc: "Export a standalone game (player executable + .pak bundle; a .app for macOS) for `target` (linux, windows or macos; default: this system). `player` is an ember-player built for the target (default: found next to the editor or in cargo's target folder). With `zip`, the game is also zipped for sharing as `<game>-<target>.zip` (executable permission recorded): next to `out_dir` when that folder is named after the target (`my-game-build/linux`), else inside it. Returns {target, package, executable, bundle, asset_count, baked_models, bundle_bytes, signed, notes, zip?: {path, bytes, files}, zip_error?: string}; a zip that fails leaves the export in place and comes back as `zip_error`. Notes say what to do before sharing (macOS signing, lost executable permissions).",
     },
     MethodDoc {
         name: "export.targets",
@@ -2792,6 +2792,101 @@ mod tests {
         // One undo removes everything.
         core.undo().unwrap();
         assert_eq!(core.world.entities().len(), before);
+    }
+
+    /// Scenes and prefabs that are not open get their instances' `Lod` rewritten on disk
+    /// too (tuning kept), files without the model are not touched, and the open scene is
+    /// left to the editor (its in-memory instances are updated as an undo step).
+    #[test]
+    fn model_settings_rewrite_lods_in_closed_scenes_and_prefabs() {
+        use ember_runtime::core::assets::AssetSource;
+        use ember_runtime::core::scene::{Prefab, SceneFile, SceneSettings};
+        use ember_runtime::core::{Lod, World};
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        let crate_glb = ember_runtime::renderer::samples::crate_glb().unwrap();
+        core.write_asset_bytes("art/crate.glb", &crate_glb).unwrap();
+        let lods = |n: u32| json!({"path": "art/crate.glb", "settings": {"lod_count": n}});
+        rpc(&mut core, "model.set_import_settings", lods(3)).unwrap();
+        // Another scene and a prefab with an instance each (tuned), plus an unrelated scene.
+        let layout =
+            ember_runtime::render::load_model_nodes(core.assets.as_ref(), "art/crate.glb").unwrap();
+        let mut world = World::new();
+        let root =
+            ember_runtime::render::instantiate_model(&mut world, &layout, "art/crate.glb", "Crate");
+        let mesh_entity = world
+            .descendants(root)
+            .into_iter()
+            .find(|id| world.has::<Lod>(*id))
+            .expect("a Lod");
+        let mut tuned = world.get::<Lod>(mesh_entity).as_deref().cloned().unwrap();
+        assert_eq!(tuned.levels.len(), 3);
+        tuned.levels[0].screen_size = 0.42;
+        tuned.cull_distance = 80.0;
+        world.insert(mesh_entity, tuned).unwrap();
+        let scene = SceneFile::from_world(&world, "Other", SceneSettings::default());
+        core.write_asset_text("scenes/other.scene.ron", &scene.to_ron().unwrap())
+            .unwrap();
+        let prefab = Prefab::from_world(&world, root).unwrap();
+        core.write_asset_text("prefabs/crate.prefab.ron", &prefab.to_ron().unwrap())
+            .unwrap();
+        let unrelated = SceneFile::from_world(&World::new(), "Empty", SceneSettings::default())
+            .to_ron()
+            .unwrap();
+        core.write_asset_text("scenes/empty.scene.ron", &unrelated)
+            .unwrap();
+        let open_scene = core.scene_path.clone();
+        let open_before = std::fs::read(dir.path().join(&open_scene)).unwrap();
+
+        rpc(&mut core, "model.set_import_settings", lods(1)).unwrap();
+        let lod_in = |text: &str, prefab: bool| -> Lod {
+            let records = if prefab {
+                Prefab::from_ron(text).unwrap().entities
+            } else {
+                SceneFile::from_ron(text).unwrap().entities
+            };
+            records
+                .into_iter()
+                .find(|r| r.id == mesh_entity)
+                .and_then(|r| r.lod)
+                .expect("still a Lod")
+        };
+        for (file, prefab) in [
+            ("scenes/other.scene.ron", false),
+            ("prefabs/crate.prefab.ron", true),
+        ] {
+            let text = core.assets.read_string(file).unwrap();
+            let lod = lod_in(&text, prefab);
+            assert_eq!(lod.levels.len(), 1, "{file}");
+            assert_eq!(lod.levels[0].screen_size, 0.42, "{file}: tuning kept");
+            assert_eq!(lod.cull_distance, 80.0, "{file}");
+        }
+        assert_eq!(
+            core.assets.read_string("scenes/empty.scene.ron").unwrap(),
+            unrelated
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(&open_scene)).unwrap(),
+            open_before,
+            "the open scene is saved by the user, not rewritten"
+        );
+        // Nothing left to change: no file is written again.
+        assert!(core.sync_model_lods_in_files("art/crate.glb").is_empty());
+        // Removing the levels removes the component.
+        rpc(&mut core, "model.set_import_settings", lods(0)).unwrap();
+        let text = core.assets.read_string("scenes/other.scene.ron").unwrap();
+        let record = SceneFile::from_ron(&text)
+            .unwrap()
+            .entities
+            .into_iter()
+            .find(|r| r.id == mesh_entity)
+            .unwrap();
+        assert!(record.lod.is_none());
+        assert!(record.mesh_renderer.is_some());
     }
 
     /// Changing a model's level count rewrites the `Lod` of its placed instances (keeping

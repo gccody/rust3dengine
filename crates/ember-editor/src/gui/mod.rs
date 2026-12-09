@@ -102,7 +102,7 @@ use std::time::{Duration, Instant};
 use ember_runtime::core::EntityId;
 use ember_runtime::core::glam::{Vec2, Vec3};
 use ember_runtime::display::{display_configured, no_display_message};
-use ember_runtime::render::{SceneRenderer, game_camera, instantiate_model, model_nodes, ray_obb};
+use ember_runtime::render::{SceneRenderer, game_camera, instantiate_model, ray_obb};
 use ember_runtime::renderer::{GpuContext, WindowSurface, wgpu};
 use ember_runtime::window::create_window_gpu;
 use winit::application::ApplicationHandler;
@@ -848,13 +848,17 @@ impl App {
                     }
                 }
                 Action::ImportModel(path, at) => {
-                    let Some(gpu) = &mut self.gpu else { continue };
-                    let Some(model) = gpu.scene.model(&gpu.ctx, self.core.assets.as_ref(), &path)
-                    else {
-                        for e in gpu.scene.take_errors() {
+                    // The node layout only (no geometry processing): the viewport loads the
+                    // model itself in the background.
+                    let layout = match ember_runtime::render::load_model_nodes(
+                        self.core.assets.as_ref(),
+                        &path,
+                    ) {
+                        Ok(layout) => layout,
+                        Err(e) => {
                             self.ui.error(e);
+                            continue;
                         }
-                        continue;
                     };
                     let name = crate::core::unique_instance_name(
                         self.core.active_world(),
@@ -864,7 +868,7 @@ impl App {
                         commands::spawn_point_snapped(&self.core, self.ui.prefs.snap_translate)
                     });
                     let r = self.core.edit(&format!("Import {name}"), |w, _| {
-                        let root = instantiate_model(w, &model_nodes(&model), &path, &name);
+                        let root = instantiate_model(w, &layout, &path, &name);
                         let _ =
                             w.insert(root, ember_runtime::core::Transform::from_translation(pos));
                         Ok(root)
@@ -1275,6 +1279,10 @@ impl App {
             gpu.scene.set_lod_overrides(self.core.lod_previews());
             gpu.scene
                 .sync_probe_bakes(self.core.probe_bake_generation());
+            // Models load on worker threads: a big import never freezes the editor.
+            gpu.scene.set_background_loading(Some(
+                self.core.assets.clone() as Arc<dyn ember_runtime::core::assets::AssetSource>
+            ));
             gpu.scene.render(
                 &gpu.ctx,
                 world,
@@ -1290,6 +1298,12 @@ impl App {
             );
             for e in gpu.scene.take_errors() {
                 self.core.log.error("assets", e);
+            }
+            self.ui.model_loads = gpu.scene.model_loads();
+            if !self.ui.model_loads.is_empty() {
+                // Finished loads are picked up by the next frame, even while idle.
+                self.egui_ctx
+                    .request_repaint_after(Duration::from_millis(100));
             }
             if self.ui.view.stats {
                 self.ui.render_stats = Some(gpu.scene.frame_stats());

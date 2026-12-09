@@ -1108,6 +1108,7 @@ mod tests {
             executable: out.join("space-game.exe"),
             bundle: out.join("space-game.pak"),
             asset_count: 7,
+            baked_models: 0,
             bundle_bytes: 2 << 20,
             executable_bytes: 30 << 20,
             signed: false,

@@ -523,3 +523,197 @@ fn levels_whose_node_is_gone_draw_the_next_finer_level() {
     );
     assert!(r.take_errors().is_empty());
 }
+
+/// With background loading (the editor's live viewport) a model is parsed and processed on
+/// a worker: the frame that first needs it does not wait, the model appears once it is
+/// uploaded, a model whose settings change keeps drawing its previous version until the new
+/// one is ready, and offscreen renders (screenshots) wait for the load.
+#[test]
+fn background_loads_never_block_live_frames() {
+    use ember_runtime::render::{SceneRenderer, game_camera};
+    use ember_runtime::renderer::GpuContext;
+    use ember_runtime::renderer::wgpu::TextureFormat;
+    let Ok(ctx) = GpuContext::new_headless() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let (dir, assets) = project();
+    settings_file(dir.path(), "m/crate.glb", &lod_settings(2));
+    let world = SceneFile::from_ron(SCENE).unwrap().to_world().unwrap();
+    let crate_id = world
+        .entities()
+        .into_iter()
+        .find(|&id| {
+            world
+                .get::<MeshRenderer>(id)
+                .is_some_and(|m| matches!(m.mesh, ember_runtime::core::MeshSource::Gltf { .. }))
+        })
+        .unwrap();
+    let settings = SceneSettings::default();
+    let mut r = SceneRenderer::new(&ctx, TextureFormat::Rgba8UnormSrgb).unwrap();
+    r.set_background_loading(Some(assets.clone()));
+    assert!(r.background_loading());
+    let live = |r: &mut SceneRenderer| {
+        let _ = r.prepare(
+            &ctx,
+            &world,
+            &settings,
+            assets.as_ref(),
+            game_camera(&world),
+            &[],
+            &[],
+            32,
+            32,
+        );
+    };
+    live(&mut r);
+    // The live frame went on without the model: it is loading.
+    assert!(!r.is_cached("m/crate.glb"));
+    let loads = r.model_loads();
+    assert_eq!(loads.len(), 1);
+    assert_eq!(loads[0].path, "m/crate.glb");
+    assert!((0.0..=1.0).contains(&loads[0].progress));
+    assert!(
+        r.local_bounds(&ctx, assets.as_ref(), &world, crate_id)
+            .is_none()
+    );
+    // Finished loads are picked up between frames.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while r.finish_model_loads(&ctx) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the load never finished"
+        );
+        std::thread::yield_now();
+    }
+    assert!(r.is_cached("m/crate.glb"));
+    assert!(r.model_loads().is_empty());
+    live(&mut r);
+    assert!(
+        r.local_bounds(&ctx, assets.as_ref(), &world, crate_id)
+            .is_some()
+    );
+    assert!(r.take_errors().is_empty());
+
+    // A settings change: the previous version draws while the new one loads.
+    settings_file(dir.path(), "m/crate.glb", &lod_settings(3));
+    assert_eq!(
+        r.reload_changed_assets(assets.as_ref()),
+        vec!["m/crate.glb"]
+    );
+    live(&mut r);
+    assert_eq!(r.model_loads().len(), 1);
+    assert!(
+        r.local_bounds(&ctx, assets.as_ref(), &world, crate_id)
+            .is_some()
+    );
+    // A screenshot waits for it and shows the new version.
+    r.render_to_rgba(
+        &ctx,
+        &world,
+        &settings,
+        assets.as_ref(),
+        game_camera(&world),
+        &[],
+        &[],
+        32,
+        32,
+    )
+    .unwrap();
+    assert!(r.model_loads().is_empty(), "{:?}", r.model_loads());
+    assert!(r.is_cached("m/crate.glb"));
+    assert!(r.take_errors().is_empty());
+
+    // Turning it off forgets everything in flight; loads are synchronous again.
+    r.clear_asset_cache();
+    r.set_background_loading(None);
+    live(&mut r);
+    assert!(r.is_cached("m/crate.glb"));
+    assert!(r.model_loads().is_empty());
+}
+
+/// How long the thread that renders is blocked when a big model first appears, loading
+/// synchronously (as the editor viewport did) and in the background (release:
+/// `cargo test --release -p ember-runtime --test import_settings freeze_times -- --ignored
+/// --nocapture`).
+#[test]
+#[ignore = "timing report"]
+fn freeze_times() {
+    use ember_runtime::render::{SceneRenderer, game_camera};
+    use ember_runtime::renderer::glb::{GlbBuilder, GlbNode, PrimitiveAttributes};
+    use ember_runtime::renderer::wgpu::TextureFormat;
+    use ember_runtime::renderer::{GpuContext, MeshData};
+    use std::time::{Duration, Instant};
+    let Ok(ctx) = GpuContext::new_headless() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    for n in [250u32, 700] {
+        let mut mesh = MeshData::plane(glam::Vec2::splat(100.0), n);
+        for v in &mut mesh.vertices {
+            let [x, _, z] = v.position;
+            v.position[1] = (x * 0.31).sin() * 3.0 + (z * 0.17).cos() * 5.0;
+        }
+        let mut b = GlbBuilder::new();
+        let m = b.add_mesh("Ground", &[(&mesh, None, PrimitiveAttributes::default())]);
+        let root = b.add_node(GlbNode {
+            name: "Ground".into(),
+            mesh: Some(m),
+            ..GlbNode::default()
+        });
+        b.set_scene_roots(vec![root]);
+        let glb = b.to_glb().unwrap();
+        for background in [false, true] {
+            let (dir, assets) = project();
+            write(dir.path(), "m/crate.glb", &glb);
+            settings_file(
+                dir.path(),
+                "m/crate.glb",
+                &ModelImportSettings {
+                    normals: NormalsImport::Smooth,
+                    lod_count: 4,
+                    optimize: true,
+                    ..ModelImportSettings::default()
+                },
+            );
+            let world = SceneFile::from_ron(SCENE).unwrap().to_world().unwrap();
+            let settings = SceneSettings::default();
+            let mut r = SceneRenderer::new(&ctx, TextureFormat::Rgba8UnormSrgb).unwrap();
+            if background {
+                r.set_background_loading(Some(assets.clone()));
+            }
+            let start = Instant::now();
+            let mut longest = Duration::ZERO;
+            let mut frames = 0;
+            while !r.is_cached("m/crate.glb") {
+                let t = Instant::now();
+                let _ = r.prepare(
+                    &ctx,
+                    &world,
+                    &settings,
+                    assets.as_ref(),
+                    game_camera(&world),
+                    &[],
+                    &[],
+                    64,
+                    64,
+                );
+                longest = longest.max(t.elapsed());
+                frames += 1;
+                if frames % 64 == 0 {
+                    std::thread::yield_now();
+                }
+            }
+            eprintln!(
+                "{} triangles, {}: longest frame {longest:?}, model drawn after {:?} ({frames} frames)",
+                mesh.triangle_count(),
+                if background {
+                    "background"
+                } else {
+                    "synchronous"
+                },
+                start.elapsed()
+            );
+        }
+    }
+}

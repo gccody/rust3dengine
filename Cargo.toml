@@ -114,6 +114,11 @@ cranelift-native = "0.138.1"
 libc = "0.2.180"
 windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
 
+# Fast non-cryptographic hashing for the import-time geometry processing
+# (`ember-renderer/src/mesh_process.rs`: millions of welding and edge lookups,
+# where SipHash dominated). Already in the tree through wgpu/naga.
+rustc-hash = "2.1"
+
 # Dev
 tempfile = "3"
 criterion = "0.8"

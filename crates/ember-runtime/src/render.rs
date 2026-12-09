@@ -65,7 +65,10 @@ use ember_renderer::{
     UvTransform,
 };
 
+mod model_loads;
 mod particle_draws;
+
+pub use model_loads::ModelLoad;
 
 use crate::hud::{HudRenderer, UiCommand};
 use crate::scene_manager::{AssetUploadQueue, DecodedAsset, scene_assets};
@@ -131,6 +134,7 @@ fn files_changed(assets: &dyn AssetSource, files: &FileTimes) -> bool {
 }
 
 /// A cached model (`None` when loading failed).
+#[derive(Debug)]
 struct CachedModel {
     model: Option<Arc<ImportedModel>>,
     files: FileTimes,
@@ -781,6 +785,8 @@ pub struct SceneRenderer {
     retained: Option<RetainedDraws>,
     /// How this extraction's draws differ from the last one's.
     delta: DrawDelta,
+    /// Background model loading, when the host turned it on (see [`model_loads`]).
+    background: Option<model_loads::BackgroundModels>,
 }
 
 /// The draws a mesh renderer resolved to (meshes and complete material parameters, without
@@ -931,6 +937,7 @@ impl SceneRenderer {
             extract_count: 0,
             retained: None,
             delta: DrawDelta::default(),
+            background: None,
         })
     }
 
@@ -959,6 +966,9 @@ impl SceneRenderer {
         for path in models {
             self.drop_model(&path);
         }
+        for path in self.background_paths() {
+            self.forget_background(&path);
+        }
         let textures: Vec<(String, bool)> = self.textures.keys().cloned().collect();
         for key in textures {
             self.drop_texture(&key);
@@ -973,7 +983,14 @@ impl SceneRenderer {
 
     fn drop_model(&mut self, path: &str) {
         self.draw_epoch += 1;
-        if let Some(model) = self.models.remove(path).and_then(|c| c.model) {
+        if let Some(cached) = self.models.remove(path) {
+            self.destroy_model(cached.model);
+        }
+    }
+
+    /// Frees the GPU resources of a model that is no longer cached.
+    fn destroy_model(&mut self, model: Option<Arc<ImportedModel>>) {
+        if let Some(model) = model {
             for m in &model.meshes {
                 self.renderer.destroy_mesh(*m);
             }
@@ -1153,7 +1170,10 @@ impl SceneRenderer {
             .map(|(p, _)| p.clone())
             .collect();
         for path in models {
-            self.drop_model(&path);
+            // With background loading the old version draws until the new one is ready.
+            if !self.keep_while_reloading(&path) {
+                self.drop_model(&path);
+            }
             changed.push(path);
         }
         let textures: Vec<(String, bool)> = self
@@ -1209,6 +1229,11 @@ impl SceneRenderer {
             .collect();
         for path in models {
             self.drop_model(&path);
+        }
+        for path in self.background_paths() {
+            if !used.models.contains(&path) {
+                self.forget_background(&path);
+            }
         }
         let textures: Vec<(String, bool)> = self
             .textures
@@ -1272,6 +1297,8 @@ impl SceneRenderer {
                     if self.models.contains_key(&path) {
                         continue;
                     }
+                    // Decoded already: a background load of it is not needed any more.
+                    self.forget_background(&path);
                     let model = match self.renderer.import_parsed_gltf(ctx, &scene) {
                         Ok(m) => Some(Arc::new(m)),
                         Err(e) => {
@@ -1335,6 +1362,9 @@ impl SceneRenderer {
     ) -> Option<Arc<ImportedModel>> {
         if let Some(m) = self.models.get(path) {
             return m.model.clone();
+        }
+        if let Some(drawn) = self.background_model(ctx, assets, path) {
+            return drawn;
         }
         // External buffers, images and the import settings are watched for changes as well.
         let (entry, files) = match crate::asset_import::parse_model(
@@ -1569,6 +1599,11 @@ impl SceneRenderer {
         view: LodView,
     ) -> Option<DirectionalLightDesc> {
         let gather = ember_core::profiler::scope("extract: gather");
+        self.lod_view = view;
+        self.finish_model_loads(ctx);
+        if view == LodView::Offscreen {
+            self.wait_for_world_models(ctx, world);
+        }
         self.maintain(world, assets);
         let inactive = world.inactive_entities();
         let scene = SceneContents::gather_lights(world, &inactive);

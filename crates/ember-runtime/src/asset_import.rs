@@ -17,8 +17,10 @@
 //! ([`AssetSource::cache_dir`], `<project>/.ember/cache/geometry`) and reused while the
 //! model's geometry, node structure and settings are unchanged
 //! ([`ember_renderer::geometry_cache`]): only the first load after an import or a settings
-//! change pays for it. Sources without a cache directory (packed bundles) process on every
-//! load.
+//! change pays for it. Packed bundles have no cache directory; the export bakes the
+//! processed geometry into them instead ([`bake_geometry`], [`baked_geometry_path`]), and
+//! a load reads that entry when it matches. Background work runs on its own thread pool
+//! ([`import_pool`]) so it never holds up a frame's parallel work.
 //!
 //! Images referenced by an external `.gltf` file are separate assets: when one has its own
 //! `.import.ron`, its colour space, size and mipmap settings apply to the model's textures
@@ -33,8 +35,66 @@ use ember_renderer::TextureOptions;
 use ember_renderer::geometry_cache;
 use ember_renderer::gltf_import::{GltfScene, ParseOptions, parse_gltf_with_options};
 use ember_renderer::image_data::Rgba8Image;
-use ember_renderer::mesh_process::{MeshProcessing, NormalGeneration, process_scene};
+use ember_renderer::mesh_process::{
+    MeshProcessing, NormalGeneration, ProcessProgress, process_scene, process_scene_with_progress,
+};
 use ember_renderer::texture_options::fit_image;
+
+/// The thread pool that background asset work (model parsing and geometry processing,
+/// texture decoding) runs on, one thread fewer than the machine has (at least one); `None`
+/// when the operating system refused the threads.
+///
+/// Import processing spreads over rayon's workers for seconds at a time; on rayon's global
+/// pool it would hold the workers that the frame's own parallel work (draw lists, physics)
+/// waits for, so a loading model would make the editor or the game stutter. Work run here
+/// ([`on_import_pool`], [`spawn_import`]) keeps its inner parallelism on this pool.
+#[must_use]
+pub fn import_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map_or(2, std::num::NonZeroUsize::get)
+            .saturating_sub(1)
+            .max(1);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("ember-import-{i}"))
+            .build()
+            .map_err(|e| log::warn!("import thread pool: {e}; importing on the caller's threads"))
+            .ok()
+    })
+    .as_ref()
+}
+
+/// Runs `f` on the [`import_pool`] and waits for it (on the calling thread when there is no
+/// pool).
+pub fn on_import_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    match import_pool() {
+        Some(pool) => pool.install(f),
+        None => f(),
+    }
+}
+
+/// Starts `f` on the [`import_pool`] without waiting (on a new thread when there is no
+/// pool). Returns `false`, without running `f`, when no thread could be started.
+pub fn spawn_import(f: impl FnOnce() + Send + 'static) -> bool {
+    match import_pool() {
+        Some(pool) => {
+            pool.spawn(f);
+            true
+        }
+        None => match std::thread::Builder::new()
+            .name("ember-import".into())
+            .spawn(f)
+        {
+            Ok(_) => true,
+            Err(e) => {
+                log::error!("could not start an import thread: {e}");
+                false
+            }
+        },
+    }
+}
 
 /// The renderer processing for model settings.
 #[must_use]
@@ -149,6 +209,20 @@ pub fn parse_model(
     path: &str,
     detail: ModelDetail,
 ) -> Result<ParsedModel, String> {
+    parse_model_with_progress(assets, path, detail, None)
+}
+
+/// [`parse_model`] reporting the geometry processing to `progress` (it stays at zero when
+/// the geometry cache already holds the result).
+///
+/// # Errors
+/// The model cannot be read or parsed.
+pub fn parse_model_with_progress(
+    assets: &dyn AssetSource,
+    path: &str,
+    detail: ModelDetail,
+    progress: Option<&ProcessProgress>,
+) -> Result<ParsedModel, String> {
     let (settings, problem) = model_settings(assets, path);
     let mut processing = mesh_processing(&settings);
     if detail == ModelDetail::Layout {
@@ -164,6 +238,28 @@ pub fn parse_model(
             processing
         },
     };
+    let (mut scene, files) = parse_raw(assets, path, options)?;
+    if cached {
+        process_geometry(assets, path, &mut scene, &processing, progress);
+    }
+    let mut warnings: Vec<String> = problem.into_iter().collect();
+    warnings.extend(scene.warnings.iter().map(|w| format!("{path}: {w}")));
+    let mut files = files;
+    apply_image_settings(assets, path, &mut scene, &mut files, &mut warnings);
+    Ok(ParsedModel {
+        scene,
+        files,
+        warnings,
+    })
+}
+
+/// Reads and parses the model at `path` with `options`, recording every file read (the
+/// model, its settings, external buffers and images) for hot reload.
+fn parse_raw(
+    assets: &dyn AssetSource,
+    path: &str,
+    options: ParseOptions,
+) -> Result<(GltfScene, Vec<String>), String> {
     let files =
         std::cell::RefCell::new(vec![path.to_string(), import_settings::settings_path(path)]);
     let bytes = assets.read(path).map_err(|e| format!("{path}: {e}"))?;
@@ -172,20 +268,104 @@ pub fn parse_model(
         files.borrow_mut().push(p.clone());
         assets.read(&p).ok()
     };
-    let mut scene =
+    let scene =
         parse_gltf_with_options(&bytes, &loader, options).map_err(|e| format!("{path}: {e}"))?;
-    if cached {
-        process_geometry(assets, path, &mut scene, &processing);
+    Ok((scene, files.into_inner()))
+}
+
+/// Folder of an exported bundle that holds the processed geometry of its models (a dot
+/// folder: no project file can be packed there, see `crate::export::is_packable`).
+pub const BAKED_GEOMETRY_DIR: &str = ".ember/geometry";
+
+/// Largest baked geometry entry read or written (bigger models process on load).
+pub const MAX_BAKED_GEOMETRY_BYTES: u64 = 1 << 30;
+
+/// Where an exported bundle keeps the processed geometry of the model at `path`.
+#[must_use]
+pub fn baked_geometry_path(path: &str) -> String {
+    format!("{BAKED_GEOMETRY_DIR}/{path}.geom")
+}
+
+/// The processed geometry of the model at `path` as a bundle entry
+/// ([`baked_geometry_path`]), so an exported game loads it instead of processing the model
+/// on every start; `None` when its settings process nothing. Reuses the project's geometry
+/// cache entry when it is current, else processes the model (on the calling thread).
+///
+/// # Errors
+/// The model cannot be read or parsed, or the entry is larger than
+/// [`MAX_BAKED_GEOMETRY_BYTES`].
+pub fn bake_geometry(assets: &dyn AssetSource, path: &str) -> Result<Option<Vec<u8>>, String> {
+    let (settings, problem) = model_settings(assets, path);
+    if let Some(problem) = problem {
+        return Err(problem);
     }
-    let mut warnings: Vec<String> = problem.into_iter().collect();
-    warnings.extend(scene.warnings.iter().map(|w| format!("{path}: {w}")));
-    let mut files = files.into_inner();
-    apply_image_settings(assets, path, &mut scene, &mut files, &mut warnings);
-    Ok(ParsedModel {
-        scene,
-        files,
-        warnings,
-    })
+    let processing = mesh_processing(&settings);
+    if processing.is_identity() {
+        return Ok(None);
+    }
+    let options = ParseOptions {
+        decode_textures: false,
+        processing: MeshProcessing::default(),
+    };
+    let (mut scene, _) = parse_raw(assets, path, options)?;
+    let key = geometry_cache::key(&scene, &processing);
+    let cached = geometry_cache_file(assets, path)
+        .and_then(|file| std::fs::read(file).ok())
+        .filter(|entry| geometry_cache::apply(&mut scene.clone(), entry, key).is_ok());
+    let entry = match cached {
+        Some(entry) => entry,
+        None => geometry_cache::process_and_encode(&mut scene, &processing, key),
+    };
+    if entry.len() as u64 > MAX_BAKED_GEOMETRY_BYTES {
+        return Err(format!(
+            "{path}: processed geometry is {} MiB, more than a bundle holds per model ({} MiB); it is processed on load",
+            entry.len() >> 20,
+            MAX_BAKED_GEOMETRY_BYTES >> 20
+        ));
+    }
+    Ok(Some(entry))
+}
+
+/// Restores processed geometry baked into the asset source (an exported bundle) when it is
+/// there and matches this model and its settings.
+fn apply_baked(
+    assets: &dyn AssetSource,
+    path: &str,
+    scene: &mut GltfScene,
+    key: geometry_cache::CacheKey,
+) -> bool {
+    let baked = baked_geometry_path(path);
+    if !assets.exists(&baked) {
+        return false;
+    }
+    if assets
+        .size(&baked)
+        .is_some_and(|size| size > MAX_BAKED_GEOMETRY_BYTES)
+    {
+        log::warn!("{path}: baked geometry is too large; processing it");
+        return false;
+    }
+    let entry = match assets.read(&baked) {
+        Ok(entry) if entry.len() as u64 <= MAX_BAKED_GEOMETRY_BYTES => entry,
+        Ok(_) => {
+            log::warn!("{path}: baked geometry is too large; processing it");
+            return false;
+        }
+        Err(e) => {
+            log::warn!("{path}: baked geometry unreadable ({e}); processing it");
+            return false;
+        }
+    };
+    match geometry_cache::apply(scene, &entry, key) {
+        Ok(()) => {
+            log::debug!("{path}: processed geometry read from the bundle");
+            true
+        }
+        Err(e) => {
+            log::warn!("{path}: baked geometry not used ({e}); processing it");
+            false
+        }
+    }
 }
 
 /// The cache entry of the model at `path`, one per model (a changed model or settings
@@ -212,12 +392,19 @@ fn process_geometry(
     path: &str,
     scene: &mut GltfScene,
     p: &MeshProcessing,
+    progress: Option<&ProcessProgress>,
 ) {
+    let key = geometry_cache::key(scene, p);
+    if apply_baked(assets, path, scene, key) {
+        return;
+    }
     let Some(file) = geometry_cache_file(assets, path) else {
-        process_scene(scene, p);
+        match progress {
+            Some(progress) => process_scene_with_progress(scene, p, progress),
+            None => process_scene(scene, p),
+        }
         return;
     };
-    let key = geometry_cache::key(scene, p);
     if let Ok(entry) = std::fs::read(&file) {
         match geometry_cache::apply(scene, &entry, key) {
             Ok(()) => {
@@ -227,7 +414,7 @@ fn process_geometry(
             Err(e) => log::debug!("{path}: geometry cache entry not used: {e}"),
         }
     }
-    let entry = geometry_cache::process_and_encode(scene, p, key);
+    let entry = geometry_cache::process_and_encode_with_progress(scene, p, key, progress);
     let stored = file
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)

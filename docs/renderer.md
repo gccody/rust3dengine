@@ -912,20 +912,49 @@ Consumers that only need a model's structure (layouts for placement, clip librar
 mesh colliders) parse with `ModelDetail::Layout`: the same nodes, generated levels pointing at
 the original meshes, no processing work.
 
+Processing runs on the import thread pool (`ember_runtime::asset_import::import_pool`, one
+thread fewer than the machine has, so a frame's own parallel work never waits behind it):
+primitives are processed in parallel, and the levels of detail of a primitive come from one
+collapse sequence (each level continues from the previous one) instead of one simplification
+per level. On a 20-thread desktop (release build, smooth normals, optimisation, four levels
+at half the triangles each) a 126,000-triangle mesh takes 0.3 s (0.7 s before) and a
+983,000-triangle one 2.8 s (6.7–7.7 s before); `cargo test --release -p ember-renderer --lib
+processing_timings -- --ignored --nocapture` measures it.
+
 Processing is cached: the first load after an import or a settings change processes the
-geometry (about 1 s for 125,000 triangles and 11 s for a million with optimisation and four
-levels) and stores the result in `<project>/.ember/cache/geometry/` (one entry per model,
+geometry and stores the result in `<project>/.ember/cache/geometry/` (one entry per model,
 written atomically; `ember_renderer::geometry_cache`). Later loads (scene opens, play, previews,
 the player run from a project folder) read it back while the model's geometry, node structure
 and settings are unchanged; the key is a hash of exactly that input, so stale entries are never
-used, and a damaged entry is processed again. Packed bundles (exported games) have no cache
-directory and process on every load.
+used, and a damaged entry is processed again.
+
+**In the editor nothing waits for it.** The viewport's `SceneRenderer` loads models in the
+background (`SceneRenderer::set_background_loading`, `render/model_loads.rs`): a model that is
+not loaded yet is parsed, processed and its textures decoded on the import pool while frames
+keep coming; it draws nothing until it is uploaded (a model being reloaded after a file or
+settings change keeps drawing its previous version), and the status bar shows *Processing
+<model> (n%)* meanwhile (`SceneRenderer::model_loads`). The UI thread only uploads the result:
+the longest frame while a 983,000-triangle model with four levels first appears is about
+0.14 s (the GPU upload), where the editor used to stop for the whole processing (3.0 s;
+`cargo test --release -p ember-runtime --test import_settings freeze_times -- --ignored
+--nocapture`). Offscreen renders (screenshots, `render.screenshot`, lighting bakes) wait for
+the models their world uses, so they never miss one. Placing a model needs only its node
+layout (`ModelDetail::Layout`, no processing). Asset previews and asynchronous scene loads
+also process on the import pool.
+
+**Exported games ship it processed.** A packed bundle has no cache, so the export bakes the
+processed geometry of every model whose settings process it into the bundle
+(`.ember/geometry/<model>.geom`, the cache entry format: magic, format version, the key of
+the input, every length and index checked on read, at most 1 GiB per model; `ExportReport::
+baked_models`). The game reads it instead of processing; an entry that does not match the
+model and its settings (or is damaged) is ignored and the model is processed as before. A
+model that cannot be baked is listed in the export's notes.
 
 Placed instances store their levels in a `Lod` component by node index. Saving a model's
 settings in the editor rewrites the `Lod` of its instances in the open scene (one undo step),
 keeping their tuned screen sizes and culling; a `Lod` that also lists other meshes is left
-alone. In scenes that were not open, a level whose node no longer exists draws the next finer
-level until the instance is placed again or the settings are saved with the scene open.
+alone. The project's other scenes and prefab files get the same rewrite on disk (atomically,
+not undoable; the console lists the files), so their instances draw the new levels too.
 
 ### Image-based lighting (computed on the GPU at load)
 
