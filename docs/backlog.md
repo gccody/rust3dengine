@@ -125,12 +125,6 @@ Remaining after the r4-gameplay fixes:
   masked surfaces only; a colour texture plus a normal map rather than a full
   material asset (roughness, metalness and emission are constants per decal).
 * Particles: trails are CPU-expanded strips (at most 2¹⁹ points per frame).
-* Audio: kira's cpal backend checks for a new default output device every
-  500 ms by opening it again; through ALSA's PipeWire plugin each check
-  creates a PipeWire context (loading its modules with `dlopen`, two
-  threads) on kira's stream thread (seen as 230 opens a minute in Truck
-  Town's benchmark). Kira has no setting for it; a patched copy or a
-  device-change notification instead of polling would remove it.
 
 ## Godot comparison (`projects/brackeys3d`, 2026-12-04)
 

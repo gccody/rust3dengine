@@ -218,6 +218,20 @@ last changed, smoothed over 100 ms, so positions updated by 60 Hz physics
 steps and rendered at 144 Hz give a steady estimate; jumps faster than the
 speed of sound count as teleports.
 
+## Output device
+
+`Audio::new()` opens the platform's default output device and hands it to
+kira by name. Left to choose the default itself, kira checks for a new
+default device every 500 ms by opening it again; through ALSA's PipeWire
+plugin each check created a PipeWire context (modules loaded with `dlopen`,
+two threads), 120 times a minute, without ever finding a change: ALSA's
+`default` is one virtual device that PipeWire or PulseAudio route to the
+current sink. Switching the output (headphones plugged in, a new default
+sink) is still followed: on Linux by the sound server, on Windows by cpal,
+which reports the change as an invalidated stream that kira answers by
+reopening the default device, and on macOS by CoreAudio's default device
+(kira never polled there).
+
 ## Headless operation and inspection
 
 `Audio::silent()` (and `Audio::new()` without a device) runs kira's mock
