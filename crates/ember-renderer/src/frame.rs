@@ -937,6 +937,16 @@ pub struct DecalDesc {
     pub depth_fade: f32,
     /// Whether the decal changes the surface colour (`false`: normals only, e.g. dents).
     pub affect_color: bool,
+    /// Whether the decal replaces the surface's roughness and metalness with
+    /// [`Self::roughness`] and [`Self::metallic`] (weighted by its coverage).
+    pub affect_surface: bool,
+    /// Roughness painted when [`Self::affect_surface`] is on (0–1).
+    pub roughness: f32,
+    /// Metalness painted when [`Self::affect_surface`] is on (0–1).
+    pub metallic: f32,
+    /// Linear emission (strength included, 0–1000 per channel), multiplied with the colour
+    /// texture and the coverage and added to the surface's own emission.
+    pub emission: Vec3,
     /// Draw order: higher values are layered on top; equal values keep submission order.
     pub sort: i32,
     /// Decal layers the decal paints (bit `i` = layer `i + 1`): only surfaces whose
@@ -955,6 +965,10 @@ impl Default for DecalDesc {
             angle_fade: 0.1,
             depth_fade: 0.1,
             affect_color: true,
+            affect_surface: false,
+            roughness: 0.5,
+            metallic: 0.0,
+            emission: Vec3::ZERO,
             sort: 0,
             cull_mask: u8::MAX,
         }

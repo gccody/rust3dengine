@@ -3531,7 +3531,10 @@ mod tests {
         rpc(
             &mut core,
             "component.patch",
-            json!({"id": id, "component": "decal", "value": {"affect_color": false}}),
+            json!({"id": id, "component": "decal", "value": {
+                "affect_color": false, "affect_surface": true, "roughness": 0.05,
+                "emission_strength": 4.0,
+            }}),
         )
         .unwrap();
         let d = rpc(
@@ -3541,6 +3544,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d["affect_color"], false);
+        assert_eq!(d["affect_surface"], true);
+        assert_eq!(d["roughness"], 0.05_f32 as f64);
+        assert_eq!(d["emission_strength"], 4.0);
+        assert_eq!(d["metallic"], 0.0, "defaults fill in");
         assert_eq!(d["texture"], "decals/scorch.png");
     }
 

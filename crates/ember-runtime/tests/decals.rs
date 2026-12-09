@@ -195,3 +195,64 @@ fn textured_decals_cut_by_alpha_and_missing_textures_skip() {
         "{errors:?}"
     );
 }
+
+#[test]
+fn moving_objects_on_their_own_decal_layer_are_skipped() {
+    let Some(ctx) = gpu() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let assets = FsAssetSource::new(dir.path());
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    // A crate passing through the decal's box: on decal layer 2 it keeps its own colour
+    // while the floor (layer 1) is painted by a decal that paints layer 1 only.
+    let decal = Decal {
+        cull_mask: ember_runtime::core::decal::STATIC_DECAL_LAYERS,
+        size: Vec3::new(4.0, 4.0, 3.0),
+        ..red()
+    };
+    let (mut world, _) = scene(decal);
+    let mover = world.spawn_named("Crate");
+    world
+        .insert(mover, Transform::from_translation(Vec3::new(0.0, 0.5, 0.0)))
+        .unwrap();
+    let mut mr = MeshRenderer::primitive(Primitive::Cube, Material::color(Vec3::splat(0.8)));
+    mr.decal_layers = 0b10;
+    world.insert(mover, mr).unwrap();
+    world.update_global_transforms();
+    let img = shoot(&mut renderer, &ctx, &world, &assets);
+    let c = SIZE / 2;
+    assert!(is_grey(px(&img, c, c)), "the crate: {:?}", px(&img, c, c));
+    // The floor beside the crate, inside the box, is painted.
+    assert!(is_red(px(&img, c + 10, c)), "{:?}", px(&img, c + 10, c));
+    // On the default layer the crate is painted like everything else.
+    world.get_mut::<MeshRenderer>(mover).unwrap().decal_layers = 1;
+    let img = shoot(&mut renderer, &ctx, &world, &assets);
+    assert!(is_red(px(&img, c, c)), "{:?}", px(&img, c, c));
+}
+
+#[test]
+fn decals_glow_on_top_of_the_surface() {
+    let Some(ctx) = gpu() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let assets = FsAssetSource::new(dir.path());
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    let glow = Decal {
+        affect_color: false,
+        emission: Vec3::new(0.0, 1.0, 0.0),
+        emission_strength: 3.0,
+        ..red()
+    };
+    let (world, _) = scene(glow);
+    let img = shoot(&mut renderer, &ctx, &world, &assets);
+    let c = SIZE / 2;
+    let p = px(&img, c, c);
+    assert!(
+        p[1] > 250 && p[0] < 250,
+        "green glow on the grey floor: {p:?}"
+    );
+    assert!(is_grey(px(&img, 2, 2)), "{:?}", px(&img, 2, 2));
+    assert!(renderer.take_errors().is_empty());
+}
