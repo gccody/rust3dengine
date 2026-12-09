@@ -119,18 +119,8 @@ strip parsing).
    custom-shaded ones, every frame) and uploads only their part of the draw buffer; the rest
    keep their `GpuDraw`, bounds, sort keys and shadow-cache hashes. When no draw was prepared
    again and the view (matrices, debug view) is the last one, the culled lists, batches and the
-   cascades' caster lists stand as well. When the view is the last one and at most a quarter of
-   the draws were prepared again (a spawn, a hidden prop, the skinned characters of a level),
-   the lists are patched: each changed draw is found in the sorted lists by binary search from
-   what it was prepared as and removed, culled again and merged back in, and each cascade whose
-   projection did not change patches its caster list and its content hash (an
-   order-independent sum over the casters' hashes, so removing and adding casters updates it)
-   the same way; the batches are then rebuilt from the sorted lists. In a level of 20,000
-   boxes a frame that spawns, despawns or hides one costs 0.18–0.28 ms of CPU instead of
-   1.4 ms (culling 0.72 → 0.04–0.09 ms, cascade caster lists 0.59 → 0.08 ms;
-   `layout_change_cost` in `crates/ember-runtime/tests/render_reuse.rs`).
-   `Renderer::draws_culled` counts the draws culled. A probe capture, a destroyed mesh or
-   texture, or a frame without the hint prepares every draw again.
+   cascades' caster lists stand as well. A probe capture, a destroyed mesh or texture, or a
+   frame without the hint prepares every draw again.
 2. **Batching.** Visible opaque and masked draws are sorted by `(double_sided, mirrored, masked, deformed, material, mesh)` and merged into
    instanced `draw_indexed` calls. The vertex shader reads `instance_indices[instance_index]` to
    find its `GpuDraw`, so one call draws any number of instances that share a mesh and texture

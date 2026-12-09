@@ -6,27 +6,13 @@
 //! backend-agnostic kira handles. Hiding the manager behind [`Driver`] lets
 //! [`crate::Audio`] run identically on a sound card and on the silent mock
 //! backend used by tests, CI and headless servers.
-//!
-//! The device is opened by name rather than left to kira's default: kira
-//! polls for a new default output device every 500 ms when it was not given
-//! one, by opening the default device again. Through ALSA's PipeWire plugin
-//! each poll creates a PipeWire context (its modules loaded with `dlopen`,
-//! two threads), 120 times a minute, and it can never find anything new:
-//! ALSA's `default` is one virtual device that PipeWire or PulseAudio
-//! already route to the current sink. cpal 0.18 follows the default device
-//! itself where the platform can change it under a stream (WASAPI reports
-//! the change as an invalidated stream, which kira answers by reopening the
-//! default device; macOS was never polled), so handing kira the default
-//! device keeps every behaviour except the poll.
 
 use glam::{Quat, Vec3};
 use kira::backend::Backend;
-use kira::backend::cpal::cpal::traits::HostTrait;
-use kira::backend::cpal::{CpalBackend, CpalBackendSettings};
 use kira::backend::mock::{MockBackend, MockBackendSettings};
 use kira::listener::ListenerHandle;
 use kira::track::{MainTrackBuilder, MainTrackHandle, TrackBuilder, TrackHandle};
-use kira::{AudioManager, AudioManagerSettings, Capacities};
+use kira::{AudioManager, AudioManagerSettings, Capacities, DefaultBackend};
 
 use crate::{MAX_BUSES, MAX_VOICES};
 
@@ -139,25 +125,10 @@ where
     }
 }
 
-/// Backend settings naming the default output device, so kira does not
-/// poll for a new one (see the module docs). `None` when the platform has no
-/// default output device.
-fn device_settings() -> Option<CpalBackendSettings> {
-    let device = kira::backend::cpal::cpal::default_host().default_output_device()?;
-    Some(CpalBackendSettings {
-        device: Some(device),
-        config: None,
-    })
-}
-
 /// Opens the default output device.
 pub(crate) fn device() -> Result<Box<dyn Driver>, String> {
-    let backend_settings = device_settings().ok_or("no default audio output device")?;
-    let settings = AudioManagerSettings {
-        backend_settings,
-        ..manager_settings()
-    };
-    let manager = AudioManager::<CpalBackend>::new(settings).map_err(|e| e.to_string())?;
+    let manager =
+        AudioManager::<DefaultBackend>::new(manager_settings()).map_err(|e| e.to_string())?;
     Ok(Box::new(KiraDriver {
         manager,
         device: true,
@@ -208,31 +179,4 @@ pub(crate) fn bus_track_builder() -> TrackBuilder {
     TrackBuilder::new()
         .sound_capacity(MAX_VOICES * 2 + 16)
         .sub_track_capacity(MAX_VOICES * 2 + MAX_BUSES + 16)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use kira::backend::cpal::cpal::traits::DeviceTrait;
-
-    /// kira only stops polling for a new default device when it is handed a
-    /// device; the one handed over must be the default output device.
-    #[test]
-    fn device_settings_name_the_default_output_device() {
-        let default = kira::backend::cpal::cpal::default_host().default_output_device();
-        let settings = device_settings();
-        match (default, settings) {
-            (None, None) => log::info!("no default audio output device; nothing to check"),
-            (Some(default), Some(settings)) => {
-                let device = settings.device.expect("a named device stops kira's poll");
-                assert_eq!(device.id().ok(), default.id().ok());
-                assert!(settings.config.is_none(), "the device picks its own config");
-            }
-            (default, settings) => panic!(
-                "default device {:?} but settings {:?}",
-                default.is_some(),
-                settings.is_some()
-            ),
-        }
-    }
 }

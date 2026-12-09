@@ -241,21 +241,29 @@ impl NarrowPhase {
             #[cfg(feature = "unsync-callbacks")]
             let worker_hooks = &();
 
+            // Blocks of up to 64 pairs, but at least four per worker: a small
+            // step (a few hundred pairs) would otherwise hand all of its pairs
+            // to two or three workers.
             const BLOCK: usize = 64;
+            const MIN_BLOCK: usize = 8;
+            let block = update_candidates
+                .len()
+                .div_ceil(rayon::current_num_threads().max(1) * 4)
+                .clamp(MIN_BLOCK, BLOCK);
             #[allow(unused_mut)]
             let (mut dirty, mut force_full_rebuild, transitions) = if update_candidates.len()
-                > BLOCK
+                > block
             {
                 let cursor = core::sync::atomic::AtomicUsize::new(0);
                 let candidates = &update_candidates[..];
                 let per_thread = rayon::broadcast(|_| {
                     let mut stats = (Vec::new(), false, Vec::new());
                     loop {
-                        let start = cursor.fetch_add(BLOCK, core::sync::atomic::Ordering::Relaxed);
+                        let start = cursor.fetch_add(block, core::sync::atomic::Ordering::Relaxed);
                         if start >= candidates.len() {
                             break;
                         }
-                        let end = (start + BLOCK).min(candidates.len());
+                        let end = (start + block).min(candidates.len());
                         process_block(&mut stats, &candidates[start..end], worker_hooks);
                     }
                     stats

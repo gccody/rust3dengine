@@ -125,6 +125,12 @@ Remaining after the r4-gameplay fixes:
   masked surfaces only; a colour texture plus a normal map rather than a full
   material asset (roughness, metalness and emission are constants per decal).
 * Particles: trails are CPU-expanded strips (at most 2¹⁹ points per frame).
+* Audio: kira's cpal backend checks for a new default output device every
+  500 ms by opening it again; through ALSA's PipeWire plugin each check
+  creates a PipeWire context (loading its modules with `dlopen`, two
+  threads) on kira's stream thread (seen as 230 opens a minute in Truck
+  Town's benchmark). Kira has no setting for it; a patched copy or a
+  device-change notification instead of polling would remove it.
 
 ## Godot comparison (`projects/brackeys3d`, 2026-12-04)
 
@@ -160,6 +166,16 @@ the project README). Gaps it showed:
 The port of Godot's 3D physics tests compares rapier with Jolt (see the
 project README). The fixed problems are listed there; still open:
 
+* **A frame that changes any draw culls and batches the whole view again.**
+  Spawning, despawning, hiding or deactivating one of the 20,000 resting
+  boxes now only rewrites that entity's draws (holes in the kept list; 10.5
+  → 1.3–1.6 ms of CPU, extraction 0.02–0.06 ms), but the renderer then
+  rebuilds the still view's culled lists and batches (0.7 ms) and the sun
+  cascades' caster lists (0.55 ms), as for a moving camera. Patching them
+  (drop the changed draws from the sorted lists, insert the re-culled ones,
+  keep the cascades when the casters' depth range is unchanged and hash
+  the casters order-independently) would make such a frame cost what it
+  changes.
 * **The first step of a pile-up is still slower than Jolt's for cylinders
   and for the sixteen piles** (535 ms against 311 ms for 500 cylinders,
   298–1364 ms against 126–330 ms for the islands). It creates ~300,000
@@ -230,11 +246,22 @@ The port of Godot's Truck Town demo compares raycast vehicles, joints and
 rendering with Godot 4.7.2 and Jolt (see the project README). Ember is
 ahead on every stage except two numbers:
 
-* **Godot's median traffic step is lower** (0.37 against 0.49 ms; the
-  averages are level at 0.50 and 0.49 because Godot's steps spike). Of
-  Ember's step, the wheel casts take 0.13 ms (about 1 µs a ray into the
-  town's triangle mesh), rapier 0.19 ms, the write-back 0.09 ms (the
-  global transforms of 64 car subtrees) and the sync 0.05 ms.
+* **Godot's median traffic step is lower** (0.37 against 0.49 ms in the
+  GPU benchmark; the averages are level at 0.50 and 0.49 because Godot's
+  steps spike). Batched wheel casts and smaller narrow-phase blocks took
+  Ember's headless step from 0.47 to 0.41 ms (`traffic_step` in
+  `crates/ember-runtime/tests/truck_town.rs`, which prints the profiler's
+  breakdown; the GPU benchmark was not run again: no Godot on the machine).
+  What is left: rapier 0.18 ms (narrow phase ~0.09 ms: each car's box
+  against the town's meshes, ~2.2 triangles and 0.5 contact points per
+  car–mesh pair, ~0.9 µs a pair; solver ~0.06 ms with its stage barriers
+  on four threads), the write-back 0.08 ms (bodies 0.03, wheels 0.02,
+  transforms 0.02; writing the bodies' components in place instead of
+  inserting them measured the same), the vehicle update 0.08 ms (casts
+  ~0.05, the impulses 0.02), the sync 0.04 ms, and handing the step to the
+  four-thread pool ~0.04 ms (waking its workers and the caller again).
+  Ideas: keep the pool's workers spinning across back-to-back steps, a
+  cheaper cuboid–triangle manifold for boxes resting above a mesh.
 * **Spawning a trailer or tow truck** takes 0.53–0.59 ms against Godot's
   0.36–0.42 ms. The spawn is the first `world.instantiate` of the prefab
   (the joints and wheels are built by the next physics step, outside it):

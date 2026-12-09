@@ -467,71 +467,54 @@ pub(crate) fn build_batches(items: &mut [SortItem], instances: &mut Vec<u32>) ->
     merge_batches(items, instances)
 }
 
-/// The batch order of a draw: (cull mode, winding, material, mesh), then draw.
-#[inline]
-pub(crate) fn sort_key(i: &SortItem) -> (bool, bool, bool, bool, u32, usize, usize, u32) {
-    (
-        i.double_sided,
-        i.mirrored,
-        i.masked,
-        i.deformed,
-        i.shader,
-        i.material,
-        i.mesh,
-        i.draw,
-    )
-}
-
-/// Sorts `items` into batch order (see [`sort_key`]).
+/// Sorts `items` into batch order: by (cull mode, winding, material, mesh), then draw.
 pub(crate) fn sort_items(items: &mut [SortItem]) {
-    items.sort_unstable_by_key(sort_key);
+    items.sort_unstable_by_key(|i| {
+        (
+            i.double_sided,
+            i.mirrored,
+            i.masked,
+            i.deformed,
+            i.shader,
+            i.material,
+            i.mesh,
+            i.draw,
+        )
+    });
 }
 
 /// Appends the draws of `items` to `instances` in the given order and merges consecutive
 /// draws with identical state into instanced batches (no reordering: used for back-to-front
 /// sorted transparent draws, where instance order equals draw order).
 pub(crate) fn merge_batches(items: &[SortItem], instances: &mut Vec<u32>) -> Vec<Batch> {
-    // Scanned run by run, each run's draws compared with its first: a level's 20,000
-    // draws merge several times faster than through a per-item batch comparison.
-    let same = |a: &SortItem, b: &SortItem| {
-        a.mesh == b.mesh
-            && a.material == b.material
-            && a.shader == b.shader
-            && a.double_sided == b.double_sided
-            && a.mirrored == b.mirrored
-            && a.masked == b.masked
-            && a.deformed == b.deformed
-    };
     let mut batches: Vec<Batch> = Vec::new();
-    instances.reserve(items.len());
-    let mut rest = items;
-    while let Some(first) = rest.first() {
-        let run = rest
-            .iter()
-            .position(|i| !same(i, first))
-            .unwrap_or(rest.len());
+    for item in items.iter() {
         let index = instances.len() as u32;
-        let mut count = 0u32;
-        for item in &rest[..run] {
-            if item.count == 1 {
-                instances.push(item.draw);
-            } else {
-                instances.extend(item.draw..item.draw.saturating_add(item.count));
+        instances.extend(item.draw..item.draw.saturating_add(item.count));
+        match batches.last_mut() {
+            Some(b)
+                if b.mesh == item.mesh
+                    && b.material == item.material
+                    && b.double_sided == item.double_sided
+                    && b.mirrored == item.mirrored
+                    && b.masked == item.masked
+                    && b.deformed == item.deformed
+                    && b.shader == item.shader =>
+            {
+                b.count += item.count;
             }
-            count = count.saturating_add(item.count);
+            _ => batches.push(Batch {
+                mesh: item.mesh,
+                material: item.material,
+                double_sided: item.double_sided,
+                mirrored: item.mirrored,
+                masked: item.masked,
+                deformed: item.deformed,
+                shader: item.shader,
+                first: index,
+                count: item.count,
+            }),
         }
-        batches.push(Batch {
-            mesh: first.mesh,
-            material: first.material,
-            double_sided: first.double_sided,
-            mirrored: first.mirrored,
-            masked: first.masked,
-            deformed: first.deformed,
-            shader: first.shader,
-            first: index,
-            count,
-        });
-        rest = &rest[run..];
     }
     batches
 }

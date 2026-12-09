@@ -129,18 +129,192 @@ impl Wheel {
 /// moves a collider or changes another chassis, so the casts of many
 /// vehicles can run in parallel and give exactly what one vehicle after
 /// another would.
+///
+/// The wheels are cast together (see [`cast_rays`]): one scene query for
+/// the box around all of their rays, and for a triangle mesh below it one
+/// walk of the mesh's tree, instead of one of each per wheel.
 pub(crate) fn cast(
     wheels: &mut [Wheel],
     chassis: &rp::RigidBody,
     queries: &rapier3d::pipeline::QueryPipeline<'_>,
+    scratch: &mut CastScratch,
 ) {
     let pose = *chassis.position();
+    scratch.rays.clear();
     for wheel in wheels.iter_mut() {
         wheel.hard_point = pose * wheel.params.mount;
         wheel.direction_ws = (pose.rotation * wheel.params.direction).normalize_or_zero();
         wheel.axle_ws = (pose.rotation * wheel.params.axle).normalize_or_zero();
-        ray_cast(wheel, queries, chassis);
+        scratch.rays.push(wheel_ray(wheel));
     }
+    cast_rays(queries, scratch);
+    for (i, wheel) in wheels.iter_mut().enumerate() {
+        let (Some(ray), Some(hit)) = (scratch.rays.get(i), scratch.hits.get(i)) else {
+            continue;
+        };
+        apply_hit(wheel, ray, hit.map(|h| (h.collider, h.hit)), chassis);
+    }
+}
+
+/// Reusable buffers of [`cast`] (one per vehicle, so parallel casts share
+/// nothing and a step allocates nothing).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CastScratch {
+    /// The wheels' rays in world space (input of [`cast_rays`]).
+    rays: Vec<rp::Ray>,
+    /// The rays in the space of the mesh being cast against.
+    local_rays: Vec<rp::Ray>,
+    /// The closest hit of each ray (output of [`cast_rays`]).
+    hits: Vec<Option<RayHit>>,
+    /// The triangles of a mesh near the rays.
+    triangles: Vec<u32>,
+}
+
+/// A ray's closest hit so far.
+#[derive(Clone, Copy, Debug)]
+struct RayHit {
+    collider: rp::ColliderHandle,
+    /// The triangle of a mesh (0 for other shapes): with the collider, it
+    /// orders hits at the same distance, so the result does not depend on
+    /// the order in which the scene's tree lists the colliders.
+    part: u32,
+    hit: rp::RayIntersection,
+}
+
+impl RayHit {
+    fn key(&self) -> (u32, u32, u32) {
+        let (index, generation) = self.collider.into_raw_parts();
+        (index, generation, self.part)
+    }
+}
+
+/// Most triangles of one mesh near a vehicle's rays that are tested one by
+/// one against every ray. Past it (a finely tessellated mesh), each ray
+/// walks the mesh's tree instead.
+const MAX_BATCHED_TRIANGLES: usize = 48;
+
+/// Casts every ray of `scratch.rays` (segments: time of impact 0 to 1) into
+/// the scene and keeps the closest hit of each in `scratch.hits`, as
+/// `QueryPipeline::cast_ray_and_get_normal(ray, 1.0, true)` would, except
+/// that hits at the same distance are ordered by collider and triangle.
+///
+/// The colliders are found by one query for the box around all the rays.
+/// For a triangle mesh among them, the triangles inside the box (in the
+/// mesh's space) are collected with one walk of the mesh's tree and every
+/// ray is tested against each of them: a car's wheels sit over a handful
+/// of a road's triangles, and four walks of a deep tree cost more than the
+/// few extra ray–triangle tests. Every ray–triangle test is parry's own, so
+/// the hits are the ones a ray-by-ray cast finds.
+fn cast_rays(queries: &rapier3d::pipeline::QueryPipeline<'_>, scratch: &mut CastScratch) {
+    use rapier3d::parry::bounding_volume::Aabb;
+    use rapier3d::parry::query::RayCast;
+
+    let CastScratch {
+        rays,
+        local_rays,
+        hits,
+        triangles,
+    } = scratch;
+    hits.clear();
+    hits.resize(rays.len(), None);
+    if rays.is_empty() {
+        return;
+    }
+    let bounds = |rays: &[rp::Ray]| {
+        let mut aabb = Aabb::new_invalid();
+        for ray in rays {
+            aabb.take_point(ray.origin);
+            aabb.take_point(ray.point_at(1.0));
+        }
+        aabb
+    };
+    let world_bounds = bounds(rays);
+    if !(world_bounds.mins.is_finite() && world_bounds.maxs.is_finite()) {
+        return;
+    }
+    let keep = |slot: &mut Option<RayHit>, candidate: RayHit| {
+        let better = slot.as_ref().is_none_or(|best| {
+            let (toi, best_toi) = (candidate.hit.time_of_impact, best.hit.time_of_impact);
+            toi < best_toi || (toi == best_toi && candidate.key() < best.key())
+        });
+        if better {
+            *slot = Some(candidate);
+        }
+    };
+    for (collider, co) in queries.intersect_aabb_conservative(world_bounds) {
+        let pose = co.position();
+        let Some(mesh) = co.shape().as_trimesh() else {
+            for (ray, slot) in rays.iter().zip(hits.iter_mut()) {
+                if let Some(hit) = co.shape().cast_ray_and_get_normal(pose, ray, 1.0, true) {
+                    keep(
+                        slot,
+                        RayHit {
+                            collider,
+                            part: 0,
+                            hit,
+                        },
+                    );
+                }
+            }
+            continue;
+        };
+        local_rays.clear();
+        local_rays.extend(rays.iter().map(|ray| ray.inverse_transform_by(pose)));
+        let local_bounds = bounds(local_rays);
+        triangles.clear();
+        triangles.extend(mesh.bvh().intersect_aabb(&local_bounds));
+        if triangles.len() > MAX_BATCHED_TRIANGLES {
+            for (ray, slot) in local_rays.iter().zip(hits.iter_mut()) {
+                if let Some(hit) = mesh.cast_local_ray_and_get_normal(ray, 1.0, true) {
+                    let part = match hit.feature {
+                        rapier3d::parry::shape::FeatureId::Face(f) => f,
+                        _ => 0,
+                    };
+                    let hit = hit.transform_by(pose);
+                    keep(
+                        slot,
+                        RayHit {
+                            collider,
+                            part,
+                            hit,
+                        },
+                    );
+                }
+            }
+            continue;
+        }
+        // Ascending, so equal hits resolve the same way whatever order the
+        // tree lists the triangles in.
+        triangles.sort_unstable();
+        for (ray, slot) in local_rays.iter().zip(hits.iter_mut()) {
+            for &part in triangles.iter() {
+                if let Some(hit) = mesh
+                    .triangle(part)
+                    .cast_local_ray_and_get_normal(ray, 1.0, true)
+                {
+                    let hit = hit.transform_by(pose);
+                    keep(
+                        slot,
+                        RayHit {
+                            collider,
+                            part,
+                            hit,
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The wheel's ray: from one radius above the mount through the rest
+/// length to one radius below it, as in Godot (time of impact 0 to 1).
+fn wheel_ray(wheel: &Wheel) -> rp::Ray {
+    let p = wheel.params;
+    let ray_length = p.rest_length + p.radius;
+    let target = wheel.hard_point + wheel.direction_ws * ray_length;
+    let source = wheel.hard_point - wheel.direction_ws * p.radius;
+    rp::Ray::new(source, target - source)
 }
 
 /// The second half of one step, after [`cast`]: suspension, tyre friction
@@ -192,19 +366,17 @@ pub(crate) fn respond(
 
 /// Godot's `_ray_cast`: from one radius above the mount to the wheel's
 /// lowest point at rest.
-fn ray_cast(
+/// Updates the wheel from its ray's closest hit (`None`: in the air).
+fn apply_hit(
     wheel: &mut Wheel,
-    queries: &rapier3d::pipeline::QueryPipeline<'_>,
+    ray: &rp::Ray,
+    hit: Option<(rp::ColliderHandle, rp::RayIntersection)>,
     body: &rp::RigidBody,
 ) {
     let p = wheel.params;
     let ray_length = p.rest_length + p.radius;
-    let target = wheel.hard_point + wheel.direction_ws * ray_length;
-    let source = wheel.hard_point - wheel.direction_ws * p.radius;
-    let ray = rp::Ray::new(source, target - source);
-    wheel.contact_point = target;
+    wheel.contact_point = wheel.hard_point + wheel.direction_ws * ray_length;
     wheel.ground = None;
-    let hit = queries.cast_ray_and_get_normal(&ray, 1.0, true);
     let Some((collider, hit)) = hit else {
         wheel.in_contact = false;
         wheel.suspension_length = p.rest_length;
@@ -368,5 +540,143 @@ fn friction(
             r -= chassis_up * (chassis_up.dot(r) * (1.0 - wheel.params.roll_influence));
             body.apply_impulse_at_point(wheel.friction_axle * wheel.side_impulse, com + r, false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A bumpy grid of `n` x `n` cells (2 triangles each) over 20 m.
+    fn terrain(n: u32) -> rp::SharedShape {
+        let step = 20.0 / n as f32;
+        let mut vertices = Vec::new();
+        for z in 0..=n {
+            for x in 0..=n {
+                let (fx, fz) = (x as f32 * step - 10.0, z as f32 * step - 10.0);
+                vertices.push(rp::Vector::new(
+                    fx,
+                    (fx * 0.7).sin() * 0.3 + (fz * 0.4).cos() * 0.2,
+                    fz,
+                ));
+            }
+        }
+        let mut indices = Vec::new();
+        for z in 0..n {
+            for x in 0..n {
+                let i = z * (n + 1) + x;
+                indices.push([i, i + n + 1, i + 1]);
+                indices.push([i + 1, i + n + 1, i + n + 2]);
+            }
+        }
+        rp::SharedShape::trimesh(vertices, indices).unwrap()
+    }
+
+    #[test]
+    fn batched_casts_find_what_ray_by_ray_casts_find() {
+        let mut bodies = rp::RigidBodySet::new();
+        let mut colliders = rp::ColliderSet::new();
+        // A coarse mesh (triangles tested one by one), a fine one offset
+        // below it (past the batching limit: rays walk its tree), a box, a
+        // ball, a sensor (ignored) and the chassis itself (excluded).
+        for (shape, y) in [(terrain(4), 0.0), (terrain(64), -0.4)] {
+            colliders
+                .insert(rp::ColliderBuilder::new(shape).translation(rp::Vector::new(0.0, y, 0.0)));
+        }
+        let crate_body = bodies.insert(
+            rp::RigidBodyBuilder::dynamic()
+                .translation(rp::Vector::new(2.0, 0.6, 1.0))
+                .rotation(rp::Vector::new(0.3, 0.5, 0.1)),
+        );
+        colliders.insert_with_parent(
+            rp::ColliderBuilder::cuboid(0.6, 0.4, 0.8),
+            crate_body,
+            &mut bodies,
+        );
+        colliders
+            .insert(rp::ColliderBuilder::ball(0.5).translation(rp::Vector::new(-3.0, 0.5, -2.0)));
+        colliders.insert(
+            rp::ColliderBuilder::cuboid(2.0, 2.0, 2.0)
+                .sensor(true)
+                .translation(rp::Vector::new(-6.0, 0.0, 5.0)),
+        );
+        let chassis = bodies.insert(rp::RigidBodyBuilder::dynamic());
+        colliders.insert_with_parent(
+            rp::ColliderBuilder::cuboid(5.0, 5.0, 5.0),
+            chassis,
+            &mut bodies,
+        );
+        let mut broad_phase = rp::BroadPhaseBvh::new();
+        let modified: Vec<_> = colliders.iter().map(|(h, _)| h).collect();
+        broad_phase.update(
+            &rp::IntegrationParameters::default(),
+            &colliders,
+            &bodies,
+            &modified,
+            &[],
+            &mut Vec::new(),
+        );
+        let narrow_phase = rp::NarrowPhase::new();
+        let filter = rp::QueryFilter::default()
+            .exclude_sensors()
+            .exclude_rigid_body(chassis);
+        let queries = broad_phase.as_query_pipeline(
+            narrow_phase.query_dispatcher(),
+            &bodies,
+            &colliders,
+            filter,
+        );
+
+        let mut scratch = CastScratch::default();
+        let mut hits = 0;
+        let mut seed = 12345u32;
+        let mut random = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1 << 24) as f32
+        };
+        for _ in 0..400 {
+            // A "car": four rays around a random spot, tilted a little,
+            // some long enough to reach the lower mesh.
+            let centre =
+                rp::Vector::new(random() * 16.0 - 8.0, 1.0 + random(), random() * 16.0 - 8.0);
+            let down = rp::Vector::new(random() * 0.4 - 0.2, -1.0, random() * 0.4 - 0.2)
+                * (1.0 + random() * 1.5);
+            scratch.rays.clear();
+            for (dx, dz) in [(-0.8, -1.3), (0.8, -1.3), (-0.8, 1.3), (0.8, 1.3)] {
+                scratch
+                    .rays
+                    .push(rp::Ray::new(centre + rp::Vector::new(dx, 0.0, dz), down));
+            }
+            cast_rays(&queries, &mut scratch);
+            for (ray, hit) in scratch.rays.iter().zip(&scratch.hits) {
+                let expected = queries.cast_ray_and_get_normal(ray, 1.0, true);
+                match (hit, expected) {
+                    (None, None) => {}
+                    (Some(hit), Some((collider, expected))) => {
+                        hits += 1;
+                        assert_eq!(hit.collider, collider, "{ray:?}");
+                        assert_eq!(hit.hit.time_of_impact, expected.time_of_impact, "{ray:?}");
+                        assert!(
+                            (hit.hit.normal - expected.normal).length() < 1e-5,
+                            "{ray:?}"
+                        );
+                    }
+                    (hit, expected) => panic!("{ray:?}: batched {hit:?}, ray by ray {expected:?}"),
+                }
+            }
+        }
+        assert!(hits > 1000, "most rays hit something ({hits})");
+        // Rays that start inside nothing and reach nothing miss.
+        scratch.rays.clear();
+        scratch.rays.push(rp::Ray::new(
+            rp::Vector::new(50.0, 5.0, 50.0),
+            -rp::Vector::Y,
+        ));
+        cast_rays(&queries, &mut scratch);
+        assert!(scratch.hits[0].is_none());
+        // Non-finite rays find nothing (rather than everything).
+        scratch.rays[0] = rp::Ray::new(rp::Vector::splat(f32::NAN), -rp::Vector::Y);
+        cast_rays(&queries, &mut scratch);
+        assert!(scratch.hits[0].is_none());
     }
 }

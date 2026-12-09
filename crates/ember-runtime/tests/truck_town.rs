@@ -299,3 +299,44 @@ fn the_benchmark_plays_every_stage_and_quits() {
     }
     assert_clean(&sim);
 }
+
+/// The traffic stage's physics step, headless, with the profiler's
+/// breakdown (sync, wheel casts, rapier, write-back): one frame per 120 Hz
+/// tick. `TRUCK_TOWN_TICKS` sets the length (default 3600).
+///
+/// `cargo test --release -p ember-runtime --test truck_town -- --ignored --nocapture traffic_step`
+#[test]
+#[ignore = "performance measurement; run in release"]
+fn traffic_step_profile() {
+    let ticks: usize = std::env::var("TRUCK_TOWN_TICKS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3600);
+    let mut sim = start_scene("scenes/benchmark.scene.ron");
+    let bench = named(&sim, "TownScene");
+    sim.state
+        .set_script_export(bench, "ticks", Value::Int(ticks as i64))
+        .unwrap();
+    sim.state
+        .set_script_export(bench, "only", Value::Str("traffic".into()))
+        .unwrap();
+    // Spawn the cars and let them settle before recording.
+    for _ in 0..120 {
+        sim.step_frames(1, 1.0 / 120.0);
+    }
+    ember_runtime::core::profiler::start(ticks);
+    for _ in 0..ticks - 120 {
+        sim.step_frames(1, 1.0 / 120.0);
+        ember_runtime::core::profiler::end_frame();
+    }
+    let capture = ember_runtime::core::profiler::stop().unwrap();
+    for _ in 0..240 {
+        sim.step_frames(1, 1.0 / 120.0);
+    }
+    for e in sim.state.log.entries() {
+        if e.message.starts_with("BENCH ember ") {
+            eprintln!("{}", e.message);
+        }
+    }
+    eprintln!("{}", capture.summary_text());
+}
