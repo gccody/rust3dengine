@@ -18,7 +18,7 @@ pub use instances::MAX_FRAME_MESH_INSTANCES;
 mod particles;
 mod passes;
 mod probes;
-pub use probes::ProbeRefreshStep;
+pub use probes::{ProbeRefreshRequest, ProbeRefreshStep};
 mod scale;
 pub use scale::{MAX_RENDER_SCALE, MIN_RENDER_SCALE, clamp_render_scale, scaled_size};
 mod screen_fx;
@@ -500,7 +500,6 @@ struct Scratch {
     /// Shadow casters with their world bounds and content hash (`None`: their depth
     /// can change while the draw does not, see `shadow_cache`).
     casters: Vec<(SortItem, Aabb, Option<u64>)>,
-    cascade_items: Vec<SortItem>,
     /// The casters of each sun cascade, in batch order.
     cascade_lists: Vec<Vec<SortItem>>,
     /// The view-projections of the cascades `cascade_lists` were culled for.
@@ -516,13 +515,27 @@ struct Scratch {
     view_instances: usize,
     /// This frame reuses the view half of the last one (no draw changed, same view).
     view_reused: bool,
-    /// This frame patched the view half of the last one: same view, the draws in `redo`
-    /// were removed from the lists and culled again (see `remove_redone`).
-    view_patched: bool,
+    /// The generation of `casters`: it changes whenever they do. Lists derived from them
+    /// (each cascade's and shadow tile's) remember the generation they were culled from
+    /// and stand while it is current.
+    caster_gen: u64,
+    /// The generation this frame's casters were patched from (`removed_casters` and
+    /// `added_casters` turn that one into `caster_gen`), or `None` when they were collected
+    /// from scratch or did not change.
+    caster_base: Option<u64>,
+    /// Number of draws when `casters` were last collected (all of them, no instances), or
+    /// `None` when they were not: patching needs the last frame's complete list.
+    caster_draws: Option<usize>,
     /// The casters a patched frame removed (their entries of the last frame) and added,
-    /// ascending by draw: the cascades patch their lists with them.
+    /// ascending by draw: the cascades and shadow tiles patch their lists with them.
     removed_casters: Vec<(SortItem, Aabb, Option<u64>)>,
     added_casters: Vec<(SortItem, Aabb, Option<u64>)>,
+    /// Each sun cascade's caster generation (`None`: never culled).
+    cascade_gens: Vec<Option<u64>>,
+    /// The casters of the local-light shadow tiles of recent frames, by light view.
+    tile_casters: Vec<TileCasters>,
+    /// Frames this scratch prepared (ages `tile_casters`).
+    frames: u64,
     /// One bit per draw: prepared again this frame (patched frames with transparent
     /// draws among the redone ones).
     redo_mask: Vec<u64>,
@@ -595,12 +608,6 @@ impl Scratch {
                     }
                 }
             }
-            if old.caster.is_some()
-                && let Ok(at) = self.casters.binary_search_by_key(&d, |c| c.0.draw)
-            {
-                casters.push(at);
-                self.removed_casters.push(self.casters[at]);
-            }
         }
         if any_transparent {
             let mask = &mut self.redo_mask;
@@ -616,9 +623,37 @@ impl Scratch {
         outlines.sort_unstable();
         remove_positions(&mut self.visible, &visible);
         remove_positions(&mut self.outlines, &outlines);
-        // Casters are found by ascending draw: their positions ascend already.
-        remove_positions(&mut self.casters, &casters);
         self.positions = (visible, outlines, casters);
+        self.remove_redone_casters(redo);
+    }
+
+    /// Removes the casters of the draws of `redo` (ascending) from `casters` (ascending by
+    /// draw) into `removed_casters`.
+    fn remove_redone_casters(&mut self, redo: &[u32]) {
+        let mut positions = std::mem::take(&mut self.positions.2);
+        positions.clear();
+        let mut from = 0;
+        for &d in redo {
+            // Both ascend: each search starts where the last one ended.
+            match self.casters[from..].binary_search_by_key(&d, |c| c.0.draw) {
+                Ok(at) => {
+                    positions.push(from + at);
+                    self.removed_casters.push(self.casters[from + at]);
+                    from += at + 1;
+                }
+                Err(at) => from += at,
+            }
+        }
+        remove_positions(&mut self.casters, &positions);
+        self.positions.2 = positions;
+    }
+
+    /// Merges the casters a patched frame appended (past `kept`, ascending by draw) into
+    /// the kept ones and keeps a copy in `added_casters`.
+    fn merge_casters(&mut self, kept: usize) {
+        self.added_casters.clear();
+        self.added_casters.extend_from_slice(&self.casters[kept..]);
+        merge_tail_in_place(&mut self.casters, kept, &self.added_casters, |c| c.0.draw);
     }
 
     /// Sorts the entries a patched frame appended (past the `kept` lengths of `visible`,
@@ -628,11 +663,58 @@ impl Scratch {
     fn merge_patch(&mut self, kept: (usize, usize, usize)) {
         merge_sorted_tail(&mut self.visible, kept.0, &mut self.merge_tmp);
         merge_sorted_tail(&mut self.outlines, kept.1, &mut self.merge_tmp);
-        self.added_casters.clear();
-        self.added_casters
-            .extend_from_slice(&self.casters[kept.2..]);
-        // The added casters ascend by draw, like the kept ones.
-        merge_tail_in_place(&mut self.casters, kept.2, &self.added_casters, |c| c.0.draw);
+        self.merge_casters(kept.2);
+    }
+
+    /// Brings `list` and `set` (culled from the casters of generation `from`) up to the
+    /// current generation: patched with the removed and added casters when `from` is the
+    /// generation they were patched from, culled again otherwise. `inside` says whether
+    /// a caster's bounds belong to the list. Returns whether the list changed.
+    pub(super) fn update_caster_list(
+        &mut self,
+        from: Option<u64>,
+        list: &mut Vec<SortItem>,
+        set: &mut CasterSet,
+        inside: impl Fn(&Aabb) -> bool,
+    ) -> bool {
+        if from == Some(self.caster_gen) {
+            return false;
+        }
+        if from.is_some() && from == self.caster_base {
+            // The removed casters were in the list exactly when their old bounds are
+            // inside (the same test as when they were added).
+            let positions = &mut self.positions.0;
+            positions.clear();
+            for (item, aabb, h) in &self.removed_casters {
+                if inside(aabb)
+                    && let Ok(at) = list.binary_search_by_key(&sort_key(item), sort_key)
+                {
+                    set.apply(*h, false);
+                    positions.push(at);
+                }
+            }
+            positions.sort_unstable();
+            remove_positions(list, positions);
+            let sorted = list.len();
+            for (item, aabb, h) in &self.added_casters {
+                if inside(aabb) {
+                    list.push(*item);
+                    set.apply(*h, true);
+                }
+            }
+            merge_sorted_tail(list, sorted, &mut self.merge_tmp);
+        } else {
+            list.clear();
+            *set = CasterSet::default();
+            for (item, aabb, h) in &self.casters {
+                if inside(aabb) {
+                    list.push(*item);
+                    set.apply(*h, true);
+                }
+            }
+            sort_items(list);
+        }
+        true
     }
 }
 
@@ -694,6 +776,23 @@ fn merge_tail_in_place<T: Copy, K: Ord>(
         items[write] = *t;
     }
 }
+
+/// The casters of one local-light shadow tile, kept between frames while its light view
+/// is in use (see [`Scratch::update_caster_list`]).
+#[derive(Debug)]
+struct TileCasters {
+    /// The light view: view-projection, light position and range (as bits).
+    key: [u32; 20],
+    list: Vec<SortItem>,
+    set: CasterSet,
+    /// The caster generation `list` was culled from.
+    generation: Option<u64>,
+    /// The scratch frame that last used it.
+    used: u64,
+}
+
+/// How many frames a light view's caster list outlives its last use.
+const TILE_CASTERS_FRAMES: u64 = 30;
 
 /// The casters of a shadow view as a multiset: the wrapping sum of their content hashes
 /// and how many are volatile (no hash). Order-independent, so a patched frame updates it

@@ -6,7 +6,9 @@
 //! still or a moving camera, a skipped revision, and a destroyed mesh whose slot a new one
 //! took. A still view over a few changed draws patches its culled lists, batches and
 //! cascade caster lists (culling only the changed draws): opaque, masked, blended and
-//! outlined draws leaving, entering and moving between batches must render the same.
+//! outlined draws leaving, entering and moving between batches must render the same. The
+//! shadow casters are patched whatever the view (the cascades' and the local lights'
+//! shadow tiles' lists too), so a moving camera over changing casters must as well.
 
 mod common;
 
@@ -14,7 +16,7 @@ use common::*;
 use ember_renderer::glam::{Mat4, Vec2, Vec3, Vec4};
 use ember_renderer::{
     AlphaMode, CameraDesc, DirectionalLightDesc, DrawChanges, DrawItem, FrameDesc, MaterialParams,
-    MeshData, MeshHandle, RenderSettings, Renderer, StylizedShading,
+    MeshData, MeshHandle, PointLightDesc, RenderSettings, Renderer, SpotLightDesc, StylizedShading,
 };
 
 fn max_channel_difference(a: &Image, b: &Image) -> u8 {
@@ -438,4 +440,124 @@ fn still_views_patch_their_lists_like_fresh_frames() {
     draws.truncate(draws.len() - 2);
     let n = draws.len() as u32;
     assert_eq!(step(&draws, n, &[], "shortened list"), u64::from(n));
+}
+
+#[test]
+fn moving_views_patch_their_shadow_casters() {
+    let Some((ctx, mut hinted)) = setup() else {
+        return;
+    };
+    let mut reference = Renderer::new(&ctx, FORMAT).expect("renderer creation");
+    let cube = hinted.create_mesh(&ctx, &MeshData::cube(0.6));
+    let floor = hinted.create_mesh(&ctx, &MeshData::plane(Vec2::splat(14.0), 0));
+    let tall = hinted.create_mesh(&ctx, &MeshData::cube(1.4));
+    reference.create_mesh(&ctx, &MeshData::cube(0.6));
+    reference.create_mesh(&ctx, &MeshData::plane(Vec2::splat(14.0), 0));
+    reference.create_mesh(&ctx, &MeshData::cube(1.4));
+    let mut settings = settings();
+    settings.shadows.local_shadows = true;
+    let point = [PointLightDesc {
+        position: Vec3::new(-1.5, 2.5, 0.5),
+        color: Vec3::new(1.0, 0.8, 0.6),
+        intensity: 40.0,
+        range: 12.0,
+        cast_shadows: true,
+    }];
+    let spot = [SpotLightDesc {
+        position: Vec3::new(2.0, 4.0, 2.0),
+        direction: Vec3::new(-0.4, -1.0, -0.4),
+        color: Vec3::new(0.6, 0.8, 1.0),
+        intensity: 60.0,
+        range: 14.0,
+        inner_angle: 0.4,
+        outer_angle: 0.7,
+        cast_shadows: true,
+    }];
+    fn lit<'a>(
+        camera: CameraDesc,
+        settings: &'a RenderSettings,
+        lights: (&'a [PointLightDesc], &'a [SpotLightDesc]),
+        draws: &'a [DrawItem],
+        draw_changes: Option<DrawChanges<'a>>,
+    ) -> FrameDesc<'a> {
+        FrameDesc {
+            point_lights: lights.0,
+            spot_lights: lights.1,
+            sun: Some(DirectionalLightDesc {
+                direction: Vec3::new(-0.4, -1.0, -0.3),
+                color: Vec3::ONE,
+                intensity: 1.0,
+                cast_shadows: true,
+            }),
+            draws,
+            draw_changes,
+            ..FrameDesc::new(camera, settings)
+        }
+    }
+    let mut draws = vec![draw(
+        floor,
+        gray(0.6, 0.8),
+        Mat4::from_translation(Vec3::new(0.0, -0.4, 0.0)),
+        true,
+    )];
+    for i in 0..24 {
+        let (x, z) = ((i % 6) as f32 - 2.5, (i / 6) as f32 - 1.5);
+        draws.push(draw(
+            cube,
+            gray(0.8, 0.5),
+            Mat4::from_translation(Vec3::new(x * 1.0, 0.0, z * 1.2)),
+            true,
+        ));
+    }
+    let n = draws.len() as u32;
+    for step in 0..8u32 {
+        // The camera orbits (every frame culls the view again) while casters move, vanish
+        // and come back: only the casters are patched.
+        let angle = step as f32 * 0.35;
+        let camera = CameraDesc::look_at(
+            Vec3::new(7.0 * angle.sin(), 5.0, 7.0 * angle.cos()),
+            Vec3::ZERO,
+            0.9,
+            0.1,
+            100.0,
+        );
+        let changed: Vec<u32> = if step == 0 {
+            Vec::new()
+        } else {
+            vec![1 + step % 24, 1 + (step * 7) % 24]
+        };
+        for &i in &changed {
+            let d = &mut draws[i as usize];
+            // Holes, and casters changing mesh (a stale list entry would draw the
+            // wrong one).
+            d.mesh = match step % 3 {
+                0 => MeshHandle::NONE,
+                1 => tall,
+                _ => cube,
+            };
+            d.transform *= Mat4::from_translation(Vec3::new(0.0, 0.5, 0.0));
+        }
+        let changes = DrawChanges {
+            revision: u64::from(step) + 1,
+            base: (step > 0).then_some(u64::from(step)),
+            kept: if step == 0 { 0 } else { n },
+            changed: &changed,
+        };
+        let culled = hinted.draws_culled();
+        let lights = (&point[..], &spot[..]);
+        let hinted_frame = lit(camera, &settings, lights, &draws, Some(changes));
+        let image = render(&mut hinted, &ctx, &hinted_frame, 96, 96);
+        let fresh_frame = lit(camera, &settings, lights, &draws, None);
+        let fresh = render(&mut reference, &ctx, &fresh_frame, 96, 96);
+        let difference = max_channel_difference(&image, &fresh);
+        assert!(
+            difference <= 2,
+            "step {step}: differs from a fresh frame by {difference}"
+        );
+        assert_eq!(
+            hinted.draws_culled() - culled,
+            u64::from(n),
+            "a moving view culls every draw"
+        );
+    }
 }

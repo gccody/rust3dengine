@@ -136,6 +136,20 @@ pub struct ProbeRefreshStep {
     pub completed: bool,
 }
 
+/// One probe's part of a [`Renderer::refresh_reflection_probes`] call: what one
+/// [`Renderer::refresh_reflection_probe`] call would take.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProbeRefreshRequest {
+    /// The probe to refresh.
+    pub probe: ProbeHandle,
+    /// Where its faces are rendered from.
+    pub position: Vec3,
+    /// Its capture resolution.
+    pub resolution: u32,
+    /// Faces to render (1–6, at most to the end of the cycle).
+    pub faces: u32,
+}
+
 /// The cube face size of a capture asked for at `resolution`.
 fn capture_size(resolution: u32) -> u32 {
     resolution
@@ -307,6 +321,8 @@ impl Renderer {
     ///
     /// A face costs about a sixth of a capture (the shadow maps it needs are rendered once
     /// per call), the filtering when a cycle completes about as much as a face at 128².
+    /// Several probes refreshed from one frame should go through
+    /// [`Self::refresh_reflection_probes`], which prepares the frame once for all of them.
     pub fn refresh_reflection_probe(
         &mut self,
         ctx: &GpuContext,
@@ -316,18 +332,92 @@ impl Renderer {
         resolution: u32,
         faces: u32,
     ) -> Result<ProbeRefreshStep, RenderError> {
-        if !self.is_reflection_probe(probe) {
-            return Err(RenderError::InvalidInput(
-                "refresh of a reflection probe that does not exist".into(),
-            ));
+        let request = ProbeRefreshRequest {
+            probe,
+            position,
+            resolution,
+            faces,
+        };
+        self.refresh_reflection_probes(ctx, frame, &[request])
+            .pop()
+            .unwrap_or(Err(RenderError::InvalidInput("no refresh".into())))
+    }
+
+    /// Refreshes several probes from one frame, in order, as one capture: the frame's
+    /// draws are prepared and its shadow casters checked once for every face of every
+    /// probe (a face then only culls, records and submits its view), where separate
+    /// [`Self::refresh_reflection_probe`] calls would prepare the frame's volatile
+    /// (skinned, custom-shaded) draws and check its shadow tiles again per call. Each
+    /// request does what one such call would, and a probe may appear more than once (its
+    /// cycle continues). Returns one result per request.
+    pub fn refresh_reflection_probes(
+        &mut self,
+        ctx: &GpuContext,
+        frame: &FrameDesc<'_>,
+        requests: &[ProbeRefreshRequest],
+    ) -> Vec<Result<ProbeRefreshStep, RenderError>> {
+        let check = |r: &ProbeRefreshRequest| {
+            if !self.is_reflection_probe(r.probe) {
+                Err(RenderError::InvalidInput(
+                    "refresh of a reflection probe that does not exist".into(),
+                ))
+            } else if !r.position.is_finite() {
+                Err(RenderError::InvalidInput(
+                    "reflection probe position is not finite".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        let checked: Vec<Result<(), RenderError>> = requests.iter().map(check).collect();
+        if checked.iter().all(Result::is_err) {
+            return checked
+                .into_iter()
+                .map(|c| c.map(|()| ProbeRefreshStep::default()))
+                .collect();
         }
-        if !position.is_finite() {
-            return Err(RenderError::InvalidInput(
-                "reflection probe position is not finite".into(),
-            ));
-        }
-        let size = capture_size(resolution);
         self.before_queue_writes();
+        let settings = capture_settings(frame.settings);
+        let saved = self.begin_capture();
+        let mut results = Vec::with_capacity(requests.len());
+        for (request, checked) in requests.iter().zip(checked) {
+            if let Err(e) = checked {
+                results.push(Err(e));
+                continue;
+            }
+            results.push(Ok(self.refresh_probe_faces(ctx, frame, &settings, request)));
+        }
+        self.end_capture(saved);
+        results
+    }
+
+    /// The faces a refresh of `probe` from `position` at `resolution` would continue after
+    /// (0 when it would start a new cycle; see [`Self::refresh_reflection_probe`]), so a
+    /// host can plan [`Self::refresh_reflection_probes`] within a face budget.
+    #[must_use]
+    pub fn reflection_probe_faces_done(
+        &self,
+        probe: ProbeHandle,
+        position: Vec3,
+        resolution: u32,
+    ) -> u32 {
+        self.probe_refresh.get(&probe).map_or(0, |r| {
+            let same = r.faces.width() == capture_size(resolution)
+                && r.position.distance_squared(position) <= 0.0;
+            if same { r.done } else { 0 }
+        })
+    }
+
+    /// One request of [`Self::refresh_reflection_probes`] (inside its capture).
+    fn refresh_probe_faces(
+        &mut self,
+        ctx: &GpuContext,
+        frame: &FrameDesc<'_>,
+        settings: &RenderSettings,
+        request: &ProbeRefreshRequest,
+    ) -> ProbeRefreshStep {
+        let (probe, position) = (request.probe, request.position);
+        let size = capture_size(request.resolution);
         // Taken out of the map while its faces render (they borrow the renderer).
         let mut refresh = match self.probe_refresh.remove(&probe) {
             Some(r) if r.faces.width() == size => r,
@@ -341,18 +431,16 @@ impl Renderer {
             refresh.position = position;
             refresh.done = 0;
         }
-        let settings = capture_settings(frame.settings);
-        let count = faces.clamp(1, 6).min(6 - refresh.done);
-        let saved = self.begin_capture();
+        let count = request.faces.clamp(1, 6).min(6 - refresh.done);
         for _ in 0..count {
             let face = refresh.done as usize;
-            self.capture_face(ctx, frame, &settings, position, face, &refresh.faces);
+            self.capture_face(ctx, frame, settings, position, face, &refresh.faces);
             refresh.done += 1;
         }
-        self.end_capture(saved);
         self.probe_faces_rendered += u64::from(count);
         let completed = refresh.done == 6;
         if completed {
+            // Submitted before any later face of this probe is rendered into `faces`.
             let maps = self
                 .ibl
                 .generate_probe(&ctx.device, &ctx.queue, &refresh.faces, size);
@@ -368,10 +456,10 @@ impl Renderer {
             refresh.done = 0;
         }
         self.probe_refresh.insert(probe, refresh);
-        Ok(ProbeRefreshStep {
+        ProbeRefreshStep {
             faces: count,
             completed,
-        })
+        }
     }
 
     /// Cube faces rendered by [`Self::refresh_reflection_probe`] since the renderer was

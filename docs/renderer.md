@@ -125,7 +125,11 @@ strip parsing).
    what it was prepared as and removed, culled again and merged back in, and each cascade whose
    projection did not change patches its caster list and its content hash (an
    order-independent sum over the casters' hashes, so removing and adding casters updates it)
-   the same way; the batches are then rebuilt from the sorted lists. In a level of 20,000
+   the same way; the batches are then rebuilt from the sorted lists. The shadow casters do not
+   depend on the view, so they are patched whenever the prepared draws are kept, for a moving
+   camera and capture faces too; each cascade and each local light's shadow view (kept for 30
+   frames after its last use) remembers the casters' generation it was culled from and is
+   patched with the casters that changed since, or stands when none did. In a level of 20,000
    boxes a frame that spawns, despawns or hides one costs 0.18–0.28 ms of CPU instead of
    1.4 ms (culling 0.72 → 0.04–0.09 ms, cascade caster lists 0.59 → 0.08 ms;
    `layout_change_cost` in `crates/ember-runtime/tests/render_reuse.rs`).
@@ -676,19 +680,28 @@ image-based lighting inside a box.
   mesh or local light inside their box changes (from the world's change log), `Realtime`
   probes continuously; each renders `faces_per_frame` faces per frame and all dynamic
   probes of a live view share six faces per frame (`PROBE_FACE_BUDGET`), served in turn;
-  screenshots refresh due probes whole. Captures keep storage of their own (prepared
-  draws and their GPU buffers, sun cascades of at most 1024², a local-light atlas of at
-  most 2048² with tiles of at most 256², and the shadow caches), swapped in for the
+  screenshots refresh due probes whole. The runtime refreshes all of a frame's due
+  probes with one `refresh_reflection_probes` call (`ProbeRefreshRequest`s, planned
+  within the budget with `reflection_probe_faces_done`): one capture, so the frame is
+  prepared for the first face only (later faces, of any of its probes, prepare nothing,
+  not even skinned or custom-shaded draws, and trust the shadow depth the first face
+  checked), where a `refresh_reflection_probe` call per probe prepared it per call.
+  Captures keep storage of their own (prepared draws and their GPU buffers, sun cascades
+  of at most 1024², a local-light atlas of at most 2048² with tiles of at most 256², the
+  shadow caches and the casters of each cascade and light view), swapped in for the
   capture: the main view keeps its prepared draws and shadows across frames with
-  captures, and a face rendered in a later frame (or another probe's) prepares only the
-  draws the frame's `DrawChanges` report changed, plus the volatile ones, and keeps the
-  shadow tiles whose light and casters did not change. On `projects/tps_demo` (3,400
-  draws, 14 shadowed spot lights, 174 skinned draws prepared every face) a face costs
-  about 1.8 ms of CPU (0.96 ms planning, of it 0.34 ms shadow batches and 0.19 ms
-  collecting draws; 0.26 ms recording, 0.49 ms finishing, 0.11 ms submitting), against
-  2.3 ms when faces in different frames shared nothing. One realtime probe at one face
-  per frame costs the benchmark 1.6 → 3.3-4.1 ms per frame (5.6-6.3 ms before), three
-  of them 1.6 → 7.4-8.1 ms (11.4-12.2 ms before).
+  captures, and a face rendered in a later frame prepares only the draws the frame's
+  `DrawChanges` report changed, plus the volatile ones, patches the shadow casters of
+  the cascades and light views with them (see *Per-frame data flow*) and keeps the
+  shadow tiles whose light and casters did not change. Lights and shadow tiles are
+  chosen around the capture point, not per face, so the six faces share one set of
+  tiles. On `projects/tps_demo` (3,400 draws, 14 shadowed spot lights, 174 skinned
+  draws) the planning of a face (preparation, culling, shadow lists, uploads) costs
+  30 % less than with a preparation per call and per-frame shadow lists with one realtime
+  probe, and about half with three (thread CPU time on a loaded machine: 1.33-1.56 →
+  0.96-1.03 ms and 1.35 → 0.68-0.75 ms); what a face costs beyond that is its own view:
+  culling every draw, recording (about 0.26 ms), wgpu's validation when the encoder is
+  finished (0.49 ms) and the submission (0.11 ms).
 - **Shading.** `FrameDesc::reflection_probes` lists the volumes of the frame (a box transform
   mapping `[-1, 1]³` to the world, the capture position, `box_projection`, `blend_distance`,
   `intensity`, `priority`). Up to `MAX_FRAME_PROBES` (4) visible volumes are kept per frame,
