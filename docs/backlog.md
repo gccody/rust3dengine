@@ -159,24 +159,26 @@ the project README). Gaps it showed:
 The port of Godot's 3D physics tests compares rapier with Jolt (see the
 project README). The fixed problems are listed there; still open:
 
-* **The first step of a pile-up is still slower than Jolt's for cylinders
-  and for the sixteen piles** (535 ms against 311 ms for 500 cylinders,
-  298–1364 ms against 126–330 ms for the islands). It creates ~300,000
-  pairs: rapier's narrow phase (EPA on round shapes: ~12 µs a cylinder
-  pair), applying the begin-touch transitions on one thread (~90 ms: the
-  island merges and contact links are serial, the sorts and the colour
-  bookkeeping need not be) and the first solve. The second step now
-  costs about three quarters of the first: the position iterations moved
-  every overlapping body, so every pair's contacts are computed again. Ideas: a faster EPA or
-  a cylinder-specific contact, parallel sorts and body lookups in the
+* **The first steps of a pile-up are still slower than Jolt's for the
+  sixteen piles** (298–1364 ms against 126–330 ms on 2026-12-07). Upright
+  cylinders now get an exact contact (parry patch, worst step 3.7× shorter
+  headless); the GPU comparison has not been rerun. What is left, measured
+  on 500 cylinders under load (first step ~500 ms): the first solve
+  (250–600 ms), applying the begin-touch transitions on one thread
+  (33–39 ms: island merges and contact links are serial, the sorts and the
+  colour bookkeeping need not be), and in the second step
+  `register_pairs` removing the ~109,000 pairs that separated (180–235 ms:
+  finding each edge by an O(degree) adjacency walk 46–57 ms, unlinking it
+  53–66 ms, the rest solver-graph and island bookkeeping) plus the broad
+  phase (40–60 ms). Tilted cylinders and the other round pairs without a
+  dedicated contact (cylinder against capsule, cone, convex) still use EPA. Ideas: batch the removals like the additions (one
+  edge map for a large batch), parallel sorts and body lookups in the
   transition apply.
 * **Pile-ups stay compact once separated, so their median step is
   0.1–1.9 ms above what it was** (position iterations remove overlap
   without the velocity that used to scatter the bodies; the averages fell
   20–43%). Jolt's medians are lower for the sphere and box islands (4.1
   and 4.8 ms against 5.0 and 5.6 ms) and the sphere and capsule piles.
-* **An idle step with every body asleep costs 0.03 ms against Jolt's
-  0.01 ms** (20,000 floating boxes).
 
 ## Bevy comparison (`projects/many_foxes`, 2026-12-07)
 

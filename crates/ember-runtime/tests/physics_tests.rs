@@ -219,3 +219,32 @@ fn the_benchmark_plays_every_stage_and_quits() {
     assert!(lines[11].contains(" bodies=27 ticks=121 "), "{}", lines[11]);
     assert_clean(&sim);
 }
+
+/// The benchmark's stages at full size, headless, with their BENCH lines
+/// (step average, median and worst step per stage). `PHYSICS_TESTS_TICKS`
+/// sets the ticks per shape of the contact stages (default 300).
+///
+/// `cargo test --release -p ember-runtime --test physics_tests -- --ignored --nocapture benchmark_stages`
+#[test]
+#[ignore = "performance measurement; run in release"]
+fn benchmark_stages() {
+    let mut sim = start_scene("scenes/benchmark.scene.ron");
+    let tests = named(&sim, "Tests");
+    if let Some(ticks) = std::env::var("PHYSICS_TESTS_TICKS")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+    {
+        sim.state
+            .set_script_export(tests, "ticks_per_shape", Value::Int(ticks))
+            .unwrap();
+    }
+    // One 60 Hz physics tick per frame, as in the player.
+    while !sim.state.quit_requested {
+        sim.step_frames(1, DT);
+    }
+    for e in sim.state.log.entries() {
+        if e.message.starts_with("BENCH ember ") {
+            eprintln!("{}", e.message);
+        }
+    }
+}

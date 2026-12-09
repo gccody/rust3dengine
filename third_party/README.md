@@ -15,6 +15,7 @@ below, and run its tests:
 cp Cargo.lock third_party/rapier3d/   # pins the same dependency versions
 CARGO_TARGET_DIR=target cargo test --manifest-path third_party/rapier3d/Cargo.toml --features parallel
 rm third_party/rapier3d/Cargo.lock
+# parry3d the same way, without --features parallel
 ```
 
 ## rapier3d 0.36.1 (Apache-2.0, `rapier3d/LICENSE`)
@@ -106,6 +107,46 @@ Vehicles (`control/ray_cast_vehicle_controller.rs`): a wheel's
 `roll_influence` and `skid_info` are public, so `ember-physics` can set the
 roll influence vehicles are tuned with (Godot's `wheel_roll_influence`) and
 scripts can read how much a wheel slips.
+
+## parry3d 0.31.1 (Apache-2.0, `parry3d/LICENSE`)
+
+rapier's collision detection. Its tests run the same way as rapier's
+(`--manifest-path third_party/parry3d/Cargo.toml`, no extra features).
+
+* **Exact contact between parallel cylinders**
+  (`query/contact_manifolds/contact_manifolds_pfm_pfm.rs`, a
+  `Cylinder`/`Cylinder` arm in `query/default_query_dispatcher.rs`). Two
+  cylinders whose axes are parallel (an upright stack, a pile spawned without
+  rotations: the 500 cylinders of `projects/physics_tests`) went through GJK
+  and EPA, which converge slowly on the round side: ~40 µs a deeply
+  overlapping pair, 33 EPA iterations. When the axes agree within 1e-5 m
+  over the shapes' extent, `ParallelCylinders` computes the closest points
+  directly (side against side, cap against cap, or rim against rim when
+  apart) and hands them to the unchanged manifold construction (polygonal
+  features, clipping, contact matching), so only the closest points and the
+  normal come from the new code. When both overlap it picks the shallower
+  way out, like EPA. Other poses and round cylinders still use GJK and EPA.
+  `crates/ember-physics/tests/cylinder_contacts.rs` checks it against the
+  exact answer and against EPA over thousands of poses, an upright tower
+  and a pile coming apart.
+* **One EPA per thread** (`query/contact/contact_support_map_support_map.rs`).
+  Each penetrating contact built a new EPA, whose vertex and face buffers
+  grow to a few hundred entries; a thread-local one is reused (a fresh one
+  only if it is already borrowed, which a support map would have to cause).
+* **No heap copies per pair and step**
+  (`contact_manifolds_{capsule_capsule,cuboid_capsule,cuboid_cuboid,cuboid_triangle,pfm_pfm}.rs`,
+  `contact_manifolds_composite_shape_shape.rs`). The previous manifold
+  points (at most four) are copied onto the stack instead of cloning the
+  vector, and the mesh leaves near a shape are collected into a 16-entry
+  `SmallVec`.
+
+The results are unchanged except for parallel cylinders, whose contacts now
+come from the exact computation. 500 cylinders spawned into a 0.2 m cube
+(`first_steps_of_a_pile_up` in `crates/ember-physics/tests/pileups.rs`, on a
+loaded machine): the first step's contact update fell from 750–980 ms to
+46–76 ms and the step from 1356 to 498 ms (median of five, interleaved);
+the worst step of `projects/physics_tests`' cylinder stages is 3.7× shorter
+(see its README).
 
 ## wgpu-hal 30.0.2 (MIT OR Apache-2.0, `wgpu-hal/LICENSE.{MIT,APACHE}`)
 

@@ -122,13 +122,18 @@ What it shows (43 of the 69 figures are better in Ember, 24 in Godot):
   patches (`third_party/README.md`): contacts beyond rapier's 127
   persistent colours are solved in parallel, large batches of new pairs
   skip a quadratic adjacency walk, and the contact workers no longer share
-  one channel. Cylinders (EPA-heavy) still take 535 ms against 311 ms, and
-  the sixteen piles of the islands stages 1.3–4× longer than Jolt: creating
-  ~300,000 pairs costs rapier's narrow phase more (EPA on round shapes),
-  and it applies their begin-touch transitions on one thread.
+  one channel. Cylinders took 535 ms against 311 ms, and the sixteen piles
+  of the islands stages 1.3–4× longer than Jolt: creating ~300,000 pairs
+  costs rapier's narrow phase more, and it applies their begin-touch
+  transitions on one thread. Since then the cylinders, spawned upright,
+  get an exact contact instead of EPA (a parry patch, see
+  `third_party/README.md`), which made the worst step of both cylinder
+  stages 3.7× shorter in a headless run (see the table below; the GPU
+  comparison with Jolt has not been run again).
 * **Sleeping bodies are (almost) free in both engines.** With the 20,000
-  floating boxes of the broadphase test asleep, a step costs Ember 0.03 ms
-  and Jolt 0.01 ms (it was 9 ms in Ember before #14–#18). Drawing them is
+  floating boxes of the broadphase test asleep, a step costs Ember 0.01 ms
+  in a headless run, like Jolt (0.03 ms in the table above; 9 ms before
+  #14–#18). An idle step no longer wakes the physics thread pool. Drawing them is
   nearly free too: a frame of that stage costs Ember 0.96 ms against
   Godot's 4.6 ms (it was 8.7 ms), because the renderer extracts and prepares
   again only the entities the world's change log lists and keeps the
@@ -165,3 +170,13 @@ benchmark):
 | Average step of the pile-ups | 3.3–25.3 ms | 2.2–14.3 ms | same |
 | First step of a pile-up (500 cylinders / 16 cylinder piles) | 1372 / 3518 ms | 535 / 1364 ms | a step counts the bodies it just spawned when choosing between the 4-thread small-step pool and all threads (#72) |
 | Median step while 20,000 floating boxes fall asleep | 5.1 ms | 0.06 ms | a new body's sleep check starts from its spawn pose, not the origin (#72) |
+| Worst step of the pile of 500 cylinders / the 16 cylinder piles (headless, loaded machine¹) | 2045 / 3465 ms | 560 / 905 ms | parry patch: an exact contact between cylinders with parallel axes instead of GJK and EPA (~40 µs a pair); one EPA per thread; no heap copies of manifold points |
+| First step of 500 cylinders spawned into a 0.2 m cube (`first_steps_of_a_pile_up`, loaded machine¹) | 1356 ms | 498 ms | same; the pile's contact update fell from 750–980 ms to 46–76 ms |
+| Step with 20,000 sleeping boxes (headless¹) | 0.016 ms | 0.010 ms | a step with no awake body runs on the calling thread instead of waking the 4-thread pool |
+
+¹ 2026-12-09, `cargo test --release -p ember-runtime --test physics_tests
+-- --ignored benchmark_stages` and `-p ember-physics --test pileups --
+--ignored first_steps_of_a_pile_up`, before and after interleaved, medians
+of three (stages) and five (first step) runs, on a machine under a load of
+about 20 from other work: the ratios hold, the absolute times are two to
+four times the quiet machine's.

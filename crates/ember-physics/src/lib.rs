@@ -2332,8 +2332,11 @@ impl Physics {
         // The vehicles' wheel casts and rapier's step run on the same pool,
         // which a small step keeps small (see `small_step_pool`).
         let small = self.small_step();
+        // A world with every body asleep and nothing woken steps in a few
+        // microseconds: handing it to the pool would cost more than the step.
+        let idle = self.world.islands.num_active_bodies() + self.touched.len() == 0;
         let (world, vehicles, collector) = (&mut self.world, &mut self.vehicles, &self.collector);
-        let simulate = move || {
+        let mut simulate = move || {
             {
                 let _s = ember_core::profiler::scope("physics: vehicles");
                 vehicles.update(world, dt);
@@ -2341,7 +2344,11 @@ impl Physics {
             let _s = ember_core::profiler::scope("physics: rapier step");
             world.step_with_events(&(), collector);
         };
-        run_step(small, simulate);
+        if idle {
+            simulate();
+        } else {
+            run_step(small, simulate);
+        }
         self.collect_events();
         self.age_character_touches(dt);
         self.check_joint_breaks(dt);
