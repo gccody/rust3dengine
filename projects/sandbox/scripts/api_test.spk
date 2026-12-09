@@ -1886,6 +1886,14 @@ fn gameplay_services_checks() {
     resolutions_seen = modes.len()
     scale_seen = ui.scale_factor()
     check(scale_seen > 0.0, "ui.scale_factor")
+    // Monitors: none headless; in a window, the one it is on is among them.
+    let monitors = display.monitors()
+    let on = display.monitor()
+    check(on < monitors.len() and (on == -1) == (monitors.len() == 0), "display.monitors / monitor")
+    // Render scale: the 3D view at a fraction of the window's resolution.
+    check(display.render_scale() == 1.0, "display.render_scale")
+    display.set_render_scale(0.5)
+    check(display.render_scale() == 0.5, "display.set_render_scale")
 
     // ---- frame caps and the settings helper
     check(display.max_fps() == 0, "display.max_fps")
@@ -1897,10 +1905,13 @@ fn gameplay_services_checks() {
     check(display.refresh_rates().len() == 0, "display.refresh_rates without a monitor")
     check(prefs.save_settings(), "prefs.save_settings")
     display.set_max_fps(0)
+    display.set_render_scale(1.0)
     check(prefs.apply_settings() > 0 and display.max_fps() == 144, "prefs.apply_settings")
+    check(display.render_scale() == 0.5, "prefs.apply_settings restores the render scale")
     check(prefs.forget_settings() > 0, "prefs.forget_settings")
     display.set_max_fps(0)
     display.set_background_fps(30)
+    display.set_render_scale(1.0)
 
     // ---- real time
     check(time.unscaled_elapsed() >= 0.0, "time.unscaled_elapsed")

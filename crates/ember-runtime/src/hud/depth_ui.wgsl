@@ -69,8 +69,10 @@ fn vs_main(
 // The UI color in gamma space, or `discard` where the scene is in front of the canvas.
 fn shade(in: VertexOutput) -> vec4<f32> {
     let tex_gamma = textureSample(r_tex_color, r_tex_sampler, in.tex_coord);
+    // The scene may be rendered at a render scale: map the UI pixel onto the depth buffer.
     let dims = vec2<i32>(textureDimensions(r_depth));
-    let texel = clamp(vec2<i32>(in.position.xy), vec2<i32>(0, 0), dims - vec2<i32>(1, 1));
+    let at = in.position.xy * vec2<f32>(dims) / r_locals.screen_size;
+    let texel = clamp(vec2<i32>(at), vec2<i32>(0, 0), dims - vec2<i32>(1, 1));
     let scene = textureLoad(r_depth, texel, 0);
     let ui = dot(r_locals.plane.xy, in.position.xy) + r_locals.plane.z;
     // Reverse Z: larger is nearer. The tolerance (0.1% of the distance) keeps UI lying on a

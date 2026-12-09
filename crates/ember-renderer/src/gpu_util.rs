@@ -45,6 +45,7 @@ pub(crate) mod src {
     pub const DOF: &str = include_str!("shaders/dof.wgsl");
     pub const MIPGEN: &str = include_str!("shaders/mipgen.wgsl");
     pub const FXAA: &str = include_str!("shaders/fxaa.wgsl");
+    pub const UPSCALE: &str = include_str!("shaders/upscale.wgsl");
     pub const EXPOSURE: &str = include_str!("shaders/exposure.wgsl");
     pub const MSAA_RESOLVE: &str = include_str!("shaders/msaa_resolve.wgsl");
     pub const IBL_COMMON: &str = include_str!("shaders/ibl_common.wgsl");

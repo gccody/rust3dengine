@@ -522,6 +522,120 @@ fn world_space_canvases_hide_behind_scene_geometry() {
     assert!(red(img.rgb(right, mid)));
 }
 
+/// Renders `world`'s scene and UI the way `ember-player` does (prepare, then record into
+/// the target) at render scale `scale`.
+fn render_live(g: &mut Gpu, world: &World, w: u32, h: u32, scale: f32) -> Image {
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, 1.0, 0.1, 50.0);
+    let assets = FsAssetSource::new(std::env::temp_dir());
+    let mut res = UiResources::default();
+    let (_, cmds) = ember_runtime::ui::preview(
+        world,
+        &assets,
+        &mut res,
+        Vec2::new(w as f32, h as f32),
+        1.0,
+        &camera,
+        false,
+    );
+    g.renderer.set_render_scale(scale);
+    let prepared = g.renderer.prepare(
+        &g.ctx,
+        world,
+        &black_settings(),
+        &assets,
+        camera,
+        &[],
+        &[],
+        w,
+        h,
+    );
+    let texture = g.ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("live target"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut encoder = g.renderer.record(&g.ctx, prepared, &cmds, &view);
+    let padded = (w * 4).div_ceil(256) * 256;
+    let buffer = g.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("live readback"),
+        size: u64::from(padded * h),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(h),
+            },
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    let start = std::time::Instant::now();
+    g.ctx.queue.submit([encoder.finish()]);
+    g.renderer.submitted(start, start.elapsed());
+    g.renderer.set_render_scale(1.0);
+    buffer.map_async(wgpu::MapMode::Read, .., |r| r.unwrap());
+    g.ctx
+        .device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    let mapped = buffer.get_mapped_range(..).unwrap();
+    let pixels = mapped
+        .chunks(padded as usize)
+        .take(h as usize)
+        .flat_map(|row| row[..w as usize * 4].to_vec())
+        .collect();
+    Image { w, pixels }
+}
+
+/// At a render scale the scene (and its depth buffer) has another size than the target the
+/// HUD is drawn into: depth-tested canvases still hide behind the scene where it is in front.
+#[test]
+fn world_space_canvases_hide_behind_a_scaled_scene() {
+    let Some(mut g) = gpu() else { return };
+    let (w, h) = (256, 128);
+    let (left, right, mid) = (w / 2 - 20, w / 2 + 20, h / 2);
+    let red = |p: [u8; 3]| p[0] > 180 && p[1] < 60 && p[2] < 60;
+    let wall = |p: [u8; 3]| p[2] > 40 && p[0] < 40;
+    for scale in [1.0, 0.5, 2.0] {
+        let img = render_live(&mut g, &wall_and_world_canvas(-1.0, true), w, h, scale);
+        assert!(
+            wall(img.rgb(left, mid)),
+            "{scale}: {:?}",
+            img.rgb(left, mid)
+        );
+        assert!(
+            red(img.rgb(right, mid)),
+            "{scale}: {:?}",
+            img.rgb(right, mid)
+        );
+        assert!(
+            wall(img.rgb(w / 2 - 4, mid)) && red(img.rgb(w / 2 + 4, mid)),
+            "{scale}: the cut follows the wall's edge"
+        );
+        let img = render_live(&mut g, &wall_and_world_canvas(1.0, true), w, h, scale);
+        assert!(red(img.rgb(left, mid)), "{scale}: in front of the wall");
+    }
+}
+
 #[test]
 fn hebrew_paragraphs_start_at_the_right_edge() {
     let Some(mut g) = gpu() else { return };

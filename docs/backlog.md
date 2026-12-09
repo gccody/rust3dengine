@@ -63,11 +63,12 @@ Remaining after the r4-gameplay fixes:
   `save.write` can store nested values).
 * Local players share input contexts (one player's open menu context is
   enabled for everyone).
-* Display: monitor choice and render scale; text fields do not draw the IME
-  composition (scripts can read `input.composition()`); no minidumps or GPU
-  info in crash reports.
-* A real IME test (an input method under `vdesk`); the player's IME policy
-  is unit-tested through `text_input::ImeApplier` only.
+* Crash reports cover panics only (with the GPU and driver): a segfault or
+  abort (inside a graphics driver) leaves no report. Minidumps need a
+  signal/exception handler plus an out-of-process monitor
+  (`crash-handler` + `minidumper`), and installing the handler takes
+  `unsafe` engine code (`crash_handler::make_crash_event` is an `unsafe fn`)
+  that would need its own isolated module and review.
 * Plain `cargo build --release` binaries still embed build-machine paths
   (crash reports scrub them at run time); `tools/build_dist.py` remaps them,
   stable cargo has no per-profile path trimming.

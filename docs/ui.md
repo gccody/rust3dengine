@@ -170,7 +170,12 @@ scrolls a scroll view, and every key reads as up (and `input.text()` as
 empty) while a text field is being edited. Input actions see the same
 filtered input, so an action bound to the left mouse button does not fire
 when a button is clicked. Text fields read the typed text hosts push into
-the input (`InputState::push_text`), the same stream scripts read. `ui.pointer_over_ui()` tells scripts whether the pointer is over UI.
+the input (`InputState::push_text`), the same stream scripts read. While
+an input method (IME) composes text (Chinese, Japanese, Korean, dead keys),
+the field being edited shows the composition at the caret, underlined, with
+the caret at the input method's cursor inside it; it becomes part of the
+field's text only when committed (`InputState::set_composition`; scripts
+read it as `input.composition()`). `ui.pointer_over_ui()` tells scripts whether the pointer is over UI.
 Elements receive hits when they are widgets, scroll views, or images/texts
 with `raycast_target`; `ui_group.blocks_raycasts: false` lets the pointer
 through a whole subtree.
@@ -311,8 +316,6 @@ draw these canvases untested.
 * A dropdown's list is drawn by the dropdown itself (no per-row prefab or
   icons) on top of the whole canvas.
 * The text-field clipboard is internal to the game (hosts may sync
-  `UiSystem::clipboard` with the OS clipboard); text fields show IME text
-  only when committed (the in-progress composition is available to scripts
-  as `input.composition()`).
+  `UiSystem::clipboard` with the OS clipboard).
 * Navigation reads keys (`NavBindings`: arrows, Tab, Enter/Space, Escape),
   not yet input actions or gamepad buttons.

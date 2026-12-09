@@ -1,5 +1,6 @@
 //! Runtime window settings requested by scripts (fullscreen mode,
-//! resolution, vsync, frame-rate caps, cursor visibility).
+//! resolution, monitor, render scale, vsync, frame-rate caps, cursor
+//! visibility).
 //!
 //! Scripts (`display.*`) cannot touch the OS window directly: the simulation also runs
 //! headless (tests, the editor's RPC play mode) and inside the editor's
@@ -22,6 +23,13 @@ pub const MIN_WINDOW_SIZE: u32 = 320;
 pub const MAX_WINDOW_SIZE: u32 = 16384;
 /// Most distinct resolutions reported to scripts.
 pub const MAX_RESOLUTIONS: usize = 256;
+/// Most monitors reported to scripts.
+pub const MAX_MONITORS: usize = 16;
+/// Smallest render scale accepted from scripts (see
+/// [`ember_renderer::Renderer::set_render_scale`]).
+pub const MIN_RENDER_SCALE: f64 = ember_renderer::MIN_RENDER_SCALE as f64;
+/// Largest render scale accepted from scripts.
+pub const MAX_RENDER_SCALE: f64 = ember_renderer::MAX_RENDER_SCALE as f64;
 
 /// How the game window covers the screen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -77,6 +85,63 @@ pub fn validate_size(width: i64, height: i64) -> Result<(u32, u32), String> {
     }
     // Both are within u32 range after the check above.
     Ok((width as u32, height as u32))
+}
+
+/// Validates a requested render scale (the fraction of the window's
+/// resolution the 3D view is rendered at).
+pub fn validate_render_scale(scale: f64) -> Result<f32, String> {
+    if !scale.is_finite() || !(MIN_RENDER_SCALE..=MAX_RENDER_SCALE).contains(&scale) {
+        return Err(format!(
+            "render scale must be between {MIN_RENDER_SCALE} and {MAX_RENDER_SCALE}, got {scale}"
+        ));
+    }
+    Ok(scale as f32)
+}
+
+/// A connected monitor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MonitorInfo {
+    /// The name the system gives it (may be empty; not unique on every
+    /// platform).
+    pub name: String,
+    /// Current resolution in physical pixels.
+    pub size: (u32, u32),
+    /// Top-left corner on the virtual desktop in physical pixels.
+    pub position: (i32, i32),
+}
+
+/// The index of the monitor in `monitors` that matches `name` (and, when
+/// several share the name, `position`), if it is connected.
+pub fn find_monitor(
+    monitors: &[MonitorInfo],
+    name: &str,
+    position: Option<(i32, i32)>,
+) -> Option<usize> {
+    let mut named = monitors.iter().enumerate().filter(|(_, m)| m.name == name);
+    let first = named.next()?;
+    let exact = position.and_then(|p| {
+        std::iter::once(first)
+            .chain(named)
+            .find(|(_, m)| m.position == p)
+    });
+    Some(exact.unwrap_or(first).0)
+}
+
+/// Where a window of `window` size goes to sit centered on `monitor`
+/// (its top-left corner, physical pixels; the monitor's corner when the
+/// window is larger).
+pub fn centered_on(monitor: &MonitorInfo, window: (u32, u32)) -> (i32, i32) {
+    let offset = |m: u32, w: u32| i32::try_from(m.saturating_sub(w) / 2).unwrap_or(0);
+    (
+        monitor
+            .position
+            .0
+            .saturating_add(offset(monitor.size.0, window.0)),
+        monitor
+            .position
+            .1
+            .saturating_add(offset(monitor.size.1, window.1)),
+    )
 }
 
 /// A monitor video mode.
@@ -150,6 +215,8 @@ pub struct WindowChanges {
     pub vsync: Option<bool>,
     /// New cursor visibility.
     pub cursor_visible: Option<bool>,
+    /// Move to this monitor (index into [`WindowState::monitors`]).
+    pub monitor: Option<usize>,
 }
 
 impl WindowChanges {
@@ -176,6 +243,15 @@ pub struct WindowState {
     /// Refresh rates of the current monitor in hertz, highest first (empty
     /// without a window host).
     pub refresh_rates: Vec<u32>,
+    /// Connected monitors in the system's order, at most [`MAX_MONITORS`]
+    /// (empty without a window host).
+    pub monitors: Vec<MonitorInfo>,
+    /// The monitor the window is on (index into [`Self::monitors`]).
+    pub monitor: Option<usize>,
+    /// The fraction of the window's resolution the 3D view renders at
+    /// ([`MIN_RENDER_SCALE`]..=[`MAX_RENDER_SCALE`]); the host reads it
+    /// every frame.
+    pub render_scale: f32,
     /// Frame-rate limits (see [`crate::frame_pacing`]); the host reads them
     /// every frame.
     pub pacing: crate::frame_pacing::FramePacer,
@@ -191,6 +267,9 @@ impl Default for WindowState {
             cursor_visible: true,
             resolutions: Vec::new(),
             refresh_rates: Vec::new(),
+            monitors: Vec::new(),
+            monitor: None,
+            render_scale: 1.0,
             pacing: crate::frame_pacing::FramePacer::default(),
             pending: WindowChanges::default(),
         }
@@ -222,6 +301,27 @@ impl WindowState {
     pub fn request_cursor_visible(&mut self, visible: bool) {
         self.cursor_visible = visible;
         self.pending.cursor_visible = Some(visible);
+    }
+
+    /// Requests a move to monitor `index` (of [`Self::monitors`]).
+    pub fn request_monitor(&mut self, index: i64) -> Result<(), String> {
+        let count = self.monitors.len();
+        let i = usize::try_from(index)
+            .ok()
+            .filter(|i| *i < count)
+            .ok_or_else(|| match count {
+                0 => format!("no monitor {index}: no monitors are known (no window)"),
+                n => format!("no monitor {index}: {n} connected (0-{})", n - 1),
+            })?;
+        self.monitor = Some(i);
+        self.pending.monitor = Some(i);
+        Ok(())
+    }
+
+    /// Sets the render scale (validated; see [`validate_render_scale`]).
+    pub fn request_render_scale(&mut self, scale: f64) -> Result<(), String> {
+        self.render_scale = validate_render_scale(scale)?;
+        Ok(())
     }
 
     /// Takes the pending changes (the host applies them).
@@ -320,6 +420,86 @@ mod tests {
         assert_eq!(
             distinct_refresh_rates(&[m(1920, 1080, 59_940), m(1920, 1080, 0)]),
             vec![60]
+        );
+    }
+
+    fn monitor(name: &str, x: i32, w: u32, h: u32) -> MonitorInfo {
+        MonitorInfo {
+            name: name.into(),
+            size: (w, h),
+            position: (x, 0),
+        }
+    }
+
+    #[test]
+    fn monitor_requests() {
+        let mut w = WindowState::default();
+        let err = w.request_monitor(0).unwrap_err();
+        assert!(err.contains("no monitors are known"), "{err}");
+        w.monitors = vec![
+            monitor("DP-1", 0, 2560, 1440),
+            monitor("HDMI-1", 2560, 1920, 1080),
+        ];
+        w.monitor = Some(0);
+        assert!(
+            w.request_monitor(2)
+                .unwrap_err()
+                .contains("2 connected (0-1)")
+        );
+        assert!(w.request_monitor(-1).is_err());
+        assert_eq!(w.monitor, Some(0), "unchanged by a failed request");
+        w.request_monitor(1).unwrap();
+        assert_eq!(w.monitor, Some(1));
+        assert_eq!(w.take_changes().monitor, Some(1));
+        assert!(w.take_changes().is_empty());
+    }
+
+    #[test]
+    fn monitors_are_found_by_name_and_position() {
+        let list = [
+            monitor("Generic", 0, 1920, 1080),
+            monitor("Generic", 1920, 1920, 1080),
+            monitor("DP-2", 3840, 1280, 1024),
+        ];
+        assert_eq!(find_monitor(&list, "DP-2", None), Some(2));
+        assert_eq!(find_monitor(&list, "Generic", Some((1920, 0))), Some(1));
+        assert_eq!(
+            find_monitor(&list, "Generic", Some((99, 99))),
+            Some(0),
+            "moved: the first of that name"
+        );
+        assert_eq!(find_monitor(&list, "Generic", None), Some(0));
+        assert_eq!(find_monitor(&list, "unplugged", None), None);
+        assert_eq!(find_monitor(&[], "DP-2", None), None);
+    }
+
+    #[test]
+    fn windows_center_on_their_monitor() {
+        let m = monitor("HDMI-1", 2560, 1920, 1080);
+        assert_eq!(centered_on(&m, (1280, 720)), (2560 + 320, 180));
+        assert_eq!(centered_on(&m, (4000, 3000)), (2560, 0), "larger window");
+        let left = MonitorInfo {
+            position: (-1920, -200),
+            ..m
+        };
+        assert_eq!(centered_on(&left, (1920, 1080)), (-1920, -200));
+    }
+
+    #[test]
+    fn render_scale_validation() {
+        let mut w = WindowState::default();
+        assert_eq!(w.render_scale, 1.0);
+        w.request_render_scale(0.5).unwrap();
+        assert_eq!(w.render_scale, 0.5);
+        for bad in [0.1, 2.5, f64::NAN, f64::INFINITY, -1.0] {
+            assert!(w.request_render_scale(bad).is_err(), "{bad}");
+        }
+        assert_eq!(w.render_scale, 0.5, "unchanged by a failed request");
+        assert_eq!(validate_render_scale(MIN_RENDER_SCALE), Ok(0.25));
+        assert_eq!(validate_render_scale(MAX_RENDER_SCALE), Ok(2.0));
+        assert!(
+            w.take_changes().is_empty(),
+            "read every frame, not a change"
         );
     }
 

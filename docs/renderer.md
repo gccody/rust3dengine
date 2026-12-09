@@ -180,6 +180,7 @@ strip parsing).
 | 6 | Tonemap + grading | Output format, or `Rgba8Unorm` when FXAA is on | See *Color grading*. sRGB is encoded in the shader for non-sRGB targets (`override ENCODE_SRGB`) |
 | 6b | FXAA | Output format | Runs on the sRGB-encoded image. It decodes to linear when the target is an sRGB format |
 | 7 | Wireframe overlay + debug lines | Output format + scene depth | Wireframe view only: every drawn mesh's unique edges as a `LineList` (orange, alpha-blended, depth-tested against the scene, pulled 0.2 % towards the camera). Then debug triangles (`FrameDesc::debug_triangles`: translucent fills such as the editor's navmesh, alpha-blended and depth-tested with `GreaterEqual`, no depth write), then debug lines: lines with `depth_test` are drawn first with `GreaterEqual` against the scene depth, overlay lines follow |
+| 8 | Render-scale resample | Output format | Only for live frames with a render scale other than 1 (`Renderer::set_render_scale`, 0.25-2.0; scripts: `display.set_render_scale`): passes 1-7 render at the scaled size into an intermediate texture of the output format, which one fullscreen pass resamples into the target, Catmull-Rom in nine bilinear taps when upscaling, one bilinear tap when downscaling (a 2x2 box at 2.0). The HUD is drawn after it at the target's resolution; depth-tested world-space UI maps its pixels onto the scaled depth buffer. `prepare`/`record` only: screenshots, probe captures and bakes are never scaled |
 
 ### Lights and shadows
 
@@ -1421,7 +1422,8 @@ of the lights uniform, so they cost nothing per draw.
 ## Resource lifetime and resizing
 
 - Size-dependent targets (depth, normals, HDR, AO ×2, bloom chain, LDR) are recreated lazily
-  when `render` sees a new `width × height`. Render several views of different sizes (an editor
+  when `render` sees a new `width × height` (with a render scale, the scaled size; the
+  intermediate render-scale target exists only while the scale is not 1). Render several views of different sizes (an editor
   viewport and a game view) through separate `Renderer` instances to avoid recreating targets
   every frame.
 - The shadow map is recreated when `cascades` or `resolution` changes. The local shadow atlas

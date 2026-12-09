@@ -19,6 +19,8 @@ mod particles;
 mod passes;
 mod probes;
 pub use probes::ProbeRefreshStep;
+mod scale;
+pub use scale::{MAX_RENDER_SCALE, MIN_RENDER_SCALE, clamp_render_scale, scaled_size};
 mod screen_fx;
 mod stats;
 mod trails;
@@ -485,6 +487,10 @@ struct Scratch {
 #[derive(Debug)]
 pub struct Renderer {
     output_format: wgpu::TextureFormat,
+    /// Live frames render at this fraction of the output size ([`Self::set_render_scale`]).
+    render_scale: f32,
+    /// The intermediate target of a scaled live frame.
+    scaled_output: Option<scale::ScaledOutput>,
     pipelines: Pipelines,
     samplers: Samplers,
     mipgen: MipGenerator,
@@ -652,12 +658,16 @@ impl std::fmt::Debug for GateSlot {
 pub struct PreparedFrame {
     plan: Box<passes::FramePlan>,
     generation: u64,
+    /// With a render scale: the scaled size the frame was planned at and the output size it
+    /// is resampled to.
+    scaled: Option<((u32, u32), (u32, u32))>,
 }
 
 impl std::fmt::Debug for PreparedFrame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreparedFrame")
             .field("generation", &self.generation)
+            .field("scaled", &self.scaled)
             .finish_non_exhaustive()
     }
 }
@@ -787,6 +797,8 @@ impl Renderer {
         let lut_view = Self::upload_lut(ctx, &ColorLut::identity(2));
         let renderer = Self {
             output_format,
+            render_scale: 1.0,
+            scaled_output: None,
             samplers,
             mipgen,
             block_compression: device
@@ -1571,6 +1583,9 @@ impl Renderer {
     ///
     /// The uploads are the first queue writes of the frame; the [queue
     /// gate](Self::set_queue_gate) is called right before them.
+    ///
+    /// With a [render scale](Self::set_render_scale) other than 1 the frame is planned at the
+    /// scaled size; `width` x `height` stays the size of the target given to [`Self::record`].
     pub fn prepare(
         &mut self,
         ctx: &GpuContext,
@@ -1578,7 +1593,33 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Option<PreparedFrame> {
-        self.prepare_with_format(ctx, frame, self.output_format, width, height)
+        let max = ctx.device.limits().max_texture_dimension_2d;
+        let scaled = scaled_size(width, height, self.render_scale, max);
+        if scaled == (width, height) || width == 0 || height == 0 {
+            if self.scaled_output.take().is_some() {
+                log::debug!("render scale off: intermediate target released");
+            }
+            return self.prepare_with_format(ctx, frame, self.output_format, width, height);
+        }
+        let mut prepared =
+            self.prepare_with_format(ctx, frame, self.output_format, scaled.0, scaled.1)?;
+        prepared.scaled = Some((scaled, (width, height)));
+        Some(prepared)
+    }
+
+    /// Renders live frames ([`Self::prepare`] / [`Self::record`]) at `scale` times the output
+    /// size per side and resamples them to it (see the `scale` module docs): below 1 to
+    /// save GPU time, above 1 to supersample. Clamped to
+    /// [`MIN_RENDER_SCALE`]..=[`MAX_RENDER_SCALE`]; non-finite values mean 1. Screenshots,
+    /// probe captures and bakes are not scaled.
+    pub fn set_render_scale(&mut self, scale: f32) {
+        self.render_scale = clamp_render_scale(scale);
+    }
+
+    /// The render scale set with [`Self::set_render_scale`] (1 by default).
+    #[must_use]
+    pub fn render_scale(&self) -> f32 {
+        self.render_scale
     }
 
     fn prepare_with_format(
@@ -1604,6 +1645,7 @@ impl Renderer {
         Some(PreparedFrame {
             plan: Box::new(plan),
             generation: self.plan_generation,
+            scaled: None,
         })
     }
 
@@ -1637,7 +1679,33 @@ impl Renderer {
             log::warn!("render: a stale prepared frame was not recorded");
             return encoder;
         }
-        self.record_plan(ctx, &mut encoder, &prepared.plan, target);
+        let Some((size, output)) = prepared.scaled else {
+            self.record_plan(ctx, &mut encoder, &prepared.plan, target);
+            return encoder;
+        };
+        let format = self.output_format;
+        let reuse = self
+            .scaled_output
+            .as_ref()
+            .is_some_and(|o| o.size == size && o.format == format);
+        if !reuse {
+            self.scaled_output = Some(scale::ScaledOutput::new(
+                &ctx.device,
+                &self.pipelines.fxaa_layout,
+                &self.samplers.linear_clamp,
+                size,
+                format,
+            ));
+        }
+        let Some(scaled) = self.scaled_output.take() else {
+            return encoder;
+        };
+        self.record_plan(ctx, &mut encoder, &prepared.plan, &scaled.view);
+        // Fewer pixels than the output: upscale; more: downscale (supersampling).
+        let upscale =
+            u64::from(size.0) * u64::from(size.1) < u64::from(output.0) * u64::from(output.1);
+        self.record_resample(&mut encoder, &prepared.plan, &scaled, target, upscale);
+        self.scaled_output = Some(scaled);
         encoder
     }
 

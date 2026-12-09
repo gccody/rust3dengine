@@ -591,8 +591,9 @@ impl HudRenderer {
 
     /// Encodes the HUD into `encoder`, drawing over the existing contents
     /// of `target` (a `size` pixel view of `format`). `scene_depth` is the frame's resolved
-    /// depth buffer (`Depth32Float`, reverse Z): depth-tested world-space UI is hidden behind
-    /// the scene when it is given and has the target's size, and drawn over it otherwise.
+    /// depth buffer (`Depth32Float`, reverse Z; smaller or larger than the target when the
+    /// frame was rendered at a render scale): depth-tested world-space UI is hidden behind
+    /// the scene when it is given, and drawn over it otherwise.
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
@@ -632,9 +633,7 @@ impl HudRenderer {
             ..Default::default()
         };
         let depth_view = scene_depth.filter(|v| {
-            let s = v.texture().size();
             v.texture().format() == wgpu::TextureFormat::Depth32Float
-                && (s.width, s.height) == size
                 && commands
                     .iter()
                     .any(|c| matches!(c, UiCommand::DepthTest(Some(_))))

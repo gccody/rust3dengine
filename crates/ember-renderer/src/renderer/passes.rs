@@ -2420,6 +2420,30 @@ impl Renderer {
         }
     }
 
+    /// Resamples a frame rendered at the [render scale](super::Renderer::set_render_scale)
+    /// into the output `target`.
+    pub(super) fn record_resample(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        plan: &FramePlan,
+        scaled: &super::scale::ScaledOutput,
+        target: &wgpu::TextureView,
+        upscale: bool,
+    ) {
+        let pipeline = if upscale {
+            &plan.output.upscale
+        } else {
+            &plan.output.downscale
+        };
+        fullscreen_pass(
+            encoder,
+            "render scale resample",
+            target,
+            Some((pipeline, &scaled.group)),
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+        );
+    }
+
     /// A mesh's index buffer and its first index in it.
     fn index_source<'a>(&'a self, mesh: &'a GpuMesh) -> Option<(&'a wgpu::Buffer, u32)> {
         match mesh.geometry.as_ref()? {
