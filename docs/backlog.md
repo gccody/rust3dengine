@@ -98,9 +98,23 @@ Remaining after the r4-gameplay fixes:
   shares the frame's preparation and shadow lists with every other face of the
   frame, but still culls every draw for its own view and pays for recording
   (~0.26 ms), wgpu's validation in `finish` (~0.49 ms) and submitting
-  (~0.11 ms) on tps_demo: cheaper faces need fewer commands per face (e.g.
-  render bundles of the static draws, which wgpu validates once) or a coarser
-  culling of the 90° view. Lights and shadow tiles are chosen around the
+  (~0.11 ms) on tps_demo. The draws already skip redundant pipeline,
+  material and buffer changes, so fewer commands means fewer draws or
+  render bundles. Bundles are not validated once in wgpu 30: executing one
+  still costs `finish` about 40% of the same draws issued directly
+  (`cargo test --release -p ember-renderer --test bundle_cost -- --ignored
+  --nocapture`, 2026-12-09, 1000 draws with a material switch each:
+  record + finish + submit 0.18 ms direct, 0.075 ms from a bundle,
+  building the bundle 0.14 ms; 4000 draws 0.65 / 0.24 / 0.54 ms). One
+  bundle of every static draw would lose the per-face culling (a face
+  draws only what its 90° view sees, so the bundle would hold several
+  times its draws) and save little or nothing; what would pay is a
+  bundle per face of that face's static draws, kept across frames while
+  the probe and the static draws' instance slots stay put (by the numbers
+  above a face's static-draw commands would cost about 60% less, an
+  estimated 0.4 ms of a face on tps_demo), which needs the capture's instance layout to stay stable
+  while dynamic draws change. Not built yet; a coarser culling of the 90°
+  view is the other lever. Lights and shadow tiles are chosen around the
   capture point for all six faces on purpose (the faces share the tiles' depth;
   per-face light culling would save GPU light loops, not CPU).
   `OnChange` sees only edits inside the probe's box (any despawn counts).
@@ -147,7 +161,14 @@ the project README). Gaps it showed:
   Hiding it on such compositors would need the frame split so the next
   frame's offscreen passes are submitted before the current frame is
   presented (one extra frame of latency), or a wgpu that presents without
-  the submission lock.
+  the submission lock. An opt-in "pipelined present" mode was weighed
+  (2026-12-09) and not built: it splits `Renderer::record` into an
+  offscreen and an output command buffer and moves the present one frame
+  later on the player's submit thread, for at most the ~0.2 ms GPU idle per
+  frame, only on compositors without explicit sync (every current desktop
+  compositor named above has it; cage is the one measured here), and adds a
+  frame of input latency where it helps. Worth revisiting only if a desktop
+  without explicit sync shows it, or wgpu stops holding the lock.
 
 ## Physics comparison (`projects/physics_tests`, 2026-12-07)
 
