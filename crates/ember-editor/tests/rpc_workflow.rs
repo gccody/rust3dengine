@@ -2237,7 +2237,7 @@ fn agent_previews_particles_and_levels_of_detail() {
             json!({"name": "Rock", "components": {
                 "transform": {"translation": [2.0, 0.5, -3.0]},
                 "mesh_renderer": {"mesh": {"Primitive": "Sphere"}},
-                "lod": {"levels": [{"mesh": {"Primitive": "Cube"}, "screen_size": 0.3}], "cull_distance": 80.0},
+                "lod": {"levels": [{"mesh": {"Primitive": "Cube"}, "screen_size": 0.3}], "cull_distance": 80.0, "fade_time": 0.5},
             }}),
         )["id"]
             .as_u64()
@@ -2245,6 +2245,7 @@ fn agent_previews_particles_and_levels_of_detail() {
         let lod = call(&mut c, "lod.info", json!({"id": rock}));
         assert_eq!(lod["levels"].as_array().unwrap().len(), 2);
         assert_eq!(lod["cull_distance"], 80.0);
+        assert_eq!(lod["fade_time"], 0.5);
         let previewed = call(&mut c, "lod.preview", json!({"id": rock, "level": 1}));
         assert_eq!(previewed["preview_level"], 1);
         assert!(

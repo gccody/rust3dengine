@@ -66,8 +66,8 @@ pub use image_data::{ProceduralSky, vertical_gradient_equirect};
 pub use lut::{ColorLut, LutInput};
 pub use renderer::{
     CpuTiming, FrameStats, GPU_DETAILS, GPU_PASS_GROUPS, GPU_TIMING_LEASE_FRAMES, GpuTiming,
-    ImportedModel, ImportedNode, MAX_DECALS, PROCEDURAL_SKY_SIZE, PassTiming, PreparedFrame,
-    QueueGate, Renderer, ShadowTileStats, srgb_to_linear,
+    ImportedModel, ImportedNode, MAX_DECALS, MAX_FRAME_MESH_INSTANCES, PROCEDURAL_SKY_SIZE,
+    PassTiming, PreparedFrame, QueueGate, Renderer, ShadowTileStats, srgb_to_linear,
 };
 pub use texture_options::TextureOptions;
 pub use uniforms::{MAX_DIRECTIONAL_LIGHTS, MAX_POINT_LIGHTS, MAX_SHADOW_TILES, MAX_SPOT_LIGHTS};
@@ -83,8 +83,8 @@ pub use error::RenderError;
 pub use frame::{
     AlphaMode, CameraDesc, DECAL_LAYER_COUNT, DEFAULT_DECAL_LAYERS, DebugLine, DebugTriangle,
     DebugView, DecalDesc, Deform, DirectionalLightDesc, DrawChanges, DrawItem, FrameDesc,
-    MaterialParams, MeshHandle, PointLightDesc, SamplerOptions, SpotLightDesc, TextureFilter,
-    TextureHandle, TextureWrap, UvTransform,
+    InstanceBatch, MaterialParams, MeshHandle, MeshInstance, PointLightDesc, SamplerOptions,
+    SpotLightDesc, TextureFilter, TextureHandle, TextureWrap, UvTransform, sanitized_fade,
 };
 pub use lighting::{
     AreaLightDesc, AreaLightShape, BakeProgress, BakeStatus, IrradianceBakeSettings,

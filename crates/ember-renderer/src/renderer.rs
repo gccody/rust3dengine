@@ -13,6 +13,8 @@ mod decals;
 pub(crate) use decals::DECAL_BINDING;
 pub use decals::MAX_DECALS;
 mod gi;
+mod instances;
+pub use instances::MAX_FRAME_MESH_INSTANCES;
 mod particles;
 mod passes;
 mod probes;
@@ -467,6 +469,9 @@ struct Scratch {
     morph_weights: Vec<f32>,
     /// Whether any visible or shadow-casting draw is deformed.
     any_deformed: bool,
+    /// The draws of this frame's instance batches: `draws[start..end]`, behind the
+    /// ordinary draws (empty without instances).
+    instanced: (u32, u32),
 }
 
 /// The wgpu renderer. See the crate documentation for an overview.
@@ -502,6 +507,10 @@ pub struct Renderer {
     /// Group 3 for meshes that are skinned but not morphed.
     empty_deform_group: wgpu::BindGroup,
     warned_bad_deform: bool,
+    /// Whether the dropped mesh instances were reported.
+    warned_instances: bool,
+    /// The device's `max_storage_buffer_binding_size` (the draw buffer is bound whole).
+    max_storage_binding: usize,
     /// Copy every palette into the frame's own joint buffer even when the frame's palettes
     /// fit as given (tests compare both paths).
     copy_palettes: bool,
@@ -768,6 +777,8 @@ impl Renderer {
             material_groups: HashMap::new(),
             empty_deform_group,
             warned_bad_deform: false,
+            warned_instances: false,
+            max_storage_binding: device.limits().max_storage_buffer_binding_size as usize,
             copy_palettes: false,
             view_buffer,
             view_stride,
@@ -2287,6 +2298,7 @@ mod tests {
                     joint_count: 3,
                     ..Default::default()
                 }),
+                fade: 0.0,
             });
         }
         let settings = crate::RenderSettings::default();

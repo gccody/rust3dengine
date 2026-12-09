@@ -19,13 +19,13 @@ use crate::id::EntityId;
 /// Hard cap of live particles per emitter, whatever `max_particles` says.
 pub const MAX_PARTICLES: u32 = 100_000;
 /// Most particles of one emitter drawn as meshes per frame (any beyond it are simulated
-/// but not drawn). Every mesh particle is a draw the CPU prepares (culling,
-/// per-draw data), about 1 ms per thousand on a desktop CPU, against a fraction of that
-/// for billboards: 20 000 cost 21 ms a frame in review measurements.
-pub const MAX_MESH_PARTICLES: u32 = 10_000;
+/// but not drawn). Mesh particles are GPU-instanced (one draw per emitter), but the CPU
+/// still writes each one's draw data every frame: about 0.1 ms per thousand on a desktop
+/// CPU (0.37 ms before instancing), against a fraction of that for billboards.
+pub const MAX_MESH_PARTICLES: u32 = 50_000;
 /// Mesh particles per emitter up to which the cost stays a small part of a 60 Hz frame
-/// (about 2 ms); the inspector warns above it.
-pub const RECOMMENDED_MESH_PARTICLES: u32 = 2_000;
+/// (about 1 ms); the inspector warns above it.
+pub const RECOMMENDED_MESH_PARTICLES: u32 = 10_000;
 /// Keys of a curve or gradient beyond this many are ignored.
 pub const MAX_CURVE_KEYS: usize = 16;
 /// Bursts beyond this many are ignored.
@@ -1055,8 +1055,8 @@ impl ParticleEmitter {
             String::new()
         };
         Some(format!(
-            "Up to {drawn} mesh particles cost about {} ms of CPU per frame; keep Max particles at or below {RECOMMENDED_MESH_PARTICLES} (billboards are far cheaper).{capped}",
-            drawn.div_ceil(1000)
+            "Up to {drawn} mesh particles cost about {:.1} ms of CPU per frame; keep Max particles at or below {RECOMMENDED_MESH_PARTICLES} (billboards are far cheaper).{capped}",
+            drawn as f32 / 10_000.0
         ))
     }
 
@@ -1408,9 +1408,9 @@ mod tests {
             ..ParticleEmitter::default()
         };
         assert_eq!(e.mesh_particle_warning(), None);
-        e.max_particles = 5_000;
+        e.max_particles = 25_000;
         let w = e.mesh_particle_warning().unwrap();
-        assert!(w.contains("5 ms") && !w.contains("Only"), "{w}");
+        assert!(w.contains("2.5 ms") && !w.contains("Only"), "{w}");
         e.max_particles = 100_000;
         let w = e.mesh_particle_warning().unwrap();
         assert!(w.contains(&format!("Only {MAX_MESH_PARTICLES}")), "{w}");
