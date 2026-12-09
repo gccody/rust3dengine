@@ -117,6 +117,7 @@ pub fn area_light_desc(light: &AreaLight, world: Mat4) -> Option<AreaLightDesc> 
         intensity: l.intensity,
         two_sided: l.two_sided,
         range: l.range,
+        cast_shadows: l.cast_shadows,
     })
 }
 
@@ -555,6 +556,13 @@ mod tests {
         assert_eq!(d.position, Vec3::new(0.0, 4.0, 0.0));
         assert!(area_light_desc(&light, Mat4::from_scale(Vec3::ZERO)).is_none());
         assert!(area_light_desc(&light, Mat4::from_scale(Vec3::NAN)).is_none());
+        // Shadows are off unless asked for.
+        assert!(!d.cast_shadows);
+        let shadowed = AreaLight {
+            cast_shadows: true,
+            ..light
+        };
+        assert!(area_light_desc(&shadowed, world).unwrap().cast_shadows);
     }
 
     #[test]

@@ -213,7 +213,7 @@ nothing matches; check with `e.valid()`.
 | `light_color` | `vec3` | Point, spot, directional or area light color. |
 | `light_intensity` | `float` | Point, spot, directional or area light intensity in Ember units (point/spot: luminous intensity, illuminance `I / d²`; directional: illuminance; area: luminous intensity straight in front of the panel, spread over its surface). 1 unit = 39,321.6 cd or lux (`docs/renderer.md`, light units). |
 | `light_temperature` | `float` | Black-body color temperature in Kelvin multiplied into the light color (clamped to 1000–40000); `0` turns it off (reads `0` when off). Any light type, area lights included. |
-| `light_shadows` | `bool` | Whether the light casts shadows. Point and spot shadows are budgeted per frame (`shadows.max_local_shadows`, the most important lights win); only the first shadow-casting directional light casts shadows. |
+| `light_shadows` | `bool` | Whether the light casts shadows. Point, spot and area light shadows are budgeted per frame (`shadows.max_local_shadows`, the most important lights win); only the first shadow-casting directional light casts shadows. |
 | `spot_inner_angle` / `spot_outer_angle` | `float` | Spot cone angles in degrees from the axis (outer clamped to 0.1–89). Widening the inner angle past the outer widens the cone; narrowing the outer below the inner narrows the core. Errors without a `spot_light`. |
 | `material_asset` | `str` | `.material.ron` asset the mesh renders with (`""` = none, use the inline material). Must be an existing material asset path. The inline material's color tints it and its emissive adds. |
 | `camera_orthographic` | `bool` | Orthographic projection of the entity's camera. |

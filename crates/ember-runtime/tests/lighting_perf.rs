@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use ember_runtime::core::EntityId;
 use ember_runtime::core::assets::FsAssetSource;
-use ember_runtime::core::lighting::LightingQuality;
+use ember_runtime::core::lighting::{AreaLight, LightingQuality};
 use ember_runtime::core::scene::{SceneFile, SceneSettings};
 use ember_runtime::render::{SceneRenderer, game_camera};
 use ember_runtime::renderer::{BakeStatus, GpuContext, wgpu};
@@ -69,6 +69,16 @@ fn lighting_feature_costs() {
         return;
     };
     let (assets, world, base) = sandbox();
+    // The same scene with its area light casting shadows.
+    let (_, shadowed, _) = sandbox();
+    let panels: Vec<EntityId> = ember_runtime::render_lighting::gather_area_lights(&shadowed)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert!(!panels.is_empty(), "the sandbox has an area light");
+    for id in panels {
+        shadowed.get_mut::<AreaLight>(id).unwrap().cast_shadows = true;
+    }
     let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("perf target"),
         size: wgpu::Extent3d {
@@ -86,6 +96,9 @@ fn lighting_feature_costs() {
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
     let mut configs = vec![("all lighting features off".to_string(), base.clone())];
+    // Measured on the shadowed world (see below).
+    configs.push(("area light shadows".to_string(), base.clone()));
+    let shadowed_config = 1;
     for q in LightingQuality::ALL {
         let mut s = base.clone();
         s.environment.volumetric_fog.enabled = true;
@@ -110,16 +123,27 @@ fn lighting_feature_costs() {
     // interleaved rounds so load changes on the machine hit every configuration alike.
     let mut renderers: Vec<SceneRenderer> = configs
         .iter()
-        .map(|(_, s)| {
+        .enumerate()
+        .map(|(i, (_, s))| {
+            let w = if i == shadowed_config {
+                &shadowed
+            } else {
+                &world
+            };
             let mut r = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
-            frame_time(&mut r, &ctx, &world, s, &assets, &view, 5);
+            frame_time(&mut r, &ctx, w, s, &assets, &view, 5);
             r
         })
         .collect();
     let mut best = vec![Duration::MAX; configs.len()];
     for _ in 0..10 {
         for (i, (_, s)) in configs.iter().enumerate() {
-            let t = frame_time(&mut renderers[i], &ctx, &world, s, &assets, &view, 10);
+            let w = if i == shadowed_config {
+                &shadowed
+            } else {
+                &world
+            };
+            let t = frame_time(&mut renderers[i], &ctx, w, s, &assets, &view, 10);
             best[i] = best[i].min(t);
         }
     }

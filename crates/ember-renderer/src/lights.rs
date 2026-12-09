@@ -20,6 +20,12 @@
 //! threshold does not flip sizes, and with them its cached depth, every frame. When the atlas
 //! is full, less important lights take smaller tiles before they lose their shadow.
 //! Everything here is deterministic (ties keep submission order).
+//!
+//! Shadowed area lights ([`AreaShadowRequest`]) compete for the same budget and atlas: each
+//! takes one wide perspective tile from its centre (two for two-sided lights, one per face),
+//! which the area shader filters with a penumbra that grows with the light's size (PCSS).
+//! The forward shader has no texture slot left, so they share the point and spot lights'
+//! atlas texture and 64-entry tile table.
 
 use glam::{Mat4, Vec3};
 
@@ -153,11 +159,35 @@ pub(crate) struct ShadowTileView {
     pub rect: AtlasRect,
 }
 
+/// An area light that asks for a shadow (see the module docs).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct AreaShadowRequest {
+    /// The light's slot in the area light uniform.
+    pub slot: usize,
+    /// Centre of the light.
+    pub position: Vec3,
+    /// Unit normal of the emitting face.
+    pub normal: Vec3,
+    /// Emits (and so shadows) on both faces.
+    pub two_sided: bool,
+    /// How far the light reaches from its centre (range plus half diagonal).
+    pub reach: f32,
+    /// Colour × intensity (for the importance ranking).
+    pub color: Vec3,
+}
+
+/// Half the field of view of an area light's shadow tile (the hemisphere in front of the
+/// light up to 75° off its normal; grazing light beyond is weak, and a wider perspective
+/// tile wastes its resolution at the edges).
+pub(crate) const AREA_SHADOW_HALF_ANGLE: f32 = 75.0 * std::f32::consts::PI / 180.0;
+
 /// Result of [`plan_local_lights`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct LocalLightPlan {
     /// Lights in GPU order.
     pub lights: Vec<GpuLocalLight>,
+    /// Shadowed area lights: (uniform slot, index of the first tile).
+    pub area_tiles: Vec<(usize, usize)>,
     /// GPU description of the tiles, light by light (a point light's six faces are
     /// consecutive; a light's `color_shadow.w` is the index of its first).
     pub tiles: Vec<GpuShadowTile>,
@@ -169,7 +199,15 @@ pub(crate) struct LocalLightPlan {
 #[derive(Clone, Copy, Debug)]
 enum ShadowShape {
     Point,
-    Spot { direction: Vec3, outer: f32 },
+    Spot {
+        direction: Vec3,
+        outer: f32,
+    },
+    /// An area light: a wide tile in front, and one behind when two-sided.
+    Area {
+        normal: Vec3,
+        two_sided: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -182,6 +220,9 @@ struct Candidate {
     radius: f32,
     importance: f32,
     shadow: Option<ShadowShape>,
+    /// The area light's uniform slot (area candidates only ask for shadows; they are not
+    /// local lights).
+    area: Option<usize>,
 }
 
 fn valid_common(position: Vec3, color: Vec3, intensity: f32, range: f32) -> bool {
@@ -250,12 +291,14 @@ const CUBE_FACES: [Vec3; 6] = [
     Vec3::NEG_Z,
 ];
 
-/// Selects the local lights of a frame and assigns shadow tiles. `previous` holds the
-/// tiles of the atlas with the view-projection last rendered into each (see
-/// [`assign_shadows`]).
+/// Selects the local lights of a frame and assigns shadow tiles, to them and to the
+/// shadowed area lights `areas` (already selected by the area pass; their tiles are in
+/// [`LocalLightPlan::area_tiles`]). `previous` holds the tiles of the atlas with the
+/// view-projection last rendered into each (see [`assign_shadows`]).
 pub(crate) fn plan_local_lights(
     points: &[PointLightDesc],
     spots: &[SpotLightDesc],
+    areas: &[AreaShadowRequest],
     frustum: &Frustum,
     camera: Vec3,
     shadows: Option<&LocalShadowConfig>,
@@ -283,6 +326,7 @@ pub(crate) fn plan_local_lights(
                     radius: l.range,
                     importance: importance(color, l.position, l.range, camera),
                     shadow: l.cast_shadows.then_some(ShadowShape::Point),
+                    area: None,
                 },
             )
         })
@@ -323,18 +367,62 @@ pub(crate) fn plan_local_lights(
                         direction: dir,
                         outer,
                     }),
+                    area: None,
                 },
             ))
         })
         .collect();
     let mut candidates = keep_nearest(point_candidates, camera, MAX_POINT_LIGHTS);
     candidates.extend(keep_nearest(spot_candidates, camera, MAX_SPOT_LIGHTS));
+    // Area lights were selected by the area pass; here they only compete for shadows.
+    candidates.extend(
+        areas
+            .iter()
+            .filter(|a| {
+                a.position.is_finite()
+                    && a.normal.is_finite()
+                    && a.normal.length_squared() > 1e-12
+                    && a.reach.is_finite()
+                    && a.reach > 0.0
+                    && a.color.is_finite()
+            })
+            .map(|a| Candidate {
+                light: GpuLocalLight {
+                    position_range: [0.0; 4],
+                    color_shadow: [0.0, 0.0, 0.0, -1.0],
+                    direction_kind: [0.0; 4],
+                    cone: [0.0; 4],
+                },
+                position: a.position,
+                range: a.reach,
+                center: a.position,
+                radius: a.reach,
+                importance: importance(a.color.max(Vec3::ZERO), a.position, a.reach, camera),
+                shadow: Some(ShadowShape::Area {
+                    normal: a.normal.normalize(),
+                    two_sided: a.two_sided,
+                }),
+                area: Some(a.slot),
+            }),
+    );
 
     let mut plan = LocalLightPlan::default();
     if let Some(cfg) = shadows {
         assign_shadows(&mut candidates, cfg, previous, &mut plan);
     }
-    plan.lights = candidates.into_iter().map(|c| c.light).collect();
+    for c in &candidates {
+        if let Some(slot) = c.area
+            && c.light.color_shadow[3] >= 0.0
+        {
+            plan.area_tiles
+                .push((slot, c.light.color_shadow[3] as usize));
+        }
+    }
+    plan.lights = candidates
+        .into_iter()
+        .filter(|c| c.area.is_none())
+        .map(|c| c.light)
+        .collect();
     plan
 }
 
@@ -365,6 +453,15 @@ fn shadow_faces(c: &Candidate, shape: ShadowShape, size: u32, pcf_radius: f32) -
         ShadowShape::Spot { direction, outer } => {
             let half = (outer.tan() * (1.0 + margin)).atan();
             vec![face(direction, (2.0 * half).min(170f32.to_radians()))]
+        }
+        ShadowShape::Area { normal, two_sided } => {
+            let half = (AREA_SHADOW_HALF_ANGLE.tan() * (1.0 + margin)).atan();
+            let fov = (2.0 * half).min(170f32.to_radians());
+            let mut faces = vec![face(normal, fov)];
+            if two_sided {
+                faces.push(face(-normal, fov));
+            }
+            faces
         }
     }
 }
@@ -416,6 +513,7 @@ fn assign_shadows(
         let face_count = match shape {
             ShadowShape::Point => 6,
             ShadowShape::Spot { .. } => 1,
+            ShadowShape::Area { two_sided, .. } => 1 + usize::from(two_sided),
         };
         if tiles_used + face_count > MAX_SHADOW_TILES {
             continue;
@@ -453,17 +551,19 @@ fn assign_shadows(
         for (&(view_proj, fov), rect) in light.faces.iter().zip(rects) {
             plan.tiles.push(GpuShadowTile {
                 view_proj: view_proj.to_cols_array_2d(),
+                // w: the projection's far and near planes (area light shadows linearize
+                // depth for their penumbra).
                 rect: [
                     rect.x as f32 / atlas,
                     rect.y as f32 / atlas,
                     rect.size as f32 / atlas,
-                    0.0,
+                    c.range,
                 ],
                 params: [
                     2.0 * (fov * 0.5).tan() / rect.size as f32,
                     cfg.depth_bias,
                     cfg.normal_bias,
-                    0.0,
+                    shadow_near(c.range),
                 ],
             });
             plan.views.push(ShadowTileView {
@@ -641,7 +741,7 @@ mod tests {
             range: 0.0,
             ..point(-3.0)
         });
-        let plan = plan_local_lights(&lights, &[], &frustum(), Vec3::ZERO, None, &[]);
+        let plan = plan_local_lights(&lights, &[], &[], &frustum(), Vec3::ZERO, None, &[]);
         assert_eq!(plan.lights.len(), MAX_POINT_LIGHTS);
         let max_z = plan
             .lights
@@ -683,6 +783,7 @@ mod tests {
         let plan = plan_local_lights(
             &[],
             &[spot, behind, degenerate],
+            &[],
             &frustum(),
             Vec3::ZERO,
             None,
@@ -722,7 +823,15 @@ mod tests {
             .collect();
         // A bright light far away beats a dim one nearby only when it is bright enough.
         lights[3].intensity = 1e6;
-        let plan = plan_local_lights(&lights, &[], &frustum(), Vec3::ZERO, Some(&config(2)), &[]);
+        let plan = plan_local_lights(
+            &lights,
+            &[],
+            &[],
+            &frustum(),
+            Vec3::ZERO,
+            Some(&config(2)),
+            &[],
+        );
         let shadowed: Vec<usize> = plan
             .lights
             .iter()
@@ -761,7 +870,15 @@ mod tests {
         // ~57 pixels and the smallest.
         assert_eq!(tile_sizes(&plan), vec![Some(512), None, None, Some(128)]);
         // A zero budget shadows nothing.
-        let none = plan_local_lights(&lights, &[], &frustum(), Vec3::ZERO, Some(&config(0)), &[]);
+        let none = plan_local_lights(
+            &lights,
+            &[],
+            &[],
+            &frustum(),
+            Vec3::ZERO,
+            Some(&config(0)),
+            &[],
+        );
         assert!(none.tiles.is_empty());
     }
 
@@ -831,7 +948,7 @@ mod tests {
             ..SpotLightDesc::default()
         };
         let spots = vec![s; 10];
-        let plan = plan_local_lights(&[p], &spots, &frustum(), Vec3::ZERO, Some(&cfg), &[]);
+        let plan = plan_local_lights(&[p], &spots, &[], &frustum(), Vec3::ZERO, Some(&cfg), &[]);
         let sizes = tile_sizes(&plan);
         assert_eq!(sizes[0], Some(256), "the point light shrank to fit");
         // 64 cells - 24: two spots at 512 (32 cells), two at 256 (8); the rest go
@@ -849,7 +966,15 @@ mod tests {
             tile: 256,
             ..cfg
         };
-        let plan = plan_local_lights(&[p], &[s, s], &frustum(), Vec3::ZERO, Some(&tight), &[]);
+        let plan = plan_local_lights(
+            &[p],
+            &[s, s],
+            &[],
+            &frustum(),
+            Vec3::ZERO,
+            Some(&tight),
+            &[],
+        );
         assert_eq!(tile_sizes(&plan), vec![Some(128), Some(256), Some(256)]);
         assert_disjoint(&plan, 512);
         // Room for four tiles only: the point light goes unshadowed, the spots still fit.
@@ -858,7 +983,7 @@ mod tests {
             tile: 64,
             ..cfg
         };
-        let plan = plan_local_lights(&[p], &[s, s], &frustum(), Vec3::ZERO, Some(&tiny), &[]);
+        let plan = plan_local_lights(&[p], &[s, s], &[], &frustum(), Vec3::ZERO, Some(&tiny), &[]);
         assert_eq!(tile_sizes(&plan), vec![None, Some(64), Some(64)]);
         assert_eq!(plan.tiles.len(), 2);
     }
@@ -886,7 +1011,7 @@ mod tests {
                 },
                 ..cfg
             };
-            plan_local_lights(lights, &[], &frustum(), camera, Some(&cfg), previous)
+            plan_local_lights(lights, &[], &[], &frustum(), camera, Some(&cfg), previous)
         };
         let rects = |plan: &LocalLightPlan, first: usize| -> Vec<AtlasRect> {
             plan.views[first..first + 6]
@@ -1009,7 +1134,15 @@ mod tests {
             range: 10.0,
             ..SpotLightDesc::default()
         };
-        let plan = plan_local_lights(&[], &[s], &frustum(), Vec3::ZERO, Some(&config(4)), &[]);
+        let plan = plan_local_lights(
+            &[],
+            &[s],
+            &[],
+            &frustum(),
+            Vec3::ZERO,
+            Some(&config(4)),
+            &[],
+        );
         let vp = plan.views[0].view_proj;
         // A point on the axis projects to the tile center with depth in (0, 1).
         let q = vp.project_point3(Vec3::new(0.0, 0.0, -6.0));
@@ -1026,7 +1159,15 @@ mod tests {
             cast_shadows: true,
             ..point(-5.0)
         };
-        let plan = plan_local_lights(&[p], &[], &frustum(), Vec3::ZERO, Some(&config(4)), &[]);
+        let plan = plan_local_lights(
+            &[p],
+            &[],
+            &[],
+            &frustum(),
+            Vec3::ZERO,
+            Some(&config(4)),
+            &[],
+        );
         for dir in CUBE_FACES {
             let target = Vec3::new(0.0, 0.0, -5.0) + dir * 0.5;
             let covered = plan.views.iter().any(|v| {
@@ -1035,6 +1176,98 @@ mod tests {
             });
             assert!(covered, "{dir}");
         }
+    }
+
+    fn area(slot: usize, z: f32, two_sided: bool) -> AreaShadowRequest {
+        AreaShadowRequest {
+            slot,
+            position: Vec3::new(0.0, 3.0, z),
+            normal: Vec3::NEG_Y,
+            two_sided,
+            reach: 8.0,
+            color: Vec3::splat(10.0),
+        }
+    }
+
+    #[test]
+    fn area_lights_take_one_tile_per_face_and_are_not_local_lights() {
+        let p = PointLightDesc {
+            cast_shadows: true,
+            ..point(-5.0)
+        };
+        let areas = [area(3, -4.0, false), area(7, -6.0, true)];
+        let plan = plan_local_lights(
+            &[p],
+            &[],
+            &areas,
+            &frustum(),
+            Vec3::ZERO,
+            Some(&config(8)),
+            &[],
+        );
+        // Only the point light is a local light; it and both area lights are shadowed.
+        assert_eq!(plan.lights.len(), 1);
+        assert!(plan.lights[0].color_shadow[3] >= 0.0);
+        assert_eq!(plan.views.len(), 6 + 1 + 2);
+        assert_eq!(plan.area_tiles.len(), 2);
+        assert_disjoint(&plan, 2048);
+        let tiles: std::collections::HashMap<usize, usize> =
+            plan.area_tiles.iter().copied().collect();
+        // The one-sided light looks along its normal: the floor below its centre projects
+        // to the middle of its tile.
+        let below = Vec3::new(0.0, 0.0, -4.0);
+        let q = plan.views[tiles[&3]].view_proj.project_point3(below);
+        assert!(
+            q.truncate().length() < 1e-4 && q.z > 0.0 && q.z < 1.0,
+            "{q}"
+        );
+        // 75° off the normal is still inside the tile, above the light is not.
+        let slanted = Vec3::new(0.0, 3.0, -4.0)
+            + Vec3::new(75f32.to_radians().sin(), -75f32.to_radians().cos(), 0.0) * 2.0;
+        let q = plan.views[tiles[&3]].view_proj.project_point3(slanted);
+        assert!(q.x.abs() < 1.0, "{q}");
+        // The two-sided light's second tile looks up.
+        let first = tiles[&7];
+        let above = Vec3::new(0.0, 5.0, -6.0);
+        let q = plan.views[first + 1].view_proj.project_point3(above);
+        assert!(
+            q.truncate().length() < 1e-4 && q.z > 0.0 && q.z < 1.0,
+            "{q}"
+        );
+        // Each tile carries its projection's depth range (for the penumbra estimate).
+        let tile = plan.tiles[first];
+        assert_eq!(tile.rect[3], 8.0);
+        assert_eq!(tile.params[3], shadow_near(8.0));
+        // Nothing is shadowed without the shadow configuration.
+        let none = plan_local_lights(&[p], &[], &areas, &frustum(), Vec3::ZERO, None, &[]);
+        assert!(none.area_tiles.is_empty() && none.views.is_empty());
+    }
+
+    #[test]
+    fn area_lights_share_the_shadow_budget_and_skip_bad_values() {
+        let near = area(0, -3.0, false);
+        let far = area(1, -80.0, false);
+        let mut bad = area(2, -2.0, false);
+        bad.normal = Vec3::ZERO;
+        let mut dark = area(3, -2.0, false);
+        dark.reach = f32::NAN;
+        let p = PointLightDesc {
+            cast_shadows: true,
+            ..point(-20.0)
+        };
+        // A budget of two lights: the near area light and the point light win.
+        let plan = plan_local_lights(
+            &[p],
+            &[],
+            &[far, near, bad, dark],
+            &frustum(),
+            Vec3::ZERO,
+            Some(&config(2)),
+            &[],
+        );
+        assert_eq!(plan.area_tiles.len(), 1);
+        assert_eq!(plan.area_tiles[0].0, 0);
+        assert!(plan.lights[0].color_shadow[3] >= 0.0);
     }
 
     #[test]

@@ -1153,7 +1153,7 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
         }
     }
     // Rectangle and disc lights.
-    direct += area_lighting(in.world_pos, n, v, diffuse_color, f0, a, toon, highlight, &reaching);
+    direct += area_lighting(in.world_pos, n, geo_n, in.clip.xy, v, diffuse_color, f0, a, toon, highlight, &reaching);
     if debug_view == VIEW_LIGHT_COMPLEXITY {
         return vec4<f32>(srgb_decode(heat(reaching)), alpha);
     }

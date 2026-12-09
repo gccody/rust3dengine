@@ -499,6 +499,14 @@ pub fn area_light_ui(u: &mut Ui, id: EntityId, json: &mut Json, ctx: &mut FieldC
     );
     c |= row_with_tip(
         u,
+        "Cast shadows",
+        Some(
+            "Soft shadows that widen with the light's size. They share the point and spot lights' budget (Scene Settings ▸ Shadows ▸ Point & spot lights); two-sided lights take two tiles.",
+        ),
+        |u| u.checkbox(&mut l.cast_shadows, "").changed(),
+    );
+    c |= row_with_tip(
+        u,
         "Use temperature",
         Some("Tint the light by the black-body color of a temperature."),
         |u| u.checkbox(&mut l.use_temperature, "").changed(),
@@ -513,7 +521,7 @@ pub fn area_light_ui(u: &mut Ui, id: EntityId, json: &mut Json, ctx: &mut FieldC
     }
     widgets::hint(
         u,
-        "Area lights cast no shadows; bake an irradiance volume to get their bounce light.",
+        "Bake an irradiance volume to get an area light's bounce light.",
     );
     if c && let Ok(j) = serde_json::to_value(l) {
         *json = j;

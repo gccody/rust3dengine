@@ -765,6 +765,7 @@ fn panel(facing_down: bool) -> AreaLightDesc {
         intensity: 10.0,
         two_sided: false,
         range: 20.0,
+        cast_shadows: false,
     }
 }
 
@@ -804,6 +805,132 @@ fn area_lights_light_their_front_side() {
         "two-sided: {two_sided} vs {down}"
     );
     assert!(disc > 20.0, "discs light too: {disc}");
+}
+
+/// Floor luma under a 0.5 m cube hovering halfway between the floor and a square panel of
+/// edge `size` at 3 m, sampled at the floor points `xs` along +X, as a fraction of the same
+/// points lit without shadows.
+fn area_shadow_profile(
+    ctx: &GpuContext,
+    renderer: &mut Renderer,
+    size: f32,
+    settings: &RenderSettings,
+    xs: &[f32],
+    name: &str,
+) -> Vec<f32> {
+    let floor = ground(renderer, ctx, 30.0);
+    let cube = renderer.create_mesh(ctx, &MeshData::cube(0.5));
+    let items = [
+        draw(floor, gray(0.8, 1.0), Mat4::IDENTITY, true),
+        draw(
+            cube,
+            gray(0.8, 1.0),
+            Mat4::from_translation(Vec3::new(0.0, 1.5, 0.0)),
+            true,
+        ),
+    ];
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 6.0, 6.0), Vec3::ZERO, 0.9, 0.1, 100.0);
+    let (w, h) = (256, 256);
+    let mut luma = |cast_shadows: bool| {
+        let area = [AreaLightDesc {
+            position: Vec3::new(0.0, 3.0, 0.0),
+            width: size,
+            height: size,
+            intensity: 30.0,
+            range: 30.0,
+            cast_shadows,
+            ..panel(true)
+        }];
+        let image = render(
+            renderer,
+            ctx,
+            &FrameDesc {
+                draws: &items,
+                area_lights: &area,
+                ..FrameDesc::new(camera, settings)
+            },
+            w,
+            h,
+        );
+        if cast_shadows {
+            image.save(name);
+        }
+        xs.iter()
+            .map(|&x| {
+                let (px, py) = project(&camera, w, h, Vec3::new(x, 0.0, 0.0));
+                image.mean_luma(px, py, 1)
+            })
+            .collect::<Vec<f32>>()
+    };
+    let open = luma(false);
+    let shadowed = luma(true);
+    open.iter()
+        .zip(&shadowed)
+        .map(|(o, s)| s / o.max(1e-3))
+        .collect()
+}
+
+#[test]
+fn area_light_shadows_soften_with_the_light_size() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let mut settings = dark_settings();
+    settings.shadows.local_shadows = true;
+    // Under the cube; just outside the shadow a point light there would cast (0.5 m);
+    // farther out.
+    let xs = [0.0, 0.8, 2.5];
+    let small = area_shadow_profile(
+        &ctx,
+        &mut renderer,
+        0.1,
+        &settings,
+        &xs,
+        "area_shadow_small",
+    );
+    let medium = area_shadow_profile(
+        &ctx,
+        &mut renderer,
+        0.6,
+        &settings,
+        &xs,
+        "area_shadow_medium",
+    );
+    let large = area_shadow_profile(
+        &ctx,
+        &mut renderer,
+        2.0,
+        &settings,
+        &xs,
+        "area_shadow_large",
+    );
+    eprintln!("visible fraction, small: {small:?}, medium: {medium:?}, large: {large:?}");
+    // A small light casts a dark, hard shadow.
+    assert!(small[0] < 0.15, "umbra under a small light: {small:?}");
+    assert!(small[1] > 0.85, "hard edge: {small:?}");
+    // A large one is seen around the cube: no umbra, and a penumbra reaching past the
+    // small light's shadow.
+    assert!(
+        large[0] > 0.3 && large[0] < 0.9,
+        "soft shadow under a large light: {large:?}"
+    );
+    assert!(large[1] < 0.97, "wide penumbra: {large:?}");
+    // The penumbra widens with the light (the cube still hides all of the medium one from
+    // the floor below it).
+    assert!(
+        small[0] <= medium[0]
+            && medium[0] < large[0]
+            && small[1] >= medium[1]
+            && medium[1] > large[1],
+        "{small:?} {medium:?} {large:?}"
+    );
+    // Open floor stays lit.
+    assert!(small[2] > 0.95 && large[2] > 0.95, "{small:?} {large:?}");
+
+    // Without local shadows (or budget) area lights stay unshadowed.
+    settings.shadows.max_local_shadows = 0;
+    let none = area_shadow_profile(&ctx, &mut renderer, 0.1, &settings, &xs, "area_shadow_none");
+    assert!(none[0] > 0.95, "no shadow without budget: {none:?}");
 }
 
 #[test]
@@ -886,11 +1013,15 @@ fn everything_on_with_msaa_and_transparency_renders() {
         priority: 0,
         normal_bias: 0.1,
     }];
-    let (areas, _) = floor_and_area(panel(true));
+    let (areas, _) = floor_and_area(AreaLightDesc {
+        cast_shadows: true,
+        ..panel(true)
+    });
     let mut settings = RenderSettings {
         msaa_samples: 4,
         ..RenderSettings::default()
     };
+    settings.shadows.local_shadows = true;
     settings.ssr.enabled = true;
     settings.volumetric_fog.enabled = true;
     let frame = FrameDesc {

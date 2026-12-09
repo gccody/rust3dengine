@@ -31,7 +31,7 @@ use crate::gpu_util::{
 };
 use crate::lighting::{AreaLightDesc, MAX_AREA_LIGHTS};
 use crate::lighting_uniforms::{AreaUniform, GpuAreaLight, ScreenFxUniform, VfogUniform};
-use crate::math::Frustum;
+use crate::lights::AreaShadowRequest;
 use crate::pipelines::storage_rw_entry;
 use crate::targets::{FxTargets, HistoryChain, Targets};
 use crate::uniforms::MAX_HALF;
@@ -461,12 +461,13 @@ pub(super) fn fog_grid(
 
 /// The GPU form of the frame's area lights: invalid ones dropped, the rest ordered by how
 /// close their influence comes to the eye (ties by index: deterministic), at most
-/// [`MAX_AREA_LIGHTS`] kept.
+/// [`MAX_AREA_LIGHTS`] kept. Every light starts unshadowed; also returns the index in
+/// `lights` of each slot's light.
 pub(super) fn area_uniform(
     lights: &[AreaLightDesc],
     eye: Vec3,
     visible: &dyn Fn(Vec3, f32) -> bool,
-) -> AreaUniform {
+) -> (AreaUniform, Vec<usize>) {
     let mut ranked: Vec<(f32, usize, GpuAreaLight)> = lights
         .iter()
         .enumerate()
@@ -483,11 +484,42 @@ pub(super) fn area_uniform(
         .collect();
     ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     let mut uniform = AreaUniform::zeroed();
-    for (slot, (_, _, gpu)) in ranked.into_iter().take(MAX_AREA_LIGHTS).enumerate() {
+    let mut sources = Vec::with_capacity(ranked.len().min(MAX_AREA_LIGHTS));
+    for (slot, (_, i, gpu)) in ranked.into_iter().take(MAX_AREA_LIGHTS).enumerate() {
         uniform.lights[slot] = gpu;
         uniform.count[0] = slot as u32 + 1;
+        sources.push(i);
     }
-    uniform
+    (uniform, sources)
+}
+
+/// The shadow requests of the area lights in `uniform` that cast shadows (`sources`: see
+/// [`area_uniform`]).
+pub(super) fn area_shadow_requests(
+    lights: &[AreaLightDesc],
+    uniform: &AreaUniform,
+    sources: &[usize],
+) -> Vec<AreaShadowRequest> {
+    sources
+        .iter()
+        .enumerate()
+        .filter(|&(_, &i)| lights.get(i).is_some_and(|l| l.cast_shadows))
+        .map(|(slot, &i)| {
+            let l = &lights[i];
+            let gpu = &uniform.lights[slot];
+            let right = Vec3::from_slice(&gpu.right[..3]);
+            let up = Vec3::from_slice(&gpu.up[..3]);
+            AreaShadowRequest {
+                slot,
+                position: l.position,
+                // The shader's emitting side.
+                normal: right.cross(up).normalize_or_zero(),
+                two_sided: l.two_sided,
+                reach: gpu.position_range[3] + right.length().hypot(up.length()),
+                color: l.color.max(Vec3::ZERO) * l.intensity,
+            }
+        })
+        .collect()
 }
 
 /// One area light for the shader, or `None` when any value is unusable (not finite, a
@@ -524,7 +556,7 @@ fn gpu_area_light(l: &AreaLightDesc) -> Option<GpuAreaLight> {
         up: (up * (l.height * 0.5))
             .extend(if l.two_sided { 1.0 } else { 0.0 })
             .to_array(),
-        radiance: radiance.extend(0.0).to_array(),
+        radiance: radiance.extend(-1.0).to_array(),
     })
 }
 
@@ -545,22 +577,14 @@ impl Renderer {
         targets + self.fx.volume_bytes()
     }
 
-    /// Uploads the frame's area lights (nothing per frame while there are none).
-    pub(super) fn prepare_area_lights(
-        &mut self,
-        ctx: &GpuContext,
-        frame: &FrameDesc<'_>,
-        eye: Vec3,
-        frustum: &Frustum,
-    ) {
-        if frame.area_lights.is_empty() && self.fx.area_count == 0 {
+    /// Uploads the frame's area lights (`uniform`, from [`area_uniform`] with the shadow
+    /// tiles filled in; nothing per frame while there are none).
+    pub(super) fn prepare_area_lights(&mut self, ctx: &GpuContext, uniform: &AreaUniform) {
+        if uniform.count[0] == 0 && self.fx.area_count == 0 {
             return;
         }
-        let uniform = area_uniform(frame.area_lights, eye, &|c, r| {
-            frustum.intersects_sphere(c, r)
-        });
         ctx.queue
-            .write_buffer(&self.fx.area, 0, bytemuck::bytes_of(&uniform));
+            .write_buffer(&self.fx.area, 0, bytemuck::bytes_of(uniform));
         self.fx.area_count = uniform.count[0];
     }
 
@@ -1057,6 +1081,7 @@ mod tests {
             intensity: 10.0,
             two_sided: false,
             range: 10.0,
+            cast_shadows: false,
         }
     }
 
@@ -1070,23 +1095,25 @@ mod tests {
         bad[3].up = Vec3::X; // parallel to right
         bad[4].range = -1.0;
         bad[5].position = Vec3::INFINITY;
-        assert_eq!(area_uniform(&bad, Vec3::ZERO, &all).count[0], 0);
+        assert_eq!(area_uniform(&bad, Vec3::ZERO, &all).0.count[0], 0);
 
         let mut skewed = light();
         skewed.right = Vec3::new(4.0, 0.0, 0.0);
         skewed.up = Vec3::new(1.0, 0.0, 1.0);
-        let u = area_uniform(&[skewed], Vec3::ZERO, &all);
+        let (u, sources) = area_uniform(&[skewed], Vec3::ZERO, &all);
         assert_eq!(u.count[0], 1);
+        assert_eq!(sources, [0]);
         let g = u.lights[0];
         // Half extents along unit axes, the up axis made perpendicular.
         assert_eq!(g.right[..3], [1.0, 0.0, 0.0]);
         assert_eq!(g.up[..3], [0.0, 0.0, 0.5]);
-        // Radiance = intensity / area.
+        // Radiance = intensity / area; unshadowed until the shadow planner says otherwise.
         assert!((g.radiance[0] - 5.0).abs() < 1e-6);
+        assert_eq!(g.radiance[3], -1.0);
 
         let mut disc = light();
         disc.shape = AreaLightShape::Disc;
-        let g = area_uniform(&[disc], Vec3::ZERO, &all).lights[0];
+        let g = area_uniform(&[disc], Vec3::ZERO, &all).0.lights[0];
         assert_eq!(g.right[3], 1.0);
         assert!((g.radiance[0] - 10.0 / (std::f32::consts::FRAC_PI_4 * 2.0)).abs() < 1e-5);
     }
@@ -1099,12 +1126,39 @@ mod tests {
                 ..light()
             })
             .collect();
-        let u = area_uniform(&lights, Vec3::ZERO, &|_, _| true);
+        let (u, sources) = area_uniform(&lights, Vec3::ZERO, &|_, _| true);
         assert_eq!(u.count[0] as usize, MAX_AREA_LIGHTS);
         assert_eq!(u.lights[0].position_range[0], 0.0);
         assert_eq!(u.lights[15].position_range[0], 150.0);
-        let none = area_uniform(&lights, Vec3::ZERO, &|_, _| false);
+        assert_eq!(sources, (0..16).collect::<Vec<_>>());
+        let (none, sources) = area_uniform(&lights, Vec3::ZERO, &|_, _| false);
         assert_eq!(none.count[0], 0);
+        assert!(sources.is_empty());
+    }
+
+    #[test]
+    fn shadow_requests_follow_the_uniform_slots() {
+        // Light 0 is far, 1 and 2 near: slots are 1, 2, 0; only 0 and 2 cast shadows.
+        let mut lights = vec![light(); 3];
+        lights[0].position = Vec3::new(0.0, 2.0, 40.0);
+        lights[0].cast_shadows = true;
+        lights[2].position = Vec3::new(0.0, 2.0, 5.0);
+        lights[2].cast_shadows = true;
+        lights[2].two_sided = true;
+        lights[2].intensity = 4.0;
+        let (u, sources) = area_uniform(&lights, Vec3::ZERO, &|_, _| true);
+        assert_eq!(sources, [1, 2, 0]);
+        let requests = area_shadow_requests(&lights, &u, &sources);
+        assert_eq!(requests.len(), 2);
+        let (near, far) = (requests[0], requests[1]);
+        assert_eq!((near.slot, far.slot), (1, 2));
+        assert!(near.two_sided && !far.two_sided);
+        assert_eq!(near.position, lights[2].position);
+        // right × up: X × Z = −Y, the side the shader lights.
+        assert!((near.normal - Vec3::NEG_Y).length() < 1e-6);
+        // Range plus half diagonal.
+        assert!((near.reach - (10.0 + 0.5 * 5f32.sqrt())).abs() < 1e-5);
+        assert_eq!(near.color, Vec3::splat(4.0));
     }
 
     #[test]

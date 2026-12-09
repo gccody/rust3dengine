@@ -41,7 +41,8 @@ pub(crate) struct GpuAreaLight {
     pub right: [f32; 4],
     /// xyz: half-height vector, w: 1 when two-sided.
     pub up: [f32; 4],
-    /// rgb: emitted radiance (color × intensity / area).
+    /// rgb: emitted radiance (color × intensity / area), w: index of the first shadow tile
+    /// (−1: unshadowed).
     pub radiance: [f32; 4],
 }
 

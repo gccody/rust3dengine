@@ -15,6 +15,15 @@
 // ("clipless" variant: the polygon is replaced by the sphere cap with the same vector form
 // factor). A light's range is measured from the nearest point of its shape, so long strips
 // light their whole length.
+//
+// Shadowed lights have a perspective tile in the local shadow atlas per emitting face,
+// rendered from the light's centre (`lights.rs`). `area_shadow` filters it with
+// percentage-closer soft shadows (Fernando, 2005): a blocker search finds how far the
+// casters between the point and the light are (their median, by bisection over depth
+// comparisons), similar triangles give the penumbra that a light of this size casts from
+// there, and a PCF kernel of that width does the filtering. One depth map from the centre
+// cannot see around casters as the light's edges do, so wide penumbrae of large lights are
+// approximate (they spread around the hard shadow's edge, inwards as well as outwards).
 
 struct AreaLight {
     // xyz: centre, w: range.
@@ -23,7 +32,7 @@ struct AreaLight {
     right: vec4<f32>,
     // xyz: half-height vector, w: 1 when two-sided.
     up: vec4<f32>,
-    // rgb: emitted radiance.
+    // rgb: emitted radiance, w: first shadow tile (negative: unshadowed).
     radiance: vec4<f32>,
 };
 
@@ -182,9 +191,123 @@ fn area_front(light: AreaLight, p: vec3<f32>) -> bool {
     return dot(p - light.position_range.xyz, ln) > 0.0;
 }
 
-// Reflected radiance of all area lights at a surface point (PBR materials). `count` is
-// incremented for every light reaching the point (light complexity view).
-fn area_lighting(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, diffuse_color: vec3<f32>, f0: vec3<f32>, a: f32, toon: vec4<f32>, highlight: vec3<f32>, count: ptr<function, f32>) -> vec3<f32> {
+// Widest penumbra of an area light shadow, in atlas texels (the kernel stays inside a
+// small tile; larger penumbrae are clamped, so very soft shadows get no softer).
+const AREA_MAX_PENUMBRA: f32 = 24.0;
+
+// Blocker search of area light shadows: taps over the search region, and bisection steps
+// for the blockers' distance (the penumbra to within 1/32 of the widest; see
+// `area_shadow`).
+const AREA_SEARCH_TAPS: u32 = 8u;
+const AREA_SEARCH_STEPS: u32 = 4u;
+
+// Visibility (0..1) of area light `light` from `p` (on the side `front` says), with the
+// geometric normal `geo_n`: 1 for unshadowed lights and points outside the tile's view.
+// The sample pattern is turned by a noise angle of the framebuffer position `pixel`: wide
+// kernels of a fixed pattern would show as copies of the hard shadow, a turned one as fine
+// noise. Without `soft`, one bilinear comparison (the volumetric fog's light shafts).
+fn area_shadow(light: AreaLight, p: vec3<f32>, geo_n: vec3<f32>, front: bool, pixel: vec2<f32>, soft: bool) -> f32 {
+    let first = light.radiance.w;
+    if first < 0.0 {
+        return 1.0;
+    }
+    // Two-sided lights render their back face's view into the next tile.
+    let tile = lights.shadow_tiles[min(u32(first) + select(1u, 0u, front), 63u)];
+    let ln = normalize(cross(light.right.xyz, light.up.xyz));
+    let axis = select(-ln, ln, front);
+    let to_frag = p - light.position_range.xyz;
+    let axis_dist = dot(to_frag, axis);
+    if axis_dist <= 1e-4 {
+        return 1.0;
+    }
+    // Biased like the point and spot lights' shadows, towards the light's centre.
+    let l = -to_frag * inverseSqrt(max(dot(to_frag, to_frag), 1e-12));
+    let texel = tile.params.x * axis_dist;
+    let n_dot_l = clamp(dot(geo_n, l), 0.0, 1.0);
+    let biased = p
+        + geo_n * (tile.params.z * texel * (1.0 + 2.0 * (1.0 - n_dot_l)))
+        + l * (tile.params.y * texel);
+    let clip = tile.view_proj * vec4<f32>(biased, 1.0);
+    if clip.w <= 1e-6 {
+        return 1.0;
+    }
+    let ndc = clip.xyz / clip.w;
+    if any(abs(ndc.xy) > vec2<f32>(1.0)) || ndc.z > 1.0 || ndc.z < 0.0 {
+        return 1.0;
+    }
+    let uv = tile.rect.xy + (ndc.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5)) * tile.rect.z;
+    let atlas_texel = lights.local_shadow.y;
+    let lo = tile.rect.xy + vec2<f32>(atlas_texel * 0.5);
+    let hi = tile.rect.xy + vec2<f32>(tile.rect.z - atlas_texel * 0.5);
+    if !soft {
+        return textureSampleCompareLevel(t_local_shadow, s_shadow, clamp(uv, lo, hi), ndc.z);
+    }
+    let near = tile.params.w;
+    let far = tile.rect.w;
+    let z_r = clip.w;
+    // A world length `s` across the view at depth `z` covers `s * k / z` of the atlas.
+    let k = atlas_texel / max(tile.params.x, 1e-9);
+    // The light's radius (a rectangle's half diagonal is too generous: the larger half
+    // side).
+    let size = max(length(light.right.xyz), length(light.up.xyz));
+    let min_radius = lights.local_shadow.x * atlas_texel;
+    let max_radius = AREA_MAX_PENUMBRA * atlas_texel;
+
+    // Blocker search over the region where casters can hide part of the light: the light
+    // seen from the point, met halfway to it. Depth maps cannot be read (`textureLoad` from
+    // depth textures does not translate to OpenGL), only compared, so the search bisects
+    // for the blockers' median distance: how much of the region is blocked closer to the
+    // light than a trial depth. The projection's depth is affine in 1 / distance (`ndc =
+    // a - b / z`) and so is the penumbra (similar triangles: radius `size * k * (1 / z_b -
+    // 1 / z_r)`), so the bisection runs over the penumbra's width, from the narrowest kernel
+    // to the widest.
+    let search = clamp(size * k / z_r, min_radius, max_radius);
+    let angle = 2.0 * PI * fx_noise(pixel);
+    let turn = mat2x2<f32>(cos(angle), sin(angle), -sin(angle), cos(angle));
+    var taps: array<vec2<f32>, AREA_SEARCH_TAPS>;
+    var blocked = 0.0;
+    for (var i = 0u; i < AREA_SEARCH_TAPS; i++) {
+        taps[i] = clamp(uv + turn * POISSON[i * 2u] * search, lo, hi);
+        blocked += 1.0 - textureSampleCompareLevel(t_local_shadow, s_shadow, taps[i], ndc.z);
+    }
+    if blocked <= 0.0 {
+        return 1.0;
+    }
+    // ndc depth per unit of penumbra (0: the narrowest kernel, 1: the widest).
+    let depth_per_width = far * near / max(far - near, 1e-6) * (max_radius - min_radius) / max(size * k, 1e-12);
+    var narrow = 0.0;
+    var wide = 1.0;
+    for (var step = 0u; step < AREA_SEARCH_STEPS; step++) {
+        let mid = 0.5 * (narrow + wide);
+        let t = ndc.z - depth_per_width * mid;
+        var nearer = 0.0;
+        for (var i = 0u; i < AREA_SEARCH_TAPS; i++) {
+            nearer += 1.0 - textureSampleCompareLevel(t_local_shadow, s_shadow, taps[i], t);
+        }
+        if nearer * 2.0 >= blocked {
+            narrow = mid;
+        } else {
+            wide = mid;
+        }
+    }
+    let radius = mix(min_radius, max_radius, 0.5 * (narrow + wide));
+    var sum = 0.0;
+    for (var i = 0u; i < 5u; i++) {
+        sum += textureSampleCompareLevel(t_local_shadow, s_shadow, clamp(uv + turn * POISSON[i] * radius, lo, hi), ndc.z);
+    }
+    if shadow_early_out(sum, 16u) {
+        return sum * 0.2;
+    }
+    for (var i = 5u; i < 16u; i++) {
+        sum += textureSampleCompareLevel(t_local_shadow, s_shadow, clamp(uv + turn * POISSON[i] * radius, lo, hi), ndc.z);
+    }
+    return sum / 16.0;
+}
+
+// Reflected radiance of all area lights at a surface point (PBR materials) with shading
+// normal `n` and geometric normal `geo_n`, drawn at framebuffer position `pixel`. `count`
+// is incremented for every light reaching the point (light complexity view).
+fn area_lighting(p: vec3<f32>, n: vec3<f32>, geo_n: vec3<f32>, pixel: vec2<f32>, v: vec3<f32>, diffuse_color: vec3<f32>, f0: vec3<f32>, a: f32, toon: vec4<f32>, highlight: vec3<f32>, count: ptr<function, f32>) -> vec3<f32> {
     var out = vec3<f32>(0.0);
     let lights = min(area_lights.count.x, MAX_AREA);
     if lights == 0u {
@@ -204,8 +327,12 @@ fn area_lighting(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, diffuse_color: vec3<f
             continue;
         }
         *count += 1.0;
+        let shadow = area_shadow(light, p, geo_n, front, pixel, true);
+        if shadow <= 0.0 {
+            continue;
+        }
         let f = area_form_factor(light, p, identity, front);
-        let radiance = light.radiance.rgb * window;
+        let radiance = light.radiance.rgb * (window * shadow);
         if toon.x > 0.5 {
             // Toon materials: the light as a directional source of the same strength.
             let l = normalize(f + vec3<f32>(0.0, 1e-7, 0.0));

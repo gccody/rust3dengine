@@ -487,6 +487,10 @@ impl AreaLightShape {
 /// An area light of this frame: a rectangle or disc emitting from its front face (the side
 /// `right × up` points to), or both faces when `two_sided`.
 ///
+/// A light with `cast_shadows` competes with the shadowed point and spot lights for the
+/// local shadow budget and atlas; its shadow is filtered with a penumbra that widens with
+/// the light's size and the distance between caster and receiver (see `docs/renderer.md`).
+///
 /// `intensity` is the luminous intensity seen straight in front of the light (Ember
 /// candela units, like a point light's), so its surface luminance is `intensity / area`: an
 /// area light and a point light of the same intensity light a surface in front of them far
@@ -513,6 +517,8 @@ pub struct AreaLightDesc {
     pub two_sided: bool,
     /// Influence radius (world units): the light fades to zero there, like point lights.
     pub range: f32,
+    /// Casts soft shadows (one atlas tile per emitting face).
+    pub cast_shadows: bool,
 }
 
 impl AreaLightDesc {
@@ -860,6 +866,7 @@ mod tests {
             intensity: 1.0,
             two_sided: false,
             range: 10.0,
+            cast_shadows: false,
         };
         assert_eq!(light.normal(), Vec3::Z);
         assert_eq!(light.area(), 2.0);
