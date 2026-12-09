@@ -31,10 +31,16 @@ tobj.workspace = true
 [features]
 # Translates every shader the renderer builds to HLSL, MSL and GLSL ES and panics when one
 # does not (`src/shader_portability.rs`). For tests: always on in this crate's unit tests,
-# switched on for the rest of the workspace's tests by ember-runtime's dev-dependencies.
+# switched on for its integration tests by the dev-dependency on itself below and for the
+# rest of the workspace's tests by ember-runtime's and ember-editor's dev-dependencies.
 shader-check = ["naga/glsl-out", "naga/hlsl-out", "naga/msl-out"]
 
 [dev-dependencies]
+# The integration tests check their shaders too: without this, `cargo test -p
+# ember-renderer` (unlike the whole workspace's tests) built them without the check.
+ember-renderer = { workspace = true, features = ["shader-check"] }
+# A device without a GPU (`tests/shader_portability.rs`).
+wgpu = { workspace = true, features = ["noop"] }
 # The backends of the shader check in this crate's unit tests.
 naga = { workspace = true, features = ["glsl-out", "hlsl-out", "msl-out"] }
 tempfile.workspace = true

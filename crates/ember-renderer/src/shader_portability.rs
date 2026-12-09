@@ -6,10 +6,12 @@
 //! GLSL ES (the OpenGL fallback of older GPUs) passes every test here and fails at startup
 //! on someone else's machine. The renderer once refused to start on OpenGL this way
 //! (`textureLoad` from a `texture_depth_2d`). In this crate's unit tests and wherever the
-//! `shader-check` feature is on (ember-runtime's dev-dependencies switch it on for the
-//! workspace's tests), `gpu_util::shader` and the custom-material path run each composed
-//! module through all three backends, so every test that creates a pipeline also proves it
-//! portable. Each distinct source is checked once per process.
+//! `shader-check` feature is on (the dev-dependencies of this crate, ember-runtime and
+//! ember-editor switch it on for their tests: a single crate's `cargo test -p` leaves the
+//! others' dev-dependencies out), `gpu_util::shader` and the custom-material path run each
+//! composed module through all three backends, so every test that creates a pipeline also
+//! proves it portable. Each distinct source is checked once per process. Machines without
+//! a GPU skip the GPU tests, so the `without_a_gpu` tests build every pass on wgpu's noop backend.
 //!
 //! The targets are the oldest each backend accepts: HLSL shader model 5.1 (the FXC
 //! compiler), MSL 2.1 (macOS 10.14 / iOS 12, older than any Apple OS Rust still targets;
@@ -31,6 +33,11 @@ pub(crate) fn check_source(label: &str, source: &str) {
     if !first_time(source) {
         return;
     }
+    #[cfg(test)]
+    CHECKED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(source.to_owned());
     let module = match naga::front::wgsl::parse_str(source) {
         Ok(module) => module,
         // The device reports parse errors itself, with better context.
@@ -38,6 +45,10 @@ pub(crate) fn check_source(label: &str, source: &str) {
     };
     check_module(label, &module);
 }
+
+/// Every source [`check_source`] checked in this process (the unit tests' coverage check).
+#[cfg(test)]
+static CHECKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Whether `source` has not been checked yet in this process (pipeline variants share
 /// their modules' sources).
@@ -197,5 +208,173 @@ mod tests {
         let errors = errors(source);
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].starts_with("GLSL ES (OpenGL), entry point 'fs'"));
+    }
+}
+
+/// The check without a GPU: wgpu's noop backend validates everything a real device does
+/// (and runs the check on every module the renderer builds) but draws nothing, so these
+/// tests run on any machine, unlike the GPU tests that skip without an adapter.
+#[cfg(test)]
+mod without_a_gpu {
+    use glam::{Mat4, Vec2, Vec3, Vec4};
+
+    use super::CHECKED;
+    use crate::frame::{CameraDesc, DEFAULT_DECAL_LAYERS, DrawItem};
+    use crate::{AlphaMode, FrameDesc, GpuContext, MaterialParams, MeshData, Renderer};
+
+    /// A device of wgpu's noop backend with the renderer's limits (and WebGPU's format
+    /// capabilities: the noop adapter reports no format features of its own).
+    fn noop_context() -> GpuContext {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::NOOP,
+            backend_options: wgpu::BackendOptions {
+                noop: wgpu::NoopBackendOptions {
+                    enable: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .unwrap();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::TEXTURE_COMPRESSION_BC,
+            required_limits: GpuContext::required_limits(&adapter),
+            ..Default::default()
+        }))
+        .unwrap();
+        GpuContext::from_parts(instance, adapter, device, queue)
+    }
+
+    fn draw(mesh: crate::MeshHandle, material: MaterialParams, transform: Mat4) -> DrawItem {
+        DrawItem {
+            mesh,
+            material,
+            transform,
+            cast_shadows: true,
+            single_sided_shadows: false,
+            decal_layers: DEFAULT_DECAL_LAYERS,
+            deform: None,
+            fade: 0.0,
+        }
+    }
+
+    /// Renders frames that build every pass's shaders, then checks that every shader file
+    /// of the renderer was part of a module the check translated.
+    #[test]
+    fn every_shader_translates_to_every_backend() {
+        let ctx = noop_context();
+        let mut renderer = Renderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+        let plane = renderer.create_mesh(&ctx, &MeshData::plane(Vec2::splat(2.0), 4));
+        let sphere = renderer.create_mesh(&ctx, &MeshData::uv_sphere(1.0, 16, 8));
+        let outlined = |alpha_mode| MaterialParams {
+            alpha_mode,
+            stylized: crate::StylizedShading {
+                outline_width: 4.0,
+                ..Default::default()
+            },
+            ..MaterialParams::color(Vec4::new(0.8, 0.2, 0.2, 0.5), 0.0, 0.5)
+        };
+        let draws = [
+            draw(sphere, outlined(AlphaMode::Opaque), Mat4::IDENTITY),
+            draw(
+                plane,
+                outlined(AlphaMode::Mask(0.5)),
+                Mat4::from_translation(Vec3::X * 2.0),
+            ),
+            draw(
+                sphere,
+                outlined(AlphaMode::Blend),
+                Mat4::from_translation(-Vec3::X * 2.0),
+            ),
+        ];
+        // Every preset, through the custom-material path.
+        let mut draws = draws.to_vec();
+        for preset in crate::custom_shader::PRESETS {
+            let compiled = crate::custom_shader::compile(preset.source).unwrap();
+            let params = compiled.info().pack(|_| None);
+            let shader = renderer.create_custom_shader(&ctx, &compiled).unwrap();
+            let mut material = outlined(AlphaMode::Opaque);
+            material.custom = Some(crate::CustomShading::new(shader, params));
+            draws.push(draw(
+                sphere,
+                material,
+                Mat4::from_translation(Vec3::Y * 2.0),
+            ));
+        }
+        let particles = [crate::ParticleInstance::default(); 4];
+        let particle_batches = [crate::ParticleBatch {
+            count: 4,
+            ..Default::default()
+        }];
+        let trail_points: Vec<_> = (0..4)
+            .map(|i| crate::trails::TrailPoint {
+                position: Vec3::X * i as f32,
+                ..Default::default()
+            })
+            .collect();
+        let trail_strips = [crate::trails::TrailStrip { first: 0, count: 4 }];
+        let trail_batches = [crate::trails::TrailBatch {
+            count: 1,
+            ..Default::default()
+        }];
+        let mut settings = crate::RenderSettings::default();
+        settings.auto_exposure.enabled = true;
+        settings.depth_of_field.enabled = true;
+        settings.volumetric_fog.enabled = true;
+        settings.ssr.enabled = true;
+        settings.fog.enabled = true;
+        let camera = CameraDesc::look_at(Vec3::new(0.0, 1.0, 6.0), Vec3::ZERO, 0.9, 0.1, 100.0);
+        for samples in [1, 4] {
+            settings.msaa_samples = samples;
+            let frame = FrameDesc {
+                draws: &draws,
+                particles: &particles,
+                particle_batches: &particle_batches,
+                trail_points: &trail_points,
+                trail_strips: &trail_strips,
+                trail_batches: &trail_batches,
+                ..FrameDesc::new(camera, &settings)
+            };
+            renderer.render_to_rgba(&ctx, &frame, 64, 48).unwrap();
+        }
+        // Irradiance volumes project their captures in a compute pass of their own.
+        let bake = crate::IrradianceBakeSettings {
+            transform: Mat4::from_scale(Vec3::splat(4.0)),
+            counts: [2, 1, 1],
+            bounces: 1,
+            resolution: 8,
+        };
+        renderer
+            .start_irradiance_bake(&ctx, &bake, &settings)
+            .unwrap();
+        let frame = FrameDesc {
+            draws: &draws,
+            ..FrameDesc::new(camera, &settings)
+        };
+        renderer.finish_irradiance_bake(&ctx, &frame).unwrap();
+
+        let checked = CHECKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shaders");
+        // The isolated module user shaders are validated in, never built on a device.
+        let mut missing = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "wgsl")
+                && !path.ends_with("custom_bind_stub.wgsl")
+            {
+                let text = std::fs::read_to_string(&path).unwrap();
+                if !checked.iter().any(|s| s.contains(text.trim())) {
+                    missing.push(path.file_name().unwrap().to_string_lossy().into_owned());
+                }
+            }
+        }
+        missing.sort();
+        assert!(missing.is_empty(), "never checked: {missing:?}");
     }
 }

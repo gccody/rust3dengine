@@ -1240,6 +1240,7 @@ name = "ember-renderer"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "ember-renderer",
  "glam 0.34.3",
  "gltf",
  "half",

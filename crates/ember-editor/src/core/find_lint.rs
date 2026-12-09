@@ -1058,18 +1058,38 @@ mod tests {
             let _ = tx.send(());
         })
         .unwrap();
-        index.follow_disk(watcher.changes());
+        let count = watcher.changes();
+        index.follow_disk(count.clone());
         let open = World::new();
         let src = "fn on_start() {\n    let b = world.find(\"Boss\")\n}\n";
         let check = || find_warnings(&index, &assets, &[&open], "scripts/game.spk", src).len();
-        assert_eq!(check(), 1);
-        let walks = assets.lists.load(Ordering::Relaxed);
-        assert_eq!(check(), 1);
-        assert_eq!(
-            assets.lists.load(Ordering::Relaxed),
-            walks,
-            "nothing changed"
-        );
+        // While the watcher reports nothing, checks walk nothing. The system may
+        // still report writes made before the watcher started (Windows updates
+        // a folder's entry in its parent lazily and reports that later), so this
+        // retries until a check ran with the counter standing still: such a
+        // check must not walk.
+        let quiet_checks_walk_nothing = |warnings: usize| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while Instant::now() < deadline {
+                let before = count.load(Ordering::Acquire);
+                // Takes a snapshot at `before` (walking if a report moved it).
+                assert_eq!(check(), warnings);
+                let walks = assets.lists.load(Ordering::Relaxed);
+                assert_eq!(check(), warnings);
+                if count.load(Ordering::Acquire) == before {
+                    assert_eq!(
+                        assets.lists.load(Ordering::Relaxed),
+                        walks,
+                        "nothing changed"
+                    );
+                    return;
+                }
+                // A report arrived meanwhile: try again.
+                std::thread::yield_now();
+            }
+            panic!("the watcher never stopped reporting changes");
+        };
+        quiet_checks_walk_nothing(1);
         // Saved the way editors save: written aside (hidden) and moved in.
         write(
             dir.path(),
@@ -1090,9 +1110,7 @@ mod tests {
             }
             rx.recv_timeout(Duration::from_secs(30)).unwrap();
         }
-        let walks = assets.lists.load(Ordering::Relaxed);
-        assert_eq!(check(), 0);
-        assert_eq!(assets.lists.load(Ordering::Relaxed), walks);
+        quiet_checks_walk_nothing(0);
     }
 
     #[test]

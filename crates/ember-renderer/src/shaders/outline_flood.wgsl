@@ -1,6 +1,7 @@
 // Screen-space outlines of open, masked and blended surfaces (`renderer/outline_flood.rs`).
-// The seed pass wrote each outlined surface's fogged outline colour (rgb) and width in
-// pixels (a) plus its depth. A jump flood then gives every pixel the coordinates of the
+// The seed pass wrote each outlined surface's fogged outline colour and width in pixels (two
+// half-float pairs), its depth's bits and a seed marker (see `fs_outline_seed` in
+// `mesh.wgsl`). A jump flood then gives every pixel the coordinates of the
 // nearest seed pixel, and the composite draws the outline where a pixel lies within that
 // seed's width, at the seed's depth. Prepended by `fullscreen.wgsl`.
 
@@ -11,16 +12,24 @@ struct FloodStep {
     step: vec4<u32>,
 };
 
-@group(0) @binding(0) var t_seed: texture_2d<f32>;
+@group(0) @binding(0) var t_seed: texture_2d<u32>;
 @group(0) @binding(1) var t_flood: texture_2d<u32>;
-@group(0) @binding(2) var t_seed_depth: texture_depth_2d;
-@group(0) @binding(3) var<uniform> flood_step: FloodStep;
+@group(0) @binding(2) var<uniform> flood_step: FloodStep;
+
+// The value of half-float bits written by `seed_half_bits` (`mesh.wgsl`).
+fn half_value(h: u32) -> f32 {
+    let e = (h >> 10u) & 0x1fu;
+    if e == 0u {
+        return 0.0;
+    }
+    return bitcast<f32>(((e + 112u) << 23u) | ((h & 0x3ffu) << 13u));
+}
 
 // Seeds: pixels an outlined surface covers point at themselves.
 @fragment
 fn fs_flood_init(in: FullscreenOut) -> @location(0) vec4<u32> {
     let p = vec2<i32>(in.position.xy);
-    if textureLoad(t_seed, p, 0).a > 0.0 {
+    if textureLoad(t_seed, p, 0).w != 0u {
         return vec4<u32>(vec2<u32>(p), 0u, 0u);
     }
     return vec4<u32>(NO_SEED, NO_SEED, 0u, 0u);
@@ -81,13 +90,19 @@ fn fs_flood_composite(in: FullscreenOut) -> CompositeOut {
         discard;
     }
     let seed = textureLoad(t_seed, sp, 0);
+    let color = vec3<f32>(
+        half_value(seed.x & 0xffffu),
+        half_value(seed.x >> 16u),
+        half_value(seed.y & 0xffffu),
+    );
+    let width = half_value(seed.y >> 16u);
     let d = sqrt(f32(dist2(p, s)));
-    let cover = clamp(seed.a - d + 1.0, 0.0, 1.0);
+    let cover = clamp(width - d + 1.0, 0.0, 1.0);
     if cover <= 0.0 {
         discard;
     }
     var out: CompositeOut;
-    out.color = vec4<f32>(seed.rgb * cover, cover);
-    out.depth = textureLoad(t_seed_depth, sp, 0);
+    out.color = vec4<f32>(color * cover, cover);
+    out.depth = bitcast<f32>(seed.z);
     return out;
 }

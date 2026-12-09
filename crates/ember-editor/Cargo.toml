@@ -39,6 +39,9 @@ rfd.workspace = true
 notify.workspace = true
 
 [dev-dependencies]
+# Every test that renders also proves its shaders translate to every wgpu backend (also
+# under `cargo test -p ember-editor`, which leaves ember-runtime's dev-dependencies out).
+ember-renderer = { workspace = true, features = ["shader-check"] }
 tempfile.workspace = true
 
 [[bin]]

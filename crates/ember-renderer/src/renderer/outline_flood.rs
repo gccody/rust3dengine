@@ -3,14 +3,18 @@
 //! cut-outs) and blended ones (the hull shows through them).
 //!
 //! Those draws are rendered a second time after the depth prepass into a small seed image
-//! (their fogged outline colour and width, with a depth buffer of their own so the nearest
-//! outlined surface wins), then a jump flood (Rong & Tan) gives every pixel the coordinates
+//! (their fogged outline colour, width and depth, with a depth buffer of their own so the
+//! nearest outlined surface wins), then a jump flood (Rong & Tan) gives every pixel the coordinates
 //! of the nearest seed pixel in `log2(width)` fullscreen passes, and the forward pass draws
 //! the outline where a pixel lies within that seed's width, at the seed's depth, right
 //! after the hulls. So it hides behind nearer geometry, covers the sky and is fogged like
 //! the hulls, and costs nothing in frames without such outlines: the images are created
 //! on first use and the passes only run when an outlined open, masked or blended surface
 //! is on screen.
+//!
+//! The seed image carries the depth as bits in an integer channel rather than having the
+//! composite read the seed depth buffer: OpenGL's shading language cannot load from depth
+//! textures (only compare against them), and the composite needs the exact value to write.
 //!
 //! Outlines are at most [`MAX_OUTLINE_PX`] wide, so the flood starts at the smallest power
 //! of two that reaches the widest outline of the frame (six passes at the widest).
@@ -20,8 +24,9 @@ use crate::gpu_util::{self, DEPTH_FORMAT, HDR_FORMAT, src, uniform_entry};
 /// The widest outline in pixels (`StylizedShading` sanitizes to it).
 pub(crate) const MAX_OUTLINE_PX: f32 = crate::effects::MAX_OUTLINE_WIDTH;
 
-/// Seed image: fogged outline colour (rgb) and width in pixels (a).
-pub(crate) const SEED_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Seed image: fogged outline colour and width in pixels as two half-float pairs (x: rg,
+/// y: b and width), the surface's depth as `f32` bits (z) and 1 where a seed is (w).
+pub(crate) const SEED_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Uint;
 /// Jump-flood image: the nearest seed's pixel coordinates.
 const FLOOD_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Uint;
 /// Flood steps, largest first (a step of `k` reaches seeds up to `2k - 1` pixels away).
@@ -66,20 +71,19 @@ impl FloodOutlines {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("flood outline layout"),
             entries: &[
-                gpu_util::float_texture(0, fs, false),
+                gpu_util::texture_entry(
+                    0,
+                    fs,
+                    wgpu::TextureSampleType::Uint,
+                    wgpu::TextureViewDimension::D2,
+                ),
                 gpu_util::texture_entry(
                     1,
                     fs,
                     wgpu::TextureSampleType::Uint,
                     wgpu::TextureViewDimension::D2,
                 ),
-                gpu_util::texture_entry(
-                    2,
-                    fs,
-                    wgpu::TextureSampleType::Depth,
-                    wgpu::TextureViewDimension::D2,
-                ),
-                uniform_entry(3, fs, false),
+                uniform_entry(2, fs, false),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -186,7 +190,7 @@ impl FloodOutlines {
         if self.images.as_ref().is_some_and(|i| i.size == size) {
             return;
         }
-        let image = |label: &str, format: wgpu::TextureFormat| {
+        let image = |label: &str, format: wgpu::TextureFormat, usage: wgpu::TextureUsages| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
@@ -199,17 +203,22 @@ impl FloodOutlines {
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
                     format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | usage,
                     view_formats: &[],
                 })
                 .create_view(&wgpu::TextureViewDescriptor::default())
         };
-        let seed_view = image("flood outline seeds", SEED_FORMAT);
-        let depth_view = image("flood outline seed depth", DEPTH_FORMAT);
+        let sampled = wgpu::TextureUsages::TEXTURE_BINDING;
+        let seed_view = image("flood outline seeds", SEED_FORMAT, sampled);
+        // Only depth tested: the seeds carry the depth the composite writes.
+        let depth_view = image(
+            "flood outline seed depth",
+            DEPTH_FORMAT,
+            wgpu::TextureUsages::empty(),
+        );
         let flood_views = [
-            image("flood outline flood a", FLOOD_FORMAT),
-            image("flood outline flood b", FLOOD_FORMAT),
+            image("flood outline flood a", FLOOD_FORMAT, sampled),
+            image("flood outline flood b", FLOOD_FORMAT, sampled),
         ];
         let groups = [0, 1].map(|source: usize| {
             (0..STEPS.len())
@@ -228,10 +237,6 @@ impl FloodOutlines {
                             },
                             wgpu::BindGroupEntry {
                                 binding: 2,
-                                resource: wgpu::BindingResource::TextureView(&depth_view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
                                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                                     buffer: &self.steps,
                                     offset: i as u64 * STEP_STRIDE,
