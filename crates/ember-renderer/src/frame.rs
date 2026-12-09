@@ -4,7 +4,7 @@
 //! The renderer is decoupled from the ECS: each frame the runtime extracts cameras, lights and
 //! draw items into a [`FrameDesc`]. Nothing here is retained between frames.
 
-use glam::{Mat4, Vec2, Vec3, Vec4};
+use glam::{Affine3A, Mat3, Mat4, Vec2, Vec3, Vec4};
 
 use crate::effects::{ReflectionProbeDesc, StylizedShading};
 use crate::settings::{ColorGradingSettings, DepthOfFieldSettings, RenderSettings};
@@ -731,6 +731,90 @@ impl DebugView {
     }
 }
 
+/// One matrix of a joint palette ([`FrameDesc::joint_matrices`]): an affine transform
+/// stored as the top three rows of its 4×4 matrix, the layout the skinning shader reads.
+///
+/// The bottom row of a palette matrix is always `(0, 0, 0, 1)` (skinning moves points, it
+/// does not project them), so it is not stored: 48 bytes a joint instead of 64. A crowd's
+/// palette is written by the host, read for culling and uploaded every frame (120,000
+/// joints for 5000 skinned characters), and each of those is bound by memory traffic,
+/// the upload by the bus to the GPU.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct JointMatrix {
+    /// Rows 0–2 of the matrix: `rows[r][c]` is the entry in row `r`, column `c`, so
+    /// `rows[r][3]` is the translation's component `r`.
+    pub rows: [[f32; 4]; 3],
+}
+
+impl JointMatrix {
+    /// The identity (the bind pose of a joint).
+    pub const IDENTITY: Self = Self {
+        rows: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+    };
+
+    /// The top three rows of `m` (its bottom row is dropped).
+    #[must_use]
+    pub fn from_mat4(m: &Mat4) -> Self {
+        Self {
+            rows: [
+                m.row(0).to_array(),
+                m.row(1).to_array(),
+                m.row(2).to_array(),
+            ],
+        }
+    }
+
+    /// The affine transform `a`.
+    #[must_use]
+    pub fn from_affine(a: &Affine3A) -> Self {
+        let (m, t) = (a.matrix3, a.translation);
+        Self {
+            rows: [
+                [m.x_axis.x, m.y_axis.x, m.z_axis.x, t.x],
+                [m.x_axis.y, m.y_axis.y, m.z_axis.y, t.y],
+                [m.x_axis.z, m.y_axis.z, m.z_axis.z, t.z],
+            ],
+        }
+    }
+
+    /// The full matrix, bottom row `(0, 0, 0, 1)`.
+    #[must_use]
+    pub fn to_mat4(&self) -> Mat4 {
+        let [r0, r1, r2] = self.rows.map(Vec4::from_array);
+        Mat4::from_cols(r0, r1, r2, Vec4::W).transpose()
+    }
+
+    /// The linear part (rotation, scale and shear) without the translation.
+    #[must_use]
+    pub fn matrix3(&self) -> Mat3 {
+        let [r0, r1, r2] = self.rows.map(|r| Vec3::new(r[0], r[1], r[2]));
+        Mat3::from_cols(r0, r1, r2).transpose()
+    }
+
+    /// Whether every entry is finite.
+    #[must_use]
+    pub fn is_finite(&self) -> bool {
+        self.rows.iter().flatten().all(|v| v.is_finite())
+    }
+}
+
+impl Default for JointMatrix {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl From<Mat4> for JointMatrix {
+    fn from(m: Mat4) -> Self {
+        Self::from_mat4(&m)
+    }
+}
+
 /// Deformation inputs of a skinned and/or morphed draw: ranges of
 /// [`FrameDesc::joint_matrices`] and [`FrameDesc::morph_weights`].
 ///
@@ -914,7 +998,7 @@ pub struct FrameDesc<'a> {
     /// Render settings.
     pub settings: &'a RenderSettings,
     /// Joint palettes of skinned draws (see [`Deform`]).
-    pub joint_matrices: &'a [Mat4],
+    pub joint_matrices: &'a [JointMatrix],
     /// Morph-target weights of morphed draws (see [`Deform`]).
     pub morph_weights: &'a [f32],
     /// Lit image or debug visualisation.
@@ -1061,6 +1145,36 @@ impl<'a> FrameDesc<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joint_matrices_keep_the_affine_part() {
+        let m = Mat4::from_scale_rotation_translation(
+            Vec3::new(1.0, 2.0, -0.5),
+            glam::Quat::from_euler(glam::EulerRot::XYZ, 0.3, -1.1, 2.0),
+            Vec3::new(4.0, -5.0, 6.0),
+        );
+        let j = JointMatrix::from_mat4(&m);
+        assert_eq!(j.to_mat4(), m);
+        assert_eq!(j.matrix3(), Mat3::from_mat4(m));
+        assert_eq!(JointMatrix::from_affine(&Affine3A::from_mat4(m)), j);
+        // Rows: the translation is the last column.
+        assert_eq!([j.rows[0][3], j.rows[1][3], j.rows[2][3]], [4.0, -5.0, 6.0]);
+        let p = Vec3::new(0.7, -0.2, 1.5);
+        let rows = j.rows.map(Vec4::from_array);
+        let moved = Vec3::new(
+            rows[0].dot(p.extend(1.0)),
+            rows[1].dot(p.extend(1.0)),
+            rows[2].dot(p.extend(1.0)),
+        );
+        assert!(moved.abs_diff_eq(m.transform_point3(p), 1e-5));
+        assert_eq!(JointMatrix::IDENTITY.to_mat4(), Mat4::IDENTITY);
+        assert_eq!(JointMatrix::default(), JointMatrix::from(Mat4::IDENTITY));
+        assert_eq!(size_of::<JointMatrix>(), 48);
+        assert!(j.is_finite());
+        let mut bad = j;
+        bad.rows[2][1] = f32::NAN;
+        assert!(!bad.is_finite());
+    }
 
     #[test]
     fn material_default_is_white_dielectric() {

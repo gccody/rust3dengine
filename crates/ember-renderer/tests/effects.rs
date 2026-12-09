@@ -695,7 +695,7 @@ fn probes_refreshed_together_share_the_frame() {
             true,
         )
     });
-    let palette = [Mat4::IDENTITY; 3];
+    let palette = [ember_renderer::JointMatrix::IDENTITY; 3];
     let n = room.draws.len() as u64;
     let (camera, settings) = (room.camera, room.settings.clone());
     let frame = |revision, base| FrameDesc {

@@ -34,7 +34,7 @@ use super::{
 };
 use crate::color::white_balance_matrix;
 use crate::context::GpuContext;
-use crate::frame::{AlphaMode, DebugView, DrawItem, FrameDesc, MaterialParams};
+use crate::frame::{AlphaMode, DebugView, DrawItem, FrameDesc, JointMatrix, MaterialParams};
 use crate::gpu_util::{DOF_TILE, LDR_FORMAT};
 use crate::lights::{
     LocalLightPlan, LocalShadowConfig, ScreenProjection, directional_lights, plan_local_lights,
@@ -719,7 +719,7 @@ impl Renderer {
         // two (draws beyond it render undeformed).
         let binding_limit = device.limits().max_storage_buffer_binding_size as usize;
         let capacity = DeformCapacity {
-            joints: binding_limit / size_of::<[[f32; 4]; 4]>() / 2,
+            joints: binding_limit / size_of::<JointMatrix>() / 2,
             weights: binding_limit / size_of::<f32>() / 2,
         };
         scratch.frame_palettes =
@@ -1236,7 +1236,7 @@ impl Renderer {
         frame: &FrameDesc<'f>,
         request: crate::frame::Deform,
         deform: &GpuDeform,
-    ) -> Option<&'f [Mat4]> {
+    ) -> Option<&'f [JointMatrix]> {
         if !deform.skinned || request.joint_count == 0 {
             return Some(&[]);
         }
@@ -1246,7 +1246,10 @@ impl Renderer {
         let start = request.joint_offset as usize;
         let end = start.checked_add(request.joint_count as usize)?;
         let palette = frame.joint_matrices.get(start..end)?;
-        palette.iter().all(Mat4::is_finite).then_some(palette)
+        palette
+            .iter()
+            .all(JointMatrix::is_finite)
+            .then_some(palette)
     }
 
     /// A deformed draw's morph weights (missing ones zero, clamped to
@@ -1319,9 +1322,7 @@ impl Renderer {
             let start = offset as usize;
             let palette = frame.joint_matrices.get(start..start + count as usize)?;
             let at = scratch.joints.len() as u32;
-            scratch
-                .joints
-                .extend(palette.iter().map(Mat4::to_cols_array_2d));
+            scratch.joints.extend_from_slice(palette);
             at
         };
         let weight_offset = scratch.morph_weights.len();
@@ -1342,7 +1343,12 @@ impl Renderer {
             .expect("material bind groups are created before encoding")
     }
 
-    fn upload_draws(&mut self, ctx: &GpuContext, scratch: &Scratch, frame_palettes: &[Mat4]) {
+    fn upload_draws(
+        &mut self,
+        ctx: &GpuContext,
+        scratch: &Scratch,
+        frame_palettes: &[JointMatrix],
+    ) {
         let (device, queue) = (&ctx.device, &ctx.queue);
         let draw_bytes: &[u8] = bytemuck::cast_slice(&scratch.draws);
         let instance_bytes: &[u8] = bytemuck::cast_slice(&scratch.instances);

@@ -270,3 +270,96 @@ fn crowd_simulation_profile() {
     eprintln!("{count} foxes:\n{}", capture.summary_text());
     assert_clean(&sim);
 }
+
+/// What a large crowd costs the renderer, without a window: 5000 foxes (`FOXES` overrides
+/// the count) are extracted, prepared (culling, batching, uploads), recorded and submitted
+/// at 1920×1080 every frame for 300 frames after a warm-up, one after the other with the
+/// simulation (the player overlaps them), and the profiler's summary is printed (the
+/// extraction's skin palettes, renderables and draws; the renderer's draw collection,
+/// shadow batches and uploads). Run in release:
+/// `cargo test --release -p ember-runtime --test many_foxes -- --ignored --nocapture crowd_render`.
+/// Skips without a GPU.
+#[test]
+#[ignore = "performance measurement; run in release"]
+fn crowd_render_profile() {
+    use ember_runtime::core::profiler;
+    use ember_runtime::core::{FieldValue, Script};
+    use ember_runtime::render::SceneRenderer;
+    use ember_runtime::renderer::{GpuContext, wgpu};
+    let ctx = match GpuContext::new_headless() {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            eprintln!("skipping GPU test: {e}");
+            return;
+        }
+    };
+    let mut sim = load_scene("scenes/main.scene.ron");
+    let count = std::env::var("FOXES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5000);
+    let runner = named(&sim, "Foxes");
+    sim.state
+        .world
+        .get_mut::<Script>(runner)
+        .unwrap()
+        .fields
+        .insert("count".into(), FieldValue::Int(count));
+    sim.start();
+    sim.step_frames(60, DT);
+    assert_eq!(foxes(&sim).len(), count as usize);
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut renderer = SceneRenderer::new(&ctx, format).unwrap();
+    let (width, height) = (1920, 1080);
+    let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("crowd target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut frame = |sim: &mut Simulation| {
+        sim.step_frames(1, 1.0 / 120.0);
+        let state = &sim.state;
+        let camera = ember_runtime::render::game_camera(&state.world);
+        let extracted = renderer.extract_frame(
+            &ctx,
+            &state.world,
+            &state.settings,
+            state.assets.as_ref(),
+            camera,
+            &[],
+            &[],
+        );
+        let prepared = {
+            let _render = profiler::scope("render");
+            renderer.prepare_extracted(&ctx, &extracted, width, height)
+        };
+        let encoder = renderer.record(&ctx, prepared, &[], &view);
+        let start = std::time::Instant::now();
+        ctx.queue.submit([encoder.finish()]);
+        renderer.submitted(start, start.elapsed());
+        ctx.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+    };
+    for _ in 0..30 {
+        frame(&mut sim);
+    }
+    profiler::start(300);
+    for _ in 0..300 {
+        frame(&mut sim);
+        profiler::end_frame();
+    }
+    let capture = profiler::stop().unwrap();
+    eprintln!("{count} foxes:\n{}", capture.summary_text());
+    assert_clean(&sim);
+}

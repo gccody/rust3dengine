@@ -1014,7 +1014,12 @@ weight_count })` references ranges of `FrameDesc::joint_matrices` and
 `inverse(mesh_world) · joint_world · inverse_bind`: the bind pose is the identity, so the draw's
 `transform` still places the mesh, culling and normal matrices keep working, and the bind pose
 renders exactly like the unskinned mesh (a GPU test compares the two). The runtime builds the
-palettes from the joint entities each frame (`ember_animation::joint_palette`).
+palettes from the joint entities each frame (as `ember_animation::joint_palette` does).
+Each matrix is a `JointMatrix`: the top three rows of the affine 4×4 matrix (48 bytes; the
+bottom row of a palette matrix is always `(0, 0, 0, 1)`), which the shader reads as a
+`mat3x4` and applies as `vec4(p, 1) · M`. A crowd's palette is written, read for culling and
+uploaded every frame, all bound by memory traffic (the upload by the bus to the GPU: about
+4.5 GB/s into the staging memory here), so the dropped row is a quarter less of each.
 
 **Mirrored joints.** A joint with negative scale flips the winding of the triangles it moves.
 The renderer checks the determinant sign of every joint the mesh uses: when all are mirrored
@@ -1033,7 +1038,7 @@ inside out.
 Per-frame joint matrices and morph weights live in two growable storage buffers in group 0
 (bindings 3 and 4), so instanced deformed draws of one mesh keep their own palettes. When
 `FrameDesc::joint_matrices` fits the joint buffer's binding limit it is uploaded as given and
-each draw indexes its own range (no per-draw copy: 5000 skinned characters are 7.7 MB of
+each draw indexes its own range (no per-draw copy: 5000 skinned characters are 5.8 MB of
 palettes a frame); otherwise each draw's range is copied in turn. Ranges outside the slices or
 non-finite matrices render the draw undeformed (a warning is logged once); morph weights are
 clamped to ±16 and missing ones count as zero. The per-frame buffers stay within the device's

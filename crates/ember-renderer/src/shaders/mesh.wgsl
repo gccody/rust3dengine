@@ -149,8 +149,9 @@ fn deform_vertex(in: DeformedIn, d: DrawData) -> Deformed {
             + joint_matrices[o + min(in.joints.y, last)] * w.y
             + joint_matrices[o + min(in.joints.z, last)] * w.z
             + joint_matrices[o + min(in.joints.w, last)] * w.w;
-        p = (m * vec4<f32>(p, 1.0)).xyz;
-        let m3 = mat3x3<f32>(m[0].xyz, m[1].xyz, m[2].xyz);
+        // `m` holds the blended matrix's rows (see `joint_matrices`).
+        p = vec4<f32>(p, 1.0) * m;
+        let m3 = transpose(mat3x3<f32>(m[0].xyz, m[1].xyz, m[2].xyz));
         // Normals use the inverse transpose (the cofactor matrix, sign-corrected), exact
         // under non-uniform and mirrored joint scale.
         let det = determinant(m3);

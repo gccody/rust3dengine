@@ -45,7 +45,9 @@ use wgpu::util::DeviceExt;
 
 use crate::context::GpuContext;
 use crate::error::RenderError;
-use crate::frame::{FrameDesc, MaterialKey, MaterialParams, MeshHandle, TextureHandle};
+use crate::frame::{
+    FrameDesc, JointMatrix, MaterialKey, MaterialParams, MeshHandle, TextureHandle,
+};
 use crate::gltf_import::{GltfAnimation, GltfMaterial, GltfSkin, parse_gltf};
 use crate::gpu_util::{self, GpuTexture, MipGenerator};
 use crate::ibl::{Environment, EnvironmentOptions, FilteredEnvironment, IblGenerator};
@@ -261,7 +263,12 @@ struct GpuDeform {
 impl GpuDeform {
     /// Culling data of one deformed draw (see [`DeformCull`]): `palette` is the draw's
     /// joint matrices (empty for a mesh that is only morphed), `weights` its morph weights.
-    fn cull(&self, base: Aabb, palette: &[Mat4], weights: impl Iterator<Item = f32>) -> DeformCull {
+    fn cull(
+        &self,
+        base: Aabb,
+        palette: &[JointMatrix],
+        weights: impl Iterator<Item = f32>,
+    ) -> DeformCull {
         let data = DeformBounds {
             joint_bounds: &self.joint_bounds,
             unbound: self.unbound,
@@ -276,7 +283,7 @@ impl GpuDeform {
         let mut signs = (palette.is_empty(), false);
         if let Some(last) = palette.len().checked_sub(1) {
             for (joint, _) in &self.joint_bounds {
-                if Mat3::from_mat4(palette[usize::from(*joint).min(last)]).determinant() < 0.0 {
+                if joint_determinant(&palette[usize::from(*joint).min(last)]) < 0.0 {
                     signs.1 = true;
                 } else {
                     signs.0 = true;
@@ -322,7 +329,12 @@ fn morph_growth(extents: &[Vec3], weights: impl Iterator<Item = f32>) -> Vec3 {
 /// its joints' transforms applied to it, so the union of each joint's (morph-grown) bind-pose
 /// box transformed by that joint's palette matrix contains it. `grow` is the morph targets'
 /// reach ([`morph_growth`]).
-fn deformed_bounds(data: &DeformBounds<'_>, base: Aabb, palette: &[Mat4], grow: Vec3) -> Aabb {
+fn deformed_bounds(
+    data: &DeformBounds<'_>,
+    base: Aabb,
+    palette: &[JointMatrix],
+    grow: Vec3,
+) -> Aabb {
     let expand = |b: Aabb| Aabb {
         min: b.min - grow,
         max: b.max + grow,
@@ -333,10 +345,33 @@ fn deformed_bounds(data: &DeformBounds<'_>, base: Aabb, palette: &[Mat4], grow: 
     let last = palette.len() - 1;
     let mut out = data.unbound.map(expand);
     for (joint, b) in data.joint_bounds {
-        let t = expand(*b).transformed(&palette[usize::from(*joint).min(last)]);
+        let t = transform_aabb(&expand(*b), &palette[usize::from(*joint).min(last)]);
         out = Some(out.map_or(t, |o| o.union(&t)));
     }
     out.unwrap_or_else(|| expand(base))
+}
+
+/// The bounds of `b` transformed by the palette matrix `m` (like [`Aabb::transformed`],
+/// reading the matrix by rows as it is stored).
+fn transform_aabb(b: &Aabb, m: &JointMatrix) -> Aabb {
+    let (center, half) = (b.center().extend(1.0), b.half_extents());
+    let [r0, r1, r2] = m.rows.map(Vec4::from_array);
+    let center = Vec3::new(r0.dot(center), r1.dot(center), r2.dot(center));
+    let extent = Vec3::new(
+        r0.truncate().abs().dot(half),
+        r1.truncate().abs().dot(half),
+        r2.truncate().abs().dot(half),
+    );
+    Aabb {
+        min: center - extent,
+        max: center + extent,
+    }
+}
+
+/// The determinant of a palette matrix's linear part (negative: it mirrors).
+fn joint_determinant(m: &JointMatrix) -> f32 {
+    // The rows as columns: the transpose has the same determinant.
+    Mat3::from_cols_array_2d(&m.rows.map(|r| [r[0], r[1], r[2]])).determinant()
 }
 
 /// Buffer that grows (power of two) when more space is needed.
@@ -565,7 +600,7 @@ struct Scratch {
     /// fits the joint buffer), so draws use their own offsets and `joints` stays empty.
     frame_palettes: bool,
     /// Joint palettes of this frame's deformed draws (when not `frame_palettes`).
-    joints: Vec<[[f32; 4]; 4]>,
+    joints: Vec<JointMatrix>,
     /// Morph weights of this frame's deformed draws.
     morph_weights: Vec<f32>,
     /// Whether any visible or shadow-casting draw is deformed.
@@ -2822,7 +2857,7 @@ mod tests {
         let arm = renderer.create_mesh(&ctx, &crate::samples::arm_mesh());
         // A crowd of arms (enough for the parallel culling), each bent its own way, their
         // palettes after an unused, invalid matrix.
-        let mut joint_matrices = vec![Mat4::NAN];
+        let mut joint_matrices = vec![JointMatrix::from_mat4(&Mat4::NAN)];
         let mut draws = Vec::new();
         for i in 0..300u32 {
             let at = Vec3::new((i % 20) as f32 - 10.0, (i / 20) as f32 * 2.0 - 15.0, 0.0);
@@ -2830,11 +2865,15 @@ mod tests {
             let up = Mat4::from_translation(Vec3::Y * crate::samples::ARM_BONE_LENGTH);
             let bend = Mat4::from_rotation_z(i as f32 * 0.05 - 1.5);
             let j1 = up * bend;
-            joint_matrices.extend([
-                Mat4::IDENTITY,
-                j1 * Mat4::from_translation(-Vec3::Y * crate::samples::ARM_BONE_LENGTH),
-                j1 * up * Mat4::from_translation(-2.0 * Vec3::Y * crate::samples::ARM_BONE_LENGTH),
-            ]);
+            joint_matrices.extend(
+                [
+                    Mat4::IDENTITY,
+                    j1 * Mat4::from_translation(-Vec3::Y * crate::samples::ARM_BONE_LENGTH),
+                    j1 * up
+                        * Mat4::from_translation(-2.0 * Vec3::Y * crate::samples::ARM_BONE_LENGTH),
+                ]
+                .map(JointMatrix::from),
+            );
             draws.push(crate::frame::DrawItem {
                 mesh: arm,
                 material: MaterialParams::default(),
@@ -3059,11 +3098,11 @@ mod tests {
             joint_bounds: &joint_bounds,
             unbound: None,
         };
-        let id = Mat4::IDENTITY;
+        let id = JointMatrix::IDENTITY;
         // Bind pose: the union of the joint boxes is the mesh box.
         assert_eq!(deformed_bounds(&data, base, &[id, id], Vec3::ZERO), base);
         // Joint 1 moved 10 units: its vertices' box moves along.
-        let moved = Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0));
+        let moved = JointMatrix::from_mat4(&Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)));
         let b = deformed_bounds(&data, base, &[id, moved], Vec3::ZERO);
         assert!(b.contains(Vec3::new(11.0, 2.0, 1.0)) && b.contains(Vec3::ZERO));
         // Morph weights grow the box by the weighted displacement (negative weights too).
@@ -3078,6 +3117,22 @@ mod tests {
         };
         let b = deformed_bounds(&data, base, &[id, moved], Vec3::ZERO);
         assert!(b.contains(Vec3::new(10.5, 0.5, 0.5)) && b.contains(Vec3::splat(-3.0)));
+    }
+
+    #[test]
+    fn palette_rows_transform_boxes_like_the_matrix() {
+        let m = Mat4::from_scale_rotation_translation(
+            Vec3::new(-1.0, 2.0, 0.5),
+            Quat::from_rotation_y(0.8) * Quat::from_rotation_x(-0.3),
+            Vec3::new(3.0, -1.0, 7.0),
+        );
+        let b = Aabb::new(Vec3::new(-1.0, 0.0, 2.0), Vec3::new(0.5, 3.0, 2.5));
+        let rows = transform_aabb(&b, &JointMatrix::from_mat4(&m));
+        let full = b.transformed(&m);
+        assert!(rows.min.abs_diff_eq(full.min, 1e-5) && rows.max.abs_diff_eq(full.max, 1e-5));
+        let det = joint_determinant(&JointMatrix::from_mat4(&m));
+        assert!((det - Mat3::from_mat4(m).determinant()).abs() < 1e-5);
+        assert!(det < 0.0, "a mirroring joint");
     }
 
     #[test]
