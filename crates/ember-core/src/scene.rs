@@ -37,6 +37,7 @@ use crate::compact::{CaptureError, Node};
 pub use crate::lookdev::{
     AutoExposureSettings, ColorGradingSettings, FogMode, FogSettings, SkyGradient,
 };
+use crate::render_features::{MAX_FRAME_PROBES, MAX_PROBE_FACE_BUDGET};
 pub use crate::world::EntityRecord;
 use crate::world::OutsideRefs;
 use crate::{EntityId, Transform, World, WorldError};
@@ -499,6 +500,9 @@ pub struct EnvironmentSettings {
     pub volumetric_fog: crate::lighting::VolumetricFogSettings,
     /// Screen-space reflections (off by default).
     pub ssr: crate::lighting::ScreenSpaceReflectionSettings,
+    /// Budgets of the reflection probes (probes shaded per frame, faces their dynamic
+    /// refreshes render per frame).
+    pub reflection_probes: crate::render_features::ReflectionProbeSettings,
 }
 
 impl Default for EnvironmentSettings {
@@ -531,6 +535,7 @@ impl Default for EnvironmentSettings {
             fxaa: true,
             volumetric_fog: crate::lighting::VolumetricFogSettings::default(),
             ssr: crate::lighting::ScreenSpaceReflectionSettings::default(),
+            reflection_probes: crate::render_features::ReflectionProbeSettings::default(),
         }
     }
 }
@@ -753,6 +758,25 @@ impl SceneSettings {
                 ),
             );
         }
+        let probes = &env.reflection_probes;
+        if !(1..=MAX_FRAME_PROBES).contains(&probes.max_per_frame) {
+            bad(
+                "environment.reflection_probes.max_per_frame",
+                format!(
+                    "must be 1 to {MAX_FRAME_PROBES}, got {}",
+                    probes.max_per_frame
+                ),
+            );
+        }
+        if probes.face_budget > MAX_PROBE_FACE_BUDGET {
+            bad(
+                "environment.reflection_probes.face_budget",
+                format!(
+                    "must be 0 to {MAX_PROBE_FACE_BUDGET}, got {}",
+                    probes.face_budget
+                ),
+            );
+        }
         out
     }
 
@@ -847,6 +871,19 @@ impl SceneSettings {
             "environment.shadows.local_tile_resolution",
             &mut sh.local_tile_resolution,
             tile,
+        );
+        let probes = &mut env.reflection_probes;
+        let max_probes = probes.max_per_frame_clamped();
+        fix_u32(
+            "environment.reflection_probes.max_per_frame",
+            &mut probes.max_per_frame,
+            max_probes,
+        );
+        let faces = probes.face_budget_clamped();
+        fix_u32(
+            "environment.reflection_probes.face_budget",
+            &mut probes.face_budget,
+            faces,
         );
         let mut fix_f32 = |field: &str, v: &mut f32, fixed: f32| {
             if *v != fixed {
@@ -1373,8 +1410,15 @@ mod tests {
         s.environment.fog.max_opacity = f32::INFINITY;
         s.environment.sky_tint.y = f32::NAN;
         s.environment.fog.density = 0.5;
+        s.environment.reflection_probes.max_per_frame = 0;
+        s.environment.reflection_probes.face_budget = 1000;
+        let problems = s.problems();
+        for field in ["max_per_frame", "face_budget"] {
+            let field = format!("environment.reflection_probes.{field}");
+            assert!(problems.iter().any(|p| p.field == field), "{problems:?}");
+        }
         let notes = s.sanitize();
-        assert_eq!(notes.len(), 7, "{notes:?}");
+        assert_eq!(notes.len(), 9, "{notes:?}");
         assert!(s.validate().is_ok(), "{:?}", s.problems());
         let d = SceneSettings::default();
         assert_eq!(s.environment.msaa_samples, 4);
@@ -1385,6 +1429,8 @@ mod tests {
         assert_eq!(s.environment.fog.max_opacity, d.environment.fog.max_opacity);
         assert_eq!(s.environment.sky_tint, d.environment.sky_tint);
         assert_eq!(s.environment.fog.density, 0.5, "valid values are kept");
+        assert_eq!(s.environment.reflection_probes.max_per_frame, 1);
+        assert_eq!(s.environment.reflection_probes.face_budget, 24);
         assert!(s.sanitize().is_empty(), "nothing left to repair");
     }
 

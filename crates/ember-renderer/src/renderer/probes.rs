@@ -33,11 +33,13 @@
 //! That is how probes that follow their surroundings spread a capture over frames (one face
 //! per frame costs about a sixth of a capture), the scheduling is the caller's.
 //!
-//! Every probe keeps its own cubemaps, but the shader samples the (up to four) probes of a
-//! frame from two cube arrays, the probe atlas: separate cubemaps would need eight more
-//! sampled textures than the WebGPU per-stage limit leaves. A probe is copied into its atlas
-//! slot when it becomes bound, so a steady view copies nothing. The atlas is allocated the
-//! first time a probe is drawn; scenes without probes only hold a placeholder.
+//! Every probe keeps its own cubemaps, but the shader samples the probes of a frame (up to
+//! [`RenderSettings::max_reflection_probes`], four by default) from two cube arrays, the
+//! probe atlas: separate cubemaps would need more sampled textures than the WebGPU
+//! per-stage limit leaves. A probe is copied into its atlas slot when it becomes bound, so
+//! a steady view copies nothing. The atlas is allocated the first time a probe is drawn,
+//! with one slot per probe the budget allows; scenes without probes only hold a
+//! placeholder.
 
 use bytemuck::Zeroable;
 use glam::Vec3;
@@ -165,41 +167,41 @@ pub(super) struct ProbeAtlas {
     irradiance: wgpu::Texture,
     pub(super) specular_view: wgpu::TextureView,
     pub(super) irradiance_view: wgpu::TextureView,
-    /// The probe copied into each slot.
-    slots: [Option<ProbeHandle>; MAX_FRAME_PROBES],
-    /// False for the 1×1 placeholder bound until a frame draws a probe.
-    allocated: bool,
+    /// The probe copied into each slot (one slot per probe a frame may shade, see
+    /// [`RenderSettings::max_reflection_probes`]; none for the placeholder).
+    slots: Vec<Option<ProbeHandle>>,
 }
 
 impl ProbeAtlas {
     /// A minimal atlas to bind while no probe is drawn (never sampled: the probe count is 0).
     pub(super) fn placeholder(device: &wgpu::Device) -> Self {
-        Self::create(device, (1, 1), (1, 1), false)
+        Self::create(device, (1, 1), (1, 1), 0)
     }
 
-    fn allocate(device: &wgpu::Device) -> Self {
+    /// An atlas of `slots` probes (at least one).
+    fn allocate(device: &wgpu::Device, slots: usize) -> Self {
         Self::create(
             device,
             (PROBE_PREFILTER_SIZE, PROBE_PREFILTER_MIPS),
             (IRRADIANCE_SIZE, 1),
-            true,
+            slots.max(1),
         )
+    }
+
+    fn allocated(&self) -> bool {
+        !self.slots.is_empty()
     }
 
     fn create(
         device: &wgpu::Device,
         specular: (u32, u32),
         irradiance: (u32, u32),
-        allocated: bool,
+        slots: usize,
     ) -> Self {
-        // The placeholder holds two cubes, not one: wgpu's OpenGL backend makes a texture
-        // of exactly six square layers a cube map, which a cube-array binding cannot read
-        // (and sampling it that way also broke the sky lighting there).
-        let layers = 6 * if allocated {
-            MAX_FRAME_PROBES as u32
-        } else {
-            2
-        };
+        // At least two cubes, not one: wgpu's OpenGL backend makes a texture of exactly
+        // six square layers a cube map, which a cube-array binding cannot read (and
+        // sampling it that way also broke the sky lighting there).
+        let layers = 6 * slots.max(2) as u32;
         let texture = |label: &str, (size, mips): (u32, u32)| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -231,18 +233,18 @@ impl ProbeAtlas {
             irradiance_view: view(&irradiance),
             specular,
             irradiance,
-            slots: [None; MAX_FRAME_PROBES],
-            allocated,
+            slots: vec![None; slots],
         }
     }
 
     /// GPU memory of the atlas in bytes (0 for the placeholder).
     fn gpu_bytes(&self) -> u64 {
-        if !self.allocated {
+        if !self.allocated() {
             return 0;
         }
+        let layers = u64::from(self.specular.depth_or_array_layers() / 6);
         (cube_bytes(PROBE_PREFILTER_SIZE, PROBE_PREFILTER_MIPS) + cube_bytes(IRRADIANCE_SIZE, 1))
-            * MAX_FRAME_PROBES as u64
+            * layers
     }
 
     /// Records copies of `env`'s cubemaps into `slot`.
@@ -685,7 +687,8 @@ impl Renderer {
             .filter(|p| self.is_reflection_probe(p.probe))
             .copied()
             .collect();
-        let selected = select_probes(&live, eye, &|b| frustum.intersects_aabb(b));
+        let budget = frame.settings.reflection_probe_budget();
+        let selected = select_probes(&live, eye, &|b| frustum.intersects_aabb(b), budget);
         for (slot, index) in selected.into_iter().enumerate() {
             let p = &live[index];
             let Some(env) = self.probe_envs.get(p.probe.index, p.probe.generation) else {
@@ -722,14 +725,16 @@ impl Renderer {
         if uniform.count[0] == 0 {
             // Every probe is gone: give the atlas back (a probe merely out of view keeps
             // it, so looking away and back does not reallocate).
-            if self.probe_atlas.allocated && self.probe_envs.is_empty() {
+            if self.probe_atlas.allocated() && self.probe_envs.is_empty() {
                 self.probe_atlas = ProbeAtlas::placeholder(&ctx.device);
                 self.lighting_group = None;
             }
             return;
         }
-        if !self.probe_atlas.allocated {
-            self.probe_atlas = ProbeAtlas::allocate(&ctx.device);
+        // One slot per probe the budget lets a frame shade: a changed budget reallocates
+        // (and every probe is copied again).
+        if self.probe_atlas.slots.len() != budget {
+            self.probe_atlas = ProbeAtlas::allocate(&ctx.device, budget);
             self.lighting_group = None;
         }
         let mut encoder = None;

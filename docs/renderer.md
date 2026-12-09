@@ -742,7 +742,8 @@ image-based lighting inside a box.
   dynamic update modes of probe entities (`ProbeUpdate`): `OnChange` probes refresh when a
   mesh or local light inside their box changes (from the world's change log), `Realtime`
   probes continuously; each renders `faces_per_frame` faces per frame and all dynamic
-  probes of a live view share six faces per frame (`PROBE_FACE_BUDGET`), served in turn;
+  probes of a live view share the scene's face budget (`ReflectionProbeSettings::face_budget`,
+  0–24, six by default: one capture's worth), served in turn (0 pauses them);
   screenshots refresh due probes whole. The runtime refreshes all of a frame's due
   probes with one `refresh_reflection_probes` call (`ProbeRefreshRequest`s, planned
   within the budget with `reflection_probe_faces_done`): one capture, so the frame is
@@ -767,12 +768,16 @@ image-based lighting inside a box.
   finished (0.49 ms) and the submission (0.11 ms).
 - **Shading.** `FrameDesc::reflection_probes` lists the volumes of the frame (a box transform
   mapping `[-1, 1]³` to the world, the capture position, `box_projection`, `blend_distance`,
-  `intensity`, `priority`). Up to `MAX_FRAME_PROBES` (4) visible volumes are kept per frame,
-  chosen by priority, then distance from the camera, then size, and copied into a 4-layer
-  cube-array atlas (one array for specular, one for irradiance, so the forward shader keeps
-  within the 16 sampled textures per stage of WebGPU); a slot is only re-copied when its
-  probe changes, and the atlas is released once no probes are left. The camera distance only
-  decides which four are kept: per fragment, every kept probe whose box contains the point
+  `intensity`, `priority`). Up to `RenderSettings::max_reflection_probes` visible volumes
+  (1–`MAX_FRAME_PROBES` = 8, `DEFAULT_FRAME_PROBES` = 4; the scene's
+  `ReflectionProbeSettings::max_per_frame`) are kept per frame, chosen by priority, then
+  distance from the camera, then size, and copied into a cube-array atlas with one slot per
+  probe the budget allows (one array for specular, one for irradiance, so the forward shader
+  keeps within the 16 sampled textures per stage of WebGPU; about 1.1 MB per slot, and a
+  changed budget reallocates it); a slot is only re-copied when its probe changes, and the
+  atlas is released once no probes are left. The per-fragment loop runs over the kept probes
+  only, so a larger budget costs only where more probes are actually in view. The camera
+  distance only decides which are kept: per fragment, every kept probe whose box contains the point
   gets a weight that rises from 0 at the box face to 1 at `blend_distance` inside it, and
   probes are layered by priority, then from the largest box to the smallest, so a small
   probe nested inside a large one wins inside its box wherever the camera is. The remaining
@@ -1531,6 +1536,11 @@ of the lights uniform, so they cost nothing per draw.
   (`render_to_rgba`) capture everything due at once and are never throttled, so they never
   show a stale probe. Captures use the culling and LOD of the camera being rendered. Probes
   should not move during play: a moving probe recaptures every 0.3 s and its lighting jumps.
+  The scene's `environment.reflection_probes` sets the budgets: `max_per_frame` probes
+  shaded per frame (1–8, default 4; `RenderSettings::max_reflection_probes`) and
+  `face_budget` faces of dynamic refreshes per live frame (0–24, default 6; Scene Settings
+  → *Reflection Probes*, `env.set_reflection_probes_per_frame` and
+  `env.set_probe_face_budget` in scripts).
   `OnChange` and `Realtime` probes are also refreshed a few faces per frame (see
   *Reflection probes*, *Refresh*): `OnChange` when the world's change log shows an edited
   mesh, blockout, decal or point, spot or area light inside the box (grown by the blend
@@ -1851,8 +1861,13 @@ driver (580.x), in parallel.
   10 000 or fewer). Alpha particles are sorted within a
   batch; separate alpha emitters that overlap in depth are ordered per batch. Lit
   particles take one unfiltered tap of local light shadows (see *Particles*).
-- Screen-space reflections only show what is on screen: off-screen and hidden objects fall
-  back to the reflection probes or the sky, and the reflection fades at the screen edges.
+- Screen-space reflections only show what is on screen, by design: where a ray leaves the
+  screen, passes behind an object or ends without a hit, the reflection is the reflection
+  probes' or the sky's (`ambient_light`, the same lookup surfaces without reflections use),
+  and the traced result blends into that fallback over the last 10 % of the screen on each
+  side (where the hit is on screen now and where it was in the previous frame's image), over the last fifth of the ray and
+  towards `max_roughness`, so leaving the screen never pops. Objects off screen therefore
+  appear in reflections only through a probe that captured them.
   They lag the image by one frame. With volumetric fog on they do not show transparents or
   particles (the history is taken before them), and the fog along the reflected path
   itself is not simulated (the froxel grid only follows view rays).

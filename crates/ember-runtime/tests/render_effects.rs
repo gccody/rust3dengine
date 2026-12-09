@@ -402,10 +402,24 @@ fn dynamic_probes_refresh_in_time_slices_within_the_face_budget() {
         "the new probe is captured whole"
     );
     let budget = ember_runtime::render_effects::PROBE_FACE_BUDGET;
+    assert_eq!(
+        settings.environment.reflection_probes.face_budget, budget,
+        "the scene's default budget"
+    );
     for _ in 0..4 {
         let before = faces(&renderer);
         live_frame(&mut renderer, &ctx, &world, &settings);
         assert_eq!(faces(&renderer) - before, u64::from(budget));
+    }
+    // The scene sets the budget: more faces per frame, or none (paused).
+    for budget in [9, 0] {
+        let mut budgeted = settings.clone();
+        budgeted.environment.reflection_probes.face_budget = budget;
+        for _ in 0..2 {
+            let before = faces(&renderer);
+            live_frame(&mut renderer, &ctx, &world, &budgeted);
+            assert_eq!(faces(&renderer) - before, u64::from(budget));
+        }
     }
     let red = pixel(
         &shoot(&mut renderer, &ctx, &world, &settings, camera()),

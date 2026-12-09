@@ -170,8 +170,9 @@ impl Default for DepthOfField {
 ///
 /// The dynamic modes refresh a probe a few cube faces per frame
 /// ([`ReflectionProbe::faces_per_frame`]); the probe shows its previous capture until all
-/// six faces of a refresh are done. All dynamic probes of a view share a budget of six
-/// faces per frame (one capture's worth), served in turn.
+/// six faces of a refresh are done. All dynamic probes of a view share a budget of faces
+/// per frame ([`ReflectionProbeSettings::face_budget`], six by default: one capture's
+/// worth), served in turn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProbeUpdate {
     /// No other recaptures: the cheapest, for surroundings that do not change.
@@ -285,6 +286,51 @@ pub fn nearest_resolution(resolution: u32) -> u32 {
         .copied()
         .min_by_key(|r| r.abs_diff(resolution))
         .unwrap_or(128)
+}
+
+/// Most reflection probes a frame can shade ([`ReflectionProbeSettings::max_per_frame`]).
+pub const MAX_FRAME_PROBES: u32 = 8;
+/// Largest [`ReflectionProbeSettings::face_budget`] (four captures' worth).
+pub const MAX_PROBE_FACE_BUDGET: u32 = 24;
+
+/// Scene-wide budgets of the reflection probes: how many a frame shades, and how much of
+/// a frame their dynamic refreshes ([`ProbeUpdate`]) may take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReflectionProbeSettings {
+    /// Probes shaded per frame (`1..=`[`MAX_FRAME_PROBES`]): the most relevant visible
+    /// ones (priority, then distance from the camera, then size). More lets more
+    /// overlapping or nearby probes blend; each costs the lit pixels inside its box a
+    /// cubemap lookup and the GPU about 1.1 MB.
+    pub max_per_frame: u32,
+    /// Cube faces the dynamic probes of a live view render per frame together
+    /// (`0..=`[`MAX_PROBE_FACE_BUDGET`]; six is one whole capture), served in turn. Each
+    /// face costs about a sixth of a capture; 0 pauses the dynamic refreshes (screenshots
+    /// still refresh due probes whole).
+    pub face_budget: u32,
+}
+
+impl Default for ReflectionProbeSettings {
+    fn default() -> Self {
+        Self {
+            max_per_frame: 4,
+            face_budget: 6,
+        }
+    }
+}
+
+impl ReflectionProbeSettings {
+    /// [`Self::max_per_frame`] clamped to `1..=`[`MAX_FRAME_PROBES`].
+    #[must_use]
+    pub fn max_per_frame_clamped(&self) -> u32 {
+        self.max_per_frame.clamp(1, MAX_FRAME_PROBES)
+    }
+
+    /// [`Self::face_budget`] clamped to `0..=`[`MAX_PROBE_FACE_BUDGET`].
+    #[must_use]
+    pub fn face_budget_clamped(&self) -> u32 {
+        self.face_budget.min(MAX_PROBE_FACE_BUDGET)
+    }
 }
 
 /// One field of [`ColorGradingSettings`] (see [`GradingOverrides`]).

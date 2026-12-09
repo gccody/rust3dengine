@@ -588,7 +588,7 @@ mod tests {
         assert_eq!(size_of::<ExposureUniform>(), 2 * 16);
         assert_eq!(size_of::<LineVertex>(), 28);
         assert_eq!(size_of::<GpuProbe>(), 112);
-        assert_eq!(size_of::<ProbesUniform>(), 16 + 4 * 112);
+        assert_eq!(size_of::<ProbesUniform>(), 16 + 8 * 112);
         assert_eq!(size_of::<DofUniform>(), 64 + 32);
     }
 

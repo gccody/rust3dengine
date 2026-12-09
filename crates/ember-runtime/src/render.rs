@@ -253,6 +253,7 @@ pub fn render_settings(env: &EnvironmentSettings) -> RenderSettings {
     s.auto_exposure.speed_down = a.speed_down;
     s.volumetric_fog = crate::render_lighting::volumetric_fog(&env.volumetric_fog);
     s.ssr = crate::render_lighting::screen_space_reflections(&env.ssr);
+    s.max_reflection_probes = env.reflection_probes.max_per_frame_clamped();
     s
 }
 
@@ -2853,7 +2854,8 @@ impl SceneRenderer {
         let render_settings = render_settings(&settings.environment);
         let mode = crate::render_effects::CaptureMode::Live;
         let probes = ember_core::profiler::scope("render: probes");
-        self.update_probes(ctx, world, &render_settings, camera, sun, mode);
+        let faces = settings.environment.reflection_probes.face_budget_clamped();
+        self.update_probes(ctx, world, &render_settings, camera, sun, (mode, faces));
         drop(probes);
         let camera = graded_camera(world, settings, camera);
         self.lines.extend_from_slice(overlay);
@@ -3006,7 +3008,7 @@ impl SceneRenderer {
         let render_settings = render_settings(&settings.environment);
         // Screenshots capture every due probe now: never a stale or missing reflection.
         let mode = crate::render_effects::CaptureMode::Immediate;
-        self.update_probes(ctx, world, &render_settings, camera, sun, mode);
+        self.update_probes(ctx, world, &render_settings, camera, sun, (mode, u32::MAX));
         let camera = graded_camera(world, settings, camera);
         // Screenshots adapt instantly (no eye-adaptation history).
         let frame = FrameDesc {
@@ -3057,7 +3059,7 @@ impl SceneRenderer {
         settings: &RenderSettings,
         camera: CameraDesc,
         sun: Option<DirectionalLightDesc>,
-        mode: crate::render_effects::CaptureMode,
+        (mode, face_budget): (crate::render_effects::CaptureMode, u32),
     ) {
         let frame = FrameDesc {
             sun,
@@ -3078,7 +3080,7 @@ impl SceneRenderer {
             ..FrameDesc::new(camera, settings)
         };
         self.probes
-            .update(ctx, &mut self.renderer, world, &frame, mode);
+            .update(ctx, &mut self.renderer, world, &frame, mode, face_budget);
         self.errors.extend(self.probes.take_errors());
     }
 

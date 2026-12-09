@@ -93,8 +93,8 @@ Remaining after the r4-gameplay fixes:
 
 ## Engine (from merged branches' own notes)
 
-* Rendering: reflection probes: at most 4 per frame; captures use the main
-  camera's culling and LOD. A dynamic (`OnChange`/`Realtime`) probe face now
+* Rendering: reflection probes: captures use the main camera's culling and
+  LOD. A dynamic (`OnChange`/`Realtime`) probe face now
   shares the frame's preparation and shadow lists with every other face of the
   frame, but still culls every draw for its own view and pays for recording
   (~0.26 ms), wgpu's validation in `finish` (~0.49 ms) and submitting
@@ -118,8 +118,7 @@ Remaining after the r4-gameplay fixes:
   capture point for all six faces on purpose (the faces share the tiles' depth;
   per-face light culling would save GPU light loops, not CPU).
   `OnChange` sees only edits inside the probe's box (any despawn counts).
-  Screen-space reflections only cover what is on screen. Irradiance
-  volumes are static bakes (no dynamic GI).
+  Irradiance volumes are static bakes (no dynamic GI).
 * Area light shadows (2026-12-09) are PCSS from one view per face, strips
   from up to 4 views along their length (within 0.07 of ray casting in
   `tests/lighting.rs`). Deliberate limits: penumbrae are clamped to 24
