@@ -1,3 +1,4 @@
+// Modified for Ember: see third_party/README.md.
 use crate::data::graph::{Direction, EdgeIndex, Graph, NodeIndex};
 
 /// Index of a node of the interaction graph.
@@ -61,6 +62,8 @@ impl<N: Copy, E> InteractionGraph<N, E> {
 
     /// Same as [`Self::remove_edge`], invoking `on_remove` with each removed edge
     /// index right before the removal is applied (see `Graph::remove_edge_with`).
+    // Ember: the narrow phase removes its pairs by edge index (`remove_pair`).
+    #[allow(dead_code)]
     pub(crate) fn remove_edge_with(
         &mut self,
         index1: ColliderGraphIndex,

@@ -341,6 +341,10 @@ name = "position_correction"
 path = "tests/position_correction.rs"
 
 [[test]]
+name = "pile_up_batches"
+path = "tests/pile_up_batches.rs"
+
+[[test]]
 name = "pipeline_counters"
 path = "tests/pipeline_counters.rs"
 

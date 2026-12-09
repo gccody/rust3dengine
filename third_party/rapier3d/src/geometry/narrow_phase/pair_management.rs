@@ -8,7 +8,7 @@ use super::{
     clear_pair_solver_color,
 };
 use crate::alloc_prelude::*;
-use crate::data::graph::NodeIndex;
+use crate::data::graph::{EdgeIndex, NodeIndex};
 use crate::dynamics::solver::solver_contact_graph::GraphPos;
 use crate::dynamics::{IslandManager, RigidBodySet};
 use crate::geometry::{
@@ -18,7 +18,7 @@ use crate::geometry::{
 };
 use crate::pipeline::{ActiveEvents, EventHandler};
 use crate::prelude::CollisionEventFlags;
-use parry::utils::hashmap::HashMap;
+use parry::utils::hashmap::{Entry, HashMap};
 
 impl NarrowPhase {
     /// Maintain the narrow-phase internal state by taking collider removal into account.
@@ -376,6 +376,7 @@ impl NarrowPhase {
                 &pair.0,
                 events,
                 pair.1,
+                None,
             );
         }
 
@@ -394,6 +395,7 @@ impl NarrowPhase {
         pair: &ColliderPair,
         events: &dyn EventHandler,
         mode: PairRemovalMode,
+        mut batch: Option<&mut PairBatch>,
     ) {
         if let (Some(co1), Some(co2)) =
             (colliders.get(pair.collider1), colliders.get(pair.collider2))
@@ -439,10 +441,17 @@ impl NarrowPhase {
                     let edges_ptr = self.contact_graph.graph.edges.as_mut_ptr();
                     let mut removed_index = usize::MAX;
                     let mut consistent = true;
-                    let contact_pair = self.contact_graph.remove_edge_with(
-                        gid1.contact_graph_index,
-                        gid2.contact_graph_index,
-                        &mut |e| {
+                    let (node1, node2) = (gid1.contact_graph_index, gid2.contact_graph_index);
+                    // A batch knows the edge's index; a single removal walks an adjacency list.
+                    let edge = match batch.as_deref_mut() {
+                        Some(batch) => batch
+                            .edges
+                            .remove(&edge_key(node1.index() as u32, node2.index() as u32))
+                            .map(EdgeIndex::new),
+                        None => self.contact_graph.graph.find_edge(node1, node2),
+                    };
+                    let contact_pair = edge.and_then(|edge| {
+                        self.contact_graph.graph.remove_edge_with(edge, &mut |e| {
                             removed_index = e.index();
                             // Mirror the edges vec's swap_remove on the solver hints
                             // (on length mismatch — deserialized state — drop them
@@ -498,9 +507,21 @@ impl NarrowPhase {
                                 force_list.clear();
                                 consistent = false;
                             }
-                        },
-                    );
+                        })
+                    });
 
+                    // The edge swap-moved into the removed slot keeps its batch entry current.
+                    if let Some(batch) = batch.as_deref_mut() {
+                        if let Some(moved) = self.contact_graph.graph.edges.get(removed_index) {
+                            let key = edge_key(
+                                moved.source().index() as u32,
+                                moved.target().index() as u32,
+                            );
+                            if let Some(index) = batch.edges.get_mut(&key) {
+                                *index = removed_index as u32;
+                            }
+                        }
+                    }
                     if !consistent {
                         // Deserialized/degenerate bookkeeping: rebuild from scratch.
                         self.solver_graph_valid = false;
@@ -566,8 +587,11 @@ impl NarrowPhase {
                         }
 
                         // Retire the pair for reuse by `add_pair` (bounded pool).
-                        if self.retired_pairs.len() < 2048 {
+                        // The rest of a batch is freed at its end, on the thread pool.
+                        if self.retired_pairs.len() < RETIRED_PAIRS_MAX {
                             self.retired_pairs.push(ctct);
+                        } else if let Some(batch) = batch {
+                            batch.dropped.push(ctct);
                         }
                     }
                 }
@@ -580,7 +604,7 @@ impl NarrowPhase {
         &mut self,
         colliders: &ColliderSet,
         pair: &ColliderPair,
-        known: Option<&mut HashMap<u64, ()>>,
+        batch: Option<&mut PairBatch>,
     ) {
         if let (Some(co1), Some(co2)) =
             (colliders.get(pair.collider1), colliders.get(pair.collider2))
@@ -634,17 +658,23 @@ impl NarrowPhase {
                     gid2.contact_graph_index = self.contact_graph.graph.add_node(pair.collider2);
                 }
 
-                let linked = match known {
-                    // Registers the edge in the same lookup: it is added right below.
-                    Some(known) => known
-                        .insert(
-                            edge_key(
-                                gid1.contact_graph_index.index() as u32,
-                                gid2.contact_graph_index.index() as u32,
-                            ),
-                            (),
-                        )
-                        .is_some(),
+                let linked = match batch {
+                    // Registers the edge in the same lookup: it is added right below, at the
+                    // end of the edges vec.
+                    Some(batch) => {
+                        let key = edge_key(
+                            gid1.contact_graph_index.index() as u32,
+                            gid2.contact_graph_index.index() as u32,
+                        );
+                        let next = self.contact_graph.graph.edges.len() as u32;
+                        match batch.edges.entry(key) {
+                            Entry::Occupied(_) => true,
+                            Entry::Vacant(slot) => {
+                                slot.insert(next);
+                                false
+                            }
+                        }
+                    }
                     None => self
                         .contact_graph
                         .graph
@@ -694,62 +724,82 @@ impl NarrowPhase {
         broad_phase_events: &[BroadPhasePairEvent],
         events: &dyn EventHandler,
     ) {
-        // A new pair is only added if its colliders are not linked yet. One lookup walks a
-        // node's adjacency list, so a pile-up (hundreds of colliders that all start touching
-        // each other at once: ~n²/2 new pairs, each node gaining ~n edges) would cost
-        // O(n³). Large batches instead look the pairs up in a set of the existing contact
-        // edges around the nodes they touch, kept up to date while the events apply.
+        // Adding a pair checks that its colliders are not linked yet and removing one finds
+        // its edge; both walk a node's adjacency list, which is O(degree). A pile-up
+        // (hundreds of colliders that all start touching each other at once: ~n²/2 new
+        // pairs, each node gaining ~n edges) would cost O(n³) to add, and as much again
+        // to remove when the pile comes apart. Large batches instead look the pairs up in a
+        // map of the existing contact edges around the nodes they touch, kept up to date
+        // while the events apply (the edge indices it holds follow the swap-removes, so
+        // the edges and everything mirroring them end exactly as without it).
         let num_adds = broad_phase_events
             .iter()
             .filter(|e| matches!(e, BroadPhasePairEvent::AddPair(_)))
             .count();
-        let mut known = core::mem::take(&mut self.known_contact_edges);
-        known.clear();
-        let batched = num_adds >= LARGE_PAIR_BATCH;
+        let num_removes = broad_phase_events.len() - num_adds;
+        let mut batch = core::mem::take(&mut self.pair_batch);
+        let batched = num_adds >= LARGE_PAIR_BATCH || num_removes >= LARGE_PAIR_BATCH;
         if batched {
-            let mut nodes = core::mem::take(&mut self.known_contact_nodes);
-            nodes.clear();
+            batch.edges.clear();
+            batch.nodes.clear();
             for event in broad_phase_events {
-                if let BroadPhasePairEvent::AddPair(pair) = event {
-                    for h in [pair.collider1, pair.collider2] {
-                        if let Some(gid) = self.graph_indices.get(h.0) {
-                            if InteractionGraph::<(), ()>::is_graph_index_valid(
-                                gid.contact_graph_index,
-                            ) {
-                                nodes.push(gid.contact_graph_index.index() as u32);
-                            }
+                let (BroadPhasePairEvent::AddPair(pair) | BroadPhasePairEvent::DeletePair(pair)) =
+                    event;
+                for h in [pair.collider1, pair.collider2] {
+                    if let Some(gid) = self.graph_indices.get(h.0) {
+                        if InteractionGraph::<(), ()>::is_graph_index_valid(gid.contact_graph_index)
+                        {
+                            batch.nodes.push(gid.contact_graph_index.index() as u32);
                         }
                     }
                 }
             }
-            nodes.sort_unstable();
-            nodes.dedup();
+            batch.nodes.sort_unstable();
+            batch.nodes.dedup();
             let graph = &self.contact_graph.graph;
-            for &a in &nodes {
-                graph.for_each_neighbor(NodeIndex::new(a), |b| {
-                    known.insert(edge_key(a, b.index() as u32), ());
-                });
+            let PairBatch { edges, nodes, .. } = &mut batch;
+            if nodes.len() * 2 >= graph.nodes.len() {
+                // Most nodes: every edge, in one pass over the edges vec instead of a
+                // scattered walk of each node's list (which meets every edge twice). The
+                // extra entries are never looked up.
+                edges.reserve(graph.edges.len());
+                for (i, edge) in graph.edges.iter().enumerate() {
+                    let key = edge_key(edge.source().index() as u32, edge.target().index() as u32);
+                    edges.insert(key, i as u32);
+                }
+            } else {
+                for &a in nodes.iter() {
+                    graph.for_each_edge(NodeIndex::new(a), |edge, b| {
+                        edges.insert(edge_key(a, b.index() as u32), edge.index() as u32);
+                    });
+                }
             }
-            self.known_contact_nodes = nodes;
         }
 
+        // Each removal keeps the persistent solver graph and force-event list current, at a
+        // few scattered writes per manifold. When most of the pairs go (a pile coming apart:
+        // ~109,000 of ~125,000), rebuilding both from the remaining ones at the next
+        // maintenance is cheaper. The rebuilt graph orders the contacts by edge, so the
+        // step's results differ from the incremental path's but still depend only on the
+        // events, not on the thread count.
+        if num_removes >= LARGE_PAIR_BATCH
+            && num_removes * 2 >= self.contact_graph.graph.edges.len()
+        {
+            self.solver_graph_valid = false;
+            self.force_list_valid = false;
+        }
+        if num_removes >= LARGE_PAIR_BATCH {
+            // Room for the removed pairs the retired-pair pool cannot take.
+            batch.dropped.reserve(num_removes.saturating_sub(
+                RETIRED_PAIRS_MAX - self.retired_pairs.len().min(RETIRED_PAIRS_MAX),
+            ));
+        }
         for event in broad_phase_events {
             match event {
                 BroadPhasePairEvent::AddPair(pair) => {
-                    self.add_pair(colliders, pair, batched.then_some(&mut known));
+                    self.add_pair(colliders, pair, batched.then_some(&mut batch));
                 }
                 BroadPhasePairEvent::DeletePair(pair) => {
-                    if batched {
-                        if let (Some(g1), Some(g2)) = (
-                            self.graph_indices.get(pair.collider1.0),
-                            self.graph_indices.get(pair.collider2.0),
-                        ) {
-                            known.remove(&edge_key(
-                                g1.contact_graph_index.index() as u32,
-                                g2.contact_graph_index.index() as u32,
-                            ));
-                        }
-                    }
                     self.remove_pair(
                         islands.as_deref_mut(),
                         colliders,
@@ -757,18 +807,55 @@ impl NarrowPhase {
                         pair,
                         events,
                         PairRemovalMode::Auto,
+                        batched.then_some(&mut batch),
                     );
                 }
             }
         }
-        known.clear();
-        self.known_contact_edges = known;
+        batch.edges.clear();
+        batch.free_dropped();
+        self.pair_batch = batch;
     }
 }
 
-/// Adds at or above this many new pairs in one step look them up in a set instead of walking
-/// adjacency lists (see [`NarrowPhase::register_pairs`]).
+/// The workspaces of a large batch of pair additions and removals (see
+/// [`NarrowPhase::register_pairs`]).
+#[derive(Clone, Default)]
+pub(super) struct PairBatch {
+    /// The contact edges around the nodes the batch touches: the key of their node pair
+    /// ([`edge_key`]) to their index in the edges vec.
+    edges: HashMap<u64, u32>,
+    /// Those nodes.
+    nodes: Vec<u32>,
+    /// The removed pairs the retired-pair pool had no room for, freed together at the
+    /// end of the batch: a pile coming apart drops ~100,000 pairs, each with a few
+    /// buffers.
+    dropped: Vec<ContactPair>,
+}
+
+impl PairBatch {
+    /// Frees the dropped pairs, on the thread pool when there are many.
+    fn free_dropped(&mut self) {
+        #[cfg(feature = "parallel")]
+        if self.dropped.len() >= 4096 && rayon::current_num_threads() > 1 {
+            use rayon::prelude::*;
+            self.dropped.par_drain(..).with_min_len(512).for_each(drop);
+        }
+        self.dropped.clear();
+        // A pile's worth of room is not kept between batches.
+        if self.dropped.capacity() > RETIRED_PAIRS_MAX {
+            self.dropped = Vec::new();
+        }
+    }
+}
+
+/// At or above this many new pairs, or this many removed pairs, in one step the pairs are
+/// looked up in a map instead of by walking adjacency lists (see
+/// [`NarrowPhase::register_pairs`]).
 const LARGE_PAIR_BATCH: usize = 256;
+
+/// The most removed pairs kept for reuse by [`NarrowPhase::add_pair`].
+const RETIRED_PAIRS_MAX: usize = 2048;
 
 /// The order-independent key of the contact-graph edge between nodes `a` and `b`.
 #[inline]

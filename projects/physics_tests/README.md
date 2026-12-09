@@ -173,6 +173,7 @@ benchmark):
 | Worst step of the pile of 500 cylinders / the 16 cylinder piles (headless, loaded machine¹) | 2045 / 3465 ms | 560 / 905 ms | parry patch: an exact contact between cylinders with parallel axes instead of GJK and EPA (~40 µs a pair); one EPA per thread; no heap copies of manifold points |
 | First step of 500 cylinders spawned into a 0.2 m cube (`first_steps_of_a_pile_up`, loaded machine¹) | 1356 ms | 498 ms | same; the pile's contact update fell from 750–980 ms to 46–76 ms |
 | Step with 20,000 sleeping boxes (headless¹) | 0.016 ms | 0.010 ms | a step with no awake body runs on the calling thread instead of waking the 4-thread pool |
+| First + second step of 500 cylinders / boxes / spheres spawned into a 0.2 m cube (`first_steps_of_a_pile_up`, quiet machine²) | 215 + 167 / 225 + 170 / 184 + 161 ms | 183 + 101 / 192 + 100 / 160 + 93 ms | rapier patches: a large batch of removed pairs finds its edges in a map instead of adjacency walks, rebuilds the solver graph when most pairs go and frees the pairs on the thread pool; the broad phase rebuilds the adjacency lists a large batch of stale pairs touched (27–64 → 9 ms); begin-touch sorts and the zero fill of the grown constraint buffers (30 → 3.5 ms) run on the thread pool |
 
 ¹ 2026-12-09, `cargo test --release -p ember-runtime --test physics_tests
 -- --ignored benchmark_stages` and `-p ember-physics --test pileups --
@@ -180,3 +181,11 @@ benchmark):
 of three (stages) and five (first step) runs, on a machine under a load of
 about 20 from other work: the ratios hold, the absolute times are two to
 four times the quiet machine's.
+
+² 2026-12-09, `cargo test --release -p ember-physics --test pileups --
+--ignored first_steps_of_a_pile_up` (`PILEUP_SHAPE` for the boxes and
+spheres), before and after interleaved, medians of 18 (cylinders) and 12
+runs at a load of about 3. The later steps are unchanged. `benchmark_stages`
+(seven interleaved runs at a load of 8–20) showed no change in the stages
+beyond its noise: their worst step is one sample that varies by ±40% from
+run to run.

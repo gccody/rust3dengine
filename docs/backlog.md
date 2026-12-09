@@ -153,20 +153,23 @@ The port of Godot's 3D physics tests compares rapier with Jolt (see the
 project README). The fixed problems are listed there; still open:
 
 * **The first steps of a pile-up are still slower than Jolt's for the
-  sixteen piles** (298–1364 ms against 126–330 ms on 2026-12-07). Upright
-  cylinders now get an exact contact (parry patch, worst step 3.7× shorter
-  headless); the GPU comparison has not been rerun. What is left, measured
-  on 500 cylinders under load (first step ~500 ms): the first solve
-  (250–600 ms), applying the begin-touch transitions on one thread
-  (33–39 ms: island merges and contact links are serial, the sorts and the
-  colour bookkeeping need not be), and in the second step
-  `register_pairs` removing the ~109,000 pairs that separated (180–235 ms:
-  finding each edge by an O(degree) adjacency walk 46–57 ms, unlinking it
-  53–66 ms, the rest solver-graph and island bookkeeping) plus the broad
-  phase (40–60 ms). Tilted cylinders and the other round pairs without a
-  dedicated contact (cylinder against capsule, cone, convex) still use EPA. Ideas: batch the removals like the additions (one
-  edge map for a large batch), parallel sorts and body lookups in the
-  transition apply.
+  sixteen piles** (298–1364 ms against 126–330 ms on 2026-12-07; the GPU
+  comparison has not been rerun since). Measured on 500 cylinders spawned
+  into a 0.2 m cube (`first_steps_of_a_pile_up`, quiet machine, 2026-12-09)
+  the first two steps take ~183 and ~101 ms. What is left of the first
+  step: the solve (60–80 ms on the workers: ~125,000 constraints in hundreds
+  of colours, one stage barrier each), the contact update (~45 ms) and
+  applying the begin-touch transitions (~20 ms; the loop that emits events,
+  wakes bodies, merges islands and links contacts is serial, ~120 ns a
+  transition). Of the second: removing the ~109,000 separated pairs
+  (~95–105 ms: unlinking each edge and swap-moving the last one ~20 ms,
+  persistent-island unlinks ~17 ms, colour, wake-up and stop events ~15 ms,
+  moving and freeing the pairs ~20 ms, the edge map ~5 ms). Freeing every
+  pair's buffers and the island bookkeeping could go in bulk (compacting the
+  edges once instead of swap-removing each) at the cost of the mirrored
+  tables' incremental upkeep. Tilted cylinders and the other round pairs
+  without a dedicated contact (cylinder against capsule, cone, convex)
+  still use EPA.
 * **Pile-ups stay compact once separated, so their median step is
   0.1–1.9 ms above what it was** (position iterations remove overlap
   without the velocity that used to scatter the bodies; the averages fell
@@ -237,8 +240,13 @@ ahead on every stage except two numbers:
   transforms 0.02; writing the bodies' components in place instead of
   inserting them measured the same), the vehicle update 0.08 ms (casts
   ~0.05, the impulses 0.02), the sync 0.04 ms, and handing the step to the
-  four-thread pool ~0.04 ms (waking its workers and the caller again).
-  Ideas: keep the pool's workers spinning across back-to-back steps, a
+  four-thread pool ~0.03 ms (waking a worker and the caller again: 0.31
+  against 0.28 ms p50 measured around and inside `install`). A smaller pool
+  is slower, not faster (2026-12-09, `traffic_step`, two runs each, p50 of
+  `physics: step`: 4 threads 0.28 ms, 3 and 2 threads 0.33 ms, 1 thread
+  0.41 ms), and the calling thread cannot run the step itself: rapier's
+  parallel passes would then use the global pool. Ideas: keep the pool's
+  workers spinning across back-to-back steps (rayon has no such setting), a
   cheaper cuboid–triangle manifold for boxes resting above a mesh.
 * **Spawning a trailer or tow truck** takes 0.53–0.59 ms against Godot's
   0.36–0.42 ms. The spawn is the first `world.instantiate` of the prefab

@@ -1,3 +1,4 @@
+// Modified for Ember: see third_party/README.md.
 //! The broad-phase update pass: BVH leaf maintenance (refit-free re-inserts,
 //! partial/full refits, deferred optimization scheduling) plus the pair
 //! creation and stale-pair removal bookkeeping.
@@ -571,13 +572,30 @@ impl BroadPhaseBvh {
         // Canonical order: which detection variant ran (and its iteration order —
         // hash-map order for the full scan) must not leak into the `DeletePair`
         // sequence, which decides contact-graph edge-id reuse.
-        self.stale_pairs
-            .sort_unstable_by_key(|&(h0, h1, emit_event)| {
-                let a = h0.into_raw_parts().0;
-                let b = h1.into_raw_parts().0;
-                (a.min(b), a.max(b), emit_event)
-            });
+        let canonical = |&(h0, h1, emit_event): &(ColliderHandle, ColliderHandle, bool)| {
+            let a = h0.into_raw_parts().0;
+            let b = h1.into_raw_parts().0;
+            (a.min(b), a.max(b), emit_event)
+        };
+        // Ember: a pile coming apart drops ~100,000 pairs at once. Equal keys are the same
+        // pair seen from both sides, which the loop below normalizes, so the parallel sort
+        // gives the same sequence.
+        #[cfg(feature = "parallel")]
+        if self.stale_pairs.len() >= LARGE_STALE_BATCH {
+            use rayon::prelude::*;
+            self.stale_pairs.par_sort_unstable_by_key(canonical);
+        } else {
+            self.stale_pairs.sort_unstable_by_key(canonical);
+        }
+        #[cfg(not(feature = "parallel"))]
+        self.stale_pairs.sort_unstable_by_key(canonical);
 
+        // Ember: removing a pair from both adjacency lists searches each list, which is
+        // O(degree), so a large batch (where most lists lose many entries) instead keeps,
+        // in every list it touched, the entries whose pair is still in the map. Only
+        // the lists' order differs, and nothing depends on it (the stale pairs are sorted).
+        let batched = self.stale_pairs.len() >= LARGE_STALE_BATCH;
+        self.stale_touched.clear();
         for i in 0..self.stale_pairs.len() {
             let (h0, h1, emit_event) = self.stale_pairs[i];
             let (h0, h1) = if h0.into_raw_parts().0 > h1.into_raw_parts().0 {
@@ -589,10 +607,15 @@ impl BroadPhaseBvh {
             // The `remove` check also deduplicates: the same pair can be pushed twice
             // if both its colliders changed this frame.
             if crate::utils::hashmap_remove(&mut self.pairs, &(h0, h1)).is_some() {
-                for (ha, hb) in [(h0, h1), (h1, h0)] {
-                    if let Some(others) = self.pair_adjacency.get_mut(ha.0) {
-                        if let Some(pos) = others.iter().position(|h| *h == hb) {
-                            others.swap_remove(pos);
+                if batched {
+                    self.stale_touched.push(h0);
+                    self.stale_touched.push(h1);
+                } else {
+                    for (ha, hb) in [(h0, h1), (h1, h0)] {
+                        if let Some(others) = self.pair_adjacency.get_mut(ha.0) {
+                            if let Some(pos) = others.iter().position(|h| *h == hb) {
+                                others.swap_remove(pos);
+                            }
                         }
                     }
                 }
@@ -602,5 +625,29 @@ impl BroadPhaseBvh {
                 }
             }
         }
+        if batched {
+            self.stale_touched
+                .sort_unstable_by_key(|h| h.into_raw_parts().0);
+            self.stale_touched.dedup();
+            let pairs = &self.pairs;
+            for ha in &self.stale_touched {
+                if let Some(others) = self.pair_adjacency.get_mut(ha.0) {
+                    let a = ha.into_raw_parts().0;
+                    others.retain(|hb| {
+                        let key = if a < hb.into_raw_parts().0 {
+                            (*ha, *hb)
+                        } else {
+                            (*hb, *ha)
+                        };
+                        pairs.contains_key(&key)
+                    });
+                }
+            }
+            self.stale_touched.clear();
+        }
     }
 }
+
+/// Ember: at or above this many stale pairs in one update, they are sorted on the thread pool
+/// and removed from the adjacency lists list by list (see `BroadPhaseBvh::update`).
+const LARGE_STALE_BATCH: usize = 1024;
