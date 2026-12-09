@@ -1,8 +1,10 @@
 // Character animation: plays a character model's idle, walk, run, jump and
 // fall clips from how its parent moves, and turns the model to face where it
 // is going. Put it on the model (the entity with the Animator) under the
-// player; dropping a model onto a Player Character does that for you and
-// fills in the clip names. Leave a clip name empty to skip that state.
+// player; dropping a model onto a Player Character (or a rolling ball tagged
+// player) does that for you and fills in the clip names. Leave a clip name
+// empty to skip that state. On a rigid body that rolls, the model stays
+// upright: the body's spin is undone and only its horizontal speed counts.
 export var idle_clip: str = "Idle"
 export var walk_clip: str = "Walk"
 export var run_clip: str = ""
@@ -16,12 +18,29 @@ export var blend: float = 0.15
 export var turn_speed: float = 12.0
 
 var base_rotation = quat.identity()
+var base_position = vec3(0, 0, 0)
+var start_spin = quat.identity()
 var yaw = 0.0
+
+// The world rotation of `e` (its rotation and its parents').
+fn world_rotation(e: entity) -> quat {
+    var q = quat.identity()
+    var at = e
+    while at.valid() {
+        q = at.rotation * q
+        at = at.parent
+    }
+    return q
+}
 
 fn on_start() {
     // The model's own rotation (from its import settings) stays underneath
     // the turning.
     base_rotation = self.rotation
+    base_position = self.position
+    if self.parent.valid() {
+        start_spin = world_rotation(self.parent)
+    }
 }
 
 fn on_update(dt: float) {
@@ -31,11 +50,13 @@ fn on_update(dt: float) {
     }
     var velocity = vec3(0, 0, 0)
     var grounded = true
+    var rolling = false
     if body.has_component("character_controller") {
         velocity = body.character_velocity
         grounded = body.is_grounded
     } else if body.has_component("rigid_body") {
         velocity = body.velocity
+        rolling = true
     }
     let flat = vec3(velocity.x, 0, velocity.z)
     let speed = flat.length()
@@ -50,7 +71,17 @@ fn on_update(dt: float) {
             diff += math.tau()
         }
         yaw += diff * math.min(1.0, turn_speed * dt)
-        self.rotation = quat.from_axis_angle(vec3(0, 1, 0), yaw) * base_rotation
+        if not rolling {
+            self.rotation = quat.from_axis_angle(vec3(0, 1, 0), yaw) * base_rotation
+        }
+    }
+    if rolling {
+        // A rolling ball turns everything under it: undo its spin since the
+        // start, so the model keeps its place below the ball and stands up,
+        // turning only to face where it goes.
+        let undo = world_rotation(body).inverse()
+        self.position = (undo * start_spin).rotate(base_position)
+        self.rotation = undo * quat.from_axis_angle(vec3(0, 1, 0), yaw) * start_spin * base_rotation
     }
     var clip = idle_clip
     if not grounded and velocity.y > 0.5 and jump_clip != "" {

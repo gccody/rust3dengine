@@ -568,6 +568,23 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             core.begin_edit("Inspector edit");
             ui.inspector.editing = true;
         }
+        // Planned before the world is borrowed for writing: a floor made of a mesh
+        // collider is measured with the editor's mesh cache.
+        let reached_up = if actions
+            .iter()
+            .any(|a| matches!(a, InspectorAction::TriggerReachUp))
+        {
+            crate::core::trigger_check::reached_up(
+                core.active_world(),
+                id,
+                crate::core::trigger_check::DEFAULT_REACH,
+                Some(core.collider_meshes()),
+            )
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
         let world = core.active_world_mut();
         if let Err(e) = world.set_record(&rec) {
             log::warn!("inspector: {e}");
@@ -673,11 +690,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     let _ = world.insert(id, *t);
                 }
                 InspectorAction::TriggerReachUp => {
-                    let _ = crate::core::trigger_check::reach_up(
-                        world,
-                        id,
-                        crate::core::trigger_check::DEFAULT_REACH,
-                    );
+                    if let Some(c) = reached_up {
+                        let _ = world.insert(id, c);
+                    }
                 }
                 _ => {}
             }

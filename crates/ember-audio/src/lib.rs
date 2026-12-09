@@ -379,6 +379,33 @@ pub struct Audio {
     pub(crate) promoted_voices: u64,
     pub(crate) refused_voices: u64,
     pub(crate) errors: Vec<String>,
+    /// The sounds started since recording began ([`Audio::record_starts`]).
+    pub(crate) started: Option<std::collections::VecDeque<StartedVoice>>,
+}
+
+/// Most started sounds [`Audio::record_starts`] keeps (the oldest are
+/// forgotten first).
+pub const MAX_RECORDED_STARTS: usize = 256;
+
+/// A sound as it was started, recorded for tools that report what a game
+/// plays (see [`Audio::record_starts`]): a short sound may have finished,
+/// and its voice be gone, before anyone looks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StartedVoice {
+    /// The voice it got.
+    pub id: VoiceId,
+    /// The clip's path.
+    pub clip: String,
+    /// The bus it plays on.
+    pub bus: String,
+    /// Positioned in the world.
+    pub spatial: bool,
+    /// Loops until stopped.
+    pub looping: bool,
+    /// Owner tag (the runtime stores the entity id).
+    pub owner: Option<u64>,
+    /// The volume it was started at (after any fade-in).
+    pub volume: f32,
 }
 
 impl std::fmt::Debug for Audio {
@@ -467,6 +494,7 @@ impl Audio {
             promoted_voices: 0,
             refused_voices: 0,
             errors: Vec::new(),
+            started: None,
         };
         audio.reset_buses(&BTreeMap::new());
         audio

@@ -1319,6 +1319,22 @@ impl EditorCore {
         diags
     }
 
+    /// Looks at the project files the script checker's names and tags came
+    /// from and reads them again when another program changed one (the
+    /// GUI's disk watcher calls this about once a second; see
+    /// [`find_lint`]). Returns `true` when the names or tags changed, so
+    /// open scripts should be checked again.
+    pub fn watch_project_names(&self) -> bool {
+        self.find_names
+            .watch(self.assets.as_ref(), &self.project_dir)
+    }
+
+    /// Changes whenever the project's names or tags as the script checker
+    /// knows them change (see [`EditorCore::watch_project_names`]).
+    pub fn project_names_version(&self) -> u64 {
+        self.find_names.version()
+    }
+
     /// Warnings about a script that compiles which need the project to
     /// find: a `world.find("Name")` that no scene or prefab has an entity
     /// for (see [`find_lint`]).
@@ -1489,11 +1505,14 @@ impl EditorCore {
         // The game rebuilds linked instances from their prefabs and the
         // overrides, which must therefore be current.
         self.prefabs.sync_all(&mut self.world);
-        let audio = if self.audio_enabled {
+        let mut audio = if self.audio_enabled {
             Audio::new()
         } else {
             Audio::silent()
         };
+        // Every sound the game starts gets a console line, also one that ends within a
+        // frame (`sound_log`).
+        audio.record_starts(true);
         let assets: Arc<dyn AssetSource> = self.assets.clone();
         let scene = self.scene_file();
         let mut sim = Simulation::new(&scene, assets, audio, &self.manifest.simulation)
