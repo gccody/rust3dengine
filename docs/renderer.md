@@ -113,7 +113,8 @@ strip parsing).
    (for deformed draws, the deformed bounds; see *Skinning and morph targets*).
    A host that keeps its draw list between frames says which draws changed
    (`FrameDesc::draw_changes`, a `DrawChanges`: this list's revision, the revision it derives
-   from, how many leading draws it kept and which of those changed). When the renderer's last
+   from, how many leading draws it kept and which of those changed; removed draws become
+   draws of `MeshHandle::NONE`, which are skipped, so one removal changes one draw). When the renderer's last
    prepared frame was that base, it prepares only the changed and new draws (plus deformed and
    custom-shaded ones, every frame) and uploads only their part of the draw buffer; the rest
    keep their `GpuDraw`, bounds, sort keys and shadow-cache hashes. When no draw was prepared
