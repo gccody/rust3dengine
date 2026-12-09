@@ -60,7 +60,8 @@ pub struct StylizedShading {
     pub rim_strength: f32,
     /// Rim falloff: higher values keep the rim closer to the silhouette.
     pub rim_power: f32,
-    /// Outline width in pixels (0 = no outline). Opaque and masked materials only.
+    /// Outline width in pixels (0 = no outline): an inverted hull on closed opaque
+    /// meshes, a screen-space outline on open meshes and masked or blended materials.
     pub outline_width: f32,
     /// Outline color.
     pub outline_color: Vec3,

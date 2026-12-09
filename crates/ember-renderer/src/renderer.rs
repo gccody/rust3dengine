@@ -12,8 +12,10 @@ mod custom;
 mod decals;
 pub(crate) use decals::DECAL_BINDING;
 pub use decals::MAX_DECALS;
+pub(crate) use outline_flood::SEED_FORMAT as OUTLINE_SEED_FORMAT;
 mod gi;
 mod instances;
+mod outline_flood;
 pub use instances::MAX_FRAME_MESH_INSTANCES;
 mod particles;
 mod passes;
@@ -976,6 +978,8 @@ pub struct Renderer {
     cpu_timings: Vec<CpuTiming>,
     /// GPU pass timing (`None` while timing is off or unsupported).
     gpu_timer: Option<stats::GpuTimer>,
+    /// Screen-space outlines of open, masked and blended surfaces (created on first use).
+    outline_flood: Option<outline_flood::FloodOutlines>,
     /// The timing the owner asked for ([`Renderer::set_gpu_timing`]).
     gpu_timing: GpuTiming,
     /// Frames left of a one-off timing request
@@ -1252,6 +1256,7 @@ impl Renderer {
             last_shadow_tiles: Vec::new(),
             cpu_timings: Vec::new(),
             gpu_timer: None,
+            outline_flood: None,
             gpu_timing: GpuTiming::Off,
             timing_lease: 0,
             draw_timing: false,

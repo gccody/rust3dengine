@@ -27,6 +27,7 @@ pub(crate) mod src {
     pub const FULLSCREEN: &str = include_str!("shaders/fullscreen.wgsl");
     pub const COMMON: &str = include_str!("shaders/common.wgsl");
     pub const MESH: &str = include_str!("shaders/mesh.wgsl");
+    pub const OUTLINE_FLOOD: &str = include_str!("shaders/outline_flood.wgsl");
     pub const CUSTOM_TYPES: &str = include_str!("shaders/custom_types.wgsl");
     pub const CUSTOM_BIND: &str = include_str!("shaders/custom_bind.wgsl");
     pub const CUSTOM_BIND_STUB: &str = include_str!("shaders/custom_bind_stub.wgsl");

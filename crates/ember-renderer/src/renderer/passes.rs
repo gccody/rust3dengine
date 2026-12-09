@@ -292,6 +292,19 @@ impl Renderer {
         let collect = std::time::Instant::now();
         let (main_batches, transparent_batches, outline_batches) =
             self.collect_draws(device, frame, &view, collect_casters, samples, scratch);
+        let (flood_batches, flood_step) = if frame.debug_view.is_data_view()
+            || frame.debug_view == DebugView::Overdraw
+            || self.capturing
+        {
+            (Vec::new(), 0)
+        } else {
+            self.flood_outline_batches(&main_batches, &transparent_batches, scratch)
+        };
+        if !flood_batches.is_empty() {
+            self.outline_flood
+                .get_or_insert_with(|| super::outline_flood::FloodOutlines::new(device))
+                .ensure(device, size, samples);
+        }
         self.cpu_phase("prepare: collect draws", collect);
         let shadow_start = std::time::Instant::now();
         self.pipelines.ensure_mesh(device, false, samples);
@@ -538,6 +551,8 @@ impl Renderer {
             main_batches,
             transparent_batches,
             outline_batches,
+            flood_batches,
+            flood_step,
             dof_active,
             fx,
             cascade_batches,
@@ -1815,12 +1830,13 @@ impl Renderer {
             self.encode_fx_pre(encoder, &plan.fx, targets, lighting_group);
         }
         let particles = plan.debug != DebugView::Overdraw && self.has_particle_draws();
-        let history_kept = self.encode_forward(encoder, plan, scratch, targets, particles);
+        let flood = self.encode_flood_outlines(encoder, plan, scratch);
+        let history_kept = self.encode_forward(encoder, plan, scratch, targets, particles, flood);
         // With MSAA the hulls are only in the multisampled depth: resolve it again so soft
         // particles, depth of field, lines and the wireframe see the outlines.
         if let Some(ms) = &targets.msaa
             && let Some((_, resolve)) = &self.msaa_resolve
-            && !plan.outline_batches.is_empty()
+            && (!plan.outline_batches.is_empty() || flood.is_some())
         {
             Self::encode_depth_resolve(resolve, encoder, targets, ms);
         }
@@ -2189,6 +2205,84 @@ impl Renderer {
     /// with volumetric fog and screen-space reflections both on, the pass is split after
     /// the sky, so the history holds the scene before the fog (the reflecting surface
     /// fogs what it reflects; a fogged history would fog reflections twice).
+    /// The batches that get screen-space outlines (see `outline_flood`): transparent ones,
+    /// and opaque ones whose mesh is open or whose material is masked (closed opaque
+    /// meshes get hulls), when one of their draws has an outline; and the first flood step
+    /// for the widest of those outlines.
+    fn flood_outline_batches(
+        &self,
+        main: &[Batch],
+        transparent: &[Batch],
+        scratch: &Scratch,
+    ) -> (Vec<Batch>, usize) {
+        let mut out = Vec::new();
+        let mut widest = 0.0f32;
+        let candidates = main
+            .iter()
+            .map(|b| (b, false))
+            .chain(transparent.iter().map(|b| (b, true)));
+        for (batch, blended) in candidates {
+            let Some(mesh) = self.meshes.get_index(batch.mesh as u32) else {
+                continue;
+            };
+            if !blended && mesh.closed && !batch.masked {
+                continue;
+            }
+            let range = batch.first as usize..(batch.first + batch.count) as usize;
+            let width = scratch
+                .instances
+                .get(range)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|&d| scratch.draws.get(d as usize))
+                .map(|d| d.outline[3])
+                .fold(0.0f32, f32::max);
+            if width > 0.0 {
+                out.push(*batch);
+                widest = widest.max(width);
+            }
+        }
+        (out, super::outline_flood::first_step(widest))
+    }
+
+    /// Renders the seeds of the screen-space outlines and floods them (see
+    /// `outline_flood`); returns the flood image the composite reads, if any.
+    fn encode_flood_outlines(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        plan: &FramePlan,
+        scratch: &Scratch,
+    ) -> Option<usize> {
+        if plan.flood_batches.is_empty() {
+            return None;
+        }
+        let flood = self.outline_flood.as_ref()?;
+        let lighting_group = self.lighting_group.as_ref()?;
+        {
+            let mut pass = flood.seed_pass(encoder)?;
+            pass.set_bind_group(0, &self.view_group, &[0]);
+            pass.set_bind_group(2, lighting_group, &[]);
+            let mut current_material: Option<usize> = None;
+            let mut bound = None;
+            for batch in &plan.flood_batches {
+                // The seeds are single sample: the pipelines of every sample count have them.
+                let Some(set) =
+                    self.pipelines
+                        .forward_for(batch.shader, batch.deformed, plan.samples)
+                else {
+                    continue;
+                };
+                pass.set_pipeline(&set.outline_seed[batch.variant()]);
+                if current_material != Some(batch.material) {
+                    pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
+                    current_material = Some(batch.material);
+                }
+                self.draw_batch(&mut pass, batch, &mut bound);
+            }
+        }
+        Some(flood.encode_flood(encoder, plan.flood_step))
+    }
+
     fn encode_forward(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -2196,6 +2290,7 @@ impl Renderer {
         scratch: &Scratch,
         targets: &Targets,
         particles: bool,
+        flood: Option<usize>,
     ) -> bool {
         let lighting_group = self
             .lighting_group
@@ -2227,7 +2322,7 @@ impl Renderer {
                 (!particles).then_some(&targets.hdr_view),
                 &ms.depth_view,
                 keep(particles),
-                keep(particles || !plan.outline_batches.is_empty()),
+                keep(particles || !plan.outline_batches.is_empty() || flood.is_some()),
             ),
             None => (
                 &targets.hdr_view,
@@ -2311,7 +2406,7 @@ impl Renderer {
         if let Some(t) = timer {
             t.pass_detail_end(&mut pass, timed);
         }
-        let timed = (!plan.outline_batches.is_empty())
+        let timed = (!plan.outline_batches.is_empty() || flood.is_some())
             .then(|| timer.and_then(|t| t.pass_detail_start(&mut pass, stats::DETAIL_OPAQUE + 1)))
             .flatten();
         // Inverted hulls of outlined materials: back faces only, so the surface itself
@@ -2337,6 +2432,12 @@ impl Renderer {
                 current_material = Some(batch.material);
             }
             self.draw_batch(&mut pass, batch, &mut bound);
+        }
+        // Screen-space outlines of open, masked and blended surfaces, at their seeds'
+        // depth like the hulls (the sky below restores group 0).
+        if let (Some(f), Some(outlines)) = (flood, &self.outline_flood) {
+            outlines.draw_composite(&mut pass, plan.samples, f);
+            pass.set_bind_group(0, &self.view_group, &[0]);
         }
         if let Some(t) = timer {
             t.pass_detail_end(&mut pass, timed);
@@ -2747,6 +2848,10 @@ pub(super) struct FramePlan {
     transparent_batches: Vec<Batch>,
     /// Inverted hulls of outlined opaque/masked draws.
     outline_batches: Vec<Batch>,
+    /// Main and transparent batches whose outlines are drawn in screen space (open,
+    /// masked and blended surfaces, see `outline_flood`), and the first flood step.
+    flood_batches: Vec<Batch>,
+    flood_step: usize,
     /// The depth-of-field pass runs and the tonemap pass reads its output.
     dof_active: bool,
     /// Each sun cascade's batches; `None` keeps the cascade's depth (`cascade_cache`).

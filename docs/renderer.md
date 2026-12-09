@@ -544,6 +544,23 @@ default is plain PBR and costs nothing.
   normal seams do not count). Data debug views (normals, roughness, ...) draw no outlines.
   Hard edges with split normals (a cube) show small gaps at the corners, as inverted hulls
   always do.
+- **Screen-space outlines.** Open meshes, masked and blended materials are outlined in
+  screen space instead (`renderer/outline_flood.rs`). Before the forward pass their draws
+  are rendered once more into a seed image (`Rgba16Float`: the outline colour fogged at
+  the surface, and the width; with a depth buffer of its own, so the nearest outlined
+  surface wins). Masked materials keep their cut-outs, and blended ones seed where their
+  coverage is at least 2%. A jump flood (`Rg16Uint` ping-pong) then gives every pixel the
+  nearest seed pixel. It starts at the smallest power-of-two step that reaches the
+  frame's widest outline, so 3–6 fullscreen passes. Right after the hulls, a fullscreen
+  composite draws the outline colour where a pixel lies within its seed's width (with a
+  one-pixel soft edge) and never inside the surface itself. It is depth tested and written
+  at the seed's depth like a hull, so nearer geometry hides it, the sky does not cover
+  it, and MSAA's depth resolve, depth of field and soft particles see it. Corners are
+  round (Euclidean distance), and split normals leave no gaps. Unlike a hull, the outline
+  follows only the visible silhouette and an object's own overlapping parts get no inner
+  lines. Frames without such outlines run none of these passes. The images are created
+  on first use at the render size and kept. Reflection-probe captures and the data and
+  overdraw views draw none.
 
 ### Custom material shaders
 
@@ -1716,7 +1733,8 @@ driver (580.x), in parallel.
   `tests/effects_regressions.rs` holds a regression test for every review finding: a nested
   probe wins inside its box from any camera position, moderate depth of field widens
   smoothly (no repeated copies), depth-of-field targets are allocated on first use, open
-  meshes, masked materials and data views get no outlines, MSAA silhouettes in front of
+  meshes, masked materials and data views get no hulls (and open, masked and blended
+  surfaces get screen-space outlines that respect cut-outs and nearer geometry), MSAA silhouettes in front of
   particles keep their fringe, MSAA outlines reach the resolved depth, captures keep every
   direction in place, and probes keep only their filtered maps and release the atlas. The
   runtime's `tests/render_effects.rs` covers probe entities (capture at load, bake,
@@ -1796,8 +1814,11 @@ driver (580.x), in parallel.
   the camera being rendered.
 - Post-process volumes blend only their overridden fields, but the scene's LUT texture is
   shared: only its strength blends.
-- Outlines are inverted hulls: corners of meshes with split normals show gaps; blended and
-  masked materials and open meshes get none.
+- Outlines of closed opaque meshes are inverted hulls: corners of meshes with split normals
+  show gaps. Open, masked and blended surfaces get screen-space outlines, which outline
+  only the outer visible silhouette, are absent from reflection-probe captures, and can
+  double for a closed opaque mesh during an LOD cross-fade (hull and screen outline at the
+  same width).
 - Gathered depth-of-field blur shows slight noise at the edges of large
   out-of-focus highlights (the per-pixel sample rotation trades banding for noise).
 - LOD switches instantly (with hysteresis) rather than cross-fading, and selection is per
