@@ -58,27 +58,27 @@ pub enum GeometryCacheError {
 /// Stable 128-bit hash over 64-bit words (two independently seeded multiply-xorshift
 /// lanes). Implemented here because `std`'s hashers do not promise stable output across
 /// Rust releases, and the keys are stored on disk.
-struct KeyHasher {
+pub(crate) struct KeyHasher {
     a: u64,
     b: u64,
 }
 
 impl KeyHasher {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             a: 0x243f_6a88_85a3_08d3,
             b: 0x1319_8a2e_0370_7344,
         }
     }
 
-    fn word(&mut self, w: u64) {
+    pub(crate) fn word(&mut self, w: u64) {
         self.a = (self.a ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         self.a ^= self.a >> 29;
         self.b = (self.b ^ w.rotate_left(17)).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
         self.b ^= self.b >> 31;
     }
 
-    fn bytes(&mut self, bytes: &[u8]) {
+    pub(crate) fn bytes(&mut self, bytes: &[u8]) {
         self.word(bytes.len() as u64);
         let (words, rest) = bytes.as_chunks::<8>();
         for w in words {
@@ -95,7 +95,7 @@ impl KeyHasher {
         self.word(v.map_or(u64::MAX, |v| v as u64));
     }
 
-    fn finish(mut self) -> CacheKey {
+    pub(crate) fn finish(mut self) -> CacheKey {
         // Final avalanche so short inputs spread over every bit.
         self.word(0x8000_0000_0000_0001);
         [

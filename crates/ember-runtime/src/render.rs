@@ -45,7 +45,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use ember_core::assets::AssetSource;
 use ember_core::glam::{Mat4, Vec2, Vec3, Vec4};
-use ember_core::import_settings::settings_path;
+use ember_core::import_settings::{TextureUse, settings_path};
 use ember_core::lookdev::{self, TextureFilter, TextureWrap};
 use ember_core::physics::render_transform;
 use ember_core::scene::{
@@ -57,6 +57,7 @@ use ember_core::{
     Primitive, Skin, SpotLight, Transform, World, world::Uid,
 };
 use ember_renderer::color::kelvin_to_linear_rgb;
+use ember_renderer::texture_options::BlockCompression;
 use ember_renderer::{
     Aabb, BakeProgress, BakeStatus, CameraDesc, ColorLut, DebugLine as RDebugLine, DebugView,
     Deform, DirectionalLightDesc, DrawItem, EnvironmentOptions, FrameDesc, GpuContext,
@@ -74,6 +75,7 @@ use crate::hud::{HudRenderer, UiCommand};
 use crate::scene_manager::{AssetUploadQueue, DecodedAsset, scene_assets};
 use crate::simulation::active_camera;
 use crate::state::DebugLine;
+use crate::texture_cache::TexturePixels;
 
 /// Most overlay triangles [`SceneRenderer::set_overlay_triangles`] keeps (a large navmesh).
 pub const MAX_OVERLAY_TRIANGLES: usize = 1 << 20;
@@ -711,7 +713,7 @@ pub struct SceneRenderer {
     pub renderer: Renderer,
     primitives: HashMap<Primitive, MeshHandle>,
     models: HashMap<String, CachedModel>,
-    textures: HashMap<(String, bool), CachedTexture>,
+    textures: HashMap<(String, TextureUse), CachedTexture>,
     environment: Option<EnvironmentKey>,
     environment_files: FileTimes,
     /// An environment HDRI decoded ahead of time by an asynchronous scene
@@ -969,7 +971,7 @@ impl SceneRenderer {
         for path in self.background_paths() {
             self.forget_background(&path);
         }
-        let textures: Vec<(String, bool)> = self.textures.keys().cloned().collect();
+        let textures: Vec<(String, TextureUse)> = self.textures.keys().cloned().collect();
         for key in textures {
             self.drop_texture(&key);
         }
@@ -1000,9 +1002,10 @@ impl SceneRenderer {
         }
     }
 
-    fn drop_texture(&mut self, key: &(String, bool)) {
+    fn drop_texture(&mut self, key: &(String, TextureUse)) {
         self.draw_epoch += 1;
         self.particle_textures.clear();
+        self.forget_compression(key);
         if let Some(t) = self.textures.remove(key).and_then(|c| c.texture) {
             self.renderer.destroy_texture(t);
         }
@@ -1019,7 +1022,7 @@ impl SceneRenderer {
         if let Some(t) = self.particle_textures.get(path) {
             return *t;
         }
-        let t = self.texture(ctx, assets, path, true);
+        let t = self.texture(ctx, assets, path, TextureUse::Color);
         self.particle_textures.insert(path.to_string(), t);
         t
     }
@@ -1148,6 +1151,24 @@ impl SceneRenderer {
         (self.models.len(), self.textures.len())
     }
 
+    /// Storage format of the loaded texture at `path` used as `usage` (`None` when it is not
+    /// loaded or failed to load): RGBA8, or BC7/BC5 once compressed.
+    pub fn texture_format(
+        &self,
+        path: &str,
+        usage: TextureUse,
+    ) -> Option<ember_renderer::wgpu::TextureFormat> {
+        let texture = self.textures.get(&(path.to_string(), usage))?.texture?;
+        self.renderer.texture_format(texture)
+    }
+
+    /// Turns the use of block-compressed textures off (every texture then uploads as RGBA8,
+    /// as on devices without BC support) or back on where the device supports it. Loaded
+    /// textures are not changed: clear the asset cache to reload them.
+    pub fn set_block_compression(&mut self, ctx: &GpuContext, on: bool) {
+        self.renderer.set_block_compression(ctx, on);
+    }
+
     /// Is the model or texture at `path` cached (loaded or failed)?
     pub fn is_cached(&self, path: &str) -> bool {
         self.models.contains_key(path) || self.textures.keys().any(|(p, _)| p == path)
@@ -1176,7 +1197,7 @@ impl SceneRenderer {
             }
             changed.push(path);
         }
-        let textures: Vec<(String, bool)> = self
+        let textures: Vec<(String, TextureUse)> = self
             .textures
             .iter()
             .filter(|(_, c)| files_changed(assets, &c.files))
@@ -1235,7 +1256,7 @@ impl SceneRenderer {
                 self.forget_background(&path);
             }
         }
-        let textures: Vec<(String, bool)> = self
+        let textures: Vec<(String, TextureUse)> = self
             .textures
             .keys()
             .filter(|k| !used.textures.contains(*k))
@@ -1268,24 +1289,22 @@ impl SceneRenderer {
             match asset {
                 DecodedAsset::Texture {
                     path,
-                    srgb,
+                    usage,
                     options,
-                    image,
+                    pixels,
                 } => {
-                    let key = (path.clone(), srgb);
+                    let key = (path.clone(), usage);
                     if self.textures.contains_key(&key) {
                         continue;
                     }
-                    let texture = match self
-                        .renderer
-                        .create_texture_image_with(ctx, image, &options)
-                    {
-                        Ok(t) => Some(t),
-                        Err(e) => {
-                            self.errors.push(format!("{path}: {e}"));
-                            None
-                        }
-                    };
+                    let texture =
+                        match self.upload_texture_pixels(ctx, assets, &path, pixels, &options) {
+                            Ok(t) => Some(t),
+                            Err(e) => {
+                                self.errors.push(format!("{path}: {e}"));
+                                None
+                            }
+                        };
                     let settings = settings_path(&path);
                     let files = file_times(assets, [path, settings]);
                     self.textures.insert(key, CachedTexture { texture, files });
@@ -1403,20 +1422,27 @@ impl SceneRenderer {
         ctx: &GpuContext,
         assets: &dyn AssetSource,
         path: &str,
-        srgb: bool,
+        usage: TextureUse,
     ) -> Option<TextureHandle> {
-        let key = (path.to_string(), srgb);
+        let key = (path.to_string(), usage);
         if let Some(t) = self.textures.get(&key) {
             return t.texture;
         }
         let files = file_times(assets, [path.to_string(), settings_path(path)]);
-        let (options, problem) = crate::asset_import::texture_options(assets, path, srgb);
+        let (mut options, problem) = crate::asset_import::texture_options(assets, path, usage);
         self.errors.extend(problem);
-        let result = assets.read(path).map_err(|e| e.to_string()).and_then(|b| {
-            self.renderer
-                .create_texture_from_bytes_with(ctx, &b, &options)
-                .map_err(|e| e.to_string())
-        });
+        if !self.renderer.block_compression() {
+            options.compression = BlockCompression::None;
+        }
+        // A live interactive view never compresses on this thread: without a stored entry
+        // the texture is uploaded uncompressed now and swapped when the import pool is done.
+        let defer = options.compression != BlockCompression::None && self.defers_encoding(assets);
+        let pixels = crate::texture_cache::load_texture_with(assets, path, &options, !defer);
+        let compress_later = defer
+            && matches!(pixels, Ok(TexturePixels::Rgba(_)))
+            && crate::texture_cache::needs_encoding(assets, path, &options);
+        let result = pixels
+            .and_then(|pixels| self.upload_texture_pixels(ctx, assets, path, pixels, &options));
         let entry = match result {
             Ok(t) => Some(t),
             Err(e) => {
@@ -1425,13 +1451,44 @@ impl SceneRenderer {
             }
         };
         self.textures.insert(
-            key,
+            key.clone(),
             CachedTexture {
                 texture: entry,
                 files,
             },
         );
+        if compress_later && entry.is_some() {
+            self.compress_in_background(key, options);
+        }
         entry
+    }
+
+    /// Uploads texture pixels from a loader: a compressed texture where the device takes
+    /// block-compressed formats, else the image decoded again from `path` (a worker may have
+    /// read a compressed entry without knowing the device).
+    fn upload_texture_pixels(
+        &mut self,
+        ctx: &GpuContext,
+        assets: &dyn AssetSource,
+        path: &str,
+        pixels: TexturePixels,
+        options: &ember_renderer::TextureOptions,
+    ) -> Result<TextureHandle, String> {
+        let image = match pixels {
+            TexturePixels::Compressed(t) if self.renderer.block_compression() => {
+                return self
+                    .renderer
+                    .create_compressed_texture(ctx, &t)
+                    .map_err(|e| e.to_string());
+            }
+            TexturePixels::Compressed(_) => {
+                crate::texture_cache::decode_texture(assets, path, options)?
+            }
+            TexturePixels::Rgba(image) => image,
+        };
+        self.renderer
+            .create_texture_image_with(ctx, image, options)
+            .map_err(|e| e.to_string())
     }
 
     fn sync_environment(
@@ -1502,8 +1559,8 @@ impl SceneRenderer {
         assets: &dyn AssetSource,
         m: &Material,
     ) -> MaterialParams {
-        let mut tex = |p: &Option<String>, srgb: bool| {
-            p.as_ref().and_then(|p| self.texture(ctx, assets, p, srgb))
+        let mut tex = |p: &Option<String>, usage: TextureUse| {
+            p.as_ref().and_then(|p| self.texture(ctx, assets, p, usage))
         };
         let mut params = MaterialParams {
             base_color: m.base_color,
@@ -1513,11 +1570,11 @@ impl SceneRenderer {
             emissive_strength: m.emissive_strength,
             normal_scale: m.normal_scale,
             occlusion_strength: m.occlusion_strength,
-            base_color_texture: tex(&m.base_color_texture, true),
-            metallic_roughness_texture: tex(&m.metallic_roughness_texture, false),
-            normal_texture: tex(&m.normal_texture, false),
-            occlusion_texture: tex(&m.occlusion_texture, false),
-            emissive_texture: tex(&m.emissive_texture, true),
+            base_color_texture: tex(&m.base_color_texture, TextureUse::Color),
+            metallic_roughness_texture: tex(&m.metallic_roughness_texture, TextureUse::Data),
+            normal_texture: tex(&m.normal_texture, TextureUse::Normal),
+            occlusion_texture: tex(&m.occlusion_texture, TextureUse::Data),
+            emissive_texture: tex(&m.emissive_texture, TextureUse::Color),
             double_sided: m.double_sided,
             alpha_mode: alpha_mode(m.alpha_mode),
             uv_transforms: m.texture_transforms.slots().map(|t| uv_transform(&t)),
@@ -1717,12 +1774,12 @@ impl SceneRenderer {
         );
         self.particles = particles;
         for (id, decal) in crate::decals::gather(world, &inactive) {
-            let mut load = |path: &Option<String>, srgb: bool| match path {
-                Some(p) => self.texture(ctx, assets, p, srgb).map(Some).ok_or(()),
+            let mut load = |path: &Option<String>, usage: TextureUse| match path {
+                Some(p) => self.texture(ctx, assets, p, usage).map(Some).ok_or(()),
                 None => Ok(None),
             };
-            let texture = load(&decal.texture, true);
-            let normal = load(&decal.normal_texture, false);
+            let texture = load(&decal.texture, TextureUse::Color);
+            let normal = load(&decal.normal_texture, TextureUse::Normal);
             if let Some(desc) = crate::decals::describe(&decal, drawn(id).matrix(), texture, normal)
             {
                 self.decals.push(desc);

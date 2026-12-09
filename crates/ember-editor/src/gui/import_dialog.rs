@@ -20,7 +20,8 @@ use super::theme::PALETTE;
 use super::widgets;
 use crate::core::{
     CollisionImport, EditorCore, ImportOptions, ImportReport, MAX_IMPORT_FILES,
-    ModelImportSettings, NormalsImport, TangentsImport, UpAxis, is_model_path,
+    ModelImportSettings, NormalsImport, TEXTURE_SIZES, TangentsImport, TextureCompression, UpAxis,
+    is_model_path,
 };
 
 /// Entries listed per folder at most by the browser.
@@ -616,6 +617,47 @@ pub fn show_settings(
             widgets::hint(
                 u,
                 "Geometry: applies every time the model loads, so placed instances update too. Saving rewrites the levels of detail of its instances in the open scene and in the project's other scenes and prefabs. A big model is processed in the background (progress in the status bar).",
+            );
+            u.add_space(6.0);
+            u.label(RichText::new("Textures").strong());
+            let sizes: Vec<Option<u32>> = std::iter::once(None)
+                .chain(TEXTURE_SIZES.iter().rev().copied().map(Some))
+                .collect();
+            let size_names: Vec<String> = sizes
+                .iter()
+                .map(|s| s.map_or("Original".to_string(), |s| format!("{s} px")))
+                .collect();
+            let size_refs: Vec<&str> = size_names.iter().map(String::as_str).collect();
+            let mut size = sizes
+                .iter()
+                .position(|s| *s == d.settings.texture_max_size)
+                .unwrap_or(0);
+            if widgets::combo_row(
+                u,
+                "Max size",
+                ("settings_texture_size", 0u64),
+                &mut size,
+                &size_refs,
+            ) {
+                d.settings.texture_max_size = sizes[size];
+            }
+            let mut comp = TextureCompression::ALL
+                .iter()
+                .position(|c| *c == d.settings.texture_compression)
+                .unwrap_or(0);
+            let comp_names: Vec<&str> = TextureCompression::ALL.iter().map(|c| c.label()).collect();
+            if widgets::combo_row(
+                u,
+                "Compression",
+                ("settings_texture_compression", 0u64),
+                &mut comp,
+                &comp_names,
+            ) {
+                d.settings.texture_compression = TextureCompression::ALL[comp];
+            }
+            widgets::hint(
+                u,
+                "Textures: the images embedded in the model (and images of a .gltf without import settings of their own). Their colour space follows the material slot; BC7 for colour and data, BC5 for normal maps.",
             );
             buttons(u, "Save", true)
         },

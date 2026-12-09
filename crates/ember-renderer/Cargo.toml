@@ -24,6 +24,7 @@ thiserror.workspace = true
 pollster.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
+texture-compressor.workspace = true
 
 [features]
 # Translates every shader the renderer builds to HLSL, MSL and GLSL ES and panics when one

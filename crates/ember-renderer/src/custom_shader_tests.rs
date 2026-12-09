@@ -355,7 +355,7 @@ fn lines_map_back_to_the_users_file() {
     assert_eq!(of(c.user_line - 1), None);
     assert_eq!(of(c.user_line + 500), None);
     // Pure helpers of the API work from user code.
-    compile("fn surface(input: SurfaceInput, s: Surface) -> Surface {\n    var o = s;\n    o.alpha = fbm3(input.position) * luminance(o.base_color) + hash13(input.position) + remap(0.5, 0.0, 1.0, 0.0, 2.0);\n    o.base_color = ramp3(0.5, o.base_color, o.base_color, o.base_color, 0.3, 0.6, 0.1) * triplanar_weights(input.normal, 2.0).x;\n    o.normal = tangent_to_world(input, vec3<f32>(0.0, 0.0, 1.0));\n    return o;\n}\nfn light(input: LightInput, s: Surface) -> vec3<f32> {\n    return pbr_light(input, s) * 0.5;\n}\n").unwrap();
+    compile("fn surface(input: SurfaceInput, s: Surface) -> Surface {\n    var o = s;\n    o.alpha = fbm3(input.position) * luminance(o.base_color) + hash13(input.position) + remap(0.5, 0.0, 1.0, 0.0, 2.0);\n    o.base_color = ramp3(0.5, o.base_color, o.base_color, o.base_color, 0.3, 0.6, 0.1) * triplanar_weights(input.normal, 2.0).x;\n    o.normal = tangent_to_world(input, unpack_normal_map(sample_material(SLOT_NORMAL, input.uv)));\n    return o;\n}\nfn light(input: LightInput, s: Surface) -> vec3<f32> {\n    return pbr_light(input, s) * 0.5;\n}\n").unwrap();
     // Division by zero and NaN are valid code (the GPU side sanitises results).
     compile("fn surface(input: SurfaceInput, s: Surface) -> Surface {\n    var o = s;\n    let zero = input.uv.x * 0.0;\n    o.base_color = vec3<f32>(1.0 / zero);\n    o.normal = vec3<f32>(0.0);\n    return o;\n}\n").unwrap();
 }

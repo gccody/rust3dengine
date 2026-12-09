@@ -660,27 +660,27 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "model.import_settings",
         params: "path: string",
-        doc: "A model's import settings: {scale, up_axis, materials, collision, normals, smoothing_angle, tangents, optimize, lod_count, lod_reduction}. Scale, up axis, materials and collision (\"None\"|\"Box\"|\"ConvexHull\"|\"Mesh\") apply when it is placed in a scene; normals (\"Import\"|\"Smooth\"|\"Flat\"), tangents (\"Import\"|\"Generate\"), optimize and generated levels of detail (`<node>_LOD<n>` nodes) apply every time it loads.",
+        doc: "A model's import settings: {scale, up_axis, materials, collision, normals, smoothing_angle, tangents, optimize, lod_count, lod_reduction, texture_max_size, texture_compression}. Scale, up axis, materials and collision (\"None\"|\"Box\"|\"ConvexHull\"|\"Mesh\") apply when it is placed in a scene; normals (\"Import\"|\"Smooth\"|\"Flat\"), tangents (\"Import\"|\"Generate\"), optimize, generated levels of detail (`<node>_LOD<n>` nodes) and the embedded images' texture_max_size (int|null) and texture_compression (\"Auto\"|\"Off\") apply every time it loads.",
     },
     MethodDoc {
         name: "model.set_import_settings",
-        params: "path: string, settings: {scale?, up_axis?, materials?, collision?, normals?, smoothing_angle?, tangents?, optimize?, lod_count?, lod_reduction?}",
+        params: "path: string, settings: {scale?, up_axis?, materials?, collision?, normals?, smoothing_angle?, tangents?, optimize?, lod_count?, lod_reduction?, texture_max_size?, texture_compression?}",
         doc: "Change a model's import settings (missing fields keep their values; values are clamped: smoothing_angle 0-180, lod_count 0-4, lod_reduction 0.1-0.9). Placement settings affect placements made afterwards, geometry settings reload the model everywhere and rewrite the `lod` of its instances in the open scene (one undo step) and in other scenes and prefabs (on disk). Returns the stored settings.",
     },
     MethodDoc {
         name: "texture.import_settings",
         params: "path: string",
-        doc: "A PNG/JPEG texture's import settings and what they give: {settings: {color_space: \"Auto\"|\"Srgb\"|\"Linear\", max_size: int|null, mipmaps}, info: {width, height, loaded_width, loaded_height, format, data_map, srgb_as_color, srgb_as_data, gpu_bytes}}.",
+        doc: "A PNG/JPEG texture's import settings and what they give: {settings: {color_space: \"Auto\"|\"Srgb\"|\"Linear\", max_size: int|null, mipmaps, compression: \"Auto\"|\"Off\"}, info: {width, height, loaded_width, loaded_height, format, data_map, srgb_as_color, srgb_as_data, compressed, gpu_bytes}}.",
     },
     MethodDoc {
         name: "texture.set_import_settings",
-        params: "path: string, settings: {color_space?, max_size?, mipmaps?}",
+        params: "path: string, settings: {color_space?, max_size?, mipmaps?, compression?}",
         doc: "Change a texture's import settings (missing fields keep their values; `max_size` null for the file's size, else rounded down to a power of two 32-8192). Every use of the texture reloads with them. Returns {settings, info} like texture.import_settings.",
     },
     MethodDoc {
         name: "export.game",
         params: "out_dir: string, target?: string, player?: string, zip?: bool",
-        doc: "Export a standalone game (player executable + .pak bundle; a .app for macOS) for `target` (linux, windows or macos; default: this system). `player` is an ember-player built for the target (default: found next to the editor or in cargo's target folder). With `zip`, the game is also zipped for sharing as `<game>-<target>.zip` (executable permission recorded): next to `out_dir` when that folder is named after the target (`my-game-build/linux`), else inside it. Returns {target, package, executable, bundle, asset_count, baked_models, bundle_bytes, signed, notes, zip?: {path, bytes, files}, zip_error?: string}; a zip that fails leaves the export in place and comes back as `zip_error`. Notes say what to do before sharing (macOS signing, lost executable permissions).",
+        doc: "Export a standalone game (player executable + .pak bundle; a .app for macOS) for `target` (linux, windows or macos; default: this system). `player` is an ember-player built for the target (default: found next to the editor or in cargo's target folder). With `zip`, the game is also zipped for sharing as `<game>-<target>.zip` (executable permission recorded): next to `out_dir` when that folder is named after the target (`my-game-build/linux`), else inside it. Returns {target, package, executable, bundle, asset_count, baked_models, baked_textures, bundle_bytes, signed, notes, zip?: {path, bytes, files}, zip_error?: string}; a zip that fails leaves the export in place and comes back as `zip_error`. Notes say what to do before sharing (macOS signing, lost executable permissions).",
     },
     MethodDoc {
         name: "export.targets",
@@ -2607,9 +2607,12 @@ mod tests {
         .unwrap();
         assert_eq!(
             r["settings"],
-            json!({"color_space": "Auto", "max_size": null, "mipmaps": true})
+            json!({"color_space": "Auto", "max_size": null, "mipmaps": true, "compression": "Auto"})
         );
         assert_eq!(r["info"]["width"], json!(640));
+        // Compressed by default: 1 byte per texel with mips (640 x 320: 267 KiB).
+        assert_eq!(r["info"]["compressed"], json!(true));
+        assert_eq!(r["info"]["gpu_bytes"], json!(273_200));
         assert_eq!(r["info"]["format"], json!("PNG"));
         assert_eq!(r["info"]["data_map"], json!("normal map"));
         assert_eq!(
@@ -2631,6 +2634,23 @@ mod tests {
         assert_eq!(r["info"]["loaded_width"], json!(256));
         assert_eq!(r["info"]["loaded_height"], json!(128));
         assert_eq!(r["info"]["srgb_as_data"], json!(true));
+        let r = rpc(
+            &mut core,
+            "texture.set_import_settings",
+            json!({"path": "art/wall_normal.png", "settings": {"compression": "Off"}}),
+        )
+        .unwrap();
+        assert_eq!(r["settings"]["compression"], json!("Off"));
+        assert_eq!(r["info"]["compressed"], json!(false));
+        assert_eq!(r["info"]["gpu_bytes"], json!(174_764), "RGBA8 with mips");
+        assert!(
+            rpc(
+                &mut core,
+                "texture.set_import_settings",
+                json!({"path": "art/wall_normal.png", "settings": {"compression": "Bc9"}}),
+            )
+            .is_err()
+        );
         assert!(
             core.assets
                 .full_path("art/wall_normal.png.import.ron")
@@ -2641,7 +2661,7 @@ mod tests {
         rpc(
             &mut core,
             "texture.set_import_settings",
-            json!({"path": "art/wall_normal.png", "settings": {"max_size": null, "color_space": "Auto"}}),
+            json!({"path": "art/wall_normal.png", "settings": {"max_size": null, "color_space": "Auto", "compression": "Auto"}}),
         )
         .unwrap();
         assert!(
@@ -2676,6 +2696,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s["smoothing_angle"], json!(180.0));
+        let t = rpc(
+            &mut core,
+            "model.set_import_settings",
+            json!({"path": "art/crate.glb", "settings": {"texture_max_size": 100, "texture_compression": "Off"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            t["texture_max_size"],
+            json!(64),
+            "snapped down to a power of two"
+        );
+        assert_eq!(t["texture_compression"], json!("Off"));
         assert_eq!(s["lod_count"], json!(4));
         assert!((s["lod_reduction"].as_f64().unwrap() - 0.1).abs() < 1e-6);
         assert!(

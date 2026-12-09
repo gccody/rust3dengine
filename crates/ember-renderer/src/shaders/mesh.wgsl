@@ -867,14 +867,14 @@ fn surface_at(in: VertexOut, front: bool) -> Surface {
     let d = draws[in.draw];
     let base_tex = textureSample(t_base_color, s_material, material_uv(0u, in.uv));
     let mr_tex = textureSample(t_metallic_roughness, s_metallic_roughness, material_uv(1u, in.uv));
-    let normal_tex = textureSample(t_normal, s_normal, material_uv(2u, in.uv)).xyz;
+    let normal_tex = textureSample(t_normal, s_normal, material_uv(2u, in.uv));
     let occlusion_tex = textureSample(t_occlusion, s_occlusion, material_uv(3u, in.uv)).r;
     let emissive_tex = textureSample(t_emissive, s_emissive, material_uv(4u, in.uv)).rgb;
     let frame = geometric_frame(in, front);
     var n = frame.normal;
     if any(frame.tangent != vec3<f32>(0.0)) {
         let b = cross(frame.normal, frame.tangent) * in.tangent.w;
-        var tn = normal_tex * 2.0 - vec3<f32>(1.0);
+        var tn = unpack_normal_map(normal_tex);
         tn = vec3<f32>(tn.xy * d.params.z, tn.z);
         n = normalize(frame.tangent * tn.x + b * tn.y + frame.normal * max(tn.z, 1e-3));
     }

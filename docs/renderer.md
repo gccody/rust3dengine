@@ -872,15 +872,49 @@ over RPC `texture.import_settings` / `texture.set_import_settings`):
 | `color_space` | `Auto` (default), `Srgb`, `Linear` | `Auto` follows the use: base colour and emissive slots sample sRGB, normal/metallic-roughness/occlusion slots linear, and an image whose name ends in a data-map word (`rock_normal.png`, `metal_rough.png`, `_nrm`, `_ao`, `_orm`, `_mask`, ...) is linear even in a colour slot. Only the last word counts, after resolution tokens (`_2k`), numbers, `gl`/`dx` and `map`: `rough_plaster_diff_2k.jpg` and `health_mask_color.png` stay sRGB, `rock_nor_gl_4k.png` is a normal map. `Srgb`/`Linear` force it |
 | `max_size` | `None` (default) or 32–8192 (powers of two) | Images with a longer edge are downscaled on load, keeping the aspect ratio (colour in linear light with premultiplied alpha, data on its stored values). Big reductions first average whole blocks of texels down to twice the target, so an 8K image loaded at 1K needs a 64 MiB working copy, not 1 GiB |
 | `mipmaps` | `true` (default) | Off: one level (pixel art, UI images shown at their size) |
+| `compression` | `Auto` (default), `Off` | GPU block compression. `Auto` stores textures with mipmaps as BC7 (colour and data maps) or BC5 (textures in a normal-map slot): 1 byte per texel instead of 4, sampled directly by the GPU. Textures without mipmaps stay RGBA8 (pixel art and UI images keep exact texels). `Off`: always RGBA8 |
 
-Not implemented: GPU block compression (BC7/ASTC would need an encoder and per-platform
-format selection; textures stay RGBA8, which `max_size` keeps in check). Filter and wrap are
-sampler settings, not image settings: they live on the material (`filter`, `wrap_u`,
-`wrap_v`, and `texture_samplers` per slot) and glTF models bring their own (see *glTF
-samplers*). Textures embedded in a glTF model (GLB buffers, `data:` URIs) follow the model's
-material slots. Image files referenced by an external `.gltf` are assets of their own: when one
-has an `.import.ron`, its `color_space`, `max_size` and `mipmaps` apply inside the model too,
-and editing it reloads the model.
+Filter and wrap are sampler settings, not image settings: they live on the material
+(`filter`, `wrap_u`, `wrap_v`, and `texture_samplers` per slot) and glTF models bring their
+own (see *glTF samplers*). Textures embedded in a glTF model (GLB buffers, `data:` URIs) take
+their colour space from the material slot and their size and compression from the model's
+`texture_max_size` and `texture_compression` (below). Image files referenced by an external
+`.gltf` are assets of their own: when one has an `.import.ron`, its `color_space`, `max_size`,
+`mipmaps` and `compression` apply inside the model too, and editing it reloads the model;
+without one it follows the model like an embedded image.
+
+**Texture compression** (`ember_renderer::texture_compress`, `ember_runtime::texture_cache`).
+Compression is on by default because it quarters the video memory of every material (a 2K
+texture with mipmaps: 21.3 MiB as RGBA8, 5.3 MiB compressed) and samples faster, at a quality
+loss that is hard to see on photographic and painted textures (BC7 keeps all four channels;
+BC5 gives each of a normal map's two channels the precision of a BC4 block). Encoding uses the
+pure-Rust `texture-compressor` crate (deterministic, so cache and bundle entries are
+reproducible; its *Balanced* effort), with mipmaps built on the CPU (colour in linear light with
+premultiplied alpha, data as stored): on a 20-thread desktop a 2048² colour texture takes
+0.24 s, a 2048² normal map 0.02 s (`cargo test --release -p ember-renderer --lib
+compression_timings -- --ignored --nocapture`). Sizes that are not a multiple of four are
+resampled to the nearest one first (block formats need whole blocks; UVs are unaffected).
+
+Compressing once is enough: the result is stored in `<project>/.ember/cache/textures/` (one
+entry per image and format, keyed by a hash of the image file's bytes, or of the decoded pixels
+for embedded images, and of the settings, so a changed image or setting misses; written
+atomically, validated on read). A cached texture is not even decoded on later loads. The
+editor's live viewport never compresses on the UI thread: a texture without a cache entry is
+uploaded as RGBA8 at once and compressed on the import pool, then swapped in (the status bar
+shows *Compressing <image>*); asynchronous scene loads and the player compress on their worker
+threads. Exports bake the entries into the bundle (`.ember/textures/`): every image for each
+use the project's scenes, prefabs and material assets give it (the use picks BC7 or BC5),
+unreferenced images for the use their name suggests, and every model's embedded images
+(`ExportReport::baked_textures`). A bundle has no cache, so an image without a baked entry (a
+texture only a script loads) is loaded as RGBA8 rather than compressed at every start.
+
+Normal maps are read as two channels everywhere: the forward shader, decals and custom shaders
+(`unpack_normal_map`) rebuild the third component from the first two, so an RGBA8 normal map
+and a BC5 one shade the same. GPUs without BC support (`wgpu::Features::TEXTURE_COMPRESSION_BC`:
+some mobile and web adapters; every desktop GPU has it) get RGBA8: the renderer reports it
+(`Renderer::block_compression`), loads skip compression, and a compressed entry read by a
+worker is replaced by the decoded image at upload. ASTC/ETC2 for such devices are not
+implemented.
 
 **glTF samplers.** Each glTF texture's sampler is imported into `GltfMaterial::samplers` (one
 per slot) and from there into `MaterialParams::texture_samplers`: the magnification filter
@@ -906,6 +940,7 @@ except skinned ones). Geometry settings are applied by the glTF importer on ever
 | `normals: Import \| Smooth \| Flat`, `smoothing_angle` | Smooth: angle-weighted vertex normals where faces meeting at more than the angle (default 60°) keep a hard edge; texture seams keep their own vertices. Flat: faceted. Both regenerate tangents |
 | `tangents: Import \| Generate` | Regenerate tangents from normals and UVs (files with wrong tangents) |
 | `optimize` | Merge exactly identical vertices (skin and morph data included), drop degenerate triangles, reorder triangles for a 32-entry vertex cache (Forsyth) and number vertices in first-use order |
+| `texture_max_size` (`None` or 32–8192), `texture_compression` (`Auto`, `Off`) | Largest edge and block compression of the images embedded in the model (and of external images without settings of their own); see *Texture compression* above |
 | `lod_count` (0–4), `lod_reduction` (0.1–0.9) | Generated levels of detail: each level keeps `lod_reduction` of the previous level's triangles (quadric-error edge collapse onto existing vertices, so every attribute, skin weight and morph delta is kept; borders and UV/normal seams only collapse along themselves; collapses that flip a triangle or pinch the surface are refused). They become sibling nodes `<node>_LOD1`... appended after the file's nodes (node indices stay valid), level by level (every node's `_LOD1`, then every `_LOD2`, ...), so a level's node index does not depend on the level count; `instantiate_model` groups them into a `Lod` like hand-made levels (same-named siblings pair up in document order). Nodes that already have `_LOD<n>` siblings keep theirs; the levels of meshes above 1,000,000 triangles reuse the full mesh (warning), so the node layout never depends on triangle counts |
 
 Consumers that only need a model's structure (layouts for placement, clip libraries, physics

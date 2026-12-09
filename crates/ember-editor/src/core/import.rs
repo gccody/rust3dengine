@@ -39,8 +39,8 @@ use super::{EditorCore, EditorError, EditorResult, invalid};
 
 pub use ember_runtime::core::import_settings::{
     CollisionImport, ColorSpace, IMPORT_SUFFIX, ModelImportSettings, NormalsImport, TEXTURE_SIZES,
-    TangentsImport, TextureImportSettings, UpAxis, has_import_settings, is_import_settings,
-    is_model_path, is_texture_path, settings_path,
+    TangentsImport, TextureCompression, TextureImportSettings, UpAxis, has_import_settings,
+    is_import_settings, is_model_path, is_texture_path, settings_path,
 };
 
 /// Largest file accepted by an import.
@@ -96,7 +96,11 @@ pub struct TextureInfo {
     pub srgb_as_color: bool,
     /// Sampled as sRGB where data is expected (normal, roughness, occlusion).
     pub srgb_as_data: bool,
-    /// GPU memory of the loaded texture in bytes (RGBA8, with its mipmaps).
+    /// Stored block-compressed (BC7, or BC5 where it is a normal map) on devices with BC
+    /// support.
+    pub compressed: bool,
+    /// GPU memory of the loaded texture in bytes, with its mipmaps (compressed where
+    /// [`Self::compressed`]; normal maps take the same as BC7).
     pub gpu_bytes: u64,
 }
 
@@ -672,16 +676,25 @@ impl EditorCore {
             Err(e) => return Err(invalid(format!("{texture}: {e}"))),
         };
         let (loaded_width, loaded_height) = settings.loaded_size(width, height);
-        let mut gpu_bytes = 0u64;
-        let (mut w, mut h) = (u64::from(loaded_width), u64::from(loaded_height));
-        loop {
-            gpu_bytes += w * h * 4;
-            if !settings.mipmaps || (w <= 1 && h <= 1) {
-                break;
+        let compressed = settings.compresses();
+        let gpu_bytes = if compressed {
+            use ember_runtime::renderer::texture_compress::{block_aligned_size, level_bytes};
+            let (w, h) = block_aligned_size(loaded_width, loaded_height);
+            let levels = 32 - w.max(h).leading_zeros();
+            (0..levels).map(|l| level_bytes(w, h, l) as u64).sum()
+        } else {
+            let mut bytes = 0u64;
+            let (mut w, mut h) = (u64::from(loaded_width), u64::from(loaded_height));
+            loop {
+                bytes += w * h * 4;
+                if !settings.mipmaps || (w <= 1 && h <= 1) {
+                    break;
+                }
+                w = (w / 2).max(1);
+                h = (h / 2).max(1);
             }
-            w = (w / 2).max(1);
-            h = (h / 2).max(1);
-        }
+            bytes
+        };
         Ok(TextureInfo {
             width,
             height,
@@ -692,6 +705,7 @@ impl EditorCore {
                 .map(str::to_string),
             srgb_as_color: settings.srgb(&texture, true),
             srgb_as_data: settings.srgb(&texture, false),
+            compressed,
             gpu_bytes,
         })
     }

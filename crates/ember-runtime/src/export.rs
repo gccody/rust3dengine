@@ -39,6 +39,7 @@
 use std::path::{Path, PathBuf};
 
 use ember_core::assets::{AssetSource, FsAssetSource};
+use ember_core::import_settings::TextureUse;
 use ember_core::pak::PakWriter;
 use ember_core::project::{PROJECT_FILE, ProjectManifest};
 use ember_core::scene::SceneFile;
@@ -129,6 +130,10 @@ pub struct ExportReport {
     /// Models whose processed geometry (import settings: normals, optimisation, levels of
     /// detail) was baked into the bundle, so the game does not process them on load.
     pub baked_models: usize,
+    /// Block-compressed textures baked into the bundle (images and the images embedded in
+    /// models; see [`crate::texture_cache`]), so the game neither compresses them nor
+    /// decodes their files.
+    pub baked_textures: usize,
     /// Bundle size in bytes.
     pub bundle_bytes: u64,
     /// Size of the shipped executable in bytes.
@@ -324,6 +329,7 @@ pub fn export_game(
         return Err(ExportError::Project(format!("{PROJECT_FILE} missing")));
     }
     let (baked_models, bake_notes) = bake_model_geometry(&source, &mut pak);
+    let (baked_textures, texture_notes) = bake_textures(&source, &mut pak);
 
     let stem = sanitize_file_stem(&manifest.name);
     let (package, exe_dir, data_dir) = match target {
@@ -395,6 +401,7 @@ pub fn export_game(
     .note;
     let mut notes = player_details(&options.player_binary).warnings;
     notes.extend(bake_notes);
+    notes.extend(texture_notes);
     notes.extend(shipping_notes(
         target,
         signed,
@@ -409,6 +416,7 @@ pub fn export_game(
         bundle,
         asset_count: count,
         baked_models,
+        baked_textures,
         bundle_bytes,
         executable_bytes,
         signed,
@@ -461,6 +469,115 @@ fn bake_model_geometry(source: &FsAssetSource, pak: &mut PakWriter) -> (usize, V
     (count, notes)
 }
 
+/// Bakes the block-compressed version of every texture the game samples compressed
+/// ([`crate::texture_cache`]): a bundle has no cache directory, so without it the game
+/// would load those textures uncompressed. Images are baked for each use found in the
+/// project's scenes, prefabs and material assets (colour, data, normal map; the use decides
+/// the format), images nothing references for the use their name suggests
+/// ([`TextureUse::from_name`]), and models for their embedded images. Runs on the import
+/// pool, in parallel, reusing current cache entries. Returns the number of entries baked
+/// and notes for images that could not be.
+fn bake_textures(source: &FsAssetSource, pak: &mut PakWriter) -> (usize, Vec<String>) {
+    use rayon::prelude::*;
+    let files: Vec<String> = source
+        .list()
+        .into_iter()
+        .filter(|p| is_packable(p))
+        .collect();
+    let uses = texture_uses(source, &files);
+    let models: Vec<&String> = files
+        .iter()
+        .filter(|p| ember_core::import_settings::is_model_path(p))
+        .collect();
+    let (images, models) = crate::asset_import::on_import_pool(|| {
+        let images: Vec<_> = uses
+            .par_iter()
+            .map(|(path, usage)| {
+                crate::texture_cache::bake_texture(source, path, *usage)
+                    .map(|e| e.into_iter().collect::<Vec<_>>())
+            })
+            .collect();
+        let models: Vec<_> = models
+            .par_iter()
+            .map(|path| crate::texture_cache::bake_model_textures(source, path))
+            .collect();
+        (images, models)
+    });
+    let mut seen = std::collections::BTreeSet::new();
+    let mut notes = Vec::new();
+    for result in images.into_iter().chain(models) {
+        match result {
+            Ok(entries) => {
+                for (path, entry) in entries {
+                    if !seen.insert(path.clone()) {
+                        continue;
+                    }
+                    if let Err(e) = pak.add(&path, entry) {
+                        notes.push(format!("{path}: texture not baked ({e})"));
+                        seen.remove(&path);
+                    }
+                }
+            }
+            Err(e) => notes.push(format!(
+                "{e} (the texture is loaded uncompressed by the game)"
+            )),
+        }
+    }
+    (seen.len(), notes)
+}
+
+/// Every image of `files` with the ways the project samples it (see [`bake_textures`]).
+fn texture_uses(
+    source: &FsAssetSource,
+    files: &[String],
+) -> std::collections::BTreeSet<(String, TextureUse)> {
+    use crate::scene_manager::{material_asset_textures, scene_assets};
+    let shared: std::sync::Arc<dyn AssetSource> = std::sync::Arc::new(source.clone());
+    let mut uses = std::collections::BTreeSet::new();
+    let mut materials: std::collections::BTreeSet<String> = files
+        .iter()
+        .filter(|p| p.ends_with(ember_core::lookdev::MATERIAL_EXTENSION))
+        .cloned()
+        .collect();
+    for path in files {
+        let world = if path.ends_with(".scene.ron") {
+            match crate::scene_manager::prepare_scene(&shared, path, None, &|_| {}) {
+                Ok(prepared) => prepared.world,
+                Err(_) => continue,
+            }
+        } else if path.ends_with(".prefab.ron") {
+            let Ok(text) = source.read_string(path) else {
+                continue;
+            };
+            let Ok(prefab) = ember_core::scene::Prefab::from_ron(&text) else {
+                continue;
+            };
+            let mut world = ember_core::World::new();
+            if prefab.instantiate(&mut world, None, None).is_err() {
+                continue;
+            }
+            world
+        } else {
+            continue;
+        };
+        let used = scene_assets(&world);
+        uses.extend(used.textures);
+        materials.extend(used.materials);
+    }
+    uses.extend(material_asset_textures(source, &materials));
+    let referenced: std::collections::BTreeSet<String> =
+        uses.iter().map(|(p, _)| p.clone()).collect();
+    for path in files {
+        if ember_core::import_settings::is_texture_path(path) && !referenced.contains(path) {
+            uses.insert((path.clone(), TextureUse::from_name(path)));
+        }
+    }
+    // Only images of the project (a reference to a missing file has nothing to bake).
+    let present: std::collections::BTreeSet<&String> = files.iter().collect();
+    uses.retain(|(p, _)| present.contains(p));
+    uses
+}
+
 /// Marks a copied player executable as runnable (a player taken from a zip
 /// or another machine may have lost the bit; Unix hosts only, elsewhere the
 /// receiving system's unpacker decides).
@@ -502,6 +619,7 @@ mod tests {
     use crate::export_targets::tests::fake_binary;
     use ember_core::pak::PakAssetSource;
     use ember_core::project::create_project;
+    use ember_renderer::texture_options::BlockCompression;
 
     #[test]
     fn sanitizes_names() {
@@ -662,6 +780,120 @@ mod tests {
         .unwrap();
         assert!(progress.fraction() > 0.0);
         assert_eq!(reprocessed.scene.meshes, editor.scene.meshes);
+    }
+
+    /// Exports bake the compressed textures the game samples: images for each use the
+    /// project gives them (the use picks BC7 or BC5), images nothing references for the use
+    /// their name suggests, and models' embedded images. The game reads them without a
+    /// cache; a bundle without an entry loads the image uncompressed.
+    #[test]
+    fn exports_bake_compressed_textures() {
+        use crate::asset_import::{ModelDetail, parse_model, texture_options};
+        use crate::texture_cache::{TexturePixels, load_texture};
+        use ember_core::import_settings::{TextureImportSettings, settings_text};
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        create_project(&proj, "Textures").unwrap();
+        let png = |w: u32, h: u32| {
+            let img = image::RgbaImage::from_fn(w, h, |x, y| {
+                image::Rgba([(x * 7) as u8, (y * 5) as u8, 200, 255])
+            });
+            let mut out = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let write = |path: &str, bytes: &[u8]| {
+            let full = proj.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, bytes).unwrap();
+        };
+        write("textures/wall.png", &png(64, 32));
+        write("textures/bump.png", &png(32, 32));
+        write("textures/rock_normal.png", &png(16, 16));
+        write("textures/ui.png", &png(16, 16));
+        let exact = TextureImportSettings {
+            mipmaps: false,
+            ..TextureImportSettings::default()
+        };
+        write(
+            "textures/ui.png.import.ron",
+            settings_text("test", &exact).unwrap().as_bytes(),
+        );
+        write(
+            "materials/bumpy.material.ron",
+            br#"(base_color_texture: "textures/wall.png", normal_texture: "textures/bump.png")"#,
+        );
+        write(
+            "models/crate.glb",
+            &ember_renderer::samples::crate_glb().unwrap(),
+        );
+        let report = export_game(
+            &options(
+                proj.clone(),
+                tmp.path().join("out"),
+                fake_player(tmp.path()),
+            ),
+            |_| Vec::new(),
+        )
+        .unwrap();
+        // wall (colour), bump and rock_normal (BC5), the crate's four images.
+        assert!(report.baked_textures >= 7, "{report:?}");
+        let pak = PakAssetSource::open(&report.bundle).unwrap();
+        assert!(pak.cache_dir().is_none());
+        let fs = FsAssetSource::new(&proj);
+        let load = |assets: &dyn AssetSource, path: &str, usage| {
+            let (options, _) = texture_options(assets, path, usage);
+            load_texture(assets, path, &options).unwrap()
+        };
+        for (path, usage, format) in [
+            (
+                "textures/wall.png",
+                TextureUse::Color,
+                BlockCompression::Bc7,
+            ),
+            (
+                "textures/bump.png",
+                TextureUse::Normal,
+                BlockCompression::Bc5,
+            ),
+            (
+                "textures/rock_normal.png",
+                TextureUse::Normal,
+                BlockCompression::Bc5,
+            ),
+        ] {
+            let TexturePixels::Compressed(shipped) = load(&pak, path, usage) else {
+                panic!("{path} was not baked");
+            };
+            assert_eq!(shipped.format, format, "{path}");
+            let TexturePixels::Compressed(editor) = load(&fs, path, usage) else {
+                panic!("{path} not compressed in the editor");
+            };
+            assert_eq!(shipped, editor, "{path}");
+        }
+        // Without mipmaps nothing is compressed, so there is nothing to bake.
+        assert!(matches!(
+            load(&pak, "textures/ui.png", TextureUse::Color),
+            TexturePixels::Rgba(_)
+        ));
+        let model = parse_model(&pak, "models/crate.glb", ModelDetail::Full).unwrap();
+        assert!(model.scene.textures.iter().all(|t| t.compressed.is_some()));
+
+        // A bundle without the entries loads images uncompressed instead of compressing them
+        // at every start.
+        let mut writer = PakWriter::new();
+        for path in pak.list() {
+            if !path.starts_with(crate::texture_cache::BAKED_TEXTURE_DIR) {
+                writer.add(&path, pak.read(&path).unwrap()).unwrap();
+            }
+        }
+        let bare = PakAssetSource::from_bytes(writer.to_bytes()).unwrap();
+        assert!(matches!(
+            load(&bare, "textures/wall.png", TextureUse::Color),
+            TexturePixels::Rgba(_)
+        ));
+        let model = parse_model(&bare, "models/crate.glb", ModelDetail::Full).unwrap();
+        assert!(model.scene.textures.iter().all(|t| t.compressed.is_none()));
     }
 
     #[test]

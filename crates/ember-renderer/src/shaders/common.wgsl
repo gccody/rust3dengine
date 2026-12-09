@@ -71,3 +71,11 @@ fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
     let hi = pow((x + 0.055) / 1.055, vec3<f32>(2.4));
     return select(hi, lo, x <= vec3<f32>(0.04045));
 }
+
+// A tangent-space normal from a normal-map texel: x and y from red and green, z rebuilt from
+// them. Normal maps may be stored block-compressed as two channels (BC5, whose blue reads 0),
+// so the third channel is never read.
+fn unpack_normal_map(texel: vec4<f32>) -> vec3<f32> {
+    let xy = texel.xy * 2.0 - vec2<f32>(1.0);
+    return vec3<f32>(xy, sqrt(max(1.0 - dot(xy, xy), 0.0)));
+}

@@ -1810,9 +1810,10 @@ pub use navigation::{NavBakeReport, default_navmesh_path, default_navmesh_path_f
 mod import;
 pub use import::{
     CollisionImport, ColorSpace, IMPORT_SUFFIX, ImportOptions, ImportReport, MAX_IMPORT_FILES,
-    ModelImportSettings, NormalsImport, TEXTURE_SIZES, TangentsImport, TextureImportSettings,
-    TextureInfo, UpAxis, default_import_dir, gltf_dependencies, has_import_settings,
-    is_import_settings, is_model_path, is_texture_path, settings_path as import_settings_path,
+    ModelImportSettings, NormalsImport, TEXTURE_SIZES, TangentsImport, TextureCompression,
+    TextureImportSettings, TextureInfo, UpAxis, default_import_dir, gltf_dependencies,
+    has_import_settings, is_import_settings, is_model_path, is_texture_path,
+    settings_path as import_settings_path,
 };
 mod materials;
 pub use materials::{

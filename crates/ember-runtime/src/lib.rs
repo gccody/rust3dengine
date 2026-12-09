@@ -68,6 +68,7 @@ pub mod state;
 pub mod submit;
 pub mod surface_recovery;
 pub mod text_input;
+pub mod texture_cache;
 pub mod ui;
 pub mod window;
 pub mod window_settings;

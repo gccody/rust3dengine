@@ -18,6 +18,7 @@ use std::collections::BTreeSet;
 use ember_runtime::asset_import::{self, ModelDetail};
 use ember_runtime::core::assets::AssetSource;
 use ember_runtime::core::glam::{EulerRot, Quat, Vec3, Vec4};
+use ember_runtime::core::import_settings::TextureUse;
 use ember_runtime::core::lookdev::{self, MATERIAL_EXTENSION};
 use ember_runtime::core::scene::SceneSettings;
 use ember_runtime::core::{
@@ -28,6 +29,7 @@ use ember_runtime::renderer::{CameraDesc, GpuContext};
 use ember_runtime::scene_manager::{
     AssetUploadQueue, DecodedAsset, add_material_textures, material_asset_textures,
 };
+use ember_runtime::texture_cache;
 
 use crate::core::{EditorCore, EditorError, EditorResult};
 
@@ -182,22 +184,23 @@ fn read_material(assets: &dyn AssetSource, path: &str) -> Result<Material, Strin
     lookdev::parse_material(&text).map_err(|e| format!("{path}: {e}"))
 }
 
-/// Decodes textures for upload; ones that fail are left to the renderer (which reports
-/// them when it draws).
+/// Decodes textures for upload (or reads their stored compressed version; a preview never
+/// compresses one itself); ones that fail are left to the renderer (which reports them when
+/// it draws).
 fn decode_textures(
     assets: &dyn AssetSource,
-    textures: BTreeSet<(String, bool)>,
+    textures: BTreeSet<(String, TextureUse)>,
 ) -> Vec<DecodedAsset> {
     textures
         .into_iter()
-        .filter_map(|(path, srgb)| {
-            let (options, _) = asset_import::texture_options(assets, &path, srgb);
-            let image = asset_import::decode_texture(assets, &path, &options).ok()?;
+        .filter_map(|(path, usage)| {
+            let (options, _) = asset_import::texture_options(assets, &path, usage);
+            let pixels = texture_cache::load_texture_with(assets, &path, &options, false).ok()?;
             Some(DecodedAsset::Texture {
                 path,
-                srgb,
+                usage,
                 options,
-                image,
+                pixels,
             })
         })
         .collect()
