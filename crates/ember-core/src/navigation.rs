@@ -3,8 +3,11 @@
 //!
 //! They are plain data (scene files, undo, reflection and RPC handle them generically);
 //! `ember-navigation` does the work and `ember-runtime` connects the two. A scene has one
-//! navmesh, described by the lowest-id entity with a [`NavMeshSurface`]: it holds the bake
-//! settings and the path of the baked asset. Which geometry is baked follows a fixed,
+//! navmesh per *agent type*: agents of different sizes (a rat, a soldier, a tank) need
+//! meshes eroded and filtered for their radius, height, step and slope, so each
+//! [`NavMeshSurface`] bakes the mesh of one `agent_type` and each [`NavAgent`] walks on the
+//! mesh of its own type (the lowest-id surface wins when two share a type). The surface
+//! holds the bake settings and the path of the baked asset. Which geometry is baked follows a fixed,
 //! documented rule (see [`NavGeometrySource`]): static colliders by default, so the navmesh
 //! matches what agents collide with.
 
@@ -28,11 +31,15 @@ pub enum NavGeometrySource {
     Both,
 }
 
-/// Bake settings of the scene's navmesh and where the baked result is stored. The bake
-/// covers the whole scene, or the box `bounds` around this entity when it is non-zero.
+/// Bake settings of one navmesh of the scene (the one for agents of `agent_type`) and
+/// where the baked result is stored. The bake covers the whole scene, or the box `bounds`
+/// around this entity when it is non-zero.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NavMeshSurface {
+    /// Which agents walk on this mesh ([`NavAgent::agent_type`]); one surface per type.
+    /// Type 0 is the default (scenes from before agent types have only type 0).
+    pub agent_type: u32,
     /// Radius of the agents (m); walls are kept this far away.
     pub agent_radius: f32,
     /// Height of the agents (m); lower spaces are not walkable.
@@ -77,6 +84,7 @@ pub struct NavMeshSurface {
 impl Default for NavMeshSurface {
     fn default() -> Self {
         Self {
+            agent_type: 0,
             agent_radius: 0.4,
             agent_height: 1.8,
             max_slope_degrees: 45.0,
@@ -107,6 +115,9 @@ impl Default for NavMeshSurface {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NavAgent {
+    /// Which navmesh the agent walks on: the one whose [`NavMeshSurface::agent_type`]
+    /// matches (the default type's mesh, with a console warning, when there is none).
+    pub agent_type: u32,
     /// Top speed (m/s).
     pub speed: f32,
     /// Largest change of velocity per second (m/s²).
@@ -134,6 +145,7 @@ pub struct NavAgent {
 impl Default for NavAgent {
     fn default() -> Self {
         Self {
+            agent_type: 0,
             speed: 3.5,
             acceleration: 8.0,
             angular_speed: 360.0,
@@ -201,6 +213,17 @@ impl Default for NavObstacle {
     }
 }
 
+/// How agents traverse a [`NavLink`] (unless it is a teleporter).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NavLinkKind {
+    /// Along the straight line at the agent's speed (ladders, ramps).
+    #[default]
+    Straight,
+    /// Along a parabolic arc peaking `jump_height` above the higher end (gaps, ledges,
+    /// drops).
+    Jump,
+}
+
 /// An off-mesh link (jump, drop, ladder, teleporter) from `start` to `end`, both in the
 /// entity's local space, so moving the entity moves the link.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -218,8 +241,13 @@ pub struct NavLink {
     pub area: u8,
     /// How far from the mesh each end may be (m).
     pub radius: f32,
-    /// Agents jump to the end instantly instead of moving along the link.
+    /// Agents jump to the end instantly instead of moving along the link (overrides
+    /// `kind`).
     pub teleport: bool,
+    /// Straight line or jump arc.
+    pub kind: NavLinkKind,
+    /// Apex of a `Jump` arc above the higher end (m).
+    pub jump_height: f32,
 }
 
 impl Default for NavLink {
@@ -232,6 +260,8 @@ impl Default for NavLink {
             area: 1,
             radius: 0.5,
             teleport: false,
+            kind: NavLinkKind::Straight,
+            jump_height: 1.0,
         }
     }
 }
@@ -287,10 +317,23 @@ mod tests {
             ron::from_str::<NavObstacle>(&ron::to_string(&o).unwrap()).unwrap(),
             o
         );
-        let l = NavLink::default();
+        let l = NavLink {
+            kind: NavLinkKind::Jump,
+            jump_height: 2.5,
+            ..NavLink::default()
+        };
         assert_eq!(
             ron::from_str::<NavLink>(&ron::to_string(&l).unwrap()).unwrap(),
             l
+        );
+        // Scenes from before link kinds and agent types load with the defaults.
+        let old = ron::from_str::<NavLink>("(start: (0.0, 0.0, 0.0), teleport: true)").unwrap();
+        assert_eq!((old.kind, old.teleport), (NavLinkKind::Straight, true));
+        assert_eq!(
+            ron::from_str::<NavMeshSurface>("(agent_radius: 0.8)")
+                .unwrap()
+                .agent_type,
+            0
         );
         let v = NavArea {
             area: 3,

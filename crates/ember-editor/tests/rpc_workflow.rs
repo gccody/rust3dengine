@@ -1259,6 +1259,78 @@ fn agent_bakes_a_navmesh_and_plays_navigating_agents() {
         assert_eq!(call(&mut c, "nav.info", json!({}))["stale"], true);
         call(&mut c, "nav.bake", json!({}));
         assert_eq!(call(&mut c, "nav.info", json!({}))["stale"], false);
+        // A second navmesh for wide agents (agent type 1), baked on its own.
+        let wide = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "NavMesh Wide", "components": {"nav_mesh_surface": {"agent_type": 1, "agent_radius": 1.0, "cell_size": 0.15, "cell_height": 0.1}}}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let missing = c
+            .call("nav.bake", json!({"agent_type": 5}))
+            .unwrap()
+            .unwrap_err();
+        assert!(missing.message.contains("agent_type 5"), "{missing:?}");
+        let bad = c
+            .call("nav.bake", json!({"agent_type": -1}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(bad.code, codes::INVALID_PARAMS);
+        let bad = c
+            .call("nav.bake", json!({"settings": {"agent_type": 2}}))
+            .unwrap()
+            .unwrap_err();
+        assert!(bad.message.contains("agent_type"), "{bad:?}");
+        let info = call(&mut c, "nav.info", json!({"agent_type": 1}));
+        assert_eq!(info["loaded"], false, "not baked yet: {info}");
+        let report = call(&mut c, "nav.bake", json!({"agent_type": 1}));
+        assert_eq!(report["agent_type"], 1);
+        assert_eq!(report["surface"], wide);
+        assert_eq!(report["path"], "navmesh/main.agent1.navmesh");
+        assert_eq!(report["bakes"].as_array().unwrap().len(), 1);
+        let info = call(&mut c, "nav.info", json!({}));
+        assert_eq!(info["agent_type"], 0);
+        let types = info["agent_types"].as_array().unwrap();
+        assert_eq!(types.len(), 2, "{info}");
+        assert_eq!(types[1]["agent_type"], 1);
+        assert_eq!(types[1]["loaded"], true);
+        assert_eq!(types[1]["stale"], false);
+        let s = call(
+            &mut c,
+            "component.get",
+            json!({"id": wide, "component": "nav_mesh_surface"}),
+        );
+        assert_eq!(s["baked_path"], "navmesh/main.agent1.navmesh");
+        // The wide mesh keeps farther from the wall: its path around it is longer.
+        let narrow = call(
+            &mut c,
+            "nav.path",
+            json!({"from": [0.0, 0.0, -4.0], "to": [6.0, 0.0, -4.0]}),
+        );
+        let wide_path = call(
+            &mut c,
+            "nav.path",
+            json!({"from": [0.0, 0.0, -4.0], "to": [6.0, 0.0, -4.0], "agent_type": 1}),
+        );
+        assert_eq!(wide_path["agent_type"], 1);
+        assert_eq!(wide_path["found"], true);
+        assert!(
+            wide_path["length"].as_f64().unwrap() > narrow["length"].as_f64().unwrap(),
+            "{wide_path} vs {narrow}"
+        );
+        let debug = call(
+            &mut c,
+            "nav.debug",
+            json!({"agent_type": 1, "max_lines": 1}),
+        );
+        assert!(debug["total_triangles"].as_u64().unwrap() > 0);
+        // Baking everything bakes both, default first.
+        let all = call(&mut c, "nav.bake", json!({}));
+        assert_eq!(all["agent_type"], 0);
+        let bakes = all["bakes"].as_array().unwrap();
+        assert_eq!(bakes.len(), 2);
+        assert_eq!(bakes[1]["path"], "navmesh/main.agent1.navmesh");
         // An agent walks around the wall in play mode.
         call(
             &mut c,
@@ -1300,8 +1372,13 @@ fn agent_bakes_a_navmesh_and_plays_navigating_agents() {
         );
         assert_eq!(live["found"], true);
         call(&mut c, "play.stop", json!({}));
+        let cleared = call(&mut c, "nav.clear", json!({"agent_type": 1}));
+        assert_eq!(cleared["path"], "navmesh/main.agent1.navmesh");
+        assert_eq!(cleared["deleted"], true);
         let cleared = call(&mut c, "nav.clear", json!({}));
         assert_eq!(cleared["deleted"], true);
+        assert_eq!(cleared["cleared"].as_array().unwrap().len(), 2);
+        assert_eq!(cleared["cleared"][1]["deleted"], false, "already cleared");
         let info = call(&mut c, "nav.info", json!({}));
         assert_eq!(info["asset_exists"], false);
         assert_eq!(info["loaded"], false);

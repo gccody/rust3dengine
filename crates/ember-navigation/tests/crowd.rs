@@ -5,8 +5,8 @@ mod common;
 use common::*;
 use ember_navigation::glam::Vec3;
 use ember_navigation::{
-    AgentId, AgentParams, AgentState, Crowd, CrowdEvent, CrowdObstacle, InputGeometry, MoveRequest,
-    NavMesh, OffMeshLink,
+    AgentId, AgentParams, AgentState, Crowd, CrowdEvent, CrowdObstacle, InputGeometry, LinkKind,
+    MoveRequest, NavMesh, OffMeshLink,
 };
 
 fn arena() -> NavMesh {
@@ -133,7 +133,7 @@ fn agents_steer_around_obstacles_and_traverse_links() {
         bidirectional: true,
         cost: 1.0,
         area: 1,
-        teleport: false,
+        kind: LinkKind::Straight,
         user_id: 1,
     }]);
     let mut crowd = Crowd::new();
@@ -206,4 +206,125 @@ fn unreachable_targets_end_partial_and_arrive_at_the_closest_point() {
     assert!(a.is_partial());
     assert_eq!(a.state, AgentState::Arrived);
     assert!((a.pos.x - 9.6).abs() < 0.3, "{}", a.pos);
+}
+
+#[test]
+fn agents_jump_along_the_arc_of_jump_links() {
+    let mut g = InputGeometry::new();
+    floor(&mut g, 0.0, 0.0, 10.0, 6.0, 0.0);
+    floor(&mut g, 13.0, 0.0, 23.0, 6.0, 1.0);
+    let mut mesh = bake(g);
+    let height = 1.5;
+    mesh.set_off_mesh_links(vec![OffMeshLink {
+        start: Vec3::new(9.4, 0.0, 3.0),
+        end: Vec3::new(13.6, 1.0, 3.0),
+        radius: 0.5,
+        bidirectional: false,
+        cost: 1.0,
+        area: 1,
+        kind: LinkKind::Jump { height },
+        user_id: 1,
+    }]);
+    let mut crowd = Crowd::new();
+    crowd.add_agent(
+        AgentId(1),
+        AgentParams::default(),
+        Vec3::new(2.0, 0.0, 3.0),
+        &mesh,
+    );
+    crowd.request(AgentId(1), MoveRequest::Target(Vec3::new(20.0, 1.0, 3.0)));
+    let mut top: f32 = 0.0;
+    let mut kinds = Vec::new();
+    let mut max_remaining: f32 = 0.0;
+    let mut rose = false;
+    for _ in 0..600 {
+        crowd.update(&mesh, 1.0 / 60.0);
+        let a = crowd.agent(AgentId(1)).unwrap();
+        max_remaining = max_remaining.max(a.remaining_distance());
+        if let Some((_, kind, t)) = a.link_progress() {
+            assert!((0.0..=1.0).contains(&t));
+            kinds.push(kind);
+            top = top.max(a.pos.y);
+            rose |= a.vel.y > 0.5;
+            // Between the ends the agent is in the air, above the straight line.
+            let chord_y = a.pos.x.clamp(9.4, 13.6) - 9.4;
+            if t > 0.1 && t < 0.9 {
+                assert!(a.pos.y > chord_y / 4.2, "{} at t {t}", a.pos);
+            }
+        }
+        if a.state == AgentState::Arrived {
+            break;
+        }
+    }
+    let a = crowd.agent(AgentId(1)).unwrap();
+    assert_eq!(a.state, AgentState::Arrived, "{:?} at {}", a.state, a.pos);
+    assert!(!kinds.is_empty() && kinds.iter().all(|k| *k == LinkKind::Jump { height }));
+    // The apex is the jump height above the higher end (sampled at 60 Hz).
+    assert!((top - (1.0 + height)).abs() < 0.1, "apex {top}");
+    assert!(rose, "the velocity follows the arc");
+    // The remaining distance counted the arc, which is longer than the straight lines.
+    assert!(max_remaining > 18.0 + 0.5, "{max_remaining}");
+}
+
+#[test]
+fn agents_on_different_meshes_walk_their_own_and_avoid_each_other() {
+    // One corridor floor, baked for small and large agents: the large mesh keeps farther
+    // from the walls.
+    let mut g = InputGeometry::new();
+    floor(&mut g, 0.0, 0.0, 20.0, 4.0, 0.0);
+    let small = bake(g.clone());
+    let mut cfg = config();
+    cfg.agent_radius = 1.0;
+    let large = bake_with(g, cfg);
+    let bounds = |m: &NavMesh| m.bounds().unwrap();
+    assert!(bounds(&large).min.z > bounds(&small).min.z + 0.4);
+    let meshes = [&small, &large];
+    let mut crowd = Crowd::new();
+    let big = AgentParams {
+        radius: 1.0,
+        mesh: 1,
+        ..AgentParams::default()
+    };
+    crowd.add_agent(
+        AgentId(1),
+        AgentParams::default(),
+        Vec3::new(2.0, 0.0, 2.0),
+        &small,
+    );
+    crowd.add_agent(AgentId(2), big, Vec3::new(18.0, 0.0, 2.0), &large);
+    crowd.request(AgentId(1), MoveRequest::Target(Vec3::new(18.0, 0.0, 2.0)));
+    crowd.request(AgentId(2), MoveRequest::Target(Vec3::new(2.0, 0.0, 2.0)));
+    let mut closest = f32::MAX;
+    let mut big_min_z = f32::MAX;
+    for _ in 0..60 * 20 {
+        crowd.update_meshes(&meshes, 1.0 / 60.0);
+        let (a, b) = (
+            crowd.agent(AgentId(1)).unwrap(),
+            crowd.agent(AgentId(2)).unwrap(),
+        );
+        closest = closest.min(Vec3::new(a.pos.x - b.pos.x, 0.0, a.pos.z - b.pos.z).length());
+        big_min_z = big_min_z.min(b.pos.z);
+        if a.state == AgentState::Arrived && b.state == AgentState::Arrived {
+            break;
+        }
+    }
+    assert_eq!(crowd.agent(AgentId(1)).unwrap().state, AgentState::Arrived);
+    assert_eq!(crowd.agent(AgentId(2)).unwrap().state, AgentState::Arrived);
+    assert!(closest > 1.4 - 0.2, "they passed {closest} m apart");
+    assert!(
+        big_min_z >= bounds(&large).min.z - 0.05,
+        "the big agent kept to its mesh"
+    );
+    // A mesh index without a mesh leaves the agent invalid; moving it back re-plans.
+    crowd.set_params(AgentId(2), AgentParams { mesh: 5, ..big });
+    crowd.request(AgentId(2), MoveRequest::Target(Vec3::new(10.0, 0.0, 2.0)));
+    crowd.update_meshes(&meshes, 1.0 / 60.0);
+    assert_eq!(crowd.agent(AgentId(2)).unwrap().state, AgentState::Invalid);
+    crowd.set_params(AgentId(2), big);
+    for _ in 0..60 * 10 {
+        crowd.update_meshes(&meshes, 1.0 / 60.0);
+    }
+    let b = crowd.agent(AgentId(2)).unwrap();
+    assert_eq!(b.state, AgentState::Arrived, "{:?}", b.state);
+    assert!(b.pos.distance(Vec3::new(10.0, 0.0, 2.0)) < 0.5);
 }

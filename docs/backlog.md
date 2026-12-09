@@ -173,8 +173,6 @@ Remaining after the r4-gameplay fixes:
 
 ## Engine (from merged branches' own notes)
 
-* Navigation: links are straight lines (no jump arcs), one navmesh per scene
-  and agent size, carving rebakes tiles synchronously.
 * Game UI: no dropdown, no right-to-left text, world-space canvases have no
   depth test.
 * Rendering: equal-size shadow atlas tiles, no HDR LUTs, glTF samplers not

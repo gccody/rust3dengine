@@ -16,14 +16,23 @@
 //!
 //! Velocities of all agents are computed from the previous state before any agent moves,
 //! so the update does not depend on processing order either. Off-mesh links are traversed
-//! in a straight line (or instantly for teleporters).
+//! as their [`LinkKind`] says: along the straight line, along a parabolic jump arc (the
+//! agent's position follows the arc over time, at the agent's speed along it) or
+//! instantly for teleporters.
+//!
+//! A crowd can span several navmeshes, one per agent type (agents of different sizes
+//! walk on meshes baked for their size): each agent names its mesh by index
+//! ([`AgentParams::mesh`]) into the slice given to [`Crowd::update_meshes`], and agents on
+//! different meshes still avoid each other.
 
 use std::collections::{BTreeMap, HashMap};
 
 use glam::{Vec2, Vec3};
 
-use crate::navmesh::{NavMesh, NodeRef, QueryFilter};
-use crate::query::{NavQuery, PathPoint, PointKind, move_along_surface, straight_path};
+use crate::navmesh::{LinkKind, NavMesh, NodeRef, QueryFilter};
+use crate::query::{
+    NavQuery, PathPoint, PointKind, move_along_surface, points_length_on, straight_path,
+};
 
 /// Most neighbours considered by one agent.
 pub const MAX_NEIGHBORS: usize = 10;
@@ -56,6 +65,10 @@ pub struct AgentParams {
     pub time_horizon: f32,
     /// Local avoidance on or off.
     pub avoidance: bool,
+    /// Index of the agent's navmesh in the slice given to [`Crowd::update_meshes`] (0
+    /// with a single mesh). An index without a mesh leaves the agent
+    /// [`AgentState::Invalid`].
+    pub mesh: usize,
 }
 
 impl Default for AgentParams {
@@ -71,6 +84,7 @@ impl Default for AgentParams {
             separation_weight: 1.0,
             time_horizon: 1.5,
             avoidance: true,
+            mesh: 0,
         }
     }
 }
@@ -102,6 +116,8 @@ pub enum AgentState {
     OnLink {
         /// The link node.
         link: NodeRef,
+        /// How the link is traversed (the position follows [`LinkKind::point`]).
+        kind: LinkKind,
         /// Link entry.
         from: Vec3,
         /// Link exit.
@@ -176,6 +192,13 @@ pub struct CrowdAgent {
     new_vel: Vec3,
     /// `Arrived` was reported for the current target.
     notified: bool,
+    /// Length of `corners` as travelled (links at their traversal length), computed with
+    /// them.
+    path_len: f32,
+    /// Traversal length of the link being crossed.
+    link_len: f32,
+    /// Length of the path after the exit of the link being crossed.
+    rest_len: f32,
 }
 
 impl CrowdAgent {
@@ -219,11 +242,21 @@ impl CrowdAgent {
         if !self.has_path() {
             return 0.0;
         }
-        if let AgentState::OnLink { to, .. } = self.state {
-            return self.pos.distance(to)
-                + crate::query::path_length(self.corners.iter().skip(1).map(|c| c.pos));
+        if let AgentState::OnLink { t, .. } = self.state {
+            return (1.0 - t).max(0.0) * self.link_len + self.rest_len;
         }
-        crate::query::path_length(self.corners.iter().map(|c| c.pos))
+        if self.corners.len() < 2 {
+            return 0.0;
+        }
+        self.path_len
+    }
+
+    /// The link being traversed, its kind and progress in `[0, 1]`.
+    pub fn link_progress(&self) -> Option<(NodeRef, LinkKind, f32)> {
+        match self.state {
+            AgentState::OnLink { link, kind, t, .. } => Some((link, kind, t)),
+            _ => None,
+        }
     }
 
     /// The polygon the agent stands on.
@@ -291,6 +324,9 @@ impl Crowd {
             stuck_time: 0.0,
             new_vel: Vec3::ZERO,
             notified: false,
+            path_len: 0.0,
+            link_len: 0.0,
+            rest_len: 0.0,
         };
         snap(&mut agent, mesh, pos);
         self.agents.insert(id, agent);
@@ -301,12 +337,21 @@ impl Crowd {
         self.agents.remove(&id).is_some()
     }
 
-    /// Changes an agent's settings.
+    /// Changes an agent's settings. Moving it to another mesh ([`AgentParams::mesh`])
+    /// drops its corridor (and any link it was crossing): the next update puts it on the
+    /// new mesh and re-plans.
     pub fn set_params(&mut self, id: AgentId, params: AgentParams) {
         if let Some(a) = self.agents.get_mut(&id) {
             let filter_changed = a.params.filter != params.filter;
+            let mesh_changed = a.params.mesh != params.mesh;
             a.params = params.sanitized();
-            if filter_changed && a.target.is_some() {
+            if mesh_changed {
+                a.corridor.clear();
+                a.corners.clear();
+                a.state = AgentState::Invalid;
+                a.vel = Vec3::ZERO;
+            }
+            if (filter_changed || mesh_changed) && a.target.is_some() {
                 a.needs_path = true;
             }
         }
@@ -401,24 +446,36 @@ impl Crowd {
             .collect();
     }
 
-    /// Advances every agent by `dt` seconds and returns what happened.
+    /// Advances every agent by `dt` seconds on a single mesh and returns what happened.
     pub fn update(&mut self, mesh: &NavMesh, dt: f32) -> Vec<CrowdEvent> {
+        self.update_meshes(&[mesh], dt)
+    }
+
+    /// Advances every agent by `dt` seconds, each on its own mesh
+    /// (`meshes[agent.params.mesh]`), and returns what happened. Agents on different
+    /// meshes avoid each other like any others.
+    pub fn update_meshes(&mut self, meshes: &[&NavMesh], dt: f32) -> Vec<CrowdEvent> {
         self.events.clear();
         if !(dt.is_finite() && dt > 0.0) {
             return Vec::new();
         }
         let dt = dt.min(0.25);
-        self.plan(mesh);
-        self.steer(mesh, dt);
+        self.plan(meshes);
+        self.steer(meshes, dt);
         self.avoid(dt);
-        self.integrate(mesh, dt);
+        self.integrate(meshes, dt);
         std::mem::take(&mut self.events)
     }
 
-    fn plan(&mut self, mesh: &NavMesh) {
+    fn plan(&mut self, meshes: &[&NavMesh]) {
         let mut budget = self.max_replans_per_update.max(1);
-        let version = mesh.version();
         for (&id, a) in self.agents.iter_mut() {
+            let Some(&mesh) = meshes.get(a.params.mesh) else {
+                a.state = AgentState::Invalid;
+                a.corridor.clear();
+                continue;
+            };
+            let version = mesh.version();
             if a.state == AgentState::Invalid {
                 // Try to get back on the mesh.
                 let p = a.pos;
@@ -487,12 +544,15 @@ impl Crowd {
         }
     }
 
-    fn steer(&mut self, mesh: &NavMesh, dt: f32) {
+    fn steer(&mut self, meshes: &[&NavMesh], dt: f32) {
         for (&id, a) in self.agents.iter_mut() {
             a.desired_vel = Vec3::ZERO;
             if let AgentState::OnLink { .. } = a.state {
                 continue;
             }
+            let Some(&mesh) = meshes.get(a.params.mesh) else {
+                continue;
+            };
             // Pushed away after arriving (by other agents): walk back.
             if a.state == AgentState::Arrived
                 && a.has_path()
@@ -518,6 +578,7 @@ impl Crowd {
                 continue;
             }
             a.corners = straight_path(mesh, a.pos, a.path_end, &a.corridor);
+            a.path_len = points_length_on(mesh, &a.corners);
             // Off-mesh link ahead and close: start traversing it.
             if let Some(next) = a.corners.get(1).copied()
                 && next.kind == PointKind::LinkStart
@@ -526,15 +587,23 @@ impl Crowd {
                 && let Some(k) = a.corridor.iter().position(|&r| r == next.node)
                 && let Some((link, _entry, exit, _)) = mesh.link_node(next.node)
             {
-                let len = next.pos.distance(exit);
-                let duration = if link.teleport || a.params.max_speed <= 0.0 {
+                // From where the agent stands (within reach of the entry) to the exit.
+                let len = link.kind.length(a.pos, exit);
+                let duration = if link.kind == LinkKind::Teleport || a.params.max_speed <= 0.0 {
                     0.0
                 } else {
                     len / a.params.max_speed.max(0.01)
                 };
                 a.corridor.drain(..k);
+                a.link_len = len;
+                a.rest_len = a
+                    .corners
+                    .iter()
+                    .position(|c| c.kind == PointKind::LinkEnd)
+                    .map_or(0.0, |e| points_length_on(mesh, &a.corners[e..]));
                 a.state = AgentState::OnLink {
                     link: next.node,
+                    kind: link.kind,
                     from: a.pos,
                     to: exit,
                     t: 0.0,
@@ -733,7 +802,7 @@ impl Crowd {
         }
     }
 
-    fn integrate(&mut self, mesh: &NavMesh, dt: f32) {
+    fn integrate(&mut self, meshes: &[&NavMesh], dt: f32) {
         let ids: Vec<AgentId> = self.agents.keys().copied().collect();
         // Velocity and tentative positions.
         let mut targets: Vec<Vec3> = Vec::with_capacity(ids.len());
@@ -849,8 +918,12 @@ impl Crowd {
             let Some(a) = self.agents.get_mut(id) else {
                 continue;
             };
+            let Some(&mesh) = meshes.get(a.params.mesh) else {
+                continue;
+            };
             if let AgentState::OnLink {
                 link,
+                kind,
                 from,
                 to,
                 mut t,
@@ -862,9 +935,30 @@ impl Crowd {
                 } else {
                     (t + dt / duration).min(1.0)
                 };
-                a.pos = from.lerp(to, t);
+                let prev = a.pos;
+                a.pos = kind.point(from, to, t);
+                // The motion along the link (vertical too, for jump animations);
+                // teleports do not move continuously.
+                a.vel = if kind == LinkKind::Teleport {
+                    Vec3::ZERO
+                } else {
+                    (a.pos - prev) / dt
+                };
                 if t >= 1.0 {
                     a.pos = to;
+                    // The path after the exit, until the next steering update.
+                    if let Some(e) = a.corners.iter().position(|c| c.kind == PointKind::LinkEnd) {
+                        a.corners.drain(..e);
+                        a.corners[0].pos = to;
+                        a.corners[0].kind = PointKind::Start;
+                        a.path_len = a.rest_len;
+                    } else {
+                        a.corners.clear();
+                    }
+                    // Leave the link walking: keep the horizontal motion, within the
+                    // agent's speed.
+                    a.vel.y = 0.0;
+                    a.vel = a.vel.clamp_length_max(a.params.max_speed);
                     // Drop the link from the corridor.
                     if a.corridor.first() == Some(&link) {
                         a.corridor.remove(0);
@@ -884,6 +978,7 @@ impl Crowd {
                 } else {
                     a.state = AgentState::OnLink {
                         link,
+                        kind,
                         from,
                         to,
                         t,

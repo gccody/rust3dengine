@@ -8,6 +8,10 @@
 //! decoder never panics. Encoding is deterministic (tiles in grid order), so the same mesh
 //! always produces the same bytes. Off-mesh links are not stored: they belong to the scene
 //! and are attached at load time.
+//!
+//! Versions: 1 had no agent type; 2 adds the mesh's [`NavMesh::agent_type`] after the
+//! version. Version 1 files still decode (as agent type 0), so assets baked before
+//! agent types keep loading.
 
 use glam::Vec3;
 
@@ -16,8 +20,11 @@ use crate::error::DecodeError;
 use crate::geometry::Fnv;
 use crate::navmesh::{MAX_TILES, NavMesh, NavMeshParams, NavPoly, NavTile, tile_is_consistent};
 
-/// The version written by [`encode`] and read by [`decode`].
-pub const FORMAT_VERSION: u32 = 1;
+/// The version written by [`encode`]; [`decode`] reads it and every older version.
+pub const FORMAT_VERSION: u32 = 2;
+
+/// The oldest version [`decode`] reads.
+const MIN_FORMAT_VERSION: u32 = 1;
 
 /// Largest navmesh file [`decode`] accepts (256 MiB).
 pub const MAX_ENCODED_BYTES: usize = 256 * 1024 * 1024;
@@ -55,6 +62,7 @@ pub fn encode(mesh: &NavMesh) -> Vec<u8> {
     let mut w = Writer(Vec::new());
     w.0.extend_from_slice(MAGIC);
     w.u32(FORMAT_VERSION);
+    w.u32(mesh.agent_type());
     let c = mesh.config();
     for f in [
         c.agent_radius,
@@ -198,7 +206,7 @@ pub fn decode(bytes: &[u8]) -> Result<NavMesh, DecodeError> {
         return Err(DecodeError::Truncated);
     }
     let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    if version != FORMAT_VERSION {
+    if !(MIN_FORMAT_VERSION..=FORMAT_VERSION).contains(&version) {
         return Err(DecodeError::UnsupportedVersion(version, FORMAT_VERSION));
     }
     let (body, sum) = bytes.split_at(bytes.len() - 8);
@@ -210,6 +218,7 @@ pub fn decode(bytes: &[u8]) -> Result<NavMesh, DecodeError> {
         return Err(DecodeError::Checksum);
     }
     let mut r = Reader { b: body, pos: 12 };
+    let agent_type = if version >= 2 { r.u32()? } else { 0 };
     let mut f = [0.0f32; 12];
     for v in &mut f {
         *v = r.f32()?;
@@ -329,6 +338,7 @@ pub fn decode(bytes: &[u8]) -> Result<NavMesh, DecodeError> {
         return Err(DecodeError::Invalid("trailing bytes".into()));
     }
     let mut mesh = NavMesh::new(params, config, fingerprint);
+    mesh.set_agent_type(agent_type);
     mesh.set_area_costs(costs);
     if mesh.set_tiles(tiles) != 0 {
         return Err(DecodeError::Invalid("tiles could not be installed".into()));

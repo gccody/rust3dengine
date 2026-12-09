@@ -670,5 +670,25 @@
       transform: (translation: (0.0, 3.15, -1.0), rotation: (-0.707107, 0.0, 0.0, 0.707107), scale: (1.0, 1.0, 1.0)),
       area_light: (width: 2.4, height: 0.8, color: (1.0, 0.92, 0.8), intensity: 12.0, range: 12.0),
     ),
+    (
+      id: 408,
+      name: "NavMesh Large",
+      transform: (translation: (-50.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      nav_mesh_surface: (agent_type: 1, agent_radius: 0.7, bounds: (10.5, 4.0, 10.5), bake_at_runtime: true, area_costs: [1.0, 1.0, 3.0]),
+    ),
+    (
+      id: 409,
+      name: "Nav Jump",
+      transform: (translation: (-42.0, 0.0, -4.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      nav_link: (start: (0.0, 1.5, -0.6), end: (0.0, 0.0, 1.4), bidirectional: false, radius: 0.5, kind: Jump, jump_height: 0.5),
+    ),
+    (
+      id: 410,
+      name: "Nav Jumper",
+      transform: (translation: (-42.0, 2.5, -5.4), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      mesh_renderer: (mesh: Primitive(Capsule), material: (base_color: (0.85, 0.35, 0.9, 1.0), roughness: 0.4)),
+      nav_agent: (agent_type: 1, speed: 5.0, radius: 0.7, base_offset: 1.0),
+      script: (path: "scripts/nav_jumper.spk"),
+    ),
   ],
 )

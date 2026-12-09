@@ -59,9 +59,16 @@ pub struct NavPath {
 }
 
 impl NavPath {
-    /// Total length of the smoothed path.
+    /// Total length of the smoothed path, with off-mesh links counted as straight lines
+    /// (see [`NavPath::length_on`] for their real traversal length).
     pub fn length(&self) -> f32 {
         path_length(self.points.iter().map(|p| p.pos))
+    }
+
+    /// Total length of the path as agents travel it on `mesh`: like [`NavPath::length`],
+    /// but each off-mesh link counts its traversal length (the arc for jumps).
+    pub fn length_on(&self, mesh: &NavMesh) -> f32 {
+        points_length_on(mesh, &self.points)
     }
 
     /// The end point (the closest reachable point for partial paths).
@@ -80,6 +87,21 @@ pub fn path_length(points: impl IntoIterator<Item = Vec3>) -> f32 {
     for p in it {
         len += p.distance(prev);
         prev = p;
+    }
+    len
+}
+
+/// Length of a run of path points as agents travel it: segments that start at a
+/// [`PointKind::LinkStart`] use the link's traversal length ([`NavMesh::link_length`]).
+pub fn points_length_on(mesh: &NavMesh, points: &[PathPoint]) -> f32 {
+    let mut len = 0.0;
+    for w in points.windows(2) {
+        let chord = w[0].pos.distance(w[1].pos);
+        len += if w[0].kind == PointKind::LinkStart {
+            mesh.link_length(w[0].node).unwrap_or(chord)
+        } else {
+            chord
+        };
     }
     len
 }
@@ -305,8 +327,12 @@ impl NavQuery {
                 }
             };
             if cur.r.is_link() {
-                if let Some((l, _, exit, to)) = mesh.link_node(cur.r) {
-                    let cost = cur.pos.distance(exit) * l.cost * filter.cost(l.area);
+                if let Some((l, entry, exit, to)) = mesh.link_node(cur.r) {
+                    // The traversal length (the arc for jumps), from the link's entry.
+                    let len = mesh
+                        .link_length(cur.r)
+                        .unwrap_or_else(|| entry.distance(exit));
+                    let cost = len * l.cost * filter.cost(l.area);
                     if mesh.area_of(to).is_some_and(|a| filter.passes(a)) {
                         expand(
                             to,

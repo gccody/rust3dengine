@@ -1,6 +1,10 @@
-//! Navigation tools of the editor GUI: baking and clearing the scene's navmesh, the navmesh
-//! overlay in the scene view, and the inspector titles and actions of the navigation
-//! components.
+//! Navigation tools of the editor GUI: baking and clearing the scene's navmeshes, the
+//! navmesh overlay in the scene view, and the inspector titles and actions of the
+//! navigation components.
+//!
+//! A scene has one navmesh per agent type. The overlay shows the mesh of the agent type
+//! being worked on: the selected surface's or agent's type, else the default (lowest)
+//! type, so selecting a large agent shows the mesh it walks on.
 //!
 //! The work itself lives in [`EditorCore`] (`nav_bake`, `nav_clear`, `nav_debug_geometry`),
 //! shared with the `nav.*` RPC methods; this module only presents it. The overlay geometry is
@@ -38,6 +42,8 @@ pub struct NavToolsState {
     /// The navmesh revision the geometry shows (`Some(None)`: no navmesh); `None` forces a
     /// rebuild.
     revision: Option<Option<(u64, u64)>>,
+    /// The agent type whose navmesh is shown.
+    agent_type: Option<u32>,
     /// When the revision was last asked for.
     checked: Option<Instant>,
     /// The obstacles and links drawn, as last seen.
@@ -145,6 +151,21 @@ pub fn overlay_visible(core: &EditorCore, ui: &UiState) -> bool {
         .any(|&id| world.contains(id) && has_nav_component(world, id))
 }
 
+/// The agent type whose navmesh the overlay shows: that of the first selected entity with
+/// a navmesh surface or an agent, else the default type (`None`).
+pub fn overlay_agent_type(core: &EditorCore) -> Option<u32> {
+    let world = core.active_world();
+    core.selection.ids().iter().find_map(|&id| {
+        if !world.contains(id) {
+            return None;
+        }
+        world
+            .get::<NavMeshSurface>(id)
+            .map(|s| s.agent_type)
+            .or_else(|| world.get::<NavAgent>(id).map(|a| a.agent_type))
+    })
+}
+
 /// Collects the scene data the overlay draws besides the mesh into `out` (cleared first):
 /// obstacle and link components and where their entities are.
 fn collect_scene(world: &World, out: &mut Vec<Placed>) {
@@ -184,9 +205,14 @@ pub fn to_lines(segments: &[(Vec3, Vec3, Vec4)]) -> Vec<DebugLine> {
 /// the overlay is visible; `now` paces the asset check). Returns true when it was rebuilt.
 pub fn refresh(core: &EditorCore, state: &mut NavToolsState, now: Instant) -> bool {
     collect_scene(core.active_world(), &mut state.scratch);
-    let scene_changed = state.scratch != state.scene;
+    let mut scene_changed = state.scratch != state.scene;
     if scene_changed {
         std::mem::swap(&mut state.scene, &mut state.scratch);
+    }
+    let agent_type = overlay_agent_type(core);
+    if agent_type != state.agent_type {
+        state.agent_type = agent_type;
+        scene_changed = true;
     }
     let poll_due = state
         .checked
@@ -197,11 +223,11 @@ pub fn refresh(core: &EditorCore, state: &mut NavToolsState, now: Instant) -> bo
         return false;
     }
     state.checked = Some(now);
-    let revision = core.nav_revision();
+    let revision = core.nav_revision_for(agent_type);
     if !scene_changed && state.revision == Some(revision) {
         return false;
     }
-    let geo = core.nav_debug_geometry().unwrap_or_default();
+    let geo = core.nav_debug_geometry_for(agent_type).unwrap_or_default();
     state.lines = to_lines(&geo.lines);
     state.triangles = geo.triangles;
     state.revision = Some(revision);
@@ -296,31 +322,49 @@ pub fn fill_color(c: Vec4) -> Color32 {
     Color32::from_rgba_unmultiplied(to8(c.x), to8(c.y), to8(c.z), to8(c.w * 0.3))
 }
 
-/// Bakes the navmesh (menu, palette and inspector button).
+/// The status line of a finished bake of every agent type.
+pub fn bake_message(reports: &[crate::core::NavBakeReport]) -> String {
+    let mut parts: Vec<String> = reports
+        .iter()
+        .map(|rep| {
+            let mut msg = format!(
+                "Baked {}: {} polygons in {} tiles from {} objects ({:.0} ms)",
+                rep.path, rep.polys, rep.tiles, rep.entities, rep.total_ms
+            );
+            if rep.polys == 0 {
+                msg.push_str(" — nothing walkable: check the surface's geometry source and layers");
+            }
+            msg
+        })
+        .collect();
+    if parts.len() > 1 {
+        parts.insert(0, format!("{} agent types.", reports.len()));
+    }
+    parts.join(" ")
+}
+
+/// Bakes the navmesh of every agent type (menu, palette and inspector button).
 pub fn bake(core: &mut EditorCore, ui: &mut UiState) {
-    let r = core.nav_bake(None);
-    ui.report(r, |rep| {
-        let mut msg = format!(
-            "Baked {}: {} polygons in {} tiles from {} objects ({:.0} ms)",
-            rep.path, rep.polys, rep.tiles, rep.entities, rep.total_ms
-        );
-        if rep.polys == 0 {
-            msg.push_str(" — nothing walkable: check the surface's geometry source and layers");
-        }
-        msg
-    });
+    let r = core.nav_bake(None, None);
+    ui.report(r, |reports| bake_message(reports));
     invalidate(&mut ui.nav_tools);
 }
 
-/// Deletes the baked navmesh asset.
+/// Deletes the baked navmesh assets of every agent type.
 pub fn clear(core: &mut EditorCore, ui: &mut UiState) {
-    let r = core.nav_clear();
+    let r = core.nav_clear(None);
     ui.report(r, |v| {
-        let path = v["path"].as_str().unwrap_or_default();
-        if v["deleted"].as_bool().unwrap_or(false) {
-            format!("Deleted {path}")
-        } else {
+        let cleared = v["cleared"].as_array().cloned().unwrap_or_default();
+        let deleted: Vec<&str> = cleared
+            .iter()
+            .filter(|c| c["deleted"].as_bool().unwrap_or(false))
+            .filter_map(|c| c["path"].as_str())
+            .collect();
+        if deleted.is_empty() {
+            let path = v["path"].as_str().unwrap_or_default();
             format!("No baked navmesh at {path}")
+        } else {
+            format!("Deleted {}", deleted.join(", "))
         }
     });
     invalidate(&mut ui.nav_tools);
@@ -331,17 +375,43 @@ pub fn can_bake(core: &EditorCore) -> bool {
     core.prefab_mode().is_none() && ember_runtime::navigation::surface_entity(&core.world).is_some()
 }
 
-/// Extra inspector rows of a navmesh surface: what is baked, and the bake buttons. The
-/// buttons are returned as commands so they run through [`super::commands`] like the menu.
-pub fn surface_rows(u: &mut egui::Ui, core: &EditorCore, commands: &mut Vec<Command>) {
-    let summary = core.with_nav_mesh(|m| (m.poly_count(), m.tile_count()));
-    let text = match summary {
+/// The inspector summary of the navmesh of the surface on `id`.
+pub fn surface_summary(core: &EditorCore, id: EntityId) -> String {
+    let world = core.active_world();
+    let Some(agent_type) = world.get::<NavMeshSurface>(id).map(|s| s.agent_type) else {
+        return String::new();
+    };
+    let defining =
+        ember_runtime::navigation::surface_for(world, agent_type).is_some_and(|(sid, _)| sid == id);
+    if !defining {
+        return format!(
+            "{}  Ignored: another surface defines agent type {agent_type}",
+            icons::WARNING
+        );
+    }
+    let summary = core.with_nav_mesh_for(Some(agent_type), |m| {
+        (m.agent_type() == agent_type).then(|| (m.poly_count(), m.tile_count()))
+    });
+    match summary.flatten() {
         Some((polys, tiles)) => format!(
-            "{}  Baked: {polys} polygons in {tiles} tiles",
+            "{}  Baked (agent type {agent_type}): {polys} polygons in {tiles} tiles",
             icons::CHECK_CIRCLE
         ),
         None => format!("{}  Not baked yet", icons::INFO),
-    };
+    }
+}
+
+/// Extra inspector rows of a navmesh surface: what is baked, and the bake buttons. The
+/// buttons are returned as commands so they run through [`super::commands`] like the menu
+/// (they bake and clear every agent type's navmesh).
+pub fn surface_rows(
+    u: &mut egui::Ui,
+    core: &EditorCore,
+    id: EntityId,
+    commands: &mut Vec<Command>,
+) {
+    let text = surface_summary(core, id);
+    let baked = core.with_nav_mesh(|_| ()).is_some();
     u.add_space(2.0);
     u.label(
         egui::RichText::new(text)
@@ -353,16 +423,18 @@ pub fn surface_rows(u: &mut egui::Ui, core: &EditorCore, commands: &mut Vec<Comm
             Command::NavBake.enabled(core),
             egui::Button::new(format!("{}  Bake", Command::NavBake.icon())),
         )
-        .on_hover_text("Bake the navmesh from the scene's geometry and save it as an asset")
+        .on_hover_text(
+            "Bake every agent type's navmesh from the scene's geometry and save them as assets",
+        )
         .clicked()
         {
             commands.push(Command::NavBake);
         }
         if u.add_enabled(
-            summary.is_some(),
+            baked,
             egui::Button::new(format!("{}  Clear", Command::NavClear.icon())),
         )
-        .on_hover_text("Delete the baked navmesh asset (the settings are kept)")
+        .on_hover_text("Delete the baked navmesh assets (the settings are kept)")
         .clicked()
         {
             commands.push(Command::NavClear);
@@ -434,6 +506,67 @@ mod tests {
         let moved = scene(&w);
         w.insert(a, NavLink::default()).unwrap();
         assert_ne!(scene(&w), moved, "links count too");
+    }
+
+    #[test]
+    fn the_overlay_follows_the_selected_agent_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let (surface, agent, plain) = {
+            let w = &mut core.world;
+            let surface = w.spawn_named("Wide NavMesh");
+            w.insert(
+                surface,
+                NavMeshSurface {
+                    agent_type: 1,
+                    ..NavMeshSurface::default()
+                },
+            )
+            .unwrap();
+            let agent = w.spawn_named("Rat");
+            w.insert(
+                agent,
+                NavAgent {
+                    agent_type: 2,
+                    ..NavAgent::default()
+                },
+            )
+            .unwrap();
+            (surface, agent, w.spawn_named("Plain"))
+        };
+        assert_eq!(overlay_agent_type(&core), None);
+        core.selection.set(Some(surface));
+        assert_eq!(overlay_agent_type(&core), Some(1));
+        core.selection.set(Some(agent));
+        assert_eq!(overlay_agent_type(&core), Some(2));
+        core.selection.set(Some(plain));
+        assert_eq!(overlay_agent_type(&core), None);
+        // A change of shown agent type rebuilds the overlay.
+        let mut state = NavToolsState::default();
+        let t0 = Instant::now();
+        assert!(refresh(&core, &mut state, t0));
+        assert!(!refresh(&core, &mut state, t0));
+        core.selection.set(Some(surface));
+        assert!(
+            refresh(&core, &mut state, t0),
+            "another agent type is shown"
+        );
+        assert!(!refresh(&core, &mut state, t0));
+        // The surface's inspector line says it is not baked; a second surface of the same
+        // type is ignored.
+        assert!(surface_summary(&core, surface).contains("Not baked"));
+        let dup = core.world.spawn_named("Dup");
+        core.world
+            .insert(
+                dup,
+                NavMeshSurface {
+                    agent_type: 1,
+                    ..NavMeshSurface::default()
+                },
+            )
+            .unwrap();
+        assert!(surface_summary(&core, dup).contains("Ignored"));
+        assert_eq!(surface_summary(&core, plain), "");
     }
 
     #[test]
