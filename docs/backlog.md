@@ -50,12 +50,15 @@ file.
 
 Remaining after the r4-gameplay fixes:
 
-* Crash reports cover panics only (with the GPU and driver): a segfault or
-  abort (inside a graphics driver) leaves no report. Minidumps need a
-  signal/exception handler plus an out-of-process monitor
-  (`crash-handler` + `minidumper`), and installing the handler takes
-  `unsafe` engine code (`crash_handler::make_crash_event` is an `unsafe fn`)
-  that would need its own isolated module and review.
+* Minidumps of native crashes (`ember_runtime::crash::monitor`) are tested
+  on Linux only. Windows and macOS compile (Windows checked with
+  `cargo check --target x86_64-pc-windows-gnu`; macOS not compiled on the
+  Linux build machine, which has no macOS target installed) and use the
+  same crates (exception filter / exception ports), but no dump has been
+  written there yet: run `ember-player --ember-crash-test segv` (and
+  `abort`) on each and open the dump with `minidump-stackwalk`. On Windows
+  `std::process::abort` uses `__fastfail`, which bypasses every handler, so
+  aborts leave no minidump there by design.
 * Plain `cargo build --release` binaries still embed the build machine's
   cargo registry path (`~/.cargo/registry/src/...`, in panic locations of
   dependencies; workspace paths are already relative). Blocked on cargo's

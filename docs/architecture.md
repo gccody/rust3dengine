@@ -252,7 +252,18 @@ hooks and resume without a second `on_start`.
   `crashes/crash-<time>-<pid>.txt` with the message, location, backtrace,
   versions and the GPU with its driver (`crash::set_gpu`), with build-machine, cargo-home, target-directory and
   home-directory paths scrubbed (`tools/build_dist.py` additionally builds
-  distribution binaries with `--remap-path-prefix`);
+  distribution binaries with `--remap-path-prefix`); native crashes (a
+  segfault in a driver, an abort, a stack overflow) leave
+  `crashes/crash-<time>-<pid>.dmp`, a standard minidump, plus the same
+  text report, written by an out-of-process monitor (`crash::monitor`: the
+  player re-executed with `--ember-crash-monitor`, connected over a socket
+  in a private directory, exits with the game; ~4 ms at start-up, idle
+  otherwise) after the in-process handler (`crash/signal.rs`, the only
+  `unsafe` there) hands it the crash; the editor does the same in
+  `<config dir>/crashes`. Open dumps with `minidump-stackwalk`
+  (rust-minidump), Breakpad/Crashpad tools, WinDbg or Visual Studio;
+  symbols come from the shipped binary's symbol table (`dump_syms`). Tested
+  on Linux; Windows and macOS compile but are untested;
   `surface_recovery::SurfaceRecovery` escalates on wall-clock time with
   exponential backoff from reconfiguring a lost swapchain to recreating the
   surface and the GPU device (retried while the window stays open) and gives

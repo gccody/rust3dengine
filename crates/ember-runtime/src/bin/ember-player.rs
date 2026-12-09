@@ -7,7 +7,10 @@
 //! Shipping hygiene: release builds on Windows use the GUI subsystem (no
 //! console window); everything logged also goes to a rotating log file and
 //! panics leave a crash report, both in the game's per-user data directory
-//! (see `ember_core::userdata`). Save games and preferences live there too.
+//! (see `ember_core::userdata`); native crashes (a segfault in a driver, an
+//! abort) leave a minidump and a report there too, written by a small
+//! monitor process (the player re-executed with `--ember-crash-monitor`;
+//! `ember_runtime::crash::monitor`). Save games and preferences live there too.
 //! Lost surfaces and lost GPU devices are recovered step by step (see
 //! `ember_runtime::surface_recovery`); the window stays open while no GPU
 //! device can be created, and device creation is retried with backoff.
@@ -1134,6 +1137,11 @@ fn configure_session_env() -> Vec<(&'static str, String)> {
 
 fn main() -> Result<()> {
     let session_env = configure_session_env();
+    let args: Vec<String> = std::env::args().collect();
+    // The player re-executed as its own crash monitor (`crash::monitor`).
+    if let Some(code) = crash::monitor::run_if_requested(&args) {
+        std::process::exit(code);
+    }
     let assets = open_assets().inspect_err(|_| {
         // `main` prints the error to stderr: make it visible in a terminal.
         console::attach_parent_console();
@@ -1147,21 +1155,31 @@ fn main() -> Result<()> {
         .as_deref()
         .map(userdata::crashes_dir)
         .unwrap_or_else(|| std::env::temp_dir().join("ember-crashes"));
-    crash::install_panic_hook(
-        crash_dir,
-        CrashInfo {
-            game: manifest.name.clone(),
-            game_version: manifest.version.clone(),
-        },
-    );
+    let crash_info = CrashInfo {
+        game: manifest.name.clone(),
+        game_version: manifest.version.clone(),
+    };
+    crash::install_panic_hook(crash_dir.clone(), crash_info.clone());
     log::info!("ember-player: {}", build_info::this_build().describe());
     match &log_file {
         Ok(path) => log::info!("logging to {}", path.display()),
         Err(reason) => log::warn!("not writing a log file: {reason}"),
     }
+    // Native crashes (segfaults in drivers, aborts) leave minidumps.
+    if let Err(e) = crash::monitor::start(&crash_dir, &crash_info) {
+        log::warn!("no minidumps for native crashes in this run: {e}");
+    }
+    if let Some(test) = crash::monitor::TestCrash::from_args(&args) {
+        match test {
+            Ok(test) => {
+                log::logger().flush();
+                test.crash();
+            }
+            Err(e) => bail!(e),
+        }
+    }
     // From here on failures also reach the log file (release builds on
     // Windows have no console to print them to).
-    let args: Vec<String> = std::env::args().collect();
     let result = match MovieSettings::from_args(&args, &manifest) {
         Ok(Some(movie)) => record_movie(assets, &manifest, &movie),
         Ok(None) => run(assets, manifest, game_dir, &session_env),

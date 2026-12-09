@@ -12,14 +12,13 @@
 //! attach it to a bug report. Only the most recent [`MAX_CRASH_REPORTS`]
 //! reports are kept.
 //!
-//! Reports cover Rust panics. A crash that is not a panic (a segmentation
-//! fault inside a graphics driver, an abort) ends the process without
-//! running the hook and leaves no report: writing a minidump for those
-//! needs a signal/exception handler and an out-of-process monitor
-//! (`crash-handler` + `minidumper`), and installing that handler takes
-//! `unsafe` code in the engine (`crash_handler::make_crash_event` is an
-//! `unsafe fn` because the callback runs in a signal context), which the
-//! engine does not have; see `docs/backlog.md`.
+//! The panic hook covers Rust panics. A crash that is not a panic (a
+//! segmentation fault inside a graphics driver, an abort, a stack overflow)
+//! ends the process without running it; for those, [`monitor::start`] runs
+//! an out-of-process crash monitor that writes a minidump
+//! (`crash-<time>-<pid>.dmp`) and the same kind of text report next to the
+//! panic reports. Its signal/exception handler is the isolated `unsafe`
+//! module `crash/signal.rs` (listed in AGENTS.md).
 //!
 //! [`catch_platform_panic`] is the one deliberate exception: windowing
 //! libraries assert on what the operating system or display driver reports
@@ -46,6 +45,9 @@ use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+pub mod monitor;
+mod signal;
 
 /// Crash reports kept per game (older ones are deleted).
 pub const MAX_CRASH_REPORTS: usize = 20;
@@ -78,10 +80,13 @@ pub struct CrashReport {
     pub unix_time: u64,
     /// The GPU and driver the game was rendering with ([`set_gpu`]), if any.
     pub gpu: Option<GpuInfo>,
+    /// File name of the minidump written with this report (native crashes,
+    /// see [`monitor`]), in the same directory.
+    pub minidump: Option<String>,
 }
 
 /// The GPU a game renders with, as crash reports show it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GpuInfo {
     /// Adapter name (`NVIDIA GeForce RTX 4070`).
     pub name: String,
@@ -161,6 +166,7 @@ static GPU: std::sync::Mutex<Option<GpuInfo>> = std::sync::Mutex::new(None);
 /// crash reports written from now on. Hosts call it whenever they create a
 /// GPU device (also after recreating a lost one).
 pub fn set_gpu(info: Option<GpuInfo>) {
+    monitor::send_gpu(info.as_ref());
     *GPU.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = info;
 }
@@ -359,6 +365,9 @@ impl CrashReport {
                 .as_ref()
                 .map_or_else(|| "none".to_string(), GpuInfo::describe)
         );
+        if let Some(dump) = &self.minidump {
+            let _ = writeln!(out, "Minidump:       {dump}");
+        }
         let _ = writeln!(out, "Time:           {}", format_utc(self.unix_time));
         let _ = writeln!(out, "Thread:         {}", self.thread);
         let _ = writeln!(
@@ -380,30 +389,33 @@ impl CrashReport {
 /// `crash-<unix time>-<pid>.txt` and deletes all but the newest
 /// [`MAX_CRASH_REPORTS`] reports. Returns the new file's path.
 pub fn write_report(dir: &Path, report: &CrashReport) -> io::Result<PathBuf> {
+    write_report_for(dir, report, std::process::id())
+}
+
+/// [`write_report`] for the process `pid` (the crash monitor reports
+/// another process's crash).
+fn write_report_for(dir: &Path, report: &CrashReport, pid: u32) -> io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
-    let path = dir.join(format!(
-        "crash-{}-{}.txt",
-        report.unix_time,
-        std::process::id()
-    ));
+    let path = dir.join(format!("crash-{}-{pid}.txt", report.unix_time));
     ember_core::fsutil::atomic_write(&path, report.render().as_bytes())?;
-    prune(dir, MAX_CRASH_REPORTS);
+    prune(dir, "txt", MAX_CRASH_REPORTS);
     Ok(path)
 }
 
-/// Deletes the oldest `crash-*.txt` files beyond `keep` (by name, which
-/// sorts by time).
-fn prune(dir: &Path, keep: usize) {
+/// Deletes the oldest `crash-<time>-<pid>.<extension>` files beyond `keep`
+/// (by time, then name).
+fn prune(dir: &Path, extension: &str, keep: usize) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let suffix = format!(".{extension}");
     let mut reports: Vec<(u64, PathBuf)> = entries
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_str()?.to_string();
             let time = name
                 .strip_prefix("crash-")?
-                .strip_suffix(".txt")?
+                .strip_suffix(suffix.as_str())?
                 .split('-')
                 .next()?
                 .parse::<u64>()
@@ -491,9 +503,13 @@ pub fn install_panic_hook(dir: PathBuf, info: CrashInfo) {
             backtrace: std::backtrace::Backtrace::force_capture().to_string(),
             unix_time: unix_now(),
             gpu: current_gpu(),
+            minidump: None,
         };
         match write_report(&dir, &report) {
-            Ok(path) => log::error!("crash report written to {}", path.display()),
+            Ok(path) => {
+                log::error!("crash report written to {}", path.display());
+                monitor::send_panic(&path);
+            }
             Err(e) => log::error!("could not write a crash report to {}: {e}", dir.display()),
         }
         previous(panic);
@@ -539,6 +555,7 @@ mod tests {
             backtrace: "0: frame".into(),
             unix_time: t,
             gpu: None,
+            minidump: None,
         }
     }
 
@@ -613,6 +630,9 @@ mod tests {
         let mut r = report(0);
         r.location = None;
         assert!(r.render().contains("Location:       unknown"));
+        assert!(!text.contains("Minidump:"), "panic reports have no dump");
+        r.minidump = Some("crash-0-1.dmp".into());
+        assert!(r.render().contains("Minidump:       crash-0-1.dmp"));
     }
 
     #[test]
@@ -687,17 +707,46 @@ mod tests {
             write_report(&crashes, &report(t)).unwrap();
         }
         std::fs::write(crashes.join("notes.txt"), "keep me").unwrap();
-        prune(&crashes, MAX_CRASH_REPORTS);
+        std::fs::write(crashes.join("crash-1-2.dmp"), "dump").unwrap();
+        prune(&crashes, "txt", MAX_CRASH_REPORTS);
         let names: Vec<String> = std::fs::read_dir(&crashes)
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(
-            names.iter().filter(|n| n.starts_with("crash-")).count(),
+            names
+                .iter()
+                .filter(|n| n.starts_with("crash-") && n.ends_with(".txt"))
+                .count(),
             MAX_CRASH_REPORTS
         );
         assert!(!first.exists(), "oldest report pruned");
         assert!(names.contains(&"notes.txt".to_string()), "other files kept");
+        assert!(
+            names.contains(&"crash-1-2.dmp".to_string()),
+            "dumps pruned apart"
+        );
+        // Minidumps have their own, smaller limit.
+        for t in 2..10 {
+            std::fs::write(crashes.join(format!("crash-{t}-2.dmp")), "dump").unwrap();
+        }
+        prune(&crashes, "dmp", monitor::MAX_MINIDUMPS);
+        let dumps = std::fs::read_dir(&crashes)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".dmp"))
+            .count();
+        assert_eq!(dumps, monitor::MAX_MINIDUMPS);
+        assert!(crashes.join("crash-9-2.dmp").exists(), "newest kept");
+        assert_eq!(
+            std::fs::read_dir(&crashes)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".txt"))
+                .count(),
+            MAX_CRASH_REPORTS + 1,
+            "reports untouched"
+        );
     }
 }

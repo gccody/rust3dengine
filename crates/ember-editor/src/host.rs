@@ -151,6 +151,10 @@ impl HeadlessCapture {
     /// Creates a headless GPU context and renderer.
     pub fn new() -> Result<Self, String> {
         let ctx = GpuContext::new_headless().map_err(|e| e.to_string())?;
+        // Crash reports name the GPU and driver.
+        ember_runtime::crash::set_gpu(Some(ember_runtime::crash::GpuInfo::from_adapter(
+            &ctx.adapter.get_info(),
+        )));
         let renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb)
             .map_err(|e| e.to_string())?;
         Ok(Self {
