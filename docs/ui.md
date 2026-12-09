@@ -80,8 +80,10 @@ drawn after the 3D view in the camera's projection and, with `depth_test`
 hidden by the wall, and a panel half inside a crate is cut where it enters
 it. Turn `depth_test` off for markers that must stay visible through
 geometry. The pointer hits it through the canvas plane (geometry in front
-does not block clicks). A world canvas that is partly behind the camera is
-not drawn.
+does not block clicks). A world canvas that is partly behind the camera
+(a floor map the player walks over, a long banner seen from its end) is cut
+at the camera's near plane: its visible part is drawn and hit, and only a
+canvas entirely behind the camera disappears.
 
 ## Visuals
 
@@ -301,7 +303,13 @@ In the GUI editor:
 UI is drawn after the 3D frame through egui's tessellator and wgpu
 renderer. Images become textured meshes; consecutive meshes with the same
 texture and clip rect are merged into one draw call; clip rects become
-scissor rects (rotated masks clip to their bounding box). Colors are
+scissor rects. A mask that is not axis-aligned on screen (rotated, or on a
+tilted world-space canvas) clips exactly: its descendants carry the convex
+outline of every clipping ancestor, and the HUD cuts their tessellated
+triangles (images and text glyphs alike) to it on the CPU, interpolating
+texture coordinates and colors along the cut, before they reach the GPU.
+Hit testing uses the same outline. The same cut removes the part of a
+world-space canvas closer than the camera's near plane. Colors are
 display-space (sRGB) values with straight alpha (unlike material and light
 colors, which are linear): opaque colors are stored exactly as authored
 (the editor's hex field and picker for `ui_*` components read and write
@@ -321,9 +329,10 @@ draw these canvases untested.
 * Text has no per-span font sizes or bold/italic markup (only color
   spans). Fallback fonts are picked per character, not per word, and
   emoji are monochrome.
-* Rotated elements under a clipping parent are clipped to the parent's
-  bounding box; world-space canvases are culled entirely when partly behind
-  the camera.
+* Text on a world-space canvas is drawn as a flat, rotated block at its
+  projected position (it is not foreshortened with the canvas), so a text
+  element reaching behind the camera's near plane is skipped instead of
+  being cut.
 * A dropdown's rows are styled by the dropdown's fields (images, icon,
   colors, alignment), not built from a per-row prefab, so a row cannot hold
   other widgets.

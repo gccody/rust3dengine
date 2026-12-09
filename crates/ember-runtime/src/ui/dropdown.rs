@@ -19,7 +19,7 @@ use ember_core::ui::{UiDropdown, UiImage, UiText, UiTextDirection, UiVAlign};
 use ember_core::{EntityId, World};
 
 use super::UiEvent;
-use super::layout::{ComputedLayout, Rect2};
+use super::layout::{ComputedLayout, NodeClip, Rect2};
 
 /// Gap between the dropdown and its list, in canvas units.
 const GAP: f32 = 2.0;
@@ -252,26 +252,17 @@ pub(super) fn draw(
     let node = &layout.nodes[g.node];
     let alpha = node.alpha;
     let tint = |c: Vec4| Vec4::new(c.x, c.y, c.z, c.w * alpha);
-    // The list's own bounding box clips its rows (not the dropdown's ancestors: a dropdown
-    // in a scroll view opens over its edge).
-    let corners = g.rect.corners();
-    let mut screen = [Vec2::ZERO; 4];
-    for (k, c) in corners.into_iter().enumerate() {
-        let Some(s) = layout.to_screen(g.node, c) else {
-            return;
-        };
-        screen[k] = s;
+    // The list's own outline clips its rows (not the dropdown's ancestors: a dropdown in a
+    // scroll view opens over its edge), exactly when the list is rotated.
+    if g.rect
+        .corners()
+        .iter()
+        .any(|c| layout.to_screen(g.node, *c).is_none())
+    {
+        return;
     }
-    let list_clip = Rect2::bounding(&screen);
-    let rows_clip = {
-        let r = g.rows_rect();
-        let pts: Vec<Vec2> = r
-            .corners()
-            .into_iter()
-            .filter_map(|c| layout.to_screen(g.node, c))
-            .collect();
-        Rect2::bounding(&pts)
-    };
+    let list_clip = NodeClip::default().within(&layout.rect_screen_polygon(g.node, g.rect));
+    let rows_clip = NodeClip::default().within(&layout.rect_screen_polygon(g.node, g.rows_rect()));
     let slice_scale = finite_or(dd.slice_scale, 1.0).max(0.0);
     let sliced = |image: &str, color: Vec4, corner_radius: f32| UiImage {
         image: image.to_string(),
@@ -302,7 +293,7 @@ pub(super) fn draw(
         &background,
         tint(dd.list_color),
         list_tex,
-        None,
+        &NodeClip::default(),
     ) {
         push_mesh(cmds, m);
     }
@@ -330,7 +321,7 @@ pub(super) fn draw(
             &geo,
             tint(dd.separator_color),
             None,
-            Some(rows_clip),
+            &rows_clip,
         ) {
             push_mesh(cmds, m);
         }
@@ -356,7 +347,7 @@ pub(super) fn draw(
             &geo,
             tint(color),
             item_tex.clone(),
-            Some(rows_clip),
+            &rows_clip,
         ) {
             push_mesh(cmds, m);
         }
@@ -406,7 +397,7 @@ pub(super) fn draw(
             &geo,
             tint(dd.icon_color),
             Some(tex),
-            Some(rows_clip),
+            &rows_clip,
         ) {
             push_mesh(cmds, m);
         }
@@ -458,7 +449,8 @@ pub(super) fn draw(
                 scroll_x: 0.0,
                 outline: None,
                 shadow: None,
-                clip: Some(rows_clip),
+                clip: rows_clip.rect,
+                clip_shape: rows_clip.shape.clone(),
             };
             if cmds.len() < crate::hud::MAX_UI_COMMANDS {
                 cmds.push(UiCommand::TextBox(Box::new(super::draw::logical(tb, dpi))));
@@ -487,7 +479,7 @@ pub(super) fn draw(
             &geo,
             tint(Vec4::new(1.0, 1.0, 1.0, 0.35)),
             None,
-            Some(list_clip),
+            &list_clip,
         ) {
             push_mesh(cmds, m);
         }
@@ -619,7 +611,7 @@ mod tests {
     fn list_rows_draw_their_style_images_and_icons() {
         use crate::hud::UiCommand;
         use ember_core::ui::UiHAlign;
-        let (mut w, d) = setup(100.0, 3);
+        let (w, d) = setup(100.0, 3);
         {
             let mut dd = w.get_mut::<UiDropdown>(d).unwrap();
             dd.list_image = "assets/ui/panel.png".into();

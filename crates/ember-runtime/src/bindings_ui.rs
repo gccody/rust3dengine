@@ -916,6 +916,7 @@ fn quad_mesh(
         indices: vec![0, 1, 2, 0, 2, 3],
         texture,
         clip: None,
+        clip_shape: None,
     }
 }
 
@@ -1060,6 +1061,7 @@ fn immediate_button(s: &mut GameState, id: &str, label: &str, pos: Vec2, size: V
         outline: None,
         shadow: None,
         clip: Some(rect),
+        clip_shape: None,
     };
     let _ = push_ui(s, UiCommand::TextBox(Box::new(tb)));
     clicked

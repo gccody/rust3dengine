@@ -22,7 +22,7 @@ use ember_core::world::Uid;
 use ember_core::{EntityId, World};
 
 use super::image::{Geometry, UiTexture, image_geometry};
-use super::layout::{ComputedLayout, DrivenText, Rect2, UiResources, element_text_style};
+use super::layout::{ComputedLayout, DrivenText, NodeClip, Rect2, UiResources, element_text_style};
 use super::text::{TextStyle, shrink_to_fit};
 use crate::hud::{DepthPlane, UiCommand, UiMesh, UiTextBox, UiVertex, push_mesh};
 
@@ -271,20 +271,52 @@ pub(super) fn uniform_scale(layout: &ComputedLayout, i: usize) -> f32 {
     }
 }
 
-/// Maps element-space geometry of node `i` to a screen mesh.
+/// Maps element-space geometry of node `i` to a screen mesh clipped by `clip`. On a
+/// world-space canvas, geometry reaching behind the camera's near plane is cut at it first
+/// (in element space, where the cut is a straight line), so only its visible part is
+/// projected.
 pub(super) fn map_geometry(
     layout: &ComputedLayout,
     i: usize,
     g: &Geometry,
     color: Vec4,
     texture: Option<UiTexture>,
-    clip: Option<Rect2>,
+    clip: &NodeClip,
 ) -> Option<UiMesh> {
     if g.indices.is_empty() {
         return None;
     }
-    let mut vertices = Vec::with_capacity(g.pos.len());
-    for (p, uv) in g.pos.iter().zip(&g.uv) {
+    let near = layout
+        .visible_half_plane(i)
+        .filter(|h| g.pos.iter().any(|p| h.distance(*p) < 0.0));
+    let cut;
+    let (pos, uv, indices) = match near {
+        Some(h) => {
+            let mut verts: Vec<(Vec2, Vec2)> =
+                g.pos.iter().copied().zip(g.uv.iter().copied()).collect();
+            let mut indices = g.indices.clone();
+            super::clip::clip_triangles(
+                &[h],
+                &mut verts,
+                &mut indices,
+                |v| v.0,
+                |a, b, t| (a.0.lerp(b.0, t), a.1.lerp(b.1, t)),
+            );
+            if indices.is_empty() {
+                return None;
+            }
+            super::clip::compact(&mut verts, &mut indices);
+            cut = verts;
+            (
+                cut.iter().map(|v| v.0).collect::<Vec<_>>(),
+                cut.iter().map(|v| v.1).collect::<Vec<_>>(),
+                indices,
+            )
+        }
+        None => (g.pos.clone(), g.uv.clone(), g.indices.clone()),
+    };
+    let mut vertices = Vec::with_capacity(pos.len());
+    for (p, uv) in pos.iter().zip(&uv) {
         vertices.push(UiVertex {
             pos: layout.to_screen(i, *p)?,
             uv: *uv,
@@ -293,9 +325,10 @@ pub(super) fn map_geometry(
     }
     Some(UiMesh {
         vertices,
-        indices: g.indices.clone(),
+        indices,
         texture,
-        clip,
+        clip: clip.rect,
+        clip_shape: clip.shape.clone(),
     })
 }
 
@@ -413,7 +446,7 @@ impl Drawer<'_> {
             return;
         }
         let g = image_geometry(node.rect, img, tex.as_ref().map(UiTexture::size));
-        if let Some(mesh) = map_geometry(self.layout, i, &g, color, tex, node.clip) {
+        if let Some(mesh) = map_geometry(self.layout, i, &g, color, tex, &NodeClip::of(node)) {
             push_mesh(cmds, mesh);
         }
     }
@@ -468,7 +501,7 @@ impl Drawer<'_> {
         for s in &mut style.sections {
             s.color.w *= node.alpha;
         }
-        let mut clip = node.clip;
+        let mut clip = NodeClip::of(node);
         let field = driven.and_then(|d| {
             self.vs
                 .field
@@ -476,13 +509,7 @@ impl Drawer<'_> {
                 .filter(|f| f.field == d.field)
                 .map(|f| (d.clone(), f.clone()))
         });
-        let text_rect_clip = || {
-            let r = layout.screen_rect(i);
-            Some(match node.clip {
-                Some(c) => c.intersect(&r),
-                None => r,
-            })
-        };
+        let text_rect_clip = || NodeClip::of(node).within(&layout.screen_polygon(i));
         match text.overflow {
             UiTextOverflow::Overflow => {}
             UiTextOverflow::Clip => clip = text_rect_clip(),
@@ -519,6 +546,13 @@ impl Drawer<'_> {
             // Right-to-left text: lines broken and reordered here, drawn as given.
             style = self.res.measurer.visual(&style);
         }
+        // Text is drawn as a flat, rotated box at its projected origin: on a world-space
+        // canvas that only holds while the whole box is in front of the camera.
+        if let Some(h) = layout.visible_half_plane(i)
+            && rect.corners().iter().any(|c| h.distance(*c) < 0.0)
+        {
+            return;
+        }
         let Some(origin) = layout.to_screen(i, rect.min) else {
             return;
         };
@@ -548,7 +582,8 @@ impl Drawer<'_> {
                     )
                 },
             ),
-            clip,
+            clip: clip.rect,
+            clip_shape: clip.shape,
         };
         if let Some((d, f)) = field {
             self.field_text(i, &d, &f, &mut tb, px, cmds);
@@ -647,7 +682,7 @@ impl Drawer<'_> {
                 &g,
                 with_alpha(color, node.alpha),
                 None,
-                tb.clip,
+                &tb_clip(tb),
             ) {
                 push_mesh(cmds, m);
             }
@@ -670,7 +705,7 @@ impl Drawer<'_> {
                 g.quad(r, Rect2::from_min_size(Vec2::ZERO, Vec2::ONE));
             }
             let color = tb.style.sections.first().map_or(Vec4::ONE, |s| s.color);
-            if let Some(m) = map_geometry(self.layout, i, &g, color, None, tb.clip) {
+            if let Some(m) = map_geometry(self.layout, i, &g, color, None, &tb_clip(tb)) {
                 push_mesh(cmds, m);
             }
         }
@@ -691,7 +726,7 @@ impl Drawer<'_> {
                 &rect_geometry(r),
                 with_alpha(color, node.alpha),
                 None,
-                tb.clip,
+                &tb_clip(tb),
             ) {
                 push_mesh(cmds, m);
             }
@@ -744,7 +779,7 @@ impl Drawer<'_> {
                 Rect2::default(),
             );
         }
-        if let Some(m) = map_geometry(self.layout, i, &g, color, None, node.clip) {
+        if let Some(m) = map_geometry(self.layout, i, &g, color, None, &NodeClip::of(node)) {
             push_mesh(cmds, m);
         }
     }
@@ -762,6 +797,15 @@ pub fn immediate_text(style: TextStyle, pos: Vec2) -> UiTextBox {
         outline: None,
         shadow: None,
         clip: None,
+        clip_shape: None,
+    }
+}
+
+/// The clip of a text box (for the selection, caret and underline drawn with it).
+fn tb_clip(tb: &UiTextBox) -> NodeClip {
+    NodeClip {
+        rect: tb.clip,
+        shape: tb.clip_shape.clone(),
     }
 }
 
