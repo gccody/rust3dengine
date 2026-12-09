@@ -19,6 +19,16 @@ pub struct MeshHandle {
     pub(crate) generation: u32,
 }
 
+impl MeshHandle {
+    /// A handle no mesh ever has: draws of it are skipped. Hosts that keep their draw list
+    /// between frames ([`DrawChanges`]) put such draws where they removed draws in place,
+    /// instead of shifting every later draw (which would change them all).
+    pub const NONE: Self = Self {
+        index: u32::MAX,
+        generation: u32::MAX,
+    };
+}
+
 /// Handle to a GPU texture created by the renderer. Generational like [`MeshHandle`];
 /// a stale handle falls back to the default texture for its material slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -812,6 +822,11 @@ pub const DEFAULT_DECAL_LAYERS: u8 = 1;
 /// prepared in between (a probe capture, a frame without changes) makes it prepare every
 /// draw, which is always correct. Draws that are deformed or use a custom shader are
 /// prepared again every frame whatever the hint says.
+///
+/// Draws added to the list go to its end (from `kept` on) or into the place of draws that
+/// were removed; removed draws become draws of [`MeshHandle::NONE`] (reported as changed)
+/// rather than shifting the draws after them, so one spawned or despawned object changes
+/// only its own draws.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DrawChanges<'a> {
     /// Names this frame's draw list; unique per renderer for each list that differs.

@@ -1,7 +1,8 @@
 //! Frames that say which draws are unchanged ([`DrawChanges`]) reuse what the renderer
 //! derived from the others (packed draw data, bounds, sort keys, the uploaded draw buffer)
 //! and, for a still view, the culled lists and batches. Each must render exactly like the
-//! same draws prepared from scratch: after moved and recoloured draws, appended ones, a
+//! same draws prepared from scratch: after moved and recoloured draws, appended ones,
+//! draws removed in place (holes of `MeshHandle::NONE`) and draws filling those holes, a
 //! still or a moving camera, a skipped revision, and a destroyed mesh whose slot a new one
 //! took.
 
@@ -11,7 +12,7 @@ use common::*;
 use ember_renderer::glam::{Mat4, Vec2, Vec3, Vec4};
 use ember_renderer::{
     CameraDesc, DirectionalLightDesc, DrawChanges, DrawItem, FrameDesc, MaterialParams, MeshData,
-    RenderSettings, Renderer,
+    MeshHandle, RenderSettings, Renderer,
 };
 
 fn max_channel_difference(a: &Image, b: &Image) -> u8 {
@@ -205,7 +206,53 @@ fn reused_draws_render_like_fresh_ones() {
         changes(6, Some(5), n, &[]),
         "removed draw",
     );
+    // A draw removed in place (a hole of `MeshHandle::NONE`, as a host splicing its list
+    // leaves), the camera still: it disappears from the view's lists and the shadows.
+    let removed = draws[5];
+    let before_hole = render(
+        &mut reference,
+        &ctx,
+        &frame(moved, &settings(), &draws, None),
+        96,
+        96,
+    );
+    draws[5] = DrawItem {
+        mesh: MeshHandle::NONE,
+        ..removed
+    };
+    let holed = same_as_fresh(
+        &mut hinted,
+        &mut reference,
+        &ctx,
+        moved,
+        &draws,
+        changes(7, Some(6), n, &[5]),
+        "hole",
+    );
+    assert!(
+        max_channel_difference(&before_hole, &holed) > 50,
+        "the removed draw is gone"
+    );
+    // Another draw takes the hole's place, and one more is appended.
+    draws[5] = DrawItem {
+        material: MaterialParams::color(Vec4::new(0.1, 0.9, 0.2, 1.0), 0.0, 0.5),
+        transform: Mat4::from_translation(Vec3::new(-2.5, 1.5, -2.5)),
+        ..removed
+    };
     draws.push(appended);
+    let filled = same_as_fresh(
+        &mut hinted,
+        &mut reference,
+        &ctx,
+        moved,
+        &draws,
+        changes(8, Some(7), n, &[5]),
+        "filled hole",
+    );
+    assert!(
+        max_channel_difference(&holed, &filled) > 50,
+        "the draws in the hole and at the end show"
+    );
     // A base the renderer did not prepare last: everything is prepared again.
     draws[5].transform = Mat4::from_translation(Vec3::new(-2.5, 1.0, 0.0));
     let n = draws.len() as u32;
@@ -215,7 +262,7 @@ fn reused_draws_render_like_fresh_ones() {
         &ctx,
         moved,
         &draws,
-        changes(8, Some(7), n, &[]),
+        changes(10, Some(9), n, &[]),
         "unknown base",
     );
     // The cube is destroyed and a sphere takes its slot: the draws still holding the
@@ -231,7 +278,7 @@ fn reused_draws_render_like_fresh_ones() {
         &ctx,
         moved,
         &draws,
-        changes(9, Some(8), n, &[]),
+        changes(11, Some(10), n, &[]),
         "destroyed mesh",
     );
     let floor_only = render(

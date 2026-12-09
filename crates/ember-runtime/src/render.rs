@@ -15,7 +15,9 @@
 //! The draw list is kept between frames ([`RetainedDraws`]): an extraction redoes only
 //! the entities the world's change log lists (and those that change on their own), and
 //! tells the renderer which draws changed ([`ember_renderer::DrawChanges`]), so a large
-//! level standing still costs almost nothing to extract and prepare.
+//! level standing still costs almost nothing to extract and prepare. Entities that start
+//! or stop being drawn are spliced into the list (removed draws leave holes that later
+//! ones fill), so spawning one entity into such a level costs what that entity costs.
 //!
 //! Skinned glTF meshes ([`Skin`] component) get their joint palette built
 //! here from the joint entities' world transforms and the asset's inverse
@@ -685,9 +687,15 @@ impl DeformFrame {
 /// whose world transforms and activation follow them) and the volatile ones (levels of
 /// detail, deformed meshes, custom shaders), each rewritten in place. 20,000 resting
 /// meshes then cost nothing to extract, and the renderer reuses everything it derived
-/// from the draws that stayed (see [`ember_renderer::DrawChanges`]). Anything that
-/// changes the list's layout (an entity starts or stops being drawn, or draws a different
-/// number of primitives) extracts everything again.
+/// from the draws that stayed (see [`ember_renderer::DrawChanges`]).
+///
+/// The list's layout changes in place too. An entity that stops being drawn (despawned,
+/// hidden, deactivated) leaves a hole: its draws become [`hole`] draws, which the renderer
+/// skips, and the range is kept free. One that starts being drawn, or now draws a
+/// different number of primitives, takes a free range of exactly its size or is appended.
+/// Entities spawned and despawned every frame (projectiles, effects) then reuse the same
+/// slots, and the renderer prepares only their draws. Once holes make up more than a
+/// quarter of the list, the next extraction is a full one, which packs the list again.
 #[derive(Debug)]
 struct RetainedDraws {
     /// Where the next extraction reads the change log from (see
@@ -699,10 +707,89 @@ struct RetainedDraws {
     epoch: u64,
     /// Every drawn entity in ascending id order, with its slice of the draws.
     entities: Vec<RetainedEntity>,
-    /// Indices into `entities` of the volatile ones, ascending.
-    volatile: Vec<usize>,
-    /// Number of mesh draws (the mesh particles' draws follow).
+    /// The volatile entities, ascending.
+    volatile: Vec<EntityId>,
+    /// Number of mesh draws, holes included (the mesh particles' draws follow).
     mesh_draws: usize,
+    /// Free ranges of [`hole`] draws by length: the first draw of each.
+    holes: BTreeMap<u32, Vec<u32>>,
+    /// Number of [`hole`] draws among the mesh draws.
+    hole_draws: usize,
+    /// Storage `entities` is merged into when entities start being drawn (kept for its
+    /// capacity).
+    spare: Vec<RetainedEntity>,
+}
+
+impl RetainedDraws {
+    /// Turns `draws[first..first + count]` into holes and keeps the range free.
+    fn free(&mut self, draws: &mut [DrawItem], changed: &mut Vec<u32>, first: u32, count: u32) {
+        if count == 0 {
+            return;
+        }
+        let hole = hole();
+        for i in first..first + count {
+            draws[i as usize] = hole;
+            changed.push(i);
+        }
+        self.holes.entry(count).or_default().push(first);
+        self.hole_draws += count as usize;
+    }
+
+    /// Takes a free range of exactly `count` draws, if there is one.
+    fn take_hole(&mut self, count: u32) -> Option<u32> {
+        let ranges = self.holes.get_mut(&count)?;
+        let first = ranges.pop()?;
+        if ranges.is_empty() {
+            self.holes.remove(&count);
+        }
+        self.hole_draws -= count as usize;
+        Some(first)
+    }
+
+    /// Whether holes make up enough of the list that a full extraction should pack it.
+    fn fragmented(&self) -> bool {
+        self.hole_draws > (self.mesh_draws - self.hole_draws) / 4 + 64
+    }
+}
+
+/// The draw a removed entity's draws are replaced with while their range is free (see
+/// [`RetainedDraws`]): its mesh never resolves, so the renderer skips it.
+fn hole() -> DrawItem {
+    DrawItem {
+        mesh: MeshHandle::NONE,
+        material: MaterialParams::default(),
+        transform: Mat4::IDENTITY,
+        cast_shadows: false,
+        single_sided_shadows: false,
+        decal_layers: 0,
+        deform: None,
+        fade: 0.0,
+    }
+}
+
+/// [`RetainedEntity::count`] of an entity removed from the list during an extraction.
+const REMOVED: u32 = u32::MAX;
+
+/// Merges `added` (ascending ids, none of them in `entities`) into `entities` (ascending
+/// ids) through `spare`, which keeps its capacity between frames.
+fn merge_by_id(
+    entities: &mut Vec<RetainedEntity>,
+    added: &[RetainedEntity],
+    spare: &mut Vec<RetainedEntity>,
+) {
+    spare.clear();
+    spare.reserve(entities.len() + added.len());
+    let (mut a, mut b) = (entities.iter().peekable(), added.iter().peekable());
+    loop {
+        let next = match (a.peek(), b.peek()) {
+            (Some(x), Some(y)) if x.id < y.id => a.next(),
+            (Some(_), Some(_)) | (None, Some(_)) => b.next(),
+            (Some(_), None) => a.next(),
+            (None, None) => break,
+        };
+        spare.extend(next);
+    }
+    std::mem::swap(entities, spare);
 }
 
 /// One entity of [`RetainedDraws`]: its draws are `draws[first..first + count]`.
@@ -723,6 +810,8 @@ struct DrawDelta {
     base: Option<u64>,
     kept: u32,
     changed: Vec<u32>,
+    /// Mesh draws appended behind the kept ones (for [`SceneRenderer::reextracted_draws`]).
+    added: usize,
 }
 
 impl DrawDelta {
@@ -990,9 +1079,20 @@ impl SceneRenderer {
     /// How many draws the last extraction changed: `None` when it extracted every mesh
     /// renderer, else the draws that differ among those of the entities it extracted
     /// again (edited since the extraction before, or volatile: levels of detail, deformed
-    /// meshes, custom shaders); it kept the others. For tests and diagnostics.
+    /// meshes, custom shaders), the draws of entities that stopped being drawn (now holes)
+    /// and those of entities that started (in holes or appended); it kept the others.
+    /// For tests and diagnostics.
     pub fn reextracted_draws(&self) -> Option<usize> {
-        self.delta.base.map(|_| self.delta.changed.len())
+        self.delta
+            .base
+            .map(|_| self.delta.changed.len() + self.delta.added)
+    }
+
+    /// The length of the retained mesh draw list and how many of its draws are holes left
+    /// by entities that stopped being drawn (see `RetainedDraws`); `None` before the first
+    /// extraction. For tests and diagnostics.
+    pub fn retained_draw_slots(&self) -> Option<(usize, usize)> {
+        self.retained.as_ref().map(|r| (r.mesh_draws, r.hole_draws))
     }
 
     /// The color format this renderer draws into (must match the target).
@@ -1924,10 +2024,10 @@ impl SceneRenderer {
         }
         drop(gather);
         let _scope = ember_core::profiler::scope("extract: draws");
-        let (mut entities, mut volatile) = self
+        let (mut entities, mut volatile, spare) = self
             .retained
             .take()
-            .map(|r| (r.entities, r.volatile))
+            .map(|r| (r.entities, r.volatile, r.spare))
             .unwrap_or_default();
         entities.clear();
         volatile.clear();
@@ -1947,7 +2047,7 @@ impl SceneRenderer {
                 });
                 let count = cached.items.len();
                 if cached.deform.is_some() {
-                    volatile.push(entities.len());
+                    volatile.push(id);
                 }
                 entities.push(RetainedEntity {
                     id,
@@ -1975,7 +2075,7 @@ impl SceneRenderer {
                 let is_volatile =
                     self.extract_renderable(ctx, world, assets, camera, renderable, hit);
                 if is_volatile {
-                    volatile.push(entities.len());
+                    volatile.push(id);
                 }
                 entities.push(RetainedEntity {
                     id,
@@ -1997,6 +2097,7 @@ impl SceneRenderer {
         self.delta.base = None;
         self.delta.kept = 0;
         self.delta.changed.clear();
+        self.delta.added = 0;
         self.retained = Some(RetainedDraws {
             // Replaced by the caller (or the whole entry dropped without a cursor).
             cursor: world.change_cursor(),
@@ -2005,14 +2106,18 @@ impl SceneRenderer {
             entities,
             volatile,
             mesh_draws: self.draws.len(),
+            holes: BTreeMap::new(),
+            hole_draws: 0,
+            spare,
         });
     }
 
     /// Extracts again only the entities edited since the last extraction (`ids`, from the
     /// change log, with their subtrees) and the volatile ones, rewriting their draws in
-    /// place in the retained list. Returns `false`, having changed nothing that
-    /// [`Self::extract_all`] does not redo, when the list's layout changed: an entity
-    /// started or stopped being drawn or now draws a different number of primitives.
+    /// place in the retained list and splicing in or out the entities that start or stop
+    /// being drawn (see [`RetainedDraws`]). Returns `false`, having changed nothing that
+    /// [`Self::extract_all`] does not redo, when a full extraction is cheaper (most of the
+    /// world changed) or due (the list is fragmented).
     fn extract_changes(
         &mut self,
         ctx: &GpuContext,
@@ -2022,14 +2127,16 @@ impl SceneRenderer {
         inactive: &IdSet,
         ids: &[EntityId],
     ) -> bool {
-        let Some(retained) = self.retained.take() else {
+        let Some(mut retained) = self.retained.take() else {
             return false;
         };
-        let done = self.redo_entities(ctx, world, assets, camera, inactive, ids, &retained);
+        let kept = retained.mesh_draws as u32;
+        let done = self.redo_entities(ctx, world, assets, camera, inactive, ids, &mut retained);
         if done {
             self.delta.revision += 1;
             self.delta.base = Some(self.delta.revision - 1);
-            self.delta.kept = retained.mesh_draws as u32;
+            self.delta.kept = kept;
+            self.delta.added = retained.mesh_draws - kept as usize;
         }
         self.retained = Some(retained);
         done
@@ -2045,7 +2152,7 @@ impl SceneRenderer {
         camera: &CameraDesc,
         inactive: &IdSet,
         ids: &[EntityId],
-        retained: &RetainedDraws,
+        retained: &mut RetainedDraws,
     ) -> bool {
         // Everything whose world transform or activation follows an edit, and the
         // entities extracted every frame, in ascending id order (the order the deformation
@@ -2056,11 +2163,10 @@ impl SceneRenderer {
             // cache on the thread pool.
             return false;
         }
-        let volatile = retained.volatile.iter().map(|&i| retained.entities[i].id);
         let mut work: Vec<EntityId> = Vec::with_capacity(affected.len() + retained.volatile.len());
         work.extend(affected);
         let edited = work.len();
-        work.extend(volatile);
+        work.extend_from_slice(&retained.volatile);
         if edited > 0 && edited < work.len() {
             work.sort_unstable();
             work.dedup();
@@ -2075,21 +2181,36 @@ impl SceneRenderer {
             Option<&Lod>,
             hecs::Satisfies<&Skin>,
         )>();
+        // Entities that start being drawn (ascending, like `work`), and whether any entity
+        // stopped being drawn or changed whether it is volatile.
+        let mut added: Vec<RetainedEntity> = Vec::new();
+        let (mut removed, mut volatile_changed) = (false, false);
         for id in work {
-            let slot = retained
-                .entities
-                .binary_search_by_key(&id, |e| e.id)
-                .ok()
-                .map(|i| retained.entities[i]);
-            let drawn = world
-                .handle(id)
+            let index = retained.entities.binary_search_by_key(&id, |e| e.id).ok();
+            let handle = world.handle(id);
+            let drawn = handle
                 .and_then(|h| renderers.get(h))
                 .filter(|(mr, ..)| mr.visible && !inactive.contains(&id));
-            let (entry, (mr, global, lod, skinned)) = match (slot, drawn) {
-                (None, None) => continue,
-                (Some(entry), Some(drawn)) => (entry, drawn),
-                // Starts or stops being drawn.
-                _ => return false,
+            let Some((mr, global, lod, skinned)) = drawn else {
+                if handle.is_none() {
+                    // Despawned: its cached draws can go (hidden and inactive entities
+                    // keep theirs for when they come back).
+                    self.draw_cache.remove(&id);
+                }
+                if let Some(i) = index {
+                    // Stops being drawn: its draws become a hole.
+                    let entry = retained.entities[i];
+                    retained.free(
+                        &mut self.draws,
+                        &mut self.delta.changed,
+                        entry.first,
+                        entry.count,
+                    );
+                    retained.entities[i].count = REMOVED;
+                    removed = true;
+                    volatile_changed |= entry.volatile;
+                }
+                continue;
             };
             let transform = if interpolated {
                 render_transform(world, id).matrix()
@@ -2110,22 +2231,84 @@ impl SceneRenderer {
                 (id, mr, transform, lod, skinned),
                 hit,
             );
-            let count = self.draws.len() - first;
-            if count != entry.count as usize || volatile != entry.volatile {
-                return false;
-            }
-            // Only draws that differ are reported (an edit that changed nothing drawn,
-            // a volatile entity standing still, keeps the renderer's work).
-            let start = entry.first as usize;
-            for i in 0..count {
-                if self.draws[first + i] != self.draws[start + i] {
-                    self.draws[start + i] = self.draws[first + i];
-                    self.delta.changed.push((start + i) as u32);
+            let count = (self.draws.len() - first) as u32;
+            match index.map(|i| (i, retained.entities[i])) {
+                Some((i, entry)) if entry.count == count => {
+                    // Only draws that differ are reported (an edit that changed nothing
+                    // drawn, a volatile entity standing still, keeps the renderer's work).
+                    let start = entry.first as usize;
+                    for k in 0..count as usize {
+                        if self.draws[first + k] != self.draws[start + k] {
+                            self.draws[start + k] = self.draws[first + k];
+                            self.delta.changed.push((start + k) as u32);
+                        }
+                    }
+                    self.draws.truncate(first);
+                    volatile_changed |= volatile != entry.volatile;
+                    retained.entities[i].volatile = volatile;
+                }
+                slot => {
+                    // Starts being drawn or draws a different number of primitives: into a
+                    // free range of its size, else it stays where it was appended.
+                    if let Some((_, entry)) = slot {
+                        retained.free(
+                            &mut self.draws,
+                            &mut self.delta.changed,
+                            entry.first,
+                            entry.count,
+                        );
+                    }
+                    let placed = match retained.take_hole(count) {
+                        Some(start) => {
+                            let (start, n) = (start as usize, count as usize);
+                            self.draws.copy_within(first..first + n, start);
+                            self.delta.changed.extend(start as u32..(start + n) as u32);
+                            self.draws.truncate(first);
+                            start as u32
+                        }
+                        None => first as u32,
+                    };
+                    let entry = RetainedEntity {
+                        id,
+                        first: placed,
+                        count,
+                        volatile,
+                    };
+                    match slot {
+                        Some((i, old)) => {
+                            volatile_changed |= volatile != old.volatile;
+                            retained.entities[i] = entry;
+                        }
+                        None => {
+                            volatile_changed |= volatile;
+                            added.push(entry);
+                        }
+                    }
                 }
             }
-            self.draws.truncate(first);
         }
-        true
+        drop(renderers);
+        if removed {
+            retained.entities.retain(|e| e.count != REMOVED);
+        }
+        if !added.is_empty() {
+            merge_by_id(&mut retained.entities, &added, &mut retained.spare);
+        }
+        if volatile_changed {
+            retained.volatile.clear();
+            retained.volatile.extend(
+                retained
+                    .entities
+                    .iter()
+                    .filter(|e| e.volatile)
+                    .map(|e| e.id),
+            );
+        }
+        retained.mesh_draws = self.draws.len();
+        // Holes and the ranges they were filled from are reported out of order.
+        self.delta.changed.sort_unstable();
+        self.delta.changed.dedup();
+        !retained.fragmented()
     }
 
     /// Appends the draws of one renderable: its cached draws when `hit` (they are valid),

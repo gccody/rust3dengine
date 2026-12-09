@@ -165,14 +165,16 @@ the project README). Gaps it showed:
 The port of Godot's 3D physics tests compares rapier with Jolt (see the
 project README). The fixed problems are listed there; still open:
 
-* **One spawned, despawned, hidden or deactivated mesh re-extracts every
-  draw.** Idle and moving entities only cost their own draws now (20,000
-  resting boxes: 0.96 ms a frame, was 8.7 ms), but an entity that starts or
-  stops being drawn changes the retained draw list's layout, and
-  `SceneRenderer::extract` and the renderer then rebuild everything, as
-  every frame did before (~9 ms for the 20,000 boxes). Splicing the list
-  (or leaving holes the renderer skips) would make such frames cost what
-  they change.
+* **A frame that changes any draw culls and batches the whole view again.**
+  Spawning, despawning, hiding or deactivating one of the 20,000 resting
+  boxes now only rewrites that entity's draws (holes in the kept list; 10.5
+  → 1.3–1.6 ms of CPU, extraction 0.02–0.06 ms), but the renderer then
+  rebuilds the still view's culled lists and batches (0.7 ms) and the sun
+  cascades' caster lists (0.55 ms), as for a moving camera. Patching them
+  (drop the changed draws from the sorted lists, insert the re-culled ones,
+  keep the cascades when the casters' depth range is unchanged and hash
+  the casters order-independently) would make such a frame cost what it
+  changes.
 * **The first step of a pile-up is still slower than Jolt's for cylinders
   and for the sixteen piles** (535 ms against 311 ms for 500 cylinders,
   298–1364 ms against 126–330 ms for the islands). It creates ~300,000

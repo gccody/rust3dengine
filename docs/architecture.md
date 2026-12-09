@@ -296,15 +296,26 @@ extraction of the same view reads the change log through
 transform was recomputed is read again once it is) and extracts again only
 the edited entities with their subtrees, plus the volatile ones (levels of
 detail, deformed meshes, custom shaders), rewriting their draws in place.
-Anything that changes the list's layout (an entity starts or stops being
-drawn, or draws a different number of primitives), a different world, a
-dropped asset or more edits than a quarter of the drawn entities extracts
-everything as before. The frame tells the renderer which draws differ from
+Layout changes are spliced in place as well: an entity that stops being
+drawn (despawned, hidden, deactivated) leaves a hole (its draws become draws
+of `MeshHandle::NONE`, which the renderer skips, and the range goes on a free
+list by length), and one that starts being drawn, or now draws a different
+number of primitives, takes a free range of exactly its size or is appended.
+Entities spawned and despawned every frame reuse the same slots. Draws keep
+their slots, so the list is no longer in entity order (draws with equal sort
+keys, e.g. coplanar overlapping faces, may resolve in a different order than
+after a full extraction). A different world, a dropped asset, more edits than
+a quarter of the drawn entities, or holes making up more than a quarter of
+the list extract everything as before (which packs the list). The frame tells the renderer which draws differ from
 the previous list (`FrameDesc::draw_changes`, an `ember_renderer::DrawChanges`):
 it keeps each unchanged draw's packed data, bounds, sort keys and its part of
 the GPU draw buffer, and for a still camera over an idle scene also the culled
 lists and batches. 20,000 resting boxes (`projects/physics_tests`, broadphase
-test) cost 8.8 ms a frame before and 0.96 ms after (now GPU-bound).
+test) cost 8.8 ms a frame before and 0.96 ms after (now GPU-bound); a frame
+that spawns, despawns, hides or deactivates one of them costs 1.3–1.6 ms of
+CPU instead of 10.5 ms (the renderer culls and batches the still view's
+20,000 draws again, as for a moving camera; `layout_change_cost` in
+`crates/ember-runtime/tests/render_reuse.rs`).
 
 ## Physics details
 
