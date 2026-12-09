@@ -125,6 +125,12 @@ Remaining after the r4-gameplay fixes:
   masked surfaces only; a colour texture plus a normal map rather than a full
   material asset (roughness, metalness and emission are constants per decal).
 * Particles: trails are CPU-expanded strips (at most 2¹⁹ points per frame).
+* Audio: kira's cpal backend checks for a new default output device every
+  500 ms by opening it again; through ALSA's PipeWire plugin each check
+  creates a PipeWire context (loading its modules with `dlopen`, two
+  threads) on kira's stream thread (seen as 230 opens a minute in Truck
+  Town's benchmark). Kira has no setting for it; a patched copy or a
+  device-change notification instead of polling would remove it.
 
 ## Godot comparison (`projects/brackeys3d`, 2026-12-04)
 
@@ -261,9 +267,3 @@ ahead on every stage except two numbers:
   or parser (a binary cache of parsed prefabs), expanding prefabs without
   nested instances straight from the records, or loading the prefabs a
   scene's scripts name ahead of their first spawn.
-* **The player can hang on exit on the NVIDIA driver.** After the last
-  stage's `game.quit()`, the main thread sometimes spins inside
-  `libnvidia-glcore` during process teardown (Truck Town's 30 s stages hung
-  every time on 2026-12-09, with or without the Spark JIT; runs of 2 s
-  stages exit). The `BENCH` lines are already printed; `bench.sh` ends the
-  run with its 30-minute timeout.

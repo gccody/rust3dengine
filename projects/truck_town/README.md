@@ -122,6 +122,10 @@ Porting the demo drove these engine changes (each its own pull request):
   wheels, the write-back refreshes transforms once (#47).
 * Small steps run on a 4-thread pool with the vehicles' wheel casts in
   parallel (#48).
+* The player keeps one render thread instead of starting one per frame:
+  after the benchmark's 220,000 frames NVIDIA's driver spun for minutes in
+  its teardown when the game quit (still spinning 400 s later); the player
+  now exits right after the last stage.
 
 Traffic physics step over these changes: 1.07 -> 0.80 -> 0.76 -> 0.49 ms
 (worst step 3.4 -> 0.7 ms).

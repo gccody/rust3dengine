@@ -20,8 +20,9 @@
 //! hidden windows and the game must keep simulating.
 //!
 //! Rendering is pipelined: each frame the main thread extracts the scene the last
-//! simulation step left, then simulates the next step while an `ember-render`
-//! thread prepares and records the extracted frame and an `ember-submit` thread
+//! simulation step left, then simulates the next step while the long-lived
+//! `ember-render` thread (`ember_runtime::worker`)
+//! prepares and records the extracted frame and an `ember-submit` thread
 //! submits and presents the one before (`ember_runtime::submit`). A frame costs
 //! about the extraction plus the longer of the two halves and shows the game
 //! one step old.
@@ -92,6 +93,7 @@ use ember_runtime::window_settings::{
     FullscreenMode, MAX_MONITORS, MonitorInfo, VideoMode, centered_on, choose_video_mode,
     distinct_refresh_rates, distinct_resolutions, exclusive_size, find_monitor,
 };
+use ember_runtime::worker::Worker;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, Ime, MouseScrollDelta, WindowEvent};
@@ -108,15 +110,21 @@ const LOG_FILTER: &str =
 /// runs from the event loop at the idle rate.
 const REDRAW_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// The window's GPU device, surface and renderer.
+///
+/// Fields drop in declaration order, which is the safe teardown order: the
+/// submit thread finishes (presenting the last frame) and exits first, then
+/// the GPU resources go, the device (the last context clone) after them and
+/// the window last.
 struct Gfx {
-    window: Arc<Window>,
-    ctx: GpuContext,
-    surface: WindowSurface,
-    renderer: SceneRenderer,
-    health: Arc<GpuHealth>,
     /// Submits and presents the last frame on a render thread while the next
     /// one is simulated.
     submitter: FrameSubmitter,
+    renderer: SceneRenderer,
+    surface: WindowSurface,
+    health: Arc<GpuHealth>,
+    ctx: GpuContext,
+    window: Arc<Window>,
 }
 
 impl Gfx {
@@ -158,6 +166,10 @@ struct Player {
     /// recreated).
     window: Option<Arc<Window>>,
     gfx: Option<Gfx>,
+    /// Prepares and records frames while the main thread simulates (`None`
+    /// if it could not be started: frames are then rendered on the main
+    /// thread after the step).
+    render_thread: Option<RenderThread>,
     gamepads: GamepadBackend,
     recovery: SurfaceRecovery,
     /// When the last frame started.
@@ -197,6 +209,22 @@ struct RenderJob {
     screen_size: Vec2,
     /// The game's render scale (`display.set_render_scale`).
     render_scale: f32,
+}
+
+/// What the render thread gets for a frame: the GPU state, moved there and
+/// back every frame (see `ember_runtime::worker`), and the extracted frame.
+type RenderInput = (Gfx, SurfaceRecovery, PresentTracker, RenderJob);
+
+/// What comes back from the render thread: the GPU state and the outcome.
+type RenderOutput = (Gfx, SurfaceRecovery, PresentTracker, Rendered);
+
+/// The player's render thread, which lives as long as the player.
+type RenderThread = Worker<RenderInput, RenderOutput>;
+
+/// [`render`] on owned state (the render thread's job).
+fn render_owned((mut gfx, mut recovery, mut present_misses, job): RenderInput) -> RenderOutput {
+    let rendered = render(&mut gfx, &mut recovery, &mut present_misses, job);
+    (gfx, recovery, present_misses, rendered)
 }
 
 /// What the render thread did with a frame.
@@ -515,40 +543,51 @@ impl Player {
         // simulates the next step (one frame of latency, as with Bevy's pipelined
         // rendering). The two only meet again at the end of the frame.
         let job = if minimized { None } else { self.extract() };
-        let Player {
-            sim,
-            gfx,
-            recovery,
-            present_misses,
-            gamepads,
-            ..
-        } = self;
-        let rendered = std::thread::scope(|scope| {
-            let render = gfx.as_mut().zip(job).map(|(gfx, job)| {
-                std::thread::Builder::new()
-                    .name("ember-render".into())
-                    .spawn_scoped(scope, move || render(gfx, recovery, present_misses, job))
-            });
-            // Script output and errors are forwarded to the `log` crate by the
-            // engine log, so they appear on stderr and in the log file.
-            // While the pause menu is open the game stands still, input given
-            // to it meanwhile is dropped and unpausable audio keeps playing.
-            pause_menu::advance(sim, dt);
-            for request in std::mem::take(&mut sim.state.rumble_requests) {
-                gamepads.rumble(&request);
-            }
-            match render {
-                Some(Ok(handle)) => Some(
-                    handle
-                        .join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-                ),
-                Some(Err(e)) => {
-                    log::error!("cannot start the render thread: {e}");
-                    None
+        // The GPU state moves to the render thread for the frame and comes back
+        // with the outcome.
+        let input = match (job, self.gfx.is_some()) {
+            (Some(job), true) => self.gfx.take().map(|gfx| {
+                let recovery = std::mem::replace(&mut self.recovery, SurfaceRecovery::new());
+                let present_misses = std::mem::take(&mut self.present_misses);
+                (gfx, recovery, present_misses, job)
+            }),
+            _ => None,
+        };
+        let (started, inline) = match (input, self.render_thread.as_mut()) {
+            (Some(input), Some(thread)) => match thread.start(input) {
+                Ok(()) => (true, None),
+                Err(input) => (false, Some(input)),
+            },
+            (input, _) => (false, input),
+        };
+        // Script output and errors are forwarded to the `log` crate by the
+        // engine log, so they appear on stderr and in the log file.
+        // While the pause menu is open the game stands still, input given
+        // to it meanwhile is dropped and unpausable audio keeps playing.
+        pause_menu::advance(&mut self.sim, dt);
+        for request in std::mem::take(&mut self.sim.state.rumble_requests) {
+            self.gamepads.rumble(&request);
+        }
+        let output = if started {
+            match self.render_thread.as_mut().and_then(RenderThread::finish) {
+                Some(Ok(output)) => Some(output),
+                Some(Err(panic)) => std::panic::resume_unwind(panic),
+                None => {
+                    // The GPU state went with the thread (it cannot exit while
+                    // frames are pending, so this is not expected).
+                    self.error = Some(anyhow::anyhow!("the render thread is gone"));
+                    event_loop.exit();
+                    return;
                 }
-                None => None,
             }
+        } else {
+            inline.map(render_owned)
+        };
+        let rendered = output.map(|(gfx, recovery, present_misses, rendered)| {
+            self.gfx = Some(gfx);
+            self.recovery = recovery;
+            self.present_misses = present_misses;
+            rendered
         });
         match rendered {
             Some(Rendered::Presented(presenting)) => self.presenting = presenting,
@@ -1027,6 +1066,14 @@ impl ApplicationHandler for Player {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // GPU teardown in a fixed order while the event loop still runs: the
+        // render thread exits first (it is idle between frames), then the GPU
+        // state drops here (see `Gfx`), so no thread that used the driver exits
+        // while the device is destroyed.
+        if let Some(mut thread) = self.render_thread.take() {
+            thread.stop();
+        }
+        self.gfx = None;
         self.shutdown();
         self.finish_profile();
     }
@@ -1215,6 +1262,11 @@ fn run(
         sim,
         window: None,
         gfx: None,
+        render_thread: Worker::spawn("ember-render", render_owned)
+            .inspect_err(|e| {
+                log::warn!("cannot start the render thread ({e}); rendering on the main thread");
+            })
+            .ok(),
         gamepads: GamepadBackend::new(),
         recovery: SurfaceRecovery::new(),
         last_frame: Instant::now(),
