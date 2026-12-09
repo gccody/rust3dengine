@@ -36,7 +36,12 @@
 //! as an error (scripts see `false` and the reason is logged) instead of as
 //! garbage. The version allows migrations: version 1 — the untyped JSON
 //! document `{"format":"ember-save","version":1,"values":{...}}` used before
-//! typed values existed — is still read and converted on load.
+//! typed values existed — is still read and converted on load. Version 3
+//! adds structured values (`list` and `map`, see [`SaveValue`]); a document
+//! without them is still written as version 2, so engines from before
+//! structured values keep reading the saves they can understand, and a
+//! save that needs them is rejected by such an engine as a newer version
+//! instead of being misread.
 //!
 //! Slot names are case-insensitive (see [`backend`]); the previous version
 //! of every slot is kept as a backup and loaded automatically when the
@@ -56,18 +61,26 @@ use serde::{Deserialize, Serialize};
 use crate::pak::fnv1a64;
 
 pub mod backend;
+pub mod mirror;
 pub mod system;
 
 pub use backend::{
     BACKUP_EXTENSION, FsSaveBackend, MemorySaveBackend, SaveBackend, SlotVersion, StoreKind,
     canonical_slot_name,
 };
+pub use mirror::MirroredSaveBackend;
 pub use system::{SaveSystem, SlotInfo};
 
 /// Magic at the start of every current-format save file.
 pub const SAVE_MAGIC: &str = "EMBERSAVE";
-/// The format version written by this engine.
-pub const SAVE_FORMAT_VERSION: u32 = 2;
+/// The newest format version this engine reads and writes (documents
+/// without structured values are written as version 2, see the module
+/// docs).
+pub const SAVE_FORMAT_VERSION: u32 = 3;
+/// Deepest nesting of structured values (a list inside a map is depth 2).
+pub const MAX_VALUE_DEPTH: usize = 16;
+/// Most elements of one list or entries of one map.
+pub const MAX_CONTAINER_LEN: usize = 65_536;
 /// Longest slot name.
 pub const MAX_SLOT_NAME: usize = 64;
 /// Longest key.
@@ -192,18 +205,18 @@ pub fn validate_slot_name(name: &str) -> Result<(), SaveError> {
     Ok(())
 }
 
-fn validate_key(key: &str) -> Result<(), SaveError> {
+fn check_key(key: &str) -> Result<(), String> {
     if key.is_empty() || key.len() > MAX_KEY_LEN {
-        return Err(SaveError::InvalidKey(format!(
-            "keys must be 1-{MAX_KEY_LEN} bytes"
-        )));
+        return Err(format!("keys must be 1-{MAX_KEY_LEN} bytes"));
     }
     if key.chars().any(char::is_control) {
-        return Err(SaveError::InvalidKey(
-            "keys may not contain control characters".into(),
-        ));
+        return Err("keys may not contain control characters".into());
     }
     Ok(())
+}
+
+fn validate_key(key: &str) -> Result<(), SaveError> {
+    check_key(key).map_err(SaveError::InvalidKey)
 }
 
 /// A typed value in a save document.
@@ -222,6 +235,12 @@ pub enum SaveValue {
     Vec2([f32; 2]),
     /// 3D vector (finite components).
     Vec3([f32; 3]),
+    /// An ordered list of values (any types, nested up to
+    /// [`MAX_VALUE_DEPTH`], at most [`MAX_CONTAINER_LEN`] elements).
+    List(Vec<SaveValue>),
+    /// A map from string keys (as save keys: 1-256 bytes, no control
+    /// characters) to values, in key order.
+    Map(BTreeMap<String, SaveValue>),
 }
 
 impl SaveValue {
@@ -234,10 +253,55 @@ impl SaveValue {
             SaveValue::Str(_) => "str",
             SaveValue::Vec2(_) => "vec2",
             SaveValue::Vec3(_) => "vec3",
+            SaveValue::List(_) => "list",
+            SaveValue::Map(_) => "map",
         }
     }
 
+    /// Is this a list or a map?
+    pub fn is_structured(&self) -> bool {
+        matches!(self, SaveValue::List(_) | SaveValue::Map(_))
+    }
+
     fn check(&self) -> Result<(), String> {
+        self.check_at(1)
+    }
+
+    fn check_at(&self, depth: usize) -> Result<(), String> {
+        let container = |len: usize| {
+            if depth > MAX_VALUE_DEPTH {
+                Err(format!(
+                    "lists and maps nest at most {MAX_VALUE_DEPTH} deep"
+                ))
+            } else if len > MAX_CONTAINER_LEN {
+                Err(format!(
+                    "a list or map holds at most {MAX_CONTAINER_LEN} elements (got {len})"
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        match self {
+            SaveValue::List(items) => {
+                container(items.len())?;
+                for (i, v) in items.iter().enumerate() {
+                    v.check_at(depth + 1).map_err(|e| format!("[{i}]: {e}"))?;
+                }
+                Ok(())
+            }
+            SaveValue::Map(entries) => {
+                container(entries.len())?;
+                for (k, v) in entries {
+                    check_key(k).map_err(|e| format!("map key: {e}"))?;
+                    v.check_at(depth + 1).map_err(|e| format!("[{k:?}]: {e}"))?;
+                }
+                Ok(())
+            }
+            other => other.check_scalar(),
+        }
+    }
+
+    fn check_scalar(&self) -> Result<(), String> {
         match self {
             SaveValue::Float(f) if !f.is_finite() => Err(format!("{f} is not finite")),
             SaveValue::Vec2(v) if !v.iter().all(|c| c.is_finite()) => {
@@ -419,14 +483,25 @@ impl SaveData {
         self.values.iter()
     }
 
-    /// Encodes the document in the current file format.
+    /// Does the document hold lists or maps (and so need format version 3)?
+    pub fn has_structured_values(&self) -> bool {
+        self.values.values().any(SaveValue::is_structured)
+    }
+
+    /// Encodes the document in the current file format (version 2 when it
+    /// holds no structured values, see the module docs).
     pub fn encode(&self) -> Result<Vec<u8>, SaveError> {
         let body = serde_json::to_vec(self).map_err(|e| SaveError::Io(e.to_string()))?;
         if body.len() > MAX_SAVE_BYTES {
             return Err(SaveError::TooLarge);
         }
+        let version = if self.has_structured_values() {
+            SAVE_FORMAT_VERSION
+        } else {
+            2
+        };
         let mut out = format!(
-            "{SAVE_MAGIC} {SAVE_FORMAT_VERSION} {:016x} {}\n",
+            "{SAVE_MAGIC} {version} {:016x} {}\n",
             fnv1a64(&body),
             body.len()
         )
@@ -611,10 +686,10 @@ mod tests {
         let mut bad_header = bytes.clone();
         bad_header[10] = b'9';
         assert!(SaveData::decode(&bad_header).is_err());
-        assert!(SaveData::decode(b"EMBERSAVE 3 0000000000000000 2\n{}").is_err());
+        assert!(SaveData::decode(b"EMBERSAVE 4 0000000000000000 2\n{}").is_err());
         assert_eq!(
-            SaveData::decode(b"EMBERSAVE 3 0000000000000000 2\n{}"),
-            Err(SaveError::UnsupportedVersion(3))
+            SaveData::decode(b"EMBERSAVE 4 0000000000000000 2\n{}"),
+            Err(SaveError::UnsupportedVersion(4))
         );
         assert!(SaveData::decode(b"random garbage").is_err());
         assert!(SaveData::decode(&[0xff; 64]).is_err());
@@ -640,6 +715,92 @@ mod tests {
         .into_bytes();
         hostile.extend_from_slice(body.as_bytes());
         assert!(SaveData::decode(&hostile).is_err(), "oversized key");
+    }
+
+    fn list(items: Vec<SaveValue>) -> SaveValue {
+        SaveValue::List(items)
+    }
+
+    #[test]
+    fn structured_values_round_trip_as_version_3() {
+        let mut d = every_type();
+        assert!(
+            d.encode().unwrap().starts_with(b"EMBERSAVE 2 "),
+            "no lists: v2"
+        );
+        let mut inventory = BTreeMap::new();
+        inventory.insert("sword".to_string(), SaveValue::Int(1));
+        inventory.insert(
+            "potions".to_string(),
+            list(vec![
+                SaveValue::Str("red".into()),
+                SaveValue::Str("blue".into()),
+            ]),
+        );
+        d.set("inventory", SaveValue::Map(inventory)).unwrap();
+        d.set(
+            "path",
+            list(vec![
+                SaveValue::Vec3([1.0, 2.0, 3.0]),
+                SaveValue::Vec3([4.0, 5.0, 6.0]),
+            ]),
+        )
+        .unwrap();
+        d.set("empty", list(Vec::new())).unwrap();
+        let bytes = d.encode().unwrap();
+        assert!(bytes.starts_with(b"EMBERSAVE 3 "));
+        assert_eq!(SaveData::decode(&bytes).unwrap(), d);
+        assert_eq!(d.get("inventory").unwrap().type_name(), "map");
+        assert_eq!(d.get("path").unwrap().type_name(), "list");
+        // A version 2 file written by an older engine still loads.
+        let old = every_type().encode().unwrap();
+        assert_eq!(SaveData::decode(&old).unwrap(), every_type());
+    }
+
+    #[test]
+    fn structured_values_are_validated() {
+        let mut d = SaveData::new();
+        assert!(d.set("x", list(vec![SaveValue::Float(f64::NAN)])).is_err());
+        let mut bad_key = BTreeMap::new();
+        bad_key.insert("a\nb".to_string(), SaveValue::Int(1));
+        assert!(d.set("x", SaveValue::Map(bad_key)).is_err());
+        let mut empty_key = BTreeMap::new();
+        empty_key.insert(String::new(), SaveValue::Int(1));
+        assert!(d.set("x", SaveValue::Map(empty_key)).is_err());
+        // Depth.
+        let mut v = SaveValue::Int(0);
+        for _ in 0..MAX_VALUE_DEPTH {
+            v = list(vec![v]);
+        }
+        d.set("deep", v.clone()).unwrap();
+        assert!(d.set("deeper", list(vec![v])).is_err());
+        // Length.
+        assert!(
+            d.set(
+                "long",
+                list(vec![SaveValue::Bool(true); MAX_CONTAINER_LEN + 1])
+            )
+            .is_err()
+        );
+        // Hostile files with a valid checksum are rejected too.
+        let body = br#"{"values":{"x":{"t":"list","v":[{"t":"float","v":null}]}}}"#;
+        let mut hostile =
+            format!("EMBERSAVE 3 {:016x} {}\n", fnv1a64(body), body.len()).into_bytes();
+        hostile.extend_from_slice(body);
+        assert!(SaveData::decode(&hostile).is_err());
+        let nested = format!(
+            r#"{{"values":{{"x":{}{{"t":"int","v":1}}{}}}}}"#,
+            r#"{"t":"list","v":["#.repeat(40),
+            "]}".repeat(40)
+        );
+        let mut hostile = format!(
+            "EMBERSAVE 3 {:016x} {}\n",
+            fnv1a64(nested.as_bytes()),
+            nested.len()
+        )
+        .into_bytes();
+        hostile.extend_from_slice(nested.as_bytes());
+        assert!(SaveData::decode(&hostile).is_err(), "too deep");
     }
 
     #[test]

@@ -25,6 +25,7 @@ mod bindings_nav;
 mod bindings_particles;
 mod bindings_physics;
 mod bindings_platform;
+mod bindings_players;
 mod bindings_rebind;
 mod bindings_save;
 mod bindings_scene;

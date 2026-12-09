@@ -92,8 +92,14 @@ virtual pad and returns its id, `input.gamepad_button` / `input.gamepad_axis`
 drive it and `input.gamepad_disconnect` unplugs it (held buttons are
 released, as with a real cable pull). `input.text` types text for name-entry
 fields, and `input.action` reports the state of an input action (from the
-project's `input.ron`) after the last frame, so a test can check bindings
-without a script.
+project's `input.ron`) after the last frame (with `player`, one local
+player's instance), so a test can check bindings without a script.
+
+`input.actions` lists the project's action map and `input.set_action`,
+`input.remove_action`, `input.set_context` and `input.remove_context` edit
+`input.ron` with the same validation the game applies (a running game
+hot-reloads it). `input.rebind` / `input.reset_bindings` change the running
+game's bindings the way its controls menu would, leaving the file alone.
 
 ### Save games in play mode
 
@@ -103,7 +109,9 @@ preferences go to an in-memory store that lives as long as the editor (so
 `"project"` (`<project>/.ember/saves`, persistent) or `"user"` (the real
 per-user directory of the exported game) from the next `play.start`.
 `save.list`, `save.read` and `save.clear` inspect and reset whichever store
-is selected, with or without a running game.
+is selected, with or without a running game; `save.write` seeds a slot (or
+the preferences) in the form `save.read` returns, so a test can start from a
+prepared save, and `save.delete` removes one slot.
 ## Animation
 
 `model.import` brings a glTF/GLB model into the scene; if it has animations its
@@ -456,10 +464,19 @@ ember-ctl -p my_game level.place_prefab '{"path": "prefabs/crate.prefab.ron", "o
 | `input.gamepad_button` | `pad: int, button: string, down: bool` | Press/release a gamepad button (`South`/`A`, `East`/`B`, `West`/`X`, `North`/`Y`, `LeftBumper`, `RightBumper`, `LeftTrigger`, `RightTrigger`, `Select`, `Start`, `Guide`, `LeftStick`, `RightStick`, `DPadUp`/`Down`/`Left`/`Right`). |
 | `input.gamepad_axis` | `pad: int, axis: string, value: float` | Set a gamepad axis (`LeftX`, `LeftY`, `RightX`, `RightY`: -1..1, +Y up; `LeftTrigger`, `RightTrigger`: 0..1). Values are clamped. |
 | `input.text` | `text: string` | Type text into the running game (seen by `input.text()` / `input.edit_text()` next frame, or by the focused UI text field, which then keeps it from scripts; `"\b"` is Backspace). At most 1024 bytes per frame (the game's per-frame text buffer). Returns `{typed}`: characters accepted (fewer if earlier text this frame filled the buffer; control characters are dropped). |
-| `input.action` | `name: string` | State of an input action at the last frame: {down, pressed, released, value, vector, bindings}. |
+| `input.action` | `name: string, player?: int` | State of an input action at the last frame: {down, pressed, released, triggered, value, vector, bindings}; with `player`, that local player's instance (only its devices). |
+| `input.actions` | — | The project's action map (`input.ron`): {path, contexts: {name: {priority, enabled, consume}}, actions: {name: {kind, bindings, threshold, context, interaction}}}. Bindings use the text form (`key:Space`, `stick:Right~invert_y`); `interaction` is `press`, `hold:S`, `tap:S` or `double_tap:S`. |
+| `input.set_action` | `name: string, kind?: "button"\|"axis"\|"vector", bindings?: [string], threshold?: float, context?: string, interaction?: string` | Create or replace an action in the project's `input.ron` (omitted fields keep the existing value, or the default for a new action). Validated like the game validates it; the file is rewritten in canonical form (comments are not kept). A running game hot-reloads it. Returns the action. |
+| `input.remove_action` | `name: string` | Remove an action from the project's `input.ron`. Returns {removed}. |
+| `input.set_context` | `name: string, priority?: int, enabled?: bool, consume?: bool` | Create or replace a context in the project's `input.ron` (omitted fields keep the existing value, or the default). Returns the context. |
+| `input.remove_context` | `name: string` | Remove a context that no action belongs to from the project's `input.ron`. Returns {removed}. |
+| `input.rebind` | `name: string, bindings: [string]` | Replace an action's bindings in the running game, as its controls menu would (`input.ron` is unchanged; the game's `input.export_bindings` sees the change). All bindings are validated first. |
+| `input.reset_bindings` | — | Restore every action of the running game to `input.ron`. |
 | `save.mode` | `mode?: "memory"\|"project"\|"user"` | Where play mode keeps saves and prefs (see above). Sets it when given; applies from the next `play.start`. Returns {mode}. |
 | `save.list` | `store?: "saves"\|"prefs" (saves)` | Slot names in the play-mode store. Returns {slots}. |
 | `save.read` | `slot: string, store?: "saves"\|"prefs" (saves)` | Decoded contents of a slot: {exists, values: {key: {type, value}}}. Corrupt slots are an error. |
+| `save.write` | `slot: string, values: {key: {type, value}}, store?: "saves"\|"prefs" (saves), meta?: {string: string}, schema?: int, merge?: bool (false)` | Write a slot of the play-mode store, e.g. to seed a save before `play.start`. Values use the `save.read` form: types `int`, `float`, `bool`, `str`, `vec2`, `vec3`, `list` (value: `[{type, value}]`) and `map` (value: `{key: {type, value}}`). With `merge`, the values and metadata are added to the existing slot. The prefs store has the one slot `"prefs"` (the default there). Returns {slot, keys}. |
+| `save.delete` | `slot: string, store?: "saves"\|"prefs" (saves)` | Delete one slot of the play-mode store (and its backup). Returns {deleted}. |
 | `save.clear` | `store?: "saves"\|"prefs" (both)` | Delete every slot of the play-mode store. Returns {deleted}. |
 | `log.read` | `since?: int` | Log entries after sequence number `since`. |
 | `log.clear` | — | Clear the log. |

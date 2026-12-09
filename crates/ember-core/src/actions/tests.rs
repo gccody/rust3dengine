@@ -604,20 +604,48 @@ fn context_changes_only_suppress_controls_held_before_them() {
 }
 
 #[test]
-fn a_bounce_suppressed_by_a_rebaseline_is_no_release() {
+fn a_bounce_after_a_rebaseline_is_a_new_press() {
     let mut a = set(SAMPLE);
     let mut input = InputState::new();
     input.press_key(Key::Space);
     assert!(frame(&mut a, &mut input, "jump").pressed);
     // A rebinding while Space is held, then Space bounces before the next
-    // evaluation: the action stays down without any edge.
+    // evaluation: the player released and pressed it again after the
+    // change, so that is a release and a new press.
     a.add_binding("jump", Binding::Key(Key::K)).unwrap();
     input.release_key(Key::Space);
     input.press_key(Key::Space);
     let s = frame(&mut a, &mut input, "jump");
-    assert!(s.down && !s.pressed && !s.released, "{s:?}");
+    assert!(s.down && s.pressed && s.released, "{s:?}");
     let s = frame(&mut a, &mut input, "jump");
     assert!(s.down && !s.pressed && !s.released, "{s:?}");
+    // Held through a change without a bounce: no edge.
+    a.add_binding("jump", Binding::Key(Key::L)).unwrap();
+    let s = frame(&mut a, &mut input, "jump");
+    assert!(s.down && !s.pressed && !s.released, "{s:?}");
+}
+
+#[test]
+fn a_press_before_a_change_is_not_a_press_in_a_later_fixed_step() {
+    let mut a = set(SAMPLE);
+    let mut input = InputState::new();
+    // K goes down in a frame that runs no fixed step; the frame layer
+    // evaluates, then the game binds K. The fixed layer still holds the
+    // press edge from before the change, which must not fire.
+    input.press_key(Key::K);
+    a.update(&input, DT);
+    input.end_frame();
+    a.add_binding("jump", Binding::Key(Key::K)).unwrap();
+    input.set_fixed_context(true);
+    a.update(&input, DT);
+    let s = a.sample("jump", true).unwrap();
+    assert!(s.down && !s.pressed, "{s:?}");
+    input.end_fixed_step();
+    // A real bounce later in the fixed layer is a press.
+    input.release_key(Key::K);
+    input.press_key(Key::K);
+    a.update(&input, DT);
+    assert!(a.sample("jump", true).unwrap().pressed);
 }
 
 #[test]
@@ -1066,4 +1094,374 @@ fn human_paced_taps_are_never_lost() {
         assert_eq!(act_fixed, raw_fixed, "{hz} Hz fixed layer");
         assert!(raw_fixed >= 390, "{hz} Hz: {raw_fixed}");
     }
+}
+
+#[test]
+fn modifiers_shape_analog_bindings() {
+    let mut a = set(r#"(
+        version: 1,
+        actions: {
+            "look": (kind: Vector, bindings: [Stick(stick: Right, deadzone: 0.0, modifiers: (invert_y: true, sensitivity: 2.0))]),
+            "steer": (kind: Axis, bindings: [Axis(axis: LeftX, deadzone: 0.0, modifiers: (invert_x: true, curve: 2.0))]),
+        },
+    )"#);
+    let mut input = InputState::new();
+    let pad = input.connect_gamepad("pad").unwrap();
+    input
+        .set_gamepad_axis(pad, GamepadAxis::RightX, 0.2)
+        .unwrap();
+    input
+        .set_gamepad_axis(pad, GamepadAxis::RightY, 0.1)
+        .unwrap();
+    input
+        .set_gamepad_axis(pad, GamepadAxis::LeftX, 0.5)
+        .unwrap();
+    a.update(&input, DT);
+    let look = a.sample("look", false).unwrap().vector;
+    assert!((look - Vec2::new(0.4, -0.2)).length() < 1e-5, "{look}");
+    let steer = a.sample("steer", false).unwrap().value;
+    assert!((steer + 0.25).abs() < 1e-5, "{steer}");
+    // Sensitivity saturates at full deflection.
+    input
+        .set_gamepad_axis(pad, GamepadAxis::RightX, 0.9)
+        .unwrap();
+    a.update(&input, DT);
+    assert!(a.sample("look", false).unwrap().vector.length() <= 1.0 + 1e-5);
+    // The identity is not serialized, so old files round-trip unchanged.
+    let ron = a.map().to_ron().unwrap();
+    assert!(ron.contains("invert_y: true") && !ron.contains("invert_x: false"));
+    assert_eq!(ActionMap::from_ron(&ron).unwrap(), *a.map());
+    // Validation.
+    for bad in [
+        "Axis(axis: LeftX, modifiers: (invert_y: true))",
+        "Axis(axis: LeftX, modifiers: (sensitivity: 0.0))",
+        "Stick(stick: Left, modifiers: (curve: 9.0))",
+        "Stick(stick: Left, modifiers: (sensitivity: inf))",
+    ] {
+        let kind = if bad.starts_with("Stick") {
+            "Vector"
+        } else {
+            "Axis"
+        };
+        let text = format!("(actions: {{\"x\": (kind: {kind}, bindings: [{bad}])}})");
+        assert!(ActionMap::from_ron(&text).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn modifier_text_form_round_trips() {
+    for text in [
+        "axis:LeftX@0.2~invert",
+        "axis:RightTrigger+@0.1~sens=1.5~curve=2",
+        "stick:Right@0.15:radial~invert_y",
+        "stick:Left@0.1:axial~invert_x~sens=0.5",
+        "stick:Right@0.15:radial~invert",
+    ] {
+        let b = Binding::parse(text).unwrap();
+        assert_eq!(b.to_string(), text);
+        assert_eq!(Binding::parse(&b.to_string()).unwrap(), b);
+    }
+    let b = Binding::parse("stick:Right~INVERT_Y~sensitivity=2").unwrap();
+    assert_eq!(
+        b.modifiers(),
+        Some(Modifiers {
+            invert_y: true,
+            sensitivity: 2.0,
+            ..Modifiers::IDENTITY
+        })
+    );
+    // Plain bindings print as before.
+    assert_eq!(
+        Binding::parse("stick:Left").unwrap().to_string(),
+        "stick:Left@0.15:radial"
+    );
+    for bad in [
+        "key:Space~invert",
+        "axis:LeftX~invert_y",
+        "axis:LeftX~sens=0",
+        "axis:LeftX~sens=abc",
+        "stick:Left~curve=100",
+        "stick:Left~wobble",
+        "axis:LeftX~what=1",
+    ] {
+        assert!(Binding::parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn set_modifiers_changes_analog_bindings_and_is_exported() {
+    let mut a = set(SAMPLE);
+    let change = ModifierChange {
+        invert_y: Some(true),
+        sensitivity: Some(1.5),
+        ..ModifierChange::default()
+    };
+    assert_eq!(
+        a.set_modifiers("move", change).unwrap(),
+        1,
+        "only the stick"
+    );
+    assert_eq!(a.set_modifiers("move", change).unwrap(), 0, "already set");
+    let stick = a.bindings("move").unwrap()[1];
+    assert_eq!(
+        stick.modifiers().unwrap(),
+        Modifiers {
+            invert_y: true,
+            sensitivity: 1.5,
+            ..Modifiers::IDENTITY
+        }
+    );
+    // Axis bindings ignore invert_y.
+    assert_eq!(a.set_modifiers("steer", change).unwrap(), 1);
+    assert!(
+        !a.bindings("steer").unwrap()[1]
+            .modifiers()
+            .unwrap()
+            .invert_y
+    );
+    assert!(
+        a.set_modifiers("jump", change).unwrap() == 0,
+        "no analog bindings"
+    );
+    let bad = ModifierChange {
+        sensitivity: Some(f32::NAN),
+        ..ModifierChange::default()
+    };
+    assert!(a.set_modifiers("move", bad).is_err());
+    assert!(a.set_modifiers("nope", change).is_err());
+    // The player's rebinding carries the modifiers.
+    let doc = a.export_overrides();
+    assert!(doc.contains("~invert_y~sens=1.5"), "{doc}");
+    let mut b = set(SAMPLE);
+    b.import_overrides(&doc).unwrap();
+    assert_eq!(b.map(), a.map());
+}
+
+#[test]
+fn input_buffer_remembers_presses_until_consumed() {
+    let mut a = set(SAMPLE);
+    let mut input = InputState::new();
+    assert!(!a.buffered(None, "jump", false, 0.2).unwrap());
+    input.press_key(Key::Space);
+    frame(&mut a, &mut input, "jump");
+    input.release_key(Key::Space);
+    // Within the window for a few frames, then no longer.
+    for _ in 0..5 {
+        frame(&mut a, &mut input, "jump");
+    }
+    assert!(
+        a.buffered(None, "jump", false, 0.1).unwrap(),
+        "5 frames < 0.1 s"
+    );
+    assert!(
+        !a.buffered(None, "jump", false, 0.05).unwrap(),
+        "but > 0.05 s"
+    );
+    assert!(a.consume(None, "jump", false).unwrap());
+    assert!(!a.buffered(None, "jump", false, 1.0).unwrap(), "consumed");
+    assert!(!a.consume(None, "jump", false).unwrap());
+    // Layers are independent: the fixed layer has its own press.
+    input.set_fixed_context(true);
+    input.press_key(Key::Space);
+    a.update(&input, DT);
+    assert!(a.buffered(None, "jump", true, 0.0).unwrap());
+    assert!(!a.buffered(None, "jump", false, 1.0).unwrap());
+    input.end_fixed_step();
+    input.set_fixed_context(false);
+    // A rebinding drops the buffered press.
+    a.add_binding("jump", Binding::Key(Key::J)).unwrap();
+    input.set_fixed_context(true);
+    a.update(&input, DT);
+    assert!(!a.buffered(None, "jump", true, 1.0).unwrap());
+    input.set_fixed_context(false);
+    // Validation.
+    assert!(a.buffered(None, "jump", false, -1.0).is_err());
+    assert!(a.buffered(None, "jump", false, f64::NAN).is_err());
+    assert!(a.buffered(None, "jump", false, 11.0).is_err());
+    assert!(a.buffered(None, "nope", false, 0.1).is_err());
+    assert!(a.buffered(Some(3), "jump", false, 0.1).is_err());
+}
+
+#[test]
+fn players_read_only_their_devices() {
+    let mut a = set(SAMPLE);
+    let mut input = InputState::new();
+    let pad0 = input.connect_gamepad("a").unwrap();
+    let pad1 = input.connect_gamepad("b").unwrap();
+    let p0 = a.add_player().unwrap();
+    let p1 = a.add_player().unwrap();
+    assert_eq!((p0, p1), (0, 1));
+    a.assign_device(p0, Device::KeyboardMouse).unwrap();
+    a.assign_device(p0, Device::Gamepad(pad0)).unwrap();
+    a.assign_device(p1, Device::Gamepad(pad1)).unwrap();
+    assert_eq!(
+        a.player_devices(p0).unwrap(),
+        vec![Device::KeyboardMouse, Device::Gamepad(pad0)]
+    );
+    input
+        .press_gamepad_button(pad1, GamepadButton::South)
+        .unwrap();
+    input
+        .set_gamepad_axis(pad0, GamepadAxis::LeftX, 1.0)
+        .unwrap();
+    a.update(&input, DT);
+    assert!(a.sample("jump", false).unwrap().pressed, "merged sees all");
+    assert!(a.player_sample(p1, "jump", false).unwrap().pressed);
+    assert!(!a.player_sample(p0, "jump", false).unwrap().down);
+    assert!((a.player_sample(p0, "steer", false).unwrap().value - 1.0).abs() < 1e-5);
+    assert_eq!(a.player_sample(p1, "steer", false).unwrap().value, 0.0);
+    input.end_frame();
+    // Moving pad 1 to player 0 while South is held: no press for anyone.
+    a.assign_device(p0, Device::Gamepad(pad1)).unwrap();
+    assert_eq!(a.device_player(Device::Gamepad(pad1)), Some(p0));
+    a.update(&input, DT);
+    let s = a.player_sample(p0, "jump", false).unwrap();
+    assert!(s.down && !s.pressed, "{s:?}");
+    let s = a.player_sample(p1, "jump", false).unwrap();
+    assert!(!s.down && s.released, "{s:?}");
+    // Errors and removal.
+    assert!(a.player_sample(7, "jump", false).is_err());
+    assert!(a.assign_device(7, Device::KeyboardMouse).is_err());
+    assert_eq!(a.unassign_device(Device::KeyboardMouse), Some(p0));
+    assert_eq!(a.unassign_device(Device::KeyboardMouse), None);
+    assert!(a.remove_player(p1) && !a.remove_player(p1));
+    assert_eq!(a.players(), vec![p0]);
+    for _ in 0..MAX_PLAYERS - 1 {
+        a.add_player().unwrap();
+    }
+    assert_eq!(a.add_player(), Err(ActionsError::TooManyPlayers));
+}
+
+#[test]
+fn devices_parse_and_print() {
+    assert_eq!(Device::parse("keyboard").unwrap(), Device::KeyboardMouse);
+    assert_eq!(Device::parse(" Mouse ").unwrap(), Device::KeyboardMouse);
+    assert_eq!(Device::parse("gamepad:3").unwrap(), Device::Gamepad(3));
+    assert_eq!(Device::Gamepad(3).to_string(), "gamepad:3");
+    assert_eq!(Device::KeyboardMouse.to_string(), "keyboard");
+    for bad in [
+        "",
+        "pad:1",
+        "gamepad:",
+        "gamepad:-1",
+        "gamepad:99",
+        "joystick",
+    ] {
+        assert!(Device::parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn devices_join_by_pressing_and_the_join_press_does_nothing_else() {
+    let mut a = set(SAMPLE);
+    let mut input = InputState::new();
+    let pad0 = input.connect_gamepad("a").unwrap();
+    let pad1 = input.connect_gamepad("b").unwrap();
+    a.set_joining(2, None).unwrap();
+    // Pad 1 presses South (= jump): it joins as player 0 without jumping.
+    input
+        .press_gamepad_button(pad1, GamepadButton::South)
+        .unwrap();
+    a.update(&input, DT);
+    assert_eq!(a.players(), vec![0]);
+    assert_eq!(a.device_player(Device::Gamepad(pad1)), Some(0));
+    assert!(a.player_joined(0, false));
+    let s = a.player_sample(0, "jump", false).unwrap();
+    assert!(s.down && !s.pressed, "{s:?}");
+    // The fixed layer sees the join once and no jump either.
+    input.set_fixed_context(true);
+    a.update(&input, DT);
+    assert!(a.player_joined(0, true));
+    assert!(!a.player_sample(0, "jump", true).unwrap().pressed);
+    input.end_fixed_step();
+    a.update(&input, DT);
+    assert!(!a.player_joined(0, true));
+    input.set_fixed_context(false);
+    input.end_frame();
+    a.update(&input, DT);
+    assert!(!a.player_joined(0, false));
+    // A second press of the same pad is a jump, not a join.
+    input
+        .release_gamepad_button(pad1, GamepadButton::South)
+        .unwrap();
+    input
+        .press_gamepad_button(pad1, GamepadButton::South)
+        .unwrap();
+    input.end_frame();
+    input
+        .release_gamepad_button(pad1, GamepadButton::South)
+        .unwrap();
+    input
+        .press_gamepad_button(pad1, GamepadButton::South)
+        .unwrap();
+    a.update(&input, DT);
+    assert!(a.player_sample(0, "jump", false).unwrap().pressed);
+    assert_eq!(a.players(), vec![0]);
+    input.end_frame();
+    // With a join action, only its bindings join: Start (not bound to
+    // jump) on pad 0 does not, South does.
+    a.set_joining(2, Some("jump")).unwrap();
+    input
+        .press_gamepad_button(pad0, GamepadButton::Start)
+        .unwrap();
+    a.update(&input, DT);
+    assert_eq!(a.players(), vec![0]);
+    input.end_frame();
+    input
+        .press_gamepad_button(pad0, GamepadButton::South)
+        .unwrap();
+    // The keyboard presses Space in the same frame, but the limit is 2.
+    input.press_key(Key::Space);
+    a.update(&input, DT);
+    assert_eq!(a.players(), vec![0, 1]);
+    assert_eq!(
+        a.device_player(Device::KeyboardMouse),
+        Some(1),
+        "keyboard first"
+    );
+    assert_eq!(
+        a.device_player(Device::Gamepad(pad0)),
+        None,
+        "limit reached"
+    );
+    assert!(a.set_joining(9, None).is_err());
+    assert!(a.set_joining(2, Some("nope")).is_err());
+    a.set_joining(0, None).unwrap();
+    assert_eq!(a.joining(), (0, None));
+}
+
+#[test]
+fn interaction_and_kind_text_forms() {
+    for text in ["press", "hold:0.5", "tap:0.2", "double_tap:0.3"] {
+        let i = Interaction::parse(text).unwrap();
+        assert_eq!(i.to_string(), text);
+    }
+    assert_eq!(
+        Interaction::parse(" DoubleTap: 0.25 ").unwrap(),
+        Interaction::DoubleTap { max_gap: 0.25 }
+    );
+    for bad in [
+        "", "hold", "press:1", "hold:0", "hold:11", "tap:x", "wiggle:1",
+    ] {
+        assert!(Interaction::parse(bad).is_err(), "{bad}");
+    }
+    for k in [ActionKind::Button, ActionKind::Axis, ActionKind::Vector] {
+        assert_eq!(ActionKind::from_name(k.name()), Some(k));
+    }
+    assert_eq!(ActionKind::from_name("Vector"), Some(ActionKind::Vector));
+    assert_eq!(ActionKind::from_name("stick"), None);
+}
+
+#[test]
+fn actions_and_contexts_can_be_removed() {
+    let mut map = ActionMap::from_ron(
+        r#"(contexts: {"menu": (), "spare": ()}, actions: {"back": (bindings: [Key(Escape)], context: "menu"), "jump": ()})"#,
+    )
+    .unwrap();
+    assert!(map.remove_context("menu").is_err(), "in use");
+    assert!(map.remove_context("spare").unwrap().is_some());
+    assert!(map.remove_context("spare").unwrap().is_none());
+    assert!(map.remove("back").is_some() && map.remove("back").is_none());
+    assert!(map.remove_context("menu").unwrap().is_some());
+    assert_eq!(map.names(), vec!["jump".to_string()]);
 }

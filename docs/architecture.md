@@ -147,7 +147,13 @@ by exactly one `on_update` and one `on_fixed_update`. While gameplay time is
 stopped the fixed layer is discarded each frame instead of accumulating.
 Input actions (`actions.rs`, loaded from `input.ron`) are evaluated on top of
 `InputState` once per frame and once per fixed step, with the same edge
-semantics. Focus loss and gamepad disconnects release everything held.
+semantics. The merged actions read every device; local players
+(`ActionSet::add_player`, joining by pressing a button) each get their own
+instance of every action that reads only the devices they own, at the cost
+of one more evaluation per player. Per-control press serials in
+`InputState` let re-baselining tell a bounce after a binding or context
+change from a press before it. Focus loss and gamepad disconnects release
+everything held.
 
 ## Change tracking
 
@@ -222,6 +228,12 @@ hooks and resume without a second `on_start`.
   (`save/system.rs`) adds background commits on one writer thread (ordered,
   joined on exit), slot summaries (metadata, timestamp, schema version) for
   load screens, and the documented schema-version migration pattern.
+  Values include lists and string-keyed maps (format version 3; documents
+  without them are still written as version 2). Platform and cloud storage
+  plug in as another `SaveBackend` (`Simulation::set_save_backend`);
+  `MirroredSaveBackend` (`save/mirror.rs`) keeps a local primary
+  authoritative and mirrors writes to a second store, reporting mirror
+  failures as warnings instead of failed saves.
 * **Atomic writes** (`fsutil.rs`): every file the engine saves — scenes,
   scripts and assets written by the editor, the project manifest, `.pak`
   bundles, saves, crash reports — is written to a temporary file in the same

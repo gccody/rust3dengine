@@ -1167,6 +1167,135 @@ fn agent_drives_gamepads_actions_text_and_saves() {
     assert!(!project.join(".ember").join("saves").exists());
 }
 
+/// An agent sets up local co-op without touching files by hand: actions
+/// through `input.set_action`, a save seeded with `save.write` before
+/// playing, two pads joining as players, and a rebinding of the running
+/// game.
+#[test]
+fn agent_edits_actions_seeds_saves_and_plays_local_coop() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    let project = dir.path().to_path_buf();
+
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        call(
+            &mut c,
+            "input.set_action",
+            json!({"name": "jump", "bindings": ["key:Space", "button:South"]}),
+        );
+        call(
+            &mut c,
+            "input.set_action",
+            json!({"name": "join", "bindings": ["button:Start", "key:Enter"]}),
+        );
+        let actions = call(&mut c, "input.actions", json!({}));
+        assert_eq!(actions["actions"]["join"]["bindings"][0], "button:Start");
+        let cube = call(&mut c, "entity.find", json!({"name": "Cube"}))[0]
+            .as_u64()
+            .unwrap();
+        call(
+            &mut c,
+            "script.write",
+            json!({
+                "path": "scripts/coop.spk",
+                "source": "export var level: int = 0\nexport var visited: int = 0\nexport var jumps0: int = 0\nexport var jumps1: int = 0\nfn on_start() {\n    if save.load(\"slot1\") {\n        level = save.get_int(\"level\", 0)\n        visited = save.get_strs(\"visited\", []).len()\n    }\n    input.set_joining(2, \"join\")\n}\nfn on_update(dt: float) {\n    let ps = input.players()\n    if ps.contains(0) and input.player_action_pressed(0, \"jump\") { jumps0 += 1 }\n    if ps.contains(1) and input.player_action_pressed(1, \"jump\") { jumps1 += 1 }\n}\n"
+            }),
+        );
+        call(
+            &mut c,
+            "component.set",
+            json!({"id": cube, "component": "script", "value": {"path": "scripts/coop.spk"}}),
+        );
+        // A prepared save, in the form save.read returns.
+        call(
+            &mut c,
+            "save.write",
+            json!({"slot": "slot1", "values": {
+                "level": {"type": "int", "value": 3},
+                "visited": {"type": "list", "value": [
+                    {"type": "str", "value": "forest"},
+                    {"type": "str", "value": "cave"}
+                ]}
+            }}),
+        );
+        call(&mut c, "play.start", json!({}));
+        call(&mut c, "play.step", json!({"frames": 1}));
+        let fields = call(&mut c, "script.fields", json!({"id": cube}));
+        assert_eq!(
+            (fields["level"].clone(), fields["visited"].clone()),
+            (json!(3), json!(2))
+        );
+
+        // Two pads join with Start; South then jumps for its own player only.
+        let a = call(&mut c, "input.gamepad_connect", json!({}))["pad"].clone();
+        let b = call(&mut c, "input.gamepad_connect", json!({}))["pad"].clone();
+        for pad in [&b, &a] {
+            call(
+                &mut c,
+                "input.gamepad_button",
+                json!({"pad": pad, "button": "Start", "down": true}),
+            );
+            call(&mut c, "play.step", json!({"frames": 1}));
+        }
+        call(
+            &mut c,
+            "input.gamepad_button",
+            json!({"pad": a, "button": "South", "down": true}),
+        );
+        call(&mut c, "play.step", json!({"frames": 1}));
+        let fields = call(&mut c, "script.fields", json!({"id": cube}));
+        assert_eq!(
+            (fields["jumps0"].clone(), fields["jumps1"].clone()),
+            (json!(0), json!(1))
+        );
+        assert_eq!(
+            call(&mut c, "input.action", json!({"name": "jump", "player": 1}))["down"],
+            true
+        );
+        assert_eq!(
+            call(&mut c, "input.action", json!({"name": "jump", "player": 0}))["down"],
+            false
+        );
+
+        // Rebind jump in the running game: South no longer jumps.
+        call(
+            &mut c,
+            "input.rebind",
+            json!({"name": "jump", "bindings": ["button:North"]}),
+        );
+        call(
+            &mut c,
+            "input.gamepad_button",
+            json!({"pad": a, "button": "South", "down": false}),
+        );
+        call(&mut c, "play.step", json!({"frames": 1}));
+        call(
+            &mut c,
+            "input.gamepad_button",
+            json!({"pad": a, "button": "South", "down": true}),
+        );
+        call(&mut c, "play.step", json!({"frames": 1}));
+        let fields = call(&mut c, "script.fields", json!({"id": cube}));
+        assert_eq!(fields["jumps1"], json!(1));
+        call(&mut c, "input.reset_bindings", json!({}));
+        call(&mut c, "play.stop", json!({}));
+        assert!(
+            c.call("input.rebind", json!({"name": "jump", "bindings": []}))
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(
+            call(&mut c, "save.delete", json!({"slot": "slot1"}))["deleted"],
+            true
+        );
+    });
+    let text = std::fs::read_to_string(project.join("input.ron")).unwrap();
+    assert!(text.contains("\"join\""), "{text}");
+}
+
 #[test]
 fn agent_bakes_a_navmesh_and_plays_navigating_agents() {
     let dir = tempfile::tempdir().unwrap();
