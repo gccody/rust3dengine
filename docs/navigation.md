@@ -32,7 +32,12 @@ undoable and reflected over RPC like every other component.
   never turns), `radius`, `height`, `stopping_distance`, `area_mask`,
   `avoidance_priority` (0 most important … 99), `avoidance`, `auto_move`,
   `base_offset` (height of the entity origin above the surface, e.g. half a
-  capsule).
+  capsule), `align_to_surface` (tilt the entity with the slope under it at
+  `angular_speed`, for vehicles and animals on hills; off by default, which
+  keeps it upright and turns only its yaw). The slope is the navmesh polygon's
+  detail surface averaged over about twice the agent radius
+  (`NavMesh::poly_normal`), so voxel steps do not make the agent wobble; a
+  jump along a link keeps the tilt it had.
 * **`nav_obstacle`** — `shape` (`Box(half_extents)` or
   `Cylinder(radius, height)`, local space, scaled with the entity), `center`,
   `carve`, `move_threshold`.
@@ -42,7 +47,15 @@ undoable and reflected over RPC like every other component.
   `Jump`), `jump_height` (metres the jump arc rises above the higher end) and
   `teleport` (overrides `kind`: the agent appears at the other end).
 * **`nav_area`** — `area` id for the entity's baked geometry, or with
-  `volume` (half size) a box that paints the walkable surface inside it.
+  `volume` a volume that paints the walkable surface inside it (area 0 cuts a
+  hole). `shape` picks the volume: `Box` (`volume` is its half size),
+  `Cylinder` (upright along the entity's Y: radius `volume.x`, half height
+  `volume.y`) or `Polygon` (the outline `points`, `(x, z)` corners in local
+  space, convex or not but not self-crossing, 3–256 of them, extruded
+  `volume.y` up and down). Shapes rotate and scale with the entity (a
+  cylinder's radius by the larger of the X and Z scales). In the bake they are
+  `AreaShape::{Box, Cylinder, Prism}`; boxes keep the fingerprint they had
+  before shapes existed, so their baked navmeshes stay up to date.
 
 ### Settings guide
 
@@ -118,7 +131,8 @@ agent type's navmesh. The Bake and Clear buttons act on every agent type, and
 a second surface of an already used type says it is ignored. The overlay is rebuilt only when `nav_revision` changes or
 obstacles and links move. Every navigation component has its own inspector
 title and icon. `nav_obstacle.shape` switches between box and cylinder, and
-`nav_area.volume` is an optional box size.
+`nav_area.volume` is an optional volume size whose `shape` is a box, a
+cylinder or a polygon (`points`).
 
 ## The pipeline
 
@@ -254,6 +268,6 @@ lab (`carving_frame_cost`, release):
 * Carving rebakes whole tiles (about 1–3 ms of worker time per 64-cell tile)
   and lands one step late; many fast-moving carving obstacles should still be
   non-carving.
-* Area volumes are boxes; there are no convex-polygon volumes.
-* Agents face their motion by yaw only and replace the entity's rotation with
-  an upright one.
+* Agents turn by yaw only unless `align_to_surface` is on; with it they tilt
+  to the ground's slope but still head along their motion (no banking into
+  turns).

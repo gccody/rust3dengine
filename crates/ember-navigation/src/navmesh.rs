@@ -961,9 +961,46 @@ impl NavMesh {
 
     /// Height of the detail surface of polygon `r` at `p` (x, z), if `p` is over it.
     pub fn poly_height(&self, r: NodeRef, p: Vec3) -> Option<f32> {
+        self.poly_surface(r, p).map(|(h, _)| h)
+    }
+
+    /// Upward unit normal of the surface of polygon `r` around `p` (x, z), if `p` is over
+    /// it: the slope an agent standing there is on (e.g. to tilt it with the ground).
+    ///
+    /// The detail triangles are voxelised (their heights snap to cells), so one triangle's
+    /// normal is noisy; this averages the normals of the polygon's detail triangles,
+    /// weighted by their area and by `1 / (1 + (d / radius)²)` of their distance `d` from
+    /// `p`, so the result follows the ground over about `radius` (an agent's footprint).
+    pub fn poly_normal(&self, r: NodeRef, p: Vec3, radius: f32) -> Option<Vec3> {
+        let (_, under) = self.poly_surface(r, p)?;
+        let (tile, poly) = self.poly(r)?;
+        let radius = if radius.is_finite() {
+            radius.max(0.01)
+        } else {
+            1.0
+        };
+        let mut sum = Vec3::ZERO;
+        for [a, b, c] in tile.detail_triangles(poly) {
+            // Twice the area times the unit normal.
+            let n = (b - a).cross(c - a);
+            let n = if n.y < 0.0 { -n } else { n };
+            let centre = (a + b + c) / 3.0;
+            let d2 = (centre.x - p.x).powi(2) + (centre.z - p.z).powi(2);
+            sum += n / (1.0 + d2 / (radius * radius));
+        }
+        Some(sum.try_normalize().unwrap_or(under))
+    }
+
+    /// Height and upward normal of the detail triangle of polygon `r` under `p`.
+    fn poly_surface(&self, r: NodeRef, p: Vec3) -> Option<(f32, Vec3)> {
         let (tile, poly) = self.poly(r)?;
         let q = Vec3::new(p.x, 0.0, p.z);
-        let mut nearest: Option<(f32, f32)> = None;
+        let normal = |a: Vec3, b: Vec3, c: Vec3| {
+            let n = (b - a).cross(c - a);
+            let n = if n.y < 0.0 { -n } else { n };
+            n.try_normalize().unwrap_or(Vec3::Y)
+        };
+        let mut nearest: Option<(f32, f32, [Vec3; 3])> = None;
         for [a, b, c] in tile.detail_triangles(poly) {
             let area = area2(a, b, c);
             if area <= 1e-12 {
@@ -975,16 +1012,16 @@ impl NavMesh {
             let h = a.y * w0 + b.y * w1 + c.y * w2;
             const EPS: f32 = -1e-3;
             if w0 >= EPS && w1 >= EPS && w2 >= EPS {
-                return Some(h);
+                return Some((h, normal(a, b, c)));
             }
             let outside = -(w0.min(0.0) + w1.min(0.0) + w2.min(0.0));
-            if nearest.is_none_or(|(d, _)| outside < d) {
-                nearest = Some((outside, h));
+            if nearest.is_none_or(|(d, _, _)| outside < d) {
+                nearest = Some((outside, h, [a, b, c]));
             }
         }
         // On the polygon boundary, rounding can miss every triangle: use the closest one.
         if point_in_poly(tile.poly_verts(poly).as_slice(), p, 1e-3) {
-            return nearest.map(|(_, h)| h);
+            return nearest.map(|(_, h, [a, b, c])| (h, normal(a, b, c)));
         }
         None
     }

@@ -11,7 +11,7 @@
 //! documented rule (see [`NavGeometrySource`]): static colliders by default, so the navmesh
 //! matches what agents collide with.
 
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
 /// Which scene geometry a [`NavMeshSurface`] bakes.
@@ -140,6 +140,10 @@ pub struct NavAgent {
     pub auto_move: bool,
     /// Height of the entity's origin above the navmesh surface (e.g. half a capsule).
     pub base_offset: f32,
+    /// Tilt the entity with the slope of the navmesh under it (at `angular_speed`) instead
+    /// of keeping it upright, e.g. for vehicles and animals on hills. Off: only the yaw
+    /// turns, and the entity's rotation is replaced by an upright one.
+    pub align_to_surface: bool,
 }
 
 impl Default for NavAgent {
@@ -157,6 +161,7 @@ impl Default for NavAgent {
             avoidance: true,
             auto_move: true,
             base_offset: 0.0,
+            align_to_surface: false,
         }
     }
 }
@@ -266,16 +271,41 @@ impl Default for NavLink {
     }
 }
 
+/// Shape of a [`NavArea`] volume.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NavAreaShape {
+    /// A box of half size `volume`.
+    #[default]
+    Box,
+    /// An upright cylinder (along the entity's local Y): radius `volume.x`, half height
+    /// `volume.y`.
+    Cylinder,
+    /// The outline [`NavArea::points`] (local X/Z) extruded `volume.y` up and down; convex
+    /// or not (it should not cross itself).
+    Polygon,
+}
+
+/// Most corners of a [`NavAreaShape::Polygon`] outline.
+pub const MAX_NAV_AREA_POINTS: usize = 256;
+
 /// Marks the navmesh area of this entity's baked geometry (roads, mud, no-go: area 0), or,
-/// with `volume`, of the walkable surface inside a box around the entity.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+/// with `volume`, of the walkable surface inside a box, cylinder or extruded polygon
+/// around the entity.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NavArea {
     /// Area id (0 = not walkable, 1 = default, up to 31).
     pub area: u8,
-    /// Half size of a box volume (local space, entity scale applies); `None` applies the
-    /// area to the entity's own geometry only.
+    /// Size of the volume in local space (entity scale applies), read by `shape`: a box's
+    /// half size, a cylinder's radius (`x`) and half height (`y`), a polygon's half height
+    /// (`y`). `None` applies the area to the entity's own geometry only.
     pub volume: Option<Vec3>,
+    /// Shape of the volume.
+    pub shape: NavAreaShape,
+    /// Outline corners `(x, z)` of a [`NavAreaShape::Polygon`] volume in local space
+    /// (3 to [`MAX_NAV_AREA_POINTS`], either winding).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<Vec2>,
 }
 
 impl Default for NavArea {
@@ -283,6 +313,8 @@ impl Default for NavArea {
         Self {
             area: 1,
             volume: None,
+            shape: NavAreaShape::Box,
+            points: Vec::new(),
         }
     }
 }
@@ -290,6 +322,26 @@ impl Default for NavArea {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn area_shapes_round_trip_and_old_areas_load_as_boxes() {
+        let a = NavArea {
+            area: 0,
+            volume: Some(Vec3::new(0.0, 1.0, 0.0)),
+            shape: NavAreaShape::Polygon,
+            points: vec![Vec2::ZERO, Vec2::X, Vec2::Y],
+        };
+        assert_eq!(
+            ron::from_str::<NavArea>(&ron::to_string(&a).unwrap()).unwrap(),
+            a
+        );
+        let old = ron::from_str::<NavArea>("(area: 3, volume: Some((1.0, 2.0, 3.0)))").unwrap();
+        assert_eq!(old.shape, NavAreaShape::Box);
+        assert!(old.points.is_empty());
+        assert!(!ron::to_string(&old).unwrap().contains("points"));
+        let agent = ron::from_str::<NavAgent>("(speed: 2.0)").unwrap();
+        assert!(!agent.align_to_surface, "older agents stay upright");
+    }
 
     #[test]
     fn components_round_trip_through_ron_and_json() {
@@ -338,6 +390,7 @@ mod tests {
         let v = NavArea {
             area: 3,
             volume: Some(Vec3::ONE),
+            ..NavArea::default()
         };
         assert_eq!(
             ron::from_str::<NavArea>(&ron::to_string(&v).unwrap()).unwrap(),

@@ -50,7 +50,9 @@ pub use crowd::{
     AgentId, AgentParams, AgentState, Crowd, CrowdAgent, CrowdEvent, CrowdObstacle, MoveRequest,
 };
 pub use error::{BakeError, DecodeError};
-pub use geometry::{Aabb, AreaVolume, InputGeometry, Obstacle, ObstacleShape};
+pub use geometry::{
+    Aabb, AreaShape, AreaVolume, InputGeometry, MAX_PRISM_POINTS, Obstacle, ObstacleShape,
+};
 pub use navmesh::{
     ARC_SEGMENTS, Link, LinkConnection, LinkKind, MAX_JUMP_HEIGHT, MAX_OFF_MESH_LINKS,
     MAX_POLYS_PER_TILE, MAX_TILES, NavMesh, NavMeshParams, NavPoly, NavTile, NodeRef, OffMeshLink,

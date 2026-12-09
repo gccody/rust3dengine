@@ -48,18 +48,20 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ember_core::assets::AssetSource;
-use ember_core::glam::{Affine3A, Quat, Vec3, Vec4};
+use ember_core::glam::{Affine3A, Mat3, Quat, Vec2, Vec3, Vec4};
+use ember_core::navigation::MAX_NAV_AREA_POINTS;
 use ember_core::world::Uid;
 use ember_core::{
     BodyType, CharacterController, Collider, ColliderShape, EntityId, MeshCollider,
-    MeshColliderShape, MeshRenderer, MeshSource, NavAgent, NavArea, NavGeometrySource, NavLink,
-    NavLinkKind, NavMeshSurface, NavObstacle, NavObstacleShape, Primitive, RigidBody, Transform,
-    Velocity, World,
+    MeshColliderShape, MeshRenderer, MeshSource, NavAgent, NavArea, NavAreaShape,
+    NavGeometrySource, NavLink, NavLinkKind, NavMeshSurface, NavObstacle, NavObstacleShape,
+    Primitive, RigidBody, Transform, Velocity, World,
 };
 use ember_navigation::{
-    AREA_DEFAULT, Aabb, AgentId, AgentParams, AgentState, AreaVolume, BakeConfig, BakeStats, Crowd,
-    CrowdEvent, CrowdObstacle, InputGeometry, LinkKind, MAX_AREAS, MAX_JUMP_HEIGHT, MoveRequest,
-    NavMesh, NavMeshBuilder, NavRng, Obstacle, ObstacleShape, OffMeshLink, QueryFilter,
+    AREA_DEFAULT, Aabb, AgentId, AgentParams, AgentState, AreaShape, AreaVolume, BakeConfig,
+    BakeStats, Crowd, CrowdAgent, CrowdEvent, CrowdObstacle, InputGeometry, LinkKind, MAX_AREAS,
+    MAX_JUMP_HEIGHT, MoveRequest, NavMesh, NavMeshBuilder, NavRng, Obstacle, ObstacleShape,
+    OffMeshLink, QueryFilter,
 };
 use ember_physics::MeshProvider;
 
@@ -360,7 +362,7 @@ impl Navigation {
     }
 
     /// Crowd state of an agent (after its first step).
-    pub fn agent(&self, id: EntityId) -> Option<&ember_navigation::CrowdAgent> {
+    pub fn agent(&self, id: EntityId) -> Option<&CrowdAgent> {
         self.crowd.agent(AgentId(id.0))
     }
 }
@@ -741,23 +743,56 @@ pub fn collect_geometry(
                 Err(e) => out.warnings.push(format!("entity {id}: mesh skipped: {e}")),
             }
         }
-        if let Some(a) = world.get::<NavArea>(id).map(|a| *a)
-            && let Some(half) = a.volume
-            && half.is_finite()
+        if let Some(a) = world.get::<NavArea>(id)
+            && let Some(volume) = area_volume(&a, global)
         {
-            let (scale, rot, pos) = global.to_scale_rotation_translation();
-            out.geometry.volumes.push(AreaVolume {
-                center: pos,
-                rotation: if rot.is_finite() { rot } else { Quat::IDENTITY },
-                half_extents: half.abs() * sanitize_scale(scale),
-                area: a.area.min(MAX_AREAS as u8 - 1),
-            });
+            if volume.is_valid() {
+                out.geometry.volumes.push(volume);
+            } else {
+                out.warnings.push(format!(
+                    "entity {id}: nav area volume skipped (a polygon needs 3 to \
+                     {MAX_NAV_AREA_POINTS} finite corners enclosing some area)"
+                ));
+            }
         }
         if contributed {
             out.entities += 1;
         }
     }
     out
+}
+
+/// The world-space area volume of a [`NavArea`] with a `volume` (`None` without one, or
+/// with a non-finite size). The entity's scale scales the shape: a cylinder's radius by
+/// the larger of its X and Z scale, a polygon's corners by X and Z.
+fn area_volume(a: &NavArea, global: Affine3A) -> Option<AreaVolume> {
+    let size = a.volume.filter(|v| v.is_finite())?.abs();
+    let (scale, rot, pos) = global.to_scale_rotation_translation();
+    let scale = sanitize_scale(scale);
+    let shape = match a.shape {
+        NavAreaShape::Box => AreaShape::Box {
+            half_extents: size * scale,
+        },
+        NavAreaShape::Cylinder => AreaShape::Cylinder {
+            radius: size.x * scale.x.max(scale.z),
+            half_height: size.y * scale.y,
+        },
+        NavAreaShape::Polygon => AreaShape::Prism {
+            points: a
+                .points
+                .iter()
+                .take(MAX_NAV_AREA_POINTS + 1)
+                .map(|p| *p * Vec2::new(scale.x, scale.z))
+                .collect(),
+            half_height: size.y * scale.y,
+        },
+    };
+    Some(AreaVolume {
+        center: pos,
+        rotation: if rot.is_finite() { rot } else { Quat::IDENTITY },
+        shape,
+        area: a.area.min(MAX_AREAS as u8 - 1),
+    })
 }
 
 /// A finished scene bake.
@@ -1057,9 +1092,26 @@ fn set_world_position(world: &mut World, id: EntityId, p: Vec3) {
     let _ = world.insert(id, Transform::from_translation(local));
 }
 
-/// Turns an entity's yaw towards `dir` by at most `max_angle` radians (-Z is forward).
-fn face(world: &mut World, id: EntityId, dir: Vec3, max_angle: f32) {
-    if dir.x * dir.x + dir.z * dir.z < 1e-4 || max_angle <= 0.0 {
+/// Upward normal of the navmesh under a crowd agent (its current polygon, else the one
+/// nearest to it), averaged over about twice its radius.
+fn surface_normal(mesh: &NavMesh, ca: &CrowdAgent) -> Option<Vec3> {
+    let r = if mesh.is_valid(ca.poly()) {
+        ca.poly()
+    } else {
+        let ext = Vec3::new(0.5, mesh.config().step_height.max(0.5), 0.5);
+        mesh.find_nearest_poly(ca.pos, ext, &QueryFilter::for_mesh(mesh))?
+            .0
+    };
+    mesh.poly_normal(r, ca.pos, ca.params.radius * 2.0)
+}
+
+/// Turns an entity towards its motion `dir` (yaw only, -Z is forward) and, with `up`,
+/// tilts it so its local +Y moves towards `up`, both by at most `max_angle` radians. Without
+/// `up` the rotation becomes upright (yaw only), and a still entity (no horizontal `dir`)
+/// is left alone.
+fn orient(world: &mut World, id: EntityId, dir: Vec3, up: Option<Vec3>, max_angle: f32) {
+    let moving = dir.x * dir.x + dir.z * dir.z >= 1e-4;
+    if max_angle <= 0.0 || (!moving && up.is_none()) {
         return;
     }
     let Some(mut t) = world.get_mut::<Transform>(id) else {
@@ -1067,19 +1119,47 @@ fn face(world: &mut World, id: EntityId, dir: Vec3, max_angle: f32) {
     };
     let fwd = t.rotation * Vec3::NEG_Z;
     let cur = (-fwd.x).atan2(-fwd.z);
-    let want = (-dir.x).atan2(-dir.z);
-    let mut delta = want - cur;
-    while delta > std::f32::consts::PI {
-        delta -= std::f32::consts::TAU;
-    }
-    while delta < -std::f32::consts::PI {
-        delta += std::f32::consts::TAU;
-    }
-    let step = delta.clamp(-max_angle, max_angle);
-    let r = Quat::from_rotation_y(cur + step);
+    let yaw = if moving {
+        let want = (-dir.x).atan2(-dir.z);
+        let mut delta = want - cur;
+        while delta > std::f32::consts::PI {
+            delta -= std::f32::consts::TAU;
+        }
+        while delta < -std::f32::consts::PI {
+            delta += std::f32::consts::TAU;
+        }
+        cur + delta.clamp(-max_angle, max_angle)
+    } else {
+        cur
+    };
+    let r = match up.and_then(Vec3::try_normalize) {
+        None => Quat::from_rotation_y(yaw),
+        Some(n) => {
+            let cur_up = (t.rotation * Vec3::Y).try_normalize().unwrap_or(Vec3::Y);
+            let up = step_towards(cur_up, n, max_angle);
+            // Keep the heading: the yaw's forward, laid onto the tilted plane.
+            let heading = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
+            let Some(forward) = (heading - up * heading.dot(up)).try_normalize() else {
+                return;
+            };
+            let right = forward.cross(up);
+            Quat::from_mat3(&Mat3::from_cols(right, up, -forward)).normalize()
+        }
+    };
     if r.is_finite() {
         t.rotation = r;
     }
+}
+
+/// `from` turned towards `to` (unit vectors) by at most `max_angle` radians.
+fn step_towards(from: Vec3, to: Vec3, max_angle: f32) -> Vec3 {
+    let angle = from.angle_between(to);
+    if !angle.is_finite() || angle <= max_angle {
+        return to;
+    }
+    let q = Quat::from_rotation_arc(from, to);
+    let (axis, _) = q.to_axis_angle();
+    (Quat::from_axis_angle(axis, max_angle) * from).normalize()
 }
 
 fn update_obstacles(state: &mut GameState) {
@@ -1415,8 +1495,24 @@ pub fn fixed_update(state: &mut GameState, dt: f64) -> Vec<EntityId> {
         let target = ca.pos + Vec3::Y * a.base_offset;
         let vel = ca.vel;
         let on_link = matches!(ca.state, AgentState::OnLink { .. });
+        let turn = if a.angular_speed.is_finite() {
+            a.angular_speed.max(0.0).to_radians() * dt
+        } else {
+            0.0
+        };
+        // The ground's slope (not along a link: a jump keeps the agent's tilt).
+        let up = (a.align_to_surface && !on_link)
+            .then(|| {
+                let li = state.navigation.layer_index(a.agent_type)?;
+                surface_normal(&state.navigation.layers[li].mesh, ca)
+            })
+            .flatten();
         let current = state.world.compute_global_transform(*id).translation();
         if (target - current).length_squared() < 1e-10 && vel.length_squared() < 1e-10 {
+            // Standing still: an aligned agent still settles onto the slope.
+            if let Some(up) = up {
+                orient(&mut state.world, *id, Vec3::ZERO, Some(up), turn);
+            }
             continue;
         }
         let dynamic = state
@@ -1452,12 +1548,7 @@ pub fn fixed_update(state: &mut GameState, dt: f64) -> Vec<EntityId> {
         } else {
             set_world_position(&mut state.world, *id, target);
         }
-        let turn = if a.angular_speed.is_finite() {
-            a.angular_speed.max(0.0).to_radians() * dt
-        } else {
-            0.0
-        };
-        face(&mut state.world, *id, vel, turn);
+        orient(&mut state.world, *id, vel, up, turn);
     }
     reached
 }

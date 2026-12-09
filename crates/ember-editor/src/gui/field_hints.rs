@@ -107,6 +107,7 @@ pub fn hint(path: &str, key: &str) -> Option<FieldHint> {
             Tagged(&[("Box", obstacle_box), ("Cylinder", obstacle_cylinder)])
         }
         ("nav_area", "volume") => OptionalVec3([1.0, 1.0, 1.0]),
+        ("nav_area", "shape") => Enum(&["Box", "Cylinder", "Polygon"]),
         ("nav_link", "kind") => Enum(&["Straight", "Jump"]),
         ("spot_light" | "point_light", "intensity") => {
             LightIntensity(super::light_units::LightQuantity::LuminousIntensity)
@@ -265,6 +266,18 @@ mod tests {
             assert!(v.get(name).is_some(), "{name} default is tagged {name}");
             serde_json::from_value::<NavObstacleShape>(v).unwrap();
         }
+    }
+
+    #[test]
+    fn nav_area_shapes_are_listed_by_their_serde_names() {
+        use ember_runtime::core::NavAreaShape;
+        let Some(FieldHint::Enum(names)) = hint("nav_area", "shape") else {
+            panic!("nav_area.shape is an enum");
+        };
+        for name in names {
+            serde_json::from_value::<NavAreaShape>(serde_json::json!(name)).unwrap();
+        }
+        assert_eq!(names.len(), 3);
     }
 
     #[test]
