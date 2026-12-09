@@ -2627,6 +2627,23 @@ fn agent_authors_stylized_rendering_probes_and_grading() {
         );
         assert_eq!(p["box_projection"], true, "defaults fill in");
         assert_eq!(p["resolution"], 64);
+        assert_eq!(p["update"], "Static");
+        assert_eq!(p["faces_per_frame"], 1);
+        // Update modes: a realtime probe refreshing two faces per frame.
+        call(
+            &mut c,
+            "component.set",
+            json!({"id": probe, "component": "reflection_probe",
+                   "value": {"size": [8.0, 4.0, 8.0], "resolution": 64,
+                             "update": "Realtime", "faces_per_frame": 2}}),
+        );
+        let p = call(
+            &mut c,
+            "component.get",
+            json!({"id": probe, "component": "reflection_probe"}),
+        );
+        assert_eq!(p["update"], "Realtime");
+        assert_eq!(p["faces_per_frame"], 2);
 
         // Grading presets, applied to the scene (one undo step), a volume and a camera.
         let presets = call(&mut c, "render.grading_presets", json!({}));

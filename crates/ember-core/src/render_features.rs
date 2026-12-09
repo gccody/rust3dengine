@@ -11,8 +11,10 @@
 //!   inverted-hull outline.
 //! * [`DepthOfField`] (on [`crate::components::Camera`]) is a thin-lens blur.
 //! * A [`ReflectionProbe`] entity captures its surroundings into a cubemap (when the scene
-//!   loads, when the probe moves, or on request) and replaces the sky's reflections inside
-//!   its box, optionally box projected so reflections line up with the room's walls.
+//!   loads, when the probe moves, or on request; [`ProbeUpdate`] adds recaptures when its
+//!   contents change or all the time, a few cube faces per frame) and replaces the sky's
+//!   reflections inside its box, optionally box projected so reflections line up with the
+//!   room's walls.
 //! * A [`PostProcessVolume`] entity overrides the color grading while the camera is inside
 //!   its box (or everywhere, when global), fading in over a blend distance; overlapping
 //!   volumes are applied in priority order. Gradings can be saved and loaded as
@@ -162,13 +164,50 @@ impl Default for DepthOfField {
     }
 }
 
+/// When a reflection probe is captured again, beyond its first capture, a move or resize,
+/// and *Bake Reflection Probes* (which every mode does).
+///
+/// The dynamic modes refresh a probe a few cube faces per frame
+/// ([`ReflectionProbe::faces_per_frame`]); the probe shows its previous capture until all
+/// six faces of a refresh are done. All dynamic probes of a view share a budget of six
+/// faces per frame (one capture's worth), served in turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ProbeUpdate {
+    /// No other recaptures: the cheapest, for surroundings that do not change.
+    #[default]
+    Static,
+    /// Recaptured when something it would show changes: a mesh or a point, spot or area
+    /// light inside its box (grown by the blend distance) moves, changes, appears or
+    /// disappears, a directional light changes, or any entity is despawned. Changes
+    /// outside the box are not seen; use [`Self::Realtime`] for those.
+    OnChange,
+    /// Recaptured all the time: a refresh starts as soon as the last one is done.
+    Realtime,
+}
+
+impl ProbeUpdate {
+    /// Every mode, in menu order.
+    pub const ALL: [Self; 3] = [Self::Static, Self::OnChange, Self::Realtime];
+
+    /// Display label.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Static => "Static",
+            Self::OnChange => "On Change",
+            Self::Realtime => "Realtime",
+        }
+    }
+}
+
 /// A reflection probe: captures the scene around the entity into a cubemap and uses it,
 /// instead of the sky, for the reflections and ambient light of surfaces inside its box.
 ///
 /// The box is centred on the entity and follows its rotation and scale. The capture is
 /// taken from the entity's position when the scene loads, when the probe moves or its
 /// resolution changes, and when the editor's *Bake Reflection Probes* runs (after editing
-/// the surroundings).
+/// the surroundings); [`Self::update`] adds recaptures when its contents change or all the
+/// time.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReflectionProbe {
@@ -185,6 +224,12 @@ pub struct ReflectionProbe {
     pub resolution: u32,
     /// Overlapping probes: higher priority wins (then the smaller box).
     pub priority: i32,
+    /// When the probe is captured again (see [`ProbeUpdate`]).
+    pub update: ProbeUpdate,
+    /// Cube faces a dynamic refresh renders per frame (1–6, see
+    /// [`Self::faces_per_frame_clamped`]): 1 spreads a refresh over six frames, 6 refreshes
+    /// within one frame.
+    pub faces_per_frame: u32,
 }
 
 impl Default for ReflectionProbe {
@@ -196,6 +241,8 @@ impl Default for ReflectionProbe {
             intensity: 1.0,
             resolution: 128,
             priority: 0,
+            update: ProbeUpdate::Static,
+            faces_per_frame: 1,
         }
     }
 }
@@ -212,6 +259,12 @@ impl ReflectionProbe {
     #[must_use]
     pub fn resolution_clamped(&self) -> u32 {
         nearest_resolution(self.resolution)
+    }
+
+    /// Faces per frame of a dynamic refresh, clamped to `1..=6`.
+    #[must_use]
+    pub fn faces_per_frame_clamped(&self) -> u32 {
+        self.faces_per_frame.clamp(1, 6)
     }
 }
 
@@ -909,6 +962,33 @@ mod tests {
             ..ReflectionProbe::default()
         };
         assert_eq!(p.size_clamped(), Vec3::new(10.0, 4.0, 0.01));
+    }
+
+    #[test]
+    fn probe_update_modes_default_to_static_and_clamp_their_faces() {
+        // Scenes written before the update modes load as static probes.
+        let old: ReflectionProbe =
+            ron::from_str("(size: (4.0, 3.0, 4.0), resolution: 64)").unwrap();
+        assert_eq!(old.update, ProbeUpdate::Static);
+        assert_eq!(old.faces_per_frame_clamped(), 1);
+        for (faces, clamped) in [(0, 1), (3, 3), (6, 6), (99, 6)] {
+            let p = ReflectionProbe {
+                faces_per_frame: faces,
+                ..ReflectionProbe::default()
+            };
+            assert_eq!(p.faces_per_frame_clamped(), clamped);
+        }
+        let p = ReflectionProbe {
+            update: ProbeUpdate::Realtime,
+            faces_per_frame: 2,
+            ..ReflectionProbe::default()
+        };
+        let text = ron::to_string(&p).unwrap();
+        assert_eq!(ron::from_str::<ReflectionProbe>(&text).unwrap(), p);
+        assert_eq!(
+            ProbeUpdate::ALL.map(ProbeUpdate::label),
+            ["Static", "On Change", "Realtime"]
+        );
     }
 
     #[test]

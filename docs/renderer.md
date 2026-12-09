@@ -651,8 +651,26 @@ image-based lighting inside a box.
   objects present at that moment. They use the draws of `frame` as given, so the culling and LOD choices of the
   view the frame was built for (the runtime passes the main camera's) also apply to the
   capture: objects culled or simplified for that camera are missing or coarse in the probe.
-  A capture renders six views, so probes are meant to stay put: the runtime captures on
-  load, on change and on a bake, at most one probe per frame.
+  The runtime captures on load, when a probe moves or changes resolution and on a bake, at
+  most one probe per live frame.
+- **Refresh.** `refresh_reflection_probe(ctx, probe, frame, position, resolution, faces)`
+  re-renders up to `faces` (1–6) cube faces of an existing probe, continuing a cycle where
+  the last call stopped; the call that renders the sixth face filters them and replaces
+  the probe's cubemaps (the probe shows its previous capture until then, and is re-copied
+  into the atlas), and the next call starts a new cycle. A different position or size
+  restarts the cycle. The cycle's faces live in a texture kept per probe (allocated once
+  for a probe refreshed all the time, freed with the probe). The runtime uses it for the
+  dynamic update modes of probe entities (`ProbeUpdate`): `OnChange` probes refresh when a
+  mesh or local light inside their box changes (from the world's change log), `Realtime`
+  probes continuously; each renders `faces_per_frame` faces per frame and all dynamic
+  probes of a live view share six faces per frame (`PROBE_FACE_BUDGET`), served in turn;
+  screenshots refresh due probes whole. A face costs a scene preparation and a small
+  render: on `projects/tps_demo` (3,400 draws, 14 shadowed spot lights) 2.3 ms of CPU
+  (0.74 ms preparing draws, 0.32 ms shadow batches, 0.2 ms uploads, the rest recording),
+  so one realtime probe at one face per frame took the benchmark from 2.05 to 4.8 ms per
+  frame, three of them to 9.2 ms. Faces of a cycle rendered in different frames share
+  nothing (the main view reuses the scratch buffers and shadow maps in between); the six
+  faces of one call share their draws and shadows like a capture.
 - **Shading.** `FrameDesc::reflection_probes` lists the volumes of the frame (a box transform
   mapping `[-1, 1]³` to the world, the capture position, `box_projection`, `blend_distance`,
   `intensity`, `priority`). Up to `MAX_FRAME_PROBES` (4) visible volumes are kept per frame,
@@ -1342,7 +1360,8 @@ of the lights uniform, so they cost nothing per draw.
   and `lit` (0–1) map onto its batch.
 - Reflection probes: a `reflection_probe` component (`size`: full box size in local units,
   `box_projection`, `blend_distance` in world units, `intensity`, `resolution`: 32, 64, 128,
-  256 or 512, `priority`) on an entity. `SceneRenderer` keeps one capture per probe entity
+  256 or 512, `priority`, `update`: `Static`, `OnChange` or `Realtime`, `faces_per_frame`:
+  1–6) on an entity. `SceneRenderer` keeps one capture per probe entity
   (`render_effects::ProbeCache`): a probe is captured from the entity's drawn position when
   it first appears, when it moves (more than 1 mm; at most every 0.3 s while it keeps moving) or its
   resolution changes, and on `bake_reflection_probes()` (the editor's *Bake Reflection
@@ -1352,6 +1371,10 @@ of the lights uniform, so they cost nothing per draw.
   (`render_to_rgba`) capture everything due at once and are never throttled, so they never
   show a stale probe. Captures use the culling and LOD of the camera being rendered. Probes
   should not move during play: a moving probe recaptures every 0.3 s and its lighting jumps.
+  `OnChange` and `Realtime` probes are also refreshed a few faces per frame (see
+  *Reflection probes*, *Refresh*): `OnChange` when the world's change log shows an edited
+  mesh, blockout, decal or point, spot or area light inside the box (grown by the blend
+  distance), an edited directional light or a despawned entity; `Realtime` all the time.
   Inactive or removed probes are destroyed. The box follows the entity's rotation and scale.
   A scene without probes or volumes costs no extra activation scan per frame.
 - Lighting (`render_lighting`): an `irradiance_volume` component (`size`: full box size,
@@ -1639,10 +1662,12 @@ WGPU_BACKEND=gl cargo test -p ember-renderer` (llvmpipe OpenGL).
 - Volumetric fog ends at `distance` and has the froxel resolution: thin shafts blur at the
   Low preset (and above 1280 × 720 at High, where the capped grid has larger tiles), and
   fast camera turns show brief ghosting from the temporal blend.
-- Reflection probes are static captures: they update on load, when moved and on a bake, not
-  when their surroundings change, and should not move at run time. At most 4 probes shade a
-  frame, a capture sees other probes' areas lit by the sky, and captures use the culling and
-  LOD of the camera being rendered.
+- Reflection probes are static captures unless their update mode is `OnChange` or
+  `Realtime`; `OnChange` only sees changes inside the probe's box (any despawn counts), and
+  every dynamic face costs a scene preparation (2.3 ms of CPU on `projects/tps_demo`,
+  faces of one cycle in different frames share no work). At most 4 probes shade a frame, a
+  capture sees other probes' areas lit by the sky, and captures use the culling and LOD of
+  the camera being rendered.
 - Post-process volumes blend only their overridden fields, but the scene's LUT texture is
   shared: only its strength blends.
 - Outlines are inverted hulls: corners of meshes with split normals show gaps; blended and

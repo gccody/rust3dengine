@@ -1,7 +1,8 @@
 //! GPU tests of the stylised and lens features from scene data to pixels through the
 //! `SceneRenderer`: stylised materials, camera depth of field, reflection probe entities
 //! (captured at load, recaptured on move and on bake, dropped with their entity, one
-//! capture per live frame, everything due in screenshots) and
+//! capture per live frame, everything due in screenshots, time-sliced refreshes of
+//! on-change and realtime probes within the face budget) and
 //! post-process volumes. Skips without a GPU adapter.
 
 use std::sync::OnceLock;
@@ -9,7 +10,7 @@ use std::sync::OnceLock;
 use ember_runtime::core::assets::FsAssetSource;
 use ember_runtime::core::glam::{Vec3, Vec4};
 use ember_runtime::core::render_features::{
-    DepthOfField, GradingOverrides, GradingPreset, PostProcessVolume, ReflectionProbe,
+    DepthOfField, GradingOverrides, GradingPreset, PostProcessVolume, ProbeUpdate, ReflectionProbe,
     StylizedShading,
 };
 use ember_runtime::core::scene::SceneSettings;
@@ -276,6 +277,135 @@ fn live_frames_spread_captures_and_screenshots_capture_everything_due() {
         renderer.reflection_probe_capture_position(moved),
         Some(target),
         "screenshots never show a stale probe"
+    );
+    assert!(renderer.take_errors().is_empty());
+}
+
+/// Recolours the walls of [`red_room`] (its first entity).
+fn paint_walls(world: &World, color: Vec3) {
+    let walls = world.entities()[0];
+    world
+        .get_mut::<MeshRenderer>(walls)
+        .expect("walls")
+        .material
+        .emissive = color;
+}
+
+#[test]
+fn dynamic_probes_refresh_in_time_slices_within_the_face_budget() {
+    let Some(ctx) = gpu() else {
+        return;
+    };
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    let settings = settings();
+    let mut world = red_room();
+    let probe = world.spawn_named("Probe");
+    let component = ReflectionProbe {
+        size: Vec3::splat(19.0),
+        resolution: 32,
+        update: ProbeUpdate::OnChange,
+        faces_per_frame: 2,
+        ..ReflectionProbe::default()
+    };
+    world.insert(probe, component).unwrap();
+    world.update_global_transforms();
+    let faces = |r: &SceneRenderer| r.renderer.probe_faces_rendered();
+    let centre = SIZE / 2;
+    // The first live frame captures the probe whole; while nothing changes, nothing is
+    // refreshed.
+    for _ in 0..3 {
+        live_frame(&mut renderer, &ctx, &world, &settings);
+    }
+    assert_eq!(renderer.reflection_probe_count(), 1);
+    assert_eq!(faces(&renderer), 0, "nothing changed");
+    // A mesh outside the box changes: not this probe's business.
+    let far = spawn_mesh(
+        &mut world,
+        Primitive::Cube,
+        Material::default(),
+        Transform::from_translation(Vec3::new(60.0, 0.0, 0.0)),
+    );
+    world.update_global_transforms();
+    live_frame(&mut renderer, &ctx, &world, &settings);
+    assert_eq!(faces(&renderer), 0, "a change outside the box");
+    // The walls inside it turn green: two faces per live frame until the refresh is done.
+    paint_walls(&world, Vec3::new(0.0, 0.8, 0.0));
+    for frame in 1..=3 {
+        live_frame(&mut renderer, &ctx, &world, &settings);
+        assert_eq!(faces(&renderer), 2 * frame);
+    }
+    live_frame(&mut renderer, &ctx, &world, &settings);
+    assert_eq!(faces(&renderer), 6, "done until the next change");
+    let green = pixel(
+        &shoot(&mut renderer, &ctx, &world, &settings, camera()),
+        centre,
+        centre,
+    );
+    assert!(green[1] > 120 && green[1] > green[0] * 3, "{green:?}");
+    // Despawning anything counts as a change (where it was is unknown).
+    world.despawn(far).unwrap();
+    live_frame(&mut renderer, &ctx, &world, &settings);
+    assert_eq!(faces(&renderer), 8);
+
+    // Static probes ignore changes, screenshots included.
+    world
+        .insert(
+            probe,
+            ReflectionProbe {
+                update: ProbeUpdate::Static,
+                ..component
+            },
+        )
+        .unwrap();
+    paint_walls(&world, Vec3::new(0.8, 0.0, 0.0));
+    let before = faces(&renderer);
+    let stale = pixel(
+        &shoot(&mut renderer, &ctx, &world, &settings, camera()),
+        centre,
+        centre,
+    );
+    assert_eq!(faces(&renderer), before);
+    assert!(
+        stale[1] > stale[0] * 3,
+        "still the green capture: {stale:?}"
+    );
+
+    // Two realtime probes asking for six faces each share the budget of six per live
+    // frame; a screenshot refreshes both whole.
+    let second = world.spawn_named("Probe 2");
+    for p in [probe, second] {
+        world
+            .insert(
+                p,
+                ReflectionProbe {
+                    update: ProbeUpdate::Realtime,
+                    faces_per_frame: 6,
+                    ..component
+                },
+            )
+            .unwrap();
+    }
+    world.update_global_transforms();
+    live_frame(&mut renderer, &ctx, &world, &settings);
+    assert_eq!(
+        renderer.reflection_probe_count(),
+        2,
+        "the new probe is captured whole"
+    );
+    let budget = ember_runtime::render_effects::PROBE_FACE_BUDGET;
+    for _ in 0..4 {
+        let before = faces(&renderer);
+        live_frame(&mut renderer, &ctx, &world, &settings);
+        assert_eq!(faces(&renderer) - before, u64::from(budget));
+    }
+    let red = pixel(
+        &shoot(&mut renderer, &ctx, &world, &settings, camera()),
+        centre,
+        centre,
+    );
+    assert!(
+        red[0] > 120 && red[0] > red[1] * 3,
+        "refreshed for the screenshot: {red:?}"
     );
     assert!(renderer.take_errors().is_empty());
 }

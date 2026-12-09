@@ -18,6 +18,7 @@ pub use instances::MAX_FRAME_MESH_INSTANCES;
 mod particles;
 mod passes;
 mod probes;
+pub use probes::ProbeRefreshStep;
 mod screen_fx;
 mod stats;
 mod trails;
@@ -589,6 +590,11 @@ pub struct Renderer {
     probe_envs: Pool<crate::ibl::ProbeMaps>,
     /// The cube arrays the shader samples probes from (filled from `probe_envs`).
     probe_atlas: probes::ProbeAtlas,
+    /// Time-sliced recaptures in progress, by probe
+    /// ([`Renderer::refresh_reflection_probe`]).
+    probe_refresh: std::collections::BTreeMap<crate::effects::ProbeHandle, probes::ProbeRefresh>,
+    /// Faces rendered by probe refreshes (see [`Renderer::probe_faces_rendered`]).
+    probe_faces_rendered: u64,
     /// Set while a reflection probe is captured: the tonemap pass writes raw radiance.
     capturing: bool,
     /// Projected decals: pipeline, screen buffer and this frame's draws.
@@ -858,6 +864,8 @@ impl Renderer {
             ),
             probe_envs: Pool::default(),
             probe_atlas: probes::ProbeAtlas::placeholder(device),
+            probe_refresh: std::collections::BTreeMap::new(),
+            probe_faces_rendered: 0,
             capturing: false,
             decals: decals::DecalPass::new(device, &pipelines.view_layout),
             gi: gi::GiState::new(device),

@@ -455,6 +455,98 @@ fn reflection_probes_replace_the_sky_inside_their_volume() {
 }
 
 #[test]
+fn probe_refreshes_render_a_few_faces_at_a_time() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let mut room = red_room(&mut renderer, &ctx);
+    let probe = {
+        let frame = FrameDesc {
+            draws: &room.draws,
+            ..FrameDesc::new(room.camera, &room.settings)
+        };
+        renderer
+            .capture_reflection_probe(&ctx, &frame, Vec3::ZERO, 32)
+            .expect("capture")
+    };
+    let probes = [ReflectionProbeDesc {
+        probe,
+        transform: Mat4::from_scale(Vec3::splat(10.0)),
+        capture_position: Vec3::ZERO,
+        box_projection: true,
+        blend_distance: 0.0,
+        intensity: 1.0,
+        priority: 0,
+    }];
+    let (cx, cy) = project(&room.camera, SIZE, SIZE, Vec3::ZERO);
+    // The walls turn green; the probe still shows the red room until a refresh completes.
+    room.draws[0].material = MaterialParams {
+        double_sided: true,
+        ..emissive(Vec3::new(0.0, 0.8, 0.0))
+    };
+    let frame = FrameDesc {
+        draws: &room.draws,
+        reflection_probes: &probes,
+        ..FrameDesc::new(room.camera, &room.settings)
+    };
+    let shown = |renderer: &mut ember_renderer::Renderer| {
+        render(renderer, &ctx, &frame, SIZE, SIZE).mean_rgb(cx, cy, 2)
+    };
+    let mut steps = Vec::new();
+    for _ in 0..3 {
+        let step = renderer
+            .refresh_reflection_probe(&ctx, probe, &frame, Vec3::ZERO, 32, 2)
+            .expect("refresh");
+        steps.push((step, shown(&mut renderer)));
+    }
+    for (i, (step, c)) in steps.iter().enumerate() {
+        assert_eq!(step.faces, 2);
+        if i < 2 {
+            assert!(!step.completed);
+            assert!(c.x > c.y * 2.0, "step {i}: still the old capture: {c}");
+        } else {
+            assert!(step.completed, "the third call renders faces 5 and 6");
+            assert!(c.y > c.x * 2.0, "the refreshed capture is green: {c}");
+        }
+    }
+    assert_eq!(renderer.probe_faces_rendered(), 6);
+    // Asking for more faces than a cycle has left renders only those; a new position
+    // restarts the cycle.
+    let step = renderer
+        .refresh_reflection_probe(&ctx, probe, &frame, Vec3::ZERO, 32, 4)
+        .unwrap();
+    assert_eq!((step.faces, step.completed), (4, false));
+    let step = renderer
+        .refresh_reflection_probe(&ctx, probe, &frame, Vec3::ZERO, 32, 6)
+        .unwrap();
+    assert_eq!((step.faces, step.completed), (2, true));
+    renderer
+        .refresh_reflection_probe(&ctx, probe, &frame, Vec3::ZERO, 32, 3)
+        .unwrap();
+    let step = renderer
+        .refresh_reflection_probe(&ctx, probe, &frame, Vec3::X, 32, 6)
+        .unwrap();
+    assert_eq!(
+        (step.faces, step.completed),
+        (6, true),
+        "moved: a whole new cycle"
+    );
+    // Garbage is refused.
+    assert!(
+        renderer
+            .refresh_reflection_probe(&ctx, probe, &frame, Vec3::NAN, 32, 1)
+            .is_err()
+    );
+    assert!(renderer.destroy_reflection_probe(probe));
+    assert!(
+        renderer
+            .refresh_reflection_probe(&ctx, probe, &frame, Vec3::ZERO, 32, 1)
+            .is_err(),
+        "a destroyed probe"
+    );
+}
+
+#[test]
 fn box_projection_corrects_reflection_parallax() {
     let Some((ctx, mut renderer)) = setup() else {
         return;

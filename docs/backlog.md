@@ -88,10 +88,16 @@ Remaining after the r4-gameplay fixes:
 
 ## Engine (from merged branches' own notes)
 
-* Rendering: reflection probes are static captures (they refresh on load,
-  when moved and on *Bake Reflection Probes*, not when their surroundings
-  change; at most 4 per frame; captures use the main camera's culling and
-  LOD); screen-space reflections only cover what is on screen. Irradiance
+* Rendering: reflection probes: at most 4 per frame; captures use the main
+  camera's culling and LOD; a dynamic (`OnChange`/`Realtime`) probe face costs
+  a whole scene preparation (2.3 ms of CPU per face on tps_demo: 0.74 ms draw
+  preparation, 0.32 ms shadow batches, ~1 ms recording) because the faces of
+  one refresh spread over frames share nothing with each other: the main view
+  reuses the scratch buffers and the shadow maps in between. Keeping a
+  refresh's prepared draws and shadow maps (a separate, small capture shadow
+  map and atlas region) across its frames would make later faces cheap.
+  `OnChange` sees only edits inside the probe's box (any despawn counts).
+  Screen-space reflections only cover what is on screen. Irradiance
   volumes are static bakes (no dynamic GI); area lights cast no shadows.
   Outlines need closed, opaque meshes.
 * Custom shaders (r6): WGSL hooks only (no node graph, by design); no extra

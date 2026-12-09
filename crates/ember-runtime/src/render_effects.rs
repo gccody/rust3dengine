@@ -13,17 +13,33 @@
 //! recapture a moving probe at most every [`RECAPTURE_INTERVAL`], so a scene with many
 //! probes or a probe dragged in the editor spreads its captures over frames instead of
 //! hitching. Offscreen renders (screenshots, [`CaptureMode::Immediate`]) capture everything
-//! that is due before drawing, so they never show a stale probe. Probes are meant to stay
-//! where they are at run time; captures do not follow other scene changes on their own,
-//! which would re-render the scene six times whenever anything moves.
+//! that is due before drawing, so they never show a stale probe.
+//!
+//! A probe's [`ProbeUpdate`] mode adds recaptures. `Static` probes (the default) stop there.
+//! `OnChange` probes watch the world's change log and are refreshed when a mesh or local
+//! light inside their box changes, appears or disappears, a directional light changes, or
+//! anything is despawned; `Realtime` probes are refreshed all the time. These refreshes are
+//! time-sliced ([`Renderer::refresh_reflection_probe`]): a probe renders
+//! `faces_per_frame` cube faces per frame and keeps showing its previous capture until all
+//! six are done, and all dynamic probes of a live view share [`PROBE_FACE_BUDGET`] faces
+//! per frame, served in turn, so one realtime probe at one face per frame costs about a
+//! sixth of a capture per frame however many probes ask. Screenshots refresh due probes
+//! whole.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+use ember_core::blockout::Blockout;
+use ember_core::changes::{ChangeCursor, Changes};
+use ember_core::components::{DirectionalLight, MeshRenderer, PointLight};
+use ember_core::decal::Decal;
 use ember_core::glam::{Mat4, Vec3};
+use ember_core::lighting::AreaLight;
 use ember_core::lookdev::ColorGradingSettings;
+use ember_core::lookdev::SpotLight;
 use ember_core::render_features::{
-    self, DepthOfField, DofQuality, PostProcessVolume, ReflectionProbe, StylizedShading,
+    self, DepthOfField, DofQuality, PostProcessVolume, ProbeUpdate, ReflectionProbe,
+    StylizedShading,
 };
 use ember_core::{EntityId, GlobalTransform, World, world::Uid};
 use ember_renderer::{
@@ -34,6 +50,12 @@ use ember_renderer::{
 pub const RECAPTURE_INTERVAL: Duration = Duration::from_millis(300);
 /// Most probe captures per live frame (the rest follow on the next frames).
 pub const MAX_CAPTURES_PER_FRAME: usize = 1;
+/// Most cube faces the dynamic probes ([`ProbeUpdate::OnChange`],
+/// [`ProbeUpdate::Realtime`]) of a live view render per frame together: one capture's worth.
+pub const PROBE_FACE_BUDGET: u32 = 6;
+/// Logged world edits past which an `OnChange` scan treats everything as changed instead
+/// of looking at each entity.
+const MAX_WATCHED_CHANGES: usize = 4096;
 
 /// How [`ProbeCache::update`] schedules captures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,6 +199,10 @@ struct CachedProbe {
     position: Vec3,
     resolution: u32,
     captured: Instant,
+    /// `OnChange`: something it shows changed since its last refresh started.
+    dirty: bool,
+    /// A time-sliced refresh is under way (some of its faces are rendered).
+    refreshing: bool,
 }
 
 /// What a probe needs this frame.
@@ -234,6 +260,12 @@ pub struct ProbeCache {
     errors: Vec<String>,
     /// The host's bake request count last seen (see [`Self::sync_bake_generation`]).
     bake_generation: Option<u64>,
+    /// Where `OnChange` probes last read the world's change log (`None` while none
+    /// exists, so the first one starts from the present instead of everything).
+    change_cursor: Option<ChangeCursor>,
+    /// Rotates which dynamic probe is served first, so a budget smaller than their demand
+    /// is shared in turn.
+    rotation: usize,
 }
 
 impl ProbeCache {
@@ -293,6 +325,7 @@ impl ProbeCache {
         }
         self.descs.clear();
         self.bake_queue.clear();
+        self.change_cursor = None;
     }
 
     /// Captures what is due (see the module docs) using `frame` (the extracted view; its
@@ -335,6 +368,7 @@ impl ProbeCache {
             CaptureMode::Immediate => usize::MAX,
         };
         let mut captures = 0;
+        let mut captured_now = Vec::new();
         for entity in &entities {
             let position = entity.position();
             let resolution = entity.probe.resolution_clamped();
@@ -372,9 +406,14 @@ impl ProbeCache {
                     position,
                     resolution,
                     captured: now,
+                    dirty: false,
+                    refreshing: false,
                 },
             );
+            captured_now.push(entity.id);
         }
+        self.watch_changes(world, &entities);
+        self.refresh_dynamic(ctx, renderer, &entities, &captured_now, frame, mode);
         self.descs.clear();
         for entity in &entities {
             let Some(cached) = self.probes.get(&entity.id) else {
@@ -395,6 +434,175 @@ impl ProbeCache {
             });
         }
     }
+}
+
+impl ProbeCache {
+    /// Marks `OnChange` probes whose contents changed since the last call as dirty (see
+    /// [`ProbeUpdate::OnChange`]).
+    fn watch_changes(&mut self, world: &World, entities: &[ProbeEntity]) {
+        let watched: Vec<&ProbeEntity> = entities
+            .iter()
+            .filter(|e| e.probe.update == ProbeUpdate::OnChange)
+            .collect();
+        if watched.is_empty() {
+            self.change_cursor = None;
+            return;
+        }
+        let first = self.change_cursor.is_none();
+        let (changes, cursor) =
+            world.changes_since_at_most(self.change_cursor, MAX_WATCHED_CHANGES);
+        self.change_cursor = Some(cursor);
+        if first {
+            // Just started watching: the first capture is current.
+            return;
+        }
+        let dirty = changed_probes(world, &watched, changes);
+        for id in dirty {
+            if let Some(cached) = self.probes.get_mut(&id) {
+                cached.dirty = true;
+            }
+        }
+    }
+
+    /// Advances the time-sliced refreshes of dynamic probes within this frame's face
+    /// budget (all of them, whole, for [`CaptureMode::Immediate`]).
+    fn refresh_dynamic(
+        &mut self,
+        ctx: &GpuContext,
+        renderer: &mut Renderer,
+        entities: &[ProbeEntity],
+        captured_now: &[EntityId],
+        frame: &FrameDesc<'_>,
+        mode: CaptureMode,
+    ) {
+        let due: Vec<(EntityId, ProbeUpdate, u32)> = entities
+            .iter()
+            .filter(|e| e.probe.update != ProbeUpdate::Static && !captured_now.contains(&e.id))
+            .filter_map(|e| {
+                let cached = self.probes.get(&e.id)?;
+                cached.handle?;
+                let wanted =
+                    e.probe.update == ProbeUpdate::Realtime || cached.dirty || cached.refreshing;
+                wanted.then_some((e.id, e.probe.update, e.probe.faces_per_frame_clamped()))
+            })
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        let start = self.rotation % due.len();
+        self.rotation = self.rotation.wrapping_add(1);
+        let mut left = match mode {
+            CaptureMode::Live => PROBE_FACE_BUDGET,
+            CaptureMode::Immediate => u32::MAX,
+        };
+        for k in 0..due.len() {
+            let (id, update, faces_per_frame) = due[(start + k) % due.len()];
+            // A screenshot finishes a refresh under way and, when the probe changed during
+            // it or is realtime, takes a whole new one.
+            let rounds = if mode == CaptureMode::Immediate { 2 } else { 1 };
+            for round in 0..rounds {
+                let Some(cached) = self.probes.get_mut(&id) else {
+                    break;
+                };
+                let Some(handle) = cached.handle else {
+                    break;
+                };
+                let more = round == 0 || cached.dirty || update == ProbeUpdate::Realtime;
+                if left == 0 || !more {
+                    break;
+                }
+                let faces = match mode {
+                    CaptureMode::Live => faces_per_frame.min(left),
+                    CaptureMode::Immediate => 6,
+                };
+                if !cached.refreshing {
+                    // A new refresh sees every change made so far.
+                    cached.dirty = false;
+                }
+                match renderer.refresh_reflection_probe(
+                    ctx,
+                    handle,
+                    frame,
+                    cached.position,
+                    cached.resolution,
+                    faces,
+                ) {
+                    Ok(step) => {
+                        left = left.saturating_sub(step.faces);
+                        cached.refreshing = !step.completed;
+                    }
+                    Err(e) => {
+                        cached.refreshing = false;
+                        self.errors.push(format!("reflection probe {id}: {e}"));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Entities whose edits an `OnChange` probe sees: meshes and lights.
+fn shows_in_probes(world: &World, id: EntityId) -> bool {
+    world.has::<MeshRenderer>(id)
+        || world.has::<Blockout>(id)
+        || world.has::<PointLight>(id)
+        || world.has::<SpotLight>(id)
+        || world.has::<AreaLight>(id)
+        || world.has::<Decal>(id)
+}
+
+/// The `watched` (`OnChange`) probes that `changes` concern: those with an edited mesh or
+/// local light inside their box (grown by the blend distance), and all of them when a
+/// directional light was edited, an entity despawned, or the log could not say what
+/// changed.
+#[must_use]
+fn changed_probes(world: &World, watched: &[&ProbeEntity], changes: Changes) -> Vec<EntityId> {
+    let all = || watched.iter().map(|e| e.id).collect();
+    let ids = match changes {
+        Changes::All => return all(),
+        Changes::Entities(ids) => ids,
+    };
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    if ids
+        .iter()
+        .any(|id| !world.contains(*id) || world.has::<DirectionalLight>(*id))
+    {
+        return all();
+    }
+    // World to each box's unit cube, and how far past its faces the blend reaches.
+    let boxes: Vec<(EntityId, Mat4, Vec3)> = watched
+        .iter()
+        .map(|e| {
+            let half = e.probe.size_clamped() * 0.5;
+            let grow = Vec3::splat(e.probe.blend_distance.max(0.0)) / half;
+            (e.id, e.box_transform().inverse(), Vec3::ONE + grow)
+        })
+        .collect();
+    let mut hit: Vec<EntityId> = Vec::new();
+    for id in world.with_subtrees(&ids) {
+        if !shows_in_probes(world, id) {
+            continue;
+        }
+        let Some(position) = world
+            .get::<GlobalTransform>(id)
+            .map(|g| g.matrix().w_axis.truncate())
+        else {
+            continue;
+        };
+        for (probe, to_box, reach) in &boxes {
+            let local = to_box.transform_point3(position);
+            if local.abs().cmple(*reach).all() && !hit.contains(probe) {
+                hit.push(*probe);
+            }
+        }
+        if hit.len() == boxes.len() {
+            break;
+        }
+    }
+    hit
 }
 
 #[cfg(test)]
@@ -437,6 +645,67 @@ mod tests {
         assert!(!cache.bake_pending());
         cache.sync_bake_generation(6);
         assert!(cache.bake_pending());
+    }
+
+    #[test]
+    fn on_change_probes_see_edits_inside_their_box() {
+        let mut world = World::new();
+        let spawn = |world: &mut World, at: Vec3| {
+            let id = world.spawn_named("Thing");
+            world.insert(id, Transform::from_translation(at)).unwrap();
+            id
+        };
+        let probe = spawn(&mut world, Vec3::ZERO);
+        world
+            .insert(
+                probe,
+                ReflectionProbe {
+                    size: Vec3::splat(4.0),
+                    blend_distance: 1.0,
+                    update: ProbeUpdate::OnChange,
+                    ..ReflectionProbe::default()
+                },
+            )
+            .unwrap();
+        let mesh = |world: &mut World, at: Vec3| {
+            let id = spawn(world, at);
+            world.insert(id, MeshRenderer::default()).unwrap();
+            id
+        };
+        let inside = mesh(&mut world, Vec3::new(1.5, 0.0, 0.0));
+        let in_blend = mesh(&mut world, Vec3::new(0.0, 2.8, 0.0));
+        let outside = mesh(&mut world, Vec3::new(0.0, 0.0, 4.0));
+        let empty = spawn(&mut world, Vec3::ZERO);
+        let sun = spawn(&mut world, Vec3::new(500.0, 0.0, 0.0));
+        world.insert(sun, DirectionalLight::default()).unwrap();
+        // A child mesh inside the box of a parent outside it moves with its parent.
+        let parent = spawn(&mut world, Vec3::new(0.0, 0.0, 10.0));
+        let child = mesh(&mut world, Vec3::new(0.0, 0.0, -10.0));
+        world.set_parent(child, Some(parent)).unwrap();
+        world.update_global_transforms();
+        let probes = gather_probes(&world);
+        let watched: Vec<&ProbeEntity> = probes.iter().collect();
+        let hit = |world: &World, ids: &[EntityId]| {
+            changed_probes(world, &watched, Changes::Entities(ids.to_vec()))
+        };
+        assert_eq!(hit(&world, &[inside]), vec![probe]);
+        assert_eq!(
+            hit(&world, &[in_blend]),
+            vec![probe],
+            "within the blend distance"
+        );
+        assert!(hit(&world, &[outside]).is_empty());
+        assert!(hit(&world, &[empty]).is_empty(), "nothing visible");
+        assert!(hit(&world, &[]).is_empty());
+        assert_eq!(
+            hit(&world, &[sun]),
+            vec![probe],
+            "directional lights reach everywhere"
+        );
+        assert_eq!(hit(&world, &[parent]), vec![probe], "through the subtree");
+        assert_eq!(changed_probes(&world, &watched, Changes::All), vec![probe]);
+        world.despawn(outside).unwrap();
+        assert_eq!(hit(&world, &[outside]), vec![probe], "despawns count");
     }
 
     #[test]
