@@ -527,3 +527,108 @@ fn particle_state_is_deterministic_and_seeded() {
     assert_eq!(run(3), run(3));
     assert_ne!(run(3), run(4));
 }
+
+/// In the game loop particles collide with the physics colliders (a static box under the
+/// emitter) and fire collision sub-emitters; without the collider they fall through.
+#[test]
+fn game_particles_land_on_colliders_and_fire_sub_emitters() {
+    use ember_runtime::core::{
+        Collider, ColliderShape, ParticleBurst, ParticleCollision, SubEmitter, SubEmitterTrigger,
+    };
+    let run = |with_ground: bool| {
+        let mut world = World::new();
+        let splash = world.spawn_named("Splash");
+        world.insert(splash, Transform::default()).unwrap();
+        world
+            .insert(
+                splash,
+                ParticleEmitter {
+                    play_on_start: false,
+                    rate: 0.0,
+                    lifetime: FloatRange { min: 5.0, max: 5.0 },
+                    speed: FloatRange { min: 0.0, max: 0.0 },
+                    ..ParticleEmitter::default()
+                },
+            )
+            .unwrap();
+        let drops = world.spawn_named("Rain");
+        world
+            .insert(
+                drops,
+                Transform {
+                    translation: Vec3::new(0.0, 3.0, 0.0),
+                    ..Transform::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert(
+                drops,
+                ParticleEmitter {
+                    rate: 0.0,
+                    looping: false,
+                    bursts: vec![ParticleBurst {
+                        count: 8,
+                        ..ParticleBurst::default()
+                    }],
+                    lifetime: FloatRange { min: 4.0, max: 4.0 },
+                    speed: FloatRange { min: 0.0, max: 0.0 },
+                    gravity: Vec3::new(0.0, -9.81, 0.0),
+                    collision: ParticleCollision {
+                        enabled: true,
+                        kill_on_hit: true,
+                        ..ParticleCollision::default()
+                    },
+                    sub_emitters: vec![SubEmitter {
+                        trigger: SubEmitterTrigger::Collision,
+                        emitter: splash,
+                        count: 2,
+                        ..SubEmitter::default()
+                    }],
+                    ..ParticleEmitter::default()
+                },
+            )
+            .unwrap();
+        if with_ground {
+            let ground = world.spawn_named("Ground");
+            world.insert(ground, Transform::default()).unwrap();
+            world
+                .insert(
+                    ground,
+                    Collider {
+                        shape: ColliderShape::Box {
+                            half_extents: Vec3::new(5.0, 0.5, 5.0),
+                        },
+                        ..Collider::default()
+                    },
+                )
+                .unwrap();
+        }
+        let scene = SceneFile::from_world(&world, "Rain", SceneSettings::default());
+        let mut sim = Simulation::new(
+            &scene,
+            assets(),
+            Audio::silent(),
+            &SimulationSettings::default(),
+        )
+        .unwrap();
+        let find = |sim: &Simulation, name: &str| named(&sim.state.world, name)[0];
+        let (rain, splash) = (find(&sim, "Rain"), find(&sim, "Splash"));
+        sim.step_frames(60, 1.0 / 60.0);
+        let rain_left = particles::status(&sim.state.world, rain).1;
+        let state = sim.state.world.get::<particles::ParticleState>(splash);
+        let splashes: Vec<Vec3> = state
+            .map(|s| s.particles().iter().map(|p| p.position).collect())
+            .unwrap_or_default();
+        (rain_left, splashes)
+    };
+    let (left, splashes) = run(true);
+    assert_eq!(left, 0, "every drop hit the ground and died");
+    assert_eq!(splashes.len(), 16, "two splash particles per drop");
+    for p in &splashes {
+        assert!((p.y - 0.55).abs() < 0.1, "splash on the box top: {p}");
+    }
+    let (left, splashes) = run(false);
+    assert_eq!(left, 8, "no ground: the drops keep falling");
+    assert!(splashes.is_empty());
+}

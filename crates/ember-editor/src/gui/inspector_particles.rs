@@ -1,16 +1,18 @@
-//! The "Mesh particles" and "Trails" parts of the particle emitter inspector.
+//! The "Mesh particles", "Trails", "Collision" and "Sub-emitters" parts of the particle
+//! emitter inspector.
 //!
-//! Both are optional ways of drawing an emitter, off by default, so each starts with one
-//! checkbox and only shows its settings once switched on: a beginner's emitter card stays
-//! as short as before. They live apart from [`super::inspector_vfx`] (which lays out the
+//! All are optional, off by default, so each starts with one checkbox (or an empty list)
+//! and only shows its settings once switched on: a beginner's emitter card stays as short
+//! as before. They live apart from [`super::inspector_vfx`] (which lays out the
 //! rest of the card and calls [`mesh_and_trails_ui`]) to keep that file about emission.
 //! Choices that are not plain widgets (which rows a mode shows) are small functions with
 //! unit tests.
 
 use egui::{RichText, Ui};
 use ember_runtime::core::particles::{
-    MAX_LIFETIME, MAX_TRAIL_LENGTH, MAX_TRAIL_POINTS, MeshParticleAlign, ParticleMesh,
-    ParticleTrails, TrailMode, TrailTextureMode,
+    CollisionPlane, MAX_COLLISION_PLANES, MAX_LIFETIME, MAX_SUB_EMITTER_COUNT, MAX_SUB_EMITTERS,
+    MAX_TRAIL_LENGTH, MAX_TRAIL_POINTS, MeshParticleAlign, ParticleCollision, ParticleMesh,
+    ParticleTrails, SubEmitter, SubEmitterTrigger, TrailMode, TrailTextureMode,
 };
 use ember_runtime::core::{EntityId, ParticleEmitter};
 
@@ -219,15 +221,208 @@ fn trails_ui(u: &mut Ui, id: EntityId, t: &mut ParticleTrails, ctx: &mut FieldCt
     c
 }
 
-/// The mesh particle and trail parts of the emitter card. Returns true when they changed.
+/// The collision settings. `layers` names the project's physics layers. Returns true when
+/// they changed.
+fn collision_ui(u: &mut Ui, id: EntityId, col: &mut ParticleCollision, layers: &[String]) -> bool {
+    let mut c = false;
+    heading(u, icons::MAGNET, "Collision");
+    c |= row_with_tip(
+        u,
+        "Collide",
+        Some(
+            "Particles bounce off planes and, during play, the physics colliders (rain on the ground, sparks off walls).",
+        ),
+        |u| u.checkbox(&mut col.enabled, "").changed(),
+    );
+    if !col.enabled {
+        return c;
+    }
+    c |= row_with_tip(
+        u,
+        "Colliders",
+        Some(
+            "Also hit the physics colliders on the layers below (one ray per particle and frame; the edit-mode preview only shows planes).",
+        ),
+        |u| u.checkbox(&mut col.colliders, "").changed(),
+    );
+    if col.colliders {
+        c |= super::inspector::layer_mask_row(
+            u,
+            "Layers",
+            "Physics layers of the colliders particles hit.",
+            (id.0, "pc_layers"),
+            &mut col.layers,
+            layers,
+        );
+    }
+    let mut remove = None;
+    for (i, plane) in col.planes.iter_mut().enumerate() {
+        u.horizontal(|u| {
+            u.label(RichText::new(format!("Plane {}", i + 1)).color(PALETTE.text_dim));
+            if u.small_button(icons::TRASH)
+                .on_hover_text("Remove this plane")
+                .clicked()
+            {
+                remove = Some(i);
+            }
+        });
+        c |= widgets::vec3_row(u, "Point", &mut plane.point, 0.05);
+        c |= widgets::vec3_row(u, "Normal", &mut plane.normal, 0.05);
+    }
+    if let Some(i) = remove {
+        col.planes.remove(i);
+        c = true;
+    }
+    if col.planes.len() < MAX_COLLISION_PLANES
+        && u.button(format!("{}  Add plane", icons::PLUS))
+            .on_hover_text(
+                "An infinite world-space plane; particles stay on the side its normal points to.",
+            )
+            .clicked()
+    {
+        col.planes.push(CollisionPlane::default());
+        c = true;
+    }
+    c |= row_with_tip(
+        u,
+        "Radius",
+        Some("Particle radius for collisions (metres): how far from a surface it rests."),
+        |u| widgets::drag_f32(u, &mut col.radius, 0.005, 0.0..=100.0).changed(),
+    );
+    c |= row_with_tip(
+        u,
+        "Bounce",
+        Some("Share of the speed into the surface kept after a hit (0 = no bounce, 1 = elastic)."),
+        |u| {
+            u.add(egui::Slider::new(&mut col.bounce, 0.0..=1.0).max_decimals(2))
+                .changed()
+        },
+    );
+    c |= row_with_tip(
+        u,
+        "Friction",
+        Some("Share of the speed along the surface lost per hit."),
+        |u| {
+            u.add(egui::Slider::new(&mut col.friction, 0.0..=1.0).max_decimals(2))
+                .changed()
+        },
+    );
+    c |= row_with_tip(
+        u,
+        "Lifetime loss",
+        Some("Share of the particle's lifetime lost per impact (sparks dying as they bounce)."),
+        |u| {
+            u.add(egui::Slider::new(&mut col.lifetime_loss, 0.0..=1.0).max_decimals(2))
+                .changed()
+        },
+    );
+    c |= row_with_tip(
+        u,
+        "Kill on hit",
+        Some("Particles die when they touch a surface (rain drops, bullets)."),
+        |u| u.checkbox(&mut col.kill_on_hit, "").changed(),
+    );
+    c
+}
+
+/// The sub-emitter list. Returns true when it changed.
+fn sub_emitters_ui(
+    u: &mut Ui,
+    id: EntityId,
+    subs: &mut Vec<SubEmitter>,
+    ctx: &mut FieldCtx<'_>,
+) -> bool {
+    let mut c = false;
+    heading(u, icons::TREE_STRUCTURE, "Sub-emitters");
+    let labels = SubEmitterTrigger::ALL.map(SubEmitterTrigger::label);
+    let mut remove = None;
+    for (i, sub) in subs.iter_mut().enumerate() {
+        u.horizontal(|u| {
+            u.label(RichText::new(format!("Sub-emitter {}", i + 1)).color(PALETTE.text_dim));
+            if u.small_button(icons::TRASH)
+                .on_hover_text("Remove this sub-emitter")
+                .clicked()
+            {
+                remove = Some(i);
+            }
+        });
+        let mut trigger = SubEmitterTrigger::ALL
+            .iter()
+            .position(|t| *t == sub.trigger)
+            .unwrap_or(0);
+        if row_with_tip(
+            u,
+            "When",
+            Some(
+                "Birth: as each particle appears. Death: as it dies (of age or a hit). Collision: as it hits a plane or collider.",
+            ),
+            |u| widgets::combo(u, ("se_trigger", id.0, i), &mut trigger, &labels),
+        ) {
+            sub.trigger = SubEmitterTrigger::ALL[trigger];
+            c = true;
+        }
+        let mut target = sub.emitter.is_valid().then_some(sub.emitter);
+        if row_with_tip(
+            u,
+            "Emitter",
+            Some(
+                "The entity whose particle emitter spawns the particles, centred on the event (usually a child with Play on start off).",
+            ),
+            |u| reflect::entity_field(u, ("se_target", id.0, i), &mut target, ctx),
+        ) {
+            sub.emitter = target.unwrap_or(EntityId::INVALID);
+            c = true;
+        }
+        c |= row_with_tip(u, "Count", Some("Particles spawned per event."), |u| {
+            u.add(egui::DragValue::new(&mut sub.count).range(0..=MAX_SUB_EMITTER_COUNT))
+                .changed()
+        });
+        c |= row_with_tip(
+            u,
+            "Inherit velocity",
+            Some("Share of the triggering particle's velocity the new particles start with."),
+            |u| {
+                u.add(egui::Slider::new(&mut sub.inherit_velocity, 0.0..=1.0).max_decimals(2))
+                    .changed()
+            },
+        );
+        c |= row_with_tip(
+            u,
+            "Inherit colour",
+            Some("Multiply the new particles' start colour by the triggering particle's."),
+            |u| u.checkbox(&mut sub.inherit_color, "").changed(),
+        );
+    }
+    if let Some(i) = remove {
+        subs.remove(i);
+        c = true;
+    }
+    if subs.len() < MAX_SUB_EMITTERS
+        && u.button(format!("{}  Add sub-emitter", icons::PLUS))
+            .on_hover_text(
+                "Spawn another emitter's particles where these are born, die or hit something.",
+            )
+            .clicked()
+    {
+        subs.push(SubEmitter::default());
+        c = true;
+    }
+    c
+}
+
+/// The mesh particle, trail, collision and sub-emitter parts of the emitter card. `layers`
+/// names the project's physics layers. Returns true when they changed.
 pub(super) fn mesh_and_trails_ui(
     u: &mut Ui,
     id: EntityId,
     e: &mut ParticleEmitter,
+    layers: &[String],
     ctx: &mut FieldCtx<'_>,
 ) -> bool {
     let mut c = mesh_ui(u, id, e, ctx);
     c |= trails_ui(u, id, &mut e.trails, ctx);
+    c |= collision_ui(u, id, &mut e.collision, layers);
+    c |= sub_emitters_ui(u, id, &mut e.sub_emitters, ctx);
     c
 }
 

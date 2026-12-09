@@ -1,5 +1,6 @@
-//! Allocation-free steady state of the per-frame particle update and extraction (billboards,
-//! trails and ribbons, mesh particles), and of the per-view reflection probe and
+//! Allocation-free steady state of the per-frame particle update (collisions with planes
+//! and colliders, sub-emitters included) and extraction (billboards, trails and ribbons,
+//! mesh particles), and of the per-view reflection probe and
 //! post-process volume gathering of scenes without either.
 //!
 //! This test binary installs a counting global allocator, so it lives in its own file: the
@@ -12,9 +13,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ember_runtime::core::glam::{Mat4, Quat, Vec3};
 use ember_runtime::core::{
-    EmitterShape, EntityId, FloatRange, ParticleBurst, ParticleEmitter, ParticleMesh,
-    ParticleTrails, SimulationSpace, TrailMode, Transform, World,
+    CollisionPlane, EmitterShape, EntityId, FloatRange, ParticleBurst, ParticleCollision,
+    ParticleEmitter, ParticleMesh, ParticleTrails, SimulationSpace, SubEmitter, SubEmitterTrigger,
+    TrailMode, Transform, World,
 };
+use ember_runtime::particle_collisions::{ColliderHit, ParticleColliders};
 use ember_runtime::particle_meshes::{self, MeshExtraction};
 use ember_runtime::particle_trails::{self, TrailExtraction};
 use ember_runtime::particles::{self, ParticleExtraction, ParticleSystem};
@@ -53,10 +56,27 @@ static GLOBAL: Counting = Counting;
 /// each other's allocations.
 static MEASURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// A wall at x = 0.3 facing -X, standing in for the physics world.
+struct Wall;
+
+impl ParticleColliders for Wall {
+    fn cast(&self, origin: Vec3, dir: Vec3, max: f32, _layers: u32) -> Option<ColliderHit> {
+        if dir.x <= 0.0 || origin.x >= 0.3 {
+            return None;
+        }
+        let distance = (0.3 - origin.x) / dir.x;
+        (distance <= max).then(|| ColliderHit {
+            point: origin + dir * distance,
+            normal: Vec3::NEG_X,
+            distance,
+        })
+    }
+}
+
 /// Allocations made by `frames` particle updates plus extractions of a world with `n` looping
 /// emitters (continuous rate, repeating bursts, every shape, both spaces, per-particle trails,
-/// ribbons and mesh particles) moving each frame, after a warm-up long enough for every
-/// buffer to reach its final size.
+/// ribbons, mesh particles, collisions and sub-emitters firing the next emitter) moving each
+/// frame, after a warm-up long enough for every buffer to reach its final size.
 fn allocations(n: usize, frames: usize) -> usize {
     let mut world = World::new();
     let shapes = [
@@ -108,11 +128,39 @@ fn allocations(n: usize, frames: usize) -> usize {
                         ..ParticleTrails::default()
                     },
                     mesh: (i % 4 == 3).then(ParticleMesh::default),
+                    gravity: Vec3::new(0.0, -9.81, 0.0),
+                    collision: ParticleCollision {
+                        enabled: i % 2 == 1,
+                        planes: vec![CollisionPlane {
+                            point: Vec3::new(0.0, -0.2, 0.0),
+                            normal: Vec3::Y,
+                        }],
+                        bounce: 0.6,
+                        ..ParticleCollision::default()
+                    },
                     ..ParticleEmitter::default()
                 },
             )
             .unwrap();
         ids.push(id);
+    }
+    // Every third emitter fires the next one on deaths and hits.
+    for (i, pair) in ids.windows(2).enumerate().filter(|(i, _)| i % 3 == 0) {
+        let trigger = if i % 2 == 0 {
+            SubEmitterTrigger::Death
+        } else {
+            SubEmitterTrigger::Collision
+        };
+        world
+            .get_mut::<ParticleEmitter>(pair[0])
+            .unwrap()
+            .sub_emitters = vec![SubEmitter {
+            trigger,
+            emitter: pair[1],
+            count: 3,
+            inherit_velocity: 0.5,
+            inherit_color: true,
+        }];
     }
     world.update_global_transforms();
     let mut system = ParticleSystem::new();
@@ -130,7 +178,7 @@ fn allocations(n: usize, frames: usize) -> usize {
         world.update_global_transforms();
         // Only the particle work is counted (the transform update is not part of it).
         let before = ALLOCATIONS.load(Ordering::Relaxed);
-        system.update(world, 1.0 / 60.0, 1.0 / 60.0);
+        system.update_with(world, 1.0 / 60.0, 1.0 / 60.0, Some(&Wall));
         particles::extract(world, &mut extraction, &transform, &mut |_| None);
         particle_trails::extract(world, &mut trails, &transform, &mut |_| None);
         particle_meshes::extract(world, &mut meshes, &transform);

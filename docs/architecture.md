@@ -488,7 +488,20 @@ counting-allocator test enforces it), and the work of one update is bounded
 whatever the settings or the step (births older than the longest lifetime are
 skipped, at most `max_particles` spawns are attempted per step). The editor
 owns a second, preview `ParticleSystem` that plays every emitter in the
-edited world.
+edited world (except sub-emitter targets).
+
+Simulating on the CPU is a deliberate choice, not a stopgap: gameplay starts,
+stops, bursts and counts particles from scripts, tests replay effects exactly
+under fixed stepping, headless runs and servers need no GPU, and collisions
+query the same rapier world the game uses (`particle_collisions.rs`: each
+step tests the segment a particle travelled against world planes and, in the
+game loop, one ray cast per particle, bounded per emitter and step and taken
+round robin). A GPU tier would give up all three for effects far larger than
+Ember's games use. Sub-emitter events (births, deaths, impacts) are recorded
+per emitter in world space, bounded, and applied after every emitter
+stepped, in ascending entity id, so the result does not depend on which
+emitter a target is; what they spawn fires a frame later, so chains cannot
+loop within a frame.
 
 Trails and mesh particles reuse the same state. Trail history is a ring pool
 inside `ParticleState` (`particle_trails.rs`), recorded after the particles

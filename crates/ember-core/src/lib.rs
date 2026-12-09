@@ -110,9 +110,10 @@ pub use navigation::{
 pub use par_write::WriteTargets;
 pub use particle_presets::EffectPreset;
 pub use particles::{
-    CurveInterpolation, EmitterShape, Flipbook, FloatRange, MeshParticleAlign, ParticleBlend,
-    ParticleBurst, ParticleCurve, ParticleEmitter, ParticleGradient, ParticleMesh, ParticleTrails,
-    SimulationSpace, TrailMode, TrailTextureMode,
+    CollisionPlane, CurveInterpolation, EmitterShape, Flipbook, FloatRange, MeshParticleAlign,
+    ParticleBlend, ParticleBurst, ParticleCollision, ParticleCurve, ParticleEmitter,
+    ParticleGradient, ParticleMesh, ParticleTrails, SimulationSpace, SubEmitter, SubEmitterTrigger,
+    TrailMode, TrailTextureMode,
 };
 pub use persistent::Persistent;
 pub use physics::{

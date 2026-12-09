@@ -561,7 +561,8 @@ pub(super) fn particle_emitter_ui(
         },
     );
 
-    c |= super::inspector_particles::mesh_and_trails_ui(u, id, &mut e, ctx);
+    let layers = &core.manifest.simulation.collision_layers;
+    c |= super::inspector_particles::mesh_and_trails_ui(u, id, &mut e, layers, ctx);
 
     heading(u, icons::GEAR, "Advanced");
     c |= row_with_tip(

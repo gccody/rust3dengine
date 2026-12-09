@@ -139,6 +139,7 @@ impl PrefabInstance {
                         | ComponentKind::Script
                         | ComponentKind::Skin
                         | ComponentKind::Animator
+                        | ComponentKind::ParticleEmitter
                 ) {
                     continue;
                 }
@@ -198,6 +199,9 @@ fn is_entity_position(kind: ComponentKind, segments: &[String]) -> bool {
         }
         ComponentKind::Skin => segments.len() == 2 && segments[0] == "joints",
         ComponentKind::Animator => segments.len() == 2 && segments[0] == "nodes",
+        ComponentKind::ParticleEmitter => {
+            segments.len() == 3 && segments[0] == "sub_emitters" && segments[2] == "emitter"
+        }
         _ => false,
     }
 }
