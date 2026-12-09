@@ -133,8 +133,27 @@ Godot 4.3's 0.89 ms on the same flythrough (RTX 3080, 1280×720). After the
 frame-time work it runs at 0.834 ms against Godot's 0.873 ms (2026-12-05; see
 the project README). Gaps it showed:
 
-* **Wayland presentation adds ~0.23 ms per frame** with vsync off (1.07 ms
-  versus 0.834 ms through X11 in a wlroots compositor).
+* **Wayland presentation without explicit sync serializes CPU and GPU**
+  with vsync off: 1.044 ms per frame against 0.830 ms through Xwayland in
+  cage 0.2.1 (median of three runs each, 2026-12-09; RTX 3080, NVIDIA
+  580.196.07). Measured cause (`EMBER_PROFILE`): `gpu: total` is the same
+  on both paths (0.68 / 0.70 ms), but on Wayland `present` takes 0.77 ms
+  and `acquire` nothing, while on X11 `present` takes 0.07 ms and `acquire`
+  absorbs the wait (0.37 ms). Cage does not offer
+  `wp_linux_drm_syncobj_manager_v1` (wlroots has it, cage 0.2.1 does not
+  create it), so NVIDIA's Wayland WSI waits on the CPU inside
+  `vkQueuePresentKHR` until the frame has finished rendering. wgpu holds
+  the queue's submission lock during present, so the next frame cannot be
+  submitted meanwhile and the GPU idles for the hand-over (about 0.2 ms).
+  Wayland itself is not slower: vkcube costs 85 µs per frame through
+  Wayland (mailbox; NVIDIA offers no immediate mode there) against 163 µs
+  through Xwayland (immediate). Compositors with explicit sync (mutter 46+,
+  KWin 6.1+, sway 1.10+) should not show this; that is not measured here,
+  as none of them runs headless without touching the user's session.
+  Hiding it on such compositors would need the frame split so the next
+  frame's offscreen passes are submitted before the current frame is
+  presented (one extra frame of latency), or a wgpu that presents without
+  the submission lock.
 
 ## Physics comparison (`projects/physics_tests`, 2026-12-07)
 
