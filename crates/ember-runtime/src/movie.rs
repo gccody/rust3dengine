@@ -339,6 +339,9 @@ pub fn record(
     settings: &MovieSettings,
 ) -> Result<MovieReport, MovieError> {
     let ctx = GpuContext::new_headless().map_err(|e| MovieError::Render(e.to_string()))?;
+    crate::crash::set_gpu(Some(crate::crash::GpuInfo::from_adapter(
+        &ctx.adapter.get_info(),
+    )));
     let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb)
         .map_err(|e| MovieError::Render(e.to_string()))?;
     let scene = settings

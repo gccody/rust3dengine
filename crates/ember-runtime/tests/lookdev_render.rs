@@ -501,6 +501,70 @@ fn reused_draws_follow_components_transforms_and_activation() {
     assert_eq!(shot(&world)[..3], [0, 0, 0], "despawned");
 }
 
+/// A render scale renders the live view at a fraction (or multiple) of the target's size
+/// and resamples it: the picture stays the same apart from resolution, the target keeps its
+/// size, and screenshots are not scaled.
+#[test]
+fn render_scale_resamples_the_live_view() {
+    let Some(ctx) = gpu() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let assets = FsAssetSource::new(dir.path());
+    let settings = dark_settings();
+    let world = cube_world(None);
+    let cube = world.find_by_name("Cube").unwrap();
+    world.get_mut::<MeshRenderer>(cube).unwrap().material = Material {
+        base_color: Vec4::new(0.0, 0.0, 0.0, 1.0),
+        emissive: Vec3::X,
+        ..Material::default()
+    };
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    let (w, h) = (96u32, 64u32);
+    let live = |renderer: &mut SceneRenderer, scale: f32| {
+        renderer.set_render_scale(scale);
+        let prepared = renderer.prepare(&ctx, &world, &settings, &assets, camera(), &[], &[], w, h);
+        assert_eq!(
+            prepared.size(),
+            (w, h),
+            "the target's size, not the scaled one"
+        );
+        record_and_read(renderer, &ctx, prepared)
+    };
+    let native = live(&mut renderer, 1.0);
+    let red = |px: &[u8], x: u32, y: u32| px[((y * w + x) * 4) as usize];
+    assert!(red(&native, w / 2, h / 2) > 200);
+    assert_eq!(red(&native, 2, 2), 0);
+    for scale in [0.5, 0.25, 0.75, 1.5, 2.0] {
+        let px = live(&mut renderer, scale);
+        assert_eq!(px.len(), native.len());
+        assert!(red(&px, w / 2, h / 2) > 200, "{scale}: center");
+        assert_eq!(red(&px, 2, 2), 0, "{scale}: corner");
+        // Only the cube's edges differ (a resolution change).
+        let differing = px
+            .chunks(4)
+            .zip(native.chunks(4))
+            .filter(|(a, b)| a[0].abs_diff(b[0]) > 64)
+            .count();
+        let limit = if scale < 0.5 { 0.12 } else { 0.06 };
+        assert!(
+            (differing as f32) < (w * h) as f32 * limit,
+            "{scale}: {differing} pixels differ"
+        );
+    }
+    // Screenshots ignore the live render scale.
+    renderer.set_render_scale(0.25);
+    let shot = renderer
+        .render_to_rgba(&ctx, &world, &settings, &assets, camera(), &[], &[], w, h)
+        .unwrap();
+    renderer.set_render_scale(1.0);
+    let reference = renderer
+        .render_to_rgba(&ctx, &world, &settings, &assets, camera(), &[], &[], w, h)
+        .unwrap();
+    assert_eq!(shot, reference);
+    assert!(renderer.take_errors().is_empty());
+}
+
 /// Records a prepared frame into a fresh `width`×`height` texture and reads it back (the
 /// path `ember-player` takes with its swapchain image).
 fn record_and_read(

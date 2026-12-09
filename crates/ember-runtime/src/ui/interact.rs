@@ -905,6 +905,7 @@ pub fn end_frame(state: &mut GameState) {
         ui_system: sys,
         ui,
         log,
+        input,
         ..
     } = state;
     // Remember the focused field's text style for click-to-caret mapping.
@@ -932,6 +933,10 @@ pub fn end_frame(state: &mut GameState) {
             selection: edit.selection(),
             caret_visible: (sys.time - sys.caret_epoch).rem_euclid(1.0) < 0.5,
             scroll_x: sys.field_scroll,
+            composition: input.composition().to_string(),
+            composition_cursor: input
+                .composition_cursor()
+                .map(|b| input.composition()[..b].chars().count()),
         }),
         _ => None,
     };

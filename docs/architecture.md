@@ -249,8 +249,8 @@ hooks and resume without a second `on_start`.
 * **Player hygiene**: no console window on Windows release builds; logs go
   to stderr and to a rotating `logs/player.log` (last 5 runs, 16 MiB per
   run, then errors only); a panic hook writes
-  `crashes/crash-<time>-<pid>.txt` with the message, location, backtrace and
-  versions, with build-machine, cargo-home, target-directory and
+  `crashes/crash-<time>-<pid>.txt` with the message, location, backtrace,
+  versions and the GPU with its driver (`crash::set_gpu`), with build-machine, cargo-home, target-directory and
   home-directory paths scrubbed (`tools/build_dist.py` additionally builds
   distribution binaries with `--remap-path-prefix`);
   `surface_recovery::SurfaceRecovery` escalates on wall-clock time with

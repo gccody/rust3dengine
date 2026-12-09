@@ -5,10 +5,21 @@
 //! panic that only prints to stderr is lost. [`install_panic_hook`] keeps
 //! the default stderr output and additionally writes a self-contained
 //! report — message, source location, thread, backtrace, game and engine
-//! versions, platform — into the game's per-user `crashes` directory
+//! versions, platform and the GPU with its driver ([`set_gpu`]; a crash in
+//! a graphics driver is often specific to one driver version) — into the
+//! game's per-user `crashes` directory
 //! ([`ember_core::userdata::crashes_dir`]), where a player can find it and
 //! attach it to a bug report. Only the most recent [`MAX_CRASH_REPORTS`]
 //! reports are kept.
+//!
+//! Reports cover Rust panics. A crash that is not a panic (a segmentation
+//! fault inside a graphics driver, an abort) ends the process without
+//! running the hook and leaves no report: writing a minidump for those
+//! needs a signal/exception handler and an out-of-process monitor
+//! (`crash-handler` + `minidumper`), and installing that handler takes
+//! `unsafe` code in the engine (`crash_handler::make_crash_event` is an
+//! `unsafe fn` because the callback runs in a signal context), which the
+//! engine does not have; see `docs/backlog.md`.
 //!
 //! [`catch_platform_panic`] is the one deliberate exception: windowing
 //! libraries assert on what the operating system or display driver reports
@@ -65,6 +76,103 @@ pub struct CrashReport {
     pub backtrace: String,
     /// Seconds since the Unix epoch.
     pub unix_time: u64,
+    /// The GPU and driver the game was rendering with ([`set_gpu`]), if any.
+    pub gpu: Option<GpuInfo>,
+}
+
+/// The GPU a game renders with, as crash reports show it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GpuInfo {
+    /// Adapter name (`NVIDIA GeForce RTX 4070`).
+    pub name: String,
+    /// Graphics API (`Vulkan`, `Dx12`, `Metal`, `Gl`).
+    pub backend: String,
+    /// Integrated, discrete, virtual or software (CPU) device.
+    pub device_type: String,
+    /// PCI vendor and device ids (0 where the API has none).
+    pub vendor: u32,
+    /// PCI device id.
+    pub device: u32,
+    /// Driver name (may be empty).
+    pub driver: String,
+    /// Driver version and details (may be empty).
+    pub driver_info: String,
+}
+
+impl GpuInfo {
+    /// What wgpu reports about an adapter.
+    pub fn from_adapter(info: &ember_renderer::wgpu::AdapterInfo) -> Self {
+        Self {
+            name: info.name.clone(),
+            backend: format!("{:?}", info.backend),
+            device_type: match info.device_type {
+                ember_renderer::wgpu::DeviceType::IntegratedGpu => "integrated",
+                ember_renderer::wgpu::DeviceType::DiscreteGpu => "discrete",
+                ember_renderer::wgpu::DeviceType::VirtualGpu => "virtual",
+                ember_renderer::wgpu::DeviceType::Cpu => "software",
+                ember_renderer::wgpu::DeviceType::Other => "other",
+            }
+            .to_string(),
+            vendor: info.vendor,
+            device: info.device,
+            driver: info.driver.clone(),
+            driver_info: info.driver_info.clone(),
+        }
+    }
+
+    /// One line: `NVIDIA GeForce RTX 4070 (Vulkan, discrete, 10de:2786; driver NVIDIA 575.64)`.
+    pub fn describe(&self) -> String {
+        let name = if self.name.is_empty() {
+            "unknown GPU"
+        } else {
+            self.name.as_str()
+        };
+        let mut out = format!("{name} ({}, {}", self.backend, self.device_type);
+        if self.vendor != 0 || self.device != 0 {
+            let _ = write!(out, ", {:04x}:{:04x}", self.vendor, self.device);
+        }
+        let driver = [self.driver.trim(), self.driver_info.trim()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !driver.is_empty() {
+            let _ = write!(out, "; driver {driver}");
+        }
+        out.push(')');
+        // Driver strings are external data: one line, bounded.
+        out.retain(|c| c != '\n' && c != '\r');
+        if out.len() > 300 {
+            let mut cut = 300;
+            while !out.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.truncate(cut);
+            out.push('…');
+        }
+        out
+    }
+}
+
+/// The GPU crash reports name (see [`set_gpu`]).
+static GPU: std::sync::Mutex<Option<GpuInfo>> = std::sync::Mutex::new(None);
+
+/// Records the GPU the game renders with (or `None` without one), for the
+/// crash reports written from now on. Hosts call it whenever they create a
+/// GPU device (also after recreating a lost one).
+pub fn set_gpu(info: Option<GpuInfo>) {
+    *GPU.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = info;
+}
+
+/// The GPU recorded with [`set_gpu`]. Never blocks: a panic while the
+/// record is being replaced reports no GPU rather than deadlocking.
+fn current_gpu() -> Option<GpuInfo> {
+    match GPU.try_lock() {
+        Ok(g) => g.clone(),
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().clone(),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }
 
 /// Formats Unix seconds as `YYYY-MM-DD HH:MM:SS UTC` (no time-zone
@@ -244,6 +352,13 @@ impl CrashReport {
             std::env::consts::OS,
             std::env::consts::ARCH
         );
+        let _ = writeln!(
+            out,
+            "GPU:            {}",
+            self.gpu
+                .as_ref()
+                .map_or_else(|| "none".to_string(), GpuInfo::describe)
+        );
         let _ = writeln!(out, "Time:           {}", format_utc(self.unix_time));
         let _ = writeln!(out, "Thread:         {}", self.thread);
         let _ = writeln!(
@@ -375,6 +490,7 @@ pub fn install_panic_hook(dir: PathBuf, info: CrashInfo) {
                 .to_string(),
             backtrace: std::backtrace::Backtrace::force_capture().to_string(),
             unix_time: unix_now(),
+            gpu: current_gpu(),
         };
         match write_report(&dir, &report) {
             Ok(path) => log::error!("crash report written to {}", path.display()),
@@ -422,7 +538,53 @@ mod tests {
             thread: "main".into(),
             backtrace: "0: frame".into(),
             unix_time: t,
+            gpu: None,
         }
+    }
+
+    #[test]
+    fn reports_name_the_gpu_and_driver() {
+        assert!(report(0).render().contains("GPU:            none"));
+        let mut info = ember_renderer::wgpu::AdapterInfo::new(
+            ember_renderer::wgpu::DeviceType::DiscreteGpu,
+            ember_renderer::wgpu::Backend::Vulkan,
+        );
+        info.name = "NVIDIA GeForce RTX 4070".into();
+        info.vendor = 0x10de;
+        info.device = 0x2786;
+        info.driver = "NVIDIA".into();
+        info.driver_info = "575.64\n".into();
+        let gpu = GpuInfo::from_adapter(&info);
+        assert_eq!(
+            gpu.describe(),
+            "NVIDIA GeForce RTX 4070 (Vulkan, discrete, 10de:2786; driver NVIDIA 575.64)"
+        );
+        let mut r = report(0);
+        r.gpu = Some(gpu.clone());
+        assert!(
+            r.render()
+                .contains("GPU:            NVIDIA GeForce RTX 4070 (Vulkan, discrete")
+        );
+        // Software rendering without ids or a driver string.
+        let soft = GpuInfo {
+            name: String::new(),
+            backend: "Gl".into(),
+            device_type: "software".into(),
+            ..GpuInfo::default()
+        };
+        assert_eq!(soft.describe(), "unknown GPU (Gl, software)");
+        // A hostile driver string stays one bounded line.
+        let long = GpuInfo {
+            driver_info: "x\n".repeat(1000),
+            ..gpu
+        };
+        let line = long.describe();
+        assert!(!line.contains('\n') && line.len() <= 310, "{}", line.len());
+        // The hook reads what the host recorded.
+        set_gpu(Some(soft.clone()));
+        assert_eq!(current_gpu(), Some(soft));
+        set_gpu(None);
+        assert_eq!(current_gpu(), None);
     }
 
     #[test]

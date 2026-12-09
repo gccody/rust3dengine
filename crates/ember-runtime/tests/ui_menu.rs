@@ -287,6 +287,31 @@ fn main_menu_with_the_pointer() {
 }
 
 #[test]
+fn input_method_compositions_show_in_the_field_until_committed() {
+    let mut sim = demo();
+    click_on(&mut sim, "Name Field");
+    typed(&mut sim, "Ad");
+    // The input method composes: shown at the caret, not yet part of the text.
+    sim.state.input.set_composition("にほ", Some("に".len()));
+    sim.step_frames(1, DT);
+    assert!(
+        shows_text(&sim, "Adにほ"),
+        "the composition is drawn at the caret"
+    );
+    assert_eq!(text(&sim, "player_name"), "Ad", "not committed");
+    // Composing in the middle of the text.
+    tap(&mut sim, Key::Left);
+    assert!(shows_text(&sim, "Aにほd"));
+    // Committing: the composition ends and its text is typed.
+    sim.state.input.set_composition("", None);
+    typed(&mut sim, "日本");
+    assert!(shows_text(&sim, "A日本d"));
+    assert_eq!(text(&sim, "player_name"), "A日本d");
+    assert!(!shows_text(&sim, "A日本にほd"));
+    assert_no_errors(&sim);
+}
+
+#[test]
 fn keyboard_only_navigation() {
     let mut sim = demo();
     // Park the pointer away from the UI.

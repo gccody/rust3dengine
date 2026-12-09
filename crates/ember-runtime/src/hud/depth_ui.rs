@@ -234,7 +234,8 @@ impl DepthUi {
     }
 
     /// Uploads the depth groups' triangles and returns one paint callback per group, in order.
-    /// `depth` is the scene's `size` depth buffer; textures come from egui's `renderer`.
+    /// `depth` is the scene's depth buffer (any size: pixels of the `size` target map onto
+    /// it); textures come from egui's `renderer`.
     pub(crate) fn prepare(
         &mut self,
         ctx: &GpuContext,

@@ -2442,6 +2442,14 @@ impl SceneRenderer {
         self.renderer.set_gpu_timing(timing);
     }
 
+    /// Renders live frames ([`Self::prepare`] / [`Self::prepare_extracted`] and
+    /// [`Self::record`]) at `scale` times the target's resolution and resamples them to it;
+    /// the HUD is drawn over the result at full resolution. See
+    /// [`ember_renderer::Renderer::set_render_scale`].
+    pub fn set_render_scale(&mut self, scale: f32) {
+        self.renderer.set_render_scale(scale);
+    }
+
     /// Keeps GPU pass timing on for the next frames (see
     /// [`ember_renderer::Renderer::request_gpu_timing`]).
     pub fn request_gpu_timing(&mut self) {

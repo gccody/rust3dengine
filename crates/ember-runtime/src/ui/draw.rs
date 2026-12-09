@@ -22,7 +22,7 @@ use ember_core::world::Uid;
 use ember_core::{EntityId, World};
 
 use super::image::{Geometry, UiTexture, image_geometry};
-use super::layout::{ComputedLayout, Rect2, UiResources, element_text_style};
+use super::layout::{ComputedLayout, DrivenText, Rect2, UiResources, element_text_style};
 use super::text::{TextStyle, shrink_to_fit};
 use crate::hud::{DepthPlane, UiCommand, UiMesh, UiTextBox, UiVertex, push_mesh};
 
@@ -70,7 +70,7 @@ pub fn placeholder_text(world: &World, e: EntityId, text: &UiText) -> UiText {
     }
 }
 
-/// Caret and selection of the focused text field.
+/// Caret, selection and input-method composition of the focused text field.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FieldVisual {
     /// The text field.
@@ -83,6 +83,46 @@ pub struct FieldVisual {
     pub caret_visible: bool,
     /// Horizontal text scroll in pixels (kept so the caret stays visible).
     pub scroll_x: f32,
+    /// Text an input method is composing (IME preedit), shown underlined at the caret
+    /// until it is committed; empty when nothing is being composed.
+    pub composition: String,
+    /// The input method's cursor inside [`Self::composition`] (characters); `None` puts
+    /// the caret after it.
+    pub composition_cursor: Option<usize>,
+}
+
+impl FieldVisual {
+    /// Characters of the composition.
+    fn composition_len(&self) -> usize {
+        self.composition.chars().count()
+    }
+
+    /// The text a field shows while composing: `driven`'s text with the composition
+    /// inserted at the caret (masked like the text for passwords), never the placeholder.
+    /// `None` when nothing is being composed.
+    pub fn composed(&self, driven: &DrivenText, password: bool) -> Option<DrivenText> {
+        if self.composition.is_empty() {
+            return None;
+        }
+        let base = if driven.placeholder { "" } else { &driven.text };
+        let at = base
+            .char_indices()
+            .nth(self.caret)
+            .map_or(base.len(), |(b, _)| b);
+        let mut text = String::with_capacity(base.len() + self.composition.len());
+        text.push_str(&base[..at]);
+        if password {
+            text.extend(std::iter::repeat_n('\u{2022}', self.composition_len()));
+        } else {
+            text.push_str(&self.composition);
+        }
+        text.push_str(&base[at..]);
+        Some(DrivenText {
+            text,
+            placeholder: false,
+            ..driven.clone()
+        })
+    }
 }
 
 /// How the focused field's text was placed (for mapping clicks to characters).
@@ -403,7 +443,19 @@ impl Drawer<'_> {
         let rect = node.rect;
         let box_px = rect.size() * px;
         let font = self.res.fonts.get(self.assets, &text.font);
-        let driven = layout.drives.text.get(&e);
+        let mut driven = layout.drives.text.get(&e);
+        // While an input method composes, the field shows the composition at the caret.
+        let composed = driven.and_then(|d| {
+            let f = self.vs.field.as_ref().filter(|f| f.field == d.field)?;
+            let password = self
+                .world
+                .get::<UiTextField>(d.field)
+                .is_some_and(|t| t.password);
+            f.composed(d, password)
+        });
+        if composed.is_some() {
+            driven = composed.as_ref();
+        }
         let mut style = element_text_style(text, driven, font.clone(), px, Some(box_px.x));
         // Text tinted by its widget when the widget has no image.
         if let Some((tint, _)) = self.tints.get(&e)
@@ -515,7 +567,7 @@ impl Drawer<'_> {
     fn field_text(
         &mut self,
         i: usize,
-        driven: &super::layout::DrivenText,
+        driven: &DrivenText,
         f: &FieldVisual,
         tb: &mut UiTextBox,
         px: f32,
@@ -535,9 +587,22 @@ impl Drawer<'_> {
         }
         let mut measure = |t: &str| measurer.raw_width(font.as_ref(), size, 1.0, t);
         let full = line.total_width(&mut measure);
-        let caret_px = line.caret_x(f.caret, &mut measure);
-        let (a, b) = f.selection;
+        // Composing: the caret moves inside the composition, which is underlined instead
+        // of a selection being shown (committing replaces the selection).
+        let composing = f.composition_len();
+        let caret = if composing > 0 {
+            f.caret + f.composition_cursor.unwrap_or(composing).min(composing)
+        } else {
+            f.caret
+        };
+        let caret_px = line.caret_x(caret, &mut measure);
+        let (a, b) = if composing > 0 { (0, 0) } else { f.selection };
         let spans = line.selection_spans(a, b, &mut measure);
+        let underline = if composing > 0 {
+            line.selection_spans(f.caret, f.caret + composing, &mut measure)
+        } else {
+            Vec::new()
+        };
         // Keep the caret inside the box; overflowing text is left-aligned and scrolled.
         let room = (tb.size.x - 2.0).max(1.0);
         let mut scroll = f.scroll_x;
@@ -593,7 +658,23 @@ impl Drawer<'_> {
                 display_scale(self.layout),
             ))));
         }
-        if f.caret_visible {
+        if !underline.is_empty() {
+            // Under the composed text, in its color, as thick as the caret.
+            let thickness = (1.0f32).max(px * 0.06);
+            let mut g = Geometry::default();
+            for (xa, xb) in underline {
+                let r = Rect2 {
+                    min: to_local(offset.x + xa, offset.y + row - thickness),
+                    max: to_local(offset.x + xb, offset.y + row),
+                };
+                g.quad(r, Rect2::from_min_size(Vec2::ZERO, Vec2::ONE));
+            }
+            let color = tb.style.sections.first().map_or(Vec4::ONE, |s| s.color);
+            if let Some(m) = map_geometry(self.layout, i, &g, color, None, tb.clip) {
+                push_mesh(cmds, m);
+            }
+        }
+        if f.caret_visible || composing > 0 {
             let x = offset.x + caret_px;
             let w = (1.5f32).max(px * 0.08);
             let r = Rect2 {
@@ -716,6 +797,156 @@ mod tests {
         );
         assert_eq!(transition_look(&t, WidgetState::Hover), (t.hover, None));
         assert_eq!(transition_look(&t, WidgetState::Disabled).0, t.disabled);
+    }
+
+    #[test]
+    fn compositions_are_inserted_at_the_caret() {
+        let driven = DrivenText {
+            field: EntityId(1),
+            text: "Ada".into(),
+            placeholder: false,
+            placeholder_color: Vec4::ONE,
+        };
+        let mut f = FieldVisual {
+            caret: 1,
+            ..FieldVisual::default()
+        };
+        assert_eq!(f.composed(&driven, false), None, "nothing composed");
+        f.composition = "にほ".into();
+        assert_eq!(f.composed(&driven, false).unwrap().text, "Aにほda");
+        assert_eq!(
+            f.composed(&driven, true).unwrap().text,
+            "A\u{2022}\u{2022}da"
+        );
+        f.caret = 99;
+        assert_eq!(
+            f.composed(&driven, false).unwrap().text,
+            "Adaにほ",
+            "caret past the end"
+        );
+        let empty = DrivenText {
+            text: "Your name".into(),
+            placeholder: true,
+            ..driven
+        };
+        let shown = f.composed(&empty, false).unwrap();
+        assert_eq!(shown.text, "にほ", "the placeholder gives way");
+        assert!(!shown.placeholder);
+    }
+
+    /// Draws a canvas with one focused text field showing `field`; returns the texts and the
+    /// solid quads (min, max) drawn for it.
+    fn draw_field(field: FieldVisual) -> (Vec<String>, Vec<(Vec2, Vec2)>) {
+        use ember_core::glam::Vec3;
+        use ember_core::pak::{PakAssetSource, PakWriter};
+        use ember_core::ui::{UiCanvas, UiRect};
+        use ember_renderer::CameraDesc;
+        let mut w = World::new();
+        let canvas = w.spawn_named("Canvas");
+        w.insert(canvas, UiCanvas::default()).unwrap();
+        let input = w.spawn_named("Field");
+        w.set_parent(input, Some(canvas)).unwrap();
+        w.insert(input, UiRect::stretch()).unwrap();
+        let label = w.spawn_named("Label");
+        w.set_parent(label, Some(input)).unwrap();
+        w.insert(label, UiRect::stretch()).unwrap();
+        w.insert(label, UiText::default()).unwrap();
+        w.insert(
+            input,
+            UiTextField {
+                text: "Ada".into(),
+                text_entity: label,
+                ..UiTextField::default()
+            },
+        )
+        .unwrap();
+        let assets = PakAssetSource::from_bytes(PakWriter::new().to_bytes()).unwrap();
+        let mut res = UiResources::default();
+        let camera = CameraDesc::look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, 1.0, 0.1, 50.0);
+        let layout = super::super::layout::compute_layout(
+            &w,
+            &assets,
+            &mut res,
+            &super::super::layout::LayoutParams {
+                screen: Vec2::new(1280.0, 720.0),
+                dpi: 1.0,
+                camera: &camera,
+            },
+        );
+        let vs = VisualState {
+            focused: Some(input),
+            field: Some(FieldVisual {
+                field: input,
+                ..field
+            }),
+            ..VisualState::default()
+        };
+        let out = draw(&w, &assets, &mut res, &layout, &vs);
+        let mut texts = Vec::new();
+        let mut quads = Vec::new();
+        for c in &out.above {
+            match c {
+                UiCommand::TextBox(t) => texts.push(t.style.text()),
+                UiCommand::Mesh(m) if m.texture.is_none() => {
+                    for q in m.vertices.chunks(4) {
+                        let min = q.iter().fold(Vec2::MAX, |a, v| a.min(v.pos));
+                        let max = q.iter().fold(Vec2::MIN, |a, v| a.max(v.pos));
+                        quads.push((min, max));
+                    }
+                }
+                _ => {}
+            }
+        }
+        (texts, quads)
+    }
+
+    #[test]
+    fn compositions_are_drawn_underlined_with_the_caret_inside() {
+        let plain = FieldVisual {
+            caret: 3,
+            ..FieldVisual::default()
+        };
+        let (texts, quads) = draw_field(plain.clone());
+        assert_eq!(texts, vec!["Ada".to_string()]);
+        assert!(
+            quads.is_empty(),
+            "caret blinked off, nothing selected: {quads:?}"
+        );
+
+        let composing = FieldVisual {
+            composition: "xyz".into(),
+            composition_cursor: Some(1),
+            selection: (0, 3),
+            ..plain
+        };
+        let (texts, quads) = draw_field(composing.clone());
+        assert_eq!(texts, vec!["Adaxyz".to_string()]);
+        let width = |q: &(Vec2, Vec2)| q.1.x - q.0.x;
+        let height = |q: &(Vec2, Vec2)| q.1.y - q.0.y;
+        // The underline (wide and thin) and the caret (narrow and tall); no selection.
+        assert_eq!(quads.len(), 2, "{quads:?}");
+        let underline = quads.iter().find(|q| width(q) > height(q)).unwrap();
+        let caret = quads.iter().find(|q| height(q) > width(q)).unwrap();
+        assert!(height(underline) <= 3.0, "{underline:?}");
+        // The caret sits inside the underlined composition, after its first character.
+        assert!(caret.0.x > underline.0.x + 1.0, "{caret:?} {underline:?}");
+        assert!(caret.0.x < underline.1.x - 1.0, "{caret:?} {underline:?}");
+        assert!(
+            underline.1.y <= caret.1.y + 0.5,
+            "under the text, not below the row"
+        );
+
+        // Without a cursor the caret goes after the composition.
+        let (_, quads) = draw_field(FieldVisual {
+            composition_cursor: None,
+            ..composing
+        });
+        let underline = quads.iter().find(|q| width(q) > height(q)).unwrap();
+        let caret = quads.iter().find(|q| height(q) > width(q)).unwrap();
+        assert!(
+            (caret.0.x - underline.1.x).abs() < 1.0,
+            "{caret:?} {underline:?}"
+        );
     }
 
     /// The texts drawn by the edit-mode preview and by the game, with their alpha.

@@ -1,5 +1,5 @@
-//! The player's settings as one unit: display mode, frame caps, bus
-//! volumes and input rebinding, stored in the preferences
+//! The player's settings as one unit: display mode, monitor, render scale,
+//! frame caps, bus volumes and input rebinding, stored in the preferences
 //! (`prefs.save_settings()` / `prefs.apply_settings()` /
 //! `prefs.forget_settings()` in scripts).
 //!
@@ -31,7 +31,7 @@ use ember_core::save::{MAX_STRING_VALUE, SaveData, SaveError, SaveValue};
 
 use crate::frame_pacing::validate_fps;
 use crate::state::GameState;
-use crate::window_settings::{FullscreenMode, validate_size};
+use crate::window_settings::{FullscreenMode, find_monitor, validate_render_scale, validate_size};
 
 /// Prefix of every settings key in the preferences.
 pub const PREFIX: &str = "settings.";
@@ -41,6 +41,9 @@ const HEIGHT: &str = "settings.height";
 const VSYNC: &str = "settings.vsync";
 const MAX_FPS: &str = "settings.max_fps";
 const BACKGROUND_FPS: &str = "settings.background_fps";
+const RENDER_SCALE: &str = "settings.render_scale";
+/// The monitor's name (indices change when monitors are plugged in).
+const MONITOR: &str = "settings.monitor";
 const BINDINGS: &str = "settings.bindings";
 /// Number of parts of a split rebinding document (absent when it is one).
 const BINDINGS_PARTS: &str = "settings.bindings.parts";
@@ -137,6 +140,13 @@ pub fn store(state: &mut GameState) -> Result<(), SaveError> {
             SaveValue::Int(i64::from(window.pacing.background_fps)),
         ),
     ];
+    values.push((
+        RENDER_SCALE.to_string(),
+        SaveValue::Float(f64::from(window.render_scale)),
+    ));
+    if let Some(m) = window.monitor.and_then(|i| window.monitors.get(i)) {
+        values.push((MONITOR.to_string(), SaveValue::Str(m.name.clone())));
+    }
     let bindings = state.actions.export_overrides();
     let parts = split_document(&bindings);
     if parts.len() > MAX_BINDING_PARTS {
@@ -219,6 +229,28 @@ pub fn apply(state: &mut GameState) -> Applied {
         Some(other) => out.warnings.push(wrong_type(FULLSCREEN, other, "str")),
         None => {}
     }
+    // Before the size: a windowed size applies on the chosen monitor.
+    match pref(state, MONITOR) {
+        // No window host (headless, editor play mode): nothing to move.
+        Some(SaveValue::Str(_)) if state.window.monitors.is_empty() => {}
+        Some(SaveValue::Str(name)) => {
+            match find_monitor(&state.window.monitors, name, None) {
+                Some(i) if state.window.monitor == Some(i) => out.applied += 1,
+                Some(i) => {
+                    // An index from the list just searched, so in range.
+                    let _ = state
+                        .window
+                        .request_monitor(i64::try_from(i).unwrap_or(i64::MAX));
+                    out.applied += 1;
+                }
+                None => out
+                    .warnings
+                    .push(format!("{MONITOR}: monitor `{name}` is not connected")),
+            }
+        }
+        Some(other) => out.warnings.push(wrong_type(MONITOR, other, "str")),
+        None => {}
+    }
     match (pref(state, WIDTH), pref(state, HEIGHT)) {
         (Some(SaveValue::Int(w)), Some(SaveValue::Int(h))) => match validate_size(*w, *h) {
             Ok((w, h)) => {
@@ -240,6 +272,17 @@ pub fn apply(state: &mut GameState) -> Applied {
             out.applied += 1;
         }
         Some(other) => out.warnings.push(wrong_type(VSYNC, other, "bool")),
+        None => {}
+    }
+    match pref(state, RENDER_SCALE) {
+        Some(SaveValue::Float(v)) => match validate_render_scale(*v) {
+            Ok(scale) => {
+                state.window.render_scale = scale;
+                out.applied += 1;
+            }
+            Err(e) => out.warnings.push(format!("{RENDER_SCALE}: {e}")),
+        },
+        Some(other) => out.warnings.push(wrong_type(RENDER_SCALE, other, "float")),
         None => {}
     }
     for key in [MAX_FPS, BACKGROUND_FPS] {
@@ -388,6 +431,65 @@ mod tests {
         assert_eq!(apply(&mut next).applied, 0);
     }
 
+    #[test]
+    fn monitor_and_render_scale_round_trip() {
+        use crate::window_settings::MonitorInfo;
+        let monitors = vec![
+            MonitorInfo {
+                name: "DP-1".into(),
+                size: (2560, 1440),
+                position: (0, 0),
+            },
+            MonitorInfo {
+                name: "HDMI-1".into(),
+                size: (1920, 1080),
+                position: (2560, 0),
+            },
+        ];
+        let mut s = state();
+        s.window.monitors = monitors.clone();
+        s.window.monitor = Some(1);
+        s.window.request_render_scale(0.75).unwrap();
+        save(&mut s).unwrap();
+        assert_eq!(
+            s.saves.prefs.get(MONITOR),
+            Some(&SaveValue::Str("HDMI-1".into())),
+            "stored by name"
+        );
+
+        // Next run: the monitors were plugged in the other way round.
+        let mut next = state();
+        next.window.monitors = vec![monitors[1].clone(), monitors[0].clone()];
+        next.window.monitor = Some(1);
+        next.saves.prefs = s.saves.prefs.clone();
+        let applied = apply(&mut next);
+        assert!(applied.warnings.is_empty(), "{:?}", applied.warnings);
+        assert_eq!(next.window.render_scale, 0.75);
+        assert_eq!(next.window.take_changes().monitor, Some(0));
+
+        // Unplugged: a warning, nothing moves.
+        let mut gone = state();
+        gone.window.monitors = vec![monitors[0].clone()];
+        gone.window.monitor = Some(0);
+        gone.saves.prefs = s.saves.prefs.clone();
+        let applied = apply(&mut gone);
+        assert!(
+            applied
+                .warnings
+                .iter()
+                .any(|w| w.contains("`HDMI-1` is not connected")),
+            "{:?}",
+            applied.warnings
+        );
+        assert_eq!(gone.window.take_changes().monitor, None);
+
+        // Headless: no monitors, nothing to do and nothing to warn about.
+        let mut headless = state();
+        headless.saves.prefs = s.saves.prefs.clone();
+        assert!(apply(&mut headless).warnings.is_empty());
+        assert_eq!(headless.window.take_changes().monitor, None);
+    }
+
     /// A set whose rebinding document is longer than one preference value.
     fn huge_rebinding() -> GameState {
         let mut defaults = ActionMap::new();
@@ -511,6 +613,8 @@ mod tests {
             (VSYNC, SaveValue::Int(1)),
             (MAX_FPS, SaveValue::Int(3)),
             (BACKGROUND_FPS, SaveValue::Int(30)),
+            (RENDER_SCALE, SaveValue::Float(9.0)),
+            (MONITOR, SaveValue::Int(1)),
             ("settings.volume.music", SaveValue::Float(1e9)),
             ("settings.volume.gone", SaveValue::Float(0.5)),
             (BINDINGS, SaveValue::Str("not ron [".into())),
@@ -521,7 +625,8 @@ mod tests {
         let before = (s.window.size, s.window.vsync, s.window.pacing.max_fps);
         let applied = apply(&mut s);
         assert_eq!(applied.applied, 1, "only background_fps is valid");
-        assert_eq!(applied.warnings.len(), 7, "{:?}", applied.warnings);
+        assert_eq!(applied.warnings.len(), 9, "{:?}", applied.warnings);
+        assert_eq!(s.window.render_scale, 1.0);
         assert_eq!(
             (s.window.size, s.window.vsync, s.window.pacing.max_fps),
             before

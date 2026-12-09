@@ -52,10 +52,14 @@ const CS: wgpu::ShaderStages = wgpu::ShaderStages::COMPUTE;
 /// The lighting group's stages: forward shading and the volumetric fog injection.
 const LIT: wgpu::ShaderStages = FS.union(CS);
 
-/// Per-output-format pipelines (tonemap, FXAA, debug lines).
+/// Per-output-format pipelines (tonemap, FXAA, debug lines, render-scale resampling).
 #[derive(Clone, Debug)]
 pub(crate) struct OutputPipelines {
     pub tonemap: wgpu::RenderPipeline,
+    /// Resamples a frame rendered below the output size (Catmull-Rom).
+    pub upscale: wgpu::RenderPipeline,
+    /// Resamples a frame rendered above the output size (bilinear: a box filter at 2x).
+    pub downscale: wgpu::RenderPipeline,
     pub lines_depth: wgpu::RenderPipeline,
     pub lines_overlay: wgpu::RenderPipeline,
     /// Translucent debug triangles, depth tested, no depth writes.
@@ -287,6 +291,7 @@ pub(crate) struct Pipelines {
     tonemap_pl: wgpu::PipelineLayout,
     fxaa_module: wgpu::ShaderModule,
     fxaa_pl: wgpu::PipelineLayout,
+    upscale_module: wgpu::ShaderModule,
     lines_module: wgpu::ShaderModule,
     lines_pl: wgpu::PipelineLayout,
     outputs: HashMap<wgpu::TextureFormat, OutputPipelines>,
@@ -923,6 +928,8 @@ impl Pipelines {
         let tonemap_pl = layout(device, "tonemap pl", &[&tonemap_layout]);
         let fxaa_module = shader(device, "fxaa", &[src::FULLSCREEN, src::FXAA]);
         let fxaa_pl = layout(device, "fxaa pl", &[&fxaa_layout]);
+        // Same bindings as FXAA (one texture and a filtering sampler).
+        let upscale_module = shader(device, "upscale", &[src::FULLSCREEN, src::UPSCALE]);
         let lines_module = shader(device, "lines", &[src::COMMON, src::FULLSCREEN, src::LINES]);
         let lines_pl = layout(device, "lines pl", &[&view_layout]);
 
@@ -971,6 +978,7 @@ impl Pipelines {
             tonemap_pl,
             fxaa_module,
             fxaa_pl,
+            upscale_module,
             lines_module,
             lines_pl,
             outputs: HashMap::new(),
@@ -1545,7 +1553,7 @@ impl Pipelines {
         self.wire.get(&(format, deformed))
     }
 
-    /// Tonemap, FXAA and debug-line pipelines for `format`, created on first use.
+    /// Tonemap, FXAA, debug-line and resampling pipelines for `format`, created on first use.
     pub(crate) fn output(
         &mut self,
         device: &wgpu::Device,
@@ -1624,9 +1632,27 @@ impl Pipelines {
                 samples: 1,
             },
         );
+        let resample = |label: &str, fragment: &str| {
+            fullscreen_pipeline(
+                device,
+                &FullscreenPipeline {
+                    label,
+                    layout: &self.fxaa_pl,
+                    module: &self.upscale_module,
+                    fragment,
+                    format,
+                    blend: None,
+                    depth: None,
+                    constants: &[],
+                    samples: 1,
+                },
+            )
+        };
         let pipelines = OutputPipelines {
             fxaa,
             tonemap,
+            upscale: resample("render scale upscale pipeline", "fs_upscale_bicubic"),
+            downscale: resample("render scale downscale pipeline", "fs_upscale_bilinear"),
             lines_depth: lines(
                 "debug lines (depth tested)",
                 wgpu::CompareFunction::GreaterEqual,

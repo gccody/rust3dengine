@@ -88,14 +88,15 @@ use ember_runtime::surface_recovery::{AcquireOutcome, RecoveryAction, SurfaceRec
 use ember_runtime::text_input::{ImeApplier, ImeTarget, ime_request};
 use ember_runtime::window::{GpuHealth, create_window_gpu, recreate_window_surface, watch_device};
 use ember_runtime::window_settings::{
-    FullscreenMode, VideoMode, choose_video_mode, distinct_refresh_rates, distinct_resolutions,
-    exclusive_size,
+    FullscreenMode, MAX_MONITORS, MonitorInfo, VideoMode, centered_on, choose_video_mode,
+    distinct_refresh_rates, distinct_resolutions, exclusive_size, find_monitor,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, Ime, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::PhysicalKey;
+use winit::monitor::MonitorHandle;
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 const LOG_FILTER: &str =
@@ -193,6 +194,8 @@ struct RenderJob {
     ui: Vec<UiCommand>,
     /// The logical screen size the HUD was laid out for.
     screen_size: Vec2,
+    /// The game's render scale (`display.set_render_scale`).
+    render_scale: f32,
 }
 
 /// What the render thread did with a frame.
@@ -216,6 +219,7 @@ fn render(
 ) -> Rendered {
     let render = ember_runtime::core::profiler::scope("render");
     let (width, height) = gfx.surface.size();
+    gfx.renderer.set_render_scale(job.render_scale);
     let mut prepared = gfx
         .renderer
         .prepare_extracted(&gfx.ctx, &job.extracted, width, height);
@@ -276,13 +280,16 @@ fn fullscreen_mode(window: &Window) -> FullscreenMode {
     }
 }
 
-/// The current monitor's video modes; empty when the platform reports
-/// none or its backend panics on what the driver reports (see
-/// `crash::catch_platform_panic`).
-fn monitor_modes(window: &Window) -> Vec<(VideoMode, winit::monitor::VideoModeHandle)> {
+/// The video modes of `monitor` (the window's current one when `None`);
+/// empty when the platform reports none or its backend panics on what the
+/// driver reports (see `crash::catch_platform_panic`).
+fn monitor_modes(
+    window: &Window,
+    monitor: Option<MonitorHandle>,
+) -> Vec<(VideoMode, winit::monitor::VideoModeHandle)> {
     crash::catch_platform_panic("listing the monitor's video modes", || {
-        window
-            .current_monitor()
+        monitor
+            .or_else(|| window.current_monitor())
             .map(|m| {
                 m.video_modes()
                     .map(|h| {
@@ -299,6 +306,25 @@ fn monitor_modes(window: &Window) -> Vec<(VideoMode, winit::monitor::VideoModeHa
                     .collect()
             })
             .unwrap_or_default()
+    })
+    .unwrap_or_default()
+}
+
+/// What scripts see of a monitor.
+fn monitor_info(m: &MonitorHandle) -> MonitorInfo {
+    let size = m.size();
+    let position = m.position();
+    MonitorInfo {
+        name: m.name().unwrap_or_default(),
+        size: (size.width, size.height),
+        position: (position.x, position.y),
+    }
+}
+
+/// The connected monitors in the system's order (at most `MAX_MONITORS`).
+fn monitors(window: &Window) -> Vec<MonitorHandle> {
+    crash::catch_platform_panic("listing the monitors", || {
+        window.available_monitors().take(MAX_MONITORS).collect()
     })
     .unwrap_or_default()
 }
@@ -326,6 +352,10 @@ impl Player {
         let (ctx, surface) = create_window_gpu(event_loop, window.clone(), vsync, false)
             .context("initializing GPU")?;
         let health = watch_device(&ctx);
+        // Crash reports name the GPU and driver (driver crashes are often version-specific).
+        let gpu = crash::GpuInfo::from_adapter(&ctx.adapter.get_info());
+        log::info!("GPU: {}", gpu.describe());
+        crash::set_gpu(Some(gpu));
         let mut renderer =
             SceneRenderer::new(&ctx, surface.format()).context("creating renderer")?;
         let submitter = FrameSubmitter::new(ctx.queue.clone());
@@ -351,9 +381,17 @@ impl Player {
         state
             .window
             .set_actual(fullscreen_mode(window), (size.width, size.height), vsync);
-        let modes: Vec<VideoMode> = monitor_modes(window).into_iter().map(|(m, _)| m).collect();
+        let modes: Vec<VideoMode> = monitor_modes(window, None)
+            .into_iter()
+            .map(|(m, _)| m)
+            .collect();
         state.window.resolutions = distinct_resolutions(&modes);
         state.window.refresh_rates = distinct_refresh_rates(&modes);
+        state.window.monitors = monitors(window).iter().map(monitor_info).collect();
+        state.window.monitor = window.current_monitor().and_then(|m| {
+            let m = monitor_info(&m);
+            find_monitor(&state.window.monitors, &m.name, Some(m.position))
+        });
         state.scale_factor = (window.scale_factor() as f32).clamp(0.25, 8.0);
     }
 
@@ -559,6 +597,7 @@ impl Player {
             extracted,
             ui,
             screen_size: state.screen_size,
+            render_scale: state.window.render_scale,
         })
     }
 
@@ -689,10 +728,14 @@ impl Player {
         if let Some(vsync) = changes.vsync {
             gfx.surface.set_vsync(&gfx.ctx, vsync);
         }
-        if changes.fullscreen.is_some() || changes.size.is_some() {
+        if changes.fullscreen.is_some() || changes.size.is_some() || changes.monitor.is_some() {
             let state = &self.sim.state.window;
             let mode = changes.fullscreen.unwrap_or(state.fullscreen);
             let size = changes.size.unwrap_or(state.size);
+            // The chosen monitor; `None` keeps the one the window is on.
+            let target = changes
+                .monitor
+                .and_then(|i| monitors(&gfx.window).into_iter().nth(i));
             match mode {
                 FullscreenMode::Windowed => {
                     gfx.window.set_fullscreen(None);
@@ -701,18 +744,29 @@ impl Player {
                             .window
                             .request_inner_size(PhysicalSize::new(size.0, size.1));
                     }
+                    if let Some(m) = &target {
+                        // Centered on the new monitor (ignored where windows cannot
+                        // place themselves, e.g. on Wayland).
+                        let outer = gfx.window.outer_size();
+                        let (x, y) = centered_on(&monitor_info(m), (outer.width, outer.height));
+                        gfx.window.set_outer_position(PhysicalPosition::new(x, y));
+                    }
                 }
                 FullscreenMode::Borderless => {
                     gfx.window
-                        .set_fullscreen(Some(Fullscreen::Borderless(None)));
+                        .set_fullscreen(Some(Fullscreen::Borderless(target)));
                 }
                 FullscreenMode::Exclusive => {
-                    let monitor = gfx.window.current_monitor().map(|m| {
-                        let s = m.size();
-                        (s.width, s.height)
-                    });
+                    let monitor =
+                        target
+                            .clone()
+                            .or_else(|| gfx.window.current_monitor())
+                            .map(|m| {
+                                let s = m.size();
+                                (s.width, s.height)
+                            });
                     let size = exclusive_size(changes.size, monitor, state.size);
-                    let modes = monitor_modes(&gfx.window);
+                    let modes = monitor_modes(&gfx.window, target.clone());
                     let list: Vec<VideoMode> = modes.iter().map(|(m, _)| *m).collect();
                     let chosen = choose_video_mode(&list, size.0, size.1)
                         .and_then(|c| modes.into_iter().find(|(m, _)| *m == c).map(|(_, h)| h));
@@ -727,7 +781,7 @@ impl Player {
                                 size.1
                             );
                             gfx.window
-                                .set_fullscreen(Some(Fullscreen::Borderless(None)));
+                                .set_fullscreen(Some(Fullscreen::Borderless(target)));
                         }
                     }
                 }
