@@ -88,7 +88,11 @@ outdent the selected lines. Code blocks in the documentation window have a
 example in a new script and opens it.
 Prefer VS Code, Rider or another editor? **File → Preferences → External
 script editor** opens scripts there instead (double-click in Assets, console
-errors, the inspector's script button).
+errors, the inspector's script button). Editors installed on your computer
+(VS Code, Zed, Sublime Text, Kate, Neovim in a terminal, …) are listed first.
+When that editor saves a script, Ember checks it and reports the result in
+the console; a tab of the same script with unsaved edits here asks which
+version to keep.
 
 Every command is in the menus and in the command palette (**Ctrl+K**), which
 also finds files, entities and components to add to the selection.
@@ -102,7 +106,8 @@ chose. Ctrl+C, Ctrl+X and Ctrl+V are the system clipboard keys and cannot be
 recorded (they run whatever is bound to them, Copy, Cut and Paste by
 default); the hierarchy's arrow keys, the scene view's held V (vertex snap)
 and S (drop onto a surface) and the script editor's Ctrl+Space and Ctrl+/ are
-fixed. The camera views (Alt+J/H/K, Alt+G), saved views (Ctrl+1..9, 1..9),
+fixed. A plain letter on **Pause Scripts (Break)** gets a warning: it works
+while the game has the keyboard, so the game would never see that key. The camera views (Alt+J/H/K, Alt+G), saved views (Ctrl+1..9, 1..9),
 the ruler (M), placing again (B) and the grid height (Page Up / Page Down)
 are scene commands like the others and can be changed the same way. The **Help** menu also opens this tutorial and the other guides in a
 documentation window inside the editor.

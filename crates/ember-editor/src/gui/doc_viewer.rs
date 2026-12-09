@@ -5,7 +5,7 @@
 //! opened on another workspace) the user saw a status message and nothing
 //! else. The viewer shows the documentation inside the editor instead: a
 //! window rendering the Markdown (headings, paragraphs, lists, code,
-//! tables, links), with a section outline, back navigation between pages
+//! tables, links, images — see [`super::doc_images`]), with a section outline, back navigation between pages
 //! and an "Open in browser" button. Pages come from the `docs/` folder
 //! next to the editor when it exists (so edited docs show up), else from
 //! the copy built into the editor, so Help always works.
@@ -92,6 +92,14 @@ pub enum Span {
         text: String,
         /// Link target (page, `#anchor` or URL).
         target: String,
+    },
+    /// `![alt](src)`: a picture (path relative to the page).
+    Image {
+        /// Alternative text (shown while loading, on hover and when the
+        /// picture cannot be shown).
+        alt: String,
+        /// Image path.
+        src: String,
     },
 }
 
@@ -302,6 +310,18 @@ impl DocViewer {
         Ok(())
     }
 
+    /// The documentation folder the page was read from (`None` for the
+    /// copy built into the editor): pictures are read relative to it.
+    pub fn docs_root(&self) -> Option<PathBuf> {
+        match &self.source {
+            DocSource::File(file) => file
+                .ancestors()
+                .nth(self.page.split('/').count())
+                .map(Path::to_path_buf),
+            DocSource::Embedded => None,
+        }
+    }
+
     /// Where "Open in browser" goes: the file, or the online page.
     pub fn external_target(&self) -> String {
         match &self.source {
@@ -449,6 +469,19 @@ pub fn parse_inline(text: &str) -> Vec<Span> {
         {
             flush(&mut plain, &mut out);
             out.push(Span::Italic(chars[i + 1..end].iter().collect()));
+            i = end + 1;
+            continue;
+        }
+        if c == '!'
+            && chars.get(i + 1) == Some(&'[')
+            && let Some(close) = at(&link_mid, i + 2)
+            && let Some(end) = at(&paren, close + 2)
+        {
+            flush(&mut plain, &mut out);
+            out.push(Span::Image {
+                alt: chars[i + 2..close].iter().collect(),
+                src: chars[close + 2..end].iter().collect(),
+            });
             i = end + 1;
             continue;
         }
@@ -614,13 +647,34 @@ fn plain_text(spans: &[Span]) -> String {
         .map(|s| match s {
             Span::Text(t) | Span::Bold(t) | Span::Italic(t) | Span::Code(t) => t.as_str(),
             Span::Link { text, .. } => text.as_str(),
+            Span::Image { alt, .. } => alt.as_str(),
         })
         .collect()
 }
 
+/// What drawing a page's pictures needs: the page, its documentation
+/// folder and the picture cache.
+struct Pictures<'a> {
+    page: &'a str,
+    root: Option<&'a Path>,
+    images: &'a mut super::doc_images::DocImages,
+}
+
+impl Pictures<'_> {
+    fn show(&mut self, u: &mut Ui, alt: &str, src: &str) {
+        let file = super::doc_images::image_file(self.root, self.page, src);
+        super::doc_images::image_ui(u, self.images, file, alt);
+    }
+}
+
 /// Draws inline spans; returns the target of a clicked link.
-fn spans_ui(u: &mut Ui, spans: &[Span]) -> Option<String> {
+fn spans_ui(u: &mut Ui, spans: &[Span], pics: &mut Pictures<'_>) -> Option<String> {
     let mut clicked = None;
+    // A paragraph that is only a picture is drawn as a block.
+    if let [Span::Image { alt, src }] = spans {
+        pics.show(u, alt, src);
+        return None;
+    }
     u.horizontal_wrapped(|u| {
         u.spacing_mut().item_spacing.x = 0.0;
         for s in spans {
@@ -647,6 +701,7 @@ fn spans_ui(u: &mut Ui, spans: &[Span]) -> Option<String> {
                         clicked = Some(target.clone());
                     }
                 }
+                Span::Image { alt, src } => pics.show(u, alt, src),
             }
         }
     });
@@ -830,8 +885,14 @@ pub fn show(ctx: &egui::Context, core: &EditorCore, ui: &mut UiState) -> Option<
                 // Documentation is read to be copied from (the editor's
                 // own panels keep labels unselectable).
                 u.style_mut().interaction.selectable_labels = true;
+                let root = viewer.docs_root();
+                let mut pics = Pictures {
+                    page: &viewer.page,
+                    root: root.as_deref(),
+                    images: &mut ui.doc_images,
+                };
                 for (i, block) in viewer.blocks.iter().enumerate() {
-                    match block_ui(u, block, scroll_to == Some(i), &viewer.runnable) {
+                    match block_ui(u, block, scroll_to == Some(i), &viewer.runnable, &mut pics) {
                         Some(PageAction::Follow(t)) => follow = Some(t),
                         Some(PageAction::Copy(code)) => copied = Some(code),
                         Some(PageAction::NewScript(code)) => new_script = Some(code),
@@ -876,6 +937,7 @@ fn block_ui(
     block: &Block,
     scroll_here: bool,
     runnable: &HashMap<String, bool>,
+    pics: &mut Pictures<'_>,
 ) -> Option<PageAction> {
     match block {
         Block::Heading(level, text) => {
@@ -896,7 +958,7 @@ fn block_ui(
             None
         }
         Block::Paragraph(spans) => {
-            let r = spans_ui(u, spans);
+            let r = spans_ui(u, spans, pics);
             u.add_space(6.0);
             r.map(PageAction::Follow)
         }
@@ -906,7 +968,7 @@ fn block_ui(
                 u.add_space(12.0 + 16.0 * *depth as f32);
                 let bullet = number.as_ref().map_or("•".to_string(), |n| format!("{n}."));
                 u.label(RichText::new(bullet).color(PALETTE.text_dim));
-                u.vertical(|u| r = spans_ui(u, spans));
+                u.vertical(|u| r = spans_ui(u, spans, pics));
             });
             r.map(PageAction::Follow)
         }
@@ -956,7 +1018,7 @@ fn block_ui(
             egui::Frame::new()
                 .stroke(egui::Stroke::new(1.0, PALETTE.border))
                 .inner_margin(egui::Margin::symmetric(10, 4))
-                .show(u, |u| r = spans_ui(u, spans));
+                .show(u, |u| r = spans_ui(u, spans, pics));
             u.add_space(6.0);
             r.map(PageAction::Follow)
         }
@@ -1260,6 +1322,60 @@ mod tests {
         h.idle();
         h.idle();
         h
+    }
+
+    #[test]
+    fn images_parse_and_draw_from_the_docs_folder() {
+        assert_eq!(
+            parse_inline("See ![the gizmo](img/gizmo.png) here, not [a link](x.md)!"),
+            vec![
+                Span::Text("See ".into()),
+                Span::Image {
+                    alt: "the gizmo".into(),
+                    src: "img/gizmo.png".into()
+                },
+                Span::Text(" here, not ".into()),
+                Span::Link {
+                    text: "a link".into(),
+                    target: "x.md".into()
+                },
+                Span::Text("!".into()),
+            ]
+        );
+        assert_eq!(parse_inline("Wow!"), vec![Span::Text("Wow!".into())]);
+        // A page from a docs folder on disk draws its picture.
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("docs");
+        std::fs::create_dir_all(docs.join("spark/img")).unwrap();
+        image::RgbaImage::from_pixel(12, 8, image::Rgba([1, 2, 3, 255]))
+            .save(docs.join("spark/img/shot.png"))
+            .unwrap();
+        let page = docs.join("spark/guide.md");
+        let mut h = crate::gui::harness::Harness::new();
+        open(&mut h.ui, "getting-started.md");
+        if let Some(v) = &mut h.ui.doc_viewer {
+            v.page = "spark/guide.md".into();
+            v.source = DocSource::File(page);
+            v.blocks = parse(
+                "# Guide\n\n![A screenshot](img/shot.png)\n\nText with ![missing](nope.png) inline.\n",
+            );
+            assert_eq!(v.docs_root(), Some(docs.clone()));
+        }
+        h.idle();
+        assert_eq!(h.ui.doc_images.loading(), 1, "read off the UI thread");
+        let ctx = h.ctx.clone();
+        h.ui.doc_images.wait_one(&ctx);
+        h.idle();
+        assert_eq!(h.ui.doc_images.loading(), 0, "the picture arrived");
+        assert!(
+            h.find_containing("nope.png was not found").is_some(),
+            "the reason is shown"
+        );
+        // The built-in copy has no folder for pictures.
+        let v = DocViewer::open("getting-started.md").unwrap();
+        if v.source == DocSource::Embedded {
+            assert_eq!(v.docs_root(), None);
+        }
     }
 
     #[test]

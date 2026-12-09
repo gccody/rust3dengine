@@ -215,6 +215,10 @@ pub struct EditorCore {
     find_names: find_lint::NameIndex,
     /// The game's sounds already reported in the console.
     sound_watch: sound_log::SoundWatch,
+    /// The user's editor preferences file, read and changed by the
+    /// `prefs.*` RPC methods. `None` (the default) until the editor binary
+    /// sets it, so tests and embedders never touch the user's settings.
+    pub prefs_path: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for EditorCore {
@@ -294,6 +298,7 @@ impl EditorCore {
             light_bake: lighting::LightBake::default(),
             find_names: find_lint::NameIndex::default(),
             sound_watch: sound_log::SoundWatch::default(),
+            prefs_path: None,
         };
         core.load_debug_settings();
         core.load_viewport_state();

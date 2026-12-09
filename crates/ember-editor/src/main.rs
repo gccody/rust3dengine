@@ -231,9 +231,9 @@ fn run(a: Args) -> Result<(), String> {
                     .unwrap_or_else(|| "New Game".into());
                 ensure_project(&project, &name, template).map_err(|e| e.to_string())?;
             }
-            let core = EditorCore::open(&project, false).map_err(|e| e.to_string())?;
+            let mut core = EditorCore::open(&project, false).map_err(|e| e.to_string())?;
+            core.prefs_path = ember_editor::gui::prefs_path();
             if a.headless {
-                let mut core = core;
                 core.set_audio_enabled(false);
                 run_headless(core, a.port, !a.no_auth, !a.no_gpu).map_err(|e| e.to_string())
             } else {

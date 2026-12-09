@@ -543,6 +543,15 @@ pub struct UiState {
     pub prefs_dirty: bool,
     /// Preferences changed in a way that should be saved at once.
     pub prefs_save_now: bool,
+    /// The preferences file and what it held when last read or saved, so
+    /// saves merge with other editors' changes (see `gui::prefs_file`).
+    pub prefs_file: super::prefs_file::PrefsFile,
+    /// Scripts opened in the external editor (to notice its saves).
+    pub external_watch: super::external_editor::ExternalWatch,
+    /// Code editors found installed (`None` until Preferences looks).
+    pub detected_editors: Option<Vec<super::external_editor::DetectedEditor>>,
+    /// Pictures of the documentation window.
+    pub doc_images: super::doc_images::DocImages,
     /// Command palette (Ctrl+P) state.
     pub palette: Option<PaletteState>,
     /// Smoothed frame time in milliseconds (viewport statistics).
@@ -744,6 +753,10 @@ impl Default for UiState {
             prefs: Prefs::default(),
             prefs_dirty: false,
             prefs_save_now: false,
+            prefs_file: Default::default(),
+            external_watch: Default::default(),
+            detected_editors: None,
+            doc_images: Default::default(),
             palette: None,
             frame_ms: 0.0,
             frame_parts: [0.0; 3],

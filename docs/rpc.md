@@ -354,6 +354,25 @@ ember-ctl -p my_game camera.bookmark_save '{"slot": 1}'
 ember-ctl -p my_game level.place_prefab '{"path": "prefabs/crate.prefab.ron", "origin": [0, 10, 0], "direction": [0, -1, 0], "snap": 0.5}'
 ```
 
+## Editor preferences
+
+The `prefs.*` methods read and change the user's editor preferences (the
+file the Preferences window edits: `editor_prefs.json` in the user's
+configuration folder, shared by every project): the UI and camera settings,
+the recent projects, the keymap and the external script editor. A change
+writes only the settings it touches into the file as it is on disk, so it
+never undoes what another editor or the launcher saved, and an open editor
+window takes it over at once. Shortcut remaps are checked like in the
+shortcut editor (clipboard chords and fixed keys are refused) and
+`prefs.keymap` lists the warnings the dialog shows, such as a plain letter on
+Debug Pause, which a running game could no longer use.
+
+```sh
+ember-ctl -p my_game prefs.set '{"values": {"camera_speed": 2.0, "snap_translate": 0.25}}'
+ember-ctl -p my_game prefs.bind '{"command": "debug_pause", "keys": ["F6", "Ctrl+Alt+P"]}'
+ember-ctl -p my_game prefs.external_editors   # installed editors found on PATH
+```
+
 ## Methods
 
 | Method | Params | Description |
@@ -572,3 +591,8 @@ ember-ctl -p my_game level.place_prefab '{"path": "prefabs/crate.prefab.ron", "o
 | `script.attach` | `id: int, path: string` | Attach the script at `path` to an entity (replacing its script; field overrides are kept when it is the same script). A script made from the Player controller or Rolling ball template also tags the entity `player`, which hazards, pickups and the follow camera look for. One undo step. Returns `{tags_added}`. |
 | `triggers.check` | — | Triggers of the active world that can never fire, in id order: `[{id, name, kind, never_fires, fixable, message}]`. Kinds: `no_size` (scaled flat), `no_layers`, `buried` (deep inside a solid), `under_feet` (its top within a character controller's skin of the floor it lies on, or sunk into it: a character walking on the floor never touches it; `fixable` with `triggers.reach_up`), `no_target` (its script reacts to a tag no entity, prefab or script has). Play mode logs the same list when it starts. |
 | `triggers.reach_up` | `id: int, height?: float (0.25)` | Stretch an upright box trigger (turning around Y is fine) so it reaches `height` metres above the floor it lies on (its bottom stays; the mesh is unchanged), so characters walking over it touch it. One undo step. Returns `{changed}` (`false`: it already reached that high). |
+| `prefs.get` | `key?: string` | The editor preferences (per user, not per project): `{path, prefs: {ui_scale, camera_speed, …, recent_projects, keymap: {preset, overrides}, external_editor: {enabled, command}}}`, or `{key, value}` for one setting. Errors when the editor has no preferences file (no user configuration folder). |
+| `prefs.set` | `values: object` | Change preferences by name (`{"ui_scale": 1.25, "recent_projects": [...]}`, values as `prefs.get` shows them). Every value is checked first (unknown settings and wrong types are errors and change nothing); values are clamped into range. Only the given settings are written into the file as it is on disk, and a running editor window takes them over. Returns `{changed: [keys], adjusted: [keys stored differently from what was given], prefs}`. |
+| `prefs.keymap` | — | The effective keyboard shortcuts: `{preset, presets, commands: [{id, label, bindings: ["Ctrl+S", …], overridden}], conflicts: [{key, first, second}], warnings: [text]}` (warnings: bindings on a fixed key, or a plain key on a command that takes it from a running game, such as a letter on Debug Pause). |
+| `prefs.bind` | `command?: string, keys?: [string], preset?: string` | Remap a command (id from `prefs.keymap`) to `keys` (`"Ctrl+Shift+S"`, `"F6"`; `[]` unbinds; omitted or null restores the preset's keys), and/or switch the keymap `preset` (Ember, Unity, Godot; each preset keeps its own remaps). Clipboard chords (Ctrl+C/X/V) and fixed keys are refused. Returns `prefs.keymap`. |
+| `prefs.external_editors` | — | Code editors for opening scripts externally: `{current: {enabled, command}, detected: [{name, command, program}]` (installed editors found on `PATH`; terminal editors such as Neovim inside the first terminal emulator found)`, presets: [{name, command}]}`. Choose one with `prefs.set {"external_editor": {"enabled": true, "command": …}}`. |
