@@ -410,6 +410,7 @@ gamepad all work without a settings menu.
         "fire": (bindings: [Mouse(Left), Axis(axis: RightTrigger, half: Positive, deadzone: 0.1)], threshold: 0.5),
         "steer": (kind: Axis, bindings: [KeyAxis(negative: A, positive: D), Axis(axis: LeftX, deadzone: 0.2)]),
         "move": (kind: Vector, bindings: [Keys(up: W, down: S, left: A, right: D), Stick(stick: Left, deadzone: 0.15, mode: Radial)]),
+        "look": (kind: Vector, bindings: [Stick(stick: Right, modifiers: (invert_y: true, sensitivity: 1.5, curve: 2.0))]),
         "reload": (bindings: [Key(R), Button(West)], interaction: Hold(time: 0.5)),
         "save": (bindings: [Chord(modifier: Control, key: S)]),
         "confirm": (bindings: [Key(Enter), Button(South)], context: "menu"),
@@ -432,6 +433,17 @@ is logged and the previous actions stay).
 | `Keys(up: W, down: S, left: A, right: D)` | Four keys as a 2D vector (diagonals normalized). |
 | `Stick(stick: Left, deadzone: 0.15, mode: Radial)` | `Left`, `Right` or `DPad`; `mode: Axial` snaps small diagonals to the axes. |
 | `Chord(modifier: Control, key: S)` | A key while a modifier key is held (Ctrl+S); pressing the modifier after the key does not fire it. Actions bound to the plain key still see the key. |
+
+**Modifiers** shape `Axis` and `Stick` bindings after the deadzone:
+`modifiers: (invert_x: true, invert_y: true, sensitivity: 1.5, curve: 2.0)`
+(every field optional). `curve` is a response-curve exponent (0.2-5, 1 is
+linear; above 1 gives finer aim near the centre, keeping a stick's
+direction), `sensitivity` scales the result (0-10; the value is clamped to
+the action's range again, so above 1 reaches full deflection sooner), then
+`invert_x` negates an axis or a stick's X and `invert_y` a stick's Y.
+Options menus change them at run time with `input.set_invert`,
+`input.set_sensitivity` and `input.set_response_curve`; the change is part
+of the player's rebinding (`input.export_bindings`, `prefs.save_settings`).
 
 Kinds: `Button` (default; value 0..1, the strongest binding), `Axis`
 (-1..1, the binding with the largest magnitude) and `Vector` (2D bindings
@@ -462,8 +474,9 @@ does not also jump. When enabling, disabling or re-prioritising a context
 re-baselined: a control already held before the change does not fire a
 press (closing the menu with the Escape that also pauses does not pause
 again), and a release the change causes is not a `Tap`. Controls pressed
-after the change work normally, and actions the change does not touch keep
-their edges. Contexts are switched from scripts:
+after the change work normally — also a held control that is released and
+pressed again within the frame of the change — and actions the change does
+not touch keep their edges. Contexts are switched from scripts:
 
 | Function | Returns |
 |----------|---------|
@@ -496,7 +509,10 @@ Binding text form: `key:Space`, `mouse:Left` (or `mouse:0`),
 `button:South`, `axis:LeftX`, `axis:RightTrigger+` / `axis:LeftY-` (one
 half), `axis:LeftX@0.2` (deadzone), `keyaxis:A,D`, `keys:W,S,A,D` (up, down,
 left, right), `stick:Left`, `stick:Right@0.2`, `stick:Left@0.1:axial`,
-`stick:DPad`, `chord:Control+S`. Unknown action names, unknown contexts and
+`stick:DPad`, `chord:Control+S`. Axis and stick bindings take modifiers as
+`~` suffixes: `~invert` (an axis, or both stick axes), `~invert_x`,
+`~invert_y`, `~sens=1.5`, `~curve=2`, e.g.
+`stick:Right@0.1~invert_y~sens=2`. Unknown action names, unknown contexts and
 malformed bindings are script errors. Binding the key that is being held
 (the Enter that confirmed "rebind") does not fire a press until it is
 released and pressed again.
@@ -526,6 +542,80 @@ fn on_update(dt: float) {
     input.add_binding("jump", pressed)
     prefs.save_settings()   // stores input.export_bindings() with the other settings
     waiting = false
+}
+```
+
+### Input buffer and modifiers
+
+| Function | Returns |
+|----------|---------|
+| `input.buffered(name: str, seconds: float)` | `bool` — was the action pressed at most `seconds` (0-10) ago in this layer and not consumed since? Check it when the press can take effect (landing, an attack ending) so a press a few frames early still counts. A rebinding or context change of the action and a pause drop the buffered press. |
+| `input.consume(name: str)` | `bool` — forget the buffered press (returns whether there was one), so it acts once. Each layer (`on_update`, `on_fixed_update`) has its own buffer. |
+| `input.set_invert(name: str, invert_x: bool, invert_y: bool)` | `int` — set the invert modifiers of every axis and stick binding of the action (`invert_x` inverts an axis binding; `invert_y` applies to sticks); returns how many bindings changed. |
+| `input.set_sensitivity(name: str, sensitivity: float)` | `int` — the same for sensitivity (0-10]. |
+| `input.set_response_curve(name: str, exponent: float)` | `int` — the same for the response-curve exponent (0.2-5). |
+
+```spark
+// Jump buffering: a jump pressed up to 0.15 s before touching the
+// ground still happens.
+var grounded = false
+var vertical_speed = 0.0
+fn on_fixed_update(dt: float) {
+    if grounded and input.buffered("jump", 0.15) {
+        input.consume("jump")
+        vertical_speed = 6.0
+    }
+}
+```
+
+### Local players
+
+`input.action_*` merge every device, which is right for single-player
+games. For local co-op, create *players* (up to 8) and give each its own
+devices: `"keyboard"` (keyboard and mouse together) or `"gamepad:N"`. A
+player's actions (`input.player_action_*`) read only the devices it owns,
+with the same `input.ron`, contexts and interactions as the merged actions,
+which keep working as before. With joining on, an unassigned device that
+presses a button (or the join action's binding) becomes a new player on its
+own; the press that joins is not also a press of the new player's actions
+(South joins, it does not also jump). Moving a device between players
+re-baselines both, so held buttons do not press anything. A disconnected
+gamepad stays assigned and its player continues when it reconnects.
+Contexts are shared by all players.
+
+| Function | Returns |
+|----------|---------|
+| `input.set_joining(max_players: int, action: str)` | Turn joining on until `max_players` (1-8) players exist, or off with 0. `action` is the action whose bindings join (`""`: any key, mouse button or gamepad button). |
+| `input.player_joined(player: int)` | `bool` — the player joined by pressing a button in this frame (or fixed step). |
+| `input.add_player()` | `int` — a new player without devices (the lowest free id 0-7), or -1 if all 8 exist. |
+| `input.remove_player(player: int)` | `bool` — remove a player; its devices become unassigned. |
+| `input.players()` | `[int]` — player ids, ascending. |
+| `input.devices()` | `[str]` — `"keyboard"` and every connected `"gamepad:N"`. |
+| `input.assign_device(player: int, device: str)` | Give a device to a player (taking it from its previous owner). |
+| `input.unassign_device(device: str)` | `int` — take a device away; returns its player or -1. |
+| `input.device_player(device: str)` | `int` — the player owning a device, or -1. |
+| `input.player_devices(player: int)` | `[str]` — the player's devices. |
+| `input.player_action_down(player: int, name: str)` / `player_action_pressed` / `player_action_released` / `player_action_triggered` | `bool` |
+| `input.player_action_value(player: int, name: str)` | `float` |
+| `input.player_action_vector(player: int, name: str)` | `vec2` |
+| `input.player_buffered(player: int, name: str, seconds: float)` / `input.player_consume(player: int, name: str)` | The input buffer of one player. |
+
+Unknown players and malformed device names are script errors.
+
+```spark
+// Drop-in co-op: whoever presses Start joins and gets a character.
+var heroes: {int: entity} = {}
+fn on_start() { input.set_joining(4, "pause") }
+fn on_update(dt: float) {
+    let ps = input.players()
+    for i in 0..ps.len() {
+        let p = ps[i]
+        if input.player_joined(p) { heroes[p] = world.spawn("Player " + str(p + 1)) }
+        if heroes.has(p) {
+            let dir = input.player_action_vector(p, "move")
+            heroes[p].position = heroes[p].position + vec3(dir.x, 0, -dir.y) * 4.0 * dt
+        }
+    }
 }
 ```
 
@@ -1489,6 +1579,8 @@ Both modules have the same typed key/value functions for `int`, `float`,
 |----------|-------------|
 | `save.set_int(key: str, value: int)` (`set_float`, `set_bool`, `set_str`, `set_vec2`, `set_vec3`) | Store a value. Floats must be finite; strings at most 64 KiB; at most 4096 keys. |
 | `save.get_int(key: str, default: int) -> int` (`get_float`, ...) | The value, or `default` if the key is missing or holds another type (a save from an older version of the game; logged once per key). |
+| `save.set_ints(key: str, values: [int])` (`set_floats`, `set_bools`, `set_strs`, `set_vec2s`, `set_vec3s`) / `save.get_ints(key: str, default: [int]) -> [int]` (...) | Store or read an array (inventory slots, visited levels, a path); at most 65 536 elements. The array read back is a new array. |
+| `save.set_int_map(key: str, values: {str: int})` (`set_float_map`, `set_bool_map`, `set_str_map`, `set_vec2_map`, `set_vec3_map`) / `save.get_int_map(key: str, default: {str: int}) -> {str: int}` (...) | Store or read a map with string keys (item counts, quest states); keys follow the rules of save keys. |
 | `save.has(key: str) -> bool` / `save.type_of(key: str) -> str` | Presence / stored type name (`""` if missing). |
 | `save.remove(key: str) -> bool` / `save.keys() -> [str]` / `save.clear()` | |
 | `save.commit(slot: str) -> bool` | Write the working save to a slot (waits for the disk). Sets or clears `save.last_error()`. |
@@ -1498,9 +1590,16 @@ Both modules have the same typed key/value functions for `int`, `float`,
 | `save.slot_meta(slot: str, key: str, default: str) -> str` / `save.slot_time(slot: str) -> int` / `save.slot_size(slot: str) -> int` / `save.slot_version(slot: str) -> int` | A slot's metadata, commit time (Unix seconds; 0 if missing), file size in bytes and schema version (-1 if missing) without loading it, and without waiting for background writes (a slot being written reports the snapshot being written). Summaries are cached until the slot's file changes, so a load screen may call these and `save.list()` every frame. |
 | `save.schema_version() -> int` / `save.set_schema_version(version: int)` (also `prefs.*`) | The game's data-format version stored with the document (0 by default; not negative). |
 | `save.load(slot: str) -> bool` | Replace the working save with a slot; `false` if it does not exist or is damaged. |
-| `save.exists(slot: str) -> bool` / `save.delete(slot: str) -> bool` / `save.list() -> [str]` | Slot management. A slot whose first background commit is still queued exists (and is listed); if that write fails, it stops existing. |
+| `save.exists(slot: str) -> bool` / `save.delete(slot: str) -> bool` / `save.list() -> [str]` | Slot management. `exists` answers from the store: for a slot whose first background commit is still queued it waits for that write (as `load` does), so it is `false` if the write fails. `list` does not wait and includes slots being written. |
+| `save.is_committing(slot: str) -> bool` | A background commit of this slot is queued or being written. |
 | `prefs.set_*` / `prefs.get_*` / `prefs.has` / `prefs.type_of` / `prefs.remove` / `prefs.keys` / `prefs.clear` | Same as above, on the preferences. |
 | `prefs.save() -> bool` / `prefs.reload() -> bool` | Write the preferences / discard unsaved changes. |
+
+`type_of` reports `"list"` and `"map"` for structured values. Saves that
+hold them are written in format version 3 (others stay version 2, readable
+by older engines); scripts read and write one level of arrays and maps,
+nested ones (written by the host or the editor's `save.write`) read as a
+type mismatch and so give the default.
 
 Slot names are 1-64 characters of ASCII letters, digits, `_` and `-` (not a
 Windows device name such as `CON`) and case-insensitive (`Slot1` and
@@ -1529,6 +1628,9 @@ fn load_game(slot: str) -> bool {
 fn on_start() {
     if save.load("slot1") {
         self.position = save.get_vec3("checkpoint", self.position)
+        let visited = save.get_strs("visited", [])
+        let items = save.get_int_map("items", {"potion": 1})
+        print("visited " + str(visited.len()) + " levels, potions: " + str(items.get("potion", 0)))
     }
     audio.set_master_volume(prefs.get_float("volume", 1.0))
 }

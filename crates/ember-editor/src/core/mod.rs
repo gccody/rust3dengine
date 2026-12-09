@@ -29,6 +29,7 @@ mod disk_sync;
 mod effects;
 mod find_lint;
 mod gameplay;
+mod input_actions;
 mod script_attach;
 mod sound_log;
 pub use sound_log::{PlayingSound, SOUND_LOG_SOURCE};

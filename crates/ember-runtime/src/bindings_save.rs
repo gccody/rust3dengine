@@ -22,10 +22,21 @@
 //! Slots also carry metadata (`save.set_meta`: display name, level, play
 //! time) and a commit timestamp that a load screen reads with
 //! `save.slot_meta`/`save.slot_time` without loading the slot.
+//!
+//! Structured values are typed the same way: `set_ints(key, [int])` /
+//! `get_ints(key, default)` store an array and `set_int_map(key, {str:
+//! int})` / `get_int_map` a string-keyed map, for each scalar type. Host
+//! signatures are static, so scripts get one level of arrays and maps;
+//! deeper nesting (stored by hosts and the editor's `save.write`) reads as a
+//! type mismatch here.
+
+use std::collections::BTreeMap;
 
 use ember_core::glam::{Vec2, Vec3};
-use ember_core::save::{SaveError, SaveValue, SlotInfo, StoreKind, validate_slot_name};
-use spark::{HostRegistry, Type, Value};
+use ember_core::save::{
+    MAX_CONTAINER_LEN, SaveError, SaveValue, SlotInfo, StoreKind, validate_slot_name,
+};
+use spark::{HostRegistry, MapKey, Type, Value};
 
 use crate::bindings::{boolean, float, int, string, unit, vec2, vec3};
 use crate::state::GameState;
@@ -111,6 +122,21 @@ impl Kind {
         })
     }
 
+    /// A script value of this kind as a save value (`None` for another
+    /// kind).
+    fn script_to_save(self, v: &Value) -> Option<SaveValue> {
+        Some(match (self, v) {
+            (Kind::Int, Value::Int(i)) => SaveValue::Int(*i),
+            (Kind::Float, Value::Float(f)) => SaveValue::Float(*f),
+            (Kind::Float, Value::Int(i)) => SaveValue::Float(*i as f64),
+            (Kind::Bool, Value::Bool(b)) => SaveValue::Bool(*b),
+            (Kind::Str, Value::Str(s)) => SaveValue::Str(s.to_string()),
+            (Kind::Vec2, Value::Vec2(v)) => SaveValue::Vec2(v.to_array()),
+            (Kind::Vec3, Value::Vec3(v)) => SaveValue::Vec3(v.to_array()),
+            _ => return None,
+        })
+    }
+
     fn to_value(self, v: &SaveValue) -> Option<Value> {
         Some(match (self, v) {
             (Kind::Int, SaveValue::Int(i)) => Value::Int(*i),
@@ -121,6 +147,100 @@ impl Kind {
             (Kind::Vec3, SaveValue::Vec3(v)) => Value::Vec3(Vec3::from_array(*v)),
             _ => return None,
         })
+    }
+}
+
+/// Which container a structured accessor reads and writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    /// `[T]` (`set_ints`).
+    List,
+    /// `{str: T}` (`set_int_map`).
+    Map,
+}
+
+impl Shape {
+    fn name(self, kind: Kind) -> String {
+        match self {
+            Shape::List => format!("{}s", kind.suffix()),
+            Shape::Map => format!("{}_map", kind.suffix()),
+        }
+    }
+
+    fn ty(self, kind: Kind) -> Type {
+        match self {
+            Shape::List => Type::array(kind.ty()),
+            Shape::Map => Type::map(Type::Str, kind.ty()),
+        }
+    }
+
+    /// Converts a script array or map argument.
+    fn read_arg(self, kind: Kind, a: &[Value], i: usize) -> Result<SaveValue, String> {
+        let bad = |j: String| format!("element {j} is not a {}", kind.suffix());
+        let value = a.get(i).ok_or("missing argument")?;
+        match self {
+            Shape::List => {
+                let array = value.as_array().ok_or("expected an array")?;
+                let array = array
+                    .try_borrow()
+                    .map_err(|_| "the array is in use".to_string())?;
+                if array.len() > MAX_CONTAINER_LEN {
+                    return Err(format!(
+                        "a saved array holds at most {MAX_CONTAINER_LEN} elements, got {}",
+                        array.len()
+                    ));
+                }
+                let mut items = Vec::with_capacity(array.len());
+                for (j, v) in array.iter().enumerate() {
+                    items.push(kind.script_to_save(&v).ok_or_else(|| bad(j.to_string()))?);
+                }
+                Ok(SaveValue::List(items))
+            }
+            Shape::Map => {
+                let map = value.as_map().ok_or("expected a map")?;
+                let map = map
+                    .try_borrow()
+                    .map_err(|_| "the map is in use".to_string())?;
+                if map.len() > MAX_CONTAINER_LEN {
+                    return Err(format!(
+                        "a saved map holds at most {MAX_CONTAINER_LEN} entries, got {}",
+                        map.len()
+                    ));
+                }
+                let mut entries = BTreeMap::new();
+                for (k, v) in map.iter() {
+                    let MapKey::Str(key) = k else {
+                        return Err("saved maps have str keys".into());
+                    };
+                    let item = kind
+                        .script_to_save(v)
+                        .ok_or_else(|| bad(format!("{key:?}")))?;
+                    entries.insert(key.to_string(), item);
+                }
+                Ok(SaveValue::Map(entries))
+            }
+        }
+    }
+
+    /// The stored value as a script value of this shape and kind (`None`
+    /// if it is something else).
+    fn to_value(self, kind: Kind, v: &SaveValue) -> Option<Value> {
+        match (self, v) {
+            (Shape::List, SaveValue::List(items)) => Some(Value::array(
+                items
+                    .iter()
+                    .map(|i| kind.to_value(i))
+                    .collect::<Option<Vec<_>>>()?,
+            )),
+            (Shape::Map, SaveValue::Map(entries)) => {
+                let pairs = entries
+                    .iter()
+                    .map(|(k, v)| Some((Value::str(k), kind.to_value(v)?)))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(Value::map(pairs))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -142,6 +262,63 @@ fn slot_info(s: &mut GameState, a: &[Value], what: &str) -> Result<Option<SlotIn
                 .error("save", format!("save.{what}(\"{slot}\") failed: {e}"));
             Ok(None)
         }
+    }
+}
+
+/// A typed read: the stored value converted by `convert`, or the default
+/// argument when the key is missing or holds another type (with a warning
+/// once per key, see the module docs).
+fn get(
+    s: &mut GameState,
+    store: Store,
+    a: &[Value],
+    wanted: &str,
+    convert: impl Fn(&SaveValue) -> Option<Value>,
+) -> Result<Value, String> {
+    let key = string(a, 0)?;
+    let default = || {
+        a.get(1)
+            .cloned()
+            .ok_or_else(|| "missing default".to_string())
+    };
+    let mismatch = match data(s, store).get(key) {
+        None => return default(),
+        Some(v) => match convert(v) {
+            Some(value) => return Ok(value),
+            None => describe(v),
+        },
+    };
+    // The stored type is file data (an old save, a changed game): use the
+    // default and tell the developer once.
+    let key = key.to_string();
+    if s.saves.first_warning_for(store.kind(), &key) {
+        let m = store.module();
+        s.log.warn(
+            "save",
+            format!(
+                "{m}: key `{key}` holds a {mismatch}, not a {wanted}; using the default (migrate it, see {m}.schema_version)"
+            ),
+        );
+    }
+    default()
+}
+
+/// A stored value's type for messages: `int`, `list of str`, `map`, ...
+fn describe(v: &SaveValue) -> String {
+    let element = |items: &mut dyn Iterator<Item = &SaveValue>| {
+        let mut kinds: Vec<&str> = items.map(SaveValue::type_name).collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        match kinds.as_slice() {
+            [one] => format!(" of {one}"),
+            [] => String::new(),
+            _ => " of mixed types".to_string(),
+        }
+    };
+    match v {
+        SaveValue::List(items) => format!("list{}", element(&mut items.iter())),
+        SaveValue::Map(entries) => format!("map{}", element(&mut entries.values())),
+        other => other.type_name().to_string(),
     }
 }
 
@@ -201,35 +378,37 @@ fn register_values(r: &mut HostRegistry<GameState>, store: Store) -> Result<(), 
             &[Type::Str, kind.ty()],
             kind.ty(),
             move |s: &mut GameState, a: &[Value]| {
-                let key = string(a, 0)?;
-                let default = || {
-                    a.get(1)
-                        .cloned()
-                        .ok_or_else(|| "missing default".to_string())
-                };
-                let mismatch = match data(s, store).get(key) {
-                    None => return default(),
-                    Some(v) => match kind.to_value(v) {
-                        Some(value) => return Ok(value),
-                        None => v.type_name(),
-                    },
-                };
-                // The stored type is file data (an old save, a changed
-                // game): use the default and tell the developer once.
-                let key = key.to_string();
-                if s.saves.first_warning_for(store.kind(), &key) {
-                    let m = store.module();
-                    s.log.warn(
-                        "save",
-                        format!(
-                            "{m}: key `{key}` holds a {mismatch}, not a {}; using the default (read it with {m}.get_{mismatch} or migrate it, see {m}.schema_version)",
-                            kind.suffix()
-                        ),
-                    );
-                }
-                default()
+                get(s, store, a, kind.suffix(), |v| kind.to_value(v))
             }
         ));
+        for shape in [Shape::List, Shape::Map] {
+            let name = shape.name(kind);
+            reg!(r.function(
+                m,
+                &format!("set_{name}"),
+                &[Type::Str, shape.ty(kind)],
+                Type::Unit,
+                move |s: &mut GameState, a: &[Value]| {
+                    let key = string(a, 0)?.to_string();
+                    let value = shape.read_arg(kind, a, 1)?;
+                    set(s, store, &key, value)?;
+                    unit()
+                }
+            ));
+            let wanted = match shape {
+                Shape::List => format!("list of {}", kind.suffix()),
+                Shape::Map => format!("map of {}", kind.suffix()),
+            };
+            reg!(r.function(
+                m,
+                &format!("get_{name}"),
+                &[Type::Str, shape.ty(kind)],
+                shape.ty(kind),
+                move |s: &mut GameState, a: &[Value]| {
+                    get(s, store, a, &wanted, |v| shape.to_value(kind, v))
+                }
+            ));
+        }
     }
     reg!(r.function(
         m,
@@ -365,6 +544,21 @@ fn register_slots(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         &[],
         Type::Bool,
         |s: &mut GameState, _a: &[Value]| { Ok(Value::Bool(s.saves.pending_commits() > 0)) }
+    ));
+    reg!(r.function(
+        "save",
+        "is_committing",
+        &[Type::Str],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            let slot = slot(a)?.to_string();
+            let result = s.saves.is_committing(&slot);
+            Ok(reported(
+                s,
+                &format!("save.is_committing(\"{slot}\")"),
+                result,
+            ))
+        }
     ));
     reg!(r.function(
         "save",

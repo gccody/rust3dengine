@@ -351,6 +351,7 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     register_environment(&mut r)?;
     crate::bindings_input::register(&mut r)?;
     crate::bindings_rebind::register(&mut r)?;
+    crate::bindings_players::register(&mut r)?;
     crate::bindings_save::register(&mut r)?;
     crate::bindings_platform::register(&mut r)?;
     crate::bindings_physics::register(&mut r)?;

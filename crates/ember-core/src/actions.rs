@@ -22,6 +22,7 @@
 //!         "save": (bindings: [Chord(modifier: Control, key: S)]),
 //!         "fire": (bindings: [Mouse(Left), Axis(axis: RightTrigger, half: Positive)], threshold: 0.4),
 //!         "steer": (kind: Axis, bindings: [KeyAxis(negative: A, positive: D), Axis(axis: LeftX)]),
+//!         "look": (kind: Vector, bindings: [Stick(stick: Right, modifiers: (invert_y: true, sensitivity: 1.5, curve: 2.0))]),
 //!         "move": (kind: Vector, bindings: [Keys(up: W, down: S, left: A, right: D), Stick(stick: Left)]),
 //!         "back": (context: "menu", bindings: [Key(Escape), Button(East)]),
 //!     },
@@ -62,7 +63,11 @@
 //!   are ordinary presses (analog inputs, whose history is not tracked,
 //!   count as held in that evaluation), and actions whose definition and
 //!   relevant mask did not change are not affected at all. Releases are
-//!   still reported, but a release caused by the change is not a `Tap`.
+//!   still reported, but a release caused by the change is not a `Tap`. A
+//!   control held before the change that is released and pressed again
+//!   after it (also within the frame of the change) is a new press: the
+//!   input's press serials ([`InputState::key_press_serial`]) tell such a
+//!   bounce from a press that happened before the change.
 //! * A `Chord` fires only when its key goes down while the modifier is
 //!   already held; holding the key and then pressing the modifier does not
 //!   fire it.
@@ -88,6 +93,29 @@
 //! of lower priority, so a menu bound to Escape and Enter takes those keys
 //! away from gameplay while it is open. Actions without a context belong to
 //! the always-enabled default context (priority 0).
+//!
+//! ## Local players
+//!
+//! The actions above merge every device, which suits single-player games.
+//! For local co-op, [`ActionSet::add_player`] creates *players* (up to
+//! [`MAX_PLAYERS`]) and [`ActionSet::assign_device`] gives each its own
+//! [`Device`]s (the keyboard and mouse together, or a gamepad); a player's
+//! instance of an action ([`ActionSet::player_sample`]) reads only the
+//! devices it owns, with the same bindings, contexts and interactions as
+//! the merged one, which keeps working unchanged. With
+//! [`ActionSet::set_joining`] on, an unassigned device that presses a
+//! button (or the join action) becomes a new player by itself; the joining
+//! press is not a press of the new player's actions. A disconnected
+//! gamepad stays assigned, so its player continues when it reconnects
+//! (under the lowest free id, usually its old one).
+//!
+//! ## Modifiers and the input buffer
+//!
+//! `Axis` and `Stick` bindings take [`Modifiers`] (invert, sensitivity,
+//! response curve) for options menus and per-binding feel. The *input
+//! buffer* remembers each action's latest press per layer for a while
+//! ([`ActionSet::buffered`], [`ActionSet::consume`]): a jump pressed a few
+//! frames before landing still jumps when the game checks it on landing.
 //!
 //! ## Deadzones
 //!
@@ -176,6 +204,20 @@ pub enum ActionsError {
     /// No context has this name.
     #[error("unknown input context `{0}`")]
     UnknownContext(String),
+    /// No local player has this id.
+    #[error("unknown player {0}")]
+    UnknownPlayer(u32),
+    /// Every player slot is in use.
+    #[error("at most {MAX_PLAYERS} local players")]
+    TooManyPlayers,
+    /// A device string could not be parsed.
+    #[error("invalid device `{text}`: {message}")]
+    BadDevice {
+        /// The rejected text.
+        text: String,
+        /// What is wrong.
+        message: String,
+    },
     /// A binding string could not be parsed.
     #[error("invalid binding `{text}`: {message}")]
     BadBinding {
@@ -196,6 +238,27 @@ pub enum ActionKind {
     Axis,
     /// 2D vector of length <= 1.
     Vector,
+}
+
+impl ActionKind {
+    /// Lowercase name (`button`, `axis`, `vector`), as used over RPC.
+    pub fn name(self) -> &'static str {
+        match self {
+            ActionKind::Button => "button",
+            ActionKind::Axis => "axis",
+            ActionKind::Vector => "vector",
+        }
+    }
+
+    /// Parses a name (case-insensitive).
+    pub fn from_name(name: &str) -> Option<ActionKind> {
+        match name.to_ascii_lowercase().as_str() {
+            "button" => Some(ActionKind::Button),
+            "axis" => Some(ActionKind::Axis),
+            "vector" => Some(ActionKind::Vector),
+            _ => None,
+        }
+    }
 }
 
 /// Which part of an axis' range a binding reads.
@@ -242,6 +305,180 @@ fn default_threshold() -> f32 {
     DEFAULT_THRESHOLD
 }
 
+fn one() -> f32 {
+    1.0
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_one(v: &f32) -> bool {
+    *v == 1.0
+}
+
+/// Per-binding shaping of an analog input (`Axis` and `Stick` bindings),
+/// applied after the deadzone: the response `curve` bends the deflection
+/// (`|v|^curve`, keeping the sign or the stick's direction; above 1 gives
+/// finer control near the centre), `sensitivity` scales it (the result is
+/// clamped to the action's range again, so above 1 reaches full deflection
+/// sooner), then `invert_x`/`invert_y` flip it. An options menu's "invert
+/// look" or "stick sensitivity" is a change of these fields (see
+/// [`ActionSet::set_modifiers`]), saved with the rest of the player's
+/// rebinding.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Modifiers {
+    /// Negates an `Axis` binding's value, or a stick's X.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub invert_x: bool,
+    /// Negates a stick's Y (sticks only).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub invert_y: bool,
+    /// Scale applied after the curve (0 < s <= 10).
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub sensitivity: f32,
+    /// Response-curve exponent (0.2..=5; 1 is linear).
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub curve: f32,
+}
+
+impl Default for Modifiers {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+/// Largest accepted [`Modifiers::sensitivity`].
+pub const MAX_SENSITIVITY: f32 = 10.0;
+/// Accepted range of [`Modifiers::curve`].
+pub const CURVE_RANGE: (f32, f32) = (0.2, 5.0);
+
+impl Modifiers {
+    /// No change.
+    pub const IDENTITY: Modifiers = Modifiers {
+        invert_x: false,
+        invert_y: false,
+        sensitivity: 1.0,
+        curve: 1.0,
+    };
+
+    /// Does it leave the input unchanged?
+    pub fn is_identity(&self) -> bool {
+        *self == Self::IDENTITY
+    }
+
+    fn check(&self, two_d: bool) -> Result<(), String> {
+        if !(self.sensitivity.is_finite()
+            && self.sensitivity > 0.0
+            && self.sensitivity <= MAX_SENSITIVITY)
+        {
+            return Err(format!(
+                "sensitivity must be in (0, {MAX_SENSITIVITY}], got {}",
+                self.sensitivity
+            ));
+        }
+        let (lo, hi) = CURVE_RANGE;
+        if !(self.curve.is_finite() && (lo..=hi).contains(&self.curve)) {
+            return Err(format!(
+                "curve must be between {lo} and {hi}, got {}",
+                self.curve
+            ));
+        }
+        if self.invert_y && !two_d {
+            return Err("invert_y only applies to sticks (use invert_x)".into());
+        }
+        Ok(())
+    }
+
+    /// Shapes a one-dimensional value (the result stays in -1..1).
+    pub fn apply_1d(&self, v: f32) -> f32 {
+        if !v.is_finite() {
+            return 0.0;
+        }
+        let v = v.signum() * v.abs().powf(self.curve);
+        let v = (v * self.sensitivity).clamp(-1.0, 1.0);
+        if self.invert_x { -v } else { v }
+    }
+
+    /// Shapes a stick vector (the result is at most 1 long).
+    pub fn apply_2d(&self, v: Vec2) -> Vec2 {
+        if !v.is_finite() {
+            return Vec2::ZERO;
+        }
+        let len = v.length();
+        let mut v = if len > 0.0 {
+            v / len * len.powf(self.curve)
+        } else {
+            Vec2::ZERO
+        };
+        v = clamp_length(v * self.sensitivity);
+        if self.invert_x {
+            v.x = -v.x;
+        }
+        if self.invert_y {
+            v.y = -v.y;
+        }
+        v
+    }
+
+    /// Parses one `~` suffix of the binding text form (see
+    /// [`Binding::parse`]).
+    fn parse_token(&mut self, token: &str, two_d: bool) -> Result<(), String> {
+        let token = token.trim();
+        let number = |v: &str| {
+            v.trim()
+                .parse::<f32>()
+                .map_err(|_| format!("invalid number `{}` in `~{token}`", v.trim()))
+        };
+        match token.split_once('=') {
+            Some((k, v)) => match k.trim().to_ascii_lowercase().as_str() {
+                "sens" | "sensitivity" => self.sensitivity = number(v)?,
+                "curve" => self.curve = number(v)?,
+                other => return Err(format!("unknown modifier `{other}` (sens, curve)")),
+            },
+            None => match token.to_ascii_lowercase().as_str() {
+                "invert" => {
+                    self.invert_x = true;
+                    self.invert_y = two_d;
+                }
+                "invert_x" if two_d => self.invert_x = true,
+                "invert_y" if two_d => self.invert_y = true,
+                other => {
+                    return Err(format!(
+                        "unknown modifier `{other}` ({})",
+                        if two_d {
+                            "invert, invert_x, invert_y, sens=, curve="
+                        } else {
+                            "invert, sens=, curve="
+                        }
+                    ));
+                }
+            },
+        }
+        Ok(())
+    }
+
+    /// The `~` suffixes of the text form (empty for the identity).
+    fn suffix(&self, two_d: bool) -> String {
+        let mut out = String::new();
+        match (self.invert_x, self.invert_y) {
+            (true, true) => out.push_str("~invert"),
+            (true, false) if !two_d => out.push_str("~invert"),
+            (true, false) => out.push_str("~invert_x"),
+            (false, true) => out.push_str("~invert_y"),
+            (false, false) => {}
+        }
+        if self.sensitivity != 1.0 {
+            out.push_str(&format!("~sens={}", self.sensitivity));
+        }
+        if self.curve != 1.0 {
+            out.push_str(&format!("~curve={}", self.curve));
+        }
+        out
+    }
+}
+
 /// One physical input bound to an action.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Binding {
@@ -261,6 +498,9 @@ pub enum Binding {
         /// Inner deadzone (0..0.95).
         #[serde(default = "default_deadzone")]
         deadzone: f32,
+        /// Invert, sensitivity and response curve.
+        #[serde(default, skip_serializing_if = "Modifiers::is_identity")]
+        modifiers: Modifiers,
     },
     /// Two keys forming a -1..1 axis (1D).
     KeyAxis {
@@ -291,6 +531,9 @@ pub enum Binding {
         /// Deadzone shape.
         #[serde(default)]
         mode: DeadzoneMode,
+        /// Invert, sensitivity and response curve.
+        #[serde(default, skip_serializing_if = "Modifiers::is_identity")]
+        modifiers: Modifiers,
     },
     /// A key that counts only while a modifier key is held (`Ctrl+S`; 1D,
     /// 0 or 1). It presses when `key` goes down while `modifier` is held.
@@ -384,6 +627,24 @@ impl Binding {
             .any(|a| theirs.iter().any(|b| a.overlaps(b)))
     }
 
+    /// The analog modifiers of an `Axis` or `Stick` binding (`None` for
+    /// other kinds, which have none).
+    pub fn modifiers(&self) -> Option<Modifiers> {
+        match *self {
+            Binding::Axis { modifiers, .. } | Binding::Stick { modifiers, .. } => Some(modifiers),
+            _ => None,
+        }
+    }
+
+    /// The binding with other analog modifiers (unchanged for kinds without
+    /// modifiers, see [`Binding::modifiers`]).
+    pub fn with_modifiers(mut self, new: Modifiers) -> Binding {
+        if let Binding::Axis { modifiers, .. } | Binding::Stick { modifiers, .. } = &mut self {
+            *modifiers = new;
+        }
+        self
+    }
+
     fn check(&self) -> Result<(), String> {
         match self {
             Binding::Axis { deadzone, .. } | Binding::Stick { deadzone, .. }
@@ -393,6 +654,8 @@ impl Binding {
                     "deadzone must be between 0 and {MAX_DEADZONE}, got {deadzone}"
                 ))
             }
+            Binding::Axis { modifiers, .. } => modifiers.check(false),
+            Binding::Stick { modifiers, .. } => modifiers.check(true),
             Binding::Chord { modifier, key } if modifier == key => {
                 Err(format!("a chord needs two different keys, got {key}+{key}"))
             }
@@ -412,7 +675,44 @@ impl Binding {
     /// | `keys:W,S,A,D` | [`Binding::Keys`] (up, down, left, right) |
     /// | `stick:Left`, `stick:Right@0.2`, `stick:Left@0.1:axial`, `stick:DPad` | [`Binding::Stick`] |
     /// | `chord:Control+S` | [`Binding::Chord`] (modifier, key) |
+    ///
+    /// `Axis` and `Stick` bindings take [`Modifiers`] as `~` suffixes:
+    /// `~invert` (an axis, or both stick axes), `~invert_x`, `~invert_y`,
+    /// `~sens=1.5` and `~curve=2`, e.g. `stick:Right@0.1~invert_y~sens=2`.
     pub fn parse(text: &str) -> Result<Binding, ActionsError> {
+        let bad = |message: String| ActionsError::BadBinding {
+            text: text.to_string(),
+            message,
+        };
+        let mut sections = text.split('~');
+        let base = sections.next().unwrap_or("");
+        let binding = Self::parse_base(base).map_err(|e| match e {
+            ActionsError::BadBinding { message, .. } => bad(message),
+            other => other,
+        })?;
+        let mut modifiers = Modifiers::IDENTITY;
+        let mut any = false;
+        for token in sections {
+            let two_d = match binding {
+                Binding::Axis { .. } => false,
+                Binding::Stick { .. } => true,
+                _ => {
+                    return Err(bad("only axis and stick bindings take `~` modifiers".into()));
+                }
+            };
+            modifiers.parse_token(token, two_d).map_err(bad)?;
+            any = true;
+        }
+        let binding = if any {
+            binding.with_modifiers(modifiers)
+        } else {
+            binding
+        };
+        binding.check().map_err(bad)?;
+        Ok(binding)
+    }
+
+    fn parse_base(text: &str) -> Result<Binding, ActionsError> {
         let bad = |message: String| ActionsError::BadBinding {
             text: text.to_string(),
             message,
@@ -466,6 +766,7 @@ impl Binding {
                         .ok_or_else(|| bad(format!("unknown gamepad axis `{name}`")))?,
                     half,
                     deadzone: deadzone(dz)?,
+                    modifiers: Modifiers::IDENTITY,
                 }
             }
             "keyaxis" => {
@@ -524,6 +825,7 @@ impl Binding {
                     stick,
                     deadzone: deadzone(dz)?,
                     mode,
+                    modifiers: Modifiers::IDENTITY,
                 }
             }
             "chord" => {
@@ -541,7 +843,6 @@ impl Binding {
                 )));
             }
         };
-        binding.check().map_err(bad)?;
         Ok(binding)
     }
 }
@@ -556,13 +857,14 @@ impl fmt::Display for Binding {
                 axis,
                 half,
                 deadzone,
+                modifiers,
             } => {
                 let sign = match half {
                     AxisHalf::Full => "",
                     AxisHalf::Positive => "+",
                     AxisHalf::Negative => "-",
                 };
-                write!(f, "axis:{axis}{sign}@{deadzone}")
+                write!(f, "axis:{axis}{sign}@{deadzone}{}", modifiers.suffix(false))
             }
             Binding::KeyAxis { negative, positive } => write!(f, "keyaxis:{negative},{positive}"),
             Binding::Keys {
@@ -575,12 +877,17 @@ impl fmt::Display for Binding {
                 stick,
                 deadzone,
                 mode,
+                modifiers,
             } => {
                 let mode = match mode {
                     DeadzoneMode::Radial => "radial",
                     DeadzoneMode::Axial => "axial",
                 };
-                write!(f, "stick:{stick:?}@{deadzone}:{mode}")
+                write!(
+                    f,
+                    "stick:{stick:?}@{deadzone}:{mode}{}",
+                    modifiers.suffix(true)
+                )
             }
             Binding::Chord { modifier, key } => write!(f, "chord:{modifier}+{key}"),
         }
@@ -617,6 +924,40 @@ impl Interaction {
         *self == Interaction::Press
     }
 
+    /// Parses the text form used over RPC and in the editor: `press`,
+    /// `hold:0.5`, `tap:0.2` or `double_tap:0.3` (seconds, validated).
+    pub fn parse(text: &str) -> Result<Interaction, ActionsError> {
+        let bad = |message: String| ActionsError::Invalid {
+            action: String::new(),
+            message: format!("interaction `{text}`: {message}"),
+        };
+        let t = text.trim().to_ascii_lowercase();
+        let (kind, time) = match t.split_once(':') {
+            Some((k, v)) => (
+                k.trim().to_string(),
+                Some(
+                    v.trim()
+                        .parse::<f32>()
+                        .map_err(|_| bad("the time must be a number".into()))?,
+                ),
+            ),
+            None => (t.clone(), None),
+        };
+        let interaction = match (kind.as_str(), time) {
+            ("press", None) => Interaction::Press,
+            ("hold", Some(time)) => Interaction::Hold { time },
+            ("tap", Some(max_time)) => Interaction::Tap { max_time },
+            ("double_tap" | "doubletap", Some(max_gap)) => Interaction::DoubleTap { max_gap },
+            _ => {
+                return Err(bad(
+                    "expected press, hold:SECONDS, tap:SECONDS or double_tap:SECONDS".into(),
+                ));
+            }
+        };
+        interaction.check().map_err(bad)?;
+        Ok(interaction)
+    }
+
     fn check(&self) -> Result<(), String> {
         let (name, t) = match *self {
             Interaction::Press => return Ok(()),
@@ -630,6 +971,17 @@ impl Interaction {
             Err(format!(
                 "{name} must be in (0, {MAX_INTERACTION_TIME}] seconds, got {t}"
             ))
+        }
+    }
+}
+
+impl fmt::Display for Interaction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Interaction::Press => f.write_str("press"),
+            Interaction::Hold { time } => write!(f, "hold:{time}"),
+            Interaction::Tap { max_time } => write!(f, "tap:{max_time}"),
+            Interaction::DoubleTap { max_gap } => write!(f, "double_tap:{max_gap}"),
         }
     }
 }
@@ -881,6 +1233,23 @@ impl ActionMap {
         Ok(())
     }
 
+    /// Removes an action, returning its definition.
+    pub fn remove(&mut self, name: &str) -> Option<ActionDef> {
+        self.actions.remove(name)
+    }
+
+    /// Removes a context, returning its definition. A context that actions
+    /// still belong to cannot be removed (they would be invalid).
+    pub fn remove_context(&mut self, name: &str) -> Result<Option<ContextDef>, ActionsError> {
+        if let Some((action, _)) = self.actions.iter().find(|(_, d)| d.context == name) {
+            return Err(ActionsError::InvalidContext {
+                context: name.to_string(),
+                message: format!("action `{action}` belongs to it"),
+            });
+        }
+        Ok(self.contexts.remove(name))
+    }
+
     /// The definition of an action.
     pub fn get(&self, name: &str) -> Option<&ActionDef> {
         self.actions.get(name)
@@ -1072,6 +1441,8 @@ struct View<'a> {
     lifted: &'a [Component],
     analog_off: bool,
     latched: Option<&'a [(Key, Key)]>,
+    /// The devices of the player being evaluated (`None`: every device).
+    devices: Option<&'a BTreeSet<Device>>,
 }
 
 impl<'a> View<'a> {
@@ -1082,7 +1453,25 @@ impl<'a> View<'a> {
             lifted: &[],
             analog_off: false,
             latched: None,
+            devices: None,
         }
+    }
+
+    /// May the keyboard and mouse be read?
+    fn keyboard(&self) -> bool {
+        self.devices
+            .is_none_or(|d| d.contains(&Device::KeyboardMouse))
+    }
+
+    /// May pad `pad` be read?
+    fn owns_pad(&self, pad: u32) -> bool {
+        self.devices
+            .is_none_or(|d| d.contains(&Device::Gamepad(pad)))
+    }
+
+    /// The connected pads that may be read, ascending.
+    fn pad_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.input.gamepad_ids().filter(|p| self.owns_pad(*p))
     }
 
     /// Is the chord down: both keys held and, when order is tracked, the
@@ -1096,28 +1485,32 @@ impl<'a> View<'a> {
     }
 
     fn key_down(&self, k: Key) -> bool {
-        !self.mask.all
+        self.keyboard()
+            && !self.mask.all
             && !self.mask.keys.contains(&k)
             && self.input.key_down(k)
             && !self.lifted.contains(&Component::Key(k))
     }
 
     fn key_pressed(&self, k: Key) -> bool {
-        !self.mask.all
+        self.keyboard()
+            && !self.mask.all
             && !self.mask.keys.contains(&k)
             && self.input.key_pressed(k)
             && !self.lifted.contains(&Component::Key(k))
     }
 
     fn mouse_down(&self, m: MouseButton) -> bool {
-        !self.mask.all
+        self.keyboard()
+            && !self.mask.all
             && !self.mask.mouse.contains(&m)
             && self.input.mouse_down(m)
             && !self.lifted.contains(&Component::Mouse(m))
     }
 
     fn mouse_pressed(&self, m: MouseButton) -> bool {
-        !self.mask.all
+        self.keyboard()
+            && !self.mask.all
             && !self.mask.mouse.contains(&m)
             && self.input.mouse_pressed(m)
             && !self.lifted.contains(&Component::Mouse(m))
@@ -1128,27 +1521,29 @@ impl<'a> View<'a> {
     }
 
     fn pad_down(&self, pad: u32, b: GamepadButton) -> bool {
-        !self.button_masked(b)
+        self.owns_pad(pad)
+            && !self.button_masked(b)
             && self.input.gamepad_button_down(pad, b)
             && !self.lifted.contains(&Component::Pad(pad, b))
     }
 
     fn pad_pressed(&self, pad: u32, b: GamepadButton) -> bool {
-        !self.button_masked(b)
+        self.owns_pad(pad)
+            && !self.button_masked(b)
             && self.input.gamepad_button_pressed(pad, b)
             && !self.lifted.contains(&Component::Pad(pad, b))
     }
 
     fn any_pad_down(&self, b: GamepadButton) -> bool {
-        self.input.gamepad_ids().any(|p| self.pad_down(p, b))
+        self.pad_ids().any(|p| self.pad_down(p, b))
     }
 
     fn any_pad_pressed(&self, b: GamepadButton) -> bool {
-        self.input.gamepad_ids().any(|p| self.pad_pressed(p, b))
+        self.pad_ids().any(|p| self.pad_pressed(p, b))
     }
 
     fn axis(&self, pad: u32, a: GamepadAxis) -> f32 {
-        if self.analog_off || self.mask.all || self.mask.axes.contains(&a) {
+        if self.analog_off || self.mask.all || self.mask.axes.contains(&a) || !self.owns_pad(pad) {
             0.0
         } else {
             self.input.gamepad_axis(pad, a)
@@ -1183,28 +1578,48 @@ impl<'a> View<'a> {
             lifted,
             analog_off,
             latched: self.latched,
+            devices: self.devices,
         }
     }
 }
 
-/// Every digital control that is down in `input`, sorted (the snapshot that
-/// re-baselining compares against).
-fn all_held(input: &InputState, out: &mut Vec<Component>) {
+/// The serial of a control's latest press (see
+/// [`InputState::key_press_serial`]).
+fn press_serial(input: &InputState, c: Component) -> u64 {
+    match c {
+        Component::Key(k) => input.key_press_serial(k),
+        Component::Mouse(m) => input.mouse_press_serial(m),
+        Component::Pad(p, b) => input.gamepad_button_press_serial(p, b),
+    }
+}
+
+/// Every digital control that is down in `input` with the serial of its
+/// latest press, sorted (the snapshot that re-baselining compares against).
+fn all_held(input: &InputState, out: &mut Vec<(Component, u64)>) {
     out.clear();
-    out.extend(input.keys_down().into_iter().map(Component::Key));
+    out.extend(
+        input
+            .keys_down()
+            .into_iter()
+            .map(Component::Key)
+            .map(|c| (c, 0)),
+    );
     out.extend(
         MouseButton::ALL
             .iter()
             .filter(|m| input.mouse_down(**m))
-            .map(|m| Component::Mouse(*m)),
+            .map(|m| (Component::Mouse(*m), 0)),
     );
     for pad in input.gamepad_ids() {
         out.extend(
             GamepadButton::ALL
                 .iter()
                 .filter(|b| input.gamepad_button_down(pad, **b))
-                .map(|b| Component::Pad(pad, *b)),
+                .map(|b| (Component::Pad(pad, *b), 0)),
         );
+    }
+    for (c, serial) in out.iter_mut() {
+        *serial = press_serial(input, *c);
     }
     out.sort_unstable();
 }
@@ -1230,9 +1645,10 @@ fn evaluate_binding(b: &Binding, view: &View<'_>) -> BindingValue {
             axis,
             half,
             deadzone,
+            modifiers,
         } => {
             let mut best = 0.0f32;
-            for pad in view.input.gamepad_ids() {
+            for pad in view.pad_ids() {
                 let raw = view.axis(pad, axis);
                 let v = match half {
                     AxisHalf::Full => raw,
@@ -1244,7 +1660,11 @@ fn evaluate_binding(b: &Binding, view: &View<'_>) -> BindingValue {
                     best = v;
                 }
             }
-            BindingValue::Scalar(best)
+            BindingValue::Scalar(if modifiers.is_identity() {
+                best
+            } else {
+                modifiers.apply_1d(best)
+            })
         }
         Binding::KeyAxis { negative, positive } => {
             BindingValue::Scalar(view.key_axis(negative, positive))
@@ -1262,9 +1682,10 @@ fn evaluate_binding(b: &Binding, view: &View<'_>) -> BindingValue {
             stick,
             deadzone,
             mode,
+            modifiers,
         } => {
             let mut best = Vec2::ZERO;
-            for pad in view.input.gamepad_ids() {
+            for pad in view.pad_ids() {
                 let raw = match stick {
                     Stick::Left => Vec2::new(
                         view.axis(pad, GamepadAxis::LeftX),
@@ -1291,7 +1712,11 @@ fn evaluate_binding(b: &Binding, view: &View<'_>) -> BindingValue {
                     best = v;
                 }
             }
-            BindingValue::Vector(best)
+            BindingValue::Vector(if modifiers.is_identity() {
+                best
+            } else {
+                modifiers.apply_2d(best)
+            })
         }
     }
 }
@@ -1337,7 +1762,7 @@ fn held_components(b: &Binding, view: &View<'_>, out: &mut Vec<Component>) {
             }
         }
         Binding::Button(button) => {
-            for pad in view.input.gamepad_ids() {
+            for pad in view.pad_ids() {
                 if view.pad_down(pad, button) {
                     out.push(Component::Pad(pad, button));
                 }
@@ -1365,7 +1790,7 @@ fn held_components(b: &Binding, view: &View<'_>, out: &mut Vec<Component>) {
         Binding::Stick {
             stick: Stick::DPad, ..
         } => {
-            for pad in view.input.gamepad_ids() {
+            for pad in view.pad_ids() {
                 for button in DPAD {
                     if view.pad_down(pad, button) {
                         out.push(Component::Pad(pad, button));
@@ -1494,16 +1919,20 @@ struct ActionState {
     /// Digital controls held at the last evaluation.
     held: Vec<Component>,
     /// The next evaluation must not report presses of controls in `stale`
-    /// (bindings or the context mask changed).
+    /// (bindings, the context mask or the player's devices changed).
     rebaseline: bool,
-    /// Digital controls held at the last evaluation before the change.
-    stale: Vec<Component>,
+    /// Digital controls held at the last evaluation before the change,
+    /// with the serial of their latest press then.
+    stale: Vec<(Component, u64)>,
     /// Chords that fired and are still held (see [`View::chord_down`]).
     latched: Vec<(Key, Key)>,
     /// A `Hold` interaction already fired for the current hold.
     hold_fired: bool,
     /// Layer clock of the last press not yet paired by a `DoubleTap`.
     last_press: Option<f64>,
+    /// Layer clock of the latest press not consumed from the input buffer
+    /// (see [`ActionSet::buffered`]).
+    buffered: Option<f64>,
 }
 
 /// One edge layer (frame or fixed step).
@@ -1541,6 +1970,139 @@ enum Mode {
     Silent,
 }
 
+/// Most local players (see [`ActionSet::add_player`]).
+pub const MAX_PLAYERS: u32 = 8;
+
+/// An input device a local player can own (see the module docs, "Local
+/// players").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Device {
+    /// The keyboard and the mouse, used together (`"keyboard"`).
+    KeyboardMouse,
+    /// A gamepad by id (`"gamepad:0"`).
+    Gamepad(u32),
+}
+
+impl Device {
+    /// Parses `"keyboard"` (or `"keyboard_mouse"`, `"mouse"`) and
+    /// `"gamepad:N"` with N below [`crate::input::MAX_GAMEPADS`].
+    pub fn parse(text: &str) -> Result<Device, ActionsError> {
+        let bad = |message: String| ActionsError::BadDevice {
+            text: text.chars().take(64).collect(),
+            message,
+        };
+        let t = text.trim().to_ascii_lowercase();
+        match t.as_str() {
+            "keyboard" | "keyboard_mouse" | "mouse" => Ok(Device::KeyboardMouse),
+            _ => {
+                let id = t
+                    .strip_prefix("gamepad:")
+                    .ok_or_else(|| bad("expected `keyboard` or `gamepad:N`".into()))?;
+                id.trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|id| *id < crate::input::MAX_GAMEPADS)
+                    .map(Device::Gamepad)
+                    .ok_or_else(|| {
+                        bad(format!(
+                            "gamepad id must be 0-{}",
+                            crate::input::MAX_GAMEPADS - 1
+                        ))
+                    })
+            }
+        }
+    }
+}
+
+impl fmt::Display for Device {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Device::KeyboardMouse => f.write_str("keyboard"),
+            Device::Gamepad(id) => write!(f, "gamepad:{id}"),
+        }
+    }
+}
+
+/// One local player: the devices it owns and its own action state.
+#[derive(Clone, Debug, Default)]
+struct Player {
+    devices: BTreeSet<Device>,
+    frame: Layer,
+    fixed: Layer,
+}
+
+/// A change of the analog modifiers of an action's bindings (see
+/// [`ActionSet::set_modifiers`]); `None` fields are left as they are.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ModifierChange {
+    /// New [`Modifiers::invert_x`].
+    pub invert_x: Option<bool>,
+    /// New [`Modifiers::invert_y`] (applied to sticks only).
+    pub invert_y: Option<bool>,
+    /// New [`Modifiers::sensitivity`].
+    pub sensitivity: Option<f32>,
+    /// New [`Modifiers::curve`].
+    pub curve: Option<f32>,
+}
+
+/// Longest input-buffer window, in seconds (see [`ActionSet::buffered`]).
+pub const MAX_BUFFER_TIME: f64 = 10.0;
+
+/// What one layer evaluation needs besides the action and its state.
+struct Eval<'a> {
+    input: &'a InputState,
+    devices: Option<&'a BTreeSet<Device>>,
+    dt: f32,
+    clock: f64,
+    mode: Mode,
+}
+
+/// Evaluates every action of `actions` into `layer`.
+fn evaluate_actions(
+    actions: &BTreeMap<String, ActionDef>,
+    masks: Option<&BTreeMap<String, Mask>>,
+    input: &InputState,
+    devices: Option<&BTreeSet<Device>>,
+    layer: &mut Layer,
+    dt: f64,
+    mode: Mode,
+) {
+    layer.clock += dt;
+    let eval = Eval {
+        input,
+        devices,
+        dt: dt as f32,
+        clock: layer.clock,
+        mode,
+    };
+    let empty = Mask::default();
+    for (name, def) in actions {
+        let mask = masks.and_then(|m| m.get(&def.context)).unwrap_or(&empty);
+        if !layer.states.contains_key(name) {
+            layer.states.insert(name.clone(), ActionState::default());
+        }
+        if let Some(state) = layer.states.get_mut(name) {
+            step_action(def, mask, state, &eval);
+        }
+    }
+}
+
+/// Marks every action state of `layer` named in `names` for re-baselining
+/// against `held` (creating states a layer never evaluated yet, so a held
+/// key is not a press there either).
+fn rebaseline_layer<'n>(
+    layer: &mut Layer,
+    names: impl Iterator<Item = &'n String>,
+    held: &[(Component, u64)],
+) {
+    for name in names {
+        let state = layer.states.entry(name.clone()).or_default();
+        state.rebaseline = true;
+        state.stale.clear();
+        state.stale.extend_from_slice(held);
+    }
+}
+
 /// Runtime action state: the map (with runtime rebinding), the contexts'
 /// runtime state and the last sample of every action in the frame and
 /// fixed-step layers.
@@ -1554,8 +2116,21 @@ pub struct ActionSet {
     /// Consumption masks per context (`""` included), rebuilt when bindings
     /// or contexts change.
     masks: Option<BTreeMap<String, Mask>>,
-    /// Digital controls down at the last evaluation of either layer.
-    seen_down: Vec<Component>,
+    /// Digital controls down at the last evaluation of either layer, with
+    /// their press serials.
+    seen_down: Vec<(Component, u64)>,
+    /// Local players by id (see the module docs, "Local players").
+    players: BTreeMap<u32, Player>,
+    /// Joining: most players (0: off) and the action that joins (`None`:
+    /// any button).
+    join_limit: u32,
+    join_action: Option<String>,
+    /// Players that joined in the last frame-layer update.
+    joined_frame: Vec<u32>,
+    /// Players that joined since the last fixed-layer update, and those
+    /// the last fixed-layer update reports.
+    joined_pending_fixed: Vec<u32>,
+    joined_fixed: Vec<u32>,
 }
 
 /// What each action's evaluation depends on: its definition (bindings,
@@ -1580,6 +2155,12 @@ impl ActionSet {
             fixed: Layer::default(),
             masks: None,
             seen_down: Vec::new(),
+            players: BTreeMap::new(),
+            join_limit: 0,
+            join_action: None,
+            joined_frame: Vec::new(),
+            joined_pending_fixed: Vec::new(),
+            joined_fixed: Vec::new(),
         }
     }
 
@@ -1613,28 +2194,105 @@ impl ActionSet {
 
     fn evaluate_layer(&mut self, input: &InputState, dt: f64, mode: Mode) {
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        let fixed = input.in_fixed_context();
+        if mode == Mode::Live {
+            if fixed {
+                self.joined_fixed = std::mem::take(&mut self.joined_pending_fixed);
+            } else {
+                self.joined_frame.clear();
+                self.detect_joins(input);
+            }
+        }
         if self.masks.is_none() {
             self.masks = Some(self.build_masks());
         }
-        let empty = Mask::default();
         let masks = self.masks.as_ref();
-        let layer = if input.in_fixed_context() {
+        let actions = &self.map.actions;
+        let main = if fixed {
             &mut self.fixed
         } else {
             &mut self.frame
         };
-        layer.clock += dt;
-        let clock = layer.clock;
-        for (name, def) in &self.map.actions {
-            let mask = masks.and_then(|m| m.get(&def.context)).unwrap_or(&empty);
-            if !layer.states.contains_key(name) {
-                layer.states.insert(name.clone(), ActionState::default());
-            }
-            if let Some(state) = layer.states.get_mut(name) {
-                step_action(def, input, mask, state, dt as f32, clock, mode);
-            }
+        evaluate_actions(actions, masks, input, None, main, dt, mode);
+        for player in self.players.values_mut() {
+            let layer = if fixed {
+                &mut player.fixed
+            } else {
+                &mut player.frame
+            };
+            evaluate_actions(
+                actions,
+                masks,
+                input,
+                Some(&player.devices),
+                layer,
+                dt,
+                mode,
+            );
         }
         all_held(input, &mut self.seen_down);
+    }
+
+    /// Joins unassigned devices that pressed the join action (or any
+    /// button) in the frame layer as new players (see
+    /// [`ActionSet::set_joining`]).
+    fn detect_joins(&mut self, input: &InputState) {
+        if self.join_limit == 0 || self.players.len() >= self.join_limit as usize {
+            return;
+        }
+        let mut candidates = vec![Device::KeyboardMouse];
+        candidates.extend(input.gamepad_ids().map(Device::Gamepad));
+        let unmasked = Mask::default();
+        let mut held = None;
+        for device in candidates {
+            if self.players.len() >= self.join_limit as usize {
+                break;
+            }
+            if self.device_player(device).is_some() {
+                continue;
+            }
+            let only = BTreeSet::from([device]);
+            let view = View {
+                devices: Some(&only),
+                ..View::new(input, &unmasked)
+            };
+            let pressed = match &self.join_action {
+                Some(name) => self
+                    .map
+                    .get(name)
+                    .is_some_and(|def| evaluate_raw(def, &view).tapped),
+                None => match device {
+                    Device::KeyboardMouse => {
+                        !input.keys_pressed().is_empty()
+                            || MouseButton::ALL.iter().any(|m| input.mouse_pressed(*m))
+                    }
+                    Device::Gamepad(pad) => GamepadButton::ALL
+                        .iter()
+                        .any(|b| input.gamepad_button_pressed(pad, *b)),
+                },
+            };
+            if !pressed {
+                continue;
+            }
+            let Ok(id) = self.add_player() else {
+                break;
+            };
+            let held = held.get_or_insert_with(|| {
+                let mut v = Vec::new();
+                all_held(input, &mut v);
+                v
+            });
+            if let Some(player) = self.players.get_mut(&id) {
+                player.devices.insert(device);
+                // The press that joined is not a press of the new player's
+                // actions (South joins, it does not also jump).
+                for layer in [&mut player.frame, &mut player.fixed] {
+                    rebaseline_layer(layer, self.map.actions.keys(), held);
+                }
+            }
+            self.joined_frame.push(id);
+            self.joined_pending_fixed.push(id);
+        }
     }
 
     fn build_masks(&self) -> BTreeMap<String, Mask> {
@@ -1672,11 +2330,220 @@ impl ActionSet {
     /// The last sample of an action in the frame (`fixed = false`) or fixed
     /// layer. Actions never evaluated yet are idle.
     pub fn sample(&self, name: &str, fixed: bool) -> Result<ActionSample, ActionsError> {
+        self.state(None, name, fixed)
+            .map(|s| s.map(|s| s.sample).unwrap_or_default())
+    }
+
+    /// Like [`ActionSet::sample`], for one local player: only the devices
+    /// the player owns drive it.
+    pub fn player_sample(
+        &self,
+        player: u32,
+        name: &str,
+        fixed: bool,
+    ) -> Result<ActionSample, ActionsError> {
+        self.state(Some(player), name, fixed)
+            .map(|s| s.map(|s| s.sample).unwrap_or_default())
+    }
+
+    /// The layer of the merged actions (`None`) or of a player.
+    fn layer(&self, player: Option<u32>, fixed: bool) -> Result<&Layer, ActionsError> {
+        let (frame, fixed_layer) = match player {
+            None => (&self.frame, &self.fixed),
+            Some(id) => {
+                let p = self
+                    .players
+                    .get(&id)
+                    .ok_or(ActionsError::UnknownPlayer(id))?;
+                (&p.frame, &p.fixed)
+            }
+        };
+        Ok(if fixed { fixed_layer } else { frame })
+    }
+
+    fn state(
+        &self,
+        player: Option<u32>,
+        name: &str,
+        fixed: bool,
+    ) -> Result<Option<&ActionState>, ActionsError> {
         if self.map.get(name).is_none() {
             return Err(ActionsError::UnknownAction(name.to_string()));
         }
-        let layer = if fixed { &self.fixed } else { &self.frame };
-        Ok(layer.states.get(name).map(|s| s.sample).unwrap_or_default())
+        Ok(self.layer(player, fixed)?.states.get(name))
+    }
+
+    /// Input buffering: was the action pressed at most `seconds` ago in the
+    /// frame or fixed layer, by every device (`player: None`) or by one
+    /// player, and not consumed since? A jump pressed just before landing
+    /// still jumps when checked on landing; call [`ActionSet::consume`]
+    /// when the press has been used so it does not act twice. A change of
+    /// the action's bindings or context, a pause (see
+    /// [`ActionSet::settle`]) and a device change of the player drop the
+    /// buffered press. `seconds` must be in 0..=[`MAX_BUFFER_TIME`].
+    pub fn buffered(
+        &self,
+        player: Option<u32>,
+        name: &str,
+        fixed: bool,
+        seconds: f64,
+    ) -> Result<bool, ActionsError> {
+        if !(seconds.is_finite() && (0.0..=MAX_BUFFER_TIME).contains(&seconds)) {
+            return Err(ActionsError::Invalid {
+                action: name.to_string(),
+                message: format!("buffer time must be 0-{MAX_BUFFER_TIME} seconds, got {seconds}"),
+            });
+        }
+        let clock = self.layer(player, fixed)?.clock;
+        Ok(self
+            .state(player, name, fixed)?
+            .and_then(|s| s.buffered)
+            .is_some_and(|t| clock - t <= seconds + 1e-9))
+    }
+
+    /// Removes the buffered press of an action in one layer (see
+    /// [`ActionSet::buffered`]); returns whether one was buffered.
+    pub fn consume(
+        &mut self,
+        player: Option<u32>,
+        name: &str,
+        fixed: bool,
+    ) -> Result<bool, ActionsError> {
+        self.state(player, name, fixed)?;
+        let layer = match player {
+            None if fixed => &mut self.fixed,
+            None => &mut self.frame,
+            Some(id) => {
+                let p = self
+                    .players
+                    .get_mut(&id)
+                    .ok_or(ActionsError::UnknownPlayer(id))?;
+                if fixed { &mut p.fixed } else { &mut p.frame }
+            }
+        };
+        Ok(layer
+            .states
+            .get_mut(name)
+            .and_then(|s| s.buffered.take())
+            .is_some())
+    }
+
+    // -------------------------------------------------------- local players
+
+    /// Adds a local player without devices and returns its id (the lowest
+    /// free one below [`MAX_PLAYERS`]).
+    pub fn add_player(&mut self) -> Result<u32, ActionsError> {
+        let id = (0..MAX_PLAYERS)
+            .find(|i| !self.players.contains_key(i))
+            .ok_or(ActionsError::TooManyPlayers)?;
+        self.players.insert(id, Player::default());
+        Ok(id)
+    }
+
+    /// Removes a player (its devices become unassigned); returns whether
+    /// it existed.
+    pub fn remove_player(&mut self, id: u32) -> bool {
+        self.players.remove(&id).is_some()
+    }
+
+    /// Player ids, ascending.
+    pub fn players(&self) -> Vec<u32> {
+        self.players.keys().copied().collect()
+    }
+
+    /// The devices of a player, sorted (keyboard first).
+    pub fn player_devices(&self, id: u32) -> Result<Vec<Device>, ActionsError> {
+        self.players
+            .get(&id)
+            .map(|p| p.devices.iter().copied().collect())
+            .ok_or(ActionsError::UnknownPlayer(id))
+    }
+
+    /// The player that owns a device.
+    pub fn device_player(&self, device: Device) -> Option<u32> {
+        self.players
+            .iter()
+            .find(|(_, p)| p.devices.contains(&device))
+            .map(|(id, _)| *id)
+    }
+
+    /// Gives a device to a player, taking it from its previous owner. The
+    /// actions of both are re-baselined: controls held across the change
+    /// do not press anything (see the module docs).
+    pub fn assign_device(&mut self, id: u32, device: Device) -> Result<(), ActionsError> {
+        if !self.players.contains_key(&id) {
+            return Err(ActionsError::UnknownPlayer(id));
+        }
+        if self.device_player(device) == Some(id) {
+            return Ok(());
+        }
+        if let Some(previous) = self.unassign_device(device) {
+            self.rebaseline_player(previous);
+        }
+        if let Some(p) = self.players.get_mut(&id) {
+            p.devices.insert(device);
+        }
+        self.rebaseline_player(id);
+        Ok(())
+    }
+
+    /// Takes a device away from its player; returns that player.
+    pub fn unassign_device(&mut self, device: Device) -> Option<u32> {
+        let id = self.device_player(device)?;
+        if let Some(p) = self.players.get_mut(&id) {
+            p.devices.remove(&device);
+        }
+        self.rebaseline_player(id);
+        Some(id)
+    }
+
+    fn rebaseline_player(&mut self, id: u32) {
+        if let Some(p) = self.players.get_mut(&id) {
+            for layer in [&mut p.frame, &mut p.fixed] {
+                rebaseline_layer(layer, self.map.actions.keys(), &self.seen_down);
+            }
+        }
+    }
+
+    /// Turns joining on (`max_players` > 0) or off (0): while on, an
+    /// unassigned device whose button presses the action `join_action`
+    /// (`None`: any key, mouse button or gamepad button) becomes a new
+    /// player owning that device, until `max_players` players exist. The
+    /// joining press is not a press of the new player's actions. New
+    /// players are reported by [`ActionSet::player_joined`].
+    pub fn set_joining(
+        &mut self,
+        max_players: u32,
+        join_action: Option<&str>,
+    ) -> Result<(), ActionsError> {
+        if max_players > MAX_PLAYERS {
+            return Err(ActionsError::TooManyPlayers);
+        }
+        if let Some(name) = join_action
+            && self.map.get(name).is_none()
+        {
+            return Err(ActionsError::UnknownAction(name.to_string()));
+        }
+        self.join_limit = max_players;
+        self.join_action = join_action.map(str::to_string);
+        Ok(())
+    }
+
+    /// The joining limit (0: off) and join action (see
+    /// [`ActionSet::set_joining`]).
+    pub fn joining(&self) -> (u32, Option<&str>) {
+        (self.join_limit, self.join_action.as_deref())
+    }
+
+    /// Did the player join by pressing a button in the last update of the
+    /// frame (`fixed = false`) or fixed layer? Every join is seen by
+    /// exactly one update of each layer.
+    pub fn player_joined(&self, id: u32, fixed: bool) -> bool {
+        if fixed {
+            self.joined_fixed.contains(&id)
+        } else {
+            self.joined_frame.contains(&id)
+        }
     }
 
     /// The current [`Dependencies`] of every action.
@@ -1708,13 +2575,13 @@ impl ActionSet {
             if before.get(name) == Some(deps) {
                 continue;
             }
-            for layer in [&mut self.frame, &mut self.fixed] {
-                // States are created here if needed: a layer that never
-                // evaluated the action yet must not see a held key as a
-                // press.
-                let state = layer.states.entry(name.clone()).or_default();
-                state.rebaseline = true;
-                state.stale.clone_from(&self.seen_down);
+            let layers = [&mut self.frame, &mut self.fixed].into_iter().chain(
+                self.players
+                    .values_mut()
+                    .flat_map(|p| [&mut p.frame, &mut p.fixed]),
+            );
+            for layer in layers {
+                rebaseline_layer(layer, std::iter::once(name), &self.seen_down);
             }
         }
     }
@@ -1780,6 +2647,53 @@ impl ActionSet {
         self.def_mut(name)?.bindings.clear();
         self.rebaseline_changed(before);
         Ok(())
+    }
+
+    /// Changes the analog modifiers (invert, sensitivity, response curve)
+    /// of every `Axis` and `Stick` binding of an action, as an options
+    /// menu's "invert look" or "sensitivity" does; returns how many
+    /// bindings it changed. The change is part of the player's rebinding
+    /// ([`ActionSet::export_overrides`]). `invert_y` applies to sticks only.
+    pub fn set_modifiers(
+        &mut self,
+        name: &str,
+        change: ModifierChange,
+    ) -> Result<usize, ActionsError> {
+        let def = self.def_mut(name)?;
+        let mut bindings = def.bindings.clone();
+        let mut changed = 0;
+        for b in &mut bindings {
+            let Some(mut m) = b.modifiers() else {
+                continue;
+            };
+            let two_d = matches!(b, Binding::Stick { .. });
+            if let Some(v) = change.invert_x {
+                m.invert_x = v;
+            }
+            if let (Some(v), true) = (change.invert_y, two_d) {
+                m.invert_y = v;
+            }
+            if let Some(v) = change.sensitivity {
+                m.sensitivity = v;
+            }
+            if let Some(v) = change.curve {
+                m.curve = v;
+            }
+            m.check(two_d).map_err(|message| ActionsError::Invalid {
+                action: name.to_string(),
+                message,
+            })?;
+            if b.modifiers() != Some(m) {
+                *b = b.with_modifiers(m);
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            let before = self.dependencies();
+            self.def_mut(name)?.bindings = bindings;
+            self.rebaseline_changed(before);
+        }
+        Ok(changed)
     }
 
     /// Restores every action's bindings from the loaded asset.
@@ -1914,10 +2828,22 @@ impl ActionSet {
         self.contexts = contexts;
         self.defaults = map.clone();
         self.map = map;
-        for layer in [&mut self.frame, &mut self.fixed] {
+        let layers = [&mut self.frame, &mut self.fixed].into_iter().chain(
+            self.players
+                .values_mut()
+                .flat_map(|p| [&mut p.frame, &mut p.fixed]),
+        );
+        for layer in layers {
             layer
                 .states
                 .retain(|name, _| self.defaults.actions.contains_key(name));
+        }
+        if let Some(name) = &self.join_action
+            && !self.defaults.actions.contains_key(name)
+        {
+            // The join action was removed: join on any button instead of
+            // never.
+            self.join_action = None;
         }
         // The document was produced by `export_overrides`, so it parses.
         let warnings = match self.overridden_defaults(&overrides) {
@@ -1995,18 +2921,18 @@ impl ActionSet {
 }
 
 /// One evaluation of one action (see the module docs for the rules).
-fn step_action(
-    def: &ActionDef,
-    input: &InputState,
-    mask: &Mask,
-    state: &mut ActionState,
-    dt: f32,
-    clock: f64,
-    mode: Mode,
-) {
+fn step_action(def: &ActionDef, mask: &Mask, state: &mut ActionState, eval: &Eval<'_>) {
+    let Eval {
+        input,
+        devices,
+        dt,
+        clock,
+        mode,
+    } = *eval;
     let latched = std::mem::take(&mut state.latched);
     let view = View {
         latched: Some(&latched),
+        devices,
         ..View::new(input, mask)
     };
     let raw = evaluate_raw(def, &view);
@@ -2053,7 +2979,10 @@ fn step_action(
     // holds have no tracked controls and count as caused by it.
     let forced_release = rebased && released && was_down && {
         let unmasked = Mask::default();
-        let physical = View::new(input, &unmasked);
+        let physical = View {
+            devices,
+            ..View::new(input, &unmasked)
+        };
         previously_held.is_empty() || previously_held.iter().any(|c| physical.component_down(*c))
     };
     if silent {
@@ -2062,9 +2991,16 @@ fn step_action(
     } else if rebased && pressed {
         // Only controls first pressed after the change press the action:
         // evaluate without the controls held before it (and without analog
-        // inputs, whose history is unknown).
+        // inputs, whose history is unknown). A control held before it that
+        // was released and pressed again since (its press serial changed:
+        // a bounce within the frame of the change) is a new press.
         let stale = std::mem::take(&mut state.stale);
-        let fresh = evaluate_raw(def, &view.with(&stale, true));
+        let lifted: Vec<Component> = stale
+            .iter()
+            .filter(|(c, serial)| press_serial(input, *c) == *serial)
+            .map(|(c, _)| *c)
+            .collect();
+        let fresh = evaluate_raw(def, &view.with(&lifted, true));
         let genuine = fresh.value.abs() >= def.threshold || fresh.tapped;
         if !genuine {
             pressed = false;
@@ -2082,6 +3018,8 @@ fn step_action(
             state.hold_fired = down;
             state.last_press = None;
         }
+        // A press buffered before the change (or the pause) is stale.
+        state.buffered = None;
     }
 
     let mut triggered = false;
@@ -2131,6 +3069,9 @@ fn step_action(
     {
         triggered = true;
         state.hold_fired = true;
+    }
+    if pressed {
+        state.buffered = Some(clock);
     }
     state.sample = ActionSample {
         down,
