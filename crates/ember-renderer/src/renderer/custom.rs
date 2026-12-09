@@ -30,7 +30,8 @@ use crate::custom_shader::{
     user_line_of,
 };
 use crate::frame::FrameDesc;
-use crate::pipelines::{CustomBuild, CustomBuilt};
+use crate::pipelines::{CustomBuild, CustomBuilt, CustomDebug};
+use crate::uniforms::Batch;
 
 use super::Renderer;
 
@@ -374,6 +375,42 @@ impl Renderer {
                 }
             }
             _ => Some((0, 0.0)),
+        }
+    }
+}
+
+impl Renderer {
+    /// Builds the debug-view pipelines (`debug`) of the custom shaders `batches` draw with,
+    /// so the overdraw and wireframe views show their `vertex` displacement. Built on the
+    /// frame thread (debug views are diagnostics; a one-time stall when switching to one is
+    /// acceptable) inside error scopes: a refused pipeline leaves that shader on the
+    /// built-in, undisplaced debug pipeline.
+    pub(super) fn prepare_custom_debug<'a>(
+        &mut self,
+        device: &wgpu::Device,
+        debug: CustomDebug,
+        batches: impl Iterator<Item = &'a Batch>,
+    ) {
+        let mut wanted: Vec<(u32, bool)> = batches
+            .filter(|b| b.shader != 0)
+            .map(|b| (b.shader, b.deformed))
+            .collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        for (shader, deformed) in wanted {
+            let Some(build) = self.pipelines.custom_debug_build(shader, debug, deformed) else {
+                continue;
+            };
+            let (built, error) = scoped(device, || build.build(device));
+            if let Some(e) = &error {
+                log::warn!("a custom shader's debug-view pipeline was refused: {e}");
+            }
+            self.pipelines.install_custom_debug(
+                shader,
+                debug,
+                deformed,
+                error.is_none().then_some(built),
+            );
         }
     }
 }

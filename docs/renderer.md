@@ -518,11 +518,16 @@ a worker thread with a 64 MiB stack; it parses the `// @` header, runs a token p
 (`custom_shader_scan.rs`: at most 256 operators per statement, nesting 32 deep, 64 `else if`
 branches per function, no declarations named after WGSL built-ins, types, aliases or
 reserved words; naga lowers expression trees recursively, so these bounds are what keeps a
-hostile operator chain from overflowing the stack), validates the snippet with naga *in
+hostile operator chain from overflowing the stack), **bounds every loop** (`guard_loops`:
+each function with a loop gets a local counter, and every `loop`, `while` and `for` body
+starts by counting and breaking out after `MAX_LOOP_ITERATIONS` = 1024 iterations of that
+function call in total; the insertions stay on their lines so diagnostics keep the user's
+line numbers, and the counter's name `ember_loop_count` is reserved), validates the snippet with naga *in
 isolation* (against
 `custom_types.wgsl` and placeholder bodies of the binding helpers, so engine internals are
 unknown identifiers), rejects module-scope variables, bindings, overrides, entry points,
-loops and oversized code (including call trees above 65 536 expressions once inlined), then
+calls of a looping function inside a loop (bounds would multiply) and oversized code
+(including call trees above 65 536 expressions once inlined), then
 composes it into the mesh module (`compose_engine`: common + custom types + binding helpers +
 generated `Params` and hook wrappers + user code + mesh shader) and validates that again.
 `create_custom_shader` creates the GPU module from that validated naga module
@@ -550,7 +555,14 @@ culling bounds), and `// @alpha_clip` shaders bind their material in the prepass
 pass. The hook wrappers replace non-finite results with the material's own values (checked
 on bit patterns, since GPU compilers fold `x != x`), and parameters are clamped to ±1e6
 before upload. The material textures are visible to the vertex stage so `vertex` can call
-`sample_material_level`.
+`sample_material_level`. Loops are allowed but bounded: an endless loop ends after 1024
+iterations instead of hanging the GPU (the counter is a function-local variable, so a loop
+with a uniform condition stays uniform for naga and may sample textures). The bound limits
+the damage, not the cost: a heavy body × 1024 iterations per pixel can still make a frame
+slow, which is the shader author's to avoid. The overdraw and wireframe debug views use the
+shader's own module for its draws (built on the frame thread inside error scopes the first
+time a view needs them; a refused pipeline falls back to the built-in, undisplaced one), so
+they show `vertex` displacement like the lit image.
 
 ### Decals
 
@@ -1619,5 +1631,5 @@ WGPU_BACKEND=gl cargo test -p ember-renderer` (llvmpipe OpenGL).
 - Decals affect opaque and masked surfaces only (blended surfaces have no prepass depth),
   and change base colour and normals only (not roughness, metallic or emission). They are
   projected onto everything in the box, including moving objects; keep boxes tight.
-- Custom shaders cannot loop, declare bindings or read engine data beyond the documented
-  inputs; the overdraw and wireframe debug views ignore `vertex` displacement.
+- Custom shaders cannot declare bindings or read engine data beyond the documented inputs;
+  loops run at most 1024 iterations per function call and may not nest through calls.

@@ -3576,7 +3576,7 @@ mod tests {
         assert_eq!(check["shader"]["alpha_clip"], json!(true));
         core.write_asset_text(
             "shaders/dissolve.wgsl",
-            "fn surface(input: SurfaceInput, s: Surface) -> Surface {\n    loop { }\n    return s;\n}\n",
+            "fn surface(input: SurfaceInput, s: Surface) -> Surface {\n    loop { ember_loop_count = 0u; }\n    return s;\n}\n",
         )
         .unwrap();
         let check = rpc(

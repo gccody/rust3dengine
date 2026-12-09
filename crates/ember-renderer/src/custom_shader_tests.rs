@@ -217,30 +217,72 @@ fn hostile_declarations_are_forbidden() {
 }
 
 #[test]
-fn loops_are_forbidden_wherever_they_hide() {
-    for (code, line) in [
-        ("    loop {\n    }\n", 3),
-        ("    while true {\n    }\n", 3),
-        (
-            "    for (var i = 0; i < 4; i++) {\n        o.alpha *= 0.5;\n    }\n",
-            3,
-        ),
-        (
-            "    if o.alpha > 0.5 {\n        loop {\n            break;\n        }\n    }\n",
-            4,
-        ),
+fn loops_compile_with_a_bound_wherever_they_hide() {
+    for code in [
+        "    loop {\n        o.alpha *= 0.5;\n    }\n",
+        "    while true {\n    }\n",
+        "    for (var i = 0; i < 4; i++) {\n        o.alpha *= 0.5;\n    }\n",
+        "    if o.alpha > 0.5 {\n        loop {\n            break;\n        }\n    }\n",
+        "    loop {\n        loop {\n            continue;\n        }\n        continuing {\n            break if o.alpha > 0.0;\n        }\n    }\n",
     ] {
         let src = format!(
             "fn surface(input: SurfaceInput, s: Surface) -> Surface {{\n    var o = s;\n{code}    return o;\n}}\n"
         );
-        let e = forbidden(&src, "loops");
-        assert_eq!(e.line(), Some(line), "{code}");
+        let c = compile(&src).unwrap_or_else(|e| panic!("{code}: {e}"));
+        // Every loop body counts against one counter per function call.
+        let loops = code.matches("loop {").count()
+            + code.matches("while ").count()
+            + code.matches("for (").count();
+        let guards = c
+            .source
+            .matches(&format!("> {MAX_LOOP_ITERATIONS}u {{ break; }}"))
+            .count();
+        assert_eq!(guards, loops, "{}", c.source);
     }
-    // In a helper function too.
-    forbidden(
-        &format!("fn spin() {{\n    loop {{\n    }}\n}}\n{SURFACE_OK}"),
-        "loops",
+    // Helpers loop too, and texture sampling stays allowed in a uniform loop.
+    compile(&format!(
+        "fn octaves(p: vec3<f32>) -> f32 {{\n    var sum = 0.0;\n    for (var i = 0; i < 4; i++) {{\n        sum += noise3(p * f32(i + 1));\n    }}\n    return sum;\n}}\n{SURFACE_OK}"
+    ))
+    .unwrap();
+    compile(
+        "fn surface(input: SurfaceInput, s: Surface) -> Surface {\n    var o = s;\n    for (var i = 0u; i < 3u; i++) {\n        o.base_color += sample_material(SLOT_BASE_COLOR, input.uv * f32(i + 1u)).rgb;\n    }\n    return o;\n}\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn loop_bounds_cannot_be_defeated() {
+    // The counter's name is reserved, so user code cannot reset it.
+    let e = forbidden(
+        "fn surface(input: SurfaceInput, s: Surface) -> Surface {\n    var o = s;\n    loop {\n        ember_loop_count = 0u;\n    }\n    return o;\n}\n",
+        "reserved",
     );
+    assert_eq!(e.line(), Some(4));
+    // A looping function called inside a loop would multiply the bounds.
+    let e = forbidden(
+        &format!(
+            "fn inner() -> f32 {{\n    var x = 0.0;\n    loop {{\n        x += 1.0;\n    }}\n    return x;\n}}\nfn outer() -> f32 {{\n    var y = 0.0;\n    loop {{\n        y += inner();\n    }}\n    return y;\n}}\n{SURFACE_OK}"
+        ),
+        "inside a loop",
+    );
+    assert_eq!(e.line(), Some(8), "{e}");
+    // Also through a helper that does not loop itself.
+    forbidden(
+        &format!(
+            "fn inner() -> f32 {{\n    var x = 0.0;\n    loop {{\n        x += 1.0;\n    }}\n    return x;\n}}\nfn middle() -> f32 {{\n    return inner();\n}}\nfn outer() -> f32 {{\n    var y = 0.0;\n    for (var i = 0; i < 2; i++) {{\n        y += middle();\n    }}\n    return y;\n}}\n{SURFACE_OK}"
+        ),
+        "inside a loop",
+    );
+    // Calling it outside a loop is fine.
+    compile(&format!(
+        "fn inner() -> f32 {{\n    var x = 0.0;\n    loop {{\n        x += 1.0;\n    }}\n    return x;\n}}\nfn outer() -> f32 {{\n    return inner() + inner();\n}}\n{SURFACE_OK}"
+    ))
+    .unwrap();
+    // Errors after a guarded loop keep the user's line.
+    let e = err(
+        "fn surface(input: SurfaceInput, s: Surface) -> Surface {\n    var o = s;\n    loop { break; }\n    o.alpha = nope;\n    return o;\n}\n",
+    );
+    assert_eq!(e.line(), Some(4), "{e}");
 }
 
 #[test]

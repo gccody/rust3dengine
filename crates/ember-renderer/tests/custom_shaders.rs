@@ -599,3 +599,87 @@ fn pipelines_build_on_workers_and_readbacks_wait_for_them() {
     assert!(!renderer.custom_shader_ready(doomed.shader, false, 4));
     assert_eq!(renderer.custom_shader_error(doomed.shader), None);
 }
+
+#[test]
+fn debug_views_show_the_vertex_displacement() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let mesh = sphere(&mut renderer, &ctx);
+    let source = "\
+// @bounds 3
+fn vertex(input: VertexInput) -> vec3<f32> {
+    // Reads the material in the vertex stage: the debug pipelines bind it too.
+    let weight = sample_material_level(SLOT_BASE_COLOR, input.uv, 0.0).a;
+    return input.position + vec3<f32>(2.5 * weight, 0.0, 0.0);
+}
+";
+    let custom = shading(&mut renderer, &ctx, source);
+    let settings = dark();
+    let origin = Vec3::new(-1.25, 0.0, 0.0);
+    let draws = [draw(
+        mesh,
+        with_custom(gray(0.5, 0.5), custom),
+        Mat4::from_translation(origin),
+        false,
+    )];
+    let undisplaced = project(&camera(), W, H, origin - Vec3::new(0.8, 0.0, 0.0));
+    let displaced = project(&camera(), W, H, origin + Vec3::new(2.5, 0.0, 0.0));
+    for view in [
+        ember_renderer::DebugView::Overdraw,
+        ember_renderer::DebugView::Wireframe,
+    ] {
+        let frame = FrameDesc {
+            debug_view: view,
+            ..frame_of(&draws, &settings)
+        };
+        let img = render(&mut renderer, &ctx, &frame, W, H);
+        img.save(&format!("custom_debug_{view:?}"));
+        let window = |(x, y): (u32, u32)| img.mean_luma(x, y, 4);
+        assert!(
+            window(displaced) > 5.0,
+            "{view:?}: drawn where the hook moved it ({})",
+            window(displaced)
+        );
+        assert!(
+            window(undisplaced) < 1.0,
+            "{view:?}: not where the mesh sits undisplaced ({})",
+            window(undisplaced)
+        );
+    }
+    assert_eq!(renderer.custom_shader_error(custom.shader), None);
+}
+
+#[test]
+fn endless_loops_end_after_the_iteration_bound() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let mesh = sphere(&mut renderer, &ctx);
+    // A loop that never breaks by itself: the bound stops it after MAX_LOOP_ITERATIONS
+    // iterations, which add up to an emission of 1.024.
+    let source = "\
+fn surface(input: SurfaceInput, s: Surface) -> Surface {
+    var out = s;
+    out.emissive = vec3<f32>(0.0);
+    loop {
+        out.emissive += vec3<f32>(0.001, 0.0, 0.0);
+    }
+    return out;
+}
+";
+    assert_eq!(custom_shader::MAX_LOOP_ITERATIONS, 1024);
+    let custom = shading(&mut renderer, &ctx, source);
+    let settings = dark();
+    let draws = [draw(
+        mesh,
+        with_custom(gray(0.0, 0.5), custom),
+        Mat4::IDENTITY,
+        false,
+    )];
+    let img = render(&mut renderer, &ctx, &frame_of(&draws, &settings), W, H);
+    assert_eq!(renderer.custom_shader_error(custom.shader), None);
+    let c = project(&camera(), W, H, Vec3::ZERO);
+    let [r, g, b, _] = img.pixel(c.0, c.1);
+    assert!(r > 240 && g < 10 && b < 10, "{r} {g} {b}");
+}

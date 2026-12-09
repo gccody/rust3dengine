@@ -34,7 +34,7 @@ use crate::lights::{
 };
 use crate::math::Frustum;
 use crate::mesh::Aabb;
-use crate::pipelines::OutputPipelines;
+use crate::pipelines::{CustomDebug, OutputPipelines};
 use crate::shadow::{Cascade, CascadeParams, compute_cascades};
 use crate::shadow_cache::FastHasher;
 use crate::targets::{DofTargets, Targets};
@@ -283,12 +283,22 @@ impl Renderer {
                 if scratch.any_deformed {
                     self.pipelines.ensure_overdraw(device, true, samples);
                 }
+                self.prepare_custom_debug(
+                    device,
+                    CustomDebug::Overdraw { samples },
+                    main_batches.iter().chain(&transparent_batches),
+                );
             }
             DebugView::Wireframe => {
                 self.pipelines.ensure_wire(device, format, false);
                 if scratch.any_deformed {
                     self.pipelines.ensure_wire(device, format, true);
                 }
+                self.prepare_custom_debug(
+                    device,
+                    CustomDebug::Wire { format },
+                    main_batches.iter().chain(&transparent_batches),
+                );
                 self.before_queue_writes();
                 self.prepare_wireframes(ctx, &scratch.drawn_meshes);
             }
@@ -1724,7 +1734,7 @@ impl Renderer {
             );
         }
         mark(encoder, 5);
-        self.encode_output(encoder, plan, targets, target);
+        self.encode_output(encoder, plan, scratch, targets, target);
         mark(encoder, 6);
     }
 
@@ -2126,7 +2136,10 @@ impl Renderer {
             let mut current_material: Option<usize> = None;
             let mut bound = None;
             for batch in plan.main_batches.iter().chain(&plan.transparent_batches) {
-                let Some(set) = self.pipelines.overdraw(batch.deformed, plan.samples) else {
+                let Some(set) =
+                    self.pipelines
+                        .overdraw_for(batch.shader, batch.deformed, plan.samples)
+                else {
                     continue;
                 };
                 pass.set_pipeline(&set[batch.variant()]);
@@ -2306,6 +2319,7 @@ impl Renderer {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         plan: &FramePlan,
+        scratch: &Scratch,
         targets: &Targets,
         target: &wgpu::TextureView,
     ) {
@@ -2372,10 +2386,17 @@ impl Renderer {
         pass.set_bind_group(0, &self.view_group, &[0]);
         if wireframe {
             for batch in plan.main_batches.iter().chain(&plan.transparent_batches) {
-                let Some(pipeline) = self.pipelines.wire(plan.format, batch.deformed) else {
+                let Some((pipeline, custom)) =
+                    self.pipelines
+                        .wire_for(batch.shader, plan.format, batch.deformed)
+                else {
                     continue;
                 };
                 pass.set_pipeline(pipeline);
+                if custom {
+                    // The shader's `vertex` function may read the material.
+                    pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
+                }
                 self.draw_wire_batch(&mut pass, batch);
             }
         }

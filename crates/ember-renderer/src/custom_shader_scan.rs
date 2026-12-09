@@ -15,6 +15,14 @@
 //! `textureDimensions`, types and their aliases such as `vec3f`, reserved words): WGSL
 //! lets a user function shadow `all` or `exp2`, which silently changes what the engine's
 //! own code means once the snippet is composed into the mesh module.
+//!
+//! Finally it **bounds loops** ([`guard_loops`]): a loop that never ends would hang the GPU
+//! until the driver resets it (a lost device), so every function with a loop gets a local
+//! iteration counter and every loop body starts by counting and breaking out after
+//! [`MAX_LOOP_ITERATIONS`] iterations of that function call in total. The counter is a
+//! function-local variable, so naga's uniformity analysis treats loops with uniform
+//! conditions as uniform (texture sampling inside them stays allowed). The insertions stay
+//! on the lines they belong to, so diagnostics keep the user's line numbers.
 
 use super::{CustomShaderError, ShaderDiagnostic};
 
@@ -24,6 +32,11 @@ pub const MAX_OPERATORS_PER_STATEMENT: usize = 256;
 pub const MAX_NESTING: usize = 32;
 /// Most `else if` branches in one function.
 pub const MAX_ELSE_IF: usize = 64;
+/// Most loop iterations one call of a user function runs, over all its loops together
+/// (loops of nested calls are refused, see `custom_shader::check_loop_calls`).
+pub const MAX_LOOP_ITERATIONS: u32 = 1024;
+/// The iteration counter [`guard_loops`] declares (user code may not name it).
+pub(super) const LOOP_COUNTER: &str = "ember_loop_count";
 
 /// What a token is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +53,8 @@ enum Kind {
 struct Token<'a> {
     kind: Kind,
     text: &'a str,
+    /// Byte offset in the source.
+    offset: usize,
     line: u32,
     column: u32,
 }
@@ -143,6 +158,7 @@ fn tokenize(source: &str) -> Vec<Token<'_>> {
         tokens.push(Token {
             kind,
             text: &source[start..i],
+            offset: start,
             line,
             column,
         });
@@ -205,6 +221,12 @@ pub(super) fn prescan(source: &str) -> Result<(), CustomShaderError> {
         if token.kind != Kind::Ident {
             continue;
         }
+        if token.text == LOOP_COUNTER {
+            return Err(refuse(
+                token,
+                format!("`{LOOP_COUNTER}` is reserved for the engine's loop bound; rename it"),
+            ));
+        }
         match token.text {
             "fn" => {
                 else_ifs = 0;
@@ -237,6 +259,97 @@ pub(super) fn prescan(source: &str) -> Result<(), CustomShaderError> {
         }
     }
     Ok(())
+}
+
+/// Index of the first token at or after `from` whose text is `text`.
+fn find(tokens: &[Token<'_>], from: usize, text: &str) -> Option<usize> {
+    (from..tokens.len()).find(|&k| tokens[k].text == text)
+}
+
+/// Index of the token closing the bracket opened at `open` (`(` or `{`).
+fn matching(tokens: &[Token<'_>], open: usize) -> Option<usize> {
+    let (o, c) = match tokens.get(open)?.text {
+        "(" => ("(", ")"),
+        "{" => ("{", "}"),
+        _ => return None,
+    };
+    let mut depth = 0usize;
+    for (k, token) in tokens.iter().enumerate().skip(open) {
+        if token.text == o {
+            depth += 1;
+        } else if token.text == c {
+            depth -= 1;
+            if depth == 0 {
+                return Some(k);
+            }
+        }
+    }
+    None
+}
+
+/// Inserts the loop bound described in the module docs: in every function containing a
+/// loop, `var ember_loop_count = 0u;` after the body's `{`, and in every loop body (`loop`,
+/// `while`, `for`) a count and `break` after its `{`. Run after [`prescan`] (which refuses
+/// user uses of the counter's name); a source it cannot make sense of is returned with the
+/// loops it found guarded, and naga reports the syntax error.
+pub(super) fn guard_loops(source: &str) -> String {
+    let tokens = tokenize(source);
+    // (byte offset, text) insertions.
+    let mut inserts: Vec<(usize, String)> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if !(tokens[i].kind == Kind::Ident && tokens[i].text == "fn") {
+            i += 1;
+            continue;
+        }
+        // The body: the first `{` after the parameter list.
+        let Some(params) = find(&tokens, i, "(") else {
+            break;
+        };
+        let Some(open) = matching(&tokens, params).and_then(|close| find(&tokens, close, "{"))
+        else {
+            break;
+        };
+        let close = matching(&tokens, open).unwrap_or(tokens.len());
+        let mut has_loop = false;
+        let mut k = open + 1;
+        while k < close {
+            let body = match (tokens[k].kind, tokens[k].text) {
+                (Kind::Ident, "loop" | "while") => find(&tokens, k + 1, "{"),
+                (Kind::Ident, "for") => find(&tokens, k + 1, "(")
+                    .and_then(|p| matching(&tokens, p))
+                    .and_then(|p| find(&tokens, p, "{")),
+                _ => None,
+            };
+            if let Some(body) = body.filter(|&b| b < close) {
+                has_loop = true;
+                inserts.push((
+                    tokens[body].offset + 1,
+                    format!(
+                        " {LOOP_COUNTER} += 1u; if {LOOP_COUNTER} > {MAX_LOOP_ITERATIONS}u {{ break; }}"
+                    ),
+                ));
+            }
+            k += 1;
+        }
+        if has_loop {
+            inserts.push((
+                tokens[open].offset + 1,
+                format!(" var {LOOP_COUNTER}: u32 = 0u;"),
+            ));
+        }
+        i = close.max(i + 1);
+    }
+    inserts.sort_by_key(|(at, _)| *at);
+    let mut out = String::with_capacity(source.len() + inserts.len() * 64);
+    let mut last = 0;
+    for (at, text) in inserts {
+        out.push_str(&source[last..at]);
+        out.push_str(&text);
+        last = at;
+    }
+    out.push_str(&source[last..]);
+    out
 }
 
 /// Checks the name of the function whose `fn` keyword is `tokens[at]` and of its

@@ -184,8 +184,9 @@ fn hostile_and_missing_shaders_show_the_error_material() {
     let dir = tempfile::tempdir().unwrap();
     let hostile = [
         (
+            // Loops are bounded; resetting the bound's counter is refused.
             "shaders/loop.wgsl",
-            "fn surface(input: SurfaceInput, s: Surface) -> Surface {\n    var o = s;\n    loop { o.alpha = o.alpha + 1.0; }\n    return o;\n}\n",
+            "fn surface(input: SurfaceInput, s: Surface) -> Surface {\n    var o = s;\n    loop { ember_loop_count = 0u; o.alpha = o.alpha + 1.0; }\n    return o;\n}\n",
         ),
         (
             "shaders/binding.wgsl",

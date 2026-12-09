@@ -96,9 +96,8 @@ Remaining after the r4-gameplay fixes:
   use representative-point specular, not LTC. Lit particles take
   no local-light shadows. Outlines need closed, opaque meshes. Depth of field
   assumes metres.
-* Custom shaders (r6): WGSL hooks only (no node graph); no loops, no extra
-  bindings or textures beyond the material's five; the overdraw and wireframe
-  debug views ignore `vertex` displacement. Decals: opaque and masked surfaces
+* Custom shaders (r6): WGSL hooks only (no node graph, by design); no extra
+  bindings or textures beyond the material's five. Decals: opaque and masked surfaces
   only, colour and normals only (no roughness/metallic/emission), a colour
   texture plus a normal map rather than a full material asset; they project
   onto everything in the box, moving objects included.
