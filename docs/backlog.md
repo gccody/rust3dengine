@@ -233,9 +233,6 @@ the project README). Gaps it showed:
   remaining look difference (README, "Matching the look").
 * **Wayland presentation adds ~0.23 ms per frame** with vsync off (1.07 ms
   versus 0.834 ms through X11 in a wlroots compositor).
-* **No inline collision geometry.** There are no convex-point or
-  triangle-list collider shapes; the converter writes a `.glb` for Godot's
-  `ConcavePolygonShape3D`.
 
 ## Physics comparison (`projects/physics_tests`, 2026-12-07)
 
@@ -315,10 +312,6 @@ ahead on every stage except two numbers:
   global transforms of 64 car subtrees) and the sync 0.05 ms.
 * **Spawning a trailer or tow truck** takes 0.53–0.59 ms against Godot's
   0.36–0.42 ms (prefab instancing plus building the joints and wheels).
-* **Missing features met while porting:** glTF `EXT_texture_webp` and
-  `OMI_physics_shape` are not imported (the port's `tools/make_assets.py`
-  converts the textures to JPEG and splits the collision shapes into their
-  own file).
 
 ## OpenGL rendering (portability audit, 2026-12-08)
 

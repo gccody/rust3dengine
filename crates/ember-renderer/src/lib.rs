@@ -28,6 +28,7 @@ pub mod frame;
 pub mod geometry_cache;
 pub mod glb;
 pub mod gltf_import;
+pub mod gltf_physics;
 mod gpu_util;
 mod ibl;
 pub mod image_data;

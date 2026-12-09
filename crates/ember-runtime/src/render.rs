@@ -2780,6 +2780,10 @@ pub struct ModelNode {
     /// Whether the node is shown (false when it or an ancestor is hidden with the glTF
     /// `KHR_node_visibility` extension): its mesh renderer starts hidden.
     pub visible: bool,
+    /// The node's glTF physics (`OMI_physics_body`): [`instantiate_model`] gives its entity
+    /// the body, collider and trigger (see [`crate::model_physics`]). Known from CPU parses
+    /// only (layouts of GPU-imported models have none).
+    pub physics: Option<ember_renderer::gltf_physics::GltfNodePhysics>,
 }
 
 /// The node structure of a glTF model plus the names of its animation clips.
@@ -2821,6 +2825,7 @@ pub fn model_nodes(model: &ImportedModel) -> ModelLayout {
                     .map(|s| s.joints.clone()),
                 bounds: None,
                 visible: n.visible,
+                physics: None,
             })
             .collect(),
         animations: model.animations.iter().map(|a| a.name.clone()).collect(),
@@ -2869,6 +2874,7 @@ pub fn scene_layout(scene: &ember_renderer::gltf_import::GltfScene) -> ModelLayo
                     })
                     .map(|b| (b.min, b.max)),
                 visible: n.visible,
+                physics: n.physics,
             })
             .collect(),
         animations: scene.animations.iter().map(|a| a.name.clone()).collect(),
@@ -2881,8 +2887,9 @@ pub fn scene_layout(scene: &ember_renderer::gltf_import::GltfScene) -> ModelLayo
 /// [`Animator`] for its clips (nothing plays until a script, the animator's
 /// `autoplay` or an RPC client starts a clip). Meshes of nodes hidden with
 /// `KHR_node_visibility` (or under a hidden node) start with
-/// [`MeshRenderer::visible`] off. Returns the new root entity (all model roots
-/// are parented under it).
+/// [`MeshRenderer::visible`] off. Nodes with glTF physics (`OMI_physics_body`) get
+/// their rigid body, collider and trigger (see [`crate::model_physics`]). Returns the
+/// new root entity (all model roots are parented under it).
 ///
 /// Level-of-detail meshes (siblings named `<name>_LOD0`, `<name>_LOD1`, ...; see
 /// [`crate::lod::lod_groups`]) become one entity: the finest level's node gets the
@@ -2963,6 +2970,13 @@ pub fn instantiate_model(
                 .map(|&j| ids.get(j).copied().unwrap_or(EntityId::INVALID))
                 .collect();
             let _ = world.insert(ids[i], Skin { joints });
+        }
+    }
+    for (i, node) in nodes.iter().enumerate() {
+        if let Some(physics) = &node.physics
+            && ids[i].is_valid()
+        {
+            crate::model_physics::apply(world, ids[i], physics, path);
         }
     }
     if !layout.animations.is_empty() {
@@ -3478,6 +3492,7 @@ mod tests {
             skin: None,
             bounds: None,
             visible: true,
+            physics: None,
         };
         let mut hidden = node("hidden", Some(0), true);
         hidden.visible = false;

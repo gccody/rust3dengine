@@ -380,3 +380,209 @@ fn mesh_colliders_need_a_provider_and_keep_collider_settings() {
         hit.point
     );
 }
+
+/// The corners of an axis-aligned box of half extents `h`.
+fn box_points(h: Vec3) -> Vec<Vec3> {
+    (0..8)
+        .map(|i| {
+            Vec3::new(
+                if i & 1 == 0 { -h.x } else { h.x },
+                if i & 2 == 0 { -h.y } else { h.y },
+                if i & 4 == 0 { -h.z } else { h.z },
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn inline_shapes_collide_like_their_asset_twins() {
+    let mut w = World::new();
+    let mut p = Physics::default();
+    // No mesh provider at all: inline geometry needs none.
+    let quad = quad_mesh(10.0, 0.0);
+    let ground = mesh_entity(
+        &mut w,
+        Vec3::ZERO,
+        Some(BodyType::Fixed),
+        MeshColliderShape::triangle_list(quad.vertices, quad.triangles).unwrap(),
+    );
+    let hull = mesh_entity(
+        &mut w,
+        Vec3::new(0.0, 3.0, 0.0),
+        Some(BodyType::Dynamic),
+        MeshColliderShape::convex_points(box_points(Vec3::splat(0.5))).unwrap(),
+    );
+    step(&mut p, &mut w, 240);
+    assert!(p.drain_diagnostics().is_empty());
+    assert!(
+        (pos(&w, hull).y - 0.5).abs() < 0.02,
+        "hull rests on the triangle list at {}",
+        pos(&w, hull)
+    );
+    let mass = p.mass(hull).unwrap();
+    assert!((mass - 1.0).abs() < 1e-3, "unit cube of density 1: {mass}");
+    let hit = p
+        .raycast(Vec3::new(4.0, 5.0, -4.0), Vec3::NEG_Y, 10.0, None)
+        .expect("ray hits the triangle list");
+    assert_eq!(hit.entity, ground);
+    assert!(hit.point.y.abs() < 1e-4);
+
+    // The entity's scale applies, as for every mesh shape.
+    w.get_mut::<Transform>(hull).unwrap().scale = Vec3::splat(2.0);
+    step(&mut p, &mut w, 240);
+    assert!(
+        (pos(&w, hull).y - 1.0).abs() < 0.03,
+        "scaled hull rests at {}",
+        pos(&w, hull)
+    );
+}
+
+#[test]
+fn equal_inline_shapes_share_one_built_shape() {
+    let mut w = World::new();
+    let mut p = Physics::default();
+    // Separate allocations with the same content (as every instance of a
+    // prefab has after loading) share one cached shape.
+    for i in 0..4 {
+        mesh_entity(
+            &mut w,
+            Vec3::new(i as f32 * 3.0, 0.0, 0.0),
+            Some(BodyType::Fixed),
+            MeshColliderShape::convex_points(box_points(Vec3::ONE)).unwrap(),
+        );
+    }
+    let other = mesh_entity(
+        &mut w,
+        Vec3::new(0.0, 0.0, 9.0),
+        Some(BodyType::Fixed),
+        MeshColliderShape::convex_points(box_points(Vec3::splat(2.0))).unwrap(),
+    );
+    step(&mut p, &mut w, 1);
+    assert_eq!(p.mesh_shape_count(), 2);
+    // Replacing the points with new ones rebuilds the shape; an unchanged
+    // component is not rebuilt.
+    let before = p.mesh_shape_count();
+    step(&mut p, &mut w, 5);
+    assert_eq!(p.mesh_shape_count(), before);
+    w.insert(
+        other,
+        MeshCollider {
+            shape: MeshColliderShape::convex_points(box_points(Vec3::splat(3.0))).unwrap(),
+        },
+    )
+    .unwrap();
+    step(&mut p, &mut w, 1);
+    let hit = p
+        .raycast(Vec3::new(0.0, 10.0, 9.0), Vec3::NEG_Y, 20.0, None)
+        .unwrap();
+    assert!((hit.point.y - 3.0).abs() < 1e-3, "{}", hit.point);
+}
+
+#[test]
+fn bad_inline_shapes_are_reported_and_never_panic() {
+    let mut w = World::new();
+    let mut p = Physics::default();
+    let flat = MeshColliderShape::ConvexPoints {
+        points: box_points(Vec3::new(1.0, 0.0, 1.0)).into(),
+    };
+    let nan = MeshColliderShape::ConvexPoints {
+        points: vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::splat(f32::NAN)].into(),
+    };
+    let few = MeshColliderShape::ConvexPoints {
+        points: vec![Vec3::ZERO, Vec3::X].into(),
+    };
+    let out_of_range = MeshColliderShape::TriangleList {
+        vertices: vec![Vec3::ZERO, Vec3::X, Vec3::Z].into(),
+        triangles: vec![[0, 1, 7]].into(),
+    };
+    let degenerate = MeshColliderShape::TriangleList {
+        vertices: vec![Vec3::ZERO, Vec3::X, Vec3::X * 2.0].into(),
+        triangles: vec![[0, 1, 2]].into(),
+    };
+    let quad = quad_mesh(1.0, 0.0);
+    let dynamic_tris = MeshColliderShape::TriangleList {
+        vertices: quad.vertices.into(),
+        triangles: quad.triangles.into(),
+    };
+    let cases: Vec<(MeshColliderShape, Option<BodyType>, &str)> = vec![
+        (flat, None, "flat"),
+        (nan, Some(BodyType::Dynamic), "NaN"),
+        (few, None, "at least 4"),
+        (out_of_range, None, "only 3 vertices"),
+        (degenerate, None, "zero area"),
+        (dynamic_tris, Some(BodyType::Dynamic), "fixed or kinematic"),
+        (
+            MeshColliderShape::GltfMesh {
+                path: "town.glb".into(),
+                mesh: 9,
+                convex: false,
+            },
+            None,
+            "no mesh source",
+        ),
+    ];
+    let ids: Vec<EntityId> = cases
+        .iter()
+        .enumerate()
+        .map(|(i, (shape, body, _))| {
+            mesh_entity(
+                &mut w,
+                Vec3::new(i as f32 * 5.0, 0.0, 0.0),
+                *body,
+                shape.clone(),
+            )
+        })
+        .collect();
+    step(&mut p, &mut w, 5);
+    let diags = p.drain_diagnostics();
+    assert_eq!(diags.len(), cases.len(), "{diags:#?}");
+    for ((_, _, expected), id) in cases.iter().zip(&ids) {
+        let msg = diags
+            .iter()
+            .find(|d| d.starts_with(&format!("entity {id}:")))
+            .unwrap_or_else(|| panic!("no diagnostic for {id}: {diags:#?}"));
+        assert!(msg.contains(expected), "{msg} should mention {expected}");
+        assert!(!p.has_collider(*id));
+    }
+    step(&mut p, &mut w, 5);
+    assert!(p.drain_diagnostics().is_empty(), "reported once");
+}
+
+#[test]
+fn gltf_mesh_shapes_load_meshes_by_index() {
+    let mut w = World::new();
+    let mut p = Physics::default();
+    let meshes = TestMeshes::default()
+        .with("town.glb#3", quad_mesh(10.0, 0.0))
+        .with("town.glb#4", cube_mesh());
+    let calls = meshes.calls.clone();
+    p.set_mesh_provider(Box::new(meshes));
+    mesh_entity(
+        &mut w,
+        Vec3::ZERO,
+        None,
+        MeshColliderShape::GltfMesh {
+            path: "town.glb".into(),
+            mesh: 3,
+            convex: false,
+        },
+    );
+    let crate_ = mesh_entity(
+        &mut w,
+        Vec3::new(0.0, 3.0, 0.0),
+        Some(BodyType::Dynamic),
+        MeshColliderShape::GltfMesh {
+            path: "town.glb".into(),
+            mesh: 4,
+            convex: true,
+        },
+    );
+    step(&mut p, &mut w, 240);
+    assert!(p.drain_diagnostics().is_empty());
+    assert!(
+        (pos(&w, crate_).y - 0.5).abs() < 0.02,
+        "{}",
+        pos(&w, crate_)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "each mesh loaded once");
+}

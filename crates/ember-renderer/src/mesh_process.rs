@@ -224,6 +224,7 @@ pub(crate) fn process_scene_traced(scene: &mut GltfScene, p: &MeshProcessing) ->
             let lod = GltfNode {
                 name: format!("{}_LOD{}", node.name, level + 1),
                 mesh: Some(mesh),
+                physics: None,
                 ..node.clone()
             };
             scene.nodes.push(lod);
@@ -1224,6 +1225,7 @@ mod tests {
                 skin: None,
                 weights: Vec::new(),
                 visible: true,
+                physics: None,
             });
         }
         scene

@@ -31,8 +31,8 @@ toggles freefly (noclip).
 | editable-children override (the opened door of `WallDoorway2`, its extra collision shape) | prefab instance override plus a child added to the instance | generated |
 | `.import` material remaps, `mat_*.tres` | `material_asset` and `assets/materials/*.material.ron` | generated |
 | `CollisionShape3D` box, cylinder, capsule | `collider` (on the body, or on child entities for compound bodies) | generated |
-| `ConvexPolygonShape3D` | `mesh_collider: ConvexHull` of the model | generated |
-| `ConcavePolygonShape3D` (doorway frame) | `mesh_collider: TriMesh` of `assets/collision/wall_doorway.glb` | generated |
+| `ConvexPolygonShape3D` | `mesh_collider: ConvexPoints` (Godot's hull points, stored in the prefab) | generated |
+| `ConcavePolygonShape3D` (doorway frame) | `mesh_collider: TriangleList` (the faces with shared corners welded, stored in the prefab) | generated |
 | `RigidBody3D` barrels (1 kg), `StaticBody3D`, `AnimatableBody3D` | `rigid_body` Dynamic (mass 1), Fixed, KinematicPosition | generated |
 | `CharacterBody3D` | `character_controller` set up like a CharacterBody3D (instant velocity, no coyote time or jump buffer, no auto-step, 0.1 m floor snap) | generated |
 | `WorldEnvironment` (panorama sky, ACES, exposure, SSAO, glow, colour correction) and MSAA | scene settings; the 1D colour-correction gradient becomes a 3D LUT (`assets/grading/color_correction.png`) | generated, light levels calibrated |
@@ -180,8 +180,10 @@ These are notes from doing the port.
   plain script variables (`look_rotation`, `freeflying`) with
   `GameState::script_global` / `set_script_global`, as Godot code sets a
   property.
-* **Collision shapes need meshes.** Ember has no inline convex-point or
-  triangle-soup shapes. Convex shapes use the model's hull, and the doorway's
-  concave shape is written out as a small `.glb`.
+* **Collision shapes are stored inline.** Godot's convex and concave
+  shapes become `ConvexPoints` and `TriangleList` mesh colliders holding the
+  same points and faces, so the port needs no extra collision files (an
+  earlier version used the models' hulls and wrote the doorway frame out as
+  a `.glb`).
 * **Upstream quirk.** `Barrel5` and `Barrel8` occupy exactly the same
   position in the original scene, and the port keeps them that way.

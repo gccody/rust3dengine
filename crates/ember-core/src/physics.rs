@@ -423,6 +423,248 @@ pub enum MeshColliderShape {
         /// Size of the grid: X extent, height scale, Z extent.
         size: Vec3,
     },
+    /// The convex hull of a point list stored in the scene itself (no mesh
+    /// asset needed); works on any body. Godot's `ConvexPolygonShape3D`.
+    ConvexPoints {
+        /// The points (at least four, not all on one plane). Shared (`Arc`)
+        /// so copies of the component and the physics' shape cache do not
+        /// duplicate them.
+        points: Arc<[Vec3]>,
+    },
+    /// A triangle mesh stored in the scene itself (no mesh asset needed).
+    /// Only for fixed and kinematic bodies (or static geometry without a
+    /// body), like [`MeshColliderShape::TriMesh`]. Godot's
+    /// `ConcavePolygonShape3D`.
+    TriangleList {
+        /// Vertex positions. Shared (`Arc`) like
+        /// [`MeshColliderShape::ConvexPoints::points`].
+        vertices: Arc<[Vec3]>,
+        /// Triangles as indices into `vertices` (counter-clockwise).
+        triangles: Arc<[[u32; 3]]>,
+    },
+    /// A mesh of a glTF document picked by its *mesh* index rather than by a
+    /// node: glTF physics extensions (`OMI_physics_shape`) point at collision
+    /// meshes that no node draws. Model placement creates these from the
+    /// file's shapes.
+    GltfMesh {
+        /// Project-relative asset path.
+        path: String,
+        /// Mesh index inside the glTF document.
+        mesh: usize,
+        /// `true` for the convex hull of the mesh's vertices (any body),
+        /// `false` for its exact triangles (fixed and kinematic bodies only).
+        convex: bool,
+    },
+}
+
+/// Most points of an inline convex collider ([`MeshColliderShape::ConvexPoints`]).
+pub const MAX_INLINE_POINTS: usize = 1 << 16;
+
+/// Most vertices of an inline triangle mesh ([`MeshColliderShape::TriangleList`]).
+pub const MAX_INLINE_VERTICES: usize = 1 << 20;
+
+/// Most triangles of an inline triangle mesh ([`MeshColliderShape::TriangleList`]).
+pub const MAX_INLINE_TRIANGLES: usize = 1 << 20;
+
+/// Why inline collider geometry ([`MeshColliderShape::ConvexPoints`],
+/// [`MeshColliderShape::TriangleList`]) cannot become a collider.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum InlineShapeError {
+    /// No points or vertices at all.
+    #[error("the shape has no points")]
+    Empty,
+    /// More data than the limits ([`MAX_INLINE_POINTS`],
+    /// [`MAX_INLINE_VERTICES`], [`MAX_INLINE_TRIANGLES`]) allow.
+    #[error("the shape has {count} {what} (at most {max} are supported)")]
+    TooMany {
+        /// `"points"`, `"vertices"` or `"triangles"`.
+        what: &'static str,
+        /// How many there are.
+        count: usize,
+        /// The limit.
+        max: usize,
+    },
+    /// A coordinate is NaN or infinite.
+    #[error("point {0} is NaN or infinite")]
+    NonFinite(usize),
+    /// A convex shape with fewer than four points.
+    #[error("a convex shape needs at least 4 points, got {0}")]
+    TooFewPoints(usize),
+    /// Every point lies on one plane (or line): the hull has no volume.
+    #[error("the points are flat (all on one plane or line), so their hull has no volume")]
+    Flat,
+    /// A triangle list without triangles.
+    #[error("the triangle list has no triangles")]
+    NoTriangles,
+    /// A triangle refers to a vertex that does not exist.
+    #[error("triangle {triangle} uses vertex {index}, but there are only {count} vertices")]
+    IndexOutOfRange {
+        /// The triangle.
+        triangle: usize,
+        /// The bad index.
+        index: u32,
+        /// Number of vertices.
+        count: usize,
+    },
+    /// Every triangle has zero area.
+    #[error("every triangle has zero area")]
+    Degenerate,
+}
+
+impl MeshColliderShape {
+    /// An inline convex shape, validated (see [`MeshColliderShape::validate`]).
+    pub fn convex_points(points: Vec<Vec3>) -> Result<Self, InlineShapeError> {
+        let shape = Self::ConvexPoints {
+            points: points.into(),
+        };
+        shape.validate()?;
+        Ok(shape)
+    }
+
+    /// An inline triangle mesh, validated (see [`MeshColliderShape::validate`]).
+    pub fn triangle_list(
+        vertices: Vec<Vec3>,
+        triangles: Vec<[u32; 3]>,
+    ) -> Result<Self, InlineShapeError> {
+        let shape = Self::TriangleList {
+            vertices: vertices.into(),
+            triangles: triangles.into(),
+        };
+        shape.validate()?;
+        Ok(shape)
+    }
+
+    /// `true` for the shapes that are convex hulls (they work on dynamic
+    /// bodies); the others are static-only.
+    pub fn is_convex(&self) -> bool {
+        match self {
+            Self::ConvexHull { .. } | Self::ConvexPoints { .. } => true,
+            Self::GltfMesh { convex, .. } => *convex,
+            Self::TriMesh { .. } | Self::Heightfield { .. } | Self::TriangleList { .. } => false,
+        }
+    }
+
+    /// `true` for geometry stored in the component itself
+    /// ([`MeshColliderShape::ConvexPoints`], [`MeshColliderShape::TriangleList`]).
+    pub fn is_inline(&self) -> bool {
+        matches!(self, Self::ConvexPoints { .. } | Self::TriangleList { .. })
+    }
+
+    /// Checks inline geometry the way the physics will use it: sizes within
+    /// the limits, finite coordinates, indices in range, a convex point set
+    /// with volume and a triangle list with at least one triangle of non-zero
+    /// area. Other shapes refer to assets or are checked when built, so they
+    /// always pass. Runs in linear time.
+    pub fn validate(&self) -> Result<(), InlineShapeError> {
+        match self {
+            Self::ConvexPoints { points } => {
+                check_points(points, "points", MAX_INLINE_POINTS)?;
+                if points.len() < 4 {
+                    return Err(InlineShapeError::TooFewPoints(points.len()));
+                }
+                if !has_volume(points) {
+                    return Err(InlineShapeError::Flat);
+                }
+                Ok(())
+            }
+            Self::TriangleList {
+                vertices,
+                triangles,
+            } => {
+                check_points(vertices, "vertices", MAX_INLINE_VERTICES)?;
+                if triangles.is_empty() {
+                    return Err(InlineShapeError::NoTriangles);
+                }
+                if triangles.len() > MAX_INLINE_TRIANGLES {
+                    return Err(InlineShapeError::TooMany {
+                        what: "triangles",
+                        count: triangles.len(),
+                        max: MAX_INLINE_TRIANGLES,
+                    });
+                }
+                let count = vertices.len();
+                for (triangle, t) in triangles.iter().enumerate() {
+                    if let Some(&index) = t.iter().find(|&&i| i as usize >= count) {
+                        return Err(InlineShapeError::IndexOutOfRange {
+                            triangle,
+                            index,
+                            count,
+                        });
+                    }
+                }
+                let extent = bounds_extent(vertices);
+                // The same relative threshold the physics uses to drop
+                // degenerate triangles.
+                let min_area2 = (extent * extent * 1e-12).max(f32::MIN_POSITIVE);
+                let any_area = triangles.iter().any(|t| {
+                    let [a, b, c] = t.map(|i| vertices[i as usize]);
+                    (b - a).cross(c - a).length_squared() > min_area2
+                });
+                if !any_area {
+                    return Err(InlineShapeError::Degenerate);
+                }
+                Ok(())
+            }
+            Self::TriMesh { .. }
+            | Self::ConvexHull { .. }
+            | Self::Heightfield { .. }
+            | Self::GltfMesh { .. } => Ok(()),
+        }
+    }
+}
+
+/// Count limit and finiteness of an inline point list.
+fn check_points(points: &[Vec3], what: &'static str, max: usize) -> Result<(), InlineShapeError> {
+    if points.is_empty() {
+        return Err(InlineShapeError::Empty);
+    }
+    if points.len() > max {
+        return Err(InlineShapeError::TooMany {
+            what,
+            count: points.len(),
+            max,
+        });
+    }
+    match points.iter().position(|p| !p.is_finite()) {
+        Some(i) => Err(InlineShapeError::NonFinite(i)),
+        None => Ok(()),
+    }
+}
+
+/// Largest side of the bounding box of `points` (0 when empty).
+fn bounds_extent(points: &[Vec3]) -> f32 {
+    let (min, max) = points.iter().fold(
+        (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+        |(lo, hi), p| (lo.min(*p), hi.max(*p)),
+    );
+    (max - min).max_element().max(0.0)
+}
+
+/// Whether finite `points` span a volume: grows a tetrahedron from extreme
+/// points (farthest point, farthest from that line, farthest from that
+/// plane) and compares its volume with the bounding size. Deliberately
+/// lenient (a factor of ten below the physics' own hull-volume check), so
+/// it only rejects point sets the physics would reject as well.
+fn has_volume(points: &[Vec3]) -> bool {
+    let extent = bounds_extent(points);
+    if !(extent > 0.0 && extent.is_finite()) {
+        return false;
+    }
+    // Work relative to the bounding box so the thresholds are scale-free.
+    let o = points[0];
+    let far = |key: &dyn Fn(Vec3) -> f32| {
+        points
+            .iter()
+            .map(|&p| (p - o) / extent)
+            .max_by(|a, b| key(*a).total_cmp(&key(*b)))
+            .unwrap_or(Vec3::ZERO)
+    };
+    let a = far(&|p| p.length_squared());
+    let b = far(&|p| a.cross(p).length_squared());
+    let n = a.cross(b);
+    let c = far(&|p| n.dot(p).abs());
+    // Six times the tetrahedron's volume, in units of extent³.
+    n.dot(c).abs() / 6.0 > 1e-10
 }
 
 impl Default for MeshColliderShape {
@@ -434,7 +676,8 @@ impl Default for MeshColliderShape {
 }
 
 /// Replaces the shape of the entity's [`Collider`](crate::Collider) with a
-/// triangle mesh, convex hull or heightfield. The `Collider` (or its default
+/// triangle mesh, convex hull or heightfield, from a mesh asset or from
+/// geometry stored inline in the scene. The `Collider` (or its default
 /// when absent) still provides the offset, rotation, material, layers and
 /// sensor flag. Shapes are scaled by the entity's world scale (its
 /// absolute value: mirroring with a negative scale is not supported). To keep animated
@@ -443,7 +686,8 @@ impl Default for MeshColliderShape {
 ///
 /// Invalid geometry (missing asset, empty, NaN or degenerate data, a
 /// triangle mesh on a dynamic body) is reported in the log and produces no
-/// collider instead of failing the game.
+/// collider instead of failing the game; [`MeshColliderShape::validate`]
+/// checks inline geometry up front (the editor shows its error).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MeshCollider {
@@ -592,6 +836,100 @@ mod tests {
         let tri: MeshCollider =
             ron::from_str("(shape: TriMesh(mesh: Gltf(path: \"a.glb\", node: 2)))").unwrap();
         assert!(matches!(tri.shape, MeshColliderShape::TriMesh { .. }));
+    }
+
+    fn cube() -> Vec<Vec3> {
+        (0..8)
+            .map(|i| Vec3::new((i & 1) as f32, ((i >> 1) & 1) as f32, ((i >> 2) & 1) as f32))
+            .collect()
+    }
+
+    #[test]
+    fn inline_shapes_round_trip_through_ron() {
+        let convex = MeshCollider {
+            shape: MeshColliderShape::convex_points(cube()).unwrap(),
+        };
+        let s = ron::to_string(&convex).unwrap();
+        assert_eq!(ron::from_str::<MeshCollider>(&s).unwrap(), convex);
+        let tris = MeshCollider {
+            shape: MeshColliderShape::triangle_list(
+                vec![Vec3::ZERO, Vec3::X, Vec3::Z],
+                vec![[0, 2, 1]],
+            )
+            .unwrap(),
+        };
+        let s = ron::to_string(&tris).unwrap();
+        assert_eq!(ron::from_str::<MeshCollider>(&s).unwrap(), tris);
+        // The hand-written form scene files use.
+        let parsed: MeshCollider = ron::from_str(
+            "(shape: TriangleList(vertices: [(0, 0, 0), (1, 0, 0), (0, 0, 1)], \
+             triangles: [(0, 2, 1)]))",
+        )
+        .unwrap();
+        assert_eq!(parsed, tris);
+        let gltf: MeshCollider =
+            ron::from_str("(shape: GltfMesh(path: \"a.glb\", mesh: 3, convex: true))").unwrap();
+        assert!(gltf.shape.is_convex() && !gltf.shape.is_inline());
+    }
+
+    #[test]
+    fn inline_shape_validation() {
+        use InlineShapeError as E;
+        let convex = |p: Vec<Vec3>| MeshColliderShape::convex_points(p).unwrap_err();
+        assert_eq!(convex(vec![]), E::Empty);
+        assert_eq!(convex(cube()[..3].to_vec()), E::TooFewPoints(3));
+        let mut nan = cube();
+        nan[5].y = f32::NAN;
+        assert_eq!(convex(nan), E::NonFinite(5));
+        // A flat square and points on a line have no volume.
+        let flat: Vec<Vec3> = cube().into_iter().filter(|p| p.y == 0.0).collect();
+        assert_eq!(convex(flat), E::Flat);
+        assert_eq!(
+            convex((0..6).map(|i| Vec3::X * i as f32).collect()),
+            E::Flat
+        );
+        assert_eq!(convex(vec![Vec3::ONE; 5]), E::Flat);
+        let many = vec![Vec3::ZERO; MAX_INLINE_POINTS + 1];
+        assert!(matches!(convex(many), E::TooMany { what: "points", .. }));
+        // Tiny and huge hulls are fine: the checks are relative to the size.
+        let tiny: Vec<Vec3> = cube().into_iter().map(|p| p * 1e-4).collect();
+        assert!(MeshColliderShape::convex_points(tiny).is_ok());
+        let huge: Vec<Vec3> = cube().into_iter().map(|p| p * 1e5).collect();
+        assert!(MeshColliderShape::convex_points(huge).is_ok());
+
+        let tri = |v: Vec<Vec3>, t: Vec<[u32; 3]>| MeshColliderShape::triangle_list(v, t);
+        let v = vec![Vec3::ZERO, Vec3::X, Vec3::Z];
+        assert_eq!(tri(v.clone(), vec![]).unwrap_err(), E::NoTriangles);
+        assert_eq!(
+            tri(v.clone(), vec![[0, 1, 2], [0, 1, 3]]).unwrap_err(),
+            E::IndexOutOfRange {
+                triangle: 1,
+                index: 3,
+                count: 3
+            }
+        );
+        assert_eq!(
+            tri(
+                vec![Vec3::ZERO, Vec3::X, Vec3::X * 2.0],
+                vec![[0, 1, 2], [1, 1, 0]]
+            )
+            .unwrap_err(),
+            E::Degenerate
+        );
+        assert_eq!(tri(vec![], vec![[0, 0, 0]]).unwrap_err(), E::Empty);
+        assert!(
+            tri(v, vec![[0, 2, 1], [0, 0, 1]]).is_ok(),
+            "one good triangle is enough"
+        );
+        // Asset-backed shapes are checked when the physics builds them.
+        assert!(MeshColliderShape::default().validate().is_ok());
+        assert!(
+            !MeshColliderShape::TriangleList {
+                vertices: Arc::from(vec![]),
+                triangles: Arc::from(vec![]),
+            }
+            .is_convex()
+        );
     }
 
     #[test]

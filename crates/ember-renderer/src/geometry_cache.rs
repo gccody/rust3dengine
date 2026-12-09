@@ -235,6 +235,7 @@ pub fn apply(scene: &mut GltfScene, entry: &[u8], key: CacheKey) -> Result<(), G
         nodes.push(GltfNode {
             name,
             mesh,
+            physics: None,
             ..original.clone()
         });
     }
@@ -425,6 +426,7 @@ mod tests {
             skin: None,
             weights: Vec::new(),
             visible: true,
+            physics: None,
         };
         GltfScene {
             nodes: vec![node("Ball", 0), node("Crate", 1)],

@@ -343,9 +343,21 @@ test) cost 8.8 ms a frame before and 0.96 ms after (now GPU-bound).
   colliders by layer.
 * **Mesh colliders.** `ember-physics` cannot depend on the renderer, so it
   asks a `MeshProvider` for triangle data; the runtime implements it with the
-  CPU glTF importer (`physics_meshes.rs`). Built shapes are cached by (mesh,
-  kind, exact scale) and shared by every collider using them. Invalid data
-  never panics: the collider is left out and a diagnostic is logged once.
+  CPU glTF importer (`physics_meshes.rs`), by node or by glTF mesh index
+  (`MeshColliderShape::GltfMesh`, what `OMI_physics_shape` refers to).
+  Inline shapes (`ConvexPoints`, `TriangleList`: geometry stored in the
+  scene, e.g. from Godot's convex and concave shapes) need no provider; they
+  are keyed by content, so prefab instances loaded as separate copies share
+  one shape. Built shapes are cached by (geometry, kind, scale bucket) and
+  shared by every collider using them. Invalid data never panics: the
+  collider is left out and a diagnostic is logged once
+  (`MeshColliderShape::validate` checks inline data up front; the inspector
+  shows its error).
+* **glTF physics.** The renderer's importer reads `OMI_physics_body` and
+  `OMI_physics_shape` into plain data (`ember_renderer::gltf_physics`);
+  `instantiate_model` turns it into rigid bodies, colliders and triggers
+  (`ember_runtime::model_physics`), so a model exported with collision is
+  placed with it.
 * **In-place edits.** Authored changes to a body or collider are applied
   with rapier setters (only the fields that changed); a collider is only
   re-created when it moves to another body. Contacts and sensor overlaps

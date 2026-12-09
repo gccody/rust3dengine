@@ -67,7 +67,7 @@ egui_dock = { version = "0.22", features = ["serde"] }
 ab_glyph = "0.2.32"
 bytemuck = { version = "1", features = ["derive"] }
 gltf = { version = "1.4", features = ["names", "utils", "extensions", "KHR_materials_emissive_strength", "KHR_lights_punctual", "KHR_texture_transform"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "hdr"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "hdr", "webp"] }
 pollster = "1"
 
 # Physics / audio / gamepads

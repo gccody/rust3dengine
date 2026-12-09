@@ -86,7 +86,7 @@ pub use events::{ContactEvent, ContactImpact, JointBreak};
 pub use queries::{QueryOptions, QueryShape, RayHit};
 pub use shapes::{
     MAX_CACHED_MESH_ELEMENTS, MAX_MESH_TRIANGLES, MAX_MESH_VERTICES, MESH_SCALE_STEP, MeshGeometry,
-    MeshProvider,
+    MeshProvider, collider_geometry, convex_hull_mesh,
 };
 pub use vehicles::WheelReading;
 
@@ -348,8 +348,7 @@ impl<'a> ColliderInputs<'a> {
 
     /// Triangle meshes and heightfields only collide as static geometry.
     fn static_only(&self) -> bool {
-        self.mesh
-            .is_some_and(|m| !matches!(m.shape, MeshColliderShape::ConvexHull { .. }))
+        self.mesh.is_some_and(|m| !m.shape.is_convex())
     }
 }
 
@@ -591,8 +590,29 @@ fn same_mesh(a: Option<&MeshCollider>, b: Option<&MeshCollider>) -> bool {
                     || (h1.len() == h2.len()
                         && h1.iter().zip(h2.iter()).all(|(x, y)| same_f32(*x, *y))))
         }
+        (
+            MeshColliderShape::ConvexPoints { points: p1 },
+            MeshColliderShape::ConvexPoints { points: p2 },
+        ) => same_points(p1, p2),
+        (
+            MeshColliderShape::TriangleList {
+                vertices: v1,
+                triangles: t1,
+            },
+            MeshColliderShape::TriangleList {
+                vertices: v2,
+                triangles: t2,
+            },
+        ) => same_points(v1, v2) && (Arc::ptr_eq(t1, t2) || t1 == t2),
         (x, y) => x == y,
     }
+}
+
+/// Bit-exact equality of inline point lists: an untouched component shares
+/// its allocation, so only a replaced list is compared in full.
+fn same_points(a: &Arc<[Vec3]>, b: &Arc<[Vec3]>) -> bool {
+    Arc::ptr_eq(a, b)
+        || (a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| same_vec3(*x, *y)))
 }
 
 /// Returns `true` if two collider scales are equal up to decomposition noise.
@@ -1257,8 +1277,7 @@ impl Physics {
         let Some(mesh) = mesh else {
             return Ok(shapes::primitive_shape(&authored.shape, scale));
         };
-        let needs_static = !matches!(mesh.shape, MeshColliderShape::ConvexHull { .. });
-        if needs_static && body_type == Some(BodyType::Dynamic) {
+        if !mesh.shape.is_convex() && body_type == Some(BodyType::Dynamic) {
             return Err(
                 "triangle-mesh and heightfield colliders only work on fixed or kinematic bodies \
                  (use a convex hull for dynamic bodies)"
@@ -1266,40 +1285,59 @@ impl Physics {
             );
         }
         let scale = shapes::bucket_scale(bucket);
-        match &mesh.shape {
-            MeshColliderShape::Heightfield {
-                rows,
-                cols,
-                heights,
-                size,
-            } => shapes::heightfield_shape(*rows, *cols, heights, *size, scale),
-            MeshColliderShape::TriMesh { mesh: source }
-            | MeshColliderShape::ConvexHull { mesh: source } => {
-                let convex = matches!(mesh.shape, MeshColliderShape::ConvexHull { .. });
-                let key = MeshShapeKey::new(convex, source, bucket);
-                if let Some(shape) = self.shape_cache.get(&key) {
-                    return Ok(shape);
-                }
+        if let MeshColliderShape::Heightfield {
+            rows,
+            cols,
+            heights,
+            size,
+        } = &mesh.shape
+        {
+            return shapes::heightfield_shape(*rows, *cols, heights, *size, scale);
+        }
+        let Some(key) = MeshShapeKey::of(&mesh.shape, bucket) else {
+            return Err("unsupported mesh collider shape".into());
+        };
+        if let Some(shape) = self.shape_cache.get(&key) {
+            return Ok(shape);
+        }
+        let convex = key.convex;
+        let build = |vertices: &[Vec3], triangles: &[[u32; 3]]| {
+            if convex {
+                shapes::convex_from(vertices, scale).map(|s| (s, vertices.len()))
+            } else {
+                shapes::trimesh_from(vertices, triangles, scale).map(|s| (s, triangles.len()))
+            }
+        };
+        let (shape, elements) = match &mesh.shape {
+            MeshColliderShape::ConvexPoints { points } => {
+                mesh.shape.validate().map_err(|e| e.to_string())?;
+                build(points, &[])?
+            }
+            MeshColliderShape::TriangleList {
+                vertices,
+                triangles,
+            } => {
+                mesh.shape.validate().map_err(|e| e.to_string())?;
+                build(vertices, triangles)?
+            }
+            _ => {
                 let provider = self
                     .mesh_provider
                     .as_ref()
                     .ok_or_else(|| "no mesh source is available to load the mesh".to_string())?;
-                let geometry = provider.mesh(source)?;
-                let (shape, elements) = if convex {
-                    (
-                        shapes::convex_shape(&geometry, scale)?,
-                        geometry.vertices.len(),
-                    )
-                } else {
-                    (
-                        shapes::trimesh_shape(&geometry, scale)?,
-                        geometry.triangles.len(),
-                    )
+                let geometry = match &mesh.shape {
+                    MeshColliderShape::GltfMesh { path, mesh, .. } => {
+                        provider.gltf_mesh(path, *mesh)?
+                    }
+                    MeshColliderShape::TriMesh { mesh: source }
+                    | MeshColliderShape::ConvexHull { mesh: source } => provider.mesh(source)?,
+                    _ => return Err("unsupported mesh collider shape".into()),
                 };
-                self.shape_cache.insert(key, shape.clone(), elements);
-                Ok(shape)
+                build(&geometry.vertices, &geometry.triangles)?
             }
-        }
+        };
+        self.shape_cache.insert(key, shape.clone(), elements);
+        Ok(shape)
     }
 
     /// A new rapier collider with every authored setting applied.

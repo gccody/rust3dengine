@@ -43,12 +43,12 @@ fn limits() -> Limits {
     limits
 }
 
-/// Decodes a PNG or JPEG image (format detected from the content) into RGBA8.
+/// Decodes a PNG, JPEG or WebP image (format detected from the content) into RGBA8.
 pub fn decode_rgba8(bytes: &[u8]) -> Result<Rgba8Image, RenderError> {
     decode_rgba8_with_hint(bytes, None)
 }
 
-/// Decodes PNG/JPEG data, optionally using a MIME type hint when content sniffing fails.
+/// Decodes PNG/JPEG/WebP data, optionally using a MIME type hint when content sniffing fails.
 pub fn decode_rgba8_with_hint(
     bytes: &[u8],
     mime_type: Option<&str>,
@@ -70,17 +70,18 @@ pub fn decode_rgba8_limited(
     }
     let guessed = image::guess_format(bytes).ok();
     let format = match (guessed, mime_type) {
-        (Some(f @ (ImageFormat::Png | ImageFormat::Jpeg)), _) => f,
+        (Some(f @ (ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP)), _) => f,
         (None, Some("image/png")) => ImageFormat::Png,
         (None, Some("image/jpeg")) => ImageFormat::Jpeg,
+        (None, Some("image/webp")) => ImageFormat::WebP,
         (Some(other), _) => {
             return Err(RenderError::ImageDecode(format!(
-                "unsupported image format {other:?} (expected PNG or JPEG)"
+                "unsupported image format {other:?} (expected PNG, JPEG or WebP)"
             )));
         }
         (None, _) => {
             return Err(RenderError::ImageDecode(
-                "unrecognized image format (expected PNG or JPEG)".into(),
+                "unrecognized image format (expected PNG, JPEG or WebP)".into(),
             ));
         }
     };

@@ -66,7 +66,8 @@ their children) are never baked.
 * `geometry: Colliders` (default): static, non-sensor colliders whose
   `layers` intersect the surface's `layers` mask — box, sphere, capsule and
   cylinder shapes and mesh colliders (triangle meshes, convex hulls,
-  heightfields), sized exactly as the physics sizes them. What agents walk on
+  heightfields, inline point and triangle lists, glTF collision meshes),
+  sized exactly as the physics sizes them. What agents walk on
   is what they collide with.
 * `geometry: Meshes`: static mesh renderers (render geometry), for levels
   without colliders.
