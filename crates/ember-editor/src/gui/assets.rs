@@ -17,6 +17,7 @@ use super::icons;
 use super::state::{Dialog, PendingAction, UiState};
 use super::theme::PALETTE;
 use super::widgets;
+pub use crate::core::watcher::is_build_output;
 use crate::core::{EditorCore, PreviewEnvironment};
 
 const REFRESH: Duration = Duration::from_secs(2);
@@ -187,14 +188,6 @@ pub fn refresh(core: &EditorCore, ui: &mut UiState, force: bool) {
             .collect();
         ui.assets.refreshed = Some(Instant::now());
     }
-}
-
-/// Build output folders (never part of the game, see `export::is_packable`).
-pub fn is_build_output(path: &str) -> bool {
-    matches!(
-        path.split('/').next(),
-        Some("target" | "dist" | "build" | "export")
-    )
 }
 
 /// Shows a file in the Assets panel: opens the panel, browses to the

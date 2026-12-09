@@ -932,9 +932,13 @@ active sun by default, or a studio or chosen HDRI
 modification times of the asset and its dependencies (textures, `.gltf`
 buffers and images, import settings, extracted materials) and the stage's
 fingerprint, least recently shown first out. A `notify` watcher on the
-project folder (`gui::watcher`) wakes the idle editor when another program
+project folder (`core::watcher`, started by `EditorCore::watch_disk` in the
+GUI and in headless mode) wakes the idle editor when another program
 changes a file: the asset list refreshes, changed image thumbnails decode
-again and every preview checks its files at once. Imports never replace a project
+again and every preview checks its files at once. It also counts the
+changes, and the script checker's project names and tags
+(`core::find_lint`) are read again after any, so RPC clients of a headless
+editor see a file another program saved at their next check. Imports never replace a project
 file (`fsutil::atomic_create_with`), and refuse `.gltf` dependencies that
 are symbolic links or leave the model's folder.
 

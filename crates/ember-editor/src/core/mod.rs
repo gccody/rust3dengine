@@ -39,6 +39,7 @@ mod organize;
 pub mod placement;
 pub mod playtest;
 pub mod trigger_check;
+mod trigger_geometry;
 pub use character_model::{
     ANIMATION_SCRIPT, CHARACTER_MODEL_TAG, CharacterModel, ClipChoice, character_drop_target,
 };
@@ -54,6 +55,7 @@ mod search;
 pub mod trash;
 mod usages;
 pub mod viewport;
+pub mod watcher;
 pub use viewport::PreviewEnvironment;
 
 pub use debugger::{DebugAction, DebugSettings, DebugState, WatchResult, shift_breakpoints};
@@ -214,6 +216,8 @@ pub struct EditorCore {
     /// Entity names and tags of the project's scenes, prefabs and scripts,
     /// for the script checks and the trigger checks (see [`find_lint`]).
     find_names: find_lint::NameIndex,
+    /// The project folder's change notifications ([`EditorCore::watch_disk`]).
+    disk_watcher: Option<watcher::ProjectWatcher>,
     /// The game's sounds already reported in the console.
     sound_watch: sound_log::SoundWatch,
     /// The user's editor preferences file, read and changed by the
@@ -298,6 +302,7 @@ impl EditorCore {
             probe_bakes: 0,
             light_bake: lighting::LightBake::default(),
             find_names: find_lint::NameIndex::default(),
+            disk_watcher: None,
             sound_watch: sound_log::SoundWatch::default(),
             prefs_path: None,
         };
@@ -1320,9 +1325,29 @@ impl EditorCore {
         diags
     }
 
+    /// Starts watching the project folder for files other programs change
+    /// (see [`watcher`]); `wake` is called on the watcher's thread whenever a
+    /// new change is recorded. The GUI and the headless editor start one, so
+    /// the script checker's names and tags follow changes on disk at once
+    /// (without a watcher they are trusted for up to five seconds). Replaces
+    /// a running watcher.
+    pub fn watch_disk(&mut self, wake: impl Fn() + Send + 'static) -> EditorResult<()> {
+        let watcher =
+            watcher::ProjectWatcher::start(&self.project_dir, wake).map_err(EditorError::Io)?;
+        self.find_names.follow_disk(watcher.changes());
+        self.disk_watcher = Some(watcher);
+        Ok(())
+    }
+
+    /// The project files other programs changed since the last call (`None`:
+    /// nothing changed, or no watcher runs; see [`EditorCore::watch_disk`]).
+    pub fn take_disk_changes(&self) -> Option<watcher::FileChanges> {
+        self.disk_watcher.as_ref()?.take()
+    }
+
     /// Looks at the project files the script checker's names and tags came
-    /// from and reads them again when another program changed one (the
-    /// GUI's disk watcher calls this about once a second; see
+    /// from and reads them again when another program changed one (the GUI
+    /// calls this when the disk watcher wakes it and about once a second; see
     /// [`find_lint`]). Returns `true` when the names or tags changed, so
     /// open scripts should be checked again.
     pub fn watch_project_names(&self) -> bool {

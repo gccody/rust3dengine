@@ -92,7 +92,7 @@ pub mod ui_tools;
 pub mod view_menu;
 pub mod view_tools;
 pub mod viewport;
-pub mod watcher;
+pub use crate::core::watcher;
 pub mod widgets;
 #[cfg(test)]
 mod workflow_tests;
@@ -217,9 +217,6 @@ struct App {
     gamepads: Option<ember_runtime::gamepad::GamepadBackend>,
     /// Files dropped onto the window since the last frame (see `import_dialog`).
     dropped: Vec<PathBuf>,
-    /// Wakes the editor when project files change on disk (`None` when the system
-    /// refused to watch the folder: changes then show on the next periodic check).
-    watcher: Option<watcher::ProjectWatcher>,
 }
 
 /// What a click in the scene view on the object `id` selects. By default
@@ -1016,17 +1013,19 @@ impl App {
         self.egui_ctx.request_repaint();
     }
 
-    /// Files other programs changed (the watcher woke this frame): the asset list is read
-    /// again, image thumbnails of changed files are decoded again and rendered previews
+    /// Files other programs changed (the core's disk watcher woke this frame; when the
+    /// system refused to watch the folder, changes show on the next periodic check): the
+    /// asset list and the script checker's names are read again, image thumbnails of changed files are decoded again and rendered previews
     /// check their files now instead of within a second of the next repaint.
     fn apply_file_changes(&mut self) {
-        let Some(changes) = self
-            .watcher
-            .as_ref()
-            .and_then(watcher::ProjectWatcher::take)
-        else {
+        let Some(changes) = self.core.take_disk_changes() else {
             return;
         };
+        // Names and tags in changed scenes, prefabs and scripts: open scripts
+        // are checked again on the next frame.
+        if self.core.watch_project_names() {
+            self.egui_ctx.request_repaint();
+        }
         assets::refresh(&self.core, &mut self.ui, true);
         self.thumbs.forget(&changes);
         self.ui.previews.recheck_all();
@@ -1633,12 +1632,11 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
         focused: true,
         gamepads: None,
         dropped: Vec::new(),
-        watcher: None,
     };
     let wake = app.egui_ctx.clone();
-    app.watcher = watcher::ProjectWatcher::start(&project_dir, move || wake.request_repaint())
-        .map_err(|e| log::warn!("not watching the project for changes: {e}"))
-        .ok();
+    if let Err(e) = app.core.watch_disk(move || wake.request_repaint()) {
+        log::warn!("not watching the project for changes: {e}");
+    }
     let result = event_loop.run_app(&mut app).map_err(|e| e.to_string());
     save_session(&app.core, &app.ui);
     save_prefs(&mut app.ui);

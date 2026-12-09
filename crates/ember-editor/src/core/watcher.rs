@@ -1,20 +1,28 @@
-//! Wakes the editor when project files change on disk.
+//! Tells the editor when other programs change project files on disk.
 //!
-//! The editor only repaints when something happens (input, a timer, a worker finishing),
-//! so a file saved by another program (a paint program exporting a texture, a modeller
+//! The GUI only repaints when something happens (input, a timer, a worker finishing), so a
+//! file saved by another program (a paint program exporting a texture, a modeller
 //! re-exporting a `.glb`, `git checkout`) used to show up in the asset browser and its
-//! thumbnails only once the user moved the mouse again. The watcher listens to the
-//! operating system's file notifications (inotify, FSEvents, ReadDirectoryChangesW through
-//! `notify`), collects the changed project paths and asks for a repaint; the next frame
-//! takes them ([`ProjectWatcher::take`]), refreshes the file list and lets the previews
-//! check their files right away.
+//! thumbnails only once the user moved the mouse again; and without the GUI (headless
+//! mode, RPC clients) the script checker's names and tags trusted a project snapshot for
+//! up to five seconds. The watcher listens to the operating system's file notifications
+//! (inotify, FSEvents, ReadDirectoryChangesW through `notify`) for both: it collects the
+//! changed project paths and calls a wake function (the GUI repaints; the next frame takes
+//! them with [`ProjectWatcher::take`], refreshes the file list and lets the previews check
+//! their files right away), and it counts changes ([`ProjectWatcher::changes`]) so the
+//! name index ([`super::find_lint`]) reads the project again exactly when something in it
+//! changed. [`EditorCore::watch_disk`](super::EditorCore::watch_disk) starts the one
+//! watcher of an editor, in the GUI and in headless mode alike.
 //!
 //! Only changes count: opening or reading a file (the editor reads files all the time,
 //! which would wake it again) is ignored, as are hidden paths (the `.ember` cache, `.git`,
-//! the temporary files of atomic saves) and build output folders.
+//! the temporary files of atomic saves). Build output folders are not reported as
+//! changed files, but still counted (scripts and scenes in them are part of the listing
+//! the name index reads).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use notify::event::{AccessKind, AccessMode, EventKind, MetadataKind, ModifyKind};
@@ -43,6 +51,7 @@ impl FileChanges {
 pub struct ProjectWatcher {
     _watcher: notify::RecommendedWatcher,
     changes: Arc<Mutex<FileChanges>>,
+    count: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for ProjectWatcher {
@@ -57,14 +66,25 @@ impl ProjectWatcher {
     pub fn start(root: &Path, wake: impl Fn() + Send + 'static) -> Result<Self, String> {
         let root: PathBuf = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let changes = Arc::new(Mutex::new(FileChanges::default()));
+        let count = Arc::new(AtomicU64::new(0));
         let sink = changes.clone();
+        let counter = count.clone();
         let base = root.clone();
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             let mut changes = sink.lock().unwrap_or_else(PoisonError::into_inner);
             let new = match res {
-                Ok(event) => record(&base, &event, &mut changes),
+                Ok(event) => {
+                    if touches(&base, &event) {
+                        // Counted before the wake, so whoever it wakes sees the count.
+                        counter.fetch_add(1, Ordering::Release);
+                    }
+                    record(&base, &event, &mut changes)
+                }
                 // The system dropped events: anything may have changed.
-                Err(_) => !std::mem::replace(&mut changes.everything, true),
+                Err(_) => {
+                    counter.fetch_add(1, Ordering::Release);
+                    !std::mem::replace(&mut changes.everything, true)
+                }
             };
             drop(changes);
             if new {
@@ -78,7 +98,15 @@ impl ProjectWatcher {
         Ok(Self {
             _watcher: watcher,
             changes,
+            count,
         })
+    }
+
+    /// A counter that moves on with every change to a visible project path (build output
+    /// included) and whenever the system dropped events. Shared: it keeps counting while
+    /// the watcher lives and stops moving once it is dropped.
+    pub fn changes(&self) -> Arc<AtomicU64> {
+        self.count.clone()
     }
 
     /// The changes since the last call (`None` when nothing changed).
@@ -101,8 +129,16 @@ fn is_change(kind: &EventKind) -> bool {
     }
 }
 
-/// The project path of `path` below `root`, unless it is hidden or build output.
-fn project_path(root: &Path, path: &Path) -> Option<String> {
+/// Build output folders (never part of the game, see `export::is_packable`).
+pub fn is_build_output(path: &str) -> bool {
+    matches!(
+        path.split('/').next(),
+        Some("target" | "dist" | "build" | "export")
+    )
+}
+
+/// The project path of `path` below `root`, unless it is hidden.
+fn visible_path(root: &Path, path: &Path) -> Option<String> {
     let rel = path.strip_prefix(root).ok()?;
     let parts: Vec<&str> = rel
         .components()
@@ -111,11 +147,17 @@ fn project_path(root: &Path, path: &Path) -> Option<String> {
     if parts.is_empty() || parts.iter().any(|p| p.starts_with('.')) {
         return None;
     }
-    let rel = parts.join("/");
-    if super::assets::is_build_output(&rel) {
-        return None;
-    }
-    Some(rel)
+    Some(parts.join("/"))
+}
+
+/// The project path of `path` below `root`, unless it is hidden or build output.
+fn project_path(root: &Path, path: &Path) -> Option<String> {
+    visible_path(root, path).filter(|rel| !is_build_output(rel))
+}
+
+/// Whether `event` changes a visible path below `root` (build output included).
+fn touches(root: &Path, event: &notify::Event) -> bool {
+    is_change(&event.kind) && event.paths.iter().any(|p| visible_path(root, p).is_some())
 }
 
 /// Adds the project paths `event` changed to `changes`; returns whether anything new was
@@ -189,6 +231,12 @@ mod tests {
             ["b.png", "tex/a.png"]
         );
         assert!(c.contains("b.png") && !c.contains("c.png"));
+        // Counted (for the name index): visible changes, build output included.
+        assert!(touches(root, &event(write, Path::new("/p/tex/a.png"))));
+        assert!(touches(root, &event(created, Path::new("/p/export/x.spk"))));
+        assert!(!touches(root, &event(created, Path::new("/p/.git/index"))));
+        assert!(!touches(root, &event(open, Path::new("/p/b.png"))));
+        assert!(!touches(root, &event(created, Path::new("/elsewhere/x"))));
     }
 
     #[test]
@@ -214,6 +262,8 @@ mod tests {
             let _ = tx.send(());
         })
         .unwrap();
+        let count = watcher.changes();
+        assert_eq!(count.load(Ordering::Acquire), 0);
         std::fs::write(dir.path().join(".hidden"), b"x").unwrap();
         std::fs::write(dir.path().join("mats/a.material.ron"), b"()").unwrap();
         // Blocks until the notification arrives (no sleeps).
@@ -228,5 +278,6 @@ mod tests {
             }
         }
         assert!(!seen.paths.iter().any(|p| p.starts_with('.')));
+        assert!(count.load(Ordering::Acquire) > 0);
     }
 }
