@@ -6,7 +6,7 @@
 mod common;
 
 use common::*;
-use ember_renderer::glam::{Mat4, Vec2, Vec3, Vec4};
+use ember_renderer::glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use ember_renderer::{
     AreaLightDesc, AreaLightShape, BakeStatus, CameraDesc, DirectionalLightDesc, DrawItem,
     FrameDesc, GpuContext, IrradianceBakeSettings, IrradianceVolumeData, IrradianceVolumeDesc,
@@ -931,6 +931,152 @@ fn area_light_shadows_soften_with_the_light_size() {
     settings.shadows.max_local_shadows = 0;
     let none = area_shadow_profile(&ctx, &mut renderer, 0.1, &settings, &xs, "area_shadow_none");
     assert!(none[0] > 0.95, "no shadow without budget: {none:?}");
+}
+
+/// Visible fraction of a rectangle light (centre `light`, half sizes `hx` along X and `hz`
+/// along Z, facing down) from the floor point `p`, by ray casting against the box
+/// `lo..hi`: every light point weighted by the cosines at both ends over the squared
+/// distance (the diffuse form factor), on a fine grid.
+fn reference_visibility(p: Vec3, light: Vec3, hx: f32, hz: f32, lo: Vec3, hi: Vec3) -> f32 {
+    let blocked = |q: Vec3| {
+        // Slab test of the segment p → q against the box.
+        let d = q - p;
+        let (mut t0, mut t1) = (0.0f32, 1.0f32);
+        for k in 0..3 {
+            if d[k].abs() < 1e-9 {
+                if p[k] < lo[k] || p[k] > hi[k] {
+                    return false;
+                }
+            } else {
+                let (a, b) = ((lo[k] - p[k]) / d[k], (hi[k] - p[k]) / d[k]);
+                t0 = t0.max(a.min(b));
+                t1 = t1.min(a.max(b));
+            }
+        }
+        t0 <= t1
+    };
+    let (nx, nz) = (600, 12);
+    let (mut seen, mut all) = (0.0, 0.0);
+    for i in 0..nx {
+        for j in 0..nz {
+            let q = light
+                + Vec3::new(
+                    hx * ((i as f32 + 0.5) / nx as f32 * 2.0 - 1.0),
+                    0.0,
+                    hz * ((j as f32 + 0.5) / nz as f32 * 2.0 - 1.0),
+                );
+            let d = q - p;
+            let r2 = d.length_squared();
+            let w = (d.y / r2.sqrt()).max(0.0) * (d.y / r2.sqrt()).max(0.0) / r2;
+            all += w;
+            if !blocked(q) {
+                seen += w;
+            }
+        }
+    }
+    seen / all
+}
+
+/// A long strip light over a thin plate and over a cube: their shadows on the floor are
+/// sharp across the strip and stretched along it, as ray casting says, not one round
+/// penumbra the size of the strip (which missed by up to 0.25 here).
+#[test]
+fn area_light_shadows_of_strips_stretch_along_the_strip() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let mut settings = dark_settings();
+    settings.shadows.local_shadows = true;
+    let floor = ground(&mut renderer, &ctx, 30.0);
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(0.5));
+    // Above and in front: the floor points sampled (+X, +Z) are not hidden by the caster.
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 6.0, 6.0), Vec3::ZERO, 0.9, 0.1, 100.0);
+    let (w, h) = (384, 384);
+    let light = Vec3::new(0.0, 3.0, 0.0);
+    let (hx, hz) = (1.5, 0.05);
+    let points: Vec<Vec3> = [0.0, 0.4, 0.8, 1.2, 1.6, 2.2]
+        .iter()
+        .map(|x| Vec3::new(*x, 0.0, 0.0))
+        .chain(
+            [0.2, 0.4, 0.5, 0.6, 0.8]
+                .iter()
+                .map(|z| Vec3::new(0.0, 0.0, *z)),
+        )
+        .collect();
+    // The image is sRGB encoded: visibility is the ratio of linear values.
+    let linear = |l: f32| {
+        let c = l / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let center = Vec3::new(0.0, 1.5, 0.0);
+    for (name, half) in [
+        ("plate", Vec3::new(0.25, 0.01, 0.25)),
+        ("cube", Vec3::splat(0.25)),
+    ] {
+        let items = [
+            draw(floor, gray(0.8, 1.0), Mat4::IDENTITY, true),
+            draw(
+                cube,
+                gray(0.8, 1.0),
+                Mat4::from_scale_rotation_translation(half / 0.25, Quat::IDENTITY, center),
+                true,
+            ),
+        ];
+        let mut luma = |cast_shadows: bool| {
+            let area = [AreaLightDesc {
+                position: light,
+                width: 2.0 * hx,
+                height: 2.0 * hz,
+                intensity: 12.0,
+                range: 30.0,
+                cast_shadows,
+                ..panel(true)
+            }];
+            let image = render(
+                &mut renderer,
+                &ctx,
+                &FrameDesc {
+                    draws: &items,
+                    area_lights: &area,
+                    ..FrameDesc::new(camera, &settings)
+                },
+                w,
+                h,
+            );
+            if cast_shadows {
+                image.save(&format!("area_shadow_strip_{name}"));
+            }
+            points
+                .iter()
+                .map(|p| {
+                    let (px, py) = project(&camera, w, h, *p);
+                    image.mean_luma(px, py, 2)
+                })
+                .collect::<Vec<f32>>()
+        };
+        let open = luma(false);
+        let shadowed = luma(true);
+        assert!(
+            open.iter().all(|l| *l > 20.0 && *l < 250.0),
+            "{name} exposure: {open:?}"
+        );
+        let (lo, hi) = (center - half, center + half);
+        let mut worst: f32 = 0.0;
+        for ((p, o), s) in points.iter().zip(&open).zip(&shadowed) {
+            let seen = linear(*s) / linear(*o);
+            let expect = reference_visibility(*p, light, hx, hz, lo, hi);
+            eprintln!("{name} {p}: {seen:.3} (ray cast {expect:.3})");
+            worst = worst.max((seen - expect).abs());
+        }
+        assert!(
+            worst < 0.1,
+            "{name}: largest difference from ray casting: {worst}"
+        );
+    }
 }
 
 #[test]

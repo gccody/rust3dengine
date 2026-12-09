@@ -182,7 +182,7 @@ strip parsing).
 | # | Pass | Target(s) | Notes |
 |---|------|-----------|-------|
 | 1 | Shadow cascades (1–4) | `Depth16Unorm` 2D array, `resolution²` per layer | Primary sun only. Shadow maps are 16-bit (like Godot's default): half the bandwidth of 32-bit depth, which is most of their cost, and ample precision for the biases used (a cascade's depth range over 65536 steps is far below its texel size). Depth-only, slope-scaled bias; closed meshes render only their faces turned away from the light, open ones both faces (single-sided planes still cast shadows). Cascades are fitted with bounding spheres of practical-split frustum slices (boxes for orthographic cameras), so their size does not change when the camera rotates. Centers are snapped to whole texels in light space, which stops shimmering. Depth range extends toward the light to include off-screen casters |
-| 1b | Local shadow atlas | `Depth16Unorm`, `local_atlas_resolution²`, allocated on first use | One pass; every tile is a viewport. Spot lights: one perspective tile; point lights: six 90°+ tiles (cube faces), sized by the light's screen coverage. Casters are culled by the light sphere and the tile frustum (see *Lights and shadows*) |
+| 1b | Local shadow atlas | `Depth16Unorm`, `local_atlas_resolution²`, allocated on first use | One pass; every tile is a viewport. Spot lights: one perspective tile; point lights: six 90°+ tiles (cube faces); area lights: one 150° tile per emitting face and segment, sized by the light's screen coverage. Casters are culled by the light sphere and the tile frustum (see *Lights and shadows*) |
 | 2 | Depth + normal prepass | Reversed-Z depth, `Rgb10a2Unorm` target: view-space normal octahedron-encoded in RG, the draw's decal layers (8 bits) in B (`normal_pack.wgsl`; multisampled with MSAA; ten bits per axis are plenty for SSAO and decals at half the bandwidth of half floats) | Same vertex shader as the main pass (`@invariant` position) |
 | 2b | MSAA resolve | Single-sample depth + normals | Only with MSAA: a fullscreen pass keeps each pixel's nearest sample (and its normal) for SSAO, the blur, debug lines and the wireframe overlay (hardware depth resolve is not portable). When outlines are drawn, the depth is resolved again after the forward pass, so their hulls reach depth of field and the debug lines |
 | 3a | SSAO input | `Rgba16Float`, half resolution | Packs the normal and linear view depth of the top-left full-resolution pixel of each 2×2 block into one texel. The occlusion spiral and both blurs read this instead of the full-resolution depth and normal targets: one small fetch per tap from a texture a quarter the size (it stays in cache), and depth is unprojected once per pixel instead of once per tap |
@@ -851,23 +851,40 @@ The module docs of `lighting.rs` explain the choices; in short:
   perspective tile per emitting face, rendered from its centre along its normal: 150° wide
   (the hemisphere in front up to 75° off the normal, where its cosine falloff has dimmed it
   to a quarter; a wider perspective tile wastes its resolution at the rim), two tiles for a
-  two-sided light. There is no texture slot left for a separate map, so the tiles share the
-  point and spot lights' atlas, tile table (64 entries) and tile cache, and the light's
-  uniform carries its first tile (`radiance.w`, −1 unshadowed). The shader filters it with
+  two-sided light. A rectangle longer than twice its width is cut into segments along its
+  length (one per two widths, at most 4, `AREA_MAX_SEGMENTS`), each with its own tile(s)
+  rendered from its own centre, so a 2.4 × 0.8 panel takes two views and a 4 × 0.1 strip
+  four: one view from the middle of a long strip cannot see around a caster as the strip's
+  ends do. When the atlas or the tile table has no room for the segments, the light takes
+  one view per face (discs always do). Every tile is turned so its x and y follow the
+  light's width and height. There is no texture slot left for a separate map, so the tiles
+  share the point and spot lights' atlas, tile table (64 entries) and tile cache, and the
+  light's uniform carries its first tile and segment count (`radiance.w` = first + 64 ×
+  (segments − 1), −1 unshadowed). The shader filters each segment's tile with
   percentage-closer soft shadows (PCSS): a blocker search over the part of the tile where
-  casters can hide some of the light (8 taps), a penumbra from similar triangles — radius
+  casters can hide some of the segment (8 taps), a penumbra from similar triangles — radius
   `size × (1/z_blocker − 1/z_receiver)` in the tile's units at distance 1, `size` being the
-  larger half side — and a 16-tap PCF kernel of that radius (between the local PCF radius
-  and 24 atlas texels; the five-tap early out of the point and spot lights applies). Depth
-  textures cannot be read in OpenGL's shading language (`textureLoad` from a depth texture
-  does not translate), only compared, so the blocker search bisects (4 steps of 8
-  comparisons) for the blockers' median distance: the projection's depth is affine in
-  1 / distance, like the penumbra, so each step halves the range of penumbra widths left.
-  Both sample patterns are turned per pixel by interleaved gradient noise, so wide kernels
-  show fine noise instead of 16 offset copies of the hard shadow. The volumetric fog's light
-  shafts take one comparison per froxel. Turning on the sandbox's area light's shadow (one
-  tile; *Performance* setup, `lighting_perf`) costs 0.06 ms at 1920 × 1080 (1.21 →
-  1.27 ms); unshadowed area lights only test their tile index.
+  segment's larger half side — and a 16-tap PCF kernel of that radius stretched to the
+  segment's shape along the tile's axes (each axis between the local PCF radius and 24
+  atlas texels; the five-tap early out of the point and spot lights applies). The segments'
+  visibilities are averaged weighted by each segment's form factor from the point (how
+  much of the light it brings; segments under 2 % are skipped), so a caster near one end
+  darkens what that end lights and the shadow stretches along the strip as far as the
+  strip reaches, sharp across it. Segmented lights use half the taps per segment (4
+  search taps, 3 bisection steps, 8 kernel taps), so two segments cost what one view
+  does. Depth textures cannot be read in OpenGL's shading language (`textureLoad` from a
+  depth texture does not translate), only compared, so the blocker search bisects (4
+  steps of 8 comparisons) for the blockers' median distance: the projection's depth is
+  affine in 1 / distance, like the penumbra, so each step halves the range of penumbra
+  widths left. Both sample patterns are turned per pixel by interleaved gradient noise, so
+  wide kernels show fine noise instead of 16 offset copies of the hard shadow. The
+  volumetric fog's light shafts take one comparison per froxel and segment. Against ray
+  casting (a 3 × 0.1 strip 1.5 m over a thin plate and over a cube, `tests/lighting.rs`)
+  the visibility on the floor is within 0.07 everywhere, where one view from the centre
+  missed by up to 0.25 (a round penumbra the size of the strip spilling across it). The
+  sandbox's 2.4 × 0.8 panel (two segments) casting shadows, seen from inside its Light Lab
+  at 1920 × 1080 (`lighting_perf`), costs 0.38 ms of GPU time (1.00 → 1.38 ms), as much as
+  its one view did before; unshadowed area lights only test their tile index.
 - **Volumetric fog.** A froxel grid (`quality`: 16-pixel tiles with 32 or 64 depth slices,
   or 8-pixel tiles with 128) up to `distance` from the camera. The grid has at most
   `MAX_FOG_TILES` (160 × 90) columns × rows: larger views get larger tiles, so memory and
@@ -1784,7 +1801,8 @@ driver (580.x), in parallel.
   light, area lights lighting only their front side, a small distant area light matching a
   point light, area light shadows (a hard umbra under a small light, a full umbra and a
   penumbra under a medium one, a soft shadow without umbra under a large one, none
-  without a shadow budget), and every feature at once with MSAA and transparency
+  without a shadow budget, and a strip's shadows of a plate and a cube matching ray
+  casting along and across the strip), and every feature at once with MSAA and transparency
   (a shadowed area light in volumetric fog included). The runtime's
   `tests/lighting.rs` covers the components end to end (bake through `SceneRenderer`, file
   write, reload, inactive volumes, area light entities, the scene's environment), and
@@ -1835,13 +1853,15 @@ driver (580.x), in parallel.
   not update it, and dynamic objects receive but do not contribute bounce light. L1
   harmonics hold smooth light only; probes spaced wider than a wall is thick can leak light
   through it (add probes or move the volume's box to the walls).
-- Area light shadows come from one depth map at the light's centre: the penumbra is
+- Area light shadows come from one depth map per segment centre: the penumbra is
   estimated (PCSS), not integrated over the light, so it spreads around the edge of the
-  shadow the centre casts (inwards too, where a real light still shows past the caster),
-  contacts stay hard, and a strip much longer than its distance to a caster gets the
-  penumbra of its larger half side everywhere instead of an elongated one. Penumbrae are
-  clamped to 24 atlas texels, and points more than 75° off the light's normal are left
-  unshadowed. Discs are shaded as octagons of the same area.
+  shadow each centre casts (inwards too, where a real light still shows past the caster),
+  and very long strips (more than 8 widths) have segments longer than twice their width,
+  whose penumbra along the strip the kernel's stretch has to approximate. Penumbrae are
+  clamped to 24 atlas texels per axis (a 16-tap kernel cannot cover more without
+  showing its taps), and points more than 75° off the light's normal are left unshadowed
+  (one perspective tile cannot reach the horizon). Discs are shaded as octagons of the
+  same area and keep one view.
 - Volumetric fog ends at `distance` and has the froxel resolution: thin shafts blur at the
   Low preset (and above 1280 × 720 at High, where the capped grid has larger tiles), and
   fast camera turns show brief ghosting from the temporal blend.
