@@ -100,6 +100,10 @@ pub struct PreviewJob {
     /// A model's extracted material assets by glTF material index (its import settings):
     /// the preview shows what placing the model shows.
     pub materials: Vec<Option<String>>,
+    /// The glTF material slot keys those were extracted for
+    /// ([`crate::core::ModelImportSettings::material_names`]), so a re-exported model with
+    /// its materials in another order still gets the right ones.
+    pub material_names: Vec<String>,
     /// How materials and models are lit (HDRI previews light with their own sky).
     pub stage: PreviewStage,
 }
@@ -128,6 +132,7 @@ impl PreviewJob {
             kind,
             root_rotation: settings.rotation(),
             materials: settings.materials,
+            material_names: settings.material_names,
             stage,
         })
     }
@@ -312,8 +317,10 @@ pub struct Prepared {
     pub material: Option<Material>,
     /// The model's node structure (model previews).
     pub layout: Option<ModelLayout>,
-    /// Material slots for each node of the model, from the extracted materials.
-    pub node_slots: Vec<Vec<Option<String>>>,
+    /// The model's primitive materials and slot keys with the extracted material of each
+    /// of its glTF materials (`PreviewJob::materials` matched to the model as it is now), to
+    /// fill the instance's slots as on a placed instance.
+    pub slot_info: Option<(crate::core::ModelMaterials, Vec<Option<String>>)>,
     /// The sky, filtered by a worker ([`PreviewSkies`]); without it the renderer filters
     /// the sky itself when it draws.
     pub environment: Option<FilteredEnvironment>,
@@ -503,25 +510,38 @@ pub fn prepare(assets: &dyn AssetSource, job: &PreviewJob) -> Result<Prepared, S
             let parsed = asset_import::parse_model(assets, &job.path, ModelDetail::Full)?;
             let scene = parsed.scene;
             out.layout = Some(scene_layout(&scene));
-            out.node_slots = scene
-                .nodes
-                .iter()
-                .map(|n| {
-                    n.mesh
-                        .and_then(|m| scene.meshes.get(m))
-                        .map(|prims| {
-                            prims
-                                .iter()
-                                .map(|p| {
-                                    p.material
-                                        .and_then(|i| job.materials.get(i).cloned().flatten())
-                                })
-                                .collect()
+            let keys = ember_runtime::core::material_slot_keys(
+                &scene
+                    .materials
+                    .iter()
+                    .map(|m| m.name.as_str())
+                    .collect::<Vec<_>>(),
+            );
+            let extracted = crate::core::ModelImportSettings {
+                materials: job.materials.clone(),
+                material_names: job.material_names.clone(),
+                ..Default::default()
+            }
+            .extracted_materials(&keys);
+            let used: BTreeSet<String> = extracted.iter().flatten().cloned().collect();
+            if !used.is_empty() {
+                let info = crate::core::ModelMaterials {
+                    names: Vec::new(),
+                    materials: Vec::new(),
+                    nodes: scene
+                        .nodes
+                        .iter()
+                        .map(|n| {
+                            n.mesh
+                                .and_then(|m| scene.meshes.get(m))
+                                .map(|prims| prims.iter().map(|p| p.material).collect())
+                                .unwrap_or_default()
                         })
-                        .unwrap_or_default()
-                })
-                .collect();
-            let used: BTreeSet<String> = job.materials.iter().flatten().cloned().collect();
+                        .collect(),
+                    keys,
+                };
+                out.slot_info = Some((info, extracted));
+            }
             out.decoded = decode_textures(assets, material_asset_textures(assets, &used));
             out.decoded.push(DecodedAsset::Model {
                 path: job.path.clone(),
@@ -607,17 +627,20 @@ pub fn render_prepared(
             let name = job.path.rsplit('/').next().unwrap_or(&job.path).to_string();
             let root = instantiate_model(&mut world, &layout, &job.path, &name);
             // Extracted materials, as on a placed instance.
-            let mut ids = world.entities();
-            ids.sort();
-            for id in ids {
-                let Some(mut mr) = world.get_mut::<MeshRenderer>(id) else {
-                    continue;
-                };
-                if let MeshSource::Gltf { node, .. } = mr.mesh
-                    && let Some(slots) = prepared.node_slots.get(node)
-                    && slots.iter().any(Option::is_some)
-                {
-                    mr.material_slots = slots.clone();
+            if let Some((info, extracted)) = &prepared.slot_info {
+                let mut ids = world.entities();
+                ids.sort();
+                for id in ids {
+                    let node = match world.get::<MeshRenderer>(id).map(|mr| mr.mesh.clone()) {
+                        Some(MeshSource::Gltf { node, .. }) => node,
+                        _ => continue,
+                    };
+                    let levels = crate::core::lod_level_nodes(&world, id, &job.path);
+                    let (slots, keys) = info.slots_for(node, &levels, extracted);
+                    if let Some(mut mr) = world.get_mut::<MeshRenderer>(id) {
+                        mr.material_slots = slots;
+                        mr.material_slot_names = keys;
+                    }
                 }
             }
             let _ = world.insert(
@@ -802,7 +825,7 @@ mod tests {
             ..job
         };
         let prepared = prepare(core.assets.as_ref(), &red).unwrap();
-        assert!(prepared.node_slots.iter().flatten().any(Option::is_some));
+        assert!(prepared.slot_info.is_some());
         let pixels =
             render_prepared(&gpu, &mut renderer, core.assets.as_ref(), &red, prepared).unwrap();
         let centre = &pixels[(32 * 64 + 32) * 4..][..4];

@@ -469,6 +469,12 @@ pub struct ModelImportSettings {
     /// Material asset per glTF material index (written by material extraction); placed
     /// instances get them as per-primitive material slots.
     pub materials: Vec<Option<String>>,
+    /// The slot key ([`crate::components::material_slot_key`]) of each glTF material when
+    /// its entry of `materials` was extracted, so the assets stay with their materials when
+    /// a re-export reorders them (see [`Self::extracted_materials`]). Empty in settings
+    /// written before keys existed (by index then).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub material_names: Vec<String>,
     /// Collider added to each mesh of a placed instance.
     pub collision: CollisionImport,
     /// Vertex normals.
@@ -500,6 +506,7 @@ impl Default for ModelImportSettings {
             scale: 1.0,
             up_axis: UpAxis::Y,
             materials: Vec::new(),
+            material_names: Vec::new(),
             collision: CollisionImport::None,
             normals: NormalsImport::Import,
             smoothing_angle: 60.0,
@@ -516,6 +523,30 @@ impl Default for ModelImportSettings {
 impl ModelImportSettings {
     /// Smallest and largest accepted scale.
     pub const SCALE_RANGE: (f32, f32) = (1e-4, 1e4);
+
+    /// The extracted material asset of every glTF material of the model as it is now
+    /// (`keys`: their slot keys in document order): found by key, else by index unless
+    /// that entry belongs to another of the model's materials (see
+    /// [`crate::components::keyed_entry`]).
+    pub fn extracted_materials(&self, keys: &[String]) -> Vec<Option<String>> {
+        if self.materials.is_empty() {
+            return Vec::new();
+        }
+        let is_material = |k: &str| keys.iter().any(|m| m == k);
+        (0..keys.len().max(self.materials.len()))
+            .map(|g| {
+                let key = keys.get(g).map_or("", String::as_str);
+                let j = crate::components::keyed_entry(
+                    &self.material_names,
+                    self.materials.len(),
+                    Some(g),
+                    key,
+                    is_material,
+                )?;
+                self.materials.get(j).cloned().flatten()
+            })
+            .collect()
+    }
     /// Smallest and largest accepted [`Self::lod_reduction`].
     pub const LOD_REDUCTION_RANGE: (f32, f32) = (0.1, 0.9);
 
@@ -532,6 +563,8 @@ impl ModelImportSettings {
         for m in &mut self.materials {
             *m = m.take().and_then(|p| lookdev::material_path(&p).ok());
         }
+        // One key per material entry at most.
+        self.material_names.truncate(self.materials.len());
         self.smoothing_angle = if self.smoothing_angle.is_finite() {
             self.smoothing_angle.clamp(0.0, 180.0)
         } else {
@@ -611,6 +644,58 @@ pub fn model_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracted_materials_follow_their_names() {
+        let settings = ModelImportSettings {
+            materials: vec![
+                Some("red.ron".into()),
+                Some("blue.ron".into()),
+                Some("x.ron".into()),
+            ],
+            material_names: vec!["red".into(), "blue".into(), String::new()],
+            ..ModelImportSettings::default()
+        };
+        let keys = |k: &[&str]| k.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Re-exported with the materials swapped; the unnamed one stays by index.
+        assert_eq!(
+            settings.extracted_materials(&keys(&["blue", "red", ""])),
+            [
+                Some("blue.ron".into()),
+                Some("red.ron".into()),
+                Some("x.ron".into())
+            ]
+        );
+        // A renamed material keeps its index; a new one at an index that belongs to a
+        // material still in the model gets nothing.
+        assert_eq!(
+            settings.extracted_materials(&keys(&["crimson", "blue"])),
+            [
+                Some("red.ron".into()),
+                Some("blue.ron".into()),
+                Some("x.ron".into())
+            ]
+        );
+        assert_eq!(
+            settings.extracted_materials(&keys(&["green", "red"])),
+            [None, Some("red.ron".into()), Some("x.ron".into())]
+        );
+        // Older settings without names: by index.
+        let old = ModelImportSettings {
+            materials: vec![None, Some("b.ron".into())],
+            ..ModelImportSettings::default()
+        };
+        assert_eq!(
+            old.extracted_materials(&keys(&["a", "b"])),
+            [None, Some("b.ron".into())]
+        );
+        assert!(
+            ModelImportSettings::default()
+                .extracted_materials(&keys(&["a"]))
+                .is_empty()
+        );
+    }
+
     use crate::assets::FsAssetSource;
 
     fn source(files: &[(&str, &str)]) -> (tempfile::TempDir, FsAssetSource) {

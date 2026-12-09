@@ -33,7 +33,7 @@ use super::reflect::{self, FieldCtx};
 use super::state::UiState;
 use super::theme::PALETTE;
 use super::widgets::{self, row, row_with_tip};
-use crate::core::{EditorCore, EffectiveMaterial, MaterialSource};
+use crate::core::{EditorCore, EffectiveMaterial, MaterialSource, ModelMaterials};
 
 /// An operation the material section asks the inspector to run after the frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -245,9 +245,7 @@ fn slot_rows(
     let prims = info.nodes.get(node).cloned().unwrap_or_default();
     let mut c = false;
     if !prims.is_empty() {
-        let mut slots: Vec<Option<String>> = (0..prims.len())
-            .map(|i| mr.material_slots.get(i).cloned().flatten())
-            .collect();
+        let mut slots = primitive_slots(&info, mr, node);
         let assigned = slots.iter().filter(|s| s.is_some()).count();
         egui::CollapsingHeader::new(
             RichText::new(format!(
@@ -281,7 +279,7 @@ fn slot_rows(
             }
         });
         if c {
-            mr.material_slots = compact_slots(slots);
+            apply_primitive_slots(&info, mr, node, &slots);
         }
     }
     u.horizontal(|u| {
@@ -304,17 +302,37 @@ fn slot_rows(
     c
 }
 
-/// Slots without trailing empty entries (an all-empty list is stored as none).
-pub fn compact_slots(mut slots: Vec<Option<String>>) -> Vec<Option<String>> {
-    for s in &mut slots {
-        if s.as_deref().is_some_and(str::is_empty) {
-            *s = None;
+/// The slot asset of each primitive of `node`, as the inspector lists them (found by the
+/// primitive's glTF material, see [`MeshRenderer::material_slot_for`]).
+pub fn primitive_slots(
+    info: &ModelMaterials,
+    mr: &MeshRenderer,
+    node: usize,
+) -> Vec<Option<String>> {
+    let count = info.nodes.get(node).map_or(0, Vec::len);
+    (0..count)
+        .map(|i| info.slot_of(mr, node, i).map(str::to_string))
+        .collect()
+}
+
+/// Stores the inspector's edited list of [`primitive_slots`]: every changed primitive's
+/// slot is set under its glTF material's key, so the other entries (another order, the
+/// LOD levels' own materials) stay as they are.
+pub fn apply_primitive_slots(
+    info: &ModelMaterials,
+    mr: &mut MeshRenderer,
+    node: usize,
+    edited: &[Option<String>],
+) {
+    let before = primitive_slots(info, mr, node);
+    let prims = info.nodes.get(node).cloned().unwrap_or_default();
+    for (i, (old, new)) in before.iter().zip(edited).enumerate() {
+        let new = new.clone().filter(|p| !p.is_empty());
+        if *old != new {
+            let key = info.slot_key(prims.get(i).copied().flatten()).to_string();
+            mr.set_material_slot(i, &key, new, |k| info.has_slot_key(k));
         }
     }
-    while slots.last().is_some_and(Option::is_none) {
-        slots.pop();
-    }
-    slots
 }
 
 /// The effective values of each primitive, read-only.
@@ -1040,23 +1058,41 @@ mod tests {
     }
 
     #[test]
-    fn slots_are_stored_compactly() {
-        assert_eq!(
-            compact_slots(vec![None, None]),
-            Vec::<Option<String>>::new()
-        );
-        assert_eq!(
-            compact_slots(vec![
+    fn slot_rows_edit_by_material_and_keep_the_rest() {
+        let info = ModelMaterials {
+            names: vec!["a".into(), "b".into(), "lod".into()],
+            materials: Vec::new(),
+            // Node 0: `b` then `a` (reordered since the slots were written); node 1 has `lod`.
+            nodes: vec![vec![Some(1), Some(0)], vec![Some(2)]],
+            keys: vec!["a".into(), "b".into(), "lod".into()],
+        };
+        let mut mr = MeshRenderer {
+            material_slots: vec![
                 Some("a.material.ron".into()),
-                Some(String::new()),
-                None
-            ]),
-            vec![Some("a.material.ron".to_string())]
+                None,
+                Some("l.material.ron".into()),
+            ],
+            material_slot_names: vec!["a".into(), String::new(), "lod".into()],
+            ..MeshRenderer::default()
+        };
+        assert_eq!(
+            primitive_slots(&info, &mr, 0),
+            [None, Some("a.material.ron".to_string())]
+        );
+        // Clearing `a` (an empty path clears too) and setting `b` leave the level's slot.
+        apply_primitive_slots(
+            &info,
+            &mut mr,
+            0,
+            &[Some("b.material.ron".into()), Some(String::new())],
         );
         assert_eq!(
-            compact_slots(vec![None, Some("b.material.ron".into())]),
-            vec![None, Some("b.material.ron".to_string())]
+            primitive_slots(&info, &mr, 0),
+            [Some("b.material.ron".to_string()), None]
         );
+        assert!(mr.material_slots.contains(&Some("l.material.ron".into())));
+        apply_primitive_slots(&info, &mut mr, 0, &[None, None]);
+        assert_eq!(mr.material_slots.iter().flatten().count(), 1, "{mr:?}");
     }
 
     #[test]
