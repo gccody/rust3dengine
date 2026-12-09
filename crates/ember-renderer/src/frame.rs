@@ -723,6 +723,17 @@ pub struct DebugLine {
     pub depth_test: bool,
 }
 
+/// A translucent debug triangle (an editor overlay such as a navmesh fill), drawn after the
+/// image like [`DebugLine`]s and always hidden behind scene geometry; it writes no depth, so
+/// the lines and other triangles over it stay visible.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DebugTriangle {
+    /// Corners (either winding; both faces draw).
+    pub points: [Vec3; 3],
+    /// Linear RGBA color (alpha blended).
+    pub color: Vec4,
+}
+
 /// Everything needed to render one view of the scene.
 #[derive(Clone, Copy, Debug)]
 pub struct FrameDesc<'a> {
@@ -743,6 +754,8 @@ pub struct FrameDesc<'a> {
     pub draw_changes: Option<DrawChanges<'a>>,
     /// Debug lines.
     pub debug_lines: &'a [DebugLine],
+    /// Depth-tested debug triangles, drawn under the debug lines.
+    pub debug_triangles: &'a [DebugTriangle],
     /// Render settings.
     pub settings: &'a RenderSettings,
     /// Joint palettes of skinned draws (see [`Deform`]).
@@ -841,6 +854,7 @@ impl<'a> FrameDesc<'a> {
             draws: &[],
             draw_changes: None,
             debug_lines: &[],
+            debug_triangles: &[],
             settings,
             joint_matrices: &[],
             morph_weights: &[],

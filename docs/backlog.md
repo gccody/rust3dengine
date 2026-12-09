@@ -34,10 +34,6 @@ file.
   prints nothing on Windows release builds (GUI subsystem, no console;
   attaching to the parent console needs unsafe Win32 calls); the log file
   and the export dialog show the build instead.
-* **Game UI tools:** handles inside rotated parents or on tilted
-  world-space canvases (today those elements are edited in the inspector);
-  the navmesh fill overlay is drawn without depth and tints walls in front
-  of it (the outline lines are depth-tested).
 
 ## Editor input (round-5 follow-ups)
 
@@ -173,8 +169,6 @@ Remaining after the r4-gameplay fixes:
 
 ## Engine (from merged branches' own notes)
 
-* Game UI: no dropdown, no right-to-left text, world-space canvases have no
-  depth test.
 * Rendering: equal-size shadow atlas tiles, no HDR LUTs, glTF samplers not
   imported. Reflection probes are static captures (they refresh on load,
   when moved and on *Bake Reflection Probes*, not when their surroundings

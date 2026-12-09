@@ -514,8 +514,10 @@ pub fn route_input(menu: &mut PauseMenu, sim: &mut Simulation, input: MenuInput)
             key: Some(key),
             repeat: false,
         } => {
-            let editing_text = ime_request(&sim.state).allowed;
-            menu.key_pressed(key, editing_text)
+            // Escape belongs to a text field being edited or an open dropdown list.
+            let ui_keys =
+                ime_request(&sim.state).allowed || sim.state.ui_system.open_dropdown().is_some();
+            menu.key_pressed(key, ui_keys)
         }
         MenuInput::KeyPressed { .. } | MenuInput::ScrollOrText if open => Some(MenuAction::None),
         MenuInput::PointerMoved(pos) => {

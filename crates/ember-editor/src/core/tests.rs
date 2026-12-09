@@ -878,6 +878,14 @@ fn every_ui_preset_builds_a_laid_out_element() {
     let toggle = core.create_ui(UiPreset::Toggle, None).unwrap();
     let t = (*core.world.get::<UiToggle>(toggle).unwrap()).clone();
     assert_eq!(core.world.name(t.graphic), "Checkmark");
+    let dropdown = core.create_ui(UiPreset::Dropdown, None).unwrap();
+    let d = (*core
+        .world
+        .get::<ember_runtime::core::ui::UiDropdown>(dropdown)
+        .unwrap())
+    .clone();
+    assert_eq!(core.world.name(d.label), "Label");
+    assert_eq!(d.selected_text(), Some("Option A"));
     let field = core.create_ui(UiPreset::TextField, None).unwrap();
     let f = (*core.world.get::<UiTextField>(field).unwrap()).clone();
     assert_eq!(core.world.parent(f.text_entity), Some(field));

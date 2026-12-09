@@ -58,6 +58,8 @@ pub(crate) struct OutputPipelines {
     pub tonemap: wgpu::RenderPipeline,
     pub lines_depth: wgpu::RenderPipeline,
     pub lines_overlay: wgpu::RenderPipeline,
+    /// Translucent debug triangles, depth tested, no depth writes.
+    pub triangles_depth: wgpu::RenderPipeline,
     pub fxaa: wgpu::RenderPipeline,
 }
 
@@ -1379,39 +1381,40 @@ impl Pipelines {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &LINE_ATTRIBUTES,
         })];
-        let lines = |label: &str, compare: wgpu::CompareFunction| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&self.lines_pl),
-                vertex: wgpu::VertexState {
-                    module: &self.lines_module,
-                    entry_point: Some("vs_line"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &line_layout,
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::LineList,
-                    ..Default::default()
-                },
-                depth_stencil: Some(depth_state(false, compare)),
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &self.lines_module,
-                    entry_point: Some("fs_line"),
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &constants,
+        let lines =
+            |label: &str, compare: wgpu::CompareFunction, topology: wgpu::PrimitiveTopology| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&self.lines_pl),
+                    vertex: wgpu::VertexState {
+                        module: &self.lines_module,
+                        entry_point: Some("vs_line"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        buffers: &line_layout,
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology,
                         ..Default::default()
                     },
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
+                    depth_stencil: Some(depth_state(false, compare)),
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.lines_module,
+                        entry_point: Some("fs_line"),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &constants,
+                            ..Default::default()
+                        },
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
         let srgb_constants = [("OUTPUT_IS_SRGB", 1.0 - encode)];
         let fxaa = fullscreen_pipeline(
             device,
@@ -1433,8 +1436,18 @@ impl Pipelines {
             lines_depth: lines(
                 "debug lines (depth tested)",
                 wgpu::CompareFunction::GreaterEqual,
+                wgpu::PrimitiveTopology::LineList,
             ),
-            lines_overlay: lines("debug lines (overlay)", wgpu::CompareFunction::Always),
+            lines_overlay: lines(
+                "debug lines (overlay)",
+                wgpu::CompareFunction::Always,
+                wgpu::PrimitiveTopology::LineList,
+            ),
+            triangles_depth: lines(
+                "debug triangles (depth tested)",
+                wgpu::CompareFunction::GreaterEqual,
+                wgpu::PrimitiveTopology::TriangleList,
+            ),
         };
         self.outputs.insert(format, pipelines.clone());
         pipelines

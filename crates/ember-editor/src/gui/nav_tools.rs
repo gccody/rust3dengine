@@ -12,24 +12,22 @@
 //! carving in play mode) and the obstacles and links drawn on top of it. Per frame the scene
 //! view compares the obstacles and links with the last ones seen (no allocation once warm),
 //! asks for the revision at most every [`REVISION_POLL`] in edit mode (it checks the asset
-//! file on disk), and reuses the projected fill while the camera stands still; the renderer
-//! gets the cached lines as a slice.
+//! file on disk); the renderer gets the cached lines and fill triangles as slices. Both are
+//! drawn by the renderer against the scene's depth buffer, so walls in front of the navmesh
+//! hide its outline and its fill alike.
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui::{Color32, Pos2, Rect};
-use ember_runtime::core::glam::{Mat4, Vec2, Vec3, Vec4};
+use ember_runtime::core::glam::{Mat4, Vec3, Vec4};
 use ember_runtime::core::world::Uid;
 use ember_runtime::core::{
     EntityId, NavAgent, NavArea, NavLink, NavMeshSurface, NavObstacle, World,
 };
-use ember_runtime::renderer::{CameraDesc, DebugLine};
+use ember_runtime::renderer::{DebugLine, DebugTriangle};
 
 use super::commands::Command;
 use super::icons;
 use super::state::UiState;
-use crate::camera::world_to_screen;
 use crate::core::EditorCore;
 
 /// How often the edit-mode overlay asks whether the baked asset changed on disk (bakes and
@@ -51,8 +49,7 @@ pub struct NavToolsState {
     /// Scratch buffer for the current frame's obstacles and links.
     scratch: Vec<Placed>,
     lines: Vec<DebugLine>,
-    triangles: Vec<([Vec3; 3], Vec4)>,
-    fill: Option<Fill>,
+    triangles: Vec<DebugTriangle>,
 }
 
 /// An obstacle or link and where its entity is.
@@ -63,14 +60,6 @@ struct Placed {
     xform: Mat4,
     obstacle: Option<NavObstacle>,
     link: Option<NavLink>,
-}
-
-/// The fill as projected for one camera and view rect.
-#[derive(Debug)]
-struct Fill {
-    camera: CameraDesc,
-    rect: Rect,
-    mesh: Arc<egui::Mesh>,
 }
 
 /// Display metadata `(title, icon, category, description)` of the navigation components.
@@ -229,9 +218,8 @@ pub fn refresh(core: &EditorCore, state: &mut NavToolsState, now: Instant) -> bo
     }
     let geo = core.nav_debug_geometry_for(agent_type).unwrap_or_default();
     state.lines = to_lines(&geo.lines);
-    state.triangles = geo.triangles;
+    state.triangles = to_triangles(&geo.triangles);
     state.revision = Some(revision);
-    state.fill = None;
     true
 }
 
@@ -249,77 +237,55 @@ pub fn overlay_lines<'a>(core: &EditorCore, ui: &'a UiState) -> &'a [DebugLine] 
     &ui.nav_tools.lines
 }
 
-/// Paints the navmesh's walkable surface, tinted by area, as a translucent fill over the
-/// scene view (the lines come from [`overlay_lines`]; call after [`refresh`]). The projected
-/// mesh is reused while the camera and view stay put. Triangles crossing the near plane are
-/// skipped rather than clipped; they are tiny at editing distances.
-pub fn paint_fill(
-    painter: &egui::Painter,
-    state: &mut NavToolsState,
-    cam: &CameraDesc,
-    rect: Rect,
-) {
-    if state.triangles.is_empty() {
-        return;
+/// The overlay's fill triangles for the renderer this frame (empty when hidden): the
+/// navmesh's walkable surface tinted by area, as refreshed by the scene view earlier in the
+/// frame.
+pub fn overlay_triangles<'a>(core: &EditorCore, ui: &'a UiState) -> &'a [DebugTriangle] {
+    if !overlay_visible(core, ui) {
+        return &[];
     }
-    if let Some(f) = &state.fill
-        && f.camera == *cam
-        && f.rect == rect
-    {
-        if !f.mesh.is_empty() {
-            painter.add(egui::Shape::mesh(f.mesh.clone()));
-        }
-        return;
-    }
-    let mesh = Arc::new(project_fill(&state.triangles, cam, rect));
-    if !mesh.is_empty() {
-        painter.add(egui::Shape::mesh(mesh.clone()));
-    }
-    state.fill = Some(Fill {
-        camera: *cam,
-        rect,
-        mesh,
-    });
+    &ui.nav_tools.triangles
 }
 
-/// Projects the fill triangles into the view `rect`.
-fn project_fill(triangles: &[([Vec3; 3], Vec4)], cam: &CameraDesc, rect: Rect) -> egui::Mesh {
-    let size = Vec2::new(rect.width(), rect.height());
-    let mut mesh = egui::Mesh::default();
-    for (tri, color) in triangles {
-        let mut pts = [Pos2::ZERO; 3];
-        let mut ok = true;
-        for (k, p) in tri.iter().enumerate() {
-            match world_to_screen(cam, *p, size) {
-                Some(s) => pts[k] = Pos2::new(rect.min.x + s.x, rect.min.y + s.y),
-                None => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if !ok {
-            continue;
-        }
-        let tri_rect = Rect::from_points(&pts);
-        if !tri_rect.intersects(rect) {
-            continue;
-        }
-        let c = fill_color(*color);
-        let base = mesh.vertices.len() as u32;
-        for p in pts {
-            mesh.colored_vertex(p, c);
-        }
-        mesh.add_triangle(base, base + 1, base + 2);
-    }
-    mesh
+/// Height the fill is lifted above the navmesh surface (half the outline's 2 cm): above the
+/// floor it lies on, below its own outline.
+pub const FILL_LIFT: f32 = 0.01;
+
+/// Converts debug geometry triangles (display-space area colors) into the renderer's
+/// depth-tested fill: linear colors at a lighter opacity, so the scene stays readable
+/// underneath.
+pub fn to_triangles(triangles: &[([Vec3; 3], Vec4)]) -> Vec<DebugTriangle> {
+    let lift = Vec3::Y * FILL_LIFT;
+    triangles
+        .iter()
+        .map(|&(points, c)| DebugTriangle {
+            points: points.map(|p| p + lift),
+            color: fill_color(c),
+        })
+        .collect()
 }
 
-/// Screen color of an area fill: the debug color at a lighter opacity, so the scene stays
-/// readable underneath.
-pub fn fill_color(c: Vec4) -> Color32 {
-    let to8 = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
-    Color32::from_rgba_unmultiplied(to8(c.x), to8(c.y), to8(c.z), to8(c.w * 0.3))
+/// Linear fill color of an area debug color (sRGB-encoded, as the old screen overlay drew
+/// it): channels clamped, opacity lowered to 30 %.
+pub fn fill_color(c: Vec4) -> Vec4 {
+    let lin = |x: f32| {
+        let x = if x.is_finite() {
+            x.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if x <= 0.04045 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let a = if c.w.is_finite() {
+        c.w.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    Vec4::new(lin(c.x), lin(c.y), lin(c.z), a * 0.3)
 }
 
 /// The status line of a finished bake of every agent type.
@@ -476,9 +442,10 @@ mod tests {
         assert_eq!(l.len(), 1);
         assert!(l[0].depth_test);
         let c = fill_color(Vec4::new(0.0, 0.55, 1.0, 0.35));
-        assert!(c.a() < 89 && c.a() > 0);
-        let [r, g, _, _] = fill_color(Vec4::new(2.0, -1.0, 0.5, 1.0)).to_srgba_unmultiplied();
-        assert_eq!((r, g), (255, 0), "channels are clamped");
+        assert!(c.w < 0.35 && c.w > 0.0);
+        let c = fill_color(Vec4::new(2.0, -1.0, 0.5, 1.0));
+        assert_eq!((c.x, c.y), (1.0, 0.0), "channels are clamped");
+        assert!((c.z - 0.214).abs() < 0.01, "sRGB 0.5 is linear 0.214");
     }
 
     fn scene(w: &World) -> Vec<Placed> {
@@ -589,47 +556,22 @@ mod tests {
     }
 
     #[test]
-    fn fill_is_projected_once_per_camera() {
-        let mut state = NavToolsState {
-            triangles: vec![(
-                [
-                    Vec3::new(-1.0, 0.0, -5.0),
-                    Vec3::new(1.0, 0.0, -5.0),
-                    Vec3::new(0.0, 1.0, -5.0),
-                ],
-                Vec4::new(0.0, 0.5, 1.0, 0.35),
-            )],
-            ..NavToolsState::default()
-        };
-        let cam = CameraDesc::look_at(
-            Vec3::new(0.0, 0.5, 0.0),
-            Vec3::new(0.0, 0.5, -5.0),
-            60f32.to_radians(),
-            0.1,
-            100.0,
-        );
-        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 300.0));
-        let ctx = egui::Context::default();
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let painter = ui.painter().clone();
-            paint_fill(&painter, &mut state, &cam, rect);
-            let first = state.fill.as_ref().unwrap().mesh.clone();
-            assert!(!first.is_empty(), "the triangle is in view");
-            paint_fill(&painter, &mut state, &cam, rect);
-            assert!(
-                Arc::ptr_eq(&first, &state.fill.as_ref().unwrap().mesh),
-                "reused"
-            );
-            let moved = CameraDesc {
-                position: Vec3::new(0.2, 0.5, 0.0),
-                ..cam
-            };
-            paint_fill(&painter, &mut state, &moved, rect);
-            assert!(
-                !Arc::ptr_eq(&first, &state.fill.as_ref().unwrap().mesh),
-                "reprojected"
-            );
-        });
-        out.textures_delta.clear();
+    fn fill_goes_to_the_renderer_lifted_and_only_while_shown() {
+        let tri = [
+            Vec3::new(-1.0, 0.0, -5.0),
+            Vec3::new(1.0, 0.0, -5.0),
+            Vec3::new(0.0, 0.0, -6.0),
+        ];
+        let t = to_triangles(&[(tri, Vec4::new(0.0, 0.5, 1.0, 0.35))]);
+        assert_eq!(t.len(), 1);
+        assert!(t[0].points.iter().all(|p| (p.y - FILL_LIFT).abs() < 1e-6));
+        const { assert!(FILL_LIFT < 0.02, "under the outline") };
+        let dir = tempfile::tempdir().unwrap();
+        let core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        ui.nav_tools.triangles = t;
+        assert!(overlay_triangles(&core, &ui).is_empty(), "overlay hidden");
+        ui.view.navmesh = true;
+        assert_eq!(overlay_triangles(&core, &ui).len(), 1);
     }
 }

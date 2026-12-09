@@ -35,6 +35,7 @@ entity the script is attached to (in ascending entity-id order).
 | `fn on_ui_submit(e: entity, text: str)` | Enter was pressed in text field `e` (editing ends). |
 | `fn on_ui_focus(e: entity, focused: bool)` | UI element `e` gained or lost keyboard focus. |
 | `fn on_ui_cancel(e: entity)` | Escape was pressed while `e` had focus (a text field also stops editing). |
+| `fn on_ui_selection_changed(e: entity, index: int, text: str)` | The player picked option `index` (its text `text`) in dropdown `e`. |
 
 UI hooks run at the start of the frame, before `on_fixed_update` and
 `on_update`, on the script of the element itself or, if it has none that
@@ -993,7 +994,7 @@ against them work at every scale.
 | `ui.circle(center: vec2, radius: float, color: vec3, alpha: float)` | Filled circle. |
 | `ui.ring(center: vec2, radius: float, width: float, color: vec3)` | Circle outline. |
 | `ui.image(path: str, pos: vec2, size: vec2, tint: vec3, alpha: float)` | A PNG/JPEG image asset stretched over the rect (error if it cannot be loaded). |
-| `ui.text_font(text: str, font: str, pos: vec2, size: float, color: vec3)` | Text in a project `.ttf`/`.otf` font (empty `font`: built-in). Error if the font cannot be loaded. |
+| `ui.text_font(text: str, font: str, pos: vec2, size: float, color: vec3)` | Text in a project `.ttf`/`.otf` font (empty `font`: built-in). Right-to-left text (Hebrew, Arabic) is drawn in visual order. Error if the font cannot be loaded. |
 | `ui.button(id: str, text: str, pos: vec2, size: vec2) -> bool` | A quick debug button; returns `true` in the frame it is clicked (pressed and released over it). `id` (1–256 bytes) identifies it across frames. It captures the click like retained UI. |
 
 Retained canvases (below) are drawn over this HUD, except canvases with a
@@ -1003,7 +1004,7 @@ negative `sort_order`, which are drawn under it.
 
 Menus and HUDs are usually built from UI entities in the scene (`ui_canvas`,
 `ui_rect`, `ui_image`, `ui_text`, `ui_button`, `ui_toggle`, `ui_slider`,
-`ui_text_field`, `ui_scroll_view`, layout components) — see
+`ui_text_field`, `ui_dropdown`, `ui_scroll_view`, layout components) — see
 [ui.md](ui.md) — and scripts react to their [hooks](#lifecycle-hooks) and
 change them with these functions. `e` is any UI entity; every function fails
 with a clear error if `e` is destroyed or lacks the component it needs.
@@ -1018,13 +1019,17 @@ Setters never trigger `on_ui_*` hooks (those report what the player did).
 | `ui.get_fill(e: entity) -> float` / `ui.set_fill(e: entity, amount: float)` | Fill amount of a filled `ui_image` (0..1) — health bars, cooldowns. |
 | `ui.get_value(e: entity) -> float` / `ui.set_value(e: entity, v: float)` | Slider value (clamped to its range and snapped to its step). |
 | `ui.is_on(e: entity) -> bool` / `ui.set_on(e: entity, on: bool)` | Toggle state (turning a radio-group toggle on turns the others of its group off). |
-| `ui.is_interactable(e: entity) -> bool` / `ui.set_interactable(e: entity, b: bool)` | Whether a button, toggle, slider or text field reacts to input. |
+| `ui.get_selected(e: entity) -> int` / `ui.set_selected(e: entity, i: int)` | Selected option of a `ui_dropdown` (-1: none, the label shows the placeholder; error when out of range). |
+| `ui.selected_text(e: entity) -> str` | Text of the selected option (empty when none). |
+| `ui.get_options(e: entity) -> [str]` / `ui.set_options(e: entity, options: [str])` | A dropdown's options (at most 1024; the selection is kept while its index still exists, else cleared). |
+| `ui.is_open(e: entity) -> bool` / `ui.set_open(e: entity, open: bool)` | Whether the dropdown's list is open. Opening focuses it (error if it is not interactable); one list is open at a time. |
+| `ui.is_interactable(e: entity) -> bool` / `ui.set_interactable(e: entity, b: bool)` | Whether a button, toggle, slider, text field or dropdown reacts to input. |
 | `ui.is_visible(e: entity) -> bool` / `ui.set_visible(e: entity, b: bool)` | `ui_rect.visible`: hidden elements and their children are not drawn, hit, navigated or laid out. |
 | `ui.get_position(e: entity) -> vec2` / `ui.set_position(e: entity, p: vec2)` | `ui_rect.position` (canvas units, offset of the pivot from the anchors). |
 | `ui.get_size(e: entity) -> vec2` / `ui.set_size(e: entity, s: vec2)` | `ui_rect.size` (canvas units). |
 | `ui.rect_position(e: entity) -> vec2` / `ui.rect_size(e: entity) -> vec2` | The element's on-screen bounding rect in pixels as last laid out (zero until it was drawn once). |
 | `ui.get_scroll(e: entity) -> vec2` / `ui.set_scroll(e: entity, offset: vec2)` | Scroll offset of a `ui_scroll_view` (canvas units, clamped to the content). |
-| `ui.focus(e: entity)` / `ui.clear_focus()` / `ui.focused() -> entity` | Keyboard/gamepad focus. Focus a menu's first button in `on_start` so keyboard players can navigate; arrows do not take the focus by themselves (Tab does). Only buttons, toggles, sliders and text fields can be focused. |
+| `ui.focus(e: entity)` / `ui.clear_focus()` / `ui.focused() -> entity` | Keyboard/gamepad focus. Focus a menu's first button in `on_start` so keyboard players can navigate; arrows do not take the focus by themselves (Tab does). Only buttons, toggles, sliders, text fields and dropdowns can be focused. |
 | `ui.clicked(e: entity) -> bool` / `ui.hovered(e: entity) -> bool` / `ui.pressed(e: entity) -> bool` | Polling alternative to the hooks: clicked this frame, under the pointer, held down. |
 | `ui.pointer_over_ui() -> bool` | The pointer is over UI that receives hits (or a `ui.button`). |
 | `ui.screen_to_canvas(e: entity, p: vec2) -> vec2` / `ui.canvas_to_screen(e: entity, p: vec2) -> vec2` | Convert between screen pixels and canvas units of `e`'s canvas (for world-space canvases, the point on the canvas plane). |

@@ -24,6 +24,9 @@ export var over_ui: bool = false
 export var health: float = 100.0
 export var ammo: int = 30
 export var escapes: int = 0
+export var quality: str = "High"
+export var quality_index: int = 3
+export var quality_changes: int = 0
 
 var main_menu: entity
 var pause_menu: entity
@@ -35,6 +38,7 @@ var resume_btn: entity
 var menu_btn: entity
 var volume_slider: entity
 var name_field: entity
+var quality_dropdown: entity
 var minimap_toggle: entity
 var credits: entity
 var health_fill: entity
@@ -56,6 +60,7 @@ fn on_start() {
     menu_btn = world.find("Main Menu Button")
     volume_slider = world.find("Volume Slider")
     name_field = world.find("Name Field")
+    quality_dropdown = world.find("Quality Dropdown")
     minimap_toggle = world.find("Minimap Toggle")
     credits = world.find("Credits")
     health_fill = world.find("Health Fill")
@@ -125,6 +130,14 @@ fn on_ui_value_changed(e: entity, value: float) {
 fn on_ui_text_changed(e: entity, text: str) {
     if e == name_field {
         player_name = text
+    }
+}
+
+fn on_ui_selection_changed(e: entity, index: int, text: str) {
+    if e == quality_dropdown {
+        quality_changes += 1
+        quality_index = index
+        quality = text
     }
 }
 

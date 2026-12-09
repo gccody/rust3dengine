@@ -131,6 +131,8 @@ pub enum Hook {
     UiFocus,
     /// `on_ui_cancel(e)`
     UiCancel,
+    /// `on_ui_selection_changed(e, index, text)`
+    UiSelectionChanged,
 }
 
 /// Accumulated cost of one script's hooks, for profiling by measurement
@@ -239,8 +241,8 @@ pub struct ScriptRuntime {
     on_animation_event: HookId,
     on_late_update: HookId,
     on_destination_reached: HookId,
-    /// UI hooks in [`Hook::UiClick`]..=[`Hook::UiCancel`] order.
-    ui_hooks: [HookId; 7],
+    /// UI hooks in [`Hook::UiClick`]..=[`Hook::UiSelectionChanged`] order.
+    ui_hooks: [HookId; 8],
     vm: Vm,
     modules: HashMap<String, CompiledScript>,
     /// Per entity, the kinds of runtime error it reported (at most
@@ -352,6 +354,7 @@ impl ScriptRuntime {
             hook(ui::SUBMIT_HOOK)?,
             hook(ui::FOCUS_HOOK)?,
             hook(ui::CANCEL_HOOK)?,
+            hook(ui::SELECTION_CHANGED_HOOK)?,
         ];
         let vm = Vm::with_config(VmConfig {
             instruction_budget: Some(budget),
@@ -551,6 +554,7 @@ impl ScriptRuntime {
             Hook::UiSubmit => self.ui_hooks[4],
             Hook::UiFocus => self.ui_hooks[5],
             Hook::UiCancel => self.ui_hooks[6],
+            Hook::UiSelectionChanged => self.ui_hooks[7],
         }
     }
 

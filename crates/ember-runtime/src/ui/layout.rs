@@ -33,9 +33,9 @@ use std::collections::{HashMap, HashSet};
 use ember_core::assets::AssetSource;
 use ember_core::glam::{Affine2, Affine3A, Mat4, Quat, Vec2, Vec3, Vec4};
 use ember_core::ui::{
-    UiCanvas, UiContentFit, UiFit, UiImage, UiLayout, UiLayoutElement, UiLayoutKind, UiRect,
-    UiRenderMode, UiScaleMode, UiScrollView, UiSlider, UiSliderDirection, UiText, UiTextField,
-    UiToggle,
+    UiCanvas, UiContentFit, UiDropdown, UiFit, UiImage, UiLayout, UiLayoutElement, UiLayoutKind,
+    UiRect, UiRenderMode, UiScaleMode, UiScrollView, UiSlider, UiSliderDirection, UiText,
+    UiTextField, UiToggle,
 };
 use ember_core::world::Uid;
 use ember_core::{EntityId, Inactive, Parent, SiblingOrder, World};
@@ -389,6 +389,52 @@ impl WorldMap {
         ))
     }
 
+    /// Depth of the canvas plane on screen: the normalized device depth at a screen pixel
+    /// `(x, y)` of any point on the plane is `a·x + b·y + c` (perspective division keeps
+    /// depth affine in screen space across a plane). Solved from three points of the `size`
+    /// canvas in front of the camera (corners, or points around the centre when a corner is
+    /// behind it). `None` when the plane is seen edge-on or no such points exist.
+    pub fn depth_plane(&self, size: Vec2) -> Option<crate::hud::DepthPlane> {
+        let c = size * 0.5;
+        let q = size * 0.25;
+        let triples = [
+            [Vec2::ZERO, Vec2::new(size.x, 0.0), Vec2::new(0.0, size.y)],
+            [c, c + Vec2::new(q.x, 0.0), c + Vec2::new(0.0, q.y)],
+        ];
+        triples.iter().find_map(|t| self.plane_through(t))
+    }
+
+    /// The screen-space depth plane through three canvas points (all in front of the camera).
+    fn plane_through(&self, points: &[Vec2; 3]) -> Option<crate::hud::DepthPlane> {
+        let mut s = [Vec3::ZERO; 3];
+        for (k, p) in points.iter().enumerate() {
+            let w = self.plane_to_world.transform_point3(p.extend(0.0));
+            let clip = self.view_proj * w.extend(1.0);
+            if clip.w <= 1e-4 {
+                return None;
+            }
+            let ndc = clip.truncate() / clip.w;
+            s[k] = Vec3::new(
+                (ndc.x + 1.0) * 0.5 * self.screen.x,
+                (1.0 - ndc.y) * 0.5 * self.screen.y,
+                ndc.z,
+            );
+        }
+        // Relative to the first point, so large pixel coordinates cost no precision.
+        let (d1, d2) = (s[1] - s[0], s[2] - s[0]);
+        let det = d1.x * d2.y - d2.x * d1.y;
+        // Under a square pixel of projected area: edge-on.
+        if det.abs() < 1.0 {
+            return None;
+        }
+        let a = (d1.z * d2.y - d2.z * d1.y) / det;
+        let b = (d1.x * d2.z - d2.x * d1.z) / det;
+        let coeffs = Vec3::new(a, b, s[0].z - a * s[0].x - b * s[0].y);
+        coeffs
+            .is_finite()
+            .then_some(crate::hud::DepthPlane { coeffs })
+    }
+
     /// The canvas point under a screen pixel (ray–plane intersection); `None` when the ray
     /// misses the canvas plane.
     pub fn unproject(&self, s: Vec2) -> Option<Vec2> {
@@ -460,6 +506,9 @@ pub struct CanvasInfo {
     pub size: Vec2,
     /// Sort order (draw and input order).
     pub sort_order: i32,
+    /// The canvas plane's depth on screen when the canvas is depth tested (world space with
+    /// [`UiCanvas::depth_test`]).
+    pub depth: Option<crate::hud::DepthPlane>,
 }
 
 /// One visible UI element.
@@ -509,10 +558,11 @@ pub struct ScrollInfo {
     pub content_size: Vec2,
 }
 
-/// Text a widget shows in another element (a text field's value or placeholder).
+/// Text a widget shows in another element (a text field's value or placeholder, a
+/// dropdown's selected option or placeholder).
 #[derive(Clone, Debug, PartialEq)]
 pub struct DrivenText {
-    /// The text field.
+    /// The text field or dropdown.
     pub field: EntityId,
     /// The characters to show (masked for passwords).
     pub text: String,
@@ -521,6 +571,9 @@ pub struct DrivenText {
     /// Placeholder color.
     pub placeholder_color: Vec4,
 }
+
+/// Color of a dropdown label showing the placeholder (nothing selected).
+pub const DROPDOWN_PLACEHOLDER_COLOR: Vec4 = Vec4::new(0.6, 0.6, 0.6, 0.8);
 
 /// Values widgets impose on other elements.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -531,7 +584,7 @@ pub struct Drives {
     pub hidden: HashSet<EntityId>,
     /// Scroll view of each scrolled content element.
     pub scrolled: HashMap<EntityId, EntityId>,
-    /// Text shown by text-field text elements.
+    /// Text shown by text-field text elements and dropdown labels.
     pub text: HashMap<EntityId, DrivenText>,
 }
 
@@ -595,6 +648,24 @@ impl Drives {
                     text,
                     placeholder,
                     placeholder_color: f.placeholder_color,
+                },
+            );
+        }
+        for (u, dd) in world.ecs().query::<(&Uid, &UiDropdown)>().iter() {
+            if !dd.label.is_valid() {
+                continue;
+            }
+            let (text, placeholder) = match dd.selected_text() {
+                Some(t) => (t.to_string(), false),
+                None => (dd.placeholder.clone(), true),
+            };
+            d.text.insert(
+                dd.label,
+                DrivenText {
+                    field: u.0,
+                    text,
+                    placeholder,
+                    placeholder_color: DROPDOWN_PLACEHOLDER_COLOR,
                 },
             );
         }
@@ -686,6 +757,8 @@ pub fn element_text_style(
         max_rows: 0,
         ellipsis: false,
         align: text.align,
+        direction: text.direction,
+        visual: false,
     }
 }
 
@@ -969,6 +1042,7 @@ fn canvas_info(
                 scale,
                 size: screen / scale,
                 sort_order,
+                depth: None,
             })
         }
         UiRenderMode::WorldSpace => {
@@ -1018,6 +1092,11 @@ fn canvas_info(
                 scale,
                 size,
                 sort_order,
+                depth: if canvas.depth_test {
+                    map.depth_plane(size)
+                } else {
+                    None
+                },
             })
         }
     }

@@ -24,7 +24,9 @@
 //! commands to physical pixels. Text is measured at its physical size so wrap points and
 //! ellipses match what the host finally rasterizes.
 
+pub mod bidi;
 pub mod draw;
+pub mod dropdown;
 pub mod image;
 mod interact;
 pub mod layout;
@@ -35,7 +37,7 @@ pub mod text_edit;
 use ember_core::assets::AssetSource;
 use ember_core::glam::Vec2;
 use ember_core::input::{InputState, MouseButton};
-use ember_core::ui::{UiButton, UiSlider, UiTextField, UiToggle};
+use ember_core::ui::{UiButton, UiDropdown, UiSlider, UiTextField, UiToggle};
 use ember_core::{EntityId, World};
 use ember_renderer::CameraDesc;
 
@@ -65,6 +67,9 @@ pub enum UiEvent {
     Focus(EntityId, bool),
     /// Cancel (Escape) was pressed while a widget had focus: `on_ui_cancel(e)`.
     Cancel(EntityId),
+    /// A dropdown's selection changed (new index and option text; `-1` and `""` when
+    /// cleared): `on_ui_selection_changed(e, index, text)`.
+    SelectionChanged(EntityId, i32, String),
 }
 
 impl UiEvent {
@@ -77,7 +82,8 @@ impl UiEvent {
             | UiEvent::TextChanged(e, _)
             | UiEvent::Submit(e, _)
             | UiEvent::Focus(e, _)
-            | UiEvent::Cancel(e) => *e,
+            | UiEvent::Cancel(e)
+            | UiEvent::SelectionChanged(e, _, _) => *e,
         }
     }
 }
@@ -137,9 +143,12 @@ pub struct UiSystem {
     field_font: Option<text::UiFont>,
     field_font_px: f32,
     field_password: bool,
+    field_direction: ember_core::ui::UiTextDirection,
     repeat: Option<(ember_core::input::Key, f64)>,
     time: f64,
     caret_epoch: f64,
+    /// The open dropdown list (at most one at a time).
+    dropdown: Option<dropdown::OpenList>,
     events: Vec<UiEvent>,
     pending: Vec<UiEvent>,
     immediate: Immediate,
@@ -177,9 +186,11 @@ impl Default for UiSystem {
             field_font: None,
             field_font_px: 16.0,
             field_password: false,
+            field_direction: ember_core::ui::UiTextDirection::Auto,
             repeat: None,
             time: 0.0,
             caret_epoch: 0.0,
+            dropdown: None,
             events: Vec::new(),
             pending: Vec::new(),
             immediate: Immediate::default(),
@@ -263,6 +274,42 @@ impl UiSystem {
         self.layout.as_ref()
     }
 
+    /// The dropdown whose list is open.
+    pub fn open_dropdown(&self) -> Option<EntityId> {
+        self.dropdown.as_ref().map(|d| d.entity)
+    }
+
+    /// The open dropdown list (its rows' geometry: [`dropdown::geometry`]).
+    pub fn open_list(&self) -> Option<&dropdown::OpenList> {
+        self.dropdown.as_ref()
+    }
+
+    /// Opens (`true`) or closes dropdown `e`'s list. Opening closes any other open list;
+    /// a dropdown that is not interactable cannot open.
+    pub fn set_dropdown_open(
+        &mut self,
+        world: &World,
+        e: EntityId,
+        open: bool,
+    ) -> Result<(), String> {
+        let Some(d) = world.get::<UiDropdown>(e) else {
+            return Err(format!("entity {e} is not a dropdown"));
+        };
+        if !open {
+            if self.open_dropdown() == Some(e) {
+                self.dropdown = None;
+            }
+            return Ok(());
+        }
+        if !d.interactable || !world.is_active(e) {
+            return Err(format!("dropdown {e} is not interactable"));
+        }
+        if self.open_dropdown() != Some(e) {
+            self.dropdown = Some(dropdown::OpenList::new(e, &d));
+        }
+        Ok(())
+    }
+
     /// Caret and selection (character indices) of the focused text field.
     pub fn text_edit(&self) -> Option<(usize, (usize, usize))> {
         self.edit.as_ref().map(|e| (e.caret(), e.selection()))
@@ -275,7 +322,7 @@ impl UiSystem {
             && !is_widget(world, e)
         {
             return Err(format!(
-                "entity {e} is not an interactive UI element (button, toggle, slider or text field)"
+                "entity {e} is not an interactive UI element (button, toggle, slider, text field or dropdown)"
             ));
         }
         let mut events = Vec::new();
@@ -296,6 +343,13 @@ impl UiSystem {
         }
         if let Some(old) = self.focus.take() {
             events.push(UiEvent::Focus(old, false));
+        }
+        if self
+            .dropdown
+            .as_ref()
+            .is_some_and(|d| Some(d.entity) != target)
+        {
+            self.dropdown = None;
         }
         self.edit = None;
         self.field_scroll = 0.0;
@@ -348,12 +402,13 @@ impl UiSystem {
     }
 }
 
-/// Is `e` a button, toggle, slider or text field?
+/// Is `e` a button, toggle, slider, text field or dropdown?
 pub fn is_widget(world: &World, e: EntityId) -> bool {
     world.has::<UiButton>(e)
         || world.has::<UiToggle>(e)
         || world.has::<UiSlider>(e)
         || world.has::<UiTextField>(e)
+        || world.has::<UiDropdown>(e)
 }
 
 /// Whether widget `e` is interactable by its own flag.
@@ -366,6 +421,9 @@ pub fn widget_interactable(world: &World, e: EntityId) -> Option<bool> {
     }
     if let Some(s) = world.get::<UiSlider>(e) {
         return Some(s.interactable);
+    }
+    if let Some(d) = world.get::<UiDropdown>(e) {
+        return Some(d.interactable);
     }
     world.get::<UiTextField>(e).map(|f| f.interactable)
 }

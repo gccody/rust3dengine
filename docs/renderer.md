@@ -7,9 +7,9 @@ frames apart from GPU resources (meshes, textures, environment).
 
 ```
 runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_lights, spot_lights,
-                                draws, debug_lines, settings, joint_matrices, morph_weights,
-                                debug_view, delta_time, particle_batches, particles,
-                                reflection_probes, irradiance_volumes, area_lights }
+                                draws, debug_lines, debug_triangles, settings, joint_matrices,
+                                morph_weights, debug_view, delta_time, particle_batches,
+                                particles, reflection_probes, irradiance_volumes, area_lights }
                           │
                           ▼
                 Renderer::render(ctx, &frame, &target_view, w, h)
@@ -173,7 +173,7 @@ strip parsing).
 | 5b | Depth of field | `R16Float` near-blur tiles (1/16 size) ×2, full-resolution `Rgba16Float`; all allocated on first use | Only when the view's depth of field is enabled, the camera is perspective and the view is not a data debug view (see *Depth of field*). Three passes: near-field tile maximum, tile dilation, gather. Tonemapping then reads this image instead of the forward result; bloom is built from the sharp image |
 | 6 | Tonemap + grading | Output format, or `Rgba8Unorm` when FXAA is on | See *Color grading*. sRGB is encoded in the shader for non-sRGB targets (`override ENCODE_SRGB`) |
 | 6b | FXAA | Output format | Runs on the sRGB-encoded image. It decodes to linear when the target is an sRGB format |
-| 7 | Wireframe overlay + debug lines | Output format + scene depth | Wireframe view only: every drawn mesh's unique edges as a `LineList` (orange, alpha-blended, depth-tested against the scene, pulled 0.2 % towards the camera). Then debug lines: lines with `depth_test` are drawn first with `GreaterEqual` against the scene depth, overlay lines follow |
+| 7 | Wireframe overlay + debug lines | Output format + scene depth | Wireframe view only: every drawn mesh's unique edges as a `LineList` (orange, alpha-blended, depth-tested against the scene, pulled 0.2 % towards the camera). Then debug triangles (`FrameDesc::debug_triangles`: translucent fills such as the editor's navmesh, alpha-blended and depth-tested with `GreaterEqual`, no depth write), then debug lines: lines with `depth_test` are drawn first with `GreaterEqual` against the scene depth, overlay lines follow |
 
 ### Lights and shadows
 

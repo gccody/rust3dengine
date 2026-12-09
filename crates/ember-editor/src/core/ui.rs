@@ -10,8 +10,9 @@
 
 use ember_runtime::core::glam::{Affine2, Vec2, Vec3, Vec4};
 use ember_runtime::core::ui::{
-    UiAlign, UiButton, UiCanvas, UiContentFit, UiFit, UiHAlign, UiImage, UiLayout, UiLayoutKind,
-    UiRect, UiRenderMode, UiScrollView, UiSlider, UiText, UiTextField, UiToggle, UiVAlign,
+    UiAlign, UiButton, UiCanvas, UiContentFit, UiDropdown, UiFit, UiHAlign, UiImage, UiLayout,
+    UiLayoutKind, UiRect, UiRenderMode, UiScrollView, UiSlider, UiText, UiTextField,
+    UiTextOverflow, UiToggle, UiVAlign,
 };
 use ember_runtime::core::{EntityId, Transform, World};
 use ember_runtime::hud::UiCommand;
@@ -46,6 +47,8 @@ pub enum UiPreset {
     Slider,
     /// A single-line text input.
     TextField,
+    /// A dropdown: a field showing the selected option, with a list that opens on click.
+    Dropdown,
     /// A clipped, scrollable list.
     ScrollView,
     /// A column layout.
@@ -58,7 +61,7 @@ pub enum UiPreset {
 
 impl UiPreset {
     /// Every preset, in menu order.
-    pub const ALL: [UiPreset; 13] = [
+    pub const ALL: [UiPreset; 14] = [
         UiPreset::Canvas,
         UiPreset::WorldCanvas,
         UiPreset::Panel,
@@ -68,6 +71,7 @@ impl UiPreset {
         UiPreset::Toggle,
         UiPreset::Slider,
         UiPreset::TextField,
+        UiPreset::Dropdown,
         UiPreset::ScrollView,
         UiPreset::VerticalLayout,
         UiPreset::HorizontalLayout,
@@ -86,6 +90,7 @@ impl UiPreset {
             UiPreset::Toggle => "toggle",
             UiPreset::Slider => "slider",
             UiPreset::TextField => "text_field",
+            UiPreset::Dropdown => "dropdown",
             UiPreset::ScrollView => "scroll_view",
             UiPreset::VerticalLayout => "vertical_layout",
             UiPreset::HorizontalLayout => "horizontal_layout",
@@ -105,6 +110,7 @@ impl UiPreset {
             UiPreset::Toggle => "Toggle",
             UiPreset::Slider => "Slider",
             UiPreset::TextField => "Text Field",
+            UiPreset::Dropdown => "Dropdown",
             UiPreset::ScrollView => "Scroll View",
             UiPreset::VerticalLayout => "Vertical Layout",
             UiPreset::HorizontalLayout => "Horizontal Layout",
@@ -310,6 +316,63 @@ fn build(w: &mut World, preset: UiPreset, parent: EntityId) -> EditorResult<Enti
                     placeholder: "Enter text...".into(),
                     text_entity: t,
                     ..UiTextField::default()
+                },
+            )?;
+            e
+        }
+        UiPreset::Dropdown => {
+            let e = spawn(w, "Dropdown", parent, fixed(Vec2::new(320.0, 48.0)))?;
+            put(w, e, solid(FIELD, 6.0))?;
+            let label = spawn(
+                w,
+                "Label",
+                e,
+                UiRect {
+                    anchor_min: Vec2::ZERO,
+                    anchor_max: Vec2::ONE,
+                    pivot: Vec2::new(0.0, 0.5),
+                    position: Vec2::new(16.0, 0.0),
+                    size: Vec2::new(-60.0, 0.0),
+                    ..UiRect::default()
+                },
+            )?;
+            put(
+                w,
+                label,
+                UiText {
+                    overflow: UiTextOverflow::Ellipsis,
+                    ..label_text("", 24.0, UiHAlign::Left)
+                },
+            )?;
+            let arrow = spawn(
+                w,
+                "Arrow",
+                e,
+                UiRect {
+                    anchor_min: Vec2::new(1.0, 0.5),
+                    anchor_max: Vec2::new(1.0, 0.5),
+                    pivot: Vec2::new(1.0, 0.5),
+                    position: Vec2::new(-14.0, 0.0),
+                    size: Vec2::splat(24.0),
+                    ..UiRect::default()
+                },
+            )?;
+            put(
+                w,
+                arrow,
+                UiText {
+                    raycast_target: false,
+                    ..label_text("▼", 16.0, UiHAlign::Center)
+                },
+            )?;
+            put(
+                w,
+                e,
+                UiDropdown {
+                    options: vec!["Option A".into(), "Option B".into(), "Option C".into()],
+                    value: 0,
+                    label,
+                    ..UiDropdown::default()
                 },
             )?;
             e
@@ -744,9 +807,39 @@ impl EditorCore {
         let (Some(a), Some(b)) = (to_local(target.min), to_local(target.max)) else {
             return Err(invalid("the rect is not on the canvas"));
         };
-        let mut local = Rect2 {
+        let local = Rect2 {
             min: a.min(b),
             max: a.max(b),
+        };
+        self.ui_rect_for_local(l, id, local, snap)
+    }
+
+    /// [`EditorCore::ui_rect_for_snapped`] for a target given in the element's parent space
+    /// (the space of its `ui_rect`, before its own rotation and scale: canvas units under an
+    /// unscaled parent). The scene view's handles drag in this space, so they work the same
+    /// inside rotated parents and on tilted world-space canvases.
+    pub fn ui_rect_for_local(
+        &self,
+        l: &ComputedLayout,
+        id: EntityId,
+        target: Rect2,
+        snap: Option<UiSnap>,
+    ) -> EditorResult<UiRect> {
+        if !(target.min.is_finite() && target.max.is_finite()) {
+            return Err(invalid("rect must be finite"));
+        }
+        let i = l
+            .index_of(id)
+            .ok_or_else(|| invalid(format!("entity {id} is not a visible UI element")))?;
+        let n = &l.nodes[i];
+        if n.controlled {
+            return Err(invalid(format!(
+                "entity {id} is placed by its parent's ui_layout; edit its ui_layout_element instead"
+            )));
+        }
+        let mut local = Rect2 {
+            min: target.min.min(target.max),
+            max: target.min.max(target.max),
         };
         let mut rect = self
             .active_world()
@@ -796,9 +889,26 @@ impl EditorCore {
         Ok(rect)
     }
 
+    /// Where `rect` would put element `id` in its parent's space (its unrotated rect, like
+    /// [`EditorCore::ui_rect_for_local`]'s target), so a drag can draw what it stores before
+    /// the next layout. `None` when the element is not laid out.
+    pub fn ui_local_rect_for(
+        &self,
+        l: &ComputedLayout,
+        id: EntityId,
+        rect: &UiRect,
+    ) -> Option<Rect2> {
+        let n = l.node(id)?;
+        Some(anchored_rect(
+            n.parent_rect,
+            &with_layout_anchors(l, id, rect),
+            [None, None],
+        ))
+    }
+
     /// Where `rect` would put element `id` on the screen of layout `l` (its unrotated rect,
-    /// like [`EditorCore::ui_rect_for`]'s target), so a drag can draw what it stores before
-    /// the next layout. `None` when the element is not laid out or the corners do not project.
+    /// like [`EditorCore::ui_rect_for`]'s target). `None` when the element is not laid out or
+    /// the corners do not project.
     pub fn ui_screen_rect_for(
         &self,
         l: &ComputedLayout,
@@ -806,11 +916,7 @@ impl EditorCore {
         rect: &UiRect,
     ) -> Option<Rect2> {
         let n = l.node(id)?;
-        let local = anchored_rect(
-            n.parent_rect,
-            &with_layout_anchors(l, id, rect),
-            [None, None],
-        );
+        let local = self.ui_local_rect_for(l, id, rect)?;
         let parent = n.parent.map_or(Affine2::IDENTITY, |p| l.nodes[p].xform);
         let map = l.canvases.get(n.canvas)?.map;
         let a = map.to_screen(parent.transform_point2(local.min))?;
