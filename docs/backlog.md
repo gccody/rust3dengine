@@ -108,17 +108,6 @@ Remaining after the r4-gameplay fixes:
   `t_local_shadow` and the 64-entry tile table (`MAX_SHADOW_TILES`) shared
   with point and spot lights. Needs GPU tests for the penumbra width and
   the tile budget.
-* Outlines need closed, opaque meshes (inverted hulls, see renderer.md
-  *Stylised materials*); open meshes, masked and blended materials get none.
-  Not done in the r6 follow-up. Plan: an optional screen-space outline for
-  those materials: draw their ids (or a 1-bit mask per outline colour) into
-  an `R8`/`R16Uint` target in the depth prepass, then a jump-flood pass
-  (log2(width) steps) gives each pixel the distance to the nearest masked
-  pixel, and the composite draws the outline colour where 0 < distance <=
-  width, depth-tested against the outlined object's depth so it stays
-  behind closer geometry. Costs one extra target and ~log2(32) = 5
-  fullscreen passes when any such material is on screen; blended surfaces
-  need their own mask draw since they are not in the prepass.
 * Custom shaders (r6): WGSL hooks only (no node graph, by design).
 * Particles: trails are expanded on the CPU (in parallel since 2026-12-09:
   0.58 ms per 32k points, 11.7 ms at the 2¹⁹-point cap, memory bound).

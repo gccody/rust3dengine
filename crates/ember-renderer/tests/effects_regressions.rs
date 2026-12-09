@@ -269,7 +269,9 @@ fn depth_of_field_targets_are_allocated_on_first_use() {
 /// Before the fix an outlined single-sided open mesh seen from behind turned into a solid
 /// silhouette of the outline color: the hull draws exactly the faces the object culls.
 /// Open meshes now get no hull, and neither do masked materials (the hull has no alpha
-/// test) or the data debug views.
+/// test) or the data debug views. Open and masked surfaces get screen-space outlines
+/// instead (`screen_space_outlines_ring_open_masked_and_blended_surfaces`), which never
+/// fill the inside of a silhouette.
 #[test]
 fn outlines_skip_open_meshes_masked_materials_and_data_views() {
     let Some((ctx, mut renderer)) = setup() else {
@@ -330,8 +332,8 @@ fn outlines_skip_open_meshes_masked_materials_and_data_views() {
     };
     assert!(ring(AlphaMode::Opaque, DebugView::Lit) > 200, "lit outline");
     assert!(
-        ring(AlphaMode::Mask(0.5), DebugView::Lit) < 20,
-        "masked: no hull"
+        ring(AlphaMode::Mask(0.5), DebugView::Lit) > 200,
+        "masked: a screen-space outline instead of the hull"
     );
     assert!(
         ring(AlphaMode::Opaque, DebugView::Normals) < 20,
@@ -626,4 +628,103 @@ fn probes_keep_only_their_filtered_maps_and_release_the_atlas() {
     // A destroyed probe still listed by a frame is ignored and does not reallocate.
     render(&mut renderer, &ctx, &with_probe, 64, 64);
     assert_eq!(renderer.reflection_probe_memory(), 0);
+}
+
+/// Outlines of the surfaces hulls cannot outline (open meshes, masked and blended
+/// materials) are drawn in screen space: a ring of the outline's width around the visible
+/// silhouette, never inside it, hidden by nearer geometry, with and without MSAA, and not
+/// for cut-away or invisible texels.
+#[test]
+fn screen_space_outlines_ring_open_masked_and_blended_surfaces() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    const S: u32 = 128;
+    let plane = renderer.create_mesh(&ctx, &MeshData::plane(Vec2::splat(2.0), 1));
+    let sphere = renderer.create_mesh(&ctx, &MeshData::uv_sphere(1.0, 64, 32));
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(1.0));
+    let outline = StylizedShading {
+        outline_width: 4.0,
+        outline_color: Vec3::new(0.0, 1.0, 0.0),
+        ..StylizedShading::default()
+    };
+    let cam = CameraDesc::look_at(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO, 0.8, 0.1, 100.0);
+    // Half the view's height at the origin is 4 tan(0.4): the plane's right edge column.
+    let px_per_unit = S as f32 * 0.5 / (4.0 * 0.4f32.tan());
+    let edge = (S as f32 * 0.5 + px_per_unit) as u32;
+    let facing = Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
+    for samples in [1, 4] {
+        let mut settings = flat_settings();
+        settings.msaa_samples = samples;
+        let mut shot = |draws: &[ember_renderer::DrawItem]| {
+            let frame = FrameDesc {
+                draws,
+                ..FrameDesc::new(cam, &settings)
+            };
+            render(&mut renderer, &ctx, &frame, S, S)
+        };
+        // An open plane facing the camera: green just outside its edge, red inside, and
+        // nothing beyond the width.
+        let material = MaterialParams {
+            stylized: outline,
+            ..emissive(Vec3::new(0.8, 0.0, 0.0))
+        };
+        let img = shot(&[draw(plane, material, facing, false)]);
+        let y = S / 2;
+        assert!(
+            img.pixel(edge + 2, y)[1] > 200,
+            "{samples}x: ring {:?}",
+            img.pixel(edge + 2, y)
+        );
+        assert!(img.pixel(edge + 8, y)[1] < 20, "{samples}x: past the width");
+        let inside = img.pixel(S / 2 + 10, y);
+        assert!(
+            inside[0] > 150 && inside[1] < 20,
+            "{samples}x: inside {inside:?}"
+        );
+
+        // A cube in front of the plane's right edge hides the ring there.
+        let blocker = Mat4::from_scale_rotation_translation(
+            Vec3::splat(0.6),
+            Quat::IDENTITY,
+            Vec3::new(1.0, 0.0, 1.0),
+        );
+        let img = shot(&[
+            draw(plane, material, facing, false),
+            draw(cube, emissive(Vec3::new(0.0, 0.0, 0.8)), blocker, false),
+        ]);
+        let p = img.pixel(edge + 2, y);
+        assert!(
+            p[1] < 20 && p[2] > 150,
+            "{samples}x: hidden by the cube: {p:?}"
+        );
+        // Elsewhere along the edge it is still there.
+        assert!(img.pixel(S / 2, (S as f32 * 0.5 + px_per_unit) as u32 + 2)[1] > 200);
+
+        // A masked sphere: the cut-out decides. Fully cut away: no outline.
+        let radius = ((1.0f32 / 15.0).sqrt() / 0.4f32.tan() * S as f32 * 0.5) as u32;
+        let ring_at = |img: &Image| img.pixel(S / 2 + radius + 2, S / 2)[1];
+        let masked = |alpha: f32| MaterialParams {
+            alpha_mode: AlphaMode::Mask(0.5),
+            base_color: Vec4::new(0.0, 0.0, 0.0, alpha),
+            stylized: outline,
+            ..emissive(Vec3::new(0.8, 0.0, 0.0))
+        };
+        assert!(ring_at(&shot(&[draw(sphere, masked(1.0), Mat4::IDENTITY, false)])) > 200);
+        assert!(ring_at(&shot(&[draw(sphere, masked(0.2), Mat4::IDENTITY, false)])) < 20);
+        // Blended: outlined where it is visible at all, not where it is fully transparent.
+        let blended = |alpha: f32| MaterialParams {
+            alpha_mode: AlphaMode::Blend,
+            base_color: Vec4::new(0.0, 0.0, 0.0, alpha),
+            stylized: outline,
+            ..emissive(Vec3::new(0.8, 0.0, 0.0))
+        };
+        let img = shot(&[draw(sphere, blended(0.5), Mat4::IDENTITY, false)]);
+        assert!(ring_at(&img) > 200, "{samples}x: blended ring");
+        assert!(
+            img.pixel(S / 2, S / 2)[1] < 20,
+            "{samples}x: not inside the glass"
+        );
+        assert!(ring_at(&shot(&[draw(sphere, blended(0.0), Mat4::IDENTITY, false)])) < 20);
+    }
 }

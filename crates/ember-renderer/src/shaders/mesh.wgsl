@@ -970,6 +970,26 @@ fn fs_outline(in: OutlineOut) -> @location(0) vec4<f32> {
     return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(MAX_HDR)), 1.0);
 }
 
+// Seeds of the screen-space outlines (open, masked and blended surfaces, see
+// `renderer/outline_flood.rs`): the outline colour, fogged like the surface, and its width.
+// Masked materials keep their cut-outs; blended ones seed where they are visible at all.
+// Draws without an outline (batched with outlined ones) seed nothing.
+@fragment
+fn fs_outline_seed(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let d = draws[in.draw];
+    if d.outline.w <= 0.0 || !lod_fade_keeps(d.toon.w, in.clip.xy) {
+        discard;
+    }
+    if d.alpha.y > 0.5 {
+        let cut = select(0.02, d.alpha.x, d.alpha.y < 1.5);
+        if coverage(in, front) < cut {
+            discard;
+        }
+    }
+    let c = apply_fog(d.outline.rgb, in.world_pos);
+    return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(MAX_HDR)), d.outline.w);
+}
+
 // Overdraw debug view: every fragment adds one (additive blending, no depth test). Masked
 // materials still discard their cut-out texels.
 @fragment

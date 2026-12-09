@@ -180,7 +180,7 @@ pub fn stylized_ui(u: &mut Ui, salt: u64, s: &mut StylizedShading) -> bool {
         c |= row_with_tip(
             u,
             "Outline",
-            Some("Outline width in pixels (0 = none). Drawn around opaque and cutout surfaces."),
+            Some("Outline width in pixels (0 = none). Drawn around every surface: closed opaque meshes get an inverted hull, open, cutout and transparent ones a screen-space outline."),
             |u| widgets::drag_f32(u, &mut s.outline_width, 0.1, 0.0..=MAX_OUTLINE_WIDTH).changed(),
         );
         let outline = s.outline_width > 0.0;

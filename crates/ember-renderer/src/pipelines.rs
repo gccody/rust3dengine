@@ -93,6 +93,9 @@ pub(crate) struct ForwardPipelines {
     pub blend: [wgpu::RenderPipeline; 4],
     /// Inverted-hull outlines (front faces culled), indexed by `mirrored`.
     pub outline: [wgpu::RenderPipeline; 2],
+    /// Seeds of the screen-space outlines (single sample whatever the forward pass uses;
+    /// see `renderer::outline_flood`), indexed like `main`.
+    pub outline_seed: [wgpu::RenderPipeline; 4],
 }
 
 /// The mesh module of one custom material shader and its pipelines (created on first use
@@ -1348,6 +1351,28 @@ impl Pipelines {
                 Some(PREMULTIPLIED),
                 &reversed_test,
             ),
+            outline_seed: MESH_VARIANTS.map(|raster| {
+                Self::mesh_pipeline(
+                    device,
+                    &MeshPipelineDesc {
+                        label: "outline seed pipeline",
+                        module,
+                        layout: &layouts.main,
+                        fragment: Some(MeshFragment {
+                            entry: "fs_outline_seed",
+                            format: Some(crate::renderer::OUTLINE_SEED_FORMAT),
+                            blend: None,
+                            constants: &[],
+                        }),
+                        depth: reversed_write.clone(),
+                        raster,
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        deformed,
+                        vertex: VertexStage::Main,
+                        samples: 1,
+                    },
+                )
+            }),
             // The hull's back faces only (front faces culled), written into the depth so
             // nearer geometry hides the outline.
             outline: [wgpu::FrontFace::Ccw, wgpu::FrontFace::Cw].map(|front_face| {
