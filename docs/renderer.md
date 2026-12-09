@@ -512,8 +512,12 @@ Draws are batched by shader (`0` = built-in): each custom shader has its own for
 prepass, shadow and outline pipelines (rigid always, deformed when a skinned or morphed mesh
 uses it). They are built on worker threads, each inside its own error scopes (scopes are
 per thread): `create_custom_shader` prewarms the rigid set at the last frame's sample count,
-and a frame that needs a missing set starts its build and draws those materials with the
-built-in pipelines until it is ready. `render_to_rgba` and reflection probe captures wait for
+and a frame that needs a missing set starts its build and **hides** the draws of those
+materials (ordinary draws and instance batches, in every pass) until it is ready: a
+material appears with its own look or not at all, never briefly with the built-in shading
+(a cut-out or displaced material would show the wrong silhouette). Precompiling everything
+up front was rejected: the deformed and multisampled sets are only known once a frame needs
+them, and compiling them on the frame thread is the stall the workers exist to avoid. `render_to_rgba` and reflection probe captures wait for
 the sets they need (`wait_for_custom_shaders` waits for all;
 `custom_shader_builds_pending` and `custom_shader_ready` report progress). No wgpu pipeline
 cache is used (Vulkan-only and optional); driver shader caches make rebuilds cheap. A shader
@@ -1158,10 +1162,15 @@ of the lights uniform, so they cost nothing per draw.
   rotation) and `cast_shadows`. The size (with `size_over_lifetime`) scales the mesh
   uniformly; the particle colour (start colour × `color_over_lifetime`, clamped to 0–1)
   tints the material's base colour, alpha included (use a `Blend` material to fade meshes
-  out), and `intensity` scales the material's emission. They are ordinary `DrawItem`s, so
-  they are lit, shadowed, fogged and batched like any mesh (`ember_runtime::particle_meshes`
-  computes the transforms; local-space emitters carry them with their drawn position and
-  rotation, not their scale).
+  out), and `intensity` scales the material's emission. Each emitter (per mesh primitive)
+  reaches the renderer as one `InstanceBatch` over `FrameDesc::mesh_instances` (a
+  `MeshInstance` is a transform and a tint): the renderer resolves its mesh, material and
+  pipeline once, writes every instance's draw data in one loop and culls, sorts and
+  shadow-casts the batch as one object, so it is one instanced call per pass, lit, shadowed
+  and fogged like any mesh (`ember_runtime::particle_meshes` computes the transforms;
+  local-space emitters carry them with their drawn position and rotation, not their scale).
+  At most `MAX_FRAME_MESH_INSTANCES` (131 072) instances are drawn per frame, fewer when the
+  device's storage-binding limit is small; the rest are dropped with one warning.
 - Trails: `particle_emitter.trails` (off by default): `enabled`, `mode` (`PerParticle`:
   each particle records its path; `Ribbon`: one strip through the live particles, newest to
   oldest), `max_points` (2–64 per trail), `min_distance` (metres moved before a point is
@@ -1216,8 +1225,8 @@ of the lights uniform, so they cost nothing per draw.
   list with an entity picker per entry.
 - Level of detail: a `lod` component lists coarser meshes for an entity's mesh renderer
   (`levels: [{mesh, screen_size}]`, at most 8; the mesh renderer's own mesh is LOD 0 and its
-  material applies to every level), plus `cull_screen_size`, `cull_distance`, `hysteresis`
-  and `force_level`. During extraction `SceneRenderer` measures the bounding sphere of the
+  material applies to every level), plus `cull_screen_size`, `cull_distance`, `hysteresis`,
+  `fade_time` and `force_level`. During extraction `SceneRenderer` measures the bounding sphere of the
   LOD 0 bounds under the drawn transform against the view's camera: its screen size is the
   fraction of the view height the sphere's diameter covers (`r / (d · tan(fov/2))`, or
   `r / half_height` for orthographic cameras). Level `i` is used while the size is below
@@ -1227,7 +1236,16 @@ of the lights uniform, so they cost nothing per draw.
   offscreen captures of `render_to_rgba` remember separately, so a screenshot from another
   camera does not disturb the viewport): a finer level only returns once the
   size exceeds its threshold by `hysteresis` (default 10 %), and a distance-culled object only
-  reappears inside `cull_distance / (1 + hysteresis)`. Shadows use the chosen mesh too. A
+  reappears inside `cull_distance / (1 + hysteresis)`. In the live view a switch
+  **cross-fades** over `fade_time` seconds (default 0.25, at most 5; 0 switches instantly):
+  both levels draw, the new one with `DrawItem::fade = t` and the old one with `-t`, and the
+  mesh shader discards each pixel by interleaved gradient noise, so the two cover
+  complementary pixels (a screen-door fade: both stay opaque, depth-tested and shadowed,
+  with no transparency sorting). Fading draws use the alpha-masked pipelines. A switch back
+  mid-fade reverses from where it was. Fades advance by the time between live frames
+  (capped at 0.1 s) or a fixed step (`SceneRenderer::set_lod_fade_step`);
+  `SceneRenderer::lod_fade(id)` reports one in progress. Screenshots, offscreen captures and
+  editor previews switch instantly. Shadows use the chosen mesh too. A
   coarser glTF level is skinned only when it uses the same skin as LOD 0. Model import groups
   sibling nodes named `<name>_LOD0`, `<name>_LOD1`, ... (case-insensitive; a plain `<name>`
   sibling counts as LOD 0) into one entity with a `lod` component (thresholds 0.5, 0.25, ...);
@@ -1524,9 +1542,10 @@ WGPU_BACKEND=gl cargo test -p ember-renderer` (llvmpipe OpenGL).
   animate).
 - Particles are simulated on the CPU by design (see *Scene integration*: scripts drive and
   count them deterministically, headless runs need no GPU, collisions use the physics
-  world). Trails are CPU-built strips; mesh particles are ordinary mesh draws the runtime
-  prepares per particle (about 1 ms per thousand; at most 10 000 drawn per emitter, keep
-  an emitter at 2 000 or fewer). Alpha particles are sorted within a
+  world). Trails are CPU-built strips; mesh particles are GPU-instanced (one call per
+  emitter and pass) but their per-instance draw data is still written on the CPU every
+  frame (about 0.1 ms per thousand; at most 50 000 drawn per emitter, keep an emitter at
+  10 000 or fewer). Alpha particles are sorted within a
   batch; separate alpha emitters that overlap in depth are ordered per batch. Lit
   particles take no local light shadows.
 - Screen-space reflections only show what is on screen: off-screen and hidden objects fall

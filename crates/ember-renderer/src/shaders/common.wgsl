@@ -32,7 +32,8 @@ struct DrawData {
     // Deformed draws: x first joint matrix, y joint count (0: not skinned), z first morph
     // weight, w morph target count (0: not morphed).
     deform: vec4<u32>,
-    // Toon shading: x bands (0 = PBR), y band smoothness, z highlight strength.
+    // Toon shading: x bands (0 = PBR), y band smoothness, z highlight strength; w: the
+    // level-of-detail cross-fade (`lod_fade_keeps`).
     toon: vec4<f32>,
     // Rim light: rgb color * strength, w falloff power.
     rim: vec4<f32>,
@@ -47,6 +48,22 @@ struct DrawData {
 @group(0) @binding(2) var<storage, read> instance_indices: array<u32>;
 @group(0) @binding(3) var<storage, read> joint_matrices: array<mat4x4<f32>>;
 @group(0) @binding(4) var<storage, read> morph_weights: array<f32>;
+
+// Level-of-detail cross-fade (`DrawItem::fade`): whether a draw fading by `fade` covers the
+// pixel at `frag` (framebuffer coordinates). Interleaved gradient noise spreads the kept
+// pixels evenly; a level fading in at t keeps the pixels below t and the one fading out
+// (-t) the others, so together they cover every pixel exactly once.
+fn lod_fade_keeps(fade: f32, frag: vec2<f32>) -> bool {
+    if fade == 0.0 {
+        return true;
+    }
+    let p = floor(frag);
+    let noise = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+    if fade > 0.0 {
+        return noise < fade;
+    }
+    return noise >= -fade;
+}
 
 // Direction from a world point towards the viewer. Orthographic cameras (camera_pos.w = 0)
 // have parallel view rays along the camera's forward axis.

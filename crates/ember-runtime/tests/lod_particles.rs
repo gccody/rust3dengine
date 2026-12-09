@@ -1,6 +1,6 @@
 //! Level of detail and particles from scene data to pixels: glTF `_LOD<n>` meshes become one
 //! entity with a `Lod`, the scene renderer picks the level per frame (with hysteresis and a
-//! cull distance), particle emitters simulate through the game loop (honouring time scale and
+//! cull distance, cross-fading switches in the live view), particle emitters simulate through the game loop (honouring time scale and
 //! inactive entities) and draw as billboards, meshes or trails. GPU tests skip without an
 //! adapter.
 
@@ -272,6 +272,188 @@ fn level_hysteresis_is_remembered_per_view() {
     assert_eq!(renderer.lod_choice(rock), Some(LodChoice::Level(0)));
     // ... does not reset the live view's memory: within the band it stays coarse.
     assert_eq!(live(&mut renderer, 11.9), Some(LodChoice::Level(2)));
+}
+
+/// Renders a live frame (the view that cross-fades) of `world` and reads it back.
+#[allow(clippy::too_many_arguments)]
+fn live_pixels(
+    ctx: &GpuContext,
+    renderer: &mut SceneRenderer,
+    world: &World,
+    settings: &SceneSettings,
+    assets: &dyn AssetSource,
+    camera: CameraDesc,
+    w: u32,
+    h: u32,
+) -> Vec<u8> {
+    let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("live view"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    renderer.render(
+        ctx,
+        world,
+        settings,
+        assets,
+        camera,
+        &[],
+        &[],
+        &[],
+        &view,
+        w,
+        h,
+    );
+    let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("live readback"),
+        size: u64::from(row * h),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    encoder.copy_texture_to_buffer(
+        target.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: Some(h),
+            },
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    ctx.queue.submit([encoder.finish()]);
+    buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    ctx.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    let data = buffer.slice(..).get_mapped_range().unwrap();
+    (0..h as usize)
+        .flat_map(|y| {
+            let start = y * row as usize;
+            data[start..start + w as usize * 4].to_vec()
+        })
+        .collect()
+}
+
+#[test]
+fn live_level_switches_cross_fade() {
+    let Some(ctx) = gpu() else { return };
+    let assets = assets();
+    let (world, rock) = rock_world(assets.as_ref());
+    world.get_mut::<Lod>(rock).unwrap().fade_time = 0.4;
+    let settings = dark_settings();
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    renderer.set_lod_fade_step(Some(0.1));
+    let (w, h) = (64u32, 64u32);
+    let camera = |distance: f32| {
+        CameraDesc::look_at(
+            Vec3::new(0.0, 0.5, distance),
+            Vec3::new(0.0, 0.5, 0.0),
+            0.6,
+            0.1,
+            500.0,
+        )
+    };
+    // (red-dominant, green-dominant) pixels around the rock's centre.
+    let shoot = |renderer: &mut SceneRenderer, world: &World, distance: f32| {
+        let px = live_pixels(
+            &ctx,
+            renderer,
+            world,
+            &settings,
+            assets.as_ref(),
+            camera(distance),
+            w,
+            h,
+        );
+        let (mut red, mut green) = (0, 0);
+        for y in h / 2 - 3..=h / 2 + 3 {
+            for x in w / 2 - 3..=w / 2 + 3 {
+                let i = ((y * w + x) * 4) as usize;
+                let (r, g, b) = (px[i], px[i + 1], px[i + 2]);
+                if r > g && r > b {
+                    red += 1;
+                } else if g > r && g > b {
+                    green += 1;
+                }
+            }
+        }
+        (red, green)
+    };
+    let (red, green) = shoot(&mut renderer, &world, 3.0);
+    assert!(
+        red > 40 && green == 0,
+        "LOD0 alone: {red} red, {green} green"
+    );
+    assert_eq!(
+        renderer.lod_fade(rock),
+        None,
+        "the first frame does not fade"
+    );
+
+    // Switching to LOD1 fades over 0.4 s (four frames of 0.1 s), both levels meanwhile.
+    let (red, green) = shoot(&mut renderer, &world, 9.0);
+    let fade = renderer.lod_fade(rock).unwrap();
+    assert_eq!(fade.from, LodChoice::Level(0));
+    assert!((fade.progress - 0.25).abs() < 1e-5, "{fade:?}");
+    assert!(
+        red > 0 && green > 0,
+        "both levels: {red} red, {green} green"
+    );
+    let (_, mid_green) = shoot(&mut renderer, &world, 9.0);
+    let (_, late_green) = shoot(&mut renderer, &world, 9.0);
+    assert!(
+        late_green > mid_green,
+        "LOD1 takes over: {mid_green} → {late_green}"
+    );
+    let (red, green) = shoot(&mut renderer, &world, 9.0);
+    assert_eq!(renderer.lod_fade(rock), None, "complete");
+    assert!(
+        red == 0 && green > 40,
+        "LOD1 alone: {red} red, {green} green"
+    );
+
+    // Screenshots switch at once and leave the live fade state alone.
+    renderer
+        .render_to_rgba(
+            &ctx,
+            &world,
+            &settings,
+            assets.as_ref(),
+            camera(3.0),
+            &[],
+            &[],
+            w,
+            h,
+        )
+        .unwrap();
+    assert_eq!(renderer.lod_choice(rock), Some(LodChoice::Level(0)));
+    assert_eq!(renderer.lod_fade(rock), None);
+
+    // A fade time of 0 switches instantly.
+    world.get_mut::<Lod>(rock).unwrap().fade_time = 0.0;
+    let (red, green) = shoot(&mut renderer, &world, 3.0);
+    assert_eq!(renderer.lod_fade(rock), None);
+    assert!(red > 40 && green == 0, "{red} red, {green} green");
 }
 
 fn emitter() -> ParticleEmitter {
@@ -631,4 +813,107 @@ fn game_particles_land_on_colliders_and_fire_sub_emitters() {
     let (left, splashes) = run(false);
     assert_eq!(left, 8, "no ground: the drops keep falling");
     assert!(splashes.is_empty());
+}
+
+/// CPU cost of mesh particles per frame (extraction and renderer preparation, the part that
+/// grows with the particle count), against the same scene without them. Prints the cost per
+/// thousand particles. Run with
+/// `cargo test --release -p ember-runtime --test lod_particles -- --ignored --nocapture mesh_particle_cpu_cost`.
+#[test]
+#[ignore = "performance measurement"]
+fn mesh_particle_cpu_cost() {
+    let Some(ctx) = gpu() else { return };
+    let assets = assets();
+    let settings = dark_settings();
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 4.0, 30.0), Vec3::ZERO, 0.8, 0.1, 200.0);
+    let measure = |count: u32| {
+        let mut world = World::new();
+        let sun = world.spawn_named("Sun");
+        world.insert(sun, DirectionalLight::default()).unwrap();
+        let debris = world.spawn_named("Debris");
+        world.insert(debris, Transform::default()).unwrap();
+        world
+            .insert(
+                debris,
+                ParticleEmitter {
+                    rate: 0.0,
+                    looping: false,
+                    bursts: vec![ember_runtime::core::ParticleBurst {
+                        count,
+                        ..Default::default()
+                    }],
+                    max_particles: count.max(1),
+                    lifetime: FloatRange {
+                        min: 100.0,
+                        max: 100.0,
+                    },
+                    speed: FloatRange { min: 0.0, max: 0.0 },
+                    shape: EmitterShape::Box {
+                        half_extents: Vec3::splat(10.0),
+                    },
+                    size: FloatRange { min: 0.2, max: 0.4 },
+                    angular_velocity: FloatRange {
+                        min: -90.0,
+                        max: 90.0,
+                    },
+                    mesh: Some(ParticleMesh::default()),
+                    ..ParticleEmitter::default()
+                },
+            )
+            .unwrap();
+        world.update_global_transforms();
+        let mut system = particles::ParticleSystem::new();
+        system.update(&mut world, 1.0 / 60.0, 1.0 / 60.0);
+        let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+        let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("perf target"),
+            size: wgpu::Extent3d {
+                width: 640,
+                height: 360,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut times = Vec::new();
+        let frames = 60;
+        for frame in 0..frames + 10 {
+            // The particles spin every frame, so nothing can be reused.
+            system.update(&mut world, 1.0 / 60.0, 1.0 / 60.0);
+            let start = std::time::Instant::now();
+            let prepared = renderer.prepare(
+                &ctx,
+                &world,
+                &settings,
+                assets.as_ref(),
+                camera,
+                &[],
+                &[],
+                640,
+                360,
+            );
+            let cpu = start.elapsed().as_secs_f64();
+            let encoder = renderer.record(&ctx, prepared, &[], &view);
+            ctx.queue.submit([encoder.finish()]);
+            let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
+            if frame >= 10 {
+                times.push(cpu);
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        times[times.len() / 2] * 1000.0
+    };
+    let base = measure(0);
+    for count in [2_000u32, 10_000, 50_000] {
+        let ms = measure(count);
+        eprintln!(
+            "{count} mesh particles: {ms:.2} ms (empty {base:.2} ms) -> {:.3} ms per thousand",
+            (ms - base) / f64::from(count) * 1000.0
+        );
+    }
 }

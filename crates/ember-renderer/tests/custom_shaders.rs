@@ -528,7 +528,7 @@ fn pipelines_build_on_workers_and_readbacks_wait_for_them() {
     use ember_renderer::wgpu;
     // Custom pipelines are built by worker threads (a large shader's driver compile must
     // not stall frames): creating a shader prewarms its rigid set, live frames start the
-    // sets they miss and draw built-in meanwhile, and read-back frames wait, so the very
+    // sets they miss and hide those draws meanwhile, and read-back frames wait, so the very
     // first screenshot already shows the custom look.
     let Some((ctx, mut renderer)) = setup() else {
         return;

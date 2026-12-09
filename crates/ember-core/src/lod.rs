@@ -12,6 +12,12 @@
 //! rule has **hysteresis**: an object only switches back to a *finer* level once its screen
 //! size exceeds the threshold by `hysteresis` (10 % by default). The renderer bridge keeps
 //! the previous choice per entity and view.
+//!
+//! A switch still swaps one mesh for another in a single frame, which reads as a pop on
+//! large objects. With `fade_time` above 0 the live view **cross-fades** instead: for that
+//! long both levels draw, the new one dithered in and the old one dithered out over
+//! complementary pixels (a screen-door fade, so both stay opaque and depth-correct, with no
+//! transparency sorting). Screenshots and other offscreen captures switch instantly.
 
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +25,11 @@ use crate::components::MeshSource;
 
 /// Levels beyond this many (after LOD 0) are ignored.
 pub const MAX_LOD_LEVELS: usize = 8;
+/// Default [`Lod::fade_time`] (seconds): short enough that the two levels are rarely seen
+/// together, long enough to hide the switch.
+pub const DEFAULT_LOD_FADE_TIME: f32 = 0.25;
+/// Longest [`Lod::fade_time`] honoured (seconds).
+pub const MAX_LOD_FADE_TIME: f32 = 5.0;
 
 /// One coarser mesh of a [`Lod`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -57,6 +68,8 @@ pub struct Lod {
     /// Always draw this level (0 = the mesh renderer's own mesh), e.g. to inspect one in
     /// the editor; `None` selects automatically.
     pub force_level: Option<u32>,
+    /// Seconds a level switch cross-fades over in the live view (0 = switch instantly).
+    pub fade_time: f32,
 }
 
 impl Default for Lod {
@@ -67,6 +80,7 @@ impl Default for Lod {
             cull_distance: 0.0,
             hysteresis: 0.1,
             force_level: None,
+            fade_time: DEFAULT_LOD_FADE_TIME,
         }
     }
 }
@@ -114,6 +128,16 @@ impl Lod {
             self.hysteresis.clamp(0.0, 1.0)
         } else {
             0.1
+        }
+    }
+
+    /// Sanitized cross-fade time in seconds, `0..=MAX_LOD_FADE_TIME` (non-finite = 0).
+    #[must_use]
+    pub fn fade_time_clamped(&self) -> f32 {
+        if self.fade_time.is_finite() {
+            self.fade_time.clamp(0.0, MAX_LOD_FADE_TIME)
+        } else {
+            0.0
         }
     }
 
@@ -245,6 +269,25 @@ mod tests {
             Lod::default().select(0.0001, 1e6, None),
             LodChoice::Level(0)
         );
+    }
+
+    #[test]
+    fn fade_time_is_sanitized_and_defaults_for_old_scenes() {
+        assert_eq!(Lod::default().fade_time_clamped(), DEFAULT_LOD_FADE_TIME);
+        let at = |fade_time| {
+            Lod {
+                fade_time,
+                ..Lod::default()
+            }
+            .fade_time_clamped()
+        };
+        assert_eq!(at(-1.0), 0.0);
+        assert_eq!(at(f32::NAN), 0.0);
+        assert_eq!(at(f32::INFINITY), 0.0);
+        assert_eq!(at(60.0), MAX_LOD_FADE_TIME);
+        // Scenes saved before cross-fades get the default.
+        let old: Lod = ron::from_str("(cull_distance: 50.0)").unwrap();
+        assert_eq!(old.fade_time, DEFAULT_LOD_FADE_TIME);
     }
 
     #[test]

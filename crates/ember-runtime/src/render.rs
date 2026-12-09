@@ -779,6 +779,8 @@ pub struct SceneRenderer {
     particles: crate::particles::ParticleExtraction,
     /// This frame's mesh particles (drawn through [`Self::draws`]).
     mesh_particles: crate::particle_meshes::MeshExtraction,
+    /// This frame's mesh particle batches (over `mesh_particles.instances`).
+    instance_batches: Vec<ember_renderer::InstanceBatch>,
     /// This frame's particle trails.
     trails: crate::particle_trails::TrailExtraction,
     /// Level-of-detail hysteresis memory per view: the live view ([`Self::render`]) and
@@ -790,6 +792,13 @@ pub struct SceneRenderer {
     /// Editor previews: entities that always draw one level (see
     /// [`Self::set_lod_overrides`]).
     lod_overrides: BTreeMap<EntityId, u32>,
+    /// Fixed time step of level-of-detail cross-fades (see [`Self::set_lod_fade_step`]);
+    /// `None` uses the time between live frames.
+    lod_fade_step: Option<f32>,
+    /// When the last live view was extracted (the clock of cross-fades).
+    lod_clock: Option<Instant>,
+    /// Seconds cross-fades advance this extraction (0 offscreen).
+    lod_dt: f32,
     /// Particle texture handles by path, so a textured emitter costs no key allocation per
     /// frame; cleared whenever a cached texture is dropped.
     particle_textures: HashMap<String, Option<TextureHandle>>,
@@ -886,11 +895,12 @@ fn fill_draws(draws: &mut Vec<DrawItem>, fills: &[CachedFill<'_>], owners: &[u32
 /// enough that `f32` keeps sub-millisecond precision.
 pub const SHADER_TIME_WRAP: f32 = 4096.0;
 
-/// Level of detail drawn per entity by a view's last frame (hysteresis), and this frame's.
+/// Level of detail drawn per entity by a view's last frame (hysteresis) with its
+/// cross-fade, and this frame's.
 #[derive(Debug, Default)]
 struct LodMemory {
-    choices: HashMap<EntityId, LodChoice>,
-    next: HashMap<EntityId, LodChoice>,
+    choices: HashMap<EntityId, (LodChoice, Option<crate::lod::LodFade>)>,
+    next: HashMap<EntityId, (LodChoice, Option<crate::lod::LodFade>)>,
 }
 
 /// Which hysteresis memory an extraction uses (see `SceneRenderer::lod_views`).
@@ -953,10 +963,14 @@ impl SceneRenderer {
             decals: Vec::new(),
             particles: crate::particles::ParticleExtraction::default(),
             mesh_particles: crate::particle_meshes::MeshExtraction::default(),
+            instance_batches: Vec::new(),
             trails: crate::particle_trails::TrailExtraction::default(),
             lod_views: Default::default(),
             lod_view: LodView::Live,
             lod_overrides: BTreeMap::new(),
+            lod_fade_step: None,
+            lod_clock: None,
+            lod_dt: 0.0,
             particle_textures: HashMap::new(),
             hud: HudRenderer::new(),
             probes: crate::render_effects::ProbeCache::default(),
@@ -1064,6 +1078,12 @@ impl SceneRenderer {
         if self.lod_overrides != *overrides {
             self.lod_overrides.clone_from(overrides);
         }
+    }
+
+    /// Makes level-of-detail cross-fades advance by `step` seconds per live frame instead
+    /// of the time between frames (`None`), for reproducible captures and tests.
+    pub fn set_lod_fade_step(&mut self, step: Option<f32>) {
+        self.lod_fade_step = step.filter(|s| s.is_finite() && *s >= 0.0);
     }
 
     /// Selects what the following frames show (lit image or a debug visualisation).
@@ -1705,6 +1725,18 @@ impl SceneRenderer {
         drop(gather);
         self.lod_view = view;
         self.lod_views[view as usize].next.clear();
+        self.lod_dt = match view {
+            // Offscreen captures switch levels instantly.
+            LodView::Offscreen => 0.0,
+            LodView::Live => {
+                let now = Instant::now();
+                let wall = self
+                    .lod_clock
+                    .map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.1));
+                self.lod_clock = Some(now);
+                self.lod_fade_step.unwrap_or(wall)
+            }
+        };
         self.extract_count += 1;
         let meshes = ember_core::profiler::scope("extract: meshes");
         // Only what changed since the last extraction of this view when the draws are still
@@ -2146,23 +2178,26 @@ impl SceneRenderer {
     ) -> bool {
         let cacheable = lod.is_none();
         let first = self.draws.len();
-        let mesh = match &lod {
+        let (mesh, fading) = match &lod {
             Some(lod) => {
-                match self.select_lod(ctx, assets, camera, id, lod, &mr.mesh, &transform) {
-                    // A level whose model node is gone (its model now generates fewer
-                    // levels than the component was made for) draws the next finer
-                    // level that exists instead of nothing.
-                    LodChoice::Level(i) => (0..=i)
-                        .rev()
-                        .filter_map(|level| lod.mesh(level, &mr.mesh))
-                        .find(|mesh| self.mesh_node_exists(ctx, assets, mesh)),
-                    LodChoice::Culled => None,
-                }
+                let (choice, fade) =
+                    self.select_lod(ctx, assets, camera, id, lod, &mr.mesh, &transform);
+                let mesh = self.lod_mesh(ctx, assets, lod, &mr.mesh, choice);
+                // A fade between two levels that draw the same mesh is no fade.
+                let fading = fade.and_then(|f| {
+                    let old = self.lod_mesh(ctx, assets, lod, &mr.mesh, f.from);
+                    (old != mesh).then_some((old, f.fades()))
+                });
+                (mesh, fading)
             }
-            None => Some(&mr.mesh),
+            None => (Some(&mr.mesh), None),
         };
+        let (fade_in, fade_out) = fading.map_or((0.0, 0.0), |(_, fades)| fades);
         if let Some(mesh) = mesh {
-            self.push_mesh(ctx, world, assets, id, mr, mesh, transform);
+            self.push_mesh(ctx, world, assets, id, mr, mesh, transform, fade_in);
+        }
+        if let Some((Some(old), _)) = fading {
+            self.push_mesh(ctx, world, assets, id, mr, old, transform, fade_out);
         }
         // Only entities with a mesh of their own are cached (no level of detail): the
         // deforming node is the mesh renderer's own.
@@ -2209,6 +2244,7 @@ impl SceneRenderer {
         mr: &MeshRenderer,
         mesh: &MeshSource,
         transform: Mat4,
+        fade: f32,
     ) {
         match mesh {
             MeshSource::Primitive(p) => {
@@ -2227,6 +2263,7 @@ impl SceneRenderer {
                     single_sided_shadows: !mr.double_sided_shadows,
                     decal_layers: mr.decal_layers,
                     deform: None,
+                    fade,
                 });
             }
             MeshSource::Gltf { path, node } => {
@@ -2284,6 +2321,7 @@ impl SceneRenderer {
                         single_sided_shadows: !mr.double_sided_shadows,
                         decal_layers: mr.decal_layers,
                         deform,
+                        fade,
                     });
                 }
             }
@@ -2306,10 +2344,30 @@ impl SceneRenderer {
         }
     }
 
+    /// The mesh drawn for `choice` of `lod`. A level whose model node is gone (its model now
+    /// generates fewer levels than the component was made for) draws the next finer level
+    /// that exists instead of nothing.
+    fn lod_mesh<'a>(
+        &mut self,
+        ctx: &GpuContext,
+        assets: &dyn AssetSource,
+        lod: &'a Lod,
+        lod0: &'a MeshSource,
+        choice: LodChoice,
+    ) -> Option<&'a MeshSource> {
+        match choice {
+            LodChoice::Level(i) => (0..=i)
+                .rev()
+                .filter_map(|level| lod.mesh(level, lod0))
+                .find(|mesh| self.mesh_node_exists(ctx, assets, mesh)),
+            LodChoice::Culled => None,
+        }
+    }
+
     /// What a [`Lod`] draws this frame for `camera`, with hysteresis against the previous
-    /// frame's choice of the same view (an editor preview override wins). The bounds of the
-    /// mesh renderer's own mesh `lod0` measure it; an entity whose mesh is not loaded yet
-    /// keeps full detail.
+    /// frame's choice of the same view (an editor preview override wins), and the live
+    /// view's cross-fade from an earlier choice. The bounds of the mesh renderer's own mesh
+    /// `lod0` measure it; an entity whose mesh is not loaded yet keeps full detail.
     #[allow(clippy::too_many_arguments)]
     fn select_lod(
         &mut self,
@@ -2320,9 +2378,11 @@ impl SceneRenderer {
         lod: &Lod,
         lod0: &MeshSource,
         transform: &Mat4,
-    ) -> LodChoice {
+    ) -> (LodChoice, Option<crate::lod::LodFade>) {
         let memory = self.lod_view as usize;
-        let choice = if let Some(&level) = self.lod_overrides.get(&id) {
+        let previous = self.lod_views[memory].choices.get(&id).copied();
+        let overridden = self.lod_overrides.get(&id).copied();
+        let choice = if let Some(level) = overridden {
             LodChoice::Level((level as usize).min(lod.level_count()))
         } else {
             let (size, distance) = match self.mesh_bounds(ctx, assets, lod0) {
@@ -2332,11 +2392,24 @@ impl SceneRenderer {
                 }
                 None => (f32::INFINITY, 0.0),
             };
-            let previous = self.lod_views[memory].choices.get(&id).copied();
-            lod.select(size, distance, previous)
+            lod.select(size, distance, previous.map(|(c, _)| c))
         };
-        self.lod_views[memory].next.insert(id, choice);
-        choice
+        // Editor previews and offscreen captures switch instantly.
+        let fade = (self.lod_view == LodView::Live && overridden.is_none())
+            .then(|| {
+                crate::lod::advance_fade(previous, choice, lod.fade_time_clamped(), self.lod_dt)
+            })
+            .flatten();
+        self.lod_views[memory].next.insert(id, (choice, fade));
+        (choice, fade)
+    }
+
+    /// The level-of-detail cross-fade `id` drew in the last live frame, if it was fading.
+    pub fn lod_fade(&self, id: EntityId) -> Option<crate::lod::LodFade> {
+        self.lod_views[LodView::Live as usize]
+            .choices
+            .get(&id)
+            .and_then(|(_, fade)| *fade)
     }
 
     /// The level of detail drawn for `id` by the last frame (`None` without a [`Lod`]).
@@ -2344,7 +2417,7 @@ impl SceneRenderer {
         self.lod_views[self.lod_view as usize]
             .choices
             .get(&id)
-            .copied()
+            .map(|(choice, _)| *choice)
     }
 
     /// Particles drawn by the last frame (after culling).
@@ -2505,6 +2578,8 @@ impl SceneRenderer {
             trail_batches: &self.trails.batches,
             trail_strips: &self.trails.strips,
             trail_points: &self.trails.points,
+            instance_batches: &self.instance_batches,
+            mesh_instances: &self.mesh_particles.instances,
             reflection_probes: self.probes.descs(),
             time: self.time,
             decals: &self.decals,
@@ -2632,6 +2707,8 @@ impl SceneRenderer {
             trail_batches: &self.trails.batches,
             trail_strips: &self.trails.strips,
             trail_points: &self.trails.points,
+            instance_batches: &self.instance_batches,
+            mesh_instances: &self.mesh_particles.instances,
             reflection_probes: self.probes.descs(),
             time: self.time,
             decals: &self.decals,

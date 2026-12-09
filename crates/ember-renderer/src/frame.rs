@@ -741,6 +741,55 @@ pub struct DrawItem {
     pub decal_layers: u8,
     /// Skinning / morph-target inputs (`None` renders the mesh in its bind pose).
     pub deform: Option<Deform>,
+    /// Level-of-detail cross-fade (dithered): `0` draws the whole surface; `t` in `(0, 1)`
+    /// draws only the pixels whose screen-space dither value is below `t`, and `-t` the
+    /// others, so a level fading in at `t` and one fading out at `-t` cover every pixel
+    /// exactly once. Fading draws render as alpha-tested (depth prepass and shadows
+    /// included). Non-finite values and values beyond ±1 draw the whole surface.
+    pub fade: f32,
+}
+
+/// The [`DrawItem::fade`] a draw is rendered with: `0` (no dithering) unless `fade` is
+/// finite and strictly between -1 and 1, and at least 1/256 away from 0 (so a fade that
+/// just started still dithers).
+#[must_use]
+pub fn sanitized_fade(fade: f32) -> f32 {
+    if !fade.is_finite() || fade == 0.0 || fade.abs() >= 1.0 {
+        return 0.0;
+    }
+    fade.signum() * fade.abs().max(1.0 / 256.0)
+}
+
+/// One instance of an [`InstanceBatch`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshInstance {
+    /// Object-to-world transform (non-finite ones are skipped). Instances are expected to
+    /// keep the winding (positive determinant): the batch is drawn with one culling mode.
+    pub transform: Mat4,
+    /// Multiplies the batch material's base colour, alpha included (clamped to 0–1;
+    /// non-finite components count as 1).
+    pub color: Vec4,
+}
+
+/// Many instances of one mesh with one material (mesh particles): drawn with one instanced
+/// call per pass, culled and shadow-cast as one object (the bounds of all its instances),
+/// their per-instance data written straight into the draw buffer. Instances are not sorted
+/// among themselves (alpha-blended ones overlap in submission order), cast no outlines and
+/// receive the material's custom shader like any draw.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InstanceBatch {
+    /// The mesh.
+    pub mesh: MeshHandle,
+    /// The material every instance shares (tinted per instance).
+    pub material: MaterialParams,
+    /// Whether the instances cast shadows.
+    pub cast_shadows: bool,
+    /// Decal layers of the instances (see [`DrawItem::decal_layers`]).
+    pub decal_layers: u8,
+    /// First instance in [`FrameDesc::mesh_instances`].
+    pub first: u32,
+    /// Number of instances (ranges are clipped to the slice).
+    pub count: u32,
 }
 
 /// Number of decal layers ([`DrawItem::decal_layers`], [`DecalDesc::cull_mask`]): the
@@ -843,6 +892,11 @@ pub struct FrameDesc<'a> {
     pub trail_strips: &'a [crate::trails::TrailStrip],
     /// The points the strips refer to.
     pub trail_points: &'a [crate::trails::TrailPoint],
+    /// Instanced mesh draws (mesh particles); at most [`crate::MAX_FRAME_MESH_INSTANCES`]
+    /// instances per frame are drawn.
+    pub instance_batches: &'a [InstanceBatch],
+    /// The instances the batches refer to.
+    pub mesh_instances: &'a [MeshInstance],
     /// Reflection probe volumes (the most relevant [`crate::effects::MAX_FRAME_PROBES`]
     /// are shaded; outside every volume the sky lights the scene).
     pub reflection_probes: &'a [ReflectionProbeDesc],
@@ -931,6 +985,8 @@ impl<'a> FrameDesc<'a> {
             trail_batches: &[],
             trail_strips: &[],
             trail_points: &[],
+            instance_batches: &[],
+            mesh_instances: &[],
             reflection_probes: &[],
             time: 0.0,
             decals: &[],

@@ -243,8 +243,8 @@ impl EditorCore {
     }
 
     /// The level-of-detail setup of `id` in the active world: `{id, levels: [{level, mesh,
-    /// screen_size}], cull_screen_size, cull_distance, hysteresis, force_level,
-    /// preview_level, camera_distance}` (level 0 is the mesh renderer's own mesh;
+    /// screen_size}], cull_screen_size, cull_distance, hysteresis, fade_time,
+    /// force_level, preview_level, camera_distance}` (level 0 is the mesh renderer's own mesh;
     /// `preview_level` is the editor override of [`EditorCore::set_lod_preview`];
     /// `camera_distance` is measured from the editor camera).
     pub fn lod_info(&self, id: EntityId) -> EditorResult<Value> {
@@ -278,6 +278,7 @@ impl EditorCore {
             "cull_screen_size": lod.cull_screen_size,
             "cull_distance": lod.cull_distance,
             "hysteresis": lod.hysteresis,
+            "fade_time": lod.fade_time,
             "force_level": lod.force_level,
             "preview_level": self.lod_preview(id),
             "camera_distance": self.lod_camera_distance(id),

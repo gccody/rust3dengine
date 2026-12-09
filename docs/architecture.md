@@ -506,12 +506,16 @@ loop within a frame.
 Trails and mesh particles reuse the same state. Trail history is a ring pool
 inside `ParticleState` (`particle_trails.rs`), recorded after the particles
 move and handed to the renderer as plain point strips; mesh particles
-(`particle_meshes.rs`) become ordinary mesh draws in `SceneRenderer`, so
-they get lighting, shadows and batching without a particle-specific mesh
-path in the renderer. That costs about 1 ms of CPU per thousand mesh
-particles (20 000 measured 21 ms a frame, billboards 5.5 ms), so at most
-`MAX_MESH_PARTICLES` (10 000) per emitter are drawn and the inspector warns
-above `RECOMMENDED_MESH_PARTICLES` (2 000).
+(`particle_meshes.rs`) become one `InstanceBatch` per emitter over a flat
+`MeshInstance` buffer. The renderer resolves the batch's mesh, material and
+pipeline once and writes each instance's draw data in one tight loop behind
+the ordinary draws (`renderer/instances.rs`); the batch is culled, sorted and
+shadow-cast as one item, so it is one instanced call per pass with the same
+lighting, shadows and fog as any mesh. Per-particle draws cost 0.37 ms of CPU
+per thousand (`mesh_particle_cpu_cost` in `tests/lod_particles.rs`, release,
+10 000 particles: 3.73 ms); batches cost 0.10 ms (1.07 ms), so at most
+`MAX_MESH_PARTICLES` (50 000) per emitter are drawn and the inspector warns
+above `RECOMMENDED_MESH_PARTICLES` (10 000).
 
 Level of detail is selected in `SceneRenderer::extract` from the view's
 camera (`ember-runtime/src/lod.rs` measures screen size; `ember_core::Lod::select`
@@ -548,7 +552,8 @@ operator chains and nesting, no built-in names), validates a snippet in
 isolation (naga on a 64 MiB worker thread, no bindings, no loops, size limits)
 before composing it into the mesh shader, and GPU objects are created inside
 wgpu error scopes (pipelines on worker threads, so a slow driver compile never
-stalls a frame). The core
+stalls a frame; a material is hidden until its pipelines exist rather than drawn
+with the built-in shading). The core
 only stores the reference and parameter values (`ember_core::material_shader`,
 fields of `Material`); the runtime owns compilation, caching and hot reload per
 `SceneRenderer` (`material_shaders.rs`) and the Spark bindings

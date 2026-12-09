@@ -5,7 +5,7 @@
 //! renderer reloads an asset whose settings change.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use ember_runtime::asset_import::{ModelDetail, parse_model};
 use ember_runtime::core::assets::{AssetSource, FsAssetSource};
@@ -15,8 +15,24 @@ use ember_runtime::core::import_settings::{
 use ember_runtime::core::scene::{SceneFile, SceneSettings};
 use ember_runtime::core::{Lod, MeshRenderer, World};
 use ember_runtime::render::{instantiate_model, load_model_nodes};
+use ember_runtime::renderer::GpuContext;
 use ember_runtime::scene_manager::{DecodedAsset, prepare_scene};
 use ember_runtime::texture_cache::TexturePixels;
+
+/// One GPU device for the whole test binary: creating and destroying several devices at
+/// once in one process can crash or deadlock inside the NVIDIA driver (see
+/// `docs/backlog.md`), and the tests run in parallel.
+fn gpu() -> Option<GpuContext> {
+    static CTX: OnceLock<Option<GpuContext>> = OnceLock::new();
+    CTX.get_or_init(|| match GpuContext::new_headless() {
+        Ok(c) => Some(c),
+        Err(e) => {
+            eprintln!("no GPU adapter; skipping: {e}");
+            None
+        }
+    })
+    .clone()
+}
 
 /// Size of loaded texture pixels (compressed or not).
 fn pixels_size(pixels: &TexturePixels) -> (u32, u32) {
@@ -197,10 +213,8 @@ fn broken_settings_fall_back_to_the_defaults_with_a_warning() {
 #[test]
 fn renderers_reload_assets_whose_settings_change() {
     use ember_runtime::render::{SceneRenderer, game_camera};
-    use ember_runtime::renderer::GpuContext;
     use ember_runtime::renderer::wgpu::TextureFormat;
-    let Ok(ctx) = GpuContext::new_headless() else {
-        eprintln!("no GPU adapter; skipping");
+    let Some(ctx) = gpu() else {
         return;
     };
     let (dir, assets) = project();
@@ -465,11 +479,10 @@ fn external_gltf_images_honour_their_settings() {
 fn levels_whose_node_is_gone_draw_the_next_finer_level() {
     use ember_runtime::core::{LodLevel, MeshSource, Transform};
     use ember_runtime::render::SceneRenderer;
+    use ember_runtime::renderer::CameraDesc;
     use ember_runtime::renderer::glam::Vec3;
     use ember_runtime::renderer::wgpu::TextureFormat;
-    use ember_runtime::renderer::{CameraDesc, GpuContext};
-    let Ok(ctx) = GpuContext::new_headless() else {
-        eprintln!("no GPU adapter; skipping");
+    let Some(ctx) = gpu() else {
         return;
     };
     let (_dir, assets) = project();
@@ -543,10 +556,8 @@ fn levels_whose_node_is_gone_draw_the_next_finer_level() {
 #[test]
 fn background_loads_never_block_live_frames() {
     use ember_runtime::render::{SceneRenderer, game_camera};
-    use ember_runtime::renderer::GpuContext;
     use ember_runtime::renderer::wgpu::TextureFormat;
-    let Ok(ctx) = GpuContext::new_headless() else {
-        eprintln!("no GPU adapter; skipping");
+    let Some(ctx) = gpu() else {
         return;
     };
     let (dir, assets) = project();
@@ -673,12 +684,11 @@ fn background_loads_never_block_live_frames() {
 #[ignore = "timing report"]
 fn freeze_times() {
     use ember_runtime::render::{SceneRenderer, game_camera};
+    use ember_runtime::renderer::MeshData;
     use ember_runtime::renderer::glb::{GlbBuilder, GlbNode, PrimitiveAttributes};
     use ember_runtime::renderer::wgpu::TextureFormat;
-    use ember_runtime::renderer::{GpuContext, MeshData};
     use std::time::{Duration, Instant};
-    let Ok(ctx) = GpuContext::new_headless() else {
-        eprintln!("no GPU adapter; skipping");
+    let Some(ctx) = gpu() else {
         return;
     };
     for n in [250u32, 700] {
@@ -757,12 +767,10 @@ fn freeze_times() {
 #[test]
 fn textures_are_block_compressed_cached_and_fall_back() {
     use ember_runtime::render::{SceneRenderer, game_camera};
-    use ember_runtime::renderer::GpuContext;
     use ember_runtime::renderer::wgpu::{Features, TextureFormat};
     use ember_runtime::scene_manager::AssetUploadQueue;
     use ember_runtime::texture_cache;
-    let Ok(ctx) = GpuContext::new_headless() else {
-        eprintln!("no GPU adapter; skipping");
+    let Some(ctx) = gpu() else {
         return;
     };
     if !ctx
@@ -940,11 +948,10 @@ fn embedded_textures_follow_the_model_settings() {
 fn compressed_textures_render_like_uncompressed_ones() {
     use ember_runtime::core::{MeshSource, Transform};
     use ember_runtime::render::SceneRenderer;
+    use ember_runtime::renderer::CameraDesc;
     use ember_runtime::renderer::glam::Vec3;
     use ember_runtime::renderer::wgpu::{Features, TextureFormat};
-    use ember_runtime::renderer::{CameraDesc, GpuContext};
-    let Ok(ctx) = GpuContext::new_headless() else {
-        eprintln!("no GPU adapter; skipping");
+    let Some(ctx) = gpu() else {
         return;
     };
     if !ctx

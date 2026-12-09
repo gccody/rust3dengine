@@ -642,9 +642,14 @@ impl Renderer {
         // draw is prepared again and the view is the last one (a still camera over an
         // idle scene, an editor viewport), last frame's lists and batches stand.
         let key = ViewKey::new(view, frame.debug_view, collect_casters, frame.draws.len());
+        // Instance batches (mesh particles) change every frame: a frame with them, or
+        // after one, culls and batches again.
+        let had_instances = scratch.instanced.0 != scratch.instanced.1;
         scratch.view_reused = !rebuilt
             && redo.is_empty()
             && !self.capturing
+            && frame.instance_batches.is_empty()
+            && !had_instances
             && scratch.view_key.as_ref() == Some(&key);
         if !scratch.view_reused {
             scratch.view_key = (!self.capturing).then_some(key);
@@ -734,6 +739,20 @@ impl Renderer {
         scratch.deform_cull = deform_cull;
         if rebuilt {
             scratch.rebuilt_materials = scratch.material_keys.len();
+        }
+        let n = frame.draws.len() as u32;
+        scratch.instanced = (n, n);
+        if !scratch.view_reused && !frame.instance_batches.is_empty() {
+            self.collect_instances(
+                frame,
+                &super::instances::InstanceView {
+                    frustum: &view.frustum,
+                    position: view.position,
+                    collect_casters,
+                    samples,
+                },
+                scratch,
+            );
         }
         if bad_deform && !self.warned_bad_deform {
             self.warned_bad_deform = true;
@@ -877,8 +896,13 @@ impl Renderer {
             }
             _ => (aabb, false),
         };
-        let (shader, padding) =
-            self.custom_shader_key(item.material.custom.as_ref(), deformed, samples);
+        // Hidden while its custom pipelines build (see `custom_shader_key`).
+        let Some((shader, padding)) =
+            self.custom_shader_key(item.material.custom.as_ref(), deformed, samples)
+        else {
+            scratch.draws[index as usize] = bytemuck::Zeroable::zeroed();
+            return None;
+        };
         let mut world = local.transformed(&item.transform);
         if padding > 0.0 {
             // A vertex hook moves vertices up to `padding` world units.
@@ -890,20 +914,13 @@ impl Renderer {
         // Crowds draw runs of one material: compare with the last draw's before hashing.
         let material = match *last_material {
             Some((params, material)) if *params == item.material => material,
-            _ => {
-                let key = item.material.material_key();
-                *scratch.material_lookup.entry(key).or_insert_with(|| {
-                    scratch.material_keys.push(key);
-                    scratch
-                        .material_uvs
-                        .push(UvTransformUniform::new(&item.material));
-                    scratch.material_keys.len() - 1
-                })
-            }
+            _ => Self::material_index(scratch, &item.material),
         };
         *last_material = Some((&item.material, material));
         let blend = item.material.alpha_mode == AlphaMode::Blend;
-        let masked = matches!(item.material.alpha_mode, AlphaMode::Mask(_));
+        // A level-of-detail cross-fade discards dithered pixels, like an alpha test.
+        let fading = gpu_draw.toon[3] != 0.0;
+        let masked = matches!(item.material.alpha_mode, AlphaMode::Mask(_)) || fading;
         // Mirrored joints (negative scale) flip the winding of the triangles they move. All
         // joints mirrored: the whole draw is mirrored. A mix: render both faces and let
         // the shader decide facing per vertex from the skinning matrix's determinant.
@@ -922,6 +939,7 @@ impl Renderer {
             material,
             mesh: item.mesh.index as usize,
             draw: index,
+            count: 1,
         };
         // Outlines: closed meshes only (an open mesh's hull shows through it) and opaque
         // materials only (the hull has no alpha test).
@@ -962,6 +980,7 @@ impl Renderer {
                     scratch.material_keys[material].hash(&mut h);
                     h.write_u32(gpu_draw.base_color[3].to_bits());
                     h.write_u32(gpu_draw.alpha[0].to_bits());
+                    h.write_u32(gpu_draw.toon[3].to_bits());
                 }
                 h.finish()
             });
@@ -974,6 +993,17 @@ impl Renderer {
             blend,
             outline,
             caster,
+        })
+    }
+
+    /// The index of `material`'s bind group key in the frame's material tables, added
+    /// when new.
+    pub(super) fn material_index(scratch: &mut Scratch, material: &MaterialParams) -> usize {
+        let key = material.material_key();
+        *scratch.material_lookup.entry(key).or_insert_with(|| {
+            scratch.material_keys.push(key);
+            scratch.material_uvs.push(UvTransformUniform::new(material));
+            scratch.material_keys.len() - 1
         })
     }
 
@@ -1130,6 +1160,15 @@ impl Renderer {
                 &scratch.draws,
                 &scratch.redo,
             );
+            // The instance draws behind them are new every frame.
+            let (start, end) = (scratch.instanced.0 as usize, scratch.instanced.1 as usize);
+            if start < end {
+                queue.write_buffer(
+                    &self.draw_buffer.buffer,
+                    (start * size_of::<GpuDraw>()) as u64,
+                    bytemuck::cast_slice(&scratch.draws[start..end]),
+                );
+            }
         } else if !draw_bytes.is_empty() {
             queue.write_buffer(&self.draw_buffer.buffer, 0, draw_bytes);
         }

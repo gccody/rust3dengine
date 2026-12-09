@@ -353,6 +353,8 @@ fn trails_draw_camera_facing_strips_and_skip_garbage() {
         trail_batches: &batches,
         trail_strips: &strips,
         trail_points: &points,
+        instance_batches: &[],
+        mesh_instances: &[],
         ..FrameDesc::new(camera(), &settings)
     };
     let img = render(&mut renderer, &ctx, &frame, 64, 64);
@@ -396,6 +398,8 @@ fn trails_draw_camera_facing_strips_and_skip_garbage() {
         trail_batches: &batches,
         trail_strips: &strips,
         trail_points: &bad,
+        instance_batches: &[],
+        mesh_instances: &[],
         ..FrameDesc::new(camera(), &settings)
     };
     let img = render(&mut renderer, &ctx, &frame, 32, 32);

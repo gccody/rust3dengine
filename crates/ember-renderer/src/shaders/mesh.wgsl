@@ -911,7 +911,7 @@ fn surface_at(in: VertexOut, front: bool) -> Surface {
 // Prepass for alpha-masked materials: discards fragments below the cutoff.
 @fragment
 fn fs_prepass_mask(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    if coverage(in, front) < draws[in.draw].alpha.x {
+    if !lod_fade_keeps(draws[in.draw].toon.w, in.clip.xy) || coverage(in, front) < draws[in.draw].alpha.x {
         discard;
     }
     return prepass_normal(in, facing(in, front));
@@ -920,7 +920,7 @@ fn fs_prepass_mask(in: VertexOut, @builtin(front_facing) front: bool) -> @locati
 // Shadow casters with alpha-masked materials (depth only, cut-out texels cast no shadow).
 @fragment
 fn fs_shadow_mask(in: VertexOut, @builtin(front_facing) front: bool) {
-    if coverage(in, front) < draws[in.draw].alpha.x {
+    if !lod_fade_keeps(draws[in.draw].toon.w, in.clip.xy) || coverage(in, front) < draws[in.draw].alpha.x {
         discard;
     }
 }
@@ -928,6 +928,9 @@ fn fs_shadow_mask(in: VertexOut, @builtin(front_facing) front: bool) {
 // Opaque and masked materials.
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if !lod_fade_keeps(draws[in.draw].toon.w, in.clip.xy) {
+        discard;
+    }
     let is_front = facing(in, front);
     let c = shade(in, is_front, true);
     let d = draws[in.draw];
@@ -947,6 +950,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 // the volumetric fog is applied here (the opaque scene gets it from the composite pass).
 @fragment
 fn fs_blend(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if !lod_fade_keeps(draws[in.draw].toon.w, in.clip.xy) {
+        discard;
+    }
     let c = shade(in, facing(in, front), false);
     return vec4<f32>(c.rgb * c.a, c.a);
 }

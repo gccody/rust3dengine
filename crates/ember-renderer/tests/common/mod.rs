@@ -189,6 +189,7 @@ pub fn draw(
         single_sided_shadows: false,
         decal_layers: ember_renderer::DEFAULT_DECAL_LAYERS,
         deform: None,
+        fade: 0.0,
     }
 }
 

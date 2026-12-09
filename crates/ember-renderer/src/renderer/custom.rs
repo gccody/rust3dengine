@@ -10,9 +10,11 @@
 //! **Pipelines are built off the render thread.** A custom shader needs about a dozen
 //! pipelines per vertex flavour and sample count, and driver compilation of a large user
 //! shader can take long enough to stall frames. So each missing set is built by a worker
-//! thread (wgpu error scopes are per thread, so the worker opens its own) while the frame
-//! draws the material with the built-in shading; the next frame after the worker finishes
-//! uses the custom pipelines. Creating a shader starts the build of its most likely set
+//! thread (wgpu error scopes are per thread, so the worker opens its own) while the frames
+//! skip the draws that need it (hidden, rather than flashing the built-in shading for a few
+//! frames before the custom look appears); the next frame after the worker finishes draws
+//! them with the custom pipelines. A shader the GPU refuses falls back to the built-in
+//! shading for good, so it stays visible. Creating a shader starts the build of its most likely set
 //! (rigid meshes at the sample count of the last frame) right away. Offscreen renders that
 //! are read back ([`Renderer::render_to_rgba`]) and reflection probe captures wait for the
 //! builds they need, so screenshots, previews and probes always show the custom look.
@@ -210,6 +212,15 @@ impl Renderer {
             return;
         }
         let mut needed = Vec::new();
+        // Instance batches draw rigid meshes.
+        for batch in frame.instance_batches {
+            if let Some(custom) = batch.material.custom
+                && !needed.contains(&(custom.shader, false))
+            {
+                needed.push((custom.shader, false));
+                self.start_build(device, custom.shader, false, samples);
+            }
+        }
         for item in frame.draws {
             let Some(custom) = item.material.custom else {
                 continue;
@@ -334,26 +345,35 @@ impl Renderer {
         }
     }
 
-    /// The batch shader key of a material's custom shading: 0 (built-in) unless the
-    /// shader is live and its pipelines exist, and the culling margin of its vertex hook.
+    /// The batch shader key of a material's custom shading and the culling margin of its
+    /// vertex hook: 0 (built-in) without one, for a stale handle or a failed shader; the
+    /// shader's key once its pipelines exist. `None` while they are still being built: the
+    /// draw is hidden for those frames rather than shown with the wrong (built-in) look.
     pub(super) fn custom_shader_key(
         &self,
         custom: Option<&CustomShading>,
         deformed: bool,
         samples: u32,
-    ) -> (u32, f32) {
+    ) -> Option<(u32, f32)> {
         let Some(custom) = custom else {
-            return (0, 0.0);
+            return Some((0, 0.0));
         };
         let handle = custom.shader;
         match self.custom_shaders.get(handle.index, handle.generation) {
-            Some(entry)
-                if entry.failed.is_none()
-                    && self.pipelines.has_custom(key(handle), deformed, samples) =>
-            {
-                (key(handle), entry.info.bounds_padding)
+            Some(entry) if entry.failed.is_none() => {
+                if self.pipelines.has_custom(key(handle), deformed, samples) {
+                    Some((key(handle), entry.info.bounds_padding))
+                } else if self
+                    .custom_jobs
+                    .iter()
+                    .any(|j| j.handle == handle && j.deformed == deformed && j.samples == samples)
+                {
+                    None
+                } else {
+                    Some((0, 0.0))
+                }
             }
-            _ => (0, 0.0),
+            _ => Some((0, 0.0)),
         }
     }
 }

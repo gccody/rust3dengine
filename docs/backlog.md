@@ -114,13 +114,7 @@ Remaining after the r4-gameplay fixes:
   only, colour and normals only (no roughness/metallic/emission), a colour
   texture plus a normal map rather than a full material asset; they project
   onto everything in the box, moving objects included.
-* Particles: trails are CPU-expanded strips (at most 2¹⁹ points per frame); mesh particles are one
-  draw per particle (batched by the renderer, not GPU-instanced from the
-  simulation): about 1 ms of CPU per thousand, so at most 10 000 are drawn
-  per emitter and the inspector warns above 2 000; GPU instancing straight
-  from the particle buffer would lift this. Custom shader pipelines build on
-  worker threads, so a material can show the built-in shading for its first
-  frames. LOD: instant switches with hysteresis, no cross-fade.
+* Particles: trails are CPU-expanded strips (at most 2¹⁹ points per frame).
 * GPU: creating/destroying several Vulkan devices at once in one process
   can deadlock inside the NVIDIA driver (threads parked in
   `rt_mutex_schedule`). This was the intermittent `rpc_workflow` hang

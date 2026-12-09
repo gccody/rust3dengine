@@ -12,7 +12,7 @@
 
 use egui::{RichText, Ui};
 use ember_runtime::core::glam::Vec3;
-use ember_runtime::core::lod::{MAX_LOD_LEVELS, default_screen_size};
+use ember_runtime::core::lod::{MAX_LOD_FADE_TIME, MAX_LOD_LEVELS, default_screen_size};
 use ember_runtime::core::particles::{
     CurveKey, GradientKey, MAX_BURST_COUNT, MAX_BURST_CYCLES, MAX_BURSTS, MAX_CURVE_KEYS,
     MAX_FLIPBOOK_EDGE, MAX_LIFETIME, MAX_PARTICLES, MAX_RATE,
@@ -823,6 +823,14 @@ pub(super) fn lod_ui(
             u.add(egui::Slider::new(&mut lod.hysteresis, 0.0..=1.0))
                 .changed()
         },
+    );
+    c |= row_with_tip(
+        u,
+        "Fade time",
+        Some(
+            "Seconds a level switch cross-fades over in the game view (both levels dithered); 0 switches instantly. Screenshots always switch instantly.",
+        ),
+        |u| widgets::drag_f32(u, &mut lod.fade_time, 0.01, 0.0..=MAX_LOD_FADE_TIME).changed(),
     );
     let options = level_options(lod.level_count(), "Always");
     let refs: Vec<&str> = options.iter().map(String::as_str).collect();
