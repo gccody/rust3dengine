@@ -3,12 +3,13 @@
 //!
 //! Users had no way to bring a model in except copying it into the project folder by hand,
 //! and nowhere to say that a file was authored in centimetres or Z-up. The dialog collects
-//! files (typed paths, an in-app file browser, or files dragged onto the window), shows the
-//! model options only when a model is among them, and runs [`EditorCore::import_files`],
-//! which stores the model options as import settings so every later placement applies
-//! them. A folder (dropped, or added from the browser) lists every file below it, each
-//! removable, and imports with its layout kept. The browser is built in because the
-//! editor has no native file dialog dependency and must work on a bare X session.
+//! files (the system file dialog, typed paths, an in-app file browser, or files dragged onto
+//! the window), shows the model options only when a model is among them, and runs
+//! [`EditorCore::import_files`], which stores the model options as import settings so every
+//! later placement applies them. A folder (dropped, or added from either browser) lists
+//! every file below it, each removable, and imports with its layout kept. The system dialog
+//! ([`super::native_dialog`]) opens with the dialog when the desktop has one; the built-in
+//! browser stays next to it, the only one on a bare X session without a portal.
 
 use std::path::{Path, PathBuf};
 
@@ -16,6 +17,7 @@ use egui::{RichText, Ui};
 
 use super::dialogs::{buttons, modal};
 use super::icons;
+use super::native_dialog::{NativeDialogs, PickKind};
 use super::state::{Dialog, UiState};
 use super::theme::PALETTE;
 use super::widgets;
@@ -384,8 +386,52 @@ fn browser(u: &mut Ui, d: &mut ImportDialog) {
     }
 }
 
+/// Adds the paths a system file dialog picked (the browser moves next to them).
+pub fn add_picked(d: &mut ImportDialog, paths: Vec<PathBuf>) {
+    if let Some(dir) = paths.first().and_then(|p| p.parent()) {
+        d.browse(dir.to_path_buf());
+    }
+    for p in paths {
+        d.add(p);
+    }
+}
+
+/// The row that opens the system file dialog (when the desktop has one).
+fn system_dialog_row(u: &mut Ui, d: &ImportDialog, dialogs: &mut NativeDialogs) {
+    if !dialogs.available() {
+        return;
+    }
+    u.horizontal(|u| {
+        if dialogs.busy() {
+            u.spinner();
+            u.label(RichText::new("Waiting for the system file dialog…").color(PALETTE.text_dim));
+            return;
+        }
+        if u.button(format!("{}  Choose files…", icons::FILE))
+            .on_hover_text("Open the system file dialog")
+            .clicked()
+        {
+            dialogs.request(PickKind::Files, &d.browse_dir);
+        }
+        if u.button(format!("{}  Choose a folder…", icons::FOLDER))
+            .on_hover_text("Import a whole folder (its layout is kept)")
+            .clicked()
+        {
+            dialogs.request(PickKind::Folder, &d.browse_dir);
+        }
+    });
+}
+
 /// Draws the dialog and imports when confirmed.
 pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d: ImportDialog) {
+    if let Some(paths) = ui.native_dialogs.take_result() {
+        add_picked(&mut d, paths);
+    }
+    if ui.native_dialogs.busy() {
+        // Nothing else wakes the editor up when the dialog closes.
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    let dialogs = &mut ui.native_dialogs;
     let ((ok, cancel), esc) = modal(
         ctx,
         "import",
@@ -395,9 +441,14 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
         |u| {
             widgets::hint(
                 u,
-                "Copies files into the project. Click files below to add them (or add a whole folder), type a path, or drag files and folders onto the editor window. OBJ models are converted to glTF.",
+                if dialogs.available() {
+                    "Copies files into the project. Choose files in the system dialog, click files below to add them (or add a whole folder), type a path, or drag files and folders onto the editor window. OBJ models are converted to glTF."
+                } else {
+                    "Copies files into the project. Click files below to add them (or add a whole folder), type a path, or drag files and folders onto the editor window. OBJ models are converted to glTF."
+                },
             );
             u.add_space(4.0);
+            system_dialog_row(u, &d, dialogs);
             browser(u, &mut d);
             u.horizontal(|u| {
                 let resp = u.add(
@@ -756,6 +807,49 @@ pub fn show_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// File → Import opens the system dialog (when there is one) and the files picked in
+    /// it land in the Import dialog, whose browser moves next to them.
+    #[test]
+    fn import_takes_the_files_of_the_system_dialog() {
+        use crate::gui::commands::{Command, run};
+        use crate::gui::native_dialog::{NativeDialogs, PickKind};
+        let dir = tempfile::tempdir().unwrap();
+        let picked = vec![dir.path().join("a.glb"), dir.path().join("b.png")];
+        for p in &picked {
+            std::fs::write(p, b"x").unwrap();
+        }
+        let answer = picked.clone();
+        let project = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(project.path(), true).unwrap();
+        let mut ui = UiState {
+            native_dialogs: NativeDialogs::with_opener(Box::new(move |kind, _dir, _parent| {
+                assert_eq!(kind, PickKind::Files);
+                let answer = answer.clone();
+                Box::new(move || Some(answer))
+            })),
+            ..UiState::default()
+        };
+        let ctx = egui::Context::default();
+        run(Command::Import, &ctx, &mut core, &mut ui);
+        assert!(ui.native_dialogs.busy(), "the system dialog is requested");
+        ui.native_dialogs.launch(None);
+        ui.native_dialogs.wait();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |root| {
+            let c = root.ctx().clone();
+            let Some(Dialog::Import(d)) = ui.dialog.take() else {
+                panic!("the Import dialog is open")
+            };
+            show(&c, &mut core, &mut ui, *d);
+        });
+        out.textures_delta.clear();
+        let Some(Dialog::Import(d)) = &ui.dialog else {
+            panic!("the Import dialog stays open")
+        };
+        assert_eq!(d.files, picked);
+        assert_eq!(d.browse_dir, dir.path());
+        assert!(d.has_models());
+    }
 
     #[test]
     fn files_are_added_once_and_folders_are_browsed() {

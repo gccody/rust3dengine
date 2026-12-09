@@ -57,6 +57,7 @@ mod lookdev_tests;
 pub mod material_ui;
 pub mod mini_inspector;
 pub mod modal_transform;
+pub mod native_dialog;
 pub mod nav_tools;
 pub mod palette;
 #[cfg(test)]
@@ -1124,6 +1125,11 @@ impl App {
             self.ui.prefs_dirty = false;
             save_prefs(&mut self.ui);
         }
+        // A system file dialog asked for in the last frame opens now, on this (main)
+        // thread, over the editor window.
+        self.ui
+            .native_dialogs
+            .launch(self.gpu.as_ref().map(|g| &*g.window));
         self.egui_ctx.set_zoom_factor(self.ui.prefs.ui_scale);
 
         // Bounds of the primary selection for the resize tool.
@@ -1570,6 +1576,7 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
     let mut ui = UiState {
         prefs,
         prefs_file,
+        native_dialogs: native_dialog::NativeDialogs::detect(),
         ..Default::default()
     };
     ui.prefs.touch_recent(&project_dir);

@@ -820,10 +820,13 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         }
         // Imports default to a folder per type (assets/models,
         // assets/materials, ...), not to whatever folder the browser shows.
+        // The system file dialog (when there is one) opens right away over the Import
+        // dialog, whose built-in browser stays usable.
         Command::Import => {
-            ui.dialog = Some(Dialog::Import(Box::new(
-                super::import_dialog::ImportDialog::new(Vec::new(), ""),
-            )))
+            let d = super::import_dialog::ImportDialog::new(Vec::new(), "");
+            ui.native_dialogs
+                .request(super::native_dialog::PickKind::Files, &d.browse_dir);
+            ui.dialog = Some(Dialog::Import(Box::new(d)))
         }
         Command::NewMaterial => {
             ui.dialog = Some(Dialog::NewMaterial {

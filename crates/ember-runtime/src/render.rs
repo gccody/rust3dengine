@@ -40,6 +40,7 @@
 //! assets the new world does not reference are freed, so GPU memory does
 //! not grow across scene changes.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -3659,9 +3660,11 @@ fn slot_asset<'a>(
         })
     };
     let names = &model.material_names;
-    let key = material.map_or("", |m| ember_core::material_slot_key(names, m));
-    mr.material_slot(position, key, |k| {
-        (0..names.len()).any(|m| ember_core::material_slot_key(names, m) == k)
+    let key = material.map_or(Cow::Borrowed(""), |m| {
+        ember_core::material_slot_key(names, m)
+    });
+    mr.material_slot(position, &key, |k| {
+        ember_core::is_material_slot_key(names, k)
     })
 }
 

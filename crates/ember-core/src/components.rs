@@ -5,6 +5,7 @@
 //! over the JSON-RPC control server. Runtime-only state (for example the
 //! computed [`GlobalTransform`]) is not serialized.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use glam::{Affine3A, EulerRot, Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
@@ -480,12 +481,14 @@ pub struct MeshRenderer {
     /// missing entry or an unloadable file leaves the primitive to the other rules. Tinting
     /// by `material` works as for `material_asset`. Ignored for primitive meshes.
     ///
-    /// An entry with a name in [`Self::material_slot_names`] belongs to the primitives
-    /// whose glTF material has that name, wherever they are, so the assignment survives a
-    /// re-export that reorders the primitives, and also reaches the model's coarser LOD
-    /// levels that have materials of their own (entries past the node's primitives). An
-    /// entry without a name (older scenes, unnamed or duplicate glTF material names) is
-    /// addressed by the primitive's index. See [`Self::material_slot_for`].
+    /// An entry with a key in [`Self::material_slot_names`] belongs to the primitives
+    /// whose glTF material has that key ([`material_slot_key`]: the material's name, or a
+    /// generated key for unnamed and duplicate names), wherever they are, so the assignment
+    /// survives a re-export that reorders the primitives, and also reaches the model's
+    /// coarser LOD levels that have materials of their own (entries past the node's
+    /// primitives). An entry without a key (scenes written before keys, or before unnamed
+    /// materials had them) is addressed by the primitive's index. See
+    /// [`Self::material_slot_for`].
     pub material_slots: Vec<Option<String>>,
     /// The glTF material slot key ([`material_slot_key`]) each entry of
     /// [`Self::material_slots`] was assigned for, in the same order; a missing or empty
@@ -517,17 +520,44 @@ impl Default for MeshRenderer {
 
 /// The key that addresses glTF material `index` of a model in
 /// [`MeshRenderer::material_slot_names`], from the model's material names in document
-/// order: the name when it is not empty and no other material of the model has it,
-/// otherwise empty (such materials are addressed by primitive index only).
-pub fn material_slot_key<S: AsRef<str>>(names: &[S], index: usize) -> &str {
+/// order (empty: `index` is out of range).
+///
+/// * A name that no other material of the model has is its own key.
+/// * An unnamed material is keyed by its position among the model's unnamed materials:
+///   `#0`, `#1`, ...
+/// * A name shared by several materials is keyed by the material's position among them:
+///   `#0:Metal`, `#1:Metal`, ...
+///
+/// So a slot stays with its material when a re-export reorders the primitives or the
+/// meshes, and when other materials are added or removed; only reordering the unnamed (or
+/// same-named) materials among themselves moves their slots. A generated key that happens
+/// to be another material's name gets another leading `#` (`##0`) until it is not; the
+/// generated keys are distinct from each other by construction (the ordinal ends at the
+/// first `:`). Borrowed for names, allocated for generated keys.
+pub fn material_slot_key<S: AsRef<str>>(names: &[S], index: usize) -> Cow<'_, str> {
     let Some(name) = names.get(index).map(AsRef::as_ref) else {
-        return "";
+        return Cow::Borrowed("");
     };
-    if name.is_empty() || names.iter().filter(|n| n.as_ref() == name).nth(1).is_some() {
-        ""
-    } else {
-        name
+    let mut same = names.iter().map(AsRef::as_ref).filter(|n| *n == name);
+    if !name.is_empty() && same.nth(1).is_none() {
+        return Cow::Borrowed(name);
     }
+    let ordinal = names[..index].iter().filter(|n| n.as_ref() == name).count();
+    let mut key = if name.is_empty() {
+        format!("#{ordinal}")
+    } else {
+        format!("#{ordinal}:{name}")
+    };
+    while names.iter().any(|n| n.as_ref() == key) {
+        key.insert(0, '#');
+    }
+    Cow::Owned(key)
+}
+
+/// Whether `key` is the [`material_slot_key`] of one of the model's materials (allocates
+/// only for materials with generated keys).
+pub fn is_material_slot_key<S: AsRef<str>>(names: &[S], key: &str) -> bool {
+    !key.is_empty() && (0..names.len()).any(|m| material_slot_key(names, m) == key)
 }
 
 /// Which of a list of entries keyed by glTF material slot keys (`keys[j]` is entry `j`'s;
@@ -564,7 +594,7 @@ pub fn keyed_entry(
 /// [`material_slot_key`] of every material.
 pub fn material_slot_keys<S: AsRef<str>>(names: &[S]) -> Vec<String> {
     (0..names.len())
-        .map(|i| material_slot_key(names, i).to_string())
+        .map(|i| material_slot_key(names, i).into_owned())
         .collect()
 }
 
@@ -1118,10 +1148,52 @@ mod tests {
     }
 
     #[test]
-    fn material_slot_keys_are_unique_names() {
+    fn material_slot_keys_are_unique_names_or_ordinals() {
         assert_eq!(
-            material_slot_keys(&["rock", "", "moss", "rock", "bark"]),
-            ["", "", "moss", "", "bark"]
+            material_slot_keys(&["rock", "", "moss", "rock", "bark", ""]),
+            ["#0:rock", "#0", "moss", "#1:rock", "bark", "#1"]
+        );
+        assert_eq!(material_slot_key(&["a"], 1), "", "out of range");
+        // A generated key never equals another material's name, nor another generated key.
+        let names = ["#0", "", "##0", "x", "x", "#0:x"];
+        let keys = material_slot_keys(&names);
+        assert_eq!(keys, ["#0", "###0", "##0", "##0:x", "#1:x", "#0:x"]);
+        let mut unique = keys.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), keys.len());
+        assert!(is_material_slot_key(&names, "###0"));
+        assert!(!is_material_slot_key(&names, "x"), "x is shared, not a key");
+        assert!(!is_material_slot_key(&names, ""));
+    }
+
+    #[test]
+    fn unnamed_material_slots_survive_a_primitive_reorder() {
+        // Two unnamed materials and two named "metal": every slot gets a key of its own.
+        let names = ["", "metal", "", "metal"];
+        let keys = material_slot_keys(&names);
+        let is_material = |k: &str| is_material_slot_key(&names, k);
+        let mut mr = MeshRenderer::default();
+        // Primitive i uses material i; slots for materials 2 and 3.
+        mr.set_material_slot(2, &keys[2], Some("u1.ron".into()), is_material);
+        mr.set_material_slot(3, &keys[3], Some("m1.ron".into()), is_material);
+        // A re-export reverses the primitives: primitive i now uses material 3 - i.
+        let slot = |i: usize| {
+            mr.material_slot(Some(i), &keys[3 - i], is_material)
+                .map(str::to_string)
+        };
+        assert_eq!(slot(0).as_deref(), Some("m1.ron"));
+        assert_eq!(slot(1).as_deref(), Some("u1.ron"));
+        assert_eq!(slot(2), None);
+        assert_eq!(slot(3), None);
+        // Slots written before generated keys existed (no key) still go by index.
+        let old = MeshRenderer {
+            material_slots: vec![None, None, Some("old.ron".into())],
+            ..MeshRenderer::default()
+        };
+        assert_eq!(
+            old.material_slot(Some(2), &keys[2], is_material),
+            Some("old.ron")
         );
     }
 

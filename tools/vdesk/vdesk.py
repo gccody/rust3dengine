@@ -3,7 +3,8 @@
 
 Starts an Xvfb X server on a free display, launches programs on it, and
 drives them with real X11 input events (XTEST) and screenshots (ffmpeg
-x11grab). Nothing touches the user's own desktop, so automated testers can
+x11grab). Nothing touches the user's own desktop (programs get no session
+bus, so portal dialogs cannot open there either), so automated testers can
 click around freely and several sessions can run in parallel.
 
 usage:
@@ -87,6 +88,15 @@ def child_env(display):
     env["DISPLAY"] = f":{display}"
     for k in ("WAYLAND_DISPLAY", "XAUTHORITY", "WAYLAND_SOCKET"):
         env.pop(k, None)
+    # The user's session bus would put portal dialogs (the system file chooser) and
+    # notifications on the user's own desktop. A bus address that leads nowhere makes
+    # such requests fail; programs fall back to dialogs on this display (zenity).
+    env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/nonexistent/vdesk-no-session-bus"
+    # Without WAYLAND_DISPLAY, GTK and Qt still try the default "wayland-0" socket, which
+    # is the user's desktop: pin them (and SDL) to this X display.
+    env["GDK_BACKEND"] = "x11"
+    env["QT_QPA_PLATFORM"] = "xcb"
+    env["SDL_VIDEODRIVER"] = "x11"
     return env
 
 
