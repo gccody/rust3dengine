@@ -116,8 +116,6 @@ file.
 
 Remaining after the r4-gameplay fixes:
 
-* Editor: no input-action editor panel (the RPC edits `input.ron` with
-  `input.set_action` and friends).
 * Saves: Spark scripts store one level of arrays and str-keyed maps of
   scalars; script `struct` values and nested containers have no typed
   accessor (host signatures cannot name script structs; hosts and

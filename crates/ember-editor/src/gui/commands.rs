@@ -140,6 +140,8 @@ pub enum Command {
     Preferences,
     /// Shortcut list.
     Shortcuts,
+    /// The project's input actions.
+    InputActions,
     /// Toggle grid.
     ToggleGrid,
     /// Toggle viewport statistics.
@@ -332,6 +334,7 @@ impl Command {
         Command::CompactLayout,
         Command::Preferences,
         Command::Shortcuts,
+        Command::InputActions,
         Command::GettingStarted,
         Command::Palette,
         Command::Quit,
@@ -397,6 +400,7 @@ impl Command {
             Command::CompactLayout => "Compact Layout (Laptop)",
             Command::Preferences => "Preferences…",
             Command::Shortcuts => "Keyboard Shortcuts…",
+            Command::InputActions => "Input Actions…",
             Command::ToggleGrid => "Toggle Grid",
             Command::ToggleStats => "Toggle Statistics",
             Command::ToggleGameUi => "Toggle Game UI in Scene View",
@@ -484,6 +488,7 @@ impl Command {
             Command::CompactLayout => icons::FRAME_CORNERS,
             Command::Preferences => icons::GEAR,
             Command::Shortcuts => icons::KEYBOARD,
+            Command::InputActions => icons::GAME_CONTROLLER,
             Command::ToggleGrid => icons::GRID_FOUR,
             Command::ToggleStats => icons::GAUGE,
             Command::ToggleGameUi => icons::SQUARES_FOUR,
@@ -920,6 +925,10 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::CompactLayout => super::layouts::apply(ui, super::layouts::LayoutPreset::Compact),
         Command::Preferences => ui.dialog = Some(Dialog::Preferences),
         Command::Shortcuts => ui.dialog = Some(Dialog::Shortcuts),
+        Command::InputActions => {
+            ui.input_actions.reload();
+            ui.dialog = Some(Dialog::InputActions);
+        }
         Command::ToggleGrid => ui.view.grid = !ui.view.grid,
         Command::ToggleStats => ui.view.stats = !ui.view.stats,
         Command::ToggleGameUi => ui.view.game_ui = !ui.view.game_ui,

@@ -36,7 +36,8 @@ use crate::camera::{AxisView, screen_ray, world_to_screen};
 use crate::core::EditorCore;
 use crate::gizmo::{Axis, Gizmo, GizmoBounds, GizmoDrag, GizmoMode, GizmoSpace, Snap};
 
-fn map_egui_key(k: egui::Key) -> Option<Key> {
+/// The engine key of an egui key (`None` for keys the engine lacks).
+pub(super) fn map_egui_key(k: egui::Key) -> Option<Key> {
     use egui::Key as E;
     match k {
         E::OpenBracket => Some(Key::LeftBracket),
