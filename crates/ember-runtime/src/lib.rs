@@ -47,6 +47,7 @@ pub mod log;
 pub mod logfile;
 pub mod material_shaders;
 pub mod messages;
+pub mod model_physics;
 pub mod movie;
 pub mod navigation;
 pub mod particle_meshes;

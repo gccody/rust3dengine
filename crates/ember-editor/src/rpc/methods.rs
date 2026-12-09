@@ -2678,6 +2678,72 @@ mod tests {
         assert_eq!(hulls, 1);
     }
 
+    /// Importing a model that carries glTF physics (`OMI_physics_body` / `OMI_physics_shape`)
+    /// gives its nodes their bodies, colliders and triggers, as one undo step; the import
+    /// settings' generated colliders do not replace them.
+    #[test]
+    fn model_import_creates_gltf_physics() {
+        use ember_runtime::core::{BodyType, Collider, MeshColliderShape, RigidBody};
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut fx = Effects::default();
+        let glb = ember_runtime::renderer::samples::physics_yard_glb().unwrap();
+        core.write_asset_bytes("art/yard.glb", &glb).unwrap();
+        dispatch(
+            &mut core,
+            None,
+            "model.set_import_settings",
+            &json!({"path": "art/yard.glb", "settings": {"collision": "Box"}}),
+            &mut fx,
+        )
+        .unwrap();
+        let before = core.world.entities().len();
+        let root = dispatch(
+            &mut core,
+            None,
+            "model.import",
+            &json!({"path": "art/yard.glb"}),
+            &mut fx,
+        )
+        .unwrap();
+        let root = EntityId(root["id"].as_u64().unwrap());
+        let find = |core: &EditorCore, name: &str| {
+            core.world
+                .descendants(root)
+                .into_iter()
+                .find(|&e| core.world.name(e) == name)
+                .unwrap()
+        };
+        let crate_ = find(&core, "Crate");
+        assert_eq!(
+            core.world.get::<RigidBody>(crate_).unwrap().body_type,
+            BodyType::Dynamic
+        );
+        let ground = find(&core, "GroundCollider");
+        assert!(matches!(
+            core.world
+                .get::<ember_runtime::core::MeshCollider>(ground)
+                .unwrap()
+                .shape,
+            MeshColliderShape::GltfMesh {
+                mesh: 1,
+                convex: false,
+                ..
+            }
+        ));
+        assert!(
+            core.world
+                .get::<Collider>(find(&core, "Zone"))
+                .unwrap()
+                .is_sensor
+        );
+        // The drawn ground still gets its generated box (it has no glTF collider).
+        assert!(core.world.has::<Collider>(find(&core, "GroundVisual")));
+        // One undo removes everything.
+        core.undo().unwrap();
+        assert_eq!(core.world.entities().len(), before);
+    }
+
     /// Changing a model's level count rewrites the `Lod` of its placed instances (keeping
     /// their tuning, as one undo step), and broken settings files are replaced instead of
     /// blocking the change.

@@ -172,6 +172,7 @@ mod tests {
             skin: None,
             bounds: None,
             visible: true,
+            physics: None,
         }
     }
 

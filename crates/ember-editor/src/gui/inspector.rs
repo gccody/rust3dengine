@@ -195,7 +195,7 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
             "Mesh Collider",
             icons::POLYGON,
             "Physics",
-            "Collision from a model's triangles, its convex hull, or a heightfield.",
+            "Collision from a model's triangles or convex hull, a heightfield, or points and triangles stored in the scene.",
         ),
         "reflection_probe" => (
             "Reflection Probe",
@@ -1446,6 +1446,16 @@ fn component_body(
         "decal" => {
             if let Some(j) = json.get_mut(&kind) {
                 c |= super::inspector_decal::decal_ui(u, id.0, j, ctx);
+            }
+        }
+        "mesh_collider" => {
+            if let Some(j) = json.get_mut(&kind) {
+                c |= super::inspector_mesh_collider::mesh_collider_ui(
+                    u,
+                    rec.mesh_collider.as_ref(),
+                    j,
+                    ctx,
+                );
             }
         }
         "irradiance_volume" => {

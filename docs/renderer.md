@@ -796,6 +796,21 @@ for every animated light energy, light range or node visibility) are skipped wit
 along with animations left without channels, so such files still load with their node
 animations; both extensions may be listed in `extensionsRequired`.
 
+### WebP textures and glTF physics
+
+`EXT_texture_webp` textures are decoded from their WebP image (preferred over a PNG/JPEG
+`source` fallback); a texture without a fallback is accepted even when the extension is
+required. The decoder (`image_data::decode_rgba8*`) accepts WebP wherever it accepts PNG and
+JPEG, with the same size limits.
+
+`OMI_physics_body` and `OMI_physics_shape` (what Godot 4 exports for physics bodies and
+collision shapes) are read into `GltfNode::physics` (`gltf_physics.rs`): a node's motion
+(static, kinematic or dynamic, mass, initial velocities, centre of mass, gravity factor), its
+collider shape and its trigger shape (box, sphere, capsule, cylinder, or the convex hull or
+triangles of a mesh by index — collision meshes need not be drawn by any node). Malformed
+shapes and references are skipped with a warning in `GltfScene::warnings`. The renderer keeps
+no ECS knowledge: the runtime's `instantiate_model` adds the components (`model_physics.rs`).
+
 ### Import settings
 
 Textures and models can have *import settings* next to them in `<asset>.import.ron`

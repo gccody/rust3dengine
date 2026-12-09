@@ -18,8 +18,8 @@ use egui::{
 use ember_runtime::core::glam::{Affine3A, Mat4, Quat, Vec2, Vec3, Vec4};
 use ember_runtime::core::input::{Key, MouseButton};
 use ember_runtime::core::{
-    AudioSource, Camera, Collider, ColliderShape, DirectionalLight, EntityId, PointLight,
-    SpotLight, Transform, World,
+    AudioSource, Camera, Collider, ColliderShape, DirectionalLight, EntityId, MeshCollider,
+    PointLight, SpotLight, Transform, World,
 };
 use ember_runtime::renderer::{CameraDesc, DebugLine};
 
@@ -1729,14 +1729,27 @@ pub fn overlay_lines(
         }
         if ui.view.colliders {
             for c_id in std::iter::once(id).chain(world.descendants(id)) {
-                if let Some(c) = world.get::<Collider>(c_id).map(|c| *c) {
-                    let cm = world.global_transform(c_id).matrix();
-                    let col = if c.is_sensor {
-                        Vec4::new(0.3, 0.8, 1.0, 0.9)
-                    } else {
-                        Vec4::new(0.25, 1.0, 0.45, 0.9)
-                    };
-                    collider_lines(&mut lines, cm, &c, col);
+                let mesh = world.get::<MeshCollider>(c_id).map(|m| m.shape.clone());
+                let c = world.get::<Collider>(c_id).map(|c| *c);
+                if c.is_none() && mesh.is_none() {
+                    continue;
+                }
+                let c = c.unwrap_or_default();
+                let cm = world.global_transform(c_id).matrix();
+                let col = if c.is_sensor {
+                    Vec4::new(0.3, 0.8, 1.0, 0.9)
+                } else {
+                    Vec4::new(0.25, 1.0, 0.45, 0.9)
+                };
+                match mesh {
+                    // A mesh shape replaces the collider's primitive.
+                    Some(shape) => super::inspector_mesh_collider::wire_lines(
+                        &mut lines,
+                        cm * Mat4::from_rotation_translation(c.rotation.normalize(), c.offset),
+                        &shape,
+                        col,
+                    ),
+                    None => collider_lines(&mut lines, cm, &c, col),
                 }
             }
         }

@@ -168,6 +168,11 @@ pub struct GlbBuilder {
     roots: Option<Vec<usize>>,
     uses_emissive_strength: bool,
     uses_texture_transform: bool,
+    /// Document-level extension objects ([`GlbBuilder::add_extension`]).
+    extensions: Vec<(String, Value)>,
+    /// Names of extensions added with [`GlbBuilder::add_extension`] or
+    /// [`GlbBuilder::add_node_extension`], in first-use order.
+    custom_extensions: Vec<String>,
 }
 
 fn obj<const N: usize>(entries: [(&str, Value); N]) -> Value {
@@ -641,6 +646,35 @@ impl GlbBuilder {
         self.roots = Some(roots);
     }
 
+    /// Adds a document-level extension object (e.g. `OMI_physics_shape`'s shape list) and
+    /// lists the extension in `extensionsUsed`.
+    pub fn add_extension(&mut self, name: &str, value: Value) {
+        self.extensions.retain(|(n, _)| n != name);
+        self.extensions.push((name.to_string(), value));
+        self.uses(name);
+    }
+
+    /// Adds an extension object to node `node` (e.g. its `OMI_physics_body`) and lists the
+    /// extension in `extensionsUsed`. Unknown nodes are ignored.
+    pub fn add_node_extension(&mut self, node: usize, name: &str, value: Value) {
+        let Some(Value::Object(n)) = self.nodes.get_mut(node) else {
+            return;
+        };
+        let ext = n
+            .entry("extensions")
+            .or_insert_with(|| Value::Object(Default::default()));
+        if let Value::Object(ext) = ext {
+            ext.insert(name.to_string(), value);
+        }
+        self.uses(name);
+    }
+
+    fn uses(&mut self, name: &str) {
+        if !self.custom_extensions.iter().any(|n| n == name) {
+            self.custom_extensions.push(name.to_string());
+        }
+    }
+
     fn document(&self, buffer_uri: Option<String>) -> Value {
         let roots = self.roots.clone().unwrap_or_else(|| {
             let mut is_child = vec![false; self.nodes.len()];
@@ -675,8 +709,19 @@ impl GlbBuilder {
         if self.uses_texture_transform {
             extensions.push(Value::from("KHR_texture_transform"));
         }
+        extensions.extend(
+            self.custom_extensions
+                .iter()
+                .map(|n| Value::from(n.as_str())),
+        );
         if !extensions.is_empty() {
             root.insert("extensionsUsed".into(), Value::Array(extensions));
+        }
+        if !self.extensions.is_empty() {
+            root.insert(
+                "extensions".into(),
+                self.extensions.iter().cloned().collect(),
+            );
         }
         root.insert("scene".into(), Value::from(0u32));
         root.insert(

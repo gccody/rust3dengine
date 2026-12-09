@@ -490,34 +490,25 @@ pub fn collect_geometry(
                             .push(format!("entity {id}: invalid heightfield collider skipped"));
                     }
                 }
-                Some(
-                    shape @ (MeshColliderShape::TriMesh { .. }
-                    | MeshColliderShape::ConvexHull { .. }),
-                ) => {
-                    let (MeshColliderShape::TriMesh { mesh }
-                    | MeshColliderShape::ConvexHull { mesh }) = &shape
-                    else {
-                        continue;
-                    };
-                    let convex = matches!(shape, MeshColliderShape::ConvexHull { .. });
-                    match provider.mesh(mesh) {
-                        Ok(geo) => {
-                            let scaled: Vec<Vec3> = geo.vertices.iter().map(|&p| p * s).collect();
-                            transform_into(
-                                &mut out.geometry,
-                                &scaled,
-                                &geo.triangles,
-                                pose,
-                                area,
-                                convex,
-                            );
-                            contributed = true;
-                        }
-                        Err(e) => out
-                            .warnings
-                            .push(format!("entity {id}: mesh collider skipped: {e}")),
+                Some(shape) => match ember_physics::collider_geometry(&shape, Some(provider)) {
+                    Some(Ok((geo, convex))) => {
+                        let scaled: Vec<Vec3> = geo.vertices.iter().map(|&p| p * s).collect();
+                        transform_into(
+                            &mut out.geometry,
+                            &scaled,
+                            &geo.triangles,
+                            pose,
+                            area,
+                            convex,
+                        );
+                        contributed = true;
                     }
-                }
+                    Some(Err(e)) => out
+                        .warnings
+                        .push(format!("entity {id}: mesh collider skipped: {e}")),
+                    // Heightfields are handled above.
+                    None => {}
+                },
                 None => {
                     let radial = s.x.max(s.z);
                     let f = |v: f32| if v.is_finite() { v.abs() } else { 0.0 };
@@ -1311,6 +1302,53 @@ mod tests {
                     .all(|tri| tri.iter().all(|&i| (i as usize) < v.len()))
             );
         }
+    }
+
+    /// A provider without any mesh: inline shapes need none.
+    struct NoMeshes;
+
+    impl MeshProvider for NoMeshes {
+        fn mesh(
+            &self,
+            _: &MeshSource,
+        ) -> Result<std::sync::Arc<ember_physics::MeshGeometry>, String> {
+            Err("no meshes here".into())
+        }
+    }
+
+    #[test]
+    fn inline_collider_shapes_are_baked() {
+        let mut w = World::new();
+        let mut add = |shape: MeshColliderShape| {
+            let e = w.spawn();
+            w.insert(e, Transform::default()).unwrap();
+            w.insert(e, Collider::default()).unwrap();
+            w.insert(e, MeshCollider { shape }).unwrap();
+        };
+        add(MeshColliderShape::triangle_list(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Z, Vec3::new(1.0, 0.0, 1.0)],
+            vec![[0, 2, 1], [1, 2, 3]],
+        )
+        .unwrap());
+        add(MeshColliderShape::convex_points(vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z]).unwrap());
+        // Bad inline data (a flat point set) is a warning, not a panic.
+        add(MeshColliderShape::ConvexPoints {
+            points: vec![Vec3::ZERO, Vec3::X, Vec3::Z, Vec3::ONE.with_y(0.0)].into(),
+        });
+        let surface = NavMeshSurface {
+            geometry: NavGeometrySource::Colliders,
+            ..NavMeshSurface::default()
+        };
+        let collected = collect_geometry(&w, &NoMeshes, &surface);
+        assert_eq!(collected.entities, 2, "{:?}", collected.warnings);
+        // Two triangles and the tetrahedron's four faces.
+        assert_eq!(collected.geometry.triangles.len(), 6);
+        assert_eq!(collected.warnings.len(), 1);
+        assert!(
+            collected.warnings[0].contains("flat"),
+            "{:?}",
+            collected.warnings
+        );
     }
 
     #[test]

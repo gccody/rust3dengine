@@ -115,8 +115,8 @@ pub use particles::{
 };
 pub use persistent::Persistent;
 pub use physics::{
-    CharacterController, CollisionLayers, InterpolatedPose, Joint, JointKind, JointMotor,
-    MeshCollider, MeshColliderShape,
+    CharacterController, CollisionLayers, InlineShapeError, InterpolatedPose, Joint, JointKind,
+    JointMotor, MeshCollider, MeshColliderShape,
 };
 pub use prefab::{EntityOverride, PrefabInstance};
 pub use ui::{

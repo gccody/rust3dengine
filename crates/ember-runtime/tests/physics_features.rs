@@ -368,6 +368,11 @@ fn on_start() {
     if case == 14 { self.add_mesh_collider("sphere") }
     if case == 15 { self.add_distance_joint(none, vec3(0, 0, 0), vec3(0, 1, 0), -1.0) }
     if case == 16 { physics.overlap_capsule(vec3(0, 0, 0), 1.0, 0.0, quat.identity(), all) }
+    if case == 17 { self.add_convex_collider([vec3(0, 0, 0), vec3(1, 0, 0), vec3(0, 0, 1), vec3(1, 0, 1)]) }
+    if case == 18 { self.add_convex_collider([vec3(0, 0, 0), vec3(1.0 / 0.0, 0, 0)]) }
+    if case == 19 { self.add_trimesh_collider([vec3(0, 0, 0), vec3(1, 0, 0), vec3(0, 0, 1)], [0, 1]) }
+    if case == 20 { self.add_trimesh_collider([vec3(0, 0, 0), vec3(1, 0, 0), vec3(0, 0, 1)], [0, 1, 5]) }
+    if case == 21 { self.add_trimesh_collider([vec3(0, 0, 0), vec3(1, 0, 0), vec3(0, 0, 1)], [0, -1, 2]) }
 }
 "#;
 
@@ -391,6 +396,11 @@ fn bad_physics_calls_are_script_errors() {
         "unknown mesh collider kind `sphere`",
         "max distance must be positive",
         "radius must be positive",
+        "add_convex_collider: the points are flat",
+        "points must be finite",
+        "2 indices is not a multiple of 3",
+        "triangle 0 uses vertex 5, but there are only 3 vertices",
+        "index 1 is not a non-negative int",
     ];
     let mut sim = sim_with(
         |w| {

@@ -16,7 +16,8 @@ use ember_runtime::core::glam::{EulerRot, Quat, Vec2, Vec3};
 use ember_runtime::core::input::{Key, MouseButton};
 use ember_runtime::core::project::ProjectManifest;
 use ember_runtime::core::{
-    BodyType, EntityId, MeshRenderer, PointLight, PrefabInstance, RigidBody, Transform,
+    BodyType, EntityId, MeshCollider, MeshColliderShape, MeshRenderer, PointLight, PrefabInstance,
+    RigidBody, Transform,
 };
 use ember_runtime::spark::Value;
 use ember_runtime::{LogLevel, ScriptRuntime, Simulation};
@@ -171,6 +172,28 @@ fn the_converted_level_loads_complete() {
         .collect();
     assert_eq!(barrels.len(), 8);
     assert!(barrels.iter().all(|(_, b)| b.mass == 1.0));
+
+    // Godot's convex and concave shapes are inline mesh colliders (no
+    // collision files), and every one of them became a physics collider.
+    let meshes = with::<MeshCollider>(&sim);
+    let count = |convex: bool| {
+        meshes
+            .iter()
+            .filter(|(_, m)| match m.shape {
+                MeshColliderShape::ConvexPoints { .. } => convex,
+                MeshColliderShape::TriangleList { .. } => !convex,
+                _ => false,
+            })
+            .count()
+    };
+    assert!(count(true) >= 8, "barrels, crates and kegs");
+    assert!(count(false) >= 2, "the doorway frames");
+    assert_eq!(count(true) + count(false), meshes.len());
+    assert!(
+        meshes
+            .iter()
+            .all(|(id, _)| sim.state.physics.has_collider(*id))
+    );
 
     // Models use the converted StandardMaterial3D assets.
     let dungeon = with::<MeshRenderer>(&sim)

@@ -901,6 +901,16 @@ fn physics_lab_setup() {
     lab_terrain.position = vec3(80, 0, 0)
     lab_terrain.add_heightfield_collider(3, 3, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0], vec3(10, 1, 10))
     check(lab_terrain.has_component("mesh_collider"), "add_heightfield_collider")
+    // Inline shapes: geometry stored with the entity instead of a mesh asset.
+    let wedge = world.spawn("Lab Wedge")
+    wedge.position = vec3(64, 4, -10)
+    wedge.add_rigid_body("dynamic")
+    wedge.add_convex_collider([vec3(-0.5, 0, -0.5), vec3(0.5, 0, -0.5), vec3(0.5, 0, 0.5), vec3(-0.5, 0, 0.5), vec3(0, 1, 0)])
+    check(wedge.has_component("mesh_collider"), "add_convex_collider")
+    let ramp = world.spawn("Lab Ramp")
+    ramp.position = vec3(64, 0, -10)
+    ramp.add_trimesh_collider([vec3(-2, 0, -2), vec3(2, 0, -2), vec3(2, 1, 2), vec3(-2, 1, 2)], [0, 2, 1, 0, 3, 2])
+    check(ramp.has_component("mesh_collider"), "add_trimesh_collider")
 
     // Mass, centre of mass and axis locks.
     lab_heavy = lab_box(vec3(52, 0.5, 6), vec3(1, 1, 1), "dynamic")

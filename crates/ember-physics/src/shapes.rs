@@ -5,7 +5,10 @@
 //! `ember-physics` must not depend on the renderer, yet mesh colliders refer
 //! to glTF assets. The runtime therefore supplies vertex data through the
 //! [`MeshProvider`] trait (it implements it with its CPU glTF parser), and
-//! this module only validates and converts plain triangle lists.
+//! this module only validates and converts plain triangle lists. Inline
+//! shapes (point lists and triangle lists stored in the scene) need no
+//! provider; they are cached by content, so every instance of a prefab
+//! shares one built shape.
 //!
 //! All geometry is untrusted (it comes from asset files or scene data):
 //! every check that parry would answer with a panic (NaN vertices,
@@ -13,14 +16,15 @@
 //! and becomes an error message instead.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use ember_core::glam::Vec3;
 use ember_core::physics::{MAX_HEIGHTFIELD_SAMPLES, MAX_HEIGHTFIELD_SIDE};
-use ember_core::{ColliderShape, MeshSource};
+use ember_core::{ColliderShape, MeshColliderShape, MeshSource};
 use rapier3d::geometry::{Array2, HeightFieldFlags, SharedShape, TriMeshFlags};
 
-use crate::convert::to_rp;
+use crate::convert::{from_rp, to_rp};
 
 /// Most vertices accepted in one mesh collider.
 pub const MAX_MESH_VERTICES: usize = 1 << 21;
@@ -51,6 +55,15 @@ pub trait MeshProvider {
     /// primitive mesh), or a human-readable reason it is unavailable.
     fn mesh(&self, source: &MeshSource) -> Result<Arc<MeshGeometry>, String>;
 
+    /// The geometry of mesh `mesh` (a glTF *mesh* index, not a node) of the
+    /// glTF document `path`, for [`MeshColliderShape::GltfMesh`]. The default
+    /// reports that the provider cannot load such meshes.
+    fn gltf_mesh(&self, path: &str, mesh: usize) -> Result<Arc<MeshGeometry>, String> {
+        Err(format!(
+            "this mesh source cannot load mesh {mesh} of `{path}` by its mesh index"
+        ))
+    }
+
     /// Forgets any geometry the provider cached (e.g. after mesh assets
     /// changed on disk). The default does nothing.
     fn clear(&self) {}
@@ -80,22 +93,115 @@ pub(crate) fn bucket_scale(bucket: [i32; 3]) -> Vec3 {
     Vec3::new(x, y, z)
 }
 
-/// Cache key of a mesh-derived shape: the mesh, the kind of shape and the
-/// scale bucket.
+/// Where the geometry of a cached mesh shape comes from.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum GeometryKey {
+    /// A mesh asset or primitive.
+    Source(MeshSource),
+    /// A mesh of a glTF document by mesh index.
+    GltfMesh(String, usize),
+    /// Geometry stored in the scene.
+    Inline(InlineKey),
+}
+
+/// Inline geometry identified by its content: two components loaded from
+/// the same prefab hold equal but separate allocations, and must share one
+/// shape. Hashing happens once, when a key is made (when a collider is built
+/// or rebuilt); equality compares the data bitwise (pointer equality first).
+#[derive(Clone, Debug)]
+pub(crate) struct InlineKey {
+    hash: u64,
+    points: Arc<[Vec3]>,
+    triangles: Option<Arc<[[u32; 3]]>>,
+}
+
+impl InlineKey {
+    fn new(points: &Arc<[Vec3]>, triangles: Option<&Arc<[[u32; 3]]>>) -> Self {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        points.len().hash(&mut h);
+        for p in points.iter() {
+            [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()].hash(&mut h);
+        }
+        if let Some(t) = triangles {
+            t.hash(&mut h);
+        }
+        Self {
+            hash: h.finish(),
+            points: points.clone(),
+            triangles: triangles.cloned(),
+        }
+    }
+}
+
+impl PartialEq for InlineKey {
+    fn eq(&self, other: &Self) -> bool {
+        let bits = |a: &[Vec3], b: &[Vec3]| {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(x, y)| x.to_array().map(f32::to_bits) == y.to_array().map(f32::to_bits))
+        };
+        self.hash == other.hash
+            && (Arc::ptr_eq(&self.points, &other.points) || bits(&self.points, &other.points))
+            && match (&self.triangles, &other.triangles) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for InlineKey {}
+
+impl Hash for InlineKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
+/// Cache key of a mesh-derived shape: the geometry, the kind of shape and
+/// the scale bucket.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct MeshShapeKey {
     pub(crate) convex: bool,
-    pub(crate) source: MeshSource,
+    pub(crate) geometry: GeometryKey,
     pub(crate) bucket: [i32; 3],
 }
 
 impl MeshShapeKey {
+    #[cfg(test)]
     pub(crate) fn new(convex: bool, source: &MeshSource, bucket: [i32; 3]) -> Self {
         Self {
             convex,
-            source: source.clone(),
+            geometry: GeometryKey::Source(source.clone()),
             bucket,
         }
+    }
+
+    /// The key of a mesh collider shape, `None` for heightfields (they are
+    /// not cached).
+    pub(crate) fn of(shape: &MeshColliderShape, bucket: [i32; 3]) -> Option<Self> {
+        let geometry = match shape {
+            MeshColliderShape::TriMesh { mesh } | MeshColliderShape::ConvexHull { mesh } => {
+                GeometryKey::Source(mesh.clone())
+            }
+            MeshColliderShape::GltfMesh { path, mesh, .. } => {
+                GeometryKey::GltfMesh(path.clone(), *mesh)
+            }
+            MeshColliderShape::ConvexPoints { points } => {
+                GeometryKey::Inline(InlineKey::new(points, None))
+            }
+            MeshColliderShape::TriangleList {
+                vertices,
+                triangles,
+            } => GeometryKey::Inline(InlineKey::new(vertices, Some(triangles))),
+            MeshColliderShape::Heightfield { .. } => return None,
+        };
+        Some(Self {
+            convex: shape.is_convex(),
+            geometry,
+            bucket,
+        })
     }
 }
 
@@ -230,17 +336,17 @@ fn sanitize_scale(scale: Vec3) -> Vec3 {
 }
 
 /// Checks vertex data shared by triangle meshes and convex hulls.
-fn validate_vertices(g: &MeshGeometry) -> Result<(), String> {
-    if g.vertices.is_empty() {
+fn validate_vertices(vertices: &[Vec3]) -> Result<(), String> {
+    if vertices.is_empty() {
         return Err("the mesh has no vertices".into());
     }
-    if g.vertices.len() > MAX_MESH_VERTICES {
+    if vertices.len() > MAX_MESH_VERTICES {
         return Err(format!(
             "the mesh has {} vertices (at most {MAX_MESH_VERTICES} are supported)",
-            g.vertices.len()
+            vertices.len()
         ));
     }
-    if !g.vertices.iter().all(|v| v.is_finite()) {
+    if !vertices.iter().all(|v| v.is_finite()) {
         return Err("the mesh has NaN or infinite vertex positions".into());
     }
     Ok(())
@@ -248,31 +354,41 @@ fn validate_vertices(g: &MeshGeometry) -> Result<(), String> {
 
 /// Builds a triangle-mesh shape. Degenerate (zero-area) triangles are
 /// dropped; a mesh with no usable triangle is an error.
+#[cfg(test)]
 pub(crate) fn trimesh_shape(g: &MeshGeometry, scale: Vec3) -> Result<SharedShape, String> {
-    validate_vertices(g)?;
-    if g.triangles.is_empty() {
+    trimesh_from(&g.vertices, &g.triangles, scale)
+}
+
+/// Builds a triangle-mesh shape from plain slices. Degenerate (zero-area)
+/// triangles are dropped; a mesh with no usable triangle is an error.
+pub(crate) fn trimesh_from(
+    vertices: &[Vec3],
+    triangles: &[[u32; 3]],
+    scale: Vec3,
+) -> Result<SharedShape, String> {
+    validate_vertices(vertices)?;
+    if triangles.is_empty() {
         return Err("the mesh has no triangles".into());
     }
-    if g.triangles.len() > MAX_MESH_TRIANGLES {
+    if triangles.len() > MAX_MESH_TRIANGLES {
         return Err(format!(
             "the mesh has {} triangles (at most {MAX_MESH_TRIANGLES} are supported)",
-            g.triangles.len()
+            triangles.len()
         ));
     }
-    let count = g.vertices.len();
-    if let Some(bad) = g.triangles.iter().flatten().find(|&&i| i as usize >= count) {
+    let count = vertices.len();
+    if let Some(bad) = triangles.iter().flatten().find(|&&i| i as usize >= count) {
         return Err(format!(
             "triangle index {bad} is out of range ({count} vertices)"
         ));
     }
     let s = sanitize_scale(scale);
-    let vertices: Vec<Vec3> = g.vertices.iter().map(|v| *v * s).collect();
+    let vertices: Vec<Vec3> = vertices.iter().map(|v| *v * s).collect();
     let extent = bounds_extent(&vertices);
     // Area threshold relative to the mesh size, so tiny but valid meshes
     // keep their triangles.
     let min_area2 = (extent * extent * 1e-12).max(f32::MIN_POSITIVE);
-    let triangles: Vec<[u32; 3]> = g
-        .triangles
+    let triangles: Vec<[u32; 3]> = triangles
         .iter()
         .copied()
         .filter(|t| {
@@ -289,10 +405,16 @@ pub(crate) fn trimesh_shape(g: &MeshGeometry, scale: Vec3) -> Result<SharedShape
 }
 
 /// Builds the convex hull of a mesh's vertices.
+#[cfg(test)]
 pub(crate) fn convex_shape(g: &MeshGeometry, scale: Vec3) -> Result<SharedShape, String> {
-    validate_vertices(g)?;
+    convex_from(&g.vertices, scale)
+}
+
+/// Builds the convex hull of a point list (an error when it has no volume).
+pub(crate) fn convex_from(vertices: &[Vec3], scale: Vec3) -> Result<SharedShape, String> {
+    validate_vertices(vertices)?;
     let s = sanitize_scale(scale);
-    let scaled: Vec<Vec3> = g.vertices.iter().map(|v| *v * s).collect();
+    let scaled: Vec<Vec3> = vertices.iter().map(|v| *v * s).collect();
     let degenerate = || {
         "the convex hull is degenerate (the vertices are flat or fewer than four distinct points)"
             .to_string()
@@ -306,6 +428,60 @@ pub(crate) fn convex_shape(g: &MeshGeometry, scale: Vec3) -> Result<SharedShape,
         return Err(degenerate());
     }
     Ok(hull)
+}
+
+/// The triangles of the convex hull of `points` (for drawing and navigation
+/// baking; the physics builds its own hull), or `None` when there are fewer
+/// than four points, too many ([`MAX_MESH_VERTICES`]) or non-finite ones.
+/// Flat point sets give a flat, two-sided hull.
+pub fn convex_hull_mesh(points: &[Vec3]) -> Option<MeshGeometry> {
+    if points.len() < 4 || points.len() > MAX_MESH_VERTICES || !points.iter().all(|p| p.is_finite())
+    {
+        return None;
+    }
+    let pts: Vec<_> = points.iter().map(|p| to_rp(*p)).collect();
+    let (vertices, triangles) = rapier3d::parry::transformation::try_convex_hull(&pts).ok()?;
+    (!triangles.is_empty()).then(|| MeshGeometry {
+        vertices: vertices.into_iter().map(from_rp).collect(),
+        triangles,
+    })
+}
+
+/// The local, unscaled geometry of a mesh collider shape and whether it is
+/// convex (its triangles then outline a convex hull), for drawing it or
+/// baking navigation from it. `None` for heightfields (their geometry is a
+/// grid, not a mesh). Asset-backed shapes ask `provider`.
+pub fn collider_geometry(
+    shape: &MeshColliderShape,
+    provider: Option<&dyn MeshProvider>,
+) -> Option<Result<(Arc<MeshGeometry>, bool), String>> {
+    let no_provider = || "no mesh source is available to load the mesh".to_string();
+    let geometry = match shape {
+        MeshColliderShape::Heightfield { .. } => return None,
+        MeshColliderShape::TriMesh { mesh } | MeshColliderShape::ConvexHull { mesh } => {
+            provider.ok_or_else(no_provider).and_then(|p| p.mesh(mesh))
+        }
+        MeshColliderShape::GltfMesh { path, mesh, .. } => provider
+            .ok_or_else(no_provider)
+            .and_then(|p| p.gltf_mesh(path, *mesh)),
+        MeshColliderShape::ConvexPoints { points } => shape
+            .validate()
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                convex_hull_mesh(points).ok_or_else(|| "the points have no convex hull".into())
+            })
+            .map(Arc::new),
+        MeshColliderShape::TriangleList {
+            vertices,
+            triangles,
+        } => shape.validate().map_err(|e| e.to_string()).map(|()| {
+            Arc::new(MeshGeometry {
+                vertices: vertices.to_vec(),
+                triangles: triangles.to_vec(),
+            })
+        }),
+    };
+    Some(geometry.map(|g| (g, shape.is_convex())))
 }
 
 /// Builds a heightfield centred on the origin. `heights` are row-major with
@@ -515,6 +691,69 @@ mod tests {
             MeshShapeKey::new(false, &a, scale_bucket(Vec3::splat(2.0)))
         );
         assert_ne!(k, MeshShapeKey::new(false, &MeshSource::default(), one));
+    }
+
+    #[test]
+    fn inline_keys_compare_by_content() {
+        let pts = |s: f32| -> Arc<[Vec3]> { tetra().vertices.iter().map(|v| *v * s).collect() };
+        let shape = |p: Arc<[Vec3]>| MeshColliderShape::ConvexPoints { points: p };
+        let one = [0; 3];
+        let a = MeshShapeKey::of(&shape(pts(1.0)), one).unwrap();
+        assert_eq!(a, MeshShapeKey::of(&shape(pts(1.0)), one).unwrap());
+        assert_ne!(a, MeshShapeKey::of(&shape(pts(2.0)), one).unwrap());
+        assert_ne!(a, MeshShapeKey::of(&shape(pts(1.0)), [1, 0, 0]).unwrap());
+        let tris = |t: Vec<[u32; 3]>| MeshColliderShape::TriangleList {
+            vertices: pts(1.0),
+            triangles: t.into(),
+        };
+        let t = MeshShapeKey::of(&tris(vec![[0, 1, 2]]), one).unwrap();
+        assert!(!t.convex && a.convex);
+        assert_ne!(t, a, "same points, different kind");
+        assert_eq!(t, MeshShapeKey::of(&tris(vec![[0, 1, 2]]), one).unwrap());
+        assert_ne!(t, MeshShapeKey::of(&tris(vec![[0, 2, 1]]), one).unwrap());
+        let hf = MeshColliderShape::Heightfield {
+            rows: 2,
+            cols: 2,
+            heights: vec![0.0; 4].into(),
+            size: Vec3::ONE,
+        };
+        assert!(MeshShapeKey::of(&hf, one).is_none());
+    }
+
+    #[test]
+    fn hull_meshes_and_collider_geometry() {
+        let hull = convex_hull_mesh(&tetra().vertices).unwrap();
+        assert_eq!((hull.vertices.len(), hull.triangles.len()), (4, 4));
+        assert!(convex_hull_mesh(&[Vec3::ZERO; 3]).is_none());
+        assert!(convex_hull_mesh(&[Vec3::NAN, Vec3::X, Vec3::Y, Vec3::Z]).is_none());
+
+        let points = MeshColliderShape::ConvexPoints {
+            points: tetra().vertices.into(),
+        };
+        let (g, convex) = collider_geometry(&points, None).unwrap().unwrap();
+        assert!(convex && g.triangles.len() == 4);
+        let q = quad();
+        let list = MeshColliderShape::TriangleList {
+            vertices: q.vertices.clone().into(),
+            triangles: q.triangles.clone().into(),
+        };
+        let (g, convex) = collider_geometry(&list, None).unwrap().unwrap();
+        assert!(!convex && *g == q);
+        let bad = MeshColliderShape::ConvexPoints {
+            points: q.vertices.into(),
+        };
+        assert!(collider_geometry(&bad, None).unwrap().is_err());
+        let asset = MeshColliderShape::GltfMesh {
+            path: "a.glb".into(),
+            mesh: 0,
+            convex: true,
+        };
+        assert!(
+            collider_geometry(&asset, None)
+                .unwrap()
+                .unwrap_err()
+                .contains("no mesh source")
+        );
     }
 
     #[test]
