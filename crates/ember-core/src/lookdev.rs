@@ -592,8 +592,8 @@ pub fn layer_material(
     if inline.alpha_mode != crate::components::AlphaMode::Opaque {
         m.alpha_mode = inline.alpha_mode;
     }
-    // The base's shader, else the inline one; the inline parameter values win (scripts
-    // animate them on the entity).
+    // The base's shader, else the inline one; the inline parameter values and textures win
+    // (scripts animate and swap them on the entity).
     if m.shader.is_none() {
         m.shader.clone_from(&inline.shader);
     }
@@ -602,6 +602,13 @@ pub fn layer_material(
             || m.shader_params.len() < crate::material_shader::MAX_SHADER_PARAMS
         {
             m.shader_params.insert(name.clone(), *value);
+        }
+    }
+    for (name, path) in &inline.shader_textures {
+        if m.shader_textures.contains_key(name)
+            || m.shader_textures.len() < crate::material_shader::MAX_SHADER_TEXTURES
+        {
+            m.shader_textures.insert(name.clone(), path.clone());
         }
     }
     m
@@ -673,6 +680,7 @@ pub fn parse_material(text: &str) -> Result<Material, MaterialAssetError> {
             .to_reference();
     }
     crate::material_shader::sanitize_params(&mut material.shader_params);
+    crate::material_shader::sanitize_textures(&mut material.shader_textures);
     Ok(material)
 }
 
@@ -946,6 +954,28 @@ mod tests {
         let layered = layer_material(&m, &inline, &MaterialOverrides::default());
         assert_eq!(layered.shader.as_deref(), Some("builtin:dissolve"));
         assert_eq!(layered.shader_params["amount"], glam::Vec4::splat(0.75));
+        // Shader textures round-trip, are sanitized and the entity's win when layered.
+        let mut textured = m.clone();
+        textured
+            .shader_textures
+            .insert("detail".into(), "textures/rock.png".into());
+        let text = material_to_ron(&textured).unwrap();
+        assert_eq!(parse_material(&text).unwrap(), textured);
+        assert!(
+            !material_to_ron(&m).unwrap().contains("shader_textures"),
+            "empty tables are not written"
+        );
+        let parsed = parse_material(
+            "(shader_textures: {\"detail\": \"t/./a.png\", \"escape\": \"../b.png\"})",
+        )
+        .unwrap();
+        assert_eq!(parsed.shader_textures.len(), 1);
+        assert_eq!(parsed.shader_textures["detail"], "t/a.png");
+        inline
+            .shader_textures
+            .insert("detail".into(), "textures/moss.png".into());
+        let layered = layer_material(&textured, &inline, &MaterialOverrides::default());
+        assert_eq!(layered.shader_textures["detail"], "textures/moss.png");
         // A base without a shader takes the entity's.
         inline.shader = Some("builtin:wind".into());
         let layered = layer_material(&Material::default(), &inline, &MaterialOverrides::default());

@@ -61,7 +61,7 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
 | `capture_reflection_probe(ctx, frame, position, resolution)` / `destroy_reflection_probe` / `reflection_probe_count` / `is_reflection_probe` / `reflection_probe_memory` | Render the scene of `frame` around `position` into a prefiltered cubemap → `ProbeHandle`; GPU bytes held by probes and their atlas (see *Reflection probes*) |
 | `depth_of_field_allocated()` | Whether the depth-of-field targets exist (they are created on first use) |
 | `FrameDesc::reflection_probes` | `ReflectionProbeDesc` volumes of this frame (box transform, capture position, box projection, blend distance, intensity, priority) |
-| `custom_shader::compile(source)` → `CompiledShader`; `create_custom_shader(ctx, &compiled)` / `destroy_custom_shader` / `custom_shader_error` / `custom_shader_info` / `custom_shader_ready` / `custom_shader_builds_pending` / `wait_for_custom_shaders`; `MaterialParams::custom` | Validated user WGSL hooks (`vertex`, `surface`, `light`) with declared parameters; `custom_shader::PRESETS` are the five built-in looks (see *Custom material shaders*) |
+| `custom_shader::compile(source)` → `CompiledShader`; `create_custom_shader(ctx, &compiled)` / `destroy_custom_shader` / `custom_shader_error` / `custom_shader_info` / `custom_shader_ready` / `custom_shader_builds_pending` / `wait_for_custom_shaders` / `shader_textures_supported`; `MaterialParams::custom` | Validated user WGSL hooks (`vertex`, `surface`, `light`) with declared parameters and textures; `custom_shader::PRESETS` are the five built-in looks (see *Custom material shaders*) |
 | `FrameDesc::{decals, time}`, `DecalDesc`, `MAX_DECALS`, `drawn_decal_count()` | Projected box decals of this frame (see *Decals*); `time` is the clock custom shaders read |
 | `create_irradiance_volume(ctx, &IrradianceVolumeData)` / `destroy_irradiance_volume` / `is_irradiance_volume` / `irradiance_volume_counts` / `irradiance_volume_count` / `irradiance_volume_memory` | Upload a baked probe grid → `IrradianceVolumeHandle` (see *Indirect, area and volumetric lighting*) |
 | `start_irradiance_bake(..)` / `step_irradiance_bake(ctx, frame, max_probes)` / `step_irradiance_bake_faces(ctx, frame, max_faces)` / `irradiance_bake_progress` / `irradiance_bake_faces_done` / `is_baking_irradiance` / `cancel_irradiance_bake` | Bake a volume over many calls without waiting on the GPU; `BakeStatus::Finished` carries the `IrradianceVolumeData` (`to_bytes` / `from_bytes`: the `.irradiance` file format) |
@@ -528,7 +528,7 @@ default is plain PBR and costs nothing.
 
 ### Custom material shaders
 
-`MaterialParams::custom` (`CustomShading { shader, params }`) runs user WGSL on a material
+`MaterialParams::custom` (`CustomShading { shader, params, textures }`) runs user WGSL on a material
 (the writing guide is [custom-shaders.md](custom-shaders.md)). `custom_shader::compile` runs on
 a worker thread with a 64 MiB stack; it parses the `// @` header, runs a token pre-scan
 (`custom_shader_scan.rs`: at most 256 operators per statement, nesting 32 deep, 64 `else if`
@@ -571,7 +571,22 @@ culling bounds), and `// @alpha_clip` shaders bind their material in the prepass
 pass. The hook wrappers replace non-finite results with the material's own values (checked
 on bit patterns, since GPU compilers fold `x != x`), and parameters are clamped to ±1e6
 before upload. The material textures are visible to the vertex stage so `vertex` can call
-`sample_material_level`. Loops are allowed but bounded: an endless loop ends after 1024
+`sample_material_level`.
+
+**Shader textures.** `// @texture name: color|linear|normal` declares up to four textures of
+the shader's own (`CustomShading::textures`, in declaration order). The forward fragment stage
+already uses WebGPU's guaranteed 16 sampled textures, so `GpuContext::required_limits` asks
+for `SHADER_TEXTURE_LIMIT` (20) where the adapter offers it, and `Pipelines` then builds a
+second material layout (`textured_material_layout`: the plain entries plus a sampler at
+binding 15 and four textures at 16..=19, vertex and fragment) and pipeline layouts over it.
+Only shaders with textures use it: their `MaterialKey` carries a `ShaderTextureKey` (the
+handles, which unassigned slots are normal maps and bind the flat normal instead of white,
+and the material-wide sampler), so plain materials keep their groups, keys and pipelines.
+`compile` also builds a second module whose `sample_texture*` return each kind's fallback
+(the same generated code validates the shader in isolation); `create_custom_shader` uses it
+on devices below the limit, with a warning, so the shader runs there without its textures.
+A textured shader never falls back to the built-in pipelines (`forward_for`, `shadow_for`,
+`overdraw_for`): its groups do not fit their layout. Loops are allowed but bounded: an endless loop ends after 1024
 iterations instead of hanging the GPU (the counter is a function-local variable, so a loop
 with a uniform condition stays uniform for naga and may sample textures). The bound limits
 the damage, not the cost: a heavy body × 1024 iterations per pixel can still make a frame

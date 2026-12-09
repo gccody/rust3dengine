@@ -332,6 +332,7 @@ impl MaterialParams {
             uv: self
                 .slot_uv_rows()
                 .map(|[a, b]| [a[0], a[1], a[2], b[0], b[1], b[2]].map(f32::to_bits)),
+            shader_textures: None,
         }
     }
 
@@ -361,9 +362,31 @@ pub(crate) struct MaterialKey {
     /// The five slot samplers, [`SamplerOptions::bits`] each, slot `i` at bit `5 i`.
     pub samplers: u32,
     pub uv: [[u32; 6]; 5],
+    /// A custom shader's own textures: the group then has the textured layout.
+    pub shader_textures: Option<ShaderTextureKey>,
+}
+
+/// The shader-texture part of a [`MaterialKey`] (custom shaders with `// @texture`s on a
+/// device with the slots).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ShaderTextureKey {
+    /// In declaration order; slots past the shader's declarations are `None`.
+    pub textures: [Option<TextureHandle>; crate::custom_shader::MAX_SHADER_TEXTURES],
+    /// Bit `i`: slot `i` is a normal map (unassigned, it binds the flat normal).
+    pub normal: u8,
+    /// [`SamplerOptions::bits`] of the material-wide sampler, which they use.
+    pub sampler: u32,
 }
 
 impl MaterialKey {
+    /// Whether the group binds `texture` (in a material slot or as a shader texture).
+    pub(crate) fn uses_texture(&self, texture: TextureHandle) -> bool {
+        self.textures.contains(&Some(texture))
+            || self
+                .shader_textures
+                .is_some_and(|extra| extra.textures.contains(&Some(texture)))
+    }
+
     /// The sampler of each texture slot.
     pub(crate) fn slot_samplers(&self) -> [SamplerOptions; 5] {
         std::array::from_fn(|i| {

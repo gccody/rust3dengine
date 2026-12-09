@@ -1509,8 +1509,9 @@ A material can name a custom shader: one of the built-in presets
 (`builtin:ramp`, `builtin:triplanar`, `builtin:vertex_blend`, `builtin:wind`,
 `builtin:dissolve`) or a project `.wgsl` file (see
 [custom-shaders.md](custom-shaders.md) for writing one). Scripts choose the
-shader of an entity's material and animate the parameters the shader declares
-with `// @param` lines. Values are stored on the entity's own material and win
+shader of an entity's material, animate the parameters the shader declares
+with `// @param` lines and swap the textures it declares with `// @texture`
+lines. Values are stored on the entity's own material and win
 over a material asset's values, so animating one entity never changes the
 shared asset. These require a live entity with a `mesh_renderer`:
 
@@ -1521,6 +1522,8 @@ shared asset. These require a live entity with a `mesh_renderer`:
 | `set_shader_vector(name: str, value: vec3)` | | Sets a vector or colour parameter (`x, y, z`; a fourth component is 1). |
 | `shader_param(name: str)` | `float` | The parameter's value (its first component): the entity's own value, else the shader's declared default. |
 | `shader_vector(name: str)` | `vec3` | The parameter's first three components. |
+| `set_shader_texture(name: str, path: str)` | | Assigns a project texture to one of the shader's `// @texture`s (`""` clears it, so the texture reads its kind's fallback). The name must be declared by the entity's shader and the file must exist. |
+| `shader_texture(name: str)` | `str` | The texture assigned on the entity's own material (`""` = none). |
 
 ```spark
 var t: float = 0.0

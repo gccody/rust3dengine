@@ -1,7 +1,8 @@
 //! The custom-shader section of the material editor: choosing a built-in preset or a
 //! project `.wgsl` file, the shader's description and error (with its line, the same text
 //! the runtime reports when the material renders magenta), sliders and colour pickers for
-//! the parameters it declares, and "Make editable copy" for presets.
+//! the parameters it declares, texture pickers for its `// @texture`s, and "Make editable
+//! copy" for presets.
 //!
 //! A shader is compiled (validated) only when its file changes: the result is cached in
 //! egui's memory per reference and file time, so an open inspector costs a file-time
@@ -20,9 +21,10 @@ use ember_runtime::core::material_shader::{
 };
 use ember_runtime::material_shaders::compile_reference;
 use ember_runtime::renderer::CustomShaderInfo;
-use ember_runtime::renderer::custom_shader::{PRESETS, ParamKind, ShaderParam};
+use ember_runtime::renderer::custom_shader::{PRESETS, ParamKind, ShaderParam, TextureKind};
 
 use super::icons;
+use super::reflect::{self, FieldCtx};
 use super::theme::PALETTE;
 use super::widgets::{self, row, row_with_tip};
 
@@ -106,7 +108,7 @@ pub fn param_value(params: &BTreeMap<String, Vec4>, p: &ShaderParam) -> Vec4 {
 /// Edits one parameter's value with the widget its kind calls for.
 fn param_row(u: &mut Ui, p: &ShaderParam, v: &mut Vec4) -> bool {
     let label = if p.label.is_empty() {
-        super::reflect::pretty(&p.name)
+        reflect::pretty(&p.name)
     } else {
         p.label.clone()
     };
@@ -154,9 +156,10 @@ pub fn shader_section(
     assets: &dyn AssetSource,
     salt: u64,
     m: &mut Material,
-    files: &[String],
+    ctx: &mut FieldCtx<'_>,
     copy: &mut Option<String>,
 ) -> bool {
+    let files = ctx.files;
     let mut changed = false;
     egui::CollapsingHeader::new(
         RichText::new(format!("{}  Custom shader", icons::SPARKLE)).color(PALETTE.text_dim),
@@ -239,13 +242,31 @@ pub fn shader_section(
                         }
                     });
                 }
-                // Values of parameters the shader no longer declares.
-                let stale: Vec<String> = m
-                    .shader_params
-                    .keys()
-                    .filter(|k| info.param(k).is_none())
-                    .cloned()
-                    .collect();
+                for t in &info.textures {
+                    let mut slot = m.shader_textures.get(&t.name).cloned();
+                    let tip = texture_tip(t.kind, &t.constant());
+                    let edited = row_with_tip(u, &t.label, Some(&tip), |u| {
+                        reflect::asset_field(
+                            u,
+                            ("shader_texture", salt, &t.name),
+                            &mut slot,
+                            &[".png", ".jpg", ".jpeg"],
+                            ctx,
+                        )
+                    });
+                    if edited
+                        && material_shader::set_texture(
+                            &mut m.shader_textures,
+                            &t.name,
+                            slot.as_deref(),
+                        )
+                        .is_ok()
+                    {
+                        changed = true;
+                    }
+                }
+                // Values and textures the shader no longer declares.
+                let stale = stale_entries(&info, m);
                 if !stale.is_empty() {
                     u.horizontal(|u| {
                         widgets::hint(
@@ -255,6 +276,7 @@ pub fn shader_section(
                         if u.small_button("Remove").clicked() {
                             for k in &stale {
                                 m.shader_params.remove(k);
+                                m.shader_textures.remove(k);
                             }
                             changed = true;
                         }
@@ -280,6 +302,29 @@ pub fn shader_section(
         }
     });
     changed
+}
+
+/// The hover text of a shader texture row.
+fn texture_tip(kind: TextureKind, constant: &str) -> String {
+    let (what, unassigned) = match kind {
+        TextureKind::Color => ("Colour texture (sRGB)", "white"),
+        TextureKind::Linear => ("Data texture (linear)", "white"),
+        TextureKind::Normal => ("Normal map (linear)", "a flat normal"),
+    };
+    format!(
+        "{what} the shader reads with sample_texture({constant}, uv). Without one it reads {unassigned}."
+    )
+}
+
+/// Names of parameter values and textures the material stores that `info` does not
+/// declare (left over from an earlier version of the shader or another shader).
+fn stale_entries(info: &CustomShaderInfo, m: &Material) -> Vec<String> {
+    let params = m.shader_params.keys().filter(|k| info.param(k).is_none());
+    let textures = m
+        .shader_textures
+        .keys()
+        .filter(|k| info.texture(k).is_none());
+    params.chain(textures).cloned().collect()
 }
 
 /// Writes the editable copy of preset `preset` and returns its path, for the caller to
@@ -347,8 +392,22 @@ mod tests {
             "fn surface(input: SurfaceInput, s: Surface) -> Surface {\n    return s.nope;\n}\n",
         )
         .unwrap();
-        let files = vec!["shaders/bad.wgsl".to_string()];
-        for reference in [None, Some("builtin:dissolve"), Some("shaders/bad.wgsl")] {
+        core.write_asset_text(
+            "shaders/textured.wgsl",
+            "// @texture detail: color Detail\nfn surface(input: SurfaceInput, s: Surface) -> Surface {\n    var o = s;\n    o.base_color = sample_texture(TEXTURE_DETAIL, input.uv).rgb;\n    return o;\n}\n",
+        )
+        .unwrap();
+        let files = vec![
+            "shaders/bad.wgsl".to_string(),
+            "shaders/textured.wgsl".to_string(),
+        ];
+        let (mut dragging, mut no_entities) = (None, None);
+        for reference in [
+            None,
+            Some("builtin:dissolve"),
+            Some("shaders/bad.wgsl"),
+            Some("shaders/textured.wgsl"),
+        ] {
             let mut m = Material {
                 shader: reference.map(str::to_string),
                 ..Material::default()
@@ -356,12 +415,18 @@ mod tests {
             let before = m.clone();
             let mut copy = None;
             frames(|u| {
+                let mut ctx = FieldCtx {
+                    files: &files,
+                    dragging_asset: &mut dragging,
+                    dragging_entities: &mut no_entities,
+                    entities: &[],
+                };
                 assert!(!shader_section(
                     u,
                     core.assets.as_ref(),
                     1,
                     &mut m,
-                    &files,
+                    &mut ctx,
                     &mut copy
                 ));
             });
@@ -385,5 +450,24 @@ mod tests {
             "shaders/ramp_2.wgsl"
         );
         assert!(apply_copy(&mut core, "nope").is_err());
+    }
+
+    #[test]
+    fn stale_entries_cover_parameters_and_textures() {
+        let info = ember_runtime::renderer::custom_shader::parse_info(
+            "// @param amount: float = 0.5\n// @texture detail: normal\n",
+        )
+        .unwrap();
+        let mut m = Material::default();
+        m.shader_params.insert("amount".into(), Vec4::ONE);
+        m.shader_params.insert("old".into(), Vec4::ONE);
+        m.shader_textures.insert("detail".into(), "a.png".into());
+        m.shader_textures.insert("gone".into(), "b.png".into());
+        assert_eq!(stale_entries(&info, &m), ["old", "gone"]);
+        let tip = texture_tip(info.textures[0].kind, &info.textures[0].constant());
+        assert!(
+            tip.contains("TEXTURE_DETAIL") && tip.contains("flat normal"),
+            "{tip}"
+        );
     }
 }

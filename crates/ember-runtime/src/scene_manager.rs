@@ -329,6 +329,9 @@ pub struct SceneAssets {
     /// material slots). Their textures are found by reading them
     /// ([`material_asset_textures`]).
     pub materials: BTreeSet<String>,
+    /// Textures drawn inline materials assign to their custom shaders (any use: which
+    /// one a shader declares is found by reading it, see [`shader_texture_assets`]).
+    pub shader_textures: BTreeSet<String>,
 }
 
 /// Adds the textures a material samples, with their use, to `out`.
@@ -368,6 +371,29 @@ pub fn material_asset_textures(
             .and_then(|t| lookdev::parse_material(&t).ok())
         {
             add_material_textures(&m, &mut out);
+            out.extend(crate::material_shaders::shader_texture_uses(assets, &m));
+        }
+    }
+    out
+}
+
+/// The textures the drawn inline materials of `world` assign to their custom shaders,
+/// with the use each shader declares (shaders are read from `assets`).
+pub fn shader_texture_assets(
+    assets: &dyn AssetSource,
+    world: &World,
+) -> BTreeSet<(String, TextureUse)> {
+    let mut out = BTreeSet::new();
+    for (_, mr) in world.ecs().query::<(&Uid, &MeshRenderer)>().iter() {
+        let used = match &mr.mesh {
+            MeshSource::Primitive(_) => true,
+            MeshSource::Gltf { .. } => mr.material.override_asset,
+        };
+        if used {
+            out.extend(crate::material_shaders::shader_texture_uses(
+                assets,
+                &mr.material,
+            ));
         }
     }
     out
@@ -387,6 +413,8 @@ pub fn scene_assets(world: &World) -> SceneAssets {
         };
         if material_used {
             add_material_textures(&mr.material, &mut out.textures);
+            out.shader_textures
+                .extend(mr.material.shader_textures.values().cloned());
         }
         let assets = mr
             .material_asset
@@ -438,9 +466,12 @@ fn decode_assets(
     cancelled: &dyn Fn() -> bool,
 ) -> Decoded {
     let mut used = scene_assets(&scene.world);
-    // Textures of material assets are decoded ahead too, like inline ones.
+    // Textures of material assets and custom shaders are decoded ahead too, like inline
+    // ones.
     used.textures
         .extend(material_asset_textures(assets, &used.materials));
+    used.textures
+        .extend(shader_texture_assets(assets, &scene.world));
     let hdri = scene.settings.environment.hdri.clone();
     let total = (used.textures.len() + used.models.len() + used.clips.len() + 1) as f32;
     let mut step = 0.0;

@@ -39,6 +39,17 @@ pub struct ShaderParamInfo {
     pub label: String,
 }
 
+/// A shader texture as clients see it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ShaderTextureInfo {
+    /// Name materials and scripts use (`shader_textures`, `set_shader_texture`).
+    pub name: String,
+    /// `color`, `linear` or `normal`.
+    pub kind: &'static str,
+    /// Display label.
+    pub label: String,
+}
+
 /// What a shader declares, as clients see it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ShaderSummary {
@@ -46,6 +57,8 @@ pub struct ShaderSummary {
     pub description: String,
     /// Declared parameters, in order.
     pub params: Vec<ShaderParamInfo>,
+    /// Declared textures, in order.
+    pub textures: Vec<ShaderTextureInfo>,
     /// Which functions it defines (`vertex`, `surface`, `light`).
     pub hooks: Vec<&'static str>,
     /// It cuts holes (materials render alpha-tested).
@@ -74,6 +87,15 @@ impl ShaderSummary {
                     default: p.default[..p.kind.components()].to_vec(),
                     range: p.range.map(|(a, b)| [a, b]),
                     label: p.label.clone(),
+                })
+                .collect(),
+            textures: info
+                .textures
+                .iter()
+                .map(|t| ShaderTextureInfo {
+                    name: t.name.clone(),
+                    kind: t.kind.keyword(),
+                    label: t.label.clone(),
                 })
                 .collect(),
             hooks,

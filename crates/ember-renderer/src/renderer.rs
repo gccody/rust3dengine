@@ -1647,7 +1647,7 @@ impl Renderer {
         if removed {
             self.resource_epoch += 1;
             self.material_groups
-                .retain(|key, _| !key.textures.contains(&Some(texture)));
+                .retain(|key, _| !key.uses_texture(texture));
             self.particles.forget_texture(texture);
         }
         removed
@@ -2667,6 +2667,22 @@ impl Renderer {
         let samplers = key
             .slot_samplers()
             .map(|o| self.samplers.material(device, o));
+        let shader_textures = key.shader_textures.map(|extra| {
+            let sampler = self.samplers.material(
+                device,
+                crate::frame::SamplerOptions::from_bits(extra.sampler),
+            );
+            let views: [wgpu::TextureView; crate::custom_shader::MAX_SHADER_TEXTURES] =
+                std::array::from_fn(|i| {
+                    let fallback = if extra.normal & (1 << i) != 0 {
+                        &self.flat_normal
+                    } else {
+                        &self.white
+                    };
+                    self.texture_view(extra.textures[i], fallback)
+                });
+            (sampler, views)
+        });
         let uv_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("material uv transforms"),
             contents: bytemuck::bytes_of(uv),
@@ -2691,9 +2707,28 @@ impl Renderer {
                 resource: wgpu::BindingResource::Sampler(sampler),
             });
         }
+        // A custom shader's own textures (only for shaders bound with the textured layout,
+        // which exists whenever such keys are made).
+        let mut layout = &self.pipelines.material_layout;
+        if let (Some((sampler, views)), Some(textured)) = (
+            &shader_textures,
+            self.pipelines.textured_material_layout.as_ref(),
+        ) {
+            layout = textured;
+            entries.push(wgpu::BindGroupEntry {
+                binding: crate::custom_shader::SHADER_TEXTURE_BINDING,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            });
+            for (i, view) in views.iter().enumerate() {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: crate::custom_shader::SHADER_TEXTURE_BINDING + 1 + i as u32,
+                    resource: wgpu::BindingResource::TextureView(view),
+                });
+            }
+        }
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("material bind group"),
-            layout: &self.pipelines.material_layout,
+            layout,
             entries: &entries,
         });
         self.material_groups.insert(key, group);

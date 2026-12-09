@@ -23,15 +23,18 @@ to it.
 | Wind | `builtin:wind` | Sways vertices with travelling gusts, weighted by height or vertex colour. |
 | Dissolve | `builtin:dissolve` | Burns the surface away along noise with a glowing edge (animate `amount`). |
 
-In scene and material files the material gets two fields:
+In scene and material files the material gets two fields, plus a third for shaders
+that declare textures of their own:
 
 ```ron
 shader: Some("builtin:dissolve"),
 shader_params: { "amount": (0.4, 0.4, 0.4, 0.4), "edge_color": (0.3, 0.8, 1.0, 1.0) },
+shader_textures: { "detail": "textures/rock_detail.png" },
 ```
 
-Scripts switch shaders and animate parameters with `self.shader`,
-`set_shader_param`, `set_shader_vector`, `shader_param` and `shader_vector`
+Scripts switch shaders, animate parameters and swap textures with `self.shader`,
+`set_shader_param`, `set_shader_vector`, `shader_param`, `shader_vector`,
+`set_shader_texture` and `shader_texture`
 ([scripting-api.md](scripting-api.md#custom-material-shaders)). Over RPC,
 `shader.presets`, `shader.check` and `shader.create` list, compile and copy shaders
 ([rpc.md](rpc.md)).
@@ -77,6 +80,7 @@ Helpers you may call:
 | Helper | Use |
 |--------|-----|
 | `sample_material(slot, uv)`, `sample_material_grad(slot, uv, dx, dy)`, `sample_material_level(slot, uv, level)` | Sample the material's own textures. `slot` is `SLOT_BASE_COLOR`, `SLOT_METALLIC_ROUGHNESS`, `SLOT_NORMAL`, `SLOT_OCCLUSION` or `SLOT_EMISSIVE`. In `vertex`, only `sample_material_level` works. |
+| `sample_texture(TEXTURE_NAME, uv)`, `sample_texture_grad(...)`, `sample_texture_level(...)` | Sample one of the shader's own textures (`// @texture name`, see below), with the same rules as `sample_material`. No texture transform is applied; they use the material's filter and wrap modes. |
 | `sample_triplanar(slot, position, normal, scale, sharpness)` | Triplanar projection of a material texture. |
 | `unpack_normal_map(texel)` | The tangent-space normal stored in a normal-map texel (`sample_material(SLOT_NORMAL, uv)`): x and y from red and green, z rebuilt. Normal maps are usually block-compressed to two channels (BC5), so never read their blue channel. |
 | `tangent_to_world(input, n)` | A tangent-space normal (e.g. from a normal map) in world space. |
@@ -89,6 +93,7 @@ Helpers you may call:
 | Line | Meaning |
 |------|---------|
 | `// @param name: kind = default [min, max] Label` | A parameter, read as `input.params.name`. Kinds: `float`, `vec2`, `vec3`, `vec4`, `color` (RGB picker, a `vec3`), `color4`. The range (floats only) sets the slider; the label is what the inspector shows. Up to 16 numbers in total. |
+| `// @texture name: kind Label` | A texture of the shader's own, assigned per material (`shader_textures`, a texture picker in the inspector) and read with `sample_texture(TEXTURE_NAME, uv)` (the name upper-cased). Kinds: `color` (sRGB), `linear` (masks, heights, flow maps) and `normal` (a normal map; read it through `unpack_normal_map`). An unassigned texture reads white, a normal map flat. Up to 4. |
 | `// @bounds 2.5` | How far (metres) `vertex` may move a vertex. Culling grows the object's bounds by this much, so swaying geometry is not culled at the screen edge. |
 | `// @alpha_clip` | `surface`'s alpha cuts holes even into opaque materials (dissolve, cut-outs), in the shadow pass too. |
 | `// @description text` | Shown in the shader picker. |
@@ -131,6 +136,16 @@ A bad shader never crashes the editor or the game and never loses the GPU device
 A material whose shader fails renders in **magenta**, and the error with the line number
 in your file appears in the editor console and in the material inspector. Fix the file
 and save: the editor and running games reload shaders whose files change.
+
+### Shader textures and GPU limits
+
+The engine's mesh shader already uses the 16 textures per shader stage every GPU must
+offer, so a shader's own textures need four more slots. The engine asks for them on
+every GPU that has them (desktop Vulkan, Direct3D 12 and Metal GPUs all do), and only
+shaders that declare `// @texture`s bind them: other materials cost exactly what they
+did. On a GPU without the slots (some OpenGL and mobile devices) the shader still runs,
+but every `sample_texture*` call returns what an unassigned texture of that kind reads,
+and a warning is logged once per shader.
 
 ## Limitations
 

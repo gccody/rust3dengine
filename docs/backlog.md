@@ -117,10 +117,7 @@ Remaining after the r4-gameplay fixes:
   behind closer geometry. Costs one extra target and ~log2(32) = 5
   fullscreen passes when any such material is on screen; blended surfaces
   need their own mask draw since they are not in the prepass.
-* Custom shaders (r6): WGSL hooks only (no node graph, by design); no extra
-  bindings or textures beyond the material's five: the mesh fragment stage
-  already binds 16 sampled textures, WebGPU's default limit, so more slots need
-  raised device limits (with a fallback) or a texture array. Decals: opaque and
+* Custom shaders (r6): WGSL hooks only (no node graph, by design). Decals: opaque and
   masked surfaces only; a colour texture plus a normal map rather than a full
   material asset (roughness, metalness and emission are constants per decal).
 * Particles: trails are CPU-expanded strips (at most 2¹⁹ points per frame).

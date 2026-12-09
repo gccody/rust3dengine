@@ -1,7 +1,8 @@
 //! Custom material shaders from scene data to pixels and scripts: built-in presets, project
 //! `.wgsl` files with hot reload, broken and hostile shaders (error material, reported
-//! error with the line, recovery once fixed), shaders named by material assets, and the
-//! Spark bindings with their error paths. GPU parts skip without an adapter.
+//! error with the line, recovery once fixed), shaders named by material assets, shader
+//! textures loaded as their declared kind, and the Spark bindings with their error paths.
+//! GPU parts skip without an adapter.
 
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -261,6 +262,76 @@ fn presets_and_material_asset_shaders_render() {
     assert!(renderer.take_errors().is_empty());
 }
 
+/// Emits its `glow` texture (unassigned: white).
+const TEXTURED_GLOW: &str = "\
+// @texture glow: color Glow
+fn surface(input: SurfaceInput, s: Surface) -> Surface {
+    var out = s;
+    out.emissive = sample_texture(TEXTURE_GLOW, input.uv).rgb;
+    return out;
+}
+";
+
+/// A PNG of one colour.
+fn png(rgba: [u8; 4]) -> Vec<u8> {
+    ember_runtime::renderer::glb::encode_png(4, 4, &rgba.repeat(16)).unwrap()
+}
+
+#[test]
+fn shader_textures_load_from_inline_materials_and_material_assets() {
+    let Some(ctx) = gpu() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "shaders/glow.wgsl", TEXTURED_GLOW);
+    std::fs::create_dir_all(dir.path().join("textures")).unwrap();
+    std::fs::write(dir.path().join("textures/blue.png"), png([0, 0, 255, 255])).unwrap();
+    write(
+        dir.path(),
+        "materials/blue.material.ron",
+        "(shader: \"shaders/glow.wgsl\", shader_textures: {\"glow\": \"textures/blue.png\"})",
+    );
+    let assets = FsAssetSource::new(dir.path());
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    if !renderer.shader_textures_supported() {
+        eprintln!("skipping: no sampled-texture slots for shader textures");
+        return;
+    }
+
+    // Unassigned: white.
+    let world = cube_world(shaded("shaders/glow.wgsl"), None);
+    let white = shoot(&mut renderer, &ctx, &world, &assets);
+    assert!(
+        white[0] > 240 && white[1] > 240 && white[2] > 240,
+        "{white:?}"
+    );
+    // Assigned on the entity.
+    {
+        let id = world.find_by_name("Cube").unwrap();
+        let mut mr = world.get_mut::<MeshRenderer>(id).unwrap();
+        mr.material
+            .shader_textures
+            .insert("glow".into(), "textures/blue.png".into());
+    }
+    let blue = shoot(&mut renderer, &ctx, &world, &assets);
+    assert!(blue[2] > 240 && blue[0] < 10 && blue[1] < 10, "{blue:?}");
+    assert!(renderer.take_errors().is_empty());
+    // Assigned by a material asset.
+    let world = cube_world(Material::default(), Some("materials/blue.material.ron"));
+    let blue = shoot(&mut renderer, &ctx, &world, &assets);
+    assert!(blue[2] > 240 && blue[0] < 10 && blue[1] < 10, "{blue:?}");
+    assert!(renderer.take_errors().is_empty());
+    // Scene loading, export baking and eviction know the texture and its use.
+    let uses = ember_runtime::scene_manager::material_asset_textures(
+        &assets,
+        &["materials/blue.material.ron".to_string()].into(),
+    );
+    assert!(uses.contains(&(
+        "textures/blue.png".to_string(),
+        ember_runtime::core::import_settings::TextureUse::Color
+    )));
+}
+
 fn run(source: &str, shader_file: Option<&str>) -> (Simulation, EntityId) {
     let mut w = World::new();
     let id = w.spawn_named("Ball");
@@ -277,6 +348,7 @@ fn run(source: &str, shader_file: Option<&str>) -> (Simulation, EntityId) {
     if let Some(text) = shader_file {
         pak.add("shaders/mine.wgsl", text.as_bytes().to_vec())
             .unwrap();
+        pak.add("textures/a.png", png([255, 0, 0, 255])).unwrap();
     }
     let assets: Arc<dyn AssetSource> =
         Arc::new(PakAssetSource::from_bytes(pak.to_bytes()).unwrap());
@@ -298,6 +370,45 @@ fn errors(sim: &Simulation) -> Vec<String> {
         .filter(|e| e.level == LogLevel::Error)
         .map(|e| e.message.clone())
         .collect()
+}
+
+#[test]
+fn scripts_set_shader_textures() {
+    let src = r#"
+fn on_start() {
+    self.shader = "shaders/mine.wgsl"
+    self.set_shader_texture("detail", "textures/a.png")
+}
+"#;
+    let shader = "// @texture detail: color\nfn surface(input: SurfaceInput, s: Surface) -> Surface {\n    return s;\n}\n";
+    let (sim, id) = run(src, Some(shader));
+    assert!(errors(&sim).is_empty(), "{:?}", errors(&sim));
+    let mr = sim.state.world.get::<MeshRenderer>(id).unwrap();
+    assert_eq!(mr.material.shader_textures["detail"], "textures/a.png");
+    drop(mr);
+    for (body, expected) in [
+        (
+            "self.set_shader_texture(\"detial\", \"textures/a.png\")",
+            "has no texture `detial` (it has: detail)",
+        ),
+        (
+            "self.set_shader_texture(\"detail\", \"textures/missing.png\")",
+            "texture `textures/missing.png` not found",
+        ),
+        (
+            "self.set_shader_texture(\"detail\", \"../escape.png\")",
+            "not a valid texture path",
+        ),
+    ] {
+        let src =
+            format!("fn on_start() {{\n    self.shader = \"shaders/mine.wgsl\"\n    {body}\n}}\n");
+        let (sim, _) = run(&src, Some(shader));
+        let errors = errors(&sim);
+        assert!(
+            errors.iter().any(|e| e.contains(expected)),
+            "{body}: expected `{expected}` in {errors:?}"
+        );
+    }
 }
 
 #[test]

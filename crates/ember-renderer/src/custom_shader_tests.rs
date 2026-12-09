@@ -99,6 +99,7 @@ fn parameters_pack_without_crossing_rows() {
             generation: 0,
         },
         params: [Vec4::new(f32::NAN, f32::INFINITY, -1e30, 1.0); 4],
+        textures: [None; MAX_SHADER_TEXTURES],
     };
     assert_eq!(shading.packed_params()[0], [0.0, 0.0, -PARAM_LIMIT, 1.0]);
 }
@@ -353,7 +354,7 @@ fn stage_and_uniformity_rules_are_checked_in_the_real_module() {
 #[test]
 fn every_api_helper_has_the_same_signature_in_the_sandbox() {
     let info = CustomShaderInfo::default();
-    let real = naga::front::wgsl::parse_str(&compose_engine(&info, "").0).unwrap();
+    let real = naga::front::wgsl::parse_str(&compose_engine(&info, "", true).0).unwrap();
     let stub = naga::front::wgsl::parse_str(&compose_sandbox(&info, "").0).unwrap();
     let describe = |m: &naga::Module, ty: naga::Handle<naga::Type>| {
         let t = &m.types[ty];
@@ -534,4 +535,122 @@ fn builtin_and_reserved_names_cannot_be_declared() {
         "struct Range {{\n    min: f32,\n    max: f32,\n}}\nfn width(r: Range) -> f32 {{\n    return r.max - r.min;\n}}\n{SURFACE_OK}"
     ))
     .unwrap();
+}
+
+const TEXTURED_OK: &str = "// @texture detail: color Detail map\n// @texture height: linear\n// @texture bumps: normal\nfn vertex(input: VertexInput) -> vec3<f32> {\n    return input.position + input.normal * sample_texture_level(TEXTURE_HEIGHT, input.uv, 0.0).r;\n}\nfn surface(input: SurfaceInput, s: Surface) -> Surface {\n    var o = s;\n    o.base_color = sample_texture(TEXTURE_DETAIL, input.uv).rgb;\n    o.normal = normalize(o.normal + unpack_normal_map(sample_texture(TEXTURE_BUMPS, input.uv)));\n    return o;\n}\n";
+
+#[test]
+fn texture_declarations_parse_with_kinds_and_labels() {
+    let info = parse_info(TEXTURED_OK).unwrap();
+    let declared: Vec<(&str, TextureKind, &str)> = info
+        .textures
+        .iter()
+        .map(|t| (t.name.as_str(), t.kind, t.label.as_str()))
+        .collect();
+    assert_eq!(
+        declared,
+        [
+            ("detail", TextureKind::Color, "Detail map"),
+            ("height", TextureKind::Linear, "height"),
+            ("bumps", TextureKind::Normal, "bumps"),
+        ]
+    );
+    assert_eq!(info.texture("height"), Some(1));
+    assert_eq!(info.texture("nope"), None);
+    assert_eq!(info.normal_slots(), 0b100);
+    assert_eq!(info.textures[0].constant(), "TEXTURE_DETAIL");
+    assert!(TextureKind::Color.srgb() && !TextureKind::Normal.srgb());
+
+    let header = |source: &str, needle: &str| {
+        let e = parse_info(source).unwrap_err();
+        assert!(matches!(e, CustomShaderError::Header(_)), "{e:?}");
+        assert!(e.to_string().contains(needle), "{e}");
+        assert_eq!(e.line(), Some(source.lines().count() as u32), "{e}");
+    };
+    header("// @texture detail", "expected `@texture name: kind`");
+    header("// @texture detail: srgb", "unknown texture kind `srgb`");
+    header("// @texture 2d: color", "not a valid texture name");
+    header(
+        "// @texture detail: color\n// @texture Detail: linear",
+        "declared twice",
+    );
+    header(
+        "// @texture a: color\n// @texture b: color\n// @texture c: color\n// @texture d: color\n// @texture e: color",
+        "at most 4 textures",
+    );
+}
+
+#[test]
+fn textured_shaders_compile_with_a_fallback_module() {
+    let c = compile(TEXTURED_OK).unwrap();
+    assert_eq!(c.info().textures.len(), 3);
+    assert!(c.source.contains("@binding(18) var t_shader_2"));
+    let (unbound, line) = c.unbound.as_ref().expect("a module without the bindings");
+    assert!(*line > 0);
+    // The fallback module binds nothing beyond the built-in material group.
+    let bindings = |m: &naga::Module| {
+        m.global_variables
+            .iter()
+            .filter_map(|(_, g)| g.binding.as_ref().map(|b| (b.group, b.binding)))
+            .filter(|&(group, binding)| group == 1 && binding >= SHADER_TEXTURE_BINDING)
+            .count()
+    };
+    assert_eq!(bindings(&c.module), 4, "the sampler and three textures");
+    assert_eq!(bindings(unbound), 0);
+    // Shaders without textures compile once and look exactly like before.
+    let plain = compile(SURFACE_OK).unwrap();
+    assert!(plain.unbound.is_none());
+    assert!(!plain.source.contains("sample_texture"));
+}
+
+#[test]
+fn texture_sampling_follows_the_material_sampling_rules() {
+    // Implicit derivatives in the vertex stage are refused, like `sample_material`.
+    let e = err(
+        "// @texture height: linear\nfn vertex(input: VertexInput) -> vec3<f32> {\n    return input.position + sample_texture(TEXTURE_HEIGHT, input.uv).xyz;\n}\n",
+    );
+    assert!(
+        matches!(e, CustomShaderError::Invalid(_)),
+        "expected Invalid, got {e:?}"
+    );
+    // Without declarations there is nothing to sample.
+    assert!(matches!(
+        err(
+            "fn surface(input: SurfaceInput, s: Surface) -> Surface {\n    var o = s;\n    o.alpha = sample_texture(0u, input.uv).a;\n    return o;\n}\n"
+        ),
+        CustomShaderError::Syntax(_)
+    ));
+    // The generated names are the engine's while textures are declared.
+    let e = err(
+        "// @texture detail: color\nfn sample_texture(a: u32) -> f32 {\n    return 1.0;\n}\nfn surface(input: SurfaceInput, s: Surface) -> Surface {\n    return s;\n}\n",
+    );
+    assert!(matches!(e, CustomShaderError::Syntax(_)), "{e:?}");
+}
+
+#[test]
+fn texture_helpers_have_the_same_signature_bound_and_unbound() {
+    let info = parse_info(TEXTURED_OK).unwrap();
+    let real = naga::front::wgsl::parse_str(&compose_engine(&info, "", true).0).unwrap();
+    let fallback = naga::front::wgsl::parse_str(&compose_engine(&info, "", false).0).unwrap();
+    let sandbox = naga::front::wgsl::parse_str(&compose_sandbox(&info, "").0).unwrap();
+    let signature = |m: &naga::Module, name: &str| {
+        let (_, f) = m
+            .functions
+            .iter()
+            .find(|(_, f)| f.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("{name} missing"));
+        let ty = |h: naga::Handle<naga::Type>| format!("{:?}", m.types[h].inner);
+        (
+            f.arguments.iter().map(|a| ty(a.ty)).collect::<Vec<_>>(),
+            f.result.as_ref().map(|r| ty(r.ty)),
+        )
+    };
+    for name in [
+        "sample_texture",
+        "sample_texture_grad",
+        "sample_texture_level",
+    ] {
+        assert_eq!(signature(&real, name), signature(&fallback, name), "{name}");
+        assert_eq!(signature(&real, name), signature(&sandbox, name), "{name}");
+    }
 }

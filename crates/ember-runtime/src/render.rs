@@ -1391,6 +1391,8 @@ impl SceneRenderer {
                 .and_then(|c| c.material.as_ref())
             {
                 crate::scene_manager::add_material_textures(m, &mut used.textures);
+                used.shader_textures
+                    .extend(m.shader_textures.values().cloned());
             }
         }
         let models: Vec<String> = self
@@ -1410,7 +1412,7 @@ impl SceneRenderer {
         let textures: Vec<(String, TextureUse)> = self
             .textures
             .keys()
-            .filter(|k| !used.textures.contains(*k))
+            .filter(|k| !used.textures.contains(*k) && !used.shader_textures.contains(&k.0))
             .cloned()
             .collect();
         for key in textures {
@@ -1750,7 +1752,38 @@ impl SceneRenderer {
             &mut params,
             &mut self.errors,
         );
+        if let Some(custom) = params.custom.as_mut()
+            && !m.shader_textures.is_empty()
+        {
+            // The shader's `// @texture`s, loaded as their declared kind needs.
+            let slots: Vec<(usize, &String, TextureUse)> = self
+                .renderer
+                .custom_shader_info(custom.shader)
+                .map(|info| {
+                    info.textures
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, t)| {
+                            Some((
+                                i,
+                                m.shader_textures.get(&t.name)?,
+                                crate::material_shaders::texture_use(t.kind),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (slot, path, usage) in slots {
+                custom.textures[slot] = self.texture(ctx, assets, path, usage);
+            }
+        }
         params
+    }
+
+    /// Whether custom shaders' `// @texture`s are bound on this GPU (else they read
+    /// their kinds' fallbacks; see [`ember_renderer::Renderer::shader_textures_supported`]).
+    pub fn shader_textures_supported(&self) -> bool {
+        self.renderer.shader_textures_supported()
     }
 
     /// The state of a custom shader this renderer used: its declarations, or the error

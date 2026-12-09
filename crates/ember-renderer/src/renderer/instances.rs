@@ -79,7 +79,11 @@ impl Renderer {
             else {
                 continue;
             };
-            let material = Self::material_index(scratch, &batch.material);
+            let material = Self::material_index(
+                scratch,
+                &batch.material,
+                self.shader_texture_key(&batch.material, shader),
+            );
             let template = GpuDraw::new(&DrawItem {
                 mesh: batch.mesh,
                 material: batch.material,

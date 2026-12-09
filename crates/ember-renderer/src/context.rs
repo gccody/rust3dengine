@@ -246,11 +246,17 @@ impl GpuContext {
     }
 
     /// Limits the renderer requires (WebGPU defaults, raised to what the adapter offers for
-    /// texture sizes).
+    /// texture sizes and, up to [`crate::custom_shader::SHADER_TEXTURE_LIMIT`], sampled
+    /// textures per shader stage: custom shaders' own textures need the extra slots and
+    /// run without them on devices that lack them).
     #[must_use]
     pub fn required_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
         let supported = adapter.limits();
         let mut limits = wgpu::Limits::default();
+        limits.max_sampled_textures_per_shader_stage = supported
+            .max_sampled_textures_per_shader_stage
+            .min(crate::custom_shader::SHADER_TEXTURE_LIMIT)
+            .max(limits.max_sampled_textures_per_shader_stage);
         limits.max_texture_dimension_2d = supported
             .max_texture_dimension_2d
             .max(limits.max_texture_dimension_2d);

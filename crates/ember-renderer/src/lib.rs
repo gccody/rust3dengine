@@ -79,7 +79,7 @@ pub use wgpu;
 
 pub use custom_shader::{
     CompiledShader, CustomShaderError, CustomShaderHandle, CustomShaderInfo, CustomShading,
-    ParamKind, ShaderDiagnostic, ShaderParam,
+    ParamKind, ShaderDiagnostic, ShaderParam, ShaderTexture, TextureKind,
 };
 pub use effects::{ProbeHandle, ReflectionProbeDesc, StylizedShading};
 pub use error::RenderError;

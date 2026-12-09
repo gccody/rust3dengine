@@ -562,6 +562,10 @@ fn texture_uses(
         };
         let used = scene_assets(&world);
         uses.extend(used.textures);
+        uses.extend(crate::scene_manager::shader_texture_assets(
+            shared.as_ref(),
+            &world,
+        ));
         materials.extend(used.materials);
     }
     uses.extend(material_asset_textures(source, &materials));
