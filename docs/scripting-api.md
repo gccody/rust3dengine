@@ -584,7 +584,13 @@ own; the press that joins is not also a press of the new player's actions
 (South joins, it does not also jump). Moving a device between players
 re-baselines both, so held buttons do not press anything. A disconnected
 gamepad stays assigned and its player continues when it reconnects.
-Contexts are shared by all players.
+Contexts are shared by all players unless a player overrides one with
+`input.set_player_context`: in split-screen, the player who opens their
+pause or inventory menu enables the menu context for themselves only, so
+the menu's bindings consume their buttons while the others keep playing.
+A player keeps its overrides until `input.reset_player_contexts` (shared
+`input.set_context_enabled` calls do not change an overridden context for
+that player); the merged `input.action_*` always follow the shared state.
 
 | Function | Returns |
 |----------|---------|
@@ -602,8 +608,11 @@ Contexts are shared by all players.
 | `input.player_action_value(player: int, name: str)` | `float` |
 | `input.player_action_vector(player: int, name: str)` | `vec2` |
 | `input.player_buffered(player: int, name: str, seconds: float)` / `input.player_consume(player: int, name: str)` | The input buffer of one player. |
+| `input.set_player_context(player: int, context: str, on: bool)` | Enable or disable a context for one player only (re-baselines that player's actions like a shared change, so a held button does not press anything). |
+| `input.player_context_enabled(player: int, context: str)` | `bool` — the player's override, else the shared state. |
+| `input.reset_player_contexts(player: int)` | Drop the player's overrides: it follows the shared contexts again. |
 
-Unknown players and malformed device names are script errors.
+Unknown players, unknown contexts and malformed device names are script errors.
 
 ```spark
 // Drop-in co-op: whoever presses Start joins and gets a character.
@@ -1585,6 +1594,7 @@ Both modules have the same typed key/value functions for `int`, `float`,
 | `save.get_int(key: str, default: int) -> int` (`get_float`, ...) | The value, or `default` if the key is missing or holds another type (a save from an older version of the game; logged once per key). |
 | `save.set_ints(key: str, values: [int])` (`set_floats`, `set_bools`, `set_strs`, `set_vec2s`, `set_vec3s`) / `save.get_ints(key: str, default: [int]) -> [int]` (...) | Store or read an array (inventory slots, visited levels, a path); at most 65 536 elements. The array read back is a new array. |
 | `save.set_int_map(key: str, values: {str: int})` (`set_float_map`, `set_bool_map`, `set_str_map`, `set_vec2_map`, `set_vec3_map`) / `save.get_int_map(key: str, default: {str: int}) -> {str: int}` (...) | Store or read a map with string keys (item counts, quest states); keys follow the rules of save keys. |
+| `save.set_value(key: str, value: T)` / `save.get_value(key: str, default: T) -> T` | Store or read a value of any type without entities: script structs and enums, nested arrays and maps, `quat`. `T` is the type of the argument (an empty `[]` or `{}` needs a typed variable). See *Saving structs* below. |
 | `save.has(key: str) -> bool` / `save.type_of(key: str) -> str` | Presence / stored type name (`""` if missing). |
 | `save.remove(key: str) -> bool` / `save.keys() -> [str]` / `save.clear()` | |
 | `save.commit(slot: str) -> bool` | Write the working save to a slot (waits for the disk). Sets or clears `save.last_error()`. |
@@ -1601,9 +1611,45 @@ Both modules have the same typed key/value functions for `int`, `float`,
 
 `type_of` reports `"list"` and `"map"` for structured values. Saves that
 hold them are written in format version 3 (others stay version 2, readable
-by older engines); scripts read and write one level of arrays and maps,
-nested ones (written by the host or the editor's `save.write`) read as a
-type mismatch and so give the default.
+by older engines).
+
+**Saving structs.** `set_value`/`get_value` (and `prefs.set_value`/
+`prefs.get_value`) store whole game-state values. A struct is stored as a
+map of field name to value, an array as a list, a map as a map (`int` and
+`bool` keys as text: `"3"`, `"true"`), an enum variant without values as
+its name (`"Hard"`) and one with values as `{"variant": "Hit", "values":
+[...]}`, a `quat` as a list of 4 floats; the editor's save inspector shows
+them as such. Entities cannot be saved (handles change between runs): a
+type that contains `entity` is a compile error at the call. Nesting is
+limited to 16 levels of lists and maps.
+
+`get_value` converts by the default's type and is lenient with structs so
+saves survive game updates: a field missing from the save (added in a
+later version) takes the default's value, extra saved fields are ignored,
+and a field holding the wrong type takes the default's value too (logged
+once per key). Inside arrays and maps, where there is no default value,
+the field's declared default applies. Anything else that does not match —
+an array element of another type, an enum variant that no longer exists —
+returns the whole default (logged once per key).
+
+```spark
+struct Item { name: str, count: int = 1 }
+enum Difficulty { Easy, Normal, Hard }
+struct Progress { level: int, items: [Item], difficulty: Difficulty, best_laps: {int: float} }
+var progress = Progress { level: 1, items: [], difficulty: Difficulty.Normal, best_laps: {} }
+
+fn save_game() {
+    save.set_value("progress", progress)
+    save.commit("slot1")
+}
+
+fn load_game() {
+    if save.load("slot1") {
+        // A struct literal's empty `[]` and `{}` take the field types.
+        progress = save.get_value("progress", Progress { level: 1, items: [], difficulty: Difficulty.Normal, best_laps: {} })
+    }
+}
+```
 
 Slot names are 1-64 characters of ASCII letters, digits, `_` and `-` (not a
 Windows device name such as `CON`) and case-insensitive (`Slot1` and

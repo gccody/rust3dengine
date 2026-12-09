@@ -107,7 +107,10 @@
 //! button (or the join action) becomes a new player by itself; the joining
 //! press is not a press of the new player's actions. A disconnected
 //! gamepad stays assigned, so its player continues when it reconnects
-//! (under the lowest free id, usually its old one).
+//! (under the lowest free id, usually its old one). Contexts are shared,
+//! except where a player overrides one ([`ActionSet::set_player_context`]):
+//! a player who opens their own menu in split-screen enables the menu
+//! context for themselves, and the others keep playing.
 //!
 //! ## Modifiers and the input buffer
 //!
@@ -2029,6 +2032,12 @@ struct Player {
     devices: BTreeSet<Device>,
     frame: Layer,
     fixed: Layer,
+    /// Contexts enabled or disabled for this player alone (see
+    /// [`ActionSet::set_player_context`]); the others follow the shared
+    /// state.
+    contexts: BTreeMap<String, bool>,
+    /// The player's consumption masks while it has context overrides.
+    masks: Option<BTreeMap<String, Mask>>,
 }
 
 /// A change of the analog modifiers of an action's bindings (see
@@ -2101,6 +2110,73 @@ fn rebaseline_layer<'n>(
         state.stale.clear();
         state.stale.extend_from_slice(held);
     }
+}
+
+/// Consumption masks per context (`""` included) for `contexts` with the
+/// enabled state of the ones named in `overrides` replaced: a disabled
+/// context masks everything, an enabled one the bindings of every enabled,
+/// consuming context of higher priority.
+fn build_masks(
+    contexts: &BTreeMap<String, ContextState>,
+    actions: &BTreeMap<String, ActionDef>,
+    overrides: &BTreeMap<String, bool>,
+) -> BTreeMap<String, Mask> {
+    let mut all: Vec<(&str, ContextState)> = vec![(
+        "",
+        ContextState {
+            priority: 0,
+            enabled: true,
+            consume: true,
+        },
+    )];
+    all.extend(contexts.iter().map(|(n, c)| {
+        let enabled = overrides.get(n).copied().unwrap_or(c.enabled);
+        (n.as_str(), ContextState { enabled, ..*c })
+    }));
+    let mut out = BTreeMap::new();
+    for (name, ctx) in &all {
+        let mask = if !ctx.enabled {
+            Mask::everything()
+        } else {
+            let mut mask = Mask::default();
+            for (other, octx) in &all {
+                if octx.enabled && octx.consume && octx.priority > ctx.priority {
+                    for def in actions.values().filter(|d| d.context == *other) {
+                        for b in &def.bindings {
+                            mask.add(b);
+                        }
+                    }
+                }
+            }
+            mask
+        };
+        out.insert(name.to_string(), mask);
+    }
+    out
+}
+
+/// The [`Dependencies`] of every action of `actions` under `masks`.
+fn dependencies_of(
+    actions: &BTreeMap<String, ActionDef>,
+    masks: &BTreeMap<String, Mask>,
+) -> Dependencies {
+    actions
+        .iter()
+        .map(|(name, def)| {
+            let mask = masks
+                .get(&def.context)
+                .map(|m| m.restricted_to(&def.bindings))
+                .unwrap_or_default();
+            (name.clone(), (def.clone(), mask))
+        })
+        .collect()
+}
+
+/// The [`Dependencies`] of the shared layers and of each player with
+/// context overrides (the others share the first).
+struct Snapshot {
+    shared: Dependencies,
+    players: BTreeMap<u32, Dependencies>,
 }
 
 /// Runtime action state: the map (with runtime rebinding), the contexts'
@@ -2203,9 +2279,7 @@ impl ActionSet {
                 self.detect_joins(input);
             }
         }
-        if self.masks.is_none() {
-            self.masks = Some(self.build_masks());
-        }
+        self.ensure_masks();
         let masks = self.masks.as_ref();
         let actions = &self.map.actions;
         let main = if fixed {
@@ -2215,14 +2289,14 @@ impl ActionSet {
         };
         evaluate_actions(actions, masks, input, None, main, dt, mode);
         for player in self.players.values_mut() {
-            let layer = if fixed {
-                &mut player.fixed
+            let (layer, own) = if fixed {
+                (&mut player.fixed, &player.masks)
             } else {
-                &mut player.frame
+                (&mut player.frame, &player.masks)
             };
             evaluate_actions(
                 actions,
-                masks,
+                own.as_ref().or(masks),
                 input,
                 Some(&player.devices),
                 layer,
@@ -2295,36 +2369,21 @@ impl ActionSet {
         }
     }
 
-    fn build_masks(&self) -> BTreeMap<String, Mask> {
-        let mut contexts: Vec<(&str, ContextState)> = vec![(
-            "",
-            ContextState {
-                priority: 0,
-                enabled: true,
-                consume: true,
-            },
-        )];
-        contexts.extend(self.contexts.iter().map(|(n, c)| (n.as_str(), *c)));
-        let mut out = BTreeMap::new();
-        for (name, ctx) in &contexts {
-            let mask = if !ctx.enabled {
-                Mask::everything()
-            } else {
-                let mut mask = Mask::default();
-                for (other, octx) in &contexts {
-                    if octx.enabled && octx.consume && octx.priority > ctx.priority {
-                        for def in self.map.actions.values().filter(|d| d.context == *other) {
-                            for b in &def.bindings {
-                                mask.add(b);
-                            }
-                        }
-                    }
-                }
-                mask
-            };
-            out.insert(name.to_string(), mask);
+    /// Builds the shared masks and those of players with context
+    /// overrides, where missing.
+    fn ensure_masks(&mut self) {
+        if self.masks.is_none() {
+            self.masks = Some(build_masks(
+                &self.contexts,
+                &self.map.actions,
+                &BTreeMap::new(),
+            ));
         }
-        out
+        for p in self.players.values_mut() {
+            if !p.contexts.is_empty() && p.masks.is_none() {
+                p.masks = Some(build_masks(&self.contexts, &self.map.actions, &p.contexts));
+            }
+        }
     }
 
     /// The last sample of an action in the frame (`fixed = false`) or fixed
@@ -2546,42 +2605,48 @@ impl ActionSet {
         }
     }
 
-    /// The current [`Dependencies`] of every action.
-    fn dependencies(&mut self) -> Dependencies {
-        if self.masks.is_none() {
-            self.masks = Some(self.build_masks());
-        }
-        let masks = self.masks.as_ref();
-        self.map
-            .actions
+    /// The current [`Dependencies`] of every action, shared and per
+    /// player.
+    fn snapshot(&mut self) -> Snapshot {
+        self.ensure_masks();
+        let empty = BTreeMap::new();
+        let shared = dependencies_of(&self.map.actions, self.masks.as_ref().unwrap_or(&empty));
+        let players = self
+            .players
             .iter()
-            .map(|(name, def)| {
-                let mask = masks
-                    .and_then(|m| m.get(&def.context))
-                    .map(|m| m.restricted_to(&def.bindings))
-                    .unwrap_or_default();
-                (name.clone(), (def.clone(), mask))
+            .filter_map(|(id, p)| {
+                Some((*id, dependencies_of(&self.map.actions, p.masks.as_ref()?)))
             })
-            .collect()
+            .collect();
+        Snapshot { shared, players }
     }
 
     /// After a change: re-baselines (in both layers, see the module docs)
     /// every action whose definition or context mask differs from
-    /// `before`, and only those.
-    fn rebaseline_changed(&mut self, before: Dependencies) {
+    /// `before`, and only those, in the shared layers and each player's.
+    fn rebaseline_changed(&mut self, before: Snapshot) {
         self.masks = None;
-        let after = self.dependencies();
-        for (name, deps) in &after {
-            if before.get(name) == Some(deps) {
-                continue;
-            }
-            let layers = [&mut self.frame, &mut self.fixed].into_iter().chain(
-                self.players
-                    .values_mut()
-                    .flat_map(|p| [&mut p.frame, &mut p.fixed]),
-            );
-            for layer in layers {
-                rebaseline_layer(layer, std::iter::once(name), &self.seen_down);
+        for p in self.players.values_mut() {
+            p.masks = None;
+        }
+        let after = self.snapshot();
+        let changed = |before: &Dependencies, after: &Dependencies| -> Vec<String> {
+            after
+                .iter()
+                .filter(|(name, deps)| before.get(*name) != Some(*deps))
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        let shared = changed(&before.shared, &after.shared);
+        for layer in [&mut self.frame, &mut self.fixed] {
+            rebaseline_layer(layer, shared.iter(), &self.seen_down);
+        }
+        for (id, p) in &mut self.players {
+            let b = before.players.get(id).unwrap_or(&before.shared);
+            let a = after.players.get(id).unwrap_or(&after.shared);
+            let names = changed(b, a);
+            for layer in [&mut p.frame, &mut p.fixed] {
+                rebaseline_layer(layer, names.iter(), &self.seen_down);
             }
         }
     }
@@ -2617,7 +2682,7 @@ impl ActionSet {
         if def.bindings.contains(&binding) {
             return Ok(());
         }
-        let before = self.dependencies();
+        let before = self.snapshot();
         self.def_mut(name)?.bindings.push(binding);
         self.rebaseline_changed(before);
         Ok(())
@@ -2625,7 +2690,7 @@ impl ActionSet {
 
     /// Removes the binding at `index`, returning it.
     pub fn remove_binding(&mut self, name: &str, index: usize) -> Result<Binding, ActionsError> {
-        let before = self.dependencies();
+        let before = self.snapshot();
         let def = self.def_mut(name)?;
         if index >= def.bindings.len() {
             return Err(ActionsError::Invalid {
@@ -2643,7 +2708,7 @@ impl ActionSet {
 
     /// Removes every binding of an action.
     pub fn clear_bindings(&mut self, name: &str) -> Result<(), ActionsError> {
-        let before = self.dependencies();
+        let before = self.snapshot();
         self.def_mut(name)?.bindings.clear();
         self.rebaseline_changed(before);
         Ok(())
@@ -2689,7 +2754,7 @@ impl ActionSet {
             }
         }
         if changed > 0 {
-            let before = self.dependencies();
+            let before = self.snapshot();
             self.def_mut(name)?.bindings = bindings;
             self.rebaseline_changed(before);
         }
@@ -2698,7 +2763,7 @@ impl ActionSet {
 
     /// Restores every action's bindings from the loaded asset.
     pub fn reset_bindings(&mut self) {
-        let before = self.dependencies();
+        let before = self.snapshot();
         self.map = self.defaults.clone();
         self.rebaseline_changed(before);
     }
@@ -2753,7 +2818,7 @@ impl ActionSet {
     /// error and changes nothing.
     pub fn import_overrides(&mut self, text: &str) -> Result<Vec<String>, ActionsError> {
         let (map, warnings) = self.overridden_defaults(text)?;
-        let before = self.dependencies();
+        let before = self.snapshot();
         self.map = map;
         self.rebaseline_changed(before);
         Ok(warnings)
@@ -2811,7 +2876,7 @@ impl ActionSet {
     /// contexts start in their declared state and existing ones keep their
     /// runtime state. Returns the warnings of re-applying the rebinding.
     pub fn replace_defaults(&mut self, map: ActionMap) -> Vec<String> {
-        let before = self.dependencies();
+        let before = self.snapshot();
         let overrides = self.export_overrides();
         let contexts = map
             .contexts
@@ -2826,6 +2891,10 @@ impl ActionSet {
             })
             .collect();
         self.contexts = contexts;
+        let known = &self.contexts;
+        for p in self.players.values_mut() {
+            p.contexts.retain(|n, _| known.contains_key(n));
+        }
         self.defaults = map.clone();
         self.map = map;
         let layers = [&mut self.frame, &mut self.fixed].into_iter().chain(
@@ -2868,10 +2937,67 @@ impl ActionSet {
     /// held across the switch do not fire presses (see the module docs).
     pub fn set_context_enabled(&mut self, name: &str, enabled: bool) -> Result<(), ActionsError> {
         self.context_mut(name)?;
-        let before = self.dependencies();
+        let before = self.snapshot();
         let ctx = self.context_mut(name)?;
         if ctx.enabled != enabled {
             ctx.enabled = enabled;
+            self.rebaseline_changed(before);
+        }
+        Ok(())
+    }
+
+    /// Enables or disables a context for one local player only: its
+    /// instances of the context's actions ([`ActionSet::player_sample`])
+    /// follow this state while the shared actions and other players keep
+    /// the shared one ([`ActionSet::set_context_enabled`]), so one player's
+    /// open menu does not swallow the others' gameplay buttons. The player
+    /// keeps the override until [`ActionSet::reset_player_contexts`] or
+    /// until the context is removed from the map; shared changes of the
+    /// context no longer reach it. Re-baselines like a shared change.
+    pub fn set_player_context(
+        &mut self,
+        id: u32,
+        name: &str,
+        enabled: bool,
+    ) -> Result<(), ActionsError> {
+        if !self.players.contains_key(&id) {
+            return Err(ActionsError::UnknownPlayer(id));
+        }
+        self.context_mut(name)?;
+        let before = self.snapshot();
+        if let Some(p) = self.players.get_mut(&id)
+            && p.contexts.insert(name.to_string(), enabled) != Some(enabled)
+        {
+            self.rebaseline_changed(before);
+        }
+        Ok(())
+    }
+
+    /// Is the context enabled for a player (its override, else the shared
+    /// state)? The default context `""` always is.
+    pub fn player_context_enabled(&self, id: u32, name: &str) -> Result<bool, ActionsError> {
+        let p = self
+            .players
+            .get(&id)
+            .ok_or(ActionsError::UnknownPlayer(id))?;
+        let shared = self.context_enabled(name)?;
+        Ok(p.contexts.get(name).copied().unwrap_or(shared))
+    }
+
+    /// Drops a player's context overrides: it follows the shared context
+    /// states again.
+    pub fn reset_player_contexts(&mut self, id: u32) -> Result<(), ActionsError> {
+        let overridden = !self
+            .players
+            .get(&id)
+            .ok_or(ActionsError::UnknownPlayer(id))?
+            .contexts
+            .is_empty();
+        if overridden {
+            let before = self.snapshot();
+            if let Some(p) = self.players.get_mut(&id) {
+                p.contexts.clear();
+            }
             self.rebaseline_changed(before);
         }
         Ok(())
@@ -2899,7 +3025,7 @@ impl ActionSet {
             });
         }
         self.context_mut(name)?;
-        let before = self.dependencies();
+        let before = self.snapshot();
         let ctx = self.context_mut(name)?;
         if ctx.priority != priority {
             ctx.priority = priority;

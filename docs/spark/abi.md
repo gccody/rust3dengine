@@ -119,6 +119,11 @@ the thread that created them (one `Vm` per scripting thread).
   they name the same declaration (module path and name) with the same field
   (variant) names and types, so values from two modules that import the same
   file have the same type, while a changed layout is a different type.
+  Hosts build struct and enum values with `Value::new_struct(&ty,
+  &fields)` (fields in declaration order) and `Value::new_enum(&ty,
+  variant_index, &payload)`; both return `None` unless every value
+  `matches_type` its field. The descriptors come from the `Type` a generic
+  function is instantiated at (§3.1.1) or from values the script passed.
 * `Value::shallow_matches(&Type)` checks the variant (O(1); for structs and
   enums it compares the type descriptor); `Value::matches_type(&Type)` also
   checks array and map elements recursively; `Value::coerce_to(&Type)`
@@ -165,6 +170,46 @@ registry.function("input", "key_down", &[Type::Str], Type::Bool, |ctx: &mut Ctx,
 
 Registering any function in a module makes the module name reserved in
 scripts (it cannot be used as a variable name).
+
+#### 3.1.1 Generic module functions
+
+```rust
+pub type GenericHostFn<C> = Rc<dyn Fn(&mut C, &[Value], &Type) -> Result<Value, String>>;
+pub type GenericFilter = fn(&Type) -> Result<(), String>;
+
+fn generic_function<F>(&mut self, module: &str, name: &str,
+    params: &[Option<Type>], ret: Option<Type>, accepts: GenericFilter, f: F)
+    -> Result<HostFnId, RegistryError>
+where F: Fn(&mut C, &[Value], &Type) -> Result<Value, String> + 'static;
+```
+
+For functions that take values of any type, including script structs and
+enums (a save game, a serializer). Exactly one entry of `params` is
+`None`: that parameter has the type variable `T`; `ret: None` returns `T`
+(otherwise `InvalidType`). At each call the compiler:
+
+1. checks the argument in the `T` position without an expected type, so
+   `T` is its static type (`[]`/`{}` literals need a typed variable);
+2. rejects `unit` and asks `accepts(&T)`: an `Err(reason)` is a compile
+   error at the argument (``store.put` cannot take a value of type
+   `entity`: <reason>``);
+3. imports the function **instantiated** at `T`: one import per distinct
+   `T` in the module, with the concrete signature (`T` substituted), so the
+   call is an ordinary `CallHost` in the VM and the JIT and its result is
+   checked against the instantiated return type like any host call.
+
+`f` receives the arguments and the instantiated `T`, e.g. to walk struct
+fields (`StructType::fields()`) or build the return value
+(`Value::new_struct`). Completion and signature help show `T`:
+`(str, T) -> T`.
+
+```rust
+registry.generic_function(
+    "save", "get_value", &[Some(Type::Str), None], None,
+    |t| if contains_entity(t) { Err("entities cannot be saved".into()) } else { Ok(()) },
+    |ctx: &mut Ctx, args: &[Value], ty: &Type| ctx.read(args[0].as_str().unwrap_or(""), ty, &args[1]),
+)?;
+```
 
 ### 3.2 Global functions
 

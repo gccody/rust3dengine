@@ -1465,3 +1465,141 @@ fn actions_and_contexts_can_be_removed() {
     assert!(map.remove_context("menu").unwrap().is_some());
     assert_eq!(map.names(), vec!["jump".to_string()]);
 }
+
+const PLAYER_MENU: &str = r#"(
+    contexts: {
+        "menu": (priority: 10, enabled: false),
+    },
+    actions: {
+        "jump": (bindings: [Button(South)]),
+        "confirm": (context: "menu", bindings: [Button(South)]),
+    },
+)"#;
+
+#[test]
+fn players_open_contexts_for_themselves() {
+    let mut a = set(PLAYER_MENU);
+    let mut input = InputState::new();
+    let pads = [
+        input.connect_gamepad("a").unwrap(),
+        input.connect_gamepad("b").unwrap(),
+    ];
+    let p = [a.add_player().unwrap(), a.add_player().unwrap()];
+    for (id, pad) in p.iter().zip(pads) {
+        a.assign_device(*id, Device::Gamepad(pad)).unwrap();
+    }
+    let edges = |a: &ActionSet, id: u32, name: &str| {
+        let s = a.player_sample(id, name, false).unwrap();
+        (s.down, s.pressed, s.released)
+    };
+    // Player 0 opens its menu: South confirms for it and still jumps for
+    // player 1.
+    a.set_player_context(p[0], "menu", true).unwrap();
+    assert!(a.player_context_enabled(p[0], "menu").unwrap());
+    assert!(!a.player_context_enabled(p[1], "menu").unwrap());
+    assert!(
+        !a.context_enabled("menu").unwrap(),
+        "the shared state is unchanged"
+    );
+    for pad in pads {
+        input
+            .press_gamepad_button(pad, GamepadButton::South)
+            .unwrap();
+    }
+    a.update(&input, DT);
+    assert_eq!(edges(&a, p[0], "confirm"), (true, true, false));
+    assert_eq!(
+        edges(&a, p[0], "jump"),
+        (false, false, false),
+        "consumed by its menu"
+    );
+    assert_eq!(edges(&a, p[1], "jump"), (true, true, false));
+    assert_eq!(edges(&a, p[1], "confirm"), (false, false, false));
+    assert!(
+        a.sample("jump", false).unwrap().pressed,
+        "the merged actions follow the shared state"
+    );
+    input.end_frame();
+
+    // Player 0 closes its menu with South held: its jump does not fire, and
+    // player 1, whose contexts did not change, sees no edge at all.
+    a.set_player_context(p[0], "menu", false).unwrap();
+    a.update(&input, DT);
+    assert_eq!(edges(&a, p[0], "jump"), (true, false, false));
+    assert_eq!(edges(&a, p[0], "confirm"), (false, false, true));
+    assert_eq!(edges(&a, p[1], "jump"), (true, false, false));
+    input.end_frame();
+    for pad in pads {
+        input
+            .release_gamepad_button(pad, GamepadButton::South)
+            .unwrap();
+    }
+    a.update(&input, DT);
+    input.end_frame();
+
+    // A shared change reaches players without an override only.
+    a.set_context_enabled("menu", true).unwrap();
+    assert!(a.player_context_enabled(p[1], "menu").unwrap());
+    assert!(
+        !a.player_context_enabled(p[0], "menu").unwrap(),
+        "overridden"
+    );
+    for pad in pads {
+        input
+            .press_gamepad_button(pad, GamepadButton::South)
+            .unwrap();
+    }
+    a.update(&input, DT);
+    assert_eq!(edges(&a, p[0], "jump"), (true, true, false));
+    assert_eq!(edges(&a, p[1], "confirm"), (true, true, false));
+    input.end_frame();
+    for pad in pads {
+        input
+            .release_gamepad_button(pad, GamepadButton::South)
+            .unwrap();
+    }
+    a.update(&input, DT);
+    input.end_frame();
+
+    // Resetting follows the shared state again.
+    a.reset_player_contexts(p[0]).unwrap();
+    assert!(a.player_context_enabled(p[0], "menu").unwrap());
+    input
+        .press_gamepad_button(pads[0], GamepadButton::South)
+        .unwrap();
+    a.update(&input, DT);
+    assert_eq!(edges(&a, p[0], "confirm"), (true, true, false));
+    input.end_frame();
+
+    // Errors.
+    assert_eq!(
+        a.set_player_context(7, "menu", true),
+        Err(ActionsError::UnknownPlayer(7))
+    );
+    assert!(matches!(
+        a.set_player_context(p[0], "nope", true),
+        Err(ActionsError::UnknownContext(_))
+    ));
+    assert!(
+        a.set_player_context(p[0], "", false).is_err(),
+        "the default context is always on"
+    );
+    assert!(a.player_context_enabled(p[0], "").unwrap());
+    assert!(a.player_context_enabled(7, "menu").is_err());
+    assert!(a.reset_player_contexts(7).is_err());
+}
+
+#[test]
+fn player_context_overrides_end_with_their_context() {
+    let mut a = set(PLAYER_MENU);
+    let p = a.add_player().unwrap();
+    a.set_player_context(p, "menu", true).unwrap();
+    // Hot reload without the context drops the override; a context of that
+    // name declared later starts from its declared state.
+    let without =
+        ActionMap::from_ron(r#"(actions: { "jump": (bindings: [Button(South)]) })"#).unwrap();
+    a.replace_defaults(without);
+    assert!(a.player_context_enabled(p, "menu").is_err());
+    a.replace_defaults(ActionMap::from_ron(PLAYER_MENU).unwrap());
+    assert!(!a.player_context_enabled(p, "menu").unwrap());
+}

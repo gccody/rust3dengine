@@ -17,8 +17,8 @@
 
 use crate::builtins::Builtin;
 use crate::bytecode::{
-    ExportInfo, ExportSlot, Function, GlobalInfo, GlobalInit, HostImport, Instr, LocalDebug,
-    MessageHandler, Module, Reg,
+    ExportInfo, ExportSlot, Function, GlobalInfo, GlobalInit, HostImport, ImportFn, Instr,
+    LocalDebug, MessageHandler, Module, Reg,
 };
 use crate::diagnostic::Diagnostic;
 use crate::host::HostRegistry;
@@ -125,7 +125,7 @@ pub(crate) fn generate<C>(
     }
 
     let mut imports = Vec::with_capacity(program.imports.len());
-    for id in &program.imports {
+    for (id, instance) in &program.imports {
         let Some(entry) = registry.entry(*id) else {
             errors.push(Diagnostic::error(
                 "internal error: unknown host import",
@@ -133,11 +133,16 @@ pub(crate) fn generate<C>(
             ));
             continue;
         };
+        let (params, ret) = entry.instantiate(instance.as_ref());
+        let func = match (&entry.generic, instance) {
+            (Some(generic), Some(ty)) => ImportFn::Generic(Rc::clone(&generic.func), ty.clone()),
+            _ => ImportFn::Plain(Rc::clone(&entry.func)),
+        };
         imports.push(HostImport {
             name: Rc::from(entry.name.as_str()),
-            argc: entry.params.len(),
-            ret: entry.ret.clone(),
-            func: Rc::clone(&entry.func),
+            argc: params.len(),
+            ret,
+            func,
         });
     }
 

@@ -30,7 +30,7 @@ use crate::ast::{
 };
 use crate::builtins::{self, Builtin, Sig};
 use crate::diagnostic::Diagnostic;
-use crate::host::HostRegistry;
+use crate::host::{GenericEntry, HostEntry, HostRegistry};
 use crate::modules::Graph;
 use crate::span::Span;
 use crate::suggest::did_you_mean;
@@ -188,8 +188,10 @@ struct Checker<'r, C> {
 
     funcs: Vec<FuncSig>,
 
-    imports: Vec<u32>,
-    import_map: HashMap<u32, u32>,
+    imports: Vec<(u32, Option<Type>)>,
+    /// Import index by registry entry and (for generic functions) the type
+    /// the call was instantiated at.
+    import_map: HashMap<(u32, Option<Type>), u32>,
 
     struct_types: Vec<Rc<StructType>>,
     struct_index: HashMap<usize, u32>,
@@ -380,13 +382,14 @@ impl<'r, C> Checker<'r, C> {
         true
     }
 
-    fn import(&mut self, entry: u32) -> u32 {
-        if let Some(&i) = self.import_map.get(&entry) {
+    fn import(&mut self, entry: u32, instance: Option<Type>) -> u32 {
+        let key = (entry, instance);
+        if let Some(&i) = self.import_map.get(&key) {
             return i;
         }
         let i = u32::try_from(self.imports.len()).unwrap_or(u32::MAX);
-        self.imports.push(entry);
-        self.import_map.insert(entry, i);
+        self.imports.push(key.clone());
+        self.import_map.insert(key, i);
         i
     }
 
@@ -1575,8 +1578,8 @@ impl<'r, C> Checker<'r, C> {
                         );
                         return None;
                     };
-                    let getter = self.import(prop.getter);
-                    let setter = self.import(setter);
+                    let getter = self.import(prop.getter, None);
+                    let setter = self.import(setter, None);
                     return Some((
                         TPlace::Prop {
                             object: obj,
@@ -1892,7 +1895,7 @@ impl<'r, C> Checker<'r, C> {
             return TExpr::error(span);
         }
         if let Some(prop) = self.reg.lookup_property(&obj.ty, &field.name).cloned() {
-            let getter = self.import(prop.getter);
+            let getter = self.import(prop.getter, None);
             return mk(TExprKind::CallHost(getter, vec![obj]), prop.ty);
         }
         if builtins::has_method(&obj.ty, &field.name)
@@ -2322,6 +2325,9 @@ impl<'r, C> Checker<'r, C> {
             return TExpr::error(span);
         };
         let skip = usize::from(receiver.is_some());
+        if let Some(generic) = &entry.generic {
+            return self.check_generic_host_call(entry, generic, entry_id, args, span);
+        }
         let params = &entry.params[skip.min(entry.params.len())..];
         let mut targs = Vec::with_capacity(args.len() + skip);
         targs.extend(receiver);
@@ -2337,13 +2343,71 @@ impl<'r, C> Checker<'r, C> {
         if !self.arity_ok(kind, name, params.len(), args.len(), span) {
             return TExpr::error(span);
         }
-        let import = self.import(entry_id);
+        let import = self.import(entry_id, None);
         Self::finish_call(
             |a| TExprKind::CallHost(import, a),
             targs,
             entry.ret.clone(),
             span,
         )
+    }
+
+    /// A call of a generic host module function: `T` is the static type of
+    /// the argument in the generic position, checked without an expected
+    /// type; the call imports the function instantiated at `T`.
+    fn check_generic_host_call(
+        &mut self,
+        entry: &HostEntry<C>,
+        generic: &GenericEntry<C>,
+        entry_id: u32,
+        args: &[Expr],
+        span: Span,
+    ) -> TExpr {
+        let mut targs = Vec::with_capacity(args.len());
+        let mut instance = None;
+        for (i, a) in args.iter().enumerate() {
+            if i == generic.param {
+                let t = self.check_expr(a, None);
+                if !t.is_error() {
+                    instance = Some((t.ty.clone(), a.span));
+                }
+                targs.push(t);
+            } else {
+                let expected = entry.params.get(i);
+                let t = self.check_expr(a, expected);
+                targs.push(match expected {
+                    Some(p) => self.coerce(t, p),
+                    None => t,
+                });
+            }
+        }
+        if !self.arity_ok(
+            "function",
+            &entry.name,
+            entry.params.len(),
+            args.len(),
+            span,
+        ) {
+            return TExpr::error(span);
+        }
+        let Some((ty, arg_span)) = instance else {
+            return TExpr::error(span);
+        };
+        let rejected = if ty == Type::Unit {
+            Some("it has no value".to_string())
+        } else {
+            (generic.accepts)(&ty).err()
+        };
+        if let Some(why) = rejected {
+            self.error(
+                format!("`{}` cannot take a value of type `{ty}`: {why}", entry.name),
+                arg_span,
+            );
+            return TExpr::error(span);
+        }
+        let (_, ret) = entry.instantiate(Some(&ty));
+        let import = self.import(entry_id, Some(ty));
+        Self::finish_call(|a| TExprKind::CallHost(import, a), targs, ret, span)
     }
 
     #[allow(clippy::too_many_lines)]

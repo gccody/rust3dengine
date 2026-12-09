@@ -1629,7 +1629,7 @@ pub(super) extern "C" fn jit_call_host<C>(
     let r = std::panic::catch_unwind(AssertUnwindSafe(|| {
         let start = usize::from(args);
         let result = match regs.get(start..start + imp.argc) {
-            Some(argv) => (imp.func)(host, argv),
+            Some(argv) => imp.call(host, argv),
             None => Err("internal error: argument window out of range".to_string()),
         };
         match result {

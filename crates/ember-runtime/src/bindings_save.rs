@@ -25,10 +25,11 @@
 //!
 //! Structured values are typed the same way: `set_ints(key, [int])` /
 //! `get_ints(key, default)` store an array and `set_int_map(key, {str:
-//! int})` / `get_int_map` a string-keyed map, for each scalar type. Host
-//! signatures are static, so scripts get one level of arrays and maps;
-//! deeper nesting (stored by hosts and the editor's `save.write`) reads as a
-//! type mismatch here.
+//! int})` / `get_int_map` a string-keyed map, for each scalar type.
+//! `set_value(key, v)` / `get_value(key, default)` take a value of any
+//! savable type (script structs, enums, nested arrays and maps): they are
+//! generic host functions instantiated at the argument's type, converted by
+//! [`crate::save_values`].
 
 use std::collections::BTreeMap;
 
@@ -39,6 +40,7 @@ use ember_core::save::{
 use spark::{HostRegistry, MapKey, Type, Value};
 
 use crate::bindings::{boolean, float, int, string, unit, vec2, vec3};
+use crate::save_values::{from_save, savable, to_save};
 use crate::state::GameState;
 
 macro_rules! reg {
@@ -303,6 +305,45 @@ fn get(
     default()
 }
 
+/// `get_value(key, default)`: the stored value converted to the default's
+/// type, the default when the key is missing or does not match. Struct
+/// fields of the wrong type are replaced by the default's and reported once
+/// per key, like a mismatch of the whole value.
+fn get_value(s: &mut GameState, store: Store, a: &[Value], ty: &Type) -> Result<Value, String> {
+    let key = string(a, 0)?;
+    let default = a.get(1).ok_or("missing default")?;
+    let Some(stored) = data(s, store).get(key) else {
+        return Ok(default.clone());
+    };
+    let (value, problem) = match from_save(stored, ty, default) {
+        Some((value, replaced)) if replaced.is_empty() => return Ok(value),
+        Some((value, replaced)) => (
+            value,
+            format!(
+                "field{} {} held the wrong type; using the default's",
+                if replaced.len() == 1 { "" } else { "s" },
+                replaced.join(", ")
+            ),
+        ),
+        None => (
+            default.clone(),
+            format!(
+                "holds a {}, not a {ty}; using the default",
+                describe(stored)
+            ),
+        ),
+    };
+    let key = key.to_string();
+    if s.saves.first_warning_for(store.kind(), &key) {
+        let m = store.module();
+        s.log.warn(
+            "save",
+            format!("{m}: key `{key}` {problem} (migrate it, see {m}.schema_version)"),
+        );
+    }
+    Ok(value)
+}
+
 /// A stored value's type for messages: `int`, `list of str`, `map`, ...
 fn describe(v: &SaveValue) -> String {
     let element = |items: &mut dyn Iterator<Item = &SaveValue>| {
@@ -410,6 +451,28 @@ fn register_values(r: &mut HostRegistry<GameState>, store: Store) -> Result<(), 
             ));
         }
     }
+    reg!(r.generic_function(
+        m,
+        "set_value",
+        &[Some(Type::Str), None],
+        Some(Type::Unit),
+        savable,
+        move |s: &mut GameState, a: &[Value], ty: &Type| {
+            let key = string(a, 0)?.to_string();
+            let value = to_save(a.get(1).ok_or("missing value")?, ty)
+                .map_err(|e| format!("{}.set_value(\"{key}\"): {e}", store.module()))?;
+            set(s, store, &key, value)?;
+            unit()
+        }
+    ));
+    reg!(r.generic_function(
+        m,
+        "get_value",
+        &[Some(Type::Str), None],
+        None,
+        savable,
+        move |s: &mut GameState, a: &[Value], ty: &Type| { get_value(s, store, a, ty) }
+    ));
     reg!(r.function(
         m,
         "has",
