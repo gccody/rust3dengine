@@ -328,7 +328,7 @@ pub fn reflection_probe_ui(
         u,
         "Faces per frame",
         Some(
-            "Cube faces a refresh renders per frame (1 to 6): 1 spreads it over six frames. Dynamic probes share six faces per frame.",
+            "Cube faces a refresh renders per frame (1 to 6): 1 spreads it over six frames. Dynamic probes share the scene's face budget (Scene Settings, Reflection Probes; six per frame by default).",
         ),
         |u| {
             u.add_enabled(

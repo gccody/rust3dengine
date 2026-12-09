@@ -10,7 +10,7 @@
 use super::section::Section;
 use super::{
     ambient_occlusion, anti_aliasing, baked_lighting, bloom, exposure, fog, grading, physics,
-    reflections, shadows, sky, sun, tonemapping, volumetric_fog,
+    reflection_probes, reflections, shadows, sky, sun, tonemapping, volumetric_fog,
 };
 
 /// Every section, top to bottom.
@@ -25,6 +25,7 @@ pub const SECTIONS: &[Section] = &[
     bloom::SECTION,
     ambient_occlusion::SECTION,
     reflections::SECTION,
+    reflection_probes::SECTION,
     baked_lighting::SECTION,
     anti_aliasing::SECTION,
     shadows::SECTION,
@@ -39,7 +40,7 @@ mod tests {
 
     #[test]
     fn paste_refuses_unsupported_values() {
-        use super::super::{anti_aliasing, section, shadows};
+        use super::super::{anti_aliasing, reflection_probes, section, shadows};
         let mut s = SceneSettings::default();
         let before = s.clone();
         for (sec, values) in [
@@ -54,6 +55,14 @@ mod tests {
             (
                 &shadows::SECTION,
                 json!({"environment.shadows": {"local_atlas_resolution": 512, "local_tile_resolution": 1024}}),
+            ),
+            (
+                &reflection_probes::SECTION,
+                json!({"environment.reflection_probes": {"max_per_frame": 0}}),
+            ),
+            (
+                &reflection_probes::SECTION,
+                json!({"environment.reflection_probes": {"face_budget": 25}}),
             ),
         ] {
             let r = section::apply_values(sec, &mut s, &values);

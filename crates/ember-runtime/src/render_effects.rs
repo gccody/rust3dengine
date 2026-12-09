@@ -21,10 +21,10 @@
 //! anything is despawned; `Realtime` probes are refreshed all the time. These refreshes are
 //! time-sliced ([`Renderer::refresh_reflection_probe`]): a probe renders
 //! `faces_per_frame` cube faces per frame and keeps showing its previous capture until all
-//! six are done, and all dynamic probes of a live view share [`PROBE_FACE_BUDGET`] faces
-//! per frame, served in turn, so one realtime probe at one face per frame costs about a
-//! sixth of a capture per frame however many probes ask. Screenshots refresh due probes
-//! whole.
+//! six are done, and all dynamic probes of a live view share a budget of faces per frame
+//! (the scene's `ReflectionProbeSettings::face_budget`, [`PROBE_FACE_BUDGET`] by default),
+//! served in turn, so one realtime probe at one face per frame costs about a sixth of a
+//! capture per frame however many probes ask. Screenshots refresh due probes whole.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -51,8 +51,9 @@ use ember_renderer::{
 pub const RECAPTURE_INTERVAL: Duration = Duration::from_millis(300);
 /// Most probe captures per live frame (the rest follow on the next frames).
 pub const MAX_CAPTURES_PER_FRAME: usize = 1;
-/// Most cube faces the dynamic probes ([`ProbeUpdate::OnChange`],
-/// [`ProbeUpdate::Realtime`]) of a live view render per frame together: one capture's worth.
+/// Cube faces the dynamic probes ([`ProbeUpdate::OnChange`], [`ProbeUpdate::Realtime`]) of
+/// a live view render per frame together by default: one capture's worth (scenes set it
+/// with `ReflectionProbeSettings::face_budget`).
 pub const PROBE_FACE_BUDGET: u32 = 6;
 /// Logged world edits past which an `OnChange` scan treats everything as changed instead
 /// of looking at each entity.
@@ -331,7 +332,8 @@ impl ProbeCache {
 
     /// Captures what is due (see the module docs) using `frame` (the extracted view; its
     /// camera only provides the far plane) and fills this frame's probe volumes. `mode`
-    /// budgets and throttles live views; screenshots capture everything due.
+    /// budgets and throttles live views, whose dynamic probes render at most `face_budget`
+    /// cube faces together; screenshots capture everything due.
     pub fn update(
         &mut self,
         ctx: &GpuContext,
@@ -339,6 +341,7 @@ impl ProbeCache {
         world: &World,
         frame: &FrameDesc<'_>,
         mode: CaptureMode,
+        face_budget: u32,
     ) {
         if self.world_generation != Some(world.generation()) {
             self.world_generation = Some(world.generation());
@@ -414,7 +417,18 @@ impl ProbeCache {
             captured_now.push(entity.id);
         }
         self.watch_changes(world, &entities);
-        self.refresh_dynamic(ctx, renderer, &entities, &captured_now, frame, mode);
+        let faces = match mode {
+            CaptureMode::Live => face_budget,
+            CaptureMode::Immediate => u32::MAX,
+        };
+        self.refresh_dynamic(
+            ctx,
+            renderer,
+            &entities,
+            &captured_now,
+            frame,
+            (mode, faces),
+        );
         self.descs.clear();
         for entity in &entities {
             let Some(cached) = self.probes.get(&entity.id) else {
@@ -466,7 +480,7 @@ impl ProbeCache {
     }
 
     /// Advances the time-sliced refreshes of dynamic probes within this frame's face
-    /// budget (all of them, whole, for [`CaptureMode::Immediate`]).
+    /// budget `budget` (all of them, whole, for [`CaptureMode::Immediate`]).
     fn refresh_dynamic(
         &mut self,
         ctx: &GpuContext,
@@ -474,7 +488,7 @@ impl ProbeCache {
         entities: &[ProbeEntity],
         captured_now: &[EntityId],
         frame: &FrameDesc<'_>,
-        mode: CaptureMode,
+        (mode, budget): (CaptureMode, u32),
     ) {
         let due: Vec<(EntityId, ProbeUpdate, u32)> = entities
             .iter()
@@ -487,15 +501,12 @@ impl ProbeCache {
                 wanted.then_some((e.id, e.probe.update, e.probe.faces_per_frame_clamped()))
             })
             .collect();
-        if due.is_empty() {
+        if due.is_empty() || budget == 0 {
             return;
         }
         let start = self.rotation % due.len();
         self.rotation = self.rotation.wrapping_add(1);
-        let mut left = match mode {
-            CaptureMode::Live => PROBE_FACE_BUDGET,
-            CaptureMode::Immediate => u32::MAX,
-        };
+        let mut left = budget;
         // The refreshes are planned first and rendered as one capture
         // (`Renderer::refresh_reflection_probes`): the frame is prepared once for all of
         // them. Each probe's cycle is followed here to spend the budget exactly.

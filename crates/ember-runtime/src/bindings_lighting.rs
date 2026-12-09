@@ -1,6 +1,6 @@
 //! Spark bindings for the indirect, area and volumetric lighting: area light shape and size,
-//! the brightness of baked irradiance volumes, and the scene's volumetric fog and
-//! screen-space reflections.
+//! the brightness of baked irradiance volumes, the scene's volumetric fog and screen-space
+//! reflections, and the reflection probe budgets.
 //!
 //! Gameplay drives these for mood and for graphics options: a power cut dims a room's
 //! bounce light, a door opening onto a dusty hall thickens its fog, an options menu turns
@@ -15,6 +15,7 @@ use ember_core::glam::{Vec2, Vec3};
 use ember_core::lighting::{
     AreaLight, AreaLightShape, IrradianceVolume, LightingQuality, MAX_LIGHT_SIZE,
 };
+use ember_core::render_features::{MAX_FRAME_PROBES, MAX_PROBE_FACE_BUDGET};
 use spark::{HostRegistry, Type, Value};
 
 use crate::bindings::{
@@ -242,6 +243,28 @@ fn register_environment(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |e| Value::Str(e.ssr.quality.name().into()),
         |e, a| {
             e.ssr.quality = quality(string(a, 0)?)?;
+        }
+    );
+    env_pair!(
+        r,
+        "reflection_probes_per_frame",
+        "set_reflection_probes_per_frame",
+        Type::Int,
+        |e| Value::Int(i64::from(e.reflection_probes.max_per_frame_clamped())),
+        |e, a| {
+            let n = crate::bindings::int(a, 0)?.clamp(1, i64::from(MAX_FRAME_PROBES));
+            e.reflection_probes.max_per_frame = n as u32;
+        }
+    );
+    env_pair!(
+        r,
+        "probe_face_budget",
+        "set_probe_face_budget",
+        Type::Int,
+        |e| Value::Int(i64::from(e.reflection_probes.face_budget_clamped())),
+        |e, a| {
+            let n = crate::bindings::int(a, 0)?.clamp(0, i64::from(MAX_PROBE_FACE_BUDGET));
+            e.reflection_probes.face_budget = n as u32;
         }
     );
     Ok(())

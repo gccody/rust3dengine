@@ -382,7 +382,8 @@ struct Probe {
 
 struct Probes {
     count: vec4<u32>,
-    probes: array<Probe, 4>,
+    // MAX_FRAME_PROBES (effects.rs).
+    probes: array<Probe, 8>,
 };
 
 @group(2) @binding(10) var<uniform> probes: Probes;
@@ -441,7 +442,7 @@ fn ambient_light(world_pos: vec3<f32>, n: vec3<f32>, r: vec3<f32>, perceptual_ro
     var remaining = 1.0;
     var radiance = vec3<f32>(0.0);
     var irradiance = vec3<f32>(0.0);
-    let count = min(probes.count.x, 4u);
+    let count = min(probes.count.x, 8u);
     for (var i = 0u; i < count; i++) {
         let p = probes.probes[i];
         let w = probe_weight(p, world_pos) * remaining;

@@ -1219,6 +1219,8 @@ any reload cost.
 | `env.volumetric_fog_quality()` / `env.set_volumetric_fog_quality(q: str)` | `str` | `"low"`, `"medium"` or `"high"`: froxel grid resolution. Unknown names are an error. |
 | `env.ssr_enabled()` / `env.set_ssr_enabled(on: bool)` | `bool` | Screen-space reflections on smooth surfaces (reflection probes and the sky fill in what the screen does not show). Off by default. |
 | `env.ssr_quality()` / `env.set_ssr_quality(q: str)` | `str` | `"low"`, `"medium"` or `"high"`: ray-march steps per reflection (16, 32, 64). Unknown names are an error. |
+| `env.reflection_probes_per_frame()` / `env.set_reflection_probes_per_frame(n: int)` | `int` | Reflection probes shaded per frame (1–8, default 4): the most relevant visible ones. Fewer is cheaper; more lets nearby probes blend. |
+| `env.probe_face_budget()` / `env.set_probe_face_budget(n: int)` | `int` | Cube faces the `OnChange` and `Realtime` reflection probes render per frame together (0–24, default 6 = one capture); 0 pauses their refreshes. |
 
 Values must be finite and are clamped to the documented ranges (negative
 values to 0 unless a range says otherwise).

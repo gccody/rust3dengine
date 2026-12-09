@@ -105,8 +105,12 @@ pub struct ProbeHandle {
     pub(crate) generation: u32,
 }
 
-/// Most reflection probes shaded per frame (the most relevant ones are kept).
-pub const MAX_FRAME_PROBES: usize = 4;
+/// Most reflection probes a frame can shade: the largest
+/// [`crate::RenderSettings::max_reflection_probes`].
+pub const MAX_FRAME_PROBES: usize = 8;
+/// Reflection probes shaded per frame by default (the most relevant ones are kept; see
+/// [`crate::RenderSettings::max_reflection_probes`]).
+pub const DEFAULT_FRAME_PROBES: usize = 4;
 /// Smallest and largest cube face size of a probe capture.
 pub const PROBE_RESOLUTION_RANGE: (u32, u32) = (16, 512);
 
@@ -161,8 +165,8 @@ impl ReflectionProbeDesc {
     }
 }
 
-/// Picks at most [`MAX_FRAME_PROBES`] probes for a frame and returns their indices in
-/// blend order.
+/// Picks at most `max` probes (at most [`MAX_FRAME_PROBES`]) for a frame and returns their
+/// indices in blend order.
 ///
 /// *Which* probes are kept depends on the camera: those whose volume passes `visible`,
 /// ranked by priority (highest first), then distance from `eye` to the volume (inside
@@ -175,6 +179,7 @@ pub fn select_probes(
     probes: &[ReflectionProbeDesc],
     eye: Vec3,
     visible: &dyn Fn(&crate::Aabb) -> bool,
+    max: usize,
 ) -> Vec<usize> {
     rank_boxes(
         probes
@@ -182,7 +187,7 @@ pub fn select_probes(
             .map(|p| (p.priority, p.world_bounds(), p.half_extents())),
         eye,
         visible,
-        MAX_FRAME_PROBES,
+        max.min(MAX_FRAME_PROBES),
     )
 }
 
@@ -306,10 +311,25 @@ mod tests {
             },
         ];
         let all = |_: &crate::Aabb| true;
-        let picked = select_probes(&probes, Vec3::ZERO, &all);
+        let picked = select_probes(&probes, Vec3::ZERO, &all, DEFAULT_FRAME_PROBES);
         // Kept: priority first, then the two containing the eye, then the nearest (the far
         // probe 0 is dropped). Blend order: priority, then size, whatever the distance.
         assert_eq!(picked, vec![3, 4, 2, 1]);
+        // A smaller budget keeps the best ranked, a larger one adds the far probe (the
+        // degenerate one never counts), and the budget never passes the hard cap.
+        assert_eq!(select_probes(&probes, Vec3::ZERO, &all, 2), vec![3, 2]);
+        assert_eq!(
+            select_probes(&probes, Vec3::ZERO, &all, 8),
+            vec![3, 0, 4, 2, 1]
+        );
+        assert!(select_probes(&probes, Vec3::ZERO, &all, 0).is_empty());
+        let many: Vec<_> = (0..12)
+            .map(|i| probe(Vec3::new(i as f32 * 3.0, 0.0, 0.0), 1.0, 0))
+            .collect();
+        assert_eq!(
+            select_probes(&many, Vec3::ZERO, &all, usize::MAX).len(),
+            MAX_FRAME_PROBES
+        );
         // A small probe nested in a big one is layered first from inside and outside it.
         let nested = [probe(Vec3::ZERO, 10.0, 0), probe(Vec3::ZERO, 1.5, 0)];
         for eye in [
@@ -317,10 +337,14 @@ mod tests {
             Vec3::new(0.0, 0.0, 4.0),
             Vec3::new(0.0, 0.0, 40.0),
         ] {
-            assert_eq!(select_probes(&nested, eye, &all), vec![1, 0], "eye {eye}");
+            assert_eq!(
+                select_probes(&nested, eye, &all, DEFAULT_FRAME_PROBES),
+                vec![1, 0],
+                "eye {eye}"
+            );
         }
         let none = |_: &crate::Aabb| false;
-        assert!(select_probes(&probes, Vec3::ZERO, &none).is_empty());
+        assert!(select_probes(&probes, Vec3::ZERO, &none, DEFAULT_FRAME_PROBES).is_empty());
         assert_eq!(probes[1].half_extents(), Vec3::splat(10.0));
         assert!(probes[5].world_bounds().is_none());
     }

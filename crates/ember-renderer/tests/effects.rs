@@ -456,6 +456,95 @@ fn reflection_probes_replace_the_sky_inside_their_volume() {
 }
 
 #[test]
+fn the_probe_budget_sets_how_many_probes_a_frame_shades() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let room = red_room(&mut renderer, &ctx);
+    let frame = FrameDesc {
+        draws: &room.draws,
+        ..FrameDesc::new(room.camera, &room.settings)
+    };
+    let probe = renderer
+        .capture_reflection_probe(&ctx, &frame, Vec3::ZERO, 32)
+        .expect("capture");
+    // Six slabs stacked along y, each covering a sixth of the sphere's height. Ranked by
+    // distance from the eye (on the y = 0 plane): the middle two, then the next two out,
+    // then the bottom and top ones (in submission order).
+    let slabs: Vec<ReflectionProbeDesc> = (0..6)
+        .map(|i| ReflectionProbeDesc {
+            probe,
+            transform: Mat4::from_scale_rotation_translation(
+                Vec3::new(3.0, 1.0 / 6.0, 3.0),
+                Quat::IDENTITY,
+                Vec3::new(0.0, -1.0 + (2 * i + 1) as f32 / 6.0, 0.0),
+            ),
+            capture_position: Vec3::ZERO,
+            box_projection: false,
+            blend_distance: 0.0,
+            intensity: 1.0,
+            priority: 0,
+        })
+        .collect();
+    let at = |y: f32| {
+        project(
+            &room.camera,
+            SIZE,
+            SIZE,
+            Vec3::new(0.0, y, (1.0 - y * y).sqrt()),
+        )
+    };
+    let (top, middle, bottom) = (at(0.8), at(-0.05), at(-0.8));
+    let reflects_red = |c: Vec3| c.x > 100.0 && c.x > c.z * 3.0;
+    let mut memory = Vec::new();
+    for (budget, top_red, bottom_red) in [
+        (1, false, false),
+        (4, false, false),
+        (5, false, true),
+        (6, true, true),
+    ] {
+        let settings = RenderSettings {
+            max_reflection_probes: budget,
+            ..room.settings.clone()
+        };
+        let img = render(
+            &mut renderer,
+            &ctx,
+            &FrameDesc {
+                draws: &room.draws,
+                reflection_probes: &slabs,
+                ..FrameDesc::new(room.camera, &settings)
+            },
+            SIZE,
+            SIZE,
+        );
+        img.save(&format!("effects_probe_budget_{budget}"));
+        let rgb = |(x, y): (u32, u32)| img.mean_rgb(x, y, 1);
+        assert!(
+            reflects_red(rgb(middle)),
+            "budget {budget}: {}",
+            rgb(middle)
+        );
+        assert_eq!(
+            reflects_red(rgb(top)),
+            top_red,
+            "budget {budget}: {}",
+            rgb(top)
+        );
+        assert_eq!(
+            reflects_red(rgb(bottom)),
+            bottom_red,
+            "budget {budget}: {}",
+            rgb(bottom)
+        );
+        memory.push(renderer.reflection_probe_memory());
+    }
+    // The atlas holds one slot per probe the budget allows (at least two cubes' worth:
+    // see `ProbeAtlas::create`).
+    assert!(memory.windows(2).all(|m| m[0] < m[1]), "{memory:?}");
+}
+
+#[test]
 fn probe_refreshes_render_a_few_faces_at_a_time() {
     let Some((ctx, mut renderer)) = setup() else {
         return;

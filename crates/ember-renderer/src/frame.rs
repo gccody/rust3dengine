@@ -1021,8 +1021,9 @@ pub struct FrameDesc<'a> {
     pub instance_batches: &'a [InstanceBatch],
     /// The instances the batches refer to.
     pub mesh_instances: &'a [MeshInstance],
-    /// Reflection probe volumes (the most relevant [`crate::effects::MAX_FRAME_PROBES`]
-    /// are shaded; outside every volume the sky lights the scene).
+    /// Reflection probe volumes (the most relevant
+    /// [`crate::RenderSettings::max_reflection_probes`] are shaded; outside every volume
+    /// the sky lights the scene).
     pub reflection_probes: &'a [ReflectionProbeDesc],
     /// Seconds since the game (or preview) started, read by custom material shaders
     /// (`VertexInput::time`): wind, pulses, scrolling. Non-finite values read as 0.

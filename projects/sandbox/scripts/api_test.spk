@@ -1606,6 +1606,18 @@ fn lighting_checks() {
     check(env.ssr_quality() == "high", "env.ssr_quality")
     env.set_ssr_quality("medium")
     env.set_ssr_enabled(false)
+    check(env.reflection_probes_per_frame() == 4, "env.reflection_probes_per_frame")
+    env.set_reflection_probes_per_frame(6)
+    check(env.reflection_probes_per_frame() == 6, "env.set_reflection_probes_per_frame")
+    env.set_reflection_probes_per_frame(100)
+    check(env.reflection_probes_per_frame() == 8, "probes per frame are clamped")
+    env.set_reflection_probes_per_frame(4)
+    check(env.probe_face_budget() == 6, "env.probe_face_budget")
+    env.set_probe_face_budget(0)
+    check(env.probe_face_budget() == 0, "env.set_probe_face_budget")
+    env.set_probe_face_budget(-5)
+    check(env.probe_face_budget() == 0, "probe face budget is clamped")
+    env.set_probe_face_budget(6)
 }
 
 // ---- scenes and prefabs: additive loading and unloading, load state,

@@ -506,6 +506,12 @@ pub struct RenderSettings {
     pub volumetric_fog: VolumetricFogSettings,
     /// Screen-space reflections (off by default).
     pub ssr: ScreenSpaceReflectionSettings,
+    /// Reflection probes shaded per frame (clamped to
+    /// `1..=`[`crate::effects::MAX_FRAME_PROBES`], default
+    /// [`crate::effects::DEFAULT_FRAME_PROBES`]): the most relevant visible probes are kept
+    /// (see [`crate::effects::select_probes`]). Each costs the lit fragments inside its box a
+    /// cubemap lookup, and the probe atlas a slot of about 1.1 MB.
+    pub max_reflection_probes: u32,
 }
 
 impl Default for RenderSettings {
@@ -532,11 +538,18 @@ impl Default for RenderSettings {
             depth_of_field: DepthOfFieldSettings::default(),
             volumetric_fog: VolumetricFogSettings::default(),
             ssr: ScreenSpaceReflectionSettings::default(),
+            max_reflection_probes: crate::effects::DEFAULT_FRAME_PROBES as u32,
         }
     }
 }
 
 impl RenderSettings {
+    /// [`Self::max_reflection_probes`] clamped to `1..=`[`crate::effects::MAX_FRAME_PROBES`].
+    #[must_use]
+    pub fn reflection_probe_budget(&self) -> usize {
+        (self.max_reflection_probes as usize).clamp(1, crate::effects::MAX_FRAME_PROBES)
+    }
+
     /// MSAA sample count rounded down to a power of two in `1..=8`.
     #[must_use]
     pub fn msaa_sample_count(&self) -> u32 {
@@ -552,6 +565,21 @@ impl RenderSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reflection_probe_budget_is_clamped() {
+        let budget = |max_reflection_probes| {
+            RenderSettings {
+                max_reflection_probes,
+                ..RenderSettings::default()
+            }
+            .reflection_probe_budget()
+        };
+        assert_eq!(RenderSettings::default().reflection_probe_budget(), 4);
+        assert_eq!(budget(0), 1);
+        assert_eq!(budget(6), 6);
+        assert_eq!(budget(u32::MAX), crate::effects::MAX_FRAME_PROBES);
+    }
 
     #[test]
     fn serde_round_trip_preserves_everything() {
@@ -666,6 +694,7 @@ mod tests {
                 max_distance: 12.0,
                 thickness: 0.2,
             },
+            max_reflection_probes: 6,
         };
         let json = serde_json_like(&settings);
         let back: RenderSettings = serde_json_like_parse(&json);

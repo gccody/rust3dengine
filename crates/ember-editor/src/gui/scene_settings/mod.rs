@@ -26,6 +26,7 @@ pub mod exposure;
 pub mod fog;
 pub mod grading;
 pub mod physics;
+pub mod reflection_probes;
 pub mod reflections;
 pub mod section;
 pub mod sections;
