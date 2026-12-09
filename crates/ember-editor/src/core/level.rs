@@ -12,6 +12,7 @@
 //! The decisions themselves (which vertex, where an object rests, how a
 //! group follows) live in [`crate::snapping`].
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -19,7 +20,7 @@ use std::time::SystemTime;
 use ember_runtime::core::assets::AssetSource;
 use ember_runtime::core::glam::{Mat4, Quat, Vec2, Vec3};
 use ember_runtime::core::{EntityId, MeshRenderer, MeshSource, Name, Transform, World};
-use ember_runtime::physics::MeshProvider;
+use ember_runtime::physics::{MeshGeometry, MeshProvider};
 use ember_runtime::physics_meshes::AssetMeshProvider;
 use ember_runtime::renderer::CameraDesc;
 use serde::Serialize;
@@ -171,8 +172,9 @@ pub(crate) struct LevelGeometry {
     provider: AssetMeshProvider,
     assets: Arc<dyn AssetSource>,
     meshes: HashMap<MeshSource, Option<Arc<LocalMesh>>>,
-    /// Modification times of the model files the cache read.
-    stamps: HashMap<String, Option<SystemTime>>,
+    /// Modification times of the model files the cache read (interior: mesh colliders
+    /// read through [`MeshProvider`], which takes `&self`).
+    stamps: RefCell<HashMap<String, Option<SystemTime>>>,
 }
 
 impl std::fmt::Debug for LevelGeometry {
@@ -189,23 +191,30 @@ impl LevelGeometry {
             provider: AssetMeshProvider::new(assets.clone()),
             assets,
             meshes: HashMap::new(),
-            stamps: HashMap::new(),
+            stamps: RefCell::new(HashMap::new()),
         }
     }
 
-    fn mesh(&mut self, source: &MeshSource) -> Option<Arc<LocalMesh>> {
+    /// Remembers when the model file `path` was last changed (first read only), so
+    /// [`Self::refresh`] notices when it changes.
+    fn stamp(&self, path: &str) {
+        let mut stamps = self.stamps.borrow_mut();
+        if !stamps.contains_key(path) {
+            stamps.insert(path.to_string(), self.assets.modified(path));
+        }
+    }
+
+    fn local_mesh(&mut self, source: &MeshSource) -> Option<Arc<LocalMesh>> {
         if let Some(m) = self.meshes.get(source) {
             return m.clone();
         }
         if self.meshes.len() >= MAX_CACHED_MESHES {
             self.provider.clear();
             self.meshes.clear();
-            self.stamps.clear();
+            self.stamps.get_mut().clear();
         }
-        if let MeshSource::Gltf { path, .. } = source
-            && !self.stamps.contains_key(path)
-        {
-            self.stamps.insert(path.clone(), self.assets.modified(path));
+        if let MeshSource::Gltf { path, .. } = source {
+            self.stamp(path);
         }
         let parts = self.provider.primitive_parts(source).unwrap_or_default();
         let mesh = self.provider.mesh(source).ok().and_then(|g| {
@@ -219,13 +228,30 @@ impl LevelGeometry {
     pub(crate) fn refresh(&mut self) {
         let changed = self
             .stamps
+            .get_mut()
             .iter()
             .any(|(path, stamp)| self.assets.modified(path) != *stamp);
         if changed {
             self.provider.clear();
             self.meshes.clear();
-            self.stamps.clear();
+            self.stamps.get_mut().clear();
         }
+    }
+}
+
+/// Mesh colliders' geometry for the trigger checks, from the same loader and cache
+/// (forgotten by [`LevelGeometry::refresh`] when a model file changes).
+impl MeshProvider for LevelGeometry {
+    fn mesh(&self, source: &MeshSource) -> Result<Arc<MeshGeometry>, String> {
+        if let MeshSource::Gltf { path, .. } = source {
+            self.stamp(path);
+        }
+        self.provider.mesh(source)
+    }
+
+    fn gltf_mesh(&self, path: &str, mesh: usize) -> Result<Arc<MeshGeometry>, String> {
+        self.stamp(path);
+        self.provider.gltf_mesh(path, mesh)
     }
 }
 
@@ -347,7 +373,7 @@ fn raycast(
     }
     let mut best: Option<SurfaceHit> = None;
     for (id, source) in mesh_entities(world, exclude) {
-        let Some(mesh) = geo.mesh(&source) else {
+        let Some(mesh) = geo.local_mesh(&source) else {
             continue;
         };
         let m = world.compute_global_transform(id).matrix();
@@ -408,7 +434,7 @@ fn entity_corners(
     id: EntityId,
     source: &MeshSource,
 ) -> Vec<Vec3> {
-    let Some(mesh) = geo.mesh(source) else {
+    let Some(mesh) = geo.local_mesh(source) else {
         return Vec::new();
     };
     let m = world.compute_global_transform(id).matrix();
@@ -478,6 +504,12 @@ fn screen_rect(
 
 impl EditorCore {
     /// Splits the borrow: the active world and the geometry cache.
+    /// The geometry of mesh colliders (the trigger checks' mesh floors), cached with the
+    /// level geometry.
+    pub(crate) fn collider_meshes(&self) -> &dyn MeshProvider {
+        &self.level
+    }
+
     fn world_and_geometry(&mut self) -> (&World, &mut LevelGeometry) {
         let world = match &self.play {
             Some(p) => &p.sim.state.world,
@@ -552,7 +584,7 @@ impl EditorCore {
         }
         let mut best: Option<(Vec3, f32)> = None;
         for (id, source) in mesh_entities(world, &skip) {
-            let Some(mesh) = geo.mesh(&source) else {
+            let Some(mesh) = geo.local_mesh(&source) else {
                 continue;
             };
             let m = world.compute_global_transform(id).matrix();
@@ -853,9 +885,12 @@ mod tests {
                 path: format!("models/missing_{i}.glb"),
                 node: 0,
             };
-            assert!(geo.mesh(&source).is_none());
+            assert!(geo.local_mesh(&source).is_none());
             assert!(geo.meshes.len() <= MAX_CACHED_MESHES);
         }
-        assert!(geo.mesh(&MeshSource::Primitive(Primitive::Cube)).is_some());
+        assert!(
+            geo.local_mesh(&MeshSource::Primitive(Primitive::Cube))
+                .is_some()
+        );
     }
 }

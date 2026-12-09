@@ -1419,3 +1419,57 @@ fn stalled_device_voices_are_stopped_and_reported() {
             .any(|e| e.contains("produced no audio"))
     );
 }
+
+#[test]
+fn recorded_starts_outlive_their_voices() {
+    let mut a = audio_with(&[("click", 0.01), ("hum", 1.0)]);
+    // Off by default: nothing is kept.
+    a.play("click", PlayParams::default()).unwrap();
+    assert_eq!(a.started_voices().count(), 0);
+    a.record_starts(true);
+    let click = a.play("click", PlayParams::default()).unwrap();
+    let hum = a
+        .play(
+            "hum",
+            PlayParams {
+                bus: "music".into(),
+                position: Some(Vec3::X),
+                looping: true,
+                owner: Some(7),
+                volume: 0.5,
+                ..PlayParams::default()
+            },
+        )
+        .unwrap();
+    // The click ends within the frame; its start is still on record.
+    a.update(0.1);
+    assert!(!a.voices().contains(&click));
+    let starts: Vec<&StartedVoice> = a.started_voices().collect();
+    assert_eq!(starts.len(), 2);
+    assert_eq!((starts[0].id, starts[0].clip.as_str()), (click, "click"));
+    assert_eq!(starts[0].bus, "sfx");
+    assert_eq!(
+        starts[1],
+        &StartedVoice {
+            id: hum,
+            clip: "hum".into(),
+            bus: "music".into(),
+            spatial: true,
+            looping: true,
+            owner: Some(7),
+            volume: 0.5,
+        }
+    );
+    // An owner tagged after the start is on record too.
+    a.set_voice_owner(hum, Some(9));
+    assert_eq!(a.started_voices().nth(1).unwrap().owner, Some(9));
+    // Bounded: the oldest are forgotten.
+    for _ in 0..MAX_RECORDED_STARTS + 10 {
+        a.play("click", PlayParams::default()).unwrap();
+        a.update(0.1);
+    }
+    assert_eq!(a.started_voices().count(), MAX_RECORDED_STARTS);
+    assert!(a.started_voices().all(|s| s.clip == "click"));
+    a.record_starts(false);
+    assert_eq!(a.started_voices().count(), 0);
+}

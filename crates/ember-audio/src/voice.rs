@@ -669,6 +669,20 @@ impl Audio {
                 stalled: 0.0,
             },
         );
+        if let Some(log) = &mut self.started {
+            if log.len() >= crate::MAX_RECORDED_STARTS {
+                log.pop_front();
+            }
+            log.push_back(crate::StartedVoice {
+                id,
+                clip: path.to_string(),
+                bus: bus_name.to_string(),
+                spatial: params.position.is_some(),
+                looping: params.looping,
+                owner: params.owner,
+                volume,
+            });
+        }
         if self.driver.is_none() || audibility < AUDIBLE_FLOOR {
             // Inaudible from the start: no slot needed.
             return Ok(id);
@@ -1035,6 +1049,16 @@ impl Audio {
         if let Some(v) = self.voices.get_mut(&voice) {
             v.owner = owner;
         }
+        // The record of its start names the owner too (tagged right after the start).
+        if let Some(start) = self
+            .started
+            .iter_mut()
+            .flatten()
+            .rev()
+            .find(|s| s.id == voice)
+        {
+            start.owner = owner;
+        }
     }
 
     /// The owner tag of a voice (see [`Audio::set_voice_owner`]).
@@ -1094,6 +1118,24 @@ impl Audio {
     /// fading out after a stop).
     pub fn voice_count(&self) -> usize {
         self.voices.len()
+    }
+
+    /// Starts (`true`) or stops recording the sounds [`Audio::play`] starts,
+    /// so a tool can report every one, also those that finish before it
+    /// looks (the editor's console logs each sound the game starts). Off by
+    /// default: a game pays nothing for it. The record keeps the newest
+    /// [`crate::MAX_RECORDED_STARTS`]; stopping forgets it.
+    pub fn record_starts(&mut self, on: bool) {
+        if on {
+            self.started.get_or_insert_with(Default::default);
+        } else {
+            self.started = None;
+        }
+    }
+
+    /// The recorded starts, oldest first (empty while not recording).
+    pub fn started_voices(&self) -> impl Iterator<Item = &crate::StartedVoice> {
+        self.started.iter().flatten()
     }
 
     /// Live voices in start order.

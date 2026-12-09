@@ -960,6 +960,11 @@ impl App {
 
     fn check_disk(&mut self) {
         script_editor::sync_with_disk(&mut self.core, &mut self.ui);
+        // Names and tags other programs added or removed: open scripts are
+        // checked again on the next frame.
+        if self.core.watch_project_names() {
+            self.egui_ctx.request_repaint();
+        }
         external_editor::report_external_saves(&mut self.core, &mut self.ui);
         data_safety::check_disk(&mut self.core, &mut self.ui);
         // Script buffers a `recovery.restore` call brought back.

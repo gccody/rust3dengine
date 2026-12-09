@@ -764,4 +764,87 @@ mod tests {
         assert!((lo.y - 2.5).abs() < 0.05, "feet at {lo}");
         assert!((hi.y - lo.y - 1.0).abs() < 0.05, "height {}", hi.y - lo.y);
     }
+
+    #[test]
+    fn a_model_on_a_rolling_ball_stays_upright_and_faces_where_it_rolls() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.new_scene("scenes/roll.scene.ron", "Roll").unwrap();
+        let glb = ember_runtime::renderer::samples::rigged_arm_glb().unwrap();
+        core.write_asset_bytes("assets/models/arm.glb", &glb)
+            .unwrap();
+        // Rolls along +X, spinning about -Z (half a turn in the second played).
+        core.write_script(
+            "scripts/roll.spk",
+            "fn on_update(dt: float) {\n    self.velocity = vec3(3, 0, 0)\n    self.angular_velocity = vec3(0, 0, -3)\n}\n",
+            true,
+        )
+        .unwrap();
+        let ball = core
+            .edit("Ball", |w, _| {
+                let b = w.spawn_named("Ball");
+                w.insert(b, Transform::from_translation(Vec3::new(0.0, 3.0, 0.0)))
+                    .unwrap();
+                w.insert(
+                    b,
+                    RigidBody {
+                        gravity_scale: 0.0,
+                        ..RigidBody::default()
+                    },
+                )
+                .unwrap();
+                w.insert(
+                    b,
+                    Collider {
+                        shape: ColliderShape::Sphere { radius: 0.5 },
+                        ..Collider::default()
+                    },
+                )
+                .unwrap();
+                w.insert(b, Tags(vec!["player".into()])).unwrap();
+                w.insert(b, Script::new("scripts/roll.spk")).unwrap();
+                Ok(b)
+            })
+            .unwrap();
+        let model = core
+            .set_character_model(ball, "assets/models/arm.glb")
+            .unwrap()
+            .model;
+        let pose = |core: &EditorCore| {
+            let w = core.active_world();
+            let (_, rotation, at) = w.global_transform(model).0.to_scale_rotation_translation();
+            (rotation, at - w.global_transform(ball).translation())
+        };
+        let (rest, offset) = pose(&core);
+        core.start_play().unwrap();
+        core.step(60, 1.0 / 60.0).unwrap();
+        let spin = core
+            .active_world()
+            .global_transform(ball)
+            .0
+            .to_scale_rotation_translation()
+            .1;
+        assert!(
+            (spin * Vec3::Y).y < -0.9,
+            "the ball rolled: its up is {} at {}",
+            spin * Vec3::Y,
+            core.active_world().global_transform(ball).translation()
+        );
+        let (rotation, now) = pose(&core);
+        let turn = rotation * rest.inverse();
+        assert!(
+            (turn * Vec3::Y).dot(Vec3::Y) > 0.99,
+            "the model stands up: {}",
+            turn * Vec3::Y
+        );
+        assert!(
+            (turn * Vec3::Z).dot(Vec3::X) > 0.95,
+            "it faces where it rolls: {}",
+            turn * Vec3::Z
+        );
+        assert!(
+            (now - offset).length() < 0.05,
+            "it keeps its place under the ball: {now} vs {offset}"
+        );
+    }
 }

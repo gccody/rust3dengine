@@ -232,6 +232,11 @@ renders the mock in real time and runs these device code paths, so CI tests
 them. `Audio::state()` returns the whole model as serializable data; the
 editor exposes it as the `audio.state` RPC method and `audio.set_bus`
 changes a bus of the running game (see [rpc.md](rpc.md)).
+`Audio::record_starts(true)` keeps a record of the last 256 sounds started
+(`Audio::started_voices`: clip, bus, 3D, looping, owner, volume) that
+outlives their voices; the editor turns it on in play mode so its console
+reports a sound that starts and ends within one frame. It is off by
+default, so games pay nothing for it.
 
 ## Limits
 

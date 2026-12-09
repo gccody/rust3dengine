@@ -37,8 +37,8 @@ fn on_collision(other: entity) {
 ```
 
 Press **Play** and collect a coin. Each time the game starts a sound, the
-**Console** says so — `Playing sounds/coin.wav` — so you can tell a sound
-that did not start (no line: the script line did not run, or the path is
+**Console** says so — `Playing sounds/coin.wav`, even for a click that is
+over before the next frame — so you can tell a sound that did not start (no line: the script line did not run, or the path is
 wrong, which is a red error line instead) from one you cannot hear (a line,
 but silence: speakers, volume, or a 3D sound too far away).
 

@@ -273,10 +273,17 @@ pub fn open(core: &mut EditorCore, ui: &mut UiState, path: &str) {
 /// pick up changes of the saved breakpoints made elsewhere — the Debug
 /// panel, RPC). Cheap when nothing changed: no copies, one comparison.
 pub fn refresh_doc(core: &EditorCore, path: &str, doc: &mut ScriptDoc) {
-    if doc.text != doc.last_checked {
-        doc.breakpoints = shift_breakpoints(&doc.last_checked, &doc.text, &doc.breakpoints);
+    let edited = doc.text != doc.last_checked;
+    // Another script, scene or prefab changed the names and tags there are.
+    if edited || doc.names_version != core.project_names_version() {
+        if edited {
+            doc.breakpoints = shift_breakpoints(&doc.last_checked, &doc.text, &doc.breakpoints);
+        }
         (doc.diagnostics, doc.code_lines) = core.check_script_lines(path, &doc.text);
-        doc.last_checked = doc.text.clone();
+        doc.names_version = core.project_names_version();
+        if edited {
+            doc.last_checked = doc.text.clone();
+        }
     }
     let generation = core.breakpoint_generation();
     if doc.bp_generation != Some(generation) {
@@ -2126,6 +2133,38 @@ mod tests {
         doc.text.push_str("nope(");
         refresh_doc(&core, path, doc);
         assert!(!unverified(doc.code_lines.as_ref(), 6), "unknown");
+    }
+
+    #[test]
+    fn name_warnings_follow_scripts_other_programs_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.new_scene("scenes/empty.scene.ron", "Empty").unwrap();
+        let path = "scripts/hunt.spk";
+        core.write_script(
+            path,
+            "fn on_start() {\n    let b = world.find(\"Boss\")\n}\n",
+            false,
+        )
+        .unwrap();
+        let mut ui = UiState::default();
+        open(&mut core, &mut ui, path);
+        let doc = ui.scripts.get_mut(path).unwrap();
+        refresh_doc(&core, path, doc);
+        let boss = |d: &ScriptDoc| d.diagnostics.iter().any(|d| d.message.contains("\"Boss\""));
+        assert!(boss(doc), "{:?}", doc.diagnostics);
+        // Another program writes the script that spawns the boss; the open
+        // script is checked again without being edited.
+        std::fs::write(
+            dir.path().join("scripts/spawner.spk"),
+            "fn on_start() {\n    world.spawn(\"Boss\")\n}\n",
+        )
+        .unwrap();
+        assert!(core.watch_project_names());
+        let doc = ui.scripts.get_mut(path).unwrap();
+        refresh_doc(&core, path, doc);
+        assert!(!boss(doc), "{:?}", doc.diagnostics);
+        assert!(!doc.dirty());
     }
 
     #[test]

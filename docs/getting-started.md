@@ -391,7 +391,8 @@ hurts the player: touch it three times and you lose.
    `repeat_every` seconds while it stays, and throws it back (`knockback`).
    These are `export var`s: tune them on the `Lava` in the inspector. If
    nothing in the scene is tagged `player` (`target_tag`), the inspector
-   says so in red, and the console says so when something touches the lava.
+   says so in red, and the console says so (once per hazard) when something
+   touches the lava.
 5. Press **Play**, click the view and walk into the lava. The player is
    thrown back and blinks for a moment (it cannot be hurt again while it
    blinks), and the console shows `ouch! health 2.0`: the Player controller
@@ -664,8 +665,11 @@ imported as an object of its own. On a player you stretched (a scale of
 
 The script expects the model to face +Z, as glTF models do; if yours faces
 another way, turn the model (the child of `Player`) around Y in its
-**Transform**: the script keeps that turn underneath its own. A model on a
-rolling ball rolls with it, so this is for characters.
+**Transform**: the script keeps that turn underneath its own. On a rolling
+ball (a Physics Sphere tagged `player`) the script undoes the ball's spin:
+the model keeps its place under the ball, stands upright and turns to face
+where the ball rolls, with the walk and run clips following its horizontal
+speed.
 
 ## Where next
 
