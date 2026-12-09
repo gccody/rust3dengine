@@ -250,33 +250,50 @@ impl MeshData {
         // Weld on a grid much finer than the mesh (1e-5 of its size), so positions that
         // differ only by rounding (a UV sphere's seam) are the same corner.
         let step = (aabb.max - aabb.min).max_element().max(1e-6) * 1e-5;
-        let key = |i: u32| -> Option<[i64; 3]> {
-            let p = Vec3::from_array(self.vertices.get(i as usize)?.position);
-            Some(((p - aabb.min) / step).round().as_i64vec3().to_array())
-        };
-        let mut corners: std::collections::HashMap<[i64; 3], u32> =
-            std::collections::HashMap::new();
-        let mut edges: std::collections::HashMap<(u32, u32), u32> =
-            std::collections::HashMap::new();
-        let mut triangles = 0;
-        for tri in self.indices.as_chunks::<3>().0 {
-            let mut ids = [0u32; 3];
-            for (id, &index) in ids.iter_mut().zip(tri) {
-                let Some(k) = key(index) else {
-                    return false;
-                };
+        if self
+            .indices
+            .iter()
+            .any(|&i| i as usize >= self.vertices.len())
+        {
+            return false;
+        }
+        let mut corners: rustc_hash::FxHashMap<[i64; 3], u32> =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(
+                self.vertices.len(),
+                Default::default(),
+            );
+        let corner_of: Vec<u32> = self
+            .vertices
+            .iter()
+            .map(|v| {
+                let p = Vec3::from_array(v.position);
+                let k = ((p - aabb.min) / step).round().as_i64vec3().to_array();
                 let next = corners.len() as u32;
-                *id = *corners.entry(k).or_insert(next);
-            }
+                *corners.entry(k).or_insert(next)
+            })
+            .collect();
+        // Every edge of a non-degenerate triangle as a sorted pair; closed when each one
+        // occurs an even number of times.
+        let mut edges: Vec<u64> = Vec::with_capacity(self.indices.len());
+        for tri in self.indices.as_chunks::<3>().0 {
+            let ids = tri.map(|i| corner_of[i as usize]);
             if ids[0] == ids[1] || ids[1] == ids[2] || ids[0] == ids[2] {
                 continue;
             }
-            triangles += 1;
             for (a, b) in [(ids[0], ids[1]), (ids[1], ids[2]), (ids[2], ids[0])] {
-                *edges.entry((a.min(b), a.max(b))).or_default() += 1;
+                edges.push((u64::from(a.min(b)) << 32) | u64::from(a.max(b)));
             }
         }
-        triangles > 0 && edges.values().all(|c| c % 2 == 0)
+        if edges.is_empty() {
+            return false;
+        }
+        {
+            use rayon::slice::ParallelSliceMut;
+            edges.par_sort_unstable();
+        }
+        edges
+            .chunk_by(|a, b| a == b)
+            .all(|run| run.len().is_multiple_of(2))
     }
 
     /// Creates a rigid mesh from vertices and indices without modifying them.

@@ -615,7 +615,7 @@ pub fn show_settings(
             }
             widgets::hint(
                 u,
-                "Geometry: applies every time the model loads, so placed instances update too. Saving rewrites the levels of detail of the instances in the open scene; in other scenes, levels that no longer exist draw the next finer one.",
+                "Geometry: applies every time the model loads, so placed instances update too. Saving rewrites the levels of detail of its instances in the open scene and in the project's other scenes and prefabs. A big model is processed in the background (progress in the status bar).",
             );
             buttons(u, "Save", true)
         },

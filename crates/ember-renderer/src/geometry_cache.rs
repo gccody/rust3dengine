@@ -1,9 +1,10 @@
 //! A binary cache of processed model geometry.
 //!
 //! Import processing ([`crate::mesh_process`]: smoothing, tangents, optimisation and above
-//! all simplification into levels of detail) costs seconds for big models (about 1 s for
-//! 125k triangles and 11 s for a million with four levels), and it used to run on every
-//! load: every scene open, play start and asset preview. Its result is a pure function of
+//! all simplification into levels of detail) costs seconds for big models (about 0.3 s for
+//! 125k triangles and 3 s for a million with four levels, release build), and it used to
+//! run on every load: every scene open, play start and asset preview. Exported bundles
+//! carry entries in this format too (`ember_runtime::asset_import::bake_geometry`). Its result is a pure function of
 //! the parsed geometry, the node structure and the settings, so it is computed once and
 //! stored, and later loads read it back in milliseconds.
 //!
@@ -16,16 +17,19 @@
 //! truncated or corrupt file is reported as an error and the caller processes again.
 //!
 //! This module does no I/O (the renderer has no notion of projects); the runtime keeps the
-//! files (`ember_runtime::asset_import`). Entries are local build products in native byte
-//! order, not an interchange format.
+//! files (`ember_runtime::asset_import`). Lengths and indices are little-endian; vertex
+//! data and the key's input are native (every target the engine ships for is
+//! little-endian; elsewhere the key does not match and the model is processed).
 
 use crate::gltf_import::{GltfNode, GltfPrimitive, GltfScene};
 use crate::mesh::{MeshData, MorphTarget, SkinVertex, Vertex};
-use crate::mesh_process::{MeshProcessing, NormalGeneration, process_scene_traced};
+use crate::mesh_process::{
+    MeshProcessing, NormalGeneration, ProcessProgress, process_scene_traced,
+};
 
 /// Version of the entry layout and of the processing algorithms; bump it whenever either
 /// changes so old entries miss.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 const MAGIC: &[u8; 8] = b"EMBRGEO\0";
 
 /// A 128-bit key of a processing input (see [`key`]).
@@ -150,10 +154,21 @@ pub fn key(scene: &GltfScene, p: &MeshProcessing) -> CacheKey {
 /// Processes `scene` like [`crate::mesh_process::process_scene`] and returns the entry
 /// that [`apply`] restores the result from (`key` is [`key`] of the unprocessed scene).
 pub fn process_and_encode(scene: &mut GltfScene, p: &MeshProcessing, key: CacheKey) -> Vec<u8> {
+    process_and_encode_with_progress(scene, p, key, None)
+}
+
+/// [`process_and_encode`] reporting to `progress` (see
+/// [`crate::mesh_process::ProcessProgress`]).
+pub fn process_and_encode_with_progress(
+    scene: &mut GltfScene,
+    p: &MeshProcessing,
+    key: CacheKey,
+    progress: Option<&ProcessProgress>,
+) -> Vec<u8> {
     let original_nodes = scene.nodes.len();
     let original_meshes = scene.meshes.len();
     let original_warnings = scene.warnings.len();
-    let sources = process_scene_traced(scene, p);
+    let sources = process_scene_traced(scene, p, progress);
     let mut w = Writer(Vec::new());
     w.0.extend_from_slice(MAGIC);
     w.u32(FORMAT_VERSION);

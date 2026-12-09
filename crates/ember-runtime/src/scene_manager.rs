@@ -642,13 +642,17 @@ impl SceneJob {
                     };
                     p.fetch_max(f.to_bits(), Ordering::Relaxed);
                 };
-                let result = prepare_scene_cancellable(
-                    &assets,
-                    &job_path,
-                    Some(stream_min_seconds),
-                    &report,
-                    &|| stop.load(Ordering::Relaxed),
-                );
+                // Decoding and model processing run on the import pool, so a game's
+                // frames (physics, draw lists on rayon's global pool) do not wait for them.
+                let result = crate::asset_import::on_import_pool(|| {
+                    prepare_scene_cancellable(
+                        &assets,
+                        &job_path,
+                        Some(stream_min_seconds),
+                        &report,
+                        &|| stop.load(Ordering::Relaxed),
+                    )
+                });
                 // The receiver is gone if the load was cancelled.
                 let _ = tx.send(result);
             })

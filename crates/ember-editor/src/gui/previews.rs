@@ -88,7 +88,10 @@ impl Worker {
             .spawn(move || {
                 // Ends when the editor drops its `Previews` (the sender goes away).
                 while let Ok((task, assets, wake)) = job_rx.recv() {
-                    let prepared = crate::asset_preview::prepare(assets.as_ref(), &task.job);
+                    // On the import pool: model processing keeps off the frame's workers.
+                    let prepared = ember_runtime::asset_import::on_import_pool(|| {
+                        crate::asset_preview::prepare(assets.as_ref(), &task.job)
+                    });
                     if result_tx.send((task, prepared)).is_err() {
                         break;
                     }

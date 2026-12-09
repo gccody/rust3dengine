@@ -18,8 +18,10 @@
 //!
 //! Geometry settings apply on every load, but placed instances store their generated levels
 //! of detail in a [`Lod`] component, by node index. Saving a model's settings therefore
-//! rewrites the `Lod` of its instances in the open scene (one undo step) to the new layout:
-//! levels added, dropped or removed with the setting.
+//! rewrites the `Lod` of its instances in the open scene (one undo step) to the new layout,
+//! levels added, dropped or removed with the setting, and does the same in the project's
+//! other scene and prefab files on disk (instances there would otherwise keep levels that no
+//! longer exist until placed again).
 
 use std::collections::BTreeSet;
 use std::io;
@@ -29,6 +31,7 @@ use ember_runtime::core::assets::{AssetSource, normalize_path, resolve_relative}
 use ember_runtime::core::fsutil::atomic_create_with;
 use ember_runtime::core::glam::Vec3;
 use ember_runtime::core::lookdev;
+use ember_runtime::core::scene::{Prefab, SceneFile};
 use ember_runtime::core::{EntityId, Lod, MeshRenderer, MeshSource};
 use serde::Serialize;
 
@@ -371,7 +374,8 @@ impl EditorCore {
     /// Placement settings (scale, up axis, materials, colliders) apply to placements made
     /// afterwards; geometry settings (normals, tangents, optimisation, levels of detail)
     /// apply to every load, so instances already in scenes reload with them. The [`Lod`]
-    /// components of the model's instances in the open scene are rewritten to the new
+    /// components of the model's instances in the open scene (and in closed scenes and
+    /// prefabs, [`EditorCore::sync_model_lods_in_files`]) are rewritten to the new
     /// levels of detail ([`EditorCore::sync_model_lods`]).
     pub fn set_model_import_settings(
         &mut self,
@@ -403,6 +407,16 @@ impl EditorCore {
                 );
             }
         }
+        let files = self.sync_model_lods_in_files(&model);
+        if !files.is_empty() {
+            self.log.info(
+                "editor",
+                format!(
+                    "updated the levels of detail of {model} in {}",
+                    files.join(", ")
+                ),
+            );
+        }
         Ok(settings)
     }
 
@@ -423,35 +437,11 @@ impl EditorCore {
         let world = self.active_world();
         let mut plan: Vec<(EntityId, Option<Lod>)> = Vec::new();
         for id in world.entities() {
-            let Some(node) = world.get::<MeshRenderer>(id).and_then(|mr| match &mr.mesh {
-                MeshSource::Gltf { path, node } if path == model => Some(*node),
-                _ => None,
-            }) else {
+            let Some(mr) = world.get::<MeshRenderer>(id) else {
                 continue;
             };
             let current = world.get::<Lod>(id).as_deref().cloned();
-            let from_model =
-                |m: &MeshSource| matches!(m, MeshSource::Gltf { path, .. } if path == model);
-            if current
-                .as_ref()
-                .is_some_and(|l| !l.levels.iter().all(|level| from_model(&level.mesh)))
-            {
-                continue;
-            }
-            let wanted = groups.iter().find(|g| g.primary == node).map(|g| {
-                let mut lod = ember_runtime::lod::group_component(g, model);
-                if let Some(old) = &current {
-                    for (new, previous) in lod.levels.iter_mut().zip(&old.levels) {
-                        new.screen_size = previous.screen_size;
-                    }
-                    lod.cull_screen_size = old.cull_screen_size;
-                    lod.cull_distance = old.cull_distance;
-                    lod.hysteresis = old.hysteresis;
-                    lod.force_level = old.force_level;
-                }
-                lod
-            });
-            if wanted != current {
+            if let Some(wanted) = synced_lod(model, &groups, &mr, current.as_ref()) {
                 plan.push((id, wanted));
             }
         }
@@ -471,6 +461,91 @@ impl EditorCore {
             Ok(())
         })?;
         Ok(count)
+    }
+
+    /// [`Self::sync_model_lods`] for the scenes and prefabs that are not open: their files
+    /// are rewritten (atomically, not undoable; the files the editor has open are left to
+    /// it), so instances there draw the model's new levels too. A file that cannot be read
+    /// or parsed is skipped with a console warning. Returns the rewritten paths, sorted.
+    pub fn sync_model_lods_in_files(&mut self, model: &str) -> Vec<String> {
+        let layout = match ember_runtime::render::load_model_nodes(self.assets.as_ref(), model) {
+            Ok(layout) => layout,
+            Err(e) => {
+                self.log.warn(
+                    "editor",
+                    format!("could not update the levels of detail of {model}: {e}"),
+                );
+                return Vec::new();
+            }
+        };
+        let groups = ember_runtime::lod::lod_groups(&layout.nodes);
+        let mut open = vec![self.scene_path.clone()];
+        open.extend(self.waiting_scene_path());
+        open.extend(self.prefab_mode.as_ref().map(|m| m.path.clone()));
+        // A file mentions the model by its quoted path (plain or escaped, see
+        // `usages::escape_quoted`); others are not parsed at all.
+        let quoted = [
+            format!("\"{model}\""),
+            format!("\"{}\"", super::usages::escape_quoted(model)),
+        ];
+        let mut changed = Vec::new();
+        for file in self.assets.list() {
+            let scene = file.ends_with(".scene.ron");
+            if !(scene || file.ends_with(".prefab.ron"))
+                || open.contains(&file)
+                || file.split('/').any(|s| s.starts_with('.'))
+            {
+                continue;
+            }
+            let Ok(text) = self.assets.read_string(&file) else {
+                continue;
+            };
+            if !quoted.iter().any(|q| text.contains(q.as_str())) {
+                continue;
+            }
+            let rewritten = if scene {
+                SceneFile::from_ron(&text).and_then(|mut doc| {
+                    let n = sync_records(model, &groups, &mut doc.entities);
+                    if n == 0 {
+                        Ok(None)
+                    } else {
+                        doc.to_ron().map(Some)
+                    }
+                })
+            } else {
+                Prefab::from_ron(&text).and_then(|mut doc| {
+                    let n = sync_records(model, &groups, &mut doc.entities);
+                    if n == 0 {
+                        Ok(None)
+                    } else {
+                        doc.to_ron().map(Some)
+                    }
+                })
+            };
+            match rewritten {
+                Ok(None) => {}
+                Ok(Some(new)) => match self.write_asset_text(&file, &new) {
+                    Ok(()) => {
+                        self.prefabs.invalidate(&file);
+                        changed.push(file);
+                    }
+                    Err(e) => {
+                        self.log.warn(
+                            "editor",
+                            format!("could not update the levels of detail in {file}: {e}"),
+                        );
+                    }
+                },
+                Err(e) => {
+                    self.log.warn(
+                        "editor",
+                        format!("levels of detail of {model} not updated in {file}: {e}"),
+                    );
+                }
+            }
+        }
+        changed.sort();
+        changed
     }
 
     /// The settings a change to a model's import settings starts from: the stored ones, or
@@ -819,6 +894,59 @@ impl EditorCore {
             );
         }
     }
+}
+
+/// The `Lod` a mesh renderer of `model` should have after the model's node layout changed
+/// (its `groups`): what placing it again would give it, keeping the existing tuning (screen
+/// sizes of the levels that remain, culling, hysteresis, a forced level). `None` when
+/// nothing changes: not an instance of `model`, already up to date, or a `Lod` that also
+/// lists meshes from elsewhere (set up by hand, left alone). `Some(None)` removes the `Lod`.
+fn synced_lod(
+    model: &str,
+    groups: &[ember_runtime::lod::LodGroup],
+    mr: &MeshRenderer,
+    current: Option<&Lod>,
+) -> Option<Option<Lod>> {
+    let node = match &mr.mesh {
+        MeshSource::Gltf { path, node } if path == model => *node,
+        _ => return None,
+    };
+    let from_model = |m: &MeshSource| matches!(m, MeshSource::Gltf { path, .. } if path == model);
+    if current.is_some_and(|l| !l.levels.iter().all(|level| from_model(&level.mesh))) {
+        return None;
+    }
+    let wanted = groups.iter().find(|g| g.primary == node).map(|g| {
+        let mut lod = ember_runtime::lod::group_component(g, model);
+        if let Some(old) = current {
+            for (new, previous) in lod.levels.iter_mut().zip(&old.levels) {
+                new.screen_size = previous.screen_size;
+            }
+            lod.cull_screen_size = old.cull_screen_size;
+            lod.cull_distance = old.cull_distance;
+            lod.hysteresis = old.hysteresis;
+            lod.force_level = old.force_level;
+        }
+        lod
+    });
+    (wanted.as_ref() != current).then_some(wanted)
+}
+
+/// Applies [`synced_lod`] to the entity records of a scene or prefab file. Returns how many
+/// changed.
+fn sync_records(
+    model: &str,
+    groups: &[ember_runtime::lod::LodGroup],
+    records: &mut [ember_runtime::core::world::EntityRecord],
+) -> usize {
+    let mut changed = 0;
+    for r in records {
+        let Some(mr) = &r.mesh_renderer else { continue };
+        if let Some(wanted) = synced_lod(model, groups, mr, r.lod.as_ref()) {
+            r.lod = wanted;
+            changed += 1;
+        }
+    }
+    changed
 }
 
 #[cfg(test)]

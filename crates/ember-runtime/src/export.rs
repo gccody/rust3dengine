@@ -126,6 +126,9 @@ pub struct ExportReport {
     pub bundle: PathBuf,
     /// Number of assets packed.
     pub asset_count: usize,
+    /// Models whose processed geometry (import settings: normals, optimisation, levels of
+    /// detail) was baked into the bundle, so the game does not process them on load.
+    pub baked_models: usize,
     /// Bundle size in bytes.
     pub bundle_bytes: u64,
     /// Size of the shipped executable in bytes.
@@ -320,6 +323,7 @@ pub fn export_game(
     if !source.exists(PROJECT_FILE) {
         return Err(ExportError::Project(format!("{PROJECT_FILE} missing")));
     }
+    let (baked_models, bake_notes) = bake_model_geometry(&source, &mut pak);
 
     let stem = sanitize_file_stem(&manifest.name);
     let (package, exe_dir, data_dir) = match target {
@@ -390,6 +394,7 @@ pub fn export_game(
     )
     .note;
     let mut notes = player_details(&options.player_binary).warnings;
+    notes.extend(bake_notes);
     notes.extend(shipping_notes(
         target,
         signed,
@@ -403,6 +408,7 @@ pub fn export_game(
         executable,
         bundle,
         asset_count: count,
+        baked_models,
         bundle_bytes,
         executable_bytes,
         signed,
@@ -410,6 +416,49 @@ pub fn export_game(
         identifier_assigned,
         escape,
     })
+}
+
+/// Bakes the processed geometry of every packed model whose import settings process it
+/// into the bundle ([`crate::asset_import::baked_geometry_path`]): a packed bundle has no
+/// geometry cache, so without it the game would normalise, optimise and simplify those
+/// models on every start. Models are baked on the import pool, in parallel; the project's
+/// geometry cache is reused where it is current. A model that cannot be baked is reported
+/// and ships unbaked (it processes on load, as before). Returns the number baked and the
+/// notes.
+fn bake_model_geometry(source: &FsAssetSource, pak: &mut PakWriter) -> (usize, Vec<String>) {
+    use rayon::prelude::*;
+    let models: Vec<String> = source
+        .list()
+        .into_iter()
+        .filter(|p| is_packable(p) && ember_core::import_settings::is_model_path(p))
+        .collect();
+    let baked: Vec<(String, Result<Option<Vec<u8>>, String>)> =
+        crate::asset_import::on_import_pool(|| {
+            models
+                .into_par_iter()
+                .map(|path| {
+                    let entry = crate::asset_import::bake_geometry(source, &path);
+                    (path, entry)
+                })
+                .collect()
+        });
+    let mut count = 0;
+    let mut notes = Vec::new();
+    for (path, entry) in baked {
+        match entry {
+            Ok(Some(entry)) => {
+                match pak.add(&crate::asset_import::baked_geometry_path(&path), entry) {
+                    Ok(()) => count += 1,
+                    Err(e) => notes.push(format!("{path}: geometry not baked ({e})")),
+                }
+            }
+            Ok(None) => {}
+            Err(e) => notes.push(format!(
+                "{e} (the model's geometry is processed when the game loads it)"
+            )),
+        }
+    }
+    (count, notes)
 }
 
 /// Marks a copied player executable as runnable (a player taken from a zip
@@ -524,6 +573,95 @@ mod tests {
             bundle_for_executable(&report.executable),
             Some(report.bundle.clone())
         );
+    }
+
+    /// Models whose import settings process their geometry ship it processed: the bundle
+    /// holds the result, the game reads it instead of processing (nothing is reported to
+    /// the progress), and it equals what the editor produces.
+    #[test]
+    fn exports_bake_processed_geometry() {
+        use crate::asset_import::{
+            ModelDetail, baked_geometry_path, parse_model, parse_model_with_progress,
+        };
+        use ember_core::import_settings::{ModelImportSettings, settings_text};
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        create_project(&proj, "Rocks").unwrap();
+        std::fs::create_dir_all(proj.join("models")).unwrap();
+        let glb = ember_renderer::samples::crate_glb().unwrap();
+        std::fs::write(proj.join("models/crate.glb"), &glb).unwrap();
+        std::fs::write(proj.join("models/plain.glb"), &glb).unwrap();
+        let settings = ModelImportSettings {
+            lod_count: 2,
+            optimize: true,
+            ..ModelImportSettings::default()
+        };
+        std::fs::write(
+            proj.join("models/crate.glb.import.ron"),
+            settings_text("test", &settings).unwrap(),
+        )
+        .unwrap();
+        // A model that cannot be parsed is reported and ships as it is.
+        std::fs::write(proj.join("models/broken.glb"), b"not a model").unwrap();
+        std::fs::write(
+            proj.join("models/broken.glb.import.ron"),
+            settings_text("test", &settings).unwrap(),
+        )
+        .unwrap();
+        let report = export_game(
+            &options(
+                proj.clone(),
+                tmp.path().join("out"),
+                fake_player(tmp.path()),
+            ),
+            |_| Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(report.baked_models, 1);
+        assert!(
+            report.notes.iter().any(|n| n.contains("models/broken.glb")),
+            "{:?}",
+            report.notes
+        );
+        let pak = PakAssetSource::open(&report.bundle).unwrap();
+        let baked = baked_geometry_path("models/crate.glb");
+        assert!(pak.exists(&baked));
+        assert!(!pak.exists(&baked_geometry_path("models/plain.glb")));
+        let progress = ember_renderer::mesh_process::ProcessProgress::default();
+        let shipped =
+            parse_model_with_progress(&pak, "models/crate.glb", ModelDetail::Full, Some(&progress))
+                .unwrap();
+        assert_eq!(progress.fraction(), 0.0, "processed again instead of read");
+        let editor = parse_model(
+            &FsAssetSource::new(&proj),
+            "models/crate.glb",
+            ModelDetail::Full,
+        )
+        .unwrap();
+        assert_eq!(shipped.scene.meshes, editor.scene.meshes);
+        assert_eq!(shipped.scene.nodes, editor.scene.nodes);
+
+        // A damaged entry is refused and the model is processed instead.
+        let mut writer = PakWriter::new();
+        for path in pak.list() {
+            let mut data = pak.read(&path).unwrap();
+            if path == baked {
+                let mid = data.len() / 2;
+                data.truncate(mid);
+            }
+            writer.add(&path, data).unwrap();
+        }
+        let damaged = PakAssetSource::from_bytes(writer.to_bytes()).unwrap();
+        let progress = ember_renderer::mesh_process::ProcessProgress::default();
+        let reprocessed = parse_model_with_progress(
+            &damaged,
+            "models/crate.glb",
+            ModelDetail::Full,
+            Some(&progress),
+        )
+        .unwrap();
+        assert!(progress.fraction() > 0.0);
+        assert_eq!(reprocessed.scene.meshes, editor.scene.meshes);
     }
 
     #[test]

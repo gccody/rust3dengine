@@ -650,6 +650,12 @@ fn status_bar(u: &mut Ui, core: &EditorCore, ui: &UiState) {
             }
         }
         u.with_layout(Layout::right_to_left(Align::Center), |u| {
+            if let Some(text) = model_loads_text(&ui.model_loads) {
+                u.label(RichText::new(text).small().color(PALETTE.accent))
+                    .on_hover_text(model_loads_tooltip(&ui.model_loads));
+                u.add(egui::Spinner::new().size(12.0));
+                u.separator();
+            }
             if let Some(p) = &core.play {
                 u.label(
                     RichText::new(format!(
@@ -686,6 +692,43 @@ fn status_bar(u: &mut Ui, core: &EditorCore, ui: &UiState) {
             );
         });
     });
+}
+
+/// The status bar's note about models loading in the background: the one that started
+/// first, its processing progress, and how many others wait.
+pub(super) fn model_loads_text(loads: &[ember_runtime::render::ModelLoad]) -> Option<String> {
+    let first = loads
+        .iter()
+        .max_by(|a, b| a.seconds.total_cmp(&b.seconds))?;
+    let name = first.path.rsplit('/').next().unwrap_or(&first.path);
+    let mut text = if first.progress > 0.0 {
+        format!(
+            "Processing {name} ({:.0}%)",
+            (first.progress * 100.0).clamp(0.0, 100.0)
+        )
+    } else {
+        format!("Loading {name}")
+    };
+    if loads.len() > 1 {
+        text.push_str(&format!(" +{} more", loads.len() - 1));
+    }
+    Some(text)
+}
+
+/// Every background model load with its progress, one per line.
+fn model_loads_tooltip(loads: &[ember_runtime::render::ModelLoad]) -> String {
+    loads
+        .iter()
+        .map(|l| {
+            format!(
+                "{}: {:.0}% ({:.1} s)",
+                l.path,
+                (l.progress * 100.0).clamp(0.0, 100.0),
+                l.seconds
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn toasts(ctx: &egui::Context, ui: &mut UiState) {

@@ -573,6 +573,8 @@ pub struct UiState {
     /// Draw calls, triangles and GPU pass timings of the last viewport
     /// frame (updated while the statistics overlay is shown).
     pub render_stats: Option<ember_runtime::renderer::FrameStats>,
+    /// Models the viewport is loading in the background (shown in the status bar).
+    pub model_loads: Vec<ember_runtime::render::ModelLoad>,
     /// Asset path being dragged (from the asset browser).
     pub dragging_asset: Option<String>,
     /// Last known pointer position over the viewport (drop target).
@@ -772,6 +774,7 @@ impl Default for UiState {
             frame_ms: 0.0,
             frame_parts: [0.0; 3],
             render_stats: None,
+            model_loads: Vec::new(),
             dragging_asset: None,
             viewport_hover: None,
             renaming: None,
