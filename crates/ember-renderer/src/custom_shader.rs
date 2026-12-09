@@ -26,13 +26,17 @@
 //!    [`MAX_NESTING`] deep, at most [`MAX_ELSE_IF`] `else if` branches per function. It also
 //!    refuses declarations named after WGSL built-ins, predeclared types and aliases and
 //!    reserved words (`fn all`, `alias vec3f`, `let sqrt`), which would otherwise change
-//!    what the engine's own code means.
+//!    what the engine's own code means. It then **bounds every loop**: each call of a user
+//!    function runs at most [`MAX_LOOP_ITERATIONS`] loop iterations in total (a counter the
+//!    scan inserts breaks out of the loop), and a function that loops may not be called
+//!    inside a loop, so iteration bounds never multiply. A loop that never ends therefore
+//!    ends; a heavy loop body can still make a frame slow (the cost is the user's), but it
+//!    cannot hang the GPU.
 //! 2. The snippet is validated *in isolation*: together with the API it is allowed to see
 //!    (`custom_types.wgsl` and placeholder bodies of the binding helpers), nothing else, so
 //!    any reference to the engine's internals (lights, draw data, bind groups) is an
 //!    unknown identifier. The isolated module must declare no module-scope variables,
-//!    bindings, overrides or entry points, contain no loops (an unbounded loop hangs the
-//!    GPU, which ends in a device loss), stay below size limits (source bytes, functions,
+//!    bindings, overrides or entry points, stay below size limits (source bytes, functions,
 //!    expressions, the size of every type it creates, and [`MAX_INLINED_EXPRESSIONS`] for
 //!    a function with every call it makes inlined, which stops call trees whose size
 //!    doubles with each level) and its declarations must not reuse names of the engine's
@@ -60,7 +64,7 @@ use crate::gpu_util::src;
 #[path = "custom_shader_scan.rs"]
 mod scan;
 
-pub use scan::{MAX_ELSE_IF, MAX_NESTING, MAX_OPERATORS_PER_STATEMENT};
+pub use scan::{MAX_ELSE_IF, MAX_LOOP_ITERATIONS, MAX_NESTING, MAX_OPERATORS_PER_STATEMENT};
 
 /// Largest accepted shader source in bytes.
 pub const MAX_SOURCE_BYTES: usize = 64 * 1024;
@@ -895,7 +899,8 @@ fn engine_names() -> &'static BTreeSet<String> {
     )
 }
 
-/// Statements custom shaders may use (no loops, barriers, atomics, stores to images...).
+/// Statements custom shaders may use (no barriers, atomics, stores to images...; loops are
+/// bounded by the counter `scan::guard_loops` inserts).
 fn check_block(block: &naga::Block, map: &Mapper<'_>) -> Result<(), CustomShaderError> {
     use naga::Statement as S;
     for (statement, span) in block.span_iter() {
@@ -918,10 +923,11 @@ fn check_block(block: &naga::Block, map: &Mapper<'_>) -> Result<(), CustomShader
                     check_block(&case.body, map)?;
                 }
             }
-            S::Loop { .. } => {
-                return forbid(
-                    "loops (`for`, `while`, `loop`; a loop that never ends hangs the GPU) — unroll it, or use fbm3/noise3",
-                );
+            S::Loop {
+                body, continuing, ..
+            } => {
+                check_block(body, map)?;
+                check_block(continuing, map)?;
             }
             S::ControlBarrier(_) | S::MemoryBarrier(_) | S::WorkGroupUniformLoad { .. } => {
                 return forbid("barriers");
@@ -1041,6 +1047,7 @@ fn check_sandbox(
         }
     }
     check_inlined_size(module, map)?;
+    check_loop_calls(module, map)?;
     if !(hooks.vertex || hooks.surface || hooks.light) {
         return Err(CustomShaderError::Forbidden(ShaderDiagnostic::general(
             "define at least one of `fn vertex`, `fn surface` or `fn light` (see the presets)",
@@ -1074,6 +1081,83 @@ fn calls(block: &naga::Block, out: &mut Vec<naga::Handle<naga::Function>>) {
             _ => {}
         }
     }
+}
+
+/// Whether `block` contains a loop.
+fn has_loop(block: &naga::Block) -> bool {
+    use naga::Statement as S;
+    block.iter().any(|statement| match statement {
+        S::Loop { .. } => true,
+        S::Block(b) => has_loop(b),
+        S::If { accept, reject, .. } => has_loop(accept) || has_loop(reject),
+        S::Switch { cases, .. } => cases.iter().any(|c| has_loop(&c.body)),
+        _ => false,
+    })
+}
+
+/// Functions called inside the loops of `block` (the loop bodies and continuing blocks,
+/// nested statements included).
+fn calls_in_loops(block: &naga::Block, out: &mut Vec<naga::Handle<naga::Function>>) {
+    use naga::Statement as S;
+    for statement in block.iter() {
+        match statement {
+            S::Loop {
+                body, continuing, ..
+            } => {
+                calls(body, out);
+                calls(continuing, out);
+            }
+            S::Block(b) => calls_in_loops(b, out),
+            S::If { accept, reject, .. } => {
+                calls_in_loops(accept, out);
+                calls_in_loops(reject, out);
+            }
+            S::Switch { cases, .. } => {
+                for case in cases {
+                    calls_in_loops(&case.body, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Refuses calling a function that loops (itself or through its callees) inside a loop:
+/// each call is bounded by [`MAX_LOOP_ITERATIONS`], so such a call would multiply the
+/// bounds (1024 × 1024 iterations per pixel is a hang in all but name).
+fn check_loop_calls(module: &naga::Module, map: &Mapper<'_>) -> Result<(), CustomShaderError> {
+    // naga orders functions so callees come first.
+    let mut loops = vec![false; module.functions.len()];
+    let mut callees = Vec::new();
+    for (h, f) in module.functions.iter() {
+        callees.clear();
+        calls(&f.body, &mut callees);
+        let looping = has_loop(&f.body)
+            || callees
+                .iter()
+                .any(|c| loops.get(c.index()).copied().unwrap_or(true));
+        if let Some(slot) = loops.get_mut(h.index()) {
+            *slot = looping;
+        }
+        callees.clear();
+        calls_in_loops(&f.body, &mut callees);
+        let span = module.functions.get_span(h);
+        if let Some(callee) = callees
+            .iter()
+            .find(|c| loops.get(c.index()).copied().unwrap_or(true))
+            && map.in_user(span)
+        {
+            let name = f.name.as_deref().unwrap_or("?");
+            let callee = module.functions[*callee].name.as_deref().unwrap_or("?");
+            return Err(CustomShaderError::Forbidden(map.diagnostic(
+                span,
+                format!(
+                    "`{name}` calls `{callee}`, which loops, inside a loop; loops may not nest through calls (each call runs at most {MAX_LOOP_ITERATIONS} iterations) — inline the inner loop"
+                ),
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Refuses a function whose expressions, with every call inlined, exceed
@@ -1200,6 +1284,9 @@ fn compile_here(source: &str) -> Result<CompiledShader, CustomShaderError> {
     let mut info = parse_header(source)?;
     scan::prescan(source)?;
     let user_lines = u32::try_from(source.lines().count().max(1)).unwrap_or(u32::MAX);
+    // Loop bounds go in on the lines they belong to (the line count stays).
+    let guarded = scan::guard_loops(source);
+    let source = guarded.as_str();
 
     // 1. In isolation: only the API is visible.
     let (sandbox, sandbox_line) = compose_sandbox(&info, source);

@@ -549,7 +549,8 @@ plain fields of `Material` and `Camera` that map onto renderer types.
 Custom material shaders are user code running on the GPU, so the trust boundary
 is the renderer: `ember_renderer::custom_shader` pre-scans the tokens (bounded
 operator chains and nesting, no built-in names), validates a snippet in
-isolation (naga on a 64 MiB worker thread, no bindings, no loops, size limits)
+isolation (naga on a 64 MiB worker thread, no bindings, loops bounded by an
+inserted iteration counter, size limits)
 before composing it into the mesh shader, and GPU objects are created inside
 wgpu error scopes (pipelines on worker threads, so a slow driver compile never
 stalls a frame; a material is hidden until its pipelines exist rather than drawn

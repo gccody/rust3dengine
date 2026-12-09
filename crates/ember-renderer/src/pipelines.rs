@@ -99,6 +99,29 @@ struct CustomPipelines {
     /// `[rigid, deformed]`.
     shadow: [Option<ShadowPipelines>; 2],
     forward: HashMap<(bool, u32), ForwardPipelines>,
+    /// Debug-view pipelines with the shader's `vertex` displacement (built on demand by
+    /// [`Pipelines::custom_debug_build`]; `None` when the GPU refused them, so the view
+    /// falls back to the undisplaced built-in ones).
+    overdraw: HashMap<(bool, u32), Option<[wgpu::RenderPipeline; 4]>>,
+    wire: HashMap<(wgpu::TextureFormat, bool), Option<wgpu::RenderPipeline>>,
+}
+
+/// Which debug-view pipelines of a custom shader to build ([`Pipelines::custom_debug_build`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CustomDebug {
+    /// The overdraw heat map at a sample count.
+    Overdraw { samples: u32 },
+    /// The wireframe overlay for an output format.
+    Wire { format: wgpu::TextureFormat },
+}
+
+/// Built debug-view pipelines of a custom shader, for [`Pipelines::install_custom_debug`].
+#[derive(Debug)]
+pub(crate) enum CustomDebugBuilt {
+    /// See [`CustomDebug::Overdraw`].
+    Overdraw([wgpu::RenderPipeline; 4]),
+    /// See [`CustomDebug::Wire`].
+    Wire(wgpu::RenderPipeline),
 }
 
 /// The inputs of building a custom shader's missing pipelines for one vertex flavour and
@@ -130,6 +153,41 @@ impl CustomBuilt {
             samples,
             shadow: None,
             forward: None,
+        }
+    }
+}
+
+/// The inputs of building one custom shader's debug-view pipelines, detached from
+/// [`Pipelines`] like [`CustomBuild`].
+#[derive(Debug)]
+pub(crate) struct CustomDebugBuild {
+    module: wgpu::ShaderModule,
+    layouts: MeshLayoutSet,
+    debug: CustomDebug,
+    deformed: bool,
+}
+
+impl CustomDebugBuild {
+    /// Creates the pipelines (the caller wraps this in wgpu error scopes).
+    pub(crate) fn build(self, device: &wgpu::Device) -> CustomDebugBuilt {
+        match self.debug {
+            CustomDebug::Overdraw { samples } => {
+                CustomDebugBuilt::Overdraw(Pipelines::build_overdraw(
+                    device,
+                    &self.layouts,
+                    &self.module,
+                    self.deformed,
+                    samples,
+                ))
+            }
+            CustomDebug::Wire { format } => CustomDebugBuilt::Wire(Pipelines::build_wire(
+                device,
+                &self.layouts,
+                &self.module,
+                format,
+                self.deformed,
+                true,
+            )),
         }
     }
 }
@@ -997,6 +1055,8 @@ impl Pipelines {
                 module,
                 shadow: [None, None],
                 forward: HashMap::new(),
+                overdraw: HashMap::new(),
+                wire: HashMap::new(),
             },
         );
     }
@@ -1282,15 +1342,32 @@ impl Pipelines {
         if self.overdraw.contains_key(&(deformed, samples)) {
             return;
         }
-        let layout = &self.mesh_layouts[usize::from(deformed)].masked;
+        let set = Self::build_overdraw(
+            device,
+            &self.mesh_layouts[usize::from(deformed)],
+            &self.mesh_module,
+            deformed,
+            samples,
+        );
+        self.overdraw.insert((deformed, samples), set);
+    }
+
+    /// The overdraw pipelines (additive, no depth test) of a module.
+    fn build_overdraw(
+        device: &wgpu::Device,
+        layouts: &MeshLayoutSet,
+        module: &wgpu::ShaderModule,
+        deformed: bool,
+        samples: u32,
+    ) -> [wgpu::RenderPipeline; 4] {
         let depth = depth_state(false, wgpu::CompareFunction::Always);
-        let set = MESH_VARIANTS.map(|raster| {
+        MESH_VARIANTS.map(|raster| {
             Self::mesh_pipeline(
                 device,
                 &MeshPipelineDesc {
                     label: "overdraw pipeline",
-                    module: &self.mesh_module,
-                    layout,
+                    module,
+                    layout: &layouts.masked,
                     fragment: Some(MeshFragment {
                         entry: "fs_overdraw",
                         format: Some(HDR_FORMAT),
@@ -1305,8 +1382,7 @@ impl Pipelines {
                     samples,
                 },
             )
-        });
-        self.overdraw.insert((deformed, samples), set);
+        })
     }
 
     /// Overdraw pipelines (created by [`Self::ensure_overdraw`]).
@@ -1329,14 +1405,39 @@ impl Pipelines {
         if self.wire.contains_key(&(format, deformed)) {
             return;
         }
+        let pipeline = Self::build_wire(
+            device,
+            &self.mesh_layouts[usize::from(deformed)],
+            &self.mesh_module,
+            format,
+            deformed,
+            false,
+        );
+        self.wire.insert((format, deformed), pipeline);
+    }
+
+    /// The wireframe overlay pipeline of a module. Custom shaders (`custom`) read the
+    /// material group (their `vertex` function may sample the material's textures).
+    fn build_wire(
+        device: &wgpu::Device,
+        layouts: &MeshLayoutSet,
+        module: &wgpu::ShaderModule,
+        format: wgpu::TextureFormat,
+        deformed: bool,
+        custom: bool,
+    ) -> wgpu::RenderPipeline {
         let depth = depth_state(false, wgpu::CompareFunction::GreaterEqual);
         let constants = [("WIRE_ENCODE_SRGB", if format.is_srgb() { 0.0 } else { 1.0 })];
-        let pipeline = Self::mesh_pipeline(
+        Self::mesh_pipeline(
             device,
             &MeshPipelineDesc {
                 label: "wireframe pipeline",
-                module: &self.mesh_module,
-                layout: &self.mesh_layouts[usize::from(deformed)].depth_only,
+                module,
+                layout: if custom {
+                    &layouts.masked
+                } else {
+                    &layouts.depth_only
+                },
                 fragment: Some(MeshFragment {
                     entry: "fs_wire",
                     format: Some(format),
@@ -1350,8 +1451,88 @@ impl Pipelines {
                 vertex: VertexStage::Wire,
                 samples: 1,
             },
-        );
-        self.wire.insert((format, deformed), pipeline);
+        )
+    }
+
+    /// What building a custom shader's debug-view pipelines takes: `None` when the shader
+    /// is not registered or they were built (or refused) already. Call
+    /// [`Self::install_custom_debug`] with the result of [`CustomDebugBuild::build`].
+    pub(crate) fn custom_debug_build(
+        &self,
+        key: u32,
+        debug: CustomDebug,
+        deformed: bool,
+    ) -> Option<CustomDebugBuild> {
+        let set = self.custom.get(&key)?;
+        let missing = match debug {
+            CustomDebug::Overdraw { samples } => !set.overdraw.contains_key(&(deformed, samples)),
+            CustomDebug::Wire { format } => !set.wire.contains_key(&(format, deformed)),
+        };
+        missing.then(|| CustomDebugBuild {
+            module: set.module.clone(),
+            layouts: self.mesh_layouts[usize::from(deformed)].clone(),
+            debug,
+            deformed,
+        })
+    }
+
+    /// Stores debug-view pipelines of a custom shader (`None`: the GPU refused them; the
+    /// view keeps using the built-in ones for this shader).
+    pub(crate) fn install_custom_debug(
+        &mut self,
+        key: u32,
+        debug: CustomDebug,
+        deformed: bool,
+        built: Option<CustomDebugBuilt>,
+    ) {
+        let Some(set) = self.custom.get_mut(&key) else {
+            return;
+        };
+        match (debug, built) {
+            (CustomDebug::Overdraw { samples }, Some(CustomDebugBuilt::Overdraw(p))) => {
+                set.overdraw.insert((deformed, samples), Some(p));
+            }
+            (CustomDebug::Wire { format }, Some(CustomDebugBuilt::Wire(p))) => {
+                set.wire.insert((format, deformed), Some(p));
+            }
+            (CustomDebug::Overdraw { samples }, _) => {
+                set.overdraw.insert((deformed, samples), None);
+            }
+            (CustomDebug::Wire { format }, _) => {
+                set.wire.insert((format, deformed), None);
+            }
+        }
+    }
+
+    /// Overdraw pipelines for draws of custom shader `shader` (0: built-in): the shader's
+    /// own, which displace vertices like its lit pipelines, else the built-in ones.
+    pub(crate) fn overdraw_for(
+        &self,
+        shader: u32,
+        deformed: bool,
+        samples: u32,
+    ) -> Option<&[wgpu::RenderPipeline; 4]> {
+        self.custom
+            .get(&shader)
+            .and_then(|set| set.overdraw.get(&(deformed, samples)))
+            .and_then(Option::as_ref)
+            .or_else(|| self.overdraw(deformed, samples))
+    }
+
+    /// The wireframe pipeline for draws of custom shader `shader` and whether it reads the
+    /// material group (a custom one), else the built-in pipeline.
+    pub(crate) fn wire_for(
+        &self,
+        shader: u32,
+        format: wgpu::TextureFormat,
+        deformed: bool,
+    ) -> Option<(&wgpu::RenderPipeline, bool)> {
+        self.custom
+            .get(&shader)
+            .and_then(|set| set.wire.get(&(format, deformed)))
+            .and_then(Option::as_ref)
+            .map(|p| (p, true))
+            .or_else(|| self.wire(format, deformed).map(|p| (p, false)))
     }
 
     /// Wireframe overlay pipeline (created by [`Self::ensure_wire`]).
