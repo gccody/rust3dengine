@@ -7,9 +7,10 @@ mod common;
 use common::*;
 use ember_renderer::glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use ember_renderer::{
-    CameraDesc, DepthOfFieldSettings, DirectionalLightDesc, DofQuality, DrawChanges, DrawItem,
-    FrameDesc, MaterialParams, MeshData, ParticleBatch, ParticleBlendMode, ParticleInstance,
-    ReflectionProbeDesc, RenderSettings, StylizedShading, Tonemapper,
+    CameraDesc, Deform, DepthOfFieldSettings, DirectionalLightDesc, DofQuality, DrawChanges,
+    DrawItem, FrameDesc, MaterialParams, MeshData, ParticleBatch, ParticleBlendMode,
+    ParticleInstance, ProbeRefreshRequest, ReflectionProbeDesc, RenderSettings, StylizedShading,
+    Tonemapper,
 };
 
 const SIZE: u32 = 128;
@@ -665,6 +666,152 @@ fn captures_keep_their_own_prepared_draws() {
     assert!(
         difference <= 2,
         "differs from a fresh capture by {difference}"
+    );
+}
+
+/// Probes refreshed together from one frame prepare it once: the volatile (skinned) draw
+/// is prepared for the first face only, where separate refreshes prepare it per call, and
+/// the probes come out the same either way.
+#[test]
+fn probes_refreshed_together_share_the_frame() {
+    let Some((ctx, mut together)) = setup() else {
+        return;
+    };
+    let mut apart = ember_renderer::Renderer::new(&ctx, FORMAT).expect("renderer creation");
+    let mut room = red_room(&mut together, &ctx);
+    red_room(&mut apart, &ctx);
+    let arm = together.create_mesh(&ctx, &ember_renderer::samples::arm_mesh());
+    apart.create_mesh(&ctx, &ember_renderer::samples::arm_mesh());
+    room.draws.push(DrawItem {
+        deform: Some(Deform {
+            joint_offset: 0,
+            joint_count: 3,
+            ..Deform::default()
+        }),
+        ..draw(
+            arm,
+            emissive(Vec3::new(0.1, 0.9, 0.1)),
+            Mat4::from_translation(Vec3::new(2.0, -3.0, -3.0)),
+            true,
+        )
+    });
+    let palette = [Mat4::IDENTITY; 3];
+    let n = room.draws.len() as u64;
+    let (camera, settings) = (room.camera, room.settings.clone());
+    let frame = |revision, base| FrameDesc {
+        draws: &room.draws,
+        joint_matrices: &palette,
+        draw_changes: Some(DrawChanges {
+            revision,
+            base,
+            kept: if base.is_some() { n as u32 } else { 0 },
+            changed: &[],
+        }),
+        ..FrameDesc::new(camera, &settings)
+    };
+    let positions = [Vec3::new(-2.0, 0.0, 0.0), Vec3::new(2.0, 1.0, 0.0)];
+    let mut probes = Vec::new();
+    for renderer in [&mut together, &mut apart] {
+        probes.push(positions.map(|p| {
+            renderer
+                .capture_reflection_probe(&ctx, &frame(1, None), p, 32)
+                .unwrap()
+        }));
+    }
+    let start = (together.draws_prepared(), apart.draws_prepared());
+    for (revision, base) in [(2, Some(1)), (3, Some(2))] {
+        let requests: Vec<ProbeRefreshRequest> = (0..2)
+            .map(|i| ProbeRefreshRequest {
+                probe: probes[0][i],
+                position: positions[i],
+                resolution: 32,
+                faces: 3,
+            })
+            .collect();
+        let steps = together.refresh_reflection_probes(&ctx, &frame(revision, base), &requests);
+        assert!(steps.iter().all(|s| s.as_ref().is_ok_and(|s| s.faces == 3)));
+        for i in 0..2 {
+            let step = apart
+                .refresh_reflection_probe(
+                    &ctx,
+                    probes[1][i],
+                    &frame(revision, base),
+                    positions[i],
+                    32,
+                    3,
+                )
+                .unwrap();
+            assert_eq!(step.faces, 3);
+        }
+    }
+    // Two frames: the skinned draw is prepared once per frame for all twelve faces when
+    // refreshed together, once per call apart.
+    assert_eq!(together.draws_prepared() - start.0, 2, "once per frame");
+    assert_eq!(apart.draws_prepared() - start.1, 4, "once per call");
+    // The last call of each completed both probes: the main view shows the same.
+    let descs = |handles: &[ember_renderer::ProbeHandle; 2]| {
+        [0, 1].map(|i| ReflectionProbeDesc {
+            probe: handles[i],
+            transform: Mat4::from_translation(positions[i]) * Mat4::from_scale(Vec3::splat(3.0)),
+            capture_position: positions[i],
+            box_projection: false,
+            blend_distance: 0.0,
+            intensity: 1.0,
+            priority: i as i32,
+        })
+    };
+    let (a, b) = (descs(&probes[0]), descs(&probes[1]));
+    let shown = |renderer: &mut ember_renderer::Renderer, descs: &[ReflectionProbeDesc]| {
+        render(
+            renderer,
+            &ctx,
+            &FrameDesc {
+                reflection_probes: descs,
+                ..frame(4, Some(3))
+            },
+            SIZE,
+            SIZE,
+        )
+    };
+    let (x, y) = (shown(&mut together, &a), shown(&mut apart, &b));
+    let difference = x
+        .pixels
+        .iter()
+        .zip(&y.pixels)
+        .map(|(p, q)| p.abs_diff(*q))
+        .max()
+        .unwrap_or(0);
+    assert!(difference <= 2, "together and apart differ by {difference}");
+    // A request for a probe that does not exist fails alone.
+    assert!(together.destroy_reflection_probe(probes[0][1]));
+    let steps = together.refresh_reflection_probes(
+        &ctx,
+        &frame(5, Some(4)),
+        &[
+            ProbeRefreshRequest {
+                probe: probes[0][1],
+                position: positions[1],
+                resolution: 32,
+                faces: 1,
+            },
+            ProbeRefreshRequest {
+                probe: probes[0][0],
+                position: positions[0],
+                resolution: 32,
+                faces: 1,
+            },
+        ],
+    );
+    assert!(steps[0].is_err());
+    assert_eq!(steps[1].as_ref().ok().map(|s| s.faces), Some(1));
+    assert_eq!(
+        together.reflection_probe_faces_done(probes[0][0], positions[0], 32),
+        1
+    );
+    assert_eq!(
+        together.reflection_probe_faces_done(probes[0][0], positions[1], 32),
+        0,
+        "another position starts a new cycle"
     );
 }
 

@@ -43,7 +43,8 @@ use ember_core::render_features::{
 };
 use ember_core::{EntityId, GlobalTransform, World, world::Uid};
 use ember_renderer::{
-    DepthOfFieldSettings, FrameDesc, GpuContext, ProbeHandle, ReflectionProbeDesc, Renderer,
+    DepthOfFieldSettings, FrameDesc, GpuContext, ProbeHandle, ProbeRefreshRequest,
+    ReflectionProbeDesc, Renderer,
 };
 
 /// Shortest interval between two captures of a probe that keeps moving.
@@ -495,18 +496,25 @@ impl ProbeCache {
             CaptureMode::Live => PROBE_FACE_BUDGET,
             CaptureMode::Immediate => u32::MAX,
         };
+        // The refreshes are planned first and rendered as one capture
+        // (`Renderer::refresh_reflection_probes`): the frame is prepared once for all of
+        // them. Each probe's cycle is followed here to spend the budget exactly.
+        let mut requests = Vec::new();
+        let mut owners = Vec::new();
         for k in 0..due.len() {
             let (id, update, faces_per_frame) = due[(start + k) % due.len()];
+            let Some(cached) = self.probes.get_mut(&id) else {
+                continue;
+            };
+            let Some(handle) = cached.handle else {
+                continue;
+            };
+            let mut done =
+                renderer.reflection_probe_faces_done(handle, cached.position, cached.resolution);
             // A screenshot finishes a refresh under way and, when the probe changed during
             // it or is realtime, takes a whole new one.
             let rounds = if mode == CaptureMode::Immediate { 2 } else { 1 };
             for round in 0..rounds {
-                let Some(cached) = self.probes.get_mut(&id) else {
-                    break;
-                };
-                let Some(handle) = cached.handle else {
-                    break;
-                };
                 let more = round == 0 || cached.dirty || update == ProbeUpdate::Realtime;
                 if left == 0 || !more {
                     break;
@@ -519,22 +527,36 @@ impl ProbeCache {
                     // A new refresh sees every change made so far.
                     cached.dirty = false;
                 }
-                match renderer.refresh_reflection_probe(
-                    ctx,
-                    handle,
-                    frame,
-                    cached.position,
-                    cached.resolution,
+                let rendered = faces.clamp(1, 6).min(6 - done);
+                left = left.saturating_sub(rendered);
+                done = (done + rendered) % 6;
+                cached.refreshing = done != 0;
+                requests.push(ProbeRefreshRequest {
+                    probe: handle,
+                    position: cached.position,
+                    resolution: cached.resolution,
                     faces,
-                ) {
-                    Ok(step) => {
-                        left = left.saturating_sub(step.faces);
+                });
+                owners.push(id);
+            }
+        }
+        let results = renderer.refresh_reflection_probes(ctx, frame, &requests);
+        let mut failed = Vec::new();
+        for (id, result) in owners.into_iter().zip(results) {
+            let Some(cached) = self.probes.get_mut(&id) else {
+                continue;
+            };
+            match result {
+                Ok(step) => {
+                    if !failed.contains(&id) {
                         cached.refreshing = !step.completed;
                     }
-                    Err(e) => {
-                        cached.refreshing = false;
+                }
+                Err(e) => {
+                    cached.refreshing = false;
+                    if !failed.contains(&id) {
+                        failed.push(id);
                         self.errors.push(format!("reflection probe {id}: {e}"));
-                        break;
                     }
                 }
             }

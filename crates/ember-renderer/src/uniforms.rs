@@ -462,6 +462,7 @@ pub(crate) struct SortItem {
 
 /// Sorts `items` by (cull mode, winding, material, mesh), appends their draw indices to `instances`
 /// and returns the merged batches.
+#[cfg(test)]
 pub(crate) fn build_batches(items: &mut [SortItem], instances: &mut Vec<u32>) -> Vec<Batch> {
     sort_items(items);
     merge_batches(items, instances)

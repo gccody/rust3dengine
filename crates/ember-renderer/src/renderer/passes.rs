@@ -15,8 +15,11 @@
 //! patches them: the changed draws leave the sorted lists (found by binary search from
 //! what they were prepared as), are culled again and are merged back in, and each sun
 //! cascade's caster list and content hash (an order-independent sum, `CasterSet`) is
-//! patched the same way. A level of 20,000 resting props then costs a fraction of a
-//! millisecond to prepare instead of several, even in a frame that spawns or hides one.
+//! patched the same way. The casters do not depend on the view: they are patched whenever
+//! the prepared draws are kept (a moving camera, a capture face), and each cascade's and
+//! local light view's caster list with them (`Scratch::update_caster_list`). A level of
+//! 20,000 resting props then costs a fraction of a millisecond to prepare instead of
+//! several, even in a frame that spawns or hides one.
 
 use std::hash::{Hash, Hasher};
 use std::sync::mpsc;
@@ -27,8 +30,7 @@ use super::screen_fx::{FxCamera, FxPlan};
 use super::stats;
 use super::{
     CasterSet, DeformCapacity, DeformCull, Geometry, GpuDeform, GpuMesh, MAX_DRAW_JOINTS,
-    MAX_MORPH_WEIGHT, PreparedDraw, Renderer, Scratch, TILE_VIEW_SLOT, ViewBuffers,
-    merge_sorted_tail, outline_item, remove_positions,
+    MAX_MORPH_WEIGHT, PreparedDraw, Renderer, Scratch, TILE_VIEW_SLOT, ViewBuffers, outline_item,
 };
 use crate::color::white_balance_matrix;
 use crate::context::GpuContext;
@@ -46,8 +48,7 @@ use crate::targets::{DofTargets, Targets};
 use crate::uniforms::{
     Batch, BloomUniform, DofUniform, ExposureUniform, FogUniform, GpuDraw, LightsUniform,
     LineVertex, MAX_HALF, MAX_SSAO_SAMPLES, SkyUniform, SortItem, SsaoUniform, TonemapUniform,
-    UvTransformUniform, ViewUniform, build_batches, clamp_radiance, merge_batches, sort_items,
-    sort_key,
+    UvTransformUniform, ViewUniform, clamp_radiance, merge_batches, sort_items,
 };
 
 /// The vertex and index buffers bound in a pass: a pool page or one mesh's own.
@@ -355,31 +356,17 @@ impl Renderer {
                 ortho_half_height: view.ortho_half_height,
                 omni: self.capturing,
             });
-            // Each cascade's casters in batch order and their content hash; the last
-            // frame's stand when the casters and the cascade did not change, and are
-            // patched with the casters that changed when only those did.
+            // Each cascade's casters in batch order and their content hash: kept while the
+            // casters and the cascade do not change, patched with the casters that changed
+            // when only those did (`Scratch::update_caster_list`).
             let mut lists = std::mem::take(&mut scratch.cascade_lists);
             let mut hashes = std::mem::take(&mut scratch.cascade_hashes);
-            let keys: Vec<Mat4> = cascades.iter().map(|c| c.view_proj).collect();
-            let same_keys = scratch.cascade_keys == keys;
-            let same = scratch.view_reused && same_keys;
-            let patch = scratch.view_patched && same_keys;
-            scratch.cascade_keys = keys;
+            let mut gens = std::mem::take(&mut scratch.cascade_gens);
+            let mut keys = std::mem::take(&mut scratch.cascade_keys);
             lists.resize_with(cascades.len(), Vec::new);
             hashes.resize(cascades.len(), CasterSet::default());
-            let casters = &scratch.casters;
-            let cull = |cf: &Frustum, items: &mut Vec<SortItem>| -> CasterSet {
-                items.clear();
-                let mut set = CasterSet::default();
-                for (item, aabb, h) in casters {
-                    if cf.intersects_aabb(aabb) {
-                        items.push(*item);
-                        set.apply(*h, true);
-                    }
-                }
-                sort_items(items);
-                set
-            };
+            gens.resize(cascades.len(), None);
+            keys.resize(cascades.len(), Mat4::NAN);
             for (i, cascade) in cascades.iter().enumerate() {
                 // An earlier face of this capture checked the casters of this projection
                 // (the faces share one prepared draw list): its depth stands.
@@ -387,35 +374,15 @@ impl Renderer {
                     cascade_batches.push(None);
                     continue;
                 }
-                let cf = Frustum::from_view_proj(&cascade.view_proj);
-                if patch {
-                    // The same frustum as last frame: the removed casters were in this
-                    // list exactly when their old bounds intersect it.
-                    let list = &mut lists[i];
-                    let set = &mut hashes[i];
-                    let positions = &mut scratch.positions.0;
-                    positions.clear();
-                    for (item, aabb, h) in &scratch.removed_casters {
-                        if cf.intersects_aabb(aabb)
-                            && let Ok(at) = list.binary_search_by_key(&sort_key(item), sort_key)
-                        {
-                            set.apply(*h, false);
-                            positions.push(at);
-                        }
-                    }
-                    positions.sort_unstable();
-                    remove_positions(list, positions);
-                    let sorted = list.len();
-                    for (item, aabb, h) in &scratch.added_casters {
-                        if cf.intersects_aabb(aabb) {
-                            list.push(*item);
-                            set.apply(*h, true);
-                        }
-                    }
-                    merge_sorted_tail(list, sorted, &mut scratch.merge_tmp);
-                } else if !same {
-                    hashes[i] = cull(&cf, &mut lists[i]);
+                if keys[i] != cascade.view_proj {
+                    keys[i] = cascade.view_proj;
+                    gens[i] = None;
                 }
+                let cf = Frustum::from_view_proj(&cascade.view_proj);
+                scratch.update_caster_list(gens[i], &mut lists[i], &mut hashes[i], |aabb| {
+                    cf.intersects_aabb(aabb)
+                });
+                gens[i] = Some(scratch.caster_gen);
                 // A cascade rendered from the same projection and casters keeps its depth.
                 let key = hashes[i].hash().map(|h| (cascade.view_proj, h));
                 let keep = key.is_some() && self.cascade_cache[i] == key;
@@ -425,10 +392,8 @@ impl Renderer {
             }
             scratch.cascade_lists = lists;
             scratch.cascade_hashes = hashes;
-        }
-        if cascades.is_empty() {
-            // The lists were not kept up to date this frame: never patch or reuse them.
-            scratch.cascade_keys.clear();
+            scratch.cascade_gens = gens;
+            scratch.cascade_keys = keys;
         }
         let cascades_rendered = cascade_batches.iter().filter(|b| b.is_some()).count();
         self.shadow_renders.cascades += cascades_rendered as u64;
@@ -445,33 +410,59 @@ impl Renderer {
         };
         self.ensure_shadow_atlas(device, atlas_size);
         // Tiles whose light and casters did not change keep their depth (`shadow_cache`).
+        // Each light view's casters are kept and patched like a cascade's, so a level's
+        // shadowed lights do not test and hash every caster again each frame.
         let mut tile_batches = Vec::with_capacity(local.views.len());
+        let mut tiles = std::mem::take(&mut scratch.tile_casters);
+        scratch.frames += 1;
         for tile in &local.views {
             if trusted && self.shadow_cache.holds(tile.rect, tile.view_proj) {
                 tile_batches.push(None);
                 continue;
             }
-            scratch.cascade_items.clear();
-            let mut contents = FastHasher::default();
-            let mut volatile = false;
-            for (item, aabb, hash) in &scratch.casters {
-                if aabb_sphere_overlap(aabb, tile.light_position, tile.light_range)
-                    && tile.frustum.intersects_aabb(aabb)
-                {
-                    scratch.cascade_items.push(*item);
-                    match hash {
-                        Some(h) => contents.write_u64(*h),
-                        None => volatile = true,
-                    }
-                }
+            let mut key = [0u32; 20];
+            for (k, v) in key.iter_mut().zip(
+                tile.view_proj
+                    .to_cols_array()
+                    .into_iter()
+                    .chain(tile.light_position.to_array())
+                    .chain([tile.light_range]),
+            ) {
+                *k = v.to_bits();
             }
-            let contents = (!volatile).then(|| contents.finish());
+            let at = match tiles.iter().position(|t| t.key == key) {
+                Some(at) => at,
+                None => {
+                    tiles.push(super::TileCasters {
+                        key,
+                        list: Vec::new(),
+                        set: CasterSet::default(),
+                        generation: None,
+                        used: 0,
+                    });
+                    tiles.len() - 1
+                }
+            };
+            let entry = &mut tiles[at];
+            let (position, range, frustum) = (tile.light_position, tile.light_range, &tile.frustum);
+            scratch.update_caster_list(entry.generation, &mut entry.list, &mut entry.set, |aabb| {
+                aabb_sphere_overlap(aabb, position, range) && frustum.intersects_aabb(aabb)
+            });
+            entry.generation = Some(scratch.caster_gen);
+            entry.used = scratch.frames;
+            let contents = entry.set.hash();
             tile_batches.push(
                 self.shadow_cache
                     .needs_render(tile.rect, tile.view_proj, contents)
-                    .then(|| build_batches(&mut scratch.cascade_items, &mut scratch.instances)),
+                    .then(|| merge_batches(&entry.list, &mut scratch.instances)),
             );
         }
+        // Lists that can no longer be patched, or not used for a while, go.
+        let (current, frames) = (scratch.caster_gen, scratch.frames);
+        tiles.retain(|t| {
+            t.generation == Some(current) && frames - t.used <= super::TILE_CASTERS_FRAMES
+        });
+        scratch.tile_casters = tiles;
         self.shadow_renders.tiles += tile_batches.iter().filter(|b| b.is_some()).count() as u64;
         self.shadow_session = self.capturing.then_some(self.capture_session);
         if !self.capturing {
@@ -698,8 +689,6 @@ impl Renderer {
         samples: u32,
         scratch: &mut Scratch,
     ) -> (Vec<Batch>, Vec<Batch>, Vec<Batch>) {
-        scratch.joints.clear();
-        scratch.morph_weights.clear();
         // The per-frame palette and weight buffers are bound whole: keep them within the
         // device's storage binding limit; half of it, because they grow to the next power of
         // two (draws beyond it render undeformed).
@@ -711,6 +700,14 @@ impl Renderer {
         scratch.frame_palettes =
             !self.copy_palettes && frame.joint_matrices.len() <= capacity.joints;
         let rebuilt = !self.plan_draw_preparation(frame, scratch);
+        // Every deformed draw is volatile, so the palettes and weights are rebuilt whenever
+        // any draw is prepared; a frame that prepares none (a later face of a capture)
+        // keeps them, and the volatile list.
+        if !scratch.redo.is_empty() {
+            scratch.joints.clear();
+            scratch.morph_weights.clear();
+            scratch.volatile.clear();
+        }
         // The deformed draws' bounds and mirrored joints need nothing but the frame's own
         // palettes, so a crowd's (120,000 joint boxes for 5000 skinned characters) are
         // computed at once on the thread pool; the loop below then only fills the buffers.
@@ -769,7 +766,17 @@ impl Renderer {
             && !scratch.view_reused
             && !wireframe
             && redo.len() <= frame.draws.len() / PATCH_MAX_FRACTION;
-        scratch.view_patched = patching;
+        // The shadow casters do not depend on the view: whenever the prepared draws are
+        // kept and the last frame's casters were collected the same way, they are patched
+        // like the view's lists (the cascades and shadow tiles then patch theirs, see
+        // `caster_gen`), even for a moving camera or a capture face.
+        let casters_patchable = collect_casters
+            && !rebuilt
+            && frame.instance_batches.is_empty()
+            && !had_instances
+            && scratch.caster_draws.is_some_and(|d| d <= frame.draws.len())
+            && redo.len() <= frame.draws.len() / PATCH_MAX_FRACTION;
+        let patch_casters = patching || (casters_patchable && !scratch.view_reused);
         scratch.removed_casters.clear();
         scratch.added_casters.clear();
         if patching {
@@ -781,9 +788,13 @@ impl Renderer {
             scratch.instances.clear();
             scratch.visible.clear();
             scratch.transparent.clear();
-            scratch.casters.clear();
             scratch.drawn_meshes.clear();
             scratch.any_deformed = false;
+            if patch_casters {
+                scratch.remove_redone_casters(&redo);
+            } else {
+                scratch.casters.clear();
+            }
         }
         // The sorted prefixes the redone draws are merged into when patching.
         let kept = (
@@ -791,8 +802,6 @@ impl Renderer {
             scratch.outlines.len(),
             scratch.casters.len(),
         );
-        // Every volatile draw is redone (see `plan_draw_preparation`): the list is rebuilt.
-        scratch.volatile.clear();
         let mut bad_deform = false;
         let mut last_material = None;
         let data_view = frame.debug_view.is_data_view();
@@ -810,6 +819,7 @@ impl Renderer {
         self.draws_culled += culled_draws as u64;
         for step in 0..culled_draws {
             let slot = if patching { redo[step] as usize } else { step };
+            let redone = redo.get(due).is_some_and(|&index| index as usize == slot);
             let prepared = match redo.get(due) {
                 Some(&index) if index as usize == slot => {
                     let culled = deform_cull[due];
@@ -856,7 +866,11 @@ impl Renderer {
                     }
                 }
             }
-            if collect_casters && let Some((caster, contents)) = prepared.caster {
+            // Patched casters keep the unchanged draws' entries.
+            if collect_casters
+                && (redone || !patch_casters)
+                && let Some((caster, contents)) = prepared.caster
+            {
                 scratch.casters.push((caster, prepared.world, contents));
             }
         }
@@ -867,7 +881,25 @@ impl Renderer {
         if patching {
             // The redone draws were appended in draw order: sort them into the kept lists.
             scratch.merge_patch(kept);
+        } else if patch_casters {
+            scratch.merge_casters(kept.2);
         }
+        // A new generation of casters whenever they changed (see `caster_gen`).
+        if !scratch.view_reused {
+            let changed = !patch_casters
+                || !scratch.removed_casters.is_empty()
+                || !scratch.added_casters.is_empty();
+            if changed {
+                scratch.caster_base = patch_casters.then_some(scratch.caster_gen);
+                scratch.caster_gen = scratch.caster_gen.wrapping_add(1);
+            } else {
+                scratch.caster_base = None;
+            }
+        } else {
+            scratch.caster_base = None;
+        }
+        scratch.caster_draws =
+            (collect_casters && frame.instance_batches.is_empty()).then_some(frame.draws.len());
         scratch.redo = redo;
         scratch.deform_cull = deform_cull;
         if rebuilt {
@@ -930,8 +962,9 @@ impl Renderer {
     fn plan_draw_preparation(&self, frame: &FrameDesc<'_>, scratch: &mut Scratch) -> bool {
         let n = frame.draws.len();
         let context = (self.resource_epoch, self.gi.is_capturing());
-        // The faces of a capture session render one frame: after the first face, only the
-        // volatile draws are prepared again.
+        // The faces of a capture session render one frame: after the first face, nothing
+        // is prepared again (not even the volatile draws: their deformation and shader
+        // inputs are the frame's, the same for every face).
         let capture_kept = (self.capturing
             && scratch.prepared_context == context
             && scratch.prepared_capture == Some(self.capture_session)
@@ -960,6 +993,7 @@ impl Renderer {
         });
         scratch.redo.clear();
         match kept {
+            Some(_) if capture_kept.is_some() => {}
             Some(kept) => {
                 let below = |i: &u32| (*i as usize) < kept;
                 scratch

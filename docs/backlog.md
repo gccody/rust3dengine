@@ -81,16 +81,15 @@ Remaining after the r4-gameplay fixes:
 ## Engine (from merged branches' own notes)
 
 * Rendering: reflection probes: at most 4 per frame; captures use the main
-  camera's culling and LOD; a dynamic (`OnChange`/`Realtime`) probe face still
-  costs about 1.8 ms of CPU on tps_demo although captures keep their own
-  prepared draws and shadows between faces (0.96 ms planning: 0.34 ms shadow
-  batches re-hashing 16 local-light tiles' casters, 0.19 ms collecting draws
-  with the 174 skinned draws prepared again every face; 0.26 ms recording,
-  0.49 ms finishing, 0.11 ms submitting). One realtime probe takes the
-  benchmark from 1.6 to 3.3-4.1 ms, three to 7.4-8.1 ms. Next: share one
-  preparation of the volatile draws and the shadow batches across the faces of
-  a frame and across probes (a face differs only in its view), and cull lights
-  and shadow tiles to what a 90° face can see.
+  camera's culling and LOD. A dynamic (`OnChange`/`Realtime`) probe face now
+  shares the frame's preparation and shadow lists with every other face of the
+  frame, but still culls every draw for its own view and pays for recording
+  (~0.26 ms), wgpu's validation in `finish` (~0.49 ms) and submitting
+  (~0.11 ms) on tps_demo: cheaper faces need fewer commands per face (e.g.
+  render bundles of the static draws, which wgpu validates once) or a coarser
+  culling of the 90° view. Lights and shadow tiles are chosen around the
+  capture point for all six faces on purpose (the faces share the tiles' depth;
+  per-face light culling would save GPU light loops, not CPU).
   `OnChange` sees only edits inside the probe's box (any despawn counts).
   Screen-space reflections only cover what is on screen. Irradiance
   volumes are static bakes (no dynamic GI).
