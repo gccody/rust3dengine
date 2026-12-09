@@ -63,6 +63,31 @@ fn deadzone_math_radial_vs_axial() {
 }
 
 #[test]
+fn four_way_vectors_follow_godots_get_vector() {
+    let near = |a: Vec2, b: Vec2| (a - b).length() < 1e-5;
+    // Digital: one key, opposite keys cancelling, a unit diagonal.
+    assert_eq!(four_way_vector(0.0, 1.0, 0.0, 0.0, 0.0), Vec2::X);
+    assert_eq!(four_way_vector(1.0, 1.0, 0.0, 1.0, 0.0), Vec2::Y);
+    let diagonal = four_way_vector(1.0, 0.0, 0.0, 1.0, 0.0);
+    assert!(
+        near(diagonal, Vec2::new(-1.0, 1.0).normalize()),
+        "{diagonal}"
+    );
+    // Analog strengths keep their deflection below length 1.
+    assert!(near(
+        four_way_vector(0.0, 0.3, 0.4, 0.0, 0.0),
+        Vec2::new(0.3, -0.4)
+    ));
+    // A circular deadzone: inside it nothing, outside rescaled from 0.
+    assert_eq!(four_way_vector(0.0, 0.1, 0.0, 0.1, 0.2), Vec2::ZERO);
+    let v = four_way_vector(0.0, 0.6, 0.0, 0.0, 0.2);
+    assert!(near(v, Vec2::new(0.5, 0.0)), "{v}");
+    // Strengths outside 0..1 (axis actions, bad values) are clamped.
+    assert_eq!(four_way_vector(-1.0, 2.0, f32::NAN, 0.0, 0.0), Vec2::X);
+    assert_eq!(four_way_vector(0.0, 0.0, 0.0, 0.0, 0.0), Vec2::ZERO);
+}
+
+#[test]
 fn keyboard_and_gamepad_union() {
     let mut a = set(SAMPLE);
     let mut input = InputState::new();

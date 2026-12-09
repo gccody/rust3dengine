@@ -112,6 +112,9 @@ that game code uses most:
 | `s.replace(from, to)` | `s` with every `from` replaced by `to`. |
 | `s.split(sep)` | `[str]` of the parts between the separators. |
 | `parts.join(sep)` | The `[str]` elements joined with `sep`. |
+| `a.sort()` | Sorts an `[int]`, `[float]` or `[str]` in place, ascending (strings by code point). Stable and deterministic; a `NaN` is an error. |
+| `keys.sorted_indices()` | `[int]`: the indices of `keys` in sorted order, leaving `keys` as it is. Orders anything by a key: `for i in times.sorted_indices() { ranking.push(racers[i]) }`. |
+| `a.reverse()` | Reverses any array in place (`a.sort()` then `a.reverse()` sorts descending). |
 | `a.copy()`, `m.copy()` | A deep copy of an array or map: changing it never changes the original (assignment shares arrays and maps). |
 | `a & b`, `a \| b`, `a ^ b`, `a << n`, `a >> n` | Bitwise operators on `int`s (layer masks, packed flags); `n` must be in `0..=63`. |
 
@@ -462,6 +465,8 @@ their edges. Contexts are switched from scripts:
 | `input.action_down(name: str)` / `action_pressed` / `action_released` | `bool` |
 | `input.action_value(name: str)` | `float` — Button 0..1, Axis -1..1, Vector length |
 | `input.action_vector(name: str)` | `vec2` — Vector actions (+Y up); other kinds `(value, 0)` |
+| `input.vector(neg_x: str, pos_x: str, neg_y: str, pos_y: str)` | `vec2` — four actions as one vector, like Godot's `Input.get_vector`: `x = pos_x - neg_x`, `y = pos_y - neg_y` from each action's value clamped to 0..1 (an Axis action counts its positive half), length clamped to 1 (two keys give a unit diagonal, a half-tilted stick stays at 0.5). The bindings' own deadzones apply. `input.vector("left", "right", "forward", "back")` gives x right and y back. |
+| `input.vector_deadzone(neg_x, pos_x, neg_y, pos_y, deadzone: float)` | `vec2` — the same with a circular deadzone (0–0.95) on the combined vector: shorter vectors give zero, longer ones are rescaled to start at 0 (Godot's `deadzone` argument). |
 | `input.has_action(name: str)` | `bool` |
 | `input.action_bindings(name: str)` | `[str]` — bindings in text form |
 | `input.add_binding(name: str, binding: str)` | Add a binding at run time (duplicates are ignored). |
@@ -1090,6 +1095,7 @@ any reload cost.
 | `env.color_lut()` / `env.set_color_lut(path: str)` | `str` | 3D color LUT asset (`.cube` file or PNG/JPEG strip of `size² × size` pixels); `""` removes it. The file must exist. |
 | `env.lut_strength()` / `env.set_lut_strength(v: float)` | `float` | LUT blend (0–1). |
 | `env.auto_exposure()` / `env.set_auto_exposure(on: bool)` | `bool` | Eye adaptation (range and speeds are scene settings). |
+| `env.shadow_distance()` / `env.set_shadow_distance(m: float)` | `float` | How far from the camera the sun's shadow cascades reach, in metres (1–10000; the scene's shadow "Distance"). Shorter gives sharper shadows; a script can fit it to a level built at run time. |
 | `env.msaa_samples()` / `env.set_msaa_samples(n: int)` | `int` | Multisample anti-aliasing: 1, 2, 4 or 8 (other values are an error; counts the GPU lacks fall back). |
 | `env.volumetric_fog_enabled()` / `env.set_volumetric_fog_enabled(on: bool)` | `bool` | Volumetric fog: fog lit by the sun and the point and spot lights with their shadows (light shafts). Off by default; costs GPU time (`docs/renderer.md`). |
 | `env.volumetric_fog_density()` / `env.set_volumetric_fog_density(v: float)` | `float` | Volumetric fog extinction per world unit (0–10). |

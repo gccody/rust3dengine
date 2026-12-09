@@ -93,6 +93,15 @@ fn language_features() {
     check(csv.substring(3, 5) == "70", "str.substring")
     check(csv.replace("=", ": ") == "hp: 70;name: Ada", "str.replace")
     check(parts.join(" & ") == "hp=70 & name=Ada", "[str].join")
+    var lap_times = [3.5, 1.25, 2.0, 1.25]
+    let podium = lap_times.sorted_indices()
+    check(podium[0] == 1 and podium[1] == 3 and podium[3] == 0 and lap_times[0] == 3.5, "[float].sorted_indices")
+    lap_times.sort()
+    check(lap_times[0] == 1.25 and lap_times[3] == 3.5, "[float].sort")
+    var names = ["pear", "Fig", "apple"]
+    names.sort()
+    names.reverse()
+    check(names.join(",") == "pear,apple,Fig", "[str].sort / reverse")
     var mask = 1 << 3
     mask |= 1
     mask ^= 3
@@ -325,6 +334,12 @@ fn on_start() {
     env.set_bloom_intensity(0.3)
     check(near(env.bloom_intensity(), 0.3), "env.bloom_intensity")
     env.set_bloom_intensity(bloom)
+    let shadow_distance = env.shadow_distance()
+    env.set_shadow_distance(150.0)
+    check(near(env.shadow_distance(), 150.0), "env.shadow_distance")
+    env.set_shadow_distance(-5.0)
+    check(near(env.shadow_distance(), 1.0), "env.set_shadow_distance clamps")
+    env.set_shadow_distance(shadow_distance)
 
     // ---- physics queries
     check(physics.raycast(vec3(0, 50, 0), vec3(0, -1, 0), 100.0), "raycast hits")
@@ -1588,6 +1603,8 @@ fn gameplay_services_checks() {
     check(not input.action_released("jump"), "input.action_released")
     check(input.action_value("fire") == 0.0, "input.action_value")
     check(input.action_vector("move").length() == 0.0, "input.action_vector")
+    check(input.vector("fire", "jump", "pause", "charge") == vec2(0, 0), "input.vector")
+    check(input.vector_deadzone("fire", "jump", "pause", "charge", 0.2) == vec2(0, 0), "input.vector_deadzone")
     let jump_bindings = input.action_bindings("jump")
     check(jump_bindings.len() == 2 and jump_bindings[0] == "key:Space", "input.action_bindings")
     input.add_binding("jump", "key:J")

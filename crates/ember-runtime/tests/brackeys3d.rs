@@ -96,7 +96,7 @@ fn place_player(sim: &mut Simulation, at: Vec3, yaw_degrees: f32) {
     // The script keeps its own look angles (like the Godot controller).
     let look = Value::Vec2(Vec2::new(0.0, yaw_degrees.to_radians()));
     sim.state
-        .set_script_export(p, "look_rotation", look)
+        .set_script_global(p, "look_rotation", look)
         .unwrap();
     sim.step_frames(2, DT);
 }
@@ -289,7 +289,7 @@ fn walls_stop_the_player_and_freefly_passes_through_them() {
     // ` toggles freefly: no gravity, no collisions, flying where the head looks.
     tap(&mut sim, Key::Grave);
     assert_eq!(
-        sim.state.script_export(p, "freeflying"),
+        sim.state.script_global(p, "freeflying"),
         Some(Value::Bool(true))
     );
     hold(&mut sim, &[Key::W], 30);
@@ -299,7 +299,7 @@ fn walls_stop_the_player_and_freefly_passes_through_them() {
 
     tap(&mut sim, Key::Grave);
     assert_eq!(
-        sim.state.script_export(p, "freeflying"),
+        sim.state.script_global(p, "freeflying"),
         Some(Value::Bool(false))
     );
     assert_clean(&sim);

@@ -521,8 +521,8 @@ impl Vm {
   execute at most `instruction_budget` instructions; the limit protects the
   editor from infinite loops. Builtins that do work proportional to their
   input (string search/case conversion/concatenation/comparison/`find`/
-  `substring`/`replace`/`split`/`join`, array insert/remove/contains/clear,
-  `copy`, formatting, `==` on structs and enums) are charged one extra unit
+  `substring`/`replace`/`split`/`join`, array insert/remove/contains/clear/
+  reverse/sort/sorted_indices, `copy`, formatting, `==` on structs and enums) are charged one extra unit
   per 64 bytes or elements, so no instruction does unbounded work for one
   unit. A budget fault never leaves a variable without a value of its
   declared type: the faulting statement either completed or left the place
@@ -770,12 +770,14 @@ impl<C> HostRegistry<C> {
   `[index]`, `.len` (with or without `()`; characters for strings), every
   operator with the language's precedence and semantics (`and`/`or`
   short-circuit), the pure builtin methods (`length()`, `dot()`,
-  `contains()`, `get()`, `has()`, `join()`, `to_upper()`, ...), the pure
+  `contains()`, `get()`, `has()`, `join()`, `sorted_indices()`,
+  `to_upper()`, ...), the pure
   `math`/`vec2`/`vec3`/`quat` functions and constants, and
   `int()`/`float()`/`str()`/`vec2()`/`vec3()`/`quat()`. Not supported:
   array, map and struct literals, and names from imported modules. Script
   functions, host functions and methods, and the builtins
-  `Builtin::is_pure` rejects (`push`, `pop`, `clear`, `math.random`, ...)
+  `Builtin::is_pure` rejects (`push`, `pop`, `clear`, `sort`, `reverse`,
+  `math.random`, ...)
   are refused with a message saying what watches support. Host **properties** (`other.name`,
   `self.position`) are read by `eval_watch_with(vm, frame, expr, reader)`;
   `HostRegistry::read_property(ctx, receiver, name)` is the reader a host

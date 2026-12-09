@@ -52,6 +52,7 @@
 use crate::value::{PackedQuat, Value};
 use glam::{Vec2, Vec3};
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::fmt;
 use std::rc::Rc;
 
@@ -563,6 +564,148 @@ impl Array {
     pub fn heap_bytes(&self) -> usize {
         self.len().saturating_mul(self.elem_size())
     }
+
+    /// Reverses the order of the elements in place.
+    pub fn reverse(&mut self) {
+        each!(self, v => v.reverse());
+    }
+
+    /// Sorts the elements in ascending order, in place: numbers by value
+    /// (`int`s exactly, mixed with `float`s as `<` compares them), strings
+    /// by Unicode code point. The sort is stable, so elements that compare
+    /// equal (`-0.0` and `0.0`, say) keep their order; it never depends on
+    /// anything but the elements, so it is deterministic.
+    ///
+    /// # Errors
+    ///
+    /// Elements without an order (a `NaN`, a `bool`, a vector, ...), or
+    /// strings mixed with numbers (only a host can build that array): the
+    /// array is left unchanged.
+    pub fn sort(&mut self) -> Result<(), String> {
+        let order = sortable(self)?;
+        match self {
+            // Equal ints are indistinguishable: the unstable sort gives the
+            // same result, faster.
+            Array::Int(v) => v.sort_unstable(),
+            Array::Float(v) => v.sort_by(cmp_f64),
+            Array::Values(v) => v.sort_by(|a, b| order.cmp(a, b)),
+            // `sortable` rejected every other kind.
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The indices of the elements in the order [`Array::sort`] would put
+    /// them (stable: equal elements in ascending index order). The array
+    /// itself is not changed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Array::sort`].
+    pub fn sorted_indices(&self) -> Result<Vec<i64>, String> {
+        let by = sortable(self)?;
+        let mut order: Vec<usize> = (0..self.len()).collect();
+        match self {
+            Array::Int(v) => order.sort_by_key(|&i| v[i]),
+            Array::Float(v) => order.sort_by(|&i, &j| cmp_f64(&v[i], &v[j])),
+            Array::Values(v) => order.sort_by(|&i, &j| by.cmp(&v[i], &v[j])),
+            _ => {}
+        }
+        // Array lengths are far below `i64::MAX` (`MAX_ARRAY_LEN`).
+        Ok(order
+            .into_iter()
+            .map(|i| i64::try_from(i).unwrap_or(i64::MAX))
+            .collect())
+    }
+}
+
+/// How the boxed elements of an array that [`sortable`] accepted compare.
+/// One rule for the whole array keeps the order total (comparing some
+/// pairs of ints exactly and others through `f64` would not be).
+#[derive(Clone, Copy)]
+enum BoxedOrder {
+    /// Strings (or no elements), by code point: UTF-8 byte order.
+    Strings,
+    /// Ints only, exactly.
+    Ints,
+    /// Numbers with at least one float: all as `f64`, as `<` widens them.
+    Floats,
+}
+
+impl BoxedOrder {
+    fn cmp(self, a: &Value, b: &Value) -> Ordering {
+        let num = |v: &Value| match *v {
+            #[allow(clippy::cast_precision_loss)]
+            Value::Int(i) => i as f64,
+            Value::Float(f) => f,
+            _ => 0.0,
+        };
+        match (self, a, b) {
+            (BoxedOrder::Strings, Value::Str(x), Value::Str(y)) => x.cmp(y),
+            (BoxedOrder::Ints, Value::Int(x), Value::Int(y)) => x.cmp(y),
+            (BoxedOrder::Floats, _, _) => cmp_f64(&num(a), &num(b)),
+            // `sortable` let no other pair through.
+            _ => Ordering::Equal,
+        }
+    }
+}
+
+/// Checks that [`Array::sort`] can order the elements of `a` (ints, floats
+/// without `NaN`, or boxed strings or numbers, not mixed) and picks how
+/// boxed elements compare.
+fn sortable(a: &Array) -> Result<BoxedOrder, String> {
+    let nan = |i: usize| Err(format!("sort: element {i} is NaN, which has no order"));
+    match a {
+        Array::Int(_) => Ok(BoxedOrder::Ints),
+        Array::Float(v) => match v.iter().position(|x| x.is_nan()) {
+            Some(i) => nan(i),
+            None => Ok(BoxedOrder::Floats),
+        },
+        Array::Values(v) => {
+            let (mut strings, mut ints, mut floats) = (false, false, false);
+            for (i, x) in v.iter().enumerate() {
+                match x {
+                    Value::Str(_) => strings = true,
+                    Value::Int(_) => ints = true,
+                    Value::Float(f) if f.is_nan() => return nan(i),
+                    Value::Float(_) => floats = true,
+                    other => {
+                        return Err(format!(
+                            "sort: `{}` elements have no order (only int, float and str do)",
+                            other.kind_name()
+                        ));
+                    }
+                }
+                if strings && (ints || floats) {
+                    return Err("sort: cannot order strings and numbers together".to_string());
+                }
+            }
+            Ok(if floats {
+                BoxedOrder::Floats
+            } else if ints {
+                BoxedOrder::Ints
+            } else {
+                BoxedOrder::Strings
+            })
+        }
+        other => {
+            let name = match other.kind() {
+                ArrayKind::Bool => "bool",
+                ArrayKind::Vec2 => "vec2",
+                ArrayKind::Vec3 => "vec3",
+                ArrayKind::Quat => "quat",
+                _ => "entity",
+            };
+            Err(format!(
+                "sort: `{name}` elements have no order (only int, float and str do)"
+            ))
+        }
+    }
+}
+
+/// `<` on floats that are not `NaN` (`sortable` checked).
+fn cmp_f64(a: &f64, b: &f64) -> Ordering {
+    a.partial_cmp(b).unwrap_or(Ordering::Equal)
 }
 
 impl PartialEq for Array {
@@ -838,5 +981,115 @@ mod tests {
         assert_eq!(collected.as_values(), None);
         assert_eq!(Array::default().as_values(), Some(&[][..]));
         assert_eq!(collected.elem_size(), 8);
+    }
+
+    fn ints(v: &[i64]) -> Array {
+        Array::from_values(v.iter().map(|&i| Value::Int(i)).collect())
+    }
+
+    #[test]
+    fn sorts_numbers_and_strings_stably() {
+        let mut a = ints(&[5, -2, 9, 0, -2]);
+        assert_eq!(a.sorted_indices().unwrap(), vec![1, 4, 3, 0, 2]);
+        a.sort().unwrap();
+        assert_eq!(a, ints(&[-2, -2, 0, 5, 9]));
+        assert_eq!(a.kind(), ArrayKind::Int);
+
+        // `-0.0 == 0.0`: equal floats keep their order.
+        let floats = [0.5, 0.0, -0.0, -3.25, f64::INFINITY, f64::NEG_INFINITY];
+        let mut f = Array::from_values(floats.iter().map(|&x| Value::Float(x)).collect());
+        assert_eq!(f.sorted_indices().unwrap(), vec![5, 3, 1, 2, 0, 4]);
+        f.sort().unwrap();
+        let Array::Float(sorted) = &f else {
+            panic!("kind changed")
+        };
+        assert_eq!(
+            sorted.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            [f64::NEG_INFINITY, -3.25, 0.0, -0.0, 0.5, f64::INFINITY]
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>()
+        );
+
+        // Code point order: upper case before lower case, "é" after "z".
+        let words = ["pear", "Apple", "é", "apple", "", "pear"];
+        let mut w = Array::from_values(words.iter().map(|s| Value::str(s)).collect());
+        assert_eq!(w.sorted_indices().unwrap(), vec![4, 1, 3, 0, 5, 2]);
+        w.sort().unwrap();
+        assert_eq!(
+            w.iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect::<Vec<_>>(),
+            ["", "Apple", "apple", "pear", "pear", "é"]
+        );
+
+        // Boxed numbers (a host generalized the array) compare like `<`:
+        // ints exactly, all as floats once a float is among them (so
+        // `2^53` and `2^53 + 1` are equal and keep their order).
+        let big = 1_i64 << 53;
+        let mut boxed = Array::Values(vec![Value::Int(big + 1), Value::Int(big)]);
+        boxed.sort().unwrap();
+        assert_eq!(boxed.to_vec(), [Value::Int(big), Value::Int(big + 1)]);
+        let mut mixed = Array::Values(vec![
+            Value::Float(2.5),
+            Value::Int(big + 1),
+            Value::Int(3),
+            Value::Float(1.0e16),
+            Value::Int(big),
+            Value::Float(-1.0),
+        ]);
+        mixed.sort().unwrap();
+        assert_eq!(
+            mixed.to_vec(),
+            [
+                Value::Float(-1.0),
+                Value::Float(2.5),
+                Value::Int(3),
+                Value::Int(big + 1),
+                Value::Int(big),
+                Value::Float(1.0e16),
+            ]
+        );
+
+        let mut empty = Array::new();
+        empty.sort().unwrap();
+        assert!(empty.sorted_indices().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unordered_elements_are_errors_that_change_nothing() {
+        let mut f = Array::from_values(vec![Value::Float(2.0), Value::Float(f64::NAN)]);
+        let e = f.sort().unwrap_err();
+        assert_eq!(e, "sort: element 1 is NaN, which has no order");
+        assert_eq!(f.sorted_indices().unwrap_err(), e);
+        assert_eq!(f.get(0), Some(Value::Float(2.0)));
+
+        let mut boxed = Array::Values(vec![Value::Int(1), Value::Float(f64::NAN)]);
+        assert!(boxed.sort().unwrap_err().contains("element 1 is NaN"));
+        let mut mixed = Array::Values(vec![Value::Int(2), Value::str("a"), Value::Int(1)]);
+        assert_eq!(
+            mixed.sort().unwrap_err(),
+            "sort: cannot order strings and numbers together"
+        );
+        assert_eq!(mixed.get(0), Some(Value::Int(2)));
+        for (kind, a, b) in samples() {
+            if matches!(kind, ArrayKind::Int | ArrayKind::Float) || a.as_str().is_some() {
+                continue;
+            }
+            let mut arr = Array::from_values(vec![a, b]);
+            let e = arr.sort().unwrap_err();
+            assert!(e.contains("have no order"), "{e}");
+        }
+    }
+
+    #[test]
+    fn reverses_every_kind() {
+        for (_, a, b) in samples() {
+            let mut arr = Array::from_values(vec![a.clone(), b.clone(), b.clone()]);
+            let kind = arr.kind();
+            arr.reverse();
+            assert_eq!(arr, Array::from_values(vec![b.clone(), b, a]));
+            assert_eq!(arr.kind(), kind);
+        }
     }
 }

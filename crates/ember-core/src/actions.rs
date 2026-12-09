@@ -957,6 +957,30 @@ pub fn stick_deadzone(v: Vec2, deadzone: f32, mode: DeadzoneMode) -> Vec2 {
     }
 }
 
+/// Combines the strengths of four actions into one 2D vector, as Godot's
+/// `Input.get_vector(negative_x, positive_x, negative_y, positive_y)` does:
+/// `x = pos_x - neg_x` and `y = pos_y - neg_y`, each strength clamped to
+/// 0..1 (non-finite counts as 0), then a circular `deadzone` (see
+/// [`radial_deadzone`]; 0 for none) and the length clamped to 1, so two
+/// keys held together give a unit diagonal and an analog stick keeps its
+/// partial deflection.
+pub fn four_way_vector(neg_x: f32, pos_x: f32, neg_y: f32, pos_y: f32, deadzone: f32) -> Vec2 {
+    let strength = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    radial_deadzone(
+        Vec2::new(
+            strength(pos_x) - strength(neg_x),
+            strength(pos_y) - strength(neg_y),
+        ),
+        deadzone,
+    )
+}
+
 fn clamp_length(v: Vec2) -> Vec2 {
     let len = v.length();
     if len > 1.0 { v / len } else { v }

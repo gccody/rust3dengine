@@ -35,7 +35,7 @@ infinite projection against Ember's 1000 m far plane).
 | `setup_scene_once_loaded`: play clip 2 ("Run") on repeat, `seek_to(entity index / 10)` unless `--sync` | `play_animation("Run")`, `animation_time = fox index / 10` unless `sync` | ported by hand |
 | `update_fox_rings`: rotate each ring by `±speed / radius · dt` (speed 2 m/s) | `on_update`: the same rotation | ported by hand |
 | `keyboard_animation_control` | `controls()` | ported by hand |
-| Camera at `(1.25, 0.5, 1.5) · 0.8 · r` looking at `0.2 · (x, 0, z)`; 5000 m plane `srgb(0.3, 0.5, 0.3)`; shadow-casting sun `from_euler(ZYX, 0, 1, -π/4)`, cascades to `0.9 r` / `2.8 r` | the same camera (placed by the script for any fox count), plane and sun in `scenes/main.scene.ron`; shadows to 106.4 m (2.8 r at 1000 foxes) | by hand |
+| Camera at `(1.25, 0.5, 1.5) · 0.8 · r` looking at `0.2 · (x, 0, z)`; 5000 m plane `srgb(0.3, 0.5, 0.3)`; shadow-casting sun `from_euler(ZYX, 0, 1, -π/4)`, cascades to `0.9 r` / `2.8 r` | the same camera (placed by the script for any fox count), plane and sun in `scenes/main.scene.ron`; shadows to 2.8 r, set by the script (`env.set_shadow_distance`; the scenes keep 106.4 m, the 1000-fox value, for the editor) | by hand |
 | Bevy's defaults: 10,000 lux sun, exposure EV100 9.7, ambient light 80, TonyMcMapface, MSAA 4x | sun intensity 0.2543 (10,000 lux), `exposure_ev` 5.3 (EV100 9.7), a dim procedural sky as ambient, AgX, MSAA 4x | approximated |
 
 Two things are not exact. Ember has no flat ambient term, so a dim
@@ -107,5 +107,6 @@ Together they took the 1000-fox frame from 7.33 ms to 1.74 ms (4.2 times
 faster) and the 5000-fox frame from 31.3 ms to 10.9 ms (2.9 times). Still
 open, in `docs/backlog.md`: the memory-bound transform pass, clip
 sampling, the serial part of extraction, and the missing features the port
-worked around (flat ambient light, TonyMcMapface, a shadow-distance
-binding, sorting arrays in Spark).
+worked around (flat ambient light, TonyMcMapface). The script fits the
+shadow distance to the crowd as Bevy does (`env.set_shadow_distance(2.8 *
+radius)`) and sorts its frame times with `sort()`.

@@ -241,9 +241,6 @@ the project README). Gaps it showed:
 * **No inline collision geometry.** There are no convex-point or
   triangle-list collider shapes; the converter writes a `.glb` for Godot's
   `ConcavePolygonShape3D`.
-* **Spark:** there is no `input.vector(left, right, up, down)` over four
-  actions (`Input.get_vector`); tests can set only exported script
-  variables.
 
 ## Physics comparison (`projects/physics_tests`, 2026-12-07)
 
@@ -302,9 +299,7 @@ Ember is now faster at both sizes (1.74 against 3.26 ms with 1000 foxes,
   would make the cache check free, and cached draws could be copied on the
   thread pool once their offsets are known.
 * **Missing features met while porting:** no flat ambient light (a dim
-  procedural sky stands in), no TonyMcMapface tonemapper (AgX is used), no
-  `env` binding for the shadow distance (the port sets it in the scene) and
-  no array sort in Spark (the port carries a shell sort).
+  procedural sky stands in) and no TonyMcMapface tonemapper (AgX is used).
 
 ## Godot vehicle comparison (`projects/truck_town`, 2026-12-08)
 
