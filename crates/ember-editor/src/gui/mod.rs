@@ -17,6 +17,7 @@ pub mod curve_graph;
 pub mod data_safety;
 pub mod debugger;
 pub mod dialogs;
+pub mod doc_images;
 pub mod doc_viewer;
 pub mod export_dialog;
 pub mod external_editor;
@@ -63,6 +64,7 @@ mod particle_input_tests;
 pub mod place_palette;
 pub mod play_follow;
 pub mod prefab_ui;
+pub mod prefs_file;
 pub mod previews;
 pub mod prop_rows;
 pub mod recent_projects;
@@ -290,12 +292,12 @@ pub fn prefs_path() -> Option<PathBuf> {
 }
 
 /// Largest preferences file read.
-const MAX_PREFS_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_PREFS_BYTES: usize = 1024 * 1024;
 
 /// Do two JSON values say the same thing? Numbers compare by value at the
 /// precision preferences keep (`f32`): a hand-written `2` and the saved
 /// `2.0` are equal, and so are `0.1` and its `f32` round trip.
-fn same_json(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+pub(crate) fn same_json(a: &serde_json::Value, b: &serde_json::Value) -> bool {
     use serde_json::Value;
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => {
@@ -441,14 +443,15 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     ember_runtime::core::fsutil::atomic_write(path, bytes)
 }
 
-fn save_prefs(prefs: &Prefs) {
-    if prefs.save_blocked {
-        return;
-    }
-    if let Some(p) = prefs_path()
-        && let Err(e) = store_prefs(&p, prefs)
-    {
-        log::warn!("cannot save editor preferences to {}: {e}", p.display());
+/// Saves this editor's preference changes, merged into the file as it is
+/// on disk now (see [`prefs_file`]).
+fn save_prefs(ui: &mut UiState) {
+    if let Err(e) = ui.prefs_file.save(&mut ui.prefs) {
+        let path = ui.prefs_file.path().map(|p| p.display().to_string());
+        log::warn!(
+            "cannot save editor preferences to {}: {e}",
+            path.unwrap_or_default()
+        );
     }
 }
 
@@ -931,6 +934,7 @@ impl App {
 
     fn check_disk(&mut self) {
         script_editor::sync_with_disk(&mut self.core, &mut self.ui);
+        external_editor::report_external_saves(&mut self.core, &mut self.ui);
         data_safety::check_disk(&mut self.core, &mut self.ui);
         // Script buffers a `recovery.restore` call brought back.
         if self.core.has_restored_scripts() {
@@ -1017,6 +1021,12 @@ impl App {
                 capture.as_mut().map(|c| c as &mut dyn FrameCapture),
             )
         };
+        if !effects.prefs_changed.is_empty() {
+            // `prefs.set` / `prefs.bind` wrote the file: show their values.
+            self.ui
+                .prefs_file
+                .adopt(&mut self.ui.prefs, &effects.prefs_changed);
+        }
         if effects.quit {
             self.quit_confirmed = true;
             event_loop.exit();
@@ -1045,7 +1055,7 @@ impl App {
             save_session(&self.core, &self.ui);
             if self.ui.prefs_dirty {
                 self.ui.prefs_dirty = false;
-                save_prefs(&self.ui.prefs);
+                save_prefs(&mut self.ui);
             }
         }
         // Choices made on purpose (shortcuts, the external editor) are
@@ -1053,7 +1063,7 @@ impl App {
         if self.ui.prefs_save_now {
             self.ui.prefs_save_now = false;
             self.ui.prefs_dirty = false;
-            save_prefs(&self.ui.prefs);
+            save_prefs(&mut self.ui);
         }
         self.egui_ctx.set_zoom_factor(self.ui.prefs.ui_scale);
 
@@ -1480,8 +1490,10 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
     let egui_ctx = egui::Context::default();
     theme::install(&egui_ctx);
     let project_dir = core.project_dir.clone();
+    let (prefs, prefs_file) = prefs_file::PrefsFile::load(core.prefs_path.clone());
     let mut ui = UiState {
-        prefs: load_prefs(prefs_path().as_deref()),
+        prefs,
+        prefs_file,
         ..Default::default()
     };
     ui.prefs.touch_recent(&project_dir);
@@ -1531,7 +1543,7 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
     };
     let result = event_loop.run_app(&mut app).map_err(|e| e.to_string());
     save_session(&app.core, &app.ui);
-    save_prefs(&app.ui.prefs);
+    save_prefs(&mut app.ui);
     remove_session(&project_dir);
     // Unsaved work the user did not discard (a quit over RPC, say) keeps a
     // recovery copy for the next start.

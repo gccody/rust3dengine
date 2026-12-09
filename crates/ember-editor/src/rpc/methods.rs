@@ -99,6 +99,9 @@ pub fn frame_stats_json(stats: &ember_runtime::renderer::FrameStats) -> Value {
 pub struct Effects {
     /// The client asked the editor to quit.
     pub quit: bool,
+    /// Preferences changed in the preferences file (setting names, see
+    /// [`super::prefs`]): a running editor window takes them over.
+    pub prefs_changed: Vec<String>,
 }
 
 /// Method documentation entry.
@@ -2382,7 +2385,8 @@ pub fn dispatch(
                 "total_triangles": geo.triangles.len(),
             }))
         }
-        _ => super::gameplay::dispatch(core, method, p)
+        _ => super::prefs::dispatch(core, method, p, effects)
+            .or_else(|| super::gameplay::dispatch(core, method, p))
             .or_else(|| super::debug::dispatch(core, method, p))
             .or_else(|| super::level::dispatch(core, method, p))
             .or_else(|| super::workflow::dispatch(core, method, p))
@@ -2446,6 +2450,7 @@ pub fn all_methods() -> impl Iterator<Item = &'static MethodDoc> {
         .chain(super::rendering::METHODS)
         .chain(super::lighting::METHODS)
         .chain(super::authoring::METHODS)
+        .chain(super::prefs::METHODS)
 }
 
 fn play_state(core: &EditorCore) -> Value {

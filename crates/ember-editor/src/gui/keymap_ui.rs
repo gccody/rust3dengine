@@ -278,6 +278,16 @@ fn body(u: &mut Ui, ui: &mut UiState, map: &Keymap) {
             .small(),
         );
     }
+    for (_, _, warning) in map.game_key_warnings() {
+        u.add(
+            egui::Label::new(
+                RichText::new(format!("{}  {warning}", icons::WARNING))
+                    .color(PALETTE.warning)
+                    .small(),
+            )
+            .wrap(),
+        );
+    }
     for c in &conflicts {
         u.label(
             RichText::new(format!(

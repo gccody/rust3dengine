@@ -3334,3 +3334,50 @@ fn agent_profiles_play_mode_frames() {
         .is_err()
     );
 }
+
+#[test]
+fn agent_changes_editor_preferences() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(&dir.path().join("game"), true).unwrap();
+    core.set_audio_enabled(false);
+    let prefs_path = dir.path().join("config/editor_prefs.json");
+    core.prefs_path = Some(prefs_path.clone());
+    // Another editor's change, made before the agent's: it must survive.
+    std::fs::create_dir_all(prefs_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &prefs_path,
+        r#"{"ui_scale": 1.5, "recent_projects": ["/x"]}"#,
+    )
+    .unwrap();
+    serve(&mut core, |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        let r = call(
+            &mut c,
+            "prefs.set",
+            json!({"values": {"camera_speed": 3.0}}),
+        );
+        assert_eq!(r["changed"], json!(["camera_speed"]));
+        let r = call(
+            &mut c,
+            "prefs.bind",
+            json!({"command": "debug_pause", "keys": ["B"]}),
+        );
+        assert!(r["warnings"][0].as_str().unwrap().contains("Pause Scripts"));
+        let r = call(&mut c, "prefs.get", json!({}));
+        assert_eq!(r["prefs"]["ui_scale"], json!(1.5));
+        assert_eq!(r["prefs"]["recent_projects"], json!(["/x"]));
+        assert_eq!(r["prefs"]["camera_speed"], json!(3.0));
+        assert_eq!(
+            r["prefs"]["keymap"]["overrides"]["debug_pause"],
+            json!(["B"])
+        );
+        let e = c
+            .call("prefs.set", json!({"values": {"no_such_setting": 1}}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(e.code, codes::INVALID_PARAMS);
+        let r = call(&mut c, "prefs.external_editors", json!({}));
+        assert!(r["presets"].as_array().unwrap().len() >= 5);
+    });
+}
