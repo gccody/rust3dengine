@@ -876,7 +876,7 @@ impl App {
                         hierarchy::reveal(self.core.active_world(), &mut self.ui, root);
                     }
                 }
-                Action::DropAsset { path, pos } => {
+                Action::DropAsset { path, pos, whole } => {
                     let Some(gpu) = &mut self.gpu else { continue };
                     let rect = self.ui.viewport_rect;
                     let size = Vec2::new(rect.width(), rect.height());
@@ -909,6 +909,28 @@ impl App {
                     } else {
                         None
                     };
+                    // A material goes onto the primitive under the cursor
+                    // (the triangle-exact cast knows which); Shift, or a mesh
+                    // the cast cannot see, takes the whole mesh.
+                    if lower.ends_with(ember_runtime::core::lookdev::MATERIAL_EXTENSION) {
+                        let cast = self.core.raycast_surface(o, d, &[], false);
+                        let (target, part) = match cast.and_then(|h| Some((h.entity?, h.primitive)))
+                        {
+                            Some((id, part)) => (Some(id), part.filter(|_| !whole)),
+                            None => (onto, None),
+                        };
+                        match target {
+                            Some(id) => commands::drop_material(
+                                &mut self.core,
+                                &mut self.ui,
+                                id,
+                                part,
+                                &path,
+                            ),
+                            None => self.ui.error("Drop the material onto a mesh to use it"),
+                        }
+                        continue;
+                    }
                     let before = self.core.selection.primary();
                     commands::drop_asset(&mut self.core, &mut self.ui, &path, Some(point), onto);
                     if path.to_lowercase().ends_with(".prefab.ron")
@@ -1107,6 +1129,13 @@ impl App {
         let gpu = self.gpu.as_mut().expect("gpu initialized");
         gpu.egui_state
             .handle_platform_output(&gpu.window, std::mem::take(&mut full.platform_output));
+        // A panel asked for the system clipboard (egui only sees it on a
+        // paste key): read it now, bounded, for the next frame.
+        if let Some(who) = self.ui.clipboard_wanted.take() {
+            let text = gpu.egui_state.clipboard_text().unwrap_or_default();
+            self.ui.clipboard_text = Some((who, text));
+            self.egui_ctx.request_repaint();
+        }
         let textures = std::mem::take(&mut full.textures_delta);
         for (id, deltas) in &textures.set {
             for delta in deltas {

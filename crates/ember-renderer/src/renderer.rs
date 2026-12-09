@@ -21,7 +21,9 @@ mod stats;
 mod trails;
 mod wire;
 
-pub use stats::{CpuTiming, FrameStats, GPU_PASS_GROUPS, GpuTiming, PassTiming, ShadowTileStats};
+pub use stats::{
+    CpuTiming, FrameStats, GPU_DETAILS, GPU_PASS_GROUPS, GpuTiming, PassTiming, ShadowTileStats,
+};
 
 /// Device features the renderer uses for GPU pass timing when the adapter has them.
 pub(crate) const TIMING_FEATURES: wgpu::Features = stats::GpuTimer::FEATURES;
@@ -1540,12 +1542,15 @@ impl Renderer {
 
     /// What the last rendered frame cost: draw calls, triangles and (while
     /// GPU timing is on and the GPU supports timestamp queries) GPU time per
-    /// pass group of a recent frame. Probe captures are not counted.
+    /// pass group and of the passes inside them (shadow cascades, forward
+    /// draw groups) of a recent frame. Probe captures are not counted.
     pub fn frame_stats(&self) -> FrameStats {
+        let latest = self.gpu_timer.as_ref().and_then(stats::GpuTimer::latest);
         FrameStats {
             draw_calls: self.last_counts.0,
             triangles: self.last_counts.1,
-            gpu_passes: self.gpu_timer.as_ref().and_then(stats::GpuTimer::latest),
+            gpu_passes: latest.as_ref().map(|(groups, _)| groups.clone()),
+            gpu_details: latest.map(|(_, details)| details),
             cpu: self.cpu_timings.clone(),
             local_shadow_tiles: self.last_shadow_tiles.clone(),
         }

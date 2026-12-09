@@ -477,6 +477,7 @@ impl EditorCore {
                 point: origin + dir * t,
                 normal: if dir.y < 0.0 { Vec3::Y } else { Vec3::NEG_Y },
                 distance: t,
+                primitive: None,
             });
         let mut hit = match (mesh, plane) {
             (Some(m), Some(p)) => {
@@ -493,6 +494,7 @@ impl EditorCore {
                 point: origin + dir * 10.0,
                 normal: -dir,
                 distance: 10.0,
+                primitive: None,
             },
         };
         if let Some(step) = snap {

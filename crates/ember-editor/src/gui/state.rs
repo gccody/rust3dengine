@@ -190,6 +190,9 @@ pub enum Action {
         path: String,
         /// Viewport-local position in points.
         pos: Vec2,
+        /// Shift was held: a material goes onto the whole mesh instead of
+        /// the primitive under the cursor.
+        whole: bool,
     },
     /// Quit the editor (after confirmation).
     Quit,
@@ -552,6 +555,12 @@ pub struct UiState {
     pub detected_editors: Option<Vec<super::external_editor::DetectedEditor>>,
     /// Pictures of the documentation window.
     pub doc_images: super::doc_images::DocImages,
+    /// Who asked to read the system clipboard this frame (the app reads it
+    /// after the frame, see `clipboard_text`).
+    pub clipboard_wanted: Option<String>,
+    /// The system clipboard's text, read for the requester named first
+    /// (empty when the clipboard holds no text).
+    pub clipboard_text: Option<(String, String)>,
     /// Command palette (Ctrl+P) state.
     pub palette: Option<PaletteState>,
     /// Smoothed frame time in milliseconds (viewport statistics).
@@ -757,6 +766,8 @@ impl Default for UiState {
             external_watch: Default::default(),
             detected_editors: None,
             doc_images: Default::default(),
+            clipboard_wanted: None,
+            clipboard_text: None,
             palette: None,
             frame_ms: 0.0,
             frame_parts: [0.0; 3],

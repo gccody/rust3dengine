@@ -7,27 +7,34 @@ mod common;
 use common::{draw, gray, plain_settings, render, setup};
 use ember_renderer::glam::{Mat4, Vec2, Vec3};
 use ember_renderer::{
-    CameraDesc, FrameDesc, FrameStats, GPU_PASS_GROUPS, GPU_TIMING_LEASE_FRAMES, GpuContext,
-    GpuTiming, MeshData, Renderer, wgpu,
+    CameraDesc, FrameDesc, FrameStats, GPU_DETAILS, GPU_PASS_GROUPS, GPU_TIMING_LEASE_FRAMES,
+    GpuContext, GpuTiming, MeshData, Renderer, wgpu,
 };
 
 /// Renders `frames` frames of two quads and returns the statistics.
 fn run(ctx: &GpuContext, renderer: &mut Renderer, frames: usize) -> FrameStats {
+    run_with(ctx, renderer, frames, false)
+}
+
+/// [`run`], with the sun's shadow cascades (`shadows`), the quads casting.
+fn run_with(ctx: &GpuContext, renderer: &mut Renderer, frames: usize, shadows: bool) -> FrameStats {
     let mut settings = plain_settings();
-    settings.shadows.enabled = false;
+    settings.shadows.enabled = shadows;
+    settings.shadows.cascades = 2;
     let plane = renderer.create_mesh(ctx, &MeshData::plane(Vec2::splat(4.0), 0));
     let draws = [
-        draw(plane, gray(0.5, 0.5), Mat4::IDENTITY, false),
+        draw(plane, gray(0.5, 0.5), Mat4::IDENTITY, shadows),
         draw(
             plane,
             gray(0.5, 0.5),
             Mat4::from_translation(Vec3::new(0.0, 0.5, 0.0)),
-            false,
+            shadows,
         ),
     ];
     let camera = CameraDesc::look_at(Vec3::new(0.0, 4.0, 6.0), Vec3::ZERO, 0.9, 0.1, 100.0);
     let frame = FrameDesc {
         draws: &draws,
+        sun: Some(ember_renderer::DirectionalLightDesc::default()),
         ..FrameDesc::new(camera, &settings)
     };
     for _ in 0..frames {
@@ -57,6 +64,53 @@ fn check_timings(stats: &FrameStats, how: &str) {
     );
 }
 
+fn detail_names(stats: &FrameStats) -> Vec<&'static str> {
+    stats
+        .gpu_details
+        .as_ref()
+        .map(|d| d.iter().map(|t| t.name).collect())
+        .unwrap_or_default()
+}
+
+/// Checks the detail timings: the `cascades` are there (with GPU time),
+/// and the forward draw groups exactly when timed inside passes.
+fn check_details(stats: &FrameStats, cascades: &[&str], inside_passes: bool, how: &str) {
+    let details = stats
+        .gpu_details
+        .as_ref()
+        .unwrap_or_else(|| panic!("{how}: details with the groups"));
+    assert!(
+        details.iter().all(|t| t.ms.is_finite() && t.ms >= 0.0),
+        "{how}: {details:?}"
+    );
+    let names = detail_names(stats);
+    for c in cascades {
+        assert!(names.contains(c), "{how}: {c} in {names:?}");
+    }
+    let cascade_ms: f32 = details
+        .iter()
+        .filter(|t| t.name.starts_with("Shadow cascade"))
+        .map(|t| t.ms)
+        .sum();
+    assert!(cascade_ms > 0.0, "{how}: cascades take time: {details:?}");
+    // Inside the Shadows group.
+    let shadows = stats.gpu_passes.as_ref().unwrap()[0].ms;
+    assert!(
+        cascade_ms <= shadows * 1.01 + 0.01,
+        "{how}: {cascade_ms} > {shadows}"
+    );
+    assert_eq!(
+        names.contains(&"Opaque draws"),
+        inside_passes,
+        "{how}: {names:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .all(|n| GPU_DETAILS.iter().any(|(d, _)| d == n))
+    );
+}
+
 #[test]
 fn frame_stats_count_draws_triangles_and_time_passes() {
     let Some((ctx, mut renderer)) = setup() else {
@@ -83,10 +137,34 @@ fn frame_stats_count_draws_triangles_and_time_passes() {
     }
     renderer.set_gpu_timing(GpuTiming::On);
     check_timings(&run(&ctx, &mut renderer, 4), "on");
+    // Inside the groups: each cascade, and the forward draw groups where
+    // the device times inside passes.
+    let inside = features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES);
+    let stats = run_with(&ctx, &mut renderer, 4, true);
+    check_timings(&stats, "on, with shadows");
+    check_details(
+        &stats,
+        &["Shadow cascade 1", "Shadow cascade 2"],
+        inside,
+        "on",
+    );
+    let stats = run(&ctx, &mut renderer, 4);
+    let names = detail_names(&stats);
+    assert!(
+        !names.iter().any(|n| n.starts_with("Shadow")),
+        "no shadows, no cascades: {names:?}"
+    );
 
     // The path devices without TIMESTAMP_QUERY_INSIDE_ENCODERS (Metal) use.
     renderer.set_gpu_timing(GpuTiming::PassMarkers);
     check_timings(&run(&ctx, &mut renderer, 4), "marker passes");
+    let stats = run_with(&ctx, &mut renderer, 4, true);
+    check_details(
+        &stats,
+        &["Shadow cascade 1", "Shadow cascade 2"],
+        false,
+        "marker passes",
+    );
 
     // Off again: no measurements.
     renderer.set_gpu_timing(GpuTiming::Off);

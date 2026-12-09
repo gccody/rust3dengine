@@ -49,6 +49,10 @@ const MAX_GROUND_DISTANCE: f32 = 10_000.0;
 struct LocalMesh {
     vertices: Vec<Vec3>,
     triangles: Vec<[u32; 3]>,
+    /// Where each primitive's triangles end in `triangles` (exclusive,
+    /// ascending): triangle `t` belongs to the first primitive whose end is
+    /// above `t`. Empty when the split is unknown.
+    part_ends: Vec<u32>,
     /// Distinct vertex positions (a cube has 24 vertices but 8 corners).
     corners: Vec<Vec3>,
     min: Vec3,
@@ -56,12 +60,40 @@ struct LocalMesh {
 }
 
 impl LocalMesh {
+    #[cfg(test)]
     fn new(vertices: Vec<Vec3>, triangles: Vec<[u32; 3]>) -> Option<Self> {
+        Self::with_parts(vertices, triangles, &[])
+    }
+
+    /// A mesh whose triangles come from primitives of `parts` triangles each
+    /// (in order; ignored unless they add up to the triangle count).
+    fn with_parts(vertices: Vec<Vec3>, triangles: Vec<[u32; 3]>, parts: &[u32]) -> Option<Self> {
         let count = u32::try_from(vertices.len()).ok()?;
-        let triangles: Vec<[u32; 3]> = triangles
-            .into_iter()
-            .filter(|t| t.iter().all(|i| *i < count))
-            .collect();
+        let total: u64 = parts.iter().map(|&p| u64::from(p)).sum();
+        let parts = if total == triangles.len() as u64 {
+            parts
+        } else {
+            &[]
+        };
+        // Drop broken triangles, keeping each primitive's range right.
+        let mut part_ends = Vec::with_capacity(parts.len());
+        let mut kept = Vec::with_capacity(triangles.len());
+        let mut part = 0;
+        let mut part_end = parts.first().copied().unwrap_or(0) as usize;
+        for (i, t) in triangles.into_iter().enumerate() {
+            while !parts.is_empty() && i >= part_end && part < parts.len() {
+                part_ends.push(kept.len() as u32);
+                part += 1;
+                part_end += parts.get(part).copied().unwrap_or(0) as usize;
+            }
+            if t.iter().all(|i| *i < count) {
+                kept.push(t);
+            }
+        }
+        while part_ends.len() < parts.len() {
+            part_ends.push(kept.len() as u32);
+        }
+        let triangles = kept;
         let vertices: Vec<Vec3> = vertices.into_iter().map(sanitize).collect();
         let (min, max) = vertices.iter().fold(
             (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
@@ -88,10 +120,20 @@ impl LocalMesh {
         Some(Self {
             vertices,
             triangles,
+            part_ends,
             corners,
             min,
             max,
         })
+    }
+
+    /// The primitive (material slot index) triangle `t` belongs to.
+    fn part_of(&self, t: usize) -> Option<usize> {
+        if self.part_ends.is_empty() {
+            return None;
+        }
+        Some(self.part_ends.partition_point(|&end| end as usize <= t))
+            .filter(|&p| p < self.part_ends.len())
     }
 
     /// Ray parameter where the local-space ray enters the bounding box.
@@ -165,10 +207,10 @@ impl LevelGeometry {
         {
             self.stamps.insert(path.clone(), self.assets.modified(path));
         }
-        let mesh =
-            self.provider.mesh(source).ok().and_then(|g| {
-                LocalMesh::new(g.vertices.clone(), g.triangles.clone()).map(Arc::new)
-            });
+        let parts = self.provider.primitive_parts(source).unwrap_or_default();
+        let mesh = self.provider.mesh(source).ok().and_then(|g| {
+            LocalMesh::with_parts(g.vertices.clone(), g.triangles.clone(), &parts).map(Arc::new)
+        });
         self.meshes.insert(source.clone(), mesh.clone());
         mesh
     }
@@ -198,6 +240,10 @@ pub struct SurfaceHit {
     pub normal: Vec3,
     /// Distance from the ray origin.
     pub distance: f32,
+    /// The primitive of the entity's mesh that was hit (its material slot
+    /// index, see `MeshRenderer::material_slots`), when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primitive: Option<usize>,
 }
 
 /// What [`EditorCore::snap_vertex`] did.
@@ -317,7 +363,7 @@ fn raycast(
             continue;
         }
         let normal_matrix = inv.transpose();
-        for t in &mesh.triangles {
+        for (index, t) in mesh.triangles.iter().enumerate() {
             let [a, b, c] = t.map(|i| mesh.vertices[i as usize]);
             let Some((t, n)) = ray_triangle(lo, ld, a, b, c) else {
                 continue;
@@ -335,6 +381,7 @@ fn raycast(
                     point: origin + d * t,
                     normal: wn,
                     distance: t,
+                    primitive: mesh.part_of(index),
                 });
             }
         }
@@ -347,6 +394,7 @@ fn raycast(
                 point: Vec3::new(origin.x + d.x * t, 0.0, origin.z + d.z * t),
                 normal: Vec3::Y,
                 distance: t,
+                primitive: None,
             });
         }
     }

@@ -186,16 +186,34 @@ pub fn clipboard_text(section: &Section, settings: &SceneSettings) -> String {
     serde_json::to_string_pretty(&body).unwrap_or_default()
 }
 
+/// Longest clipboard text read as settings (a section's settings are a
+/// few hundred bytes; the clipboard may hold anything).
+pub const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
+
 /// The values in a clipboard text made by [`clipboard_text`] (or a bare
-/// object of paths).
+/// object of paths). The text comes from the system clipboard, so anything
+/// else (too long, not JSON, not an object) is refused with a message.
 pub fn parse_clipboard(text: &str) -> Result<Json, String> {
+    if text.len() > MAX_CLIPBOARD_BYTES {
+        return Err(format!(
+            "the clipboard holds {} KB of text, not scene settings (copy a section first)",
+            text.len() / 1024
+        ));
+    }
+    if text.trim().is_empty() {
+        return Err("the clipboard is empty (copy a section first)".into());
+    }
     let v: Json = serde_json::from_str(text.trim()).map_err(|_| {
         "the clipboard does not hold scene settings (copy a section first)".to_string()
     })?;
-    Ok(match v.get("values") {
+    let values = match v.get("values") {
         Some(values) => values.clone(),
         None => v,
-    })
+    };
+    if !values.is_object() {
+        return Err("the clipboard does not hold scene settings (copy a section first)".into());
+    }
+    Ok(values)
 }
 
 /// Environment keys no section owns (edited generically under "Other
