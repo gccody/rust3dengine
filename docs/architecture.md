@@ -835,7 +835,10 @@ and are deleted with their asset and are hidden in the asset browser. The
 inspector shows an image's settings, sizes and previews (HDRI panoramas, LUT
 before/after) when it is clicked (`gui::texture_ui`).
 Extraction writes a model's materials as `.material.ron` assets (embedded
-textures as PNG files) and assigns them as per-primitive `material_slots`.
+textures as PNG files) and assigns them as per-primitive `material_slots`,
+keyed by glTF material name (`material_slot_names`) so they survive a
+re-export that reorders primitives and reach LOD levels with materials of
+their own (`ModelMaterials::slots_for`).
 `EditorCore::effective_materials` resolves what each primitive renders with
 by the renderer's rules (`lookdev::layer_material`), so the inspector shows
 effective values instead of inline fields that do not apply. Asset

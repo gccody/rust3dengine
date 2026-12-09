@@ -1090,6 +1090,10 @@ impl EditorCore {
                     Ok(extracted) => {
                         settings.materials =
                             extracted.materials.iter().cloned().map(Some).collect();
+                        settings.material_names = self
+                            .model_materials(&model_path)
+                            .map(|m| m.keys.clone())
+                            .unwrap_or_default();
                         report.materials.extend(extracted.materials);
                         report.textures.extend(extracted.textures);
                     }

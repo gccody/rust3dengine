@@ -1817,6 +1817,7 @@ pub use import::{
     settings_path as import_settings_path,
 };
 mod materials;
+pub(crate) use materials::lod_level_nodes;
 pub use materials::{
     EffectiveMaterial, ExtractedMaterials, MaterialSource, ModelMaterials, reset_asset_tint,
 };

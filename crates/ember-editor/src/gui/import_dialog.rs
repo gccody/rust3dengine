@@ -596,6 +596,7 @@ pub fn show_settings(
                         .clicked()
                 {
                     d.settings.materials.clear();
+                    d.settings.material_names.clear();
                 }
             });
             let mut collision = CollisionImport::ALL

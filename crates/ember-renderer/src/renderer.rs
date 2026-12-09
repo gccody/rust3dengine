@@ -126,6 +126,10 @@ pub struct ImportedModel {
     pub animations: Vec<GltfAnimation>,
     /// Problems that did not fail the import (e.g. ignored skins), for user-facing logs.
     pub warnings: Vec<String>,
+    /// The glTF materials' names in document order (indexed by
+    /// [`ImportedNode::primitive_materials`]; empty when unnamed), so callers can address
+    /// materials by name.
+    pub material_names: Vec<String>,
 }
 
 impl ImportedModel {
@@ -1392,6 +1396,7 @@ impl Renderer {
         model.skins = scene.skins.clone();
         model.animations = scene.animations.clone();
         model.warnings = scene.warnings.clone();
+        model.material_names = scene.materials.iter().map(|m| m.name.clone()).collect();
         Ok(())
     }
 

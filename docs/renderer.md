@@ -1090,9 +1090,16 @@ of the lights uniform, so they cost nothing per draw.
   with `vertical_gradient_equirect` and uploads it like an HDRI), `ssao.direct_lighting`, `shadows.local_*`).
 - Material assets: a mesh renderer's `material_asset` (`.material.ron`, every `material`
   field optional) replaces its inline material and, for glTF meshes, the model's own
-  materials. glTF meshes also have per-primitive `material_slots` (one optional material
-  asset per primitive of the node's mesh, in primitive order; editor "Extract materials"
-  fills them). Precedence per primitive: slot asset, material asset, the inline material with
+  materials. glTF meshes also have per-primitive `material_slots` (optional material
+  assets; editor "Extract materials" and dropping a material on a part fill them). Each slot
+  is keyed in `material_slot_names` by its glTF material's name (when the model has one
+  material of that name), so it stays on that material when a re-export reorders the
+  primitives, and applies to the coarser LOD levels' primitives with that material,
+  including a level's own materials (extra slots past the node's primitives). Slots without
+  a key (older scenes, unnamed or duplicate names) go by primitive index, and a LOD level
+  uses the slot of the own primitive with the same glTF material
+  (`MeshRenderer::material_slot_for`). The model's import settings remember extracted
+  materials by name the same way (`ModelImportSettings::extracted_materials`). Precedence per primitive: slot asset, material asset, the inline material with
   `override_asset`, then the glTF's own material. `material_overrides` (`metallic`,
   `roughness`, `emissive`, `emissive_strength`, `normal_scale`, `occlusion_strength`,
   `uv_transform`, each optional) then replace single values of whichever material applies,

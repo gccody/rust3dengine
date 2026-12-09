@@ -1665,19 +1665,14 @@ impl SceneRenderer {
         ))
     }
 
-    /// The material of primitive `index` of a glTF mesh from its slot asset, if it has a
-    /// loadable one.
+    /// The material of a glTF primitive from its slot asset `path` (see [`slot_asset`]), if
+    /// it loads.
     fn slot_material(
         &mut self,
         assets: &dyn AssetSource,
         mr: &MeshRenderer,
-        index: usize,
+        path: &str,
     ) -> Option<Material> {
-        let path = mr
-            .material_slots
-            .get(index)?
-            .as_deref()
-            .filter(|p| !p.is_empty())?;
         self.layered_asset(assets, mr, path)
     }
 
@@ -2261,8 +2256,8 @@ impl SceneRenderer {
                     None
                 };
                 for (index, (mesh, asset_material)) in n.primitives.iter().enumerate() {
-                    let slot = slot_index(&model, &mr.mesh, path, *node, index)
-                        .and_then(|i| self.slot_material(assets, mr, i));
+                    let slot = slot_asset(&model, mr, path, *node, index)
+                        .and_then(|p| self.slot_material(assets, mr, p));
                     let material = match (slot, &override_material) {
                         (Some(m), _) => self.material(ctx, assets, &m),
                         (None, Some(m)) => *m,
@@ -3348,38 +3343,51 @@ fn slot_samplers(m: &Material) -> [Option<SamplerOptions>; 5] {
 
 /// A glTF model's own material with the entity's overrides and inline tint layered on, the
 /// same rules as [`lookdev::layer_material`] in renderer terms.
-/// Which material slot of the mesh renderer applies to primitive `index` of node `node` of
-/// the model at `path`. Slots are numbered by the primitives of the mesh renderer's own node
-/// (`own`); a LOD level drawn instead uses the slot of the own primitive with the same glTF
-/// material, so an extracted material follows the model to its coarser levels instead of
-/// landing on whatever primitive has the same position.
-fn slot_index(
+/// The slot asset of the mesh renderer that applies to primitive `index` of node `node` of
+/// the model at `path` ([`MeshRenderer::material_slot`]). Slots belong to the model of the
+/// mesh renderer's own node (`mr.mesh`): they are found by the primitive's glTF material
+/// name, else by its position in the own node; a LOD level drawn instead uses the position
+/// of the own primitive with the same glTF material, so an extracted material follows the
+/// model to its coarser levels instead of landing on whatever primitive has the same
+/// position, and a level's own materials find their slots by name.
+fn slot_asset<'a>(
     model: &ImportedModel,
-    own: &MeshSource,
+    mr: &'a MeshRenderer,
     path: &str,
     node: usize,
     index: usize,
-) -> Option<usize> {
+) -> Option<&'a str> {
+    if mr.material_slots.is_empty() {
+        return None;
+    }
     let MeshSource::Gltf {
         path: own_path,
         node: own_node,
-    } = own
+    } = &mr.mesh
     else {
         return None;
     };
     if own_path != path {
         return None;
     }
-    if *own_node == node {
-        return Some(index);
-    }
-    let material = (*model.nodes.get(node)?.primitive_materials.get(index)?)?;
-    model
-        .nodes
-        .get(*own_node)?
-        .primitive_materials
-        .iter()
-        .position(|m| *m == Some(material))
+    let material = *model.nodes.get(node)?.primitive_materials.get(index)?;
+    let position = if *own_node == node {
+        Some(index)
+    } else {
+        material.and_then(|m| {
+            model
+                .nodes
+                .get(*own_node)?
+                .primitive_materials
+                .iter()
+                .position(|o| *o == Some(m))
+        })
+    };
+    let names = &model.material_names;
+    let key = material.map_or("", |m| ember_core::material_slot_key(names, m));
+    mr.material_slot(position, key, |k| {
+        (0..names.len()).any(|m| ember_core::material_slot_key(names, m) == k)
+    })
 }
 
 fn layer_params(mut m: MaterialParams, mr: &MeshRenderer) -> MaterialParams {
@@ -3604,6 +3612,7 @@ mod tests {
 
     /// Slots number the primitives of the mesh renderer's own node; a LOD level uses the
     /// slot of the own primitive with the same glTF material, not the same position.
+    /// Named slots follow their material through reorders and onto a level's own materials.
     #[test]
     fn lod_levels_use_the_slot_of_their_gltf_material() {
         let node = |materials: Vec<Option<usize>>| ember_renderer::ImportedNode {
@@ -3624,22 +3633,45 @@ mod tests {
                 // A coarser level with the materials in the other order and a third one.
                 node(vec![Some(1), Some(0), Some(2), None]),
             ],
+            material_names: vec!["a".into(), "b".into(), "c".into()],
             ..ImportedModel::default()
         };
         let own = MeshSource::Gltf {
             path: "m.glb".into(),
             node: 0,
         };
-        assert_eq!(slot_index(&model, &own, "m.glb", 0, 1), Some(1));
-        assert_eq!(slot_index(&model, &own, "m.glb", 1, 0), Some(1));
-        assert_eq!(slot_index(&model, &own, "m.glb", 1, 1), Some(0));
-        assert_eq!(slot_index(&model, &own, "m.glb", 1, 2), None, "no slot");
-        assert_eq!(slot_index(&model, &own, "m.glb", 1, 3), None, "default");
-        assert_eq!(slot_index(&model, &own, "other.glb", 0, 0), None);
-        assert_eq!(
-            slot_index(&model, &MeshSource::default(), "m.glb", 0, 0),
-            None
-        );
+        // Unnamed slots (older scenes): by position.
+        let by_index = MeshRenderer {
+            mesh: own.clone(),
+            material_slots: vec![Some("0".into()), Some("1".into())],
+            ..MeshRenderer::default()
+        };
+        let slot = |mr: &MeshRenderer, path: &str, node: usize, index: usize| {
+            slot_asset(&model, mr, path, node, index).map(str::to_string)
+        };
+        assert_eq!(slot(&by_index, "m.glb", 0, 1).as_deref(), Some("1"));
+        assert_eq!(slot(&by_index, "m.glb", 1, 0).as_deref(), Some("1"));
+        assert_eq!(slot(&by_index, "m.glb", 1, 1).as_deref(), Some("0"));
+        assert_eq!(slot(&by_index, "m.glb", 1, 2), None, "no slot");
+        assert_eq!(slot(&by_index, "m.glb", 1, 3), None, "default");
+        assert_eq!(slot(&by_index, "other.glb", 0, 0), None);
+        let elsewhere = MeshRenderer {
+            mesh: MeshSource::default(),
+            ..by_index.clone()
+        };
+        assert_eq!(slot(&elsewhere, "m.glb", 0, 0), None);
+        // Named slots, written for the opposite primitive order, plus the level's own `c`.
+        let named = MeshRenderer {
+            mesh: own,
+            material_slots: vec![Some("B".into()), Some("A".into()), Some("C".into())],
+            material_slot_names: vec!["b".into(), "a".into(), "c".into()],
+            ..MeshRenderer::default()
+        };
+        assert_eq!(slot(&named, "m.glb", 0, 0).as_deref(), Some("A"));
+        assert_eq!(slot(&named, "m.glb", 0, 1).as_deref(), Some("B"));
+        assert_eq!(slot(&named, "m.glb", 1, 0).as_deref(), Some("B"));
+        assert_eq!(slot(&named, "m.glb", 1, 2).as_deref(), Some("C"));
+        assert_eq!(slot(&named, "m.glb", 1, 3), None, "default");
     }
 
     #[test]

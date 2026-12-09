@@ -39,12 +39,9 @@ file.
 
 * The Import dialog uses its own file browser, not the system's file
   dialog (a native dialog needs a portal/GTK dependency per platform).
-* Material slots address a node's primitives by index; a model whose
-  primitive order changes on re-export keeps the old assignment.
-* LOD levels use the slot of the finest level's primitive with the same
-  glTF material; a level with materials of its own (e.g. `lod_rock.glb`,
-  one material per level) keeps the model's materials, not the extracted
-  assets of those materials.
+* Material slots follow their glTF material by name; slots of unnamed
+  materials, or of names used by several materials of one model, still go
+  by primitive index and move with a reorder.
 
 ## Look-dev UI (r6)
 
