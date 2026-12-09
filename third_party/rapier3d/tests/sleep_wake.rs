@@ -1,3 +1,4 @@
+// Modified for Ember: see third_party/README.md.
 use rapier3d::prelude::*;
 
 /// A body woken by an impulse (colliders barely moved) takes the contact-recycling
@@ -811,4 +812,28 @@ fn slow_drift_does_not_sleep_mid_motion() {
         w.bodies[creeper].is_sleeping(),
         "a body creeping below the sleep threshold may sleep"
     );
+}
+
+/// A resting body spawned away from the origin falls asleep after the same number of steps
+/// as one spawned at it. The sleep drift test compares each pose with the previous step's;
+/// before the first step that was the identity, so the first step read the spawn as a jump
+/// and a crowd of resting bodies (Ember's 20,000 floating boxes) stayed awake one step longer.
+#[test]
+fn spawned_bodies_sleep_as_soon_as_bodies_at_the_origin() {
+    let steps_to_sleep = |at: Vector| {
+        let mut world = PhysicsWorld::new();
+        world.gravity = Vector::ZERO;
+        let (body, _) = world.insert(
+            RigidBodyBuilder::dynamic().translation(at),
+            ColliderBuilder::cuboid(0.5, 0.5, 0.5),
+        );
+        (1..200)
+            .find(|_| {
+                world.step();
+                world.bodies[body].is_sleeping()
+            })
+            .expect("a resting body falls asleep")
+    };
+    let at_origin = steps_to_sleep(Vector::ZERO);
+    assert_eq!(steps_to_sleep(Vector::new(40.0, 3.0, -25.0)), at_origin);
 }

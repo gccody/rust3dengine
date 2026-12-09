@@ -98,6 +98,27 @@ use events::EventCollector;
 use joints::JointState;
 use shapes::{MeshShapeKey, ShapeCache};
 
+/// Position iterations per step (rapier's `num_position_iterations`, a pass
+/// patched in for Ember: see `third_party/README.md`).
+///
+/// Bodies spawned into each other (a pile dropped into one spot, a prefab
+/// instanced inside another) penetrate deeply. The velocity solve alone
+/// separates them at its 3 m/s corrective-velocity cap, which kept the
+/// 300,000 contacts of `projects/physics_tests`' pile-ups alive for a dozen
+/// steps, and throws the bodies out at that speed once they are apart. The
+/// pass moves deeply penetrating bodies apart directly (no velocity is
+/// added) and runs only in steps where some contact is deeper than 2 cm, so
+/// resting stacks and ordinary contacts are simulated exactly as without
+/// it. Two iterations at [`POSITION_CORRECTION_FACTOR`] remove about 90% of
+/// those contacts in the first step; more iterations cost more than the
+/// contacts they save.
+const POSITION_ITERATIONS: usize = 2;
+
+/// The share of the remaining penetration each position iteration removes.
+/// Jolt uses 0.2; 0.5 separated the physics_tests pile-ups 10-20% sooner
+/// without stacks or piles on a floor moving differently.
+const POSITION_CORRECTION_FACTOR: f32 = 0.5;
+
 /// Most awake bodies a step may have to run on [`small_step_pool`].
 const SMALL_STEP_BODIES: usize = 256;
 
@@ -954,10 +975,21 @@ impl Default for Physics {
 }
 
 impl Physics {
+    /// Whether the next step is small enough for [`small_step_pool`]. Bodies
+    /// the sync created, moved or woke since the last step join rapier's
+    /// awake set only during the step, so they count too: the first step of
+    /// a pile spawned at once is one of the heaviest a game has, and ran on
+    /// four threads when only the awake bodies were counted.
+    fn small_step(&self) -> bool {
+        self.world.islands.num_active_bodies() + self.touched.len() <= SMALL_STEP_BODIES
+    }
+
     /// An empty simulation with the given gravity.
     pub fn new(gravity: Vec3) -> Self {
         let mut world = rp::PhysicsWorld::new();
         world.gravity = to_rp(gravity);
+        world.integration_parameters.num_position_iterations = POSITION_ITERATIONS;
+        world.integration_parameters.position_correction_factor = POSITION_CORRECTION_FACTOR;
         Self {
             world,
             bodies: BTreeMap::new(),
@@ -2299,7 +2331,7 @@ impl Physics {
         self.world.integration_parameters.dt = dt;
         // The vehicles' wheel casts and rapier's step run on the same pool,
         // which a small step keeps small (see `small_step_pool`).
-        let small = self.world.islands.num_active_bodies() <= SMALL_STEP_BODIES;
+        let small = self.small_step();
         let (world, vehicles, collector) = (&mut self.world, &mut self.vehicles, &self.collector);
         let simulate = move || {
             {

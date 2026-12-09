@@ -629,6 +629,19 @@ impl StagedIslandSolver {
             .zip(set.generic_velocity_constraints.iter())
             .any(|(b, c)| b.has_bouncy_seed(c.num_contacts));
         self.any_bouncy.store(generic_bouncy, Ordering::Relaxed);
+        // Set by the constraint-generation stage when a SIMD contact penetrates deeply.
+        self.any_deep.store(false, Ordering::Relaxed);
+        if base_params.num_position_iterations > 0 {
+            let num_bodies = self.velocity_solver.solver_bodies.len();
+            self.anchored.truncate(num_bodies);
+            for flag in &mut self.anchored {
+                *flag.get_mut() = false;
+            }
+            self.anchored
+                .resize_with(num_bodies, || core::sync::atomic::AtomicBool::new(false));
+        } else {
+            self.anchored.clear();
+        }
 
         // Constraint statistics, summed over the CCD substeps.
         if counters.enabled {
@@ -684,6 +697,8 @@ impl StagedIslandSolver {
             any_gyroscopic: &self.any_gyroscopic as *const _,
             any_ccd_active: &self.any_ccd_active as *const _,
             any_bouncy: &self.any_bouncy as *const _,
+            any_deep: &self.any_deep as *const _,
+            anchored: &self.anchored,
             units: &self.unit_layout.units,
         };
 

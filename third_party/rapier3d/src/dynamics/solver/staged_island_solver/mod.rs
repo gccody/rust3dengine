@@ -233,6 +233,15 @@ struct SharedCtx<'a> {
     /// restitution seed (approaching bouncy contact); gates the end-of-step restitution
     /// pass. Published before the first substep barrier, read after it.
     any_bouncy: *const AtomicBool,
+    /// Set by the constraint-generation stage when any SIMD contact penetrates deeper than the
+    /// position-correction slop; gates the end-of-step position pass (see
+    /// `IntegrationParameters::num_position_iterations`). Published before the first substep
+    /// barrier, read after it.
+    any_deep: *const AtomicBool,
+    /// Per solver body, whether the position pass must leave it in place this step (see
+    /// `position_correction`): set during constraint generation, read after it. Empty when
+    /// the pass is off.
+    anchored: &'a [AtomicBool],
     /// The island units' chunk ranges when the step uses the unit layout (see `units`):
     /// the contact stages then claim whole units instead of running color by color.
     units: &'a [Range<usize>],
@@ -368,6 +377,10 @@ pub(crate) struct StagedIslandSolver {
     any_ccd_active: AtomicBool,
     /// Set by the constraint-generation stage (see `SharedCtx::any_bouncy`).
     any_bouncy: AtomicBool,
+    /// Set by the constraint-generation stage (see `SharedCtx::any_deep`).
+    any_deep: AtomicBool,
+    /// See `SharedCtx::anchored`.
+    anchored: Vec<AtomicBool>,
     /// `Some(any_active)` when the last solve computed post-solve CCD activation flags for
     /// EVERY dynamic body it wrote back (multibody links skip the fused computation); the
     /// pipeline falls back to its own pass otherwise.
@@ -410,6 +423,8 @@ impl StagedIslandSolver {
             any_gyroscopic: AtomicBool::new(false),
             any_ccd_active: AtomicBool::new(false),
             any_bouncy: AtomicBool::new(false),
+            any_deep: AtomicBool::new(false),
+            anchored: Vec::new(),
             post_solve_ccd_active: None,
             sync: StageSync::new(1),
         }

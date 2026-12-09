@@ -1,3 +1,4 @@
+// Modified for Ember: see third_party/README.md.
 #[cfg(all(doc, feature = "alloc"))]
 use super::RigidBodyActivation;
 use crate::math::Real;
@@ -328,6 +329,36 @@ pub struct IntegrationParameters {
     /// The type of friction constraints used in the simulation.
     #[cfg(feature = "dim3")]
     pub friction_model: FrictionModel,
+    /// Position-correction iterations run once per step, after the velocity solve, on steps
+    /// where some contact penetrates deeper than [`Self::normalized_position_correction_slop`]
+    /// (default: `0`, off).
+    ///
+    /// The velocity solve pushes penetrations out through velocity capped at
+    /// [`Self::normalized_max_corrective_velocity`], so bodies spawned into each other (a pile
+    /// dropped into one spot) take many steps to separate, each of them solving every
+    /// overlapping pair. This pass moves the bodies apart directly instead (as Jolt's position
+    /// iterations do): it changes poses, never velocities, so it separates deep overlaps
+    /// without the energy a faster velocity correction would add. Steps without deep
+    /// penetration skip it entirely and are unaffected. Contacts involving multibodies are not
+    /// corrected.
+    #[cfg_attr(feature = "serde-serialize", serde(default))]
+    pub num_position_iterations: usize,
+    /// Fraction of a contact's excess penetration each position iteration removes (default:
+    /// `0.2`, Jolt's Baumgarte factor).
+    #[cfg_attr(feature = "serde-serialize", serde(default))]
+    pub position_correction_factor: Real,
+    /// Penetration depth the position pass leaves to the velocity solve (default: `0.02`).
+    ///
+    /// Resting contacts penetrate far less than this, so ordinary stacks and piles never run
+    /// the pass. This value is implicitly scaled by [`IntegrationParameters::length_unit`].
+    #[cfg_attr(feature = "serde-serialize", serde(default))]
+    pub normalized_position_correction_slop: Real,
+    /// Largest penetration one position iteration corrects at one contact point (default:
+    /// `0.2`): deeper overlaps are corrected as if they were this deep.
+    ///
+    /// This value is implicitly scaled by [`IntegrationParameters::length_unit`].
+    #[cfg_attr(feature = "serde-serialize", serde(default))]
+    pub normalized_max_position_correction: Real,
 }
 
 impl IntegrationParameters {
@@ -395,6 +426,18 @@ impl IntegrationParameters {
         }
     }
 
+    /// Penetration depth the position pass leaves to the velocity solve:
+    /// [`Self::normalized_position_correction_slop`] multiplied by [`Self::length_unit`].
+    pub fn position_correction_slop(&self) -> Real {
+        self.normalized_position_correction_slop * self.length_unit
+    }
+
+    /// Largest penetration one position iteration corrects at one contact point:
+    /// [`Self::normalized_max_position_correction`] multiplied by [`Self::length_unit`].
+    pub fn max_position_correction(&self) -> Real {
+        self.normalized_max_position_correction * self.length_unit
+    }
+
     /// Maximum relative-pose drift below which a contact pair can be recycled instead of fully
     /// updated: [`Self::normalized_contact_recycle_distance`] multiplied by [`Self::length_unit`].
     /// Only used when [`Self::contact_recycling`] is enabled.
@@ -432,6 +475,10 @@ impl Default for IntegrationParameters {
             soft_bodies: Default::default(),
             #[cfg(feature = "dim3")]
             friction_model: FrictionModel::default(),
+            num_position_iterations: 0,
+            position_correction_factor: 0.2,
+            normalized_position_correction_slop: 0.02,
+            normalized_max_position_correction: 0.2,
         }
     }
 }

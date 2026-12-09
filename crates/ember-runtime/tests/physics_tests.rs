@@ -97,6 +97,14 @@ fn the_contact_pile_lands_on_the_static_scene() {
         .map(|p| Vec3::new(p.x, 0.0, p.z).length())
         .fold(0.0f32, f32::max);
     assert!(spread > 3.0, "the pile spread out ({spread} m)");
+    let edge = bodies
+        .iter()
+        .map(|p| p.x.abs().max(p.z.abs()))
+        .fold(0.0f32, f32::max);
+    assert!(
+        edge < 50.0,
+        "a box was thrown off the 100 m plane ({edge} m)"
+    );
     let pairs = sim.state.physics.contact_pair_count();
     assert!(pairs > 200, "{pairs} touching pairs");
     assert_clean(&sim);

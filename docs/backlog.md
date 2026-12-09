@@ -239,28 +239,24 @@ project README). The fixed problems are listed there; still open:
   every frame did before (~9 ms for the 20,000 boxes). Splicing the list
   (or leaving holes the renderer skips) would make such frames cost what
   they change.
-* **Pile-ups separate more slowly than in Jolt, and every slow step solves
-  ~300,000 contacts.** One step after the sixteen sphere piles of "Contact
-  Islands" spawn, Jolt has 88,500 of 318,400 overlapping pairs left; rapier
-  keeps all of them for three steps (velocity-based correction capped at
-  3 m/s) and takes a dozen to separate them, at 130–160 ms a step against
-  Jolt's 20 ms. That keeps the contact stages' averages 1.1–2× above
-  Jolt's. A Jolt-like contact response (damping ratio 2, 50 m/s cap)
-  separates as fast but flings boxes of the 500-box pile off the 100 m
-  plane; four stabilisation iterations stop that but double the solver
-  passes. What
-  would close it: a position-based depenetration pass (as in Jolt), or
-  pushing overlapping spawns apart before their first step.
 * **The first step of a pile-up is still slower than Jolt's for cylinders
-  and for the sixteen piles** (526 ms against 311 ms for 500 cylinders,
-  289–1345 ms against 126–330 ms for the islands). It is creating ~300,000
-  pairs: rapier's narrow phase (EPA on round shapes: ~12 µs a cylinder pair),
-  applying the begin-touch transitions serially (~90 ms) and the first
-  solve. Ideas: a faster EPA or a cylinder-specific contact, and a parallel
+  and for the sixteen piles** (535 ms against 311 ms for 500 cylinders,
+  298–1364 ms against 126–330 ms for the islands). It creates ~300,000
+  pairs: rapier's narrow phase (EPA on round shapes: ~12 µs a cylinder
+  pair), applying the begin-touch transitions on one thread (~90 ms: the
+  island merges and contact links are serial, the sorts and the colour
+  bookkeeping need not be) and the first solve. The second step now
+  costs about three quarters of the first: the position iterations moved
+  every overlapping body, so every pair's contacts are computed again. Ideas: a faster EPA or
+  a cylinder-specific contact, parallel sorts and body lookups in the
   transition apply.
-* **Jolt puts the 20,000 floating boxes to sleep sooner** (its median add
-  step is 0.01 ms against Ember's 6.0 ms), and an idle step with every body
-  asleep costs 0.03 ms against 0.01 ms.
+* **Pile-ups stay compact once separated, so their median step is
+  0.1–1.9 ms above what it was** (position iterations remove overlap
+  without the velocity that used to scatter the bodies; the averages fell
+  20–43%). Jolt's medians are lower for the sphere and box islands (4.1
+  and 4.8 ms against 5.0 and 5.6 ms) and the sphere and capsule piles.
+* **An idle step with every body asleep costs 0.03 ms against Jolt's
+  0.01 ms** (20,000 floating boxes).
 
 ## Bevy comparison (`projects/many_foxes`, 2026-12-07)
 

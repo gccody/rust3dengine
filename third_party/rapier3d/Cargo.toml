@@ -337,6 +337,10 @@ name = "persistent_islands"
 path = "tests/persistent_islands.rs"
 
 [[test]]
+name = "position_correction"
+path = "tests/position_correction.rs"
+
+[[test]]
 name = "pipeline_counters"
 path = "tests/pipeline_counters.rs"
 
