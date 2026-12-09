@@ -340,6 +340,33 @@ fn agent_builds_and_plays_a_game() {
             assert!(stats["draw_calls"].as_u64().unwrap() > 0, "{stats}");
             assert!(stats["triangles"].as_u64().unwrap() > 0, "{stats}");
             assert!(stats["gpu_passes"].is_null() || stats["gpu_passes"].is_array());
+            assert!(
+                stats["gpu_draws"].is_null(),
+                "draws only when asked: {stats}"
+            );
+            // Per-draw timings start with the request; later frames report them
+            // (where the GPU times inside passes).
+            call(&mut c, "render.stats", json!({"draws": true}));
+            for _ in 0..2 {
+                call(
+                    &mut c,
+                    "render.screenshot",
+                    json!({"path": "shots/draws.png", "width": 64, "height": 64}),
+                );
+            }
+            let stats = call(&mut c, "render.stats", json!({"draws": true}));
+            if let Some(draws) = stats["gpu_draws"].as_array() {
+                assert!(!draws.is_empty(), "{stats}");
+                assert!(draws.len() <= 32);
+                let ms: Vec<f64> = draws.iter().map(|d| d["ms"].as_f64().unwrap()).collect();
+                assert!(
+                    ms.windows(2).all(|w| w[0] >= w[1]),
+                    "costliest first: {stats}"
+                );
+                assert!(draws.iter().all(|d| d["mesh"].is_string()
+                    && d["instances"].as_u64().unwrap() >= 1
+                    && d["transparent"].is_boolean()));
+            }
             // Every debug view renders through the headless host.
             let views = call(&mut c, "render.debug_views", json!({}));
             for view in views["views"].as_array().unwrap() {

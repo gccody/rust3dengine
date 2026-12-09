@@ -37,9 +37,11 @@ file.
 ## Look-dev UI (r6)
 
 * GPU timings cover the pass groups, each shadow cascade, the local-light
-  shadow atlas and the forward pass's draw groups, not single draws; draw
-  calls count mesh draws only. Devices without timestamps inside passes
-  (Metal's marker-pass path) report no forward draw-group timings. The
+  shadow atlas, the forward pass's draw groups and (opt-in) each opaque and
+  transparent forward draw; shadow, prepass and outline draws are not timed
+  one by one, and a draw's time ranks it rather than measuring it alone
+  (the GPU overlaps draws). Devices without timestamps inside passes
+  (Metal's marker-pass path) report no draw-group or per-draw timings. The
   marker-pass fallback for devices without timestamps inside encoders
   (Metal) is exercised on Vulkan by forcing it; it has not been run on a
   Mac.

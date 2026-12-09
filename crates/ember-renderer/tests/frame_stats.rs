@@ -221,3 +221,115 @@ fn cascades_of_a_still_scene_are_kept() {
     let (_, n) = shot(&mut renderer, at + Vec3::X * 0.5, moved);
     assert_eq!(n, 3);
 }
+
+#[test]
+fn forward_draws_are_timed_and_ranked_when_asked() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let features = ctx.device.features();
+    if !features.contains(wgpu::Features::TIMESTAMP_QUERY) {
+        eprintln!("frame_stats: no timestamp queries on this adapter; draw timing not checked");
+        return;
+    }
+    let settings = plain_settings();
+    // A dense sphere drawn 64 times (one instanced draw of ~4M triangles), a plane and a
+    // blended plane: the sphere must rank first.
+    let sphere_data = MeshData::uv_sphere(0.4, 256, 128);
+    let sphere_triangles = (sphere_data.indices.len() / 3) as u64;
+    let sphere = renderer.create_mesh(&ctx, &sphere_data);
+    let plane = renderer.create_mesh(&ctx, &MeshData::plane(Vec2::splat(4.0), 0));
+    let glass = renderer.create_mesh(&ctx, &MeshData::plane(Vec2::splat(1.0), 0));
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 6.0, 8.0), Vec3::ZERO, 0.9, 0.1, 100.0);
+    let mut blended = gray(0.8, 0.5);
+    blended.base_color.w = 0.5;
+    blended.alpha_mode = ember_renderer::AlphaMode::Blend;
+    let frames = |renderer: &mut Renderer, n: usize| {
+        let mut draws = vec![
+            draw(plane, gray(0.5, 0.5), Mat4::IDENTITY, false),
+            draw(glass, blended, Mat4::from_translation(Vec3::Y * 2.0), false),
+        ];
+        for i in 0..64 {
+            let at = Vec3::new((i % 8) as f32 - 3.5, 0.5, (i / 8) as f32 - 3.5) * 0.5;
+            draws.push(draw(
+                sphere,
+                gray(0.7, 0.5),
+                Mat4::from_translation(at),
+                false,
+            ));
+        }
+        for _ in 0..n {
+            let frame = FrameDesc {
+                draws: &draws,
+                sun: Some(ember_renderer::DirectionalLightDesc::default()),
+                ..FrameDesc::new(camera, &settings)
+            };
+            render(renderer, &ctx, &frame, 128, 128);
+        }
+        renderer.frame_stats()
+    };
+
+    // Pass timing alone does not time draws.
+    renderer.set_gpu_timing(GpuTiming::On);
+    let stats = frames(&mut renderer, 4);
+    assert!(
+        stats.gpu_passes.is_some() && stats.gpu_draws.is_none(),
+        "{stats:?}"
+    );
+
+    renderer.set_draw_timing(true);
+    let stats = frames(&mut renderer, 4);
+    if !features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES) {
+        assert!(
+            stats.gpu_draws.is_none(),
+            "no timestamps inside passes: {stats:?}"
+        );
+        eprintln!("frame_stats: no timestamps inside passes; draw timings not checked");
+        return;
+    }
+    let draws = stats.gpu_draws.clone().expect("draw timings");
+    assert_eq!(draws.len(), 3, "{draws:?}");
+    assert!(
+        draws.iter().all(|d| d.ms.is_finite() && d.ms >= 0.0),
+        "{draws:?}"
+    );
+    assert!(
+        draws.windows(2).all(|w| w[0].ms >= w[1].ms),
+        "costliest first: {draws:?}"
+    );
+    let first = &draws[0];
+    assert_eq!(first.mesh, sphere, "the dense sphere costs most: {draws:?}");
+    assert_eq!(
+        (first.instances, first.triangles),
+        (64, 64 * sphere_triangles)
+    );
+    assert!(!first.transparent && first.ms > 0.0, "{first:?}");
+    let glass_draw = draws
+        .iter()
+        .find(|d| d.mesh == glass)
+        .expect("the blended draw");
+    assert!(glass_draw.transparent);
+    assert!(draws.iter().any(|d| d.mesh == plane && !d.transparent));
+    // The draws' spans do not overlap, so they fit in their groups.
+    let opaque_ms: f32 = draws.iter().filter(|d| !d.transparent).map(|d| d.ms).sum();
+    let group = stats
+        .gpu_details
+        .as_ref()
+        .and_then(|d| d.iter().find(|t| t.name == "Opaque draws"))
+        .map(|t| t.ms)
+        .expect("opaque draw group");
+    assert!(opaque_ms <= group * 1.01 + 0.01, "{opaque_ms} > {group}");
+
+    // Off again; a one-off request times draws for a while (with pass timing), then stops.
+    renderer.set_draw_timing(false);
+    renderer.set_gpu_timing(GpuTiming::Off);
+    assert!(frames(&mut renderer, 1).gpu_draws.is_none());
+    renderer.request_draw_timing();
+    let stats = frames(&mut renderer, 4);
+    assert_eq!(stats.gpu_draws.map(|d| d.len()), Some(3));
+    frames(&mut renderer, GPU_TIMING_LEASE_FRAMES as usize);
+    assert!(!renderer.gpu_timing_active(), "the request expired");
+    for mesh in [sphere, plane, glass] {
+        renderer.destroy_mesh(mesh);
+    }
+}

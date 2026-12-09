@@ -25,6 +25,19 @@
 //! marker passes). Detail timestamps go into the same query set after the
 //! group marks; a frame only resolves the ones it wrote.
 //!
+//! Per-draw timings ([`FrameStats::gpu_draws`]) are a separate opt-in
+//! (`Renderer::set_draw_timing` / `request_draw_timing`) on top of that,
+//! because a timestamp pair around every forward draw perturbs what it
+//! measures more than the group marks do. Each opaque and transparent
+//! forward draw (one instanced batch: a mesh with one material) is
+//! bracketed inside the forward pass, up to [`MAX_TIMED_DRAWS`] per frame
+//! (wgpu caps a query set at 4096 queries), on devices that write
+//! timestamps inside passes only. A draw's time is when its work finished
+//! minus when the GPU reached it: the GPU overlaps consecutive draws, so a
+//! small draw behind a large one can read near zero, and the times need not
+//! add up to the group's. They rank draws by cost; they are not exact
+//! costs. With timing off, the draw loops pay one `Option` check per batch.
+//!
 //! Timestamps go straight into the command encoder where the device has
 //! `TIMESTAMP_QUERY_INSIDE_ENCODERS`. Devices with only `TIMESTAMP_QUERY`
 //! (Apple's Metal among them) sample at pass boundaries, so there each
@@ -79,6 +92,13 @@ pub(crate) const DETAIL_OPAQUE: usize = 5;
 /// Timestamps for details: a start and an end for each.
 const DETAIL_QUERIES: u32 = 2 * GPU_DETAILS.len() as u32;
 
+/// The most forward draws a frame times ([`FrameStats::gpu_draws`]); later
+/// draws are not timed.
+pub const MAX_TIMED_DRAWS: u32 = 1024;
+
+// One query set holds the group marks, the details and every timed draw.
+const _: () = assert!(MARKS + DETAIL_QUERIES + 2 * MAX_TIMED_DRAWS <= wgpu::QUERY_SET_MAX_QUERIES);
+
 /// Readback buffers in flight (a frame's timings are read up to this many
 /// frames later).
 const SLOTS: usize = 3;
@@ -90,6 +110,34 @@ pub struct PassTiming {
     pub name: &'static str,
     /// Milliseconds on the GPU.
     pub ms: f32,
+}
+
+/// The GPU time of one forward draw (see the module docs for what it
+/// measures).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawTiming {
+    /// The mesh drawn.
+    pub mesh: crate::frame::MeshHandle,
+    /// A name for the mesh. The renderer leaves it empty; hosts that know
+    /// their meshes' names fill it in (`SceneRenderer::frame_stats`).
+    pub label: String,
+    /// Instances drawn by the one draw call.
+    pub instances: u32,
+    /// Triangles drawn (instances included).
+    pub triangles: u64,
+    /// Drawn with the transparent draws (blended, back to front).
+    pub transparent: bool,
+    /// Milliseconds on the GPU.
+    pub ms: f32,
+}
+
+/// What a timed draw drew, recorded while the pass is encoded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DrawInfo {
+    pub mesh: crate::frame::MeshHandle,
+    pub instances: u32,
+    pub triangles: u64,
+    pub transparent: bool,
 }
 
 /// A CPU phase of the last rendered frame, measured with the wall clock
@@ -141,6 +189,10 @@ pub struct FrameStats {
     /// atlas and, where the device times inside passes, the forward pass's
     /// draw groups); `None` with `gpu_passes`.
     pub gpu_details: Option<Vec<PassTiming>>,
+    /// GPU time of each forward draw of that frame, costliest first, while
+    /// draw timing is on and the device writes timestamps inside passes
+    /// (`None` otherwise). At most [`MAX_TIMED_DRAWS`].
+    pub gpu_draws: Option<Vec<DrawTiming>>,
     /// CPU time of the renderer's phases in the last frame.
     pub cpu: Vec<CpuTiming>,
     /// The local-light shadow tiles of the last frame, light by light.
@@ -204,6 +256,8 @@ struct Slot {
     /// The details the frame in this buffer measured: (detail, its start
     /// query index).
     details: Vec<(usize, u32)>,
+    /// The draws it timed: (what was drawn, its start query index).
+    draws: Vec<(DrawInfo, u32)>,
     /// How many queries the frame resolved.
     queries: u32,
 }
@@ -214,6 +268,11 @@ struct Slot {
 struct DetailLog {
     /// (detail, start query index), in frame order.
     spans: Vec<(usize, u32)>,
+    /// (draw, start query index), in frame order.
+    draws: Vec<(DrawInfo, u32)>,
+    /// Draws started this frame (at most [`MAX_TIMED_DRAWS`], so the draws
+    /// never take the details' queries).
+    timed: u32,
     /// The next free query index.
     next: u32,
 }
@@ -248,9 +307,34 @@ pub(crate) struct GpuTimer {
     inside_passes: bool,
     /// The slot the frame being encoded writes into.
     current: Option<usize>,
+    /// Whether forward draws are timed (draw timing asked for and the
+    /// device writes timestamps inside passes).
+    draws: bool,
+    /// Whether draw timing was asked for (whatever the device can do).
+    draws_wanted: bool,
+    /// Queries in the set.
+    count: u32,
     /// The details of the frame being encoded.
     details: std::sync::Mutex<DetailLog>,
-    latest: Option<(Vec<PassTiming>, Vec<PassTiming>)>,
+    latest: Option<Measurement>,
+}
+
+/// One frame's readings.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Measurement {
+    /// Pass groups.
+    pub groups: Vec<PassTiming>,
+    /// Details inside the groups.
+    pub details: Vec<PassTiming>,
+    /// Forward draws, costliest first (`None` when draws are not timed).
+    pub draws: Option<Vec<DrawTiming>>,
+}
+
+/// A forward draw being timed ([`GpuTimer::draw_start`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DrawMark {
+    info: DrawInfo,
+    start: u32,
 }
 
 /// A detail being measured: started by [`GpuTimer::detail_start`] (or
@@ -268,9 +352,9 @@ impl GpuTimer {
         .union(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
         .union(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES);
 
-    /// A timer in `mode`, or `None` when timing is off or the device cannot
-    /// write timestamps at all.
-    pub(crate) fn new(ctx: &GpuContext, mode: GpuTiming) -> Option<Self> {
+    /// A timer in `mode` (timing forward draws too with `draws`), or `None`
+    /// when timing is off or the device cannot write timestamps at all.
+    pub(crate) fn new(ctx: &GpuContext, mode: GpuTiming, draws: bool) -> Option<Self> {
         let features = ctx.device.features();
         if mode == GpuTiming::Off || !features.contains(wgpu::Features::TIMESTAMP_QUERY) {
             return None;
@@ -279,7 +363,8 @@ impl GpuTimer {
             || !features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
         let inside_passes =
             !markers && features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES);
-        let count = MARKS + DETAIL_QUERIES;
+        let timed_draws = draws && inside_passes;
+        let count = MARKS + DETAIL_QUERIES + if timed_draws { 2 * MAX_TIMED_DRAWS } else { 0 };
         let size = u64::from(count) * u64::from(wgpu::QUERY_SIZE);
         let queries = ctx.device.create_query_set(&wgpu::QuerySetDescriptor {
             label: Some("ember gpu timing"),
@@ -302,6 +387,7 @@ impl GpuTimer {
                 }),
                 state: Arc::new(AtomicU8::new(FREE)),
                 details: Vec::new(),
+                draws: Vec::new(),
                 queries: 0,
             })
             .collect();
@@ -312,6 +398,9 @@ impl GpuTimer {
             period_ns: ctx.queue.get_timestamp_period(),
             markers,
             inside_passes,
+            draws: timed_draws,
+            draws_wanted: draws,
+            count,
             current: None,
             details: std::sync::Mutex::new(DetailLog::default()),
             latest: None,
@@ -326,7 +415,7 @@ impl GpuTimer {
         }
         let mut log = self.details.lock().ok()?;
         let start = log.next;
-        if start + 2 > MARKS + DETAIL_QUERIES {
+        if start + 2 > self.count {
             return None;
         }
         log.next += 2;
@@ -387,6 +476,50 @@ impl GpuTimer {
         }
     }
 
+    /// Starts timing a forward draw inside its pass (`None` when draws are
+    /// not timed, the frame is not timed or [`MAX_TIMED_DRAWS`] were).
+    pub(crate) fn draw_start(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        info: DrawInfo,
+    ) -> Option<DrawMark> {
+        if !self.draws || self.current.is_none() {
+            return None;
+        }
+        let start = {
+            let mut log = self.details.lock().ok()?;
+            let start = log.next;
+            if log.timed >= MAX_TIMED_DRAWS || start + 2 > self.count {
+                return None;
+            }
+            log.timed += 1;
+            log.next += 2;
+            start
+        };
+        pass.write_timestamp(&self.queries, start);
+        Some(DrawMark { info, start })
+    }
+
+    /// Ends a draw started with [`Self::draw_start`].
+    pub(crate) fn draw_end(&self, pass: &mut wgpu::RenderPass<'_>, mark: Option<DrawMark>) {
+        if let Some(mark) = mark {
+            pass.write_timestamp(&self.queries, mark.start + 1);
+            if let Ok(mut log) = self.details.lock() {
+                log.draws.push((mark.info, mark.start));
+            }
+        }
+    }
+
+    /// Whether forward draws are timed.
+    pub(crate) fn times_draws(&self) -> bool {
+        self.draws && self.current.is_some()
+    }
+
+    /// Whether draw timing was asked for when this timer was made.
+    pub(crate) fn draws_wanted(&self) -> bool {
+        self.draws_wanted
+    }
+
     /// Whether this timer writes through marker passes.
     pub(crate) fn uses_markers(&self) -> bool {
         self.markers
@@ -418,6 +551,8 @@ impl GpuTimer {
             .position(|s| s.state.load(Ordering::Acquire) == FREE);
         if let Ok(mut log) = self.details.lock() {
             log.spans.clear();
+            log.draws.clear();
+            log.timed = 0;
             log.next = MARKS;
         }
         if self.current.is_some() {
@@ -440,13 +575,17 @@ impl GpuTimer {
         let Some(i) = self.current.take() else {
             return;
         };
-        let (spans, used) = match self.details.get_mut() {
-            Ok(log) => (std::mem::take(&mut log.spans), log.next.max(MARKS)),
-            Err(_) => (Vec::new(), MARKS),
+        let (spans, draws, used) = match self.details.get_mut() {
+            Ok(log) => (
+                std::mem::take(&mut log.spans),
+                std::mem::take(&mut log.draws),
+                log.next.max(MARKS),
+            ),
+            Err(_) => (Vec::new(), Vec::new(), MARKS),
         };
-        // Only the queries written this frame (detail queries are reserved
-        // in order and every reserved one is written).
-        let written = if spans.len() * 2 == (used - MARKS) as usize {
+        // Only the queries written this frame (detail and draw queries are
+        // reserved in order and every reserved one is written).
+        let written = if (spans.len() + draws.len()) * 2 == (used - MARKS) as usize {
             used
         } else {
             MARKS
@@ -455,7 +594,11 @@ impl GpuTimer {
         encoder.resolve_query_set(&self.queries, 0..written, &self.resolve, 0);
         let bytes = u64::from(written) * u64::from(wgpu::QUERY_SIZE);
         encoder.copy_buffer_to_buffer(&self.resolve, 0, &slot.buffer, 0, bytes);
-        slot.details = if written == used { spans } else { Vec::new() };
+        (slot.details, slot.draws) = if written == used {
+            (spans, draws)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         slot.queries = written;
         slot.state.store(ENCODED, Ordering::Release);
     }
@@ -502,10 +645,13 @@ impl GpuTimer {
                         });
                     slot.buffer.unmap();
                     if let Some(ticks) = ticks {
-                        self.latest = Some((
-                            timings(&ticks, self.period_ns),
-                            detail_timings(&ticks, &slot.details, self.period_ns),
-                        ));
+                        self.latest = Some(Measurement {
+                            groups: timings(&ticks, self.period_ns),
+                            details: detail_timings(&ticks, &slot.details, self.period_ns),
+                            draws: self
+                                .draws
+                                .then(|| draw_timings(&ticks, &slot.draws, self.period_ns)),
+                        });
                     }
                     slot.state.store(FREE, Ordering::Release);
                 }
@@ -515,9 +661,9 @@ impl GpuTimer {
         }
     }
 
-    /// The most recent measurement: the groups and the details.
-    pub(crate) fn latest(&self) -> Option<(Vec<PassTiming>, Vec<PassTiming>)> {
-        self.latest.clone()
+    /// The most recent measurement.
+    pub(crate) fn latest(&self) -> Option<&Measurement> {
+        self.latest.as_ref()
     }
 }
 
@@ -551,6 +697,33 @@ pub(crate) fn detail_timings(
         }
     }
     out.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Milliseconds of the timed draws (each its own start and end query),
+/// costliest first; draws whose queries were not resolved are left out.
+pub(crate) fn draw_timings(
+    ticks: &[u64],
+    draws: &[(DrawInfo, u32)],
+    period_ns: f32,
+) -> Vec<DrawTiming> {
+    let mut out: Vec<DrawTiming> = draws
+        .iter()
+        .filter_map(|&(info, start)| {
+            let a = ticks.get(start as usize)?;
+            let b = ticks.get(start as usize + 1)?;
+            Some(DrawTiming {
+                mesh: info.mesh,
+                label: String::new(),
+                instances: info.instances,
+                triangles: info.triangles,
+                transparent: info.transparent,
+                ms: ms(b.saturating_sub(*a), period_ns),
+            })
+        })
+        .collect();
+    // Stable: equal times keep frame order.
+    out.sort_by(|a, b| b.ms.total_cmp(&a.ms));
+    out
 }
 
 /// Per-group milliseconds from consecutive timestamps (ticks of
@@ -631,6 +804,37 @@ mod tests {
                 .count(),
             crate::shadow::MAX_CASCADES
         );
+    }
+
+    #[test]
+    fn draws_are_ranked_by_their_own_span() {
+        let info = |i: u32, transparent| DrawInfo {
+            mesh: crate::frame::MeshHandle {
+                index: i,
+                generation: 0,
+            },
+            instances: i + 1,
+            triangles: 12,
+            transparent,
+        };
+        let mut ticks = vec![0u64; MARKS as usize];
+        ticks.extend([100, 200, 200, 900, 900, 900, 1000, 1300]);
+        let draws = [
+            (info(0, false), MARKS),
+            (info(1, false), MARKS + 2),
+            (info(2, false), MARKS + 4),
+            (info(3, true), MARKS + 6),
+            (info(4, true), MARKS + 8),
+        ];
+        let d = draw_timings(&ticks, &draws, 1000.0);
+        assert_eq!(d.len(), 4, "the unresolved draw is left out");
+        let order: Vec<u32> = d.iter().map(|t| t.mesh.index).collect();
+        assert_eq!(order, [1, 3, 0, 2]);
+        assert!((d[0].ms - 0.7).abs() < 1e-6);
+        assert!(d[1].transparent && !d[0].transparent);
+        assert_eq!(d[0].instances, 2);
+        assert_eq!(d[3].ms, 0.0);
+        assert!(d.iter().all(|t| t.label.is_empty()));
     }
 
     #[test]

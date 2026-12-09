@@ -146,6 +146,8 @@ pub enum Command {
     ToggleGrid,
     /// Toggle viewport statistics.
     ToggleStats,
+    /// Toggle per-draw GPU timings in the statistics.
+    ToggleDrawTiming,
     /// Toggle the game UI preview in the edit view.
     ToggleGameUi,
     /// Toggle the navmesh overlay.
@@ -308,6 +310,7 @@ impl Command {
         Command::View(ViewCmd::GridToSelection),
         Command::View(ViewCmd::PlaceRotate),
         Command::ToggleStats,
+        Command::ToggleDrawTiming,
         Command::ToggleGameUi,
         Command::ToggleNavMesh,
         Command::NavBake,
@@ -403,6 +406,7 @@ impl Command {
             Command::InputActions => "Input Actions…",
             Command::ToggleGrid => "Toggle Grid",
             Command::ToggleStats => "Toggle Statistics",
+            Command::ToggleDrawTiming => "Toggle Per-Draw GPU Timings",
             Command::ToggleGameUi => "Toggle Game UI in Scene View",
             Command::ToggleNavMesh => "Toggle Navigation Mesh",
             Command::NavBake => "Bake Navigation Mesh",
@@ -491,6 +495,7 @@ impl Command {
             Command::InputActions => icons::GAME_CONTROLLER,
             Command::ToggleGrid => icons::GRID_FOUR,
             Command::ToggleStats => icons::GAUGE,
+            Command::ToggleDrawTiming => icons::GAUGE,
             Command::ToggleGameUi => icons::SQUARES_FOUR,
             Command::ToggleNavMesh => icons::MOUNTAINS,
             Command::NavBake => icons::FIRE,
@@ -934,6 +939,11 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         }
         Command::ToggleGrid => ui.view.grid = !ui.view.grid,
         Command::ToggleStats => ui.view.stats = !ui.view.stats,
+        Command::ToggleDrawTiming => {
+            // Draw timings show in the statistics overlay: turning them on shows it.
+            ui.view.draw_timing = !ui.view.draw_timing;
+            ui.view.stats |= ui.view.draw_timing;
+        }
         Command::ToggleGameUi => ui.view.game_ui = !ui.view.game_ui,
         Command::ToggleNavMesh => ui.view.navmesh = !ui.view.navmesh,
         Command::NavBake => super::nav_tools::bake(core, ui),

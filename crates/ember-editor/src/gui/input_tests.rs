@@ -850,3 +850,19 @@ fn a_game_key_held_through_continue_is_released_in_the_game() {
     h.idle();
     assert!(!game_key_down(&h), "the release reached the game");
 }
+
+#[test]
+fn per_draw_timing_toggles_from_the_palette_and_shows_the_statistics() {
+    let mut h = Harness::new();
+    assert!(!h.ui.view.draw_timing && !h.ui.view.stats);
+    let ctx = h.ctx.clone();
+    super::commands::run(Command::ToggleDrawTiming, &ctx, &mut h.core, &mut h.ui);
+    assert!(
+        h.ui.view.draw_timing && h.ui.view.stats,
+        "timings show in the statistics"
+    );
+    super::commands::run(Command::ToggleDrawTiming, &ctx, &mut h.core, &mut h.ui);
+    assert!(!h.ui.view.draw_timing);
+    assert!(h.ui.view.stats, "the statistics stay");
+    h.idle();
+}

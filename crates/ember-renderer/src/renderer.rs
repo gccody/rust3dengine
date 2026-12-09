@@ -27,8 +27,8 @@ mod trails;
 mod wire;
 
 pub use stats::{
-    CpuTiming, FrameStats, GPU_DETAILS, GPU_PASS_GROUPS, GpuTiming, PassTiming, ShadowRenderCounts,
-    ShadowTileStats,
+    CpuTiming, DrawTiming, FrameStats, GPU_DETAILS, GPU_PASS_GROUPS, GpuTiming, MAX_TIMED_DRAWS,
+    PassTiming, ShadowRenderCounts, ShadowTileStats,
 };
 
 /// Device features the renderer uses for GPU pass timing when the adapter has them.
@@ -981,6 +981,10 @@ pub struct Renderer {
     /// Frames left of a one-off timing request
     /// ([`Renderer::request_gpu_timing`]).
     timing_lease: u32,
+    /// Whether forward draws are timed too ([`Self::set_draw_timing`]).
+    draw_timing: bool,
+    /// Frames left of draw timing asked for by [`Self::request_draw_timing`].
+    draw_lease: u32,
     /// Called before the renderer writes to the queue ([`Renderer::set_queue_gate`]).
     queue_gate: GateSlot,
     /// A frame was planned but not recorded yet (its shadow tiles are not drawn).
@@ -1250,6 +1254,8 @@ impl Renderer {
             gpu_timer: None,
             gpu_timing: GpuTiming::Off,
             timing_lease: 0,
+            draw_timing: false,
+            draw_lease: 0,
             queue_gate: GateSlot::default(),
             unrecorded_plan: false,
             plan_generation: 0,
@@ -2113,8 +2119,9 @@ impl Renderer {
         FrameStats {
             draw_calls: self.last_counts.0,
             triangles: self.last_counts.1,
-            gpu_passes: latest.as_ref().map(|(groups, _)| groups.clone()),
-            gpu_details: latest.map(|(_, details)| details),
+            gpu_passes: latest.map(|m| m.groups.clone()),
+            gpu_details: latest.map(|m| m.details.clone()),
+            gpu_draws: latest.and_then(|m| m.draws.clone()),
             cpu: self.cpu_timings.clone(),
             local_shadow_tiles: self.last_shadow_tiles.clone(),
             shadow_cascades_rendered: self.last_cascades_rendered,
@@ -2149,6 +2156,29 @@ impl Renderer {
         self.timing_lease = GPU_TIMING_LEASE_FRAMES;
     }
 
+    /// Times each opaque and transparent forward draw too (from the next
+    /// frame, while GPU timing is on), reported by
+    /// [`FrameStats::gpu_draws`] costliest first. Off by default: the
+    /// timestamps around every draw perturb the GPU more than the pass
+    /// group marks, and only devices that write timestamps inside passes
+    /// can do it. See [`stats`](self) and `docs/renderer.md`.
+    pub fn set_draw_timing(&mut self, on: bool) {
+        self.draw_timing = on;
+    }
+
+    /// Whether draw timing was turned on with [`Self::set_draw_timing`].
+    pub fn draw_timing(&self) -> bool {
+        self.draw_timing
+    }
+
+    /// Keeps GPU timing and draw timing on for the next
+    /// [`GPU_TIMING_LEASE_FRAMES`] frames (for one-off requests such as an
+    /// RPC call).
+    pub fn request_draw_timing(&mut self) {
+        self.timing_lease = GPU_TIMING_LEASE_FRAMES;
+        self.draw_lease = GPU_TIMING_LEASE_FRAMES;
+    }
+
     /// Whether GPU timing is measuring now (asked for, and the device can).
     pub fn gpu_timing_active(&self) -> bool {
         self.gpu_timer.is_some()
@@ -2163,6 +2193,8 @@ impl Renderer {
             (t, _) => t,
         };
         self.timing_lease = self.timing_lease.saturating_sub(1);
+        let draws = self.draw_timing || self.draw_lease > 0;
+        self.draw_lease = self.draw_lease.saturating_sub(1);
         if wanted == GpuTiming::Off {
             self.gpu_timer = None;
             return;
@@ -2175,9 +2207,9 @@ impl Renderer {
         let matches = self
             .gpu_timer
             .as_ref()
-            .is_some_and(|t| t.uses_markers() == markers);
+            .is_some_and(|t| t.uses_markers() == markers && t.draws_wanted() == draws);
         if !matches {
-            self.gpu_timer = stats::GpuTimer::new(ctx, wanted);
+            self.gpu_timer = stats::GpuTimer::new(ctx, wanted, draws);
         }
     }
 

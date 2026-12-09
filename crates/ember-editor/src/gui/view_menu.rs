@@ -23,6 +23,11 @@ pub fn contents(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         m.checkbox(&mut ui.view.colliders, "Colliders of the selection");
         m.checkbox(&mut ui.view.navmesh, "Navigation mesh (always)");
         m.checkbox(&mut ui.view.stats, "Statistics");
+        m.add_enabled(
+            ui.view.stats,
+            egui::Checkbox::new(&mut ui.view.draw_timing, "Time each draw"),
+        )
+        .on_hover_text("Time every opaque and transparent draw on the GPU and list the costliest in the statistics (needs timestamps inside render passes; the timestamps cost a little GPU time themselves)");
         m.checkbox(&mut ui.view.orientation, "Orientation widget")
             .on_hover_text("The axis widget in the view's corner (the view menu in the toolbar has the same views)");
         view_tools::view_menu_rows(m, core, ui);

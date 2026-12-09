@@ -75,8 +75,9 @@ pub trait FrameCapture {
     /// hosts without a renderer. GPU timing is off until statistics are
     /// asked for, so hosts turn it on for the next frames here (see
     /// `SceneRenderer::request_gpu_timing`): the first call may report no
-    /// timings yet.
-    fn frame_stats(&mut self) -> Option<ember_runtime::renderer::FrameStats> {
+    /// timings yet. `draws` asks for per-draw timings too
+    /// (`SceneRenderer::request_draw_timing`).
+    fn frame_stats(&mut self, _draws: bool) -> Option<ember_runtime::renderer::FrameStats> {
         None
     }
 }
@@ -101,8 +102,22 @@ pub fn frame_stats_json(stats: &ember_runtime::renderer::FrameStats) -> Value {
                 json!({"name": t.name, "group": group, "ms": t.ms})
             })
             .collect::<Vec<_>>()),
+        "gpu_draws": stats.gpu_draws.as_ref().map(|d| d
+            .iter()
+            .take(MAX_REPORTED_DRAWS)
+            .map(|t| json!({
+                "mesh": t.label,
+                "instances": t.instances,
+                "triangles": t.triangles,
+                "transparent": t.transparent,
+                "ms": t.ms,
+            }))
+            .collect::<Vec<_>>()),
     })
 }
+
+/// The costliest draws `render.stats` lists.
+pub const MAX_REPORTED_DRAWS: usize = 32;
 
 /// Side effects a method can request from the host loop.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -584,8 +599,8 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "render.stats",
-        params: "",
-        doc: "Statistics of the last rendered frame (the viewport, or the last render.screenshot in headless mode): {draw_calls, triangles, gpu_ms, gpu_passes: [{name, ms}] or null without GPU timestamp support, gpu_details: [{name, group, ms}] (each shadow cascade, local-light shadows and, where the GPU times inside passes, the forward pass's draw groups)}.",
+        params: "draws?: bool (false)",
+        doc: "Statistics of the last rendered frame (the viewport, or the last render.screenshot in headless mode): {draw_calls, triangles, gpu_ms, gpu_passes: [{name, ms}] or null without GPU timestamp support, gpu_details: [{name, group, ms}] (each shadow cascade, local-light shadows and, where the GPU times inside passes, the forward pass's draw groups), gpu_draws: [{mesh, instances, triangles, transparent, ms}] (with `draws`: the 32 costliest forward draws of a frame rendered after the request, costliest first; null when not asked for or the GPU cannot time inside passes)}. Timing switches on with the request: call again after a frame for numbers.",
     },
     MethodDoc {
         name: "profiler.start",
@@ -2051,8 +2066,9 @@ pub fn dispatch(
         "render.stats" => {
             let capture =
                 capture.ok_or_else(|| RpcError::app("no GPU renderer available for statistics"))?;
+            let draws = param(p, "draws").and_then(Value::as_bool).unwrap_or(false);
             let stats = capture
-                .frame_stats()
+                .frame_stats(draws)
                 .ok_or_else(|| RpcError::app("this editor host has no renderer statistics"))?;
             Ok(frame_stats_json(&stats))
         }

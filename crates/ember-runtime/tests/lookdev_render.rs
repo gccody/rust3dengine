@@ -678,3 +678,50 @@ fn extracted_frames_show_the_world_as_it_was_extracted() {
     }
     assert!(renderer.take_errors().is_empty());
 }
+
+#[test]
+fn timed_draws_are_named_after_their_meshes() {
+    use ember_runtime::core::pak::{PakAssetSource, PakWriter};
+    use ember_runtime::render::{instantiate_model, load_model_nodes};
+    use ember_runtime::renderer::samples;
+
+    let Some(ctx) = gpu() else {
+        return;
+    };
+    let features = ctx.device.features();
+    if !features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES) {
+        eprintln!("skipping: no timestamps inside passes");
+        return;
+    }
+    let mut w = PakWriter::new();
+    w.add("models/arm.glb", samples::rigged_arm_glb().unwrap())
+        .unwrap();
+    let assets = PakAssetSource::from_bytes(w.to_bytes()).unwrap();
+    let layout = load_model_nodes(&assets, "models/arm.glb").unwrap();
+    let mut world = cube_world(None);
+    instantiate_model(&mut world, &layout, "models/arm.glb", "Arm");
+    world.update_global_transforms();
+
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    renderer.request_draw_timing();
+    let settings = dark_settings();
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 1.0, 6.0), Vec3::ZERO, 0.9, 0.1, 50.0);
+    for _ in 0..4 {
+        renderer
+            .render_to_rgba(&ctx, &world, &settings, &assets, camera, &[], &[], 32, 32)
+            .unwrap();
+    }
+    let draws = renderer.frame_stats().gpu_draws.expect("draw timings");
+    let labels: Vec<&str> = draws.iter().map(|d| d.label.as_str()).collect();
+    assert!(labels.contains(&"Cube"), "{labels:?}");
+    assert!(
+        labels.iter().any(|l| l.starts_with("models/arm.glb: ")),
+        "{labels:?}"
+    );
+    for d in &draws {
+        assert_eq!(
+            renderer.mesh_label(d.mesh).as_deref(),
+            Some(d.label.as_str())
+        );
+    }
+}

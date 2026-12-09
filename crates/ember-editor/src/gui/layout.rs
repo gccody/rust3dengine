@@ -401,6 +401,11 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             m.checkbox(&mut ui.view.icons, "Scene icons");
             m.checkbox(&mut ui.view.colliders, "Colliders");
             m.checkbox(&mut ui.view.stats, "Statistics");
+            m.add_enabled(
+                ui.view.stats,
+                egui::Checkbox::new(&mut ui.view.draw_timing, "Time each draw"),
+            )
+            .on_hover_text("Time every opaque and transparent draw on the GPU and list the costliest in the statistics (needs timestamps inside render passes; the timestamps cost a little GPU time themselves)");
             m.checkbox(&mut ui.view.game_ui, "Game UI");
             m.checkbox(&mut ui.view.navmesh, "Navigation mesh");
             let mut particles = core.particle_preview_enabled();

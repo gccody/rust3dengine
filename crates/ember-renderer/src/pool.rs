@@ -46,6 +46,14 @@ impl<T> Pool<T> {
             .and_then(|s| s.value.as_ref())
     }
 
+    /// The generation of an occupied slot (to rebuild a handle from an index).
+    pub(crate) fn generation(&self, index: u32) -> Option<u32> {
+        self.slots
+            .get(index as usize)
+            .filter(|s| s.value.is_some())
+            .map(|s| s.generation)
+    }
+
     /// Looks up a slot ignoring the generation. Only for indices taken from handles that were
     /// validated earlier in the same frame.
     pub(crate) fn get_index(&self, index: u32) -> Option<&T> {
