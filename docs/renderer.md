@@ -666,13 +666,19 @@ image-based lighting inside a box.
   mesh or local light inside their box changes (from the world's change log), `Realtime`
   probes continuously; each renders `faces_per_frame` faces per frame and all dynamic
   probes of a live view share six faces per frame (`PROBE_FACE_BUDGET`), served in turn;
-  screenshots refresh due probes whole. A face costs a scene preparation and a small
-  render: on `projects/tps_demo` (3,400 draws, 14 shadowed spot lights) 2.3 ms of CPU
-  (0.74 ms preparing draws, 0.32 ms shadow batches, 0.2 ms uploads, the rest recording),
-  so one realtime probe at one face per frame took the benchmark from 2.05 to 4.8 ms per
-  frame, three of them to 9.2 ms. Faces of a cycle rendered in different frames share
-  nothing (the main view reuses the scratch buffers and shadow maps in between); the six
-  faces of one call share their draws and shadows like a capture.
+  screenshots refresh due probes whole. Captures keep storage of their own (prepared
+  draws and their GPU buffers, sun cascades of at most 1024², a local-light atlas of at
+  most 2048² with tiles of at most 256², and the shadow caches), swapped in for the
+  capture: the main view keeps its prepared draws and shadows across frames with
+  captures, and a face rendered in a later frame (or another probe's) prepares only the
+  draws the frame's `DrawChanges` report changed, plus the volatile ones, and keeps the
+  shadow tiles whose light and casters did not change. On `projects/tps_demo` (3,400
+  draws, 14 shadowed spot lights, 174 skinned draws prepared every face) a face costs
+  about 1.8 ms of CPU (0.96 ms planning, of it 0.34 ms shadow batches and 0.19 ms
+  collecting draws; 0.26 ms recording, 0.49 ms finishing, 0.11 ms submitting), against
+  2.3 ms when faces in different frames shared nothing. One realtime probe at one face
+  per frame costs the benchmark 1.6 → 3.3-4.1 ms per frame (5.6-6.3 ms before), three
+  of them 1.6 → 7.4-8.1 ms (11.4-12.2 ms before).
 - **Shading.** `FrameDesc::reflection_probes` lists the volumes of the frame (a box transform
   mapping `[-1, 1]³` to the world, the capture position, `box_projection`, `blend_distance`,
   `intensity`, `priority`). Up to `MAX_FRAME_PROBES` (4) visible volumes are kept per frame,
@@ -1667,8 +1673,8 @@ WGPU_BACKEND=gl cargo test -p ember-renderer` (llvmpipe OpenGL).
   fast camera turns show brief ghosting from the temporal blend.
 - Reflection probes are static captures unless their update mode is `OnChange` or
   `Realtime`; `OnChange` only sees changes inside the probe's box (any despawn counts), and
-  every dynamic face costs a scene preparation (2.3 ms of CPU on `projects/tps_demo`,
-  faces of one cycle in different frames share no work). At most 4 probes shade a frame, a
+  every dynamic face costs a render of the scene from the probe (about 1.8 ms of CPU on
+  `projects/tps_demo`, with its draws and shadows kept between faces). At most 4 probes shade a frame, a
   capture sees other probes' areas lit by the sky, and captures use the culling and LOD of
   the camera being rendered.
 - Post-process volumes blend only their overridden fields, but the scene's LUT texture is

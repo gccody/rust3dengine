@@ -304,9 +304,12 @@ number of primitives, takes a free range of exactly its size or is appended.
 Entities spawned and despawned every frame reuse the same slots. Draws keep
 their slots, so the list is no longer in entity order (draws with equal sort
 keys, e.g. coplanar overlapping faces, may resolve in a different order than
-after a full extraction). A different world, a dropped asset, more edits than
-a quarter of the drawn entities, or holes making up more than a quarter of
-the list extract everything as before (which packs the list). The frame tells the renderer which draws differ from
+after a full extraction). A different world, a dropped asset, edits of more
+than half the world's entities (counted against the whole world: an animated
+skeleton's bones are edits too, and the TPS demo's few hundred a frame made
+every one of its frames a full extraction until 2026-12-09), or holes making
+up more than a quarter of the list extract everything as before (which packs
+the list). The frame tells the renderer which draws differ from
 the previous list (`FrameDesc::draw_changes`, an `ember_renderer::DrawChanges`):
 it keeps each unchanged draw's packed data, bounds, sort keys and its part of
 the GPU draw buffer, and for a still camera over an idle scene also the culled

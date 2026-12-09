@@ -19,6 +19,13 @@
 //! lights chosen around the capture point (`shadow.rs`), so the shadow maps are rendered
 //! by the first face and kept by the other five.
 //!
+//! Captures render with storage of their own (`ViewStorage`: prepared draws, their GPU
+//! buffers, shadow maps and shadow caches, swapped in by `begin_capture`), at most
+//! 1024² cascades and a 2048² local-light atlas. So a capture leaves the main view's
+//! prepared draws and shadows alone, and the next capture (another face of a refresh in a
+//! later frame, another probe) prepares only the draws the frame's [`crate::DrawChanges`]
+//! report changed and keeps the shadow depth whose light and casters did not change.
+//!
 //! A probe can also be refreshed a few faces at a time
 //! ([`Renderer::refresh_reflection_probe`]): the faces of a cycle render into a texture kept
 //! per probe, possibly over several frames, and when the sixth face is done the cubemaps are
@@ -54,11 +61,26 @@ use crate::uniforms::{GpuProbe, MAX_HALF, ProbesUniform};
 /// Near plane of the capture cameras.
 const CAPTURE_NEAR: f32 = 0.05;
 
+/// Largest edge of a capture's sun shadow cascades (probe faces are at most 512² and cover
+/// 90°, so the main view's 2048² cascades would only cost memory).
+pub(super) const CAPTURE_SHADOW_RESOLUTION: u32 = 1024;
+/// Largest edge of a capture's local-light shadow atlas.
+pub(super) const CAPTURE_ATLAS_RESOLUTION: u32 = 2048;
+/// Largest edge of a tile of a capture's local-light shadow atlas.
+pub(super) const CAPTURE_TILE_RESOLUTION: u32 = 256;
+
 /// The settings of capture frames: radiance only, so no eye adaptation, bloom, FXAA, depth
 /// of field or MSAA, and none of the view-dependent screen effects (reflections and
-/// volumetric fog read the regular view's previous frames).
+/// volumetric fog read the regular view's previous frames). Captures keep shadow maps of
+/// their own (see `ViewStorage`), sized for their small faces: cascades of at most
+/// [`CAPTURE_SHADOW_RESOLUTION`]² and a local-light atlas of at most
+/// [`CAPTURE_ATLAS_RESOLUTION`]² with tiles of at most [`CAPTURE_TILE_RESOLUTION`]².
 pub(super) fn capture_settings(base: &RenderSettings) -> RenderSettings {
     let mut settings = base.clone();
+    let shadows = &mut settings.shadows;
+    shadows.resolution = shadows.resolution.min(CAPTURE_SHADOW_RESOLUTION);
+    shadows.local_atlas_resolution = shadows.local_atlas_resolution.min(CAPTURE_ATLAS_RESOLUTION);
+    shadows.local_tile_resolution = shadows.local_tile_resolution.min(CAPTURE_TILE_RESOLUTION);
     settings.auto_exposure.enabled = false;
     settings.bloom.enabled = false;
     settings.fxaa = false;
@@ -359,6 +381,15 @@ impl Renderer {
         self.probe_faces_rendered
     }
 
+    /// Draws prepared (packed, bounded and given sort keys; see [`crate::DrawChanges`])
+    /// since the renderer was created, by regular frames, probe captures and bakes alike.
+    /// Draws reused from an earlier frame of the same view are not counted: this shows
+    /// what the reuse saves.
+    #[must_use]
+    pub fn draws_prepared(&self) -> u64 {
+        self.draws_prepared
+    }
+
     /// Frees a captured probe. Returns `false` if the handle was already invalid.
     pub fn destroy_reflection_probe(&mut self, probe: ProbeHandle) -> bool {
         self.probe_refresh.remove(&probe);
@@ -428,6 +459,14 @@ impl Renderer {
     /// returned, to hand to [`Self::end_capture`]) and every frame encoded until then
     /// outputs raw radiance.
     pub(super) fn begin_capture(&mut self) -> Option<crate::targets::Targets> {
+        if self.unrecorded_plan {
+            // The main view's last prepared frame will not be recorded (the capture
+            // rewrites the shared uniforms, so `record` refuses it): the shadow depth it
+            // planned was never drawn.
+            self.shadow_cache.clear();
+            self.cascade_cache = [None; crate::shadow::MAX_CASCADES];
+        }
+        self.swap_view_storage();
         let saved = self.targets.take();
         self.capture_session = self.capture_session.wrapping_add(1);
         self.lighting_group = None;
@@ -440,10 +479,31 @@ impl Renderer {
     /// Leaves capture mode and restores the regular view's targets.
     pub(super) fn end_capture(&mut self, saved: Option<crate::targets::Targets>) {
         self.capturing = false;
+        self.swap_view_storage();
         self.targets = saved;
         self.lighting_group = None;
         self.tonemap_group = None;
         self.tonemap_dof_group = None;
+    }
+
+    /// Exchanges the main view's draws and shadows with the captures' (see
+    /// `ViewStorage`): called on entering and leaving capture mode.
+    fn swap_view_storage(&mut self) {
+        let other = &mut *self.capture_storage;
+        std::mem::swap(&mut self.scratch, &mut other.scratch);
+        std::mem::swap(&mut self.draw_buffer, &mut other.draw_buffer);
+        std::mem::swap(&mut self.instance_buffer, &mut other.instance_buffer);
+        std::mem::swap(&mut self.joint_buffer, &mut other.joint_buffer);
+        std::mem::swap(
+            &mut self.morph_weight_buffer,
+            &mut other.morph_weight_buffer,
+        );
+        std::mem::swap(&mut self.view_group, &mut other.view_group);
+        std::mem::swap(&mut self.shadow_map, &mut other.shadow_map);
+        std::mem::swap(&mut self.shadow_atlas, &mut other.shadow_atlas);
+        std::mem::swap(&mut self.shadow_cache, &mut other.shadow_cache);
+        std::mem::swap(&mut self.cascade_cache, &mut other.cascade_cache);
+        std::mem::swap(&mut self.shadow_session, &mut other.shadow_session);
     }
 
     /// Renders cube face `face` of the view from `position` into layer `face` of `faces`

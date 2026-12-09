@@ -298,6 +298,48 @@ fn moved_crowds_copy_their_cached_draws() {
     }
 }
 
+/// Edits of entities that are not drawn (an animated skeleton's bones) count against the
+/// world's size, not the drawn entities': a few drawn props next to a rig of 100 bones
+/// moving every frame still extract only what changed.
+#[test]
+fn bone_edits_keep_the_incremental_path() {
+    let Some(ctx) = gpu() else {
+        return;
+    };
+    let mut world = World::new();
+    let sun = world.spawn_named("Sun");
+    world.insert(sun, DirectionalLight::default()).unwrap();
+    let mut props = Vec::new();
+    for i in 0..20 {
+        let at = Vec3::new((i % 5) as f32 - 2.0, 0.0, (i / 5) as f32 - 2.0);
+        let c = cube(&mut world, "Prop", at, Vec4::new(0.8, 0.8, 0.8, 1.0));
+        world.get_mut::<Transform>(c).unwrap().scale = Vec3::splat(0.5);
+        props.push(c);
+    }
+    let rig = world.spawn_named("Rig");
+    world.insert(rig, Transform::default()).unwrap();
+    let mut bones = Vec::new();
+    for _ in 0..100 {
+        let bone = world.spawn_named("Bone");
+        world.insert(bone, Transform::default()).unwrap();
+        world.set_parent(bone, Some(rig)).unwrap();
+        bones.push(bone);
+    }
+    world.update_global_transforms();
+    let mut frames = Frames::new(ctx);
+    frames.frame(&world, "first frame");
+    for (step, &prop) in props.iter().enumerate().take(4).skip(1) {
+        for &bone in &bones {
+            world.get_mut::<Transform>(bone).unwrap().rotation =
+                Quat::from_rotation_y(0.1 * step as f32);
+        }
+        world.get_mut::<Transform>(prop).unwrap().translation.y = 0.5;
+        world.update_global_transforms();
+        let (_, re) = frames.frame(&world, &format!("bones moved {step}"));
+        assert_eq!(re, Some(1), "step {step}: only the moved prop");
+    }
+}
+
 /// Entities spawned and despawned every frame reuse the holes their predecessors left, so
 /// the kept list does not grow, and once holes make up more than a quarter of the list, a
 /// full extraction packs it again.
