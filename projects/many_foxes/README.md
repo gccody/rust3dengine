@@ -63,7 +63,7 @@ Results (2026-12-07): i9-10900KF (10 cores, 20 threads), RTX 3080 (driver
 of warm-up. Bevy 0.20.1 built with its `stress-test` profile; Ember's
 release player. Each figure is the median of three runs; frame times in
 milliseconds, the better figure in bold. Ember's figures were measured again
-on 2026-12-08 (same machine and method) after #PRNUM; Bevy's are from the first
+on 2026-12-08 (same machine and method) after #70; Bevy's are from the first
 run.
 
 | Foxes | entities (Ember) | frame avg Bevy | Ember | p50 Bevy | Ember | p95 Bevy | Ember | p99 Bevy | Ember | fps Bevy | Ember |
@@ -105,10 +105,10 @@ is marked.
 | [#31](https://github.com/gccody/rust3dengine/pull/31) | Schedule animators by walking both id-ordered lists | 11.99 (5000) | 11.68 (5000) |
 | [#32](https://github.com/gccody/rust3dengine/pull/32) | Keep skins' joint handles between frames | 11.68 (5000) | 11.49 (5000) |
 | [#33](https://github.com/gccody/rust3dengine/pull/33) | One lookup per cached draw in extraction | 11.49 (5000) | 10.94 (5000) |
-| [#PRNUM](https://github.com/gccody/rust3dengine/pull/PRNUM) | Physics sync: one pass over the bodies when a crowd's edits outnumber them (following 100,000 bone edits cost a step 45 ms, and a 5000-fox frame that ran one fell into a spiral of steps) | 56.4 (5000) | 11.0 (5000) |
-| [#PRNUM](https://github.com/gccody/rust3dengine/pull/PRNUM) | One keyframe search per clip timeline and typed channel sampling; the transform pass reads the local transforms as it multiplies; cached draws copied on the thread pool | 1.80 / 11.0 (5000) | 1.61 / 10.2 (5000) |
-| [#PRNUM](https://github.com/gccody/rust3dengine/pull/PRNUM) | Pose evaluation scratch shared per work item instead of kept by each character | 1.61 / 10.2 (5000) | 1.46 / 9.27 (5000) |
-| [#PRNUM](https://github.com/gccody/rust3dengine/pull/PRNUM) | Crowds keep their list of bones to write while it stays the same | 1.46 / 9.27 (5000) | 1.43 / 8.90 (5000) |
+| [#70](https://github.com/gccody/rust3dengine/pull/70) | Physics sync: one pass over the bodies when a crowd's edits outnumber them (following 100,000 bone edits cost a step 45 ms, and a 5000-fox frame that ran one fell into a spiral of steps) | 56.4 (5000) | 11.0 (5000) |
+| [#70](https://github.com/gccody/rust3dengine/pull/70) | One keyframe search per clip timeline and typed channel sampling; the transform pass reads the local transforms as it multiplies; cached draws copied on the thread pool | 1.80 / 11.0 (5000) | 1.61 / 10.2 (5000) |
+| [#70](https://github.com/gccody/rust3dengine/pull/70) | Pose evaluation scratch shared per work item instead of kept by each character | 1.61 / 10.2 (5000) | 1.46 / 9.27 (5000) |
+| [#70](https://github.com/gccody/rust3dengine/pull/70) | Crowds keep their list of bones to write while it stays the same | 1.46 / 9.27 (5000) | 1.43 / 8.90 (5000) |
 
 Together they took the 1000-fox frame from 7.33 ms to 1.43 ms (5.1 times
 faster) and the 5000-fox frame from 31.3 ms to 8.9 ms (3.5 times). Still
