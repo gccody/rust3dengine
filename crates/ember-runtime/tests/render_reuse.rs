@@ -241,3 +241,54 @@ fn kept_draws_follow_every_edit() {
     let (_, re) = frames.frame(&other, "another world");
     assert_eq!(re, None);
 }
+
+/// A crowd whose every entity moved (a moved root) is extracted in full, and when all of
+/// its draws come from the draw cache they are copied on the thread pool (from 1024
+/// draws): the frames still match a fresh renderer's, before and after a material edit
+/// sends one entity through the resolving path.
+#[test]
+fn moved_crowds_copy_their_cached_draws() {
+    let Some(ctx) = gpu() else {
+        return;
+    };
+    let mut world = World::new();
+    let sun = world.spawn_named("Sun");
+    world.insert(sun, DirectionalLight::default()).unwrap();
+    let group = world.spawn_named("Crowd");
+    let mut cubes = Vec::new();
+    for i in 0..40 {
+        for j in 0..40 {
+            let color = if (i + j) % 2 == 0 {
+                Vec4::new(0.9, 0.9, 0.9, 1.0)
+            } else {
+                Vec4::new(0.1, 0.3, 0.9, 1.0)
+            };
+            let at = Vec3::new(i as f32 * 0.2 - 4.0, 0.0, j as f32 * 0.2 - 4.0);
+            let c = cube(&mut world, "Cell", at, color);
+            world.get_mut::<Transform>(c).unwrap().scale = Vec3::splat(0.15);
+            world.set_parent(c, Some(group)).unwrap();
+            cubes.push(c);
+        }
+    }
+    world.update_global_transforms();
+    let mut frames = Frames::new(ctx);
+    let (first, re) = frames.frame(&world, "first frame");
+    assert_eq!(re, None);
+    let mut last = first;
+    for (step, recolor) in [(1, false), (2, true), (3, false)] {
+        world.get_mut::<Transform>(group).unwrap().rotation =
+            Quat::from_rotation_y(0.3 * step as f32);
+        if recolor {
+            world
+                .get_mut::<MeshRenderer>(cubes[777])
+                .unwrap()
+                .material
+                .base_color = Vec4::new(0.9, 0.1, 0.1, 1.0);
+        }
+        world.update_global_transforms();
+        let (image, re) = frames.frame(&world, &format!("turned crowd {step}"));
+        assert_eq!(re, None, "every draw moved: a full extraction");
+        assert!(differs(&last, &image), "step {step} shows");
+        last = image;
+    }
+}

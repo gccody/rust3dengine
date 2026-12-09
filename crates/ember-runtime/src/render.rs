@@ -40,6 +40,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use ember_core::assets::AssetSource;
@@ -444,9 +445,9 @@ struct DeformFrame {
     /// The skins whose slices of `joint_matrices` the extraction reserved and
     /// [`Self::pose`] fills (cleared every frame, capacity reused).
     skin_jobs: Vec<SkinJob>,
-    /// The joint handles of each skinned entity posed last frame, by entity: handed to its
-    /// [`SkinJob`] and back.
-    skin_handles: IdMap<Vec<hecs::Entity>>,
+    /// The joint handles of each skin posed last frame, in job order: handed to this
+    /// frame's [`SkinJob`]s and back (see [`Self::pose`]).
+    skin_handles: Vec<(EntityId, Vec<hecs::Entity>)>,
     morph_weights: Vec<f32>,
 }
 
@@ -491,7 +492,8 @@ impl DeformFrame {
                 mesh_world,
                 model: Arc::clone(model),
                 skin: skin_index,
-                handles: self.skin_handles.remove(&id).unwrap_or_default(),
+                // Handed over by `pose`.
+                handles: Vec::new(),
             });
             self.joint_len += count;
             if self.joint_matrices.len() < self.joint_len {
@@ -525,8 +527,10 @@ impl DeformFrame {
     fn pose(&mut self, world: &World) {
         let _scope = ember_core::profiler::scope("extract: skin palettes");
         if self.skin_jobs.is_empty() {
+            self.skin_handles.clear();
             return;
         }
+        self.hand_over_handles();
         // Views, not per-entity gets: those take a dynamic borrow of the component column
         // each, which every thread of the pool would contend for.
         let globals = world.ecs().view::<(&Uid, &GlobalTransform)>();
@@ -600,9 +604,36 @@ impl DeformFrame {
         drop((globals, skins));
         // Hand the handles back; skins not posed this frame drop theirs.
         self.skin_handles.clear();
-        for job in &mut self.skin_jobs {
-            self.skin_handles
-                .insert(job.entity, std::mem::take(&mut job.handles));
+        self.skin_handles.extend(
+            self.skin_jobs
+                .iter_mut()
+                .map(|job| (job.entity, std::mem::take(&mut job.handles))),
+        );
+    }
+
+    /// Gives each of this frame's skin jobs the joint handles its entity's job had last
+    /// frame. The jobs usually come in the same order (the same entities drawn again), so
+    /// each takes the handles at its own position; from the first that does not, the rest
+    /// are found by entity.
+    fn hand_over_handles(&mut self) {
+        let mut previous = self.skin_handles.iter_mut();
+        let mut jobs = self.skin_jobs.iter_mut();
+        for job in jobs.by_ref() {
+            match previous.next() {
+                Some((id, handles)) if *id == job.entity => job.handles = std::mem::take(handles),
+                _ => {
+                    let mut by_entity: IdMap<Vec<hecs::Entity>> = self
+                        .skin_handles
+                        .drain(..)
+                        .filter(|(_, h)| !h.is_empty())
+                        .collect();
+                    job.handles = by_entity.remove(&job.entity).unwrap_or_default();
+                    for job in jobs {
+                        job.handles = by_entity.remove(&job.entity).unwrap_or_default();
+                    }
+                    return;
+                }
+            }
         }
     }
 }
@@ -761,8 +792,48 @@ struct CachedDraws {
     /// [`SceneRenderer::deformation`]); `None` for rigid meshes.
     deform: Option<(Arc<ImportedModel>, usize)>,
     epoch: u64,
-    last_used: u64,
+    /// [`SceneRenderer::extract_count`] of the last extraction that drew them (marked
+    /// while the cache is checked on the thread pool).
+    last_used: AtomicU64,
     items: Vec<DrawItem>,
+}
+
+/// From this many draws a frame of cached draws is copied on rayon's thread pool (see
+/// [`fill_draws`]).
+const PARALLEL_FILL: usize = 1024;
+
+/// One entity's cached draws as a frame draws them: copied to `first` onwards with the
+/// entity's world matrix and deformation.
+#[derive(Debug)]
+struct CachedFill<'a> {
+    first: usize,
+    items: &'a [DrawItem],
+    transform: Mat4,
+    deform: Option<Deform>,
+}
+
+/// Replaces `draws` with the draws of `fills` (`owners`: the fill of each draw). Each draw
+/// is a copy of a cached one (480 bytes) with its own matrix: thousands of them are copied
+/// on the thread pool, straight into the list.
+fn fill_draws(draws: &mut Vec<DrawItem>, fills: &[CachedFill<'_>], owners: &[u32]) {
+    let draw = |i: usize| {
+        let fill = &fills[owners[i] as usize];
+        DrawItem {
+            transform: fill.transform,
+            deform: fill.deform,
+            ..fill.items[i - fill.first]
+        }
+    };
+    if owners.len() >= PARALLEL_FILL {
+        use rayon::prelude::*;
+        (0..owners.len())
+            .into_par_iter()
+            .map(draw)
+            .collect_into_vec(draws);
+    } else {
+        draws.clear();
+        draws.extend((0..owners.len()).map(draw));
+    }
 }
 
 /// Period of the custom-shader clock (seconds): long enough that a wrap is rare, short
@@ -1617,6 +1688,7 @@ impl SceneRenderer {
     ) {
         self.draws.clear();
         self.deform_frame.reset();
+        let gather = ember_core::profiler::scope("extract: renderables");
         // Borrowed straight from the world: nothing is cloned per frame.
         let mut query = world.ecs().query::<(
             &Uid,
@@ -1651,16 +1723,17 @@ impl SceneRenderer {
             }
         }
         // Which cached draws are still valid: a comparison per entity, on the thread pool
-        // for large scenes (it reads only the world and the cache).
-        let (cache, epoch) = (&self.draw_cache, self.draw_epoch);
+        // for large scenes (it reads only the world and the cache). Valid entries are
+        // marked as used.
+        let (cache, epoch, now) = (&self.draw_cache, self.draw_epoch, self.extract_count);
         let valid = |&(id, mr, _, lod, _): &Renderable<'_>| {
-            lod.is_none()
-                && cache
-                    .get(&id)
-                    .is_some_and(|c| c.epoch == epoch && c.mesh_renderer == *mr)
+            let cached = cache
+                .get(&id)
+                .filter(|c| lod.is_none() && c.epoch == epoch && c.mesh_renderer == *mr)?;
+            cached.last_used.store(now, Ordering::Relaxed);
+            Some(cached)
         };
-        let mut hits = std::mem::take(&mut self.cache_hits);
-        hits.clear();
+        let mut hits: Vec<Option<&CachedDraws>> = Vec::new();
         if renderables.len() >= PARALLEL_CACHE_CHECK {
             use rayon::prelude::*;
             renderables
@@ -1670,6 +1743,8 @@ impl SceneRenderer {
         } else {
             hits.extend(renderables.iter().map(valid));
         }
+        drop(gather);
+        let _scope = ember_core::profiler::scope("extract: draws");
         let (mut entities, mut volatile) = self
             .retained
             .take()
@@ -1677,26 +1752,67 @@ impl SceneRenderer {
             .unwrap_or_default();
         entities.clear();
         volatile.clear();
-        for (renderable, &hit) in renderables.into_iter().zip(&hits) {
-            let (id, first) = (renderable.0, self.draws.len());
-            let is_volatile = self.extract_renderable(ctx, world, assets, camera, renderable, hit);
-            if is_volatile {
-                volatile.push(entities.len());
+        if hits.iter().all(Option::is_some) {
+            // Every entity draws its cached draws (a crowd that only moved): no asset is
+            // resolved, so the draws are copied on the thread pool once each one's place
+            // in the list and its deformation are reserved.
+            let mut fills = Vec::with_capacity(renderables.len());
+            // The fill each draw comes from.
+            let mut owners: Vec<u32> = Vec::with_capacity(renderables.len());
+            let mut total = 0usize;
+            for (&(id, _, transform, _, skinned), cached) in renderables.iter().zip(&hits) {
+                let Some(cached) = *cached else { continue };
+                let deform = cached.deform.as_ref().and_then(|(model, node)| {
+                    self.deform_frame
+                        .reserve(world, id, skinned, model, *node, transform)
+                });
+                let count = cached.items.len();
+                if cached.deform.is_some() {
+                    volatile.push(entities.len());
+                }
+                entities.push(RetainedEntity {
+                    id,
+                    first: total as u32,
+                    count: count as u32,
+                    volatile: cached.deform.is_some(),
+                });
+                owners.extend(std::iter::repeat_n(fills.len() as u32, count));
+                fills.push(CachedFill {
+                    first: total,
+                    items: &cached.items,
+                    transform,
+                    deform,
+                });
+                total += count;
             }
-            entities.push(RetainedEntity {
-                id,
-                first: first as u32,
-                count: (self.draws.len() - first) as u32,
-                volatile: is_volatile,
-            });
+            fill_draws(&mut self.draws, &fills, &owners);
+        } else {
+            let mut cached = std::mem::take(&mut self.cache_hits);
+            cached.clear();
+            cached.extend(hits.iter().map(Option::is_some));
+            drop(hits);
+            for (renderable, &hit) in renderables.into_iter().zip(&cached) {
+                let (id, first) = (renderable.0, self.draws.len());
+                let is_volatile =
+                    self.extract_renderable(ctx, world, assets, camera, renderable, hit);
+                if is_volatile {
+                    volatile.push(entities.len());
+                }
+                entities.push(RetainedEntity {
+                    id,
+                    first: first as u32,
+                    count: (self.draws.len() - first) as u32,
+                    volatile: is_volatile,
+                });
+            }
+            self.cache_hits = cached;
         }
         drop(query);
-        self.cache_hits = hits;
         // Entries of entities that were not drawn this time (despawned, hidden) go once
         // they outnumber the rest.
         if self.draw_cache.len() > 64 + 2 * self.draws.len() {
             let now = self.extract_count;
-            self.draw_cache.retain(|_, c| c.last_used == now);
+            self.draw_cache.retain(|_, c| *c.last_used.get_mut() == now);
         }
         self.delta.revision += 1;
         self.delta.base = None;
@@ -1856,7 +1972,7 @@ impl SceneRenderer {
             && let Some(cached) = self.draw_cache.get_mut(&id)
             && cached.epoch == self.draw_epoch
         {
-            cached.last_used = self.extract_count;
+            *cached.last_used.get_mut() = self.extract_count;
             let deform = cached.deform.as_ref().and_then(|(model, node)| {
                 self.deform_frame
                     .reserve(world, id, skinned, model, *node, transform)
@@ -1923,7 +2039,7 @@ impl SceneRenderer {
                     mesh_renderer: mr.clone(),
                     deform,
                     epoch: self.draw_epoch,
-                    last_used: self.extract_count,
+                    last_used: AtomicU64::new(self.extract_count),
                     items: items.to_vec(),
                 },
             );

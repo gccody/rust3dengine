@@ -162,7 +162,8 @@ follow them). `World::update_global_transforms` recomputes only those
 subtrees, so a frame in which nothing moved costs nothing however large the
 world is. Readers that switch to one full pass when much of the world
 changed (the transform refresh past a quarter of the entities, the physics
-sync past one logged edit per entity) read through `World::changes_since_at_most(cursor, max)`,
+sync past one logged edit per entity or four per body and collider,
+whichever comes first) read through `World::changes_since_at_most(cursor, max)`,
 which answers `Changes::All` as soon as more than `max` edits were logged,
 without collecting and sorting them: a crowd of animated skeletons edits
 most of the world every frame. A reader that writes into the world itself
@@ -186,7 +187,10 @@ only when an entity was spawned, despawned or re-parented. From 8192
 entities it runs on rayon's thread pool: the entities above the first depth
 with many subtrees first, then those subtrees (the characters) in parallel,
 with bit-identical results (5000 animated foxes, 140,000 entities: 11.3 ms
-down to 2.8 ms).
+down to 2.8 ms). Each slot's local transform is read as the walk reaches
+it rather than gathered into a buffer first: the pass is memory bound, and
+that buffer was written and read again for every entity (2.6 down to
+2.0 ms).
 
 The log is bounded (a few entries per entity); a reader that falls behind,
 a cleared world, or raw mutable access (`World::ecs_mut`) reads as
@@ -395,12 +399,19 @@ Crowds animate in parallel: with 64 or more playing animators, advancing the
 players, finding crossed event markers and sampling the poses runs on rayon's
 thread pool (each animator needs only its own state and its shared clip
 library), and each animator lists the bones its pose moves; events and
-root motion follow sequentially in entity-id order. A crowd's poses are then
+root motion follow sequentially in entity-id order. The pose evaluation's
+working storage (`ember_animation::PoseScratch`: per-node weighted sums and
+sampling buffers) is shared by the animators of a work item rather than
+kept by each, so a crowd's per-character memory is its pose alone (5000
+foxes' sums did not fit in the processor's caches), and channels keyed at
+the same times share one keyframe search (`Clip::keys_at`) and are sampled
+into their own types rather than through a width-generic buffer. A crowd's poses are then
 written on the thread pool too, through `World::par_write`: hecs hands out
 many components mutably only through a query, so the query's batches run in
 parallel and each bone finds its slot in a table from ECS index to target
 (built from the bone list, kept while the list stays the same, every write
-checked against the entity's handle and id; a bone without a `Transform` or
+checked against the entity's handle and id; the list itself is kept while
+the same animators step and none of their bones changed; a bone without a `Transform` or
 bound twice sends that frame down the sequential path). Each bone is written
 by exactly one call, so results are bit-identical to a serial update (unit
 tests compare both paths). A few animators write through one
@@ -415,7 +426,9 @@ joints' ECS handles, which each skinned entity keeps between frames (checked
 against the joint's id, looked up again when stale). Skinned meshes' resolved draws are
 cached like static ones (only the palette slice is reserved again each
 frame, in a buffer that keeps its length so reserving writes nothing), and
-large scenes validate the draw cache on the thread pool. The per-frame animation update
+large scenes validate the draw cache on the thread pool. When every drawn
+entity hits the cache (a crowd that only moved), the draws are copied from
+it on the thread pool once their places are reserved. The per-frame animation update
 allocates at most three times once warmed up, whatever the crowd size (each
 animator keeps its pose buffer, prepared event markers, bindings and their
 handles; the view that reads the animators, then the pose writer or, for a
