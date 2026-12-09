@@ -22,14 +22,14 @@
       name: "chest_gold",
       parent: 2,
       transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
-      mesh_renderer: (mesh: Gltf(path: "assets/models/chest_gold/chest_gold.glb", node: 1), material_asset: "assets/materials/mat_chest.material.ron"),
+      mesh_renderer: (mesh: Gltf(path: "assets/models/chest_gold/chest_gold.glb", node: 1), material_asset: "assets/materials/mat_chest.material.ron", double_sided_shadows: false),
     ),
     (
       id: 4,
       name: "chest_gold_lid",
       parent: 3,
       transform: (translation: (0.0, 0.5, -0.564883), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
-      mesh_renderer: (mesh: Gltf(path: "assets/models/chest_gold/chest_gold.glb", node: 0), material_asset: "assets/materials/mat_chest.material.ron"),
+      mesh_renderer: (mesh: Gltf(path: "assets/models/chest_gold/chest_gold.glb", node: 0), material_asset: "assets/materials/mat_chest.material.ron", double_sided_shadows: false),
     ),
   ],
 )

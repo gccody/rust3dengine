@@ -68,7 +68,8 @@ pub(crate) struct ShadowPipelines {
     pub shadow: wgpu::RenderPipeline,
     /// Closed meshes: only the faces turned away from the light, half the rasterization for
     /// the same silhouette (and no self-shadowing acne on lit faces). Indexed by mirrored
-    /// winding.
+    /// winding. Single-sided shadow casters (`DrawItem::single_sided_shadows`) use the
+    /// opposite winding's pipeline, which culls their back faces instead.
     pub shadow_closed: [wgpu::RenderPipeline; 2],
     /// Shadow casters with alpha-masked materials.
     pub shadow_mask: wgpu::RenderPipeline,
@@ -710,7 +711,7 @@ impl Pipelines {
         let prepare_module = shader(
             device,
             "ssao prepare",
-            &[src::FULLSCREEN, src::SSAO_PREPARE],
+            &[src::FULLSCREEN, src::NORMAL_PACK, src::SSAO_PREPARE],
         );
         let prepare_pl = layout(device, "ssao prepare pl", &[&ssao_layout]);
         let ssao_prepare = fullscreen(
@@ -731,7 +732,11 @@ impl Pipelines {
             AO_FORMAT,
             None,
         );
-        let blur_module = shader(device, "ssao blur", &[src::FULLSCREEN, src::SSAO_BLUR]);
+        let blur_module = shader(
+            device,
+            "ssao blur",
+            &[src::FULLSCREEN, src::NORMAL_PACK, src::SSAO_BLUR],
+        );
         let blur_pl = layout(device, "ssao blur pl", &[&blur_layout]);
         let ssao_blur_h = fullscreen(
             "ssao blur h",

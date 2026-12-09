@@ -2,7 +2,8 @@
 // Bevy's many_foxes scene: a 5000 m green plane, one shadow-casting sun and
 // the camera; scripts/foxes.spk spawns the fox rings and places the camera.
 // Lighting follows Bevy's defaults: a 10,000 lux sun (intensity 0.2543) seen
-// at EV100 9.7 (exposure_ev 5.3), no sky, and a dim ambient term.
+// at EV100 9.7 (exposure_ev 5.3), no sky light, and a flat white ambient
+// light of 80 cd/m² (flat_ambient_intensity 80 / 39,321.6).
 //
 // scenes/benchmark.scene.ron is this scene with the runner in bench mode.
 (
@@ -12,7 +13,8 @@
     environment: (
       exposure_ev: 5.3,
       tonemapping: AgX,
-      ibl_intensity: 0.01,
+      ibl_intensity: 0.0,
+      flat_ambient_intensity: 0.0020345,
       sky_intensity: 1.0,
       show_skybox: false,
       clear_color: (0.000614, 0.000614, 0.000614),

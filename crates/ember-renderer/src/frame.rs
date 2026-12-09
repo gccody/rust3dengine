@@ -662,9 +662,27 @@ pub struct DrawItem {
     pub transform: Mat4,
     /// Whether this draw is rendered into the sun's shadow map.
     pub cast_shadows: bool,
+    /// Shadow casting skips the faces turned away from the light (Godot's default "On"
+    /// shadow mode), unless the material is double sided: an open-topped mesh then casts
+    /// no shadow through its open side. `false` (the default for hand-built frames) casts
+    /// from both faces, so a single-sided plane still shadows from either side. Closed
+    /// meshes cast the same silhouette either way; alpha-masked casters and draws whose
+    /// joints mix mirrored and unmirrored transforms always cast from both faces.
+    pub single_sided_shadows: bool,
+    /// Decal layers this surface is on (bit `i` = layer `i + 1`, [`DECAL_LAYER_COUNT`]
+    /// layers): a decal paints it only when the decal's [`DecalDesc::cull_mask`] shares a
+    /// layer with it. [`DEFAULT_DECAL_LAYERS`] is layer 1; 0 receives no decals.
+    pub decal_layers: u8,
     /// Skinning / morph-target inputs (`None` renders the mesh in its bind pose).
     pub deform: Option<Deform>,
 }
+
+/// Number of decal layers ([`DrawItem::decal_layers`], [`DecalDesc::cull_mask`]): the
+/// prepass stores a surface's layers next to its normal, in one 8-bit field.
+pub const DECAL_LAYER_COUNT: u32 = 8;
+
+/// The decal layers of a draw that does not choose them: layer 1.
+pub const DEFAULT_DECAL_LAYERS: u8 = 1;
 
 /// Which of a frame's [draws](FrameDesc::draws) are the same as in an earlier frame, so
 /// the renderer reuses what it derived from them (world bounds, packed draw data, sort
@@ -788,6 +806,9 @@ pub struct DecalDesc {
     pub affect_color: bool,
     /// Draw order: higher values are layered on top; equal values keep submission order.
     pub sort: i32,
+    /// Decal layers the decal paints (bit `i` = layer `i + 1`): only surfaces whose
+    /// [`DrawItem::decal_layers`] share one of them receive it. All bits by default.
+    pub cull_mask: u8,
 }
 
 impl Default for DecalDesc {
@@ -802,6 +823,7 @@ impl Default for DecalDesc {
             depth_fade: 0.1,
             affect_color: true,
             sort: 0,
+            cull_mask: u8::MAX,
         }
     }
 }

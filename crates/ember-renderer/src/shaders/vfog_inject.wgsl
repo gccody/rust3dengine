@@ -40,12 +40,12 @@ fn vfog_sun_shadow(p: vec3<f32>, view_depth: f32) -> f32 {
 // elsewhere (up and down averaged: the medium scatters light from every direction).
 fn vfog_ambient(p: vec3<f32>) -> vec3<f32> {
     let up = vec3<f32>(0.0, 1.0, 0.0);
-    let tint = lights.env_tint.rgb * lights.env_params.x;
+    let tint = lights.ibl_tint.rgb;
     let sky = 0.5 * (textureSampleLevel(t_irradiance, s_ibl, env_dir(up), 0.0).rgb
         + textureSampleLevel(t_irradiance, s_ibl, env_dir(-up), 0.0).rgb) * tint;
     let gi_up = gi_irradiance(p, up);
     let gi_down = gi_irradiance(p, -up);
-    return 0.5 * (gi_up.rgb + gi_down.rgb) + (1.0 - gi_up.w) * sky;
+    return 0.5 * (gi_up.rgb + gi_down.rgb) + (1.0 - gi_up.w) * sky + lights.ambient_light.rgb;
 }
 
 @compute @workgroup_size(4, 4, 4)

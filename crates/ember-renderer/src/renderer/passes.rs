@@ -901,11 +901,19 @@ impl Renderer {
         let caster = (item.cast_shadows && !blend).then(|| {
             // Shadow batches ignore the material's culling mode: closed meshes cull the faces
             // towards the light (same silhouette, half the work), open ones render both
-            // (`double_sided`). Only masked and custom-shaded casters need the material.
+            // (`double_sided`) unless the draw asks for single-sided shadows, which cull the
+            // faces turned away from the light. That is the closed pipeline with the
+            // winding flipped (`mirrored` inverted), so it needs no pipelines of its own.
+            // Only masked and custom-shaded casters need the material.
             let closed = mesh.closed && !masked && shader == 0 && !mixed_mirror;
+            let single_sided = !closed
+                && item.single_sided_shadows
+                && !item.material.double_sided
+                && !masked
+                && !mixed_mirror;
             let caster = SortItem {
-                double_sided: !closed,
-                mirrored: closed && sort.mirrored,
+                double_sided: !closed && !single_sided,
+                mirrored: (closed && sort.mirrored) || (single_sided && !sort.mirrored),
                 material: if masked || shader != 0 { material } else { 0 },
                 ..sort
             };
@@ -914,6 +922,8 @@ impl Renderer {
                 let mut h = FastHasher::default();
                 h.write_u32(item.mesh.index);
                 h.write_u32(item.mesh.generation);
+                // The faces cast (both, or those towards or away from the light).
+                h.write_u8(u8::from(caster.double_sided) | u8::from(caster.mirrored) << 1);
                 for v in item.transform.to_cols_array() {
                     h.write_u32(v.to_bits());
                 }
@@ -1240,6 +1250,14 @@ impl Renderer {
             0.0,
         ];
         lights.env_tint = tint.extend(0.0).to_array();
+        let ibl_tint = sanitized_color(settings.ibl_tint, Vec3::ONE, 64.0);
+        lights.ibl_tint = (tint * ibl_tint * ibl)
+            .min(Vec3::splat(MAX_HALF))
+            .extend(0.0)
+            .to_array();
+        lights.ambient_light = sanitized_color(settings.ambient_light, Vec3::ZERO, MAX_HALF)
+            .extend(0.0)
+            .to_array();
         let dirs = directional_lights(frame.directional_lights);
         lights.counts = [input.local.lights.len() as u32, dirs.len() as u32, 0, 0];
         lights.local_shadow = [
@@ -1646,7 +1664,8 @@ impl Renderer {
             let Some(set) = self.pipelines.shadow_for(batch.shader, batch.deformed) else {
                 continue;
             };
-            // Casters are marked double sided unless they are closed (see `collect_draws`).
+            // Casters are marked double sided unless they are closed or single sided; the
+            // latter use the closed pipeline of the other winding (see `prepare_draw`).
             let state = (batch.masked, batch.deformed, batch.shader, batch.variant());
             if current != Some(state) {
                 pass.set_pipeline(if batch.masked {

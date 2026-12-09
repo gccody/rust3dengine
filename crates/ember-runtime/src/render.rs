@@ -83,7 +83,8 @@ type FileTimes = Vec<(String, Option<SystemTime>)>;
 #[derive(Debug, PartialEq)]
 struct EnvironmentKey {
     hdri: Option<String>,
-    has_sun: bool,
+    /// Bits of the ambient light's radiance limit (follows the sun when automatic).
+    max_radiance: u32,
     gradient: Option<[u32; 15]>,
 }
 
@@ -171,6 +172,8 @@ pub fn render_settings(env: &EnvironmentSettings) -> RenderSettings {
     s.shadows.local_tile_resolution = env.shadows.local_tile_resolution;
     s.sky_intensity = env.sky_intensity;
     s.sky_tint = env.sky_tint;
+    s.ibl_tint = env.ibl_tint;
+    s.ambient_light = env.flat_ambient_radiance();
     s.environment_rotation = env.hdri_rotation.to_radians();
     s.fxaa = env.fxaa;
     s.msaa_samples = env.msaa_samples;
@@ -1316,25 +1319,25 @@ impl SceneRenderer {
         has_sun: bool,
     ) {
         // With a directional light in the scene the HDRI's own sun is clamped
-        // out of the lighting so it is not counted twice.
+        // out of the lighting so it is not counted twice, unless the scene sets
+        // its own limit (`ibl_max_radiance`).
         // The gradient only matters without an HDRI; compared by bits so a
         // scene can never make the key unequal to itself (NaN).
         let gradient = env
             .sky_gradient
             .filter(|_| env.hdri.is_none())
             .map(SkyGradient::sanitized);
+        let max_radiance = env.ibl_radiance_limit(has_sun);
         let key = EnvironmentKey {
             hdri: env.hdri.clone(),
-            has_sun,
+            max_radiance: max_radiance.to_bits(),
             gradient: gradient.map(gradient_bits),
         };
         if self.environment.as_ref() == Some(&key) {
             return;
         }
         self.environment_files = file_times(assets, env.hdri.clone());
-        let options = EnvironmentOptions {
-            max_radiance: if has_sun { 20.0 } else { f32::INFINITY },
-        };
+        let options = EnvironmentOptions { max_radiance };
         if let Some(sky) = gradient {
             let (w, h) = ember_renderer::PROCEDURAL_SKY_SIZE;
             let image = ember_renderer::vertical_gradient_equirect(w, h, |d| sky.radiance(d));
@@ -1958,6 +1961,8 @@ impl SceneRenderer {
                     material,
                     transform,
                     cast_shadows: mr.cast_shadows,
+                    single_sided_shadows: !mr.double_sided_shadows,
+                    decal_layers: mr.decal_layers,
                     deform: None,
                 });
             }
@@ -2013,6 +2018,8 @@ impl SceneRenderer {
                         material,
                         transform,
                         cast_shadows: mr.cast_shadows,
+                        single_sided_shadows: !mr.double_sided_shadows,
+                        decal_layers: mr.decal_layers,
                         deform,
                     });
                 }
@@ -3189,6 +3196,9 @@ mod tests {
         env.fxaa = false;
         env.ssao.direct_lighting = 0.75;
         env.shadows.max_local_shadows = 2;
+        env.ibl_tint = Vec3::new(1.0, 0.5, 0.25);
+        env.flat_ambient_color = Vec3::new(1.0, 0.5, 0.0);
+        env.flat_ambient_intensity = 0.25;
         let s = render_settings(&env);
         assert_eq!(s.tonemapper, Tonemapper::AgX);
         assert_eq!(s.exposure, 2.0);
@@ -3205,6 +3215,8 @@ mod tests {
         assert!(!s.fxaa);
         assert_eq!(s.ssao.direct_lighting_strength, 0.75);
         assert_eq!(s.shadows.max_local_shadows, 2);
+        assert_eq!(s.ibl_tint, Vec3::new(1.0, 0.5, 0.25));
+        assert_eq!(s.ambient_light, Vec3::new(0.25, 0.125, 0.0));
     }
 
     #[test]

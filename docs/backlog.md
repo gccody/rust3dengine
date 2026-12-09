@@ -226,16 +226,11 @@ Godot 4.3's 0.89 ms on the same flythrough (RTX 3080, 1280×720). After the
 frame-time work it runs at 0.834 ms against Godot's 0.873 ms (2026-12-05; see
 the project README). Gaps it showed:
 
-* **No control over the HDRI sun in ambient light.** With a directional
-  light, `max_radiance` is always 20, so a scene cannot keep the sky's warm
-  bounce the way Godot does. The port fakes it with `sky_tint`, which also
-  tints the visible sky. Expose the clamp (or a separate ambient tint) in
-  the environment settings.
-* **Shadow casting ignores back-face culling.** Open-topped meshes (the kit's
-  ceiling tiles) shadow the floor below them. Godot culls back faces in
-  the shadow pass unless a mesh is set to double-sided shadows. Ember's
-  behaviour is more correct, but there is no per-renderer "single-sided
-  shadows" option for ported content.
+* **Sunlit floors under the roof.** Godot lights the floor of the roofed
+  rooms with direct sun (the door's shadow shows on it); Ember's ceiling tiles
+  (closed boxes) shadow it. Single-sided shadows do not change this, so the
+  cause is elsewhere (Godot's cascade fitting or bias?). It is the largest
+  remaining look difference (README, "Matching the look").
 * **Wayland presentation adds ~0.23 ms per frame** with vsync off (1.07 ms
   versus 0.834 ms through X11 in a wlroots compositor).
 * **No inline collision geometry.** There are no convex-point or
@@ -304,8 +299,8 @@ Ember is now faster at both sizes (1.74 against 3.26 ms with 1000 foxes,
   only the renderers' own edits from the log (bones reach a draw through
   its palette, not its `DrawItem`) and copying unchanged draws on the
   thread pool would leave the palettes as the per-frame cost.
-* **Missing features met while porting:** no flat ambient light (a dim
-  procedural sky stands in) and no TonyMcMapface tonemapper (AgX is used).
+* **Missing feature met while porting:** no TonyMcMapface tonemapper (AgX
+  is used).
 
 ## Godot vehicle comparison (`projects/truck_town`, 2026-12-08)
 
@@ -320,11 +315,10 @@ ahead on every stage except two numbers:
   global transforms of 64 car subtrees) and the sync 0.05 ms.
 * **Spawning a trailer or tow truck** takes 0.53–0.59 ms against Godot's
   0.36–0.42 ms (prefab instancing plus building the joints and wheels).
-* **Missing features met while porting:** decals have no cull mask (the
-  cars' blob shadows also darken their own wheels), and glTF
-  `EXT_texture_webp` and `OMI_physics_shape` are not imported (the port's
-  `tools/make_assets.py` converts the textures to JPEG and splits the
-  collision shapes into their own file).
+* **Missing features met while porting:** glTF `EXT_texture_webp` and
+  `OMI_physics_shape` are not imported (the port's `tools/make_assets.py`
+  converts the textures to JPEG and splits the collision shapes into their
+  own file).
 
 ## OpenGL rendering (portability audit, 2026-12-08)
 

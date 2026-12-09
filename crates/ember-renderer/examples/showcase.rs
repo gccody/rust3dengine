@@ -78,6 +78,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             material,
             transform,
             cast_shadows,
+            single_sided_shadows: false,
+            decal_layers: ember_renderer::DEFAULT_DECAL_LAYERS,
             deform: None,
         });
     };

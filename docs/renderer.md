@@ -127,7 +127,11 @@ strip parsing).
    correct. In shadow passes, closed meshes (every edge shared by exactly two triangles) cull
    the faces turned towards the light: the silhouette is the same, half the triangles are
    rasterized and lit faces cannot shadow themselves. Open meshes, cut-out and custom-shaded
-   casters render both faces, so a single-sided plane still casts from either side.
+   casters render both faces, so a single-sided plane still casts from either side. A draw
+   with `DrawItem::single_sided_shadows` (and a single-sided, opaque material) instead culls
+   its back faces in the shadow passes, as Godot's default "on" shadow mode does: a plane
+   facing away from the light lets it through. It reuses the closed-mesh pipelines with the
+   winding flipped, so it costs no pipeline and no pass.
    Rigid meshes share **pooled vertex and index buffers** (`mesh_pool`): each takes a range of a
    page and draws with a base vertex and a first index, so consecutive draws of one page bind
    its buffers once per pass instead of twice per draw. A level is mostly unique meshes that
@@ -157,7 +161,7 @@ strip parsing).
 |---|------|-----------|-------|
 | 1 | Shadow cascades (1–4) | `Depth16Unorm` 2D array, `resolution²` per layer | Primary sun only. Shadow maps are 16-bit (like Godot's default): half the bandwidth of 32-bit depth, which is most of their cost, and ample precision for the biases used (a cascade's depth range over 65536 steps is far below its texel size). Depth-only, slope-scaled bias; closed meshes render only their faces turned away from the light, open ones both faces (single-sided planes still cast shadows). Cascades are fitted with bounding spheres of practical-split frustum slices (boxes for orthographic cameras), so their size does not change when the camera rotates. Centers are snapped to whole texels in light space, which stops shimmering. Depth range extends toward the light to include off-screen casters |
 | 1b | Local shadow atlas | `Depth16Unorm`, `local_atlas_resolution²`, allocated on first use | One pass; every tile is a viewport. Spot lights: one perspective tile; point lights: six 90°+ tiles (cube faces). Casters are culled by the light sphere and the tile frustum (see *Lights and shadows*) |
-| 2 | Depth + normal prepass | Reversed-Z depth, `Rgb10a2Unorm` view-space normals stored `n * 0.5 + 0.5` (multisampled with MSAA; ten bits per axis are plenty for SSAO and decals at half the bandwidth of half floats) | Same vertex shader as the main pass (`@invariant` position) |
+| 2 | Depth + normal prepass | Reversed-Z depth, `Rgb10a2Unorm` target: view-space normal octahedron-encoded in RG, the draw's decal layers (8 bits) in B (`normal_pack.wgsl`; multisampled with MSAA; ten bits per axis are plenty for SSAO and decals at half the bandwidth of half floats) | Same vertex shader as the main pass (`@invariant` position) |
 | 2b | MSAA resolve | Single-sample depth + normals | Only with MSAA: a fullscreen pass keeps each pixel's nearest sample (and its normal) for SSAO, the blur, debug lines and the wireframe overlay (hardware depth resolve is not portable). When outlines are drawn, the depth is resolved again after the forward pass, so their hulls reach depth of field and the debug lines |
 | 3a | SSAO input | `Rgba16Float`, half resolution | Packs the normal and linear view depth of the top-left full-resolution pixel of each 2×2 block into one texel. The occlusion spiral and both blurs read this instead of the full-resolution depth and normal targets: one small fetch per tap from a texture a quarter the size (it stays in cache), and depth is unprojected once per pixel instead of once per tap |
 | 3 | SSAO | `R8Unorm` raw, half resolution | Computed at half resolution from the packed input (a quarter of the full-resolution cost, as in most engines). 4–32 samples (default 16) on a golden-angle spiral inside the screen projection of a view-space sphere of `radius`, rotated per pixel by interleaved gradient noise. Each sample is the visible surface point there; it occludes by the sine of its elevation above the receiver's tangent plane (normal-aware, flat surfaces never self-occlude) with a range falloff. Calibrated so a 90° crease reads ≈ 0.5; `intensity` is an exponent |
@@ -493,7 +497,11 @@ the opaque surfaces inside it. They are screen-space decals in two steps:
    reaches full strength 0.25 later), samples the colour texture (sRGB) and normal map
    (tangent space in box axes) and blends: layer 0 accumulates colour × alpha (premultiplied
    "over"), layer 1 the world normal × weight. Decals are drawn in ascending `sort`, equal
-   values in submission order, so overlaps layer deterministically.
+   values in submission order, so overlaps layer deterministically. A decal only paints
+   pixels whose draw shares one of its `cull_mask` bits with `DrawItem::decal_layers`
+   (read from the prepass target's blue channel; layers 1–8, `DECAL_LAYER_COUNT`): draws
+   default to layer 1 and decals to every layer, so a car on layer 2 keeps its own blob
+   shadow (mask without layer 2) off its roof.
 2. **Apply** (`decal_apply.wgsl`, in the opaque forward pass): the surface's base colour
    becomes `decal.rgb + base × (1 − decal.a)` and its shading normal
    `normalize(decal_normal + normal × (1 − weight))`, before any lighting, so decals are lit,
@@ -867,15 +875,24 @@ IBL always works. `EnvironmentOptions::max_radiance` clamps radiance in steps 3�
 the skybox. Use it to remove an HDRI's sun when a `DirectionalLightDesc` already represents that
 sun. Otherwise the sun's energy is counted twice and leaks into shadows.
 
+Two settings change the ambient light without touching the visible sky:
+`RenderSettings::ibl_tint` multiplies the diffuse and specular IBL (on top of `sky_tint`,
+which tints both), and `RenderSettings::ambient_light` adds a constant radiance to the
+diffuse and specular ambient of every surface, particle and fog froxel (Bevy's
+`AmbientLight`; with `ibl_intensity` 0 it replaces the sky's ambient). Both are two vec4s
+of the lights uniform, so they cost nothing per draw.
+
 ## Scene integration (runtime `SceneRenderer`)
 
 - Decals: the `decal` component (`ember_core::decal::Decal`: `size`, `color`, `texture`,
   `normal_texture`, `normal_strength`, `max_angle` in degrees, `depth_fade`, `affect_color`,
-  `sort`) of active entities becomes a `DecalDesc` (`crate::decals` in the runtime), box =
+  `sort`, `cull_mask`) of active entities becomes a `DecalDesc` (`crate::decals` in the runtime), box =
   entity transform × `size`, in ascending entity order. A decal whose colour texture fails to
   load is skipped (the error is reported) instead of drawing a solid box; a failed normal map
   only drops the normals. Created from the editor's Create menu (*Decal*, facing the surface
-  it was placed on).
+  it was placed on). Mesh renderers' `decal_layers` (default layer 1) and
+  `double_sided_shadows` (default on; off culls back faces in shadow passes, Godot's
+  single-sided shadows) become the draw's `decal_layers` and `single_sided_shadows`.
 - Custom shaders: a material's `shader` (`builtin:<preset>` or a project `.wgsl`) and
   `shader_params` are compiled by the runtime's `ShaderCache` (`material_shaders.rs`): one GPU
   shader per reference, reloaded when the file changes, a magenta error material plus a
@@ -886,6 +903,9 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   `orthographic`, `ortho_size` (half height), `exposure_compensation` and `override_grading` +
   `grading`. Scene `environment` settings mirror the renderer's (`fog`, `grading`,
   `color_lut`, `auto_exposure`, `msaa_samples`, `fxaa`, `sky_intensity`, `sky_tint`,
+  `ibl_tint`, `flat_ambient_color` × `flat_ambient_intensity` (the renderer's
+  `ambient_light`), `ibl_max_radiance` (unset: the HDRI is clamped to 20 when the scene has
+  a shadow-casting sun, otherwise not at all; set: that limit, sun or not),
   `hdri_rotation` in degrees, `sky_gradient` (the colours and curves of the procedural sky
   used without an HDRI, Godot's `ProceduralSkyMaterial` formula; the runtime renders it
   with `vertical_gradient_equirect` and uploads it like an HDRI), `ssao.direct_lighting`, `shadows.local_*`).

@@ -61,11 +61,34 @@ SUN_INTENSITY_PER_ENERGY = 3.2
 OMNI_INTENSITY_PER_ENERGY = 3.0
 # Added to log2(tonemap_exposure).
 EXPOSURE_EV = 1.74
-IBL_PER_SKY_CONTRIBUTION = 1.15
 # With a directional light in the scene Ember clamps the HDRI's own sun out of
-# the ambient light (so the sun is not counted twice); Godot keeps it, which
-# makes its ambient warm. This tint puts that warmth back.
-SKY_TINT = (1.0, 0.7, 0.52)
+# the ambient light by default (so the sun is not counted twice); Godot keeps
+# it. The largest limit keeps it, as Godot does, and the ambient scale and
+# tint below were then fitted to Godot 4.3 renders from five player positions
+# (mean absolute difference 19.2/255 against 23.3 with the clamped sun and a
+# warm sky_tint, which also tinted the visible sky). The tint only colours the
+# ambient light; the sky stays as Godot draws it.
+IBL_MAX_RADIANCE = 65504.0
+IBL_PER_SKY_CONTRIBUTION = 0.57
+IBL_TINT = (1.25, 1.0, 0.8)
+# Ember draws the sky at ibl_intensity × sky_intensity; this keeps the visible
+# sky at the brightness fitted to Godot's background energy, whatever the
+# ambient scale.
+SKY_PER_BACKGROUND_ENERGY = 0.805
+
+
+def shadow_mode(cast_shadow):
+    """Mesh renderer fields for Godot's GeometryInstance3D.cast_shadow (0 off,
+    1 on, 2 double-sided, 3 shadows only). Godot's "on" casts only the faces
+    the material does not cull (the faces towards the light), so a plane
+    turned away from the light lets it through; Ember casts both faces of
+    open meshes unless told."""
+    if cast_shadow == 0:
+        return ", cast_shadows: false"
+    if cast_shadow == 2:
+        return ""
+    return ", double_sided_shadows: false"
+
 HDR_MAX_WIDTH = 2048
 
 # ---------------------------------------------------------------- Godot text
@@ -502,7 +525,8 @@ class Converter:
                 mr = f'(mesh: Gltf(path: "{asset}", node: {ni})'
                 if material:
                     mr += f", material_asset: {ron_str(material)}"
-                e.parts["mesh_renderer"] = mr + ")"
+                # Godot's imported meshes cast shadows "on" (single sided).
+                e.parts["mesh_renderer"] = mr + shadow_mode(1) + ")"
                 e.gltf_mesh = f'Gltf(path: "{asset}", node: {ni})'
             for c in children:
                 visit(c, e, npath)
@@ -597,16 +621,19 @@ class Converter:
                 prim = "Cube"
             else:
                 raise SystemExit(f"unsupported mesh {mtype}")
-            shadows = p.get("cast_shadow", 1) != 0
             e.parts["mesh_renderer"] = (
                 f"(mesh: Primitive({prim}), material: (base_color: {vec(color)}, roughness: 1.0)"
-                + ("" if shadows else ", cast_shadows: false")
+                + shadow_mode(p.get("cast_shadow", 1))
                 + ")"
             )
         elif node_type == "CSGBox3D":
             size = p.get("size", ("Vector3", [2, 2, 2]))[1]
             e.xf = compose(e.xf, ([[size[0], 0, 0], [0, size[1], 0], [0, 0, size[2]]], (0, 0, 0)))
-            e.parts["mesh_renderer"] = "(mesh: Primitive(Cube), material: (base_color: (1.0, 1.0, 1.0, 1.0), roughness: 1.0))"
+            e.parts["mesh_renderer"] = (
+                "(mesh: Primitive(Cube), material: (base_color: (1.0, 1.0, 1.0, 1.0), roughness: 1.0)"
+                + shadow_mode(p.get("cast_shadow", 1))
+                + ")"
+            )
             if p.get("use_collision"):
                 e.parts["rigid_body"] = "(body_type: Fixed)"
                 e.parts["collider"] = "(shape: Box(half_extents: (0.5, 0.5, 0.5)), friction: 1.0)"
@@ -775,8 +802,9 @@ class Converter:
             f"exposure_ev: {f(exposure)}",
             f"tonemapping: {tonemap}",
             f"ibl_intensity: {f(ambient)}",
-            f"sky_intensity: {f(sky_energy)}",
-            f"sky_tint: {vec(SKY_TINT)}",
+            f"sky_intensity: {f(sky_energy * SKY_PER_BACKGROUND_ENERGY / max(ambient, 1e-3))}",
+            f"ibl_max_radiance: {f(IBL_MAX_RADIANCE)}",
+            f"ibl_tint: ({', '.join(f(c) for c in IBL_TINT)})",
             "show_skybox: true",
             f"bloom: (enabled: {str(env.get('glow_enabled', False)).lower()}, threshold: 1.0, intensity: 0.3)",
             f"ssao: (enabled: {str(env.get('ssao_enabled', False)).lower()}, radius: 1.0, intensity: 1.0)",

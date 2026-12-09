@@ -23,7 +23,7 @@
       name: "barrel_large",
       parent: 2,
       transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
-      mesh_renderer: (mesh: Gltf(path: "assets/models/barrel/barrel.glb", node: 0), material_asset: "assets/materials/texture.material.ron"),
+      mesh_renderer: (mesh: Gltf(path: "assets/models/barrel/barrel.glb", node: 0), material_asset: "assets/materials/texture.material.ron", double_sided_shadows: false),
     ),
   ],
 )

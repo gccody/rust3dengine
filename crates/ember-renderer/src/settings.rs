@@ -469,6 +469,15 @@ pub struct RenderSettings {
     pub sky_intensity: f32,
     /// Linear RGB tint of the environment (skybox and image-based lighting).
     pub sky_tint: Vec3,
+    /// Linear RGB tint of the image-based (ambient) light only, on top of `sky_tint`: the
+    /// visible sky and the fog's sky colour are unaffected. Lets a scene warm or cool the
+    /// light the environment gives without recolouring the sky.
+    pub ibl_tint: Vec3,
+    /// Flat ambient light: a constant linear RGB radiance (colour × intensity, in the units
+    /// of the light intensities, see `docs/renderer.md`) arriving from every direction, added
+    /// to the diffuse and specular ambient light of every lit surface, particle and fog
+    /// cell, like Bevy's `AmbientLight`. Zero (the default) adds nothing.
+    pub ambient_light: Vec3,
     /// Rotation of the environment around +Y in radians (counter-clockwise seen from above).
     pub environment_rotation: f32,
     /// Draws the environment as background; otherwise `clear_color` is used.
@@ -508,6 +517,8 @@ impl Default for RenderSettings {
             ibl_intensity: 1.0,
             sky_intensity: 1.0,
             sky_tint: Vec3::ONE,
+            ibl_tint: Vec3::ONE,
+            ambient_light: Vec3::ZERO,
             environment_rotation: 0.0,
             show_skybox: true,
             clear_color: Vec3::new(0.05, 0.05, 0.06),
@@ -551,6 +562,8 @@ mod tests {
             ibl_intensity: 0.3,
             sky_intensity: 0.5,
             sky_tint: Vec3::new(1.0, 0.9, 0.8),
+            ibl_tint: Vec3::new(0.9, 0.8, 0.7),
+            ambient_light: Vec3::new(0.01, 0.02, 0.03),
             environment_rotation: 1.25,
             show_skybox: false,
             clear_color: Vec3::new(0.1, 0.2, 0.3),

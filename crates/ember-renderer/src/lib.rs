@@ -77,9 +77,10 @@ pub use custom_shader::{
 pub use effects::{ProbeHandle, ReflectionProbeDesc, StylizedShading};
 pub use error::RenderError;
 pub use frame::{
-    AlphaMode, CameraDesc, DebugLine, DebugView, DecalDesc, Deform, DirectionalLightDesc,
-    DrawChanges, DrawItem, FrameDesc, MaterialParams, MeshHandle, PointLightDesc, SamplerOptions,
-    SpotLightDesc, TextureFilter, TextureHandle, TextureWrap, UvTransform,
+    AlphaMode, CameraDesc, DECAL_LAYER_COUNT, DEFAULT_DECAL_LAYERS, DebugLine, DebugView,
+    DecalDesc, Deform, DirectionalLightDesc, DrawChanges, DrawItem, FrameDesc, MaterialParams,
+    MeshHandle, PointLightDesc, SamplerOptions, SpotLightDesc, TextureFilter, TextureHandle,
+    TextureWrap, UvTransform,
 };
 pub use lighting::{
     AreaLightDesc, AreaLightShape, BakeProgress, BakeStatus, IrradianceBakeSettings,

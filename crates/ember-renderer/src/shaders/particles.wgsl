@@ -95,11 +95,11 @@ fn soft_fade(in: ParticleOut) -> f32 {
 // black (particles are translucent). Per unit albedo.
 fn particle_light(world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
     let n = normalize(normal);
-    let tint = lights.env_tint.rgb * lights.env_params.x;
+    let tint = lights.ibl_tint.rgb;
     let sky = textureSampleLevel(t_irradiance, s_ibl, env_dir(n), 0.0).rgb * tint;
     // Inside irradiance volumes their baked light replaces the sky's.
     let gi_light = gi_irradiance(world_pos, n);
-    var light = gi_light.rgb + (1.0 - gi_light.w) * sky;
+    var light = gi_light.rgb + (1.0 - gi_light.w) * sky + lights.ambient_light.rgb;
     let wrap = 0.5;
     if lights.sun_direction.w > 0.5 {
         let l = lights.sun_direction.xyz;

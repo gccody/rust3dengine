@@ -1064,6 +1064,25 @@ fn component_body(
                         .changed()
                     },
                 );
+                let casts = mr.cast_shadows && !blended;
+                c |= row_with_tip(
+                    u,
+                    "Double-sided shadows",
+                    Some(
+                        "On: both faces cast shadows. Off: faces turned away from the light cast none (unless the material is double sided), so an open-topped mesh such as a roof tile lets light through its open side, like Godot's default. Closed meshes look the same either way.",
+                    ),
+                    |u| {
+                        u.add_enabled(casts, egui::Checkbox::new(&mut mr.double_sided_shadows, ""))
+                            .changed()
+                    },
+                );
+                c |= super::inspector_decal::decal_layers_row(
+                    u,
+                    "Decal layers",
+                    "Decal layers this mesh is on: a decal paints it only when the decal's cull mask shares one. None keeps every decal off it.",
+                    (id.0, "decal_layers"),
+                    &mut mr.decal_layers,
+                );
                 let mut requests = Vec::new();
                 c |= super::material_ui::mesh_section(u, core, id, mr, ctx, &mut requests);
                 actions.extend(requests.into_iter().map(InspectorAction::Material));

@@ -64,8 +64,7 @@ fn fs_blur_v(in: FullscreenOut) -> @location(0) vec4<f32> {
     if depth <= 0.0 {
         return vec4<f32>(1.0);
     }
-    // The normal target stores `n * 0.5 + 0.5`.
-    let n = textureLoad(t_blur_normal, px, 0).xyz * 2.0 - vec3<f32>(1.0);
+    let n = unpack_prepass_normal(textureLoad(t_blur_normal, px, 0));
     let z = linear_depth(depth);
     // A half-resolution texel holds the top-left pixel of its 2×2 block. A pixel in the right
     // column may lie on another surface than that one (a silhouette between them): blur the

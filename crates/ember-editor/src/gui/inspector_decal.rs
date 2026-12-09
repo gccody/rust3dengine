@@ -20,6 +20,60 @@ use super::widgets::{self, row_with_tip};
 
 const IMAGES: &[&str] = &[".png", ".jpg", ".jpeg"];
 
+/// Number of decal layers (`MeshRenderer::decal_layers`, `Decal::cull_mask`).
+const DECAL_LAYERS: u32 = 8;
+
+/// The closed combo box's text for a decal layer mask: "All layers", "None" or the
+/// numbers of the layers that are on ("1, 3").
+pub fn decal_layers_text(mask: u8) -> String {
+    match mask {
+        u8::MAX => "All layers".to_string(),
+        0 => "None".to_string(),
+        _ => (0..DECAL_LAYERS)
+            .filter(|i| mask & (1 << i) != 0)
+            .map(|i| (i + 1).to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
+}
+
+/// A row editing an eight-layer decal mask (a mesh renderer's decal layers or a decal's
+/// cull mask) with one checkbox per layer. Returns whether it changed.
+pub fn decal_layers_row(
+    u: &mut Ui,
+    label: &str,
+    tip: &str,
+    id: (u64, &str),
+    mask: &mut u8,
+) -> bool {
+    let mut changed = false;
+    row_with_tip(u, label, Some(tip), |u| {
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(decal_layers_text(*mask))
+            .width((u.available_width() - 30.0).clamp(60.0, 240.0))
+            .show_ui(u, |u| {
+                if u.button("All layers").clicked() {
+                    *mask = u8::MAX;
+                    changed = true;
+                }
+                if u.button("None").clicked() {
+                    *mask = 0;
+                    changed = true;
+                }
+                u.separator();
+                for i in 0..DECAL_LAYERS {
+                    let bit = 1u8 << i;
+                    let mut on = *mask & bit != 0;
+                    if u.checkbox(&mut on, format!("Layer {}", i + 1)).changed() {
+                        *mask ^= bit;
+                        changed = true;
+                    }
+                }
+            });
+    });
+    changed
+}
+
 /// Title, icon, category and description of the decal component (Add Component menu and
 /// card header).
 pub fn component_info(
@@ -123,6 +177,13 @@ pub fn decal_ui(u: &mut Ui, salt: u64, json: &mut Json, ctx: &mut FieldCtx<'_>) 
         Some("Where decals overlap, higher values are drawn on top."),
         |u| u.add(egui::DragValue::new(&mut d.sort)).changed(),
     );
+    c |= decal_layers_row(
+        u,
+        "Cull mask",
+        "Decal layers this decal paints: only meshes whose Decal layers share one receive it (keep a car's blob shadow off its own wheels).",
+        (salt, "decal_cull_mask"),
+        &mut d.cull_mask,
+    );
     if c {
         d.size = d
             .size
@@ -135,6 +196,14 @@ pub fn decal_ui(u: &mut Ui, salt: u64, json: &mut Json, ctx: &mut FieldCtx<'_>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decal_layer_masks_read_as_layer_numbers() {
+        assert_eq!(decal_layers_text(u8::MAX), "All layers");
+        assert_eq!(decal_layers_text(0), "None");
+        assert_eq!(decal_layers_text(0b1), "1");
+        assert_eq!(decal_layers_text(0b1000_0101), "1, 3, 8");
+    }
 
     #[test]
     fn info_and_storing_sanitised_values() {
