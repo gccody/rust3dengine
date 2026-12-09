@@ -265,6 +265,23 @@ each frame. Entities with a `Lod`, `Skin` or `MorphWeights` component, or
 with a custom shader, resolve every frame. Interpolated transforms are looked
 up only for entities that have a pose on themselves or an ancestor.
 
+The draw list itself is kept between frames too (`RetainedDraws`). The next
+extraction of the same view reads the change log through
+`World::changes_since_for_globals` (whose cursor never passes the last
+`World::update_global_transforms`, so an edit drawn before its world
+transform was recomputed is read again once it is) and extracts again only
+the edited entities with their subtrees, plus the volatile ones (levels of
+detail, deformed meshes, custom shaders), rewriting their draws in place.
+Anything that changes the list's layout (an entity starts or stops being
+drawn, or draws a different number of primitives), a different world, a
+dropped asset or more edits than a quarter of the drawn entities extracts
+everything as before. The frame tells the renderer which draws differ from
+the previous list (`FrameDesc::draw_changes`, an `ember_renderer::DrawChanges`):
+it keeps each unchanged draw's packed data, bounds, sort keys and its part of
+the GPU draw buffer, and for a still camera over an idle scene also the culled
+lists and batches. 20,000 resting boxes (`projects/physics_tests`, broadphase
+test) cost 8.8 ms a frame before and 0.96 ms after (now GPU-bound).
+
 ## Physics details
 
 * **Edit detection.** After each write-back the physics snapshots the exact

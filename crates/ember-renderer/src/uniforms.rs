@@ -441,6 +441,12 @@ pub(crate) struct SortItem {
 /// Sorts `items` by (cull mode, winding, material, mesh), appends their draw indices to `instances`
 /// and returns the merged batches.
 pub(crate) fn build_batches(items: &mut [SortItem], instances: &mut Vec<u32>) -> Vec<Batch> {
+    sort_items(items);
+    merge_batches(items, instances)
+}
+
+/// Sorts `items` into batch order: by (cull mode, winding, material, mesh), then draw.
+pub(crate) fn sort_items(items: &mut [SortItem]) {
     items.sort_unstable_by_key(|i| {
         (
             i.double_sided,
@@ -453,7 +459,6 @@ pub(crate) fn build_batches(items: &mut [SortItem], instances: &mut Vec<u32>) ->
             i.draw,
         )
     });
-    merge_batches(items, instances)
 }
 
 /// Appends the draws of `items` to `instances` in the given order and merges consecutive

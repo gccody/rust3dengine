@@ -108,6 +108,15 @@ strip parsing).
    growable **storage buffer**. Material factors travel with the draw, so scripts can change
    colors every frame without material objects. Draws are frustum-culled with their world AABB
    (for deformed draws, the deformed bounds; see *Skinning and morph targets*).
+   A host that keeps its draw list between frames says which draws changed
+   (`FrameDesc::draw_changes`, a `DrawChanges`: this list's revision, the revision it derives
+   from, how many leading draws it kept and which of those changed). When the renderer's last
+   prepared frame was that base, it prepares only the changed and new draws (plus deformed and
+   custom-shaded ones, every frame) and uploads only their part of the draw buffer; the rest
+   keep their `GpuDraw`, bounds, sort keys and shadow-cache hashes. When no draw was prepared
+   again and the view (matrices, debug view) is the last one, the culled lists, batches and the
+   cascades' caster lists stand as well. A probe capture, a destroyed mesh or texture, or a
+   frame without the hint prepares every draw again.
 2. **Batching.** Visible opaque and masked draws are sorted by `(double_sided, mirrored, masked, deformed, material, mesh)` and merged into
    instanced `draw_indexed` calls. The vertex shader reads `instance_indices[instance_index]` to
    find its `GpuDraw`, so one call draws any number of instances that share a mesh and texture

@@ -760,6 +760,26 @@ impl World {
         (changes, now)
     }
 
+    /// [`World::changes_since_at_most`] for readers of the cached
+    /// [`GlobalTransform`]s (rendering): the cursor it returns does not pass
+    /// the last [`World::update_global_transforms`], so an edit whose world
+    /// transforms were not recomputed yet is reported again by the next
+    /// read, by which time they are. Reading from that cursor reports such
+    /// edits more than once, never too late. The cursor is `None` while the
+    /// world transforms were never updated from the log; every read is
+    /// then [`Changes::All`].
+    pub fn changes_since_for_globals(
+        &self,
+        cursor: Option<ChangeCursor>,
+        max: usize,
+    ) -> (Changes, Option<ChangeCursor>) {
+        let (changes, _) = self.changes_since_at_most(cursor, max);
+        let seen = self
+            .globals_seen
+            .filter(|c| c.generation == self.generation);
+        (changes, seen)
+    }
+
     /// [`World::changes_since_at_most`] leaving out the edits logged inside
     /// the spans of `skip` (each from one [`World::change_cursor`] to a later
     /// one, ascending and not overlapping): a system skips its own writes
@@ -2904,6 +2924,48 @@ mod tests {
             let _ = w.insert(target, Transform::from_translation(Vec3::splat(i as f32)));
         }
         assert_eq!(w.changes_since(Some(behind)).0, Changes::All);
+    }
+
+    #[test]
+    fn global_transform_readers_see_edits_once_transforms_follow() {
+        let mut w = World::new();
+        let a = w.spawn();
+        let b = w.spawn();
+        // Never updated from the log: everything, and no cursor to resume from.
+        assert_eq!(
+            w.changes_since_for_globals(None, usize::MAX),
+            (Changes::All, None)
+        );
+        w.update_global_transforms();
+        let (changes, cursor) = w.changes_since_for_globals(None, usize::MAX);
+        assert_eq!(changes, Changes::All);
+        assert!(cursor.is_some());
+        // An edit not followed by a transform update yet is reported again by
+        // the next read, which then sees the new world transform.
+        w.component_mut::<Transform>(a).unwrap().translation = Vec3::X;
+        let (changes, next) = w.changes_since_for_globals(cursor, usize::MAX);
+        assert_eq!(changes, Changes::Entities(vec![a]));
+        assert_eq!(next, cursor);
+        assert_eq!(w.global_transform(a).translation(), Vec3::ZERO);
+        w.update_global_transforms();
+        let (changes, next) = w.changes_since_for_globals(next, usize::MAX);
+        assert_eq!(changes, Changes::Entities(vec![a]));
+        assert_eq!(w.global_transform(a).translation(), Vec3::X);
+        // Once read after the update, it is not reported again.
+        w.component_mut::<Transform>(b).unwrap().translation = Vec3::Y;
+        w.update_global_transforms();
+        let (changes, next) = w.changes_since_for_globals(next, usize::MAX);
+        assert_eq!(changes, Changes::Entities(vec![b]));
+        assert_eq!(
+            w.changes_since_for_globals(next, usize::MAX).0,
+            Changes::Entities(vec![])
+        );
+        // A cleared world has no cursor until its transforms are updated again.
+        w.clear();
+        assert_eq!(
+            w.changes_since_for_globals(next, usize::MAX),
+            (Changes::All, None)
+        );
     }
 
     #[test]
