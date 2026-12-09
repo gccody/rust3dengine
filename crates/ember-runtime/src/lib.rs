@@ -75,6 +75,7 @@ pub mod texture_cache;
 pub mod ui;
 pub mod window;
 pub mod window_settings;
+pub mod worker;
 
 pub use log::{EngineLog, LogEntry, LogLevel};
 pub use messages::MessageStats;
