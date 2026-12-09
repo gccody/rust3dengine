@@ -42,9 +42,9 @@ export var input_freefly: str = "freefly"
 
 var mouse_captured = false
 // x: pitch of the head, y: yaw of the body (radians).
-export var look_rotation: vec2 = vec2(0, 0)
+var look_rotation: vec2 = vec2(0, 0)
 var move_speed = 0.0
-export var freeflying: bool = false
+var freeflying: bool = false
 
 // IMPORTANT REFERENCES
 var head: entity
@@ -102,7 +102,7 @@ fn on_update(dt: float) {
 fn on_fixed_update(dt: float) {
     // If freeflying, handle freefly and nothing else
     if can_freefly and freeflying {
-        let input_dir = move_input()
+        let input_dir = input.vector(input_left, input_right, input_forward, input_back)
         let look = quat.from_euler(look_rotation.x, look_rotation.y, 0.0)
         let motion = look.rotate(vec3(input_dir.x, 0, input_dir.y)).normalized()
         self.position += motion * freefly_speed * dt
@@ -123,24 +123,13 @@ fn on_fixed_update(dt: float) {
 
     // Apply desired movement (the motor adds gravity and slides along walls)
     if can_move {
-        let input_dir = move_input()
+        let input_dir = input.vector(input_left, input_right, input_forward, input_back)
         let move_dir = self.rotation.rotate(vec3(input_dir.x, 0, input_dir.y)).normalized()
         self.walk(move_dir * move_speed, dt)
     } else {
         self.character_velocity = vec3(0, 0, 0)
         self.walk(vec3(0, 0, 0), dt)
     }
-}
-
-// Godot's Input.get_vector(left, right, forward, back): x right, y back.
-fn move_input() -> vec2 {
-    let x = input.action_value(input_right) - input.action_value(input_left)
-    let y = input.action_value(input_back) - input.action_value(input_forward)
-    let v = vec2(x, y)
-    if v.length() > 1.0 {
-        return v.normalized()
-    }
-    return v
 }
 
 // Rotate us to look around.

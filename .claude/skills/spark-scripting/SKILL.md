@@ -50,7 +50,9 @@ fn helper(a: float, b: float) -> float { return a * b }   // params need types
   `length normalized dot cross distance lerp`, quat `inverse slerp rotate
   to_euler`, `quat.from_axis_angle`, `quat.look_rotation`; strings `len
   contains starts_with ends_with to_upper to_lower find substring replace
-  split`, `[str].join(sep)`, `a.copy()`/`m.copy()` (deep copies).
+  split`, `[str].join(sep)`, `a.copy()`/`m.copy()` (deep copies),
+  `a.sort()`/`a.reverse()` (in place; sort on `[int]`/`[float]`/`[str]`),
+  `keys.sorted_indices()` (order other arrays by a key array).
 
 ## Structured data, modules and messages
 

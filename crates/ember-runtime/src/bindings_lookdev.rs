@@ -699,6 +699,17 @@ fn register_environment(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             unit()
         }
     ));
+    // Sun shadows: how far from the camera the cascades reach (Bevy's
+    // `CascadeShadowConfig::maximum_distance`, Godot's
+    // `directional_shadow_max_distance`), e.g. to fit a level that grows.
+    env_float!(
+        r,
+        "shadow_distance",
+        "set_shadow_distance",
+        1.0,
+        10_000.0,
+        |e| e.shadows.max_distance
+    );
     // Eye adaptation and anti-aliasing.
     env_bool!(r, "auto_exposure", "set_auto_exposure", |e| e
         .auto_exposure

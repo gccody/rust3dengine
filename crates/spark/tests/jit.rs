@@ -4803,3 +4803,78 @@ fn f() -> float { return math.max(g, bump()) * 100.0 + g }";
     run(&module, "f", &[], JitMode::Eager, 1, &unlimited);
     assert!(module.jit_is_compiled("f"), "{:?}", module.jit_stats());
 }
+
+const SORTS: &str = r#"
+var gs: [float] = []
+fn sorts(n: int) -> str {
+    var xs: [int] = []
+    var fs: [float] = []
+    var ws: [str] = []
+    for i in 0..n {
+        xs.push((i * 7919) % 101 - 50)
+        fs.push(float((i * 31) % 17) * 0.5 - 2.0)
+        ws.push(str((i * 13) % 29))
+    }
+    let order = fs.sorted_indices()
+    xs.sort()
+    fs.sort()
+    ws.sort()
+    ws.reverse()
+    var acc = 0
+    for i in 0..xs.len() {
+        acc += xs[i] * i + order[i]
+        if i % 4 == 0 {
+            gs.push(fs[i] - float(i))
+            gs.sort()
+            acc += int(gs[0])
+        }
+    }
+    return f"{acc} {fs[0]} {fs[fs.len() - 1]} {ws.join(",")} {gs.len()}"
+}
+fn nan_sort(n: int) -> int {
+    var fs: [float] = []
+    for i in 0..n { fs.push(float(n - i)) }
+    fs.sort()
+    fs.push(math.sqrt(-1.0))
+    fs.sort()
+    return int(fs[0])
+}
+"#;
+
+#[test]
+fn sorting_agrees_with_the_interpreter() {
+    for n in [1, 7, 40] {
+        let out = same(SORTS, "sorts", &[Value::Int(n)], 3, &unlimited);
+        assert!(out[0].result.starts_with("ok: "), "{}", out[0].result);
+    }
+    let out = same(SORTS, "nan_sort", &[Value::Int(5)], 2, &unlimited);
+    assert!(
+        out[0].result.contains("sort: element 5 is NaN"),
+        "{}",
+        out[0].result
+    );
+    let args = [Value::Int(12)];
+    let total = same(SORTS, "sorts", &args, 1, &unlimited)[0].instructions;
+    for budget in (1..=total + 1).step_by(7) {
+        same(SORTS, "sorts", &args, 1, &|c: &mut VmConfig| {
+            c.instruction_budget = Some(budget);
+        });
+    }
+    for bytes in (0..3000).step_by(97) {
+        same(SORTS, "sorts", &args, 1, &|c: &mut VmConfig| {
+            c.max_allocation_bytes = Some(bytes);
+        });
+    }
+    if JitMode::available() {
+        let module = compile_ok(SORTS);
+        run(
+            &module,
+            "sorts",
+            &[Value::Int(9)],
+            JitMode::Eager,
+            1,
+            &unlimited,
+        );
+        assert!(module.jit_is_compiled("sorts"), "{:?}", module.jit_stats());
+    }
+}

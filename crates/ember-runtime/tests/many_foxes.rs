@@ -20,16 +20,20 @@ use ember_runtime::{LogLevel, ScriptRuntime, Simulation};
 const DT: f64 = 1.0 / 60.0;
 
 fn start_scene(scene: &str) -> Simulation {
+    let mut sim = load_scene(scene);
+    sim.start();
+    sim
+}
+
+/// The scene loaded but not started (its scripts have not run).
+fn load_scene(scene: &str) -> Simulation {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../projects/many_foxes");
     let manifest = ProjectManifest::load(&dir).unwrap();
     let assets: Arc<dyn AssetSource> = Arc::new(FsAssetSource::new(&dir));
     let runtime = ScriptRuntime::new(1_000_000).unwrap();
     let diags = runtime.check_all(assets.as_ref());
     assert!(diags.is_empty(), "{diags:?}");
-    let mut sim =
-        Simulation::from_scene_path(scene, assets, Audio::silent(), &manifest.simulation).unwrap();
-    sim.start();
-    sim
+    Simulation::from_scene_path(scene, assets, Audio::silent(), &manifest.simulation).unwrap()
 }
 
 fn named(sim: &Simulation, name: &str) -> EntityId {
@@ -103,7 +107,10 @@ fn assert_clean(sim: &Simulation) {
 
 #[test]
 fn a_thousand_foxes_run_in_bevys_rings() {
-    let mut sim = start_scene("scenes/main.scene.ron");
+    let mut sim = load_scene("scenes/main.scene.ron");
+    // The script sets the shadow reach from the crowd's radius.
+    sim.state.settings.environment.shadows.max_distance = 1.0;
+    sim.start();
     sim.step_frames(1, DT);
     let rings = rings(&sim);
     let foxes = foxes(&sim);
@@ -136,6 +143,9 @@ fn a_thousand_foxes_run_in_bevys_rings() {
     // last ring).
     let cam = world.get::<Transform>(named(&sim, "Camera")).unwrap();
     assert!((cam.translation - Vec3::new(38.0, 15.2, 45.6)).length() < 1e-3);
+    // Bevy's cascades reach 2.8 times that radius.
+    let reach = sim.state.settings.environment.shadows.max_distance;
+    assert!((reach - 106.4).abs() < 1e-3, "shadow distance {reach}");
     assert_clean(&sim);
 }
 

@@ -37,7 +37,7 @@ toggles freefly (noclip).
 | `CharacterBody3D` | `character_controller` set up like a CharacterBody3D (instant velocity, no coyote time or jump buffer, no auto-step, 0.1 m floor snap) | generated |
 | `WorldEnvironment` (panorama sky, ACES, exposure, SSAO, glow, colour correction) and MSAA | scene settings; the 1D colour-correction gradient becomes a 3D LUT (`assets/grading/color_correction.png`) | generated, light levels calibrated |
 | `project.godot` `[input]` | `input.ron` (the same action names) | generated |
-| `proto_controller.gd` (178 lines) | `scripts/proto_controller.spk` (213 lines, mostly comments) | ported by hand |
+| `proto_controller.gd` (178 lines) | `scripts/proto_controller.spk` (202 lines, mostly comments) | ported by hand |
 
 Everything except the controller script comes from `tools/godot_to_ember.py`.
 It is a small, general `.tscn`/`.tres` converter for the node types this
@@ -167,12 +167,13 @@ These are notes from doing the port.
 * **Less controller code.** Ember's character motor replaces the hand-written
   velocity, gravity and floor logic. Configured like a CharacterBody3D it
   walks at exactly 7 m/s, sprints at 10 m/s and jumps 1.03 m, which the tests
-  check. The Spark port is still longer than the GDScript, because Ember has
-  no `Input.get_vector` over four actions.
+  check. `input.vector(left, right, forward, back)` is Godot's
+  `Input.get_vector`.
 * **Spark friction points.** `math.pi` is a function (`math.pi()`); the
-  compiler error says so. `deg_to_rad` is `math.radians`. A test can only set
-  *exported* script variables, so `look_rotation` became `export var` (Godot
-  would just set the property).
+  compiler error says so. `deg_to_rad` is `math.radians`. Tests read and set
+  plain script variables (`look_rotation`, `freeflying`) with
+  `GameState::script_global` / `set_script_global`, as Godot code sets a
+  property.
 * **Collision shapes need meshes.** Ember has no inline convex-point or
   triangle-soup shapes. Convex shapes use the model's hull, and the doorway's
   concave shape is written out as a small `.glb`.

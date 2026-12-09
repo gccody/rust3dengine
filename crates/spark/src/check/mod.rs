@@ -2487,14 +2487,24 @@ impl<'r, C> Checker<'r, C> {
             );
             let user = self.method_names(&recv.ty);
             cands.extend(user.iter().map(String::as_str));
-            let suggestion = did_you_mean(&method.name, cands);
-            self.push_diag(with_suggestion(
-                Diagnostic::error(
-                    format!("unknown method `{}` on type `{}`", method.name, recv.ty),
-                    method.span,
-                ),
-                suggestion,
-            ));
+            let mut d = Diagnostic::error(
+                format!("unknown method `{}` on type `{}`", method.name, recv.ty),
+                method.span,
+            );
+            if matches!(&recv.ty, Type::Array(_))
+                && matches!(method.name.as_str(), "sort" | "sorted_indices")
+            {
+                // Spark has no function values, so no comparator: say how
+                // to order other elements.
+                d = d.with_note(
+                    "note: only arrays of `int`, `float` or `str` can be sorted; \
+                     to order other elements, build an array of keys and use its \
+                     `sorted_indices()`",
+                );
+            } else {
+                d = with_suggestion(d, did_you_mean(&method.name, cands));
+            }
+            self.push_diag(d);
         }
         for a in args {
             let _ = self.check_expr(a, None);

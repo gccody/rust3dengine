@@ -114,9 +114,21 @@ pub(crate) fn method_names(ty: &Type) -> &'static [&'static str] {
             "replace",
             "split",
         ],
-        // `join` only exists on `[str]`; callers check with [`method`].
+        // `join` only exists on `[str]` and `sort`/`sorted_indices` on
+        // `[int]`, `[float]` and `[str]`; callers check with [`method`].
         Type::Array(_) => &[
-            "len", "push", "pop", "clear", "insert", "remove", "contains", "join", "copy",
+            "len",
+            "push",
+            "pop",
+            "clear",
+            "insert",
+            "remove",
+            "contains",
+            "join",
+            "copy",
+            "sort",
+            "sorted_indices",
+            "reverse",
         ],
         Type::Map(..) => &[
             "len", "has", "get", "set", "remove", "keys", "values", "clear", "copy",
@@ -221,6 +233,9 @@ pub(crate) enum Builtin {
     ArrayContains,
     ArrayJoin,
     ArrayCopy,
+    ArraySort,
+    ArraySortedIndices,
+    ArrayReverse,
     // map methods
     MapLen,
     MapHas,
@@ -385,6 +400,11 @@ pub(crate) fn method(receiver: &Type, name: &str) -> Option<Sig> {
         (Type::Array(e), "contains") => call(Builtin::ArrayContains, &[(**e).clone()], Bool),
         (Type::Array(e), "join") if **e == Str => call(Builtin::ArrayJoin, &[Str], Str),
         (Type::Array(_), "copy") => call(Builtin::ArrayCopy, &[], receiver.clone()),
+        (Type::Array(e), "sort") if sortable(e) => call(Builtin::ArraySort, &[], Type::Unit),
+        (Type::Array(e), "sorted_indices") if sortable(e) => {
+            call(Builtin::ArraySortedIndices, &[], Type::array(Int))
+        }
+        (Type::Array(_), "reverse") => call(Builtin::ArrayReverse, &[], Type::Unit),
         (Type::Map(..), "len") => call(Builtin::MapLen, &[], Int),
         (Type::Map(kv), "has") => call(Builtin::MapHas, std::slice::from_ref(&kv.0), Bool),
         (Type::Map(kv), "get") => {
@@ -399,6 +419,12 @@ pub(crate) fn method(receiver: &Type, name: &str) -> Option<Sig> {
         (Type::Entity, "valid") => call(Builtin::EntityValid, &[], Bool),
         _ => return None,
     })
+}
+
+/// Element types `sort` and `sorted_indices` order: the numbers and
+/// strings.
+fn sortable(elem: &Type) -> bool {
+    matches!(elem, Type::Int | Type::Float | Type::Str)
 }
 
 /// Names of builtin methods available on `ty` (used to reject conflicting
@@ -496,6 +522,9 @@ impl Builtin {
             B::ArrayClear => "clear",
             B::ArrayInsert => "insert",
             B::ArrayRemove => "remove",
+            B::ArraySort => "sort",
+            B::ArraySortedIndices => "sorted_indices",
+            B::ArrayReverse => "reverse",
             B::EntityValid => "valid",
         }
     }
@@ -516,6 +545,8 @@ impl Builtin {
                 | Builtin::ArrayClear
                 | Builtin::ArrayInsert
                 | Builtin::ArrayRemove
+                | Builtin::ArraySort
+                | Builtin::ArrayReverse
                 | Builtin::StrToInt
                 | Builtin::StrToFloat
                 | Builtin::MapSet
@@ -803,6 +834,18 @@ fn s(args: &[Value], i: usize) -> Result<&str, String> {
         Some(Value::Str(v)) => Ok(v),
         _ => fault(),
     }
+}
+
+/// The work of sorting `items`: `log n` passes over the elements, each
+/// element charged as one plus, for strings, their size as `contains`
+/// charges it (a comparison may read the whole string).
+fn sort_work(items: &Array) -> usize {
+    let n = items.len();
+    let log = (usize::BITS - n.leading_zeros()) as usize;
+    let bytes: usize = items
+        .as_values()
+        .map_or(0, |v| v.iter().map(value_size).sum::<usize>());
+    n.saturating_add(bytes).saturating_mul(log.max(1))
 }
 
 fn arr(args: &[Value], i: usize) -> Result<&crate::value::ArrayRef, String> {
@@ -1312,6 +1355,27 @@ pub(crate) fn exec(
                 Value::Bool(items.contains(needle))
             }
         }
+        B::ArraySort => {
+            let a = arr(args, 0)?;
+            let mut items = a.try_borrow_mut().map_err(|_| borrow_err())?;
+            meter.charge_work(sort_work(&items))?;
+            items.sort()?;
+            Value::Unit
+        }
+        B::ArraySortedIndices => {
+            let a = arr(args, 0)?;
+            let items = a.try_borrow().map_err(|_| borrow_err())?;
+            meter.charge_work(sort_work(&items))?;
+            meter.alloc_elems(items.len(), size_of::<i64>())?;
+            Value::from_array(Array::Int(items.sorted_indices()?))
+        }
+        B::ArrayReverse => {
+            let a = arr(args, 0)?;
+            let mut items = a.try_borrow_mut().map_err(|_| borrow_err())?;
+            meter.charge_work(items.len())?;
+            items.reverse();
+            Value::Unit
+        }
         B::MapLen => {
             let m = map(args, 0)?;
             let len = m.try_borrow().map_err(|_| borrow_err())?.len();
@@ -1486,8 +1550,98 @@ mod tests {
                 }
             }
         }
-        // `join` is listed for every array but only resolves on `[str]`.
+        // `join` is listed for every array but only resolves on `[str]`,
+        // `sort` only on arrays of numbers or strings.
         assert!(method(&Type::array(Type::Int), "join").is_none());
+        for elem in [Type::Int, Type::Float, Type::Str] {
+            assert!(method(&Type::array(elem.clone()), "sort").is_some());
+            assert!(method(&Type::array(elem), "sorted_indices").is_some());
+        }
+        for elem in [Type::Bool, Type::Vec3, Type::Entity, Type::array(Type::Int)] {
+            assert!(method(&Type::array(elem.clone()), "sort").is_none());
+            assert!(method(&Type::array(elem.clone()), "sorted_indices").is_none());
+            assert!(method(&Type::array(elem), "reverse").is_some());
+        }
+    }
+
+    #[test]
+    fn sorting_builtins() {
+        let a = Value::array(vec![
+            Value::Float(3.0),
+            Value::Float(-1.0),
+            Value::Float(2.0),
+        ]);
+        let order = run(Builtin::ArraySortedIndices, std::slice::from_ref(&a)).unwrap();
+        assert_eq!(order.to_string(), "[1, 2, 0]");
+        assert_eq!(
+            order.as_array().unwrap().borrow().kind(),
+            crate::array::ArrayKind::Int
+        );
+        assert_eq!(
+            a.to_string(),
+            "[3.0, -1.0, 2.0]",
+            "sorted_indices keeps the array"
+        );
+        assert_eq!(
+            run(Builtin::ArraySort, std::slice::from_ref(&a)),
+            Ok(Value::Unit)
+        );
+        assert_eq!(a.to_string(), "[-1.0, 2.0, 3.0]");
+        run(Builtin::ArrayReverse, std::slice::from_ref(&a)).unwrap();
+        assert_eq!(a.to_string(), "[3.0, 2.0, -1.0]");
+
+        let nan = Value::array(vec![Value::Float(f64::NAN), Value::Float(1.0)]);
+        let e = run(Builtin::ArraySort, std::slice::from_ref(&nan)).unwrap_err();
+        assert!(e.contains("NaN"), "{e}");
+
+        // A host borrow makes the call fail instead of racing it.
+        let held = a.as_array().unwrap().borrow_mut();
+        for b in [
+            Builtin::ArraySort,
+            Builtin::ArraySortedIndices,
+            Builtin::ArrayReverse,
+        ] {
+            assert!(run(b, std::slice::from_ref(&a)).is_err(), "{b:?}");
+        }
+        drop(held);
+        assert_eq!(run(Builtin::ArraySort, &[]), Err(TYPE_FAULT.into()));
+    }
+
+    #[test]
+    fn sorting_is_metered() {
+        let big = Value::array((0..100_000).rev().map(Value::Int).collect());
+        let config = crate::vm::VmConfig {
+            instruction_budget: Some(1000),
+            ..crate::vm::VmConfig::default()
+        };
+        let mut meter = Meter::new(&config, 0);
+        let e = exec(
+            Builtin::ArraySort,
+            std::slice::from_ref(&big),
+            &mut Rng::new(1),
+            &mut meter,
+        )
+        .unwrap_err();
+        assert!(e.contains("instruction budget"), "{e}");
+        assert_eq!(
+            big.as_array().unwrap().borrow().first(),
+            Some(Value::Int(99_999)),
+            "nothing changes when the budget runs out"
+        );
+        // The index array counts against the allocation budget.
+        let config = crate::vm::VmConfig {
+            max_allocation_bytes: Some(1000),
+            ..crate::vm::VmConfig::default()
+        };
+        let mut meter = Meter::new(&config, 0);
+        let e = exec(
+            Builtin::ArraySortedIndices,
+            std::slice::from_ref(&big),
+            &mut Rng::new(1),
+            &mut meter,
+        )
+        .unwrap_err();
+        assert!(e.contains("memory limit"), "{e}");
     }
 
     #[test]
