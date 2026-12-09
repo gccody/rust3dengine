@@ -37,6 +37,14 @@ dependencies. Lower layers never know about higher ones.
 | `ember-runtime` | all of the above, winit, gilrs | `Simulation` (the game loop), Spark bindings, retained game UI (layout, drawing, interaction), particle simulation, `SceneRenderer` (with LOD selection), gamepads, `ember-player` (logs, crash reports, surface recovery), export. |
 | `ember-editor` | ember-runtime, egui | `ember-editor` (GUI + headless) and `ember-ctl` (RPC client). |
 
+**World units are metres**, Y is up and coordinates are right-handed (cameras
+look down −Z). This is a fixed convention, not a project
+setting: gravity (9.81), the character controller, audio attenuation and
+doppler, the navmesh agent sizes, light intensities (inverse-square falloff)
+and the depth of field's thin lens all assume it. A level authored at another
+scale has to be scaled to metres (glTF files are metres by specification);
+there is no unit factor.
+
 ## Data flow of one frame (`Simulation::frame`)
 
 1. `Time::advance(real_dt)` (clamped; scaled and unscaled clocks); input

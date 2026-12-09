@@ -20,12 +20,10 @@
 //!   [`AreaLightDesc`] is a rectangle or a disc. Its diffuse light is the exact form factor
 //!   of the shape (integrated edge by edge, clipped at the surface's horizon), so light
 //!   falls off and wraps around objects like it does from a real panel; its specular light
-//!   comes from the point of the shape closest to the reflection ray with the highlight
-//!   widened by the light's size ("representative point"), so glossy surfaces show a long,
-//!   soft highlight instead of a dot. Linearly transformed cosines would fit the specular
-//!   shape more exactly but need fitted lookup tables; this needs none and costs a few dozen
-//!   instructions per light. Area lights cast no shadows (the irradiance bake still sees
-//!   them).
+//!   is the GGX lobe integrated over the shape with linearly transformed cosines (Heitz et
+//!   al. 2016, the published fit in `luts/ltc.bin`), so glossy surfaces show the light's
+//!   shape, stretched towards the viewer, at the right brightness. Area lights cast no
+//!   shadows (the irradiance bake still sees them).
 //! * **Volumetric fog.** The analytic fog has no shadows, so it cannot show light shafts.
 //!   [`VolumetricFogSettings`] enables a froxel volume (camera-aligned 3D grid) in which
 //!   sun and local lights scatter with their shadows; it is integrated along each view ray

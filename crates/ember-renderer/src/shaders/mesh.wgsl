@@ -360,7 +360,9 @@ struct Fog {
 @group(2) @binding(2) var s_shadow: sampler_comparison;
 @group(2) @binding(3) var t_irradiance: texture_cube<f32>;
 @group(2) @binding(4) var t_prefiltered: texture_cube<f32>;
-@group(2) @binding(5) var t_brdf_lut: texture_2d<f32>;
+// Layer 0: split-sum BRDF (x = N.V, y = perceptual roughness); layers 1 and 2: the area
+// lights' LTC tables (`area.wgsl`).
+@group(2) @binding(5) var t_brdf_lut: texture_2d_array<f32>;
 @group(2) @binding(6) var s_ibl: sampler;
 @group(2) @binding(7) var t_ssao: texture_2d<f32>;
 @group(2) @binding(8) var<uniform> fog: Fog;
@@ -1149,7 +1151,7 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
         radiance = mix(radiance, traced.rgb, traced.a);
     }
     let irradiance = ambient.irradiance;
-    let f_ab = textureSampleLevel(t_brdf_lut, s_ibl, vec2<f32>(n_dot_v, perceptual_roughness), 0.0).rg;
+    let f_ab = textureSampleLevel(t_brdf_lut, s_ibl, vec2<f32>(n_dot_v, perceptual_roughness), 0, 0.0).rg;
     let fr = max(vec3<f32>(1.0 - perceptual_roughness), f0) - f0;
     let k_s = f0 + fr * pow(1.0 - n_dot_v, 5.0);
     let fss_ess = k_s * f_ab.x + f_ab.y;

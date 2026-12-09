@@ -92,10 +92,8 @@ Remaining after the r4-gameplay fixes:
   when moved and on *Bake Reflection Probes*, not when their surroundings
   change; at most 4 per frame; captures use the main camera's culling and
   LOD); screen-space reflections only cover what is on screen. Irradiance
-  volumes are static bakes (no dynamic GI); area lights cast no shadows and
-  use representative-point specular, not LTC. Lit particles take
-  no local-light shadows. Outlines need closed, opaque meshes. Depth of field
-  assumes metres.
+  volumes are static bakes (no dynamic GI); area lights cast no shadows.
+  Outlines need closed, opaque meshes.
 * Custom shaders (r6): WGSL hooks only (no node graph, by design); no extra
   bindings or textures beyond the material's five: the mesh fragment stage
   already binds 16 sampled textures, WebGPU's default limit, so more slots need

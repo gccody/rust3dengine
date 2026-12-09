@@ -589,7 +589,8 @@ impl Pipelines {
                 sampler_entry(2, LIT, wgpu::SamplerBindingType::Comparison),
                 lit_texture(3, filterable, wgpu::TextureViewDimension::Cube),
                 lit_texture(4, filterable, wgpu::TextureViewDimension::Cube),
-                float_texture(5, LIT, true),
+                // BRDF lookup layers: split sum, then the area lights' LTC tables.
+                lit_texture(5, filterable, wgpu::TextureViewDimension::D2Array),
                 sampler_entry(6, LIT, wgpu::SamplerBindingType::Filtering),
                 float_texture(7, LIT, false),
                 // Fog.

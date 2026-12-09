@@ -610,7 +610,9 @@ lighting group.
 field of view on a 24 mm sensor, the aperture is `focal / f_stop`, and the circle of
 confusion of a point at view depth `d` is `aperture × focal / (focus − focal) × |d − focus|
 / d`, converted to pixels for the view height. `max_blur` caps the radius (in pixels at 1080
-lines, scaled with the view height). A thin lens assumes world units are metres (like the physics and audio): in a game built at another scale, scale `focus_distance` and expect the blur to differ. The lens is physical, so wide
+lines, scaled with the view height). World units are metres (an engine-wide convention, see `architecture.md`, which
+physics, audio and light falloff share), so the lens needs no unit setting: a scene built at
+another scale is out of scale for all of them, not only for the depth of field. The lens is physical, so wide
 angles keep a deep focus: with the defaults (focus 10 m, f/2.8) and a 60° field of view the
 radius only approaches ~0.35 px towards infinity at 1080 lines (1.4 px at 2 m). For a
 visible effect focus closer, open the aperture (f/1.4) or narrow the field of view.
@@ -704,13 +706,30 @@ The module docs of `lighting.rs` explain the choices; in short:
   in a bake waits for the GPU. One probe costs about six renders of the scene at the capture
   size, so its cost follows the scene's draw and shadow work, not its pixel count.
 - **Area lights.** Rectangles and discs (`AreaLightShape`), one- or two-sided, with a
-  range. Diffuse light is the exact form factor of the polygon (a disc is an octagon of the
-  same area), integrated edge by edge and clipped at the shaded surface's horizon; specular
-  light uses the representative point on the shape nearest the reflection ray, with the
-  material's own GGX lobe renormalised by the ratio of that lobe to the lobe widened by the
-  light's size (Karis), so a mirror shows the light at its true brightness. Each edge's
-  angle is `atan2` of the cross product whose length divides it, so thin strips and tiny
-  lights keep their energy (an `acos` of a clamped dot product over-counts short edges).
+  range. Both terms integrate the polygon (a disc is an octagon of the same area) edge by
+  edge. Diffuse light is its exact form factor. Specular light uses linearly transformed
+  cosines (LTC; Heitz, Dupuy, Hill and Neubelt, SIGGRAPH 2016): in the frame of the normal
+  and the view direction, the polygon is transformed by the fitted inverse matrix for the
+  roughness and view angle, which turns the GGX lobe into a clamped cosine, so the lobe's
+  integral is the transformed polygon's form factor, scaled by the fit's magnitude and
+  Fresnel terms (`f0 · m + (1 − f0) · f`). Both are clipped at the horizon with the fit's
+  sphere table. A glossy floor shows a rectangle as a rectangle, stretched towards the
+  viewer; against a brute-force integral of the GGX lobe over the light
+  (`glossy_reflections_of_area_lights_match_the_integrated_ggx_lobe`) the highlight is
+  within about 12 %; the faint glow around it (a few percent of the highlight's brightness)
+  is up to half as bright, as fitted cosines have shorter tails than GGX. The fit (`src/luts/ltc.bin`, two 64² RGBA tables from the paper's code,
+  `selfshadow/ltc_code`, converted unchanged by `tools/make_ltc_table.py`; licence in
+  `src/luts/LICENSE-ltc` and below) is uploaded as layers 1 and 2 of the 256² split-sum
+  BRDF texture, so the forward shader needs no extra texture binding (it uses all 16): each
+  texel's inverse matrix is scaled to fit half floats (only its direction matters) and the
+  tables are resampled so the 256² grid reproduces the fit's bilinear lookup (`src/ltc.rs`).
+  Each light integrates its corners twice (diffuse and specular) and takes one texture
+  lookup; the lobe's frame and matrix are looked up once per pixel. Each edge's weight
+  `θ / sin θ` is Hill's rational fit in `cos θ` (from the paper's code, within 0.001 %),
+  which needs no inverse trigonometry and tends to 1 for vanishing edges, so thin strips and
+  tiny lights keep their energy (an `acos` of a clamped dot product over-counts short
+  edges). On an RTX 3080 at 1920 × 1080 with a glossy floor filling the view, 16 area
+  lights cost 0.63 ms of opaque shading (the representative point it replaced: 0.60 ms).
   `intensity` is the luminous intensity straight in front of the light, like a point
   light's; `range` is measured from the nearest point of the shape, so a long strip lights
   its whole length. At most 16 area lights shade a frame (`MAX_AREA_LIGHTS`, those whose
@@ -815,8 +834,11 @@ procedural soft round dot), a flipbook grid and a `ParticleBlendMode`.
 - **Lit particles.** `ParticleBatch::lit` (0–1) blends the particle colour from emissive
   (0, fire and sparks) to lit (1, smoke and dust): the sky's irradiance, the sun with its
   cascaded shadow, the extra directional lights and the local lights (with their range
-  window and spot cones, without local shadows) shade a camera-facing normal with wrapped
-  diffuse (wrap 0.5), so a billboard is lit from behind as well, like a thin volume.
+  window, spot cones and atlas shadows) shade a camera-facing normal with wrapped diffuse
+  (wrap 0.5), so a billboard is lit from behind as well, like a thin volume. Local shadows
+  take one bilinear comparison per light, offset towards the light (like the volumetric
+  fog's injection): a puff has no surface for a filtered penumbra, its own size and its
+  neighbours blur the edge, and a 16-tap filter would be paid for every layer of overdraw.
 - **Trails.** `FrameDesc::trail_points` holds the centre lines of trails and ribbons (world
   position, width, linear colour with alpha, texture coordinate `u` along the trail),
   `trail_strips` ranges of them (head first) and `trail_batches` ranges of strips that share
@@ -1603,7 +1625,7 @@ WGPU_BACKEND=gl cargo test -p ember-renderer` (llvmpipe OpenGL).
   frame (about 0.1 ms per thousand; at most 50 000 drawn per emitter, keep an emitter at
   10 000 or fewer). Alpha particles are sorted within a
   batch; separate alpha emitters that overlap in depth are ordered per batch. Lit
-  particles take no local light shadows.
+  particles take one unfiltered tap of local light shadows (see *Particles*).
 - Screen-space reflections only show what is on screen: off-screen and hidden objects fall
   back to the reflection probes or the sky, and the reflection fades at the screen edges.
   They lag the image by one frame. With volumetric fog on they do not show transparents or
@@ -1613,14 +1635,10 @@ WGPU_BACKEND=gl cargo test -p ember-renderer` (llvmpipe OpenGL).
   not update it, and dynamic objects receive but do not contribute bounce light. L1
   harmonics hold smooth light only; probes spaced wider than a wall is thick can leak light
   through it (add probes or move the volume's box to the walls).
-- Area lights cast no shadows and use a representative point for specular light instead of
-  linearly transformed cosines, so large, close glossy highlights are slightly too round.
+- Area lights cast no shadows, and discs are shaded as octagons of the same area.
 - Volumetric fog ends at `distance` and has the froxel resolution: thin shafts blur at the
   Low preset (and above 1280 × 720 at High, where the capped grid has larger tiles), and
   fast camera turns show brief ghosting from the temporal blend.
-- An irradiance bake re-renders the shadow maps for every cube face it captures (the sun's
-  cascades are fitted to each face's view), so scenes with many shadowed lights bake
-  slowly; steps end between faces to keep the editor responsive.
 - Reflection probes are static captures: they update on load, when moved and on a bake, not
   when their surroundings change, and should not move at run time. At most 4 probes shade a
   frame, a capture sees other probes' areas lit by the sky, and captures use the culling and
@@ -1629,7 +1647,7 @@ WGPU_BACKEND=gl cargo test -p ember-renderer` (llvmpipe OpenGL).
   shared: only its strength blends.
 - Outlines are inverted hulls: corners of meshes with split normals show gaps; blended and
   masked materials and open meshes get none.
-- Depth of field assumes metres, and gathered blur shows slight noise at the edges of large
+- Gathered depth-of-field blur shows slight noise at the edges of large
   out-of-focus highlights (the per-pixel sample rotation trades banding for noise).
 - LOD switches instantly (with hysteresis) rather than cross-fading, and selection is per
   view: the shadow cascades use the camera's choice.
@@ -1645,3 +1663,46 @@ WGPU_BACKEND=gl cargo test -p ember-renderer` (llvmpipe OpenGL).
   keep moving objects on a layer the decal leaves out.
 - Custom shaders cannot declare bindings or read engine data beyond the documented inputs;
   loops run at most 1024 iterations per function call and may not nest through calls.
+
+### Third-party data
+
+The area lights' LTC fit (`src/luts/ltc.bin`, see *Indirect, area and volumetric
+lighting*) is from the code of "Real-Time Polygonal-Light Shading with Linearly Transformed
+Cosines", Eric Heitz, Jonathan Dupuy, Stephen Hill and David Neubelt, ACM Transactions on
+Graphics (Proceedings of ACM SIGGRAPH 2016) 35(4), 2016
+(<https://eheitzresearch.wordpress.com/415-2/>, <https://github.com/selfshadow/ltc_code>).
+Its licence, reproduced here because the table is compiled into every Ember binary:
+
+```text
+Copyright (c) 2017, Eric Heitz, Jonathan Dupuy, Stephen Hill and David Neubelt.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* If you use (or adapt) the source code in your own work, please include a
+  reference to the paper:
+
+  Real-Time Polygonal-Light Shading with Linearly Transformed Cosines.
+  Eric Heitz, Jonathan Dupuy, Stephen Hill and David Neubelt.
+  ACM Transactions on Graphics (Proceedings of ACM SIGGRAPH 2016) 35(4), 2016.
+  Project page: https://eheitzresearch.wordpress.com/415-2/
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```

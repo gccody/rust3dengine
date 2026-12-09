@@ -72,6 +72,7 @@ unicode-bidi = "0.3.18"
 # asks it which direction it will shape a run in before handing the run to egui.
 harfrust = "0.12"
 bytemuck = { version = "1", features = ["derive"] }
+half = { version = "2.7", default-features = false }
 gltf = { version = "1.4", features = ["names", "utils", "extensions", "KHR_materials_emissive_strength", "KHR_lights_punctual", "KHR_texture_transform"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "hdr", "webp"] }
 pollster = "1"
