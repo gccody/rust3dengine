@@ -100,6 +100,9 @@ pub(crate) struct ForwardPipelines {
 #[derive(Debug)]
 struct CustomPipelines {
     module: wgpu::ShaderModule,
+    /// Its material groups have the textured layout ([`Pipelines::textured_layouts`]):
+    /// the built-in pipelines cannot stand in for its own.
+    textured: bool,
     /// `[rigid, deformed]`.
     shadow: [Option<ShadowPipelines>; 2],
     forward: HashMap<(bool, u32), ForwardPipelines>,
@@ -259,6 +262,13 @@ pub(crate) struct Pipelines {
     custom: HashMap<u32, CustomPipelines>,
     /// `[rigid, deformed]`.
     mesh_layouts: [MeshLayoutSet; 2],
+    /// The material layout of custom shaders with `// @texture`s: [`Self::material_layout`]
+    /// plus their sampler and [`crate::custom_shader::MAX_SHADER_TEXTURES`] textures. `None`
+    /// on devices below [`crate::custom_shader::SHADER_TEXTURE_LIMIT`] sampled textures
+    /// per stage (such shaders then compile without their textures).
+    pub textured_material_layout: Option<wgpu::BindGroupLayout>,
+    /// [`Self::mesh_layouts`] over [`Self::textured_material_layout`].
+    textured_layouts: Option<[MeshLayoutSet; 2]>,
     shadow: [Option<ShadowPipelines>; 2],
     forward: HashMap<(bool, u32), ForwardPipelines>,
     overdraw: HashMap<(bool, u32), [wgpu::RenderPipeline; 4]>,
@@ -499,6 +509,67 @@ impl Pipelines {
         })
     }
 
+    /// The material layout entries (shared by the plain and the textured layout).
+    fn material_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
+        vec![
+            // Visible to vertex shaders too: custom shaders' `vertex` may sample the
+            // material's textures (`sample_material_level`).
+            float_texture(0, VS_FS, true),
+            float_texture(1, VS_FS, true),
+            float_texture(2, VS_FS, true),
+            float_texture(3, VS_FS, true),
+            float_texture(4, VS_FS, true),
+            // The base colour sampler (`s_material`), then the other slots' (11..=14;
+            // 7 and 8 are the particle texture's in the particle shader).
+            sampler_entry(5, VS_FS, wgpu::SamplerBindingType::Filtering),
+            // Texture-coordinate transforms of the five textures.
+            uniform_entry(6, FS, false),
+            sampler_entry(11, VS_FS, wgpu::SamplerBindingType::Filtering),
+            sampler_entry(12, VS_FS, wgpu::SamplerBindingType::Filtering),
+            sampler_entry(13, VS_FS, wgpu::SamplerBindingType::Filtering),
+            sampler_entry(14, VS_FS, wgpu::SamplerBindingType::Filtering),
+        ]
+    }
+
+    /// The textured material layout, if the device has the sampled-texture slots.
+    fn textured_material_layout(device: &wgpu::Device) -> Option<wgpu::BindGroupLayout> {
+        use crate::custom_shader::{
+            MAX_SHADER_TEXTURES, SHADER_TEXTURE_BINDING, SHADER_TEXTURE_LIMIT,
+        };
+        if device.limits().max_sampled_textures_per_shader_stage < SHADER_TEXTURE_LIMIT {
+            return None;
+        }
+        let mut entries = Self::material_entries();
+        entries.push(sampler_entry(
+            SHADER_TEXTURE_BINDING,
+            VS_FS,
+            wgpu::SamplerBindingType::Filtering,
+        ));
+        for i in 0..MAX_SHADER_TEXTURES as u32 {
+            entries.push(float_texture(SHADER_TEXTURE_BINDING + 1 + i, VS_FS, true));
+        }
+        Some(
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("textured material layout"),
+                entries: &entries,
+            }),
+        )
+    }
+
+    /// Whether custom shaders' `// @texture`s are bound on this device.
+    pub(crate) fn shader_textures(&self) -> bool {
+        self.textured_layouts.is_some()
+    }
+
+    /// The layouts a custom shader's pipelines use.
+    fn custom_layouts(&self, textured: bool, deformed: bool) -> &MeshLayoutSet {
+        let flavour = usize::from(deformed);
+        match &self.textured_layouts {
+            Some(layouts) if textured => &layouts[flavour],
+            _ => &self.mesh_layouts[flavour],
+        }
+    }
+
     fn mesh_layout_set(
         device: &wgpu::Device,
         layouts: [&wgpu::BindGroupLayout; 4],
@@ -545,24 +616,7 @@ impl Pipelines {
         });
         let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("material layout"),
-            entries: &[
-                // Visible to vertex shaders too: custom shaders' `vertex` may sample the
-                // material's textures (`sample_material_level`).
-                float_texture(0, VS_FS, true),
-                float_texture(1, VS_FS, true),
-                float_texture(2, VS_FS, true),
-                float_texture(3, VS_FS, true),
-                float_texture(4, VS_FS, true),
-                // The base colour sampler (`s_material`), then the other slots' (11..=14;
-                // 7 and 8 are the particle texture's in the particle shader).
-                sampler_entry(5, VS_FS, wgpu::SamplerBindingType::Filtering),
-                // Texture-coordinate transforms of the five textures.
-                uniform_entry(6, FS, false),
-                sampler_entry(11, VS_FS, wgpu::SamplerBindingType::Filtering),
-                sampler_entry(12, VS_FS, wgpu::SamplerBindingType::Filtering),
-                sampler_entry(13, VS_FS, wgpu::SamplerBindingType::Filtering),
-                sampler_entry(14, VS_FS, wgpu::SamplerBindingType::Filtering),
-            ],
+            entries: &Self::material_entries(),
         });
         let cube = |binding| {
             texture_entry(
@@ -761,6 +815,14 @@ impl Pipelines {
             Self::mesh_layout_set(device, group_layouts, false),
             Self::mesh_layout_set(device, group_layouts, true),
         ];
+        let textured_material_layout = Self::textured_material_layout(device);
+        let textured_layouts = textured_material_layout.as_ref().map(|material| {
+            let groups = [&view_layout, material, &lighting_layout, &deform_layout];
+            [
+                Self::mesh_layout_set(device, groups, false),
+                Self::mesh_layout_set(device, groups, true),
+            ]
+        });
 
         let sky_module = shader(device, "sky", &[src::COMMON, src::FULLSCREEN, src::SKY]);
         let sky_pl = layout(device, "sky pl", &[&view_layout, &sky_layout]);
@@ -953,6 +1015,8 @@ impl Pipelines {
             mesh_module,
             custom: HashMap::new(),
             mesh_layouts,
+            textured_material_layout,
+            textured_layouts,
             shadow: [None, None],
             forward: HashMap::new(),
             overdraw: HashMap::new(),
@@ -1057,11 +1121,13 @@ impl Pipelines {
 
     /// Registers the mesh module of a custom shader under `key` (its pipelines are created
     /// by [`Self::ensure_custom`]).
-    pub(crate) fn add_custom(&mut self, key: u32, module: wgpu::ShaderModule) {
+    /// `textured`: its material groups have the textured layout.
+    pub(crate) fn add_custom(&mut self, key: u32, module: wgpu::ShaderModule, textured: bool) {
         self.custom.insert(
             key,
             CustomPipelines {
                 module,
+                textured,
                 shadow: [None, None],
                 forward: HashMap::new(),
                 overdraw: HashMap::new(),
@@ -1090,7 +1156,7 @@ impl Pipelines {
         let forward = !set.forward.contains_key(&(deformed, samples));
         (shadow || forward).then(|| CustomBuild {
             module: set.module.clone(),
-            layouts: self.mesh_layouts[flavour].clone(),
+            layouts: self.custom_layouts(set.textured, deformed).clone(),
             deformed,
             samples,
             shadow,
@@ -1327,18 +1393,23 @@ impl Pipelines {
         deformed: bool,
         samples: u32,
     ) -> Option<&ForwardPipelines> {
-        self.custom
-            .get(&shader)
-            .and_then(|set| set.forward.get(&(deformed, samples)))
-            .or_else(|| self.forward(deformed, samples))
+        let set = self.custom.get(&shader);
+        let own = set.and_then(|set| set.forward.get(&(deformed, samples)));
+        // A textured shader's groups do not fit the built-in layout.
+        if set.is_some_and(|set| set.textured) {
+            return own;
+        }
+        own.or_else(|| self.forward(deformed, samples))
     }
 
     /// Shadow pipelines of a batch's shader (custom when they exist, else built-in).
     pub(crate) fn shadow_for(&self, shader: u32, deformed: bool) -> Option<&ShadowPipelines> {
-        self.custom
-            .get(&shader)
-            .and_then(|set| set.shadow[usize::from(deformed)].as_ref())
-            .or_else(|| self.shadow(deformed))
+        let set = self.custom.get(&shader);
+        let own = set.and_then(|set| set.shadow[usize::from(deformed)].as_ref());
+        if set.is_some_and(|set| set.textured) {
+            return own;
+        }
+        own.or_else(|| self.shadow(deformed))
     }
 
     /// Sky pipeline for a sample count (created by [`Self::ensure_mesh`]).
@@ -1479,7 +1550,7 @@ impl Pipelines {
         };
         missing.then(|| CustomDebugBuild {
             module: set.module.clone(),
-            layouts: self.mesh_layouts[usize::from(deformed)].clone(),
+            layouts: self.custom_layouts(set.textured, deformed).clone(),
             debug,
             deformed,
         })
@@ -1514,18 +1585,23 @@ impl Pipelines {
     }
 
     /// Overdraw pipelines for draws of custom shader `shader` (0: built-in): the shader's
-    /// own, which displace vertices like its lit pipelines, else the built-in ones.
+    /// own, which displace vertices like its lit pipelines, else the built-in ones (not for
+    /// a textured shader, whose material groups the built-in layout cannot bind: its draws
+    /// are left out of the view then).
     pub(crate) fn overdraw_for(
         &self,
         shader: u32,
         deformed: bool,
         samples: u32,
     ) -> Option<&[wgpu::RenderPipeline; 4]> {
-        self.custom
-            .get(&shader)
+        let set = self.custom.get(&shader);
+        let own = set
             .and_then(|set| set.overdraw.get(&(deformed, samples)))
-            .and_then(Option::as_ref)
-            .or_else(|| self.overdraw(deformed, samples))
+            .and_then(Option::as_ref);
+        if set.is_some_and(|set| set.textured) {
+            return own;
+        }
+        own.or_else(|| self.overdraw(deformed, samples))
     }
 
     /// The wireframe pipeline for draws of custom shader `shader` and whether it reads the

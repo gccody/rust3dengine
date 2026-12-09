@@ -186,7 +186,7 @@ pub fn mesh_section(
             core.assets.as_ref(),
             id.0,
             &mut mr.material,
-            ctx.files,
+            ctx,
             &mut copy,
         );
         if let Some(preset) = copy {
@@ -953,8 +953,14 @@ pub fn asset_inspector(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 if material_fields(u, salt, m, &mut ctx) {
                     edit.pending = true;
                 }
-                if super::shader_ui::shader_section(u, assets.as_ref(), salt, m, &files, &mut copy)
-                {
+                if super::shader_ui::shader_section(
+                    u,
+                    assets.as_ref(),
+                    salt,
+                    m,
+                    &mut ctx,
+                    &mut copy,
+                ) {
                     edit.pending = true;
                 }
                 let users = core.material_users(&edit.path);

@@ -1,7 +1,9 @@
 //! Custom material shaders in scenes: loading the shader a [`Material`] names, compiling it
 //! through the renderer's validation, caching it per reference, hot-reloading `.wgsl` files
 //! when they change on disk, and turning a material's parameter table into the packed
-//! values the renderer reads.
+//! values the renderer reads. A material's shader textures
+//! ([`Material::shader_textures`]) are loaded by the scene renderer as the kind each
+//! `// @texture` declares ([`texture_use`]).
 //!
 //! Shader code is untrusted (a scene from the internet can carry one), so every failure is
 //! a reported error, never a panic: a material whose shader cannot be read, compiled or
@@ -16,12 +18,54 @@ use std::time::SystemTime;
 use ember_core::Material;
 use ember_core::assets::AssetSource;
 use ember_core::glam::{Vec3, Vec4};
+use ember_core::import_settings::TextureUse;
 use ember_core::material_shader::{ShaderRef, parse_shader_ref};
 use ember_renderer::custom_shader::{self, CompiledShader, CustomShaderError, MAX_SOURCE_BYTES};
 use ember_renderer::{
     AlphaMode, CustomShaderHandle, CustomShaderInfo, CustomShading, GpuContext, MaterialParams,
-    Renderer,
+    Renderer, TextureKind,
 };
+
+/// How a shader texture of `kind` is imported (colour space and compression).
+#[must_use]
+pub fn texture_use(kind: TextureKind) -> TextureUse {
+    match kind {
+        TextureKind::Color => TextureUse::Color,
+        TextureKind::Linear => TextureUse::Data,
+        TextureKind::Normal => TextureUse::Normal,
+    }
+}
+
+/// The textures a material assigns to its shader's `// @texture`s, with the use each
+/// declared kind needs (the shader's header is read; nothing when it does not load, and
+/// assignments the shader does not declare are skipped).
+pub fn shader_texture_uses(
+    assets: &dyn AssetSource,
+    material: &Material,
+) -> Vec<(String, TextureUse)> {
+    let Some(reference) = material
+        .shader
+        .as_deref()
+        .filter(|_| !material.shader_textures.is_empty())
+    else {
+        return Vec::new();
+    };
+    let Ok(parsed) = parse_shader_ref(reference) else {
+        return Vec::new();
+    };
+    let Ok(info) = shader_source(assets, &parsed)
+        .and_then(|source| custom_shader::parse_info(&source).map_err(|e| e.to_string()))
+    else {
+        return Vec::new();
+    };
+    info.textures
+        .iter()
+        .filter_map(|t| {
+            let path = material.shader_textures.get(&t.name)?;
+            Some((path.clone(), texture_use(t.kind)))
+        })
+        .collect()
+}
 
 /// The colour of the error material (emitted, so it shows in any lighting).
 pub const ERROR_COLOR: Vec3 = Vec3::new(1.0, 0.0, 1.0);
@@ -217,10 +261,10 @@ impl ShaderCache {
             error_material(params);
             return;
         }
-        params.custom = Some(CustomShading {
-            shader: loaded.handle,
-            params: pack_params(&loaded.info, &material.shader_params),
-        });
+        params.custom = Some(CustomShading::new(
+            loaded.handle,
+            pack_params(&loaded.info, &material.shader_params),
+        ));
         if loaded.info.alpha_clip && params.alpha_mode == AlphaMode::Opaque {
             params.alpha_mode = AlphaMode::Mask(0.5);
         }

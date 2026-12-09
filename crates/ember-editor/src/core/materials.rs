@@ -195,6 +195,7 @@ fn check_material_json(value: &Value, shape: &Value, at: &str) -> EditorResult<(
     match (value, shape) {
         (Value::Object(v), Value::Object(s)) => {
             for (k, child) in v {
+                let free = at.is_empty() && (k == "shader_params" || k == "shader_textures");
                 let Some(expected) = s.get(k) else {
                     let known: Vec<&String> = s.keys().collect();
                     return Err(invalid(format!(
@@ -202,9 +203,9 @@ fn check_material_json(value: &Value, shape: &Value, at: &str) -> EditorResult<(
                     )));
                 };
                 // Optional fields (null in the default) and enum values accept any shape;
-                // serde validates them below. Shader parameters are a free map of names
-                // (validated when the material is parsed).
-                if expected.is_object() && !(at.is_empty() && k == "shader_params") {
+                // serde validates them below. Shader parameters and textures are free maps
+                // of names (validated when the material is parsed).
+                if expected.is_object() && !free {
                     check_material_json(child, expected, &format!("{at}{k}."))?;
                 } else {
                     check_finite(child, &format!("{at}{k}"))?;
@@ -233,7 +234,8 @@ fn material_from_json(base: &Material, patch: Value) -> EditorResult<Material> {
         return Err(invalid("`material` must be a JSON object"));
     }
     let mut value = serde_json::to_value(base).map_err(|e| EditorError::Io(e.to_string()))?;
-    // Every slot sampler set, so the shape lists the fields an empty one does not write.
+    // Every slot sampler and a shader texture set, so the shape lists the fields an empty
+    // one does not write.
     let full = TextureSampling::default();
     let shape = serde_json::to_value(Material {
         texture_samplers: TextureSamplers {
@@ -243,6 +245,7 @@ fn material_from_json(base: &Material, patch: Value) -> EditorResult<Material> {
             occlusion: Some(full),
             emissive: Some(full),
         },
+        shader_textures: [(String::from("name"), String::from("path"))].into(),
         ..Material::default()
     })
     .map_err(|e| EditorError::Io(e.to_string()))?;

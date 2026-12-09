@@ -22,6 +22,8 @@ pub const SHADER_EXTENSION: &str = ".wgsl";
 pub const MAX_SHADER_PARAMS: usize = 16;
 /// Longest parameter name stored.
 pub const MAX_PARAM_NAME: usize = 32;
+/// Most shader textures a material stores (a shader declares at most four `// @texture`s).
+pub const MAX_SHADER_TEXTURES: usize = 4;
 /// Parameter values are clamped to `±PARAM_LIMIT` (the renderer's limit).
 pub const PARAM_LIMIT: f32 = 1.0e6;
 
@@ -58,6 +60,12 @@ pub enum ShaderRefError {
     /// The material already has [`MAX_SHADER_PARAMS`] parameters.
     #[error("a material stores at most {MAX_SHADER_PARAMS} shader parameters")]
     TooManyParams,
+    /// A shader texture path outside the project or malformed.
+    #[error("`{0}` is not a valid texture path")]
+    BadTexturePath(String),
+    /// The material already has [`MAX_SHADER_TEXTURES`] shader textures.
+    #[error("a material stores at most {MAX_SHADER_TEXTURES} shader textures")]
+    TooManyTextures,
 }
 
 /// Parses and validates a material's shader reference.
@@ -145,6 +153,48 @@ pub fn sanitize_params(params: &mut BTreeMap<String, Vec4>) {
     }
 }
 
+/// Assigns (or, with `None` or an empty path, clears) one shader texture of a material's
+/// table, validating the name, the path and the table size.
+///
+/// # Errors
+///
+/// [`ShaderRefError::BadParamName`], [`ShaderRefError::BadTexturePath`] or
+/// [`ShaderRefError::TooManyTextures`].
+pub fn set_texture(
+    textures: &mut BTreeMap<String, String>,
+    name: &str,
+    path: Option<&str>,
+) -> Result<(), ShaderRefError> {
+    if !valid_param_name(name) {
+        return Err(ShaderRefError::BadParamName(name.to_string()));
+    }
+    let Some(path) = path.filter(|p| !p.is_empty()) else {
+        textures.remove(name);
+        return Ok(());
+    };
+    let path = normalize_path(path).map_err(|_| ShaderRefError::BadTexturePath(path.into()))?;
+    if !textures.contains_key(name) && textures.len() >= MAX_SHADER_TEXTURES {
+        return Err(ShaderRefError::TooManyTextures);
+    }
+    textures.insert(name.to_string(), path);
+    Ok(())
+}
+
+/// Cleans a shader texture table read from a file: invalid names and paths and entries
+/// beyond [`MAX_SHADER_TEXTURES`] are dropped, paths normalized.
+pub fn sanitize_textures(textures: &mut BTreeMap<String, String>) {
+    textures.retain(|name, path| match normalize_path(path) {
+        Ok(normalized) if valid_param_name(name) => {
+            *path = normalized;
+            true
+        }
+        _ => false,
+    });
+    while textures.len() > MAX_SHADER_TEXTURES {
+        textures.pop_last();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,5 +253,46 @@ mod tests {
         sanitize_params(&mut loaded);
         assert_eq!(loaded.len(), MAX_SHADER_PARAMS);
         assert!(loaded.values().all(|v| *v == Vec4::ZERO));
+    }
+
+    #[test]
+    fn textures_are_validated_and_bounded() {
+        let mut textures = BTreeMap::new();
+        set_texture(&mut textures, "detail", Some("textures/./rock.png")).unwrap();
+        assert_eq!(textures["detail"], "textures/rock.png");
+        assert_eq!(
+            set_texture(&mut textures, "detail", Some("../outside.png")),
+            Err(ShaderRefError::BadTexturePath("../outside.png".into()))
+        );
+        assert!(set_texture(&mut textures, "bad name", Some("a.png")).is_err());
+        for name in ["b", "c", "d"] {
+            set_texture(&mut textures, name, Some("a.png")).unwrap();
+        }
+        assert_eq!(
+            set_texture(&mut textures, "e", Some("a.png")),
+            Err(ShaderRefError::TooManyTextures)
+        );
+        // Replacing and clearing work on a full table.
+        set_texture(&mut textures, "b", Some("x.png")).unwrap();
+        set_texture(&mut textures, "c", Some("")).unwrap();
+        set_texture(&mut textures, "d", None).unwrap();
+        assert_eq!(textures.len(), 2);
+
+        let mut loaded: BTreeMap<String, String> = [
+            ("ok", "t/a.png"),
+            ("escape", "../../etc/passwd"),
+            ("bad name", "t/b.png"),
+            ("p1", "t/./c.png"),
+            ("p2", "c.png"),
+            ("p3", "d.png"),
+            ("p4", "e.png"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        sanitize_textures(&mut loaded);
+        assert_eq!(loaded.len(), MAX_SHADER_TEXTURES);
+        assert!(!loaded.contains_key("escape") && !loaded.contains_key("bad name"));
+        assert_eq!(loaded["p1"], "t/c.png");
     }
 }

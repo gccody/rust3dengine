@@ -150,9 +150,10 @@ an entity really renders with.
 Custom material shaders: a material's `shader` names a built-in preset
 (`builtin:ramp`, `builtin:triplanar`, `builtin:vertex_blend`, `builtin:wind`,
 `builtin:dissolve`; listed by `shader.presets`) or a project `.wgsl` file, and its
-`shader_params` map holds the values of the parameters the shader declares.
-`shader.check` compiles a shader as the runtime will and returns its parameters or
-its error with the line; `shader.create` writes an editable copy of a preset (or a
+`shader_params` map holds the values of the parameters the shader declares and its
+`shader_textures` map the texture paths of the textures it declares.
+`shader.check` compiles a shader as the runtime will and returns its parameters and
+textures or its error with the line; `shader.create` writes an editable copy of a preset (or a
 starter template). See [custom-shaders.md](custom-shaders.md).
 
 `asset.import` copies outside files into the project. Models keep import
@@ -517,7 +518,7 @@ ember-ctl -p my_game prefs.external_editors   # installed editors found on PATH
 | `material.read` | `path: string` | Read a material asset. Returns {path, material}. |
 | `material.write` | `path: string, material: object` | Patch a material asset with the given fields (running renderers hot-reload it). Returns {path, material}. |
 | `shader.presets` | — | The built-in custom material shaders (toon ramp, triplanar, vertex colour blend, wind, dissolve). Returns {presets: [{id, name, reference, shader: {description, params, hooks, alpha_clip}}]}; a material uses one with `shader: reference`. |
-| `shader.check` | `shader: string` | Compile a custom shader (`builtin:<id>` or a project .wgsl path) exactly as the runtime will. Returns {reference, shader?: {description, params, hooks, alpha_clip}, error?: string, line?: int}; with an error, materials using it render magenta. |
+| `shader.check` | `shader: string` | Compile a custom shader (`builtin:<id>` or a project .wgsl path) exactly as the runtime will. Returns {reference, shader?: {description, params, textures: [{name, kind, label}], hooks, alpha_clip}, error?: string, line?: int}; with an error, materials using it render magenta. |
 | `shader.create` | `path?: string, preset?: string, overwrite?: bool` | Write a new .wgsl shader: an editable copy of a preset, or a starter template. Without `path`, a free shaders/<preset>.wgsl is chosen. Returns {path}. |
 | `material.assign` | `id: int, path: string, primitive?: int` | Make a material asset the material of an entity's mesh renderer (one undo step): per-primitive slots are cleared, and the inline tint (base colour, emissive, fading alpha mode) and the per-parameter `material_overrides` are reset so the object looks like the asset. With `primitive`, only that primitive's material slot is set and the other primitives keep theirs (what dropping a material on a part of a model in the scene view does; a mesh with one primitive takes it whole). A missing or unparsable material file is refused before anything changes. Returns {path, replaced_slots}, or {path, primitive, slot} with `primitive`. |
 | `material.extract_gltf` | `path: string, out_dir?: string, overwrite?: bool, assign?: bool \| int[]` | Extract a glTF model's materials to .material.ron files and its textures to PNGs. With `assign` (true: every instance in the scene, or a list of entity ids) the model remembers them for later placements and they become the instances' per-primitive material slots (one undo step; existing files are reused unless `overwrite`). Returns {materials, textures, assigned}. |

@@ -625,7 +625,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "shader.check",
         params: "shader: string",
-        doc: "Compile a custom shader (`builtin:<id>` or a project .wgsl path) exactly as the runtime will. Returns {reference, shader?: {description, params, hooks, alpha_clip}, error?: string, line?: int}; with an error, materials using it render magenta.",
+        doc: "Compile a custom shader (`builtin:<id>` or a project .wgsl path) exactly as the runtime will. Returns {reference, shader?: {description, params, textures: [{name, kind, label}], hooks, alpha_clip}, error?: string, line?: int}; with an error, materials using it render magenta.",
     },
     MethodDoc {
         name: "shader.create",
@@ -3596,19 +3596,40 @@ mod tests {
         assert!(rpc(&mut core, "shader.check", json!({"shader": "../x.wgsl"})).is_err());
         assert!(rpc(&mut core, "shader.create", json!({"preset": "nope"})).is_err());
 
-        // Materials carry the shader and its parameter values.
+        // Materials carry the shader, its parameter values and its textures.
         let made = rpc(
             &mut core,
             "material.create",
             json!({"path": "m/burn.material.ron", "material": {
                 "shader": "builtin:dissolve",
-                "shader_params": {"amount": [0.5, 0.0, 0.0, 0.0]}
+                "shader_params": {"amount": [0.5, 0.0, 0.0, 0.0]},
+                "shader_textures": {"detail": "textures/./rock.png"}
             }}),
         )
         .unwrap();
         let read = rpc(&mut core, "material.read", json!({"path": made["path"]})).unwrap();
         assert_eq!(read["material"]["shader"], "builtin:dissolve");
         assert_eq!(read["material"]["shader_params"]["amount"][0], json!(0.5));
+        assert_eq!(
+            read["material"]["shader_textures"]["detail"],
+            "textures/rock.png"
+        );
+        // A shader's textures are part of its declarations.
+        core.write_asset_text(
+            "shaders/textured.wgsl",
+            "// @texture detail: normal Detail\nfn surface(input: SurfaceInput, s: Surface) -> Surface {\n    return s;\n}\n",
+        )
+        .unwrap();
+        let check = rpc(
+            &mut core,
+            "shader.check",
+            json!({"shader": "shaders/textured.wgsl"}),
+        )
+        .unwrap();
+        assert_eq!(
+            check["shader"]["textures"],
+            json!([{"name": "detail", "kind": "normal", "label": "Detail"}])
+        );
         assert!(
             rpc(
                 &mut core,

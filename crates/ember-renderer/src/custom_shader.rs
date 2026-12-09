@@ -15,7 +15,18 @@
 //! fog, the prepass, MSAA, skinning and the shadow pass (displaced vertices cast displaced
 //! shadows) for free. `// @param name: float = 0.5 [0, 1] Label` lines declare up to 16
 //! numbers of material parameters that materials and scripts set and the shader reads as
-//! `input.params.name`.
+//! `input.params.name`. `// @texture name: color Label` lines declare up to
+//! [`MAX_SHADER_TEXTURES`] textures of its own (a detail map, a height map, a mask) that
+//! materials assign and the shader samples with `sample_texture(TEXTURE_NAME, uv)`.
+//!
+//! The mesh fragment stage already binds the 16 sampled textures WebGPU guarantees, so the
+//! extra textures need a raised device limit: [`crate::GpuContext::required_limits`] asks
+//! for [`SHADER_TEXTURE_LIMIT`] where the adapter offers it (every desktop Vulkan, DX12 and
+//! Metal adapter does). Only shaders that declare textures use the larger material layout
+//! (`Pipelines::textured_layouts`), so other materials bind exactly what they did. On a
+//! device without the slots the shader still runs, from a second module compiled with
+//! [`compile`] in which every `sample_texture*` call returns what an unassigned texture
+//! reads (`TextureKind::fallback`), and a warning is logged.
 //!
 //! **User code is untrusted.** A broken or hostile shader must never crash the editor or the
 //! game or lose the GPU device. [`compile`] therefore checks it in stages, on a worker
@@ -87,6 +98,13 @@ pub const MAX_BOUNDS_PADDING: f32 = 1000.0;
 pub const PARAM_LIMIT: f32 = 1.0e6;
 /// Longest parameter name.
 pub const MAX_PARAM_NAME: usize = 32;
+/// Most `// @texture` declarations of a shader.
+pub const MAX_SHADER_TEXTURES: usize = 4;
+/// Sampled textures per shader stage a device needs for shaders' own textures: the
+/// forward pipelines' 16 plus [`MAX_SHADER_TEXTURES`].
+pub const SHADER_TEXTURE_LIMIT: u32 = 16 + MAX_SHADER_TEXTURES as u32;
+/// Material group binding of the shader textures' sampler; the textures follow it.
+pub(crate) const SHADER_TEXTURE_BINDING: u32 = 15;
 
 /// The three functions a shader may define, with their required signatures.
 pub const HOOK_SIGNATURES: [(&str, &str); 3] = [
@@ -110,14 +128,30 @@ pub struct CustomShaderHandle {
     pub(crate) generation: u32,
 }
 
-/// A material's custom shader and its packed parameter values
-/// ([`CustomShaderInfo::pack`]).
+/// A material's custom shader, its packed parameter values ([`CustomShaderInfo::pack`])
+/// and its textures.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CustomShading {
     /// The shader.
     pub shader: CustomShaderHandle,
     /// Parameter values, packed as the shader's `Params` expects them.
     pub params: [Vec4; 4],
+    /// The shader's `// @texture`s in declaration order ([`CustomShaderInfo::textures`]);
+    /// `None` (and a stale handle) reads [`TextureKind::fallback`]. Entries past the
+    /// shader's declarations are ignored.
+    pub textures: [Option<crate::frame::TextureHandle>; MAX_SHADER_TEXTURES],
+}
+
+impl CustomShading {
+    /// A shader with packed parameters and no textures assigned.
+    #[must_use]
+    pub fn new(shader: CustomShaderHandle, params: [Vec4; 4]) -> Self {
+        Self {
+            shader,
+            params,
+            textures: [None; MAX_SHADER_TEXTURES],
+        }
+    }
 }
 
 impl CustomShading {
@@ -218,6 +252,68 @@ pub struct ShaderParam {
     pub offset: usize,
 }
 
+/// How a shader texture's texels are stored, which decides how a material's image is
+/// loaded and what an unassigned texture reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum TextureKind {
+    /// sRGB colour (decoded to linear when sampled); unassigned: white.
+    #[default]
+    Color,
+    /// Linear data (masks, heights, flow maps); unassigned: white.
+    Linear,
+    /// A tangent-space normal map (read it with `unpack_normal_map`); unassigned: flat.
+    Normal,
+}
+
+impl TextureKind {
+    /// Every kind, in header-keyword order.
+    pub const ALL: [Self; 3] = [Self::Color, Self::Linear, Self::Normal];
+
+    /// The `// @texture` keyword.
+    #[must_use]
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Color => "color",
+            Self::Linear => "linear",
+            Self::Normal => "normal",
+        }
+    }
+
+    /// Whether images for this kind are sRGB-encoded.
+    #[must_use]
+    pub fn srgb(self) -> bool {
+        self == Self::Color
+    }
+
+    /// What sampling an unassigned texture of this kind returns.
+    #[must_use]
+    pub fn fallback(self) -> [f32; 4] {
+        match self {
+            Self::Color | Self::Linear => [1.0; 4],
+            Self::Normal => [0.5, 0.5, 1.0, 1.0],
+        }
+    }
+}
+
+/// One `// @texture` declaration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShaderTexture {
+    /// Name; the shader reads it through the constant [`Self::constant`].
+    pub name: String,
+    /// How its texels are stored.
+    pub kind: TextureKind,
+    /// Display name (the name when no label is given).
+    pub label: String,
+}
+
+impl ShaderTexture {
+    /// The WGSL constant naming its slot: `TEXTURE_` and the upper-cased name.
+    #[must_use]
+    pub fn constant(&self) -> String {
+        format!("TEXTURE_{}", self.name.to_ascii_uppercase())
+    }
+}
+
 /// Which of the three functions a shader defines.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShaderHooks {
@@ -236,6 +332,8 @@ pub struct CustomShaderInfo {
     pub description: String,
     /// Parameters in declaration order.
     pub params: Vec<ShaderParam>,
+    /// Textures in declaration order (at most [`MAX_SHADER_TEXTURES`]).
+    pub textures: Vec<ShaderTexture>,
     /// `// @bounds`: how far `vertex` may move a vertex (world units). Draws are culled
     /// with their bounds grown by this much.
     pub bounds_padding: f32,
@@ -251,6 +349,22 @@ impl CustomShaderInfo {
     #[must_use]
     pub fn param(&self, name: &str) -> Option<&ShaderParam> {
         self.params.iter().find(|p| p.name == name)
+    }
+
+    /// The slot of the texture called `name` ([`CustomShading::textures`] index).
+    #[must_use]
+    pub fn texture(&self, name: &str) -> Option<usize> {
+        self.textures.iter().position(|t| t.name == name)
+    }
+
+    /// Bit `i` set when texture slot `i` is a normal map (what the renderer binds for an
+    /// unassigned slot).
+    pub(crate) fn normal_slots(&self) -> u8 {
+        self.textures
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.kind == TextureKind::Normal)
+            .fold(0, |bits, (i, _)| bits | 1 << i)
     }
 
     /// Packs parameter values for [`CustomShading::params`]: `value` gives a parameter's
@@ -372,6 +486,9 @@ pub struct CompiledShader {
     pub(crate) user_line: u32,
     /// Number of lines of the user's file.
     pub(crate) user_lines: u32,
+    /// For a shader with `// @texture`s: the module whose texture reads return the
+    /// fallbacks, and its user line (for devices below [`SHADER_TEXTURE_LIMIT`]).
+    pub(crate) unbound: Option<(Arc<naga::Module>, u32)>,
 }
 
 /// Equal when made from the same source (the module is derived from it).
@@ -563,6 +680,37 @@ fn parse_param(rest: &str) -> Result<ShaderParam, String> {
     })
 }
 
+fn parse_texture(rest: &str) -> Result<ShaderTexture, String> {
+    let (name, rest) = rest
+        .split_once(':')
+        .ok_or("expected `@texture name: kind`, e.g. `@texture detail: color Detail map`")?;
+    let name = name.trim();
+    if !is_identifier(name) || name.len() > MAX_PARAM_NAME {
+        return Err(format!(
+            "`{name}` is not a valid texture name (letters, digits and _, at most {MAX_PARAM_NAME} characters)"
+        ));
+    }
+    let rest = rest.trim_start();
+    let word_len = rest
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(rest.len());
+    let (word, rest) = rest.split_at(word_len);
+    let kind = TextureKind::ALL
+        .into_iter()
+        .find(|k| k.keyword() == word)
+        .ok_or_else(|| format!("unknown texture kind `{word}` (use color, linear or normal)"))?;
+    let label = rest.trim().trim_matches('"').trim();
+    Ok(ShaderTexture {
+        name: name.to_string(),
+        kind,
+        label: if label.is_empty() {
+            name.to_string()
+        } else {
+            label.chars().take(64).collect()
+        },
+    })
+}
+
 /// Finds a place for `n` floats that does not cross a `vec4` row.
 fn allocate(used: &mut [bool; MAX_PARAM_FLOATS], n: usize) -> Option<usize> {
     (0..MAX_PARAM_FLOATS).find(|&start| {
@@ -606,6 +754,22 @@ fn parse_header(source: &str) -> Result<CustomShaderInfo, CustomShaderError> {
                 })?;
                 info.params.push(p);
             }
+            "texture" => {
+                let t = parse_texture(rest).map_err(err)?;
+                let constant = t.constant();
+                if info.textures.iter().any(|o| o.constant() == constant) {
+                    return Err(err(format!(
+                        "texture `{}` is declared twice (names differing only in case clash)",
+                        t.name
+                    )));
+                }
+                if info.textures.len() == MAX_SHADER_TEXTURES {
+                    return Err(err(format!(
+                        "a shader declares at most {MAX_SHADER_TEXTURES} textures"
+                    )));
+                }
+                info.textures.push(t);
+            }
             "bounds" => {
                 let (values, tail) = parse_numbers(rest).map_err(err)?;
                 match values.as_slice() {
@@ -636,7 +800,7 @@ fn parse_header(source: &str) -> Result<CustomShaderInfo, CustomShaderError> {
             }
             other => {
                 return Err(err(format!(
-                    "unknown directive `@{other}` (known: @param, @bounds, @alpha_clip, @description)"
+                    "unknown directive `@{other}` (known: @param, @texture, @bounds, @alpha_clip, @description)"
                 )));
             }
         }
@@ -679,9 +843,77 @@ fn component(i: usize) -> String {
     format!("c[{}].{}", i / 4, ["x", "y", "z", "w"][i % 4])
 }
 
-/// Engine-side generated code: the parameter loader, the hook wrappers and their flags.
-fn generated_engine(info: &CustomShaderInfo) -> String {
+fn vec4_literal(v: [f32; 4]) -> String {
+    format!("vec4<f32>({:?}, {:?}, {:?}, {:?})", v[0], v[1], v[2], v[3])
+}
+
+/// The slot constants and `sample_texture*` functions of a shader's `// @texture`s (empty
+/// without any). `bound`: they sample the material group's shader textures; otherwise
+/// (the isolated module and devices without the slots) they return each kind's fallback,
+/// keeping the derivatives of `sample_texture` so uniformity rules are the same.
+fn texture_functions(info: &CustomShaderInfo, bound: bool) -> String {
+    if info.textures.is_empty() {
+        return String::new();
+    }
+    let mut s = String::new();
+    for (i, t) in info.textures.iter().enumerate() {
+        s.push_str(&format!("const {}: u32 = {i}u;\n", t.constant()));
+    }
+    if bound {
+        s.push_str(&format!(
+            "@group(1) @binding({SHADER_TEXTURE_BINDING}) var s_shader_texture: sampler;\n"
+        ));
+        for i in 0..info.textures.len() {
+            s.push_str(&format!(
+                "@group(1) @binding({}) var t_shader_{i}: texture_2d<f32>;\n",
+                SHADER_TEXTURE_BINDING + 1 + i as u32
+            ));
+        }
+    }
+    let switch = |sample: &dyn Fn(usize) -> String| {
+        let mut body = String::from("    switch slot {\n");
+        for i in 0..info.textures.len() {
+            body.push_str(&format!(
+                "        case {i}u: {{\n            return {};\n        }}\n",
+                sample(i)
+            ));
+        }
+        body.push_str("        default: {\n            return vec4<f32>(0.0);\n        }\n    }\n");
+        body
+    };
+    let fallback = |i: usize| vec4_literal(info.textures[i].kind.fallback());
+    s.push_str(
+        "fn sample_texture(slot: u32, uv: vec2<f32>) -> vec4<f32> {\n    let dx = dpdx(uv);\n    let dy = dpdy(uv);\n    return sample_texture_grad(slot, uv, dx, dy);\n}\n",
+    );
+    s.push_str("fn sample_texture_grad(slot: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {\n");
+    if bound {
+        s.push_str(&switch(&|i| {
+            format!("textureSampleGrad(t_shader_{i}, s_shader_texture, uv, dx, dy)")
+        }));
+    } else {
+        s.push_str("    _ = uv + dx + dy;\n");
+        s.push_str(&switch(&fallback));
+    }
+    s.push_str("}\n");
+    s.push_str("fn sample_texture_level(slot: u32, uv: vec2<f32>, level: f32) -> vec4<f32> {\n");
+    if bound {
+        s.push_str("    let lod = clamp(level, 0.0, 16.0);\n");
+        s.push_str(&switch(&|i| {
+            format!("textureSampleLevel(t_shader_{i}, s_shader_texture, uv, lod)")
+        }));
+    } else {
+        s.push_str("    _ = uv * level;\n");
+        s.push_str(&switch(&fallback));
+    }
+    s.push_str("}\n");
+    s
+}
+
+/// Engine-side generated code: the parameter loader, the texture functions, the hook
+/// wrappers and their flags.
+fn generated_engine(info: &CustomShaderInfo, bound: bool) -> String {
     let mut s = params_struct(info);
+    s.push_str(&texture_functions(info, bound));
     s.push_str("fn material_params(draw: u32) -> Params {\n    let c = draws[draw].custom;\n");
     if info.params.is_empty() {
         s.push_str("    return Params(c[0].x);\n}\n");
@@ -741,9 +973,9 @@ fn join_with_last_line(parts: &[&str]) -> (String, u32) {
 }
 
 /// The engine's mesh module with `user` (and its generated glue) spliced in; returns the
-/// source and the line where `user` starts.
-fn compose_engine(info: &CustomShaderInfo, user: &str) -> (String, u32) {
-    let generated = generated_engine(info);
+/// source and the line where `user` starts. `bound`: see [`texture_functions`].
+fn compose_engine(info: &CustomShaderInfo, user: &str, bound: bool) -> (String, u32) {
+    let generated = generated_engine(info, bound);
     let mut parts = src::LIT_PRELUDE.to_vec();
     parts.extend([src::CUSTOM_TYPES, src::CUSTOM_BIND, &generated, user]);
     let (mut s, line) = join_with_last_line(&parts);
@@ -757,13 +989,14 @@ fn compose_engine(info: &CustomShaderInfo, user: &str) -> (String, u32) {
 
 /// The built-in mesh module (no custom functions).
 pub(crate) fn builtin_mesh_source() -> String {
-    compose_engine(&CustomShaderInfo::default(), "").0
+    compose_engine(&CustomShaderInfo::default(), "", true).0
 }
 
 /// The isolated module a user shader is validated in, and the line where `user` starts.
 fn compose_sandbox(info: &CustomShaderInfo, user: &str) -> (String, u32) {
-    let params = params_struct(info);
-    join_with_last_line(&[src::CUSTOM_TYPES, src::CUSTOM_BIND_STUB, &params, user])
+    let mut generated = params_struct(info);
+    generated.push_str(&texture_functions(info, false));
+    join_with_last_line(&[src::CUSTOM_TYPES, src::CUSTOM_BIND_STUB, &generated, user])
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1300,20 +1533,32 @@ fn compile_here(source: &str) -> Result<CompiledShader, CustomShaderError> {
     info.hooks = check_sandbox(&module, &map)?;
 
     // 2. Composed into the real mesh module: stage rules, uniformity, name clashes.
-    let (composed, user_line) = compose_engine(&info, source);
-    let map = Mapper {
-        source: &composed,
-        user_line,
-        user_lines,
+    let engine = |bound: bool| {
+        let (composed, user_line) = compose_engine(&info, source, bound);
+        let map = Mapper {
+            source: &composed,
+            user_line,
+            user_lines,
+        };
+        let module = parse(&composed, &map)?;
+        validate(&module, &map)?;
+        Ok::<_, CustomShaderError>((composed, module, user_line))
     };
-    let module = parse(&composed, &map)?;
-    validate(&module, &map)?;
+    let (composed, module, user_line) = engine(true)?;
+    // Devices without the sampled-texture slots run the shader without its textures.
+    let unbound = if info.textures.is_empty() {
+        None
+    } else {
+        let (_, module, line) = engine(false)?;
+        Some((Arc::new(module), line))
+    };
     Ok(CompiledShader {
         info,
         source: composed,
         module: Arc::new(module),
         user_line,
         user_lines,
+        unbound,
     })
 }
 

@@ -1036,7 +1036,7 @@ impl Renderer {
         frame: &FrameDesc<'f>,
         request: DrawRequest,
         scratch: &mut Scratch,
-        last_material: &mut Option<(&'f MaterialParams, usize)>,
+        last_material: &mut Option<(&'f MaterialParams, u32, usize)>,
         bad_deform: &mut bool,
     ) -> Option<PreparedDraw> {
         let DrawRequest {
@@ -1096,11 +1096,17 @@ impl Renderer {
             };
         }
         // Crowds draw runs of one material: compare with the last draw's before hashing.
+        // (The shader key decides the group layout: one material may draw with its shader
+        // and, while that builds for another flavour, without.)
         let material = match *last_material {
-            Some((params, material)) if *params == item.material => material,
-            _ => Self::material_index(scratch, &item.material),
+            Some((params, key, material)) if *params == item.material && key == shader => material,
+            _ => Self::material_index(
+                scratch,
+                &item.material,
+                self.shader_texture_key(&item.material, shader),
+            ),
         };
-        *last_material = Some((&item.material, material));
+        *last_material = Some((&item.material, shader, material));
         let blend = item.material.alpha_mode == AlphaMode::Blend;
         // A level-of-detail cross-fade discards dithered pixels, like an alpha test.
         let fading = gpu_draw.toon[3] != 0.0;
@@ -1181,9 +1187,16 @@ impl Renderer {
     }
 
     /// The index of `material`'s bind group key in the frame's material tables, added
-    /// when new.
-    pub(super) fn material_index(scratch: &mut Scratch, material: &MaterialParams) -> usize {
-        let key = material.material_key();
+    /// when new. `shader_textures`: [`Self::shader_texture_key`] of the draw.
+    pub(super) fn material_index(
+        scratch: &mut Scratch,
+        material: &MaterialParams,
+        shader_textures: Option<crate::frame::ShaderTextureKey>,
+    ) -> usize {
+        let key = crate::frame::MaterialKey {
+            shader_textures,
+            ..material.material_key()
+        };
         *scratch.material_lookup.entry(key).or_insert_with(|| {
             scratch.material_keys.push(key);
             scratch.material_uvs.push(UvTransformUniform::new(material));

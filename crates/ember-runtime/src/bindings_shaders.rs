@@ -1,13 +1,13 @@
-//! Spark bindings for custom material shaders: choosing an entity's shader and animating
-//! its parameters (a dissolve's `amount`, a wind's `strength`).
+//! Spark bindings for custom material shaders: choosing an entity's shader, animating
+//! its parameters (a dissolve's `amount`, a wind's `strength`) and swapping its textures.
 //!
 //! Parameters are stored on the entity's inline material
 //! ([`ember_core::Material::shader_params`]) and win over a material asset's values, so a
 //! script animates one entity without touching the shared asset. Every value is checked:
 //! entities must be alive with a mesh renderer, numbers finite, shader references valid
-//! (`builtin:<id>` of an existing preset or an existing project `.wgsl` file) and parameter
-//! names must be declared by the entity's shader, so a typo is an error instead of a
-//! silent no-op.
+//! (`builtin:<id>` of an existing preset or an existing project `.wgsl` file), parameter
+//! and texture names must be declared by the entity's shader and texture paths must name
+//! existing project files, so a typo is an error instead of a silent no-op.
 
 use ember_core::glam::Vec4;
 use ember_core::material_shader::{self, ShaderRef};
@@ -55,6 +55,47 @@ fn declared(s: &mut GameState, id: EntityId, name: &str) -> Result<(usize, Vec4)
         )
     })?;
     Ok((param.kind.components(), Vec4::from_array(param.default)))
+}
+
+/// Checks that the entity's shader declares texture `name`.
+fn declared_texture(s: &mut GameState, id: EntityId, name: &str) -> Result<(), String> {
+    let mr = mesh_renderer(s, id)?;
+    let assets = s.assets.clone();
+    let reference = s
+        .shader_infos
+        .effective_shader(assets.as_ref(), &mr)
+        .ok_or_else(|| format!("entity {id} has no custom shader (set `shader` first)"))?;
+    let info = s.shader_infos.info(assets.as_ref(), &reference)?;
+    if info.texture(name).is_some() {
+        return Ok(());
+    }
+    let names: Vec<&str> = info.textures.iter().map(|t| t.name.as_str()).collect();
+    Err(format!(
+        "shader `{reference}` has no texture `{name}` (it has: {})",
+        if names.is_empty() {
+            "none".to_string()
+        } else {
+            names.join(", ")
+        }
+    ))
+}
+
+fn set_texture(s: &mut GameState, id: EntityId, name: &str, path: &str) -> R {
+    declared_texture(s, id, name)?;
+    if !path.is_empty() {
+        let normalized = ember_core::assets::normalize_path(path)
+            .map_err(|_| format!("`{path}` is not a valid texture path"))?;
+        if !s.assets.exists(&normalized) {
+            return Err(format!("texture `{normalized}` not found"));
+        }
+    }
+    let mut mr = s
+        .world
+        .get_mut::<MeshRenderer>(id)
+        .ok_or_else(|| format!("entity {id} has no mesh_renderer"))?;
+    material_shader::set_texture(&mut mr.material.shader_textures, name, Some(path))
+        .map_err(|e| e.to_string())?;
+    unit()
 }
 
 fn set_param(s: &mut GameState, id: EntityId, name: &str, value: Vec4) -> R {
@@ -153,6 +194,29 @@ pub(crate) fn register(r: &mut HostRegistry<GameState>) -> Result<(), String> {
                 .copied()
                 .unwrap_or(default);
             Ok(Value::Float(f64::from(v.x)))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "set_shader_texture",
+        &[Type::Str, Type::Str],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            set_texture(s, entity(a, 0)?, string(a, 1)?, string(a, 2)?)
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "shader_texture",
+        &[Type::Str],
+        Type::Str,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            let name = string(a, 1)?;
+            declared_texture(s, id, name)?;
+            let mr = mesh_renderer(s, id)?;
+            let path = mr.material.shader_textures.get(name).cloned();
+            Ok(Value::Str(path.unwrap_or_default().into()))
         }
     ));
     reg!(r.method(

@@ -52,7 +52,7 @@ fn shading(renderer: &mut Renderer, ctx: &GpuContext, source: &str) -> CustomSha
     let shader = renderer
         .create_custom_shader(ctx, &compiled)
         .expect("GPU accepts the shader");
-    CustomShading { shader, params }
+    CustomShading::new(shader, params)
 }
 
 fn with_custom(mut material: MaterialParams, custom: CustomShading) -> MaterialParams {
@@ -682,4 +682,187 @@ fn surface(input: SurfaceInput, s: Surface) -> Surface {
     let c = project(&camera(), W, H, Vec3::ZERO);
     let [r, g, b, _] = img.pixel(c.0, c.1);
     assert!(r > 240 && g < 10 && b < 10, "{r} {g} {b}");
+}
+
+/// A shader with a colour and a normal-map texture of its own: emits the colour texture,
+/// darkened by the normal map's tilt (flat: full colour), and grows the mesh by half a
+/// unit where the colour has no red (sampled in the vertex stage).
+const TEXTURED: &str = "\
+// @texture tint: color Tint
+// @texture bump: normal Bump
+// @bounds 0.5
+fn vertex(input: VertexInput) -> vec3<f32> {
+    let red = sample_texture_level(TEXTURE_TINT, input.uv, 0.0).r;
+    return input.position + input.normal * (1.0 - red) * 0.5;
+}
+fn surface(input: SurfaceInput, s: Surface) -> Surface {
+    var out = s;
+    let n = unpack_normal_map(sample_texture(TEXTURE_BUMP, input.uv));
+    out.emissive = sample_texture(TEXTURE_TINT, input.uv).rgb * (1.0 - abs(n.x));
+    return out;
+}
+";
+
+/// A 2×2 image of one colour.
+fn solid(rgba: [u8; 4]) -> ember_renderer::image_data::Rgba8Image {
+    ember_renderer::image_data::Rgba8Image {
+        width: 2,
+        height: 2,
+        pixels: rgba.repeat(4),
+    }
+}
+
+/// Renders a sphere with [`TEXTURED`] given its texture slots (with a shadow-casting sun
+/// when `shadows`); returns the centre pixel and one at 1.25 units from it.
+fn textured_pixels(
+    renderer: &mut Renderer,
+    ctx: &GpuContext,
+    textures: [Option<ember_renderer::TextureHandle>; 2],
+    shadows: bool,
+) -> ([u8; 4], [u8; 4]) {
+    let mesh = sphere(renderer, ctx);
+    let mut custom = shading(renderer, ctx, TEXTURED);
+    custom.textures[..2].copy_from_slice(&textures);
+    let mut settings = dark();
+    settings.shadows.enabled = shadows;
+    let draws = [draw(
+        mesh,
+        with_custom(gray(0.5, 0.5), custom),
+        Mat4::IDENTITY,
+        shadows,
+    )];
+    let frame = FrameDesc {
+        sun: shadows.then(sun),
+        ..frame_of(&draws, &settings)
+    };
+    let img = render(renderer, ctx, &frame, W, H);
+    let centre = project(&camera(), W, H, Vec3::ZERO);
+    let rim = project(&camera(), W, H, Vec3::new(1.25, 0.0, 0.0));
+    (img.pixel(centre.0, centre.1), img.pixel(rim.0, rim.1))
+}
+
+fn textured_centre(
+    renderer: &mut Renderer,
+    ctx: &GpuContext,
+    textures: [Option<ember_renderer::TextureHandle>; 2],
+) -> [u8; 4] {
+    textured_pixels(renderer, ctx, textures, false).0
+}
+
+#[test]
+fn shader_textures_are_sampled_and_unassigned_ones_read_their_fallback() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    // The context asks for the slots wherever the adapter offers them.
+    let offered = ctx.adapter.limits().max_sampled_textures_per_shader_stage;
+    assert_eq!(
+        renderer.shader_textures_supported(),
+        offered >= custom_shader::SHADER_TEXTURE_LIMIT
+    );
+    if !renderer.shader_textures_supported() {
+        eprintln!("skipping: this adapter has no sampled-texture slots for shader textures");
+        return;
+    }
+    let options = ember_renderer::TextureOptions::new(true);
+    let green = renderer
+        .create_texture_image_with(&ctx, solid([0, 255, 0, 255]), &options)
+        .unwrap();
+    let tilted = renderer
+        .create_texture_image_with(
+            &ctx,
+            solid([255, 128, 255, 255]),
+            &ember_renderer::TextureOptions::new(false),
+        )
+        .unwrap();
+
+    // Unassigned: white colour, flat normal.
+    let [r, g, b, _] = textured_centre(&mut renderer, &ctx, [None, None]);
+    assert!(
+        r > 240 && g > 240 && b > 240,
+        "white expected, got {r} {g} {b}"
+    );
+    // The colour texture reaches the shader.
+    let [r, g, b, _] = textured_centre(&mut renderer, &ctx, [Some(green), None]);
+    assert!(
+        g > 240 && r < 10 && b < 10,
+        "green expected, got {r} {g} {b}"
+    );
+    // So does the normal map (tilted fully along x: no emission).
+    let [r, g, b, _] = textured_centre(&mut renderer, &ctx, [Some(green), Some(tilted)]);
+    assert!(
+        r < 10 && g < 10 && b < 10,
+        "black expected, got {r} {g} {b}"
+    );
+    // The vertex stage samples them too (no red: the sphere grows past 1.25 units), and
+    // the shadow pass binds them (its pipelines use the textured layout as well).
+    let (_, [r, g, b, _]) = textured_pixels(&mut renderer, &ctx, [None, None], true);
+    assert!(
+        r < 10 && g < 10 && b < 10,
+        "white tint: no growth, got {r} {g} {b}"
+    );
+    let (centre, [r, g, b, _]) = textured_pixels(&mut renderer, &ctx, [Some(green), None], true);
+    // (The sun adds its grey reflection to the green emission.)
+    assert!(
+        g > 240 && r < 200 && b < 200,
+        "grown green rim, got {r} {g} {b}"
+    );
+    assert!(centre[1] > 240, "lit centre, got {centre:?}");
+    // A destroyed texture reads the fallback again.
+    renderer.destroy_texture(green);
+    let [r, g, b, _] = textured_centre(&mut renderer, &ctx, [Some(green), None]);
+    assert!(
+        r > 240 && g > 240 && b > 240,
+        "white expected, got {r} {g} {b}"
+    );
+}
+
+#[test]
+fn shader_textures_fall_back_on_devices_without_the_slots() {
+    let Some((ctx, _)) = setup() else {
+        return;
+    };
+    // A device on the same adapter with WebGPU's 16 sampled textures per stage.
+    let mut limits = GpuContext::required_limits(&ctx.adapter);
+    limits.max_sampled_textures_per_shader_stage = 16;
+    let Ok((device, queue)) =
+        pollster::block_on(ctx.adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("16-texture device"),
+            required_limits: limits,
+            ..Default::default()
+        }))
+    else {
+        eprintln!("skipping: no second device");
+        return;
+    };
+    let small = GpuContext::from_parts(ctx.instance.clone(), ctx.adapter.clone(), device, queue);
+    let mut renderer = Renderer::new(&small, common::FORMAT).unwrap();
+    assert!(!renderer.shader_textures_supported());
+    let green = renderer
+        .create_texture_image_with(
+            &small,
+            solid([0, 255, 0, 255]),
+            &ember_renderer::TextureOptions::new(true),
+        )
+        .unwrap();
+    // The shader runs; its texture reads the fallback (white), not the assigned green.
+    let [r, g, b, _] = textured_centre(&mut renderer, &small, [Some(green), None]);
+    assert!(
+        r > 240 && g > 240 && b > 240,
+        "white expected, got {r} {g} {b}"
+    );
+    // Shaders without textures are unaffected.
+    let mesh = sphere(&mut renderer, &small);
+    let custom = shading(&mut renderer, &small, RED_SURFACE);
+    let settings = dark();
+    let draws = [draw(
+        mesh,
+        with_custom(gray(0.5, 0.5), custom),
+        Mat4::IDENTITY,
+        false,
+    )];
+    let centre = project(&camera(), W, H, Vec3::ZERO);
+    let [r, g, b, _] =
+        render(&mut renderer, &small, &frame_of(&draws, &settings), W, H).pixel(centre.0, centre.1);
+    assert!(r > 200 && g < 20 && b < 20, "red expected, got {r} {g} {b}");
 }

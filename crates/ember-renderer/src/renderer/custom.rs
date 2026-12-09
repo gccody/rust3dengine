@@ -44,6 +44,10 @@ pub(super) struct CustomShaderEntry {
     /// Line mapping of the composed module, for driver messages.
     user_line: u32,
     user_lines: u32,
+    /// Bound shader textures (the pipelines use the textured material layout): bit `i`
+    /// set when slot `i` is a normal map. `None` without `// @texture`s, or on a device
+    /// without the slots (the module then reads the fallbacks).
+    textures: Option<u8>,
 }
 
 /// A pipeline build running on a worker thread.
@@ -100,32 +104,57 @@ impl Renderer {
         shader: &CompiledShader,
     ) -> Result<CustomShaderHandle, CustomShaderError> {
         let device = &ctx.device;
+        let info = shader.info();
+        let bound = info.textures.is_empty() || self.pipelines.shader_textures();
+        let (naga_module, user_line) = match &shader.unbound {
+            Some((module, line)) if !bound => {
+                log::warn!(
+                    "this GPU allows {} sampled textures per shader stage, custom shader \
+                     textures need {}: the shader runs with its textures unassigned",
+                    device.limits().max_sampled_textures_per_shader_stage,
+                    crate::custom_shader::SHADER_TEXTURE_LIMIT
+                );
+                (module, *line)
+            }
+            _ => (&shader.module, shader.user_line),
+        };
         #[cfg(any(test, feature = "shader-check"))]
-        crate::shader_portability::check_module("custom material shader", &shader.module);
+        crate::shader_portability::check_module("custom material shader", naga_module);
         let (module, error) = scoped(device, || {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("custom material shader"),
-                source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned((*shader.module).clone())),
+                source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned((**naga_module).clone())),
             })
         });
         if let Some(error) = error {
             return Err(CustomShaderError::Gpu(map_lines(
-                shader.user_line,
+                user_line,
                 shader.user_lines,
                 &error,
             )));
         }
+        let textures = (bound && !info.textures.is_empty()).then(|| info.normal_slots());
         let (index, generation) = self.custom_shaders.insert(CustomShaderEntry {
-            info: shader.info().clone(),
+            info: info.clone(),
             failed: None,
-            user_line: shader.user_line,
+            user_line,
             user_lines: shader.user_lines,
+            textures,
         });
         let handle = CustomShaderHandle { index, generation };
-        self.pipelines.add_custom(key(handle), module);
+        self.pipelines
+            .add_custom(key(handle), module, textures.is_some());
         // Prewarm the set nearly every material needs.
         self.start_build(device, handle, false, self.custom_samples);
         Ok(handle)
+    }
+
+    /// Whether custom shaders' `// @texture`s are bound on this device. Without the
+    /// sampled-texture slots ([`crate::custom_shader::SHADER_TEXTURE_LIMIT`] per stage)
+    /// such shaders run with every texture reading its kind's fallback.
+    #[must_use]
+    pub fn shader_textures_supported(&self) -> bool {
+        self.pipelines.shader_textures()
     }
 
     /// Frees a custom shader. Materials still naming it render with the built-in shading.
@@ -344,6 +373,26 @@ impl Renderer {
                 }
             }
         }
+    }
+
+    /// The material-group key part of a draw's shader textures: `None` for the built-in
+    /// shading (`shader` 0) and shaders without bound textures, so their draws share the
+    /// plain material groups.
+    pub(super) fn shader_texture_key(
+        &self,
+        material: &crate::frame::MaterialParams,
+        shader: u32,
+    ) -> Option<crate::frame::ShaderTextureKey> {
+        let custom = material.custom.as_ref().filter(|_| shader != 0)?;
+        let handle = custom.shader;
+        let entry = self.custom_shaders.get(handle.index, handle.generation)?;
+        let normal = entry.textures?;
+        let count = entry.info.textures.len();
+        Some(crate::frame::ShaderTextureKey {
+            textures: std::array::from_fn(|i| custom.textures[i].filter(|_| i < count)),
+            normal,
+            sampler: material.sampler.bits(),
+        })
     }
 
     /// The batch shader key of a material's custom shading and the culling margin of its

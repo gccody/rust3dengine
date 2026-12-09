@@ -1338,6 +1338,13 @@ fn material_shader_checks() {
     ball.set_shader_vector("edge_color", vec3(0.2, 0.5, 1.0))
     check(near3(ball.shader_vector("edge_color"), vec3(0.2, 0.5, 1.0)), "set_shader_vector")
     ball.set_shader_param("amount", 0.0)
+    // A project shader with a texture of its own.
+    ball.shader = "shaders/detail.wgsl"
+    check(ball.shader_texture("detail") == "", "shader_texture unassigned")
+    ball.set_shader_texture("detail", "assets/textures/smoke_flipbook.png")
+    check(ball.shader_texture("detail") == "assets/textures/smoke_flipbook.png", "set_shader_texture")
+    ball.set_shader_texture("detail", "")
+    check(ball.shader_texture("detail") == "", "clear shader texture")
     ball.shader = ""
     check(ball.shader == "", "clear shader")
 }

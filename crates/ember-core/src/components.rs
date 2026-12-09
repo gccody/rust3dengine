@@ -373,6 +373,11 @@ pub struct Material {
     /// Values of the shader's `@param`s by name (each uses as many components as the
     /// parameter has; missing ones take the shader's defaults).
     pub shader_params: BTreeMap<String, Vec4>,
+    /// Texture asset paths of the shader's `@texture`s by name (missing ones read the
+    /// declared kind's fallback). Not written when empty, so materials without them keep
+    /// their files unchanged.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub shader_textures: BTreeMap<String, String>,
 }
 
 impl Default for Material {
@@ -402,6 +407,7 @@ impl Default for Material {
             stylized: StylizedShading::default(),
             shader: None,
             shader_params: BTreeMap::new(),
+            shader_textures: BTreeMap::new(),
         }
     }
 }

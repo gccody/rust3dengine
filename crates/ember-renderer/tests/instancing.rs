@@ -309,7 +309,7 @@ fn surface(input: SurfaceInput, s: Surface) -> Surface {
     let shader = renderer
         .create_custom_shader(&ctx, &compiled)
         .expect("GPU accepts the shader");
-    let custom = ember_renderer::CustomShading { shader, params };
+    let custom = ember_renderer::CustomShading::new(shader, params);
     let mut material = MaterialParams::color(Vec4::new(0.0, 0.0, 1.0, 1.0), 0.0, 0.5);
     material.emissive = Vec3::new(0.0, 0.0, 1.0);
     material.emissive_strength = 1.0;
