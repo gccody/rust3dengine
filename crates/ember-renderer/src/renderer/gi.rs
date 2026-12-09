@@ -41,18 +41,28 @@ use crate::pool::Pool;
 use crate::uniforms::MAX_HALF;
 
 /// Bytes per probe on the GPU: four `vec4<f32>`.
-const PROBE_BYTES: u64 = 64;
+pub(super) const PROBE_BYTES: u64 = 64;
 
 /// One uploaded volume.
 #[derive(Debug)]
 pub(super) struct GpuVolume {
-    buffer: wgpu::Buffer,
-    counts: [u32; 3],
+    pub(super) buffer: wgpu::Buffer,
+    pub(super) counts: [u32; 3],
+    /// Probes the uploaded data marks as inside geometry (validity 0), one bit each: a
+    /// dynamic relight can leave them out (see `IrradianceRelightRequest::skip_buried`).
+    pub(super) buried: Vec<u64>,
 }
 
 impl GpuVolume {
-    fn probe_count(&self) -> u32 {
+    pub(super) fn probe_count(&self) -> u32 {
         self.counts.iter().product()
+    }
+
+    /// Whether probe `i` was inside geometry in the uploaded data.
+    pub(super) fn is_buried(&self, i: u32) -> bool {
+        self.buried
+            .get(i as usize / 64)
+            .is_some_and(|w| w & (1 << (i % 64)) != 0)
     }
 }
 
@@ -63,15 +73,21 @@ pub(super) struct GiState {
     pub(super) uniform: wgpu::Buffer,
     /// The probes of the frame's volumes, back to back.
     pub(super) probes: GrowBuffer,
-    volumes: Pool<GpuVolume>,
+    pub(super) volumes: Pool<GpuVolume>,
     /// The volume copied into each slot of the frame buffer, and its first probe.
-    slots: [Option<(IrradianceVolumeHandle, u32)>; MAX_FRAME_VOLUMES],
+    pub(super) slots: [Option<(IrradianceVolumeHandle, u32)>; MAX_FRAME_VOLUMES],
     /// Volumes written by the last frame's uniform (0: nothing to clear).
     last_count: u32,
     bake: Option<BakeJob>,
-    projector: Option<ShProjector>,
-    /// While a bake captures: the buffer bound as the probes, and the volume's uniform.
-    capture: Option<(wgpu::Buffer, GpuGiVolume)>,
+    pub(super) projector: Option<ShProjector>,
+    /// While a bake or a relight captures: the buffer bound as the probes, and the
+    /// volume's uniform.
+    pub(super) capture: Option<(wgpu::Buffer, GpuGiVolume)>,
+    /// Dynamic volumes: what their relights keep between calls (see `gi_relight`).
+    pub(super) relights:
+        std::collections::BTreeMap<IrradianceVolumeHandle, super::gi_relight::Relight>,
+    /// The blend pipeline of dynamic volumes (created by the first relight).
+    pub(super) blender: Option<super::gi_relight::Blender>,
 }
 
 impl GiState {
@@ -94,6 +110,8 @@ impl GiState {
             bake: None,
             projector: None,
             capture: None,
+            relights: std::collections::BTreeMap::new(),
+            blender: None,
         }
     }
 
@@ -112,13 +130,13 @@ impl GiState {
 
 /// The spherical-harmonics projection pipeline (created by the first bake).
 #[derive(Debug)]
-struct ShProjector {
-    layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::ComputePipeline,
+pub(super) struct ShProjector {
+    pub(super) layout: wgpu::BindGroupLayout,
+    pub(super) pipeline: wgpu::ComputePipeline,
 }
 
 impl ShProjector {
-    fn new(device: &wgpu::Device) -> Self {
+    pub(super) fn new(device: &wgpu::Device) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sh projection layout"),
             entries: &[
@@ -214,7 +232,7 @@ fn sanitize_bake(settings: &IrradianceBakeSettings) -> Result<(u32, u32), Render
 
 /// The GPU description of a volume in `transform` with `counts` probes, its probes at
 /// `offset` of the bound probe buffer.
-fn gpu_volume(
+pub(super) fn gpu_volume(
     transform: Mat4,
     counts: [u32; 3],
     offset: u32,
@@ -232,7 +250,7 @@ fn gpu_volume(
 }
 
 /// Normal bias of a bake: a quarter of the smallest probe spacing.
-fn bake_normal_bias(transform: &Mat4, counts: [u32; 3]) -> f32 {
+pub(super) fn bake_normal_bias(transform: &Mat4, counts: [u32; 3]) -> f32 {
     let h = box_half_extents(transform);
     let spacing = [
         2.0 * h.x / counts[0] as f32,
@@ -244,7 +262,7 @@ fn bake_normal_bias(transform: &Mat4, counts: [u32; 3]) -> f32 {
 
 /// Converts probe words read back from the GPU (four `vec4` per probe) into probes,
 /// replacing values outside the half-float range or not finite by zero.
-fn probes_from_words(words: &[f32], count: usize) -> Vec<ProbeSh> {
+pub(super) fn probes_from_words(words: &[f32], count: usize) -> Vec<ProbeSh> {
     let clean = |v: f32| {
         if v.is_finite() {
             v.clamp(-MAX_HALF, MAX_HALF)
@@ -294,9 +312,16 @@ impl Renderer {
                 contents: bytemuck::cast_slice(&probe_words(&data.probes)),
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             });
+        let mut buried = vec![0u64; data.probes.len().div_ceil(64)];
+        for (i, p) in data.probes.iter().enumerate() {
+            if p.validity <= 0.0 {
+                buried[i / 64] |= 1 << (i % 64);
+            }
+        }
         let (index, generation) = self.gi.volumes.insert(GpuVolume {
             buffer,
             counts: data.counts,
+            buried,
         });
         Ok(IrradianceVolumeHandle { index, generation })
     }
@@ -308,6 +333,7 @@ impl Renderer {
             .volumes
             .remove(volume.index, volume.generation)
             .is_some();
+        self.gi.relights.remove(&volume);
         for slot in &mut self.gi.slots {
             if slot.is_some_and(|(h, _)| h == volume) {
                 *slot = None;
@@ -340,11 +366,18 @@ impl Renderer {
         self.gi.volumes.len()
     }
 
-    /// GPU memory held for irradiance volumes in bytes: every volume's probes plus the
-    /// frame buffer the shader reads.
+    /// GPU memory held for irradiance volumes in bytes: every volume's probes, the frame
+    /// buffer the shader reads, and what dynamic volumes keep for their relights.
     #[must_use]
     pub fn irradiance_volume_memory(&self) -> u64 {
-        self.gi.volumes.iter().map(|v| v.buffer.size()).sum::<u64>() + self.gi.probes.buffer.size()
+        self.gi.volumes.iter().map(|v| v.buffer.size()).sum::<u64>()
+            + self.gi.probes.buffer.size()
+            + self
+                .gi
+                .relights
+                .values()
+                .map(super::gi_relight::Relight::gpu_bytes)
+                .sum::<u64>()
     }
 
     /// Starts baking an irradiance volume (replacing a bake in progress). The scene comes
@@ -538,7 +571,7 @@ impl Renderer {
         }
         let mut job = job;
         let mut budget = max_faces.max(1);
-        let saved = self.begin_capture();
+        let saved = self.begin_capture(ctx, super::CaptureKind::Irradiance);
         while budget > 0 && job.bounce < job.bounces {
             let source = &job.buffers[(job.bounce % 2) as usize];
             self.gi.capture = Some((source.clone(), job.volume));

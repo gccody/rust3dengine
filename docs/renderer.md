@@ -66,6 +66,7 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
 | `FrameDesc::{decals, time}`, `DecalDesc`, `MAX_DECALS`, `drawn_decal_count()` | Projected box decals of this frame (see *Decals*); `time` is the clock custom shaders read |
 | `create_irradiance_volume(ctx, &IrradianceVolumeData)` / `destroy_irradiance_volume` / `is_irradiance_volume` / `irradiance_volume_counts` / `irradiance_volume_count` / `irradiance_volume_memory` | Upload a baked probe grid → `IrradianceVolumeHandle` (see *Indirect, area and volumetric lighting*) |
 | `start_irradiance_bake(..)` / `step_irradiance_bake(ctx, frame, max_probes)` / `step_irradiance_bake_faces(ctx, frame, max_faces)` / `irradiance_bake_progress` / `irradiance_bake_faces_done` / `is_baking_irradiance` / `cancel_irradiance_bake` | Bake a volume over many calls without waiting on the GPU; `BakeStatus::Finished` carries the `IrradianceVolumeData` (`to_bytes` / `from_bytes`: the `.irradiance` file format) |
+| `relight_irradiance_volumes(ctx, frame, &[IrradianceRelightRequest], delta_time, blend_time)` / `irradiance_volume_settling` / `read_irradiance_volume` | Dynamic GI: bake uploaded volumes again a few probes per call and blend the result in (see *Indirect, area and volumetric lighting*, *Dynamic volumes*); read a volume back (tools, tests) |
 | `FrameDesc::{irradiance_volumes, area_lights}` | `IrradianceVolumeDesc` volumes (box transform, handle, blend distance, intensity, priority, normal bias) and `AreaLightDesc` rectangles and discs of this frame |
 | `RenderSettings::{volumetric_fog, ssr}` | `VolumetricFogSettings` and `ScreenSpaceReflectionSettings`, both off by default; `screen_effects_memory()` reports what they allocated |
 
@@ -421,6 +422,16 @@ pixel). Baking the sandbox's 4×2×4-probe volume with 2 bounces at 32² per fac
 in 14 steps of the editor's 8 ms budget (median step 6.2 ms, worst 17 ms: the first step
 compiles the capture pipelines). Expect several times these figures on integrated GPUs; both screen effects are
 off by default.
+
+Dynamic irradiance volumes cost what a bake costs, per probe. `projects/tps_demo`'s
+benchmark (1280×720, RTX 3080, its 24×10×24 volume switched to `Realtime`, 2026-12-09):
+p50 1.49 ms static; 5.54 ms at 1 probe per frame (the default), 15.7 ms at 4, 62.0 ms at
+16, so about 3.9 ms per probe on this level (3,400 draws, 14 shadowed spot lights; most of
+it the CPU work of culling and recording six views). A full relight there is its 3,527
+usable probes times 2 bounces: about 7,000 probes, two minutes at 1 per frame and 60 fps.
+Dynamic volumes suit small boxes (a room of a few dozen probes relights in a second at a
+few probes per frame) or `OnLightChange` with a budget raised for the moment of the
+change; a level-sized `Realtime` volume does not fit a frame budget.
 
 ### Frame statistics
 
@@ -822,6 +833,24 @@ The module docs of `lighting.rs` explain the choices; in short:
   invalid. The result is read back with `map_async` and picked up by a later call: nothing
   in a bake waits for the GPU. One probe costs about six renders of the scene at the capture
   size, so its cost follows the scene's draw and shadow work, not its pixel count.
+- **Dynamic volumes.** `relight_irradiance_volumes` bakes uploaded volumes again while the
+  game runs, spread over frames (`renderer/gi_relight.rs`). Each `IrradianceRelightRequest`
+  captures up to `probes` probes of its volume exactly as the bake does (same captures,
+  shadows shared by a probe's faces, draws prepared once per call in an irradiance capture
+  storage of their own, so reflection probe refreshes and relights do not undo each other's
+  preparation), over `bounces` passes through two buffers in turn: the first pass sees the
+  volume black, each later one the pass before. A relight of an unchanged scene therefore
+  reproduces the bake (within 2 % per probe in `tests/lighting.rs`), and a light switched
+  off leaves nothing behind. When the last pass ends its light becomes the volume's result,
+  and every call moves what frames show towards it by `1 − e^(−dt / blend_time)`, snapping
+  exactly once six time constants passed, so the new light fades in instead of popping;
+  `restart` drops the passes done so far (the lights changed during them). Probes go in a
+  fixed order per volume (a stride through the grid, coprime with the probe count), so runs
+  are deterministic; `skip_buried` leaves out the probes the uploaded bake marks as inside
+  geometry. A dynamic volume keeps three probe buffers and a face array (about 200 bytes
+  per probe plus a few hundred kilobytes; `irradiance_volume_memory` includes them). Cost:
+  a probe is a bake's probe, about six renders of the scene (about 3.9 ms of a frame on the
+  TPS demo; see *Performance*).
 - **Area lights.** Rectangles and discs (`AreaLightShape`), one- or two-sided, with a
   range. Both terms integrate the polygon (a disc is an octagon of the same area) edge by
   edge. Diffuse light is its exact form factor. Specular light uses linearly transformed
@@ -1549,7 +1578,8 @@ of the lights uniform, so they cost nothing per draw.
   A scene without probes or volumes costs no extra activation scan per frame.
 - Lighting (`render_lighting`): an `irradiance_volume` component (`size`: full box size,
   `probe_counts`, `bounces`, `resolution`, `blend_distance`, `intensity`, `priority`,
-  `auto_normal_bias` / `normal_bias`, `data`: the baked `.irradiance` file) and an
+  `auto_normal_bias` / `normal_bias`, `data`: the baked `.irradiance` file, `update`:
+  `Static`, `OnLightChange` or `Realtime`) and an
   `area_light` component (`shape`: `Rectangle` or `Disc`, `width`, `height`, `color`,
   `intensity`, `range`, `two_sided`, `use_temperature`, `temperature`, `cast_shadows`;
   the light lies in the entity's XY plane, faces −Z, and the entity's scale sizes it).
@@ -1560,6 +1590,20 @@ of the lights uniform, so they cost nothing per draw.
   so scenes without them pay nothing. A file no volume refers to any more (a re-bake, an
   edited `data` path, a deleted volume) is released at the next frame, and a `data` path
   that is not a valid project path is reported once, not every frame.
+  A dynamic volume (`update` other than `Static`) gets an upload of its own (its file, or
+  black probes when unbaked), made again when its file or, unbaked, its probe counts
+  change and freed when it becomes static or its entity goes. Live frames
+  (`extract_frame`, after the reflection probes) relight them within
+  `environment.dynamic_gi` (`probes_per_frame`, 0–64, default 1, shared evenly among the
+  volumes that want probes, the rounding rotating in ascending entity order; `blend_time`,
+  0–60 s, default 0.5): `Realtime` volumes all the time (never restarted, so lights that
+  change every frame do not starve them), `OnLightChange` volumes from a change until a
+  relight that began after it ends (a change during one restarts it; an unbaked volume is
+  relit once when first seen). A change is any difference in the extracted directional
+  lights, the point, spot and area lights whose range reaches the box (position, colour,
+  intensity, range, shadows), or the sky and ambient settings: a script dimming a lamp
+  counts. Moving geometry does not (use `Realtime`). Screenshots (`render_to_rgba`) do not
+  relight. The volume's bounces and capture size come from its component.
   `SceneRenderer::start_irradiance_bake` / `step_irradiance_bake_within(budget)` bake one
   volume entity over frames: the number of cube faces per step follows from the measured
   cost of the previous ones (at least one face). The
@@ -1604,7 +1648,9 @@ of the lights uniform, so they cost nothing per draw.
   last one is destroyed; each probe keeps only its filtered cubes
   (`reflection_probe_memory` reports the total).
 - Volumetric fog and reflection targets are created when a view first enables them
-  (`screen_effects_memory` reports them). Irradiance volumes keep one storage buffer each;
+  (`screen_effects_memory` reports them). Irradiance volumes keep one storage buffer each
+  (a dynamic one three more and a capture face array, from its first relight until it is
+  destroyed);
   the frame's volume buffer grows with the largest selection. A bake's capture targets and
   harmonic buffers live only while it runs.
 - The draw, instance-index and line buffers grow to the next power of two and never shrink.
@@ -1871,8 +1917,13 @@ driver (580.x), in parallel.
   They lag the image by one frame. With volumetric fog on they do not show transparents or
   particles (the history is taken before them), and the fog along the reflected path
   itself is not simulated (the froxel grid only follows view rays).
-- Irradiance volumes are static: a bake sees the scene as it is, moving lights or objects do
-  not update it, and dynamic objects receive but do not contribute bounce light. L1
+- A static irradiance volume is a bake: it sees the scene as it was, and moving lights or
+  objects do not update it. Dynamic volumes (`OnLightChange`, `Realtime`) bake again over
+  frames, so their light lags a change by the probes of `bounces` passes divided by the
+  probes per frame (a light switched on fades in once the relight ends, not probe by
+  probe), and each probe costs what a bake's probe costs. Moving objects bounce light only
+  into dynamic volumes, as they stood when their probes were captured (particles never do).
+  L1
   harmonics hold smooth light only; probes spaced wider than a wall is thick can leak light
   through it (add probes or move the volume's box to the walls).
 - Area light shadows come from one depth map per segment centre: the penumbra is

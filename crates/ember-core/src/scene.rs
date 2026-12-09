@@ -34,6 +34,7 @@ use ron::ser::PrettyConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::compact::{CaptureError, Node};
+use crate::lighting::{MAX_GI_BLEND_TIME, MAX_RELIGHT_PROBES_PER_FRAME};
 pub use crate::lookdev::{
     AutoExposureSettings, ColorGradingSettings, FogMode, FogSettings, SkyGradient,
 };
@@ -503,6 +504,8 @@ pub struct EnvironmentSettings {
     /// Budgets of the reflection probes (probes shaded per frame, faces their dynamic
     /// refreshes render per frame).
     pub reflection_probes: crate::render_features::ReflectionProbeSettings,
+    /// Budget of the dynamic irradiance volumes (probes lit again per frame, blend time).
+    pub dynamic_gi: crate::lighting::DynamicGiSettings,
 }
 
 impl Default for EnvironmentSettings {
@@ -536,6 +539,7 @@ impl Default for EnvironmentSettings {
             volumetric_fog: crate::lighting::VolumetricFogSettings::default(),
             ssr: crate::lighting::ScreenSpaceReflectionSettings::default(),
             reflection_probes: crate::render_features::ReflectionProbeSettings::default(),
+            dynamic_gi: crate::lighting::DynamicGiSettings::default(),
         }
     }
 }
@@ -777,6 +781,25 @@ impl SceneSettings {
                 ),
             );
         }
+        let gi = &env.dynamic_gi;
+        if gi.probes_per_frame > MAX_RELIGHT_PROBES_PER_FRAME {
+            bad(
+                "environment.dynamic_gi.probes_per_frame",
+                format!(
+                    "must be 0 to {MAX_RELIGHT_PROBES_PER_FRAME}, got {}",
+                    gi.probes_per_frame
+                ),
+            );
+        }
+        if !(0.0..=MAX_GI_BLEND_TIME).contains(&gi.blend_time) {
+            bad(
+                "environment.dynamic_gi.blend_time",
+                format!(
+                    "must be 0 to {MAX_GI_BLEND_TIME} seconds, got {}",
+                    gi.blend_time
+                ),
+            );
+        }
         out
     }
 
@@ -885,6 +908,12 @@ impl SceneSettings {
             &mut probes.face_budget,
             faces,
         );
+        let relit = env.dynamic_gi.probes_per_frame_clamped();
+        fix_u32(
+            "environment.dynamic_gi.probes_per_frame",
+            &mut env.dynamic_gi.probes_per_frame,
+            relit,
+        );
         let mut fix_f32 = |field: &str, v: &mut f32, fixed: f32| {
             if *v != fixed {
                 notes.push(format!(
@@ -905,6 +934,12 @@ impl SceneSettings {
             "environment.flat_ambient_intensity",
             &mut env.flat_ambient_intensity,
             ambient,
+        );
+        let blend = env.dynamic_gi.blend_time_clamped();
+        fix_f32(
+            "environment.dynamic_gi.blend_time",
+            &mut env.dynamic_gi.blend_time,
+            blend,
         );
         notes
     }
@@ -1412,13 +1447,20 @@ mod tests {
         s.environment.fog.density = 0.5;
         s.environment.reflection_probes.max_per_frame = 0;
         s.environment.reflection_probes.face_budget = 1000;
+        s.environment.dynamic_gi.probes_per_frame = 65;
+        s.environment.dynamic_gi.blend_time = 61.0;
         let problems = s.problems();
-        for field in ["max_per_frame", "face_budget"] {
-            let field = format!("environment.reflection_probes.{field}");
+        for field in [
+            "reflection_probes.max_per_frame",
+            "reflection_probes.face_budget",
+            "dynamic_gi.probes_per_frame",
+            "dynamic_gi.blend_time",
+        ] {
+            let field = format!("environment.{field}");
             assert!(problems.iter().any(|p| p.field == field), "{problems:?}");
         }
         let notes = s.sanitize();
-        assert_eq!(notes.len(), 9, "{notes:?}");
+        assert_eq!(notes.len(), 11, "{notes:?}");
         assert!(s.validate().is_ok(), "{:?}", s.problems());
         let d = SceneSettings::default();
         assert_eq!(s.environment.msaa_samples, 4);
@@ -1431,6 +1473,8 @@ mod tests {
         assert_eq!(s.environment.fog.density, 0.5, "valid values are kept");
         assert_eq!(s.environment.reflection_probes.max_per_frame, 1);
         assert_eq!(s.environment.reflection_probes.face_budget, 24);
+        assert_eq!(s.environment.dynamic_gi.probes_per_frame, 64);
+        assert_eq!(s.environment.dynamic_gi.blend_time, 60.0);
         assert!(s.sanitize().is_empty(), "nothing left to repair");
     }
 

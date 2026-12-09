@@ -92,8 +92,9 @@ pub use frame::{
 };
 pub use lighting::{
     AreaLightDesc, AreaLightShape, BakeProgress, BakeStatus, IrradianceBakeSettings,
-    IrradianceVolumeData, IrradianceVolumeDesc, IrradianceVolumeHandle, LightingQuality,
-    MAX_FOG_TILES, ProbeSh, ScreenSpaceReflectionSettings, VolumetricFogSettings,
+    IrradianceRelightRequest, IrradianceRelightStep, IrradianceVolumeData, IrradianceVolumeDesc,
+    IrradianceVolumeHandle, LightingQuality, MAX_FOG_TILES, ProbeSh, ScreenSpaceReflectionSettings,
+    VolumetricFogSettings,
 };
 pub use mesh::{Aabb, MAX_MORPH_TARGETS, MeshData, MorphTarget, SkinVertex, Vertex};
 pub use particles::{MAX_SOFT_DISTANCE, ParticleBatch, ParticleBlendMode, ParticleInstance};

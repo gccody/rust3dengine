@@ -11,7 +11,10 @@
 //!   probe renders the scene around it, over several bounces) into a `.irradiance` file
 //!   saved next to the scene; at run time the probes replace the sky's ambient light inside
 //!   the box, so a room lit through a window is brightened by the light bouncing off its
-//!   floor, and a closed room stays dark.
+//!   floor, and a closed room stays dark. With [`GiUpdate`] other than `Static` the probes
+//!   are lit again while the game runs (dynamic GI): a few per frame
+//!   ([`DynamicGiSettings::probes_per_frame`]), blended in over
+//!   [`DynamicGiSettings::blend_time`], when a light changes or all the time.
 //! * An [`AreaLight`] entity is a rectangle or disc emitting light from its front face
 //!   (the entity's −Z, like spot lights): window light, panels, screens.
 //! * [`VolumetricFogSettings`] and [`ScreenSpaceReflectionSettings`] are part of the
@@ -39,6 +42,10 @@ pub const MAX_IRRADIANCE_FILE_BYTES: u64 = 4 << 20;
 pub const MAX_LIGHT_SIZE: f32 = 100_000.0;
 /// Largest light intensity accepted.
 pub const MAX_LIGHT_INTENSITY: f32 = 1.0e7;
+/// Largest [`DynamicGiSettings::probes_per_frame`].
+pub const MAX_RELIGHT_PROBES_PER_FRAME: u32 = 64;
+/// Largest [`DynamicGiSettings::blend_time`] (seconds).
+pub const MAX_GI_BLEND_TIME: f32 = 60.0;
 
 fn finite_or(v: f32, fallback: f32) -> f32 {
     if v.is_finite() { v } else { fallback }
@@ -46,6 +53,98 @@ fn finite_or(v: f32, fallback: f32) -> f32 {
 
 fn finite_vec(v: Vec3, fallback: Vec3) -> Vec3 {
     if v.is_finite() { v } else { fallback }
+}
+
+/// Whether an irradiance volume's probes are lit again after the bake (dynamic GI).
+///
+/// The dynamic modes bake the volume again while the game runs, spread over frames: the
+/// probes are rendered exactly as the bake renders them (six small views each, sharing
+/// one set of shadow maps, over [`IrradianceVolume::bounces`] passes) in a fixed order, a
+/// few per frame, and when the last pass ends the new light is blended into what the
+/// volume shows, so it changes without popping. They start from the baked data (probes
+/// the bake found inside geometry are skipped), or from black for an unbaked volume.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GiUpdate {
+    /// The baked probes only: free at run time.
+    #[default]
+    Static,
+    /// The volume is baked again, spread over frames, after a light that can reach the box
+    /// changes, appears or disappears (a point, spot or area light whose range overlaps the
+    /// box, any directional light) or the scene's sky or ambient light changes. A change
+    /// while it runs starts it over, so the result shows the last change (a light that
+    /// changes every frame never lets it finish: use `Realtime` for those). Moving
+    /// geometry is not a light change (use `Realtime`).
+    OnLightChange,
+    /// The volume is baked again all the time, one relight after another.
+    Realtime,
+}
+
+impl GiUpdate {
+    /// Every mode, in menu order.
+    pub const ALL: [Self; 3] = [Self::Static, Self::OnLightChange, Self::Realtime];
+
+    /// Display label.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Static => "Static",
+            Self::OnLightChange => "On Light Change",
+            Self::Realtime => "Realtime",
+        }
+    }
+
+    /// Script and RPC name (`"static"`, `"on_light_change"`, `"realtime"`).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Static => "static",
+            Self::OnLightChange => "on_light_change",
+            Self::Realtime => "realtime",
+        }
+    }
+
+    /// The mode called `name` (see [`Self::name`]).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.name() == name)
+    }
+}
+
+/// Scene-wide budget of the dynamic irradiance volumes ([`GiUpdate`]).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DynamicGiSettings {
+    /// Probes lit again per frame by all dynamic volumes together, served in turn
+    /// (`0..=`[`MAX_RELIGHT_PROBES_PER_FRAME`]; 0 pauses them). A probe costs about six
+    /// renders of the scene at the volume's bake resolution: on a large level a few
+    /// milliseconds of CPU each (see `docs/renderer.md`).
+    pub probes_per_frame: u32,
+    /// Seconds over which a relit volume's new light replaces its old one (the time
+    /// constant of an exponential blend, `0..=`[`MAX_GI_BLEND_TIME`]; 0 switches at once).
+    pub blend_time: f32,
+}
+
+impl Default for DynamicGiSettings {
+    fn default() -> Self {
+        Self {
+            probes_per_frame: 1,
+            blend_time: 0.5,
+        }
+    }
+}
+
+impl DynamicGiSettings {
+    /// [`Self::probes_per_frame`] clamped to `0..=`[`MAX_RELIGHT_PROBES_PER_FRAME`].
+    #[must_use]
+    pub fn probes_per_frame_clamped(&self) -> u32 {
+        self.probes_per_frame.min(MAX_RELIGHT_PROBES_PER_FRAME)
+    }
+
+    /// [`Self::blend_time`], finite and within `0..=`[`MAX_GI_BLEND_TIME`].
+    #[must_use]
+    pub fn blend_time_clamped(&self) -> f32 {
+        finite_or(self.blend_time, 0.5).clamp(0.0, MAX_GI_BLEND_TIME)
+    }
 }
 
 /// A box of baked light probes (see the module docs).
@@ -81,8 +180,11 @@ pub struct IrradianceVolume {
     /// (world units): larger values stop dark probes behind a wall from leaking onto it.
     pub normal_bias: f32,
     /// The baked probes: a project path of an `.irradiance` file (written by the editor's
-    /// bake). `None` until the volume is baked; an unbaked volume has no effect.
+    /// bake). `None` until the volume is baked; an unbaked volume has no effect unless it
+    /// is dynamic ([`Self::update`]).
     pub data: Option<String>,
+    /// Whether the probes are lit again while the game runs (see [`GiUpdate`]).
+    pub update: GiUpdate,
 }
 
 impl Default for IrradianceVolume {
@@ -98,6 +200,7 @@ impl Default for IrradianceVolume {
             auto_normal_bias: true,
             normal_bias: 0.25,
             data: None,
+            update: GiUpdate::Static,
         }
     }
 }
@@ -496,6 +599,42 @@ mod tests {
         let s: ScreenSpaceReflectionSettings = ron::from_str("(quality: High)").unwrap();
         assert_eq!(s.quality, LightingQuality::High);
         assert!(!s.enabled);
+        let v: IrradianceVolume = ron::from_str("(update: Realtime)").unwrap();
+        assert_eq!(v.update, GiUpdate::Realtime);
+        assert_eq!(IrradianceVolume::default().update, GiUpdate::Static);
+        let g: DynamicGiSettings = ron::from_str("(blend_time: 2.0)").unwrap();
+        assert_eq!(g.probes_per_frame, 1);
+        assert_eq!(g.blend_time, 2.0);
+    }
+
+    #[test]
+    fn dynamic_gi_settings_are_clamped() {
+        let g = DynamicGiSettings {
+            probes_per_frame: 1000,
+            blend_time: f32::NAN,
+        };
+        assert_eq!(g.probes_per_frame_clamped(), MAX_RELIGHT_PROBES_PER_FRAME);
+        assert_eq!(g.blend_time_clamped(), 0.5);
+        let g = DynamicGiSettings {
+            probes_per_frame: 0,
+            blend_time: -3.0,
+        };
+        assert_eq!(g.probes_per_frame_clamped(), 0);
+        assert_eq!(g.blend_time_clamped(), 0.0);
+        assert_eq!(
+            DynamicGiSettings {
+                blend_time: 1e9,
+                ..DynamicGiSettings::default()
+            }
+            .blend_time_clamped(),
+            MAX_GI_BLEND_TIME
+        );
+        assert_eq!(GiUpdate::ALL.len(), 3);
+        assert_eq!(GiUpdate::OnLightChange.label(), "On Light Change");
+        for m in GiUpdate::ALL {
+            assert_eq!(GiUpdate::from_name(m.name()), Some(m));
+        }
+        assert_eq!(GiUpdate::from_name("Realtime"), None);
     }
 
     #[test]

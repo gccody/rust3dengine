@@ -118,7 +118,6 @@ Remaining after the r4-gameplay fixes:
   capture point for all six faces on purpose (the faces share the tiles' depth;
   per-face light culling would save GPU light loops, not CPU).
   `OnChange` sees only edits inside the probe's box (any despawn counts).
-  Irradiance volumes are static bakes (no dynamic GI).
 * Area light shadows (2026-12-09) are PCSS from one view per face, strips
   from up to 4 views along their length (within 0.07 of ray casting in
   `tests/lighting.rs`). Deliberate limits: penumbrae are clamped to 24

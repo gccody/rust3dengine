@@ -1,6 +1,6 @@
 //! Spark bindings for the indirect, area and volumetric lighting: area light shape and size,
-//! the brightness of baked irradiance volumes, the scene's volumetric fog and screen-space
-//! reflections, and the reflection probe budgets.
+//! the brightness and update mode of irradiance volumes, the scene's volumetric fog and
+//! screen-space reflections, and the reflection probe and dynamic GI budgets.
 //!
 //! Gameplay drives these for mood and for graphics options: a power cut dims a room's
 //! bounce light, a door opening onto a dusty hall thickens its fog, an options menu turns
@@ -13,7 +13,8 @@
 use ember_core::EntityId;
 use ember_core::glam::{Vec2, Vec3};
 use ember_core::lighting::{
-    AreaLight, AreaLightShape, IrradianceVolume, LightingQuality, MAX_LIGHT_SIZE,
+    AreaLight, AreaLightShape, GiUpdate, IrradianceVolume, LightingQuality, MAX_GI_BLEND_TIME,
+    MAX_LIGHT_SIZE, MAX_RELIGHT_PROBES_PER_FRAME,
 };
 use ember_core::render_features::{MAX_FRAME_PROBES, MAX_PROBE_FACE_BUDGET};
 use spark::{HostRegistry, Type, Value};
@@ -137,7 +138,7 @@ fn register_entities(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         }
     ));
     reg!(r.property(
-        e,
+        e.clone(),
         "irradiance_intensity",
         Type::Float,
         |s: &mut GameState, a: &[Value]| {
@@ -151,6 +152,26 @@ fn register_entities(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |s: &mut GameState, a: &[Value]| {
             let v = finite(a, 1, "irradiance_intensity")?.clamp(0.0, 64.0);
             edit_volume(s, a, |vol| vol.intensity = v)
+        }
+    ));
+    reg!(r.property(
+        e,
+        "irradiance_update",
+        Type::Str,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            s.world
+                .get::<IrradianceVolume>(id)
+                .map(|v| Value::Str(v.update.name().into()))
+                .ok_or_else(|| format!("entity {id} has no irradiance_volume"))
+        },
+        |s: &mut GameState, a: &[Value]| {
+            let name = string(a, 1)?;
+            let mode = GiUpdate::from_name(name).ok_or_else(|| {
+                format!("unknown irradiance update `{name}` (static, on_light_change, realtime)")
+            })?;
+            edit_volume(s, a, |vol| vol.update = mode)
         }
     ));
     Ok(())
@@ -265,6 +286,27 @@ fn register_environment(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |e, a| {
             let n = crate::bindings::int(a, 0)?.clamp(0, i64::from(MAX_PROBE_FACE_BUDGET));
             e.reflection_probes.face_budget = n as u32;
+        }
+    );
+    env_pair!(
+        r,
+        "gi_probes_per_frame",
+        "set_gi_probes_per_frame",
+        Type::Int,
+        |e| Value::Int(i64::from(e.dynamic_gi.probes_per_frame_clamped())),
+        |e, a| {
+            let n = crate::bindings::int(a, 0)?.clamp(0, i64::from(MAX_RELIGHT_PROBES_PER_FRAME));
+            e.dynamic_gi.probes_per_frame = n as u32;
+        }
+    );
+    env_pair!(
+        r,
+        "gi_blend_time",
+        "set_gi_blend_time",
+        Type::Float,
+        |e| f(e.dynamic_gi.blend_time_clamped()),
+        |e, a| {
+            e.dynamic_gi.blend_time = finite(a, 0, "gi_blend_time")?.clamp(0.0, MAX_GI_BLEND_TIME);
         }
     );
     Ok(())
