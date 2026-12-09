@@ -212,7 +212,10 @@ remains of those (player profile, ten cores):
   ECS lookup and two `Mat4` products per joint (120,000; affine products
   would halve the arithmetic). The cache check is a hash lookup and a full
   `MeshRenderer` comparison per entity (per-component change ticks would
-  skip it). The draws are copied on the thread pool when every entity hits
+  skip it). The palettes are bound by reading the joints' scattered
+  `GlobalTransform`s, not by the arithmetic: computing them with affine
+  (3×4) products measured the same (1.21–1.37 against 1.29–1.33 ms,
+  three interleaved runs each). The draws are copied on the thread pool when every entity hits
   the cache, but reserving each palette slice stays serial (~60 ns an
   entity), and a crowd standing in place still extracts in full: its bone
   edits outnumber the change log's limit.
@@ -232,7 +235,27 @@ ahead on every stage except two numbers:
   town's triangle mesh), rapier 0.19 ms, the write-back 0.09 ms (the
   global transforms of 64 car subtrees) and the sync 0.05 ms.
 * **Spawning a trailer or tow truck** takes 0.53–0.59 ms against Godot's
-  0.36–0.42 ms (prefab instancing plus building the joints and wheels).
+  0.36–0.42 ms. The spawn is the first `world.instantiate` of the prefab
+  (the joints and wheels are built by the next physics step, outside it):
+  reading and parsing the 12–14 KB RON file 0.27–0.32 ms (`ron` itself:
+  deserializing the `Prefab` without the unknown-field tracking costs
+  0.26 ms, parsing to a `ron::Value` 0.39 ms), expanding it 0.13–0.14 ms
+  (a scratch `World` built from the records to order the hierarchy) and
+  copying 33–37 records into the world 0.12–0.13 ms (0.05–0.06 ms once the
+  archetypes exist; `cargo test --release -p ember-core --test
+  prefab_spawn_cost -- --ignored --nocapture`). Inserting each record's
+  components at once (`hecs::EntityBuilder`) and moving instead of cloning
+  the records saved 0.01–0.02 ms of the first copy and cost as much on the
+  next ones, so it was dropped. What would cut it: a faster prefab format
+  or parser (a binary cache of parsed prefabs), expanding prefabs without
+  nested instances straight from the records, or loading the prefabs a
+  scene's scripts name ahead of their first spawn.
+* **The player can hang on exit on the NVIDIA driver.** After the last
+  stage's `game.quit()`, the main thread sometimes spins inside
+  `libnvidia-glcore` during process teardown (Truck Town's 30 s stages hung
+  every time on 2026-12-09, with or without the Spark JIT; runs of 2 s
+  stages exit). The `BENCH` lines are already printed; `bench.sh` ends the
+  run with its 30-minute timeout.
 
 ## OpenGL rendering (portability audit, 2026-12-08)
 
