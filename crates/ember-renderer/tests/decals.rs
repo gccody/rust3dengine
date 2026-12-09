@@ -385,3 +385,72 @@ fn decals_paint_roughness_metalness_and_emission() {
     assert!(g[1] > 250 && g[0].abs_diff(r[0]) <= 4, "{g:?} vs {r:?}");
     assert_eq!(px(&img, outside)[1], px(&reference, outside)[1]);
 }
+
+/// A 2×2 texture of one colour (`srgb`: a colour map, else linear data).
+fn solid(
+    renderer: &mut Renderer,
+    ctx: &GpuContext,
+    rgba: [u8; 4],
+    srgb: bool,
+) -> ember_renderer::TextureHandle {
+    let image = ember_renderer::image_data::Rgba8Image {
+        width: 2,
+        height: 2,
+        pixels: rgba.repeat(4),
+    };
+    renderer
+        .create_texture_image_with(ctx, image, &ember_renderer::TextureOptions::new(srgb))
+        .unwrap()
+}
+
+#[test]
+fn surface_and_emission_maps_scale_the_decal_values() {
+    use ember_renderer::DebugView::{Metallic, Roughness};
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    // Roughness from G (0.5), metalness from B (0.25), as in a glTF metallic-roughness map.
+    let map = solid(&mut renderer, &ctx, [0, 128, 64, 255], false);
+    let painted = DecalDesc {
+        affect_color: false,
+        affect_surface: true,
+        roughness: 1.0,
+        metallic: 1.0,
+        surface_texture: Some(map),
+        ..floor_decal(Vec3::ZERO, 2.0, Vec4::ONE)
+    };
+    let near = |got: u8, want: f32| (f32::from(got) - want * 255.0).abs() <= 4.0;
+    let r = px(
+        &shoot_view(&mut renderer, &ctx, &[painted], Roughness),
+        Vec3::ZERO,
+    )[0];
+    assert!(near(r, 0.5), "roughness × map: {r}");
+    let m = px(
+        &shoot_view(&mut renderer, &ctx, &[painted], Metallic),
+        Vec3::ZERO,
+    )[0];
+    assert!(near(m, 0.25), "metalness × map: {m}");
+
+    // An emission map gives the glow its colour (the colour texture would be white here).
+    let red = solid(&mut renderer, &ctx, [255, 0, 0, 255], true);
+    let glow = DecalDesc {
+        affect_color: false,
+        emission: Vec3::splat(2.0),
+        emission_texture: Some(red),
+        ..floor_decal(Vec3::ZERO, 2.0, Vec4::ONE)
+    };
+    let reference = px(&shoot(&mut renderer, &ctx, &[], 1), Vec3::ZERO);
+    let g = px(&shoot(&mut renderer, &ctx, &[glow], 1), Vec3::ZERO);
+    assert!(g[0] > 250, "red glow: {g:?}");
+    assert!(
+        g[1].abs_diff(reference[1]) <= 4 && g[2].abs_diff(reference[2]) <= 4,
+        "only red added: {g:?} vs {reference:?}"
+    );
+    // A destroyed map falls back to the constants.
+    renderer.destroy_texture(map);
+    let r = px(
+        &shoot_view(&mut renderer, &ctx, &[painted], Roughness),
+        Vec3::ZERO,
+    )[0];
+    assert!(near(r, 1.0), "constant roughness: {r}");
+}

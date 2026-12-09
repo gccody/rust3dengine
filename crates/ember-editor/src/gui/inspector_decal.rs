@@ -3,7 +3,8 @@
 //! Decals get hand-made rows instead of the generic JSON form because their values need
 //! explanations and units to be usable (which way the box projects, what the angle limit
 //! keeps off steps, that a normal-only decal needs "Affects colour" off), and because the
-//! two textures want the same asset pickers as materials (with drag and drop). Values are
+//! textures (and the material asset) want the same asset pickers as materials (with drag
+//! and drop). Values are
 //! sanitised before they are written back, so the inspector never stores something the
 //! renderer would reject.
 
@@ -115,6 +116,28 @@ pub fn decal_ui(u: &mut Ui, salt: u64, json: &mut Json, ctx: &mut FieldCtx<'_>) 
     c |= widgets::color4_row(u, "Color", &mut d.color);
     c |= row_with_tip(
         u,
+        "Material",
+        Some(
+            "A material asset to paint: its colour, normal, roughness-metalness and emission maps and values replace the decal's own below (the decal's colour tints it).",
+        ),
+        |u| {
+            reflect::asset_field(
+                u,
+                ("decal_material", salt),
+                &mut d.material,
+                &[".material.ron"],
+                ctx,
+            )
+        },
+    );
+    if d.material.is_some() {
+        widgets::hint(
+            u,
+            "Painting the material: the texture, maps, roughness, metalness and emission below are not used.",
+        );
+    }
+    c |= row_with_tip(
+        u,
         "Texture",
         Some("Colour and alpha of the decal (sRGB). Empty: a solid colour."),
         |u| reflect::asset_field(u, ("decal_tex", salt), &mut d.texture, IMAGES, ctx),
@@ -173,15 +196,45 @@ pub fn decal_ui(u: &mut Ui, salt: u64, json: &mut Json, ctx: &mut FieldCtx<'_>) 
         )
         .changed()
     });
+    c |= row_with_tip(
+        u,
+        "Surface map",
+        Some(
+            "Roughness in G and metalness in B (linear, the glTF metallic-roughness layout), multiplying the two values above.",
+        ),
+        |u| {
+            reflect::asset_field(
+                u,
+                ("decal_surface", salt),
+                &mut d.surface_texture,
+                IMAGES,
+                ctx,
+            )
+        },
+    );
     c |= widgets::color3_row(u, "Emission", &mut d.emission);
     c |= row_with_tip(
         u,
         "Emission strength",
         Some(
-            "Light the decal adds (times the emission colour and the texture's colour); 0 = none. Glowing signs, lava cracks.",
+            "Light the decal adds (times the emission colour and the emission map's, else the texture's, colour); 0 = none. Glowing signs, lava cracks.",
         ),
         |u| {
             widgets::drag_f32(u, &mut d.emission_strength, 0.05, 0.0..=MAX_DECAL_EMISSION).changed()
+        },
+    );
+    c |= row_with_tip(
+        u,
+        "Emission map",
+        Some("Colour of the glow (sRGB). Empty: the texture's colour."),
+        |u| {
+            reflect::asset_field(
+                u,
+                ("decal_emission", salt),
+                &mut d.emission_texture,
+                IMAGES,
+                ctx,
+            )
         },
     );
     c |= row_with_tip(
@@ -259,27 +312,36 @@ mod tests {
     #[test]
     fn the_section_draws_and_leaves_values_alone() {
         let ctx = egui::Context::default();
-        let mut json = serde_json::to_value(Decal {
-            normal_texture: Some("n.png".into()),
-            ..Decal::default()
-        })
-        .unwrap();
-        let before = json.clone();
-        let files = vec!["decals/a.png".to_string()];
-        let mut dragging = None;
-        let mut dragging_entities = None;
-        let mut changed = true;
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let mut fctx = FieldCtx {
-                files: &files,
-                dragging_asset: &mut dragging,
-                dragging_entities: &mut dragging_entities,
-                entities: &[],
-            };
-            changed = decal_ui(ui, 7, &mut json, &mut fctx);
-        });
-        out.textures_delta.clear();
-        assert!(!changed);
-        assert_eq!(json, before);
+        for decal in [
+            Decal {
+                normal_texture: Some("n.png".into()),
+                ..Decal::default()
+            },
+            Decal {
+                surface_texture: Some("decals/mr.png".into()),
+                emission_texture: Some("decals/glow.png".into()),
+                material: Some("rust.material.ron".into()),
+                ..Decal::default()
+            },
+        ] {
+            let mut json = serde_json::to_value(decal).unwrap();
+            let before = json.clone();
+            let files = vec!["decals/a.png".to_string()];
+            let mut dragging = None;
+            let mut dragging_entities = None;
+            let mut changed = true;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut fctx = FieldCtx {
+                    files: &files,
+                    dragging_asset: &mut dragging,
+                    dragging_entities: &mut dragging_entities,
+                    entities: &[],
+                };
+                changed = decal_ui(ui, 7, &mut json, &mut fctx);
+            });
+            out.textures_delta.clear();
+            assert!(!changed);
+            assert_eq!(json, before);
+        }
     }
 }

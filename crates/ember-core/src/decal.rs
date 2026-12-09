@@ -6,7 +6,9 @@
 //! light) onto every opaque surface inside it. It can replace the surface colour (a tinted
 //! texture with alpha), bend its normals (a normal map, for dents and cracks without
 //! colour), replace its roughness and metalness (a wet puddle on dry asphalt, rust on
-//! paint) and add emission (a glowing sign or lava crack), in any combination.
+//! paint) and add emission (a glowing sign or lava crack), in any combination. Each has a
+//! map next to its constant (colour texture, normal map, roughness-metalness map, emission
+//! map), and [`Decal::material`] takes all of them from a material asset instead.
 //! Overlapping decals are layered by [`Decal::sort`], then by entity order, so the result
 //! never depends on hash order.
 //!
@@ -65,9 +67,14 @@ pub struct Decal {
     pub roughness: f32,
     /// Metalness painted where [`Self::affect_surface`] is on (0–1).
     pub metallic: f32,
-    /// Linear emission colour, multiplied with the colour texture and the opacity, added to
-    /// the surface's own emission.
+    /// Roughness (G) and metalness (B) map (linear, the glTF metallic-roughness layout)
+    /// multiplying [`Self::roughness`] and [`Self::metallic`].
+    pub surface_texture: Option<String>,
+    /// Linear emission colour, multiplied with the emission texture (else the colour
+    /// texture) and the opacity, added to the surface's own emission.
     pub emission: Vec3,
+    /// Emission colour map (sRGB); `None`: the colour texture gives the glow its colour.
+    pub emission_texture: Option<String>,
     /// Multiplier of [`Self::emission`] (0 = no emission, at most [`MAX_DECAL_EMISSION`]).
     pub emission_strength: f32,
     /// Layer order where decals overlap: higher values are drawn on top.
@@ -76,6 +83,10 @@ pub struct Decal {
     /// [`crate::components::MeshRenderer::decal_layers`] share one receive it. All eight
     /// layers by default.
     pub cull_mask: u8,
+    /// A material asset (`.material.ron`) the decal paints instead of its own colour,
+    /// maps, roughness, metalness and emission (see [`Self::with_material`]); `None`: the
+    /// decal's own values.
+    pub material: Option<String>,
 }
 
 impl Default for Decal {
@@ -92,10 +103,13 @@ impl Default for Decal {
             affect_surface: false,
             roughness: 0.5,
             metallic: 0.0,
+            surface_texture: None,
             emission: Vec3::ONE,
+            emission_texture: None,
             emission_strength: 0.0,
             sort: 0,
             cull_mask: u8::MAX,
+            material: None,
         }
     }
 }
@@ -149,6 +163,9 @@ impl Decal {
             affect_surface: self.affect_surface,
             roughness: clamp_or(self.roughness, 0.0, 1.0, d.roughness),
             metallic: clamp_or(self.metallic, 0.0, 1.0, d.metallic),
+            surface_texture: path(&self.surface_texture),
+            emission_texture: path(&self.emission_texture),
+            material: path(&self.material),
             emission: Vec3::new(
                 clamp_or(self.emission.x, 0.0, 64.0, 1.0),
                 clamp_or(self.emission.y, 0.0, 64.0, 1.0),
@@ -158,6 +175,30 @@ impl Decal {
             sort: self.sort,
             cull_mask: self.cull_mask,
         }
+    }
+
+    /// The decal painting `material` (a material asset): its colour (times this decal's
+    /// colour, which stays a tint and the opacity), base colour, normal, metallic-roughness
+    /// and emissive textures, normal scale, roughness, metalness and emission. The
+    /// material always paints its roughness and metalness ([`Self::affect_surface`] on);
+    /// the box, fades, [`Self::affect_color`], sort and layers stay the decal's.
+    #[must_use]
+    pub fn with_material(&self, material: &crate::components::Material) -> Self {
+        Self {
+            color: self.color * material.base_color,
+            texture: material.base_color_texture.clone(),
+            normal_texture: material.normal_texture.clone(),
+            normal_strength: material.normal_scale,
+            affect_surface: true,
+            roughness: material.roughness,
+            metallic: material.metallic,
+            surface_texture: material.metallic_roughness_texture.clone(),
+            emission: material.emissive,
+            emission_strength: material.emissive_strength,
+            emission_texture: material.emissive_texture.clone(),
+            ..self.clone()
+        }
+        .sanitized()
     }
 
     /// The linear emission the decal adds (colour × strength; zero when it adds none).
@@ -185,13 +226,17 @@ impl Decal {
             .clamp(-1.0, 0.99)
     }
 
-    /// Whether the decal draws anything: it paints at least one layer, and paints colour
-    /// with some opacity or has a normal map with some strength.
+    /// Whether the decal draws anything: it paints at least one layer, and paints colour,
+    /// surface, emission or a material with some opacity or has a normal map with some
+    /// strength.
     #[must_use]
     pub fn is_visible(&self) -> bool {
         let d = self.sanitized();
         let paints = d.color.w > 0.0
-            && (d.affect_color || d.affect_surface || d.emission_linear() != Vec3::ZERO);
+            && (d.affect_color
+                || d.affect_surface
+                || d.material.is_some()
+                || d.emission_linear() != Vec3::ZERO);
         d.cull_mask != 0 && (paints || (d.normal_texture.is_some() && d.normal_strength > 0.0))
     }
 }
@@ -218,8 +263,14 @@ mod tests {
             emission_strength: f32::INFINITY,
             sort: -4,
             cull_mask: 0b10,
+            surface_texture: Some(" ".into()),
+            emission_texture: Some(" decals/glow.png".into()),
+            material: Some("".into()),
         }
         .sanitized();
+        assert_eq!(d.surface_texture, None);
+        assert_eq!(d.emission_texture.as_deref(), Some("decals/glow.png"));
+        assert_eq!(d.material, None);
         assert_eq!((d.roughness, d.metallic), (1.0, 0.0));
         assert_eq!(d.emission, Vec3::new(1.0, 0.0, 64.0));
         assert_eq!(d.emission_strength, 0.0);
@@ -238,6 +289,50 @@ mod tests {
             ..Decal::default()
         };
         assert_eq!(tiny.sanitized().size, Vec3::splat(MIN_DECAL_SIZE));
+    }
+
+    #[test]
+    fn materials_supply_every_map_and_value() {
+        let material = crate::components::Material {
+            base_color: Vec4::new(0.5, 1.0, 1.0, 0.8),
+            base_color_texture: Some("rust/albedo.png".into()),
+            normal_texture: Some("rust/normal.png".into()),
+            normal_scale: 2.0,
+            metallic_roughness_texture: Some("rust/mr.png".into()),
+            roughness: 0.7,
+            metallic: 0.9,
+            emissive: Vec3::new(1.0, 0.5, 0.0),
+            emissive_strength: 3.0,
+            emissive_texture: Some("rust/glow.png".into()),
+            ..Default::default()
+        };
+        let decal = Decal {
+            color: Vec4::new(1.0, 1.0, 0.5, 0.5),
+            affect_color: false,
+            size: Vec3::splat(2.0),
+            sort: 7,
+            material: Some("rust.material.ron".into()),
+            ..Decal::default()
+        };
+        let d = decal.with_material(&material);
+        assert_eq!(
+            d.color,
+            Vec4::new(0.5, 1.0, 0.5, 0.4),
+            "the decal tints the material"
+        );
+        assert_eq!(d.texture.as_deref(), Some("rust/albedo.png"));
+        assert_eq!(d.normal_texture.as_deref(), Some("rust/normal.png"));
+        assert_eq!(d.normal_strength, 2.0);
+        assert_eq!(d.surface_texture.as_deref(), Some("rust/mr.png"));
+        assert_eq!(d.emission_texture.as_deref(), Some("rust/glow.png"));
+        assert!(d.affect_surface && !d.affect_color);
+        assert_eq!((d.roughness, d.metallic), (0.7, 0.9));
+        assert_eq!(d.emission_linear(), Vec3::new(3.0, 1.5, 0.0));
+        assert_eq!(
+            (d.size, d.sort),
+            (Vec3::splat(2.0), 7),
+            "the box stays the decal's"
+        );
     }
 
     #[test]
@@ -281,6 +376,13 @@ mod tests {
             ..Decal::default()
         };
         assert!(!masked_out.is_visible(), "paints no layer");
+        // A material decal paints the material's surface whatever its own flags say.
+        let painted = Decal {
+            affect_color: false,
+            material: Some("m.material.ron".into()),
+            ..Decal::default()
+        };
+        assert!(painted.is_visible());
         // Surface-only and emission-only decals draw too.
         let wet = Decal {
             affect_color: false,

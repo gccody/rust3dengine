@@ -6,6 +6,8 @@
 //   layer 1: rgb = world normal composited over zero, a = normal weight;
 //   layer 2: rg = roughness and metalness composited over zero, a = their weight;
 //   layer 3: rgb = emission composited over black (added to the surface's own).
+// Roughness and metalness are constants times an optional map (G and B, glTF layout);
+// emission is a colour times the emission map, else the colour texture.
 // Blending (src alpha, one minus src alpha for colour; one, one minus src alpha for alpha)
 // layers decals in draw order, which follows their sort order.
 
@@ -22,9 +24,9 @@ struct Decal {
     // x: fade over the last fraction of the depth, y: 1 when the colour layer is written,
     // z: cull mask (decal layer bits the decal paints).
     params2: vec4<f32>,
-    // x: roughness, y: metalness, z: 1 when they are written.
+    // x: roughness, y: metalness, z: 1 when they are written, w: has a surface map.
     surface: vec4<f32>,
-    // rgb: linear emission.
+    // rgb: linear emission, w: has an emission map.
     emission: vec4<f32>,
 };
 
@@ -35,6 +37,8 @@ struct Decal {
 @group(2) @binding(1) var t_color: texture_2d<f32>;
 @group(2) @binding(2) var t_decal_normal: texture_2d<f32>;
 @group(2) @binding(3) var s_decal: sampler;
+@group(2) @binding(4) var t_decal_surface: texture_2d<f32>;
+@group(2) @binding(5) var t_decal_emission: texture_2d<f32>;
 
 struct DecalOut {
     @builtin(position) clip: vec4<f32>,
@@ -129,9 +133,18 @@ fn fs_decal(in: DecalOut) -> DecalTargets {
     var out: DecalTargets;
     out.color = vec4<f32>(color.rgb, alpha * decal.params2.y);
     out.normal = vec4<f32>(n, normal_weight);
-    out.surface = vec4<f32>(decal.surface.xy, 0.0, alpha * decal.surface.z);
-    // Emission takes the texture's colour, not the decal's tint (that is the paint).
-    let glow = decal.emission.rgb * texel.rgb;
+    var surface = decal.surface.xy;
+    if decal.surface.w > 0.5 {
+        surface = surface * textureSampleLevel(t_decal_surface, s_decal, tex_uv, 0.0).gb;
+    }
+    out.surface = vec4<f32>(surface, 0.0, alpha * decal.surface.z);
+    // Emission takes its map's colour, else the colour texture's, never the decal's tint
+    // (that is the paint).
+    var glow_texel = texel.rgb;
+    if decal.emission.w > 0.5 {
+        glow_texel = textureSampleLevel(t_decal_emission, s_decal, tex_uv, 0.0).rgb;
+    }
+    let glow = decal.emission.rgb * glow_texel;
     out.emission = vec4<f32>(glow, select(0.0, alpha, any(glow > vec3<f32>(0.0))));
     return out;
 }

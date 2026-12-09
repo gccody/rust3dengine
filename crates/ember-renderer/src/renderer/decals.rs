@@ -5,14 +5,18 @@
 //! use a small screen-space buffer instead: after the depth prepass a decal pass draws each
 //! decal's box, reconstructs the position of the opaque surface at every covered pixel from
 //! the prepass depth and writes the decal's colour, normal, roughness and metalness, and
-//! emission into a four-layer `Rgba16Float` array (one texture binding in the lighting
+//! emission (each from a constant and an optional map, so a decal carries a full
+//! material's textures) into a four-layer `Rgba16Float` array (one texture binding in the lighting
 //! group; 32 bytes per pixel while a frame draws decals, about 66 MB at 1080p). The opaque forward pass
 //! layers that over the surface's material *before* lighting (`decal_apply.wgsl`), so
 //! decals are lit, shadowed, fogged and reflected like the surface they lie on.
 //!
 //! Decals blend in their sort order (then submission order). Surfaces steeper than a
 //! decal's fade angle and the ends of its box fade out, so a decal does not streak down
-//! walls. Transparent surfaces do not receive decals. The buffer exists only while a frame
+//! walls. Transparent surfaces do not receive decals: the buffer holds one surface per
+//! pixel, the opaque one the prepass recorded, and a blended surface in front of it has no
+//! depth there to project from (painting them would need the decals evaluated inside the
+//! blended forward shader, with every decal texture bound there). The buffer exists only while a frame
 //! draws decals; other frames bind a 1×1 placeholder.
 
 use std::collections::HashMap;
@@ -45,11 +49,15 @@ struct DecalUniform {
     color: [f32; 4],
     params: [f32; 4],
     params2: [f32; 4],
-    /// x: roughness, y: metalness, z: 1 when they are written.
+    /// x: roughness, y: metalness, z: 1 when they are written, w: has a surface map.
     surface: [f32; 4],
-    /// Linear emission (rgb).
+    /// Linear emission (rgb), w: has an emission map.
     emission: [f32; 4],
 }
+
+/// The texture handles a decal's bind group binds: colour, normal, surface and emission
+/// map (`None` binds the slot's neutral placeholder).
+type DecalTextures = [Option<TextureHandle>; 4];
 
 /// The screen buffer the decal pass writes.
 #[derive(Debug)]
@@ -71,10 +79,10 @@ pub(crate) struct DecalPass {
     buffer: Option<DecalBuffer>,
     /// This frame's scene depth and normals (group 1 of the decal pass).
     targets_group: Option<wgpu::BindGroup>,
-    /// Texture bind groups by (colour, normal) texture.
-    groups: HashMap<(Option<TextureHandle>, Option<TextureHandle>), wgpu::BindGroup>,
+    /// Texture bind groups by texture set.
+    groups: HashMap<DecalTextures, wgpu::BindGroup>,
     /// This frame's decals in draw order: texture key and uniform slot.
-    draws: Vec<((Option<TextureHandle>, Option<TextureHandle>), u32)>,
+    draws: Vec<(DecalTextures, u32)>,
     /// Whether the lighting group references the full buffer (vs the placeholder) and its
     /// size, to know when it must be rebuilt.
     bound: Option<(u32, u32)>,
@@ -115,9 +123,10 @@ fn finite_or(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
 }
 
 /// The uniform of a decal, or `None` when its transform is unusable (non-finite or
-/// degenerate). A mirrored transform is unmirrored along X (the box is symmetric) so the
-/// box keeps its winding.
-fn decal_uniform(d: &DecalDesc, has_color: bool, has_normal: bool) -> Option<DecalUniform> {
+/// degenerate). `has`: which of its [`DecalTextures`] are bound. A mirrored transform is
+/// unmirrored along X (the box is symmetric) so the box keeps its winding.
+fn decal_uniform(d: &DecalDesc, has: [bool; 4]) -> Option<DecalUniform> {
+    let flag = |on: bool| f32::from(u8::from(on));
     let mut m = d.transform;
     if !m.is_finite() {
         return None;
@@ -146,8 +155,8 @@ fn decal_uniform(d: &DecalDesc, has_color: bool, has_normal: bool) -> Option<Dec
         params: [
             finite_or(d.normal_strength, 0.0, 8.0, 1.0),
             finite_or(d.angle_fade, -1.0, 0.99, 0.1),
-            f32::from(u8::from(has_color)),
-            f32::from(u8::from(has_normal)),
+            flag(has[0]),
+            flag(has[1]),
         ],
         params2: [
             finite_or(d.depth_fade, 0.0, 1.0, 0.1),
@@ -158,14 +167,14 @@ fn decal_uniform(d: &DecalDesc, has_color: bool, has_normal: bool) -> Option<Dec
         surface: [
             finite_or(d.roughness, 0.0, 1.0, 0.5),
             finite_or(d.metallic, 0.0, 1.0, 0.0),
-            f32::from(u8::from(d.affect_surface)),
-            0.0,
+            flag(d.affect_surface),
+            flag(has[2]),
         ],
         emission: [
             finite_or(d.emission.x, 0.0, 1000.0, 0.0),
             finite_or(d.emission.y, 0.0, 1000.0, 0.0),
             finite_or(d.emission.z, 0.0, 1000.0, 0.0),
-            0.0,
+            flag(has[3]),
         ],
     })
 }
@@ -191,6 +200,9 @@ impl DecalPass {
                 float_texture(1, FS, true),
                 float_texture(2, FS, true),
                 sampler_entry(3, FS, wgpu::SamplerBindingType::Filtering),
+                // Surface (roughness, metalness) and emission maps.
+                float_texture(4, FS, true),
+                float_texture(5, FS, true),
             ],
         });
         let module = gpu_util::shader(
@@ -324,8 +336,14 @@ impl Renderer {
                 break;
             }
             let d = &decals[i];
-            let key = (texture_ok(d.texture), texture_ok(d.normal_texture));
-            let Some(u) = decal_uniform(d, key.0.is_some(), key.1.is_some()) else {
+            let key = [
+                d.texture,
+                d.normal_texture,
+                d.surface_texture,
+                d.emission_texture,
+            ]
+            .map(texture_ok);
+            let Some(u) = decal_uniform(d, key.map(|t| t.is_some())) else {
                 continue;
             };
             let slot = pass.draws.len() as u32;
@@ -347,8 +365,10 @@ impl Renderer {
                 h.and_then(|h| self.textures.get(h.index, h.generation))
                     .map_or_else(|| fallback.clone(), |t| t.view.clone())
             };
-            let color = view(key.0, &self.white.view);
-            let normal = view(key.1, &self.flat_normal.view);
+            let color = view(key[0], &self.white.view);
+            let normal = view(key[1], &self.flat_normal.view);
+            let surface = view(key[2], &self.white.view);
+            let emission = view(key[3], &self.white.view);
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("decal bind group"),
                 layout: &pass.decal_layout,
@@ -372,6 +392,14 @@ impl Renderer {
                     wgpu::BindGroupEntry {
                         binding: 3,
                         resource: wgpu::BindingResource::Sampler(&self.samplers.linear_clamp),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(&surface),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(&emission),
                     },
                 ],
             });
@@ -476,27 +504,27 @@ mod tests {
 
     #[test]
     fn uniforms_reject_bad_transforms_and_unmirror() {
-        assert!(decal_uniform(&desc(Mat4::IDENTITY), false, false).is_some());
+        assert!(decal_uniform(&desc(Mat4::IDENTITY), [false; 4]).is_some());
         assert!(
             decal_uniform(
                 &desc(Mat4::from_scale(Vec3::new(1.0, 0.0, 1.0))),
-                false,
-                false
+                [false; 4]
             )
             .is_none()
         );
         let mut nan = Mat4::IDENTITY;
         nan.w_axis.x = f32::NAN;
-        assert!(decal_uniform(&desc(nan), false, false).is_none());
+        assert!(decal_uniform(&desc(nan), [false; 4]).is_none());
         let mirrored = Mat4::from_scale_rotation_translation(
             Vec3::new(-2.0, 1.0, 1.0),
             Quat::IDENTITY,
             Vec3::ZERO,
         );
-        let u = decal_uniform(&desc(mirrored), true, false).unwrap();
+        let u = decal_uniform(&desc(mirrored), [true, false, false, true]).unwrap();
         let m = Mat4::from_cols_array_2d(&u.box_to_world);
         assert!(m.determinant() > 0.0, "unmirrored");
         assert_eq!(u.params[2], 1.0);
+        assert_eq!((u.surface[3], u.emission[3]), (0.0, 1.0), "map flags");
     }
 
     #[test]
@@ -508,7 +536,7 @@ mod tests {
             depth_fade: -1.0,
             ..DecalDesc::default()
         };
-        let u = decal_uniform(&d, false, false).unwrap();
+        let u = decal_uniform(&d, [false; 4]).unwrap();
         assert_eq!(u.color, [1.0, 64.0, 0.0, 1.0]);
         assert_eq!(u.params[0], 1.0);
         assert!(u.params[1] <= 0.99);
@@ -520,7 +548,7 @@ mod tests {
             emission: Vec3::new(f32::INFINITY, -2.0, 5000.0),
             ..DecalDesc::default()
         };
-        let u = decal_uniform(&d, false, false).unwrap();
+        let u = decal_uniform(&d, [false; 4]).unwrap();
         assert_eq!(u.surface, [1.0, 0.0, 1.0, 0.0]);
         assert_eq!(u.emission, [0.0, 0.0, 1000.0, 0.0]);
     }

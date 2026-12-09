@@ -256,3 +256,54 @@ fn decals_glow_on_top_of_the_surface() {
     assert!(is_grey(px(&img, 2, 2)), "{:?}", px(&img, 2, 2));
     assert!(renderer.take_errors().is_empty());
 }
+
+#[test]
+fn decals_paint_material_assets_with_their_maps() {
+    let Some(ctx) = gpu() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("decals")).unwrap();
+    let solid = |rgba: [u8; 4]| encode_png(4, 4, &rgba.repeat(16)).unwrap();
+    std::fs::write(dir.path().join("decals/red.png"), solid([255, 0, 0, 255])).unwrap();
+    std::fs::write(dir.path().join("decals/green.png"), solid([0, 255, 0, 255])).unwrap();
+    std::fs::write(
+        dir.path().join("decals/rust.material.ron"),
+        "(base_color_texture: \"decals/red.png\", emissive: (1.0, 1.0, 1.0), emissive_strength: 4.0, emissive_texture: \"decals/green.png\")",
+    )
+    .unwrap();
+    let assets = FsAssetSource::new(dir.path());
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    // A white decal painting the material: red from its colour map, a green glow from its
+    // emission map.
+    let (world, _) = scene(Decal {
+        size: Vec3::new(4.0, 4.0, 1.0),
+        material: Some("decals/rust.material.ron".into()),
+        ..Decal::default()
+    });
+    let img = shoot(&mut renderer, &ctx, &world, &assets);
+    let c = SIZE / 2;
+    let p = px(&img, c, c);
+    assert!(
+        p[0] > 60 && p[1] > 200 && p[2] < p[0],
+        "red paint + green glow: {p:?}"
+    );
+    assert!(is_grey(px(&img, 2, 2)), "{:?}", px(&img, 2, 2));
+    assert!(
+        renderer.take_errors().is_empty(),
+        "{:?}",
+        renderer.take_errors()
+    );
+    // A material that does not load leaves the decal's own values (white paint).
+    let (world, _) = scene(Decal {
+        size: Vec3::new(4.0, 4.0, 1.0),
+        material: Some("decals/absent.material.ron".into()),
+        ..Decal::default()
+    });
+    let img = shoot(&mut renderer, &ctx, &world, &assets);
+    let p = px(&img, c, c);
+    assert!(
+        is_grey(p) || p[0].abs_diff(p[2]) <= 4,
+        "own white paint: {p:?}"
+    );
+}
