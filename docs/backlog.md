@@ -25,15 +25,14 @@ file.
 
 * **Export:** the Windows player of a `tools/build_dist.py` package runs
   under Wine on the vdesk test desktop (renders the starter game, built-in
-  pause menu, quits) but has not been run on real Windows. macOS exports are
-  tested with fake Mach-O players only; packages carry no macOS player
-  unless built on a Mac. Packages are built for the host OS only (no
-  Windows-hosted editor package cross-built from Linux). Stripped `dist`
-  players have no symbol names, so crash-report backtraces show addresses
-  (the panic message and source location remain). `ember-player --version`
-  prints nothing on Windows release builds (GUI subsystem, no console;
-  attaching to the parent console needs unsafe Win32 calls); the log file
-  and the export dialog show the build instead.
+  pause menu, quits; `--version` prints through the attached console,
+  `tests/windows_player.rs`) but has not been run on real Windows: check
+  `ember-player --version` in `cmd.exe` and PowerShell (Wine hands GUI
+  programs its terminal's output either way, so it cannot prove the
+  `AttachConsole` path) and the cross-built Windows editor package
+  (`build_dist.py --os windows`). macOS exports are tested with fake
+  Mach-O players only; packages carry no macOS player unless built on a
+  Mac.
 
 ## Materials and import (r5)
 
@@ -63,9 +62,15 @@ Remaining after the r4-gameplay fixes:
   (`crash-handler` + `minidumper`), and installing the handler takes
   `unsafe` engine code (`crash_handler::make_crash_event` is an `unsafe fn`)
   that would need its own isolated module and review.
-* Plain `cargo build --release` binaries still embed build-machine paths
-  (crash reports scrub them at run time); `tools/build_dist.py` remaps them,
-  stable cargo has no per-profile path trimming.
+* Plain `cargo build --release` binaries still embed the build machine's
+  cargo registry path (`~/.cargo/registry/src/...`, in panic locations of
+  dependencies; workspace paths are already relative). Blocked on cargo's
+  `trim-paths` (`profile.*.trim-paths`, still unstable on cargo 1.100):
+  `.cargo/config.toml` rustflags cannot name the machine's own paths
+  (no variable expansion), so a checked-in `--remap-path-prefix` would be
+  wrong everywhere else. Crash reports scrub these paths at run time and
+  `tools/build_dist.py` remaps them for shipped binaries; switch to
+  `trim-paths = "all"` in `[profile.release]` once it is stable.
 
 ## Beginner gameplay (r6 notes)
 

@@ -42,12 +42,12 @@
 //! (`ember_runtime::movie`).
 //!
 //! Release builds for Windows use the GUI subsystem (no console window
-//! pops up behind the game), and such programs have no standard output:
-//! `--version` and `--help` print nothing there, even from a terminal.
-//! Attaching to the parent console would need unsafe Win32 calls, which
-//! this crate avoids. The same information is in the first lines of the
-//! game's log file (`player.log` in its data folder) and in the editor's
-//! Export dialog, which reads the build marker from the file itself.
+//! pops up behind the game), and such programs start without standard
+//! output: `--version`, `--help` and errors found before the game starts
+//! attach to the terminal's console first (`ember_runtime::console`), so
+//! they print there. The build is also in the first lines of the game's
+//! log file (`player.log` in its data folder) and in the editor's Export
+//! dialog, which reads the build marker from the file itself.
 
 // Release builds of a game must not open a console window on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -64,6 +64,7 @@ use ember_renderer::{GpuContext, WindowSurface};
 use ember_runtime::Simulation;
 use ember_runtime::audio::Audio;
 use ember_runtime::build_info;
+use ember_runtime::console;
 use ember_runtime::core::assets::{AssetSource, FsAssetSource};
 use ember_runtime::core::glam::Vec2;
 use ember_runtime::core::pak::PakAssetSource;
@@ -1041,6 +1042,7 @@ fn open_assets() -> Result<Arc<dyn AssetSource>> {
         return Ok(Arc::new(FsAssetSource::new(dir)));
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
+        console::attach_parent_console();
         println!(
             "usage: ember-player [--project <dir>] [--version]\n       \
              ember-player [--project <dir>] --write-movie <dir> [--movie-fps 60] [--movie-frames 600]\n       \
@@ -1052,6 +1054,7 @@ fn open_assets() -> Result<Arc<dyn AssetSource>> {
         std::process::exit(0);
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
+        console::attach_parent_console();
         let build = build_info::this_build();
         println!("ember-player: {} for {}", build.describe(), build.target);
         std::process::exit(0);
@@ -1084,7 +1087,10 @@ fn configure_session_env() -> Vec<(&'static str, String)> {
 
 fn main() -> Result<()> {
     let session_env = configure_session_env();
-    let assets = open_assets()?;
+    let assets = open_assets().inspect_err(|_| {
+        // `main` prints the error to stderr: make it visible in a terminal.
+        console::attach_parent_console();
+    })?;
     let manifest = ProjectManifest::from_ron(&assets.read_string(PROJECT_FILE)?)
         .context("reading project manifest")?;
     let game_dir = userdata::game_data_dir(&manifest.data_identity());

@@ -43,6 +43,10 @@ memchr.workspace = true
 rayon.workspace = true
 flate2.workspace = true
 
+# The player's `--version` attaches to the parent console (`console.rs`).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Console"] }
+
 [dev-dependencies]
 # Every test that renders also proves its shaders translate to every wgpu backend.
 ember-renderer = { workspace = true, features = ["shader-check"] }
