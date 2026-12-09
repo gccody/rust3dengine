@@ -42,6 +42,8 @@ gilrs.workspace = true
 memchr.workspace = true
 rayon.workspace = true
 flate2.workspace = true
+crash-handler.workspace = true
+minidumper.workspace = true
 
 # The player's `--version` attaches to the parent console (`console.rs`).
 [target.'cfg(windows)'.dependencies]

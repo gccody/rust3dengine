@@ -133,6 +133,13 @@ texture-compressor = { version = "0.2.4", features = ["parallel"] }
 # files changed by other programs refresh the asset browser and its thumbnails
 # while the editor is idle. The 8.x line is the long-stable release.
 notify = "8.2"
+# Minidumps of native crashes (segfaults, aborts) of the player and editor
+# (`ember-runtime/src/crash_monitor.rs`): a signal/exception handler in the
+# game and an out-of-process monitor that writes the dump. Embark's
+# crash-handling crates, maintained (2026), used by Breakpad-style crash
+# reporters; versions of the pair must match (same crash-context).
+crash-handler = "0.8.1"
+minidumper = "0.11.0"
 # Wavefront OBJ/MTL parsing for model import (converted to GLB at import time).
 # Pure Rust, no unsafe; widely used and maintained.
 tobj = { version = "4.0.5", default-features = false }

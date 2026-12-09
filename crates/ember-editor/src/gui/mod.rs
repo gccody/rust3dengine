@@ -604,6 +604,10 @@ impl App {
             Some(max_side),
         );
         let scene = SceneRenderer::new(&ctx, VIEWPORT_FORMAT).map_err(|e| e.to_string())?;
+        // Crash reports name the GPU and driver.
+        ember_runtime::crash::set_gpu(Some(ember_runtime::crash::GpuInfo::from_adapter(
+            &ctx.adapter.get_info(),
+        )));
         // The previews' worker filters skies on this device (never the UI thread).
         self.ui.previews.set_gpu(ctx.clone());
         self.gpu = Some(Gpu {

@@ -9,6 +9,11 @@
 //!
 //! The editor always runs a JSON-RPC server on 127.0.0.1 (see `docs/rpc.md`);
 //! `--headless` runs it without a window for automation.
+//!
+//! While a project is open, panics and native crashes leave reports (native
+//! crashes also a minidump) in `<config dir>/crashes`, written by a monitor
+//! process (the editor re-executed with `--ember-crash-monitor`;
+//! `ember_runtime::crash::monitor`).
 
 // Usage text and command results are the program's stdout output.
 #![allow(clippy::print_stdout)]
@@ -22,6 +27,7 @@ use ember_editor::gui::run_gui;
 use ember_editor::host::run_headless;
 use ember_editor::templates::{apply_template, ensure_project, parse_template};
 use ember_runtime::core::project::create_project;
+use ember_runtime::crash::{self, CrashInfo};
 use ember_runtime::display;
 use ember_runtime::export::ExportTarget;
 use ember_runtime::export_targets::{find_player, missing_player_help};
@@ -73,6 +79,8 @@ struct Args {
     no_auth: bool,
     no_gpu: bool,
     zip: bool,
+    /// Hidden: crash on purpose after crash reporting started (tests).
+    crash_test: Option<String>,
 }
 
 fn parse() -> Result<Args, String> {
@@ -97,6 +105,9 @@ fn parse() -> Result<Args, String> {
             "--no-auth" => a.no_auth = true,
             "--no-gpu" => a.no_gpu = true,
             "--zip" => a.zip = true,
+            crash::monitor::TEST_CRASH_FLAG => {
+                a.crash_test = Some(value(crash::monitor::TEST_CRASH_FLAG)?)
+            }
             "--help" | "-h" => a.command = Some("help".into()),
             s if s.starts_with('-') => return Err(format!("unknown option `{s}`")),
             s if a.command.is_none() && ["new", "check", "export", "help"].contains(&s) => {
@@ -231,6 +242,13 @@ fn run(a: Args) -> Result<(), String> {
                     .unwrap_or_else(|| "New Game".into());
                 ensure_project(&project, &name, template).map_err(|e| e.to_string())?;
             }
+            start_crash_reports();
+            if let Some(kind) = &a.crash_test {
+                let args = [crash::monitor::TEST_CRASH_FLAG.to_string(), kind.clone()];
+                if let Some(test) = crash::monitor::TestCrash::from_args(&args) {
+                    test?.crash();
+                }
+            }
             let mut core = EditorCore::open(&project, false).map_err(|e| e.to_string())?;
             core.prefs_path = ember_editor::gui::prefs_path();
             if a.headless {
@@ -240,6 +258,25 @@ fn run(a: Args) -> Result<(), String> {
                 run_gui(core, a.port, !a.no_auth)
             }
         }
+    }
+}
+
+/// Panics and native crashes (a segfault in a graphics driver, an abort) of
+/// the editor leave a report, and native crashes a minidump, in the
+/// editor's configuration directory (`<config>/crashes`; see
+/// `ember_runtime::crash`).
+fn start_crash_reports() {
+    let Some(dir) = ember_editor::gui::config_dir().map(|d| d.join("crashes")) else {
+        log::warn!("no configuration directory: the editor writes no crash reports");
+        return;
+    };
+    let info = CrashInfo {
+        game: "Ember Editor".into(),
+        game_version: crash::ENGINE_VERSION.into(),
+    };
+    crash::install_panic_hook(dir.clone(), info.clone());
+    if let Err(e) = crash::monitor::start(&dir, &info) {
+        log::warn!("no minidumps for native crashes in this session: {e}");
     }
 }
 
@@ -259,6 +296,11 @@ fn configure_session_env() -> Vec<(&'static str, String)> {
 
 fn main() -> ExitCode {
     let session_env = configure_session_env();
+    // The editor re-executed as its own crash monitor (`crash::monitor`).
+    let argv: Vec<String> = std::env::args().collect();
+    if let Some(code) = crash::monitor::run_if_requested(&argv) {
+        return ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(
         "info,wgpu_core=warn,wgpu_hal=warn,naga=warn,sctk_adwaita=error,arboard=error",
     ))
