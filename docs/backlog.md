@@ -98,8 +98,31 @@ Remaining after the r4-gameplay fixes:
   map and atlas region) across its frames would make later faces cheap.
   `OnChange` sees only edits inside the probe's box (any despawn counts).
   Screen-space reflections only cover what is on screen. Irradiance
-  volumes are static bakes (no dynamic GI); area lights cast no shadows.
-  Outlines need closed, opaque meshes.
+  volumes are static bakes (no dynamic GI).
+* Area lights cast no shadows (not done in the r6 lighting follow-up: no
+  robust design that fits the budgets yet). Plan: give each shadowed area
+  light one atlas tile rendered from its centre as a spot light with a wide
+  cone (up to ~150°, the hemisphere in front; a cube of tiles for two-sided
+  lights), and filter it PCSS-style: a blocker search over the tile, then a
+  penumbra width from the light's size × (receiver − blocker) / blocker,
+  clamped to the tile. Open issues: a single centre view gives wrong contact
+  shadows for long strips (they need several views or a per-light
+  projection along the strip), wide cones waste atlas resolution at the
+  edges, and the forward shader has no texture slot left, so it must reuse
+  `t_local_shadow` and the 64-entry tile table (`MAX_SHADOW_TILES`) shared
+  with point and spot lights. Needs GPU tests for the penumbra width and
+  the tile budget.
+* Outlines need closed, opaque meshes (inverted hulls, see renderer.md
+  *Stylised materials*); open meshes, masked and blended materials get none.
+  Not done in the r6 follow-up. Plan: an optional screen-space outline for
+  those materials: draw their ids (or a 1-bit mask per outline colour) into
+  an `R8`/`R16Uint` target in the depth prepass, then a jump-flood pass
+  (log2(width) steps) gives each pixel the distance to the nearest masked
+  pixel, and the composite draws the outline colour where 0 < distance <=
+  width, depth-tested against the outlined object's depth so it stays
+  behind closer geometry. Costs one extra target and ~log2(32) = 5
+  fullscreen passes when any such material is on screen; blended surfaces
+  need their own mask draw since they are not in the prepass.
 * Custom shaders (r6): WGSL hooks only (no node graph, by design); no extra
   bindings or textures beyond the material's five: the mesh fragment stage
   already binds 16 sampled textures, WebGPU's default limit, so more slots need
