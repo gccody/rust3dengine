@@ -1661,10 +1661,7 @@ mod tests {
     struct NoMeshes;
 
     impl MeshProvider for NoMeshes {
-        fn mesh(
-            &self,
-            _: &MeshSource,
-        ) -> Result<Arc<ember_physics::MeshGeometry>, String> {
+        fn mesh(&self, _: &MeshSource) -> Result<Arc<ember_physics::MeshGeometry>, String> {
             Err("no meshes here".into())
         }
     }
