@@ -313,11 +313,12 @@ the list). The frame tells the renderer which draws differ from
 the previous list (`FrameDesc::draw_changes`, an `ember_renderer::DrawChanges`):
 it keeps each unchanged draw's packed data, bounds, sort keys and its part of
 the GPU draw buffer, and for a still camera over an idle scene also the culled
-lists and batches. 20,000 resting boxes (`projects/physics_tests`, broadphase
-test) cost 8.8 ms a frame before and 0.96 ms after (now GPU-bound); a frame
-that spawns, despawns, hides or deactivates one of them costs 1.3–1.6 ms of
-CPU instead of 10.5 ms (the renderer culls and batches the still view's
-20,000 draws again, as for a moving camera; `layout_change_cost` in
+lists and batches; when a few draws changed under a still camera, it patches
+those lists and the sun cascades' caster lists with only the changed draws.
+20,000 resting boxes (`projects/physics_tests`, broadphase test) cost 8.8 ms
+a frame before and 0.96 ms after (now GPU-bound); a frame that spawns,
+despawns, hides or deactivates one of them costs 0.18–0.28 ms of CPU instead
+of 10.5 ms (`layout_change_cost` in
 `crates/ember-runtime/tests/render_reuse.rs`).
 
 ## Physics details

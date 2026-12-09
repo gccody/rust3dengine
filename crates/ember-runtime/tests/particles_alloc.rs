@@ -52,10 +52,6 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// The counter is process-wide: tests that measure take this lock so they do not count
-/// each other's allocations.
-static MEASURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// A wall at x = 0.3 facing -X, standing in for the physics world.
 struct Wall;
 
