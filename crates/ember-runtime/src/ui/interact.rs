@@ -918,7 +918,7 @@ pub fn end_frame(state: &mut GameState) {
         sys.field_password = field.password;
         if let Some(t) = world.get::<UiText>(field.text_entity) {
             sys.field_direction = t.direction;
-            sys.field_font = sys.resources.fonts.get(assets.as_ref(), &t.font);
+            sys.field_font = sys.resources.fonts.for_text(assets.as_ref(), &t);
             let px = layout
                 .node(field.text_entity)
                 .map_or(1.0, |n| layout.canvases[n.canvas].scale)

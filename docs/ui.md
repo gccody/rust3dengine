@@ -80,8 +80,10 @@ drawn after the 3D view in the camera's projection and, with `depth_test`
 hidden by the wall, and a panel half inside a crate is cut where it enters
 it. Turn `depth_test` off for markers that must stay visible through
 geometry. The pointer hits it through the canvas plane (geometry in front
-does not block clicks). A world canvas that is partly behind the camera is
-not drawn.
+does not block clicks). A world canvas that is partly behind the camera
+(a floor map the player walks over, a long banner seen from its end) is cut
+at the camera's near plane: its visible part is drawn and hit, and only a
+canvas entirely behind the camera disappears.
 
 ## Visuals
 
@@ -122,6 +124,16 @@ The font must contain the script's glyphs (the built-in font has none for
 Hebrew or Arabic: use e.g. Noto Sans Hebrew). Arabic letters are shaped
 with the font's own contextual forms when the font has them.
 
+`fallback_fonts` lists fonts searched, in order, for characters `font`
+lacks, before the built-in fonts: a Latin display font with
+`["assets/fonts/NotoSansHebrew-Regular.ttf"]` draws mixed English and
+Hebrew text, each glyph from the first font that has it. With an empty
+`font` the built-in font comes first and the fallbacks only fill its gaps.
+At most 8 fallbacks per text and 64 distinct (font, fallbacks) chains per
+game are used. Every chain shares one glyph atlas with the other fonts, and
+the choice of font is fixed per character, so measured, wrapped and drawn
+text always agree.
+
 `rich_text: true` enables `<color=#rrggbb>…</color>` spans (`#rgb`, `#rgba`,
 `#rrggbbaa` too, nestable). `outline_width`/`outline_color` and
 `shadow_offset`/`shadow_color` add an outline and a drop shadow.
@@ -144,7 +156,7 @@ image), and optional replacement textures for hover, pressed and disabled.
 | `ui_toggle` | Flips `is_on`; shows `graphic` only while on. Toggles with the same non-empty `group` on one canvas form a radio group. | `on_ui_value_changed(e, 1 or 0)` and `on_ui_click(e)` |
 | `ui_slider` | `value` between `min` and `max`, snapped to `step`; dragging, or the arrow keys along its `direction` while focused. It drives the anchors of its `fill` (stretched from the minimum end to the value) and `handle` (placed at the value) elements, so they move without scripts. | `on_ui_value_changed(e, value)` |
 | `ui_text_field` | Single-line text input showing `text` (or `placeholder`) in its `text_entity`'s `ui_text`. Caret, selection (Shift+arrows, drag, Ctrl+A), Backspace/Delete/Home/End with key repeat, Ctrl+C/X/V (an engine clipboard), `max_length` (characters, never splitting UTF-8), `content` filtering (integers, decimals), `password` masking. Enter submits, Escape cancels. | `on_ui_text_changed(e, text)`, `on_ui_submit(e, text)`, `on_ui_cancel(e)` |
-| `ui_dropdown` | Shows the selected option of its `options` (or `placeholder`) in its `label` element's `ui_text`. Click, Enter or Space opens a list below it (above it when there is no room) of at most `max_visible_items` rows of `item_height`; it scrolls with the wheel, and the arrow keys/gamepad move a highlight that the pointer also follows. Clicking a row, or Enter, selects it and closes the list; Escape, Tab, a click outside or moving the focus away closes it unchanged. While the list is open it owns the pointer and the navigation keys. `list_color`, `highlight_color`, `selected_color`, `text_color`, `text_size` and `corner_radius` style the list. | `on_ui_selection_changed(e, index, text)` |
+| `ui_dropdown` | Shows the selected option of its `options` (or `placeholder`) in its `label` element's `ui_text`. Click, Enter or Space opens a list below it (above it when there is no room) of at most `max_visible_items` rows of `item_height`; it scrolls with the wheel, and the arrow keys/gamepad move a highlight that the pointer also follows. Clicking a row, or Enter, selects it and closes the list; Escape, Tab, a click outside or moving the focus away closes it unchanged. While the list is open it owns the pointer and the navigation keys. `list_color`, `highlight_color`, `selected_color`, `text_color`, `highlight_text_color`, `text_size` and `corner_radius` style the list; `list_image` and `item_image` (behind the selected and highlighted rows, tinted by their colors) replace the solid backgrounds with 9-sliced images (`slice_border`, `slice_scale`); `item_align` and `item_padding` place the row texts; `option_icons` gives options an icon (by index, tinted by `icon_color`) drawn at the row's start, and `separator_color` draws lines between rows. Rows use the label's font and fallback fonts. | `on_ui_selection_changed(e, index, text)` |
 | `ui_scroll_view` | Clips its descendants and offsets its `content` element by `offset` (clamped to the content's size); mouse wheel over it, or dragging the content (a press that moves more than 8 pixels becomes a scroll instead of a click). Optional thin scroll bars. | — |
 
 Every widget also reports `on_ui_hover(e, entered)` and
@@ -283,14 +295,21 @@ In the GUI editor:
   fields are drop-downs; images and fonts use asset pickers; widget parts
   (a slider's fill and handle, a toggle's graphic, a scroll view's content,
   navigation targets, a dropdown's label) use entity pickers; texts are
-  edited in a multi-line box, and a dropdown's options one per line.
+  edited in a multi-line box, and a dropdown's options and icons and a
+  text's fallback fonts one per line.
 
 ## Rendering notes
 
 UI is drawn after the 3D frame through egui's tessellator and wgpu
 renderer. Images become textured meshes; consecutive meshes with the same
 texture and clip rect are merged into one draw call; clip rects become
-scissor rects (rotated masks clip to their bounding box). Colors are
+scissor rects. A mask that is not axis-aligned on screen (rotated, or on a
+tilted world-space canvas) clips exactly: its descendants carry the convex
+outline of every clipping ancestor, and the HUD cuts their tessellated
+triangles (images and text glyphs alike) to it on the CPU, interpolating
+texture coordinates and colors along the cut, before they reach the GPU.
+Hit testing uses the same outline. The same cut removes the part of a
+world-space canvas closer than the camera's near plane. Colors are
 display-space (sRGB) values with straight alpha (unlike material and light
 colors, which are linear): opaque colors are stored exactly as authored
 (the editor's hex field and picker for `ui_*` components read and write
@@ -308,13 +327,15 @@ draw these canvases untested.
 ## Known limitations
 
 * Text has no per-span font sizes or bold/italic markup (only color
-  spans); fonts have no fallback chain, so a text mixing scripts needs one
-  font that covers them all.
-* Rotated elements under a clipping parent are clipped to the parent's
-  bounding box; world-space canvases are culled entirely when partly behind
-  the camera.
-* A dropdown's list is drawn by the dropdown itself (no per-row prefab or
-  icons) on top of the whole canvas.
+  spans). Fallback fonts are picked per character, not per word, and
+  emoji are monochrome.
+* Text on a world-space canvas is drawn as a flat, rotated block at its
+  projected position (it is not foreshortened with the canvas), so a text
+  element reaching behind the camera's near plane is skipped instead of
+  being cut.
+* A dropdown's rows are styled by the dropdown's fields (images, icon,
+  colors, alignment), not built from a per-row prefab, so a row cannot hold
+  other widgets.
 * The text-field clipboard is internal to the game (hosts may sync
   `UiSystem::clipboard` with the OS clipboard).
 * Navigation reads keys (`NavBindings`: arrows, Tab, Enter/Space, Escape),

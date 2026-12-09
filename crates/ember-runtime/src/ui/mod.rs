@@ -25,6 +25,7 @@
 //! ellipses match what the host finally rasterizes.
 
 pub mod bidi;
+pub mod clip;
 pub mod draw;
 pub mod dropdown;
 pub mod image;

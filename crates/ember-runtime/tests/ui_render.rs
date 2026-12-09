@@ -673,3 +673,175 @@ fn hebrew_paragraphs_start_at_the_right_edge() {
     let (l0, _) = latin.lit_extent(10, 70).expect("dashes drawn");
     assert!(l0 < 60, "{l0}");
 }
+
+#[test]
+fn fallback_fonts_draw_the_glyphs_the_font_lacks() {
+    let Some(mut g) = gpu() else { return };
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../projects/sandbox");
+    let assets = FsAssetSource::new(&dir);
+    let draw = |g: &mut Gpu, font: &str, fallbacks: &[&str]| {
+        let mut w = World::new();
+        let c = canvas(&mut w);
+        let e = w.spawn_named("text");
+        w.set_parent(e, Some(c)).unwrap();
+        w.insert(e, top_left(Vec2::new(10.0, 10.0), Vec2::new(480.0, 60.0)))
+            .unwrap();
+        w.insert(
+            e,
+            UiText {
+                text: "iiiiiiii".into(),
+                font: font.into(),
+                fallback_fonts: fallbacks.iter().map(|f| f.to_string()).collect(),
+                size: 36.0,
+                wrap: false,
+                ..UiText::default()
+            },
+        )
+        .unwrap();
+        render(g, &w, &assets, 500, 80)
+            .lit_extent(10, 70)
+            .expect("text drawn")
+    };
+    const HEBREW: &str = "assets/fonts/NotoSansHebrew-Regular.ttf";
+    const MONO: &str = "assets/fonts/JetBrainsMono-Regular.ttf";
+    // The Hebrew font has no Latin letters: alone, the narrow built-in "i" is drawn; with
+    // the monospace font as fallback, its wide "i" cell is.
+    let alone = draw(&mut g, HEBREW, &[]);
+    let chained = draw(&mut g, HEBREW, &[MONO]);
+    let mono = draw(&mut g, MONO, &[]);
+    let width = |(a, b): (u32, u32)| b - a;
+    assert!(width(alone) * 3 < width(mono) * 2, "{alone:?} vs {mono:?}");
+    assert!(
+        width(chained).abs_diff(width(mono)) <= 2,
+        "{chained:?} vs {mono:?}"
+    );
+}
+
+#[test]
+fn rotated_clip_parents_cut_images_and_text_exactly() {
+    let Some(mut g) = gpu() else { return };
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../projects/sandbox");
+    let assets = FsAssetSource::new(&dir);
+    let mut w = World::new();
+    let c = canvas(&mut w);
+    // A 100×100 mask rotated by 45° about the centre of the 256×256 target: a diamond with
+    // a half-diagonal of 70.7 px, whose bounding box is twice as large.
+    let mask = element(
+        &mut w,
+        c,
+        UiRect {
+            size: Vec2::new(100.0, 100.0),
+            rotation: 45.0,
+            clip_children: true,
+            ..UiRect::default()
+        },
+        UiImage {
+            color: Vec4::new(0.0, 0.0, 0.0, 0.0),
+            ..UiImage::default()
+        },
+    );
+    // A red child covering everything, and white text across the middle (unrotated
+    // relative to the screen: rotated back by -45°).
+    element(
+        &mut w,
+        mask,
+        UiRect::centered(Vec2::ZERO, Vec2::new(400.0, 400.0)),
+        UiImage {
+            color: Vec4::new(1.0, 0.0, 0.0, 0.5),
+            ..UiImage::default()
+        },
+    );
+    let text = w.spawn_named("text");
+    w.set_parent(text, Some(mask)).unwrap();
+    w.insert(
+        text,
+        UiRect {
+            size: Vec2::new(400.0, 60.0),
+            rotation: -45.0,
+            ..UiRect::default()
+        },
+    )
+    .unwrap();
+    w.insert(
+        text,
+        UiText {
+            text: "MMMMMMMMMMMMMMMMMMMM".into(),
+            size: 48.0,
+            wrap: false,
+            color: Vec4::ONE,
+            valign: ember_runtime::core::ui::UiVAlign::Middle,
+            ..UiText::default()
+        },
+    )
+    .unwrap();
+    let img = render(&mut g, &w, &assets, 256, 256);
+    let centre = Vec2::splat(128.0);
+    let diamond = |x: u32, y: u32| {
+        let d = (Vec2::new(x as f32 + 0.5, y as f32 + 0.5) - centre).abs();
+        d.x + d.y
+    };
+    let (mut lit_inside, mut text_inside) = (0, 0);
+    for y in 0..256 {
+        for x in 0..256 {
+            let p = img.rgb(x, y);
+            let r = diamond(x, y);
+            if r > 70.7 + 1.5 {
+                assert_eq!(p, BLACK, "({x}, {y}) is outside the diamond");
+            } else if r < 70.7 - 1.5 {
+                lit_inside += u32::from(p[0] > 100);
+                text_inside += u32::from(p[1] > 200 && p[2] > 200);
+            }
+        }
+    }
+    // The diamond holds 2 × 70.7² ≈ 10000 pixels.
+    assert!(lit_inside > 9000, "{lit_inside}");
+    assert!(text_inside > 200, "the text is drawn inside: {text_inside}");
+}
+
+#[test]
+fn world_canvases_partly_behind_the_camera_draw_their_visible_part() {
+    use ember_runtime::core::{Transform, glam::Quat, ui::UiRenderMode};
+    let Some(mut g) = gpu() else { return };
+    let mut w = World::new();
+    let c = w.spawn_named("Floor");
+    // A 20 m floor 1 m under the camera (at z = 5, looking down -Z), from z = -5 to 15: the
+    // part from z = 5 on is behind the camera.
+    w.insert(
+        c,
+        UiCanvas {
+            render_mode: UiRenderMode::WorldSpace,
+            reference_resolution: Vec2::new(2000.0, 2000.0),
+            world_scale: 0.01,
+            depth_test: false,
+            ..UiCanvas::default()
+        },
+    )
+    .unwrap();
+    let mut t = Transform::from_translation(Vec3::new(0.0, -1.0, 5.0));
+    t.rotation = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+    w.insert(c, t).unwrap();
+    element(
+        &mut w,
+        c,
+        UiRect::stretch(),
+        UiImage {
+            color: Vec4::new(1.0, 0.0, 0.0, 1.0),
+            ..UiImage::default()
+        },
+    );
+    w.update_global_transforms();
+    let dir = tempfile::tempdir().unwrap();
+    let img = render(&mut g, &w, &FsAssetSource::new(dir.path()), 200, 100);
+    let red = |p: [u8; 3]| p[0] > 200 && p[1] < 30 && p[2] < 30;
+    // The floor fills the view below the horizon (the screen's middle row) and nothing
+    // above it: the part behind the camera is neither drawn nor mirrored into the sky.
+    for x in [5, 100, 195] {
+        assert!(
+            red(img.rgb(x, 95)),
+            "floor at ({x}, 95): {:?}",
+            img.rgb(x, 95)
+        );
+        assert_eq!(img.rgb(x, 5), BLACK, "sky at ({x}, 5)");
+    }
+    assert!(red(img.rgb(100, 60)));
+}

@@ -1124,6 +1124,7 @@ Setters never trigger `on_ui_*` hooks (those report what the player did).
 | `ui.get_selected(e: entity) -> int` / `ui.set_selected(e: entity, i: int)` | Selected option of a `ui_dropdown` (-1: none, the label shows the placeholder; error when out of range). |
 | `ui.selected_text(e: entity) -> str` | Text of the selected option (empty when none). |
 | `ui.get_options(e: entity) -> [str]` / `ui.set_options(e: entity, options: [str])` | A dropdown's options (at most 1024; the selection is kept while its index still exists, else cleared). |
+| `ui.get_option_icons(e: entity) -> [str]` / `ui.set_option_icons(e: entity, icons: [str])` | A dropdown's option icons by option index (project images; `""` for none; at most 1024; error on an invalid path). |
 | `ui.is_open(e: entity) -> bool` / `ui.set_open(e: entity, open: bool)` | Whether the dropdown's list is open. Opening focuses it (error if it is not interactable); one list is open at a time. |
 | `ui.is_interactable(e: entity) -> bool` / `ui.set_interactable(e: entity, b: bool)` | Whether a button, toggle, slider, text field or dropdown reacts to input. |
 | `ui.is_visible(e: entity) -> bool` / `ui.set_visible(e: entity, b: bool)` | `ui_rect.visible`: hidden elements and their children are not drawn, hit, navigated or laid out. |

@@ -9,7 +9,10 @@
 //! Drawing goes through egui's tessellator and wgpu renderer: text is laid out and rasterized
 //! by egui's font system (custom fonts are registered on demand), images are uploaded once per
 //! load as egui textures, consecutive meshes sharing a texture and clip rect are batched into
-//! one draw ([`push_mesh`]), and clip rects become scissor rects. Colors are display-space
+//! one draw ([`push_mesh`]), and clip rects become scissor rects. Commands under a clipper
+//! that is not axis-aligned on screen also carry its exact convex outline: their run of
+//! shapes is tessellated on its own and its triangles cut to it ([`crate::ui::clip`]).
+//! Colors are display-space
 //! (sRGB) RGBA with straight alpha. egui premultiplies them in display space (images are
 //! uploaded to sRGB textures and premultiplied the same way, so edges have no dark fringes)
 //! and, on the sRGB targets every host renders to, composites them over the target in linear
@@ -37,6 +40,7 @@ use ember_renderer::{GpuContext, wgpu};
 
 pub(crate) mod depth_ui;
 
+use crate::ui::clip::ClipShape;
 use crate::ui::image::UiTexture;
 use crate::ui::layout::Rect2;
 use crate::ui::text::{TextStyle, UiFont, color32, font_definitions, layout_job};
@@ -155,6 +159,9 @@ pub struct UiMesh {
     pub texture: Option<UiTexture>,
     /// Screen-space scissor rect.
     pub clip: Option<Rect2>,
+    /// Exact convex clip region when `clip` is not exact (rotated or perspective clipping
+    /// parents): the triangles are cut to it.
+    pub clip_shape: Option<ClipShape>,
 }
 
 /// Vertices per batched mesh before a new batch starts.
@@ -165,6 +172,7 @@ impl UiMesh {
     pub fn batches_with(&self, other: &UiMesh) -> bool {
         self.texture == other.texture
             && self.clip == other.clip
+            && self.clip_shape == other.clip_shape
             && self.vertices.len() + other.vertices.len() <= MAX_BATCH_VERTICES
     }
 
@@ -214,6 +222,9 @@ pub struct UiTextBox {
     pub shadow: Option<(Vec2, Vec4)>,
     /// Screen-space scissor rect.
     pub clip: Option<Rect2>,
+    /// Exact convex clip region when `clip` is not exact (rotated or perspective clipping
+    /// parents): the tessellated glyphs are cut to it.
+    pub clip_shape: Option<ClipShape>,
 }
 
 impl UiTextBox {
@@ -297,6 +308,7 @@ pub fn scale_commands(commands: &[UiCommand], from: Vec2, to: Vec2) -> Vec<UiCom
                     v.pos *= k;
                 }
                 m.clip = m.clip.map(|c| scale_rect(c, k));
+                m.clip_shape = m.clip_shape.map(|c| c.scaled(k));
                 UiCommand::Mesh(m)
             }
             UiCommand::TextBox(mut t) => {
@@ -310,6 +322,7 @@ pub fn scale_commands(commands: &[UiCommand], from: Vec2, to: Vec2) -> Vec<UiCom
                 t.outline = t.outline.map(|(w, c)| (w * ks, c));
                 t.shadow = t.shadow.map(|(o, c)| (o * k, c));
                 t.clip = t.clip.map(|c| scale_rect(c, k));
+                t.clip_shape = t.clip_shape.map(|c| c.scaled(k));
                 UiCommand::TextBox(t)
             }
             UiCommand::DepthTest(p) => UiCommand::DepthTest(p.map(|p| p.scaled(k))),
@@ -566,8 +579,53 @@ fn paint(painter: &egui::Painter, fr: &FormatRenderer, cmd: &UiCommand) {
     }
 }
 
-/// Marks the start of a depth group in egui's shape list (index into the frame's planes).
+/// Marks the start of a segment in egui's shape list (index into the frame's segments): the
+/// shapes up to the next marker share a depth plane and a clip shape.
 struct SegmentMarker(usize);
+
+/// What a run of shapes is drawn with: the depth plane (`None`: plain drawing) and the
+/// convex clip shape its triangles are cut to.
+type Segment = (Option<DepthPlane>, Option<ClipShape>);
+
+/// The exact clip shape a command asks for.
+fn clip_shape_of(cmd: &UiCommand) -> Option<&ClipShape> {
+    match cmd {
+        UiCommand::Mesh(m) => m.clip_shape.as_ref(),
+        UiCommand::TextBox(t) => t.clip_shape.as_ref(),
+        _ => None,
+    }
+}
+
+/// The point `t` of the way from `a` to `b` (colors interpolated in egui's premultiplied
+/// gamma space, as the rasterizer interpolates the vertex attribute).
+fn lerp_vertex(a: &egui::epaint::Vertex, b: &egui::epaint::Vertex, t: f32) -> egui::epaint::Vertex {
+    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    let (ca, cb) = (a.color.to_array(), b.color.to_array());
+    egui::epaint::Vertex {
+        pos: a.pos.lerp(b.pos, t),
+        uv: a.uv.lerp(b.uv, t),
+        color: egui::Color32::from_rgba_premultiplied(
+            mix(ca[0], cb[0]),
+            mix(ca[1], cb[1]),
+            mix(ca[2], cb[2]),
+            mix(ca[3], cb[3]),
+        ),
+    }
+}
+
+/// Cuts the triangles of tessellated `prims` to `shape`.
+fn clip_primitives(prims: &mut [egui::ClippedPrimitive], shape: &ClipShape) {
+    for prim in prims {
+        if let egui::epaint::Primitive::Mesh(mesh) = &mut prim.primitive {
+            shape.clip_triangles(
+                &mut mesh.vertices,
+                &mut mesh.indices,
+                |v| Vec2::new(v.pos.x, v.pos.y),
+                lerp_vertex,
+            );
+        }
+    }
+}
 
 /// Draws [`UiCommand`]s into a color target.
 #[derive(Default)]
@@ -638,32 +696,39 @@ impl HudRenderer {
                     .iter()
                     .any(|c| matches!(c, UiCommand::DepthTest(Some(_))))
         });
-        // The plane of each depth group, in order (`None`: back to plain drawing).
-        let mut planes: Vec<Option<DepthPlane>> = Vec::new();
+        // The depth plane and clip shape of each segment, in order.
+        let mut segments: Vec<Segment> = Vec::new();
         let mut output = {
             let shared: &FormatRenderer = fr;
             shared.egui.run_ui(raw, |ui| {
-                planes.clear();
+                segments.clear();
                 let painter = ui.ctx().layer_painter(egui::LayerId::new(
                     egui::Order::Foreground,
                     egui::Id::unique("ember-hud"),
                 ));
-                let mut current = None;
+                let mut current: Segment = (None, None);
+                let mark = |segments: &mut Vec<Segment>, current: &Segment| {
+                    segments.push(current.clone());
+                    painter.add(egui::Shape::Callback(egui::PaintCallback {
+                        rect: egui::Rect::NOTHING,
+                        callback: std::sync::Arc::new(SegmentMarker(segments.len() - 1)),
+                    }));
+                };
                 for cmd in commands.iter().take(MAX_UI_COMMANDS) {
-                    match cmd {
-                        UiCommand::DepthTest(p) => {
-                            let p = p.filter(|_| depth_view.is_some());
-                            if p != current {
-                                current = p;
-                                planes.push(p);
-                                painter.add(egui::Shape::Callback(egui::PaintCallback {
-                                    rect: egui::Rect::NOTHING,
-                                    callback: std::sync::Arc::new(SegmentMarker(planes.len() - 1)),
-                                }));
-                            }
+                    if let UiCommand::DepthTest(p) = cmd {
+                        let p = p.filter(|_| depth_view.is_some());
+                        if p != current.0 {
+                            current.0 = p;
+                            mark(&mut segments, &current);
                         }
-                        _ => paint(&painter, shared, cmd),
+                        continue;
                     }
+                    let shape = clip_shape_of(cmd);
+                    if shape != current.1.as_ref() {
+                        current.1 = shape.cloned();
+                        mark(&mut segments, &current);
+                    }
+                    paint(&painter, shared, cmd);
                 }
             })
         };
@@ -674,25 +739,30 @@ impl HudRenderer {
                     .update_texture(&ctx.device, &ctx.queue, *id, delta);
             }
         }
-        // Split the shapes at the markers and tessellate each run on its own.
-        let mut runs: Vec<(Option<DepthPlane>, Vec<egui::epaint::ClippedShape>)> =
-            vec![(None, Vec::new())];
+        // Split the shapes at the markers and tessellate each run on its own (then cut it to
+        // its clip shape: tessellating at the end of the pass keeps the glyph atlas final).
+        let mut runs: Vec<(Segment, Vec<egui::epaint::ClippedShape>)> =
+            vec![((None, None), Vec::new())];
         for shape in std::mem::take(&mut output.shapes) {
             if let egui::Shape::Callback(cb) = &shape.shape
                 && let Some(m) = cb.callback.downcast_ref::<SegmentMarker>()
             {
-                runs.push((planes.get(m.0).copied().flatten(), Vec::new()));
+                let segment = segments.get(m.0).cloned().unwrap_or((None, None));
+                runs.push((segment, Vec::new()));
             } else if let Some(run) = runs.last_mut() {
                 run.1.push(shape);
             }
         }
         let mut plain: Vec<Option<Vec<egui::ClippedPrimitive>>> = Vec::new();
         let mut groups: Vec<(DepthPlane, Vec<egui::ClippedPrimitive>)> = Vec::new();
-        for (plane, shapes) in runs {
+        for ((plane, clip_shape), shapes) in runs {
             if shapes.is_empty() {
                 continue;
             }
-            let prims = fr.egui.tessellate(shapes, output.pixels_per_point);
+            let mut prims = fr.egui.tessellate(shapes, output.pixels_per_point);
+            if let Some(shape) = &clip_shape {
+                clip_primitives(&mut prims, shape);
+            }
             match plane {
                 Some(p) => {
                     plain.push(None);
@@ -812,6 +882,7 @@ mod tests {
                 indices: vec![],
                 texture: None,
                 clip: Some(Rect2::from_min_size(Vec2::ZERO, Vec2::splat(10.0))),
+                clip_shape: None,
             })),
             UiCommand::TextBox(Box::new(UiTextBox {
                 style: TextStyle::plain("x", 10.0, Vec4::ONE),
@@ -823,6 +894,7 @@ mod tests {
                 outline: Some((1.0, Vec4::ONE)),
                 shadow: None,
                 clip: None,
+                clip_shape: None,
             })),
         ];
         let out = scale_commands(&cmds, Vec2::new(200.0, 100.0), Vec2::new(400.0, 200.0));
@@ -906,6 +978,7 @@ mod tests {
                 outline: Some((1.0, Vec4::ONE)),
                 shadow: Some((Vec2::ONE, Vec4::ONE)),
                 clip: None,
+                clip_shape: None,
             })),
         ];
         let before = cmds.clone();
@@ -950,6 +1023,7 @@ mod tests {
             indices: vec![0, 1, 2],
             texture,
             clip: None,
+            clip_shape: None,
         }
     }
 
@@ -993,6 +1067,7 @@ mod tests {
             outline: None,
             shadow: None,
             clip: None,
+            clip_shape: None,
         };
         let block = Vec2::new(20.0, 10.0);
         assert_eq!(t.block_offset(block), Vec2::ZERO);

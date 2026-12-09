@@ -42,6 +42,7 @@ use ember_core::{EntityId, Inactive, Parent, SiblingOrder, World};
 use ember_renderer::CameraDesc;
 use serde::Serialize;
 
+use super::clip::{ClipShape, HalfPlane};
 use super::image::UiImages;
 use super::text::{TextMeasurer, TextSection, TextStyle, UiFont, UiFonts, parse_rich_text};
 
@@ -372,9 +373,32 @@ pub struct WorldMap {
     pub view_proj: Mat4,
     /// Screen size in pixels.
     pub screen: Vec2,
+    /// Smallest clip-space `w` drawn: the camera's near distance for perspective cameras.
+    /// Geometry closer than that is cut off ([`WorldMap::visible_half_plane`]).
+    pub near_w: f32,
 }
 
 impl WorldMap {
+    /// Clip-space `w` of a canvas point (its distance in front of a perspective camera).
+    pub fn w_at(&self, p: Vec2) -> f32 {
+        let w = self.plane_to_world.transform_point3(p.extend(0.0));
+        self.view_proj.row(3).dot(w.extend(1.0))
+    }
+
+    /// The canvas points at least `near_w` in front of the camera, as a half-plane of canvas
+    /// space (`w` is affine across the plane). `None` when `w` is the same everywhere on the
+    /// canvas plane (it faces the camera squarely, or the camera is orthographic): then the
+    /// whole plane is in front or behind.
+    pub fn visible_half_plane(&self) -> Option<HalfPlane> {
+        let c = self.w_at(Vec2::ZERO);
+        let a = Vec2::new(self.w_at(Vec2::X) - c, self.w_at(Vec2::Y) - c);
+        // Below a millionth of the depth range per canvas unit the plane is square on.
+        if a.length() <= 1e-6 * c.abs().max(self.near_w) {
+            return None;
+        }
+        HalfPlane::new(a, c - self.near_w)
+    }
+
     /// Screen pixel of a canvas point; `None` behind the camera.
     pub fn project(&self, p: Vec2) -> Option<Vec2> {
         let w = self.plane_to_world.transform_point3(p.extend(0.0));
@@ -457,6 +481,10 @@ impl WorldMap {
         if self.plane_to_world.matrix3.determinant().abs() < 1e-12 {
             return None;
         }
+        // The ray's line also meets planes behind the camera.
+        if self.view_proj.row(3).dot(hit.extend(1.0)) <= 1e-4 {
+            return None;
+        }
         let local = self.plane_to_world.inverse().transform_point3(hit);
         local.is_finite().then(|| Vec2::new(local.x, local.y))
     }
@@ -527,8 +555,13 @@ pub struct UiNode {
     /// Element space (canvas units) to canvas space: the rotation and scale of the element
     /// and its ancestors.
     pub xform: Affine2,
-    /// Screen-space clip rect from clipping ancestors (`None`: unclipped).
+    /// Screen-space clip rect from clipping ancestors (`None`: unclipped): the bounding box
+    /// of `clip_shape` when there is one.
     pub clip: Option<Rect2>,
+    /// The exact clip region when a clipping ancestor is not axis-aligned on screen (rotated,
+    /// or on a tilted world-space canvas): `clip` alone would let the element show past
+    /// that ancestor's edges. `None` when `clip` is exact.
+    pub clip_shape: Option<ClipShape>,
     /// Opacity from groups.
     pub alpha: f32,
     /// Groups allow interaction.
@@ -810,11 +843,46 @@ impl ComputedLayout {
         ])
     }
 
-    /// The node's screen-space bounding rect.
+    /// The near-plane cut of node `i`'s element space: the points far enough in front of
+    /// the camera to be drawn (`None`: everything is, or the canvas is a screen overlay).
+    pub fn visible_half_plane(&self, i: usize) -> Option<HalfPlane> {
+        let n = &self.nodes[i];
+        let CanvasMap::World(map) = &self.canvases[n.canvas].map else {
+            return None;
+        };
+        let h = map.visible_half_plane()?;
+        // Canvas point = xform · element point, so n·(M q + t) + d = (Mᵀ n)·q + (n·t + d).
+        let m = n.xform.matrix2;
+        HalfPlane::new(
+            m.transpose() * h.normal,
+            h.normal.dot(n.xform.translation) + h.offset,
+        )
+    }
+
+    /// The visible part of node `i`'s rect on screen: its corners, cut at the near plane
+    /// on world-space canvases. Empty when nothing of it is in front of the camera.
+    pub fn screen_polygon(&self, i: usize) -> Vec<Vec2> {
+        self.rect_screen_polygon(i, self.nodes[i].rect)
+    }
+
+    /// The visible part of rect `r` of node `i`'s element space on screen (see
+    /// [`ComputedLayout::screen_polygon`]).
+    pub fn rect_screen_polygon(&self, i: usize, r: Rect2) -> Vec<Vec2> {
+        let corners = r.corners();
+        let poly = match self.visible_half_plane(i) {
+            Some(h) => super::clip::cut_polygon(&corners, h),
+            None => corners.to_vec(),
+        };
+        poly.iter().filter_map(|p| self.to_screen(i, *p)).collect()
+    }
+
+    /// The node's screen-space bounding rect (of its visible part on world canvases).
     pub fn screen_rect(&self, i: usize) -> Rect2 {
-        self.screen_corners(i)
-            .map(|c| Rect2::bounding(&c))
-            .unwrap_or_default()
+        let poly = self.screen_polygon(i);
+        if poly.is_empty() {
+            return Rect2::default();
+        }
+        Rect2::bounding(&poly)
     }
 
     /// The point of node `i`'s element space under a screen pixel.
@@ -836,6 +904,11 @@ impl ComputedLayout {
             }
             if let Some(clip) = n.clip
                 && !clip.contains(p)
+            {
+                continue;
+            }
+            if let Some(shape) = &n.clip_shape
+                && !shape.contains(p)
             {
                 continue;
             }
@@ -952,15 +1025,15 @@ pub fn compute_layout(
     }
     canvases.sort_by_key(|(o, e, _)| (*o, *e));
     // Resolve fonts first so the measurer knows every family.
-    let texts: Vec<String> = world
+    let texts: Vec<(String, Vec<String>)> = world
         .ecs()
         .query::<&UiText>()
         .iter()
-        .filter(|t| !t.font.is_empty())
-        .map(|t| t.font.clone())
+        .filter(|t| !t.font.is_empty() || !t.fallback_fonts.is_empty())
+        .map(|t| (t.font.clone(), t.fallback_fonts.clone()))
         .collect();
-    for path in texts {
-        res.fonts.get(assets, &path);
+    for (font, fallbacks) in texts {
+        res.fonts.chain(assets, &font, &fallbacks);
     }
     let fonts = res.fonts.all();
     res.measurer.set_fonts(&fonts);
@@ -1017,7 +1090,16 @@ pub fn compute_layout(
             interactable: true,
             blocks: true,
         };
-        pass.arrange_children(entity, index, None, rect, Affine2::IDENTITY, None, group, 1);
+        pass.arrange_children(
+            entity,
+            index,
+            None,
+            rect,
+            Affine2::IDENTITY,
+            NodeClip::default(),
+            group,
+            1,
+        );
     }
     pass.res.measurer.finish();
     let mut out = pass.out;
@@ -1068,17 +1150,39 @@ fn canvas_info(
                 return None;
             }
             let aspect = screen.x / screen.y;
+            let near_w = if params.camera.ortho_half_height.is_some() {
+                // Orthographic: w is 1 everywhere.
+                1e-4
+            } else if params.camera.near.is_finite() && params.camera.near > 1e-4 {
+                params.camera.near
+            } else {
+                1e-4
+            };
             let map = WorldMap {
                 plane_to_world,
                 view_proj: params.camera.projection(aspect) * params.camera.view,
                 screen,
+                near_w,
             };
-            // Canvases partly behind the camera are not drawn.
+            // Canvases entirely behind the near plane are not drawn; ones partly behind it
+            // are cut at it (geometry by `draw`, rects by `screen_polygon`).
             let corners = Rect2::from_min_size(Vec2::ZERO, size).corners();
-            for c in corners {
-                map.project(c)?;
+            let visible = match map.visible_half_plane() {
+                Some(h) => super::clip::cut_polygon(&corners, h),
+                None if map.w_at(Vec2::ZERO) >= near_w => corners.to_vec(),
+                None => Vec::new(),
+            };
+            if visible.is_empty() {
+                return None;
             }
-            let c = size * 0.5;
+            // Text is rasterized at the scale of the canvas centre, or of the middle of its
+            // visible part when the centre is behind the camera.
+            let centre = size * 0.5;
+            let c = if map.w_at(centre) >= near_w {
+                centre
+            } else {
+                visible.iter().copied().sum::<Vec2>() / visible.len() as f32
+            };
             let p0 = map.project(c)?;
             let px = map.project(c + Vec2::X)?;
             let py = map.project(c + Vec2::Y)?;
@@ -1098,6 +1202,58 @@ fn canvas_info(
                     None
                 },
             })
+        }
+    }
+}
+
+/// A clip region: the scissor rect and, when that is not exact, the convex shape.
+#[derive(Clone, Debug, Default)]
+pub(super) struct NodeClip {
+    /// Scissor rect (`None`: unclipped).
+    pub rect: Option<Rect2>,
+    /// Exact region when `rect` is not.
+    pub shape: Option<ClipShape>,
+}
+
+impl NodeClip {
+    /// The clip of node `n`.
+    pub fn of(n: &UiNode) -> Self {
+        Self {
+            rect: n.clip,
+            shape: n.clip_shape.clone(),
+        }
+    }
+
+    /// This clip narrowed to the convex screen polygon `poly` of a clipping element.
+    pub fn within(&self, poly: &[Vec2]) -> NodeClip {
+        let aabb = if poly.is_empty() {
+            Rect2::default()
+        } else {
+            Rect2::bounding(poly)
+        };
+        let rect = match self.rect {
+            Some(p) => p.intersect(&aabb),
+            None => aabb,
+        };
+        // A rotated (or perspective) clipper, or one inside such a clipper, needs the shape;
+        // nothing visible (an empty or edge-on polygon) is already an empty scissor rect.
+        let own = ClipShape::from_convex(poly);
+        let exact = own.as_ref().is_none_or(ClipShape::is_axis_aligned);
+        let shape = if self.shape.is_none() && exact {
+            None
+        } else {
+            let own = own.unwrap_or_else(ClipShape::empty);
+            Some(match &self.shape {
+                Some(s) => s.intersect(&own),
+                None => match self.rect {
+                    Some(r) => ClipShape::from_rect(r).intersect(&own),
+                    None => own,
+                },
+            })
+        };
+        NodeClip {
+            rect: Some(rect),
+            shape,
         }
     }
 }
@@ -1169,7 +1325,7 @@ impl Pass<'_> {
     }
 
     fn font_of(&mut self, text: &UiText) -> Option<UiFont> {
-        self.res.fonts.get(self.assets, &text.font)
+        self.res.fonts.for_text(self.assets, text)
     }
 
     /// Text extent in canvas units.
@@ -1601,7 +1757,7 @@ impl Pass<'_> {
         parent_node: Option<usize>,
         rect: Rect2,
         xform: Affine2,
-        clip: Option<Rect2>,
+        clip: NodeClip,
         group: GroupState,
         depth: u32,
     ) {
@@ -1632,7 +1788,16 @@ impl Pass<'_> {
             }
             if !self.world.has::<UiRect>(c) {
                 // Organizational entities pass their parent's rect through.
-                self.arrange_children(c, canvas, parent_node, rect, xform, clip, group, depth + 1);
+                self.arrange_children(
+                    c,
+                    canvas,
+                    parent_node,
+                    rect,
+                    xform,
+                    clip.clone(),
+                    group,
+                    depth + 1,
+                );
                 continue;
             }
             let controlled = placed.contains_key(&c);
@@ -1650,7 +1815,7 @@ impl Pass<'_> {
                 r,
                 rect,
                 xform,
-                clip,
+                clip.clone(),
                 group,
                 depth,
                 controlled,
@@ -1701,7 +1866,7 @@ impl Pass<'_> {
         r: Rect2,
         parent_rect: Rect2,
         parent_xform: Affine2,
-        clip: Option<Rect2>,
+        clip: NodeClip,
         group: GroupState,
         depth: u32,
         controlled: bool,
@@ -1745,7 +1910,8 @@ impl Pass<'_> {
             rect: r,
             parent_rect,
             xform,
-            clip,
+            clip: clip.rect,
+            clip_shape: clip.shape.clone(),
             alpha: g.alpha,
             interactable: g.interactable,
             blocks_raycasts: g.blocks,
@@ -1756,11 +1922,7 @@ impl Pass<'_> {
         self.out.index.insert(c, index);
         let is_scroll = self.world.has::<UiScrollView>(c);
         let child_clip = if rect_c.clip_children || is_scroll {
-            let aabb = self.out.screen_rect(index);
-            Some(match clip {
-                Some(p) => p.intersect(&aabb),
-                None => aabb,
-            })
+            clip.within(&self.out.screen_polygon(index))
         } else {
             clip
         };
