@@ -161,6 +161,31 @@ rapier's collision detection. Its tests run the same way as rapier's
   `crates/ember-physics/tests/cylinder_contacts.rs` checks it against the
   exact answer and against EPA over thousands of poses, an upright tower
   and a pile coming apart.
+* **Exact overlaps through flat faces and between crossing cylinder sides**
+  (`query/contact_manifolds/contact_manifolds_pfm_pfm.rs`,
+  `contact_support_map_support_map_or_exact` in
+  `query/contact/contact_support_map_support_map.rs`; the dispatcher's
+  generic convex arm goes through `contact_manifold_pfm_pfm_shapes`). When GJK
+  finds two shapes without border radius overlapping and one of them is a
+  cuboid or a cylinder, a certificate is tried before EPA: take the
+  shallowest of their flat faces (normal `n`, the other shape's deepest point
+  `p` below it at depth `d`); if the ball of radius `d` around `p` lies inside
+  the face's shape, no move shorter than `d` separates them, so `d` along `n`
+  is the exact depth. Two cylinders crossing side against side are certified
+  the same way along their axes' common perpendicular (`r1 + r2 - dist`, when
+  that perpendicular meets both sides within their heights and the ball fits
+  in either cylinder). This covers a tilted cylinder, cone or hull resting on
+  a box, a rim on a cap and crossing barrels; edges, rims against sides and
+  deep overlaps still use EPA. Only the closest points and normal change;
+  the manifold is built as before. `crates/ember-physics/tests/face_contacts.rs`
+  checks the analytic depth of tilted and crossing barrels and agreement with
+  EPA (depth within 2e-5 m, normals within 0.05°) over 18,000 random poses
+  of six shape pairs. On 500 cylinders spawned into a 0.2 m cube and run for
+  300 steps (`first_steps_of_a_pile_up` extended, 2026-12-09) it takes 14% of
+  the EPA calls of steps 4–53 (2,441 → 2,105 a step; the pile is still
+  tangled there, rims against sides) and 43–78% of the later ones (441 → 253,
+  311 → 113, 227 → 60 a step), but the steps' wall time is unchanged (EPA was
+  ~1 ms of thread time a step over 20 threads after the first 50 steps).
 * **One EPA per thread** (`query/contact/contact_support_map_support_map.rs`).
   Each penetrating contact built a new EPA, whose vertex and face buffers
   grow to a few hundred entries; a thread-local one is reused (a fresh one
@@ -172,8 +197,8 @@ rapier's collision detection. Its tests run the same way as rapier's
   vector, and the mesh leaves near a shape are collected into a 16-entry
   `SmallVec`.
 
-The results are unchanged except for parallel cylinders, whose contacts now
-come from the exact computation. 500 cylinders spawned into a 0.2 m cube
+The results are unchanged except for parallel cylinders and certified
+overlaps, whose contacts now come from the exact computation. 500 cylinders spawned into a 0.2 m cube
 (`first_steps_of_a_pile_up` in `crates/ember-physics/tests/pileups.rs`, on a
 loaded machine): the first step's contact update fell from 750–980 ms to
 46–76 ms and the step from 1356 to 498 ms (median of five, interleaved);

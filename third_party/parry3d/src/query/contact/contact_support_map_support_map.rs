@@ -55,6 +55,26 @@ where
     G1: ?Sized + SupportMap,
     G2: ?Sized + SupportMap,
 {
+    contact_support_map_support_map_or_exact(pos12, g1, g2, prediction, simplex, init_dir, || None)
+}
+
+/// [`contact_support_map_support_map_with_params`] that asks `exact` for the way out of an
+/// overlap before falling back to EPA (Modified for Ember: an exact penetration some shape
+/// pairs can certify, see `contact_manifolds_pfm_pfm`). `exact` runs only when GJK finds the
+/// shapes intersecting, and its result replaces EPA's when it is `Some`.
+pub(crate) fn contact_support_map_support_map_or_exact<G1, G2>(
+    pos12: &Pose,
+    g1: &G1,
+    g2: &G2,
+    prediction: Real,
+    simplex: &mut VoronoiSimplex,
+    init_dir: Option<Vector>,
+    exact: impl FnOnce() -> Option<GJKResult>,
+) -> GJKResult
+where
+    G1: ?Sized + SupportMap,
+    G2: ?Sized + SupportMap,
+{
     let dir = if let Some(init_dir) = init_dir {
         init_dir
     } else if let Some(init_dir) = (pos12.translation).try_normalize() {
@@ -68,6 +88,9 @@ where
     let cpts = gjk::closest_points(pos12, g1, g2, prediction, true, simplex);
     if cpts != GJKResult::Intersection {
         return cpts;
+    }
+    if let Some(found) = exact() {
+        return found;
     }
 
     // The point is inside of the CSO: use the fallback algorithm

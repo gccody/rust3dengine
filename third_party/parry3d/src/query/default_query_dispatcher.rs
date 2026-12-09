@@ -806,19 +806,13 @@ where
                 }
             }
             // Modified for Ember: through the `_shapes` entry, which gives
-            // parallel cylinders their exact contact.
-            #[cfg(feature = "dim3")]
-            (ShapeType::Cylinder, ShapeType::Cylinder) => {
-                contact_manifold_pfm_pfm_shapes(pos12, shape1, shape2, normal_constraints1, normal_constraints2, prediction, manifold)
-            }
+            // parallel cylinders and overlaps through a cuboid's or a
+            // cylinder's flat face their exact contact.
             _ => {
-                if let (Some(pfm1), Some(pfm2)) = (
-                    shape1.as_polygonal_feature_map(),
-                    shape2.as_polygonal_feature_map(),
-                ) {
-                    contact_manifold_pfm_pfm(
-                        pos12, pfm1.0, pfm1.1, normal_constraints1, pfm2.0, pfm2.1, normal_constraints2, prediction, manifold,
-                    )
+                if shape1.as_polygonal_feature_map().is_some()
+                    && shape2.as_polygonal_feature_map().is_some()
+                {
+                    contact_manifold_pfm_pfm_shapes(pos12, shape1, shape2, normal_constraints1, normal_constraints2, prediction, manifold)
                 } else {
                     return Err(Unsupported);
                 }

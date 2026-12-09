@@ -180,19 +180,40 @@ project README). The fixed problems are listed there; still open:
   comparison has not been rerun since). Measured on 500 cylinders spawned
   into a 0.2 m cube (`first_steps_of_a_pile_up`, quiet machine, 2026-12-09)
   the first two steps take ~183 and ~101 ms. What is left of the first
-  step: the solve (60–80 ms on the workers: ~125,000 constraints in hundreds
-  of colours, one stage barrier each), the contact update (~45 ms) and
-  applying the begin-touch transitions (~20 ms; the loop that emits events,
-  wakes bodies, merges islands and links contacts is serial, ~120 ns a
-  transition). Of the second: removing the ~109,000 separated pairs
-  (~95–105 ms: unlinking each edge and swap-moving the last one ~20 ms,
-  persistent-island unlinks ~17 ms, colour, wake-up and stop events ~15 ms,
-  moving and freeing the pairs ~20 ms, the edge map ~5 ms). Freeing every
-  pair's buffers and the island bookkeeping could go in bulk (compacting the
-  edges once instead of swap-removing each) at the cost of the mirrored
-  tables' incremental upkeep. Tilted cylinders and the other round pairs
-  without a dedicated contact (cylinder against capsule, cone, convex)
-  still use EPA.
+  step: the solve (60–80 ms), the contact update (~45 ms) and applying the
+  begin-touch transitions (~18 ms). Of the second: removing the ~109,000
+  separated pairs (~95–105 ms: unlinking each edge and swap-moving the last
+  one ~20 ms, persistent-island unlinks ~17 ms, colour, wake-up and stop
+  events ~15 ms, moving and freeing the pairs ~20 ms, the edge map ~5 ms).
+  Freeing every pair's buffers and the island bookkeeping could go in bulk
+  (compacting the edges once instead of swap-removing each) at the cost of
+  the mirrored tables' incremental upkeep.
+  - *The solve is bound by memory bandwidth.* Its 31,403 SIMD contact
+    chunks (553 colours, 1,179 serial overflow chunks) hold 2,448 bytes of
+    constraint and 720 of builder each, ~100 MB, swept about 16 times a step
+    (constraint generation, warm start, biased solve and stabilisation in
+    each of the 4 substeps, 2 position passes, impulse write-back). On 2, 4,
+    10 and 20 threads it took 150, 115, 78 and 105 ms (loaded machine). Capping
+    the solver's workers at 10 (83 → 72 ms) or at the claims of a typical
+    colour (7 workers, 83 → 78 ms) was not kept: it depends on this machine's
+    two hardware threads per core and shrinks under load. What would help is
+    fewer bytes per constraint.
+  - *Begin-touch transitions.* Of the ~18 ms (2026-12-09, 15 interleaved
+    runs) the sort takes ~1 ms, the serial loop ~11 ms and the deferred
+    colouring ~6 ms. Gathering each transition's read-only inputs on the
+    thread pool, skipping wake-ups that are no-ops, linking islands through
+    redirects instead of reading each body's island, and writing the colours
+    in edge order took the phase only from 18.3 to 17.0 ms, so it was not
+    kept. With island links, wake-ups and colouring all skipped the loop still
+    takes ~5 ms: a collision event per transition (a lock and a push) and the
+    write of each pair's event state, a cache miss each; the links cost ~4 ms.
+  - *Round pairs.* Overlaps through a cuboid's or cylinder's flat face and
+    crossing cylinder sides are exact now (see `third_party/README.md`).
+    Rims against sides, edges and deep tangles still use EPA: 2,105 calls a
+    step in the 50 steps after the pile's first, ~8 µs each (~18 ms of thread
+    time a step), against none for boxes and capsules. Rim against rim has no
+    closed form; an iterative exact contact would have to beat EPA's
+    convergence on the round side.
 * **Pile-ups stay compact once separated, so their median step is
   0.1–1.9 ms above what it was** (position iterations remove overlap
   without the velocity that used to scatter the bodies; the averages fell
@@ -291,4 +312,10 @@ ahead on every stage except two numbers:
   0.41 ms), and the calling thread cannot run the step itself: rapier's
   parallel passes would then use the global pool. Ideas: keep the pool's
   workers spinning across back-to-back steps (rayon has no such setting), a
-  cheaper cuboid–triangle manifold for boxes resting above a mesh.
+  cheaper cuboid–triangle manifold for boxes resting above a mesh. Measured
+  again on 2026-12-09: sync 0.042 ms (bodies 0.015, vehicles 0.016),
+  write-back 0.086 ms (bodies 0.030, wheels 0.019, transforms 0.027), the
+  same. (The ~1.5 ms `sim: frame end` of `traffic_step` is the silent mock
+  audio backend mixing a block of the cars' engine voices each frame, ~1 ms;
+  with a device that runs on the audio thread, and the voices' own update
+  takes 0.013 ms.)
