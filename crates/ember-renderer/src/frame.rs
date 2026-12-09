@@ -984,9 +984,15 @@ pub struct DecalDesc {
     pub roughness: f32,
     /// Metalness painted when [`Self::affect_surface`] is on (0–1).
     pub metallic: f32,
-    /// Linear emission (strength included, 0–1000 per channel), multiplied with the colour
-    /// texture and the coverage and added to the surface's own emission.
+    /// Roughness (G) and metalness (B) map (linear, the glTF layout) multiplying
+    /// [`Self::roughness`] and [`Self::metallic`]; `None`: the constants alone.
+    pub surface_texture: Option<TextureHandle>,
+    /// Linear emission (strength included, 0–1000 per channel), multiplied with the
+    /// emission texture (else the colour texture) and the coverage and added to the
+    /// surface's own emission.
     pub emission: Vec3,
+    /// Emission colour map (sRGB); `None`: emission takes the colour texture's colour.
+    pub emission_texture: Option<TextureHandle>,
     /// Draw order: higher values are layered on top; equal values keep submission order.
     pub sort: i32,
     /// Decal layers the decal paints (bit `i` = layer `i + 1`): only surfaces whose
@@ -1008,7 +1014,9 @@ impl Default for DecalDesc {
             affect_surface: false,
             roughness: 0.5,
             metallic: 0.0,
+            surface_texture: None,
             emission: Vec3::ZERO,
+            emission_texture: None,
             sort: 0,
             cull_mask: u8::MAX,
         }

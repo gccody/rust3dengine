@@ -447,10 +447,16 @@ pub fn scene_assets(world: &World) -> SceneAssets {
         for (t, usage) in [
             (d.texture, TextureUse::Color),
             (d.normal_texture, TextureUse::Normal),
+            (d.surface_texture, TextureUse::Data),
+            (d.emission_texture, TextureUse::Color),
         ] {
             if let Some(t) = t {
                 out.textures.insert((t, usage));
             }
+        }
+        // A decal's material asset: its textures are read like a mesh's.
+        if let Some(m) = d.material {
+            out.materials.insert(m);
         }
     }
     out

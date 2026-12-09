@@ -1975,15 +1975,27 @@ impl SceneRenderer {
             &mut |path| self.particle_texture(ctx, assets, path),
         );
         self.particles = particles;
-        for (id, decal) in crate::decals::gather(world, &inactive) {
+        for (id, mut decal) in crate::decals::gather(world, &inactive) {
+            // A material asset supplies the maps and values (one that does not load leaves
+            // the decal's own; the asset cache reports why).
+            if let Some(m) = decal
+                .material
+                .clone()
+                .and_then(|path| self.material_asset(assets, &path))
+            {
+                decal = decal.with_material(&m);
+            }
             let mut load = |path: &Option<String>, usage: TextureUse| match path {
                 Some(p) => self.texture(ctx, assets, p, usage).map(Some).ok_or(()),
                 None => Ok(None),
             };
-            let texture = load(&decal.texture, TextureUse::Color);
-            let normal = load(&decal.normal_texture, TextureUse::Normal);
-            if let Some(desc) = crate::decals::describe(&decal, drawn(id).matrix(), texture, normal)
-            {
+            let textures = [
+                load(&decal.texture, TextureUse::Color),
+                load(&decal.normal_texture, TextureUse::Normal),
+                load(&decal.surface_texture, TextureUse::Data),
+                load(&decal.emission_texture, TextureUse::Color),
+            ];
+            if let Some(desc) = crate::decals::describe(&decal, drawn(id).matrix(), textures) {
                 self.decals.push(desc);
             }
         }

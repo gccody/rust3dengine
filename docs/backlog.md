@@ -117,9 +117,7 @@ Remaining after the r4-gameplay fixes:
   behind closer geometry. Costs one extra target and ~log2(32) = 5
   fullscreen passes when any such material is on screen; blended surfaces
   need their own mask draw since they are not in the prepass.
-* Custom shaders (r6): WGSL hooks only (no node graph, by design). Decals: opaque and
-  masked surfaces only; a colour texture plus a normal map rather than a full
-  material asset (roughness, metalness and emission are constants per decal).
+* Custom shaders (r6): WGSL hooks only (no node graph, by design).
 * Particles: trails are CPU-expanded strips (at most 2¹⁹ points per frame).
 
 ## Godot comparison (`projects/brackeys3d`, 2026-12-04)

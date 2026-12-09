@@ -608,11 +608,14 @@ the opaque surfaces inside it. They are screen-space decals in two steps:
    world position from the resolved prepass depth, moves it into box space, discards outside
    the box, fades over `depth_fade` near the front and back and by the angle between the
    prepass normal and the projection (`angle_fade` is the cosine where the fade ends; it
-   reaches full strength 0.25 later), samples the colour texture (sRGB) and normal map
-   (tangent space in box axes) and blends ("over", in draw order): layer 0 accumulates
+   reaches full strength 0.25 later), samples the colour texture (sRGB), normal map
+   (tangent space in box axes), surface map (`surface_texture`: roughness in G, metalness in
+   B, the glTF layout, multiplying `roughness` and `metallic`) and emission map
+   (`emission_texture`, sRGB) and blends ("over", in draw order): layer 0 accumulates
    colour × alpha, layer 1 the world normal × weight, layer 2 the decal's roughness and
-   metalness × alpha (only with `affect_surface`) and layer 3 its emission × the texture's
-   colour × alpha (only with a non-zero `emission`). Decals are drawn in ascending `sort`, equal
+   metalness × alpha (only with `affect_surface`) and layer 3 its emission × the emission
+   map's colour (else the colour texture's) × alpha (only with a non-zero `emission`). The
+   four maps are one bind group per texture set; unused slots bind neutral placeholders. Decals are drawn in ascending `sort`, equal
    values in submission order, so overlaps layer deterministically. A decal only paints
    pixels whose draw shares one of its `cull_mask` bits with `DrawItem::decal_layers`
    (read from the prepass target's blue channel; layers 1–8, `DECAL_LAYER_COUNT`): draws
@@ -629,6 +632,13 @@ Moving objects are kept out with decal layers: a decal paints everything in its 
 including a character walking through it, unless the character's draw is on a layer the
 decal's `cull_mask` leaves out (e.g. characters on layer 2, static decals painting only
 layer 1, `ember_core::decal::STATIC_DECAL_LAYERS`).
+
+Transparent (blended) surfaces receive no decals, by design: the decal buffer holds one
+surface per pixel, the opaque one whose depth the prepass recorded, and a blended surface
+in front of it writes no depth to project from. Painting them would mean evaluating every
+decal inside the blended forward shader (a per-pixel decal list plus all decal textures
+bound there, where the fragment stage has no sampled-texture slots left), for surfaces that
+are usually glass, water or effects.
 
 Invalid decals (non-finite or degenerate transforms) are skipped; mirrored transforms are
 drawn unmirrored along X; colours, strengths and fades are clamped. Without decals a 1×1
@@ -1210,11 +1220,14 @@ of the lights uniform, so they cost nothing per draw.
 
 - Decals: the `decal` component (`ember_core::decal::Decal`: `size`, `color`, `texture`,
   `normal_texture`, `normal_strength`, `max_angle` in degrees, `depth_fade`, `affect_color`,
-  `affect_surface`, `roughness`, `metallic`, `emission` × `emission_strength`, `sort`,
-  `cull_mask`) of active entities becomes a `DecalDesc` (`crate::decals` in the runtime), box =
-  entity transform × `size`, in ascending entity order. A decal whose colour texture fails to
-  load is skipped (the error is reported) instead of drawing a solid box; a failed normal map
-  only drops the normals. Created from the editor's Create menu (*Decal*, facing the surface
+  `affect_surface`, `roughness`, `metallic`, `surface_texture`, `emission` ×
+  `emission_strength`, `emission_texture`, `sort`, `cull_mask`, `material`) of active
+  entities becomes a `DecalDesc` (`crate::decals` in the runtime), box = entity transform ×
+  `size`, in ascending entity order. A `material` asset replaces the colour (tinted by the
+  decal's), maps, roughness, metalness and emission with the material's
+  (`Decal::with_material`; one that does not load leaves the decal's own). A decal whose
+  colour texture fails to load is skipped (the error is reported) instead of drawing a solid
+  box; a failed normal, surface or emission map only drops that map. Created from the editor's Create menu (*Decal*, facing the surface
   it was placed on). Mesh renderers' `decal_layers` (default layer 1) and
   `double_sided_shadows` (default on; off culls back faces in shadow passes, Godot's
   single-sided shadows) become the draw's `decal_layers` and `single_sided_shadows`.
