@@ -15,7 +15,10 @@
 //!   and nothing else. Probes that end up inside geometry (they see mostly back faces) are
 //!   marked invalid and skipped by the interpolation, which keeps walls from leaking.
 //!   Lightmaps were the alternative; probes need no second UV set, no unwrapping and no
-//!   atlas, work on dynamic and skinned objects alike, and bake in seconds.
+//!   atlas, work on dynamic and skinned objects alike, and bake in seconds. Probes also
+//!   make light that changes affordable: a dynamic volume
+//!   ([`crate::Renderer::relight_irradiance_volumes`]) captures a few of its probes again
+//!   per frame, through the bake's own path, and blends them in.
 //! * **Area lights.** Windows, light panels and screens are not points. An
 //!   [`AreaLightDesc`] is a rectangle or a disc. Its diffuse light is the exact form factor
 //!   of the shape (integrated edge by edge, clipped at the surface's horizon), so light
@@ -428,6 +431,45 @@ impl Default for IrradianceBakeSettings {
             resolution: 32,
         }
     }
+}
+
+/// Largest number of probes one [`IrradianceRelightRequest`] lights per call.
+pub const MAX_RELIGHT_PROBES: u32 = 256;
+
+/// Lights some probes of an uploaded irradiance volume again (dynamic GI, see
+/// [`crate::Renderer::relight_irradiance_volumes`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IrradianceRelightRequest {
+    /// The volume (its probe counts come from its upload).
+    pub volume: IrradianceVolumeHandle,
+    /// Maps the unit box `[-1, 1]³` to the world: where the probes are captured from.
+    pub transform: Mat4,
+    /// Probes to light again by this call (`0..=`[`MAX_RELIGHT_PROBES`], at most one pass;
+    /// a call stops early when the last pass ends), continuing the volume's fixed order
+    /// where the last call stopped.
+    pub probes: u32,
+    /// Cube face size of each capture (clamped to [`BAKE_RESOLUTION_RANGE`]).
+    pub resolution: u32,
+    /// Passes over the probes before their light is shown, like a bake's bounces (clamped
+    /// to `1..=`[`MAX_BAKE_BOUNCES`]; changing it starts over).
+    pub bounces: u32,
+    /// Start over: drop the passes done so far (the lights changed since they began).
+    pub restart: bool,
+    /// Leave out the probes the volume's uploaded data marks as inside geometry (validity
+    /// 0): right for a volume uploaded from a bake, wrong for one uploaded empty.
+    pub skip_buried: bool,
+}
+
+/// What one [`IrradianceRelightRequest`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IrradianceRelightStep {
+    /// Probes lit again.
+    pub probes: u32,
+    /// Probes in one pass over the volume (every probe, or every probe outside geometry
+    /// with `skip_buried`): the order wraps around after that many.
+    pub pass: u32,
+    /// The last pass of the bounces ended: the volume now blends towards its new light.
+    pub finished: bool,
 }
 
 /// Progress of an irradiance bake.

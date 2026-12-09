@@ -641,6 +641,16 @@ component's `data`, so a bake is an asset write plus one undoable component
 edit, and a shipped game only loads the file. Each `SceneRenderer` keeps its
 own uploads (`LightingCache`), like reflection probe captures.
 
+A volume whose `update` is `OnLightChange` or `Realtime` (dynamic GI) gets an
+upload of its own, never shared, because the renderer rewrites its probes:
+`LightingCache::relight` hands `Renderer::relight_irradiance_volumes` a few
+probes per frame (the scene's `environment.dynamic_gi` budget), and the
+renderer runs the bake's own captures over frames and blends the finished
+result in. The trigger lives in the runtime, which sees the extracted lights:
+it compares each frame's lights that reach the box, and the sky, with what
+the running relight started from. The renderer only knows requests, so a
+tool can drive relights its own way.
+
 A bake needs a GPU, which the editor model does not own, so it is split in
 two: `EditorCore` holds the queue and its state (`core::lighting::LightBake`:
 queued, running with progress, finished, failed, cancelled; reachable over

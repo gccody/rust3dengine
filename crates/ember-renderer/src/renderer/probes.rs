@@ -380,7 +380,7 @@ impl Renderer {
         }
         self.before_queue_writes();
         let settings = capture_settings(frame.settings);
-        let saved = self.begin_capture();
+        let saved = self.begin_capture(ctx, super::CaptureKind::Probes);
         let mut results = Vec::with_capacity(requests.len());
         for (request, checked) in requests.iter().zip(checked) {
             if let Err(e) = checked {
@@ -544,7 +544,7 @@ impl Renderer {
         let settings = capture_settings(frame.settings);
         let faces = capture_faces_texture(&ctx.device, "probe capture faces", size);
         // Set the regular view's targets aside; capture-sized ones are created on demand.
-        let saved = self.begin_capture();
+        let saved = self.begin_capture(ctx, super::CaptureKind::Probes);
         for face in 0..6 {
             self.capture_face(ctx, frame, &settings, position, face, &faces);
         }
@@ -555,9 +555,14 @@ impl Renderer {
     }
 
     /// Enters capture mode: the regular view's size-dependent targets are set aside (and
-    /// returned, to hand to [`Self::end_capture`]) and every frame encoded until then
-    /// outputs raw radiance.
-    pub(super) fn begin_capture(&mut self) -> Option<crate::targets::Targets> {
+    /// returned, to hand to [`Self::end_capture`]), the capture storage of `kind` is
+    /// swapped in (see `ViewStorage`) and every frame encoded until then outputs raw
+    /// radiance.
+    pub(super) fn begin_capture(
+        &mut self,
+        ctx: &GpuContext,
+        kind: super::CaptureKind,
+    ) -> Option<crate::targets::Targets> {
         if self.unrecorded_plan {
             // The main view's last prepared frame will not be recorded (the capture
             // rewrites the shared uniforms, so `record` refuses it): the shadow depth it
@@ -565,7 +570,15 @@ impl Renderer {
             self.shadow_cache.clear();
             self.cascade_cache = [None; crate::shadow::MAX_CASCADES];
         }
-        self.swap_view_storage();
+        if kind == super::CaptureKind::Irradiance && self.gi_storage.is_none() {
+            self.gi_storage = Some(Box::new(super::ViewStorage::new(
+                &ctx.device,
+                &self.pipelines,
+                &self.view_buffer,
+            )));
+        }
+        self.swap_view_storage(kind);
+        self.capture_kind = Some(kind);
         let saved = self.targets.take();
         self.capture_session = self.capture_session.wrapping_add(1);
         self.lighting_group = None;
@@ -575,20 +588,29 @@ impl Renderer {
         saved
     }
 
-    /// Leaves capture mode and restores the regular view's targets.
+    /// Leaves capture mode and restores the regular view's targets and storage.
     pub(super) fn end_capture(&mut self, saved: Option<crate::targets::Targets>) {
         self.capturing = false;
-        self.swap_view_storage();
+        if let Some(kind) = self.capture_kind.take() {
+            self.swap_view_storage(kind);
+        }
         self.targets = saved;
         self.lighting_group = None;
         self.tonemap_group = None;
         self.tonemap_dof_group = None;
     }
 
-    /// Exchanges the main view's draws and shadows with the captures' (see
+    /// Exchanges the main view's draws and shadows with the capture storage of `kind` (see
     /// `ViewStorage`): called on entering and leaving capture mode.
-    fn swap_view_storage(&mut self) {
-        let other = &mut *self.capture_storage;
+    fn swap_view_storage(&mut self, kind: super::CaptureKind) {
+        let slot = match kind {
+            super::CaptureKind::Probes => &mut self.capture_storage,
+            super::CaptureKind::Irradiance => &mut self.gi_storage,
+        };
+        // Always there: created with the renderer or by `begin_capture`.
+        let Some(mut other) = slot.take() else {
+            return;
+        };
         std::mem::swap(&mut self.scratch, &mut other.scratch);
         std::mem::swap(&mut self.draw_buffer, &mut other.draw_buffer);
         std::mem::swap(&mut self.instance_buffer, &mut other.instance_buffer);
@@ -603,6 +625,11 @@ impl Renderer {
         std::mem::swap(&mut self.shadow_cache, &mut other.shadow_cache);
         std::mem::swap(&mut self.cascade_cache, &mut other.cascade_cache);
         std::mem::swap(&mut self.shadow_session, &mut other.shadow_session);
+        let slot = match kind {
+            super::CaptureKind::Probes => &mut self.capture_storage,
+            super::CaptureKind::Irradiance => &mut self.gi_storage,
+        };
+        *slot = Some(other);
     }
 
     /// Renders cube face `face` of the view from `position` into layer `face` of `faces`

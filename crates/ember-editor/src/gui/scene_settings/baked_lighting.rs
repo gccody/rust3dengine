@@ -1,17 +1,22 @@
-//! Baked lighting: the scene's irradiance volumes and the button that bakes
-//! them all. The volumes themselves are components (their probes, bounces
-//! and data are edited in the inspector), so this section owns no setting;
-//! it is here because "bake the lighting" is a scene-wide operation that
-//! people look for next to the other lighting settings. The bake runs
-//! through the shared [`super::super::commands::Command::BakeLighting`], so the button, the menu
+//! Baked lighting: the scene's irradiance volumes, the button that bakes
+//! them all, and the budget of the dynamic ones. The volumes themselves are
+//! components (their probes, bounces, data and update mode are edited in the
+//! inspector); the section is here because "bake the lighting" is a
+//! scene-wide operation that people look for next to the other lighting
+//! settings, and the dynamic volumes' budget is shared by all of them. The
+//! bake runs through the shared
+//! [`super::super::commands::Command::BakeLighting`], so the button, the menu
 //! and the palette agree on when it is available.
 
 use egui::{RichText, Ui};
 use ember_runtime::core::World;
-use ember_runtime::core::lighting::IrradianceVolume;
+use ember_runtime::core::lighting::{
+    GiUpdate, IrradianceVolume, MAX_GI_BLEND_TIME, MAX_RELIGHT_PROBES_PER_FRAME,
+};
 
 use super::super::icons;
 use super::super::lighting_ui;
+use super::super::prop_rows;
 use super::super::theme::PALETTE;
 use super::section::{PanelAction, Section, SectionCtx};
 
@@ -27,6 +32,18 @@ pub fn volumes_summary(total: usize, baked: usize) -> String {
         ),
         n => format!("{n} irradiance volumes, {baked} baked"),
     }
+}
+
+/// Active volumes of `world` that are relit while the game runs.
+fn count_dynamic(world: &World) -> usize {
+    crate::core::lighting::active_volumes(world)
+        .iter()
+        .filter(|id| {
+            world
+                .get::<IrradianceVolume>(**id)
+                .is_some_and(|v| v.update != GiUpdate::Static)
+        })
+        .count()
 }
 
 /// Active volumes of `world` and how many of them carry baked data.
@@ -54,8 +71,39 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
     if let Some(cmd) = lighting_ui::bake_controls(u, ctx.bake, None, blocked) {
         ctx.actions.push(PanelAction::Command(cmd));
     }
-    // No setting of this section changes.
-    false
+    prop_rows::subheading(u, "Dynamic volumes");
+    let dynamic = count_dynamic(ctx.world);
+    u.label(
+        RichText::new(if dynamic == 0 {
+            "No volume is relit at run time (set a volume's Update to On Light Change or Realtime)."
+                .to_owned()
+        } else {
+            format!("{dynamic} relit at run time")
+        })
+        .small()
+        .color(PALETTE.text_dim),
+    );
+    let d = &ctx.defaults.environment.dynamic_gi;
+    let s = &mut ctx.settings.environment.dynamic_gi;
+    let mut c = prop_rows::drag_u32(
+        u,
+        "Probes per frame",
+        "Probes the dynamic volumes light again per frame, together, served in turn. Each is about six small renders of the scene (a bake's probe); a relight of a volume takes its usable probes times its bounces divided by this many frames. 0 pauses them.",
+        &mut s.probes_per_frame,
+        d.probes_per_frame,
+        0..=MAX_RELIGHT_PROBES_PER_FRAME,
+    );
+    c |= prop_rows::drag(
+        u,
+        "Blend time",
+        "Seconds over which a finished relight's light replaces the old one (the time constant of a smooth fade; 0 switches at once).",
+        &mut s.blend_time,
+        d.blend_time,
+        0.05,
+        0.0..=MAX_GI_BLEND_TIME,
+        " s",
+    );
+    c
 }
 
 /// The section.
@@ -63,8 +111,8 @@ pub const SECTION: Section = Section {
     id: "baked_lighting",
     title: "Baked Lighting",
     icon: icons::LIGHTBULB,
-    keywords: "irradiance probes gi global illumination bounce bake volume indirect",
-    owns: &[],
+    keywords: "irradiance probes gi global illumination bounce bake volume indirect dynamic realtime relight",
+    owns: &["environment.dynamic_gi"],
     enabled: None,
     default_open: false,
     body,
@@ -95,7 +143,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count_volumes(&world), (2, 1));
+        assert_eq!(count_dynamic(&world), 0);
+        world.get_mut::<IrradianceVolume>(a).unwrap().update = GiUpdate::Realtime;
+        assert_eq!(count_dynamic(&world), 1);
         world.insert(b, ember_runtime::core::Inactive {}).unwrap();
         assert_eq!(count_volumes(&world), (1, 0));
+        world.insert(a, ember_runtime::core::Inactive {}).unwrap();
+        assert_eq!(count_dynamic(&world), 0, "inactive volumes are not relit");
     }
 }

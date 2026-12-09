@@ -1,6 +1,6 @@
 //! GPU tests for the round-6 lighting features: baked irradiance volumes (bounce light,
 //! no sky leaking into closed rooms, probe validity), screen-space reflections, volumetric
-//! fog light shafts and area lights. Each asserts that the effect shows in the pixels.
+//! fog light shafts and area lights. Dynamic volumes relight and blend their probes. Each asserts that the effect shows in the pixels.
 //! Skip without an adapter.
 
 mod common;
@@ -9,8 +9,9 @@ use common::*;
 use ember_renderer::glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use ember_renderer::{
     AreaLightDesc, AreaLightShape, BakeStatus, CameraDesc, DirectionalLightDesc, DrawItem,
-    FrameDesc, GpuContext, IrradianceBakeSettings, IrradianceVolumeData, IrradianceVolumeDesc,
-    MaterialParams, MeshData, MeshHandle, PointLightDesc, RenderSettings, Renderer, Tonemapper,
+    FrameDesc, GpuContext, IrradianceBakeSettings, IrradianceRelightRequest, IrradianceRelightStep,
+    IrradianceVolumeData, IrradianceVolumeDesc, MaterialParams, MeshData, MeshHandle,
+    PointLightDesc, RenderSettings, Renderer, Tonemapper,
 };
 
 const SIZE: u32 = 128;
@@ -437,6 +438,229 @@ fn volumes_are_validated_freed_and_ignored_once_destroyed() {
     assert_eq!(renderer.irradiance_volume_counts(volume), None);
     let gone = render(&mut renderer, &ctx, &frame, 64, 64).mean_rgb(32, 32, 4);
     assert!(gone.x < 2.0, "a destroyed volume is ignored: {gone}");
+}
+
+/// Sum of the constant terms of the usable probes (the volume's overall brightness).
+fn total_light(data: &IrradianceVolumeData) -> f32 {
+    data.probes
+        .iter()
+        .filter(|p| p.validity > 0.0)
+        .map(|p| p.coefficients[0].length())
+        .sum()
+}
+
+/// Relights every probe of `volume` over the bake's two bounces (24 probes per call, the
+/// first starting over), showing the result at once. Returns the calls it took.
+fn relight(
+    ctx: &GpuContext,
+    renderer: &mut Renderer,
+    frame: &FrameDesc<'_>,
+    volume: ember_renderer::IrradianceVolumeHandle,
+) -> u32 {
+    for call in 1..=10 {
+        let request = IrradianceRelightRequest {
+            volume,
+            transform: interior(),
+            probes: 24,
+            resolution: 16,
+            bounces: 2,
+            restart: call == 1,
+            skip_buried: true,
+        };
+        let step = renderer
+            .relight_irradiance_volumes(ctx, frame, &[request], 0.016, 0.0)
+            .remove(0)
+            .expect("relight");
+        assert_eq!(step.pass, 48, "every probe of the room is usable");
+        assert_eq!(step.probes, 24);
+        if step.finished {
+            return call;
+        }
+    }
+    panic!("the relight never finished");
+}
+
+#[test]
+fn dynamic_volumes_follow_light_changes() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(1.0));
+    let items = room(cube, true);
+    let settings = dark_settings();
+    let sun = DirectionalLightDesc {
+        direction: Vec3::new(0.05, -1.0, 0.1),
+        color: Vec3::ONE,
+        intensity: 6.0,
+        cast_shadows: true,
+    };
+    let lit = FrameDesc {
+        draws: &items,
+        sun: Some(sun),
+        ..FrameDesc::new(room_camera(), &settings)
+    };
+    let dark = FrameDesc { sun: None, ..lit };
+    let baked = bake(&ctx, &mut renderer, &lit, [4, 3, 4], interior());
+    let volume = renderer.create_irradiance_volume(&ctx, &baked).unwrap();
+    let volumes = [volume_desc(volume)];
+    let (x, y) = (SIZE / 2, SIZE / 3);
+    let wall = |renderer: &mut Renderer, frame: &FrameDesc<'_>| {
+        let shown = FrameDesc {
+            irradiance_volumes: &volumes,
+            ..*frame
+        };
+        render(renderer, &ctx, &shown, SIZE, SIZE).mean_luma(x, y, 6)
+    };
+    let bounced = wall(&mut renderer, &lit);
+    assert!(
+        bounced > 10.0,
+        "the bake bounces light onto the wall: {bounced}"
+    );
+
+    // The sun goes out: two passes of two calls each, and no light is left.
+    assert_eq!(relight(&ctx, &mut renderer, &dark, volume), 4);
+    let out = renderer.read_irradiance_volume(&ctx, volume).unwrap();
+    assert!(
+        total_light(&out) < total_light(&baked) * 1e-3,
+        "{} -> {}",
+        total_light(&baked),
+        total_light(&out)
+    );
+    let unlit = wall(&mut renderer, &dark);
+    assert!(unlit < 2.0, "no light left on the wall: {unlit}");
+
+    // It comes back: a relight is the bake again, spread over calls.
+    relight(&ctx, &mut renderer, &lit, volume);
+    let back = renderer.read_irradiance_volume(&ctx, volume).unwrap();
+    for (i, (a, b)) in back.probes.iter().zip(&baked.probes).enumerate() {
+        let (a, b) = (a.coefficients[0], b.coefficients[0]);
+        assert!(
+            (a - b).length() <= 0.02 * b.length() + 1e-4,
+            "probe {i}: relit {a} vs baked {b}"
+        );
+    }
+    let relit = wall(&mut renderer, &lit);
+    render(
+        &mut renderer,
+        &ctx,
+        &FrameDesc {
+            irradiance_volumes: &volumes,
+            ..lit
+        },
+        SIZE,
+        SIZE,
+    )
+    .save("gi_room_relit");
+    assert!(
+        (relit - bounced).abs() < 1.0,
+        "relit wall {relit} vs baked {bounced}"
+    );
+    assert!(!renderer.irradiance_volume_settling(volume));
+}
+
+#[test]
+fn relit_probes_blend_in_and_snap_once_settled() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    // Eight red probes in an empty black scene: relit, they go black.
+    let mut data = IrradianceVolumeData::uniform([2, 2, 2], Vec3::X).unwrap();
+    data.probes[0].validity = 0.0;
+    let volume = renderer.create_irradiance_volume(&ctx, &data).unwrap();
+    let settings = dark_settings();
+    let frame = FrameDesc::new(room_camera(), &settings);
+    let request = IrradianceRelightRequest {
+        volume,
+        transform: Mat4::from_scale(Vec3::splat(2.0)),
+        probes: 3,
+        resolution: 8,
+        bounces: 1,
+        restart: false,
+        skip_buried: true,
+    };
+    let red = |renderer: &Renderer, i: usize| {
+        renderer
+            .read_irradiance_volume(&ctx, volume)
+            .unwrap()
+            .probes[i]
+            .coefficients[0]
+            .x
+    };
+    // Calls of three: the pass of the seven usable probes ends in the third call, and
+    // nothing shows before it does.
+    let mut steps = Vec::new();
+    for _ in 0..2 {
+        let step = renderer
+            .relight_irradiance_volumes(&ctx, &frame, &[request], 0.1, 1.0)
+            .remove(0)
+            .unwrap();
+        steps.push((step.probes, step.pass, step.finished));
+    }
+    assert_eq!(red(&renderer, 1), 1.0, "unchanged until the pass ends");
+    assert!(!renderer.irradiance_volume_settling(volume));
+    let step = renderer
+        .relight_irradiance_volumes(&ctx, &frame, &[request], 0.1, 1.0)
+        .remove(0)
+        .unwrap();
+    steps.push((step.probes, step.pass, step.finished));
+    assert_eq!(
+        steps,
+        [(3, 7, false), (3, 7, false), (1, 7, true)],
+        "the buried probe is left out; a call ends at the end of a pass"
+    );
+    assert!(renderer.irradiance_volume_settling(volume));
+    // The shown probes move towards black by 1 − e^(−0.1) in that call.
+    let expected = (-0.1f32).exp();
+    for i in 1..8 {
+        let v = red(&renderer, i);
+        assert!((v - expected).abs() < 0.01, "probe {i}: {v} vs {expected}");
+    }
+    let shown = renderer.read_irradiance_volume(&ctx, volume).unwrap();
+    assert_eq!(
+        shown.probes[0].validity, 0.0,
+        "a skipped probe stays unused"
+    );
+    assert!(shown.probes[1..].iter().all(|p| p.validity == 1.0));
+    // Blending goes on without relights, then snaps exactly.
+    renderer.relight_irradiance_volumes(&ctx, &frame, &[], 0.2, 1.0);
+    let v = red(&renderer, 1);
+    assert!((v - (-0.3f32).exp()).abs() < 0.01, "{v}");
+    renderer.relight_irradiance_volumes(&ctx, &frame, &[], 10.0, 1.0);
+    assert!(!renderer.irradiance_volume_settling(volume));
+    assert_eq!(red(&renderer, 1), 0.0);
+
+    // Bad requests fail alone; a pass without skipping covers every probe.
+    let flat = IrradianceRelightRequest {
+        transform: Mat4::from_scale(Vec3::new(1.0, 0.0, 1.0)),
+        ..request
+    };
+    let all = IrradianceRelightRequest {
+        skip_buried: false,
+        probes: 0,
+        ..request
+    };
+    let other = renderer
+        .create_irradiance_volume(&ctx, &IrradianceVolumeData::new([1, 1, 1]).unwrap())
+        .unwrap();
+    assert!(renderer.destroy_irradiance_volume(other));
+    let gone = IrradianceRelightRequest {
+        volume: other,
+        ..request
+    };
+    let results = renderer.relight_irradiance_volumes(&ctx, &frame, &[flat, all, gone], 0.1, 1.0);
+    assert!(results[0].is_err());
+    assert_eq!(
+        results[1].as_ref().unwrap(),
+        &IrradianceRelightStep {
+            probes: 0,
+            pass: 8,
+            finished: false
+        }
+    );
+    assert!(results[2].is_err());
+    // A destroyed volume forgets its relight.
+    assert!(renderer.destroy_irradiance_volume(volume));
+    assert!(!renderer.irradiance_volume_settling(volume));
 }
 
 /// A mirror floor under a bright emissive red box, no other light.

@@ -354,7 +354,21 @@ mod without_a_gpu {
             draws: &draws,
             ..FrameDesc::new(camera, &settings)
         };
-        renderer.finish_irradiance_bake(&ctx, &frame).unwrap();
+        let baked = renderer.finish_irradiance_bake(&ctx, &frame).unwrap();
+        // Dynamic volumes blend their relit probes in with another one.
+        let volume = renderer.create_irradiance_volume(&ctx, &baked).unwrap();
+        let relight = crate::IrradianceRelightRequest {
+            volume,
+            transform: bake.transform,
+            probes: 1,
+            resolution: 8,
+            bounces: 1,
+            restart: false,
+            skip_buried: false,
+        };
+        for step in renderer.relight_irradiance_volumes(&ctx, &frame, &[relight], 0.1, 0.5) {
+            step.unwrap();
+        }
 
         let checked = CHECKED
             .lock()

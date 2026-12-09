@@ -8,6 +8,19 @@
 //! asset polling notices) and frees volumes the shown world no longer references when the
 //! world changes. Toggling an entity's activation does not reload anything.
 //!
+//! **Dynamic volumes.** A volume whose `update` is not `Static` gets an upload of its own
+//! (relighting changes its probes; a static upload is shared between entities): its baked
+//! file, or black probes when it has none. [`LightingCache::relight`] then hands the
+//! renderer a few probes per frame to light again
+//! (`ember_renderer::Renderer::relight_irradiance_volumes`, which also blends the new
+//! light in once a relight ends): `Realtime` volumes always, `OnLightChange` volumes from
+//! when the lights that reach their box or the sky changed until a relight that started
+//! after the last change ends (an unbaked one also once when first seen). Changes are found by comparing what
+//! the frame extracted (each light's position, colour, intensity, range, shadows) with
+//! what the last passes started from, so a script dimming a lamp counts like an edit in the
+//! editor. The scene's probe budget is shared in turn between the volumes that want it,
+//! starting from a rotating one in ascending entity order, so runs are deterministic.
+//!
 //! **Bakes.** A bake renders the scene from every probe (six small frames each) over
 //! several bounces. [`IrradianceBaker`] spreads that over frames: each call captures a
 //! bounded number of probes from the world as it is now, and the result comes back without
@@ -20,18 +33,20 @@
 //! The fog and reflection passes are skipped entirely while disabled.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use ember_core::assets::{AssetSource, normalize_path};
 use ember_core::glam::{Mat4, Vec3};
 use ember_core::lighting::{
-    self as core_lighting, AreaLight, AreaLightShape, IrradianceVolume, LightingQuality,
-    MAX_IRRADIANCE_FILE_BYTES,
+    self as core_lighting, AreaLight, AreaLightShape, DynamicGiSettings, GiUpdate,
+    IrradianceVolume, LightingQuality, MAX_IRRADIANCE_FILE_BYTES,
 };
+use ember_core::scene::{EnvironmentSettings, SkyGradient};
 use ember_core::{EntityId, GlobalTransform, World, world::Uid};
 use ember_renderer::{
-    AreaLightDesc, BakeProgress, GpuContext, IrradianceBakeSettings, IrradianceVolumeData,
-    IrradianceVolumeDesc, IrradianceVolumeHandle, Renderer,
+    AreaLightDesc, BakeProgress, DirectionalLightDesc, FrameDesc, GpuContext,
+    IrradianceBakeSettings, IrradianceRelightRequest, IrradianceVolumeData, IrradianceVolumeDesc,
+    IrradianceVolumeHandle, PointLightDesc, Renderer, SpotLightDesc,
 };
 
 /// The renderer's quality preset for a scene's.
@@ -249,10 +264,152 @@ struct CachedVolume {
     modified: Option<SystemTime>,
 }
 
+/// Where a dynamic volume's probes came from.
+#[derive(Clone, Debug, PartialEq)]
+enum DynamicSource {
+    /// Its volume file (normalized path) and the file's modification time when read.
+    File(String, Option<SystemTime>),
+    /// Nothing: an unbaked volume, uploaded black with these probe counts.
+    Unbaked([u32; 3]),
+}
+
+/// What a dynamic volume is lit by, as far as relights care: the sky and ambient light,
+/// and every light that can reach its box (see the module docs).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LightKey {
+    sky: SkyKey,
+    suns: Vec<DirectionalLightDesc>,
+    points: Vec<PointLightDesc>,
+    spots: Vec<SpotLightDesc>,
+    areas: Vec<AreaLightDesc>,
+}
+
+/// The environment settings that light a scene without lights.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkyKey {
+    hdri: Option<String>,
+    gradient: Option<SkyGradient>,
+    scalars: [f32; 6],
+    colors: [Vec3; 4],
+    show_skybox: bool,
+}
+
+impl SkyKey {
+    /// The sky and ambient part of `env`.
+    #[must_use]
+    pub fn new(env: &EnvironmentSettings) -> Self {
+        Self {
+            hdri: env.hdri.clone(),
+            gradient: env.sky_gradient,
+            scalars: [
+                env.ibl_intensity,
+                env.sky_intensity,
+                env.hdri_rotation,
+                env.flat_ambient_intensity,
+                env.ibl_max_radiance.unwrap_or(-1.0),
+                env.exposure_ev,
+            ],
+            colors: [
+                env.sky_tint,
+                env.ibl_tint,
+                env.flat_ambient_color,
+                env.clear_color,
+            ],
+            show_skybox: env.show_skybox,
+        }
+    }
+}
+
+impl LightKey {
+    /// The lights of `frame` that can reach the world box `bounds` (min, max), and `sky`.
+    #[must_use]
+    pub fn new(frame: &FrameDesc<'_>, bounds: (Vec3, Vec3), sky: &SkyKey) -> Self {
+        let reaches = |center: Vec3, range: f32| {
+            let nearest = center.clamp(bounds.0, bounds.1);
+            !range.is_finite() || nearest.distance_squared(center) <= range * range
+        };
+        Self {
+            sky: sky.clone(),
+            suns: frame
+                .sun
+                .iter()
+                .chain(frame.directional_lights)
+                .copied()
+                .collect(),
+            points: frame
+                .point_lights
+                .iter()
+                .filter(|l| reaches(l.position, l.range))
+                .copied()
+                .collect(),
+            spots: frame
+                .spot_lights
+                .iter()
+                .filter(|l| reaches(l.position, l.range))
+                .copied()
+                .collect(),
+            areas: frame
+                .area_lights
+                .iter()
+                .filter(|l| reaches(l.position, l.range))
+                .copied()
+                .collect(),
+        }
+    }
+}
+
+/// World-space bounds of the unit box under `transform`.
+fn box_bounds(transform: Mat4) -> (Vec3, Vec3) {
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for i in 0..8 {
+        let corner = Vec3::new(
+            if i & 1 == 0 { -1.0 } else { 1.0 },
+            if i & 2 == 0 { -1.0 } else { 1.0 },
+            if i & 4 == 0 { -1.0 } else { 1.0 },
+        );
+        let p = transform.transform_point3(corner);
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    (lo, hi)
+}
+
+/// A dynamic volume entity's own upload and relight state (see the module docs).
+#[derive(Debug)]
+struct DynamicVolume {
+    /// `None` when loading or uploading failed (retried once the source changes).
+    handle: Option<IrradianceVolumeHandle>,
+    source: DynamicSource,
+    /// Box transform, mode, capture size and bounces while the entity is shown this frame.
+    shown: Option<(Mat4, GiUpdate, u32, u32)>,
+    /// A relight is due (`OnLightChange`: the lights changed since the last one began).
+    due: bool,
+    /// The next relight request starts over (the lights changed during a relight).
+    restart: bool,
+    /// What the last relight started from (`None` until first seen).
+    lights: Option<LightKey>,
+    /// A relight error was reported (once per upload).
+    failed: bool,
+}
+
+impl DynamicVolume {
+    /// Whether it lights probes from a bake (skipping the ones inside geometry).
+    fn baked(&self) -> bool {
+        matches!(self.source, DynamicSource::File(..))
+    }
+}
+
 /// Baked irradiance volumes and area lights of the shown world (see the module docs).
 #[derive(Debug, Default)]
 pub struct LightingCache {
     volumes: BTreeMap<String, CachedVolume>,
+    /// Dynamic volume entities' own uploads.
+    dynamic: BTreeMap<EntityId, DynamicVolume>,
+    /// Rotates which dynamic volume is served first (gets the rounding of the budget).
+    rotation: usize,
+    /// When [`Self::relight`] last ran (its blend step).
+    last_relight: Option<Instant>,
     descs: Vec<IrradianceVolumeDesc>,
     area_lights: Vec<AreaLightDesc>,
     errors: Vec<String>,
@@ -280,6 +437,25 @@ impl LightingCache {
         self.volumes.values().filter(|v| v.handle.is_some()).count()
     }
 
+    /// Number of dynamic volume entities with an upload of their own.
+    #[must_use]
+    pub fn dynamic_volume_count(&self) -> usize {
+        self.dynamic.values().filter(|v| v.handle.is_some()).count()
+    }
+
+    /// The upload of dynamic volume entity `id` (for tools and tests).
+    #[must_use]
+    pub fn dynamic_volume(&self, id: EntityId) -> Option<IrradianceVolumeHandle> {
+        self.dynamic.get(&id).and_then(|v| v.handle)
+    }
+
+    /// Whether `OnLightChange` volume entity `id` has a relight due or under way (its
+    /// lights changed since the last one began).
+    #[must_use]
+    pub fn relight_due(&self, id: EntityId) -> bool {
+        self.dynamic.get(&id).is_some_and(|v| v.due)
+    }
+
     /// Load errors since the last call (each failed file is reported once).
     pub fn take_errors(&mut self) -> Vec<String> {
         std::mem::take(&mut self.errors)
@@ -288,6 +464,11 @@ impl LightingCache {
     /// Frees every uploaded volume.
     pub fn clear(&mut self, renderer: &mut Renderer) {
         for v in std::mem::take(&mut self.volumes).into_values() {
+            if let Some(h) = v.handle {
+                renderer.destroy_irradiance_volume(h);
+            }
+        }
+        for v in std::mem::take(&mut self.dynamic).into_values() {
             if let Some(h) = v.handle {
                 renderer.destroy_irradiance_volume(h);
             }
@@ -313,6 +494,29 @@ impl LightingCache {
                 renderer.destroy_irradiance_volume(h);
             }
         }
+        let mut changed = changed;
+        // Dynamic uploads of a changed file start over from it.
+        let stale: Vec<EntityId> = self
+            .dynamic
+            .iter()
+            .filter(|(_, v)| match &v.source {
+                DynamicSource::File(path, modified) => assets.modified(path) != *modified,
+                DynamicSource::Unbaked(_) => false,
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stale {
+            if let Some(v) = self.dynamic.remove(&id) {
+                if let DynamicSource::File(path, _) = &v.source {
+                    changed.push(path.clone());
+                }
+                if let Some(h) = v.handle {
+                    renderer.destroy_irradiance_volume(h);
+                }
+            }
+        }
+        changed.sort();
+        changed.dedup();
         changed
     }
 
@@ -336,11 +540,19 @@ impl LightingCache {
         self.descs.clear();
         let volumes = gather_volumes(world);
         self.evict_unused(renderer, world);
+        for v in self.dynamic.values_mut() {
+            v.shown = None;
+        }
         for entity in volumes {
-            let Some(path) = entity.volume.data.as_deref().filter(|p| !p.is_empty()) else {
-                continue;
+            let handle = if entity.volume.update == GiUpdate::Static {
+                let Some(path) = entity.volume.data.as_deref().filter(|p| !p.is_empty()) else {
+                    continue;
+                };
+                self.volume(ctx, renderer, assets, path)
+            } else {
+                self.dynamic_upload(ctx, renderer, assets, &entity)
             };
-            let Some(handle) = self.volume(ctx, renderer, assets, path) else {
+            let Some(handle) = handle else {
                 continue;
             };
             let entity = VolumeEntity {
@@ -352,6 +564,14 @@ impl LightingCache {
                 continue;
             }
             let counts = renderer_counts(renderer, handle).unwrap_or([1, 1, 1]);
+            if let Some(dynamic) = self.dynamic.get_mut(&entity.id) {
+                dynamic.shown = Some((
+                    transform,
+                    entity.volume.update,
+                    entity.volume.resolution_clamped(),
+                    entity.volume.bounces_clamped(),
+                ));
+            }
             self.descs.push(IrradianceVolumeDesc {
                 volume: handle,
                 transform,
@@ -368,6 +588,22 @@ impl LightingCache {
     /// reference goes: a re-bake, an edited `data` path or a deleted volume does not
     /// keep the old probes on the GPU. Checked every frame; scenes have few volumes.
     fn evict_unused(&mut self, renderer: &mut Renderer, world: &World) {
+        // Dynamic uploads belong to their entity while it stays dynamic (active or not).
+        let gone: Vec<EntityId> = self
+            .dynamic
+            .keys()
+            .filter(|id| {
+                world
+                    .get::<IrradianceVolume>(**id)
+                    .is_none_or(|v| v.update == GiUpdate::Static)
+            })
+            .copied()
+            .collect();
+        for id in gone {
+            if let Some(h) = self.dynamic.remove(&id).and_then(|v| v.handle) {
+                renderer.destroy_irradiance_volume(h);
+            }
+        }
         if self.volumes.is_empty() && self.bad_paths.is_empty() {
             return;
         }
@@ -437,6 +673,202 @@ impl LightingCache {
         };
         self.volumes.insert(key, CachedVolume { handle, modified });
         handle
+    }
+}
+
+impl LightingCache {
+    /// The own upload of dynamic volume entity `entity`, made (or made again, when its
+    /// file or, unbaked, its probe counts changed) on demand.
+    fn dynamic_upload(
+        &mut self,
+        ctx: &GpuContext,
+        renderer: &mut Renderer,
+        assets: &dyn AssetSource,
+        entity: &VolumeEntity,
+    ) -> Option<IrradianceVolumeHandle> {
+        let wanted = match entity.volume.data.as_deref().filter(|p| !p.is_empty()) {
+            Some(path) => match normalize_path(path) {
+                Ok(key) => DynamicSource::File(key, None),
+                Err(e) => {
+                    if self.bad_paths.insert(path.to_owned()) {
+                        self.errors.push(format!("irradiance volume {path}: {e}"));
+                    }
+                    return None;
+                }
+            },
+            None => DynamicSource::Unbaked(entity.volume.probe_counts_clamped()),
+        };
+        if let Some(v) = self.dynamic.get(&entity.id) {
+            let same = match (&v.source, &wanted) {
+                (DynamicSource::File(a, _), DynamicSource::File(b, _)) => a == b,
+                (a, b) => a == b,
+            };
+            if same {
+                return v.handle;
+            }
+            if let Some(h) = v.handle {
+                renderer.destroy_irradiance_volume(h);
+            }
+        }
+        let (source, data) = match wanted {
+            DynamicSource::File(key, _) => {
+                let modified = assets.modified(&key);
+                (
+                    DynamicSource::File(key.clone(), modified),
+                    load_volume(assets, &key),
+                )
+            }
+            DynamicSource::Unbaked(counts) => (
+                DynamicSource::Unbaked(counts),
+                IrradianceVolumeData::new(counts).map_err(|e| e.to_string()),
+            ),
+        };
+        let handle = match data.and_then(|d| {
+            renderer
+                .create_irradiance_volume(ctx, &d)
+                .map_err(|e| e.to_string())
+        }) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                self.errors
+                    .push(format!("dynamic irradiance volume {}: {e}", entity.id));
+                None
+            }
+        };
+        self.dynamic.insert(
+            entity.id,
+            DynamicVolume {
+                handle,
+                source,
+                shown: None,
+                due: false,
+                restart: false,
+                lights: None,
+                failed: false,
+            },
+        );
+        handle
+    }
+
+    /// Lights probes of this frame's dynamic volumes again within `settings`' budget and
+    /// blends earlier results in (see the module docs). `frame` is what the probes see (the
+    /// extracted scene and its lights), `sky` the scene's sky and ambient light. Does
+    /// nothing while no dynamic volume exists.
+    pub fn relight(
+        &mut self,
+        ctx: &GpuContext,
+        renderer: &mut Renderer,
+        frame: &FrameDesc<'_>,
+        settings: &DynamicGiSettings,
+        sky: &SkyKey,
+    ) {
+        if self.dynamic.is_empty() {
+            self.last_relight = None;
+            return;
+        }
+        let now = Instant::now();
+        let dt = self
+            .last_relight
+            .map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.25));
+        self.last_relight = Some(now);
+        // Who wants probes this frame.
+        let mut wanting: Vec<EntityId> = Vec::new();
+        for (id, v) in &mut self.dynamic {
+            let (Some(_), Some((transform, update, _, _))) = (v.handle, v.shown) else {
+                continue;
+            };
+            match update {
+                GiUpdate::Static => continue,
+                // Never restarted: lights changing every frame would starve it.
+                GiUpdate::Realtime => v.due = true,
+                GiUpdate::OnLightChange => {
+                    let key = LightKey::new(frame, box_bounds(transform), sky);
+                    if v.lights.as_ref() != Some(&key) {
+                        // A bake is current when first seen; black probes are not.
+                        let first = v.lights.is_none();
+                        if !first || !v.baked() {
+                            v.restart = v.due;
+                            v.due = true;
+                        }
+                        v.lights = Some(key);
+                    }
+                }
+            }
+            if v.due {
+                wanting.push(*id);
+            }
+        }
+        let mut requests = Vec::new();
+        let mut owners = Vec::new();
+        let mut left = settings.probes_per_frame_clamped();
+        if !wanting.is_empty() && left > 0 {
+            let start = self.rotation % wanting.len();
+            self.rotation = self.rotation.wrapping_add(1);
+            let n = wanting.len() as u32;
+            for k in 0..n {
+                // An even share, the rounding going to the first served (rotating).
+                let share = left.div_ceil(n - k);
+                if share == 0 {
+                    break;
+                }
+                left -= share;
+                let id = wanting[(start + k as usize) % wanting.len()];
+                let Some(v) = self.dynamic.get(&id) else {
+                    continue;
+                };
+                let (Some(handle), Some((transform, _, resolution, bounces))) = (v.handle, v.shown)
+                else {
+                    continue;
+                };
+                // The renderer caps it at the end of a pass (`step.probes`).
+                requests.push(IrradianceRelightRequest {
+                    volume: handle,
+                    transform,
+                    probes: share,
+                    resolution,
+                    bounces,
+                    restart: v.restart,
+                    skip_buried: v.baked(),
+                });
+                owners.push(id);
+            }
+        }
+        let settling = self.dynamic.values().any(|v| {
+            v.handle
+                .is_some_and(|h| renderer.irradiance_volume_settling(h))
+        });
+        if requests.is_empty() && !settling {
+            return;
+        }
+        let results = renderer.relight_irradiance_volumes(
+            ctx,
+            frame,
+            &requests,
+            dt,
+            settings.blend_time_clamped(),
+        );
+        for (id, result) in owners.into_iter().zip(results) {
+            let Some(v) = self.dynamic.get_mut(&id) else {
+                continue;
+            };
+            match result {
+                Ok(step) => {
+                    v.restart = false;
+                    if step.finished && v.shown.is_some_and(|s| s.1 == GiUpdate::OnLightChange) {
+                        v.due = false;
+                    }
+                }
+                Err(e) => {
+                    v.due = false;
+                    v.restart = false;
+                    if !v.failed {
+                        v.failed = true;
+                        self.errors
+                            .push(format!("dynamic irradiance volume {id}: {e}"));
+                    }
+                }
+            }
+        }
     }
 }
 

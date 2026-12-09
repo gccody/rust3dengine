@@ -40,7 +40,7 @@ mod tests {
 
     #[test]
     fn paste_refuses_unsupported_values() {
-        use super::super::{anti_aliasing, reflection_probes, section, shadows};
+        use super::super::{anti_aliasing, baked_lighting, reflection_probes, section, shadows};
         let mut s = SceneSettings::default();
         let before = s.clone();
         for (sec, values) in [
@@ -63,6 +63,14 @@ mod tests {
             (
                 &reflection_probes::SECTION,
                 json!({"environment.reflection_probes": {"face_budget": 25}}),
+            ),
+            (
+                &baked_lighting::SECTION,
+                json!({"environment.dynamic_gi": {"probes_per_frame": 65}}),
+            ),
+            (
+                &baked_lighting::SECTION,
+                json!({"environment.dynamic_gi": {"blend_time": -1.0}}),
             ),
         ] {
             let r = section::apply_values(sec, &mut s, &values);

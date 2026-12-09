@@ -1,7 +1,8 @@
 //! GPU tests of the lighting features from scene data to pixels through the
 //! `SceneRenderer`: an irradiance volume entity baked over several steps, saved, loaded
 //! from its file and reloaded when the file changes; area light entities (and their
-//! activation); volumetric fog and screen-space reflections from the scene environment.
+//! activation); dynamic volumes relit when their lights change; volumetric fog and
+//! screen-space reflections from the scene environment.
 //! GPU tests skip without a GPU adapter; the Spark bindings' error paths run without one.
 
 use std::sync::{Arc, OnceLock};
@@ -9,13 +10,13 @@ use std::sync::{Arc, OnceLock};
 use ember_runtime::audio::Audio;
 use ember_runtime::core::assets::{AssetSource, FsAssetSource};
 use ember_runtime::core::glam::{Quat, Vec3, Vec4};
-use ember_runtime::core::lighting::{AreaLight, IrradianceVolume};
+use ember_runtime::core::lighting::{AreaLight, GiUpdate, IrradianceVolume};
 use ember_runtime::core::lookdev::SpotLight;
 use ember_runtime::core::pak::{PakAssetSource, PakWriter};
 use ember_runtime::core::project::SimulationSettings;
 use ember_runtime::core::scene::{SceneFile, SceneSettings};
 use ember_runtime::core::{
-    EntityId, Inactive, Material, MeshRenderer, Primitive, Script, Transform, World,
+    EntityId, Inactive, Material, MeshRenderer, PointLight, Primitive, Script, Transform, World,
 };
 use ember_runtime::render::SceneRenderer;
 use ember_runtime::renderer::{BakeStatus, CameraDesc, GpuContext, IrradianceVolumeData, wgpu};
@@ -391,6 +392,152 @@ fn bakes_need_an_active_volume_and_can_be_cancelled() {
 }
 
 /// A grey floor seen from above, no other light.
+/// Brightness of the probes of dynamic volume entity `id` (sum of their constant terms).
+fn dynamic_light(renderer: &SceneRenderer, ctx: &GpuContext, id: EntityId) -> f32 {
+    renderer
+        .read_dynamic_irradiance_volume(ctx, id)
+        .expect("a dynamic upload")
+        .probes
+        .iter()
+        .map(|p| p.coefficients[0].length())
+        .sum()
+}
+
+#[test]
+fn dynamic_volume_entities_relight_when_their_lights_change() {
+    let Some(ctx) = gpu() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let assets = FsAssetSource::new(dir.path());
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    let mut settings = settings();
+    settings.environment.ibl_intensity = 0.0;
+    settings.environment.dynamic_gi.probes_per_frame = 3;
+    settings.environment.dynamic_gi.blend_time = 0.0;
+    // A closed white room lit by a lamp, an unbaked dynamic volume filling it, and a lamp
+    // far away whose light cannot reach it.
+    let mut world = World::new();
+    spawn_mesh(
+        &mut world,
+        Primitive::Cube,
+        Material {
+            base_color: Vec4::new(0.8, 0.8, 0.8, 1.0),
+            roughness: 1.0,
+            double_sided: true,
+            ..Material::default()
+        },
+        Transform {
+            scale: Vec3::splat(10.0),
+            ..Transform::default()
+        },
+    );
+    let volume = world.spawn_named("Volume");
+    world
+        .insert(
+            volume,
+            IrradianceVolume {
+                size: Vec3::splat(9.0),
+                probe_counts: [2, 2, 2],
+                bounces: 1,
+                resolution: 8,
+                update: GiUpdate::OnLightChange,
+                ..IrradianceVolume::default()
+            },
+        )
+        .unwrap();
+    world.insert(volume, Transform::default()).unwrap();
+    let lamp = world.spawn_named("Lamp");
+    world.insert(lamp, PointLight::default()).unwrap();
+    world
+        .insert(lamp, Transform::from_translation(Vec3::new(0.0, 2.0, 0.0)))
+        .unwrap();
+    let far = world.spawn_named("Far Lamp");
+    world
+        .insert(
+            far,
+            PointLight {
+                range: 2.0,
+                ..PointLight::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert(far, Transform::from_translation(Vec3::new(100.0, 0.0, 0.0)))
+        .unwrap();
+    world.update_global_transforms();
+    let frame = |renderer: &mut SceneRenderer, world: &World, settings: &SceneSettings| {
+        renderer.extract_frame(&ctx, world, settings, &assets, ceiling_camera(), &[], &[]);
+    };
+
+    // Unbaked, it is black: lit as soon as it is seen, three probes a frame (eight probes,
+    // one bounce: three frames).
+    frame(&mut renderer, &world, &settings);
+    assert_eq!(renderer.dynamic_irradiance_volume_count(), 1);
+    assert_eq!(renderer.irradiance_volume_count(), 0, "not a shared file");
+    assert!(renderer.irradiance_relight_due(volume));
+    assert_eq!(
+        dynamic_light(&renderer, &ctx, volume),
+        0.0,
+        "shown when done"
+    );
+    frame(&mut renderer, &world, &settings);
+    frame(&mut renderer, &world, &settings);
+    assert!(!renderer.irradiance_relight_due(volume));
+    let lit = dynamic_light(&renderer, &ctx, volume);
+    assert!(lit > 0.1, "the lamp's light reached the probes: {lit}");
+
+    // Nothing changed: nothing to do.
+    frame(&mut renderer, &world, &settings);
+    assert!(!renderer.irradiance_relight_due(volume));
+    // A lamp out of reach changes: still nothing.
+    world.get_mut::<PointLight>(far).unwrap().intensity = 50.0;
+    frame(&mut renderer, &world, &settings);
+    assert!(!renderer.irradiance_relight_due(volume));
+
+    // The lamp goes out: the volume follows within three frames.
+    world.get_mut::<PointLight>(lamp).unwrap().intensity = 0.0;
+    frame(&mut renderer, &world, &settings);
+    assert!(renderer.irradiance_relight_due(volume));
+    assert_eq!(dynamic_light(&renderer, &ctx, volume), lit, "not yet");
+    frame(&mut renderer, &world, &settings);
+    frame(&mut renderer, &world, &settings);
+    assert!(!renderer.irradiance_relight_due(volume));
+    let out = dynamic_light(&renderer, &ctx, volume);
+    assert!(out < lit * 0.01, "{lit} -> {out}");
+
+    // A budget of zero pauses relights; an inactive volume is not relit either.
+    world.get_mut::<PointLight>(lamp).unwrap().intensity = 10.0;
+    let mut paused = settings.clone();
+    paused.environment.dynamic_gi.probes_per_frame = 0;
+    for _ in 0..3 {
+        frame(&mut renderer, &world, &paused);
+    }
+    assert!(renderer.irradiance_relight_due(volume));
+    assert_eq!(dynamic_light(&renderer, &ctx, volume), out);
+    world.insert(volume, Inactive {}).unwrap();
+    for _ in 0..3 {
+        frame(&mut renderer, &world, &settings);
+    }
+    assert_eq!(dynamic_light(&renderer, &ctx, volume), out);
+    world.remove::<Inactive>(volume).unwrap();
+    for _ in 0..3 {
+        frame(&mut renderer, &world, &settings);
+    }
+    assert!(!renderer.irradiance_relight_due(volume));
+    let back = dynamic_light(&renderer, &ctx, volume);
+    assert!((back - lit).abs() < lit * 0.01, "{lit} -> {back}");
+
+    // Realtime volumes relight all the time; a static one gives its upload back.
+    world.get_mut::<IrradianceVolume>(volume).unwrap().update = GiUpdate::Realtime;
+    frame(&mut renderer, &world, &settings);
+    assert!(renderer.irradiance_relight_due(volume));
+    world.get_mut::<IrradianceVolume>(volume).unwrap().update = GiUpdate::Static;
+    frame(&mut renderer, &world, &settings);
+    assert_eq!(renderer.dynamic_irradiance_volume_count(), 0);
+    assert!(renderer.take_errors().is_empty());
+}
+
 fn floor_scene() -> World {
     let mut world = World::new();
     spawn_mesh(

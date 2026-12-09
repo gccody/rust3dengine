@@ -1582,6 +1582,10 @@ fn lighting_checks() {
     volume.irradiance_intensity = 100.0
     check(near(volume.irradiance_intensity, 64.0), "irradiance_intensity is clamped")
     volume.irradiance_intensity = 1.0
+    check(volume.irradiance_update == "static", "irradiance_update")
+    volume.irradiance_update = "on_light_change"
+    check(volume.irradiance_update == "on_light_change", "irradiance_update set")
+    volume.irradiance_update = "static"
 
     check(not env.volumetric_fog_enabled(), "volumetric fog off by default")
     env.set_volumetric_fog_enabled(true)
@@ -1618,6 +1622,16 @@ fn lighting_checks() {
     env.set_probe_face_budget(-5)
     check(env.probe_face_budget() == 0, "probe face budget is clamped")
     env.set_probe_face_budget(6)
+    check(env.gi_probes_per_frame() == 1, "env.gi_probes_per_frame")
+    env.set_gi_probes_per_frame(8)
+    check(env.gi_probes_per_frame() == 8, "env.set_gi_probes_per_frame")
+    env.set_gi_probes_per_frame(1000)
+    check(env.gi_probes_per_frame() == 64, "gi probes per frame are clamped")
+    env.set_gi_probes_per_frame(1)
+    check(near(env.gi_blend_time(), 0.5), "env.gi_blend_time")
+    env.set_gi_blend_time(-2.0)
+    check(near(env.gi_blend_time(), 0.0), "gi blend time is clamped")
+    env.set_gi_blend_time(0.5)
 }
 
 // ---- scenes and prefabs: additive loading and unloading, load state,

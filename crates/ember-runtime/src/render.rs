@@ -2857,6 +2857,9 @@ impl SceneRenderer {
         let faces = settings.environment.reflection_probes.face_budget_clamped();
         self.update_probes(ctx, world, &render_settings, camera, sun, (mode, faces));
         drop(probes);
+        let gi = ember_core::profiler::scope("render: dynamic gi");
+        self.relight_volumes(ctx, &render_settings, camera, sun, &settings.environment);
+        drop(gi);
         let camera = graded_camera(world, settings, camera);
         self.lines.extend_from_slice(overlay);
         ExtractedScene {
@@ -3084,6 +3087,40 @@ impl SceneRenderer {
         self.errors.extend(self.probes.take_errors());
     }
 
+    /// Lights probes of dynamic irradiance volumes again from this frame's extracted draws
+    /// and lights (see [`crate::render_lighting::LightingCache::relight`]). Live frames
+    /// only: a screenshot shows the volumes as they are.
+    fn relight_volumes(
+        &mut self,
+        ctx: &GpuContext,
+        settings: &RenderSettings,
+        camera: CameraDesc,
+        sun: Option<DirectionalLightDesc>,
+        env: &EnvironmentSettings,
+    ) {
+        // Copied out: the cache relighting is the one holding them (a scene has few).
+        let area_lights = self.lighting.area_lights().to_vec();
+        let frame = FrameDesc {
+            sun,
+            directional_lights: &self.directional_lights,
+            point_lights: &self.point_lights,
+            spot_lights: &self.spot_lights,
+            draws: &self.draws,
+            // Irradiance captures keep their own prepared draws, like probe captures.
+            draw_changes: Some(self.delta.changes()),
+            joint_matrices: &self.deform_frame.joint_matrices,
+            morph_weights: &self.deform_frame.morph_weights,
+            time: self.time,
+            decals: &self.decals,
+            area_lights: &area_lights,
+            ..FrameDesc::new(camera, settings)
+        };
+        let sky = crate::render_lighting::SkyKey::new(env);
+        self.lighting
+            .relight(ctx, &mut self.renderer, &frame, &env.dynamic_gi, &sky);
+        self.errors.extend(self.lighting.take_errors());
+    }
+
     /// Recaptures every reflection probe, starting with the next rendered frame (after
     /// the scene around them changed). Live frames capture at most
     /// [`crate::render_effects::MAX_CAPTURES_PER_FRAME`] probe each, so a bake of many
@@ -3118,6 +3155,28 @@ impl SceneRenderer {
     /// Number of baked irradiance volume files uploaded.
     pub fn irradiance_volume_count(&self) -> usize {
         self.lighting.loaded_volume_count()
+    }
+
+    /// Number of dynamic irradiance volume entities with an upload of their own.
+    pub fn dynamic_irradiance_volume_count(&self) -> usize {
+        self.lighting.dynamic_volume_count()
+    }
+
+    /// Whether dynamic irradiance volume entity `id` has a relight due or under way after
+    /// a light change (see [`ember_core::lighting::GiUpdate::OnLightChange`]).
+    pub fn irradiance_relight_due(&self, id: EntityId) -> bool {
+        self.lighting.relight_due(id)
+    }
+
+    /// Reads the probes dynamic irradiance volume entity `id` shows back from the GPU,
+    /// waiting for it (tools and tests; `None` when it has no upload or the read failed).
+    pub fn read_dynamic_irradiance_volume(
+        &self,
+        ctx: &GpuContext,
+        id: EntityId,
+    ) -> Option<ember_renderer::IrradianceVolumeData> {
+        let handle = self.lighting.dynamic_volume(id)?;
+        self.renderer.read_irradiance_volume(ctx, handle).ok()
     }
 
     /// Starts baking irradiance volume entity `id` of `world` (replacing a running bake);

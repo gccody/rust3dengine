@@ -15,7 +15,7 @@ use std::time::Duration;
 use egui::{RichText, Ui};
 use ember_runtime::core::glam::{Vec3, Vec4};
 use ember_runtime::core::lighting::{
-    AreaLight, AreaLightShape, BAKE_RESOLUTION_RANGE, IrradianceVolume, MAX_BAKE_BOUNCES,
+    AreaLight, AreaLightShape, BAKE_RESOLUTION_RANGE, GiUpdate, IrradianceVolume, MAX_BAKE_BOUNCES,
     MAX_PROBES_PER_AXIS,
 };
 use ember_runtime::core::{EntityId, World};
@@ -444,6 +444,15 @@ pub fn irradiance_volume_ui(
                 u.label(RichText::new(&data).small());
             }
         },
+    );
+    let modes: Vec<(GiUpdate, &str)> = GiUpdate::ALL.iter().map(|m| (*m, m.label())).collect();
+    c |= enum_row(
+        u,
+        "Update",
+        "Static shows the baked light only. On Light Change bakes the volume again over a few frames after a light that reaches the box (or the sky) changes; Realtime bakes it again all the time. New light fades in when a relight ends; an unbaked dynamic volume starts black. Budget: Scene Settings ▸ Baked Lighting.",
+        ("gi_update", id.0),
+        &mut v.update,
+        &modes,
     );
     let view = bake_view(core);
     let blocked = bake_blocked_reason(core.is_playing(), &core.world);

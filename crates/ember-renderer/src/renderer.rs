@@ -14,6 +14,7 @@ pub(crate) use decals::DECAL_BINDING;
 pub use decals::MAX_DECALS;
 pub(crate) use outline_flood::SEED_FORMAT as OUTLINE_SEED_FORMAT;
 mod gi;
+mod gi_relight;
 mod instances;
 mod outline_flood;
 pub use instances::MAX_FRAME_MESH_INSTANCES;
@@ -439,13 +440,26 @@ struct PreparedDraw {
     caster: Option<(SortItem, Option<u64>)>,
 }
 
+/// Which [`ViewStorage`] a capture renders with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureKind {
+    /// Reflection probe captures and refreshes.
+    Probes,
+    /// Irradiance bakes and dynamic volumes.
+    Irradiance,
+}
+
 /// What a view keeps between its frames and a probe capture or irradiance bake must not
 /// disturb: the prepared draws and their GPU buffers, and the shadow maps with what they
 /// were rendered from. Captures render with their own set ([`Renderer::capture_storage`],
 /// swapped in by `begin_capture`), so the main view keeps reusing its prepared draws and
 /// shadows across frames with captures, and the faces of a probe refreshed over several
 /// frames reuse the capture's draws (through [`crate::DrawChanges`] like the main view)
-/// and shadow depth (when the capture point and the casters did not change).
+/// and shadow depth (when the capture point and the casters did not change). Irradiance
+/// captures (bakes, dynamic volumes) prepare their draws differently (both faces, back
+/// faces flagged), so they keep a set of their own ([`Renderer::gi_storage`], created by
+/// the first one): reflection probe refreshes and dynamic volumes in the same frames do
+/// not prepare every draw again for each other.
 #[derive(Debug)]
 struct ViewStorage {
     scratch: Scratch,
@@ -973,9 +987,13 @@ pub struct Renderer {
     tonemap_group: Option<wgpu::BindGroup>,
     readback: Option<Readback>,
     scratch: Scratch,
-    /// The draws and shadows of captures, swapped with the main view's while capturing
-    /// (see [`ViewStorage`]).
-    capture_storage: Box<ViewStorage>,
+    /// The draws and shadows of reflection probe captures, swapped with the main view's
+    /// while capturing (see [`ViewStorage`]; `None` only while swapped in).
+    capture_storage: Option<Box<ViewStorage>>,
+    /// The same for irradiance captures, created by the first one.
+    gi_storage: Option<Box<ViewStorage>>,
+    /// The storage the capture in progress swapped in.
+    capture_kind: Option<CaptureKind>,
     /// Particle pipelines, instance buffer and per-frame draws.
     particles: particles::ParticleRenderer,
     dof_buffer: wgpu::Buffer,
@@ -1173,7 +1191,7 @@ impl Renderer {
                 morph_weights: &morph_weight_buffer.buffer,
             },
         );
-        let capture_storage = Box::new(ViewStorage::new(device, &pipelines, &view_buffer));
+        let capture_storage = Some(Box::new(ViewStorage::new(device, &pipelines, &view_buffer)));
         let empty_deform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("empty morph deltas"),
             size: 32,
@@ -1268,6 +1286,8 @@ impl Renderer {
             readback: None,
             scratch: Scratch::default(),
             capture_storage,
+            gi_storage: None,
+            capture_kind: None,
             particles: particles::ParticleRenderer::new(device),
             dof_buffer: uniform_buffer(device, "dof params", size_of::<DofUniform>() as u64),
             tonemap_dof_group: None,
