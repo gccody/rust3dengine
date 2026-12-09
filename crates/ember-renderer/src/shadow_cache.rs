@@ -117,6 +117,14 @@ impl ShadowTileCache {
         self.tiles.iter().map(|(r, t)| (*r, t.view_proj)).collect()
     }
 
+    /// Whether tile `rect` holds depth rendered for `view_proj` from casters that were not
+    /// volatile (whose contents only change when their draws do).
+    pub(crate) fn holds(&self, rect: AtlasRect, view_proj: Mat4) -> bool {
+        self.tiles
+            .iter()
+            .any(|(r, t)| *r == rect && t.view_proj == view_proj && t.contents.is_some())
+    }
+
     /// Does tile `rect` have to be rendered for `view_proj` and casters hashing to
     /// `contents` (`None`: volatile)? Records the new contents either way (callers render
     /// the tile when this returns `true`), forgetting the tiles it overwrites.
@@ -160,7 +168,9 @@ mod tests {
         assert!(cache.needs_render(t, a, Some(8)), "a caster changed");
         assert!(cache.needs_render(t, b, Some(8)), "the light moved");
         assert!(!cache.needs_render(t, b, Some(8)));
+        assert!(cache.holds(t, b) && !cache.holds(t, a));
         assert!(cache.needs_render(t, b, None), "volatile casters");
+        assert!(!cache.holds(t, b), "volatile tiles are never held");
         assert!(cache.needs_render(t, b, None), "volatile tiles never reuse");
         assert_eq!(cache.previous(), vec![(t, b)]);
         cache.clear();

@@ -125,9 +125,10 @@ impl Renderer {
     ) -> FramePlan {
         let device = &ctx.device;
         if std::mem::take(&mut self.unrecorded_plan) {
-            // The last prepared frame was never recorded: the shadow tiles it planned
-            // were remembered as rendered but never drawn.
+            // The last prepared frame was never recorded: the shadow tiles and cascades
+            // it planned were remembered as rendered but never drawn.
             self.shadow_cache.clear();
+            self.cascade_cache = [None; crate::shadow::MAX_CASCADES];
         }
         let shadow_settings = &frame.settings.shadows;
         let samples = self.supported_samples(ctx, frame.settings.msaa_sample_count());
@@ -245,10 +246,18 @@ impl Renderer {
         if let Some(cfg) = &local_config {
             self.shadow_cache.set_layout((cfg.atlas, cfg.tile));
         }
+        // A capture's six faces share their shadows: lights are chosen around the capture
+        // point instead of in the face's frustum, so every face picks the same lights and
+        // keeps the tiles the first face rendered.
+        let light_frustum = if self.capturing {
+            omni_frustum(view.position, view.far)
+        } else {
+            view.frustum
+        };
         let local = plan_local_lights(
             frame.point_lights,
             frame.spot_lights,
-            &view.frustum,
+            &light_frustum,
             view.position,
             local_config.as_ref(),
             &self.shadow_cache.previous(),
@@ -286,6 +295,9 @@ impl Renderer {
             _ => {}
         }
 
+        // Shadow work of a capture is checked once per capture session: its faces share
+        // one prepared draw list, the omnidirectional cascades and the light selection.
+        let trusted = self.capturing && self.shadow_session == Some(self.capture_session);
         let mut cascades = Vec::new();
         let mut cascade_batches = Vec::new();
         if let (true, Some(dir)) = (sun_shadows, sun_dir) {
@@ -311,33 +323,59 @@ impl Renderer {
                 split_lambda: shadow_settings.split_lambda,
                 caster_min_depth,
                 ortho_half_height: view.ortho_half_height,
+                omni: self.capturing,
             });
-            // Each cascade's casters in batch order; the last frame's stand when the casters
-            // and the cascade did not change.
+            // Each cascade's casters in batch order and their content hash; the last
+            // frame's stand when the casters and the cascade did not change.
             let mut lists = std::mem::take(&mut scratch.cascade_lists);
+            let mut hashes = std::mem::take(&mut scratch.cascade_hashes);
             let keys: Vec<Mat4> = cascades.iter().map(|c| c.view_proj).collect();
             let same = scratch.view_reused && scratch.cascade_keys == keys;
             scratch.cascade_keys = keys;
             lists.resize_with(cascades.len(), Vec::new);
+            hashes.resize(cascades.len(), None);
             let casters = &scratch.casters;
-            let cull = |(cascade, items): (&Cascade, &mut Vec<SortItem>)| {
+            let cull = |cascade: &Cascade, items: &mut Vec<SortItem>| -> Option<u64> {
                 let cf = Frustum::from_view_proj(&cascade.view_proj);
                 items.clear();
-                items.extend(
-                    casters
-                        .iter()
-                        .filter(|(_, aabb, _)| cf.intersects_aabb(aabb))
-                        .map(|(item, _, _)| *item),
-                );
+                let mut contents = FastHasher::default();
+                let mut volatile = false;
+                for (item, aabb, h) in casters {
+                    if cf.intersects_aabb(aabb) {
+                        items.push(*item);
+                        match h {
+                            Some(h) => contents.write_u64(*h),
+                            None => volatile = true,
+                        }
+                    }
+                }
                 sort_items(items);
+                (!volatile).then(|| contents.finish())
             };
-            if !same {
-                cascades.iter().zip(lists.iter_mut()).for_each(cull);
-            }
-            for items in &lists[..cascades.len()] {
-                cascade_batches.push(merge_batches(items, &mut scratch.instances));
+            for (i, cascade) in cascades.iter().enumerate() {
+                // An earlier face of this capture checked the casters of this projection
+                // (the faces share one prepared draw list): its depth stands.
+                if trusted && self.cascade_cache[i].is_some_and(|(vp, _)| vp == cascade.view_proj) {
+                    cascade_batches.push(None);
+                    continue;
+                }
+                if !same {
+                    hashes[i] = cull(cascade, &mut lists[i]);
+                }
+                // A cascade rendered from the same projection and casters keeps its depth.
+                let key = hashes[i].map(|h| (cascade.view_proj, h));
+                let keep = key.is_some() && self.cascade_cache[i] == key;
+                self.cascade_cache[i] = key;
+                cascade_batches
+                    .push((!keep).then(|| merge_batches(&lists[i], &mut scratch.instances)));
             }
             scratch.cascade_lists = lists;
+            scratch.cascade_hashes = hashes;
+        }
+        let cascades_rendered = cascade_batches.iter().filter(|b| b.is_some()).count();
+        self.shadow_renders.cascades += cascades_rendered as u64;
+        if !self.capturing {
+            self.last_cascades_rendered = cascades_rendered as u32;
         }
         // The atlas is allocated the first time a tile is needed and then kept (lights that
         // flicker in and out of view must not reallocate it every frame); it is resized when
@@ -351,6 +389,10 @@ impl Renderer {
         // Tiles whose light and casters did not change keep their depth (`shadow_cache`).
         let mut tile_batches = Vec::with_capacity(local.views.len());
         for tile in &local.views {
+            if trusted && self.shadow_cache.holds(tile.rect, tile.view_proj) {
+                tile_batches.push(None);
+                continue;
+            }
             scratch.cascade_items.clear();
             let mut contents = FastHasher::default();
             let mut volatile = false;
@@ -372,6 +414,8 @@ impl Renderer {
                     .then(|| build_batches(&mut scratch.cascade_items, &mut scratch.instances)),
             );
         }
+        self.shadow_renders.tiles += tile_batches.iter().filter(|b| b.is_some()).count() as u64;
+        self.shadow_session = self.capturing.then_some(self.capture_session);
         if !self.capturing {
             self.last_shadow_tiles.clear();
             self.last_shadow_tiles
@@ -789,22 +833,31 @@ impl Renderer {
     fn plan_draw_preparation(&self, frame: &FrameDesc<'_>, scratch: &mut Scratch) -> bool {
         let n = frame.draws.len();
         let context = (self.resource_epoch, self.gi.is_capturing());
-        let kept = frame.draw_changes.and_then(|changes| {
-            if self.capturing || scratch.prepared_context != context {
-                return None;
-            }
-            let last = scratch.prepared_revision?;
-            let kept = if last == changes.revision {
-                // The same list again (prepared for another target): nothing changed.
-                n
-            } else if changes.base == Some(last) {
-                changes.kept as usize
-            } else {
-                return None;
-            };
-            // Reused frames only add materials: start over once they doubled.
-            let materials = scratch.material_keys.len() <= 2 * scratch.rebuilt_materials + 64;
-            (kept <= n && kept <= scratch.prepared.len() && materials).then_some(kept)
+        // The faces of a capture session render one frame: after the first face, only the
+        // volatile draws are prepared again.
+        let capture_kept = (self.capturing
+            && scratch.prepared_context == context
+            && scratch.prepared_capture == Some(self.capture_session)
+            && scratch.prepared.len() == n)
+            .then_some(n);
+        let kept = capture_kept.or_else(|| {
+            frame.draw_changes.and_then(|changes| {
+                if self.capturing || scratch.prepared_context != context {
+                    return None;
+                }
+                let last = scratch.prepared_revision?;
+                let kept = if last == changes.revision {
+                    // The same list again (prepared for another target): nothing changed.
+                    n
+                } else if changes.base == Some(last) {
+                    changes.kept as usize
+                } else {
+                    return None;
+                };
+                // Reused frames only add materials: start over once they doubled.
+                let materials = scratch.material_keys.len() <= 2 * scratch.rebuilt_materials + 64;
+                (kept <= n && kept <= scratch.prepared.len() && materials).then_some(kept)
+            })
         });
         scratch.redo.clear();
         match kept {
@@ -841,6 +894,7 @@ impl Renderer {
             .filter(|_| !self.capturing)
             .map(|c| c.revision);
         scratch.prepared_context = context;
+        scratch.prepared_capture = self.capturing.then_some(self.capture_session);
         reusing
     }
 
@@ -1316,7 +1370,10 @@ impl Renderer {
             input.cascades.len() as f32,
             1.0 / self.shadow_map.resolution as f32,
         ];
-        lights.shadow_fade = [shadow_end * 0.9, shadow_end, 0.0, 0.0];
+        // Captures pick cascades by the distance from the capture point (omnidirectional
+        // cascades, see `shadow.rs`), the regular view by view depth.
+        let radial = if self.capturing { 1.0 } else { 0.0 };
+        lights.shadow_fade = [shadow_end * 0.9, shadow_end, radial, 0.0];
         let debug = frame.debug_view;
         let ibl = finite_or(settings.ibl_intensity, 1.0).clamp(0.0, MAX_HALF);
         lights.env_params = [
@@ -1615,7 +1672,7 @@ impl Renderer {
             self.encode_fx_pre(encoder, &plan.fx, targets, lighting_group);
         }
         let particles = plan.debug != DebugView::Overdraw && self.has_particle_draws();
-        self.encode_forward(encoder, plan, scratch, targets, particles);
+        let history_kept = self.encode_forward(encoder, plan, scratch, targets, particles);
         // With MSAA the hulls are only in the multisampled depth: resolve it again so soft
         // particles, depth of field, lines and the wireframe see the outlines.
         if let Some(ms) = &targets.msaa
@@ -1628,7 +1685,9 @@ impl Renderer {
         if particles {
             self.encode_particles(encoder, targets);
         }
-        self.encode_ssr_history(encoder, &plan.fx, targets);
+        if !history_kept {
+            self.encode_ssr_history(encoder, &plan.fx, targets);
+        }
         mark(encoder, 4);
         if plan.auto_exposure {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1781,6 +1840,8 @@ impl Renderer {
     ) {
         let timer = self.gpu_timer.as_ref().filter(|_| !self.capturing);
         for (i, batches) in plan.cascade_batches.iter().enumerate() {
+            // A cascade whose projection and casters did not change keeps its depth.
+            let Some(batches) = batches else { continue };
             let timed = timer.and_then(|t| t.detail_start(encoder, stats::DETAIL_CASCADE + i));
             {
                 let mut pass = depth_pass(
@@ -1981,6 +2042,10 @@ impl Renderer {
         }
     }
 
+    /// Records the forward pass. Returns whether it already kept the reflection history:
+    /// with volumetric fog and screen-space reflections both on, the pass is split after
+    /// the sky, so the history holds the scene before the fog (the reflecting surface
+    /// fogs what it reflects; a fogged history would fog reflections twice).
     fn encode_forward(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1988,7 +2053,7 @@ impl Renderer {
         scratch: &Scratch,
         targets: &Targets,
         particles: bool,
-    ) {
+    ) -> bool {
         let lighting_group = self
             .lighting_group
             .as_ref()
@@ -2000,27 +2065,27 @@ impl Renderer {
         } else {
             plan.clear_color
         };
+        let composite = self.fog_composite(&plan.fx, targets, plan.samples);
+        let split = !overdraw && plan.fx.ssr && composite.is_some();
+        let keep = |b: bool| {
+            if b {
+                wgpu::StoreOp::Store
+            } else {
+                wgpu::StoreOp::Discard
+            }
+        };
         // With MSAA the color resolves here unless the particle pass follows (it draws into
         // the multisampled color and resolves it); the multisampled depth is kept when the
         // particles or the post-outline depth resolve read it.
         let (color_view, resolve_target, depth_view, color_store, depth_store) = match &targets.msaa
         {
-            Some(ms) => {
-                let keep = |b: bool| {
-                    if b {
-                        wgpu::StoreOp::Store
-                    } else {
-                        wgpu::StoreOp::Discard
-                    }
-                };
-                (
-                    &ms.hdr_view,
-                    (!particles).then_some(&targets.hdr_view),
-                    &ms.depth_view,
-                    keep(particles),
-                    keep(particles || !plan.outline_batches.is_empty()),
-                )
-            }
+            Some(ms) => (
+                &ms.hdr_view,
+                (!particles).then_some(&targets.hdr_view),
+                &ms.depth_view,
+                keep(particles),
+                keep(particles || !plan.outline_batches.is_empty()),
+            ),
             None => (
                 &targets.hdr_view,
                 None,
@@ -2029,34 +2094,31 @@ impl Renderer {
                 wgpu::StoreOp::Store,
             ),
         };
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("forward pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: color_view,
-                depth_slice: None,
-                resolve_target,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: f64::from(clear.x),
-                        g: f64::from(clear.y),
-                        b: f64::from(clear.z),
-                        a: 1.0,
-                    }),
-                    store: color_store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: depth_store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
+        let clear_color = wgpu::LoadOp::Clear(wgpu::Color {
+            r: f64::from(clear.x),
+            g: f64::from(clear.y),
+            b: f64::from(clear.z),
+            a: 1.0,
         });
+        // A split pass's first half keeps everything for the second and resolves the
+        // multisampled color, which the history is blitted from.
+        let mut pass = if split {
+            forward_pass(
+                encoder,
+                "forward pass (opaque)",
+                (color_view, clear_color, wgpu::StoreOp::Store),
+                targets.msaa.as_ref().map(|_| &targets.hdr_view),
+                (depth_view, wgpu::StoreOp::Store),
+            )
+        } else {
+            forward_pass(
+                encoder,
+                "forward pass",
+                (color_view, clear_color, color_store),
+                resolve_target,
+                (depth_view, depth_store),
+            )
+        };
         pass.set_bind_group(0, &self.view_group, &[0]);
         pass.set_bind_group(2, lighting_group, &[]);
         if overdraw {
@@ -2074,7 +2136,7 @@ impl Renderer {
                 }
                 self.draw_batch(&mut pass, batch, &mut bound);
             }
-            return;
+            return false;
         }
         // Draw groups are timed inside the pass where the device can.
         let timer = self.gpu_timer.as_ref().filter(|_| !self.capturing);
@@ -2142,10 +2204,32 @@ impl Renderer {
             pass.set_bind_group(1, sky_group, &[]);
             pass.draw(0..3, 0..1);
         }
-        // Volumetric fog over the opaque scene and the sky (transparents fog themselves).
-        if self.draw_fog_composite(&mut pass, &plan.fx, targets, plan.samples) {
-            pass.set_bind_group(0, &self.view_group, &[0]);
+        let mut timed = timed;
+        if split {
+            // The opaque scene and the sky, unfogged, become the next frame's reflection
+            // source; the fog and the transparents continue in a second pass.
+            if let Some(t) = timer {
+                t.pass_detail_end(&mut pass, timed);
+            }
+            drop(pass);
+            self.encode_ssr_history(encoder, &plan.fx, targets);
+            pass = forward_pass(
+                encoder,
+                "forward pass (fog and transparents)",
+                (color_view, wgpu::LoadOp::Load, color_store),
+                resolve_target,
+                (depth_view, depth_store),
+            );
+            pass.set_bind_group(2, lighting_group, &[]);
+            timed = timer.and_then(|t| t.pass_detail_start(&mut pass, stats::DETAIL_OPAQUE + 2));
         }
+        // Volumetric fog over the opaque scene and the sky (transparents fog themselves).
+        if let Some((pipeline, group)) = composite {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        pass.set_bind_group(0, &self.view_group, &[0]);
         if let Some(t) = timer {
             t.pass_detail_end(&mut pass, timed);
         }
@@ -2177,6 +2261,7 @@ impl Renderer {
         if let Some(t) = timer {
             t.pass_detail_end(&mut pass, timed);
         }
+        split
     }
 
     fn encode_bloom(
@@ -2457,7 +2542,8 @@ pub(super) struct FramePlan {
     outline_batches: Vec<Batch>,
     /// The depth-of-field pass runs and the tonemap pass reads its output.
     dof_active: bool,
-    cascade_batches: Vec<Vec<Batch>>,
+    /// Each sun cascade's batches; `None` keeps the cascade's depth (`cascade_cache`).
+    cascade_batches: Vec<Option<Vec<Batch>>>,
     /// Caster batches of each local shadow atlas tile.
     /// Batches of every planned atlas tile; `None` for tiles whose depth is reused.
     tile_batches: Vec<Option<Vec<Batch>>>,
@@ -2537,6 +2623,45 @@ fn depth_pass<'e>(
             depth_ops: Some(wgpu::Operations {
                 load: wgpu::LoadOp::Clear(clear),
                 store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    })
+}
+
+/// A frustum holding everything within `radius` of `center` (every direction): the light
+/// selection of a capture, shared by its six faces.
+fn omni_frustum(center: Vec3, radius: f32) -> Frustum {
+    let r = finite_or(radius, 1.0).clamp(1e-3, 1e7);
+    let proj = glam::camera::rh::proj::directx::orthographic(-r, r, -r, r, -r, r);
+    Frustum::from_view_proj(&(proj * Mat4::from_translation(-center)))
+}
+
+/// Begins (a part of) the forward pass: one HDR color attachment, optionally resolved, and
+/// the prepass depth, loaded.
+fn forward_pass<'e>(
+    encoder: &'e mut wgpu::CommandEncoder,
+    label: &str,
+    (view, load, store): (&wgpu::TextureView, wgpu::LoadOp<wgpu::Color>, wgpu::StoreOp),
+    resolve_target: Option<&wgpu::TextureView>,
+    (depth_view, depth_store): (&wgpu::TextureView, wgpu::StoreOp),
+) -> wgpu::RenderPass<'e> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target,
+            ops: wgpu::Operations { load, store },
+        })],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: depth_view,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: depth_store,
             }),
             stencil_ops: None,
         }),

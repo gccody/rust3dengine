@@ -24,7 +24,8 @@ mod trails;
 mod wire;
 
 pub use stats::{
-    CpuTiming, FrameStats, GPU_DETAILS, GPU_PASS_GROUPS, GpuTiming, PassTiming, ShadowTileStats,
+    CpuTiming, FrameStats, GPU_DETAILS, GPU_PASS_GROUPS, GpuTiming, PassTiming, ShadowRenderCounts,
+    ShadowTileStats,
 };
 
 /// Device features the renderer uses for GPU pass timing when the adapter has them.
@@ -412,6 +413,9 @@ struct Scratch {
     /// [`Renderer::resource_epoch`] and whether an irradiance bake was capturing when
     /// `prepared` was filled: prepared draws depend on both.
     prepared_context: (u64, bool),
+    /// The capture session (`Renderer::capture_session`) the draws were prepared in, if
+    /// they were prepared during a capture.
+    prepared_capture: Option<u64>,
     /// Number of material keys when the tables were last rebuilt (reused frames only
     /// append; past twice as many they are rebuilt).
     rebuilt_materials: usize,
@@ -436,6 +440,8 @@ struct Scratch {
     cascade_lists: Vec<Vec<SortItem>>,
     /// The view-projections of the cascades `cascade_lists` were culled for.
     cascade_keys: Vec<Mat4>,
+    /// The content hash of each cascade's casters (`None`: one is volatile).
+    cascade_hashes: Vec<Option<u64>>,
     /// The view the lists of the view half of `collect_draws` (`visible`, `transparent`,
     /// `outlines`, `casters`, `drawn_meshes`) were culled for; `None` after a capture.
     view_key: Option<passes::ViewKey>,
@@ -550,6 +556,24 @@ pub struct Renderer {
     shadow_atlas: ShadowAtlas,
     /// What each local shadow atlas tile was last rendered from.
     shadow_cache: crate::shadow_cache::ShadowTileCache,
+    /// What each layer of the cascaded shadow map was last rendered from: its
+    /// view-projection and the hash of its casters (`None`: unknown or volatile). A cascade
+    /// whose projection and casters are unchanged keeps its depth (`shadow_cache` explains
+    /// the hashes): a still camera over a still scene, and the six faces of a capture,
+    /// which share omnidirectional cascades (`shadow.rs`).
+    cascade_cache: [Option<(Mat4, u64)>; MAX_CASCADES],
+    /// Shadow passes rendered since creation, captures included (see
+    /// [`Renderer::shadow_render_counts`]).
+    shadow_renders: ShadowRenderCounts,
+    /// Sun cascades rendered by the last regular frame.
+    last_cascades_rendered: u32,
+    /// Counts [`Renderer::begin_capture`] calls. The faces of one capture session render
+    /// the same frame's draws, so they prepare them once (`plan_draw_preparation`).
+    capture_session: u64,
+    /// The capture session whose shadow casters were last checked against the shadow
+    /// caches (`None`: a regular frame did). Later faces of that session trust the cached
+    /// cascades and tiles without hashing their casters again.
+    shadow_session: Option<u64>,
     lighting_group: Option<wgpu::BindGroup>,
     sky_group: Option<wgpu::BindGroup>,
     tonemap_group: Option<wgpu::BindGroup>,
@@ -814,6 +838,11 @@ impl Renderer {
             shadow_map: ShadowMap::new(device, 1024, 1),
             shadow_atlas: ShadowAtlas::new(device, 1),
             shadow_cache: crate::shadow_cache::ShadowTileCache::default(),
+            cascade_cache: [None; MAX_CASCADES],
+            shadow_renders: ShadowRenderCounts::default(),
+            last_cascades_rendered: 0,
+            capture_session: 0,
+            shadow_session: None,
             lighting_group: None,
             sky_group: None,
             tonemap_group: None,
@@ -1651,7 +1680,17 @@ impl Renderer {
             gpu_details: latest.map(|(_, details)| details),
             cpu: self.cpu_timings.clone(),
             local_shadow_tiles: self.last_shadow_tiles.clone(),
+            shadow_cascades_rendered: self.last_cascades_rendered,
         }
+    }
+
+    /// How many shadow passes this renderer rendered since it was created, probe captures
+    /// and irradiance bakes included: sun cascades and local-light atlas tiles. Cascades
+    /// and tiles whose light and casters did not change keep their depth and are not
+    /// counted, so this shows what the shadow caches save.
+    #[must_use]
+    pub fn shadow_render_counts(&self) -> ShadowRenderCounts {
+        self.shadow_renders
     }
 
     /// Turns GPU pass timing on or off from the next frame. It is off by
@@ -1763,7 +1802,7 @@ impl Renderer {
             self.readback = Some(Readback::new(&ctx.device, width, height));
         }
         let readback = self.readback.take().expect("readback target created above");
-        if self.ssr_needs_history(frame, width, height) {
+        if self.ssr_needs_history(ctx, frame, width, height) {
             // Screen-space reflections read the previous frame: a single image renders
             // one first so they are in it.
             let mut encoder = ctx
@@ -2031,6 +2070,7 @@ impl Renderer {
             return;
         }
         self.shadow_map = ShadowMap::new(device, resolution, cascades);
+        self.cascade_cache = [None; MAX_CASCADES];
         self.lighting_group = None;
     }
 

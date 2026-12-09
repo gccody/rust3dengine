@@ -4,6 +4,15 @@
 //! sphere radius depends only on the projection parameters, the cascade size is invariant
 //! under camera rotation, and snapping the sphere center to whole shadow-map texels in light
 //! space removes shimmering under camera translation.
+//!
+//! Captures (reflection probes, irradiance bakes) render six 90° views from one point.
+//! Cascades fitted to each view would make every face render its own shadow maps, so a
+//! capture fits *omnidirectional* cascades instead ([`CascadeParams::omni`]): spheres of
+//! the split distances around the capture point, which every face shares (the shader picks
+//! the cascade by distance instead of view depth). Their centres snap to a world grid of a
+//! quarter of their radius (the radius grows to cover the snap), so neighbouring probes of a
+//! bake share the outer cascades too, and the renderer keeps a cascade's depth while its
+//! projection and casters stay the same.
 
 use glam::{Mat4, Vec3};
 
@@ -56,6 +65,10 @@ pub struct CascadeParams {
     /// `Some(half height)` for orthographic cameras: frustum slices are boxes of constant
     /// size instead of growing with the distance (`fov_y` is then ignored).
     pub ortho_half_height: Option<f32>,
+    /// Omnidirectional cascades for captures: cascade `i` covers the sphere of radius
+    /// `split_far` around the eye, whatever the view direction (`fov_y`, `aspect` and
+    /// `ortho_half_height` are then ignored). See the module docs.
+    pub omni: bool,
 }
 
 /// Practical split scheme: blend of logarithmic and uniform distributions.
@@ -121,7 +134,19 @@ pub fn compute_cascades(p: &CascadeParams) -> Vec<Cascade> {
     } else {
         p.near.max(1e-4)
     };
+    let eye = inv_view.transform_point3(Vec3::ZERO);
     for &split_far in &splits {
+        if p.omni {
+            // A world grid of a quarter radius; the grown sphere covers the eye's sphere
+            // from anywhere in the grid cell (half a cell diagonal away at most).
+            let step = (split_far * 0.25).max(1e-3);
+            let center = ((eye / step).floor() + 0.5) * step;
+            let radius = split_far + step * 3f32.sqrt() * 0.5;
+            cascades.push(fit_cascade(
+                p, light_view, center, radius, split_far, resolution,
+            ));
+            continue;
+        }
         let (c, radius) = match p.ortho_half_height {
             Some(h) => {
                 let hy = h.max(1e-4);
@@ -134,41 +159,56 @@ pub fn compute_cascades(p: &CascadeParams) -> Vec<Cascade> {
             }
             None => slice_bounding_sphere(slice_near, split_far, tx, ty),
         };
-        // Quantize the radius so floating point noise never changes the cascade size.
-        let radius = (radius * 16.0).ceil() / 16.0;
         let center_ws = inv_view.transform_point3(Vec3::new(0.0, 0.0, -c));
-        let center_ls = light_view.transform_point3(center_ws);
-        // Snapping moves the projection by up to one texel, so pad the extent by one texel on
-        // each side: the bounding sphere then always stays inside the shadow map.
-        let extent = radius * resolution / (resolution - 2.0).max(1.0);
-        let texel = 2.0 * extent / resolution;
-        let x = (center_ls.x / texel).floor() * texel;
-        let y = (center_ls.y / texel).floor() * texel;
-        // Light space looks down -Z: depth along the light direction is -z.
-        let center_depth = -center_ls.z;
-        let mut near_d = center_depth - radius;
-        if let Some(min_depth) = p.caster_min_depth {
-            let extended = (min_depth - texel * 4.0).max(near_d - MAX_CASTER_EXTENSION);
-            near_d = near_d.min(extended);
-        }
-        let far_d = center_depth + radius;
-        let proj = glam::camera::rh::proj::directx::orthographic(
-            x - extent,
-            x + extent,
-            y - extent,
-            y + extent,
-            near_d,
-            far_d,
-        );
-        cascades.push(Cascade {
-            view_proj: proj * light_view,
-            split_far,
-            texel_world_size: texel,
-            depth_range: far_d - near_d,
-        });
+        cascades.push(fit_cascade(
+            p, light_view, center_ws, radius, split_far, resolution,
+        ));
         slice_near = split_far;
     }
     cascades
+}
+
+/// One cascade: an orthographic light projection around the bounding sphere (`center`,
+/// `radius`), texel-snapped, its depth range extended towards the casters.
+fn fit_cascade(
+    p: &CascadeParams,
+    light_view: Mat4,
+    center_ws: Vec3,
+    radius: f32,
+    split_far: f32,
+    resolution: f32,
+) -> Cascade {
+    // Quantize the radius so floating point noise never changes the cascade size.
+    let radius = (radius * 16.0).ceil() / 16.0;
+    let center_ls = light_view.transform_point3(center_ws);
+    // Snapping moves the projection by up to one texel, so pad the extent by one texel on
+    // each side: the bounding sphere then always stays inside the shadow map.
+    let extent = radius * resolution / (resolution - 2.0).max(1.0);
+    let texel = 2.0 * extent / resolution;
+    let x = (center_ls.x / texel).floor() * texel;
+    let y = (center_ls.y / texel).floor() * texel;
+    // Light space looks down -Z: depth along the light direction is -z.
+    let center_depth = -center_ls.z;
+    let mut near_d = center_depth - radius;
+    if let Some(min_depth) = p.caster_min_depth {
+        let extended = (min_depth - texel * 4.0).max(near_d - MAX_CASTER_EXTENSION);
+        near_d = near_d.min(extended);
+    }
+    let far_d = center_depth + radius;
+    let proj = glam::camera::rh::proj::directx::orthographic(
+        x - extent,
+        x + extent,
+        y - extent,
+        y + extent,
+        near_d,
+        far_d,
+    );
+    Cascade {
+        view_proj: proj * light_view,
+        split_far,
+        texel_world_size: texel,
+        depth_range: far_d - near_d,
+    }
 }
 
 #[cfg(test)]
@@ -188,6 +228,7 @@ mod tests {
             split_lambda: 0.8,
             caster_min_depth: None,
             ortho_half_height: None,
+            omni: false,
         }
     }
 
@@ -441,5 +482,68 @@ mod tests {
             c.iter()
                 .all(|c| c.view_proj.to_cols_array().iter().all(|v| v.is_finite()))
         );
+    }
+
+    /// The six cube-face views of a capture at `eye`.
+    fn face_views(eye: Vec3) -> Vec<Mat4> {
+        [
+            (Vec3::X, Vec3::NEG_Y),
+            (Vec3::NEG_X, Vec3::NEG_Y),
+            (Vec3::Y, Vec3::Z),
+            (Vec3::NEG_Y, Vec3::NEG_Z),
+            (Vec3::Z, Vec3::NEG_Y),
+            (Vec3::NEG_Z, Vec3::NEG_Y),
+        ]
+        .into_iter()
+        .map(|(f, up)| glam::camera::rh::view::look_to_mat4(eye, f, up))
+        .collect()
+    }
+
+    fn omni(view: Mat4) -> CascadeParams {
+        CascadeParams {
+            fov_y: std::f32::consts::FRAC_PI_2,
+            aspect: 1.0,
+            near: 0.05,
+            omni: true,
+            ..params(view)
+        }
+    }
+
+    #[test]
+    fn omni_cascades_are_shared_by_every_face() {
+        let eye = Vec3::new(3.3, 1.7, -12.9);
+        let faces: Vec<_> = face_views(eye)
+            .into_iter()
+            .map(|v| compute_cascades(&omni(v)))
+            .collect();
+        assert!(faces.iter().all(|c| *c == faces[0]), "view independent");
+        // Each cascade holds the whole sphere of its split distance around the eye, so a
+        // point is shadowed by the cascade its distance selects, in every direction.
+        for c in &faces[0] {
+            for i in 0..64 {
+                let t = i as f32 * 0.618_034;
+                let z = 1.0 - 2.0 * (i as f32 + 0.5) / 64.0;
+                let r = (1.0 - z * z).sqrt();
+                let dir = Vec3::new(
+                    r * (t * std::f32::consts::TAU).cos(),
+                    z,
+                    r * (t * std::f32::consts::TAU).sin(),
+                );
+                let clip = c.view_proj.project_point3(eye + dir * c.split_far);
+                assert!(clip.x.abs() < 1.0 && clip.y.abs() < 1.0, "{clip}");
+                assert!((0.0..=1.0).contains(&clip.z), "{clip}");
+            }
+        }
+    }
+
+    #[test]
+    fn nearby_captures_share_their_outer_omni_cascades() {
+        let a = compute_cascades(&omni(face_views(Vec3::new(10.2, 2.0, 5.1))[0]));
+        let b = compute_cascades(&omni(face_views(Vec3::new(11.0, 2.4, 5.9))[0]));
+        assert_eq!(a.len(), 4);
+        assert_eq!(a[3], b[3], "the largest cascade is shared");
+        assert_ne!(a[0], b[0], "the smallest one follows the eye");
+        // The snap grows the cascade by less than a quarter.
+        assert!(a[3].texel_world_size < 1.25 * 2.0 * a[3].split_far / 2048.0 * 1.01);
     }
 }

@@ -16,28 +16,30 @@ fn run(ctx: &GpuContext, renderer: &mut Renderer, frames: usize) -> FrameStats {
     run_with(ctx, renderer, frames, false)
 }
 
-/// [`run`], with the sun's shadow cascades (`shadows`), the quads casting.
+/// [`run`], with the sun's shadow cascades (`shadows`), the quads casting. The upper quad
+/// moves a little every frame, so the cascades are rendered in every frame (a still scene
+/// keeps them, see `cascades_of_a_still_scene_are_kept`).
 fn run_with(ctx: &GpuContext, renderer: &mut Renderer, frames: usize, shadows: bool) -> FrameStats {
     let mut settings = plain_settings();
     settings.shadows.enabled = shadows;
     settings.shadows.cascades = 2;
     let plane = renderer.create_mesh(ctx, &MeshData::plane(Vec2::splat(4.0), 0));
-    let draws = [
-        draw(plane, gray(0.5, 0.5), Mat4::IDENTITY, shadows),
-        draw(
-            plane,
-            gray(0.5, 0.5),
-            Mat4::from_translation(Vec3::new(0.0, 0.5, 0.0)),
-            shadows,
-        ),
-    ];
     let camera = CameraDesc::look_at(Vec3::new(0.0, 4.0, 6.0), Vec3::ZERO, 0.9, 0.1, 100.0);
-    let frame = FrameDesc {
-        draws: &draws,
-        sun: Some(ember_renderer::DirectionalLightDesc::default()),
-        ..FrameDesc::new(camera, &settings)
-    };
-    for _ in 0..frames {
+    for i in 0..frames {
+        let draws = [
+            draw(plane, gray(0.5, 0.5), Mat4::IDENTITY, shadows),
+            draw(
+                plane,
+                gray(0.5, 0.5),
+                Mat4::from_translation(Vec3::new(0.0, 0.5 + 0.01 * i as f32, 0.0)),
+                shadows,
+            ),
+        ];
+        let frame = FrameDesc {
+            draws: &draws,
+            sun: Some(ember_renderer::DirectionalLightDesc::default()),
+            ..FrameDesc::new(camera, &settings)
+        };
         render(renderer, ctx, &frame, 64, 64);
     }
     let stats = renderer.frame_stats();
@@ -175,4 +177,47 @@ fn frame_stats_count_draws_triangles_and_time_passes() {
     check_timings(&run(&ctx, &mut renderer, 4), "requested");
     run(&ctx, &mut renderer, GPU_TIMING_LEASE_FRAMES as usize);
     assert!(!renderer.gpu_timing_active(), "the request expired");
+}
+
+#[test]
+fn cascades_of_a_still_scene_are_kept() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let mut settings = plain_settings();
+    settings.shadows.enabled = true;
+    settings.shadows.cascades = 3;
+    let plane = renderer.create_mesh(&ctx, &MeshData::plane(Vec2::splat(6.0), 0));
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(1.0));
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 4.0, 6.0), Vec3::ZERO, 0.9, 0.1, 100.0);
+    let shot = |renderer: &mut Renderer, cube_at: Vec3, camera: CameraDesc| {
+        let draws = [
+            draw(plane, gray(0.6, 0.8), Mat4::IDENTITY, true),
+            draw(cube, gray(0.6, 0.8), Mat4::from_translation(cube_at), true),
+        ];
+        let frame = FrameDesc {
+            draws: &draws,
+            sun: Some(ember_renderer::DirectionalLightDesc {
+                direction: Vec3::new(-0.3, -1.0, -0.2),
+                ..Default::default()
+            }),
+            ..FrameDesc::new(camera, &settings)
+        };
+        let image = render(renderer, &ctx, &frame, 64, 64);
+        (image, renderer.frame_stats().shadow_cascades_rendered)
+    };
+    let at = Vec3::new(0.0, 1.0, 0.0);
+    let (first, n) = shot(&mut renderer, at, camera);
+    assert_eq!(n, 3, "the first frame renders every cascade");
+    let before = renderer.shadow_render_counts();
+    let (again, n) = shot(&mut renderer, at, camera);
+    assert_eq!(n, 0, "nothing moved: the cascades keep their depth");
+    assert_eq!(renderer.shadow_render_counts(), before);
+    assert_eq!(first.pixels, again.pixels, "the kept shadows are the same");
+    // A moving caster renders the cascades it is in again, a moving camera all of them.
+    let (_, n) = shot(&mut renderer, at + Vec3::X * 0.5, camera);
+    assert!(n >= 1, "{n}");
+    let moved = CameraDesc::look_at(Vec3::new(1.0, 4.0, 6.0), Vec3::ZERO, 0.9, 0.1, 100.0);
+    let (_, n) = shot(&mut renderer, at + Vec3::X * 0.5, moved);
+    assert_eq!(n, 3);
 }

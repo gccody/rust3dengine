@@ -208,6 +208,57 @@ fn irradiance_volume_bounces_sunlight_into_a_room() {
 }
 
 #[test]
+fn captures_render_their_shadows_once_for_all_six_faces() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(1.0));
+    let items = room(cube, true);
+    let mut settings = dark_settings();
+    settings.shadows.cascades = 4;
+    let sun = DirectionalLightDesc {
+        direction: Vec3::new(0.05, -1.0, 0.1),
+        color: Vec3::ONE,
+        intensity: 6.0,
+        cast_shadows: true,
+    };
+    let lamp = [PointLightDesc {
+        position: Vec3::new(2.0, 3.0, 2.0),
+        color: Vec3::ONE,
+        intensity: 2.0,
+        range: 8.0,
+        cast_shadows: true,
+    }];
+    let frame = FrameDesc {
+        draws: &items,
+        sun: Some(sun),
+        point_lights: &lamp,
+        ..FrameDesc::new(room_camera(), &settings)
+    };
+    // A reflection probe: six faces, one set of cascades and one point-light cube.
+    let before = renderer.shadow_render_counts();
+    renderer
+        .capture_reflection_probe(&ctx, &frame, Vec3::new(0.0, 2.0, 0.0), 32)
+        .expect("capture");
+    let after = renderer.shadow_render_counts();
+    assert_eq!(after.cascades - before.cascades, 4, "not one set per face");
+    assert!(after.tiles - before.tiles <= 6, "{after:?}");
+    // A bake: at most one set of cascades per probe capture (neighbouring probes share
+    // the outer cascades), never one per face.
+    let before = renderer.shadow_render_counts();
+    let data = bake(&ctx, &mut renderer, &frame, [3, 2, 3], interior());
+    let after = renderer.shadow_render_counts();
+    let captures = 18 * 2;
+    let cascades = after.cascades - before.cascades;
+    assert!(
+        cascades <= captures * 4,
+        "{cascades} cascades for {captures} captures"
+    );
+    assert!(after.tiles - before.tiles <= captures * 6, "{after:?}");
+    assert!(data.validate().is_ok());
+}
+
+#[test]
 fn irradiance_volume_keeps_sky_light_out_of_a_closed_room() {
     let Some((ctx, mut renderer)) = setup() else {
         return;
@@ -490,6 +541,58 @@ fn screen_space_reflections_skip_rough_surfaces() {
     );
     let red = floor_red(&image, &camera);
     assert!(red < 2.0, "{red}");
+}
+
+#[test]
+fn screen_space_reflections_through_volumetric_fog_are_fogged_once() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let (items, camera) = mirror_scene(&ctx, &mut renderer, 0.05);
+    let mut settings = dark_settings();
+    settings.shadows.enabled = false;
+    settings.ssr.enabled = true;
+    // Keep the box (radiance 2) below the 8-bit output's white.
+    settings.exposure = 0.3;
+    // Fog that only absorbs: no lights, no ambient, so its in-scattering is black.
+    settings.volumetric_fog.density = 0.08;
+    settings.volumetric_fog.ambient_intensity = 0.0;
+    settings.volumetric_fog.temporal = false;
+    let mut shot = |settings: &RenderSettings, msaa: u32, name: &str| {
+        let mut s = settings.clone();
+        s.msaa_samples = msaa;
+        let frame = FrameDesc {
+            draws: &items,
+            ..FrameDesc::new(camera, &s)
+        };
+        // Twice: the reflections read the previous frame, which must have the same fog.
+        render(&mut renderer, &ctx, &frame, SIZE, SIZE);
+        let image = render(&mut renderer, &ctx, &frame, SIZE, SIZE);
+        image.save(name);
+        image
+    };
+    let (bx, by) = project(&camera, SIZE, SIZE, Vec3::new(0.0, 1.0, -1.5));
+    for msaa in [1, 4] {
+        settings.volumetric_fog.enabled = false;
+        let clear = shot(&settings, msaa, &format!("ssr_vfog_clear_{msaa}x"));
+        settings.volumetric_fog.enabled = true;
+        let foggy = shot(&settings, msaa, &format!("ssr_vfog_foggy_{msaa}x"));
+        // How much of the box's light the fog lets through, seen directly and mirrored.
+        let direct = foggy.mean_rgb(bx, by, 2).x / clear.mean_rgb(bx, by, 2).x.max(1.0);
+        let mirrored = floor_red(&foggy, &camera) / floor_red(&clear, &camera).max(1.0);
+        assert!(
+            floor_red(&clear, &camera) > 60.0,
+            "the floor mirrors the box ({msaa}x)"
+        );
+        assert!(direct > 0.2 && direct < 0.85, "the fog absorbs: {direct}");
+        // The mirror image lies a little closer than the box, so fogged once (by the
+        // floor only) it keeps at least as much as the box; fogged twice, about the
+        // square of that.
+        assert!(
+            mirrored > direct * 0.9,
+            "the reflection is fogged once ({msaa}x): mirrored {mirrored}, direct {direct}"
+        );
+    }
 }
 
 /// A roof of four slabs with a 2 × 2 hole over the origin, at height 8.

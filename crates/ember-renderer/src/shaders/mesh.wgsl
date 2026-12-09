@@ -318,7 +318,8 @@ struct Lights {
     cascade_bias: vec4<f32>,
     // x: normal bias (texels), y: PCF radius (texels), z: cascade count, w: 1 / resolution.
     shadow_params: vec4<f32>,
-    // x: fade start distance, y: max shadow distance.
+    // x: fade start distance, y: max shadow distance, z: 1 when cascades are picked by the
+    // distance from the camera (a capture's omnidirectional cascades) instead of view depth.
     shadow_fade: vec4<f32>,
     // x: IBL intensity, y: max prefiltered mip, z: SSAO enabled, w: SSAO direct strength.
     env_params: vec4<f32>,
@@ -564,7 +565,10 @@ fn shadow_cascade_taps(world_pos: vec3<f32>, geo_normal: vec3<f32>, n_dot_l: f32
     return sum / f32(n);
 }
 
-fn sun_shadow(world_pos: vec3<f32>, geo_normal: vec3<f32>, n_dot_l: f32, view_depth: f32) -> f32 {
+fn sun_shadow(world_pos: vec3<f32>, geo_normal: vec3<f32>, n_dot_l: f32, depth_in: f32) -> f32 {
+    // Captures share omnidirectional cascades between their faces: spheres around the
+    // capture point, picked by distance.
+    let view_depth = select(depth_in, distance(world_pos, view.camera_pos.xyz), lights.shadow_fade.z > 0.5);
     if lights.sun_color.w < 0.5 || view_depth >= lights.shadow_fade.y {
         return 1.0;
     }
