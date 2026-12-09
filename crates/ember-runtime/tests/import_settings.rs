@@ -19,9 +19,9 @@ use ember_runtime::renderer::GpuContext;
 use ember_runtime::scene_manager::{DecodedAsset, prepare_scene};
 use ember_runtime::texture_cache::TexturePixels;
 
-/// One GPU device for the whole test binary: creating and destroying several devices at
-/// once in one process can crash or deadlock inside the NVIDIA driver (see
-/// `docs/backlog.md`), and the tests run in parallel.
+/// One GPU device for the whole test binary, for speed (a device takes a few hundred
+/// milliseconds to create). Per-test devices would be safe too: `GpuContext` serialises
+/// device creation and teardown process-wide (`ember-renderer/tests/device_lifecycle.rs`).
 fn gpu() -> Option<GpuContext> {
     static CTX: OnceLock<Option<GpuContext>> = OnceLock::new();
     CTX.get_or_init(|| match GpuContext::new_headless() {

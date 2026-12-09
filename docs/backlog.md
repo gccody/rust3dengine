@@ -133,24 +133,6 @@ Remaining after the r4-gameplay fixes:
   masked surfaces only; a colour texture plus a normal map rather than a full
   material asset (roughness, metalness and emission are constants per decal).
 * Particles: trails are CPU-expanded strips (at most 2¹⁹ points per frame).
-* GPU: creating/destroying several Vulkan devices at once in one process
-  can deadlock inside the NVIDIA driver (threads parked in
-  `rt_mutex_schedule`). This was the intermittent `rpc_workflow` hang
-  (reproduced with 4-10 copies of the test binary in parallel; fixed there
-  by giving only the screenshot test a GPU). Other test binaries that open
-  several `GpuContext::new_headless()` in parallel may still hit it; a
-  process-wide lock around GPU context creation and teardown in
-  `ember-renderer` would close it for good.
-* `ui_render` hung twice in full workspace runs (two tests parked in the
-  driver while creating their own devices in parallel); it and
-  `lod_particles` now share one device per test binary, like the renderer's
-  own tests. A process-wide lock around GPU device *creation* alone was
-  tried (NVIDIA RTX 3080) and made `rpc_workflow` segfault in 2 of 5
-  parallel runs, so it was not kept: creation and teardown would both have
-  to be serialized, and teardown happens wherever the last `GpuContext`
-  clone drops (public fields, no single owner). Test binaries that still
-  create a device per test (`animation`, `scenes`: one GPU test each) are
-  safe as long as they keep a single GPU test.
 
 ## Godot comparison (`projects/brackeys3d`, 2026-12-04)
 
