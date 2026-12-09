@@ -97,5 +97,20 @@
       parent: 12,
       ui_rect: (anchor_min: (0.0, 0.0), anchor_max: (1.0, 0.0), pivot: (0.5, 0.0), size: (0.0, 400.0)),
     ),
+    (
+      id: 14,
+      name: "Probe Dropdown",
+      parent: 1,
+      ui_rect: (size: (240.0, 40.0), position: (-400.0, 0.0)),
+      ui_image: (color: (0.1, 0.1, 0.15, 1.0)),
+      ui_dropdown: (options: ["Low", "Medium", "High"], value: 1, placeholder: "Quality", label: 15),
+    ),
+    (
+      id: 15,
+      name: "Probe Dropdown Label",
+      parent: 14,
+      ui_rect: (anchor_min: (0.0, 0.0), anchor_max: (1.0, 1.0), size: (-24.0, 0.0)),
+      ui_text: (size: 22.0, valign: Middle, wrap: false),
+    ),
   ],
 )

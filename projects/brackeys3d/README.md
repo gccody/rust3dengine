@@ -31,13 +31,13 @@ toggles freefly (noclip).
 | editable-children override (the opened door of `WallDoorway2`, its extra collision shape) | prefab instance override plus a child added to the instance | generated |
 | `.import` material remaps, `mat_*.tres` | `material_asset` and `assets/materials/*.material.ron` | generated |
 | `CollisionShape3D` box, cylinder, capsule | `collider` (on the body, or on child entities for compound bodies) | generated |
-| `ConvexPolygonShape3D` | `mesh_collider: ConvexHull` of the model | generated |
-| `ConcavePolygonShape3D` (doorway frame) | `mesh_collider: TriMesh` of `assets/collision/wall_doorway.glb` | generated |
+| `ConvexPolygonShape3D` | `mesh_collider: ConvexPoints` (Godot's hull points, stored in the prefab) | generated |
+| `ConcavePolygonShape3D` (doorway frame) | `mesh_collider: TriangleList` (the faces with shared corners welded, stored in the prefab) | generated |
 | `RigidBody3D` barrels (1 kg), `StaticBody3D`, `AnimatableBody3D` | `rigid_body` Dynamic (mass 1), Fixed, KinematicPosition | generated |
 | `CharacterBody3D` | `character_controller` set up like a CharacterBody3D (instant velocity, no coyote time or jump buffer, no auto-step, 0.1 m floor snap) | generated |
 | `WorldEnvironment` (panorama sky, ACES, exposure, SSAO, glow, colour correction) and MSAA | scene settings; the 1D colour-correction gradient becomes a 3D LUT (`assets/grading/color_correction.png`) | generated, light levels calibrated |
 | `project.godot` `[input]` | `input.ron` (the same action names) | generated |
-| `proto_controller.gd` (178 lines) | `scripts/proto_controller.spk` (213 lines, mostly comments) | ported by hand |
+| `proto_controller.gd` (178 lines) | `scripts/proto_controller.spk` (202 lines, mostly comments) | ported by hand |
 
 Everything except the controller script comes from `tools/godot_to_ember.py`.
 It is a small, general `.tscn`/`.tres` converter for the node types this
@@ -54,22 +54,36 @@ Godot's light energies are not physical, and Ember's are (see
 `docs/renderer.md`, "Light units and exposure"). I rendered both engines from
 the same cameras and compared the average colour of walls, floor, beams and
 props. Then I set the converter's factors so the regions match: sun ×3.2, omni
-lights ×3, +1.74 EV exposure and 1.15× ambient. The plain walls, floor and
-ceiling now land within about 10/255 of Godot's. The torch-lit wall, the
-beams and the view through the doorway stay 20–40/255 darker.
+lights ×3, +1.74 EV exposure, and 0.57× ambient. The HDRI's sun stays in the
+ambient light (`ibl_max_radiance: 65504`, as in Godot; Ember clamps it to 20
+by default when a scene has a sun), and a warm ambient-only tint is applied
+(`ibl_tint: (1.25, 1.0, 0.8)`). The visible sky is untouched. Across five
+player positions the mean absolute difference from Godot's frames is 19.2/255.
+It was 23.3 when the port clamped the sun and faked the warmth with
+`sky_tint`, which also paled the sky. The plain walls and the courtyard come
+close. The torch-lit wall, the beams and the view through the doorway are
+still darker.
 
-Those remaining differences each have a cause:
+Meshes cast single-sided shadows (`double_sided_shadows: false`) wherever
+Godot's `cast_shadow` is the default "on". This is Godot's rule: faces the
+material culls cast nothing. The kit's meshes are closed, though, so the
+frames do not change.
 
-* **Ambient colour.** If a scene has a directional light, Ember clamps the
-  HDRI's own sun out of the image-based lighting so the sun is not counted
-  twice. Godot keeps it, which makes its ambient light warm. The port adds a
-  warm `sky_tint` to compensate. As a side effect, the visible sky is a little
-  paler than in Godot.
-* **Sun through the roof.** The ceiling tiles are open on top. In Godot,
-  shadow casting follows the material's back-face culling, so the roof casts
-  no sun shadow and sunlight falls on the floor beneath it. Ember's shadow
-  pass sees the roof and shades the floor, which is physically right but
-  looks darker there than the original.
+The remaining differences:
+
+* **No sun under the roof, in either engine.** An earlier note said Godot lit
+  the floor of the roofed rooms with direct sun, because a door-shaped shadow
+  shows on it. It does not: with the sun's `light_energy` at 0, Godot's frame
+  at the store-room pose (player at (14.2, 0, 20), facing −z) is identical
+  pixel for pixel, and the shadow on the floor is the doorway's shadow from a
+  torch (hiding the `OmniLight3D`s removes it). The ceiling tiles shadow the
+  floor in both engines; under the roof at the two other poses the sun changes
+  at most 4 % of Godot's lower half (the opening by the table). What differs
+  there is the light that is left. Without torches the floor gets more
+  ambient light in Ember (sRGB (152, 120, 96) against (76, 65, 60) at the
+  middle of the floor) while the back wall matches ((40, 60, 73) against
+  (37, 50, 62)), and the torches add much less to the floor in Ember (+10 red
+  against +44, see the next point). Measured with the 2026-12-09 build.
 * **Torch falloff.** Godot's omni attenuation spreads the torch light a bit
   wider.
 * **Tonemapping.** Godot's ACES has a "white" parameter (6 here); Ember's
@@ -143,8 +157,13 @@ these changes, in order:
   multisampled normal target.
 
 Presentation also matters. Through Ember's native Wayland path the same run
-averages 1.07 ms. Godot cannot turn vsync off on wlroots' Wayland at all, which
-is why both engines are measured through X11.
+averages 1.04 ms (0.83 ms through Xwayland; 2026-12-09, median of three).
+The GPU work is identical; the difference is that cage offers no explicit
+sync (`wp_linux_drm_syncobj_manager_v1`), so NVIDIA's driver blocks in
+`vkQueuePresentKHR` until each frame has finished rendering and the next
+frame reaches the GPU late (details in `docs/backlog.md`). Godot cannot
+turn vsync off on wlroots' Wayland at all, which is why both engines are
+measured through X11.
 
 ## What porting it was like
 
@@ -167,14 +186,17 @@ These are notes from doing the port.
 * **Less controller code.** Ember's character motor replaces the hand-written
   velocity, gravity and floor logic. Configured like a CharacterBody3D it
   walks at exactly 7 m/s, sprints at 10 m/s and jumps 1.03 m, which the tests
-  check. The Spark port is still longer than the GDScript, because Ember has
-  no `Input.get_vector` over four actions.
+  check. `input.vector(left, right, forward, back)` is Godot's
+  `Input.get_vector`.
 * **Spark friction points.** `math.pi` is a function (`math.pi()`); the
-  compiler error says so. `deg_to_rad` is `math.radians`. A test can only set
-  *exported* script variables, so `look_rotation` became `export var` (Godot
-  would just set the property).
-* **Collision shapes need meshes.** Ember has no inline convex-point or
-  triangle-soup shapes. Convex shapes use the model's hull, and the doorway's
-  concave shape is written out as a small `.glb`.
+  compiler error says so. `deg_to_rad` is `math.radians`. Tests read and set
+  plain script variables (`look_rotation`, `freeflying`) with
+  `GameState::script_global` / `set_script_global`, as Godot code sets a
+  property.
+* **Collision shapes are stored inline.** Godot's convex and concave
+  shapes become `ConvexPoints` and `TriangleList` mesh colliders holding the
+  same points and faces, so the port needs no extra collision files (an
+  earlier version used the models' hulls and wrote the doorway frame out as
+  a `.glb`).
 * **Upstream quirk.** `Barrel5` and `Barrel8` occupy exactly the same
   position in the original scene, and the port keeps them that way.

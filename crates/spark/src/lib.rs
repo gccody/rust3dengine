@@ -86,7 +86,10 @@ pub use debug::{
     BreakpointError, CallOutcome, Debugger, PauseReason, Resume, StackFrame, VarNode, Variable,
 };
 pub use diagnostic::{Diagnostic, Severity, render_all};
-pub use host::{HookDecl, HookId, HostFn, HostFnId, HostRegistry, RegistryError, StandardHooks};
+pub use host::{
+    GenericFilter, GenericHostFn, HookDecl, HookId, HostFn, HostFnId, HostRegistry, RegistryError,
+    StandardHooks,
+};
 pub use instance::{Delivery, ExportError, Instance, MigrationReport};
 pub use map::SparkMap;
 pub use modules::{

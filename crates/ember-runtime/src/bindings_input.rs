@@ -9,7 +9,7 @@
 //! layer `input.text()` is empty, because a frame runs zero to several
 //! fixed steps and each would otherwise see (and append) the same text.
 
-use ember_core::actions::{ActionSample, Binding, pressed_binding};
+use ember_core::actions::{ActionSample, Binding, MAX_DEADZONE, four_way_vector, pressed_binding};
 use ember_core::glam::Vec2;
 use ember_core::input::{GamepadAxis, GamepadButton, InputState, MAX_GAMEPADS, apply_text_edits};
 use spark::{HostRegistry, Type, Value};
@@ -68,6 +68,21 @@ fn action(s: &GameState, args: &[Value]) -> Result<ActionSample, String> {
     s.actions
         .sample(name, s.input.in_fixed_context())
         .map_err(|e| e.to_string())
+}
+
+/// `input.vector(neg_x, pos_x, neg_y, pos_y)`: the four actions named by
+/// the first four arguments combined like Godot's `Input.get_vector`.
+fn four_way(s: &GameState, args: &[Value], deadzone: f32) -> Result<Vec2, String> {
+    let mut strength = [0.0; 4];
+    for (i, v) in strength.iter_mut().enumerate() {
+        *v = s
+            .actions
+            .sample(string(args, i)?, s.input.in_fixed_context())
+            .map_err(|e| e.to_string())?
+            .value;
+    }
+    let [neg_x, pos_x, neg_y, pos_y] = strength;
+    Ok(four_way_vector(neg_x, pos_x, neg_y, pos_y, deadzone))
 }
 
 fn binding_list(bindings: &[Binding]) -> Value {
@@ -214,12 +229,9 @@ fn register_gamepad(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |s: &mut GameState, a: &[Value]| {
             let raw = stick(&s.input, pad(a, 0)?, string(a, 1)?)?;
             let dz = float(a, 2)?;
-            if !(dz.is_finite()
-                && (0.0..=f64::from(ember_core::actions::MAX_DEADZONE)).contains(&dz))
-            {
+            if !(dz.is_finite() && (0.0..=f64::from(MAX_DEADZONE)).contains(&dz)) {
                 return Err(format!(
-                    "deadzone must be between 0 and {}, got {dz}",
-                    ember_core::actions::MAX_DEADZONE
+                    "deadzone must be between 0 and {MAX_DEADZONE}, got {dz}"
                 ));
             }
             Ok(Value::Vec2(ember_core::actions::radial_deadzone(
@@ -303,6 +315,28 @@ fn register_actions(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         &[Type::Str],
         Type::Vec2,
         |s: &mut GameState, a: &[Value]| { Ok(Value::Vec2(action(s, a)?.vector)) }
+    ));
+    reg!(r.function(
+        "input",
+        "vector",
+        &[Type::Str, Type::Str, Type::Str, Type::Str],
+        Type::Vec2,
+        |s: &mut GameState, a: &[Value]| Ok(Value::Vec2(four_way(s, a, 0.0)?))
+    ));
+    reg!(r.function(
+        "input",
+        "vector_deadzone",
+        &[Type::Str, Type::Str, Type::Str, Type::Str, Type::Float],
+        Type::Vec2,
+        |s: &mut GameState, a: &[Value]| {
+            let dz = float(a, 4)?;
+            if !(dz.is_finite() && (0.0..=f64::from(MAX_DEADZONE)).contains(&dz)) {
+                return Err(format!(
+                    "deadzone must be between 0 and {MAX_DEADZONE}, got {dz}"
+                ));
+            }
+            Ok(Value::Vec2(four_way(s, a, dz as f32)?))
+        }
     ));
     reg!(r.function(
         "input",

@@ -4,10 +4,10 @@
 mod common;
 
 use common::*;
-use ember_navigation::glam::Vec3;
+use ember_navigation::glam::{Quat, Vec2, Vec3};
 use ember_navigation::{
-    AreaVolume, InputGeometry, NavMeshBuilder, NavQuery, NavRng, Obstacle, ObstacleShape,
-    OffMeshLink, PointKind, QueryFilter, encode, random_point, raycast,
+    AreaShape, AreaVolume, InputGeometry, LinkKind, NavMeshBuilder, NavQuery, NavRng, Obstacle,
+    ObstacleShape, OffMeshLink, PointKind, QueryFilter, encode, random_point, raycast,
 };
 
 #[test]
@@ -64,6 +64,80 @@ fn unreachable_targets_give_partial_paths_to_the_closest_point() {
     assert!(path(&mesh, Vec3::new(-50.0, 0.0, 5.0), Vec3::new(2.0, 0.0, 5.0)).is_none());
 }
 
+/// A cylinder no-go volume cuts a round hole (paths bend around it) and an L-shaped prism
+/// paints its outline, not its bounding box.
+#[test]
+fn cylinder_and_prism_volumes_cut_and_paint_their_shape() {
+    let mut g = InputGeometry::new();
+    floor(&mut g, 0.0, 0.0, 20.0, 20.0, 0.0);
+    g.volumes.push(AreaVolume {
+        center: Vec3::new(10.0, 0.0, 10.0),
+        rotation: Quat::IDENTITY,
+        shape: AreaShape::Cylinder {
+            radius: 2.0,
+            half_height: 1.0,
+        },
+        area: 0,
+    });
+    // An L in the south-west corner: arms along x (z 1..3) and along z (x 1..3).
+    g.volumes.push(AreaVolume {
+        center: Vec3::new(1.0, 0.0, 1.0),
+        rotation: Quat::IDENTITY,
+        shape: AreaShape::Prism {
+            points: vec![
+                Vec2::new(0.0, 0.0),
+                Vec2::new(7.0, 0.0),
+                Vec2::new(7.0, 2.0),
+                Vec2::new(2.0, 2.0),
+                Vec2::new(2.0, 7.0),
+                Vec2::new(0.0, 7.0),
+            ],
+            half_height: 1.0,
+        },
+        area: 2,
+    });
+    let mesh = bake(g);
+    let filter = QueryFilter::default();
+    let area_at = |p: Vec3| {
+        let (r, q) = mesh
+            .find_nearest_poly(p, Vec3::new(0.1, 1.0, 0.1), &filter)
+            .unwrap_or_else(|| panic!("no polygon at {p}"));
+        assert!(
+            (q.x - p.x).abs() < 0.05 && (q.z - p.z).abs() < 0.05,
+            "{p} -> {q}"
+        );
+        mesh.area_of(r).unwrap()
+    };
+    assert_eq!(area_at(Vec3::new(6.0, 0.0, 2.0)), 2, "long arm");
+    assert_eq!(area_at(Vec3::new(2.0, 0.0, 6.0)), 2, "other arm");
+    assert_eq!(
+        area_at(Vec3::new(5.5, 0.0, 5.5)),
+        1,
+        "the L's notch stays default"
+    );
+    // The hole: nothing within the radius (+ the agent radius), a square's corner is free.
+    let ext = Vec3::new(0.05, 1.0, 0.05);
+    assert!(
+        mesh.find_nearest_poly(Vec3::new(10.0, 0.0, 10.0), ext, &filter)
+            .is_none()
+    );
+    assert!(
+        mesh.find_nearest_poly(Vec3::new(11.3, 0.0, 11.3), ext, &filter)
+            .is_none()
+    );
+    assert!(
+        mesh.find_nearest_poly(Vec3::new(12.0, 0.0, 12.0), ext, &filter)
+            .is_some(),
+        "outside the circle (inside its bounding square)"
+    );
+    let p = path(&mesh, Vec3::new(5.0, 0.0, 10.0), Vec3::new(15.0, 0.0, 10.0)).unwrap();
+    assert!(!p.partial && p.points.len() > 2, "{:?}", p.points);
+    for c in &p.points {
+        let d = Vec2::new(c.pos.x - 10.0, c.pos.z - 10.0).length();
+        assert!(d > 2.0, "corner {} inside the hole", c.pos);
+    }
+}
+
 #[test]
 fn area_costs_change_the_route() {
     let mut g = InputGeometry::new();
@@ -71,12 +145,12 @@ fn area_costs_change_the_route() {
     // A wall in the middle with gaps north (z > 16) and south (z < 6).
     block(&mut g, Vec3::new(9.8, 0.0, 6.0), Vec3::new(10.2, 2.0, 16.0));
     // The southern gap is muddy.
-    g.volumes.push(AreaVolume {
-        center: Vec3::new(10.0, 0.0, 3.0),
-        rotation: Default::default(),
-        half_extents: Vec3::new(3.0, 1.0, 3.0),
-        area: 2,
-    });
+    g.volumes.push(AreaVolume::new_box(
+        Vec3::new(10.0, 0.0, 3.0),
+        Default::default(),
+        Vec3::new(3.0, 1.0, 3.0),
+        2,
+    ));
     let mesh = bake(g);
     let from = Vec3::new(3.0, 0.0, 8.0);
     let to = Vec3::new(17.0, 0.0, 8.0);
@@ -127,7 +201,7 @@ fn off_mesh_links_bridge_gaps_one_way_or_both() {
         bidirectional: false,
         cost: 1.0,
         area: 1,
-        teleport: false,
+        kind: LinkKind::Straight,
         user_id: 7,
     };
     mesh.set_off_mesh_links(vec![link]);
@@ -159,6 +233,70 @@ fn off_mesh_links_bridge_gaps_one_way_or_both() {
         .find_path(&mesh, a, b, Vec3::ONE, &f)
         .unwrap();
     assert!(p.partial);
+}
+
+#[test]
+fn jump_links_cost_their_arc_length() {
+    let mut g = InputGeometry::new();
+    floor(&mut g, 0.0, 0.0, 6.0, 12.0, 0.0);
+    floor(&mut g, 9.0, 0.0, 15.0, 12.0, 0.0);
+    let mut mesh = bake(g);
+    let (a, b) = (Vec3::new(3.0, 0.0, 6.0), Vec3::new(12.0, 0.0, 6.0));
+    let link = |z: f32, kind: LinkKind, user_id: u64| OffMeshLink {
+        start: Vec3::new(5.4, 0.0, z),
+        end: Vec3::new(9.6, 0.0, z),
+        radius: 0.5,
+        bidirectional: true,
+        cost: 1.0,
+        area: 1,
+        kind,
+        user_id,
+    };
+    // A high jump straight across, or a walkable bridge 4 m to the side: the arc is long
+    // enough that the detour wins.
+    mesh.set_off_mesh_links(vec![
+        link(6.0, LinkKind::Jump { height: 6.0 }, 1),
+        link(10.0, LinkKind::Straight, 2),
+    ]);
+    let p = path(&mesh, a, b).unwrap();
+    let ls = p
+        .points
+        .iter()
+        .find(|c| c.kind == PointKind::LinkStart)
+        .unwrap();
+    assert_eq!(
+        mesh.link_node(ls.node).unwrap().0.user_id,
+        2,
+        "{:?}",
+        p.points
+    );
+    assert!(
+        (p.length_on(&mesh) - p.length()).abs() < 1e-4,
+        "straight links count as lines"
+    );
+    // A low hop is shorter than the detour: taken, and its arc counts in the length.
+    mesh.set_off_mesh_links(vec![
+        link(6.0, LinkKind::Jump { height: 0.3 }, 1),
+        link(10.0, LinkKind::Straight, 2),
+    ]);
+    let p = path(&mesh, a, b).unwrap();
+    let ls = p
+        .points
+        .iter()
+        .find(|c| c.kind == PointKind::LinkStart)
+        .unwrap();
+    assert_eq!(mesh.link_node(ls.node).unwrap().0.user_id, 1);
+    let arc = mesh.link_length(ls.node).unwrap();
+    let c = mesh.link_connections()[0];
+    assert!(
+        (arc - LinkKind::Jump { height: 0.3 }.length(c.start, c.end)).abs() < 1e-5
+            && arc > c.start.distance(c.end)
+    );
+    assert!(p.length_on(&mesh) > p.length() + 0.01);
+    // Unusable jump heights drop the link.
+    mesh.set_off_mesh_links(vec![link(6.0, LinkKind::Jump { height: f32::NAN }, 1)]);
+    assert!(mesh.off_mesh_links().is_empty());
+    assert!(path(&mesh, a, b).unwrap().partial);
 }
 
 #[test]
@@ -211,6 +349,49 @@ fn obstacles_carve_and_uncarve_deterministically() {
         .rebake_region(&mut mesh, &[obstacle.aabb(), pillar.aabb()], &[], 0)
         .unwrap();
     assert_eq!(encode(&mesh), original);
+}
+
+#[test]
+fn tiles_baked_on_another_thread_install_like_a_rebake() {
+    fn shareable<T: Send + Sync>() {}
+    shareable::<NavMeshBuilder>();
+    shareable::<ember_navigation::NavMesh>();
+    let mut g = InputGeometry::new();
+    floor(&mut g, 0.0, 0.0, 20.0, 10.0, 0.0);
+    let builder = std::sync::Arc::new(NavMeshBuilder::new(config(), g, None).unwrap());
+    let (mut synced, _) = builder.bake(&[], 1).unwrap();
+    let mut deferred = synced.clone();
+    let obstacle = Obstacle {
+        center: Vec3::new(10.0, 0.5, 5.0),
+        rotation: Default::default(),
+        shape: ObstacleShape::Box {
+            half_extents: Vec3::new(1.0, 1.0, 2.0),
+        },
+    };
+    let coords = builder
+        .rebake_region(&mut synced, &[obstacle.aabb()], &[obstacle], 1)
+        .unwrap();
+    assert_eq!(builder.tiles_touching_any(&[obstacle.aabb()]), coords);
+    // Bake the same tiles on a worker while the old ones stay in use.
+    let worker = {
+        let builder = builder.clone();
+        let coords = coords.clone();
+        std::thread::spawn(move || {
+            coords
+                .iter()
+                .map(|&(x, z)| builder.bake_tile(x, z, &[obstacle]).unwrap())
+                .collect::<Vec<_>>()
+        })
+    };
+    let before = encode(&deferred);
+    let tiles = worker.join().unwrap();
+    assert_eq!(
+        encode(&deferred),
+        before,
+        "nothing changes until the install"
+    );
+    assert_eq!(deferred.set_tiles(tiles), 0);
+    assert_eq!(encode(&deferred), encode(&synced));
 }
 
 #[test]

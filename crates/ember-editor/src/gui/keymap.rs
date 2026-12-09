@@ -438,6 +438,38 @@ pub fn paused_only(cmd: Command) -> bool {
     )
 }
 
+/// Commands that take their key while the running game has the keyboard
+/// (every other editor key goes to the game then): Debug Pause and Toggle
+/// Breakpoint. Continue and the Step commands also act, but only while the
+/// game is stopped at a breakpoint.
+pub fn acts_during_game(cmd: Command) -> bool {
+    cmd.is_debug() && !paused_only(cmd)
+}
+
+/// Is `s` a key a game is likely to use itself: no Ctrl, Alt or Cmd and not
+/// a function key (a letter, a digit, Space, an arrow, Shift+letter…)?
+pub fn is_game_key(s: &KeyboardShortcut) -> bool {
+    let m = s.modifiers;
+    !(m.ctrl || m.alt || m.command || m.mac_cmd) && !is_function_key(s.logical_key)
+}
+
+/// Why binding `cmd` to `s` takes a key from the running game (`None`
+/// when it does not).
+pub fn game_key_warning(cmd: Command, s: &KeyboardShortcut) -> Option<String> {
+    (acts_during_game(cmd) && is_game_key(s)).then(|| {
+        format!(
+            "{} of {} is a key games use: while the game has the keyboard, pressing it {} instead of reaching the game. Use a function key or add Ctrl or Alt.",
+            format_binding(s),
+            cmd.label(),
+            if cmd == Command::DebugPause {
+                "pauses the scripts"
+            } else {
+                "toggles a breakpoint"
+            }
+        )
+    })
+}
+
 /// Two commands may share a key when they never want it at the same time:
 /// Continue and the three Step commands work only while a script is
 /// paused, the other commands only while it is not (F5 continues or plays,
@@ -739,6 +771,18 @@ impl Keymap {
             .flat_map(|(cmd, b)| {
                 b.iter()
                     .filter_map(move |s| fixed_key(s).map(|what| (*cmd, *s, what)))
+            })
+            .collect()
+    }
+
+    /// Bindings that take a key from the running game (see
+    /// [`game_key_warning`]): (command, binding, message).
+    pub fn game_key_warnings(&self) -> Vec<(Command, KeyboardShortcut, String)> {
+        self.entries
+            .iter()
+            .flat_map(|(cmd, b)| {
+                b.iter()
+                    .filter_map(move |s| game_key_warning(*cmd, s).map(|w| (*cmd, *s, w)))
             })
             .collect()
     }
@@ -1070,6 +1114,43 @@ mod tests {
         // `+` is typed with Shift on most layouts.
         let ctrl_plus = KeyboardShortcut::new(Modifiers::COMMAND, Key::Plus);
         assert!(matches_exactly(cs, Key::Plus, &ctrl_plus));
+    }
+
+    #[test]
+    fn plain_keys_on_debug_pause_are_flagged() {
+        assert!(Keymap::default().game_key_warnings().is_empty());
+        let mut prefs = KeymapPrefs::default();
+        let p = KeyboardShortcut::new(Modifiers::NONE, Key::P);
+        let shift_p = KeyboardShortcut::new(Modifiers::SHIFT, Key::P);
+        let ctrl_p = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::P);
+        let f6 = KeyboardShortcut::new(Modifiers::NONE, Key::F6);
+        prefs.set(Command::DebugPause, &[p, shift_p, ctrl_p, f6]);
+        prefs.set(
+            Command::DebugStepOver,
+            &[KeyboardShortcut::new(Modifiers::NONE, Key::N)],
+        );
+        let w = Keymap::new(&prefs).game_key_warnings();
+        let flagged: Vec<_> = w.iter().map(|(c, s, _)| (*c, *s)).collect();
+        assert_eq!(
+            flagged,
+            vec![(Command::DebugPause, p), (Command::DebugPause, shift_p)],
+            "chords, function keys and paused-only commands are fine"
+        );
+        assert!(
+            w[0].2.starts_with("P of Pause Scripts") && w[0].2.contains("pauses"),
+            "{}",
+            w[0].2
+        );
+        prefs.set(
+            Command::DebugToggleBreakpoint,
+            &[KeyboardShortcut::new(Modifiers::NONE, Key::Space)],
+        );
+        assert!(
+            Keymap::new(&prefs)
+                .game_key_warnings()
+                .iter()
+                .any(|(c, _, m)| *c == Command::DebugToggleBreakpoint && m.contains("breakpoint"))
+        );
     }
 
     #[test]

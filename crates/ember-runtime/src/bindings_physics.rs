@@ -9,7 +9,10 @@
 //! script errors instead of passing bad data to the simulation.
 
 use ember_core::glam::{Quat, Vec3};
-use ember_core::physics::{MAX_HEIGHTFIELD_SAMPLES, MAX_HEIGHTFIELD_SIDE, render_transform};
+use ember_core::physics::{
+    MAX_HEIGHTFIELD_SAMPLES, MAX_HEIGHTFIELD_SIDE, MAX_INLINE_POINTS, MAX_INLINE_TRIANGLES,
+    MAX_INLINE_VERTICES, render_transform,
+};
 use ember_core::{
     BodyType, CharacterController, Collider, EntityId, Joint, JointKind, JointMotor, MeshCollider,
     MeshColliderShape, MeshRenderer, RigidBody,
@@ -1131,6 +1134,31 @@ fn register_character(r: &mut HostRegistry<GameState>) -> Result<(), String> {
 
 // ----------------------------------------------------------- mesh colliders
 
+/// Argument `i` as a list of at most `max` finite vectors.
+fn vec3_list(a: &[Value], i: usize, what: &str, max: usize) -> Result<Vec<Vec3>, String> {
+    let list = a
+        .get(i)
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("argument {i} must be a [vec3]"))?;
+    let list = list
+        .try_borrow()
+        .map_err(|_| format!("the {what} array is in use"))?;
+    if list.len() > max {
+        return Err(format!(
+            "at most {max} {what} are supported, got {}",
+            list.len()
+        ));
+    }
+    list.iter()
+        .enumerate()
+        .map(|(k, v)| {
+            v.as_vec3()
+                .ok_or_else(|| format!("{what} {k} is not a vec3"))
+                .and_then(|p| finite3(p, what))
+        })
+        .collect()
+}
+
 fn register_mesh_colliders(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     let e = Type::Entity;
     reg!(r.method(
@@ -1160,6 +1188,69 @@ fn register_mesh_colliders(r: &mut HostRegistry<GameState>) -> Result<(), String
             } else {
                 MeshColliderShape::TriMesh { mesh }
             };
+            s.world
+                .insert(id, MeshCollider { shape })
+                .map_err(|e| e.to_string())?;
+            unit()
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "add_convex_collider",
+        &[Type::array(Type::Vec3)],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let points = vec3_list(a, 1, "points", MAX_INLINE_POINTS)?;
+            let shape = MeshColliderShape::convex_points(points)
+                .map_err(|e| format!("add_convex_collider: {e}"))?;
+            s.world
+                .insert(id, MeshCollider { shape })
+                .map_err(|e| e.to_string())?;
+            unit()
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "add_trimesh_collider",
+        &[Type::array(Type::Vec3), Type::array(Type::Int)],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let vertices = vec3_list(a, 1, "vertices", MAX_INLINE_VERTICES)?;
+            let list = a
+                .get(2)
+                .and_then(Value::as_array)
+                .ok_or("argument 2 must be an [int]")?;
+            let list = list
+                .try_borrow()
+                .map_err(|_| "the indices array is in use".to_string())?;
+            if list.len() % 3 != 0 {
+                return Err(format!(
+                    "add_trimesh_collider: {} indices is not a multiple of 3 (three per triangle)",
+                    list.len()
+                ));
+            }
+            if list.len() / 3 > MAX_INLINE_TRIANGLES {
+                return Err(format!(
+                    "add_trimesh_collider: at most {MAX_INLINE_TRIANGLES} triangles are supported, got {}",
+                    list.len() / 3
+                ));
+            }
+            let mut flat = Vec::with_capacity(list.len());
+            for (i, v) in list.iter().enumerate() {
+                let index = v
+                    .as_int()
+                    .and_then(|x| u32::try_from(x).ok())
+                    .ok_or_else(|| format!("index {i} is not a non-negative int"))?;
+                flat.push(index);
+            }
+            drop(list);
+            let (triangles, _) = flat.as_chunks::<3>();
+            let shape = MeshColliderShape::triangle_list(vertices, triangles.to_vec())
+                .map_err(|e| format!("add_trimesh_collider: {e}"))?;
             s.world
                 .insert(id, MeshCollider { shape })
                 .map_err(|e| e.to_string())?;

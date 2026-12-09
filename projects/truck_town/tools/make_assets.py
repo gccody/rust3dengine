@@ -21,9 +21,11 @@ Writes into projects/truck_town/assets/:
                              selection images;
 * sounds/                    the engine, impact, horn and ambient sounds.
 
-Ember reads glTF without EXT_texture_webp or OMI_physics_*: textures become
-JPEG/PNG and colliders become a separate model. Everything else (materials,
-UVs, node transforms) is copied unchanged.
+Ember now reads EXT_texture_webp and OMI_physics_* itself (placing the model
+creates its colliders), but this port predates that and keeps its converted
+files: textures become JPEG/PNG and colliders become a separate model whose
+nodes the scene references explicitly. Everything else (materials, UVs, node
+transforms) is copied unchanged.
 """
 
 import io

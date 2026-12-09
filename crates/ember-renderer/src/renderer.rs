@@ -13,15 +13,23 @@ mod decals;
 pub(crate) use decals::DECAL_BINDING;
 pub use decals::MAX_DECALS;
 mod gi;
+mod instances;
+pub use instances::MAX_FRAME_MESH_INSTANCES;
 mod particles;
 mod passes;
 mod probes;
+pub use probes::ProbeRefreshStep;
+mod scale;
+pub use scale::{MAX_RENDER_SCALE, MIN_RENDER_SCALE, clamp_render_scale, scaled_size};
 mod screen_fx;
 mod stats;
 mod trails;
 mod wire;
 
-pub use stats::{CpuTiming, FrameStats, GPU_PASS_GROUPS, GpuTiming, PassTiming};
+pub use stats::{
+    CpuTiming, FrameStats, GPU_DETAILS, GPU_PASS_GROUPS, GpuTiming, PassTiming, ShadowRenderCounts,
+    ShadowTileStats,
+};
 
 /// Device features the renderer uses for GPU pass timing when the adapter has them.
 pub(crate) const TIMING_FEATURES: wgpu::Features = stats::GpuTimer::FEATURES;
@@ -38,7 +46,7 @@ use crate::error::RenderError;
 use crate::frame::{FrameDesc, MaterialKey, MaterialParams, MeshHandle, TextureHandle};
 use crate::gltf_import::{GltfAnimation, GltfMaterial, GltfSkin, parse_gltf};
 use crate::gpu_util::{self, GpuTexture, MipGenerator};
-use crate::ibl::{Environment, EnvironmentOptions, IblGenerator};
+use crate::ibl::{Environment, EnvironmentOptions, FilteredEnvironment, IblGenerator};
 use crate::image_data::{ProceduralSky, Rgba8Image, RgbaF32Image, decode_hdr, decode_rgba8};
 use crate::lut::ColorLut;
 use crate::mesh::{Aabb, MeshData, SkinVertex, Vertex};
@@ -53,9 +61,9 @@ use crate::targets::{
 use crate::texture_options::TextureOptions;
 
 use crate::uniforms::{
-    BloomUniform, DofUniform, ExposureUniform, FogUniform, GpuDraw, LightsUniform, LineVertex,
-    MAX_SHADOW_TILES, ProbesUniform, SkyUniform, SortItem, SsaoUniform, TonemapUniform,
-    UvTransformUniform, ViewUniform,
+    Batch, BloomUniform, DofUniform, ExposureUniform, FogUniform, GpuDraw, LightsUniform,
+    LineVertex, MAX_SHADOW_TILES, ProbesUniform, SkyUniform, SortItem, SsaoUniform, TonemapUniform,
+    UvTransformUniform, ViewUniform, sort_items, sort_key,
 };
 
 /// Number of view uniform slots: main camera, one per shadow cascade and one per local
@@ -124,6 +132,10 @@ pub struct ImportedModel {
     pub animations: Vec<GltfAnimation>,
     /// Problems that did not fail the import (e.g. ignored skins), for user-facing logs.
     pub warnings: Vec<String>,
+    /// The glTF materials' names in document order (indexed by
+    /// [`ImportedNode::primitive_materials`]; empty when unnamed), so callers can address
+    /// materials by name.
+    pub material_names: Vec<String>,
 }
 
 impl ImportedModel {
@@ -372,10 +384,114 @@ impl GrowBuffer {
     }
 }
 
+/// What a draw resolved to apart from the view: world bounds, sort keys and shadow-cache
+/// hash. Kept between frames (in `Scratch::prepared`) for draws the host reports unchanged
+/// (see [`crate::DrawChanges`]).
+#[derive(Clone, Copy, Debug)]
+struct PreparedDraw {
+    /// World-space bounds (deformed, and padded for a custom vertex hook).
+    world: Aabb,
+    /// The draw's key in the main passes.
+    sort: SortItem,
+    /// Alpha blended: drawn back to front, casts no shadow.
+    blend: bool,
+    /// Closed, opaque and with an outline: gets an outline hull in the lit views.
+    outline: bool,
+    /// The draw's key in the shadow passes and what its depth depends on (see
+    /// `shadow_cache`); `None` when it casts no shadow.
+    caster: Option<(SortItem, Option<u64>)>,
+}
+
+/// What a view keeps between its frames and a probe capture or irradiance bake must not
+/// disturb: the prepared draws and their GPU buffers, and the shadow maps with what they
+/// were rendered from. Captures render with their own set ([`Renderer::capture_storage`],
+/// swapped in by `begin_capture`), so the main view keeps reusing its prepared draws and
+/// shadows across frames with captures, and the faces of a probe refreshed over several
+/// frames reuse the capture's draws (through [`crate::DrawChanges`] like the main view)
+/// and shadow depth (when the capture point and the casters did not change).
+#[derive(Debug)]
+struct ViewStorage {
+    scratch: Scratch,
+    draw_buffer: GrowBuffer,
+    instance_buffer: GrowBuffer,
+    joint_buffer: GrowBuffer,
+    morph_weight_buffer: GrowBuffer,
+    view_group: wgpu::BindGroup,
+    shadow_map: ShadowMap,
+    shadow_atlas: ShadowAtlas,
+    shadow_cache: crate::shadow_cache::ShadowTileCache,
+    cascade_cache: [Option<(Mat4, u64)>; MAX_CASCADES],
+    shadow_session: Option<u64>,
+}
+
+impl ViewStorage {
+    /// Empty storage: small buffers that grow on use, a placeholder shadow map and atlas.
+    fn new(device: &wgpu::Device, pipelines: &Pipelines, view_buffer: &wgpu::Buffer) -> Self {
+        let storage = wgpu::BufferUsages::STORAGE;
+        let draw_buffer = GrowBuffer::new(
+            device,
+            "draw data",
+            storage,
+            64 * size_of::<GpuDraw>() as u64,
+        );
+        let instance_buffer = GrowBuffer::new(device, "instance indices", storage, 1024);
+        let joint_buffer = GrowBuffer::new(device, "joint matrices", storage, 64 * 64);
+        let morph_weight_buffer = GrowBuffer::new(device, "morph weights", storage, 1024);
+        let view_group = Renderer::create_view_group(
+            device,
+            pipelines,
+            &ViewBuffers {
+                view: view_buffer,
+                draws: &draw_buffer.buffer,
+                instances: &instance_buffer.buffer,
+                joints: &joint_buffer.buffer,
+                morph_weights: &morph_weight_buffer.buffer,
+            },
+        );
+        Self {
+            scratch: Scratch::default(),
+            draw_buffer,
+            instance_buffer,
+            joint_buffer,
+            morph_weight_buffer,
+            view_group,
+            shadow_map: ShadowMap::new(device, 1024, 1),
+            shadow_atlas: ShadowAtlas::new(device, 1),
+            shadow_cache: crate::shadow_cache::ShadowTileCache::default(),
+            cascade_cache: [None; MAX_CASCADES],
+            shadow_session: None,
+        }
+    }
+}
+
 /// Per-frame scratch storage reused between frames to avoid allocations.
 #[derive(Debug, Default)]
 struct Scratch {
+    /// The packed draw data of each draw of the frame, by draw index (zeroed for draws
+    /// that are skipped). Kept between frames with `prepared`.
     draws: Vec<GpuDraw>,
+    /// What each draw resolved to, by draw index (`None`: skipped, e.g. a missing mesh).
+    prepared: Vec<Option<PreparedDraw>>,
+    /// The draw list `draws`, `prepared`, the material tables and the GPU draw buffer
+    /// hold (see [`crate::DrawChanges::revision`]; `None`: an unnamed one).
+    prepared_revision: Option<u64>,
+    /// [`Renderer::resource_epoch`] and whether an irradiance bake was capturing when
+    /// `prepared` was filled: prepared draws depend on both.
+    prepared_context: (u64, bool),
+    /// The capture session (`Renderer::capture_session`) the draws were prepared in, if
+    /// they were prepared during a capture.
+    prepared_capture: Option<u64>,
+    /// Number of material keys when the tables were last rebuilt (reused frames only
+    /// append; past twice as many they are rebuilt).
+    rebuilt_materials: usize,
+    /// Draws prepared again every frame whatever the host reports (deformed or with a
+    /// custom shader), ascending.
+    volatile: Vec<u32>,
+    /// The draws prepared this frame, ascending (the rest were reused).
+    redo: Vec<u32>,
+    /// Some draws were reused, so only `redo` needs uploading (unless the draw buffer
+    /// was reallocated).
+    reused: bool,
     instances: Vec<u32>,
     visible: Vec<SortItem>,
     /// Visible alpha-blended draws with their squared camera distance.
@@ -385,12 +501,44 @@ struct Scratch {
     /// can change while the draw does not, see `shadow_cache`).
     casters: Vec<(SortItem, Aabb, Option<u64>)>,
     cascade_items: Vec<SortItem>,
+    /// The casters of each sun cascade, in batch order.
+    cascade_lists: Vec<Vec<SortItem>>,
+    /// The view-projections of the cascades `cascade_lists` were culled for.
+    cascade_keys: Vec<Mat4>,
+    /// The casters of each cascade as a set: patched with the casters a frame removes
+    /// and adds (see [`CasterSet`]).
+    cascade_hashes: Vec<CasterSet>,
+    /// The view the lists of the view half of `collect_draws` (`visible`, `transparent`,
+    /// `outlines`, `casters`, `drawn_meshes`) were culled for; `None` after a capture.
+    view_key: Option<passes::ViewKey>,
+    /// The batches built from those lists and the length of their prefix of `instances`.
+    view_batches: (Vec<Batch>, Vec<Batch>, Vec<Batch>),
+    view_instances: usize,
+    /// This frame reuses the view half of the last one (no draw changed, same view).
+    view_reused: bool,
+    /// This frame patched the view half of the last one: same view, the draws in `redo`
+    /// were removed from the lists and culled again (see `remove_redone`).
+    view_patched: bool,
+    /// The casters a patched frame removed (their entries of the last frame) and added,
+    /// ascending by draw: the cascades patch their lists with them.
+    removed_casters: Vec<(SortItem, Aabb, Option<u64>)>,
+    added_casters: Vec<(SortItem, Aabb, Option<u64>)>,
+    /// One bit per draw: prepared again this frame (patched frames with transparent
+    /// draws among the redone ones).
+    redo_mask: Vec<u64>,
+    /// Merge buffer of the patched lists.
+    merge_tmp: Vec<SortItem>,
+    /// Positions removed from `visible`, `outlines` and `casters` by a patched frame.
+    positions: (Vec<usize>, Vec<usize>, Vec<usize>),
     /// Visible opaque/masked draws with an outline.
     outlines: Vec<SortItem>,
     /// Meshes drawn this frame (wireframe edge lists are built for them on demand).
     drawn_meshes: Vec<usize>,
     lines: Vec<LineVertex>,
+    /// The materials of the prepared draws (their `SortItem::material` indexes it).
     material_keys: Vec<MaterialKey>,
+    /// The UV transforms of each material of `material_keys`.
+    material_uvs: Vec<UvTransformUniform>,
     /// Index of each material key in `material_keys`, looked up for most draws of a
     /// level whose consecutive draws change material (a fast hasher: the key is ~180
     /// bytes of handles and bit patterns, nothing an attacker controls).
@@ -407,15 +555,198 @@ struct Scratch {
     morph_weights: Vec<f32>,
     /// Whether any visible or shadow-casting draw is deformed.
     any_deformed: bool,
+    /// The draws of this frame's instance batches: `draws[start..end]`, behind the
+    /// ordinary draws (empty without instances).
+    instanced: (u32, u32),
+}
+
+impl Scratch {
+    /// Removes the draws of `redo` (ascending, all below the kept `prepared` length) from
+    /// the culled lists of the last frame, before they are culled again: each is found
+    /// from what it was prepared as (`prepared`, not yet overwritten) by binary search,
+    /// so the cost is the redone draws, not the lists. The removed casters go to
+    /// `removed_casters`.
+    fn remove_redone(&mut self, redo: &[u32]) {
+        let mut visible = std::mem::take(&mut self.positions.0);
+        let mut outlines = std::mem::take(&mut self.positions.1);
+        let mut casters = std::mem::take(&mut self.positions.2);
+        visible.clear();
+        outlines.clear();
+        casters.clear();
+        let mut any_transparent = false;
+        for &d in redo {
+            let Some(old) = self.prepared[d as usize] else {
+                continue;
+            };
+            if old.blend {
+                any_transparent = true;
+            } else if let Ok(at) = self
+                .visible
+                .binary_search_by_key(&sort_key(&old.sort), sort_key)
+            {
+                visible.push(at);
+                if old.outline {
+                    let hull = outline_item(old.sort);
+                    if let Ok(at) = self
+                        .outlines
+                        .binary_search_by_key(&sort_key(&hull), sort_key)
+                    {
+                        outlines.push(at);
+                    }
+                }
+            }
+            if old.caster.is_some()
+                && let Ok(at) = self.casters.binary_search_by_key(&d, |c| c.0.draw)
+            {
+                casters.push(at);
+                self.removed_casters.push(self.casters[at]);
+            }
+        }
+        if any_transparent {
+            let mask = &mut self.redo_mask;
+            mask.clear();
+            mask.resize(self.prepared.len().div_ceil(64), 0);
+            for &d in redo {
+                mask[d as usize / 64] |= 1 << (d % 64);
+            }
+            self.transparent
+                .retain(|(_, i)| mask[i.draw as usize / 64] & (1 << (i.draw % 64)) == 0);
+        }
+        visible.sort_unstable();
+        outlines.sort_unstable();
+        remove_positions(&mut self.visible, &visible);
+        remove_positions(&mut self.outlines, &outlines);
+        // Casters are found by ascending draw: their positions ascend already.
+        remove_positions(&mut self.casters, &casters);
+        self.positions = (visible, outlines, casters);
+    }
+
+    /// Sorts the entries a patched frame appended (past the `kept` lengths of `visible`,
+    /// `outlines` and `casters`) into the kept, sorted prefixes: batch order for the
+    /// view's lists, draw order for the casters (the added casters are also kept in
+    /// `added_casters` for the cascades).
+    fn merge_patch(&mut self, kept: (usize, usize, usize)) {
+        merge_sorted_tail(&mut self.visible, kept.0, &mut self.merge_tmp);
+        merge_sorted_tail(&mut self.outlines, kept.1, &mut self.merge_tmp);
+        self.added_casters.clear();
+        self.added_casters
+            .extend_from_slice(&self.casters[kept.2..]);
+        // The added casters ascend by draw, like the kept ones.
+        merge_tail_in_place(&mut self.casters, kept.2, &self.added_casters, |c| c.0.draw);
+    }
+}
+
+/// The outline hull's key of an opaque draw: only the outline pipelines' culling and
+/// winding matter.
+pub(super) fn outline_item(sort: SortItem) -> SortItem {
+    SortItem {
+        double_sided: false,
+        masked: false,
+        ..sort
+    }
+}
+
+/// Removes the entries at `positions` (ascending, distinct) from `items`, moving each
+/// run between them once.
+pub(super) fn remove_positions<T: Copy>(items: &mut Vec<T>, positions: &[usize]) {
+    let Some(&first) = positions.first() else {
+        return;
+    };
+    let mut write = first;
+    for (i, &at) in positions.iter().enumerate() {
+        let end = positions.get(i + 1).copied().unwrap_or(items.len());
+        items.copy_within(at + 1..end, write);
+        write += end - at - 1;
+    }
+    items.truncate(write);
+}
+
+/// Sorts `items[sorted..]` into batch order and merges it into the sorted prefix.
+pub(super) fn merge_sorted_tail(items: &mut [SortItem], sorted: usize, tmp: &mut Vec<SortItem>) {
+    if items.len() == sorted {
+        return;
+    }
+    sort_items(&mut items[sorted..]);
+    tmp.clear();
+    tmp.extend_from_slice(&items[sorted..]);
+    merge_tail_in_place(items, sorted, tmp, sort_key);
+}
+
+/// Merges `tail` (sorted by `key`, and equal to `items[sorted..]`) into the sorted
+/// `items[..sorted]`, in place from the back: each tail entry finds its place by binary
+/// search and the head entries after it move once per tail entry, as one block.
+fn merge_tail_in_place<T: Copy, K: Ord>(
+    items: &mut [T],
+    sorted: usize,
+    tail: &[T],
+    key: impl Fn(&T) -> K,
+) {
+    debug_assert_eq!(items.len(), sorted + tail.len());
+    let mut head = sorted;
+    let mut write = items.len();
+    for t in tail.iter().rev() {
+        let k = key(t);
+        let at = items[..head].partition_point(|x| key(x) <= k);
+        let moved = head - at;
+        items.copy_within(at..head, write - moved);
+        write -= moved + 1;
+        head = at;
+        items[write] = *t;
+    }
+}
+
+/// The casters of a shadow view as a multiset: the wrapping sum of their content hashes
+/// and how many are volatile (no hash). Order-independent, so a patched frame updates it
+/// with the casters it removed and added instead of hashing the whole list again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CasterSet {
+    sum: u64,
+    count: u32,
+    volatile: u32,
+}
+
+impl CasterSet {
+    /// Adds (`add`) or removes one caster with these contents.
+    pub(crate) fn apply(&mut self, contents: Option<u64>, add: bool) {
+        match (contents, add) {
+            (Some(h), true) => {
+                self.sum = self.sum.wrapping_add(h);
+                self.count = self.count.wrapping_add(1);
+            }
+            (Some(h), false) => {
+                self.sum = self.sum.wrapping_sub(h);
+                self.count = self.count.wrapping_sub(1);
+            }
+            (None, true) => self.volatile += 1,
+            (None, false) => self.volatile = self.volatile.saturating_sub(1),
+        }
+    }
+
+    /// What the casters' depth depends on, or `None` while one of them is volatile.
+    pub(crate) fn hash(&self) -> Option<u64> {
+        use std::hash::Hasher;
+        (self.volatile == 0).then(|| {
+            let mut h = FastHasher::default();
+            h.write_u64(self.sum);
+            h.write_u32(self.count);
+            h.finish()
+        })
+    }
 }
 
 /// The wgpu renderer. See the crate documentation for an overview.
 #[derive(Debug)]
 pub struct Renderer {
     output_format: wgpu::TextureFormat,
+    /// Live frames render at this fraction of the output size ([`Self::set_render_scale`]).
+    render_scale: f32,
+    /// The intermediate target of a scaled live frame.
+    scaled_output: Option<scale::ScaledOutput>,
     pipelines: Pipelines,
     samplers: Samplers,
     mipgen: MipGenerator,
+    /// Block-compressed textures can be uploaded (see [`Self::block_compression`]).
+    block_compression: bool,
     ibl: IblGenerator,
     environment: Environment,
 
@@ -440,6 +771,10 @@ pub struct Renderer {
     /// Group 3 for meshes that are skinned but not morphed.
     empty_deform_group: wgpu::BindGroup,
     warned_bad_deform: bool,
+    /// Whether the dropped mesh instances were reported.
+    warned_instances: bool,
+    /// The device's `max_storage_buffer_binding_size` (the draw buffer is bound whole).
+    max_storage_binding: usize,
     /// Copy every palette into the frame's own joint buffer even when the frame's palettes
     /// fit as given (tests compare both paths).
     copy_palettes: bool,
@@ -465,6 +800,8 @@ pub struct Renderer {
     /// The 3D color LUT (`None`: no LUT, an identity placeholder is bound).
     lut: Option<LutInfo>,
     lut_view: wgpu::TextureView,
+    /// Tony McMapface's LUT, uploaded when a frame first uses that tone mapper.
+    tony_lut_view: Option<wgpu::TextureView>,
     /// Frame counter (animates film grain).
     frame_index: u32,
     /// Sample count requested but unsupported, already reported.
@@ -477,11 +814,32 @@ pub struct Renderer {
     shadow_atlas: ShadowAtlas,
     /// What each local shadow atlas tile was last rendered from.
     shadow_cache: crate::shadow_cache::ShadowTileCache,
+    /// What each layer of the cascaded shadow map was last rendered from: its
+    /// view-projection and the hash of its casters (`None`: unknown or volatile). A cascade
+    /// whose projection and casters are unchanged keeps its depth (`shadow_cache` explains
+    /// the hashes): a still camera over a still scene, and the six faces of a capture,
+    /// which share omnidirectional cascades (`shadow.rs`).
+    cascade_cache: [Option<(Mat4, u64)>; MAX_CASCADES],
+    /// Shadow passes rendered since creation, captures included (see
+    /// [`Renderer::shadow_render_counts`]).
+    shadow_renders: ShadowRenderCounts,
+    /// Sun cascades rendered by the last regular frame.
+    last_cascades_rendered: u32,
+    /// Counts [`Renderer::begin_capture`] calls. The faces of one capture session render
+    /// the same frame's draws, so they prepare them once (`plan_draw_preparation`).
+    capture_session: u64,
+    /// The capture session whose shadow casters were last checked against the shadow
+    /// caches (`None`: a regular frame did). Later faces of that session trust the cached
+    /// cascades and tiles without hashing their casters again.
+    shadow_session: Option<u64>,
     lighting_group: Option<wgpu::BindGroup>,
     sky_group: Option<wgpu::BindGroup>,
     tonemap_group: Option<wgpu::BindGroup>,
     readback: Option<Readback>,
     scratch: Scratch,
+    /// The draws and shadows of captures, swapped with the main view's while capturing
+    /// (see [`ViewStorage`]).
+    capture_storage: Box<ViewStorage>,
     /// Particle pipelines, instance buffer and per-frame draws.
     particles: particles::ParticleRenderer,
     dof_buffer: wgpu::Buffer,
@@ -492,6 +850,15 @@ pub struct Renderer {
     probe_envs: Pool<crate::ibl::ProbeMaps>,
     /// The cube arrays the shader samples probes from (filled from `probe_envs`).
     probe_atlas: probes::ProbeAtlas,
+    /// Time-sliced recaptures in progress, by probe
+    /// ([`Renderer::refresh_reflection_probe`]).
+    probe_refresh: std::collections::BTreeMap<crate::effects::ProbeHandle, probes::ProbeRefresh>,
+    /// Faces rendered by probe refreshes (see [`Renderer::probe_faces_rendered`]).
+    probe_faces_rendered: u64,
+    /// Draws prepared since creation (see [`Renderer::draws_prepared`]).
+    draws_prepared: u64,
+    /// Draws culled for a view since creation (see [`Renderer::draws_culled`]).
+    draws_culled: u64,
     /// Set while a reflection probe is captured: the tonemap pass writes raw radiance.
     capturing: bool,
     /// Projected decals: pipeline, screen buffer and this frame's draws.
@@ -504,6 +871,8 @@ pub struct Renderer {
     draw_counter: stats::DrawCounter,
     /// Draw calls and triangles of the last finished frame.
     last_counts: (u32, u64),
+    /// The local shadow tiles of the last planned frame.
+    last_shadow_tiles: Vec<ShadowTileStats>,
     /// CPU phases of the last frame (see [`FrameStats::cpu`]).
     cpu_timings: Vec<CpuTiming>,
     /// GPU pass timing (`None` while timing is off or unsupported).
@@ -519,6 +888,9 @@ pub struct Renderer {
     unrecorded_plan: bool,
     /// Counts planned frames, so [`Renderer::record`] only records the latest.
     plan_generation: u64,
+    /// Bumped whenever a mesh or texture is destroyed: draws prepared before may refer
+    /// to it (or to a new resource in its slot) and are prepared again.
+    resource_epoch: u64,
 }
 
 /// A hook the renderer calls before writing to the GPU queue; see
@@ -544,12 +916,16 @@ impl std::fmt::Debug for GateSlot {
 pub struct PreparedFrame {
     plan: Box<passes::FramePlan>,
     generation: u64,
+    /// With a render scale: the scaled size the frame was planned at and the output size it
+    /// is resampled to.
+    scaled: Option<((u32, u32), (u32, u32))>,
 }
 
 impl std::fmt::Debug for PreparedFrame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreparedFrame")
             .field("generation", &self.generation)
+            .field("scaled", &self.scaled)
             .finish_non_exhaustive()
     }
 }
@@ -564,6 +940,7 @@ struct LutInfo {
     size: u32,
     domain_min: Vec3,
     domain_max: Vec3,
+    input: crate::lut::LutInput,
 }
 
 fn uniform_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
@@ -654,6 +1031,7 @@ impl Renderer {
                 morph_weights: &morph_weight_buffer.buffer,
             },
         );
+        let capture_storage = Box::new(ViewStorage::new(device, &pipelines, &view_buffer));
         let empty_deform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("empty morph deltas"),
             size: 32,
@@ -678,8 +1056,13 @@ impl Renderer {
         let lut_view = Self::upload_lut(ctx, &ColorLut::identity(2));
         let renderer = Self {
             output_format,
+            render_scale: 1.0,
+            scaled_output: None,
             samplers,
             mipgen,
+            block_compression: device
+                .features()
+                .contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
             ibl,
             environment,
             meshes: Pool::default(),
@@ -695,6 +1078,8 @@ impl Renderer {
             material_groups: HashMap::new(),
             empty_deform_group,
             warned_bad_deform: false,
+            warned_instances: false,
+            max_storage_binding: device.limits().max_storage_buffer_binding_size as usize,
             copy_palettes: false,
             view_buffer,
             view_stride,
@@ -722,6 +1107,7 @@ impl Renderer {
             view_group,
             lut: None,
             lut_view,
+            tony_lut_view: None,
             frame_index: 0,
             warned_msaa: None,
             targets: None,
@@ -729,11 +1115,17 @@ impl Renderer {
             shadow_map: ShadowMap::new(device, 1024, 1),
             shadow_atlas: ShadowAtlas::new(device, 1),
             shadow_cache: crate::shadow_cache::ShadowTileCache::default(),
+            cascade_cache: [None; MAX_CASCADES],
+            shadow_renders: ShadowRenderCounts::default(),
+            last_cascades_rendered: 0,
+            capture_session: 0,
+            shadow_session: None,
             lighting_group: None,
             sky_group: None,
             tonemap_group: None,
             readback: None,
             scratch: Scratch::default(),
+            capture_storage,
             particles: particles::ParticleRenderer::new(device),
             dof_buffer: uniform_buffer(device, "dof params", size_of::<DofUniform>() as u64),
             tonemap_dof_group: None,
@@ -744,12 +1136,17 @@ impl Renderer {
             ),
             probe_envs: Pool::default(),
             probe_atlas: probes::ProbeAtlas::placeholder(device),
+            probe_refresh: std::collections::BTreeMap::new(),
+            probe_faces_rendered: 0,
+            draws_prepared: 0,
+            draws_culled: 0,
             capturing: false,
             decals: decals::DecalPass::new(device, &pipelines.view_layout),
             gi: gi::GiState::new(device),
             fx: screen_fx::ScreenFxState::new(device),
             draw_counter: stats::DrawCounter::default(),
             last_counts: (0, 0),
+            last_shadow_tiles: Vec::new(),
             cpu_timings: Vec::new(),
             gpu_timer: None,
             gpu_timing: GpuTiming::Off,
@@ -757,6 +1154,7 @@ impl Renderer {
             queue_gate: GateSlot::default(),
             unrecorded_plan: false,
             plan_generation: 0,
+            resource_epoch: 0,
             pipelines: {
                 // Pre-create the pipelines for the primary output and readback formats.
                 pipelines.output(device, output_format);
@@ -1004,6 +1402,7 @@ impl Renderer {
     pub fn destroy_mesh(&mut self, mesh: MeshHandle) -> bool {
         match self.meshes.remove(mesh.index, mesh.generation) {
             Some(removed) => {
+                self.resource_epoch += 1;
                 if let Some(Geometry::Pooled(slot)) = removed.geometry {
                     self.mesh_pool.free(slot);
                 }
@@ -1064,6 +1463,46 @@ impl Renderer {
         )
     }
 
+    /// Whether block-compressed textures ([`crate::texture_compress`]) can be uploaded:
+    /// the device supports BC formats and compression was not turned off with
+    /// [`Self::set_block_compression`]. Hosts upload RGBA8 otherwise.
+    #[must_use]
+    pub fn block_compression(&self) -> bool {
+        self.block_compression
+    }
+
+    /// Turns the use of block-compressed textures off (`false`: every texture, including
+    /// the compressed images of glTF models, uploads as RGBA8) or back on where the device
+    /// supports it. Already uploaded textures are not changed.
+    pub fn set_block_compression(&mut self, ctx: &GpuContext, on: bool) {
+        self.block_compression = on
+            && ctx
+                .device
+                .features()
+                .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+    }
+
+    /// Uploads a block-compressed texture with its mip levels.
+    ///
+    /// # Errors
+    /// Block compression is unavailable ([`Self::block_compression`]), the texture's levels
+    /// do not match its size, or it exceeds the device limits.
+    pub fn create_compressed_texture(
+        &mut self,
+        ctx: &GpuContext,
+        texture: &crate::texture_compress::CompressedTexture,
+    ) -> Result<TextureHandle, RenderError> {
+        if !self.block_compression {
+            return Err(RenderError::InvalidInput(
+                "block-compressed textures are not available on this device".into(),
+            ));
+        }
+        let texture =
+            gpu_util::upload_compressed(&ctx.device, &ctx.queue, texture, "user texture")?;
+        let (index, generation) = self.textures.insert(texture);
+        Ok(TextureHandle { index, generation })
+    }
+
     /// Uploads tightly packed RGBA8 pixels with a full mip chain.
     pub fn create_texture_rgba8(
         &mut self,
@@ -1107,6 +1546,7 @@ impl Renderer {
             .remove(texture.index, texture.generation)
             .is_some();
         if removed {
+            self.resource_epoch += 1;
             self.material_groups
                 .retain(|key, _| !key.textures.contains(&Some(texture)));
             self.particles.forget_texture(texture);
@@ -1120,6 +1560,24 @@ impl Renderer {
         self.textures
             .get(texture.index, texture.generation)
             .map(|t| (t.texture.width(), t.texture.height()))
+    }
+
+    /// Mip levels of a texture (`None` for unknown handles): 1 for textures uploaded without
+    /// mipmaps.
+    #[must_use]
+    pub fn texture_mip_levels(&self, texture: TextureHandle) -> Option<u32> {
+        self.textures
+            .get(texture.index, texture.generation)
+            .map(|t| t.texture.mip_level_count())
+    }
+
+    /// Storage format of a texture (`None` for unknown handles): RGBA8 or a
+    /// block-compressed format.
+    #[must_use]
+    pub fn texture_format(&self, texture: TextureHandle) -> Option<wgpu::TextureFormat> {
+        self.textures
+            .get(texture.index, texture.generation)
+            .map(|t| t.texture.format())
     }
 
     /// Number of live textures.
@@ -1174,13 +1632,19 @@ impl Renderer {
         model: &mut ImportedModel,
     ) -> Result<(), RenderError> {
         for tex in &scene.textures {
-            let handle = self.create_texture_rgba8(
-                ctx,
-                tex.image.width,
-                tex.image.height,
-                &tex.image.pixels,
-                tex.srgb,
-            )?;
+            let handle = match &tex.compressed {
+                Some(compressed) if self.block_compression => {
+                    self.create_compressed_texture(ctx, compressed)?
+                }
+                _ => self.upload_texture(
+                    ctx,
+                    tex.image.width,
+                    tex.image.height,
+                    &tex.image.pixels,
+                    tex.srgb,
+                    tex.mipmaps,
+                )?,
+            };
             model.textures.push(handle);
         }
         let to_params = |m: &GltfMaterial, textures: &[TextureHandle]| MaterialParams {
@@ -1203,6 +1667,7 @@ impl Renderer {
             uv_transforms: m.uv_transforms,
             uv_transform: crate::frame::UvTransform::IDENTITY,
             sampler: crate::frame::SamplerOptions::default(),
+            texture_samplers: m.samplers.map(Some),
             stylized: crate::effects::StylizedShading::default(),
             custom: None,
         };
@@ -1253,6 +1718,7 @@ impl Renderer {
         model.skins = scene.skins.clone();
         model.animations = scene.animations.clone();
         model.warnings = scene.warnings.clone();
+        model.material_names = scene.materials.iter().map(|m| m.name.clone()).collect();
         Ok(())
     }
 
@@ -1303,11 +1769,34 @@ impl Renderer {
         image: &RgbaF32Image,
         options: &EnvironmentOptions,
     ) -> Result<(), RenderError> {
+        let env = self.filter_environment(ctx, image, options)?;
+        self.set_filtered_environment(&env);
+        Ok(())
+    }
+
+    /// Filters an equirectangular radiance image for image-based lighting without making it
+    /// the current environment (keep it and switch with [`Self::set_filtered_environment`]).
+    ///
+    /// # Errors
+    /// The image is empty, malformed or larger than the device allows.
+    pub fn filter_environment(
+        &self,
+        ctx: &GpuContext,
+        image: &RgbaF32Image,
+        options: &EnvironmentOptions,
+    ) -> Result<FilteredEnvironment, RenderError> {
         self.before_queue_writes();
-        self.environment = self.ibl.generate(&ctx.device, &ctx.queue, image, options)?;
+        let env = self.ibl.generate(&ctx.device, &ctx.queue, image, options)?;
+        Ok(FilteredEnvironment::new(env, &ctx.device, image.width))
+    }
+
+    /// Lights the scene with an environment filtered earlier (by this renderer or an
+    /// [`crate::EnvironmentFilter`] on the same device): no GPU work, only the bind groups
+    /// are rebuilt.
+    pub fn set_filtered_environment(&mut self, env: &FilteredEnvironment) {
+        self.environment = env.env.clone();
         self.lighting_group = None;
         self.sky_group = None;
-        Ok(())
     }
 
     // ------------------------------------------------------------------------------------
@@ -1356,6 +1845,9 @@ impl Renderer {
     ///
     /// The uploads are the first queue writes of the frame; the [queue
     /// gate](Self::set_queue_gate) is called right before them.
+    ///
+    /// With a [render scale](Self::set_render_scale) other than 1 the frame is planned at the
+    /// scaled size; `width` x `height` stays the size of the target given to [`Self::record`].
     pub fn prepare(
         &mut self,
         ctx: &GpuContext,
@@ -1363,7 +1855,33 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Option<PreparedFrame> {
-        self.prepare_with_format(ctx, frame, self.output_format, width, height)
+        let max = ctx.device.limits().max_texture_dimension_2d;
+        let scaled = scaled_size(width, height, self.render_scale, max);
+        if scaled == (width, height) || width == 0 || height == 0 {
+            if self.scaled_output.take().is_some() {
+                log::debug!("render scale off: intermediate target released");
+            }
+            return self.prepare_with_format(ctx, frame, self.output_format, width, height);
+        }
+        let mut prepared =
+            self.prepare_with_format(ctx, frame, self.output_format, scaled.0, scaled.1)?;
+        prepared.scaled = Some((scaled, (width, height)));
+        Some(prepared)
+    }
+
+    /// Renders live frames ([`Self::prepare`] / [`Self::record`]) at `scale` times the output
+    /// size per side and resamples them to it (see the `scale` module docs): below 1 to
+    /// save GPU time, above 1 to supersample. Clamped to
+    /// [`MIN_RENDER_SCALE`]..=[`MAX_RENDER_SCALE`]; non-finite values mean 1. Screenshots,
+    /// probe captures and bakes are not scaled.
+    pub fn set_render_scale(&mut self, scale: f32) {
+        self.render_scale = clamp_render_scale(scale);
+    }
+
+    /// The render scale set with [`Self::set_render_scale`] (1 by default).
+    #[must_use]
+    pub fn render_scale(&self) -> f32 {
+        self.render_scale
     }
 
     fn prepare_with_format(
@@ -1389,7 +1907,16 @@ impl Renderer {
         Some(PreparedFrame {
             plan: Box::new(plan),
             generation: self.plan_generation,
+            scaled: None,
         })
+    }
+
+    /// The scene depth of the last frame recorded: single-sample `Depth32Float` (resolved
+    /// when MSAA is on), reverse Z (1 at the near plane, 0 at infinity), the frame's size.
+    /// Overlays drawn after the frame read it to hide what scene geometry covers
+    /// (depth-tested world-space UI). `None` before the first frame.
+    pub fn scene_depth(&self) -> Option<&wgpu::TextureView> {
+        self.targets.as_ref().map(|t| &t.depth_view)
     }
 
     /// Records a [prepared](Self::prepare) frame into `target`, a view of the prepared size
@@ -1414,7 +1941,33 @@ impl Renderer {
             log::warn!("render: a stale prepared frame was not recorded");
             return encoder;
         }
-        self.record_plan(ctx, &mut encoder, &prepared.plan, target);
+        let Some((size, output)) = prepared.scaled else {
+            self.record_plan(ctx, &mut encoder, &prepared.plan, target);
+            return encoder;
+        };
+        let format = self.output_format;
+        let reuse = self
+            .scaled_output
+            .as_ref()
+            .is_some_and(|o| o.size == size && o.format == format);
+        if !reuse {
+            self.scaled_output = Some(scale::ScaledOutput::new(
+                &ctx.device,
+                &self.pipelines.fxaa_layout,
+                &self.samplers.linear_clamp,
+                size,
+                format,
+            ));
+        }
+        let Some(scaled) = self.scaled_output.take() else {
+            return encoder;
+        };
+        self.record_plan(ctx, &mut encoder, &prepared.plan, &scaled.view);
+        // Fewer pixels than the output: upscale; more: downscale (supersampling).
+        let upscale =
+            u64::from(size.0) * u64::from(size.1) < u64::from(output.0) * u64::from(output.1);
+        self.record_resample(&mut encoder, &prepared.plan, &scaled, target, upscale);
+        self.scaled_output = Some(scaled);
         encoder
     }
 
@@ -1454,14 +2007,28 @@ impl Renderer {
 
     /// What the last rendered frame cost: draw calls, triangles and (while
     /// GPU timing is on and the GPU supports timestamp queries) GPU time per
-    /// pass group of a recent frame. Probe captures are not counted.
+    /// pass group and of the passes inside them (shadow cascades, forward
+    /// draw groups) of a recent frame. Probe captures are not counted.
     pub fn frame_stats(&self) -> FrameStats {
+        let latest = self.gpu_timer.as_ref().and_then(stats::GpuTimer::latest);
         FrameStats {
             draw_calls: self.last_counts.0,
             triangles: self.last_counts.1,
-            gpu_passes: self.gpu_timer.as_ref().and_then(stats::GpuTimer::latest),
+            gpu_passes: latest.as_ref().map(|(groups, _)| groups.clone()),
+            gpu_details: latest.map(|(_, details)| details),
             cpu: self.cpu_timings.clone(),
+            local_shadow_tiles: self.last_shadow_tiles.clone(),
+            shadow_cascades_rendered: self.last_cascades_rendered,
         }
+    }
+
+    /// How many shadow passes this renderer rendered since it was created, probe captures
+    /// and irradiance bakes included: sun cascades and local-light atlas tiles. Cascades
+    /// and tiles whose light and casters did not change keep their depth and are not
+    /// counted, so this shows what the shadow caches save.
+    #[must_use]
+    pub fn shadow_render_counts(&self) -> ShadowRenderCounts {
+        self.shadow_renders
     }
 
     /// Turns GPU pass timing on or off from the next frame. It is off by
@@ -1531,13 +2098,14 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, RenderError> {
-        self.render_to_rgba_with_overlay(ctx, frame, width, height, &mut |_, _, _, _| {})
+        self.render_to_rgba_with_overlay(ctx, frame, width, height, &mut |_, _, _, _, _| {})
     }
 
     /// Like [`Self::render_to_rgba`], letting `overlay` encode extra passes
     /// (e.g. a 2D HUD) into the frame's color target before readback. The
-    /// overlay receives the context, the frame's encoder, the target view
-    /// and its format; it must load (not clear) the existing contents.
+    /// overlay receives the context, the frame's encoder, the target view,
+    /// its format and the frame's [scene depth](Self::scene_depth); it must load (not
+    /// clear) the existing contents.
     pub fn render_to_rgba_with_overlay(
         &mut self,
         ctx: &GpuContext,
@@ -1549,6 +2117,7 @@ impl Renderer {
             &mut wgpu::CommandEncoder,
             &wgpu::TextureView,
             wgpu::TextureFormat,
+            Option<&wgpu::TextureView>,
         ),
     ) -> Result<Vec<u8>, RenderError> {
         self.before_queue_writes();
@@ -1571,7 +2140,7 @@ impl Renderer {
             self.readback = Some(Readback::new(&ctx.device, width, height));
         }
         let readback = self.readback.take().expect("readback target created above");
-        if self.ssr_needs_history(frame, width, height) {
+        if self.ssr_needs_history(ctx, frame, width, height) {
             // Screen-space reflections read the previous frame: a single image renders
             // one first so they are in it.
             let mut encoder = ctx
@@ -1606,7 +2175,8 @@ impl Renderer {
             height,
         );
         self.wait_for_shaders = false;
-        overlay(ctx, &mut encoder, &readback.view, Readback::FORMAT);
+        let depth = self.scene_depth();
+        overlay(ctx, &mut encoder, &readback.view, Readback::FORMAT, depth);
         encoder.copy_texture_to_buffer(
             readback.texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -1666,7 +2236,9 @@ impl Renderer {
     // Color grading LUT
 
     /// Sets the 3D color LUT applied by the tonemap pass (blended by
-    /// [`crate::ColorGradingSettings::lut_strength`]), or removes it with `None`.
+    /// [`crate::ColorGradingSettings::lut_strength`]), or removes it with `None`. A
+    /// [`crate::lut::LutInput::Display`] LUT grades after the tone mapper, a
+    /// [`crate::lut::LutInput::AcesCct`] (HDR) LUT replaces it.
     pub fn set_color_lut(&mut self, ctx: &GpuContext, lut: Option<&ColorLut>) {
         self.before_queue_writes();
         let info = lut.map(|l| {
@@ -1675,6 +2247,7 @@ impl Renderer {
                 size: l.size(),
                 domain_min,
                 domain_max,
+                input: l.input(),
             }
         });
         self.lut_view = Self::upload_lut(ctx, lut.unwrap_or(&ColorLut::identity(2)));
@@ -1695,6 +2268,37 @@ impl Renderer {
     #[must_use]
     pub fn has_color_lut(&self) -> bool {
         self.lut.is_some()
+    }
+
+    /// Uploads the Tony McMapface LUT the first time a frame uses that tone mapper (the
+    /// tonemap bind groups then pick it up).
+    pub(super) fn ensure_tony_lut(&mut self, ctx: &GpuContext) {
+        if self.tony_lut_view.is_some() {
+            return;
+        }
+        let n = crate::lut::TONY_MC_MAPFACE_SIZE;
+        let texture = ctx.device.create_texture_with_data(
+            &ctx.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("tony mc mapface lut"),
+                size: wgpu::Extent3d {
+                    width: n,
+                    height: n,
+                    depth_or_array_layers: n,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D3,
+                format: wgpu::TextureFormat::Rgb9e5Ufloat,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            crate::lut::TONY_MC_MAPFACE_RGB9E5,
+        );
+        self.tony_lut_view = Some(texture.create_view(&wgpu::TextureViewDescriptor::default()));
+        self.tonemap_group = None;
+        self.tonemap_dof_group = None;
     }
 
     fn upload_lut(ctx: &GpuContext, lut: &ColorLut) -> wgpu::TextureView {
@@ -1804,6 +2408,7 @@ impl Renderer {
             return;
         }
         self.shadow_map = ShadowMap::new(device, resolution, cascades);
+        self.cascade_cache = [None; MAX_CASCADES];
         self.lighting_group = None;
     }
 
@@ -1896,6 +2501,9 @@ impl Renderer {
                         self.tonemap_buffer.as_entire_binding(),
                         wgpu::BindingResource::TextureView(&self.lut_view),
                         self.exposure_state_buffer.as_entire_binding(),
+                        wgpu::BindingResource::TextureView(
+                            self.tony_lut_view.as_ref().unwrap_or(&self.lut_view),
+                        ),
                     ],
                 )
             };
@@ -1917,6 +2525,29 @@ impl Renderer {
             .map_or_else(|| fallback.view.clone(), |t| t.view.clone())
     }
 
+    /// Creates the bind groups of the frame's materials that have none. Keys include UV
+    /// transforms, so animated transforms would grow the cache without bound: it starts
+    /// over when the frame's new groups would take it past [`MAX_MATERIAL_GROUPS`]
+    /// (groups are recreated on demand), before any is created, so every group of the
+    /// frame exists when it is encoded.
+    fn ensure_material_groups(
+        &mut self,
+        device: &wgpu::Device,
+        keys: &[MaterialKey],
+        uvs: &[UvTransformUniform],
+    ) {
+        let missing = keys
+            .iter()
+            .filter(|k| !self.material_groups.contains_key(*k))
+            .count();
+        if missing > 0 && self.material_groups.len() + missing > MAX_MATERIAL_GROUPS {
+            self.material_groups.clear();
+        }
+        for (key, uv) in keys.iter().zip(uvs) {
+            self.ensure_material_group(device, *key, uv);
+        }
+    }
+
     fn ensure_material_group(
         &mut self,
         device: &wgpu::Device,
@@ -1926,11 +2557,6 @@ impl Renderer {
         if self.material_groups.contains_key(&key) {
             return;
         }
-        // Keys include UV transforms, so animated transforms would grow the cache without
-        // bound: start over when it gets large (groups are recreated on demand).
-        if self.material_groups.len() >= MAX_MATERIAL_GROUPS {
-            self.material_groups.clear();
-        }
         let t = key.textures;
         let views = [
             self.texture_view(t[0], &self.white),
@@ -1939,26 +2565,38 @@ impl Renderer {
             self.texture_view(t[3], &self.white),
             self.texture_view(t[4], &self.white),
         ];
-        let sampler = self.samplers.material(device, key.sampler);
+        let samplers = key
+            .slot_samplers()
+            .map(|o| self.samplers.material(device, o));
         let uv_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("material uv transforms"),
             contents: bytemuck::bytes_of(uv),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let group = bind_group(
-            device,
-            "material bind group",
-            &self.pipelines.material_layout,
-            &[
-                wgpu::BindingResource::TextureView(&views[0]),
-                wgpu::BindingResource::TextureView(&views[1]),
-                wgpu::BindingResource::TextureView(&views[2]),
-                wgpu::BindingResource::TextureView(&views[3]),
-                wgpu::BindingResource::TextureView(&views[4]),
-                wgpu::BindingResource::Sampler(&sampler),
-                uv_buffer.as_entire_binding(),
-            ],
-        );
+        let mut entries: Vec<wgpu::BindGroupEntry<'_>> = views
+            .iter()
+            .enumerate()
+            .map(|(i, view)| wgpu::BindGroupEntry {
+                binding: i as u32,
+                resource: wgpu::BindingResource::TextureView(view),
+            })
+            .collect();
+        entries.push(wgpu::BindGroupEntry {
+            binding: 6,
+            resource: uv_buffer.as_entire_binding(),
+        });
+        // Base colour's sampler at 5 (`s_material`), the other slots' at 11..=14.
+        for (slot, sampler) in samplers.iter().enumerate() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: if slot == 0 { 5 } else { 10 + slot as u32 },
+                resource: wgpu::BindingResource::Sampler(sampler),
+            });
+        }
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("material bind group"),
+            layout: &self.pipelines.material_layout,
+            entries: &entries,
+        });
         self.material_groups.insert(key, group);
     }
 }
@@ -2031,11 +2669,14 @@ mod tests {
                 material: MaterialParams::default(),
                 transform: Mat4::from_translation(at),
                 cast_shadows: true,
+                single_sided_shadows: false,
+                decal_layers: crate::frame::DEFAULT_DECAL_LAYERS,
                 deform: Some(crate::frame::Deform {
                     joint_offset: offset,
                     joint_count: 3,
                     ..Default::default()
                 }),
+                fade: 0.0,
             });
         }
         let settings = crate::RenderSettings::default();
@@ -2056,6 +2697,91 @@ mod tests {
         let copied = renderer.render_to_rgba(&ctx, &frame, 96, 96).unwrap();
         assert!(given.iter().any(|&c| c > 40), "the arms are visible");
         assert_eq!(given, copied);
+    }
+
+    #[test]
+    fn patched_lists_match_sorted_lists() {
+        let item = |mesh: usize, draw: u32| SortItem {
+            double_sided: draw.is_multiple_of(3),
+            mirrored: false,
+            masked: draw.is_multiple_of(5),
+            deformed: false,
+            shader: 0,
+            material: draw as usize % 4,
+            mesh,
+            draw,
+            count: 1,
+        };
+        let mut all: Vec<SortItem> = (0..200).map(|d| item(d as usize % 7, d)).collect();
+        sort_items(&mut all);
+        // Remove some, append others, merge: the same as sorting the result.
+        let removed: Vec<u32> = vec![0, 3, 77, 150, 199];
+        let mut positions: Vec<usize> = removed
+            .iter()
+            .map(|&d| {
+                let old = all.iter().find(|i| i.draw == d).unwrap();
+                all.binary_search_by_key(&sort_key(old), sort_key).unwrap()
+            })
+            .collect();
+        positions.sort_unstable();
+        let mut patched = all.clone();
+        remove_positions(&mut patched, &positions);
+        let sorted = patched.len();
+        patched.extend([item(9, 3), item(0, 500), item(3, 77), item(6, 1000)]);
+        let mut tmp = Vec::new();
+        merge_sorted_tail(&mut patched, sorted, &mut tmp);
+        let mut expected: Vec<SortItem> = all
+            .iter()
+            .filter(|i| !removed.contains(&i.draw))
+            .copied()
+            .chain([item(9, 3), item(0, 500), item(3, 77), item(6, 1000)])
+            .collect();
+        sort_items(&mut expected);
+        assert_eq!(patched, expected);
+        // Edge cases: nothing to remove or add, everything removed.
+        let mut same = expected.clone();
+        remove_positions(&mut same, &[]);
+        merge_sorted_tail(&mut same, expected.len(), &mut tmp);
+        assert_eq!(same, expected);
+        let every: Vec<usize> = (0..same.len()).collect();
+        remove_positions(&mut same, &every);
+        assert!(same.is_empty());
+        same.extend([item(1, 4), item(0, 2)]);
+        merge_sorted_tail(&mut same, 0, &mut tmp);
+        let mut expected = vec![item(0, 2), item(1, 4)];
+        sort_items(&mut expected);
+        assert_eq!(same, expected);
+    }
+
+    #[test]
+    fn caster_sets_are_order_independent_and_patchable() {
+        let mut a = CasterSet::default();
+        let mut b = CasterSet::default();
+        for h in [1, 2, 3, 0xdead_beef] {
+            a.apply(Some(h), true);
+        }
+        for h in [0xdead_beef, 3, 1, 2] {
+            b.apply(Some(h), true);
+        }
+        assert_eq!(a.hash(), b.hash());
+        assert!(a.hash().is_some());
+        // Removing and adding back is the identity; a different caster is not.
+        a.apply(Some(3), false);
+        assert_ne!(a.hash(), b.hash());
+        a.apply(Some(3), true);
+        assert_eq!(a.hash(), b.hash());
+        a.apply(Some(2), false);
+        a.apply(Some(4), true);
+        assert_ne!(a.hash(), b.hash());
+        // One duplicate more is a different set.
+        let mut c = b;
+        c.apply(Some(1), true);
+        assert_ne!(c.hash(), b.hash());
+        // A volatile caster makes the set unhashable until it leaves.
+        b.apply(None, true);
+        assert_eq!(b.hash(), None);
+        b.apply(None, false);
+        assert!(b.hash().is_some());
     }
 
     #[test]

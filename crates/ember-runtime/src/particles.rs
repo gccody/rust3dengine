@@ -33,19 +33,32 @@
 //! skipped by the billboard extraction ([`extract`]) and drawn by
 //! [`crate::particle_meshes`] instead.
 //!
+//! **Collisions and sub-emitters.** Particles moved by a step are tested against the
+//! emitter's collision planes and, during play, the physics colliders (see
+//! [`crate::particle_collisions`]; the edit-mode preview, script prewarms and other updates
+//! without a physics world test the planes only). Births, deaths and hits are recorded per
+//! emitter as sub-emitter events (world space, bounded) and applied once every emitter
+//! stepped, in ascending emitter id, so the result does not depend on which emitter the
+//! target is; the particles they spawn fire their own sub-emitters a frame later.
+//!
 //! **Bounded work.** Settings and time steps come from users and scripts, so one update must
 //! stay cheap whatever they are: births older than the longest lifetime are skipped
-//! analytically, burst repetitions before the step are not walked, and at most
-//! `max_particles` spawns are attempted per emitter and step.
+//! analytically, burst repetitions before the step are not walked, at most
+//! `max_particles` spawns are attempted per emitter and step, at most
+//! [`ember_core::particles::MAX_COLLISION_QUERIES`] ray casts are made per emitter and step,
+//! and each emitter records at most
+//! [`ember_core::particles::MAX_SUB_EMITTER_EVENTS`] sub-emitter events per frame.
 
 use ember_core::glam::{Affine3A, Mat3A, Mat4, Quat, Vec3, Vec4};
 use ember_core::particles::{
-    EmitterShape, MAX_BURST_COUNT, ParticleBlend, ParticleEmitter, SimulationSpace,
+    EmitterShape, MAX_BURST_COUNT, MAX_COLLISION_QUERIES, MAX_SUB_EMITTER_EVENTS, MIN_IMPACT_SPEED,
+    ParticleBlend, ParticleEmitter, SimulationSpace, SubEmitter, SubEmitterTrigger,
 };
 use ember_core::physics::render_transform;
 use ember_core::{EntityId, GlobalTransform, World, world::Uid};
 use ember_renderer::{ParticleBatch, ParticleBlendMode, ParticleInstance, TextureHandle};
 
+use crate::particle_collisions::{CollisionSetup, ParticleColliders};
 use crate::particle_trails::{self, NO_TRAIL, TrailPool};
 
 /// Largest number of whole emitter cycles one update walks through for bursts.
@@ -89,6 +102,40 @@ impl Particle {
     pub fn t(&self) -> f32 {
         (self.age / self.lifetime.max(1e-6)).clamp(0.0, 1.0)
     }
+}
+
+/// A particle's birth, death or hit, recorded for the emitter's sub-emitters (world space).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SubEmitterEvent {
+    /// What happened.
+    pub trigger: SubEmitterTrigger,
+    /// Where (world space).
+    pub position: Vec3,
+    /// The particle's velocity (world space; after the bounce for hits).
+    pub velocity: Vec3,
+    /// The particle's start colour.
+    pub color: Vec4,
+}
+
+/// How [`ParticleState::spawn`] places a particle: from the emitter itself, or from a
+/// sub-emitter event (centred on the event, inheriting some of its velocity and colour).
+#[derive(Clone, Copy, Debug)]
+struct Emission {
+    /// World-space centre of the emission shape (`None`: the emitter's position).
+    origin: Option<Vec3>,
+    /// World-space velocity added to the particle's own.
+    velocity: Vec3,
+    /// Multiplies the start colour.
+    color: Vec4,
+}
+
+impl Emission {
+    /// Emission from the emitter itself.
+    const NATIVE: Self = Self {
+        origin: None,
+        velocity: Vec3::ZERO,
+        color: Vec4::ONE,
+    };
 }
 
 /// A small, fast, seedable random generator (xorshift64*): deterministic across platforms.
@@ -205,6 +252,14 @@ pub struct ParticleState {
     origin: StateOrigin,
     /// Recorded trail points (see [`crate::particle_trails`]).
     trails: TrailPool,
+    /// Sub-emitter events not applied yet (at most [`MAX_SUB_EMITTER_EVENTS`]).
+    events: Vec<SubEmitterEvent>,
+    /// [`SubEmitterTrigger::bit`]s the emitter has sub-emitters for (refreshed every step
+    /// and burst).
+    triggers: u8,
+    /// Index of the particle the next step's collider queries start at (round robin when
+    /// there are more particles than [`MAX_COLLISION_QUERIES`]).
+    query_cursor: usize,
 }
 
 impl ParticleState {
@@ -225,7 +280,16 @@ impl ParticleState {
             stopped: false,
             origin: StateOrigin::of(emitter),
             trails: TrailPool::default(),
+            events: Vec::new(),
+            triggers: 0,
+            query_cursor: 0,
         }
+    }
+
+    /// The sub-emitter events recorded since the particle system last applied them.
+    #[must_use]
+    pub fn pending_events(&self) -> &[SubEmitterEvent] {
+        &self.events
     }
 
     /// The recorded trails of the particles.
@@ -307,10 +371,11 @@ impl ParticleState {
     ) -> u32 {
         let pose = EmitterPose::of(world, id);
         let gravity = self.gravity(emitter, &pose);
+        self.triggers = emitter.sub_emitter_triggers();
         let n = count.min(MAX_BURST_COUNT);
         let mut emitted = 0;
         for _ in 0..n {
-            if !self.spawn(emitter, &pose, 0.0, gravity) {
+            if !self.spawn(emitter, &pose, 0.0, gravity, Emission::NATIVE) {
                 break;
             }
             emitted += 1;
@@ -341,8 +406,10 @@ impl ParticleState {
         self.time = f64::from(emitter.start_delay_clamped()) + lead;
         let dt = (span / f64::from(PREWARM_STEPS)) as f32;
         for _ in 0..PREWARM_STEPS {
-            self.step(emitter, &pose, dt);
+            self.step(emitter, &pose, dt, None);
         }
+        // What happened before the effect was shown fires nothing.
+        self.events.clear();
     }
 
     /// Advances the emitter by `dt` seconds at `pose`.
@@ -350,12 +417,20 @@ impl ParticleState {
     /// The work is bounded whatever `dt` and the settings are: births older than the
     /// longest lifetime at the end of the step are skipped without drawing random numbers,
     /// and at most `max_particles` spawns are attempted per step (particles born and dead
-    /// within the step count as attempts without occupying a slot).
-    fn step(&mut self, emitter: &ParticleEmitter, pose: &EmitterPose, dt: f32) {
+    /// within the step count as attempts without occupying a slot). `colliders` is the
+    /// physics world particles collide with (planes only without one).
+    fn step(
+        &mut self,
+        emitter: &ParticleEmitter,
+        pose: &EmitterPose,
+        dt: f32,
+        colliders: Option<&dyn ParticleColliders>,
+    ) {
         if !(dt.is_finite() && dt > 0.0) {
             return;
         }
-        self.advance(emitter, pose, dt);
+        self.triggers = emitter.sub_emitter_triggers();
+        self.advance(emitter, pose, dt, colliders);
         // Trails record where the particles ended the step (new ones included).
         particle_trails::update(
             &mut self.trails,
@@ -365,26 +440,78 @@ impl ParticleState {
         );
     }
 
-    /// Moves, ages and emits particles for one step (see [`Self::step`]).
-    fn advance(&mut self, emitter: &ParticleEmitter, pose: &EmitterPose, dt: f32) {
+    /// Moves, ages, collides and emits particles for one step (see [`Self::step`]).
+    fn advance(
+        &mut self,
+        emitter: &ParticleEmitter,
+        pose: &EmitterPose,
+        dt: f32,
+        colliders: Option<&dyn ParticleColliders>,
+    ) {
         let gravity = self.gravity(emitter, pose);
         // Age and move the live particles first: particles born this step are integrated
         // for their own part of the step when they spawn.
         let damping = (-emitter.drag_clamped() * dt).exp();
+        let collision = CollisionSetup::new(&emitter.collision);
+        // Collider queries go to `budget` particles in turn, starting at the cursor.
+        let count = self.particles.len();
+        let budget = (MAX_COLLISION_QUERIES as usize).min(count);
+        let cursor = if count > 0 {
+            self.query_cursor % count
+        } else {
+            0
+        };
+        let local = (emitter.space == SimulationSpace::Local).then_some(pose);
+        let triggers = self.triggers;
         let trails = &mut self.trails;
+        let events = &mut self.events;
+        let mut index = 0;
         self.particles.retain_mut(|p| {
+            let queried = (index + count - cursor) % count.max(1) < budget;
+            index += 1;
+            let start = p.position;
             p.age += dt;
-            let alive = p.age < p.lifetime && {
+            let mut alive = p.age < p.lifetime && {
                 p.velocity = (p.velocity + gravity * dt) * damping;
                 p.position += p.velocity * dt;
                 p.rotation = (p.rotation + p.spin * dt) % std::f32::consts::TAU;
                 p.position.is_finite() && p.velocity.is_finite()
             };
+            // Of age (not of non-finite motion), or by a hit below.
+            let mut died = !alive && p.age >= p.lifetime;
+            if alive
+                && let Some(c) = &collision
+                && let Some((velocity, impact)) =
+                    collide(c, p, start, local, colliders.filter(|_| queried))
+            {
+                // Resting contact (gravity pressing a particle onto the floor each step) is
+                // not an impact: it neither fires sub-emitters nor wears the particle out.
+                if impact >= MIN_IMPACT_SPEED {
+                    let hit = SubEmitterTrigger::Collision;
+                    record(events, triggers, hit, p.position, velocity, p.color, local);
+                    p.age += p.lifetime * c.lifetime_loss;
+                }
+                if c.kill || p.age >= p.lifetime {
+                    alive = false;
+                    died = true;
+                }
+            }
+            if died {
+                let death = SubEmitterTrigger::Death;
+                record(
+                    events, triggers, death, p.position, p.velocity, p.color, local,
+                );
+            }
             if !alive && p.trail != NO_TRAIL {
                 trails.release(p.trail);
             }
             alive
         });
+        self.query_cursor = if budget < count {
+            (cursor + budget) % count
+        } else {
+            0
+        };
         if !self.playing {
             return;
         }
@@ -418,7 +545,8 @@ impl ParticleState {
             while k < continuous {
                 let birth = a + span * (k + 0.5) / continuous;
                 k += 1.0;
-                if budget == 0 || !self.spawn(emitter, pose, (b - birth).max(0.0) as f32, gravity) {
+                let pre_age = (b - birth).max(0.0) as f32;
+                if budget == 0 || !self.spawn(emitter, pose, pre_age, gravity, Emission::NATIVE) {
                     self.accumulator = 0.0;
                     break;
                 }
@@ -493,7 +621,8 @@ impl ParticleState {
                             return;
                         }
                         *budget -= 1;
-                        if !self.spawn(emitter, pose, (b - at).max(0.0) as f32, gravity) {
+                        let pre_age = (b - at).max(0.0) as f32;
+                        if !self.spawn(emitter, pose, pre_age, gravity, Emission::NATIVE) {
                             return;
                         }
                     }
@@ -502,14 +631,15 @@ impl ParticleState {
         }
     }
 
-    /// Spawns one particle that has already lived `pre_age` seconds; `false` when the
-    /// emitter is full.
+    /// Spawns one particle that has already lived `pre_age` seconds, placed as `emission`
+    /// says; `false` when the emitter is full.
     fn spawn(
         &mut self,
         e: &ParticleEmitter,
         pose: &EmitterPose,
         pre_age: f32,
         gravity: Vec3,
+        emission: Emission,
     ) -> bool {
         if self.particles.len() >= e.max_particles_clamped() as usize {
             return false;
@@ -528,10 +658,20 @@ impl ParticleState {
             .unwrap_or(random_dir);
         let speed = e.speed.sample(rng.next_f32());
         // The shape is stretched by the entity's scale; the speed is in world units.
-        let world_velocity = pose.rotation * (direction * speed);
-        let (position, velocity) = match e.space {
-            SimulationSpace::World => (pose.affine.transform_point3(position), world_velocity),
-            SimulationSpace::Local => (position, pose.to_local * world_velocity),
+        let world_velocity = pose.rotation * (direction * speed) + emission.velocity;
+        let (position, velocity) = match (e.space, emission.origin) {
+            (SimulationSpace::World, None) => {
+                (pose.affine.transform_point3(position), world_velocity)
+            }
+            (SimulationSpace::World, Some(origin)) => (
+                pose.affine.transform_vector3(position) + origin,
+                world_velocity,
+            ),
+            (SimulationSpace::Local, None) => (position, pose.to_local * world_velocity),
+            (SimulationSpace::Local, Some(origin)) => (
+                position + pose.to_local * (origin - Vec3::from(pose.affine.translation)),
+                pose.to_local * world_velocity,
+            ),
         };
         let lifetime = e.lifetime_at(rng.next_f32());
         let size = e.size.sample(rng.next_f32()).max(0.0);
@@ -541,7 +681,7 @@ impl ParticleState {
         let color = match e.color_alt {
             Some(alt) if alt.is_finite() => e.color.lerp(alt, mix),
             _ => e.color,
-        };
+        } * emission.color;
         let frames = e.flipbook.frame_count();
         let start_frame = if e.flipbook.random_start && frames > 1 {
             (rng.next_u64() % u64::from(frames)) as u32
@@ -578,10 +718,96 @@ impl ParticleState {
             p.rotation += p.spin * pre_age;
         }
         if p.position.is_finite() && p.velocity.is_finite() {
+            let local = (e.space == SimulationSpace::Local).then_some(pose);
+            record(
+                &mut self.events,
+                self.triggers,
+                SubEmitterTrigger::Birth,
+                p.position,
+                p.velocity,
+                p.color,
+                local,
+            );
             self.particles.push(p);
         }
         true
     }
+}
+
+/// Collides particle `p`, which moved from `from` to its position this step (in its
+/// emitter's space; `local` is the emitter's pose for local-space emitters), against `c`
+/// (and `colliders` when given). On a hit, moves it out of the surface, applies the
+/// response and returns its new world-space velocity and the speed it hit the surface with.
+fn collide(
+    c: &CollisionSetup,
+    p: &mut Particle,
+    from: Vec3,
+    local: Option<&EmitterPose>,
+    colliders: Option<&dyn ParticleColliders>,
+) -> Option<(Vec3, f32)> {
+    let (from_w, to_w, velocity_w) = match local {
+        None => (from, p.position, p.velocity),
+        Some(pose) => (
+            pose.affine.transform_point3(from),
+            pose.affine.transform_point3(p.position),
+            pose.affine.transform_vector3(p.velocity),
+        ),
+    };
+    let (rest, normal) = c.first_hit(from_w, to_w, colliders)?;
+    let velocity = c.respond(velocity_w, normal);
+    let (position, local_velocity) = match local {
+        None => (rest, velocity),
+        Some(pose) => (
+            pose.to_local * (rest - Vec3::from(pose.affine.translation)),
+            pose.to_local * velocity,
+        ),
+    };
+    if !(position.is_finite() && local_velocity.is_finite()) {
+        return None;
+    }
+    p.position = position;
+    p.velocity = local_velocity;
+    Some((velocity, (-velocity_w.dot(normal)).max(0.0)))
+}
+
+/// Records a sub-emitter event when the emitter has sub-emitters for `trigger` (`triggers`
+/// holds their bits) and the bound allows; `position` and `velocity` are in the emitter's
+/// space (`local` is its pose for local-space emitters) except a hit's `velocity`, which is
+/// already in world space.
+fn record(
+    events: &mut Vec<SubEmitterEvent>,
+    triggers: u8,
+    trigger: SubEmitterTrigger,
+    position: Vec3,
+    velocity: Vec3,
+    color: Vec4,
+    local: Option<&EmitterPose>,
+) {
+    if triggers & trigger.bit() == 0 || events.len() >= MAX_SUB_EMITTER_EVENTS {
+        return;
+    }
+    if events.capacity() == 0 {
+        // Once, at its final size: the list never grows again.
+        events.reserve_exact(MAX_SUB_EMITTER_EVENTS);
+    }
+    let world_velocity = trigger == SubEmitterTrigger::Collision;
+    let (position, velocity) = match local {
+        None => (position, velocity),
+        Some(pose) => (
+            pose.affine.transform_point3(position),
+            if world_velocity {
+                velocity
+            } else {
+                pose.affine.transform_vector3(velocity)
+            },
+        ),
+    };
+    events.push(SubEmitterEvent {
+        trigger,
+        position,
+        velocity,
+        color,
+    });
 }
 
 /// A local position and direction for a new particle of `shape`.
@@ -635,8 +861,17 @@ fn shape_sample(shape: &EmitterShape, rng: &mut ParticleRng) -> (Vec3, Vec3) {
 pub struct ParticleSystem {
     /// Reused list of emitter entities.
     ids: Vec<EntityId>,
-    /// Edit-mode preview: every emitter plays, whatever `play_on_start` says.
+    /// Edit-mode preview: every emitter plays, whatever `play_on_start` says (except the
+    /// targets of sub-emitters, which wait for their events like in a game).
     preview: bool,
+    /// The sub-emitter targets of the preview's emitters (sorted, deduplicated).
+    targets: Vec<EntityId>,
+    /// The emitters with sub-emitter events this frame and how many they recorded.
+    pending: Vec<(EntityId, usize)>,
+    /// The events of the emitter being applied (room for [`MAX_SUB_EMITTER_EVENTS`]).
+    events: Vec<SubEmitterEvent>,
+    /// The sub-emitters of the emitter whose events are being applied.
+    subs: Vec<SubEmitter>,
 }
 
 impl ParticleSystem {
@@ -657,8 +892,22 @@ impl ParticleSystem {
 
     /// Advances every active emitter of `world` by `dt` seconds (`unscaled_dt` for emitters
     /// with `unscaled_time`), creating states for new emitters and dropping states whose
-    /// emitter component was removed.
+    /// emitter component was removed. Particles collide with planes only; see
+    /// [`Self::update_with`].
     pub fn update(&mut self, world: &mut World, dt: f64, unscaled_dt: f64) {
+        self.update_with(world, dt, unscaled_dt, None);
+    }
+
+    /// [`Self::update`] with the physics colliders particles collide with (emitters with
+    /// [`ember_core::ParticleCollision::colliders`]), then applies the sub-emitter events
+    /// of the frame.
+    pub fn update_with(
+        &mut self,
+        world: &mut World,
+        dt: f64,
+        unscaled_dt: f64,
+        colliders: Option<&dyn ParticleColliders>,
+    ) {
         self.ids.clear();
         self.ids.extend(
             world
@@ -668,15 +917,25 @@ impl ParticleSystem {
                 .map(|(u, _)| u.0),
         );
         self.ids.sort_unstable();
+        if self.preview {
+            self.targets.clear();
+            for e in world.ecs().query::<&ParticleEmitter>().iter() {
+                self.targets
+                    .extend(e.active_sub_emitters().map(|sub| sub.emitter));
+            }
+            self.targets.sort_unstable();
+            self.targets.dedup();
+        }
         for i in 0..self.ids.len() {
             let id = self.ids[i];
             if !world.is_active(id) {
                 continue;
             }
+            let preview = self.preview && self.targets.binary_search(&id).is_err();
             if !world.has::<ParticleState>(id) {
                 let Some(state) = world
                     .get::<ParticleEmitter>(id)
-                    .map(|e| initial_state(&e, world, id, self.preview || e.play_on_start))
+                    .map(|e| initial_state(&e, world, id, preview || e.play_on_start))
                 else {
                     continue;
                 };
@@ -695,7 +954,7 @@ impl ParticleSystem {
             } else {
                 dt
             };
-            if self.preview {
+            if preview {
                 // Editing the space, seed or shape starts the effect over: particles would
                 // otherwise jump (world ↔ local) or keep the old pattern.
                 if state.origin != StateOrigin::of(&emitter) {
@@ -710,9 +969,14 @@ impl ParticleSystem {
                 }
             }
             if state.is_alive() {
-                state.step(&emitter, &EmitterPose::of(world, id), step as f32);
+                let pose = EmitterPose::of(world, id);
+                state.step(&emitter, &pose, step as f32, colliders);
+            }
+            if !state.events.is_empty() {
+                self.pending.push((id, state.events.len()));
             }
         }
+        self.apply_sub_emitters(world);
         // States whose emitter was removed.
         self.ids.clear();
         self.ids.extend(
@@ -725,6 +989,71 @@ impl ParticleSystem {
         );
         for &id in &self.ids {
             world.remove::<ParticleState>(id);
+        }
+    }
+}
+
+impl ParticleSystem {
+    /// Spawns the particles of the frame's sub-emitter events in their targets, emitter by
+    /// emitter in ascending id. Only the events recorded before this started are applied:
+    /// the ones the spawned particles record fire next frame. Targets that are missing,
+    /// inactive or have no state yet (never simulated) spawn nothing.
+    fn apply_sub_emitters(&mut self, world: &World) {
+        if self.events.capacity() < MAX_SUB_EMITTER_EVENTS {
+            self.events.reserve_exact(MAX_SUB_EMITTER_EVENTS);
+        }
+        for &(id, count) in &self.pending {
+            self.events.clear();
+            self.subs.clear();
+            {
+                let (Some(e), Some(mut state)) = (
+                    world.get::<ParticleEmitter>(id),
+                    world.get_mut_local::<ParticleState>(id),
+                ) else {
+                    continue;
+                };
+                let count = count.min(state.events.len());
+                self.events.extend(state.events.drain(..count));
+                self.subs.extend(e.active_sub_emitters().copied());
+            }
+            for event in &self.events {
+                for sub in self.subs.iter().filter(|s| s.trigger == event.trigger) {
+                    spawn_sub_emission(world, sub, event);
+                }
+            }
+        }
+        self.pending.clear();
+        self.events.clear();
+    }
+}
+
+/// Spawns the particles `sub` emits for `event` in its target.
+fn spawn_sub_emission(world: &World, sub: &SubEmitter, event: &SubEmitterEvent) {
+    let target = sub.emitter;
+    if !world.is_active(target) {
+        return;
+    }
+    let (Some(e), Some(mut state)) = (
+        world.get::<ParticleEmitter>(target),
+        world.get_mut_local::<ParticleState>(target),
+    ) else {
+        return;
+    };
+    let pose = EmitterPose::of(world, target);
+    let gravity = state.gravity(&e, &pose);
+    state.triggers = e.sub_emitter_triggers();
+    let emission = Emission {
+        origin: Some(event.position),
+        velocity: event.velocity * sub.inherit_velocity_clamped(),
+        color: if sub.inherit_color && event.color.is_finite() {
+            event.color
+        } else {
+            Vec4::ONE
+        },
+    };
+    for _ in 0..sub.count_clamped() {
+        if !state.spawn(&e, &pose, 0.0, gravity, emission) {
+            break;
         }
     }
 }
@@ -1568,3 +1897,7 @@ mod tests {
         assert_ne!(ParticleRng::new(1), ParticleRng::new(2));
     }
 }
+
+#[cfg(test)]
+#[path = "particle_events_tests.rs"]
+mod event_tests;

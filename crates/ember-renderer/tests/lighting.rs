@@ -208,6 +208,57 @@ fn irradiance_volume_bounces_sunlight_into_a_room() {
 }
 
 #[test]
+fn captures_render_their_shadows_once_for_all_six_faces() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(1.0));
+    let items = room(cube, true);
+    let mut settings = dark_settings();
+    settings.shadows.cascades = 4;
+    let sun = DirectionalLightDesc {
+        direction: Vec3::new(0.05, -1.0, 0.1),
+        color: Vec3::ONE,
+        intensity: 6.0,
+        cast_shadows: true,
+    };
+    let lamp = [PointLightDesc {
+        position: Vec3::new(2.0, 3.0, 2.0),
+        color: Vec3::ONE,
+        intensity: 2.0,
+        range: 8.0,
+        cast_shadows: true,
+    }];
+    let frame = FrameDesc {
+        draws: &items,
+        sun: Some(sun),
+        point_lights: &lamp,
+        ..FrameDesc::new(room_camera(), &settings)
+    };
+    // A reflection probe: six faces, one set of cascades and one point-light cube.
+    let before = renderer.shadow_render_counts();
+    renderer
+        .capture_reflection_probe(&ctx, &frame, Vec3::new(0.0, 2.0, 0.0), 32)
+        .expect("capture");
+    let after = renderer.shadow_render_counts();
+    assert_eq!(after.cascades - before.cascades, 4, "not one set per face");
+    assert!(after.tiles - before.tiles <= 6, "{after:?}");
+    // A bake: at most one set of cascades per probe capture (neighbouring probes share
+    // the outer cascades), never one per face.
+    let before = renderer.shadow_render_counts();
+    let data = bake(&ctx, &mut renderer, &frame, [3, 2, 3], interior());
+    let after = renderer.shadow_render_counts();
+    let captures = 18 * 2;
+    let cascades = after.cascades - before.cascades;
+    assert!(
+        cascades <= captures * 4,
+        "{cascades} cascades for {captures} captures"
+    );
+    assert!(after.tiles - before.tiles <= captures * 6, "{after:?}");
+    assert!(data.validate().is_ok());
+}
+
+#[test]
 fn irradiance_volume_keeps_sky_light_out_of_a_closed_room() {
     let Some((ctx, mut renderer)) = setup() else {
         return;
@@ -490,6 +541,58 @@ fn screen_space_reflections_skip_rough_surfaces() {
     );
     let red = floor_red(&image, &camera);
     assert!(red < 2.0, "{red}");
+}
+
+#[test]
+fn screen_space_reflections_through_volumetric_fog_are_fogged_once() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let (items, camera) = mirror_scene(&ctx, &mut renderer, 0.05);
+    let mut settings = dark_settings();
+    settings.shadows.enabled = false;
+    settings.ssr.enabled = true;
+    // Keep the box (radiance 2) below the 8-bit output's white.
+    settings.exposure = 0.3;
+    // Fog that only absorbs: no lights, no ambient, so its in-scattering is black.
+    settings.volumetric_fog.density = 0.08;
+    settings.volumetric_fog.ambient_intensity = 0.0;
+    settings.volumetric_fog.temporal = false;
+    let mut shot = |settings: &RenderSettings, msaa: u32, name: &str| {
+        let mut s = settings.clone();
+        s.msaa_samples = msaa;
+        let frame = FrameDesc {
+            draws: &items,
+            ..FrameDesc::new(camera, &s)
+        };
+        // Twice: the reflections read the previous frame, which must have the same fog.
+        render(&mut renderer, &ctx, &frame, SIZE, SIZE);
+        let image = render(&mut renderer, &ctx, &frame, SIZE, SIZE);
+        image.save(name);
+        image
+    };
+    let (bx, by) = project(&camera, SIZE, SIZE, Vec3::new(0.0, 1.0, -1.5));
+    for msaa in [1, 4] {
+        settings.volumetric_fog.enabled = false;
+        let clear = shot(&settings, msaa, &format!("ssr_vfog_clear_{msaa}x"));
+        settings.volumetric_fog.enabled = true;
+        let foggy = shot(&settings, msaa, &format!("ssr_vfog_foggy_{msaa}x"));
+        // How much of the box's light the fog lets through, seen directly and mirrored.
+        let direct = foggy.mean_rgb(bx, by, 2).x / clear.mean_rgb(bx, by, 2).x.max(1.0);
+        let mirrored = floor_red(&foggy, &camera) / floor_red(&clear, &camera).max(1.0);
+        assert!(
+            floor_red(&clear, &camera) > 60.0,
+            "the floor mirrors the box ({msaa}x)"
+        );
+        assert!(direct > 0.2 && direct < 0.85, "the fog absorbs: {direct}");
+        // The mirror image lies a little closer than the box, so fogged once (by the
+        // floor only) it keeps at least as much as the box; fogged twice, about the
+        // square of that.
+        assert!(
+            mirrored > direct * 0.9,
+            "the reflection is fogged once ({msaa}x): mirrored {mirrored}, direct {direct}"
+        );
+    }
 }
 
 /// A roof of four slabs with a 2 × 2 hole over the origin, at height 8.
@@ -930,6 +1033,133 @@ fn thin_area_lights_keep_their_brightness() {
             "squares: {squares:?}"
         );
     }
+}
+
+/// Reflected radiance of a GGX surface (normal +Y, `f0` 1, roughness `alpha` = perceptual²)
+/// at `p` seen from `eye`, lit by the downward-facing panel `light` of radiance
+/// `radiance`: the BRDF (height-correlated Smith) integrated over the panel by brute force.
+fn ggx_panel_reference(
+    light: &AreaLightDesc,
+    radiance: f32,
+    p: Vec3,
+    eye: Vec3,
+    alpha: f32,
+) -> f32 {
+    let n = Vec3::Y;
+    let v = (eye - p).normalize();
+    let n_dot_v = n.dot(v).max(1e-4);
+    let a2 = alpha * alpha;
+    let light_n = light.right.cross(light.up).normalize();
+    let (nx, ny) = (600, 300);
+    let d_area = light.width * light.height / (nx * ny) as f32;
+    let mut sum = 0.0;
+    for j in 0..ny {
+        for i in 0..nx {
+            let sx = ((i as f32 + 0.5) / nx as f32 - 0.5) * light.width;
+            let sy = ((j as f32 + 0.5) / ny as f32 - 0.5) * light.height;
+            let q = light.position + light.right * sx + light.up * sy;
+            let to = q - p;
+            let d2 = to.length_squared();
+            let l = to / d2.sqrt();
+            let n_dot_l = n.dot(l);
+            let cos_light = (-l).dot(light_n);
+            if n_dot_l <= 0.0 || cos_light <= 0.0 {
+                continue;
+            }
+            let h = (v + l).normalize();
+            let n_dot_h = n.dot(h).max(0.0);
+            let k = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+            let d = a2 / (std::f32::consts::PI * k * k);
+            let gv = n_dot_l * (n_dot_v * n_dot_v * (1.0 - a2) + a2).sqrt();
+            let gl = n_dot_v * (n_dot_l * n_dot_l * (1.0 - a2) + a2).sqrt();
+            let vis = 0.5 / (gv + gl);
+            sum += radiance * d * vis * n_dot_l * d_area * cos_light / d2;
+        }
+    }
+    sum
+}
+
+/// Linear value of an sRGB-encoded 8-bit channel.
+fn srgb_to_linear(c: u8) -> f32 {
+    let c = f32::from(c) / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[test]
+fn glossy_reflections_of_area_lights_match_the_integrated_ggx_lobe() {
+    // The specular of area lights integrates the GGX lobe over the light (linearly
+    // transformed cosines): a glossy floor's reflection of a panel has the brightness and
+    // the shape of the brute-force integral, stretched towards the viewer, at every
+    // roughness. The representative point it replaced was 2–3× off away from the
+    // highlight's centre.
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let floor = ground(&mut renderer, &ctx, 60.0);
+    let settings = dark_settings();
+    let eye = Vec3::new(0.0, 2.5, 6.0);
+    let camera = CameraDesc::look_at(eye, Vec3::new(0.0, 0.0, 0.5), 1.0, 0.1, 100.0);
+    let radiance = 0.6;
+    let light = AreaLightDesc {
+        position: Vec3::new(0.0, 2.0, 0.0),
+        width: 2.0,
+        height: 1.0,
+        intensity: radiance * 2.0,
+        range: 100.0,
+        ..panel(true)
+    };
+    let points = [
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 0.75),
+        Vec3::new(0.0, 0.0, 1.5),
+        Vec3::new(0.0, 0.0, 2.5),
+        Vec3::new(0.0, 0.0, -1.0),
+        Vec3::new(1.0, 0.0, 1.0),
+        Vec3::new(1.8, 0.0, 0.5),
+        Vec3::new(-0.8, 0.0, 2.0),
+    ];
+    let mut checked = 0;
+    for roughness in [0.25f32, 0.45, 0.7] {
+        let items = [draw(
+            floor,
+            MaterialParams::color(Vec4::ONE, 1.0, roughness),
+            Mat4::IDENTITY,
+            false,
+        )];
+        let lights = [light];
+        let image = render(
+            &mut renderer,
+            &ctx,
+            &FrameDesc {
+                draws: &items,
+                area_lights: &lights,
+                ..FrameDesc::new(camera, &settings)
+            },
+            SIZE,
+            SIZE,
+        );
+        image.save(&format!("area_ltc_r{}", (roughness * 100.0) as u32));
+        for p in points {
+            let (x, y) = project(&camera, SIZE, SIZE, p);
+            let got = srgb_to_linear(image.pixel(x, y)[1]);
+            let want = ggx_panel_reference(&light, radiance, p, eye, roughness * roughness);
+            eprintln!("roughness {roughness} at {p}: {got:.4} vs reference {want:.4}");
+            if want > 0.95 {
+                // Clipped by the 8-bit output.
+                continue;
+            }
+            checked += 1;
+            assert!(
+                (got - want).abs() <= want * 0.15 + 0.006,
+                "roughness {roughness} at {p}: {got} vs {want}"
+            );
+        }
+    }
+    assert!(checked >= 18, "{checked}");
 }
 
 #[test]

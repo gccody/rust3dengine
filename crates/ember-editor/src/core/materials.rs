@@ -15,7 +15,10 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use ember_runtime::core::assets::{AssetSource, normalize_path, resolve_relative};
-use ember_runtime::core::lookdev::{self, TextureTransforms, UvTransform};
+use ember_runtime::core::lookdev::{
+    self, TextureFilter, TextureSamplers, TextureSampling, TextureTransforms, TextureWrap,
+    UvTransform,
+};
 use ember_runtime::core::{AlphaMode, EntityId, Material, MeshRenderer, MeshSource};
 use ember_runtime::renderer::gltf_import::{GltfMaterial, parse_gltf};
 use serde::Serialize;
@@ -45,6 +48,89 @@ pub struct ModelMaterials {
     /// For every node: the glTF material index of each of its mesh's primitives, in
     /// primitive order (`None`: the glTF default material). Empty for nodes without a mesh.
     pub nodes: Vec<Vec<Option<usize>>>,
+    /// The slot key of every glTF material ([`ember_runtime::core::material_slot_key`]:
+    /// its name when unique, else a generated `#<n>` / `#<n>:<name>`), what
+    /// [`MeshRenderer::material_slot_names`] holds.
+    pub keys: Vec<String>,
+}
+
+impl ModelMaterials {
+    /// The slot key of glTF material `material` (empty for the default material).
+    pub fn slot_key(&self, material: Option<usize>) -> &str {
+        material
+            .and_then(|m| self.keys.get(m))
+            .map_or("", String::as_str)
+    }
+
+    /// Whether `key` is the slot key of one of the model's materials.
+    pub fn has_slot_key(&self, key: &str) -> bool {
+        !key.is_empty() && self.keys.iter().any(|k| k == key)
+    }
+
+    /// The material slot asset of primitive `index` of `node` for a mesh renderer drawing
+    /// that node ([`MeshRenderer::material_slot`]).
+    pub fn slot_of<'a>(&self, mr: &'a MeshRenderer, node: usize, index: usize) -> Option<&'a str> {
+        let material = *self.nodes.get(node)?.get(index)?;
+        mr.material_slot(Some(index), self.slot_key(material), |k| {
+            self.has_slot_key(k)
+        })
+    }
+
+    /// The material slots (assets and their keys) of a mesh renderer that draws `node`
+    /// with the coarser LOD levels `levels` (nodes of the same model), from extracted
+    /// materials (`extracted[i]` is the asset for glTF material `i`): one entry per
+    /// primitive of `node`, then one per named material that only the levels use, so a
+    /// level with materials of its own gets their extracted assets too.
+    pub fn slots_for(
+        &self,
+        node: usize,
+        levels: &[usize],
+        extracted: &[Option<String>],
+    ) -> (Vec<Option<String>>, Vec<String>) {
+        let asset = |m: &Option<usize>| m.and_then(|i| extracted.get(i).cloned().flatten());
+        let own = self.nodes.get(node).map_or(&[][..], Vec::as_slice);
+        let mut slots: Vec<Option<String>> = own.iter().map(asset).collect();
+        let mut keys: Vec<String> = own.iter().map(|m| self.slot_key(*m).to_string()).collect();
+        for level in levels {
+            for m in self.nodes.get(*level).into_iter().flatten() {
+                let key = self.slot_key(*m);
+                if key.is_empty() || own.contains(m) || keys.iter().any(|k| k == key) {
+                    continue;
+                }
+                if let Some(path) = asset(m) {
+                    slots.push(Some(path));
+                    keys.push(key.to_string());
+                }
+            }
+        }
+        let mut mr = MeshRenderer {
+            material_slots: slots,
+            material_slot_names: keys,
+            ..MeshRenderer::default()
+        };
+        mr.compact_material_slots();
+        (mr.material_slots, mr.material_slot_names)
+    }
+}
+
+/// The nodes of `model` that the [`ember_runtime::core::Lod`] of entity `id` draws as its
+/// coarser levels.
+pub(crate) fn lod_level_nodes(
+    w: &ember_runtime::core::World,
+    id: EntityId,
+    model: &str,
+) -> Vec<usize> {
+    w.get::<ember_runtime::core::Lod>(id)
+        .map(|lod| {
+            lod.levels
+                .iter()
+                .filter_map(|l| match &l.mesh {
+                    MeshSource::Gltf { path, node } if path == model => Some(*node),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Cache of [`ModelMaterials`] and parsed material assets by path, invalidated by the
@@ -89,13 +175,6 @@ pub struct EffectiveMaterial {
     pub base: Material,
     /// Problems resolving it (an asset that does not load, so another rule applied).
     pub warning: Option<String>,
-}
-
-/// Maps glTF material indices to extracted assets for each primitive of `node`.
-fn slots_for_node(node: &[Option<usize>], extracted: &[Option<String>]) -> Vec<Option<String>> {
-    node.iter()
-        .map(|m| m.and_then(|i| extracted.get(i).cloned().flatten()))
-        .collect()
 }
 
 /// Recursively merges `patch` into `target` (objects key by key, other values replace).
@@ -154,8 +233,19 @@ fn material_from_json(base: &Material, patch: Value) -> EditorResult<Material> {
         return Err(invalid("`material` must be a JSON object"));
     }
     let mut value = serde_json::to_value(base).map_err(|e| EditorError::Io(e.to_string()))?;
-    let shape =
-        serde_json::to_value(Material::default()).map_err(|e| EditorError::Io(e.to_string()))?;
+    // Every slot sampler set, so the shape lists the fields an empty one does not write.
+    let full = TextureSampling::default();
+    let shape = serde_json::to_value(Material {
+        texture_samplers: TextureSamplers {
+            base_color: Some(full),
+            metallic_roughness: Some(full),
+            normal: Some(full),
+            occlusion: Some(full),
+            emissive: Some(full),
+        },
+        ..Material::default()
+    })
+    .map_err(|e| EditorError::Io(e.to_string()))?;
     check_material_json(&patch, &shape, "")?;
     merge(&mut value, patch);
     let material: Material =
@@ -186,8 +276,64 @@ fn file_stem(name: &str, index: usize) -> String {
     }
 }
 
+/// A glTF texture sampler as scene filter and wrap modes.
+fn texture_sampling(s: &ember_runtime::renderer::SamplerOptions) -> TextureSampling {
+    use ember_runtime::renderer::{TextureFilter as F, TextureWrap as W};
+    let wrap = |w: W| match w {
+        W::Repeat => TextureWrap::Repeat,
+        W::Clamp => TextureWrap::Clamp,
+        W::Mirror => TextureWrap::Mirror,
+    };
+    TextureSampling {
+        filter: match s.filter {
+            F::Linear => TextureFilter::Linear,
+            F::Nearest => TextureFilter::Nearest,
+        },
+        wrap_u: wrap(s.wrap_u),
+        wrap_v: wrap(s.wrap_v),
+    }
+}
+
+/// The material-wide sampling and the slots' own of a glTF material's textures: the
+/// material takes the sampler most of its textures use (the first slot's on a tie), and
+/// only textures that differ get their own, so the usual model (one sampler) extracts
+/// without per-texture entries.
+fn gltf_samplings(m: &GltfMaterial) -> (TextureSampling, TextureSamplers) {
+    let used = [
+        m.base_color_texture,
+        m.metallic_roughness_texture,
+        m.normal_texture,
+        m.occlusion_texture,
+        m.emissive_texture,
+    ]
+    .map(|t| t.is_some());
+    let slots = m.samplers.map(|s| texture_sampling(&s));
+    let candidates: Vec<TextureSampling> = (0..5).filter(|&i| used[i]).map(|i| slots[i]).collect();
+    let common = candidates
+        .iter()
+        .max_by_key(|c| {
+            let count = candidates.iter().filter(|o| o == c).count();
+            // Ties go to the earliest slot (max_by_key keeps the last maximum).
+            let first = candidates.iter().position(|o| o == *c).unwrap_or(0);
+            (count, usize::MAX - first)
+        })
+        .copied()
+        .unwrap_or_default();
+    let mut own = TextureSamplers::default();
+    for (i, s) in slots.iter().enumerate() {
+        if used[i]
+            && *s != common
+            && let Some(slot) = own.slot_mut(i)
+        {
+            *slot = Some(*s);
+        }
+    }
+    (common, own)
+}
+
 /// Converts an imported glTF material to a scene material referencing extracted textures.
 fn gltf_to_material(m: &GltfMaterial, textures: &[Option<String>]) -> Material {
+    let (sampling, texture_samplers) = gltf_samplings(m);
     let tex = |i: Option<usize>| i.and_then(|i| textures.get(i).cloned().flatten());
     let uv = |t: &ember_runtime::renderer::UvTransform| UvTransform {
         scale: t.scale,
@@ -220,6 +366,10 @@ fn gltf_to_material(m: &GltfMaterial, textures: &[Option<String>]) -> Material {
             occlusion: uv(&m.uv_transforms[3]),
             emissive: uv(&m.uv_transforms[4]),
         },
+        filter: sampling.filter,
+        wrap_u: sampling.wrap_u,
+        wrap_v: sampling.wrap_v,
+        texture_samplers,
         ..Material::default()
     }
 }
@@ -441,6 +591,13 @@ impl EditorCore {
                         .unwrap_or_default()
                 })
                 .collect(),
+            keys: ember_runtime::core::material_slot_keys(
+                &scene
+                    .materials
+                    .iter()
+                    .map(|m| m.name.as_str())
+                    .collect::<Vec<_>>(),
+            ),
         })
     }
 
@@ -465,7 +622,8 @@ impl EditorCore {
                 }
             }
         }
-        let targets: Vec<(EntityId, Vec<Option<String>>)> = {
+        type Slots = (Vec<Option<String>>, Vec<String>);
+        let targets: Vec<(EntityId, Slots)> = {
             let w = self.active_world();
             let mut ids = w.entities();
             ids.sort();
@@ -479,8 +637,10 @@ impl EditorCore {
                     if normalize_path(path).ok()? != model {
                         return None;
                     }
-                    let slots = slots_for_node(info.nodes.get(*node)?, materials);
-                    (mr.material_slots != slots).then_some((id, slots))
+                    info.nodes.get(*node)?;
+                    let slots = info.slots_for(*node, &lod_level_nodes(w, id, path), materials);
+                    let current = (&mr.material_slots, &mr.material_slot_names);
+                    (current != (&slots.0, &slots.1)).then_some((id, slots))
                 })
                 .collect()
         };
@@ -489,9 +649,10 @@ impl EditorCore {
         }
         let name = model.rsplit('/').next().unwrap_or(&model).to_string();
         self.edit(&format!("Assign materials of {name}"), |w, _| {
-            for (id, slots) in &targets {
+            for (id, (slots, keys)) in &targets {
                 if let Some(mut mr) = w.get_mut::<MeshRenderer>(*id) {
                     mr.material_slots = slots.clone();
+                    mr.material_slot_names = keys.clone();
                 }
             }
             Ok(())
@@ -530,11 +691,14 @@ impl EditorCore {
             Err(e) => return Err(e),
         };
         // A successful extraction (possibly into another folder) is what the model uses now.
+        let keys = self.model_materials(&model)?.keys.clone();
         if fresh {
             settings.materials = extracted.materials.iter().cloned().map(Some).collect();
+            settings.material_names = keys.clone();
             self.set_model_import_settings(&model, settings.clone())?;
         }
-        let assigned = self.assign_model_materials(&model, &settings.materials, only)?;
+        let materials = settings.extracted_materials(&keys);
+        let assigned = self.assign_model_materials(&model, &materials, only)?;
         Ok((extracted, assigned))
     }
 
@@ -594,7 +758,7 @@ impl EditorCore {
         let prims = info.nodes.get(node).cloned().unwrap_or_default();
         let mut out = Vec::with_capacity(prims.len());
         for (i, gltf_index) in prims.iter().enumerate() {
-            let slot = mr.material_slots.get(i).cloned().flatten();
+            let slot = info.slot_of(&mr, node, i).map(str::to_string);
             let mut warn = warning.clone();
             if let Some((p, result)) = asset(&slot) {
                 match result {
@@ -697,12 +861,75 @@ impl EditorCore {
             if let Some(mut mr) = w.get_mut::<MeshRenderer>(id) {
                 mr.material_asset = Some(path);
                 mr.material_slots.clear();
+                mr.material_slot_names.clear();
                 reset_asset_tint(&mut mr.material);
                 mr.material_overrides = lookdev::MaterialOverrides::default();
             }
             Ok(())
         })?;
         Ok(slots)
+    }
+
+    /// Makes a material asset the material of one primitive of an
+    /// entity's model mesh (its material slot `primitive`, see
+    /// [`MeshRenderer::material_slots`]), as one undo step. The other
+    /// primitives keep their materials. A mesh with a single primitive (and
+    /// a built-in shape) takes it as its whole material
+    /// ([`EditorCore::assign_material`]). Returns whether only the slot was
+    /// set.
+    pub fn assign_material_slot(
+        &mut self,
+        id: EntityId,
+        primitive: usize,
+        path: &str,
+    ) -> EditorResult<bool> {
+        let path = lookdev::material_path(path).map_err(|e| invalid(e.to_string()))?;
+        self.read_material(&path)?;
+        let world = self.active_world();
+        let Some(mr) = world.get::<MeshRenderer>(id) else {
+            return Err(invalid(format!(
+                "{} has no mesh to put a material on",
+                if world.contains(id) {
+                    world.name(id)
+                } else {
+                    format!("entity {}", id.0)
+                }
+            )));
+        };
+        let (count, info) = match &mr.mesh {
+            MeshSource::Gltf { path: model, node } => {
+                let info = self.model_materials(model)?;
+                let prims = info.nodes.get(*node).cloned().unwrap_or_default();
+                (prims.len(), Some((info, prims)))
+            }
+            MeshSource::Primitive(_) => (1, None),
+        };
+        drop(mr);
+        if primitive >= count.max(1) {
+            return Err(invalid(format!(
+                "{} has {count} primitive(s); there is no primitive {primitive}",
+                self.active_world().name(id)
+            )));
+        }
+        if count <= 1 {
+            self.assign_material(id, &path)?;
+            return Ok(false);
+        }
+        // Keyed by the primitive's glTF material, so it stays on that material when a
+        // re-export reorders the primitives.
+        let Some((info, prims)) = info else {
+            return Err(invalid("a built-in shape has one material"));
+        };
+        let key = info
+            .slot_key(prims.get(primitive).copied().flatten())
+            .to_string();
+        self.edit("Assign material to slot", move |w, _| {
+            if let Some(mut mr) = w.get_mut::<MeshRenderer>(id) {
+                mr.set_material_slot(primitive, &key, Some(path), |k| info.has_slot_key(k));
+            }
+            Ok(())
+        })?;
+        Ok(true)
     }
 
     /// Reads and parses a material asset.
@@ -908,6 +1135,75 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.alpha_mode, AlphaMode::Mask(0.3));
+        // Per-texture samplers: set (sparse), typo-checked, cleared.
+        let m = material_from_json(
+            &base,
+            json!({"texture_samplers": {"normal": {"filter": "Nearest"}}}),
+        )
+        .unwrap();
+        assert_eq!(
+            m.texture_samplers.normal,
+            Some(TextureSampling {
+                filter: TextureFilter::Nearest,
+                ..TextureSampling::default()
+            })
+        );
+        assert!(material_from_json(&base, json!({"texture_samplers": {"normals": {}}})).is_err());
+        assert!(
+            material_from_json(&base, json!({"texture_samplers": {"normal": {"filtr": 1}}}))
+                .is_err()
+        );
+        let cleared =
+            material_from_json(&m, json!({"texture_samplers": {"normal": null}})).unwrap();
+        assert!(cleared.texture_samplers.is_empty());
+    }
+
+    #[test]
+    fn gltf_samplers_fold_into_the_material() {
+        use ember_runtime::renderer::{SamplerOptions, TextureFilter as F, TextureWrap as W};
+        let pixel = SamplerOptions {
+            filter: F::Nearest,
+            ..SamplerOptions::default()
+        };
+        let clamp = SamplerOptions {
+            wrap_u: W::Clamp,
+            wrap_v: W::Clamp,
+            ..SamplerOptions::default()
+        };
+        // Three textures: two pixel-art ones and a clamped normal map. The unused slot's
+        // sampler does not count.
+        let m = GltfMaterial {
+            base_color_texture: Some(0),
+            normal_texture: Some(1),
+            emissive_texture: Some(0),
+            samplers: [pixel, clamp, clamp, clamp, pixel],
+            ..GltfMaterial::default()
+        };
+        let out = gltf_to_material(&m, &[]);
+        assert_eq!(out.filter, TextureFilter::Nearest);
+        assert_eq!(out.wrap_u, TextureWrap::Repeat);
+        assert_eq!(
+            out.texture_samplers.slots(),
+            [None, None, Some(texture_sampling(&clamp)), None, None]
+        );
+        assert_eq!(out.slot_samplings()[2].wrap_v, TextureWrap::Clamp);
+        assert_eq!(out.slot_samplings()[4].filter, TextureFilter::Nearest);
+        // One sampler everywhere (the usual model): no per-texture entries.
+        let plain = gltf_to_material(
+            &GltfMaterial {
+                base_color_texture: Some(0),
+                normal_texture: Some(1),
+                samplers: [clamp; 5],
+                ..GltfMaterial::default()
+            },
+            &[],
+        );
+        assert!(plain.texture_samplers.is_empty());
+        assert_eq!(plain.wrap_u, TextureWrap::Clamp);
+        // No textures: the defaults.
+        let bare = gltf_to_material(&GltfMaterial::default(), &[]);
+        assert_eq!(bare.sampling(), TextureSampling::default());
+        assert!(bare.texture_samplers.is_empty());
     }
 
     /// Entities with a mesh renderer below (and including) `root`, ascending.
@@ -923,6 +1219,354 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    /// A project with a model whose one mesh has two primitives (two
+    /// cubes, the second 3 m along +X) with their own glTF materials.
+    fn two_part_project() -> (tempfile::TempDir, EditorCore, EntityId) {
+        use ember_runtime::renderer::MeshData;
+        use ember_runtime::renderer::glb::{GlbBuilder, GlbMaterial, GlbNode, PrimitiveAttributes};
+        let mut b = GlbBuilder::new();
+        let red = b.add_material(GlbMaterial {
+            name: "Red".into(),
+            ..GlbMaterial::default()
+        });
+        let blue = b.add_material(GlbMaterial {
+            name: "Blue".into(),
+            ..GlbMaterial::default()
+        });
+        let left = MeshData::cube(1.0);
+        let mut right = MeshData::cube(1.0);
+        for v in &mut right.vertices {
+            v.position[0] += 3.0;
+        }
+        let mesh = b.add_mesh(
+            "Pair",
+            &[
+                (&left, Some(red), PrimitiveAttributes::default()),
+                (&right, Some(blue), PrimitiveAttributes::default()),
+            ],
+        );
+        let node = b.add_node(GlbNode {
+            name: "Pair".into(),
+            mesh: Some(mesh),
+            ..GlbNode::default()
+        });
+        b.set_scene_roots(vec![node]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.new_scene("scenes/empty.scene.ron", "Empty").unwrap();
+        core.write_asset_bytes("models/pair.glb", &b.to_glb().unwrap())
+            .unwrap();
+        let root = core.import_model("models/pair.glb", None, None).unwrap();
+        let mesh = mesh_entities(&core, root)[0];
+        (dir, core, mesh)
+    }
+
+    /// A model of one node with a primitive per named material, in the given order (the
+    /// glTF materials in the same order), and optionally coarser `_LOD1` level with a
+    /// material of its own.
+    fn named_parts_glb(materials: &[&str], lod_material: Option<&str>) -> Vec<u8> {
+        use ember_runtime::renderer::MeshData;
+        use ember_runtime::renderer::glb::{GlbBuilder, GlbMaterial, GlbNode, PrimitiveAttributes};
+        let mut b = GlbBuilder::new();
+        let parts: Vec<(MeshData, usize)> = materials
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let m = b.add_material(GlbMaterial {
+                    name: (*name).into(),
+                    ..GlbMaterial::default()
+                });
+                let mut cube = MeshData::cube(1.0);
+                for v in &mut cube.vertices {
+                    v.position[0] += 3.0 * i as f32;
+                }
+                (cube, m)
+            })
+            .collect();
+        let refs: Vec<_> = parts
+            .iter()
+            .map(|(mesh, m)| (mesh, Some(*m), PrimitiveAttributes::default()))
+            .collect();
+        let mesh = b.add_mesh("Parts", &refs);
+        let suffix = if lod_material.is_some() { "_LOD0" } else { "" };
+        let mut roots = vec![b.add_node(GlbNode {
+            name: format!("Parts{suffix}"),
+            mesh: Some(mesh),
+            ..GlbNode::default()
+        })];
+        if let Some(name) = lod_material {
+            let m = b.add_material(GlbMaterial {
+                name: name.into(),
+                ..GlbMaterial::default()
+            });
+            let low = MeshData::cube(1.0);
+            let mesh = b.add_mesh("Low", &[(&low, Some(m), PrimitiveAttributes::default())]);
+            roots.push(b.add_node(GlbNode {
+                name: "Parts_LOD1".into(),
+                mesh: Some(mesh),
+                ..GlbNode::default()
+            }));
+        }
+        b.set_scene_roots(roots);
+        b.to_glb().unwrap()
+    }
+
+    /// Extracted and hand-assigned slots stay on their glTF material when a re-export
+    /// reorders the primitives and materials, on the placed instance and on new ones.
+    #[test]
+    fn slots_follow_their_material_through_a_re_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.new_scene("scenes/empty.scene.ron", "Empty").unwrap();
+        let model = "models/parts.glb";
+        core.write_asset_bytes(model, &named_parts_glb(&["Red", "Blue", "Green"], None))
+            .unwrap();
+        let root = core.import_model(model, None, None).unwrap();
+        let mesh = mesh_entities(&core, root)[0];
+        let (extracted, _) = core
+            .extract_and_assign_materials(model, None, false, None)
+            .unwrap();
+        let [red, blue, green] = [0, 1, 2].map(|i| extracted.materials[i].clone());
+        let custom = "mats/custom.material.ron";
+        core.create_material(custom, None, false).unwrap();
+        assert!(core.assign_material_slot(mesh, 2, custom).unwrap());
+        let labels = |core: &EditorCore, id| -> Vec<String> {
+            core.effective_materials(id)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.label)
+                .collect()
+        };
+        assert_eq!(labels(&core, mesh), [red.as_str(), blue.as_str(), custom]);
+
+        // Re-exported: Green, Red, Blue.
+        core.write_asset_bytes(model, &named_parts_glb(&["Green", "Red", "Blue"], None))
+            .unwrap();
+        assert_eq!(labels(&core, mesh), [custom, red.as_str(), blue.as_str()]);
+        let placed = core.import_model(model, None, None).unwrap();
+        let placed = mesh_entities(&core, placed)[0];
+        assert_eq!(
+            labels(&core, placed),
+            [green.as_str(), red.as_str(), blue.as_str()],
+            "the settings remember the extracted materials by name"
+        );
+        // The inspector's slot of the moved primitive is the custom one, and clearing it
+        // leaves the others.
+        let info = core.model_materials(model).unwrap();
+        let mut mr = (*core.active_world().get::<MeshRenderer>(mesh).unwrap()).clone();
+        assert_eq!(info.slot_of(&mr, 0, 0), Some(custom));
+        mr.set_material_slot(0, info.slot_key(Some(0)), None, |k| info.has_slot_key(k));
+        assert_eq!(info.slot_of(&mr, 0, 0), None);
+        assert_eq!(info.slot_of(&mr, 0, 2), Some(blue.as_str()));
+    }
+
+    /// A model of one node whose glTF materials are `materials` (document order, may be
+    /// unnamed or repeat names) and whose primitives use the materials `order`, in that
+    /// order.
+    fn ordered_parts_glb(materials: &[&str], order: &[usize]) -> Vec<u8> {
+        use ember_runtime::renderer::MeshData;
+        use ember_runtime::renderer::glb::{GlbBuilder, GlbMaterial, GlbNode, PrimitiveAttributes};
+        let mut b = GlbBuilder::new();
+        let ids: Vec<usize> = materials
+            .iter()
+            .map(|name| {
+                b.add_material(GlbMaterial {
+                    name: (*name).into(),
+                    ..GlbMaterial::default()
+                })
+            })
+            .collect();
+        let parts: Vec<MeshData> = (0..order.len())
+            .map(|i| {
+                let mut cube = MeshData::cube(1.0);
+                for v in &mut cube.vertices {
+                    v.position[0] += 3.0 * i as f32;
+                }
+                cube
+            })
+            .collect();
+        let refs: Vec<_> = parts
+            .iter()
+            .zip(order)
+            .map(|(mesh, &m)| (mesh, Some(ids[m]), PrimitiveAttributes::default()))
+            .collect();
+        let mesh = b.add_mesh("Parts", &refs);
+        let root = b.add_node(GlbNode {
+            name: "Parts".into(),
+            mesh: Some(mesh),
+            ..GlbNode::default()
+        });
+        b.set_scene_roots(vec![root]);
+        b.to_glb().unwrap()
+    }
+
+    /// Unnamed materials and materials sharing a name get generated slot keys, so their
+    /// slots also stay with them when a re-export reorders the primitives and adds a
+    /// material.
+    #[test]
+    fn unnamed_and_duplicate_material_slots_follow_a_re_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.new_scene("scenes/empty.scene.ron", "Empty").unwrap();
+        let model = "models/anon.glb";
+        let materials = ["", "Metal", "", "Metal"];
+        core.write_asset_bytes(model, &ordered_parts_glb(&materials, &[0, 1, 2, 3]))
+            .unwrap();
+        let root = core.import_model(model, None, None).unwrap();
+        let mesh = mesh_entities(&core, root)[0];
+        let info = core.model_materials(model).unwrap();
+        assert_eq!(info.keys, ["#0", "#0:Metal", "#1", "#1:Metal"]);
+        let custom: Vec<String> = (0..4)
+            .map(|i| {
+                let path = format!("mats/custom{i}.material.ron");
+                core.create_material(&path, None, false).unwrap();
+                assert!(core.assign_material_slot(mesh, i, &path).unwrap());
+                path
+            })
+            .collect();
+        let labels = |core: &EditorCore| -> Vec<String> {
+            core.effective_materials(mesh)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.label)
+                .collect()
+        };
+        assert_eq!(labels(&core), custom);
+        let keys = core
+            .active_world()
+            .get::<MeshRenderer>(mesh)
+            .unwrap()
+            .material_slot_names
+            .clone();
+        assert_eq!(keys, info.keys, "every slot has a key");
+
+        // Re-exported with a new material first and the primitives reversed.
+        let materials = ["Wood", "", "Metal", "", "Metal"];
+        core.write_asset_bytes(model, &ordered_parts_glb(&materials, &[4, 3, 2, 1]))
+            .unwrap();
+        assert_eq!(
+            labels(&core),
+            [3, 2, 1, 0].map(|i| custom[i].clone()),
+            "each slot stays with its material"
+        );
+    }
+
+    /// A LOD level with a material of its own (one material per level, like
+    /// `lod_rock.glb`) gets that material's extracted asset, not the model's material.
+    #[test]
+    fn lod_levels_with_their_own_materials_get_the_extracted_assets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.new_scene("scenes/empty.scene.ron", "Empty").unwrap();
+        let model = "models/rock.glb";
+        core.write_asset_bytes(model, &named_parts_glb(&["RockHigh"], Some("RockLow")))
+            .unwrap();
+        let root = core.import_model(model, None, None).unwrap();
+        let meshes = mesh_entities(&core, root);
+        assert_eq!(meshes.len(), 1, "the level is drawn by the LOD 0 entity");
+        let mesh = meshes[0];
+        assert!(
+            core.active_world()
+                .get::<ember_runtime::core::Lod>(mesh)
+                .is_some()
+        );
+        let (extracted, _) = core
+            .extract_and_assign_materials(model, None, false, None)
+            .unwrap();
+        let info = core.model_materials(model).unwrap();
+        let low_material = info.keys.iter().position(|k| k == "RockLow").unwrap();
+        let low = extracted.materials[low_material].clone();
+        let check = |core: &EditorCore, id| {
+            let mr = (*core.active_world().get::<MeshRenderer>(id).unwrap()).clone();
+            // What the renderer resolves for the level's primitive (no own primitive has
+            // its material).
+            assert_eq!(
+                mr.material_slot(None, "RockLow", |k| info.has_slot_key(k)),
+                Some(low.as_str()),
+                "{mr:?}"
+            );
+            assert_eq!(mr.material_slots.len(), 2);
+        };
+        check(&core, mesh);
+        // Placed later: the same.
+        let again = core.import_model(model, None, None).unwrap();
+        check(&core, mesh_entities(&core, again)[0]);
+    }
+
+    #[test]
+    fn a_material_goes_onto_the_primitive_under_the_ray() {
+        use ember_runtime::core::glam::Vec3;
+        let (_d, mut core, mesh) = two_part_project();
+        let at = core.active_world().global_transform(mesh).translation();
+        // The triangle-exact cast knows which primitive it hit.
+        let left = core
+            .raycast_surface(at + Vec3::new(0.0, 0.0, 5.0), Vec3::NEG_Z, &[], false)
+            .unwrap();
+        assert_eq!((left.entity, left.primitive), (Some(mesh), Some(0)));
+        let right = core
+            .raycast_surface(at + Vec3::new(3.0, 0.0, 5.0), Vec3::NEG_Z, &[], false)
+            .unwrap();
+        assert_eq!((right.entity, right.primitive), (Some(mesh), Some(1)));
+        let ground = core
+            .raycast_surface(Vec3::new(50.0, 5.0, 0.0), Vec3::NEG_Y, &[], true)
+            .unwrap();
+        assert_eq!((ground.entity, ground.primitive), (None, None));
+
+        let mat = core
+            .create_material("materials/gold.material.ron", None, false)
+            .unwrap();
+        let undo = core.history.undo_len();
+        assert!(core.assign_material_slot(mesh, 1, &mat).unwrap());
+        assert_eq!(core.history.undo_len(), undo + 1, "one undo step");
+        let mr = MeshRenderer::clone(&core.active_world().get::<MeshRenderer>(mesh).unwrap());
+        assert_eq!(mr.material_slots, vec![None, Some(mat.clone())]);
+        assert_eq!(
+            mr.material_asset, None,
+            "the other primitive keeps its material"
+        );
+        // Refused: a primitive the mesh does not have, a missing material,
+        // an entity without a mesh.
+        assert!(core.assign_material_slot(mesh, 2, &mat).is_err());
+        assert!(
+            core.assign_material_slot(mesh, 0, "materials/none.material.ron")
+                .is_err()
+        );
+        let empty = core.edit("e", |w, _| Ok(w.spawn_named("Empty"))).unwrap();
+        assert!(core.assign_material_slot(empty, 0, &mat).is_err());
+        core.undo().unwrap();
+        core.undo().unwrap();
+        assert!(
+            core.active_world()
+                .get::<MeshRenderer>(mesh)
+                .unwrap()
+                .material_slots
+                .is_empty()
+        );
+        // A built-in shape has one part: it takes the material whole.
+        let cube = core
+            .edit("cube", |w, _| {
+                let cube = w.spawn_named("Cube");
+                w.insert(
+                    cube,
+                    MeshRenderer::primitive(
+                        ember_runtime::core::Primitive::Cube,
+                        Material::default(),
+                    ),
+                )
+                .map_err(|e| invalid(e.to_string()))?;
+                Ok(cube)
+            })
+            .unwrap();
+        assert!(!core.assign_material_slot(cube, 0, &mat).unwrap());
+        assert_eq!(
+            core.active_world()
+                .get::<MeshRenderer>(cube)
+                .unwrap()
+                .material_asset,
+            Some(mat)
+        );
     }
 
     fn crate_project() -> (tempfile::TempDir, EditorCore, String) {

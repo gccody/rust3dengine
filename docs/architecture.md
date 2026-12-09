@@ -37,6 +37,14 @@ dependencies. Lower layers never know about higher ones.
 | `ember-runtime` | all of the above, winit, gilrs | `Simulation` (the game loop), Spark bindings, retained game UI (layout, drawing, interaction), particle simulation, `SceneRenderer` (with LOD selection), gamepads, `ember-player` (logs, crash reports, surface recovery), export. |
 | `ember-editor` | ember-runtime, egui | `ember-editor` (GUI + headless) and `ember-ctl` (RPC client). |
 
+**World units are metres**, Y is up and coordinates are right-handed (cameras
+look down −Z). This is a fixed convention, not a project
+setting: gravity (9.81), the character controller, audio attenuation and
+doppler, the navmesh agent sizes, light intensities (inverse-square falloff)
+and the depth of field's thin lens all assume it. A level authored at another
+scale has to be scaled to metres (glTF files are metres by specification);
+there is no unit factor.
+
 ## Data flow of one frame (`Simulation::frame`)
 
 1. `Time::advance(real_dt)` (clamped; scaled and unscaled clocks); input
@@ -147,7 +155,13 @@ by exactly one `on_update` and one `on_fixed_update`. While gameplay time is
 stopped the fixed layer is discarded each frame instead of accumulating.
 Input actions (`actions.rs`, loaded from `input.ron`) are evaluated on top of
 `InputState` once per frame and once per fixed step, with the same edge
-semantics. Focus loss and gamepad disconnects release everything held.
+semantics. The merged actions read every device; local players
+(`ActionSet::add_player`, joining by pressing a button) each get their own
+instance of every action that reads only the devices they own, at the cost
+of one more evaluation per player. Per-control press serials in
+`InputState` let re-baselining tell a bounce after a binding or context
+change from a press before it. Focus loss and gamepad disconnects release
+everything held.
 
 ## Change tracking
 
@@ -162,7 +176,8 @@ follow them). `World::update_global_transforms` recomputes only those
 subtrees, so a frame in which nothing moved costs nothing however large the
 world is. Readers that switch to one full pass when much of the world
 changed (the transform refresh past a quarter of the entities, the physics
-sync past one logged edit per entity) read through `World::changes_since_at_most(cursor, max)`,
+sync past one logged edit per entity or four per body and collider,
+whichever comes first) read through `World::changes_since_at_most(cursor, max)`,
 which answers `Changes::All` as soon as more than `max` edits were logged,
 without collecting and sorting them: a crowd of animated skeletons edits
 most of the world every frame. A reader that writes into the world itself
@@ -186,7 +201,10 @@ only when an entity was spawned, despawned or re-parented. From 8192
 entities it runs on rayon's thread pool: the entities above the first depth
 with many subtrees first, then those subtrees (the characters) in parallel,
 with bit-identical results (5000 animated foxes, 140,000 entities: 11.3 ms
-down to 2.8 ms).
+down to 2.8 ms). Each slot's local transform is read as the walk reaches
+it rather than gathered into a buffer first: the pass is memory bound, and
+that buffer was written and read again for every entity (2.6 down to
+2.0 ms).
 
 The log is bounded (a few entries per entity); a reader that falls behind,
 a cleared world, or raw mutable access (`World::ecs_mut`) reads as
@@ -218,6 +236,12 @@ hooks and resume without a second `on_start`.
   (`save/system.rs`) adds background commits on one writer thread (ordered,
   joined on exit), slot summaries (metadata, timestamp, schema version) for
   load screens, and the documented schema-version migration pattern.
+  Values include lists and string-keyed maps (format version 3; documents
+  without them are still written as version 2). Platform and cloud storage
+  plug in as another `SaveBackend` (`Simulation::set_save_backend`);
+  `MirroredSaveBackend` (`save/mirror.rs`) keeps a local primary
+  authoritative and mirrors writes to a second store, reporting mirror
+  failures as warnings instead of failed saves.
 * **Atomic writes** (`fsutil.rs`): every file the engine saves — scenes,
   scripts and assets written by the editor, the project manifest, `.pak`
   bundles, saves, crash reports — is written to a temporary file in the same
@@ -225,8 +249,8 @@ hooks and resume without a second `on_start`.
 * **Player hygiene**: no console window on Windows release builds; logs go
   to stderr and to a rotating `logs/player.log` (last 5 runs, 16 MiB per
   run, then errors only); a panic hook writes
-  `crashes/crash-<time>-<pid>.txt` with the message, location, backtrace and
-  versions, with build-machine, cargo-home, target-directory and
+  `crashes/crash-<time>-<pid>.txt` with the message, location, backtrace,
+  versions and the GPU with its driver (`crash::set_gpu`), with build-machine, cargo-home, target-directory and
   home-directory paths scrubbed (`tools/build_dist.py` additionally builds
   distribution binaries with `--remap-path-prefix`);
   `surface_recovery::SurfaceRecovery` escalates on wall-clock time with
@@ -264,6 +288,38 @@ clears; a different world clears the cache). Only the transform is filled in
 each frame. Entities with a `Lod`, `Skin` or `MorphWeights` component, or
 with a custom shader, resolve every frame. Interpolated transforms are looked
 up only for entities that have a pose on themselves or an ancestor.
+
+The draw list itself is kept between frames too (`RetainedDraws`). The next
+extraction of the same view reads the change log through
+`World::changes_since_for_globals` (whose cursor never passes the last
+`World::update_global_transforms`, so an edit drawn before its world
+transform was recomputed is read again once it is) and extracts again only
+the edited entities with their subtrees, plus the volatile ones (levels of
+detail, deformed meshes, custom shaders), rewriting their draws in place.
+Layout changes are spliced in place as well: an entity that stops being
+drawn (despawned, hidden, deactivated) leaves a hole (its draws become draws
+of `MeshHandle::NONE`, which the renderer skips, and the range goes on a free
+list by length), and one that starts being drawn, or now draws a different
+number of primitives, takes a free range of exactly its size or is appended.
+Entities spawned and despawned every frame reuse the same slots. Draws keep
+their slots, so the list is no longer in entity order (draws with equal sort
+keys, e.g. coplanar overlapping faces, may resolve in a different order than
+after a full extraction). A different world, a dropped asset, edits of more
+than half the world's entities (counted against the whole world: an animated
+skeleton's bones are edits too, and the TPS demo's few hundred a frame made
+every one of its frames a full extraction until 2026-12-09), or holes making
+up more than a quarter of the list extract everything as before (which packs
+the list). The frame tells the renderer which draws differ from
+the previous list (`FrameDesc::draw_changes`, an `ember_renderer::DrawChanges`):
+it keeps each unchanged draw's packed data, bounds, sort keys and its part of
+the GPU draw buffer, and for a still camera over an idle scene also the culled
+lists and batches; when a few draws changed under a still camera, it patches
+those lists and the sun cascades' caster lists with only the changed draws.
+20,000 resting boxes (`projects/physics_tests`, broadphase test) cost 8.8 ms
+a frame before and 0.96 ms after (now GPU-bound); a frame that spawns,
+despawns, hides or deactivates one of them costs 0.18–0.28 ms of CPU instead
+of 10.5 ms (`layout_change_cost` in
+`crates/ember-runtime/tests/render_reuse.rs`).
 
 ## Physics details
 
@@ -305,7 +361,9 @@ up only for entities that have a pose on themselves or an ancestor.
   synchronises its workers several times per step, and with a few dozen
   bodies waiting for twenty hardware threads (ten cores) costs more than
   the work.
-  A step with at most 256 awake bodies therefore runs on a dedicated
+  A step with at most 256 awake bodies (counting the bodies the sync just
+  created, moved or woke, so a pile spawned at once uses the full pool)
+  therefore runs on a dedicated
   4-thread pool (`small_step_pool`, one step at a time; others use their
   own pool), together with the vehicles' update, whose wheel casts run in
   parallel there (`vehicle_model::cast` only reads the scene; the impulses
@@ -319,6 +377,10 @@ up only for entities that have a pose on themselves or an ancestor.
   new pairs skip the per-pair adjacency walk, the contact workers keep
   their own begin/end-touch lists, and many separate islands are solved
   island by island instead of colour by colour (bit-identical results).
+  Bodies spawned into each other are moved apart by Jolt-style position
+  iterations (two per step, only in steps where a contact is deeper than
+  2 cm, so resting contacts are simulated exactly as before) instead of
+  being pushed apart at the velocity solver's 3 m/s cap.
   `third_party/README.md` lists them and explains how to update rapier.
 * **Collision layers.** `Collider::layers`/`mask` become rapier interaction
   groups (contacts and sensors); names live in the project manifest
@@ -326,9 +388,21 @@ up only for entities that have a pose on themselves or an ancestor.
   colliders by layer.
 * **Mesh colliders.** `ember-physics` cannot depend on the renderer, so it
   asks a `MeshProvider` for triangle data; the runtime implements it with the
-  CPU glTF importer (`physics_meshes.rs`). Built shapes are cached by (mesh,
-  kind, exact scale) and shared by every collider using them. Invalid data
-  never panics: the collider is left out and a diagnostic is logged once.
+  CPU glTF importer (`physics_meshes.rs`), by node or by glTF mesh index
+  (`MeshColliderShape::GltfMesh`, what `OMI_physics_shape` refers to).
+  Inline shapes (`ConvexPoints`, `TriangleList`: geometry stored in the
+  scene, e.g. from Godot's convex and concave shapes) need no provider; they
+  are keyed by content, so prefab instances loaded as separate copies share
+  one shape. Built shapes are cached by (geometry, kind, scale bucket) and
+  shared by every collider using them. Invalid data never panics: the
+  collider is left out and a diagnostic is logged once
+  (`MeshColliderShape::validate` checks inline data up front; the inspector
+  shows its error).
+* **glTF physics.** The renderer's importer reads `OMI_physics_body` and
+  `OMI_physics_shape` into plain data (`ember_renderer::gltf_physics`);
+  `instantiate_model` turns it into rigid bodies, colliders and triggers
+  (`ember_runtime::model_physics`), so a model exported with collision is
+  placed with it.
 * **In-place edits.** Authored changes to a body or collider are applied
   with rapier setters (only the fields that changed); a collider is only
   re-created when it moves to another body. Contacts and sensor overlaps
@@ -366,12 +440,19 @@ Crowds animate in parallel: with 64 or more playing animators, advancing the
 players, finding crossed event markers and sampling the poses runs on rayon's
 thread pool (each animator needs only its own state and its shared clip
 library), and each animator lists the bones its pose moves; events and
-root motion follow sequentially in entity-id order. A crowd's poses are then
+root motion follow sequentially in entity-id order. The pose evaluation's
+working storage (`ember_animation::PoseScratch`: per-node weighted sums and
+sampling buffers) is shared by the animators of a work item rather than
+kept by each, so a crowd's per-character memory is its pose alone (5000
+foxes' sums did not fit in the processor's caches), and channels keyed at
+the same times share one keyframe search (`Clip::keys_at`) and are sampled
+into their own types rather than through a width-generic buffer. A crowd's poses are then
 written on the thread pool too, through `World::par_write`: hecs hands out
 many components mutably only through a query, so the query's batches run in
 parallel and each bone finds its slot in a table from ECS index to target
 (built from the bone list, kept while the list stays the same, every write
-checked against the entity's handle and id; a bone without a `Transform` or
+checked against the entity's handle and id; the list itself is kept while
+the same animators step and none of their bones changed; a bone without a `Transform` or
 bound twice sends that frame down the sequential path). Each bone is written
 by exactly one call, so results are bit-identical to a serial update (unit
 tests compare both paths). A few animators write through one
@@ -386,7 +467,9 @@ joints' ECS handles, which each skinned entity keeps between frames (checked
 against the joint's id, looked up again when stale). Skinned meshes' resolved draws are
 cached like static ones (only the palette slice is reserved again each
 frame, in a buffer that keeps its length so reserving writes nothing), and
-large scenes validate the draw cache on the thread pool. The per-frame animation update
+large scenes validate the draw cache on the thread pool. When every drawn
+entity hits the cache (a crowd that only moved), the draws are copied from
+it on the thread pool once their places are reserved. The per-frame animation update
 allocates at most three times once warmed up, whatever the crowd size (each
 animator keeps its pose buffer, prepared event markers, bindings and their
 handles; the view that reads the animators, then the pose writer or, for a
@@ -428,17 +511,34 @@ counting-allocator test enforces it), and the work of one update is bounded
 whatever the settings or the step (births older than the longest lifetime are
 skipped, at most `max_particles` spawns are attempted per step). The editor
 owns a second, preview `ParticleSystem` that plays every emitter in the
-edited world.
+edited world (except sub-emitter targets).
+
+Simulating on the CPU is a deliberate choice, not a stopgap: gameplay starts,
+stops, bursts and counts particles from scripts, tests replay effects exactly
+under fixed stepping, headless runs and servers need no GPU, and collisions
+query the same rapier world the game uses (`particle_collisions.rs`: each
+step tests the segment a particle travelled against world planes and, in the
+game loop, one ray cast per particle, bounded per emitter and step and taken
+round robin). A GPU tier would give up all three for effects far larger than
+Ember's games use. Sub-emitter events (births, deaths, impacts) are recorded
+per emitter in world space, bounded, and applied after every emitter
+stepped, in ascending entity id, so the result does not depend on which
+emitter a target is; what they spawn fires a frame later, so chains cannot
+loop within a frame.
 
 Trails and mesh particles reuse the same state. Trail history is a ring pool
 inside `ParticleState` (`particle_trails.rs`), recorded after the particles
 move and handed to the renderer as plain point strips; mesh particles
-(`particle_meshes.rs`) become ordinary mesh draws in `SceneRenderer`, so
-they get lighting, shadows and batching without a particle-specific mesh
-path in the renderer. That costs about 1 ms of CPU per thousand mesh
-particles (20 000 measured 21 ms a frame, billboards 5.5 ms), so at most
-`MAX_MESH_PARTICLES` (10 000) per emitter are drawn and the inspector warns
-above `RECOMMENDED_MESH_PARTICLES` (2 000).
+(`particle_meshes.rs`) become one `InstanceBatch` per emitter over a flat
+`MeshInstance` buffer. The renderer resolves the batch's mesh, material and
+pipeline once and writes each instance's draw data in one tight loop behind
+the ordinary draws (`renderer/instances.rs`); the batch is culled, sorted and
+shadow-cast as one item, so it is one instanced call per pass with the same
+lighting, shadows and fog as any mesh. Per-particle draws cost 0.37 ms of CPU
+per thousand (`mesh_particle_cpu_cost` in `tests/lod_particles.rs`, release,
+10 000 particles: 3.73 ms); batches cost 0.10 ms (1.07 ms), so at most
+`MAX_MESH_PARTICLES` (50 000) per emitter are drawn and the inspector warns
+above `RECOMMENDED_MESH_PARTICLES` (10 000).
 
 Level of detail is selected in `SceneRenderer::extract` from the view's
 camera (`ember-runtime/src/lod.rs` measures screen size; `ember_core::Lod::select`
@@ -461,7 +561,13 @@ only counts bake requests (`EditorCore::probe_bake_generation`) and every
 renderer that sees the count change recaptures, so the viewport and the
 screenshot renderer stay consistent without sharing GPU state. Captures run
 entirely on the GPU, one per live frame at most (screenshots take everything
-due, so they are never stale). Post-process volumes cost nothing on the GPU:
+due, so they are never stale). A probe's `ProbeUpdate` mode adds time-sliced
+refreshes (`Renderer::refresh_reflection_probe`): `OnChange` probes read the
+world's change log (see *Change tracking*) and refresh when a mesh or local
+light inside their box was edited, a directional light changed or an entity
+was despawned; `Realtime` probes refresh all the time. Each renders its
+`faces_per_frame` and all dynamic probes of a view share
+`PROBE_FACE_BUDGET` faces per live frame, in turn. Post-process volumes cost nothing on the GPU:
 before a frame, the volumes around the camera are blended over the scene
 grading on the CPU (each only in the fields it overrides) and handed to the
 renderer as the camera's grading. Stylised shading and depth of field are
@@ -472,10 +578,12 @@ plain fields of `Material` and `Camera` that map onto renderer types.
 Custom material shaders are user code running on the GPU, so the trust boundary
 is the renderer: `ember_renderer::custom_shader` pre-scans the tokens (bounded
 operator chains and nesting, no built-in names), validates a snippet in
-isolation (naga on a 64 MiB worker thread, no bindings, no loops, size limits)
+isolation (naga on a 64 MiB worker thread, no bindings, loops bounded by an
+inserted iteration counter, size limits)
 before composing it into the mesh shader, and GPU objects are created inside
 wgpu error scopes (pipelines on worker threads, so a slow driver compile never
-stalls a frame). The core
+stalls a frame; a material is hidden until its pipelines exist rather than drawn
+with the built-in shading). The core
 only stores the reference and parameter values (`ember_core::material_shader`,
 fields of `Material`); the runtime owns compilation, caching and hot reload per
 `SceneRenderer` (`material_shaders.rs`) and the Spark bindings
@@ -758,7 +866,17 @@ On small screens the first frame picks the compact dock layout
 **Import and materials.** `EditorCore::import_files` (File → Import, files
 dropped on the window, `asset.import`) copies outside files into the
 project; a `.gltf` brings the buffers and images it references (unsafe URIs
-are skipped). Models keep *import settings* next to them
+are skipped), an `.obj` is converted to a `.glb` with its `.mtl` materials and
+textures (`ember_renderer::obj_import`; FBX is not supported, see
+`docs/renderer.md`), and a folder (`ImportOptions::folders`, a folder dropped
+on the window) is imported recursively with its layout under a free folder
+name, the dialog listing every file (`core::collect_folder`). File → Import
+opens the system file dialog first when the desktop has one
+(`gui::native_dialog`: `rfd` through the xdg-desktop-portal, libdbus loaded at
+run time and no GTK, `zenity` when no portal answers, the platform dialogs on
+Windows and macOS; `EMBER_FILE_DIALOG=builtin|system` overrides the probe);
+the Import dialog's built-in browser stays next to it and is the only one on a
+bare X session. Models keep *import settings* next to them
 (`<model>.import.ron`: scale, up axis, extracted materials and generated
 colliders, which every later placement applies to the instance; normals,
 tangents, optimisation and generated levels of detail, which every load
@@ -771,18 +889,35 @@ and are deleted with their asset and are hidden in the asset browser. The
 inspector shows an image's settings, sizes and previews (HDRI panoramas, LUT
 before/after) when it is clicked (`gui::texture_ui`).
 Extraction writes a model's materials as `.material.ron` assets (embedded
-textures as PNG files) and assigns them as per-primitive `material_slots`.
+textures as PNG files) and assigns them as per-primitive `material_slots`,
+keyed by glTF material (`material_slot_names`: the name, or `#<n>` /
+`#<n>:<name>` for unnamed and duplicate names, see `material_slot_key`) so they survive a
+re-export that reorders primitives and reach LOD levels with materials of
+their own (`ModelMaterials::slots_for`).
 `EditorCore::effective_materials` resolves what each primitive renders with
 by the renderer's rules (`lookdev::layer_material`), so the inspector shows
 effective values instead of inline fields that do not apply. Asset
 thumbnails and the material preview sphere are rendered by separate
 offscreen `SceneRenderer`s in the GUI (one for materials and models, one for
 HDRIs, so neither evicts the other's environment). A worker thread reads and
-decodes each preview's files (`asset_preview::prepare`); the UI thread only
-uploads them and draws, one preview per frame (`gui::previews`). Pictures
-are cached by the modification times of the asset and its dependencies
-(textures, `.gltf` buffers and images, import settings, extracted
-materials), least recently shown first out. Imports never replace a project
+decodes each preview's files (`asset_preview::prepare`) and, holding a clone
+of the GPU context, filters skies for image-based lighting itself
+(`asset_preview::PreviewSkies`: panoramas scaled down to 1024 pixels, an
+`ember_renderer::EnvironmentFilter`, the last eight results kept, installed
+with `SceneRenderer::set_filtered_environment`); the UI thread only uploads
+the decoded data and draws, one preview per frame (`gui::previews`). The
+worker is joined when the previews are dropped, so a thread that used the
+GPU never exits while the device is destroyed. Materials and models are lit
+by a `PreviewStage`: the open scene's sky, ambient light, exposure and first
+active sun by default, or a studio or chosen HDRI
+(`core::PreviewEnvironment`, per project in `.ember/viewport.ron`,
+`asset.preview_environment` over RPC). Pictures are cached by the
+modification times of the asset and its dependencies (textures, `.gltf`
+buffers and images, import settings, extracted materials) and the stage's
+fingerprint, least recently shown first out. A `notify` watcher on the
+project folder (`gui::watcher`) wakes the idle editor when another program
+changes a file: the asset list refreshes, changed image thumbnails decode
+again and every preview checks its files at once. Imports never replace a project
 file (`fsutil::atomic_create_with`), and refuse `.gltf` dependencies that
 are symbolic links or leave the model's folder.
 

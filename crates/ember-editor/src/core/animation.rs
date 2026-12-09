@@ -102,21 +102,14 @@ impl EditorCore {
                 Default::default()
             }
         };
-        let slots: Vec<Vec<Option<String>>> = if settings.materials.is_empty() {
-            Vec::new()
+        // The extracted materials matched to the model as it is now (by name).
+        let slots = if settings.materials.is_empty() {
+            None
         } else {
-            match self.model_materials(&path) {
-                Ok(info) => info
-                    .nodes
-                    .iter()
-                    .map(|n| {
-                        n.iter()
-                            .map(|m| m.and_then(|i| settings.materials.get(i).cloned().flatten()))
-                            .collect()
-                    })
-                    .collect(),
-                Err(_) => Vec::new(),
-            }
+            self.model_materials(&path).ok().map(|info| {
+                let extracted = settings.extracted_materials(&info.keys);
+                (info, extracted)
+            })
         };
         Ok(ModelImportPlan {
             path,
@@ -253,8 +246,9 @@ pub(crate) struct ModelImportPlan {
     /// The model's nodes and clips.
     pub(crate) layout: ModelLayout,
     settings: super::import::ModelImportSettings,
-    /// Extracted materials per node and primitive.
-    slots: Vec<Vec<Option<String>>>,
+    /// The model's materials and the extracted material of each (from the settings), to
+    /// fill the instances' slots; `None` when none were extracted.
+    slots: Option<(Arc<super::ModelMaterials>, Vec<Option<String>>)>,
 }
 
 impl ModelImportPlan {
@@ -274,7 +268,7 @@ impl ModelImportPlan {
             let t = EditorCore::imported_root_transform(&self.settings, base);
             let _ = w.insert(root, t);
         }
-        if !self.slots.is_empty() {
+        if let Some((info, extracted)) = &self.slots {
             // Only the new instance (descendants of its root).
             let mut ids = Vec::new();
             let mut stack = vec![root];
@@ -284,15 +278,19 @@ impl ModelImportPlan {
             }
             ids.sort();
             for id in ids {
-                let Some(mut mr) = w.get_mut::<ember_runtime::core::MeshRenderer>(id) else {
-                    continue;
+                let node = match w.get::<ember_runtime::core::MeshRenderer>(id).as_deref() {
+                    Some(ember_runtime::core::MeshRenderer {
+                        mesh: ember_runtime::core::MeshSource::Gltf { path: p, node },
+                        material_slots,
+                        ..
+                    }) if *p == self.path && material_slots.is_empty() => *node,
+                    _ => continue,
                 };
-                if let ember_runtime::core::MeshSource::Gltf { path: p, node } = &mr.mesh
-                    && *p == self.path
-                    && mr.material_slots.is_empty()
-                    && let Some(s) = self.slots.get(*node)
-                {
-                    mr.material_slots = s.clone();
+                let levels = super::lod_level_nodes(w, id, &self.path);
+                let (slots, keys) = info.slots_for(node, &levels, extracted);
+                if let Some(mut mr) = w.get_mut::<ember_runtime::core::MeshRenderer>(id) {
+                    mr.material_slots = slots;
+                    mr.material_slot_names = keys;
                 }
             }
         }

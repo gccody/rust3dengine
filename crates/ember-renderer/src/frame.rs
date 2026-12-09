@@ -19,6 +19,16 @@ pub struct MeshHandle {
     pub(crate) generation: u32,
 }
 
+impl MeshHandle {
+    /// A handle no mesh ever has: draws of it are skipped. Hosts that keep their draw list
+    /// between frames ([`DrawChanges`]) put such draws where they removed draws in place,
+    /// instead of shifting every later draw (which would change them all).
+    pub const NONE: Self = Self {
+        index: u32::MAX,
+        generation: u32::MAX,
+    };
+}
+
 /// Handle to a GPU texture created by the renderer. Generational like [`MeshHandle`];
 /// a stale handle falls back to the default texture for its material slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -148,7 +158,9 @@ pub enum TextureWrap {
     Mirror,
 }
 
-/// Sampler state of a material (shared by its five textures).
+/// Sampler state of a material's textures (material-wide in
+/// [`MaterialParams::sampler`], per texture in [`MaterialParams::texture_samplers`]).
+/// Samplers are created once per distinct value and shared by every material using it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SamplerOptions {
     /// Minification/magnification filter.
@@ -157,6 +169,44 @@ pub struct SamplerOptions {
     pub wrap_u: TextureWrap,
     /// Wrapping along V.
     pub wrap_v: TextureWrap,
+}
+
+impl SamplerOptions {
+    /// Bits a sampler packs into ([`Self::bits`]).
+    const BITS: u32 = 5;
+
+    /// The options packed into the low five bits, so a material key holds the samplers of
+    /// its five slots in one word (hashed once per draw instead of fifteen enums).
+    #[must_use]
+    pub(crate) fn bits(self) -> u32 {
+        let wrap = |w: TextureWrap| match w {
+            TextureWrap::Repeat => 0,
+            TextureWrap::Clamp => 1,
+            TextureWrap::Mirror => 2,
+        };
+        u32::from(self.filter == TextureFilter::Nearest)
+            | wrap(self.wrap_u) << 1
+            | wrap(self.wrap_v) << 3
+    }
+
+    /// The options of [`Self::bits`] (higher bits are ignored).
+    #[must_use]
+    pub(crate) fn from_bits(bits: u32) -> Self {
+        let wrap = |w: u32| match w & 3 {
+            1 => TextureWrap::Clamp,
+            2 => TextureWrap::Mirror,
+            _ => TextureWrap::Repeat,
+        };
+        Self {
+            filter: if bits & 1 == 1 {
+                TextureFilter::Nearest
+            } else {
+                TextureFilter::Linear
+            },
+            wrap_u: wrap(bits >> 1),
+            wrap_v: wrap(bits >> 3),
+        }
+    }
 }
 
 /// PBR metallic-roughness material parameters, passed inline with every draw.
@@ -201,6 +251,9 @@ pub struct MaterialParams {
     pub uv_transform: UvTransform,
     /// Filtering and wrapping of the material's textures.
     pub sampler: SamplerOptions,
+    /// Per-texture filtering and wrapping, in the order of [`Self::uv_transforms`]; `None`
+    /// uses [`Self::sampler`]. glTF imports fill these from the model's samplers.
+    pub texture_samplers: [Option<SamplerOptions>; 5],
     /// Toon bands, rim light and outline (plain PBR by default).
     pub stylized: StylizedShading,
     /// A custom material shader and its parameters (`None`: the built-in shading). A
@@ -229,6 +282,7 @@ impl Default for MaterialParams {
             uv_transforms: [UvTransform::IDENTITY; 5],
             uv_transform: UvTransform::IDENTITY,
             sampler: SamplerOptions::default(),
+            texture_samplers: [None; 5],
             stylized: StylizedShading::default(),
             custom: None,
         }
@@ -257,12 +311,24 @@ impl MaterialParams {
         ]
     }
 
-    /// Key of the material bind group: the texture set, the sampler and the bit patterns of
+    /// The sampler of each texture slot: its own, else the material's.
+    #[must_use]
+    pub fn slot_samplers(&self) -> [SamplerOptions; 5] {
+        self.texture_samplers.map(|s| s.unwrap_or(self.sampler))
+    }
+
+    /// Key of the material bind group: the texture set, the samplers and the bit patterns of
     /// the UV transform rows (identical transforms share a bind group).
     pub(crate) fn material_key(&self) -> MaterialKey {
         MaterialKey {
             textures: self.texture_key(),
-            sampler: self.sampler,
+            samplers: self
+                .slot_samplers()
+                .iter()
+                .enumerate()
+                .fold(0, |acc, (i, o)| {
+                    acc | o.bits() << (i as u32 * SamplerOptions::BITS)
+                }),
             uv: self
                 .slot_uv_rows()
                 .map(|[a, b]| [a[0], a[1], a[2], b[0], b[1], b[2]].map(f32::to_bits)),
@@ -292,8 +358,18 @@ impl MaterialParams {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct MaterialKey {
     pub textures: [Option<TextureHandle>; 5],
-    pub sampler: SamplerOptions,
+    /// The five slot samplers, [`SamplerOptions::bits`] each, slot `i` at bit `5 i`.
+    pub samplers: u32,
     pub uv: [[u32; 6]; 5],
+}
+
+impl MaterialKey {
+    /// The sampler of each texture slot.
+    pub(crate) fn slot_samplers(&self) -> [SamplerOptions; 5] {
+        std::array::from_fn(|i| {
+            SamplerOptions::from_bits(self.samplers >> (i as u32 * SamplerOptions::BITS))
+        })
+    }
 }
 
 /// A perspective or orthographic camera.
@@ -662,8 +738,108 @@ pub struct DrawItem {
     pub transform: Mat4,
     /// Whether this draw is rendered into the sun's shadow map.
     pub cast_shadows: bool,
+    /// Shadow casting skips the faces turned away from the light (Godot's default "On"
+    /// shadow mode), unless the material is double sided: an open-topped mesh then casts
+    /// no shadow through its open side. `false` (the default for hand-built frames) casts
+    /// from both faces, so a single-sided plane still shadows from either side. Closed
+    /// meshes cast the same silhouette either way; alpha-masked casters and draws whose
+    /// joints mix mirrored and unmirrored transforms always cast from both faces.
+    pub single_sided_shadows: bool,
+    /// Decal layers this surface is on (bit `i` = layer `i + 1`, [`DECAL_LAYER_COUNT`]
+    /// layers): a decal paints it only when the decal's [`DecalDesc::cull_mask`] shares a
+    /// layer with it. [`DEFAULT_DECAL_LAYERS`] is layer 1; 0 receives no decals.
+    pub decal_layers: u8,
     /// Skinning / morph-target inputs (`None` renders the mesh in its bind pose).
     pub deform: Option<Deform>,
+    /// Level-of-detail cross-fade (dithered): `0` draws the whole surface; `t` in `(0, 1)`
+    /// draws only the pixels whose screen-space dither value is below `t`, and `-t` the
+    /// others, so a level fading in at `t` and one fading out at `-t` cover every pixel
+    /// exactly once. Fading draws render as alpha-tested (depth prepass and shadows
+    /// included). Non-finite values and values beyond ±1 draw the whole surface.
+    pub fade: f32,
+}
+
+/// The [`DrawItem::fade`] a draw is rendered with: `0` (no dithering) unless `fade` is
+/// finite and strictly between -1 and 1, and at least 1/256 away from 0 (so a fade that
+/// just started still dithers).
+#[must_use]
+pub fn sanitized_fade(fade: f32) -> f32 {
+    if !fade.is_finite() || fade == 0.0 || fade.abs() >= 1.0 {
+        return 0.0;
+    }
+    fade.signum() * fade.abs().max(1.0 / 256.0)
+}
+
+/// One instance of an [`InstanceBatch`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshInstance {
+    /// Object-to-world transform (non-finite ones are skipped). Instances are expected to
+    /// keep the winding (positive determinant): the batch is drawn with one culling mode.
+    pub transform: Mat4,
+    /// Multiplies the batch material's base colour, alpha included (clamped to 0–1;
+    /// non-finite components count as 1).
+    pub color: Vec4,
+}
+
+/// Many instances of one mesh with one material (mesh particles): drawn with one instanced
+/// call per pass, culled and shadow-cast as one object (the bounds of all its instances),
+/// their per-instance data written straight into the draw buffer. Instances are not sorted
+/// among themselves (alpha-blended ones overlap in submission order), cast no outlines and
+/// receive the material's custom shader like any draw.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InstanceBatch {
+    /// The mesh.
+    pub mesh: MeshHandle,
+    /// The material every instance shares (tinted per instance).
+    pub material: MaterialParams,
+    /// Whether the instances cast shadows.
+    pub cast_shadows: bool,
+    /// Decal layers of the instances (see [`DrawItem::decal_layers`]).
+    pub decal_layers: u8,
+    /// First instance in [`FrameDesc::mesh_instances`].
+    pub first: u32,
+    /// Number of instances (ranges are clipped to the slice).
+    pub count: u32,
+}
+
+/// Number of decal layers ([`DrawItem::decal_layers`], [`DecalDesc::cull_mask`]): the
+/// prepass stores a surface's layers next to its normal, in one 8-bit field.
+pub const DECAL_LAYER_COUNT: u32 = 8;
+
+/// The decal layers of a draw that does not choose them: layer 1.
+pub const DEFAULT_DECAL_LAYERS: u8 = 1;
+
+/// Which of a frame's [draws](FrameDesc::draws) are the same as in an earlier frame, so
+/// the renderer reuses what it derived from them (world bounds, packed draw data, sort
+/// keys, shadow-cache hashes and the uploaded draw buffer) instead of preparing every draw
+/// again. A level of 20,000 static props then costs nothing to prepare for a still
+/// camera (the culled lists stand), and a frame that changes a few of them under a still
+/// camera culls only those, not 20,000 matrix inverses, material comparisons, culling
+/// tests and a 7 MB upload.
+///
+/// A host that keeps its draw list between frames numbers each list it hands over
+/// (`revision`) and says how it differs from one handed over before (`base`). The renderer
+/// reuses its work only when the frame it prepared last was exactly `base` (or this very
+/// revision again, e.g. the same extraction prepared for a second target); any other frame
+/// prepared in between (a probe capture, a frame without changes) makes it prepare every
+/// draw, which is always correct. Draws that are deformed or use a custom shader are
+/// prepared again every frame whatever the hint says.
+///
+/// Draws added to the list go to its end (from `kept` on) or into the place of draws that
+/// were removed; removed draws become draws of [`MeshHandle::NONE`] (reported as changed)
+/// rather than shifting the draws after them, so one spawned or despawned object changes
+/// only its own draws.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrawChanges<'a> {
+    /// Names this frame's draw list; unique per renderer for each list that differs.
+    pub revision: u64,
+    /// The list this one was derived from (`None`: nothing is known to be the same).
+    pub base: Option<u64>,
+    /// Draws below this index are the base list's draw at the same index, except those in
+    /// `changed`; the base list had at least this many. Draws from here on are new.
+    pub kept: u32,
+    /// Ascending indices below `kept` whose draw differs from the base list's.
+    pub changed: &'a [u32],
 }
 
 /// A world-space debug line segment, drawn after tonemapping.
@@ -677,6 +853,17 @@ pub struct DebugLine {
     pub color: Vec4,
     /// When true the line is hidden behind scene geometry; otherwise it is always visible.
     pub depth_test: bool,
+}
+
+/// A translucent debug triangle (an editor overlay such as a navmesh fill), drawn after the
+/// image like [`DebugLine`]s and always hidden behind scene geometry; it writes no depth, so
+/// the lines and other triangles over it stay visible.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DebugTriangle {
+    /// Corners (either winding; both faces draw).
+    pub points: [Vec3; 3],
+    /// Linear RGBA color (alpha blended).
+    pub color: Vec4,
 }
 
 /// Everything needed to render one view of the scene.
@@ -695,8 +882,12 @@ pub struct FrameDesc<'a> {
     pub spot_lights: &'a [SpotLightDesc],
     /// Mesh draws.
     pub draws: &'a [DrawItem],
+    /// Which draws equal an earlier frame's (`None`: prepare every draw).
+    pub draw_changes: Option<DrawChanges<'a>>,
     /// Debug lines.
     pub debug_lines: &'a [DebugLine],
+    /// Depth-tested debug triangles, drawn under the debug lines.
+    pub debug_triangles: &'a [DebugTriangle],
     /// Render settings.
     pub settings: &'a RenderSettings,
     /// Joint palettes of skinned draws (see [`Deform`]).
@@ -718,6 +909,11 @@ pub struct FrameDesc<'a> {
     pub trail_strips: &'a [crate::trails::TrailStrip],
     /// The points the strips refer to.
     pub trail_points: &'a [crate::trails::TrailPoint],
+    /// Instanced mesh draws (mesh particles); at most [`crate::MAX_FRAME_MESH_INSTANCES`]
+    /// instances per frame are drawn.
+    pub instance_batches: &'a [InstanceBatch],
+    /// The instances the batches refer to.
+    pub mesh_instances: &'a [MeshInstance],
     /// Reflection probe volumes (the most relevant [`crate::effects::MAX_FRAME_PROBES`]
     /// are shaded; outside every volume the sky lights the scene).
     pub reflection_probes: &'a [ReflectionProbeDesc],
@@ -758,8 +954,21 @@ pub struct DecalDesc {
     pub depth_fade: f32,
     /// Whether the decal changes the surface colour (`false`: normals only, e.g. dents).
     pub affect_color: bool,
+    /// Whether the decal replaces the surface's roughness and metalness with
+    /// [`Self::roughness`] and [`Self::metallic`] (weighted by its coverage).
+    pub affect_surface: bool,
+    /// Roughness painted when [`Self::affect_surface`] is on (0–1).
+    pub roughness: f32,
+    /// Metalness painted when [`Self::affect_surface`] is on (0–1).
+    pub metallic: f32,
+    /// Linear emission (strength included, 0–1000 per channel), multiplied with the colour
+    /// texture and the coverage and added to the surface's own emission.
+    pub emission: Vec3,
     /// Draw order: higher values are layered on top; equal values keep submission order.
     pub sort: i32,
+    /// Decal layers the decal paints (bit `i` = layer `i + 1`): only surfaces whose
+    /// [`DrawItem::decal_layers`] share one of them receive it. All bits by default.
+    pub cull_mask: u8,
 }
 
 impl Default for DecalDesc {
@@ -773,7 +982,12 @@ impl Default for DecalDesc {
             angle_fade: 0.1,
             depth_fade: 0.1,
             affect_color: true,
+            affect_surface: false,
+            roughness: 0.5,
+            metallic: 0.0,
+            emission: Vec3::ZERO,
             sort: 0,
+            cull_mask: u8::MAX,
         }
     }
 }
@@ -789,7 +1003,9 @@ impl<'a> FrameDesc<'a> {
             point_lights: &[],
             spot_lights: &[],
             draws: &[],
+            draw_changes: None,
             debug_lines: &[],
+            debug_triangles: &[],
             settings,
             joint_matrices: &[],
             morph_weights: &[],
@@ -800,6 +1016,8 @@ impl<'a> FrameDesc<'a> {
             trail_batches: &[],
             trail_strips: &[],
             trail_points: &[],
+            instance_batches: &[],
+            mesh_instances: &[],
             reflection_probes: &[],
             time: 0.0,
             decals: &[],
@@ -863,10 +1081,50 @@ mod tests {
         assert_eq!(rows[0], [[2.0, 0.0, 1.0], [0.0, 2.0, 0.0]]);
         assert_eq!(rows[1], [[2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]);
         assert_ne!(m.material_key(), b.material_key());
-        // Sampler options are part of the key too.
+        // Sampler options are part of the key too, per slot.
         let mut s = MaterialParams::default();
         s.sampler.filter = TextureFilter::Nearest;
         assert_ne!(s.material_key(), b.material_key());
+        assert_eq!(s.slot_samplers()[3].filter, TextureFilter::Nearest);
+        let mut t = MaterialParams::default();
+        t.texture_samplers[2] = Some(SamplerOptions {
+            wrap_u: TextureWrap::Clamp,
+            ..SamplerOptions::default()
+        });
+        assert_ne!(t.material_key(), b.material_key());
+        assert_eq!(t.slot_samplers()[2].wrap_u, TextureWrap::Clamp);
+        assert_eq!(t.slot_samplers()[1], SamplerOptions::default());
+        // A slot sampler equal to the material's shares its bind group.
+        let mut u = MaterialParams::default();
+        u.texture_samplers[0] = Some(SamplerOptions::default());
+        assert_eq!(u.material_key(), b.material_key());
+        // The key packs every slot's sampler and unpacks it unchanged.
+        let v = MaterialParams {
+            texture_samplers: [
+                Some(SamplerOptions {
+                    filter: TextureFilter::Nearest,
+                    wrap_u: TextureWrap::Mirror,
+                    wrap_v: TextureWrap::Clamp,
+                }),
+                None,
+                Some(SamplerOptions {
+                    wrap_v: TextureWrap::Mirror,
+                    ..SamplerOptions::default()
+                }),
+                None,
+                Some(SamplerOptions {
+                    filter: TextureFilter::Nearest,
+                    wrap_u: TextureWrap::Clamp,
+                    wrap_v: TextureWrap::Repeat,
+                }),
+            ],
+            sampler: SamplerOptions {
+                wrap_u: TextureWrap::Clamp,
+                ..SamplerOptions::default()
+            },
+            ..MaterialParams::default()
+        };
+        assert_eq!(v.material_key().slot_samplers(), v.slot_samplers());
     }
 
     #[test]

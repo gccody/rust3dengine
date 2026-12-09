@@ -46,6 +46,7 @@ this page is compiled by the test suite
 | `function add(a, b) return a + b end` | `fn add(a: int, b: int) -> int { return a + b }` |
 | `local list = {}` / `table.insert(list, v)` | `var list: [int] = []` / `list.push(v)` |
 | `table.remove(list)` | `list.pop()` |
+| `table.sort(list)` | `list.sort()` (`[int]`, `[float]`, `[str]`; no comparator: order other elements through `keys.sorted_indices()`) |
 | `local hp = {}` / `hp["bob"] = 10` | `var hp: {str: int} = {}` / `hp["bob"] = 10` |
 | `hp.bob or 0` | `hp.get("bob", 0)` |
 | `math.floor(x)` | `math.floor(x)` (a `float`; `int(x)` truncates to an `int`) |

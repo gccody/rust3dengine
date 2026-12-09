@@ -14,17 +14,18 @@ use glam::{Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 
 use crate::components::MeshSource;
+use crate::id::EntityId;
 
 /// Hard cap of live particles per emitter, whatever `max_particles` says.
 pub const MAX_PARTICLES: u32 = 100_000;
 /// Most particles of one emitter drawn as meshes per frame (any beyond it are simulated
-/// but not drawn). Every mesh particle is a draw the CPU prepares (culling,
-/// per-draw data), about 1 ms per thousand on a desktop CPU, against a fraction of that
-/// for billboards: 20 000 cost 21 ms a frame in review measurements.
-pub const MAX_MESH_PARTICLES: u32 = 10_000;
+/// but not drawn). Mesh particles are GPU-instanced (one draw per emitter), but the CPU
+/// still writes each one's draw data every frame: about 0.1 ms per thousand on a desktop
+/// CPU (0.37 ms before instancing), against a fraction of that for billboards.
+pub const MAX_MESH_PARTICLES: u32 = 50_000;
 /// Mesh particles per emitter up to which the cost stays a small part of a 60 Hz frame
-/// (about 2 ms); the inspector warns above it.
-pub const RECOMMENDED_MESH_PARTICLES: u32 = 2_000;
+/// (about 1 ms); the inspector warns above it.
+pub const RECOMMENDED_MESH_PARTICLES: u32 = 10_000;
 /// Keys of a curve or gradient beyond this many are ignored.
 pub const MAX_CURVE_KEYS: usize = 16;
 /// Bursts beyond this many are ignored.
@@ -43,6 +44,24 @@ pub const MAX_FLIPBOOK_EDGE: u32 = 64;
 pub const MAX_TRAIL_POINTS: u32 = 64;
 /// Largest trail width, segment distance and texture tile length (m).
 pub const MAX_TRAIL_LENGTH: f32 = 10_000.0;
+/// Collision planes beyond this many are ignored.
+pub const MAX_COLLISION_PLANES: usize = 8;
+/// Most collider queries (ray casts against the physics world) one emitter makes per
+/// simulation step. Past it, the remaining particles only test the planes that step; the
+/// emitter starts the next step's queries where this one stopped, so every particle is
+/// tested in turn.
+pub const MAX_COLLISION_QUERIES: u32 = 4096;
+/// Slowest speed into a surface (m/s) that counts as an impact: slower contacts (a particle
+/// resting on the floor, pressed into it by gravity every step) neither fire
+/// [`SubEmitterTrigger::Collision`] sub-emitters nor cost [`ParticleCollision::lifetime_loss`].
+pub const MIN_IMPACT_SPEED: f32 = 0.5;
+/// Sub-emitters beyond this many are ignored.
+pub const MAX_SUB_EMITTERS: usize = 8;
+/// Largest particle count one sub-emitter event spawns.
+pub const MAX_SUB_EMITTER_COUNT: u32 = 100;
+/// Most sub-emitter events (births, deaths, hits) one emitter records per frame; later
+/// ones in the same frame are dropped.
+pub const MAX_SUB_EMITTER_EVENTS: usize = 1024;
 
 /// Replaces a non-finite value by `fallback`.
 fn finite_or(v: f32, fallback: f32) -> f32 {
@@ -618,6 +637,208 @@ impl Default for ParticleMesh {
     }
 }
 
+/// An infinite plane particles bounce off (world space): particles on the side the normal
+/// points to stay there.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CollisionPlane {
+    /// A point on the plane.
+    pub point: Vec3,
+    /// The side particles stay on (normalized when used; a zero or non-finite normal turns
+    /// the plane off).
+    pub normal: Vec3,
+}
+
+impl Default for CollisionPlane {
+    fn default() -> Self {
+        Self {
+            point: Vec3::ZERO,
+            normal: Vec3::Y,
+        }
+    }
+}
+
+impl CollisionPlane {
+    /// `(unit normal, offset)` with `normal · p = offset` on the plane, or `None` for a
+    /// degenerate plane.
+    #[must_use]
+    pub fn equation(&self) -> Option<(Vec3, f32)> {
+        let n = self.normal.try_normalize()?;
+        let offset = n.dot(self.point);
+        offset.is_finite().then_some((n, offset))
+    }
+}
+
+/// How particles collide with the world: infinite [`CollisionPlane`]s and, with
+/// `colliders`, the physics colliders (one ray cast per particle and step along its motion,
+/// at most [`MAX_COLLISION_QUERIES`] per emitter and step). A hit pushes the particle out of
+/// the surface, reflects its velocity (`bounce`), slows it along the surface (`friction`)
+/// and can shorten its life or kill it. Off by default.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ParticleCollision {
+    /// Particles collide.
+    pub enabled: bool,
+    /// World-space planes (a floor, walls); the first [`MAX_COLLISION_PLANES`] are used.
+    pub planes: Vec<CollisionPlane>,
+    /// Also collide with the physics colliders (static level geometry, bodies) on `layers`.
+    pub colliders: bool,
+    /// Physics layer mask of the colliders particles hit (bit `i` = layer `i + 1`).
+    pub layers: u32,
+    /// Radius of a particle for collisions (m): how far from a surface it rests.
+    pub radius: f32,
+    /// Share of the speed into the surface kept after a hit, `0..=1` (0 = no bounce).
+    pub bounce: f32,
+    /// Share of the speed along the surface lost per hit, `0..=1`.
+    pub friction: f32,
+    /// Share of a particle's lifetime lost per impact (at least [`MIN_IMPACT_SPEED`] into
+    /// the surface), `0..=1` (sparks fading as they bounce).
+    pub lifetime_loss: f32,
+    /// Any contact kills the particle (rain drops, bullets).
+    pub kill_on_hit: bool,
+}
+
+impl Default for ParticleCollision {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            planes: Vec::new(),
+            colliders: true,
+            layers: crate::physics::ALL_LAYERS,
+            radius: 0.05,
+            bounce: 0.3,
+            friction: 0.2,
+            lifetime_loss: 0.0,
+            kill_on_hit: false,
+        }
+    }
+}
+
+impl ParticleCollision {
+    /// Whether particles test anything (enabled, with planes or colliders).
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.enabled
+            && (self.colliders || self.active_planes().iter().any(|p| p.equation().is_some()))
+    }
+
+    /// The planes that are used (the first [`MAX_COLLISION_PLANES`]).
+    #[must_use]
+    pub fn active_planes(&self) -> &[CollisionPlane] {
+        &self.planes[..self.planes.len().min(MAX_COLLISION_PLANES)]
+    }
+
+    /// Particle radius in `0..=100` m.
+    #[must_use]
+    pub fn radius_clamped(&self) -> f32 {
+        finite_or(self.radius, 0.0).clamp(0.0, 100.0)
+    }
+
+    /// Bounce in `0..=1`.
+    #[must_use]
+    pub fn bounce_clamped(&self) -> f32 {
+        finite_or(self.bounce, 0.0).clamp(0.0, 1.0)
+    }
+
+    /// Friction in `0..=1`.
+    #[must_use]
+    pub fn friction_clamped(&self) -> f32 {
+        finite_or(self.friction, 0.0).clamp(0.0, 1.0)
+    }
+
+    /// Lifetime loss per hit in `0..=1`.
+    #[must_use]
+    pub fn lifetime_loss_clamped(&self) -> f32 {
+        finite_or(self.lifetime_loss, 0.0).clamp(0.0, 1.0)
+    }
+}
+
+/// When a [`SubEmitter`] fires.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SubEmitterTrigger {
+    /// When a particle is born (a trail of puffs behind each firework rocket).
+    Birth,
+    /// When a particle dies, of age or by a hit (the firework's explosion).
+    #[default]
+    Death,
+    /// When a particle hits a collision plane or collider at [`MIN_IMPACT_SPEED`] or faster
+    /// (splashes, sparks; resting contact does not fire).
+    Collision,
+}
+
+impl SubEmitterTrigger {
+    /// Every trigger, in menu order.
+    pub const ALL: [Self; 3] = [Self::Birth, Self::Death, Self::Collision];
+
+    /// Display name.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Birth => "Birth",
+            Self::Death => "Death",
+            Self::Collision => "Collision",
+        }
+    }
+
+    /// Bit of the trigger in a mask of triggers.
+    #[must_use]
+    pub fn bit(self) -> u8 {
+        match self {
+            Self::Birth => 1,
+            Self::Death => 2,
+            Self::Collision => 4,
+        }
+    }
+}
+
+/// Spawns particles of another emitter where this emitter's particles are born, die or hit
+/// something. The other emitter (usually a child that does not play on its own) emits from
+/// its own shape, rotated like that entity, centred on the event. Events are bounded
+/// ([`MAX_SUB_EMITTER_EVENTS`] per emitter and frame, [`MAX_SUB_EMITTER_COUNT`] particles
+/// each, the target's `max_particles`) and applied at the end of the frame's particle
+/// update, in emitter order; particles a sub-emitter spawns fire their own sub-emitters in
+/// the next frame, so chains cannot loop within one frame.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubEmitter {
+    /// What fires it.
+    pub trigger: SubEmitterTrigger,
+    /// The entity whose particle emitter spawns the particles.
+    pub emitter: EntityId,
+    /// Particles spawned per event.
+    pub count: u32,
+    /// Share of the triggering particle's velocity added to the new particles, `0..=1`.
+    pub inherit_velocity: f32,
+    /// Multiply the new particles' start colour by the triggering particle's.
+    pub inherit_color: bool,
+}
+
+impl Default for SubEmitter {
+    fn default() -> Self {
+        Self {
+            trigger: SubEmitterTrigger::Death,
+            emitter: EntityId::INVALID,
+            count: 10,
+            inherit_velocity: 0.0,
+            inherit_color: false,
+        }
+    }
+}
+
+impl SubEmitter {
+    /// Particles per event in `0..=MAX_SUB_EMITTER_COUNT`.
+    #[must_use]
+    pub fn count_clamped(&self) -> u32 {
+        self.count.min(MAX_SUB_EMITTER_COUNT)
+    }
+
+    /// Inherited velocity share in `0..=1`.
+    #[must_use]
+    pub fn inherit_velocity_clamped(&self) -> f32 {
+        finite_or(self.inherit_velocity, 0.0).clamp(0.0, 1.0)
+    }
+}
+
 /// A texture sheet of `columns × rows` animation frames, read left to right, top to bottom.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -761,6 +982,10 @@ pub struct ParticleEmitter {
     pub mesh: Option<ParticleMesh>,
     /// Trails or a ribbon behind the particles (off by default).
     pub trails: ParticleTrails,
+    /// Collisions with planes and physics colliders (off by default).
+    pub collision: ParticleCollision,
+    /// Other emitters fired by this one's particles (births, deaths, hits).
+    pub sub_emitters: Vec<SubEmitter>,
 }
 
 impl Default for ParticleEmitter {
@@ -802,6 +1027,8 @@ impl Default for ParticleEmitter {
             lit: 0.0,
             mesh: None,
             trails: ParticleTrails::default(),
+            collision: ParticleCollision::default(),
+            sub_emitters: Vec::new(),
         }
     }
 }
@@ -828,8 +1055,8 @@ impl ParticleEmitter {
             String::new()
         };
         Some(format!(
-            "Up to {drawn} mesh particles cost about {} ms of CPU per frame; keep Max particles at or below {RECOMMENDED_MESH_PARTICLES} (billboards are far cheaper).{capped}",
-            drawn.div_ceil(1000)
+            "Up to {drawn} mesh particles cost about {:.1} ms of CPU per frame; keep Max particles at or below {RECOMMENDED_MESH_PARTICLES} (billboards are far cheaper).{capped}",
+            drawn as f32 / 10_000.0
         ))
     }
 
@@ -885,6 +1112,20 @@ impl ParticleEmitter {
     #[must_use]
     pub fn intensity_clamped(&self) -> f32 {
         finite_or(self.intensity, 1.0).clamp(0.0, 1000.0)
+    }
+
+    /// The sub-emitters that are used (the first [`MAX_SUB_EMITTERS`] with a valid target).
+    pub fn active_sub_emitters(&self) -> impl Iterator<Item = &SubEmitter> {
+        self.sub_emitters[..self.sub_emitters.len().min(MAX_SUB_EMITTERS)]
+            .iter()
+            .filter(|s| s.emitter.is_valid() && s.count_clamped() > 0)
+    }
+
+    /// The [`SubEmitterTrigger::bit`]s of the active sub-emitters.
+    #[must_use]
+    pub fn sub_emitter_triggers(&self) -> u8 {
+        self.active_sub_emitters()
+            .fold(0, |mask, s| mask | s.trigger.bit())
     }
 
     /// The bursts that are used (the first [`MAX_BURSTS`]).
@@ -1167,9 +1408,9 @@ mod tests {
             ..ParticleEmitter::default()
         };
         assert_eq!(e.mesh_particle_warning(), None);
-        e.max_particles = 5_000;
+        e.max_particles = 25_000;
         let w = e.mesh_particle_warning().unwrap();
-        assert!(w.contains("5 ms") && !w.contains("Only"), "{w}");
+        assert!(w.contains("2.5 ms") && !w.contains("Only"), "{w}");
         e.max_particles = 100_000;
         let w = e.mesh_particle_warning().unwrap();
         assert!(w.contains(&format!("Only {MAX_MESH_PARTICLES}")), "{w}");
@@ -1200,5 +1441,81 @@ mod tests {
         assert_eq!(sparse.rate, 5.0);
         assert_eq!(sparse.max_particles, 1000);
         assert_eq!(sparse.shape.name(), "sphere");
+    }
+
+    #[test]
+    fn collision_settings_are_sanitized() {
+        let c = ParticleCollision {
+            enabled: true,
+            colliders: false,
+            planes: vec![CollisionPlane {
+                point: Vec3::new(0.0, 2.0, 0.0),
+                normal: Vec3::new(0.0, 3.0, 0.0),
+            }],
+            radius: f32::NAN,
+            bounce: 4.0,
+            friction: -1.0,
+            lifetime_loss: f32::INFINITY,
+            ..ParticleCollision::default()
+        };
+        assert!(c.is_active());
+        assert_eq!(c.planes[0].equation(), Some((Vec3::Y, 2.0)));
+        assert_eq!(c.radius_clamped(), 0.0);
+        assert_eq!(c.bounce_clamped(), 1.0);
+        assert_eq!(c.friction_clamped(), 0.0);
+        assert_eq!(c.lifetime_loss_clamped(), 0.0);
+        // Degenerate planes are off; without colliders nothing is left to test.
+        let flat = ParticleCollision {
+            planes: vec![CollisionPlane {
+                point: Vec3::ZERO,
+                normal: Vec3::ZERO,
+            }],
+            ..c.clone()
+        };
+        assert_eq!(flat.planes[0].equation(), None);
+        assert!(!flat.is_active());
+        assert!(!ParticleCollision::default().is_active(), "off by default");
+        let many = ParticleCollision {
+            planes: vec![CollisionPlane::default(); MAX_COLLISION_PLANES + 3],
+            ..ParticleCollision::default()
+        };
+        assert_eq!(many.active_planes().len(), MAX_COLLISION_PLANES);
+    }
+
+    #[test]
+    fn sub_emitters_need_a_target_and_are_bounded() {
+        let target = EntityId(7);
+        let mut e = ParticleEmitter {
+            sub_emitters: vec![
+                SubEmitter {
+                    trigger: SubEmitterTrigger::Birth,
+                    emitter: EntityId::INVALID,
+                    ..SubEmitter::default()
+                },
+                SubEmitter {
+                    trigger: SubEmitterTrigger::Collision,
+                    emitter: target,
+                    count: 1_000_000,
+                    inherit_velocity: f32::NAN,
+                    ..SubEmitter::default()
+                },
+            ],
+            ..ParticleEmitter::default()
+        };
+        assert_eq!(e.active_sub_emitters().count(), 1, "no target: unused");
+        assert_eq!(e.sub_emitter_triggers(), SubEmitterTrigger::Collision.bit());
+        let s = e.sub_emitters[1];
+        assert_eq!(s.count_clamped(), MAX_SUB_EMITTER_COUNT);
+        assert_eq!(s.inherit_velocity_clamped(), 0.0);
+        e.sub_emitters = vec![
+            SubEmitter {
+                emitter: target,
+                ..SubEmitter::default()
+            };
+            MAX_SUB_EMITTERS + 4
+        ];
+        assert_eq!(e.active_sub_emitters().count(), MAX_SUB_EMITTERS);
+        let text = ron::to_string(&e).unwrap();
+        assert_eq!(ron::from_str::<ParticleEmitter>(&text).unwrap(), e);
     }
 }

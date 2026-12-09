@@ -253,6 +253,117 @@ fn reused_local_shadows_follow_casters_and_lights() {
     );
 }
 
+/// Local shadow tiles are sized by screen coverage: in one frame a near, a middle and a far
+/// spot light get large, medium and small tiles, and all three shadow their casters. As the
+/// camera moves, lights change tile sizes and tiles overlap earlier frames' tiles of other
+/// sizes; a renderer that keeps drawing must still show exactly what a fresh one shows.
+#[test]
+fn local_shadow_tiles_follow_screen_coverage() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let floor = ground(&mut renderer, &ctx, 120.0);
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(1.0));
+    let settings = dark_settings();
+    let zs = [0.0f32, -12.0, -30.0];
+    let draws: Vec<_> = std::iter::once(draw(floor, gray(1.0, 1.0), Mat4::IDENTITY, true))
+        .chain(zs.iter().map(|&z| {
+            draw(
+                cube,
+                gray(1.0, 1.0),
+                Mat4::from_translation(Vec3::new(0.0, 2.0, z)),
+                true,
+            )
+        }))
+        .collect();
+    let spots: Vec<SpotLightDesc> = zs
+        .iter()
+        .map(|&z| SpotLightDesc {
+            position: Vec3::new(0.0, 4.0, z),
+            range: 8.0,
+            intensity: 30.0,
+            outer_angle: 40f32.to_radians(),
+            inner_angle: 35f32.to_radians(),
+            ..down_spot(true)
+        })
+        .collect();
+    let camera_at = |back: f32| {
+        CameraDesc::look_at(
+            Vec3::new(0.0, 6.0, 8.0 + back),
+            Vec3::new(0.0, 0.0, -12.0),
+            0.9,
+            0.1,
+            200.0,
+        )
+    };
+    let (w, h) = (256, 256);
+    let frame = |camera| FrameDesc {
+        draws: &draws,
+        spot_lights: &spots,
+        ..FrameDesc::new(camera, &settings)
+    };
+    let camera = camera_at(0.0);
+    let img = render(&mut renderer, &ctx, &frame(camera), w, h);
+    img.save("local_shadow_tile_sizes");
+    let sizes: Vec<u32> = renderer
+        .frame_stats()
+        .local_shadow_tiles
+        .iter()
+        .map(|t| t.size)
+        .collect();
+    assert_eq!(sizes, vec![512, 256, 128], "nearest light first");
+    for &z in &zs {
+        // In the shadow just in front of the cube (visible from the camera), and beside it.
+        let (sx, sy) = project(&camera, w, h, Vec3::new(0.0, 0.0, z + 0.75));
+        let (ox, oy) = project(&camera, w, h, Vec3::new(2.6, 0.0, z));
+        let (shadow, open) = (img.mean_luma(sx, sy, 0), img.mean_luma(ox, oy, 1));
+        assert!(shadow < 10.0 && open > 30.0, "z {z}: {shadow} vs {open}");
+    }
+    // Unchanged frames reuse every tile.
+    render(&mut renderer, &ctx, &frame(camera), w, h);
+    assert!(
+        renderer
+            .frame_stats()
+            .local_shadow_tiles
+            .iter()
+            .all(|t| !t.rendered)
+    );
+    // Back and forth: sizes change, tiles move and overlap old ones.
+    let mut seen = std::collections::BTreeSet::new();
+    for back in [10.0, 60.0, 0.0, 10.0, 30.0, 0.0] {
+        let camera = camera_at(back);
+        let img = render(&mut renderer, &ctx, &frame(camera), w, h);
+        seen.insert(
+            renderer
+                .frame_stats()
+                .local_shadow_tiles
+                .iter()
+                .map(|t| t.size)
+                .collect::<Vec<_>>(),
+        );
+        let expected = {
+            let (other_ctx, mut other) = setup().expect("gpu");
+            assert_eq!(ground(&mut other, &other_ctx, 120.0), floor);
+            assert_eq!(other.create_mesh(&other_ctx, &MeshData::cube(1.0)), cube);
+            render(&mut other, &other_ctx, &frame(camera), w, h)
+        };
+        let differing = img
+            .pixels
+            .iter()
+            .zip(&expected.pixels)
+            .filter(|(a, b)| a.abs_diff(**b) > 2)
+            .count();
+        assert_eq!(
+            differing, 0,
+            "camera back {back}: differs from a fresh render"
+        );
+    }
+    assert!(
+        seen.len() >= 3,
+        "the sizes changed with the camera: {seen:?}"
+    );
+}
+
 /// Hosts that submit frames themselves prepare a frame before its target exists
 /// (`Renderer::prepare`) and may drop it (the swapchain image could not be acquired), or
 /// prepare again before recording. Neither may leave shadow tiles remembered as drawn
@@ -1226,6 +1337,7 @@ fn msaa_antialiases_edges() {
     let frame = FrameDesc {
         draws: &draws,
         debug_lines: &lines,
+        debug_triangles: &[],
         debug_view: DebugView::Wireframe,
         ..FrameDesc::new(camera, &settings)
     };
@@ -1323,17 +1435,164 @@ fn material_samplers_filter_and_wrap() {
             ..SamplerOptions::default()
         },
     );
-    let mid_tones = |img: &Image| {
-        img.pixels
-            .chunks(4)
-            .filter(|p| p[0] > 40 && p[0] < 215)
-            .count()
-    };
     assert!(mid_tones(&linear) > 200, "bilinear blends texels");
     assert!(
         mid_tones(&nearest) < mid_tones(&linear) / 4,
         "nearest keeps hard texels"
     );
+}
+
+/// Pixels of `img` between black and white (blended texels).
+fn mid_tones(img: &Image) -> usize {
+    img.pixels
+        .chunks(4)
+        .filter(|p| p[0] > 40 && p[0] < 215)
+        .count()
+}
+
+/// A checker of 2×2 texels, `n` texels wide, as PNG.
+fn checker_png(n: u32) -> Vec<u8> {
+    let pixels: Vec<u8> = (0..n * n)
+        .flat_map(|i| {
+            let v = if (i % n + i / n).is_multiple_of(2) {
+                255
+            } else {
+                0
+            };
+            [v, v, v, 255]
+        })
+        .collect();
+    ember_renderer::glb::encode_png(n, n, &pixels).expect("png")
+}
+
+#[test]
+fn texture_samplers_apply_per_slot_and_from_gltf() {
+    use ember_renderer::TextureWrap;
+    use ember_renderer::glb::{GlbBuilder, GlbMaterial, GlbNode, PrimitiveAttributes};
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let checker = [
+        255u8, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255,
+    ];
+    let tex = renderer
+        .create_texture_rgba8(&ctx, 2, 2, &checker, true)
+        .expect("texture");
+    let quad = renderer.create_mesh(&ctx, &MeshData::plane(Vec2::splat(4.0), 0));
+    let settings = dark_settings();
+    let camera = top_down_camera();
+    let shoot = |renderer: &mut ember_renderer::Renderer, material: MaterialParams| {
+        let draws = [draw(quad, material, Mat4::IDENTITY, false)];
+        render(
+            renderer,
+            &ctx,
+            &FrameDesc {
+                draws: &draws,
+                ..FrameDesc::new(camera, &settings)
+            },
+            64,
+            64,
+        )
+    };
+    let emissive = MaterialParams {
+        emissive: Vec3::ONE,
+        emissive_texture: Some(tex),
+        base_color: Vec4::new(0.0, 0.0, 0.0, 1.0),
+        ..MaterialParams::default()
+    };
+    let nearest = SamplerOptions {
+        filter: TextureFilter::Nearest,
+        ..SamplerOptions::default()
+    };
+    // The emissive slot's own sampler wins over the material's, in both directions; another
+    // slot's sampler does not touch it.
+    let mut smooth_slot = emissive;
+    smooth_slot.sampler = nearest;
+    smooth_slot.texture_samplers[4] = Some(SamplerOptions::default());
+    let mut hard_slot = emissive;
+    hard_slot.texture_samplers[4] = Some(nearest);
+    let mut other_slot = emissive;
+    other_slot.texture_samplers[0] = Some(nearest);
+    let smooth = mid_tones(&shoot(&mut renderer, smooth_slot));
+    let hard = mid_tones(&shoot(&mut renderer, hard_slot));
+    let other = mid_tones(&shoot(&mut renderer, other_slot));
+    assert!(smooth > 200, "linear emissive slot blends texels: {smooth}");
+    assert!(
+        hard < smooth / 4,
+        "nearest emissive slot keeps hard texels: {hard}"
+    );
+    assert!(
+        other > 200,
+        "the base colour's sampler leaves emission alone: {other}"
+    );
+
+    // A glTF model's sampler reaches the GPU: the same quad with a nearest-filtered emissive
+    // checker (and a linear base colour) renders hard texels.
+    let mut b = GlbBuilder::new();
+    let image = b.add_png_image(checker_png(2));
+    let base = b.add_png_image(checker_png(2));
+    b.set_texture_sampler(
+        image,
+        SamplerOptions {
+            wrap_u: TextureWrap::Clamp,
+            ..nearest
+        },
+    );
+    let material = b.add_material(GlbMaterial {
+        base_color: [0.0, 0.0, 0.0, 1.0],
+        base_color_texture: Some(base),
+        emissive: [1.0, 1.0, 1.0],
+        emissive_texture: Some(image),
+        ..GlbMaterial::default()
+    });
+    let mesh = b.add_mesh(
+        "Quad",
+        &[(
+            &MeshData::plane(Vec2::splat(4.0), 0),
+            Some(material),
+            PrimitiveAttributes::default(),
+        )],
+    );
+    b.add_node(GlbNode {
+        name: "Quad".into(),
+        mesh: Some(mesh),
+        ..GlbNode::default()
+    });
+    let glb = b.to_glb().expect("glb");
+    let model = renderer.import_gltf(&ctx, &glb, &|_| None).expect("import");
+    let (_, params) = model.nodes[0].primitives[0];
+    assert_eq!(params.slot_samplers()[4].filter, TextureFilter::Nearest);
+    assert_eq!(params.slot_samplers()[4].wrap_u, TextureWrap::Clamp);
+    assert_eq!(params.slot_samplers()[0], SamplerOptions::default());
+    let imported = mid_tones(&shoot(&mut renderer, params));
+    assert!(imported < smooth / 4, "glTF nearest sampler: {imported}");
+
+    // Textures carry their mipmap choice: an external image set to no mipmaps uploads one
+    // level, the others a full chain.
+    let mut scene = ember_renderer::gltf_import::parse_gltf(&glb, &|_| None).expect("parse");
+    let mut b = GlbBuilder::new();
+    let big = b.add_png_image(checker_png(16));
+    b.add_material(GlbMaterial {
+        base_color_texture: Some(big),
+        ..GlbMaterial::default()
+    });
+    let big_scene = ember_renderer::gltf_import::parse_gltf(&b.to_glb().expect("glb"), &|_| None)
+        .expect("parse");
+    scene.textures.extend(big_scene.textures);
+    let last = scene.textures.len() - 1;
+    scene.textures[last].mipmaps = false;
+    let model2 = renderer.import_parsed_gltf(&ctx, &scene).expect("import");
+    let levels: Vec<u32> = model2
+        .textures
+        .iter()
+        .map(|t| renderer.texture_mip_levels(*t).expect("live texture"))
+        .collect();
+    assert_eq!(levels.len(), 3);
+    assert_eq!(levels[..2], [2, 2], "2×2 images with mipmaps");
+    assert_eq!(levels[2], 1, "a 16×16 image without mipmaps");
+    for t in model.textures.iter().chain(&model2.textures) {
+        renderer.destroy_texture(*t);
+    }
 }
 
 #[test]

@@ -20,11 +20,10 @@ fn serve<T: Send + 'static>(
     serve_inner(core, false, client)
 }
 
-/// [`serve`] with a headless GPU renderer for screenshots. Only one test
-/// uses it: creating and destroying several Vulkan devices at once in one
-/// process deadlocked inside the NVIDIA driver (test threads parked in
-/// `rt_mutex_schedule`, the driver's priority-inheritance locks), which
-/// made this binary hang when its tests ran in parallel under load.
+/// [`serve`] with a headless GPU renderer (a device of its own) for
+/// screenshots; the other tests need none. Devices created and destroyed by
+/// parallel tests used to deadlock inside the NVIDIA driver; `GpuContext`
+/// now serialises creation and teardown process-wide.
 fn serve_with_gpu<T: Send + 'static>(
     core: &mut EditorCore,
     client: impl FnOnce(SessionInfo) -> T + Send + 'static,
@@ -1167,6 +1166,135 @@ fn agent_drives_gamepads_actions_text_and_saves() {
     assert!(!project.join(".ember").join("saves").exists());
 }
 
+/// An agent sets up local co-op without touching files by hand: actions
+/// through `input.set_action`, a save seeded with `save.write` before
+/// playing, two pads joining as players, and a rebinding of the running
+/// game.
+#[test]
+fn agent_edits_actions_seeds_saves_and_plays_local_coop() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    let project = dir.path().to_path_buf();
+
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        call(
+            &mut c,
+            "input.set_action",
+            json!({"name": "jump", "bindings": ["key:Space", "button:South"]}),
+        );
+        call(
+            &mut c,
+            "input.set_action",
+            json!({"name": "join", "bindings": ["button:Start", "key:Enter"]}),
+        );
+        let actions = call(&mut c, "input.actions", json!({}));
+        assert_eq!(actions["actions"]["join"]["bindings"][0], "button:Start");
+        let cube = call(&mut c, "entity.find", json!({"name": "Cube"}))[0]
+            .as_u64()
+            .unwrap();
+        call(
+            &mut c,
+            "script.write",
+            json!({
+                "path": "scripts/coop.spk",
+                "source": "export var level: int = 0\nexport var visited: int = 0\nexport var jumps0: int = 0\nexport var jumps1: int = 0\nfn on_start() {\n    if save.load(\"slot1\") {\n        level = save.get_int(\"level\", 0)\n        visited = save.get_strs(\"visited\", []).len()\n    }\n    input.set_joining(2, \"join\")\n}\nfn on_update(dt: float) {\n    let ps = input.players()\n    if ps.contains(0) and input.player_action_pressed(0, \"jump\") { jumps0 += 1 }\n    if ps.contains(1) and input.player_action_pressed(1, \"jump\") { jumps1 += 1 }\n}\n"
+            }),
+        );
+        call(
+            &mut c,
+            "component.set",
+            json!({"id": cube, "component": "script", "value": {"path": "scripts/coop.spk"}}),
+        );
+        // A prepared save, in the form save.read returns.
+        call(
+            &mut c,
+            "save.write",
+            json!({"slot": "slot1", "values": {
+                "level": {"type": "int", "value": 3},
+                "visited": {"type": "list", "value": [
+                    {"type": "str", "value": "forest"},
+                    {"type": "str", "value": "cave"}
+                ]}
+            }}),
+        );
+        call(&mut c, "play.start", json!({}));
+        call(&mut c, "play.step", json!({"frames": 1}));
+        let fields = call(&mut c, "script.fields", json!({"id": cube}));
+        assert_eq!(
+            (fields["level"].clone(), fields["visited"].clone()),
+            (json!(3), json!(2))
+        );
+
+        // Two pads join with Start; South then jumps for its own player only.
+        let a = call(&mut c, "input.gamepad_connect", json!({}))["pad"].clone();
+        let b = call(&mut c, "input.gamepad_connect", json!({}))["pad"].clone();
+        for pad in [&b, &a] {
+            call(
+                &mut c,
+                "input.gamepad_button",
+                json!({"pad": pad, "button": "Start", "down": true}),
+            );
+            call(&mut c, "play.step", json!({"frames": 1}));
+        }
+        call(
+            &mut c,
+            "input.gamepad_button",
+            json!({"pad": a, "button": "South", "down": true}),
+        );
+        call(&mut c, "play.step", json!({"frames": 1}));
+        let fields = call(&mut c, "script.fields", json!({"id": cube}));
+        assert_eq!(
+            (fields["jumps0"].clone(), fields["jumps1"].clone()),
+            (json!(0), json!(1))
+        );
+        assert_eq!(
+            call(&mut c, "input.action", json!({"name": "jump", "player": 1}))["down"],
+            true
+        );
+        assert_eq!(
+            call(&mut c, "input.action", json!({"name": "jump", "player": 0}))["down"],
+            false
+        );
+
+        // Rebind jump in the running game: South no longer jumps.
+        call(
+            &mut c,
+            "input.rebind",
+            json!({"name": "jump", "bindings": ["button:North"]}),
+        );
+        call(
+            &mut c,
+            "input.gamepad_button",
+            json!({"pad": a, "button": "South", "down": false}),
+        );
+        call(&mut c, "play.step", json!({"frames": 1}));
+        call(
+            &mut c,
+            "input.gamepad_button",
+            json!({"pad": a, "button": "South", "down": true}),
+        );
+        call(&mut c, "play.step", json!({"frames": 1}));
+        let fields = call(&mut c, "script.fields", json!({"id": cube}));
+        assert_eq!(fields["jumps1"], json!(1));
+        call(&mut c, "input.reset_bindings", json!({}));
+        call(&mut c, "play.stop", json!({}));
+        assert!(
+            c.call("input.rebind", json!({"name": "jump", "bindings": []}))
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(
+            call(&mut c, "save.delete", json!({"slot": "slot1"}))["deleted"],
+            true
+        );
+    });
+    let text = std::fs::read_to_string(project.join("input.ron")).unwrap();
+    assert!(text.contains("\"join\""), "{text}");
+}
+
 #[test]
 fn agent_bakes_a_navmesh_and_plays_navigating_agents() {
     let dir = tempfile::tempdir().unwrap();
@@ -1259,6 +1387,78 @@ fn agent_bakes_a_navmesh_and_plays_navigating_agents() {
         assert_eq!(call(&mut c, "nav.info", json!({}))["stale"], true);
         call(&mut c, "nav.bake", json!({}));
         assert_eq!(call(&mut c, "nav.info", json!({}))["stale"], false);
+        // A second navmesh for wide agents (agent type 1), baked on its own.
+        let wide = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "NavMesh Wide", "components": {"nav_mesh_surface": {"agent_type": 1, "agent_radius": 1.0, "cell_size": 0.15, "cell_height": 0.1}}}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let missing = c
+            .call("nav.bake", json!({"agent_type": 5}))
+            .unwrap()
+            .unwrap_err();
+        assert!(missing.message.contains("agent_type 5"), "{missing:?}");
+        let bad = c
+            .call("nav.bake", json!({"agent_type": -1}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(bad.code, codes::INVALID_PARAMS);
+        let bad = c
+            .call("nav.bake", json!({"settings": {"agent_type": 2}}))
+            .unwrap()
+            .unwrap_err();
+        assert!(bad.message.contains("agent_type"), "{bad:?}");
+        let info = call(&mut c, "nav.info", json!({"agent_type": 1}));
+        assert_eq!(info["loaded"], false, "not baked yet: {info}");
+        let report = call(&mut c, "nav.bake", json!({"agent_type": 1}));
+        assert_eq!(report["agent_type"], 1);
+        assert_eq!(report["surface"], wide);
+        assert_eq!(report["path"], "navmesh/main.agent1.navmesh");
+        assert_eq!(report["bakes"].as_array().unwrap().len(), 1);
+        let info = call(&mut c, "nav.info", json!({}));
+        assert_eq!(info["agent_type"], 0);
+        let types = info["agent_types"].as_array().unwrap();
+        assert_eq!(types.len(), 2, "{info}");
+        assert_eq!(types[1]["agent_type"], 1);
+        assert_eq!(types[1]["loaded"], true);
+        assert_eq!(types[1]["stale"], false);
+        let s = call(
+            &mut c,
+            "component.get",
+            json!({"id": wide, "component": "nav_mesh_surface"}),
+        );
+        assert_eq!(s["baked_path"], "navmesh/main.agent1.navmesh");
+        // The wide mesh keeps farther from the wall: its path around it is longer.
+        let narrow = call(
+            &mut c,
+            "nav.path",
+            json!({"from": [0.0, 0.0, -4.0], "to": [6.0, 0.0, -4.0]}),
+        );
+        let wide_path = call(
+            &mut c,
+            "nav.path",
+            json!({"from": [0.0, 0.0, -4.0], "to": [6.0, 0.0, -4.0], "agent_type": 1}),
+        );
+        assert_eq!(wide_path["agent_type"], 1);
+        assert_eq!(wide_path["found"], true);
+        assert!(
+            wide_path["length"].as_f64().unwrap() > narrow["length"].as_f64().unwrap(),
+            "{wide_path} vs {narrow}"
+        );
+        let debug = call(
+            &mut c,
+            "nav.debug",
+            json!({"agent_type": 1, "max_lines": 1}),
+        );
+        assert!(debug["total_triangles"].as_u64().unwrap() > 0);
+        // Baking everything bakes both, default first.
+        let all = call(&mut c, "nav.bake", json!({}));
+        assert_eq!(all["agent_type"], 0);
+        let bakes = all["bakes"].as_array().unwrap();
+        assert_eq!(bakes.len(), 2);
+        assert_eq!(bakes[1]["path"], "navmesh/main.agent1.navmesh");
         // An agent walks around the wall in play mode.
         call(
             &mut c,
@@ -1300,8 +1500,13 @@ fn agent_bakes_a_navmesh_and_plays_navigating_agents() {
         );
         assert_eq!(live["found"], true);
         call(&mut c, "play.stop", json!({}));
+        let cleared = call(&mut c, "nav.clear", json!({"agent_type": 1}));
+        assert_eq!(cleared["path"], "navmesh/main.agent1.navmesh");
+        assert_eq!(cleared["deleted"], true);
         let cleared = call(&mut c, "nav.clear", json!({}));
         assert_eq!(cleared["deleted"], true);
+        assert_eq!(cleared["cleared"].as_array().unwrap().len(), 2);
+        assert_eq!(cleared["cleared"][1]["deleted"], false, "already cleared");
         let info = call(&mut c, "nav.info", json!({}));
         assert_eq!(info["asset_exists"], false);
         assert_eq!(info["loaded"], false);
@@ -2034,7 +2239,7 @@ fn agent_previews_particles_and_levels_of_detail() {
             json!({"name": "Rock", "components": {
                 "transform": {"translation": [2.0, 0.5, -3.0]},
                 "mesh_renderer": {"mesh": {"Primitive": "Sphere"}},
-                "lod": {"levels": [{"mesh": {"Primitive": "Cube"}, "screen_size": 0.3}], "cull_distance": 80.0},
+                "lod": {"levels": [{"mesh": {"Primitive": "Cube"}, "screen_size": 0.3}], "cull_distance": 80.0, "fade_time": 0.5},
             }}),
         )["id"]
             .as_u64()
@@ -2042,6 +2247,7 @@ fn agent_previews_particles_and_levels_of_detail() {
         let lod = call(&mut c, "lod.info", json!({"id": rock}));
         assert_eq!(lod["levels"].as_array().unwrap().len(), 2);
         assert_eq!(lod["cull_distance"], 80.0);
+        assert_eq!(lod["fade_time"], 0.5);
         let previewed = call(&mut c, "lod.preview", json!({"id": rock, "level": 1}));
         assert_eq!(previewed["preview_level"], 1);
         assert!(
@@ -2423,6 +2629,23 @@ fn agent_authors_stylized_rendering_probes_and_grading() {
         );
         assert_eq!(p["box_projection"], true, "defaults fill in");
         assert_eq!(p["resolution"], 64);
+        assert_eq!(p["update"], "Static");
+        assert_eq!(p["faces_per_frame"], 1);
+        // Update modes: a realtime probe refreshing two faces per frame.
+        call(
+            &mut c,
+            "component.set",
+            json!({"id": probe, "component": "reflection_probe",
+                   "value": {"size": [8.0, 4.0, 8.0], "resolution": 64,
+                             "update": "Realtime", "faces_per_frame": 2}}),
+        );
+        let p = call(
+            &mut c,
+            "component.get",
+            json!({"id": probe, "component": "reflection_probe"}),
+        );
+        assert_eq!(p["update"], "Realtime");
+        assert_eq!(p["faces_per_frame"], 2);
 
         // Grading presets, applied to the scene (one undo step), a volume and a camera.
         let presets = call(&mut c, "render.grading_presets", json!({}));
@@ -3130,4 +3353,51 @@ fn agent_profiles_play_mode_frames() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn agent_changes_editor_preferences() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(&dir.path().join("game"), true).unwrap();
+    core.set_audio_enabled(false);
+    let prefs_path = dir.path().join("config/editor_prefs.json");
+    core.prefs_path = Some(prefs_path.clone());
+    // Another editor's change, made before the agent's: it must survive.
+    std::fs::create_dir_all(prefs_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &prefs_path,
+        r#"{"ui_scale": 1.5, "recent_projects": ["/x"]}"#,
+    )
+    .unwrap();
+    serve(&mut core, |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        let r = call(
+            &mut c,
+            "prefs.set",
+            json!({"values": {"camera_speed": 3.0}}),
+        );
+        assert_eq!(r["changed"], json!(["camera_speed"]));
+        let r = call(
+            &mut c,
+            "prefs.bind",
+            json!({"command": "debug_pause", "keys": ["B"]}),
+        );
+        assert!(r["warnings"][0].as_str().unwrap().contains("Pause Scripts"));
+        let r = call(&mut c, "prefs.get", json!({}));
+        assert_eq!(r["prefs"]["ui_scale"], json!(1.5));
+        assert_eq!(r["prefs"]["recent_projects"], json!(["/x"]));
+        assert_eq!(r["prefs"]["camera_speed"], json!(3.0));
+        assert_eq!(
+            r["prefs"]["keymap"]["overrides"]["debug_pause"],
+            json!(["B"])
+        );
+        let e = c
+            .call("prefs.set", json!({"values": {"no_such_setting": 1}}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(e.code, codes::INVALID_PARAMS);
+        let r = call(&mut c, "prefs.external_editors", json!({}));
+        assert!(r["presets"].as_array().unwrap().len() >= 5);
+    });
 }

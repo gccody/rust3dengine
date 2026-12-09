@@ -28,17 +28,20 @@ pub mod frame;
 pub mod geometry_cache;
 pub mod glb;
 pub mod gltf_import;
+pub mod gltf_physics;
 mod gpu_util;
 mod ibl;
 pub mod image_data;
 pub mod lighting;
 mod lighting_uniforms;
 mod lights;
+mod ltc;
 pub mod lut;
 pub mod math;
 pub mod mesh;
 mod mesh_pool;
 pub mod mesh_process;
+pub mod obj_import;
 pub mod particles;
 mod pipelines;
 mod pool;
@@ -48,8 +51,10 @@ pub mod settings;
 #[cfg(any(test, feature = "shader-check"))]
 mod shader_portability;
 pub mod shadow;
+mod shadow_atlas;
 mod shadow_cache;
 mod targets;
+pub mod texture_compress;
 pub mod texture_options;
 pub mod trails;
 mod uniforms;
@@ -57,13 +62,14 @@ mod uniforms;
 pub use context::{GpuContext, SurfaceFrame, WindowSurface};
 /// Re-export of the glam version used in the public API.
 pub use glam;
-pub use ibl::EnvironmentOptions;
+pub use ibl::{EnvironmentFilter, EnvironmentOptions, FilteredEnvironment};
 pub use image_data::{ProceduralSky, vertical_gradient_equirect};
-pub use lut::ColorLut;
+pub use lut::{ColorLut, LutInput};
 pub use renderer::{
-    CpuTiming, FrameStats, GPU_PASS_GROUPS, GPU_TIMING_LEASE_FRAMES, GpuTiming, ImportedModel,
-    ImportedNode, MAX_DECALS, PROCEDURAL_SKY_SIZE, PassTiming, PreparedFrame, QueueGate, Renderer,
-    srgb_to_linear,
+    CpuTiming, FrameStats, GPU_DETAILS, GPU_PASS_GROUPS, GPU_TIMING_LEASE_FRAMES, GpuTiming,
+    ImportedModel, ImportedNode, MAX_DECALS, MAX_FRAME_MESH_INSTANCES, MAX_RENDER_SCALE,
+    MIN_RENDER_SCALE, PROCEDURAL_SKY_SIZE, PassTiming, PreparedFrame, ProbeRefreshStep, QueueGate,
+    Renderer, ShadowRenderCounts, ShadowTileStats, clamp_render_scale, scaled_size, srgb_to_linear,
 };
 pub use texture_options::TextureOptions;
 pub use uniforms::{MAX_DIRECTIONAL_LIGHTS, MAX_POINT_LIGHTS, MAX_SHADOW_TILES, MAX_SPOT_LIGHTS};
@@ -77,9 +83,10 @@ pub use custom_shader::{
 pub use effects::{ProbeHandle, ReflectionProbeDesc, StylizedShading};
 pub use error::RenderError;
 pub use frame::{
-    AlphaMode, CameraDesc, DebugLine, DebugView, DecalDesc, Deform, DirectionalLightDesc, DrawItem,
-    FrameDesc, MaterialParams, MeshHandle, PointLightDesc, SamplerOptions, SpotLightDesc,
-    TextureFilter, TextureHandle, TextureWrap, UvTransform,
+    AlphaMode, CameraDesc, DECAL_LAYER_COUNT, DEFAULT_DECAL_LAYERS, DebugLine, DebugTriangle,
+    DebugView, DecalDesc, Deform, DirectionalLightDesc, DrawChanges, DrawItem, FrameDesc,
+    InstanceBatch, MaterialParams, MeshHandle, MeshInstance, PointLightDesc, SamplerOptions,
+    SpotLightDesc, TextureFilter, TextureHandle, TextureWrap, UvTransform, sanitized_fade,
 };
 pub use lighting::{
     AreaLightDesc, AreaLightShape, BakeProgress, BakeStatus, IrradianceBakeSettings,

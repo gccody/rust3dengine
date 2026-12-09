@@ -21,8 +21,8 @@ What maps to what:
   AnimatableBody3D / CharacterBody3D   KinematicPosition / + character_controller
   CollisionShape3D (Box/Cylinder/      collider (one shape on the body itself,
   Capsule/Sphere)                      several as child entities)
-  ConvexPolygonShape3D                 mesh_collider ConvexHull of the glTF mesh
-  ConcavePolygonShape3D                mesh_collider TriMesh of a generated .glb
+  ConvexPolygonShape3D                 mesh_collider ConvexPoints (the hull points, inline)
+  ConcavePolygonShape3D                mesh_collider TriangleList (welded faces, inline)
   instanced .glb                       one entity per glTF node (mesh_renderer
                                        Gltf), material from the .import remap
   StandardMaterial3D .tres             assets/materials/*.material.ron
@@ -41,7 +41,6 @@ values, so colours are converted.
 """
 
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -61,11 +60,34 @@ SUN_INTENSITY_PER_ENERGY = 3.2
 OMNI_INTENSITY_PER_ENERGY = 3.0
 # Added to log2(tonemap_exposure).
 EXPOSURE_EV = 1.74
-IBL_PER_SKY_CONTRIBUTION = 1.15
 # With a directional light in the scene Ember clamps the HDRI's own sun out of
-# the ambient light (so the sun is not counted twice); Godot keeps it, which
-# makes its ambient warm. This tint puts that warmth back.
-SKY_TINT = (1.0, 0.7, 0.52)
+# the ambient light by default (so the sun is not counted twice); Godot keeps
+# it. The largest limit keeps it, as Godot does, and the ambient scale and
+# tint below were then fitted to Godot 4.3 renders from five player positions
+# (mean absolute difference 19.2/255 against 23.3 with the clamped sun and a
+# warm sky_tint, which also tinted the visible sky). The tint only colours the
+# ambient light; the sky stays as Godot draws it.
+IBL_MAX_RADIANCE = 65504.0
+IBL_PER_SKY_CONTRIBUTION = 0.57
+IBL_TINT = (1.25, 1.0, 0.8)
+# Ember draws the sky at ibl_intensity × sky_intensity; this keeps the visible
+# sky at the brightness fitted to Godot's background energy, whatever the
+# ambient scale.
+SKY_PER_BACKGROUND_ENERGY = 0.805
+
+
+def shadow_mode(cast_shadow):
+    """Mesh renderer fields for Godot's GeometryInstance3D.cast_shadow (0 off,
+    1 on, 2 double-sided, 3 shadows only). Godot's "on" casts only the faces
+    the material does not cull (the faces towards the light), so a plane
+    turned away from the light lets it through; Ember casts both faces of
+    open meshes unless told."""
+    if cast_shadow == 0:
+        return ", cast_shadows: false"
+    if cast_shadow == 2:
+        return ""
+    return ", double_sided_shadows: false"
+
 HDR_MAX_WIDTH = 2048
 
 # ---------------------------------------------------------------- Godot text
@@ -314,7 +336,6 @@ class Converter:
         self.materials = {}  # res:// .tres path -> project material asset path
         self.prefabs = {}  # res:// .tscn path -> (prefab path, Document)
         self.gltf_cache = {}
-        self.collision_meshes = {}
         self.copied = set()
         self.pending_shapes = []
 
@@ -387,19 +408,9 @@ class Converter:
         self.gltf_cache[rel] = result
         return result
 
-    def collision_mesh(self, points, label):
-        """Writes a triangle list (ConcavePolygonShape3D faces) as a .glb and returns its path."""
-        key = hashlib.sha1(struct.pack(f"<{len(points) * 3}f", *[c for p in points for c in p])).hexdigest()[:10]
-        if key in self.collision_meshes:
-            return self.collision_meshes[key]
-        out = f"assets/collision/{label}.glb"
-        write_glb(os.path.join(self.dst, out), points)
-        self.collision_meshes[key] = out
-        return out
-
     # ---- shapes
 
-    def collider_parts(self, shape_type, sp, offset_xf, body_kind, gltf_mesh, friction):
+    def collider_parts(self, shape_type, sp, offset_xf, body_kind, friction):
         """RON for collider (+ mesh_collider) of one CollisionShape3D relative to its body."""
         t, q, s = decompose(offset_xf)
         common = f"friction: {f(friction)}"
@@ -423,18 +434,29 @@ class Converter:
         elif shape_type == "SphereShape3D":
             parts["collider"] = f"(shape: Sphere(radius: {f(sp.get('radius', 0.5))}), {common})"
         elif shape_type == "ConvexPolygonShape3D":
-            # Godot stores the simplified hull's points; Ember builds the hull of
-            # the model's mesh, which is the same convex shape.
-            if gltf_mesh is None:
-                raise SystemExit("ConvexPolygonShape3D without a sibling glTF mesh")
-            parts["collider"] = f"({common})"
-            parts["mesh_collider"] = f"(shape: ConvexHull(mesh: {gltf_mesh}))"
-        elif shape_type == "ConcavePolygonShape3D":
-            flat = sp["data"]
+            # Godot stores the simplified hull's points; Ember builds their hull.
+            flat = sp["points"]
             pts = [tuple(flat[i : i + 3]) for i in range(0, len(flat), 3)]
-            path = self.collision_mesh(pts, self.current_label)
             parts["collider"] = f"({common})"
-            parts["mesh_collider"] = f'(shape: TriMesh(mesh: Gltf(path: "{path}", node: 0)))'
+            parts["mesh_collider"] = f"(shape: ConvexPoints(points: [{', '.join(vec(p) for p in pts)}]))"
+        elif shape_type == "ConcavePolygonShape3D":
+            # A triangle soup (three points per face); shared corners are welded.
+            flat = sp["data"]
+            index, verts, tris = {}, [], []
+            for i in range(0, len(flat), 9):
+                tri = []
+                for k in range(i, i + 9, 3):
+                    key = vec(flat[k : k + 3])
+                    if key not in index:
+                        index[key] = len(verts)
+                        verts.append(key)
+                    tri.append(index[key])
+                tris.append(tri)
+            parts["collider"] = f"({common})"
+            parts["mesh_collider"] = (
+                f"(shape: TriangleList(vertices: [{', '.join(verts)}], "
+                f"triangles: [{', '.join('(%d, %d, %d)' % tuple(t) for t in tris)}]))"
+            )
         else:
             raise SystemExit(f"unsupported shape {shape_type}")
         return parts
@@ -444,7 +466,6 @@ class Converter:
     def build(self, src, rel, doc):
         """Adds the nodes of parsed scene `src` to `doc` in file order (Godot
         lists parents first, also for nodes added inside an instanced model)."""
-        self.current_label = os.path.splitext(os.path.basename(rel))[0]
         nodes = src["nodes"]
         for n in nodes:
             a = n["attrs"]
@@ -502,21 +523,13 @@ class Converter:
                 mr = f'(mesh: Gltf(path: "{asset}", node: {ni})'
                 if material:
                     mr += f", material_asset: {ron_str(material)}"
-                e.parts["mesh_renderer"] = mr + ")"
-                e.gltf_mesh = f'Gltf(path: "{asset}", node: {ni})'
+                # Godot's imported meshes cast shadows "on" (single sided).
+                e.parts["mesh_renderer"] = mr + shadow_mode(1) + ")"
             for c in children:
                 visit(c, e, npath)
 
         for r in roots:
             visit(r, holder, path)
-
-    def is_descendant(self, doc, e, ancestor):
-        by_id = {x.id: x for x in doc.entities}
-        while e is not None:
-            if e.id == ancestor.id:
-                return True
-            e = by_id.get(e.parent)
-        return False
 
     def emit_components(self, src, doc, e, node_type, p, path, nodes):
         kind = self.body_kind(node_type)
@@ -597,16 +610,19 @@ class Converter:
                 prim = "Cube"
             else:
                 raise SystemExit(f"unsupported mesh {mtype}")
-            shadows = p.get("cast_shadow", 1) != 0
             e.parts["mesh_renderer"] = (
                 f"(mesh: Primitive({prim}), material: (base_color: {vec(color)}, roughness: 1.0)"
-                + ("" if shadows else ", cast_shadows: false")
+                + shadow_mode(p.get("cast_shadow", 1))
                 + ")"
             )
         elif node_type == "CSGBox3D":
             size = p.get("size", ("Vector3", [2, 2, 2]))[1]
             e.xf = compose(e.xf, ([[size[0], 0, 0], [0, size[1], 0], [0, 0, size[2]]], (0, 0, 0)))
-            e.parts["mesh_renderer"] = "(mesh: Primitive(Cube), material: (base_color: (1.0, 1.0, 1.0, 1.0), roughness: 1.0))"
+            e.parts["mesh_renderer"] = (
+                "(mesh: Primitive(Cube), material: (base_color: (1.0, 1.0, 1.0, 1.0), roughness: 1.0)"
+                + shadow_mode(p.get("cast_shadow", 1))
+                + ")"
+            )
             if p.get("use_collision"):
                 e.parts["rigid_body"] = "(body_type: Fixed)"
                 e.parts["collider"] = "(shape: Box(half_extents: (0.5, 0.5, 0.5)), friction: 1.0)"
@@ -639,25 +655,16 @@ class Converter:
             cur = by_id.get(cur.parent)
         raise SystemExit(f"collision shape {e.name} has no body")
 
-    def gltf_mesh_under(self, doc, body):
-        if body.prefab is not None:
-            doc, body = body.prefab_doc, body.prefab_doc.entities[0]
-        for e in doc.entities:
-            if getattr(e, "gltf_mesh", None) and self.is_descendant(doc, e, body):
-                return e.gltf_mesh
-        return None
-
     def resolve_shapes(self):
-        """Colliders are added once every node exists (convex hulls need the model)."""
+        """Colliders are added once every node of the document exists."""
         for src, doc, body, target, props, kind, friction, folded in self.pending_shapes:
             stype, sp = src["sub"][props["shape"].id]
             offset = godot_transform(props.get("transform"))
-            mesh = self.gltf_mesh_under(doc, body)
             if folded:
-                target.parts.update(self.collider_parts(stype, sp, offset, kind, mesh, friction))
+                target.parts.update(self.collider_parts(stype, sp, offset, kind, friction))
             else:
                 # The shape entity's own transform already is the offset.
-                target.parts.update(self.collider_parts(stype, sp, IDENTITY_XF, kind, mesh, friction))
+                target.parts.update(self.collider_parts(stype, sp, IDENTITY_XF, kind, friction))
         self.pending_shapes = []
 
     # ---- documents
@@ -668,10 +675,9 @@ class Converter:
         src = parse_tscn(os.path.join(self.src, rel))
         doc = Document()
         saved, self.pending_shapes = self.pending_shapes, []
-        label = getattr(self, "current_label", None)
         self.build(src, rel, doc)
         self.resolve_shapes()
-        self.pending_shapes, self.current_label = saved, label
+        self.pending_shapes = saved
         name = os.path.splitext(os.path.basename(rel))[0]
         out = f"prefabs/{name}.prefab.ron"
         text = (
@@ -775,8 +781,9 @@ class Converter:
             f"exposure_ev: {f(exposure)}",
             f"tonemapping: {tonemap}",
             f"ibl_intensity: {f(ambient)}",
-            f"sky_intensity: {f(sky_energy)}",
-            f"sky_tint: {vec(SKY_TINT)}",
+            f"sky_intensity: {f(sky_energy * SKY_PER_BACKGROUND_ENERGY / max(ambient, 1e-3))}",
+            f"ibl_max_radiance: {f(IBL_MAX_RADIANCE)}",
+            f"ibl_tint: ({', '.join(f(c) for c in IBL_TINT)})",
             "show_skybox: true",
             f"bloom: (enabled: {str(env.get('glow_enabled', False)).lower()}, threshold: 1.0, intensity: 0.3)",
             f"ssao: (enabled: {str(env.get('ssao_enabled', False)).lower()}, radius: 1.0, intensity: 1.0)",
@@ -855,35 +862,6 @@ def write(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(text)
-
-
-def write_glb(path, points):
-    """A minimal glTF binary: one mesh of unindexed triangles (positions only)."""
-    blob = struct.pack(f"<{len(points) * 3}f", *[c for p in points for c in p])
-    mins = [min(p[i] for p in points) for i in range(3)]
-    maxs = [max(p[i] for p in points) for i in range(3)]
-    gltf = {
-        "asset": {"version": "2.0", "generator": "godot_to_ember.py"},
-        "scene": 0,
-        "scenes": [{"nodes": [0]}],
-        "nodes": [{"name": "collision", "mesh": 0}],
-        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
-        "accessors": [
-            {"bufferView": 0, "componentType": 5126, "count": len(points), "type": "VEC3", "min": mins, "max": maxs}
-        ],
-        "bufferViews": [{"buffer": 0, "byteLength": len(blob)}],
-        "buffers": [{"byteLength": len(blob)}],
-    }
-    js = json.dumps(gltf, separators=(",", ":")).encode()
-    js += b" " * (-len(js) % 4)
-    blob += b"\0" * (-len(blob) % 4)
-    total = 12 + 8 + len(js) + 8 + len(blob)
-    out = struct.pack("<III", 0x46546C67, 2, total)
-    out += struct.pack("<II", len(js), 0x4E4F534A) + js
-    out += struct.pack("<II", len(blob), 0x004E4942) + blob
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "wb") as fh:
-        fh.write(out)
 
 
 def write_gradient_lut(path, offsets, colors, size=32):

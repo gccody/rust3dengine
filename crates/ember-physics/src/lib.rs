@@ -86,7 +86,7 @@ pub use events::{ContactEvent, ContactImpact, JointBreak};
 pub use queries::{QueryOptions, QueryShape, RayHit};
 pub use shapes::{
     MAX_CACHED_MESH_ELEMENTS, MAX_MESH_TRIANGLES, MAX_MESH_VERTICES, MESH_SCALE_STEP, MeshGeometry,
-    MeshProvider,
+    MeshProvider, collider_geometry, convex_hull_mesh,
 };
 pub use vehicles::WheelReading;
 
@@ -97,6 +97,27 @@ use convert::{from_rp, pose, quat_from_rp, rigid, to_rp};
 use events::EventCollector;
 use joints::JointState;
 use shapes::{MeshShapeKey, ShapeCache};
+
+/// Position iterations per step (rapier's `num_position_iterations`, a pass
+/// patched in for Ember: see `third_party/README.md`).
+///
+/// Bodies spawned into each other (a pile dropped into one spot, a prefab
+/// instanced inside another) penetrate deeply. The velocity solve alone
+/// separates them at its 3 m/s corrective-velocity cap, which kept the
+/// 300,000 contacts of `projects/physics_tests`' pile-ups alive for a dozen
+/// steps, and throws the bodies out at that speed once they are apart. The
+/// pass moves deeply penetrating bodies apart directly (no velocity is
+/// added) and runs only in steps where some contact is deeper than 2 cm, so
+/// resting stacks and ordinary contacts are simulated exactly as without
+/// it. Two iterations at [`POSITION_CORRECTION_FACTOR`] remove about 90% of
+/// those contacts in the first step; more iterations cost more than the
+/// contacts they save.
+const POSITION_ITERATIONS: usize = 2;
+
+/// The share of the remaining penetration each position iteration removes.
+/// Jolt uses 0.2; 0.5 separated the physics_tests pile-ups 10-20% sooner
+/// without stacks or piles on a floor moving differently.
+const POSITION_CORRECTION_FACTOR: f32 = 0.5;
 
 /// Most awake bodies a step may have to run on [`small_step_pool`].
 const SMALL_STEP_BODIES: usize = 256;
@@ -348,8 +369,7 @@ impl<'a> ColliderInputs<'a> {
 
     /// Triangle meshes and heightfields only collide as static geometry.
     fn static_only(&self) -> bool {
-        self.mesh
-            .is_some_and(|m| !matches!(m.shape, MeshColliderShape::ConvexHull { .. }))
+        self.mesh.is_some_and(|m| !m.shape.is_convex())
     }
 }
 
@@ -591,8 +611,29 @@ fn same_mesh(a: Option<&MeshCollider>, b: Option<&MeshCollider>) -> bool {
                     || (h1.len() == h2.len()
                         && h1.iter().zip(h2.iter()).all(|(x, y)| same_f32(*x, *y))))
         }
+        (
+            MeshColliderShape::ConvexPoints { points: p1 },
+            MeshColliderShape::ConvexPoints { points: p2 },
+        ) => same_points(p1, p2),
+        (
+            MeshColliderShape::TriangleList {
+                vertices: v1,
+                triangles: t1,
+            },
+            MeshColliderShape::TriangleList {
+                vertices: v2,
+                triangles: t2,
+            },
+        ) => same_points(v1, v2) && (Arc::ptr_eq(t1, t2) || t1 == t2),
         (x, y) => x == y,
     }
+}
+
+/// Bit-exact equality of inline point lists: an untouched component shares
+/// its allocation, so only a replaced list is compared in full.
+fn same_points(a: &Arc<[Vec3]>, b: &Arc<[Vec3]>) -> bool {
+    Arc::ptr_eq(a, b)
+        || (a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| same_vec3(*x, *y)))
 }
 
 /// Returns `true` if two collider scales are equal up to decomposition noise.
@@ -652,6 +693,15 @@ impl EcsPose {
                 .unwrap_or(Affine3A::IDENTITY),
         }
     }
+}
+
+/// The most logged edits the sync follows one by one in a world of
+/// `entities` entities holding `objects` bodies and colliders; past it, one
+/// pass compares every object. Following an edit walks the entity's subtree
+/// and looks it up, so it is worth it only while the edits do not outnumber
+/// (a few times) the objects that pass would compare.
+fn sync_edit_cap(entities: usize, objects: usize) -> usize {
+    entities.min(objects.saturating_mul(4).saturating_add(256))
 }
 
 /// The ids of the ascending sequence `have` that are missing from the
@@ -925,10 +975,21 @@ impl Default for Physics {
 }
 
 impl Physics {
+    /// Whether the next step is small enough for [`small_step_pool`]. Bodies
+    /// the sync created, moved or woke since the last step join rapier's
+    /// awake set only during the step, so they count too: the first step of
+    /// a pile spawned at once is one of the heaviest a game has, and ran on
+    /// four threads when only the awake bodies were counted.
+    fn small_step(&self) -> bool {
+        self.world.islands.num_active_bodies() + self.touched.len() <= SMALL_STEP_BODIES
+    }
+
     /// An empty simulation with the given gravity.
     pub fn new(gravity: Vec3) -> Self {
         let mut world = rp::PhysicsWorld::new();
         world.gravity = to_rp(gravity);
+        world.integration_parameters.num_position_iterations = POSITION_ITERATIONS;
+        world.integration_parameters.position_correction_factor = POSITION_CORRECTION_FACTOR;
         Self {
             world,
             bodies: BTreeMap::new(),
@@ -1257,8 +1318,7 @@ impl Physics {
         let Some(mesh) = mesh else {
             return Ok(shapes::primitive_shape(&authored.shape, scale));
         };
-        let needs_static = !matches!(mesh.shape, MeshColliderShape::ConvexHull { .. });
-        if needs_static && body_type == Some(BodyType::Dynamic) {
+        if !mesh.shape.is_convex() && body_type == Some(BodyType::Dynamic) {
             return Err(
                 "triangle-mesh and heightfield colliders only work on fixed or kinematic bodies \
                  (use a convex hull for dynamic bodies)"
@@ -1266,40 +1326,59 @@ impl Physics {
             );
         }
         let scale = shapes::bucket_scale(bucket);
-        match &mesh.shape {
-            MeshColliderShape::Heightfield {
-                rows,
-                cols,
-                heights,
-                size,
-            } => shapes::heightfield_shape(*rows, *cols, heights, *size, scale),
-            MeshColliderShape::TriMesh { mesh: source }
-            | MeshColliderShape::ConvexHull { mesh: source } => {
-                let convex = matches!(mesh.shape, MeshColliderShape::ConvexHull { .. });
-                let key = MeshShapeKey::new(convex, source, bucket);
-                if let Some(shape) = self.shape_cache.get(&key) {
-                    return Ok(shape);
-                }
+        if let MeshColliderShape::Heightfield {
+            rows,
+            cols,
+            heights,
+            size,
+        } = &mesh.shape
+        {
+            return shapes::heightfield_shape(*rows, *cols, heights, *size, scale);
+        }
+        let Some(key) = MeshShapeKey::of(&mesh.shape, bucket) else {
+            return Err("unsupported mesh collider shape".into());
+        };
+        if let Some(shape) = self.shape_cache.get(&key) {
+            return Ok(shape);
+        }
+        let convex = key.convex;
+        let build = |vertices: &[Vec3], triangles: &[[u32; 3]]| {
+            if convex {
+                shapes::convex_from(vertices, scale).map(|s| (s, vertices.len()))
+            } else {
+                shapes::trimesh_from(vertices, triangles, scale).map(|s| (s, triangles.len()))
+            }
+        };
+        let (shape, elements) = match &mesh.shape {
+            MeshColliderShape::ConvexPoints { points } => {
+                mesh.shape.validate().map_err(|e| e.to_string())?;
+                build(points, &[])?
+            }
+            MeshColliderShape::TriangleList {
+                vertices,
+                triangles,
+            } => {
+                mesh.shape.validate().map_err(|e| e.to_string())?;
+                build(vertices, triangles)?
+            }
+            _ => {
                 let provider = self
                     .mesh_provider
                     .as_ref()
                     .ok_or_else(|| "no mesh source is available to load the mesh".to_string())?;
-                let geometry = provider.mesh(source)?;
-                let (shape, elements) = if convex {
-                    (
-                        shapes::convex_shape(&geometry, scale)?,
-                        geometry.vertices.len(),
-                    )
-                } else {
-                    (
-                        shapes::trimesh_shape(&geometry, scale)?,
-                        geometry.triangles.len(),
-                    )
+                let geometry = match &mesh.shape {
+                    MeshColliderShape::GltfMesh { path, mesh, .. } => {
+                        provider.gltf_mesh(path, *mesh)?
+                    }
+                    MeshColliderShape::TriMesh { mesh: source }
+                    | MeshColliderShape::ConvexHull { mesh: source } => provider.mesh(source)?,
+                    _ => return Err("unsupported mesh collider shape".into()),
                 };
-                self.shape_cache.insert(key, shape.clone(), elements);
-                Ok(shape)
+                build(&geometry.vertices, &geometry.triangles)?
             }
-        }
+        };
+        self.shape_cache.insert(key, shape.clone(), elements);
+        Ok(shape)
     }
 
     /// A new rapier collider with every authored setting applied.
@@ -1404,7 +1483,11 @@ impl Physics {
         // everything beats looking each edited entity up. The log counts an
         // entity edited between two readers' looks more than once, so a
         // tighter cap would give up on a few hundred script edits a tick.
-        let max = world.len();
+        // The full pass costs what the physics objects cost, so a world with
+        // few of them takes it as soon as the edits outnumber them: an
+        // animated crowd writes 100,000 bones a frame, and following each
+        // into its subtree cost 45 ms where the full pass costs 0.2.
+        let max = sync_edit_cap(world.len(), self.bodies.len() + self.colliders.len());
         let mut vehicles_dirty: Option<IdSet> = None;
         let mut collider_scope: Option<Vec<EntityId>> = None;
         let (changes, now) =
@@ -2248,7 +2331,7 @@ impl Physics {
         self.world.integration_parameters.dt = dt;
         // The vehicles' wheel casts and rapier's step run on the same pool,
         // which a small step keeps small (see `small_step_pool`).
-        let small = self.world.islands.num_active_bodies() <= SMALL_STEP_BODIES;
+        let small = self.small_step();
         let (world, vehicles, collector) = (&mut self.world, &mut self.vehicles, &self.collector);
         let simulate = move || {
             {

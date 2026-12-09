@@ -23,9 +23,10 @@ all foxes run in sync are `export` fields of the `Foxes` entity's script
 |---|---|
 | ![1000 foxes in Ember](media/ember.jpg) | ![1000 foxes in Bevy](media/bevy.jpg) |
 
-Both after 300 frames at 1920×1080. Bevy's foxes come out a little more
-saturated (TonyMcMapface against AgX) and its horizon reaches further (an
-infinite projection against Ember's 1000 m far plane).
+Both after 300 frames at 1920×1080, both tone mapped with TonyMcMapface (the
+ground comes out (108, 162, 106) in Ember and (108, 163, 106) in Bevy). Bevy's
+horizon reaches further (an infinite projection against Ember's 1000 m far
+plane).
 
 ## How it was ported
 
@@ -35,14 +36,8 @@ infinite projection against Ember's 1000 m far plane).
 | `setup_scene_once_loaded`: play clip 2 ("Run") on repeat, `seek_to(entity index / 10)` unless `--sync` | `play_animation("Run")`, `animation_time = fox index / 10` unless `sync` | ported by hand |
 | `update_fox_rings`: rotate each ring by `±speed / radius · dt` (speed 2 m/s) | `on_update`: the same rotation | ported by hand |
 | `keyboard_animation_control` | `controls()` | ported by hand |
-| Camera at `(1.25, 0.5, 1.5) · 0.8 · r` looking at `0.2 · (x, 0, z)`; 5000 m plane `srgb(0.3, 0.5, 0.3)`; shadow-casting sun `from_euler(ZYX, 0, 1, -π/4)`, cascades to `0.9 r` / `2.8 r` | the same camera (placed by the script for any fox count), plane and sun in `scenes/main.scene.ron`; shadows to 106.4 m (2.8 r at 1000 foxes) | by hand |
-| Bevy's defaults: 10,000 lux sun, exposure EV100 9.7, ambient light 80, TonyMcMapface, MSAA 4x | sun intensity 0.2543 (10,000 lux), `exposure_ev` 5.3 (EV100 9.7), a dim procedural sky as ambient, AgX, MSAA 4x | approximated |
-
-Two things are not exact. Ember has no flat ambient term, so a dim
-procedural sky (`ibl_intensity` 0.01) stands in for Bevy's ambient light;
-and Ember has no TonyMcMapface, so AgX, the closest of its tonemappers,
-is used. The scene is a stress test either way: the foxes, their clips,
-their rings and the lights are the same.
+| Camera at `(1.25, 0.5, 1.5) · 0.8 · r` looking at `0.2 · (x, 0, z)`; 5000 m plane `srgb(0.3, 0.5, 0.3)`; shadow-casting sun `from_euler(ZYX, 0, 1, -π/4)`, cascades to `0.9 r` / `2.8 r` | the same camera (placed by the script for any fox count), plane and sun in `scenes/main.scene.ron`; shadows to 2.8 r, set by the script (`env.set_shadow_distance`; the scenes keep 106.4 m, the 1000-fox value, for the editor) | by hand |
+| Bevy's defaults: 10,000 lux sun, exposure EV100 9.7, ambient light 80, TonyMcMapface, MSAA 4x | sun intensity 0.2543 (10,000 lux), `exposure_ev` 5.3 (EV100 9.7), a flat white ambient light of 80 cd/m² (`flat_ambient_intensity` 0.0020345 = 80 / 39,321.6) and no sky light (`ibl_intensity` 0), TonyMcMapface (the same 48³ LUT), MSAA 4x | by hand |
 
 ## Benchmark
 
@@ -64,27 +59,32 @@ Results (2026-12-07): i9-10900KF (10 cores, 20 threads), RTX 3080 (driver
 580), Linux, 1920×1080, vsync off, MSAA 4x, 1000 recorded frames after 300
 of warm-up. Bevy 0.20.1 built with its `stress-test` profile; Ember's
 release player. Each figure is the median of three runs; frame times in
-milliseconds, the better figure in bold.
+milliseconds, the better figure in bold. Ember's figures were measured again
+on 2026-12-08 (same machine and method) after #70; Bevy's are from the first
+run.
 
 | Foxes | entities (Ember) | frame avg Bevy | Ember | p50 Bevy | Ember | p95 Bevy | Ember | p99 Bevy | Ember | fps Bevy | Ember |
 |--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| 1000 | 28,000 | 3.26 | **1.74** | 3.26 | **1.70** | 3.66 | **2.02** | 3.90 | **2.57** | 307 | **575** |
-| 5000 | 140,000 | 11.54 | **10.85** | 11.41 | **10.71** | 15.08 | **11.92** | 16.65 | **12.93** | 87 | **92** |
+| 1000 | 28,000 | 3.26 | **1.43** | 3.26 | **1.39** | 3.66 | **1.70** | 3.90 | **1.98** | 307 | **698** |
+| 5000 | 140,000 | 11.54 | **8.90** | 11.41 | **8.79** | 15.08 | **10.02** | 16.65 | **10.85** | 87 | **112** |
 
-Ember is faster at both sizes: 1.9 times Bevy's frame rate with 1000 foxes,
-6% faster on average with 5000, where its worst frames are also 21–22%
-shorter (p95, p99). Both engines now pipeline: the main thread extracts
-what the renderer needs, then simulates frame N+1 while a render thread
-prepares and submits frame N, so a frame costs extraction plus the larger
-of the two. With 5000 foxes Ember spends ~2.5 ms extracting (1.1 ms of it
-filling 120,000 joint matrices on the thread pool), ~7.9 ms simulating
-(0.6 ms scheduling the animators, 2.3 ms sampling their clips and 1.8 ms
-writing 100,000 bone transforms, all but the scheduling on the thread
-pool, and 2.5 ms of transform propagation) and ~4.5 ms preparing and
-submitting on the render thread, which the simulation hides.
+Ember is faster at both sizes: 2.3 times Bevy's frame rate with 1000 foxes,
+1.3 times with 5000, where its worst frames are also 34–35% shorter (p95,
+p99). Both engines pipeline: the main thread extracts what the renderer
+needs, then simulates frame N+1 while a render thread prepares and submits
+frame N, so a frame costs extraction plus the larger of the two. With 5000
+foxes Ember spends ~2.3 ms extracting (1.1 ms of it filling 120,000 joint
+matrices on the thread pool), ~6.0 ms simulating (0.6 ms scheduling the
+animators, 1.4 ms sampling their clips and 1.5 ms writing 100,000 bone
+transforms, all but the scheduling on the thread pool, and 2.0 ms of
+transform propagation) and ~4.7 ms preparing and submitting on the render
+thread, which the simulation hides. `cargo test --release -p ember-runtime
+--test many_foxes -- --ignored --nocapture` prints the simulation's share
+of that profile without a GPU (`FOXES` sets the count).
 
-The port found fourteen bottlenecks, each fixed in its own pull request.
-Frame times are the average with 1000 foxes, except where 5000 is marked.
+The port found these bottlenecks; the table lists the pull request that
+fixed each. Frame times are the average with 1000 foxes, except where 5000
+is marked.
 
 | PR | Fix | Frame before | after |
 |---|---|--:|--:|
@@ -102,10 +102,14 @@ Frame times are the average with 1000 foxes, except where 5000 is marked.
 | [#31](https://github.com/gccody/rust3dengine/pull/31) | Schedule animators by walking both id-ordered lists | 11.99 (5000) | 11.68 (5000) |
 | [#32](https://github.com/gccody/rust3dengine/pull/32) | Keep skins' joint handles between frames | 11.68 (5000) | 11.49 (5000) |
 | [#33](https://github.com/gccody/rust3dengine/pull/33) | One lookup per cached draw in extraction | 11.49 (5000) | 10.94 (5000) |
+| [#70](https://github.com/gccody/rust3dengine/pull/70) | Physics sync: one pass over the bodies when a crowd's edits outnumber them (following 100,000 bone edits cost a step 45 ms, and a 5000-fox frame that ran one fell into a spiral of steps) | 56.4 (5000) | 11.0 (5000) |
+| [#70](https://github.com/gccody/rust3dengine/pull/70) | One keyframe search per clip timeline and typed channel sampling; the transform pass reads the local transforms as it multiplies; cached draws copied on the thread pool | 1.80 / 11.0 (5000) | 1.61 / 10.2 (5000) |
+| [#70](https://github.com/gccody/rust3dengine/pull/70) | Pose evaluation scratch shared per work item instead of kept by each character | 1.61 / 10.2 (5000) | 1.46 / 9.27 (5000) |
+| [#70](https://github.com/gccody/rust3dengine/pull/70) | Crowds keep their list of bones to write while it stays the same | 1.46 / 9.27 (5000) | 1.43 / 8.90 (5000) |
 
-Together they took the 1000-fox frame from 7.33 ms to 1.74 ms (4.2 times
-faster) and the 5000-fox frame from 31.3 ms to 10.9 ms (2.9 times). Still
-open, in `docs/backlog.md`: the memory-bound transform pass, clip
-sampling, the serial part of extraction, and the missing features the port
-worked around (flat ambient light, TonyMcMapface, a shadow-distance
-binding, sorting arrays in Spark).
+Together they took the 1000-fox frame from 7.33 ms to 1.43 ms (5.1 times
+faster) and the 5000-fox frame from 31.3 ms to 8.9 ms (3.5 times). Still
+open, in `docs/backlog.md`: the memory-bound pose writes, transform pass and
+skin palettes and the rest of sampling and extraction. The script fits the
+shadow distance to the crowd as Bevy does (`env.set_shadow_distance(2.8 *
+radius)`) and sorts its frame times with `sort()`.

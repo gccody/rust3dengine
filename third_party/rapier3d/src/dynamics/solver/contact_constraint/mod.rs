@@ -1,3 +1,4 @@
+// Modified for Ember: see third_party/README.md.
 pub(crate) use contact_constraint_element::*;
 pub(crate) use contact_constraints_set::{
     ContactConstraintsSet, joint_data_num_constraints, joint_num_constraints,
@@ -17,6 +18,8 @@ mod generic_contact_constraint_element;
 
 #[cfg(feature = "dim3")]
 mod contact_with_twist_friction;
+#[cfg(feature = "dim3")]
+pub(crate) mod position_correction;
 
 #[cfg(feature = "dim3")]
 use crate::utils::ScalarType;

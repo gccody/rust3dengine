@@ -18,8 +18,8 @@ use egui::{
 use ember_runtime::core::glam::{Affine3A, Mat4, Quat, Vec2, Vec3, Vec4};
 use ember_runtime::core::input::{Key, MouseButton};
 use ember_runtime::core::{
-    AudioSource, Camera, Collider, ColliderShape, DirectionalLight, EntityId, PointLight,
-    SpotLight, Transform, World,
+    AudioSource, Camera, Collider, ColliderShape, DirectionalLight, EntityId, MeshCollider,
+    PointLight, SpotLight, Transform, World,
 };
 use ember_runtime::renderer::{CameraDesc, DebugLine};
 
@@ -36,7 +36,8 @@ use crate::camera::{AxisView, screen_ray, world_to_screen};
 use crate::core::EditorCore;
 use crate::gizmo::{Axis, Gizmo, GizmoBounds, GizmoDrag, GizmoMode, GizmoSpace, Snap};
 
-fn map_egui_key(k: egui::Key) -> Option<Key> {
+/// The engine key of an egui key (`None` for keys the engine lacks).
+pub(super) fn map_egui_key(k: egui::Key) -> Option<Key> {
     use egui::Key as E;
     match k {
         E::OpenBracket => Some(Key::LeftBracket),
@@ -50,6 +51,23 @@ fn map_egui_key(k: egui::Key) -> Option<Key> {
 /// Hands keyboard and mouse to the running game. The cursor position is
 /// forgotten first: the pointer has moved while the editor had input, and
 /// counting that jump as motion would kick mouse-look cameras.
+/// The scene view's hint while an asset is dragged over it: a material
+/// goes onto the part under the cursor (Shift: the whole mesh).
+pub fn drop_badge(path: &str, whole: bool) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let material = path
+        .to_lowercase()
+        .ends_with(ember_runtime::core::lookdev::MATERIAL_EXTENSION);
+    match (material, whole) {
+        (true, false) => format!(
+            "{}  Drop {name} on the part under the cursor (Shift: whole mesh)",
+            icons::DOWNLOAD_SIMPLE
+        ),
+        (true, true) => format!("{}  Drop {name} on the whole mesh", icons::DOWNLOAD_SIMPLE),
+        _ => format!("{}  Drop to place {name}", icons::DOWNLOAD_SIMPLE),
+    }
+}
+
 pub fn capture_game_input(core: &mut EditorCore, ui: &mut UiState) {
     ui.game_input = true;
     if let Some(play) = &mut core.play {
@@ -427,12 +445,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         );
     }
 
-    // ---- Navmesh fill (lines come from `overlay_lines` through the renderer).
+    // ---- Navmesh overlay: the renderer draws its lines and fill (depth-tested) from the
+    // cache refreshed here once per frame.
     let cam = core.editor_camera.desc();
     if super::nav_tools::overlay_visible(core, ui) {
-        // Once per frame; the renderer's overlay lines read the same cache.
         super::nav_tools::refresh(core, &mut ui.nav_tools, std::time::Instant::now());
-        super::nav_tools::paint_fill(&painter, &mut ui.nav_tools, &cam, rect);
     }
 
     // ---- Game UI laid out for this view (edit mode): handles and click picking. The
@@ -930,15 +947,12 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             Stroke::new(2.0, PALETTE.accent),
             egui::StrokeKind::Inside,
         );
+        let whole = ctx.input(|i| i.modifiers.shift);
         badge(
             &painter,
             rect,
             ui.view.stats,
-            &format!(
-                "{}  Drop to place {}",
-                icons::DOWNLOAD_SIMPLE,
-                path.rsplit('/').next().unwrap_or(&path)
-            ),
+            &drop_badge(&path, whole),
             PALETTE.accent,
         );
         if ctx.input(|i| i.pointer.any_released()) {
@@ -946,6 +960,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             ui.actions.push(Action::DropAsset {
                 path,
                 pos: to_local(p),
+                whole,
             });
         }
     }
@@ -1527,8 +1542,17 @@ pub fn stats_text(
         match (&r.gpu_passes, r.gpu_total_ms()) {
             (Some(passes), Some(total)) => {
                 text.push_str(&format!("\nGPU {total:.2} ms"));
-                for p in passes {
+                let details = r.gpu_details.as_deref().unwrap_or_default();
+                for (group, p) in passes.iter().enumerate() {
                     text.push_str(&format!("\n  {:<28}{:>6.2}", p.name, p.ms));
+                    // The passes timed inside the group (cascades, draw groups).
+                    for d in details.iter().filter(|d| {
+                        ember_runtime::renderer::GPU_DETAILS
+                            .iter()
+                            .any(|(n, g)| *n == d.name && *g == group)
+                    }) {
+                        text.push_str(&format!("\n    {:<26}{:>6.2}", d.name, d.ms));
+                    }
                 }
             }
             _ => text.push_str("\nGPU pass timing: not supported by this GPU"),
@@ -1729,14 +1753,27 @@ pub fn overlay_lines(
         }
         if ui.view.colliders {
             for c_id in std::iter::once(id).chain(world.descendants(id)) {
-                if let Some(c) = world.get::<Collider>(c_id).map(|c| *c) {
-                    let cm = world.global_transform(c_id).matrix();
-                    let col = if c.is_sensor {
-                        Vec4::new(0.3, 0.8, 1.0, 0.9)
-                    } else {
-                        Vec4::new(0.25, 1.0, 0.45, 0.9)
-                    };
-                    collider_lines(&mut lines, cm, &c, col);
+                let mesh = world.get::<MeshCollider>(c_id).map(|m| m.shape.clone());
+                let c = world.get::<Collider>(c_id).map(|c| *c);
+                if c.is_none() && mesh.is_none() {
+                    continue;
+                }
+                let c = c.unwrap_or_default();
+                let cm = world.global_transform(c_id).matrix();
+                let col = if c.is_sensor {
+                    Vec4::new(0.3, 0.8, 1.0, 0.9)
+                } else {
+                    Vec4::new(0.25, 1.0, 0.45, 0.9)
+                };
+                match mesh {
+                    // A mesh shape replaces the collider's primitive.
+                    Some(shape) => super::inspector_mesh_collider::wire_lines(
+                        &mut lines,
+                        cm * Mat4::from_rotation_translation(c.rotation.normalize(), c.offset),
+                        &shape,
+                        col,
+                    ),
+                    None => collider_lines(&mut lines, cm, &c, col),
                 }
             }
         }
@@ -2011,6 +2048,42 @@ fn collider_lines(out: &mut Vec<DebugLine>, m: Mat4, c: &Collider, color: Vec4) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_stats_overlay_lists_details_under_their_group() {
+        use ember_runtime::renderer::{FrameStats, GPU_PASS_GROUPS, PassTiming};
+        let passes = GPU_PASS_GROUPS
+            .iter()
+            .map(|name| PassTiming { name, ms: 1.0 })
+            .collect();
+        let stats = FrameStats {
+            gpu_passes: Some(passes),
+            gpu_details: Some(vec![
+                PassTiming {
+                    name: "Shadow cascade 1",
+                    ms: 0.25,
+                },
+                PassTiming {
+                    name: "Transparent draws",
+                    ms: 0.5,
+                },
+            ]),
+            ..FrameStats::default()
+        };
+        let text = stats_text(16.0, [1.0, 2.0, 3.0], 3, 0, Some(&stats));
+        let lines: Vec<&str> = text.lines().collect();
+        let at = |needle: &str| lines.iter().position(|l| l.contains(needle)).unwrap();
+        assert_eq!(at("Shadow cascade 1"), at("Shadows") + 1, "{text}");
+        assert_eq!(
+            at("Transparent draws"),
+            at("Opaque & transparent") + 1,
+            "{text}"
+        );
+        assert!(
+            lines[at("Shadow cascade 1")].starts_with("    "),
+            "indented: {text}"
+        );
+    }
+
     #[test]
     fn gpu_timing_runs_only_while_the_overlay_shows() {
         use ember_runtime::renderer::GpuTiming;

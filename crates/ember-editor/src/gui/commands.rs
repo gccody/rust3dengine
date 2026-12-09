@@ -140,6 +140,8 @@ pub enum Command {
     Preferences,
     /// Shortcut list.
     Shortcuts,
+    /// The project's input actions.
+    InputActions,
     /// Toggle grid.
     ToggleGrid,
     /// Toggle viewport statistics.
@@ -332,6 +334,7 @@ impl Command {
         Command::CompactLayout,
         Command::Preferences,
         Command::Shortcuts,
+        Command::InputActions,
         Command::GettingStarted,
         Command::Palette,
         Command::Quit,
@@ -397,6 +400,7 @@ impl Command {
             Command::CompactLayout => "Compact Layout (Laptop)",
             Command::Preferences => "Preferences…",
             Command::Shortcuts => "Keyboard Shortcuts…",
+            Command::InputActions => "Input Actions…",
             Command::ToggleGrid => "Toggle Grid",
             Command::ToggleStats => "Toggle Statistics",
             Command::ToggleGameUi => "Toggle Game UI in Scene View",
@@ -484,6 +488,7 @@ impl Command {
             Command::CompactLayout => icons::FRAME_CORNERS,
             Command::Preferences => icons::GEAR,
             Command::Shortcuts => icons::KEYBOARD,
+            Command::InputActions => icons::GAME_CONTROLLER,
             Command::ToggleGrid => icons::GRID_FOUR,
             Command::ToggleStats => icons::GAUGE,
             Command::ToggleGameUi => icons::SQUARES_FOUR,
@@ -815,10 +820,13 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         }
         // Imports default to a folder per type (assets/models,
         // assets/materials, ...), not to whatever folder the browser shows.
+        // The system file dialog (when there is one) opens right away over the Import
+        // dialog, whose built-in browser stays usable.
         Command::Import => {
-            ui.dialog = Some(Dialog::Import(Box::new(
-                super::import_dialog::ImportDialog::new(Vec::new(), ""),
-            )))
+            let d = super::import_dialog::ImportDialog::new(Vec::new(), "");
+            ui.native_dialogs
+                .request(super::native_dialog::PickKind::Files, &d.browse_dir);
+            ui.dialog = Some(Dialog::Import(Box::new(d)))
         }
         Command::NewMaterial => {
             ui.dialog = Some(Dialog::NewMaterial {
@@ -920,6 +928,10 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::CompactLayout => super::layouts::apply(ui, super::layouts::LayoutPreset::Compact),
         Command::Preferences => ui.dialog = Some(Dialog::Preferences),
         Command::Shortcuts => ui.dialog = Some(Dialog::Shortcuts),
+        Command::InputActions => {
+            ui.input_actions.reload();
+            ui.dialog = Some(Dialog::InputActions);
+        }
         Command::ToggleGrid => ui.view.grid = !ui.view.grid,
         Command::ToggleStats => ui.view.stats = !ui.view.stats,
         Command::ToggleGameUi => ui.view.game_ui = !ui.view.game_ui,
@@ -2428,6 +2440,35 @@ pub fn assign_material(core: &mut EditorCore, ui: &mut UiState, id: EntityId, pa
     });
 }
 
+/// A material dropped on one primitive of a model (the part under the
+/// cursor): it goes into that primitive's material slot, so the rest of the
+/// model keeps its materials. Holding Shift while dropping (`primitive`
+/// `None`), a mesh with one primitive, or a built-in shape takes it as the
+/// whole mesh's material ([`assign_material`]).
+pub fn drop_material(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    id: EntityId,
+    primitive: Option<usize>,
+    path: &str,
+) {
+    let Some(primitive) = primitive else {
+        assign_material(core, ui, id, path);
+        return;
+    };
+    let r = core.assign_material_slot(id, primitive, path);
+    let name = core.active_world().name(id);
+    ui.report(r, |slot| {
+        if *slot {
+            format!(
+                "{path} assigned to primitive {primitive} of {name} (hold Shift while dropping for the whole mesh)"
+            )
+        } else {
+            format!("{path} assigned")
+        }
+    });
+}
+
 /// Whether a dropped asset of this path applies to the object under the
 /// cursor (scripts, materials and sounds) rather than being placed at the
 /// drop point.
@@ -2584,6 +2625,47 @@ mod tests {
         ] {
             assert!(!drop_applies_to_hit(p), "{p}");
         }
+        // The scene view says where a material goes.
+        let part = super::super::viewport::drop_badge("m/Moss.material.ron", false);
+        assert!(
+            part.contains("part under the cursor") && part.contains("Shift"),
+            "{part}"
+        );
+        let whole = super::super::viewport::drop_badge("m/Moss.material.ron", true);
+        assert!(whole.contains("whole mesh"), "{whole}");
+        assert!(
+            super::super::viewport::drop_badge("m/rock.glb", true)
+                .contains("Drop to place rock.glb")
+        );
+    }
+
+    #[test]
+    fn a_dropped_material_reports_the_slot_it_filled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        core.create_material("art/red.material.ron", None, false)
+            .unwrap();
+        let cube = core
+            .edit("cube", |w, _| {
+                let id = w.spawn_named("Cube");
+                w.insert(
+                    id,
+                    MeshRenderer::primitive(Primitive::Cube, Material::default()),
+                )
+                .map_err(|e| EditorError::Invalid(e.to_string()))?;
+                Ok(id)
+            })
+            .unwrap();
+        // A built-in shape has one part: the material goes on whole.
+        drop_material(&mut core, &mut ui, cube, Some(0), "art/red.material.ron");
+        let (msg, err, _) = ui.status.clone().unwrap();
+        assert!(!err && msg == "art/red.material.ron assigned", "{msg}");
+        // A primitive the mesh does not have is reported, nothing changes.
+        let depth = core.history.undo_len();
+        drop_material(&mut core, &mut ui, cube, Some(3), "art/red.material.ron");
+        assert!(ui.status.clone().unwrap().1);
+        assert_eq!(core.history.undo_len(), depth);
     }
 
     #[test]

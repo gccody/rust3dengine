@@ -29,7 +29,9 @@ use super::previews::INSPECTOR_SIZE;
 use super::state::UiState;
 use super::theme::PALETTE;
 use super::widgets;
-use crate::core::{ColorSpace, EditorCore, TEXTURE_SIZES, TextureImportSettings, TextureInfo};
+use crate::core::{
+    ColorSpace, EditorCore, TEXTURE_SIZES, TextureCompression, TextureImportSettings, TextureInfo,
+};
 
 /// Largest edge of the decoded copy kept for the picture (the loaded size is simulated
 /// from it).
@@ -534,6 +536,19 @@ pub fn bytes_label(bytes: u64) -> String {
     }
 }
 
+/// What the compression setting gives, for the hint under its combo box.
+pub fn compression_hint(settings: &TextureImportSettings) -> &'static str {
+    match (settings.compression, settings.mipmaps) {
+        (TextureCompression::Auto, true) => {
+            "BC7 (BC5 as a normal map): a quarter of the memory, compressed once on a worker and cached. GPUs without BC support load it uncompressed."
+        }
+        (TextureCompression::Auto, false) => {
+            "Not compressed: textures without mipmaps (pixel art, UI) stay exact."
+        }
+        (TextureCompression::Off, _) => "Uncompressed RGBA8: exact texels, four times the memory.",
+    }
+}
+
 /// What the automatic colour space resolves to, for the hint under the combo box.
 pub fn color_space_hint(info: &TextureInfo, settings: &TextureImportSettings) -> String {
     match (settings.color_space, &info.data_map) {
@@ -727,6 +742,15 @@ fn texture_body(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, view: &mut 
             "Without mipmaps the texture shimmers when seen small; keep them for anything but pixel art and UI images shown at their size.",
         );
     }
+    let mut comp = TextureCompression::ALL
+        .iter()
+        .position(|c| *c == view.edited.compression)
+        .unwrap_or(0);
+    let names: Vec<&str> = TextureCompression::ALL.iter().map(|c| c.label()).collect();
+    if widgets::combo_row(u, "Compression", "tex_compression", &mut comp, &names) {
+        view.edited.compression = TextureCompression::ALL[comp];
+    }
+    widgets::hint(u, compression_hint(&view.edited));
     if let Some(d) = &view.decoded
         && let (Some(n), Some(_)) = (d.lut_size, &d.graded)
     {
@@ -851,9 +875,19 @@ fn hdri_body(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, view: &Texture
         }
     }
     u.add_space(6.0);
-    if widgets::icon_text_button(u, icons::SUN_HORIZON, "Use as sky").clicked() {
-        super::commands::drop_asset(core, ui, &view.path, None, None);
-    }
+    u.horizontal(|u| {
+        if widgets::icon_text_button(u, icons::SUN_HORIZON, "Use as sky").clicked() {
+            super::commands::drop_asset(core, ui, &view.path, None, None);
+        }
+        let env = crate::core::PreviewEnvironment::Hdri(view.path.clone());
+        if core.preview_environment() != &env
+            && widgets::icon_text_button(u, icons::SUN, "Light previews")
+                .on_hover_text("Light material and model thumbnails with this sky")
+                .clicked()
+        {
+            super::assets::set_preview_environment(core, ui, env);
+        }
+    });
     widgets::hint(
         u,
         "The panorama is exposed for its median brightness; the scene's exposure decides how the sky really looks.",

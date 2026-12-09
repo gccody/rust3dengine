@@ -121,6 +121,13 @@ pub trait SaveBackend: Send + Sync + fmt::Debug {
         let _ = store;
         Ok(None)
     }
+    /// Problems the backend recovered from since the last call (a cloud
+    /// mirror that could not be reached while the local write succeeded),
+    /// for the game's log; [`super::SaveSystem::take_warnings`] includes
+    /// them. The default has none.
+    fn take_warnings(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Are `a` and `b` the same file (also through another spelling on a

@@ -4,8 +4,9 @@
 //! the limit of sampled textures, so decals cannot be one more texture per material. They
 //! use a small screen-space buffer instead: after the depth prepass a decal pass draws each
 //! decal's box, reconstructs the position of the opaque surface at every covered pixel from
-//! the prepass depth and writes the decal's colour and normal into a two-layer
-//! `Rgba16Float` array (one texture binding in the lighting group). The opaque forward pass
+//! the prepass depth and writes the decal's colour, normal, roughness and metalness, and
+//! emission into a four-layer `Rgba16Float` array (one texture binding in the lighting
+//! group; 32 bytes per pixel while a frame draws decals, about 66 MB at 1080p). The opaque forward pass
 //! layers that over the surface's material *before* lighting (`decal_apply.wgsl`), so
 //! decals are lit, shadowed, fogged and reflected like the surface they lie on.
 //!
@@ -28,8 +29,10 @@ use super::Renderer;
 pub const MAX_DECALS: usize = 1024;
 /// Binding of the decal buffer in the lighting group (`decal_apply.wgsl`).
 pub(crate) const DECAL_BINDING: u32 = 24;
-/// Format of both layers of the decal buffer.
+/// Format of the layers of the decal buffer.
 const DECAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Layers of the decal buffer: colour, normal, surface (roughness, metalness), emission.
+const DECAL_LAYERS: u32 = 4;
 const FS: wgpu::ShaderStages = wgpu::ShaderStages::FRAGMENT;
 const VS_FS: wgpu::ShaderStages = wgpu::ShaderStages::VERTEX_FRAGMENT;
 
@@ -42,6 +45,10 @@ struct DecalUniform {
     color: [f32; 4],
     params: [f32; 4],
     params2: [f32; 4],
+    /// x: roughness, y: metalness, z: 1 when they are written.
+    surface: [f32; 4],
+    /// Linear emission (rgb).
+    emission: [f32; 4],
 }
 
 /// The screen buffer the decal pass writes.
@@ -49,7 +56,7 @@ struct DecalUniform {
 struct DecalBuffer {
     size: (u32, u32),
     array_view: wgpu::TextureView,
-    layers: [wgpu::TextureView; 2],
+    layers: [wgpu::TextureView; DECAL_LAYERS as usize],
 }
 
 /// Decal pipeline, buffers and this frame's draw list.
@@ -80,7 +87,7 @@ fn decal_texture(device: &wgpu::Device, size: (u32, u32), label: &str) -> wgpu::
         size: wgpu::Extent3d {
             width: size.0.max(1),
             height: size.1.max(1),
-            depth_or_array_layers: 2,
+            depth_or_array_layers: DECAL_LAYERS,
         },
         mip_level_count: 1,
         sample_count: 1,
@@ -145,7 +152,19 @@ fn decal_uniform(d: &DecalDesc, has_color: bool, has_normal: bool) -> Option<Dec
         params2: [
             finite_or(d.depth_fade, 0.0, 1.0, 0.1),
             f32::from(u8::from(d.affect_color)),
+            f32::from(d.cull_mask),
             0.0,
+        ],
+        surface: [
+            finite_or(d.roughness, 0.0, 1.0, 0.5),
+            finite_or(d.metallic, 0.0, 1.0, 0.0),
+            f32::from(u8::from(d.affect_surface)),
+            0.0,
+        ],
+        emission: [
+            finite_or(d.emission.x, 0.0, 1000.0, 0.0),
+            finite_or(d.emission.y, 0.0, 1000.0, 0.0),
+            finite_or(d.emission.z, 0.0, 1000.0, 0.0),
             0.0,
         ],
     })
@@ -174,7 +193,11 @@ impl DecalPass {
                 sampler_entry(3, FS, wgpu::SamplerBindingType::Filtering),
             ],
         });
-        let module = gpu_util::shader(device, "decal shader", &[src::COMMON, src::DECAL]);
+        let module = gpu_util::shader(
+            device,
+            "decal shader",
+            &[src::COMMON, src::NORMAL_PACK, src::DECAL],
+        );
         let pl = gpu_util::layout(
             device,
             "decal pl",
@@ -210,7 +233,7 @@ impl DecalPass {
                 module: &module,
                 entry_point: Some("fs_decal"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[target.clone(), target],
+                targets: &[target.clone(), target.clone(), target.clone(), target],
             }),
             // Back faces only (each covered pixel once, also with the camera inside the
             // box), no depth test: the fragment tests the scene depth itself.
@@ -382,7 +405,7 @@ impl Renderer {
             pass.buffer = Some(DecalBuffer {
                 size,
                 array_view: array_view(&texture),
-                layers: [layer(0), layer(1)],
+                layers: [layer(0), layer(1), layer(2), layer(3)],
             });
         }
         let changed = pass.bound != wanted;
@@ -414,7 +437,12 @@ impl Renderer {
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("decal pass"),
-            color_attachments: &[attachment(&buffer.layers[0]), attachment(&buffer.layers[1])],
+            color_attachments: &[
+                attachment(&buffer.layers[0]),
+                attachment(&buffer.layers[1]),
+                attachment(&buffer.layers[2]),
+                attachment(&buffer.layers[3]),
+            ],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
@@ -485,5 +513,15 @@ mod tests {
         assert_eq!(u.params[0], 1.0);
         assert!(u.params[1] <= 0.99);
         assert_eq!(u.params2[0], 0.0);
+        let d = DecalDesc {
+            affect_surface: true,
+            roughness: 7.0,
+            metallic: f32::NAN,
+            emission: Vec3::new(f32::INFINITY, -2.0, 5000.0),
+            ..DecalDesc::default()
+        };
+        let u = decal_uniform(&d, false, false).unwrap();
+        assert_eq!(u.surface, [1.0, 0.0, 1.0, 0.0]);
+        assert_eq!(u.emission, [0.0, 0.0, 1000.0, 0.0]);
     }
 }

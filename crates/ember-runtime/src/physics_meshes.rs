@@ -24,8 +24,21 @@ use ember_renderer::MeshData;
 
 use crate::render::primitive_mesh;
 
-/// Per-node geometry of one parsed model (`None` for nodes without a mesh).
-type ModelGeometry = Result<Vec<Option<Arc<MeshGeometry>>>, String>;
+/// Geometry of one parsed model (`None` where a node or mesh has no
+/// triangles). Nodes share the `Arc` of their mesh.
+#[derive(Debug)]
+struct LoadedModel {
+    /// Per node, in document order.
+    nodes: Vec<Option<Arc<MeshGeometry>>>,
+    /// Per glTF mesh, by mesh index (what `OMI_physics_shape` refers to).
+    meshes: Vec<Option<Arc<MeshGeometry>>>,
+    /// Per node, the triangle count of each primitive of its mesh, in the
+    /// order of the geometry's triangles (empty for nodes without a mesh).
+    node_parts: Vec<Vec<u32>>,
+}
+
+/// A parsed model, or why it could not be loaded.
+type ModelGeometry = Result<LoadedModel, String>;
 
 /// Serves mesh-collider geometry from an [`AssetSource`].
 pub struct AssetMeshProvider {
@@ -62,18 +75,85 @@ impl AssetMeshProvider {
             crate::asset_import::ModelDetail::Layout,
         )?
         .scene;
-        Ok(scene
-            .nodes
+        let meshes: Vec<Option<Arc<MeshGeometry>>> = scene
+            .meshes
             .iter()
-            .map(|node| {
-                let primitives = scene.meshes.get(node.mesh?)?;
+            .map(|primitives| {
                 let mut geometry = MeshGeometry::default();
                 for p in primitives {
                     append(&mut geometry, &p.mesh);
                 }
                 (!geometry.triangles.is_empty()).then(|| Arc::new(geometry))
             })
-            .collect())
+            .collect();
+        let parts: Vec<Vec<u32>> = scene
+            .meshes
+            .iter()
+            .map(|primitives| {
+                primitives
+                    .iter()
+                    .map(|p| u32::try_from(p.mesh.indices.len() / 3).unwrap_or(u32::MAX))
+                    .collect()
+            })
+            .collect();
+        let nodes = scene
+            .nodes
+            .iter()
+            .map(|node| meshes.get(node.mesh?).cloned().flatten())
+            .collect();
+        let node_parts = scene
+            .nodes
+            .iter()
+            .map(|node| {
+                node.mesh
+                    .and_then(|m| parts.get(m).cloned())
+                    .unwrap_or_default()
+            })
+            .collect();
+        Ok(LoadedModel {
+            nodes,
+            meshes,
+            node_parts,
+        })
+    }
+
+    /// How the triangles of `source`'s geometry ([`MeshProvider::mesh`])
+    /// split into the mesh's primitives: the triangle count of each
+    /// primitive, in order (the index is the primitive's material slot, see
+    /// `MeshRenderer::material_slots`). A built-in primitive is one part.
+    pub fn primitive_parts(&self, source: &MeshSource) -> Result<Vec<u32>, String> {
+        match source {
+            MeshSource::Primitive(_) => {
+                let g = self.mesh(source)?;
+                Ok(vec![u32::try_from(g.triangles.len()).unwrap_or(u32::MAX)])
+            }
+            MeshSource::Gltf { path, node } => self.with_model(path, |model| {
+                model
+                    .node_parts
+                    .get(*node)
+                    .cloned()
+                    .ok_or_else(|| format!("{path} has no node {node}"))
+            }),
+        }
+    }
+
+    /// Runs `f` on the loaded geometry of `path` (parsing it on first use).
+    fn with_model<T>(
+        &self,
+        path: &str,
+        f: impl FnOnce(&LoadedModel) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if !self.models.borrow().contains_key(path) {
+            let loaded = self.load_model(path);
+            self.models.borrow_mut().insert(path.to_string(), loaded);
+        }
+        let models = self.models.borrow();
+        let model = models
+            .get(path)
+            .ok_or_else(|| format!("{path}: not loaded"))?
+            .as_ref()
+            .map_err(Clone::clone)?;
+        f(model)
     }
 }
 
@@ -107,24 +187,26 @@ impl MeshProvider for AssetMeshProvider {
                 self.primitives.borrow_mut().insert(*p, geometry.clone());
                 Ok(geometry)
             }
-            MeshSource::Gltf { path, node } => {
-                if !self.models.borrow().contains_key(path) {
-                    let loaded = self.load_model(path);
-                    self.models.borrow_mut().insert(path.clone(), loaded);
-                }
-                let models = self.models.borrow();
-                let nodes = models
-                    .get(path)
-                    .ok_or_else(|| format!("{path}: not loaded"))?
-                    .as_ref()
-                    .map_err(Clone::clone)?;
+            MeshSource::Gltf { path, node } => self.with_model(path, |model| {
+                let nodes = &model.nodes;
                 nodes
                     .get(*node)
                     .ok_or_else(|| format!("{path} has no node {node} ({} nodes)", nodes.len()))?
                     .clone()
                     .ok_or_else(|| format!("node {node} of {path} has no mesh"))
-            }
+            }),
         }
+    }
+
+    fn gltf_mesh(&self, path: &str, mesh: usize) -> Result<Arc<MeshGeometry>, String> {
+        self.with_model(path, |model| {
+            let meshes = &model.meshes;
+            meshes
+                .get(mesh)
+                .ok_or_else(|| format!("{path} has no mesh {mesh} ({} meshes)", meshes.len()))?
+                .clone()
+                .ok_or_else(|| format!("mesh {mesh} of {path} has no triangles"))
+        })
     }
 }
 
@@ -169,6 +251,25 @@ mod tests {
         assert!(!geometry.triangles.is_empty());
         let count = geometry.vertices.len() as u32;
         assert!(geometry.triangles.iter().flatten().all(|i| *i < count));
+        // The same geometry by glTF mesh index (shared with the node).
+        let by_mesh = provider.gltf_mesh(path, 0).unwrap();
+        assert!(Arc::ptr_eq(&by_mesh, &geometry));
+        assert!(
+            provider
+                .gltf_mesh(path, 99)
+                .unwrap_err()
+                .contains("no mesh 99")
+        );
+        assert!(provider.gltf_mesh("assets/models/missing.glb", 0).is_err());
+        // The primitives split the node's triangles.
+        let parts = provider.primitive_parts(&node).unwrap();
+        assert_eq!(parts.iter().sum::<u32>() as usize, geometry.triangles.len());
+        assert_eq!(
+            provider
+                .primitive_parts(&MeshSource::Primitive(Primitive::Cube))
+                .unwrap(),
+            vec![12]
+        );
         let without = nodes.iter().position(|n| !n.has_mesh).unwrap();
         let err = provider
             .mesh(&MeshSource::Gltf {

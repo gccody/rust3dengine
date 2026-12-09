@@ -17,6 +17,7 @@ pub mod curve_graph;
 pub mod data_safety;
 pub mod debugger;
 pub mod dialogs;
+pub mod doc_images;
 pub mod doc_viewer;
 pub mod export_dialog;
 pub mod external_editor;
@@ -30,12 +31,14 @@ mod harness;
 pub mod hierarchy;
 pub mod icons;
 pub mod import_dialog;
+pub mod input_actions_ui;
 pub mod input_guard;
 #[cfg(test)]
 mod input_tests;
 pub mod inspector;
 pub mod inspector_decal;
 pub mod inspector_lights;
+pub mod inspector_mesh_collider;
 pub mod inspector_particles;
 pub mod inspector_render;
 pub mod inspector_vfx;
@@ -54,6 +57,7 @@ mod lookdev_tests;
 pub mod material_ui;
 pub mod mini_inspector;
 pub mod modal_transform;
+pub mod native_dialog;
 pub mod nav_tools;
 pub mod palette;
 #[cfg(test)]
@@ -61,6 +65,7 @@ mod particle_input_tests;
 pub mod place_palette;
 pub mod play_follow;
 pub mod prefab_ui;
+pub mod prefs_file;
 pub mod previews;
 pub mod prop_rows;
 pub mod recent_projects;
@@ -87,6 +92,7 @@ pub mod ui_tools;
 pub mod view_menu;
 pub mod view_tools;
 pub mod viewport;
+pub mod watcher;
 pub mod widgets;
 #[cfg(test)]
 mod workflow_tests;
@@ -98,7 +104,7 @@ use std::time::{Duration, Instant};
 use ember_runtime::core::EntityId;
 use ember_runtime::core::glam::{Vec2, Vec3};
 use ember_runtime::display::{display_configured, no_display_message};
-use ember_runtime::render::{SceneRenderer, game_camera, instantiate_model, model_nodes, ray_obb};
+use ember_runtime::render::{SceneRenderer, game_camera, instantiate_model, ray_obb};
 use ember_runtime::renderer::{GpuContext, WindowSurface, wgpu};
 use ember_runtime::window::create_window_gpu;
 use winit::application::ApplicationHandler;
@@ -207,6 +213,9 @@ struct App {
     gamepads: Option<ember_runtime::gamepad::GamepadBackend>,
     /// Files dropped onto the window since the last frame (see `import_dialog`).
     dropped: Vec<PathBuf>,
+    /// Wakes the editor when project files change on disk (`None` when the system
+    /// refused to watch the folder: changes then show on the next periodic check).
+    watcher: Option<watcher::ProjectWatcher>,
 }
 
 /// What a click in the scene view on the object `id` selects. By default
@@ -288,12 +297,12 @@ pub fn prefs_path() -> Option<PathBuf> {
 }
 
 /// Largest preferences file read.
-const MAX_PREFS_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_PREFS_BYTES: usize = 1024 * 1024;
 
 /// Do two JSON values say the same thing? Numbers compare by value at the
 /// precision preferences keep (`f32`): a hand-written `2` and the saved
 /// `2.0` are equal, and so are `0.1` and its `f32` round trip.
-fn same_json(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+pub(crate) fn same_json(a: &serde_json::Value, b: &serde_json::Value) -> bool {
     use serde_json::Value;
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => {
@@ -439,14 +448,15 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     ember_runtime::core::fsutil::atomic_write(path, bytes)
 }
 
-fn save_prefs(prefs: &Prefs) {
-    if prefs.save_blocked {
-        return;
-    }
-    if let Some(p) = prefs_path()
-        && let Err(e) = store_prefs(&p, prefs)
-    {
-        log::warn!("cannot save editor preferences to {}: {e}", p.display());
+/// Saves this editor's preference changes, merged into the file as it is
+/// on disk now (see [`prefs_file`]).
+fn save_prefs(ui: &mut UiState) {
+    if let Err(e) = ui.prefs_file.save(&mut ui.prefs) {
+        let path = ui.prefs_file.path().map(|p| p.display().to_string());
+        log::warn!(
+            "cannot save editor preferences to {}: {e}",
+            path.unwrap_or_default()
+        );
     }
 }
 
@@ -590,6 +600,8 @@ impl App {
             Some(max_side),
         );
         let scene = SceneRenderer::new(&ctx, VIEWPORT_FORMAT).map_err(|e| e.to_string())?;
+        // The previews' worker filters skies on this device (never the UI thread).
+        self.ui.previews.set_gpu(ctx.clone());
         self.gpu = Some(Gpu {
             window,
             ctx,
@@ -843,13 +855,17 @@ impl App {
                     }
                 }
                 Action::ImportModel(path, at) => {
-                    let Some(gpu) = &mut self.gpu else { continue };
-                    let Some(model) = gpu.scene.model(&gpu.ctx, self.core.assets.as_ref(), &path)
-                    else {
-                        for e in gpu.scene.take_errors() {
+                    // The node layout only (no geometry processing): the viewport loads the
+                    // model itself in the background.
+                    let layout = match ember_runtime::render::load_model_nodes(
+                        self.core.assets.as_ref(),
+                        &path,
+                    ) {
+                        Ok(layout) => layout,
+                        Err(e) => {
                             self.ui.error(e);
+                            continue;
                         }
-                        continue;
                     };
                     let name = crate::core::unique_instance_name(
                         self.core.active_world(),
@@ -859,7 +875,7 @@ impl App {
                         commands::spawn_point_snapped(&self.core, self.ui.prefs.snap_translate)
                     });
                     let r = self.core.edit(&format!("Import {name}"), |w, _| {
-                        let root = instantiate_model(w, &model_nodes(&model), &path, &name);
+                        let root = instantiate_model(w, &layout, &path, &name);
                         let _ =
                             w.insert(root, ember_runtime::core::Transform::from_translation(pos));
                         Ok(root)
@@ -871,7 +887,7 @@ impl App {
                         hierarchy::reveal(self.core.active_world(), &mut self.ui, root);
                     }
                 }
-                Action::DropAsset { path, pos } => {
+                Action::DropAsset { path, pos, whole } => {
                     let Some(gpu) = &mut self.gpu else { continue };
                     let rect = self.ui.viewport_rect;
                     let size = Vec2::new(rect.width(), rect.height());
@@ -904,6 +920,28 @@ impl App {
                     } else {
                         None
                     };
+                    // A material goes onto the primitive under the cursor
+                    // (the triangle-exact cast knows which); Shift, or a mesh
+                    // the cast cannot see, takes the whole mesh.
+                    if lower.ends_with(ember_runtime::core::lookdev::MATERIAL_EXTENSION) {
+                        let cast = self.core.raycast_surface(o, d, &[], false);
+                        let (target, part) = match cast.and_then(|h| Some((h.entity?, h.primitive)))
+                        {
+                            Some((id, part)) => (Some(id), part.filter(|_| !whole)),
+                            None => (onto, None),
+                        };
+                        match target {
+                            Some(id) => commands::drop_material(
+                                &mut self.core,
+                                &mut self.ui,
+                                id,
+                                part,
+                                &path,
+                            ),
+                            None => self.ui.error("Drop the material onto a mesh to use it"),
+                        }
+                        continue;
+                    }
                     let before = self.core.selection.primary();
                     commands::drop_asset(&mut self.core, &mut self.ui, &path, Some(point), onto);
                     if path.to_lowercase().ends_with(".prefab.ron")
@@ -929,6 +967,12 @@ impl App {
 
     fn check_disk(&mut self) {
         script_editor::sync_with_disk(&mut self.core, &mut self.ui);
+        // Names and tags other programs added or removed: open scripts are
+        // checked again on the next frame.
+        if self.core.watch_project_names() {
+            self.egui_ctx.request_repaint();
+        }
+        external_editor::report_external_saves(&mut self.core, &mut self.ui);
         data_safety::check_disk(&mut self.core, &mut self.ui);
         // Script buffers a `recovery.restore` call brought back.
         if self.core.has_restored_scripts() {
@@ -941,6 +985,11 @@ impl App {
     /// are decoded (only the GPU upload and the render happen on this thread).
     fn render_preview(&mut self) {
         let Some(gpu) = &mut self.gpu else { return };
+        // A change of the lighting (the scene's sky, the chosen preview sky) renders the
+        // shown previews again, even when nothing else repaints.
+        if self.ui.previews.sync_stage(&self.core) {
+            self.egui_ctx.request_repaint();
+        }
         self.ui.previews.dispatch(&self.core, &self.egui_ctx);
         let Some((task, prepared)) = self.ui.previews.take_prepared() else {
             return;
@@ -959,8 +1008,25 @@ impl App {
         self.egui_ctx.request_repaint();
     }
 
+    /// Files other programs changed (the watcher woke this frame): the asset list is read
+    /// again, image thumbnails of changed files are decoded again and rendered previews
+    /// check their files now instead of within a second of the next repaint.
+    fn apply_file_changes(&mut self) {
+        let Some(changes) = self
+            .watcher
+            .as_ref()
+            .and_then(watcher::ProjectWatcher::take)
+        else {
+            return;
+        };
+        assets::refresh(&self.core, &mut self.ui, true);
+        self.thumbs.forget(&changes);
+        self.ui.previews.recheck_all();
+    }
+
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        self.apply_file_changes();
         // Ages the cached scene-view UI layout (see `ui_tools::ViewLayout`).
         self.ui.ui_tools.frame += 1;
         let dt = now.duration_since(self.last_frame).as_secs_f64();
@@ -1015,6 +1081,12 @@ impl App {
                 capture.as_mut().map(|c| c as &mut dyn FrameCapture),
             )
         };
+        if !effects.prefs_changed.is_empty() {
+            // `prefs.set` / `prefs.bind` wrote the file: show their values.
+            self.ui
+                .prefs_file
+                .adopt(&mut self.ui.prefs, &effects.prefs_changed);
+        }
         if effects.quit {
             self.quit_confirmed = true;
             event_loop.exit();
@@ -1043,7 +1115,7 @@ impl App {
             save_session(&self.core, &self.ui);
             if self.ui.prefs_dirty {
                 self.ui.prefs_dirty = false;
-                save_prefs(&self.ui.prefs);
+                save_prefs(&mut self.ui);
             }
         }
         // Choices made on purpose (shortcuts, the external editor) are
@@ -1051,8 +1123,13 @@ impl App {
         if self.ui.prefs_save_now {
             self.ui.prefs_save_now = false;
             self.ui.prefs_dirty = false;
-            save_prefs(&self.ui.prefs);
+            save_prefs(&mut self.ui);
         }
+        // A system file dialog asked for in the last frame opens now, on this (main)
+        // thread, over the editor window.
+        self.ui
+            .native_dialogs
+            .launch(self.gpu.as_ref().map(|g| &*g.window));
         self.egui_ctx.set_zoom_factor(self.ui.prefs.ui_scale);
 
         // Bounds of the primary selection for the resize tool.
@@ -1095,6 +1172,13 @@ impl App {
         let gpu = self.gpu.as_mut().expect("gpu initialized");
         gpu.egui_state
             .handle_platform_output(&gpu.window, std::mem::take(&mut full.platform_output));
+        // A panel asked for the system clipboard (egui only sees it on a
+        // paste key): read it now, bounded, for the next frame.
+        if let Some(who) = self.ui.clipboard_wanted.take() {
+            let text = gpu.egui_state.clipboard_text().unwrap_or_default();
+            self.ui.clipboard_text = Some((who, text));
+            self.egui_ctx.request_repaint();
+        }
         let textures = std::mem::take(&mut full.textures_delta);
         for (id, deltas) in &textures.set {
             for delta in deltas {
@@ -1138,6 +1222,9 @@ impl App {
         };
         overlay.extend_from_slice(nav_tools::overlay_lines(&self.core, &self.ui));
         let gpu = self.gpu.as_mut().expect("gpu initialized");
+        // The navmesh fill is depth-tested by the renderer like its outline.
+        gpu.scene
+            .set_overlay_triangles(nav_tools::overlay_triangles(&self.core, &self.ui));
 
         // Scene into the viewport texture (only when the Scene tab is visible).
         let wanted = self.ui.viewport_pixels;
@@ -1231,6 +1318,10 @@ impl App {
             gpu.scene.set_lod_overrides(self.core.lod_previews());
             gpu.scene
                 .sync_probe_bakes(self.core.probe_bake_generation());
+            // Models load on worker threads: a big import never freezes the editor.
+            gpu.scene.set_background_loading(Some(
+                self.core.assets.clone() as Arc<dyn ember_runtime::core::assets::AssetSource>
+            ));
             gpu.scene.render(
                 &gpu.ctx,
                 world,
@@ -1246,6 +1337,12 @@ impl App {
             );
             for e in gpu.scene.take_errors() {
                 self.core.log.error("assets", e);
+            }
+            self.ui.model_loads = gpu.scene.model_loads();
+            if !self.ui.model_loads.is_empty() {
+                // Finished loads are picked up by the next frame, even while idle.
+                self.egui_ctx
+                    .request_repaint_after(Duration::from_millis(100));
             }
             if self.ui.view.stats {
                 self.ui.render_stats = Some(gpu.scene.frame_stats());
@@ -1475,8 +1572,11 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
     let egui_ctx = egui::Context::default();
     theme::install(&egui_ctx);
     let project_dir = core.project_dir.clone();
+    let (prefs, prefs_file) = prefs_file::PrefsFile::load(core.prefs_path.clone());
     let mut ui = UiState {
-        prefs: load_prefs(prefs_path().as_deref()),
+        prefs,
+        prefs_file,
+        native_dialogs: native_dialog::NativeDialogs::detect(),
         ..Default::default()
     };
     ui.prefs.touch_recent(&project_dir);
@@ -1523,10 +1623,15 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
         focused: true,
         gamepads: None,
         dropped: Vec::new(),
+        watcher: None,
     };
+    let wake = app.egui_ctx.clone();
+    app.watcher = watcher::ProjectWatcher::start(&project_dir, move || wake.request_repaint())
+        .map_err(|e| log::warn!("not watching the project for changes: {e}"))
+        .ok();
     let result = event_loop.run_app(&mut app).map_err(|e| e.to_string());
     save_session(&app.core, &app.ui);
-    save_prefs(&app.ui.prefs);
+    save_prefs(&mut app.ui);
     remove_session(&project_dir);
     // Unsaved work the user did not discard (a quit over RPC, say) keeps a
     // recovery copy for the next start.

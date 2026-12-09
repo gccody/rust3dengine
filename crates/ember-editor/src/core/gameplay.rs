@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use ember_runtime::core::input::{GamepadAxis, GamepadButton};
 use ember_runtime::core::save::{
-    FsSaveBackend, MemorySaveBackend, SaveBackend, SaveData, StoreKind,
+    FsSaveBackend, MemorySaveBackend, PREFS_SLOT, SaveBackend, SaveData, SaveError, StoreKind,
 };
 use ember_runtime::core::userdata;
 
@@ -64,6 +64,14 @@ pub struct PlaySaves {
     memory: MemorySaveBackend,
 }
 
+/// Invalid slot names are the caller's mistake; everything else is I/O.
+fn save_error(e: SaveError) -> EditorError {
+    match e {
+        SaveError::InvalidSlot { .. } => invalid(e.to_string()),
+        other => EditorError::Io(other.to_string()),
+    }
+}
+
 impl EditorCore {
     /// Where play mode currently stores saves.
     pub fn play_save_mode(&self) -> PlaySaveMode {
@@ -103,13 +111,38 @@ impl EditorCore {
     /// Reads and decodes one slot (`None` if it does not exist).
     pub fn read_save(&self, store: StoreKind, slot: &str) -> EditorResult<Option<SaveData>> {
         let backend = self.play_save_backend()?;
-        let bytes = backend.read(store, slot).map_err(|e| match e {
-            ember_runtime::core::save::SaveError::InvalidSlot { .. } => invalid(e.to_string()),
-            other => EditorError::Io(other.to_string()),
-        })?;
+        let bytes = backend.read(store, slot).map_err(save_error)?;
         bytes
             .map(|b| SaveData::decode(&b).map_err(|e| EditorError::Io(e.to_string())))
             .transpose()
+    }
+
+    /// Writes a decoded document to a slot of the play-mode store (seeding
+    /// a save for a test, or editing the preferences). The prefs store has
+    /// one slot, [`PREFS_SLOT`]. A running game sees a written slot on its
+    /// next `save.load` (preferences on `prefs.reload` or the next play).
+    pub fn write_save(
+        &mut self,
+        store: StoreKind,
+        slot: &str,
+        data: &SaveData,
+    ) -> EditorResult<()> {
+        if store == StoreKind::Prefs && !slot.eq_ignore_ascii_case(PREFS_SLOT) {
+            return Err(invalid(format!(
+                "the prefs store has one slot, `{PREFS_SLOT}`"
+            )));
+        }
+        let bytes = data.encode().map_err(|e| invalid(e.to_string()))?;
+        self.play_save_backend()?
+            .write(store, slot, &bytes)
+            .map_err(save_error)
+    }
+
+    /// Deletes one slot of the play-mode store; returns whether it existed.
+    pub fn delete_save(&mut self, store: StoreKind, slot: &str) -> EditorResult<bool> {
+        self.play_save_backend()?
+            .delete(store, slot)
+            .map_err(save_error)
     }
 
     /// Deletes every slot of the given stores; returns how many were

@@ -104,24 +104,26 @@ pub use id::{EntityId, IdMap, IdSet};
 pub use lod::{Lod, LodChoice, LodLevel};
 pub use lookdev::SpotLight;
 pub use navigation::{
-    NavAgent, NavArea, NavGeometrySource, NavLink, NavMeshSurface, NavObstacle, NavObstacleShape,
+    NavAgent, NavArea, NavAreaShape, NavGeometrySource, NavLink, NavLinkKind, NavMeshSurface,
+    NavObstacle, NavObstacleShape,
 };
 pub use par_write::WriteTargets;
 pub use particle_presets::EffectPreset;
 pub use particles::{
-    CurveInterpolation, EmitterShape, Flipbook, FloatRange, MeshParticleAlign, ParticleBlend,
-    ParticleBurst, ParticleCurve, ParticleEmitter, ParticleGradient, ParticleMesh, ParticleTrails,
-    SimulationSpace, TrailMode, TrailTextureMode,
+    CollisionPlane, CurveInterpolation, EmitterShape, Flipbook, FloatRange, MeshParticleAlign,
+    ParticleBlend, ParticleBurst, ParticleCollision, ParticleCurve, ParticleEmitter,
+    ParticleGradient, ParticleMesh, ParticleTrails, SimulationSpace, SubEmitter, SubEmitterTrigger,
+    TrailMode, TrailTextureMode,
 };
 pub use persistent::Persistent;
 pub use physics::{
-    CharacterController, CollisionLayers, InterpolatedPose, Joint, JointKind, JointMotor,
-    MeshCollider, MeshColliderShape,
+    CharacterController, CollisionLayers, InlineShapeError, InterpolatedPose, Joint, JointKind,
+    JointMotor, MeshCollider, MeshColliderShape,
 };
 pub use prefab::{EntityOverride, PrefabInstance};
 pub use ui::{
-    UiButton, UiCanvas, UiContentFit, UiGroup, UiImage, UiLayout, UiLayoutElement, UiNavigation,
-    UiRect, UiScrollView, UiSlider, UiText, UiTextField, UiToggle,
+    UiButton, UiCanvas, UiContentFit, UiDropdown, UiGroup, UiImage, UiLayout, UiLayoutElement,
+    UiNavigation, UiRect, UiScrollView, UiSlider, UiText, UiTextField, UiToggle,
 };
 pub use vehicle::{Vehicle, VehicleWheel};
 pub use world::{ComponentKind, ComponentWriter, HandleCache, OutsideRefs, World, WorldError};

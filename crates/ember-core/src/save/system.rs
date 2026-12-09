@@ -334,9 +334,12 @@ impl SaveSystem {
     }
 
     /// Warnings about recovered problems (a damaged slot loaded from its
-    /// backup) since the last call.
+    /// backup, a mirror the backend could not reach, see
+    /// [`SaveBackend::take_warnings`]) since the last call.
     pub fn take_warnings(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.warnings)
+        let mut out = std::mem::take(&mut self.warnings);
+        out.extend(self.backend.take_warnings());
+        out
     }
 
     /// Returns `true` the first time it is called for `(store, key)`: lets
@@ -441,13 +444,26 @@ impl SaveSystem {
         Ok(Some(info))
     }
 
-    /// Does the slot exist? A slot whose first background commit is still
-    /// queued counts as existing; if that commit fails, the slot stops
-    /// existing (and the failure is reported by
-    /// [`SaveSystem::take_commit_results`]).
+    /// Does the slot exist in the store? A slot whose first background
+    /// commit is still queued is not guessed at: the call waits for the
+    /// queued commits (as a load does), so the answer is `false` if that
+    /// commit fails. Slots already stored answer at once.
     pub fn exists(&self, slot: &str) -> Result<bool, SaveError> {
         let slot = canonical_slot_name(slot)?;
-        Ok(self.list_uncached()?.contains(&slot))
+        if self.backend.list(StoreKind::Saves)?.contains(&slot) {
+            return Ok(true);
+        }
+        if !self.commit_queued(&slot) {
+            return Ok(false);
+        }
+        self.flush_commits();
+        Ok(self.backend.list(StoreKind::Saves)?.contains(&slot))
+    }
+
+    /// Is a background commit of `slot` queued or running (see
+    /// [`SaveSystem::commit_async`])?
+    pub fn is_committing(&self, slot: &str) -> Result<bool, SaveError> {
+        Ok(self.commit_queued(&canonical_slot_name(slot)?))
     }
 
     /// Deletes a slot (and its backup); returns whether it existed.
@@ -603,6 +619,43 @@ mod tests {
         assert_eq!(s.data.get("i"), Some(&SaveValue::Int(200)));
         // Validation errors are immediate.
         assert!(s.commit_async("../x").is_err());
+    }
+
+    #[test]
+    fn exists_waits_for_a_queued_first_commit_and_sees_its_failure() {
+        // A backend whose writes of `bad` fail.
+        #[derive(Debug, Default)]
+        struct Failing(MemorySaveBackend);
+        impl SaveBackend for Failing {
+            fn read(&self, store: StoreKind, slot: &str) -> Result<Option<Vec<u8>>, SaveError> {
+                self.0.read(store, slot)
+            }
+            fn write(&self, store: StoreKind, slot: &str, bytes: &[u8]) -> Result<(), SaveError> {
+                if slot == "bad" {
+                    return Err(SaveError::Io("disk full".into()));
+                }
+                self.0.write(store, slot, bytes)
+            }
+            fn delete(&self, store: StoreKind, slot: &str) -> Result<bool, SaveError> {
+                self.0.delete(store, slot)
+            }
+            fn list(&self, store: StoreKind) -> Result<Vec<String>, SaveError> {
+                self.0.list(store)
+            }
+            fn location(&self) -> String {
+                "failing".into()
+            }
+        }
+        let (mut s, _) = SaveSystem::new(Arc::new(Failing::default()));
+        s.commit_async("bad").unwrap();
+        s.commit_async("good").unwrap();
+        assert!(!s.exists("bad").unwrap(), "the failed first commit");
+        assert!(s.exists("GOOD").unwrap());
+        assert!(!s.is_committing("good").unwrap());
+        let results = s.take_commit_results();
+        assert!(results.iter().any(|(slot, r)| slot == "bad" && r.is_err()));
+        assert!(s.exists("bad").is_ok_and(|e| !e));
+        assert!(s.exists("../x").is_err());
     }
 
     #[test]

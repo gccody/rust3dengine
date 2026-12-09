@@ -10,7 +10,8 @@
 //!   setting is validated and the work is bounded ([`BakeConfig::max_cells`]): bad input
 //!   gives a typed [`BakeError`], never an out-of-memory abort.
 //! * **The mesh** ([`NavMesh`]): tiles stitched along their borders, area types with
-//!   traversal costs, off-mesh links (jumps, drops, ladders, teleporters).
+//!   traversal costs, off-mesh links (straight ladders, parabolic jump arcs, teleporters),
+//!   one mesh per agent type ([`NavMesh::agent_type`]).
 //! * **Queries** ([`NavQuery`], [`raycast`], [`random_point`], [`move_along_surface`]):
 //!   A* with funnel string-pulling, partial paths to the closest reachable point,
 //!   nearest points, walkability raycasts and random reachable points.
@@ -49,14 +50,17 @@ pub use crowd::{
     AgentId, AgentParams, AgentState, Crowd, CrowdAgent, CrowdEvent, CrowdObstacle, MoveRequest,
 };
 pub use error::{BakeError, DecodeError};
-pub use geometry::{Aabb, AreaVolume, InputGeometry, Obstacle, ObstacleShape};
+pub use geometry::{
+    Aabb, AreaShape, AreaVolume, InputGeometry, MAX_PRISM_POINTS, Obstacle, ObstacleShape,
+};
 pub use navmesh::{
-    Link, LinkConnection, MAX_OFF_MESH_LINKS, MAX_POLYS_PER_TILE, MAX_TILES, NavMesh,
-    NavMeshParams, NavPoly, NavTile, NodeRef, OffMeshLink, PolyVerts, QueryFilter,
+    ARC_SEGMENTS, Link, LinkConnection, LinkKind, MAX_JUMP_HEIGHT, MAX_OFF_MESH_LINKS,
+    MAX_POLYS_PER_TILE, MAX_TILES, NavMesh, NavMeshParams, NavPoly, NavTile, NodeRef, OffMeshLink,
+    PolyVerts, QueryFilter,
 };
 pub use query::{
     DEFAULT_EXTENTS, DEFAULT_MAX_NODES, NavPath, NavQuery, NavRng, PathPoint, PointKind,
-    RaycastHit, move_along_surface, optimize_corridor, path_length, random_point,
+    RaycastHit, move_along_surface, optimize_corridor, path_length, points_length_on, random_point,
     random_point_in_poly, raycast, straight_path,
 };
 pub use serialize::{FORMAT_VERSION, MAX_ENCODED_BYTES, decode, encode};

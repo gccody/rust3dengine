@@ -11,7 +11,7 @@ use super::super::widgets;
 use super::section::{Section, SectionCtx};
 
 /// The tone mappers in menu order, with their explanations.
-pub const TONEMAPPERS: [(Tonemapping, &str, &str); 4] = [
+pub const TONEMAPPERS: [(Tonemapping, &str, &str); 5] = [
     (
         Tonemapping::Aces,
         "ACES (filmic)",
@@ -26,6 +26,11 @@ pub const TONEMAPPERS: [(Tonemapping, &str, &str); 4] = [
         Tonemapping::HuePreserving,
         "Hue-preserving",
         "ACES contrast with every colour's hue kept: glowing emissives, neon and fire stay saturated at any brightness.",
+    ),
+    (
+        Tonemapping::TonyMcMapface,
+        "Tony McMapface (neutral)",
+        "Bevy's default: close to linear in the mid-tones, bright colours desaturate smoothly towards white without hue shifts.",
     ),
     (
         Tonemapping::None,
@@ -45,6 +50,9 @@ pub fn guidance(t: Tonemapping) -> &'static str {
         }
         Tonemapping::HuePreserving => {
             "Highlights keep their colour; extremely bright values still fade gently towards white."
+        }
+        Tonemapping::TonyMcMapface => {
+            "A neutral look with soft highlights; very bright saturated colours fade towards white. Matches Bevy's default."
         }
         Tonemapping::None => {
             "Everything above 1 clips; set the exposure so nothing important does."
@@ -72,7 +80,7 @@ pub const SECTION: Section = Section {
     id: "tonemapping",
     title: "Tone Mapping",
     icon: icons::CIRCLE_HALF,
-    keywords: "tonemapper tonemapping aces agx hue preserving filmic clamp highlights emissive white",
+    keywords: "tonemapper tonemapping aces agx hue preserving tony mcmapface bevy filmic clamp highlights emissive white",
     owns: &["environment.tonemapping"],
     enabled: None,
     default_open: true,
@@ -89,6 +97,7 @@ mod tests {
             Tonemapping::Aces,
             Tonemapping::AgX,
             Tonemapping::HuePreserving,
+            Tonemapping::TonyMcMapface,
             Tonemapping::None,
         ] {
             assert_eq!(TONEMAPPERS.iter().filter(|(x, _, _)| *x == t).count(), 1);

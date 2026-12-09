@@ -661,7 +661,14 @@ except for the right operand of `and`/`or`.
   (`x y z`) and `quat` (`x y z w`).
 * `e.position` — a host property (see `abi.md`).
 * `v.length()`, `a.push(x)`, `e.apply_force(f)` — builtin or host methods.
-* `math.sin(x)`, `input.key_down("W")` — module functions.
+* `math.sin(x)`, `input.key_down("W")` — module functions. A host may
+  register a *generic* module function with one parameter of the type
+  variable `T` (shown as `T` in signature help, e.g. `save.get_value(key:
+  str, default: T) -> T`): `T` is the static type of that argument, which is
+  checked without an expected type (an empty `[]` or `{}` literal there is
+  an error; pass a typed variable), the host may reject the type at
+  compile time, and a result of type `T` has the argument's type. Each
+  distinct `T` is a separate host import (see `abi.md` §3.1.1).
 * `f(x)` — script function, builtin function or host global function.
 * `a[i]` — array element; `i` must be an `int`; out-of-range indices
   (including negative ones) are runtime errors.
@@ -912,7 +919,10 @@ seed; identical seeds give identical sequences on every platform.
 | | `contains(x: T) -> bool` | equality as `==` |
 | | `clear()` | removes all elements |
 | | `copy() -> [T]` | a deep copy: nested arrays and maps (also inside structs and enums) are copied, so changing the copy never changes the original |
+| | `reverse()` | reverses the order of the elements in place |
 | `[str]` | `join(sep: str) -> str` | the elements with `sep` between them |
+| `[int]`, `[float]`, `[str]` | `sort()` | sorts the elements in ascending order in place: numbers by value, strings by Unicode code point (`"B" < "a" < "é"`). The sort is stable (elements that are equal, such as `-0.0` and `0.0`, keep their order) and deterministic. A `NaN` element is a runtime error, and the array is left unchanged |
+| | `sorted_indices() -> [int]` | the indices of the elements in the order `sort()` would put them (equal elements in ascending index order); the array is not changed. Spark has no function values, so there is no comparator argument: to order other elements (structs, entities), build an array of keys and read the others through its `sorted_indices()` |
 | `{K: V}` | `len()` | `int`, number of entries |
 | | `has(k: K) -> bool` | |
 | | `get(k: K, default: V) -> V` | the value, or `default` if the key is missing |
@@ -944,6 +954,7 @@ state modified before the fault is kept. Faults never crash the engine.
 | integer `/` or `%` by zero | `integer division by zero`, `integer remainder by zero` |
 | array index out of range | `index 5 out of bounds for array of length 3` |
 | `pop()` on an empty array | `pop from an empty array` |
+| `sort()` or `sorted_indices()` on an array holding `NaN` | `sort: element 3 is NaN, which has no order` |
 | failed `int("x")` / `float("x")` | `cannot convert "x" to int` |
 | `assert` failure | `assertion failed` / `assertion failed: <msg>` |
 | empty integer random range | `math.random_range: empty range 5..5 (the end is exclusive)` |
@@ -997,7 +1008,9 @@ unit per 64 bytes or elements touched: string concatenation, comparison of
 strings, `len`, `contains`, `starts_with`, `ends_with`, `to_upper`,
 `to_lower`, `find`, `substring`, `replace`, `split`, `join`, `copy`,
 `int(str)`/`float(str)`, `str(x)`/`print` (by output size),
-array `insert`, `remove`, `contains` and `clear`. Every string or array the
+array `insert`, `remove`, `contains`, `clear` and `reverse`, and
+`sort`/`sorted_indices` (`n log n` elements, plus the bytes of strings,
+for `n` elements). Every string or array the
 script creates (including array growth) is charged against the allocation
 budget, array elements at their stored size (1 byte per `bool`, 8 per
 `int`/`float`/`vec2`/`entity`, 12 per `vec3`, 16 per `quat`, 24 per other

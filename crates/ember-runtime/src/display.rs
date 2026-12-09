@@ -133,9 +133,11 @@ fn detect_in(runtime_dirs: &[PathBuf], x11_dir: &Path, uid: u32) -> Option<Displ
 
 /// Session variables a desktop program needs and that are missing from the
 /// environment: `XDG_RUNTIME_DIR` (audio servers such as PipeWire and
-/// PulseAudio, Wayland), `DBUS_SESSION_BUS_ADDRESS` (clipboard, portals) and
-/// the display (see [`detect_display`]). Values are only proposed for
-/// directories/sockets that exist and belong to the current user.
+/// PulseAudio, Wayland), `DBUS_SESSION_BUS_ADDRESS` (clipboard, portals),
+/// the display (see [`detect_display`]) and `XAUTHORITY` for that display
+/// when its X server is the session's own. Values are only proposed for
+/// files, directories and sockets that exist and belong to the current
+/// user.
 pub fn detect_session_env() -> Vec<(&'static str, String)> {
     let mut vars = Vec::new();
     if !cfg!(all(unix, not(target_os = "macos"))) {
@@ -171,20 +173,136 @@ pub fn detect_session_env() -> Vec<(&'static str, String)> {
             vars.push(("DISPLAY", format!(":{n}")));
         }
     }
-    if env_set("DISPLAY") || vars.iter().any(|(k, _)| *k == "DISPLAY") {
+    // The X authority belongs to one X server: fill it in only for the
+    // display actually chosen (the one detected above, or the one the
+    // environment names), and only when that display's server is the
+    // session's own. A private server (e.g. an Xvfb test desktop) never
+    // gets the desktop session's cookie.
+    if !env_set("XAUTHORITY")
+        && let Some(uid) = current_uid()
+        && let Some(number) = vars
+            .iter()
+            .find(|(k, _)| *k == "DISPLAY")
+            .map(|(_, v)| v.clone())
+            .or_else(|| std::env::var("DISPLAY").ok())
+            .as_deref()
+            .and_then(local_display_number)
+    {
         let runtime = vars
             .iter()
             .find(|(k, _)| *k == "XDG_RUNTIME_DIR")
             .map(|(_, v)| PathBuf::from(v))
-            .or_else(|| std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from));
-        if !env_set("XAUTHORITY")
-            && let (Some(dir), Some(uid)) = (runtime, current_uid())
-            && let Some(auth) = find_xauthority(&dir, uid)
-        {
+            .or_else(|| {
+                std::env::var_os("XDG_RUNTIME_DIR")
+                    .filter(|d| !d.is_empty())
+                    .map(PathBuf::from)
+            });
+        if let Some(auth) = x11_authority(
+            number,
+            uid,
+            Path::new("/proc"),
+            Path::new("/tmp"),
+            runtime.as_deref(),
+        ) {
             vars.push(("XAUTHORITY", auth.display().to_string()));
         }
     }
     vars
+}
+
+/// The display number of a `DISPLAY` value naming a local X server
+/// (`:N`, `:N.S` or `unix:N`). Remote and TCP displays (`host:N`, as set by
+/// SSH forwarding) give `None`: their authority is not the session's.
+fn local_display_number(display: &str) -> Option<u32> {
+    let (host, rest) = display.rsplit_once(':')?;
+    if !(host.is_empty() || host == "unix") {
+        return None;
+    }
+    rest.split('.').next()?.parse().ok()
+}
+
+/// Upper bound on a `/proc/<pid>/cmdline` or lock file read.
+const MAX_PROC_READ: u64 = 64 * 1024;
+
+fn read_bounded(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_PROC_READ)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(bytes)
+}
+
+/// The arguments of process `pid` under `proc_root`.
+fn process_args(proc_root: &Path, pid: &str) -> Option<Vec<String>> {
+    let bytes = read_bounded(&proc_root.join(pid).join("cmdline"))?;
+    let args: Vec<String> = bytes
+        .split(|b| *b == 0)
+        .filter(|a| !a.is_empty())
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    (!args.is_empty()).then_some(args)
+}
+
+/// The value of an X server's `-auth <file>` argument.
+fn auth_arg(args: &[String]) -> Option<PathBuf> {
+    let i = args.iter().position(|a| a == "-auth")?;
+    args.get(i + 1).map(PathBuf::from)
+}
+
+/// Whether `args` start an X server (`Xorg`, `Xwayland`, `Xvfb`, ...).
+fn is_x_server(args: &[String]) -> bool {
+    args.first()
+        .and_then(|a| Path::new(a).file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with('X'))
+}
+
+/// The X authority file of local display `number`, if its server is one of
+/// the user's own and uses one.
+///
+/// The server holding `<tmp>/.X<number>-lock` is asked first: an X server
+/// names its file with `-auth` (no `-auth` means no access control, so
+/// there is nothing to fill in). A Wayland compositor holds the lock for
+/// the Xwayland it runs (GNOME, KDE): then the Xwayland process of that
+/// display names the file, or, when the compositor starts Xwayland on
+/// demand and has not yet, the session's file in its runtime directory is
+/// the one it will pass. Only regular files owned by `uid` are returned.
+fn x11_authority(
+    number: u32,
+    uid: u32,
+    proc_root: &Path,
+    tmp: &Path,
+    runtime_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let owned = |p: PathBuf| owned_file(&p, uid).then_some(p);
+    let lock = read_bounded(&tmp.join(format!(".X{number}-lock")))?;
+    let holder = String::from_utf8_lossy(&lock).trim().to_string();
+    if holder.is_empty() || !holder.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let args = process_args(proc_root, &holder)?;
+    if let Some(auth) = auth_arg(&args) {
+        return owned(auth);
+    }
+    if is_x_server(&args) || !owned_path(&proc_root.join(&holder), uid) {
+        return None;
+    }
+    let display = format!(":{number}");
+    for pid in sorted_names(proc_root) {
+        if !pid.bytes().all(|b| b.is_ascii_digit()) || !owned_path(&proc_root.join(&pid), uid) {
+            continue;
+        }
+        if let Some(args) = process_args(proc_root, &pid)
+            && is_x_server(&args)
+            && args.iter().skip(1).any(|a| *a == display)
+        {
+            return auth_arg(&args).and_then(owned);
+        }
+    }
+    runtime_dir.and_then(|dir| find_xauthority(dir, uid))
 }
 
 /// The newest X authority file a desktop session keeps in its runtime
@@ -207,6 +325,28 @@ fn find_xauthority(runtime_dir: &Path, uid: u32) -> Option<PathBuf> {
 #[cfg(not(unix))]
 fn find_xauthority(_runtime_dir: &Path, _uid: u32) -> Option<PathBuf> {
     None
+}
+
+#[cfg(unix)]
+fn owned_file(path: &Path, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.uid() == uid)
+}
+
+#[cfg(not(unix))]
+fn owned_file(_path: &Path, _uid: u32) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn owned_path(path: &Path, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).is_ok_and(|m| m.uid() == uid)
+}
+
+#[cfg(not(unix))]
+fn owned_path(_path: &Path, _uid: u32) -> bool {
+    false
 }
 
 #[cfg(unix)]
@@ -334,6 +474,105 @@ mod tests {
             Some(dir.path().join(".mutter-Xwaylandauth.ABC"))
         );
         assert_eq!(find_xauthority(dir.path(), uid.wrapping_add(1)), None);
+    }
+
+    /// A fake `/proc` entry for `pid` running `args`.
+    fn fake_process(proc_root: &Path, pid: u32, args: &[&str]) {
+        let dir = proc_root.join(pid.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cmdline = args.join("\0");
+        cmdline.push('\0');
+        std::fs::write(dir.join("cmdline"), cmdline).unwrap();
+    }
+
+    #[test]
+    fn local_display_numbers() {
+        assert_eq!(local_display_number(":0"), Some(0));
+        assert_eq!(local_display_number(":99.0"), Some(99));
+        assert_eq!(local_display_number("unix:3"), Some(3));
+        // SSH forwarding and other remote displays carry their own cookie.
+        assert_eq!(local_display_number("localhost:10.0"), None);
+        assert_eq!(local_display_number("host.example:0"), None);
+        assert_eq!(local_display_number(""), None);
+        assert_eq!(local_display_number(":x"), None);
+    }
+
+    #[test]
+    fn xauthority_belongs_to_the_chosen_display() {
+        let dir = tempfile::tempdir().unwrap();
+        let (proc_root, tmp, run) = (
+            dir.path().join("proc"),
+            dir.path().join("tmp"),
+            dir.path().join("run"),
+        );
+        for d in [&proc_root, &tmp, &run] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let uid = uid_of(&run);
+        let session_auth = run.join(".mutter-Xwaylandauth.ABC");
+        std::fs::write(&session_auth, "cookie").unwrap();
+        let authority = |n| x11_authority(n, uid, &proc_root, &tmp, Some(&run));
+
+        // GNOME: the compositor holds :0 and :1, its Xwayland serves :0.
+        fake_process(&proc_root, 100, &["/usr/bin/gnome-shell", "--mode=ubuntu"]);
+        fake_process(
+            &proc_root,
+            101,
+            &[
+                "/usr/bin/Xwayland",
+                ":0",
+                "-rootless",
+                "-auth",
+                session_auth.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(tmp.join(".X0-lock"), "       100\n").unwrap();
+        std::fs::write(tmp.join(".X1-lock"), "       100\n").unwrap();
+        assert_eq!(authority(0), Some(session_auth.clone()));
+        // No Xwayland on :1 yet: the compositor starts one on demand with
+        // the session's file.
+        assert_eq!(authority(1), Some(session_auth.clone()));
+
+        // A private test desktop (Xvfb without access control) gets nothing,
+        // although the session's file is right there.
+        fake_process(
+            &proc_root,
+            200,
+            &["Xvfb", ":99", "-screen", "0", "800x600x24"],
+        );
+        std::fs::write(tmp.join(".X99-lock"), "200\n").unwrap();
+        assert_eq!(authority(99), None);
+
+        // An X server with its own file gets that file, not the session's.
+        let own = dir.path().join("own.auth");
+        std::fs::write(&own, "cookie").unwrap();
+        fake_process(
+            &proc_root,
+            300,
+            &["/usr/bin/Xorg", ":5", "-auth", own.to_str().unwrap()],
+        );
+        std::fs::write(tmp.join(".X5-lock"), "300").unwrap();
+        assert_eq!(authority(5), Some(own));
+        // ...unless that file is missing.
+        fake_process(
+            &proc_root,
+            301,
+            &["/usr/bin/Xorg", ":6", "-auth", "/nonexistent/auth"],
+        );
+        std::fs::write(tmp.join(".X6-lock"), "301").unwrap();
+        assert_eq!(authority(6), None);
+
+        // No server, a dead holder or a garbled lock: nothing.
+        assert_eq!(authority(7), None);
+        std::fs::write(tmp.join(".X8-lock"), "999").unwrap();
+        assert_eq!(authority(8), None);
+        std::fs::write(tmp.join(".X9-lock"), "../100").unwrap();
+        assert_eq!(authority(9), None);
+        // A compositor owned by someone else does not hand out our file.
+        assert_eq!(
+            x11_authority(1, uid.wrapping_add(1), &proc_root, &tmp, Some(&run)),
+            None
+        );
     }
 
     #[test]

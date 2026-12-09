@@ -7,6 +7,8 @@
 //! no third-party provenance or license restrictions. [`lod_rock_glb`] (three `_LOD<n>` meshes)
 //! and [`smoke_flipbook_png`] (a particle flipbook sheet) exercise level of detail and particles. The animated samples double as test
 //! fixtures for skinning, morph targets, vertex colors and every animation interpolation mode.
+//! [`physics_yard_glb`] carries its collision in the glTF physics extensions
+//! (`OMI_physics_body`, `OMI_physics_shape`), as Godot exports it.
 
 use glam::{Mat4, Quat, Vec2, Vec3};
 
@@ -624,6 +626,88 @@ pub fn smoke_flipbook_pixels() -> (u32, u32, Vec<u8>) {
 pub fn smoke_flipbook_png() -> Result<Vec<u8>, RenderError> {
     let (w, h, rgba) = smoke_flipbook_pixels();
     encode_png(w, h, &rgba)
+}
+
+/// Node names of [`physics_yard_glb`], in node order.
+pub const YARD_NODES: [&str; 6] = [
+    "GroundVisual",
+    "GroundCollider",
+    "Terrain",
+    "CrateCollider",
+    "Crate",
+    "Zone",
+];
+
+/// A yard whose collision comes from the glTF physics extensions: a static `Terrain` drawn by
+/// a 10 m plane (`GroundVisual`) but colliding with a separate 40 m collision plane that no
+/// node draws (`GroundCollider`, a trimesh shape of mesh 1); a dynamic 2 kg `Crate` at
+/// (12, 3, 0) whose `CrateCollider` child is the convex hull of a unit cube (mesh 2); and a
+/// 2 m trigger box `Zone` at (-5, 1, 0). Node order is [`YARD_NODES`].
+pub fn physics_yard_glb() -> Result<Vec<u8>, RenderError> {
+    use gltf::json::Value;
+    let obj = |s: &str| -> Result<Value, RenderError> {
+        gltf::json::deserialize::from_str(s).map_err(|e| RenderError::Gltf(e.to_string()))
+    };
+    let mut b = GlbBuilder::new();
+    let attrs = PrimitiveAttributes::default();
+    let visual = b.add_mesh(
+        "GroundVisual",
+        &[(&MeshData::plane(Vec2::splat(10.0), 1), None, attrs)],
+    );
+    b.add_mesh(
+        "GroundCollision",
+        &[(&MeshData::plane(Vec2::splat(40.0), 1), None, attrs)],
+    );
+    b.add_mesh("CrateCollision", &[(&MeshData::cube(1.0), None, attrs)]);
+    let ground_visual = b.add_node(GlbNode {
+        name: "GroundVisual".into(),
+        mesh: Some(visual),
+        ..GlbNode::default()
+    });
+    let ground_collider = b.add_node(GlbNode {
+        name: "GroundCollider".into(),
+        ..GlbNode::default()
+    });
+    let terrain = b.add_node(GlbNode {
+        name: "Terrain".into(),
+        children: vec![ground_visual, ground_collider],
+        ..GlbNode::default()
+    });
+    let crate_collider = b.add_node(GlbNode {
+        name: "CrateCollider".into(),
+        ..GlbNode::default()
+    });
+    let crate_body = b.add_node(GlbNode {
+        name: "Crate".into(),
+        translation: [12.0, 3.0, 0.0],
+        children: vec![crate_collider],
+        ..GlbNode::default()
+    });
+    let zone = b.add_node(GlbNode {
+        name: "Zone".into(),
+        translation: [-5.0, 1.0, 0.0],
+        ..GlbNode::default()
+    });
+    b.set_scene_roots(vec![terrain, crate_body, zone]);
+    b.add_extension(
+        "OMI_physics_shape",
+        obj(r#"{"shapes": [
+            {"type": "trimesh", "trimesh": {"mesh": 1}},
+            {"type": "convex", "convex": {"mesh": 2}},
+            {"type": "box", "box": {"size": [2, 2, 2]}}
+        ]}"#)?,
+    );
+    let body = "OMI_physics_body";
+    b.add_node_extension(terrain, body, obj(r#"{"motion": {"type": "static"}}"#)?);
+    b.add_node_extension(ground_collider, body, obj(r#"{"collider": {"shape": 0}}"#)?);
+    b.add_node_extension(
+        crate_body,
+        body,
+        obj(r#"{"motion": {"type": "dynamic", "mass": 2.0}}"#)?,
+    );
+    b.add_node_extension(crate_collider, body, obj(r#"{"collider": {"shape": 1}}"#)?);
+    b.add_node_extension(zone, body, obj(r#"{"trigger": {"shape": 2}}"#)?);
+    b.to_glb()
 }
 
 #[cfg(test)]

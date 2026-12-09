@@ -8,6 +8,10 @@
 //! the same [`TextStyle`], which guarantees that measured sizes, wrap points and ellipses are
 //! the ones that get drawn.
 //!
+//! Right-to-left and mixed-direction text is reordered into visual order before egui sees it
+//! ([`super::bidi`], through [`TextMeasurer::visual`]); styles without right-to-left text are
+//! passed through untouched.
+//!
 //! Font files are untrusted: they are size-bounded and parsed with `ab_glyph` before egui sees
 //! them (egui panics on malformed fonts), and the number of loaded fonts is bounded.
 
@@ -17,7 +21,7 @@ use std::sync::Arc;
 
 use ember_core::assets::{AssetSource, normalize_path};
 use ember_core::glam::{Vec2, Vec4};
-use ember_core::ui::UiHAlign;
+use ember_core::ui::{MAX_FALLBACK_FONTS, UiHAlign, UiText, UiTextDirection};
 
 /// Largest accepted font file.
 pub const MAX_FONT_BYTES: usize = 16 << 20;
@@ -28,14 +32,29 @@ pub const MAX_TEXT_BYTES: usize = 16 * 1024;
 /// Font sizes are clamped to this range (pixels).
 pub const FONT_PX_RANGE: (f32, f32) = (1.0, 512.0);
 
-/// A loaded font asset. Cheap to clone; equality is by asset path.
+/// A loaded font asset, or a fallback chain of them. Cheap to clone; equality is by key.
+///
+/// A chain lists faces in search order: egui takes each glyph from the first face that has
+/// it, then from the built-in fonts. The built-in fonts may also stand first (a chain whose
+/// primary font is the built-in one, with project fonts for the scripts it lacks).
 #[derive(Clone)]
 pub struct UiFont(Arc<UiFontData>);
 
 struct UiFontData {
     key: String,
-    bytes: Vec<u8>,
+    faces: Vec<FontFace>,
 }
+
+/// One face of a [`UiFont`]: a font file, or the built-in fonts (`bytes: None`).
+#[derive(Clone)]
+struct FontFace {
+    path: String,
+    bytes: Option<Arc<[u8]>>,
+}
+
+/// Separates the face paths of a chain's key: asset paths cannot contain it
+/// ([`normalize_path`] rejects it), so a chain's key never equals a single font's.
+const CHAIN_SEPARATOR: char = '\0';
 
 impl UiFont {
     /// Validates and wraps font bytes (`.ttf`/`.otf`) loaded from `key`.
@@ -50,18 +69,58 @@ impl UiFont {
             .map_err(|e| format!("{key}: not a valid TrueType/OpenType font ({e})"))?;
         Ok(Self(Arc::new(UiFontData {
             key: key.to_string(),
-            bytes,
+            faces: vec![FontFace {
+                path: key.to_string(),
+                bytes: Some(bytes.into()),
+            }],
         })))
     }
 
-    /// The asset path (also the egui font family name).
+    /// `primary` (`None`: the built-in fonts) followed by `fallbacks` in order, without
+    /// repeated faces. `None` when that is just the built-in fonts; `primary` itself when
+    /// the fallbacks add nothing.
+    pub fn chain(primary: Option<&UiFont>, fallbacks: &[UiFont]) -> Option<UiFont> {
+        let mut faces: Vec<FontFace> = match primary {
+            Some(p) => p.0.faces.clone(),
+            None => vec![FontFace {
+                path: String::new(),
+                bytes: None,
+            }],
+        };
+        for face in fallbacks.iter().flat_map(|f| f.0.faces.iter()) {
+            if !faces.iter().any(|g| g.path == face.path) {
+                faces.push(face.clone());
+            }
+        }
+        if faces.len() == 1 {
+            return primary.cloned();
+        }
+        let key = faces
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect::<Vec<_>>()
+            .join(&CHAIN_SEPARATOR.to_string());
+        Some(Self(Arc::new(UiFontData { key, faces })))
+    }
+
+    /// The asset path, or for a chain the face paths joined by NUL characters (the built-in
+    /// fonts as an empty path). Also the egui font family name.
     pub fn key(&self) -> &str {
         &self.0.key
     }
 
-    /// The font file's bytes.
+    /// The asset paths of the faces in search order (`""`: the built-in fonts).
+    pub fn faces(&self) -> impl Iterator<Item = &str> {
+        self.0.faces.iter().map(|f| f.path.as_str())
+    }
+
+    /// The first face's font file (empty when the chain starts with the built-in fonts).
     pub fn bytes(&self) -> &[u8] {
-        &self.0.bytes
+        self.0
+            .faces
+            .first()
+            .and_then(|f| f.bytes.as_deref())
+            .unwrap_or_default()
     }
 }
 
@@ -77,32 +136,72 @@ impl std::fmt::Debug for UiFont {
     }
 }
 
-/// egui font definitions with the default fonts plus `fonts`, each as a family named after its
-/// asset path that falls back to the default proportional fonts for missing glyphs.
+/// egui font definitions with the default fonts plus `fonts`, each as a family named after
+/// its key: its faces in order, then the default proportional fonts for missing glyphs. Font
+/// files shared by several chains are registered once.
 pub fn font_definitions<'a>(fonts: impl IntoIterator<Item = &'a UiFont>) -> egui::FontDefinitions {
     let mut defs = egui::FontDefinitions::default();
-    let fallback = defs
+    // Hack (egui's bundled monospace font) covers arrows, box drawing and geometric shapes
+    // (▼ ► ✓) that Ubuntu-Light lacks: game UI draws them instead of empty boxes.
+    if let Some(p) = defs.families.get_mut(&egui::FontFamily::Proportional)
+        && !p.iter().any(|f| f == "Hack")
+    {
+        p.push("Hack".to_string());
+    }
+    let builtin = defs
         .families
         .get(&egui::FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
     for font in fonts {
-        defs.font_data.insert(
-            font.key().to_string(),
-            egui::FontData::from_owned(font.bytes().to_vec()).into(),
-        );
-        let mut family = vec![font.key().to_string()];
-        family.extend(fallback.iter().cloned());
+        let mut family: Vec<String> = Vec::new();
+        for face in &font.0.faces {
+            let names = match &face.bytes {
+                Some(bytes) => {
+                    if !defs.font_data.contains_key(&face.path) {
+                        defs.font_data.insert(
+                            face.path.clone(),
+                            egui::FontData::from_owned(bytes.to_vec()).into(),
+                        );
+                    }
+                    std::slice::from_ref(&face.path)
+                }
+                None => builtin.as_slice(),
+            };
+            for name in names {
+                if !family.contains(name) {
+                    family.push(name.clone());
+                }
+            }
+        }
+        for name in &builtin {
+            if !family.contains(name) {
+                family.push(name.clone());
+            }
+        }
         defs.families
             .insert(egui::FontFamily::Name(font.key().into()), family);
     }
     defs
 }
 
-/// Fonts loaded from a game's assets, by path.
+/// An egui context for game-UI text: the built-in fonts of [`font_definitions`] (set before
+/// any custom font loads, so measuring and drawing always use the same fallbacks).
+pub fn ui_context() -> egui::Context {
+    let ctx = egui::Context::default();
+    ctx.set_fonts(font_definitions(std::iter::empty()));
+    ctx
+}
+
+/// Most distinct fallback chains a game may use.
+pub const MAX_FONT_CHAINS: usize = 64;
+
+/// Fonts loaded from a game's assets, by path, and the fallback chains built from them.
 #[derive(Default)]
 pub struct UiFonts {
     loaded: BTreeMap<String, Option<UiFont>>,
+    /// Chains by (primary path, fallback paths); `None` when the chain adds nothing.
+    chains: BTreeMap<(String, Vec<String>), Option<UiFont>>,
     errors: Vec<String>,
 }
 
@@ -137,6 +236,46 @@ impl UiFonts {
         font
     }
 
+    /// The font of `primary` with `fallbacks` searched in order for glyphs it lacks (both
+    /// loaded on first use, at most [`MAX_FALLBACK_FONTS`] fallbacks). An empty `primary`
+    /// stands for the built-in fonts. Fonts that fail to load are reported once and left out
+    /// of the chain; past [`MAX_FONT_CHAINS`] distinct chains, new ones use `primary` alone.
+    pub fn chain(
+        &mut self,
+        assets: &dyn AssetSource,
+        primary: &str,
+        fallbacks: &[String],
+    ) -> Option<UiFont> {
+        let first = self.get(assets, primary);
+        let fallbacks = &fallbacks[..fallbacks.len().min(MAX_FALLBACK_FONTS)];
+        if fallbacks.iter().all(|f| f.is_empty()) {
+            return first;
+        }
+        let id = (primary.to_string(), fallbacks.to_vec());
+        if let Some(c) = self.chains.get(&id) {
+            return c.clone().or(first);
+        }
+        if self.chains.len() >= MAX_FONT_CHAINS {
+            self.errors.push(format!(
+                "{primary}: more than {MAX_FONT_CHAINS} font fallback chains in use"
+            ));
+            self.chains.insert(id, None);
+            return first;
+        }
+        let faces: Vec<UiFont> = fallbacks
+            .iter()
+            .filter_map(|f| self.get(assets, f))
+            .collect();
+        let chain = UiFont::chain(first.as_ref(), &faces).filter(|c| Some(c) != first.as_ref());
+        self.chains.insert(id, chain.clone());
+        chain.or(first)
+    }
+
+    /// The font (or fallback chain) of a text element.
+    pub fn for_text(&mut self, assets: &dyn AssetSource, text: &UiText) -> Option<UiFont> {
+        self.chain(assets, &text.font, &text.fallback_fonts)
+    }
+
     fn load(&self, assets: &dyn AssetSource, path: &str) -> Result<UiFont, String> {
         let norm = normalize_path(path).map_err(|e| format!("{path}: {e}"))?;
         let lower = norm.to_ascii_lowercase();
@@ -150,9 +289,14 @@ impl UiFonts {
         UiFont::from_bytes(path, bytes)
     }
 
-    /// Every successfully loaded font, in path order.
+    /// Every successfully loaded font in path order, then every fallback chain.
     pub fn all(&self) -> Vec<UiFont> {
-        self.loaded.values().flatten().cloned().collect()
+        self.loaded
+            .values()
+            .chain(self.chains.values())
+            .flatten()
+            .cloned()
+            .collect()
     }
 
     /// Load errors since the last call.
@@ -160,9 +304,10 @@ impl UiFonts {
         std::mem::take(&mut self.errors)
     }
 
-    /// Forgets every font (they reload on next use).
+    /// Forgets every font and chain (they reload on next use).
     pub fn clear(&mut self) {
         self.loaded.clear();
+        self.chains.clear();
     }
 }
 
@@ -280,6 +425,11 @@ pub struct TextStyle {
     pub ellipsis: bool,
     /// Alignment of rows relative to each other.
     pub align: UiHAlign,
+    /// Paragraph direction (right-to-left text is reordered by [`TextMeasurer::visual`]).
+    pub direction: UiTextDirection,
+    /// Already in visual order with lines broken (the output of [`TextMeasurer::visual`]):
+    /// drawn exactly as given.
+    pub visual: bool,
 }
 
 impl TextStyle {
@@ -297,6 +447,8 @@ impl TextStyle {
             max_rows: 0,
             ellipsis: false,
             align: UiHAlign::Left,
+            direction: UiTextDirection::Auto,
+            visual: false,
         }
     }
 
@@ -317,6 +469,8 @@ impl TextStyle {
         self.wrap_width.to_bits().hash(&mut h);
         self.max_rows.hash(&mut h);
         self.ellipsis.hash(&mut h);
+        self.direction.hash(&mut h);
+        self.visual.hash(&mut h);
         h.finish()
     }
 }
@@ -406,6 +560,8 @@ pub struct TextMeasurer {
     fonts: Vec<String>,
     in_pass: bool,
     cache: HashMap<u64, TextMetrics>,
+    /// Visual (reordered) styles of right-to-left text, by the logical style's key.
+    visual_cache: HashMap<u64, TextStyle>,
     painter: Option<egui::Painter>,
 }
 
@@ -431,10 +587,11 @@ impl TextMeasurer {
     /// A measurer with the built-in fonts.
     pub fn new() -> Self {
         Self {
-            ctx: egui::Context::default(),
+            ctx: ui_context(),
             fonts: Vec::new(),
             in_pass: false,
             cache: HashMap::new(),
+            visual_cache: HashMap::new(),
             painter: None,
         }
     }
@@ -449,6 +606,7 @@ impl TextMeasurer {
         self.ctx.set_fonts(font_definitions(fonts));
         self.fonts = keys;
         self.cache.clear();
+        self.visual_cache.clear();
     }
 
     fn painter(&mut self) -> &egui::Painter {
@@ -472,13 +630,18 @@ impl TextMeasurer {
     }
 
     /// Lays out `style` and returns its extent. A font that is not registered with
-    /// [`TextMeasurer::set_fonts`] falls back to the built-in font.
+    /// [`TextMeasurer::set_fonts`] falls back to the built-in font. Right-to-left text is
+    /// measured as [`TextMeasurer::visual`] lays it out.
     pub fn measure(&mut self, style: &TextStyle) -> TextMetrics {
         let key = style.cache_key();
         if let Some(m) = self.cache.get(&key) {
             return *m;
         }
-        let mut style = style.clone();
+        let mut style = if super::bidi::needs_bidi(style) {
+            self.visual(style)
+        } else {
+            style.clone()
+        };
         if let Some(f) = &style.font
             && !self.fonts.iter().any(|k| k == f.key())
         {
@@ -496,6 +659,60 @@ impl TextMeasurer {
         }
         self.cache.insert(key, metrics);
         metrics
+    }
+
+    /// `style` in visual order, ready to draw: right-to-left and mixed-direction paragraphs
+    /// are broken into lines and reordered (see [`super::bidi`]). Styles without
+    /// right-to-left text come back unchanged. Results are cached.
+    pub fn visual(&mut self, style: &TextStyle) -> TextStyle {
+        if !super::bidi::needs_bidi(style) {
+            return style.clone();
+        }
+        let key = style.cache_key();
+        if let Some(v) = self.visual_cache.get(&key) {
+            return v.clone();
+        }
+        let font = style.font.clone();
+        let parsed = font
+            .as_ref()
+            .and_then(|f| ab_glyph::FontRef::try_from_slice(f.bytes()).ok());
+        let covered = parsed.as_ref().map(|f| {
+            move |c: char| {
+                use ab_glyph::Font as _;
+                f.glyph_id(c).0 != 0
+            }
+        });
+        let size = style.size;
+        let line_spacing = style.line_spacing;
+        let mut measure = |text: &str| self.raw_width(font.as_ref(), size, line_spacing, text);
+        let v = super::bidi::visual_style(
+            style,
+            covered.as_ref().map(|c| c as &dyn Fn(char) -> bool),
+            &mut measure,
+        );
+        if self.visual_cache.len() >= MAX_CACHED_MEASUREMENTS {
+            self.visual_cache.clear();
+        }
+        self.visual_cache.insert(key, v.clone());
+        v
+    }
+
+    /// Width of `text` laid out as one run in logical order (no reordering).
+    pub fn raw_width(
+        &mut self,
+        font: Option<&UiFont>,
+        size: f32,
+        line_spacing: f32,
+        text: &str,
+    ) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let mut style = TextStyle::plain(text, size, Vec4::ONE);
+        style.font = font.cloned();
+        style.line_spacing = line_spacing;
+        style.visual = true;
+        self.measure(&style).size.x
     }
 
     /// Height of one row of text at `size` pixels with `line_spacing`.
@@ -684,5 +901,145 @@ mod tests {
         let prop_w = m.measure(&TextStyle::plain("WWWW", 20.0, white())).size.x;
         assert!(prop_w > prop_i * 1.5, "proportional: {prop_i} vs {prop_w}");
         m.finish();
+    }
+
+    fn sandbox_assets() -> ember_core::assets::FsAssetSource {
+        ember_core::assets::FsAssetSource::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../projects/sandbox"
+        ))
+    }
+
+    const HEBREW: &str = "assets/fonts/NotoSansHebrew-Regular.ttf";
+    const MONO: &str = "assets/fonts/JetBrainsMono-Regular.ttf";
+
+    /// Width of `text` in `font` with the measurer knowing `fonts`.
+    fn width(m: &mut TextMeasurer, font: Option<&UiFont>, text: &str) -> f32 {
+        let mut style = TextStyle::plain(text, 20.0, white());
+        style.font = font.cloned();
+        m.measure(&style).size.x
+    }
+
+    #[test]
+    fn fallback_chains_take_missing_glyphs_from_the_next_face() {
+        let assets = sandbox_assets();
+        let mut fonts = UiFonts::default();
+        // Noto Sans Hebrew has no Latin letters: alone, they come from the built-in
+        // (proportional) font; with JetBrains Mono as fallback, from the monospace one.
+        let hebrew = fonts.get(&assets, HEBREW).unwrap();
+        let chain = fonts.chain(&assets, HEBREW, &[MONO.to_string()]).unwrap();
+        assert_eq!(chain.faces().collect::<Vec<_>>(), [HEBREW, MONO]);
+        assert_ne!(chain, hebrew);
+        let mut m = TextMeasurer::new();
+        m.set_fonts(&fonts.all());
+        let (i, w) = (
+            width(&mut m, Some(&hebrew), "iiii"),
+            width(&mut m, Some(&hebrew), "WWWW"),
+        );
+        assert!(w > i * 1.5, "built-in fallback is proportional: {i} vs {w}");
+        let (i, w) = (
+            width(&mut m, Some(&chain), "iiii"),
+            width(&mut m, Some(&chain), "WWWW"),
+        );
+        assert!((i - w).abs() < 0.5, "the mono fallback is used: {i} vs {w}");
+        // Hebrew still comes from the primary face, and a mixed line is the sum of its runs.
+        let aleph = width(&mut m, Some(&hebrew), "אבג");
+        assert!((width(&mut m, Some(&chain), "אבג") - aleph).abs() < 0.5);
+        let mixed = width(&mut m, Some(&chain), "iiiiאבג");
+        assert!(
+            (mixed - (i + aleph)).abs() < 1.0,
+            "{mixed} vs {}",
+            i + aleph
+        );
+        // Measuring is deterministic and cached per chain.
+        assert_eq!(width(&mut m, Some(&chain), "iiii"), i);
+        m.finish();
+        assert!(fonts.take_errors().is_empty());
+    }
+
+    #[test]
+    fn chains_are_shared_deduplicated_and_tolerate_missing_fonts() {
+        let assets = sandbox_assets();
+        let mut fonts = UiFonts::default();
+        let a = fonts.chain(&assets, HEBREW, &[MONO.to_string()]).unwrap();
+        let b = fonts.chain(&assets, HEBREW, &[MONO.to_string()]).unwrap();
+        assert!(Arc::ptr_eq(&a.0, &b.0), "one chain per (font, fallbacks)");
+        // Repeated faces are dropped; a fallback equal to the primary adds nothing.
+        let same = fonts
+            .chain(&assets, MONO, &[MONO.to_string(), String::new()])
+            .unwrap();
+        assert_eq!(same.key(), MONO);
+        // A missing fallback is reported once and left out.
+        let partial = fonts
+            .chain(
+                &assets,
+                HEBREW,
+                &["assets/fonts/Missing.ttf".to_string(), MONO.to_string()],
+            )
+            .unwrap();
+        assert_eq!(partial, a);
+        assert_eq!(fonts.take_errors().len(), 1);
+        // The built-in font can come first.
+        let builtin_first = fonts.chain(&assets, "", &[MONO.to_string()]).unwrap();
+        assert_eq!(builtin_first.faces().collect::<Vec<_>>(), ["", MONO]);
+        assert!(builtin_first.bytes().is_empty());
+        assert!(fonts.chain(&assets, "", &[]).is_none());
+        // Chain keys never equal a single font's key, and every family is registered.
+        let all = fonts.all();
+        let defs = font_definitions(&all);
+        for f in &all {
+            let family = &defs.families[&egui::FontFamily::Name(f.key().into())];
+            assert!(family.iter().any(|n| n == "Ubuntu-Light"), "{family:?}");
+        }
+        let chain_family = &defs.families[&egui::FontFamily::Name(a.key().into())];
+        assert_eq!(&chain_family[..2], [HEBREW, MONO]);
+        let builtin_family = &defs.families[&egui::FontFamily::Name(builtin_first.key().into())];
+        assert_eq!(
+            builtin_family.first().map(String::as_str),
+            Some("Ubuntu-Light")
+        );
+        assert!(builtin_family.iter().position(|n| n == MONO) > Some(0));
+        // Font files are registered once, however many chains use them.
+        assert_eq!(
+            defs.font_data.keys().filter(|k| k.as_str() == MONO).count(),
+            1
+        );
+        // The built-in-first chain draws Latin text with the built-in font.
+        let mut m = TextMeasurer::new();
+        m.set_fonts(&all);
+        assert_eq!(
+            width(&mut m, Some(&builtin_first), "iiii"),
+            width(&mut m, None, "iiii")
+        );
+        m.finish();
+    }
+
+    #[test]
+    fn fallback_lists_and_chain_counts_are_bounded() {
+        let assets = sandbox_assets();
+        let mut fonts = UiFonts::default();
+        // Fallbacks past the limit are ignored (the mono font is the 9th entry).
+        let mut many = vec![HEBREW.to_string(); MAX_FALLBACK_FONTS];
+        many.push(MONO.to_string());
+        assert!(
+            fonts
+                .chain(&assets, "", &many)
+                .unwrap()
+                .faces()
+                .all(|f| f != MONO)
+        );
+        // That was one chain; fill up to the limit with distinct fallback lists (empty
+        // entries in the positions of the bits of `i`).
+        for i in 1..MAX_FONT_CHAINS {
+            let list: Vec<String> = (0..MAX_FALLBACK_FONTS)
+                .map(|b| if i >> b & 1 == 1 { MONO } else { "" }.to_string())
+                .collect();
+            assert!(fonts.chain(&assets, "", &list).is_some());
+        }
+        fonts.take_errors();
+        // Past the limit, a new chain falls back to its primary font with one error.
+        let over = fonts.chain(&assets, HEBREW, &[MONO.to_string(), MONO.to_string()]);
+        assert_eq!(over.map(|f| f.key().to_string()).as_deref(), Some(HEBREW));
+        assert_eq!(fonts.take_errors().len(), 1);
     }
 }

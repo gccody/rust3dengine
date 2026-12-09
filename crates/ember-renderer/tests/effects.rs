@@ -7,8 +7,8 @@ mod common;
 use common::*;
 use ember_renderer::glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use ember_renderer::{
-    CameraDesc, DepthOfFieldSettings, DirectionalLightDesc, DofQuality, DrawItem, FrameDesc,
-    MaterialParams, MeshData, ParticleBatch, ParticleBlendMode, ParticleInstance,
+    CameraDesc, DepthOfFieldSettings, DirectionalLightDesc, DofQuality, DrawChanges, DrawItem,
+    FrameDesc, MaterialParams, MeshData, ParticleBatch, ParticleBlendMode, ParticleInstance,
     ReflectionProbeDesc, RenderSettings, StylizedShading, Tonemapper,
 };
 
@@ -455,6 +455,220 @@ fn reflection_probes_replace_the_sky_inside_their_volume() {
 }
 
 #[test]
+fn probe_refreshes_render_a_few_faces_at_a_time() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let mut room = red_room(&mut renderer, &ctx);
+    let probe = {
+        let frame = FrameDesc {
+            draws: &room.draws,
+            ..FrameDesc::new(room.camera, &room.settings)
+        };
+        renderer
+            .capture_reflection_probe(&ctx, &frame, Vec3::ZERO, 32)
+            .expect("capture")
+    };
+    let probes = [ReflectionProbeDesc {
+        probe,
+        transform: Mat4::from_scale(Vec3::splat(10.0)),
+        capture_position: Vec3::ZERO,
+        box_projection: true,
+        blend_distance: 0.0,
+        intensity: 1.0,
+        priority: 0,
+    }];
+    let (cx, cy) = project(&room.camera, SIZE, SIZE, Vec3::ZERO);
+    // The walls turn green; the probe still shows the red room until a refresh completes.
+    room.draws[0].material = MaterialParams {
+        double_sided: true,
+        ..emissive(Vec3::new(0.0, 0.8, 0.0))
+    };
+    let frame = FrameDesc {
+        draws: &room.draws,
+        reflection_probes: &probes,
+        ..FrameDesc::new(room.camera, &room.settings)
+    };
+    let shown = |renderer: &mut ember_renderer::Renderer| {
+        render(renderer, &ctx, &frame, SIZE, SIZE).mean_rgb(cx, cy, 2)
+    };
+    let mut steps = Vec::new();
+    for _ in 0..3 {
+        let step = renderer
+            .refresh_reflection_probe(&ctx, probe, &frame, Vec3::ZERO, 32, 2)
+            .expect("refresh");
+        steps.push((step, shown(&mut renderer)));
+    }
+    for (i, (step, c)) in steps.iter().enumerate() {
+        assert_eq!(step.faces, 2);
+        if i < 2 {
+            assert!(!step.completed);
+            assert!(c.x > c.y * 2.0, "step {i}: still the old capture: {c}");
+        } else {
+            assert!(step.completed, "the third call renders faces 5 and 6");
+            assert!(c.y > c.x * 2.0, "the refreshed capture is green: {c}");
+        }
+    }
+    assert_eq!(renderer.probe_faces_rendered(), 6);
+    // Asking for more faces than a cycle has left renders only those; a new position
+    // restarts the cycle.
+    let step = renderer
+        .refresh_reflection_probe(&ctx, probe, &frame, Vec3::ZERO, 32, 4)
+        .unwrap();
+    assert_eq!((step.faces, step.completed), (4, false));
+    let step = renderer
+        .refresh_reflection_probe(&ctx, probe, &frame, Vec3::ZERO, 32, 6)
+        .unwrap();
+    assert_eq!((step.faces, step.completed), (2, true));
+    renderer
+        .refresh_reflection_probe(&ctx, probe, &frame, Vec3::ZERO, 32, 3)
+        .unwrap();
+    let step = renderer
+        .refresh_reflection_probe(&ctx, probe, &frame, Vec3::X, 32, 6)
+        .unwrap();
+    assert_eq!(
+        (step.faces, step.completed),
+        (6, true),
+        "moved: a whole new cycle"
+    );
+    // Garbage is refused.
+    assert!(
+        renderer
+            .refresh_reflection_probe(&ctx, probe, &frame, Vec3::NAN, 32, 1)
+            .is_err()
+    );
+    assert!(renderer.destroy_reflection_probe(probe));
+    assert!(
+        renderer
+            .refresh_reflection_probe(&ctx, probe, &frame, Vec3::ZERO, 32, 1)
+            .is_err(),
+        "a destroyed probe"
+    );
+}
+
+/// Probe captures prepare draws into storage of their own: a probe refreshed over several
+/// frames prepares only the draws that changed (like the main view), the main view keeps
+/// its prepared draws across the captures, and the result is what a renderer capturing
+/// from scratch shows.
+#[test]
+fn captures_keep_their_own_prepared_draws() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let mut reference = ember_renderer::Renderer::new(&ctx, FORMAT).expect("renderer creation");
+    let mut room = red_room(&mut renderer, &ctx);
+    red_room(&mut reference, &ctx);
+    let block = renderer.create_mesh(&ctx, &MeshData::cube(1.5));
+    reference.create_mesh(&ctx, &MeshData::cube(1.5));
+    for i in 0..4 {
+        let at = Vec3::new(i as f32 * 3.0 - 4.5, -3.0, -6.0);
+        room.draws.push(draw(
+            block,
+            emissive(Vec3::new(0.1, 0.1, 0.9)),
+            Mat4::from_translation(at),
+            false,
+        ));
+    }
+    let n = room.draws.len() as u64;
+    let changes = |revision, base, kept, changed| DrawChanges {
+        revision,
+        base,
+        kept,
+        changed,
+    };
+    let (camera, settings) = (room.camera, room.settings.clone());
+    let frame = |draws, draw_changes, probes| FrameDesc {
+        draws,
+        draw_changes,
+        reflection_probes: probes,
+        ..FrameDesc::new(camera, &settings)
+    };
+    let probe = renderer
+        .capture_reflection_probe(
+            &ctx,
+            &frame(&room.draws, Some(changes(1, None, 0, &[])), &[]),
+            Vec3::ZERO,
+            32,
+        )
+        .expect("capture");
+    let probes = [ReflectionProbeDesc {
+        probe,
+        transform: Mat4::from_scale(Vec3::splat(10.0)),
+        capture_position: Vec3::ZERO,
+        box_projection: true,
+        blend_distance: 0.0,
+        intensity: 1.0,
+        priority: 0,
+    }];
+    assert_eq!(
+        renderer.draws_prepared(),
+        n,
+        "the capture's six faces share them"
+    );
+    let kept = n as u32;
+    render(
+        &mut renderer,
+        &ctx,
+        &frame(&room.draws, Some(changes(1, None, 0, &[])), &probes),
+        SIZE,
+        SIZE,
+    );
+    assert_eq!(renderer.draws_prepared(), 2 * n);
+
+    // One block moves: refreshing faces prepares it alone, and so does the main view.
+    let mut moved_draws = room.draws.clone();
+    moved_draws[3].transform = Mat4::from_translation(Vec3::new(0.0, 3.0, -6.0));
+    let moved = frame(&moved_draws, Some(changes(2, Some(1), kept, &[3])), &probes);
+    renderer
+        .refresh_reflection_probe(&ctx, probe, &moved, Vec3::ZERO, 32, 2)
+        .unwrap();
+    assert_eq!(renderer.draws_prepared(), 2 * n + 1);
+    render(&mut renderer, &ctx, &moved, SIZE, SIZE);
+    assert_eq!(
+        renderer.draws_prepared(),
+        2 * n + 2,
+        "the main view kept its draws across the capture"
+    );
+    renderer
+        .refresh_reflection_probe(&ctx, probe, &moved, Vec3::ZERO, 32, 2)
+        .unwrap();
+    let idle = frame(&moved_draws, Some(changes(3, Some(2), kept, &[])), &probes);
+    let step = renderer
+        .refresh_reflection_probe(&ctx, probe, &idle, Vec3::ZERO, 32, 2)
+        .unwrap();
+    assert!(step.completed);
+    assert_eq!(renderer.draws_prepared(), 2 * n + 2, "nothing else changed");
+    let image = render(&mut renderer, &ctx, &idle, SIZE, SIZE);
+
+    // A renderer that captures the final scene from scratch shows the same.
+    let fresh_probe = reference
+        .capture_reflection_probe(&ctx, &frame(&moved_draws, None, &[]), Vec3::ZERO, 32)
+        .unwrap();
+    let fresh_probes = [ReflectionProbeDesc {
+        probe: fresh_probe,
+        ..probes[0]
+    }];
+    let expected = render(
+        &mut reference,
+        &ctx,
+        &frame(&moved_draws, None, &fresh_probes),
+        SIZE,
+        SIZE,
+    );
+    let difference = image
+        .pixels
+        .iter()
+        .zip(&expected.pixels)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        difference <= 2,
+        "differs from a fresh capture by {difference}"
+    );
+}
+
+#[test]
 fn box_projection_corrects_reflection_parallax() {
     let Some((ctx, mut renderer)) = setup() else {
         return;
@@ -725,4 +939,52 @@ fn lit_particles_take_the_scene_light() {
     };
     let p = render(&mut renderer, &ctx, &frame, SIZE, SIZE).pixel(cx, cy);
     assert!(p[0] > 100, "{p:?}");
+
+    // A shadow-casting point light beside the puff, a cube between them: the cube's
+    // atlas shadow darkens the puff (beside it on screen, so it does not cover it).
+    let mut shadowed = settings.clone();
+    shadowed.shadows.enabled = true;
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(0.5));
+    let side = |renderer: &mut ember_renderer::Renderer, blocked: bool| {
+        let point = [ember_renderer::PointLightDesc {
+            position: Vec3::new(2.5, 0.0, 0.0),
+            color: Vec3::ONE,
+            intensity: 40.0,
+            range: 8.0,
+            cast_shadows: true,
+        }];
+        let at = if blocked {
+            Vec3::X * 1.4
+        } else {
+            Vec3::new(1.4, 3.0, 0.0)
+        };
+        let draws = [draw(
+            cube,
+            MaterialParams::color(Vec4::new(0.0, 0.0, 0.0, 1.0), 0.0, 1.0),
+            Mat4::from_translation(at),
+            true,
+        )];
+        let frame = FrameDesc {
+            draws: &draws,
+            particle_batches: &batches,
+            particles: &particles,
+            point_lights: &point,
+            ..FrameDesc::new(camera(), &shadowed)
+        };
+        let img = render(renderer, &ctx, &frame, SIZE, SIZE);
+        img.save(if blocked {
+            "particle_lit_shadowed"
+        } else {
+            "particle_lit_open"
+        });
+        img.pixel(cx, cy)
+    };
+    let open = side(&mut renderer, false);
+    let blocked = side(&mut renderer, true);
+    assert!(open[0] > 80, "the side light reaches it: {open:?}");
+    assert!(
+        (blocked[0] as f32) < open[0] as f32 * 0.4,
+        "the cube shadows it: {blocked:?} vs {open:?}"
+    );
+    renderer.destroy_mesh(cube);
 }

@@ -2,15 +2,15 @@
 //! meshes ([`ember_core::ParticleMesh`]).
 //!
 //! Billboards cannot show debris, leaves or shards turning in 3D, so such emitters draw a
-//! mesh per particle instead. The meshes go through the renderer's regular instanced mesh
-//! path (the render bridge turns each instance into a draw), which gives them the same
-//! lighting, shadows, fog and materials as any mesh renderer; one mesh shared by every
-//! particle of an emitter batches into a few instanced calls. This module only computes
-//! where each particle's mesh goes and its tint, so it is tested without a GPU.
+//! mesh per particle instead. Each emitter's instances go to the renderer as one
+//! [`ember_renderer::InstanceBatch`] over this frame's instance buffer, which gives them
+//! the same lighting, shadows, fog and materials as any mesh renderer in one instanced
+//! call per pass. This module only computes where each particle's mesh goes and its tint,
+//! so it is tested without a GPU.
 //!
-//! Every mesh particle is still a draw the CPU prepares (about 1 ms per thousand), so at
-//! most [`MAX_MESH_PARTICLES`] per emitter are drawn each frame, and the inspector warns
-//! above [`ember_core::particles::RECOMMENDED_MESH_PARTICLES`].
+//! The CPU still writes every instance's draw data each frame (about 0.1 ms per
+//! thousand), so at most [`MAX_MESH_PARTICLES`] per emitter are drawn each frame, and the
+//! inspector warns above [`ember_core::particles::RECOMMENDED_MESH_PARTICLES`].
 //!
 //! A particle's size scales the mesh uniformly (a size of 1 draws the mesh at its own
 //! size). Orientation follows [`MeshParticleAlign`]: a random axis per particle turned by
@@ -18,7 +18,7 @@
 //! by the rotation. Local-space emitters place their meshes with the emitter's drawn
 //! position and rotation (not its scale, like billboards).
 
-use ember_core::glam::{Mat4, Quat, Vec3, Vec4};
+use ember_core::glam::{Mat4, Quat, Vec3};
 use ember_core::particles::{
     MAX_MESH_PARTICLES, MeshParticleAlign, ParticleEmitter, SimulationSpace,
 };
@@ -26,16 +26,11 @@ use ember_core::{EntityId, World, world::Uid};
 
 use crate::particles::{Particle, ParticleState};
 
-/// One mesh particle of this frame.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MeshInstance {
-    /// World matrix of the mesh.
-    pub transform: Mat4,
-    /// Tint of the material's base colour (start colour × colour over lifetime, alpha
-    /// included). The emitter's intensity scales the material's emission instead, since a
-    /// base colour above 1 is not a surface colour.
-    pub color: Vec4,
-}
+/// One mesh particle of this frame: its world matrix and the tint of the material's base
+/// colour (start colour × colour over lifetime, alpha included; the emitter's intensity
+/// scales the material's emission instead, since a base colour above 1 is not a surface
+/// colour). The renderer's instance type, so the extraction is drawn as it is.
+pub use ember_renderer::MeshInstance;
 
 /// The mesh particles of one emitter: `instances[first .. first + count]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +153,7 @@ pub fn extract(world: &World, out: &mut MeshExtraction, transform_of: &dyn Fn(En
 
 #[cfg(test)]
 mod tests {
+    use ember_core::glam::Vec4;
     use ember_core::particles::{ParticleCurve, ParticleGradient, ParticleMesh};
 
     use super::*;
@@ -200,9 +196,9 @@ mod tests {
                 id,
                 ParticleEmitter {
                     rate: 0.0,
-                    max_particles: 30_000,
+                    max_particles: MAX_MESH_PARTICLES + 10_000,
                     lifetime: FloatRange { min: 5.0, max: 5.0 },
-                    // Three bursts at the start (one is at most 10 000).
+                    // Bursts at the start (one is at most 10 000).
                     bursts: vec![
                         ParticleBurst {
                             time: 0.0,
@@ -210,7 +206,7 @@ mod tests {
                             cycles: 1,
                             interval: 1.0,
                         };
-                        3
+                        (MAX_MESH_PARTICLES / 10_000 + 1) as usize
                     ],
                     ..emitter()
                 },

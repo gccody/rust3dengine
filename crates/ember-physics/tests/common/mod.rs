@@ -141,6 +141,15 @@ impl MeshProvider for TestMeshes {
             MeshSource::Primitive(p) => Err(format!("no primitive {p:?} in tests")),
         }
     }
+
+    /// Serves `"<path>#<mesh>"` entries for glTF mesh indices.
+    fn gltf_mesh(&self, path: &str, mesh: usize) -> Result<Arc<MeshGeometry>, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.meshes
+            .get(&format!("{path}#{mesh}"))
+            .cloned()
+            .ok_or_else(|| format!("{path} mesh {mesh}: not found"))
+    }
 }
 
 /// A flat square of side `2 * half` at height `y`, facing up.

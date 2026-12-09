@@ -34,6 +34,7 @@ use std::time::SystemTime;
 
 use ember_audio::DecodedClip;
 use ember_core::assets::{AssetSource, normalize_path};
+use ember_core::import_settings::TextureUse;
 use ember_core::lookdev;
 use ember_core::prefab::PrefabCache;
 use ember_core::scene::{SceneFile, SceneSettings};
@@ -43,9 +44,10 @@ use ember_core::{
 };
 use ember_renderer::TextureOptions;
 use ember_renderer::gltf_import::GltfScene;
-use ember_renderer::image_data::{Rgba8Image, RgbaF32Image};
+use ember_renderer::image_data::RgbaF32Image;
 
 use crate::state::GameState;
+use crate::texture_cache::TexturePixels;
 
 /// Most additive scenes loaded at the same time.
 pub const MAX_ADDITIVE_SCENES: usize = 256;
@@ -56,17 +58,17 @@ pub const DEFAULT_UPLOAD_BUDGET: u64 = 16 << 20;
 /// A decoded asset waiting for its GPU upload.
 #[derive(Debug)]
 pub enum DecodedAsset {
-    /// A texture, decoded for the color space it is sampled in.
+    /// A texture, decoded (or read compressed) for the way it is sampled.
     Texture {
         /// Asset path.
         path: String,
-        /// Used as sRGB color (`false`: linear data); the cache key of the texture.
-        srgb: bool,
+        /// How it is sampled; with the path, the cache key of the texture.
+        usage: TextureUse,
         /// Upload options from the texture's import settings (the color space the texture
-        /// is actually sampled in may differ from `srgb`).
+        /// is actually sampled in may differ from what `usage` suggests).
         options: TextureOptions,
-        /// Pixels, already fitted to the import settings' size.
-        image: Rgba8Image,
+        /// Pixels fitted to the import settings' size, or the compressed texture.
+        pixels: TexturePixels,
     },
     /// A parsed glTF model.
     Model {
@@ -92,10 +94,18 @@ impl DecodedAsset {
     /// Approximate upload size in bytes (used for budgeting and progress).
     pub fn size_bytes(&self) -> u64 {
         match self {
-            DecodedAsset::Texture { image, .. } => image.pixels.len() as u64,
+            DecodedAsset::Texture { pixels, .. } => pixels.byte_size(),
             DecodedAsset::Environment { image, .. } => image.pixels.len() as u64 * 4,
             DecodedAsset::Model { scene, .. } => {
-                let textures: usize = scene.textures.iter().map(|t| t.image.pixels.len()).sum();
+                let textures: usize = scene
+                    .textures
+                    .iter()
+                    .map(|t| {
+                        t.compressed
+                            .as_ref()
+                            .map_or(t.image.pixels.len(), |c| c.byte_size())
+                    })
+                    .sum();
                 let meshes: usize = scene
                     .meshes
                     .iter()
@@ -309,8 +319,8 @@ pub fn prepare_scene_cancellable(
 /// their color space, models and sound clips.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SceneAssets {
-    /// `(path, srgb)` of every texture a drawn material samples.
-    pub textures: BTreeSet<(String, bool)>,
+    /// `(path, use)` of every texture a drawn material, particle emitter or decal samples.
+    pub textures: BTreeSet<(String, TextureUse)>,
     /// glTF/GLB models.
     pub models: BTreeSet<String>,
     /// Audio clips.
@@ -321,17 +331,17 @@ pub struct SceneAssets {
     pub materials: BTreeSet<String>,
 }
 
-/// Adds the textures a material samples, with their color space, to `out`.
-pub fn add_material_textures(m: &Material, out: &mut BTreeSet<(String, bool)>) {
-    for (p, srgb) in [
-        (&m.base_color_texture, true),
-        (&m.metallic_roughness_texture, false),
-        (&m.normal_texture, false),
-        (&m.occlusion_texture, false),
-        (&m.emissive_texture, true),
+/// Adds the textures a material samples, with their use, to `out`.
+pub fn add_material_textures(m: &Material, out: &mut BTreeSet<(String, TextureUse)>) {
+    for (p, usage) in [
+        (&m.base_color_texture, TextureUse::Color),
+        (&m.metallic_roughness_texture, TextureUse::Data),
+        (&m.normal_texture, TextureUse::Normal),
+        (&m.occlusion_texture, TextureUse::Data),
+        (&m.emissive_texture, TextureUse::Color),
     ] {
         if let Some(p) = p.as_deref().filter(|p| !p.is_empty()) {
-            out.insert((p.to_string(), srgb));
+            out.insert((p.to_string(), usage));
         }
     }
 }
@@ -341,7 +351,7 @@ pub fn add_material_textures(m: &Material, out: &mut BTreeSet<(String, bool)>) {
 pub fn material_asset_textures(
     assets: &dyn AssetSource,
     materials: &BTreeSet<String>,
-) -> BTreeSet<(String, bool)> {
+) -> BTreeSet<(String, TextureUse)> {
     let mut out = BTreeSet::new();
     for path in materials {
         let Ok(path) = lookdev::material_path(path) else {
@@ -401,14 +411,17 @@ pub fn scene_assets(world: &World) -> SceneAssets {
     }
     for (_, e) in world.ecs().query::<(&Uid, &ParticleEmitter)>().iter() {
         if let Some(t) = &e.texture {
-            out.textures.insert((t.clone(), true));
+            out.textures.insert((t.clone(), TextureUse::Color));
         }
     }
     for (_, d) in world.ecs().query::<(&Uid, &ember_core::Decal)>().iter() {
         let d = d.sanitized();
-        for (t, srgb) in [(d.texture, true), (d.normal_texture, false)] {
+        for (t, usage) in [
+            (d.texture, TextureUse::Color),
+            (d.normal_texture, TextureUse::Normal),
+        ] {
             if let Some(t) = t {
-                out.textures.insert((t, srgb));
+                out.textures.insert((t, usage));
             }
         }
     }
@@ -455,15 +468,15 @@ fn decode_assets(
     if tick() {
         return (decoded, clips, errors);
     }
-    for (path, srgb) in used.textures {
-        let (options, problem) = crate::asset_import::texture_options(assets, &path, srgb);
+    for (path, usage) in used.textures {
+        let (options, problem) = crate::asset_import::texture_options(assets, &path, usage);
         errors.extend(problem);
-        match crate::asset_import::decode_texture(assets, &path, &options) {
-            Ok(image) => decoded.push(DecodedAsset::Texture {
+        match crate::texture_cache::load_texture(assets, &path, &options) {
+            Ok(pixels) => decoded.push(DecodedAsset::Texture {
                 path,
-                srgb,
+                usage,
                 options,
-                image,
+                pixels,
             }),
             Err(e) => errors.push(format!("{path}: {e}")),
         }
@@ -642,13 +655,17 @@ impl SceneJob {
                     };
                     p.fetch_max(f.to_bits(), Ordering::Relaxed);
                 };
-                let result = prepare_scene_cancellable(
-                    &assets,
-                    &job_path,
-                    Some(stream_min_seconds),
-                    &report,
-                    &|| stop.load(Ordering::Relaxed),
-                );
+                // Decoding and model processing run on the import pool, so a game's
+                // frames (physics, draw lists on rayon's global pool) do not wait for them.
+                let result = crate::asset_import::on_import_pool(|| {
+                    prepare_scene_cancellable(
+                        &assets,
+                        &job_path,
+                        Some(stream_min_seconds),
+                        &report,
+                        &|| stop.load(Ordering::Relaxed),
+                    )
+                });
                 // The receiver is gone if the load was cancelled.
                 let _ = tx.send(result);
             })
@@ -1011,9 +1028,9 @@ mod tests {
         assert_eq!(
             textures.into_iter().collect::<Vec<_>>(),
             vec![
-                ("t/a.png".to_string(), true),
-                ("t/glow.png".to_string(), true),
-                ("t/n.png".to_string(), false),
+                ("t/a.png".to_string(), TextureUse::Color),
+                ("t/glow.png".to_string(), TextureUse::Color),
+                ("t/n.png".to_string(), TextureUse::Normal),
             ]
         );
     }

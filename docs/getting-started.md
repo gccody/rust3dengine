@@ -88,7 +88,11 @@ outdent the selected lines. Code blocks in the documentation window have a
 example in a new script and opens it.
 Prefer VS Code, Rider or another editor? **File → Preferences → External
 script editor** opens scripts there instead (double-click in Assets, console
-errors, the inspector's script button).
+errors, the inspector's script button). Editors installed on your computer
+(VS Code, Zed, Sublime Text, Kate, Neovim in a terminal, …) are listed first.
+When that editor saves a script, Ember checks it and reports the result in
+the console; a tab of the same script with unsaved edits here asks which
+version to keep.
 
 Every command is in the menus and in the command palette (**Ctrl+K**), which
 also finds files, entities and components to add to the selection.
@@ -102,7 +106,8 @@ chose. Ctrl+C, Ctrl+X and Ctrl+V are the system clipboard keys and cannot be
 recorded (they run whatever is bound to them, Copy, Cut and Paste by
 default); the hierarchy's arrow keys, the scene view's held V (vertex snap)
 and S (drop onto a surface) and the script editor's Ctrl+Space and Ctrl+/ are
-fixed. The camera views (Alt+J/H/K, Alt+G), saved views (Ctrl+1..9, 1..9),
+fixed. A plain letter on **Pause Scripts (Break)** gets a warning: it works
+while the game has the keyboard, so the game would never see that key. The camera views (Alt+J/H/K, Alt+G), saved views (Ctrl+1..9, 1..9),
 the ruler (M), placing again (B) and the grid height (Page Up / Page Down)
 are scene commands like the others and can be changed the same way. The **Help** menu also opens this tutorial and the other guides in a
 documentation window inside the editor.
@@ -386,7 +391,8 @@ hurts the player: touch it three times and you lose.
    `repeat_every` seconds while it stays, and throws it back (`knockback`).
    These are `export var`s: tune them on the `Lava` in the inspector. If
    nothing in the scene is tagged `player` (`target_tag`), the inspector
-   says so in red, and the console says so when something touches the lava.
+   says so in red, and the console says so (once per hazard) when something
+   touches the lava.
 5. Press **Play**, click the view and walk into the lava. The player is
    thrown back and blinks for a moment (it cannot be hurt again while it
    blinks), and the console shows `ouch! health 2.0`: the Player controller
@@ -560,7 +566,8 @@ next.
   different systems never mix.
 
 Every target needs an `ember-player` built for that system. Editors
-downloaded as a package (built with `tools/build_dist.py`) bring players
+downloaded as a package (built with `tools/build_dist.py`; the Windows
+package is cross-built on Linux with `--os windows`) bring players
 for Linux and Windows in their `players/` folder, and the dialog finds them
 automatically: choose a target and click **Export** — no Rust toolchain
 needed. The dialog shows the player it will ship, what kind of build it is
@@ -576,7 +583,8 @@ computer:
 | Any target | A prebuilt `ember-player` for that system, chosen in the **Player** field. The editor remembers it per target and refuses a player built for another system. |
 
 **Game size.** A release player (cargo's `dist` profile: whole-program
-optimisation, no debug information, stripped) is about 25 MB; a debug build
+optimisation, no debug information; function names are kept so crash
+reports are readable) is about 40 MB (16 MB zipped); a debug build
 of the same player is about 233 MB and much slower. Every player records
 how it was built, and the dialog (like `ember-editor export` and the
 `export.game` RPC) warns before shipping a debug player, says how big it
@@ -659,8 +667,11 @@ imported as an object of its own. On a player you stretched (a scale of
 
 The script expects the model to face +Z, as glTF models do; if yours faces
 another way, turn the model (the child of `Player`) around Y in its
-**Transform**: the script keeps that turn underneath its own. A model on a
-rolling ball rolls with it, so this is for characters.
+**Transform**: the script keeps that turn underneath its own. On a rolling
+ball (a Physics Sphere tagged `player`) the script undoes the ball's spin:
+the model keeps its place under the ball, stands upright and turns to face
+where the ball rolls, with the walk and run clips following its horizontal
+speed.
 
 ## Where next
 

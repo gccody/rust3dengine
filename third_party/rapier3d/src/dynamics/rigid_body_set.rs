@@ -1,3 +1,4 @@
+// Modified for Ember: see third_party/README.md.
 use crate::data::{Arena, HasModifiedFlag, ModifiedObjects};
 use crate::dynamics::{
     ImpulseJointSet, IslandManager, MultibodyJointSet, RigidBody, RigidBodyBuilder,
@@ -153,6 +154,11 @@ impl RigidBodySet {
         // if this rigid-body was obtained by cloning another one.
         rb.reset_internal_references();
         rb.changes.set(RigidBodyChanges::all(), true);
+        // The sleep check measures each step's displacement from the previous step's pose: a
+        // new body starts from where it is inserted, so one that never moves can fall asleep
+        // after `time_until_sleep` instead of one step later (the identity default reads as a
+        // jump on its first step).
+        rb.activation.sleep_prev_pose = rb.pos.position;
 
         let handle = RigidBodyHandle(self.bodies.insert(rb));
         // Using push_unchecked because this is a brand new rigid-body with the MODIFIED

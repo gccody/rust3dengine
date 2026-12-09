@@ -107,6 +107,7 @@ pub(crate) struct GpuDraw {
     pub model: [[f32; 4]; 4],
     pub normal_matrix: [[f32; 4]; 4],
     pub base_color: [f32; 4],
+    /// rgb: emissive × strength, w: decal layer bits (`DrawItem::decal_layers`).
     pub emissive: [f32; 4],
     pub params: [f32; 4],
     /// Alpha cutoff, alpha mode id, per-vertex facing flag (deformed draws whose joints mix
@@ -116,7 +117,8 @@ pub(crate) struct GpuDraw {
     /// First joint matrix, joint count, first morph weight, morph target count (all zero for
     /// rigid draws).
     pub deform: [u32; 4],
-    /// Toon shading: bands (0 = PBR), band smoothness, highlight strength, unused.
+    /// Toon shading: bands (0 = PBR), band smoothness, highlight strength; w: the LOD
+    /// cross-fade of the draw ([`crate::DrawItem::fade`], sanitized).
     pub toon: [f32; 4],
     /// Rim light: rgb color × strength, w falloff power.
     pub rim: [f32; 4],
@@ -127,16 +129,24 @@ pub(crate) struct GpuDraw {
 }
 
 impl GpuDraw {
-    pub(crate) fn new(item: &DrawItem) -> Self {
-        let m = &item.material;
-        let model = item.transform;
-        let m3 = Mat3::from_mat4(model);
+    /// The model and normal matrices of `model`.
+    pub(crate) fn matrices(model: &Mat4) -> ([[f32; 4]; 4], [[f32; 4]; 4]) {
+        let m3 = Mat3::from_mat4(*model);
         let det = m3.determinant();
         let normal = if det.abs() > 1e-20 && det.is_finite() {
             m3.inverse().transpose()
         } else {
             m3
         };
+        (
+            model.to_cols_array_2d(),
+            Mat4::from_mat3(normal).to_cols_array_2d(),
+        )
+    }
+
+    pub(crate) fn new(item: &DrawItem) -> Self {
+        let m = &item.material;
+        let (model, normal_matrix) = Self::matrices(&item.transform);
         let sanitize = |v: f32, lo: f32, hi: f32, fallback: f32| {
             if v.is_finite() {
                 v.clamp(lo, hi)
@@ -156,11 +166,14 @@ impl GpuDraw {
         );
         let emissive = clamp_radiance(emissive * strength);
         let stylized = m.stylized.packed();
+        let mut toon = stylized[0];
+        toon[3] = crate::frame::sanitized_fade(item.fade);
         Self {
-            model: model.to_cols_array_2d(),
-            normal_matrix: Mat4::from_mat3(normal).to_cols_array_2d(),
+            model,
+            normal_matrix,
             base_color: base.to_array(),
-            emissive: emissive.extend(0.0).to_array(),
+            // w: the decal layers, which the prepass stores next to the normal.
+            emissive: emissive.extend(f32::from(item.decal_layers)).to_array(),
             params: [
                 sanitize(m.metallic, 0.0, 1.0, 0.0),
                 sanitize(m.roughness, 0.0, 1.0, 0.5),
@@ -174,7 +187,7 @@ impl GpuDraw {
                 if m.double_sided { 1.0 } else { 0.0 },
             ],
             deform: [0; 4],
-            toon: stylized[0],
+            toon,
             rim: stylized[1],
             outline: stylized[2],
             custom: m
@@ -257,8 +270,13 @@ pub(crate) struct LightsUniform {
     pub env_params: [f32; 4],
     /// x, y: cos/sin of the environment rotation, z: debug view id, w: unused.
     pub env_rotation: [f32; 4],
-    /// rgb: environment tint.
+    /// rgb: environment (visible sky) tint, used for the fog's sky colour.
     pub env_tint: [f32; 4],
+    /// rgb: tint × intensity of the image-based light (`sky_tint × ibl_tint ×
+    /// ibl_intensity`).
+    pub ibl_tint: [f32; 4],
+    /// rgb: flat ambient radiance added everywhere (`RenderSettings::ambient_light`).
+    pub ambient_light: [f32; 4],
     /// x: local light count, y: additional directional light count.
     pub counts: [u32; 4],
     /// x: local PCF radius (atlas texels), y: 1 / atlas size.
@@ -435,59 +453,85 @@ pub(crate) struct SortItem {
     pub shader: u32,
     pub material: usize,
     pub mesh: usize,
+    /// The first draw.
     pub draw: u32,
+    /// Number of consecutive draws from `draw` (1, or the instances of an
+    /// [`crate::InstanceBatch`]).
+    pub count: u32,
 }
 
 /// Sorts `items` by (cull mode, winding, material, mesh), appends their draw indices to `instances`
 /// and returns the merged batches.
 pub(crate) fn build_batches(items: &mut [SortItem], instances: &mut Vec<u32>) -> Vec<Batch> {
-    items.sort_unstable_by_key(|i| {
-        (
-            i.double_sided,
-            i.mirrored,
-            i.masked,
-            i.deformed,
-            i.shader,
-            i.material,
-            i.mesh,
-            i.draw,
-        )
-    });
+    sort_items(items);
     merge_batches(items, instances)
+}
+
+/// The batch order of a draw: (cull mode, winding, material, mesh), then draw.
+#[inline]
+pub(crate) fn sort_key(i: &SortItem) -> (bool, bool, bool, bool, u32, usize, usize, u32) {
+    (
+        i.double_sided,
+        i.mirrored,
+        i.masked,
+        i.deformed,
+        i.shader,
+        i.material,
+        i.mesh,
+        i.draw,
+    )
+}
+
+/// Sorts `items` into batch order (see [`sort_key`]).
+pub(crate) fn sort_items(items: &mut [SortItem]) {
+    items.sort_unstable_by_key(sort_key);
 }
 
 /// Appends the draws of `items` to `instances` in the given order and merges consecutive
 /// draws with identical state into instanced batches (no reordering: used for back-to-front
 /// sorted transparent draws, where instance order equals draw order).
 pub(crate) fn merge_batches(items: &[SortItem], instances: &mut Vec<u32>) -> Vec<Batch> {
+    // Scanned run by run, each run's draws compared with its first: a level's 20,000
+    // draws merge several times faster than through a per-item batch comparison.
+    let same = |a: &SortItem, b: &SortItem| {
+        a.mesh == b.mesh
+            && a.material == b.material
+            && a.shader == b.shader
+            && a.double_sided == b.double_sided
+            && a.mirrored == b.mirrored
+            && a.masked == b.masked
+            && a.deformed == b.deformed
+    };
     let mut batches: Vec<Batch> = Vec::new();
-    for item in items.iter() {
+    instances.reserve(items.len());
+    let mut rest = items;
+    while let Some(first) = rest.first() {
+        let run = rest
+            .iter()
+            .position(|i| !same(i, first))
+            .unwrap_or(rest.len());
         let index = instances.len() as u32;
-        instances.push(item.draw);
-        match batches.last_mut() {
-            Some(b)
-                if b.mesh == item.mesh
-                    && b.material == item.material
-                    && b.double_sided == item.double_sided
-                    && b.mirrored == item.mirrored
-                    && b.masked == item.masked
-                    && b.deformed == item.deformed
-                    && b.shader == item.shader =>
-            {
-                b.count += 1;
+        let mut count = 0u32;
+        for item in &rest[..run] {
+            if item.count == 1 {
+                instances.push(item.draw);
+            } else {
+                instances.extend(item.draw..item.draw.saturating_add(item.count));
             }
-            _ => batches.push(Batch {
-                mesh: item.mesh,
-                material: item.material,
-                double_sided: item.double_sided,
-                mirrored: item.mirrored,
-                masked: item.masked,
-                deformed: item.deformed,
-                shader: item.shader,
-                first: index,
-                count: 1,
-            }),
+            count = count.saturating_add(item.count);
         }
+        batches.push(Batch {
+            mesh: first.mesh,
+            material: first.material,
+            double_sided: first.double_sided,
+            mirrored: first.mirrored,
+            masked: first.masked,
+            deformed: first.deformed,
+            shader: first.shader,
+            first: index,
+            count,
+        });
+        rest = &rest[run..];
     }
     batches
 }
@@ -523,12 +567,12 @@ mod tests {
         assert_eq!(size_of::<GpuLocalLight>(), 64);
         assert_eq!(size_of::<GpuDirLight>(), 32);
         assert_eq!(size_of::<GpuShadowTile>(), 96);
-        // Must match `struct Lights` in mesh.wgsl: 2 + 16 + 5 + 5 vec4s, then the arrays.
+        // Must match `struct Lights` in mesh.wgsl: 2 + 16 + 5 + 7 vec4s, then the arrays.
         assert_eq!(
             size_of::<LightsUniform>(),
             32 + 256
                 + 5 * 16
-                + 5 * 16
+                + 7 * 16
                 + MAX_DIRECTIONAL_LIGHTS * 32
                 + MAX_LOCAL_LIGHTS * 64
                 + MAX_SHADOW_TILES * 96
@@ -557,7 +601,10 @@ mod tests {
             material: MaterialParams::default(),
             transform: Mat4::from_scale(Vec3::new(2.0, 1.0, 1.0)),
             cast_shadows: true,
+            single_sided_shadows: false,
+            decal_layers: crate::frame::DEFAULT_DECAL_LAYERS,
             deform: None,
+            fade: 0.0,
         };
         let d = GpuDraw::new(&item);
         let n = Mat4::from_cols_array_2d(&d.normal_matrix);
@@ -590,7 +637,10 @@ mod tests {
             material,
             transform: Mat4::IDENTITY,
             cast_shadows: false,
+            single_sided_shadows: false,
+            decal_layers: crate::frame::DEFAULT_DECAL_LAYERS,
             deform: None,
+            fade: 0.0,
         };
         let d = GpuDraw::new(&item);
         assert_eq!(d.params[0], 0.0);
@@ -614,7 +664,10 @@ mod tests {
             material,
             transform: Mat4::IDENTITY,
             cast_shadows: false,
+            single_sided_shadows: false,
+            decal_layers: crate::frame::DEFAULT_DECAL_LAYERS,
             deform: None,
+            fade: 0.0,
         };
         let d = GpuDraw::new(&item);
         assert_eq!(d.base_color, [1.0, 1.0, 0.0, 1.0]);
@@ -644,6 +697,7 @@ mod tests {
                 material: 1,
                 mesh: 5,
                 draw: 0,
+                count: 1,
             },
             SortItem {
                 double_sided: false,
@@ -654,6 +708,7 @@ mod tests {
                 material: 0,
                 mesh: 5,
                 draw: 1,
+                count: 1,
             },
             SortItem {
                 double_sided: false,
@@ -664,6 +719,7 @@ mod tests {
                 material: 1,
                 mesh: 5,
                 draw: 2,
+                count: 1,
             },
             SortItem {
                 double_sided: true,
@@ -674,6 +730,7 @@ mod tests {
                 material: 1,
                 mesh: 5,
                 draw: 3,
+                count: 1,
             },
             SortItem {
                 double_sided: false,
@@ -684,6 +741,7 @@ mod tests {
                 material: 1,
                 mesh: 2,
                 draw: 4,
+                count: 1,
             },
         ];
         let mut instances = vec![99];
@@ -732,7 +790,10 @@ mod tests {
             },
             transform: Mat4::IDENTITY,
             cast_shadows: true,
+            single_sided_shadows: false,
+            decal_layers: crate::frame::DEFAULT_DECAL_LAYERS,
             deform: None,
+            fade: 0.0,
         };
         assert_eq!(
             GpuDraw::new(&item(AlphaMode::Opaque)).alpha[..2],
@@ -758,6 +819,7 @@ mod tests {
             material: 0,
             mesh,
             draw,
+            count: 1,
         };
         // Draws with different custom shaders never share a call.
         let mut instances = Vec::new();
@@ -776,5 +838,41 @@ mod tests {
         assert_eq!(instances, vec![5, 2, 0, 9]);
         assert_eq!(batches.len(), 3);
         assert_eq!((batches[0].first, batches[0].count), (0, 2));
+        // An instanced item covers its run of consecutive draws and merges like any other.
+        let mut instances = Vec::new();
+        let run = SortItem {
+            count: 3,
+            ..s(1, 10)
+        };
+        let batches = merge_batches(&[s(1, 4), run, s(2, 0)], &mut instances);
+        assert_eq!(instances, vec![4, 10, 11, 12, 0]);
+        assert_eq!((batches[0].first, batches[0].count), (0, 4));
+        assert_eq!((batches[1].first, batches[1].count), (4, 1));
+    }
+
+    #[test]
+    fn lod_fades_are_packed_sanitized() {
+        let item = |fade| DrawItem {
+            mesh: MeshHandle {
+                index: 0,
+                generation: 0,
+            },
+            material: MaterialParams::default(),
+            transform: Mat4::IDENTITY,
+            cast_shadows: true,
+            single_sided_shadows: false,
+            decal_layers: 1,
+            deform: None,
+            fade,
+        };
+        assert_eq!(GpuDraw::new(&item(0.0)).toon[3], 0.0);
+        assert_eq!(GpuDraw::new(&item(0.5)).toon[3], 0.5);
+        assert_eq!(GpuDraw::new(&item(-0.25)).toon[3], -0.25);
+        // Tiny fades still dither; garbage and full values draw everything.
+        assert_eq!(GpuDraw::new(&item(1e-6)).toon[3], 1.0 / 256.0);
+        assert_eq!(GpuDraw::new(&item(-1e-6)).toon[3], -1.0 / 256.0);
+        for v in [1.0, -1.0, 7.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(GpuDraw::new(&item(v)).toon[3], 0.0, "{v}");
+        }
     }
 }

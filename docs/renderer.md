@@ -7,9 +7,9 @@ frames apart from GPU resources (meshes, textures, environment).
 
 ```
 runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_lights, spot_lights,
-                                draws, debug_lines, settings, joint_matrices, morph_weights,
-                                debug_view, delta_time, particle_batches, particles,
-                                reflection_probes, irradiance_volumes, area_lights }
+                                draws, debug_lines, debug_triangles, settings, joint_matrices,
+                                morph_weights, debug_view, delta_time, particle_batches,
+                                particles, reflection_probes, irradiance_volumes, area_lights }
                           │
                           ▼
                 Renderer::render(ctx, &frame, &target_view, w, h)
@@ -17,8 +17,9 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
                           ▼
    (probe atlas copies) → sun cascades + local shadow atlas → depth/normal prepass (→ MSAA
    resolve) → SSAO input + SSAO + bilateral blur (→ linear depth → volumetric fog inject + integrate)
-   → forward PBR + area lights + irradiance volumes + reflections + outlines + fog + sky
-   + transparents (MSAA) → particles (MSAA, then resolve) (→ reflection history) → eye adaptation → bloom chain → depth of field (tiles,
+   → forward PBR + area lights + irradiance volumes + reflections + outlines + sky
+   (→ reflection history, with volumetric fog) + fog + transparents (MSAA) → particles (MSAA,
+   then resolve) (→ reflection history, without) → eye adaptation → bloom chain → depth of field (tiles,
    dilate, gather) → tonemap + grading + LUT
    (→ FXAA) → wireframe overlay + debug lines → target view
 ```
@@ -27,7 +28,7 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
 
 | Item | Purpose |
 |------|---------|
-| `GpuContext { instance, adapter, device, queue }` | `new_headless()`, `new_for_surface(instance, &surface)`, `from_parts(..)`, `create_instance()` |
+| `GpuContext` (derefs to `GpuHandles { instance, adapter, device, queue }`) | `new_headless()`, `new_for_surface(instance, &surface)`, `from_parts(..)`, `create_instance()`; clones share one owner, see *Device lifecycle* |
 | `WindowSurface` | Owns `wgpu::Surface<'static>` plus its configuration: `new(ctx, surface, w, h, vsync)`, `resize`, `set_vsync`, `acquire() -> Option<SurfaceFrame>`, `present`, `format()` |
 | `Renderer::new(ctx, output_format)` | Builds the pipelines, the BRDF LUT and the procedural sky environment |
 | `create_mesh` / `try_create_mesh` / `destroy_mesh` / `mesh_bounds` | `MeshData` → `MeshHandle` (generational, `Copy + Eq + Hash`) |
@@ -35,18 +36,20 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
 | `create_texture_from_bytes_with` / `create_texture_image_with` | The same with `TextureOptions { srgb, max_size, mipmaps }`: larger images are downscaled on the CPU first (`texture_options::fit_image`, in linear light with premultiplied alpha for color), mipmaps can be turned off (see *Import settings*) |
 | `import_gltf(ctx, bytes, loader)` | glTF/GLB → `ImportedModel { nodes, meshes, textures, skins, animations }`. External URIs go through `loader` |
 | `set_environment_hdr(ctx, Option<&[u8]>)` | Radiance `.hdr` panorama → IBL. `None` restores the procedural sky. `_with_options` adds sun clamping (`EnvironmentOptions::max_radiance`) |
+| `filter_environment(ctx, image, options)` / `set_filtered_environment(env)` | Filter a panorama into a `FilteredEnvironment` without using it; switch to one filtered earlier (here or by an `EnvironmentFilter` on another thread) without GPU work |
 | `render(ctx, frame, view, w, h)` | Renders into any `w`×`h` view of `output_format` |
 | `DrawItem::deform`, `FrameDesc::{joint_matrices, morph_weights}` | Skinning palettes and morph-target weights of deformed draws (see *Skinning and morph targets*) |
 | `render_with_format(..)` | The same, for a target with another color format (pipelines are created on first use) |
 | `render_to_rgba(ctx, frame, w, h)` | Offscreen render and readback: tightly packed sRGB RGBA8 |
 | `frame_stats()` | `FrameStats { draw_calls, triangles, gpu_passes }` of the last frame (see *Frame statistics*) |
 | `set_gpu_timing(GpuTiming)` / `request_gpu_timing()` / `gpu_timing_active()` | GPU pass timing: off by default, on while asked for (see *Frame statistics*) |
-| `set_color_lut(ctx, Option<&ColorLut>)` | The 3D LUT of the color grading (`ColorLut::from_cube`, `from_strip_image`, `from_file_bytes`, `identity`) |
+| `set_color_lut(ctx, Option<&ColorLut>)` | The 3D LUT of the color grading (`ColorLut::from_cube`, `from_strip_image`, `from_file_bytes`, `identity`; `with_input(LutInput::AcesCct)` makes it an HDR LUT, see *Color grading*) |
 | `FrameDesc::{sun, directional_lights, point_lights, spot_lights}` | Lights (see *Lights and shadows*) |
 | `FrameDesc::debug_view` | `DebugView` of this call (see *Debug views*); `DebugView::{ALL, name, from_name}` |
 | `FrameDesc::delta_time` | Seconds since the last frame of the view (eye adaptation; 0 adapts instantly) |
 | `CameraDesc::{ortho_half_height, exposure_compensation, grading}` | Orthographic projection and per-camera post overrides; `CameraDesc::orthographic(..)` |
-| `MaterialParams::{uv_transform, sampler}` | Material-wide UV tiling/offset/rotation and `SamplerOptions { filter, wrap_u, wrap_v }` |
+| `MaterialParams::{uv_transform, sampler, texture_samplers}` | Material-wide UV tiling/offset/rotation and `SamplerOptions { filter, wrap_u, wrap_v }`; `texture_samplers[slot]` overrides the sampler of one texture (base colour, metallic-roughness, normal, occlusion, emissive; glTF imports fill it from the model) |
+| `texture_mip_levels(texture)` | Mip levels of an uploaded texture (`None` for unknown handles) |
 | `FrameDesc::{particle_batches, particles}` | Camera-facing particle billboards (see *Particles*): `ParticleInstance` slices grouped by `ParticleBatch` (texture, flipbook grid, `ParticleBlendMode`) |
 | `drawn_particle_count()` | Particles drawn by the last frame after culling |
 | `FrameDesc::{trail_batches, trail_strips, trail_points}` | Particle trails and ribbons as camera-facing strips (see *Particles*): `TrailPoint { position, width, color, u }` slices, `TrailStrip { first, count }` ranges of them (head first) and `TrailBatch` ranges of strips sharing a texture, blend mode, soft distance and lit amount |
@@ -108,6 +111,26 @@ strip parsing).
    growable **storage buffer**. Material factors travel with the draw, so scripts can change
    colors every frame without material objects. Draws are frustum-culled with their world AABB
    (for deformed draws, the deformed bounds; see *Skinning and morph targets*).
+   A host that keeps its draw list between frames says which draws changed
+   (`FrameDesc::draw_changes`, a `DrawChanges`: this list's revision, the revision it derives
+   from, how many leading draws it kept and which of those changed; removed draws become
+   draws of `MeshHandle::NONE`, which are skipped, so one removal changes one draw). When the renderer's last
+   prepared frame was that base, it prepares only the changed and new draws (plus deformed and
+   custom-shaded ones, every frame) and uploads only their part of the draw buffer; the rest
+   keep their `GpuDraw`, bounds, sort keys and shadow-cache hashes. When no draw was prepared
+   again and the view (matrices, debug view) is the last one, the culled lists, batches and the
+   cascades' caster lists stand as well. When the view is the last one and at most a quarter of
+   the draws were prepared again (a spawn, a hidden prop, the skinned characters of a level),
+   the lists are patched: each changed draw is found in the sorted lists by binary search from
+   what it was prepared as and removed, culled again and merged back in, and each cascade whose
+   projection did not change patches its caster list and its content hash (an
+   order-independent sum over the casters' hashes, so removing and adding casters updates it)
+   the same way; the batches are then rebuilt from the sorted lists. In a level of 20,000
+   boxes a frame that spawns, despawns or hides one costs 0.18–0.28 ms of CPU instead of
+   1.4 ms (culling 0.72 → 0.04–0.09 ms, cascade caster lists 0.59 → 0.08 ms;
+   `layout_change_cost` in `crates/ember-runtime/tests/render_reuse.rs`).
+   `Renderer::draws_culled` counts the draws culled. A probe capture, a destroyed mesh or
+   texture, or a frame without the hint prepares every draw again.
 2. **Batching.** Visible opaque and masked draws are sorted by `(double_sided, mirrored, masked, deformed, material, mesh)` and merged into
    instanced `draw_indexed` calls. The vertex shader reads `instance_indices[instance_index]` to
    find its `GpuDraw`, so one call draws any number of instances that share a mesh and texture
@@ -118,7 +141,11 @@ strip parsing).
    correct. In shadow passes, closed meshes (every edge shared by exactly two triangles) cull
    the faces turned towards the light: the silhouette is the same, half the triangles are
    rasterized and lit faces cannot shadow themselves. Open meshes, cut-out and custom-shaded
-   casters render both faces, so a single-sided plane still casts from either side.
+   casters render both faces, so a single-sided plane still casts from either side. A draw
+   with `DrawItem::single_sided_shadows` (and a single-sided, opaque material) instead culls
+   its back faces in the shadow passes, as Godot's default "on" shadow mode does: a plane
+   facing away from the light lets it through. It reuses the closed-mesh pipelines with the
+   winding flipped, so it costs no pipeline and no pass.
    Rigid meshes share **pooled vertex and index buffers** (`mesh_pool`): each takes a range of a
    page and draws with a base vertex and a first index, so consecutive draws of one page bind
    its buffers once per pass instead of twice per draw. A level is mostly unique meshes that
@@ -134,33 +161,37 @@ strip parsing).
    cascade and one per local shadow atlas tile. Other uniform blocks are lights (sun, cascades,
    4 extra directional lights, 128 local lights, 64 shadow tiles; ~15 KiB), fog, SSAO, bloom,
    eye adaptation, tonemap/grading and sky.
-4. **Material bind groups.** Each distinct combination of the 5 material textures, the sampler
-   options and the texture transforms gets one cached bind group (textures, sampler and a
+4. **Material bind groups.** Each distinct combination of the 5 material textures, their
+   samplers and the texture transforms gets one cached bind group (textures, one sampler per
+   texture and a
    160-byte uniform with the five final UV matrices: each slot's `KHR_texture_transform`
    followed by the material-wide transform). Missing textures use 1×1 defaults (white, or flat
    normal for the normal map), so the shader has no branches for them. Samplers are cached per
    `SamplerOptions` (linear trilinear 8× anisotropic or nearest; repeat, clamp or mirror per
-   axis).
+   axis), so a per-texture sampler costs nothing per draw: the key packs the five slot samplers
+   into one word, and materials with the same samplers share them. Each slot uses
+   `texture_samplers[slot]` when set, else the material's `sampler`.
 
 ## Passes
 
 | # | Pass | Target(s) | Notes |
 |---|------|-----------|-------|
 | 1 | Shadow cascades (1–4) | `Depth16Unorm` 2D array, `resolution²` per layer | Primary sun only. Shadow maps are 16-bit (like Godot's default): half the bandwidth of 32-bit depth, which is most of their cost, and ample precision for the biases used (a cascade's depth range over 65536 steps is far below its texel size). Depth-only, slope-scaled bias; closed meshes render only their faces turned away from the light, open ones both faces (single-sided planes still cast shadows). Cascades are fitted with bounding spheres of practical-split frustum slices (boxes for orthographic cameras), so their size does not change when the camera rotates. Centers are snapped to whole texels in light space, which stops shimmering. Depth range extends toward the light to include off-screen casters |
-| 1b | Local shadow atlas | `Depth16Unorm`, `local_atlas_resolution²`, allocated on first use | One pass; every tile is a viewport. Spot lights: one perspective tile; point lights: six 90°+ tiles (cube faces). Casters are culled by the light sphere and the tile frustum (see *Lights and shadows*) |
-| 2 | Depth + normal prepass | Reversed-Z depth, `Rgb10a2Unorm` view-space normals stored `n * 0.5 + 0.5` (multisampled with MSAA; ten bits per axis are plenty for SSAO and decals at half the bandwidth of half floats) | Same vertex shader as the main pass (`@invariant` position) |
+| 1b | Local shadow atlas | `Depth16Unorm`, `local_atlas_resolution²`, allocated on first use | One pass; every tile is a viewport. Spot lights: one perspective tile; point lights: six 90°+ tiles (cube faces), sized by the light's screen coverage. Casters are culled by the light sphere and the tile frustum (see *Lights and shadows*) |
+| 2 | Depth + normal prepass | Reversed-Z depth, `Rgb10a2Unorm` target: view-space normal octahedron-encoded in RG, the draw's decal layers (8 bits) in B (`normal_pack.wgsl`; multisampled with MSAA; ten bits per axis are plenty for SSAO and decals at half the bandwidth of half floats) | Same vertex shader as the main pass (`@invariant` position) |
 | 2b | MSAA resolve | Single-sample depth + normals | Only with MSAA: a fullscreen pass keeps each pixel's nearest sample (and its normal) for SSAO, the blur, debug lines and the wireframe overlay (hardware depth resolve is not portable). When outlines are drawn, the depth is resolved again after the forward pass, so their hulls reach depth of field and the debug lines |
 | 3a | SSAO input | `Rgba16Float`, half resolution | Packs the normal and linear view depth of the top-left full-resolution pixel of each 2×2 block into one texel. The occlusion spiral and both blurs read this instead of the full-resolution depth and normal targets: one small fetch per tap from a texture a quarter the size (it stays in cache), and depth is unprojected once per pixel instead of once per tap |
 | 3 | SSAO | `R8Unorm` raw, half resolution | Computed at half resolution from the packed input (a quarter of the full-resolution cost, as in most engines). 4–32 samples (default 16) on a golden-angle spiral inside the screen projection of a view-space sphere of `radius`, rotated per pixel by interleaved gradient noise. Each sample is the visible surface point there; it occludes by the sine of its elevation above the receiver's tangent plane (normal-aware, flat surfaces never self-occlude) with a range falloff. Calibrated so a 90° crease reads ≈ 0.5; `intensity` is an exponent |
 | 3b | SSAO blur | `R8Unorm` half then full resolution | Separable 7-tap bilateral Gaussian (horizontal at half resolution, then vertical writing full resolution) weighted by linear-depth and normal similarity (taps from the packed input, the vertical pass's centre from the full-resolution targets), so noise disappears and the half-resolution term is upsampled without bleeding across silhouettes or creases. A packed texel holds the top-left pixel of its 2×2 block, so a pixel in a block's right column blurs the next block's column when its depth is closer (otherwise a silhouette between them would reject every tap). With SSAO disabled the target is cleared to 1 |
-| 4 | Forward PBR + fog + sky + transparents | `Rgba16Float` HDR (multisampled with MSAA, resolved at the end), depth loaded from the prepass | Cook-Torrance GGX, height-correlated Smith visibility, Schlick Fresnel, Lambert diffuse. Sun with 16-tap Poisson PCF over blended cascades; up to 4 extra directional lights; up to 64 point + 64 spot lights in one loop (spot cone `saturate(cos θ · scale + offset)²`), atlas shadows with 16-tap PCF clamped to the tile. Both filters stop after five taps (the four outermost and one at the centre) when those agree, so only penumbra fragments pay for all sixteen; the centre tap keeps the shadows of casters narrower than the kernel. Split-sum IBL with multiple-scattering energy compensation (Fdez-Agüera), environment rotated and tinted; inside reflection probe volumes the probes replace the sky (see *Reflection probes*). SSAO and occlusion textures affect ambient and IBL light plus specular occlusion; `direct_lighting_strength` of the SSAO also darkens direct light. Fog is applied per fragment (see *Fog*). Toon and rim shading are part of this shader; outline hulls are drawn right after the opaque batches (see *Stylised materials*). The sky is a fullscreen triangle at depth 0 with the same rotation, tint and (height-integrated) fog. Alpha-blended draws follow in the same pass (see *Transparency*) |
+| 4 | Forward PBR + fog + sky + transparents | `Rgba16Float` HDR (multisampled with MSAA, resolved at the end), depth loaded from the prepass | Cook-Torrance GGX, height-correlated Smith visibility, Schlick Fresnel, Lambert diffuse. Sun with 16-tap Poisson PCF over blended cascades; up to 4 extra directional lights; up to 64 point + 64 spot lights in one loop (spot cone `saturate(cos θ · scale + offset)²`), atlas shadows with 16-tap PCF clamped to the tile. Both filters stop after five taps (the four outermost and one at the centre) when those agree, so only penumbra fragments pay for all sixteen; the centre tap keeps the shadows of casters narrower than the kernel. Split-sum IBL with multiple-scattering energy compensation (Fdez-Agüera), environment rotated and tinted; inside reflection probe volumes the probes replace the sky (see *Reflection probes*). SSAO and occlusion textures affect ambient and IBL light plus specular occlusion; `direct_lighting_strength` of the SSAO also darkens direct light. Fog is applied per fragment (see *Fog*). Toon and rim shading are part of this shader; outline hulls are drawn right after the opaque batches (see *Stylised materials*). The sky is a fullscreen triangle at depth 0 with the same rotation, tint and (height-integrated) fog. Alpha-blended draws follow in the same pass (see *Transparency*). With screen-space reflections and volumetric fog both on, the pass is split after the sky: the reflection history is taken there, before the fog (see *Indirect, area and volumetric lighting*) |
 | 4a | Particles and trails | `Rgba16Float` HDR (multisampled with MSAA, then resolved), scene depth as a load/store attachment (never written: the pipelines have depth writes off) | A fullscreen pass first copies the scene depth into an `R32Float` image (each pixel's farthest sample with MSAA) for the soft fade, so the particle pass never samples its own depth attachment. Billboards and trail strips then draw in one pass, interleaved back to front. With MSAA they draw into the multisampled colour before its resolve, so silhouettes in front of them stay anti-aliased (see *Particles*). Skipped when there are no particle or trail draws and in the overdraw view |
 | 4b | Eye adaptation | Compute (one 16×16 workgroup) | Only when enabled: see *Eye adaptation* |
 | 5 | Bloom | Half-resolution `Rgba16Float` mip chain (≤ 6 levels) | Prefilter: 13-tap downsample with Karis average, exposure (incl. eye adaptation) and soft-knee threshold. Downsample: 13-tap (Call of Duty: Advanced Warfare). Upsample: 9-tap tent, additive blend |
 | 5b | Depth of field | `R16Float` near-blur tiles (1/16 size) ×2, full-resolution `Rgba16Float`; all allocated on first use | Only when the view's depth of field is enabled, the camera is perspective and the view is not a data debug view (see *Depth of field*). Three passes: near-field tile maximum, tile dilation, gather. Tonemapping then reads this image instead of the forward result; bloom is built from the sharp image |
 | 6 | Tonemap + grading | Output format, or `Rgba8Unorm` when FXAA is on | See *Color grading*. sRGB is encoded in the shader for non-sRGB targets (`override ENCODE_SRGB`) |
 | 6b | FXAA | Output format | Runs on the sRGB-encoded image. It decodes to linear when the target is an sRGB format |
-| 7 | Wireframe overlay + debug lines | Output format + scene depth | Wireframe view only: every drawn mesh's unique edges as a `LineList` (orange, alpha-blended, depth-tested against the scene, pulled 0.2 % towards the camera). Then debug lines: lines with `depth_test` are drawn first with `GreaterEqual` against the scene depth, overlay lines follow |
+| 7 | Wireframe overlay + debug lines | Output format + scene depth | Wireframe view only: every drawn mesh's unique edges as a `LineList` (orange, alpha-blended, depth-tested against the scene, pulled 0.2 % towards the camera). Then debug triangles (`FrameDesc::debug_triangles`: translucent fills such as the editor's navmesh, alpha-blended and depth-tested with `GreaterEqual`, no depth write), then debug lines: lines with `depth_test` are drawn first with `GreaterEqual` against the scene depth, overlay lines follow |
+| 8 | Render-scale resample | Output format | Only for live frames with a render scale other than 1 (`Renderer::set_render_scale`, 0.25-2.0; scripts: `display.set_render_scale`): passes 1-7 render at the scaled size into an intermediate texture of the output format, which one fullscreen pass resamples into the target, Catmull-Rom in nine bilinear taps when upscaling, one bilinear tap when downscaling (a 2x2 box at 2.0). The HUD is drawn after it at the target's resolution; depth-tested world-space UI maps its pixels onto the scaled depth buffer. `prepare`/`record` only: screenshots, probe captures and bakes are never scaled. Measured on the TPS demo level at 2560x1440 (RTX 3080, GPU time per frame, 10th percentile of 100 frames, release): 0.5 → 1.7-2.3 ms, 0.75 → 2.4 ms, 1.0 → 3.4-5.6 ms (the GPU's clocks vary run to run), 1.5 → 5.9 ms, 2.0 → 9.1 ms |
 
 ### Lights and shadows
 
@@ -176,22 +207,56 @@ strip parsing).
   They are ranked by importance = `luminance(color × intensity) / (1 + d²)`, `d` being the
   distance from the camera to the light's influence sphere (0 inside it), ties in submission
   order. In that order a spot light takes one tile and a point light six, until
-  `ShadowSettings::max_local_shadows` lights (default 8, at most 32) are shadowed or the atlas
-  (`local_atlas_resolution / local_tile_resolution` squared tiles, at most 64) is full; a spot
-  light may still take a tile a point light could not. The rest are shaded unshadowed. The atlas
-  is allocated the first time a shadowed light is visible (4096² `Depth16Unorm` = 32 MiB by
-  default) and released when local shadows are disabled.
+  `ShadowSettings::max_local_shadows` lights (default 8, at most 32) are shadowed, 64 tiles
+  are used or the atlas is full; a spot light may still take a tile a point light could not.
+  The rest are shaded unshadowed. The atlas is allocated the first time a shadowed light is
+  visible (4096² `Depth16Unorm` = 32 MiB by default) and released when local shadows are
+  disabled.
+- **Tile sizes.** A torch across the hall covers a few dozen pixels, the lamp the camera stands
+  under the whole screen, so tiles come in three sizes: `local_tile_resolution` (default 512)
+  and its half and quarter (never below 64). A light gets the smallest size with at least as
+  many texels as its influence sphere covers pixels on screen (its projected diameter; any
+  size inside the sphere). Sizes have hysteresis: a light keeps last frame's size until its
+  coverage leaves that size's range by a quarter of a size step (×2^0.25), so a camera
+  hovering at a boundary does not make the shadow switch resolution every frame. When the
+  atlas cannot hold a light's size any more, it takes a smaller one, and only when even the
+  smallest does not fit is it unshadowed. Tiles are placed in a quadtree on a grid of the
+  smallest size (`shadow_atlas.rs`): free aligned blocks are searched in Morton order and new
+  tiles are placed largest first, so any set of tiles whose area fits the atlas fits.
+  `FrameStats::local_shadow_tiles` lists each tile's size and whether it was rendered this
+  frame. In `projects/tps_demo` (a large lit level) the frame and GPU shadow times are
+  unchanged against equal-size tiles (benchmark 2.010 ms before, 2.014 ms after; GPU shadows
+  0.187 → 0.185 ms; sandbox GPU shadows 0.051 → 0.052 ms).
 - **Reused shadow tiles.** A local light's shadow does not depend on the camera, and in most
   frames nothing in its range moves, so each tile remembers what it was rendered from: its
   view-projection and a hash of the casters it saw (mesh and generation, transform, and for
   cut-out casters their material and alpha). A tile whose light and casters are unchanged keeps
   its depth; the atlas pass loads the atlas, resets only the changed tiles to the far depth (a
   depth-only triangle in the tile viewport) and renders them again, and is skipped when no tile
-  changed. Lights keep their tiles while their view is unchanged, even when importance
-  reorders them (a light that moved takes the first free run of tiles; a fragmented atlas is
-  packed again). Skinned or morphed casters and casters with a custom shader make a tile
+  changed. Lights keep their tiles while their view and tile size are unchanged, even when
+  importance reorders them (a light that moved or changed size takes free tiles, and small
+  tiles fill the holes left between the ones that stayed; an atlas too fragmented for a light
+  is packed again from empty). Rendering a tile forgets the cached tiles it overlaps. Skinned or morphed casters and casters with a custom shader make a tile
   render every frame (their depth can change while the draw does not). A five-torch dungeon
   (`projects/brackeys3d`) went from 30 cube faces per frame to none once the level settled.
+- **Reused cascades.** The sun's cascades follow the camera, but a still camera over a
+  still scene (an editor viewport, a paused game, a cutscene's held shot) renders the same
+  depth every frame. Each layer of the cascaded shadow map remembers the view-projection
+  and the hash of the casters it was rendered from (as local tiles do), and a cascade whose
+  projection and casters are unchanged keeps its depth; skinned, morphed or custom-shaded
+  casters make it render every frame. `FrameStats::shadow_cascades_rendered` counts the
+  cascades the last frame rendered, `Renderer::shadow_render_counts()` the cascades and
+  tiles rendered since creation (captures included).
+- **Shadows of captures.** Reflection probe captures and irradiance bakes render six 90°
+  views from one point. Their sun cascades are *omnidirectional*: spheres of the split
+  distances around the capture point, which all six faces share (the shader then picks the
+  cascade by distance instead of view depth), with centres snapped to a world grid of a
+  quarter of their radius (the radius grows to cover the snap) so neighbouring probes of a
+  bake share the outer cascades. Local lights are chosen around the capture point instead
+  of in each face's frustum, so every face keeps the tiles the first one rendered. The
+  faces of one capture also prepare the frame's draws once and trust the shadow caches
+  without hashing the casters again. A capture renders one set of cascades and each
+  shadowed light's tiles once, not once per face.
 - **Shadow filtering.** Tiles are widened by the PCF kernel so filtering never leaves a tile
   (point faces use a slightly wider than 90° field of view). Receivers are offset along the
   normal (`normal_bias` texels, growing at grazing angles) and towards the light (`depth_bias`
@@ -250,29 +315,44 @@ exposure (`exposure × 2^(grading.exposure_compensation + camera.exposure_compen
 `2^−EV` with eye adaptation) + bloom → white balance (von Kries in LMS from a white point
 shifted by `temperature`/`tint`, matrix built on the CPU, exact identity when neutral) →
 contrast (log space around 0.18) → saturation → tonemapper (see below) → lift/gamma/gain
-(`gain · (c + lift · (1 − c))`, then `c^(1/gamma)`, display-linear) → 3D LUT on sRGB-encoded
-values (`lut_strength` blend; an identity LUT is a no-op within 1/255, tested) → vignette
+(`gain · (c + lift · (1 − c))`, then `c^(1/gamma)`, display-linear) → display 3D LUT on
+sRGB-encoded values (`lut_strength` blend; an identity LUT is a no-op within 1/255, tested) → vignette
 (corners darkened by `vignette_intensity`, falloff width `vignette_smoothness`) → film grain
 (interleaved gradient noise animated per frame, strongest in mid-tones). LUTs come from `.cube`
 files (sizes 2–65, `DOMAIN_MIN/MAX` honoured, values clamped to 0–1) or PNG/JPEG strips of
 `size² × size` pixels (red along x, green along y, blue selecting the slice) and are stored as a
 `Rgb10a2Unorm` 3D texture. `CameraDesc::grading` replaces the settings' grading for that view.
 
+A LUT has one of two inputs (`ColorLut::with_input`, scene setting
+`environment.color_lut_input`):
+
+| `LutInput` | Indexed by | Output | Where |
+|------------|------------|--------|-------|
+| `Display` (default) | the tone-mapped, graded sRGB-encoded colour (0–1) | sRGB-encoded colour | after lift/gamma/gain, as above. Look LUTs exported by most grading tools (and the PNG strips) are this kind |
+| `AcesCct` | the scene-referred HDR colour (after exposure, white balance, contrast and saturation), converted from linear Rec.709 to ACES AP1 (Bradford) and encoded with the ACEScct log curve, which maps 0 to 0.073 and covers up to 222 in the 0–1 cube | the final sRGB-encoded display colour | replaces the tonemapper: the LUT is the whole HDR-to-display transform (a film emulation, a show LUT, or an ACES output transform baked by OpenColorIO). `lut_strength` blends it with the selected tonemapper's output. Lift/gamma/gain, vignette and grain still apply after it |
+
+`lut::acescct_from_linear` and `linear_from_acescct` are the CPU encodings and
+`ColorLut::apply` samples a LUT on the CPU; `tests/tonemapping.rs` renders a wall through an
+ACES output transform baked into a 65³ ACEScct LUT and checks it against the built-in ACES
+tonemapper (within 4/255) and the CPU reference (within 3/255), at full and half strength.
+
 ### Tonemappers
 
-`Tonemapper::{Aces, AgX, HuePreserving, None}` (scene setting `environment.tonemapping`,
-`Tonemapping::{Aces, AgX, HuePreserving, None}`):
+`Tonemapper::{Aces, AgX, HuePreserving, TonyMcMapface, None}` (scene setting
+`environment.tonemapping`, `Tonemapping::{Aces, AgX, HuePreserving, TonyMcMapface, None}`):
 
 | Tonemapper | Curve | Use |
 |------------|-------|-----|
 | `Aces` (default) | Stephen Hill's fitted ACES RRT+ODT, per channel | Filmic contrast. Bright saturated colours shift towards yellow/white (an orange emissive of 20 ends near-white) because every channel saturates on its own |
 | `AgX` | AgX base with the punchy look | Neutral highlights; saturated colours desaturate gracefully instead of skewing in hue |
 | `HuePreserving` | The ACES curve applied to the brightest channel, the colour scaled with it | Emissives, neon, fire and lasers keep their hue at any brightness; past a peak of 4 (exposed scene units) the colour blends at most half way towards white (`1 − e^−(peak−4)/64`) so extreme highlights still read as bright. Grey maps exactly like ACES |
+| `TonyMcMapface` | Tomasz Stachowiak's 48³ LUT (Bevy's default), indexed by `c / (c + 1)` with trilinear filtering | Neutral, hue-stable highlights that roll off to white without the "Notorious Six" hue skews; matches Bevy renders (`projects/many_foxes` uses it). The LUT (`src/luts/tony_mc_mapface.rgb9e5`, 432 KiB of `Rgb9e5Ufloat` texels taken from Bevy's KTX2 copy) is MIT-licensed (`src/luts/LICENSE-tony-mc-mapface`), uploaded the first time the tonemapper is selected, and costs one 3D texture fetch per pixel (tone map pass 0.025 ms against AgX's 0.026 ms at 1280×720) |
 | `None` | Clamp | Unlit or UI-like looks, debugging |
 
 `color::hue_preserving_tonemap` and `color::aces_fitted` are CPU twins of the shader
 functions; a GPU test (`tests/tonemapping.rs`) renders an orange (20, 5, 0.5) emissive wall
-under ACES and hue-preserving tonemapping and checks the shader against the CPU reference.
+under ACES and hue-preserving tonemapping and checks the shader against the CPU reference;
+`color::tony_mc_mapface` is the CPU twin of the LUT lookup and is checked the same way.
 The editor's Tone Mapping section explains the trade-off next to the menu.
 
 ### Eye adaptation
@@ -340,10 +420,21 @@ off by default.
 
 `Renderer::frame_stats()` reports the last frame (reflection probe captures excluded):
 `draw_calls` and `triangles` count the mesh draws of the shadow, depth prepass, forward and
-outline passes (instances included; full-screen passes are not counted), and `gpu_passes`
+outline passes (instances included; full-screen passes are not counted),
+`shadow_cascades_rendered` the sun cascades rendered (unchanged ones keep their depth, see
+*Reused cascades*), and `gpu_passes`
 holds the GPU time of seven pass groups (`GPU_PASS_GROUPS`: shadows, depth prepass, ambient
 occlusion, opaque & transparent, particles, post (exposure, bloom, DoF), tone map & output).
-A pass added to `encode_passes` counts towards the group it is encoded in. `cpu` holds the
+A pass added to `encode_passes` counts towards the group it is encoded in. `gpu_details` times
+the passes inside the groups that usually dominate (`GPU_DETAILS`): every shadow cascade and
+the local-light shadow atlas (separate passes, measured wherever the groups are), and the
+forward pass's draw groups (opaque, outlines, sky & fog, transparent), which share one render
+pass and are measured only where the device writes timestamps inside passes
+(`TIMESTAMP_QUERY_INSIDE_PASSES`; not with marker passes; when the forward pass is split
+around the reflection history, "Sky & fog" sums both halves). A frame lists the details it drew
+(no cascades without a shadowing sun, none that kept their depth); detail timestamps follow the group marks in the same
+query set and a frame resolves only the queries it wrote. Like the groups, nothing of this
+runs while timing is off. `cpu` holds the
 wall-clock time of the renderer's CPU phases (`renderer: prepare` with its sub-phases
 `prepare: collect draws`, `prepare: shadow batches` and `prepare: uploads & effects`,
 `renderer: encode`, `renderer: submit`), always measured; the runtime forwards it to the
@@ -439,11 +530,16 @@ a worker thread with a 64 MiB stack; it parses the `// @` header, runs a token p
 (`custom_shader_scan.rs`: at most 256 operators per statement, nesting 32 deep, 64 `else if`
 branches per function, no declarations named after WGSL built-ins, types, aliases or
 reserved words; naga lowers expression trees recursively, so these bounds are what keeps a
-hostile operator chain from overflowing the stack), validates the snippet with naga *in
+hostile operator chain from overflowing the stack), **bounds every loop** (`guard_loops`:
+each function with a loop gets a local counter, and every `loop`, `while` and `for` body
+starts by counting and breaking out after `MAX_LOOP_ITERATIONS` = 1024 iterations of that
+function call in total; the insertions stay on their lines so diagnostics keep the user's
+line numbers, and the counter's name `ember_loop_count` is reserved), validates the snippet with naga *in
 isolation* (against
 `custom_types.wgsl` and placeholder bodies of the binding helpers, so engine internals are
 unknown identifiers), rejects module-scope variables, bindings, overrides, entry points,
-loops and oversized code (including call trees above 65 536 expressions once inlined), then
+calls of a looping function inside a loop (bounds would multiply) and oversized code
+(including call trees above 65 536 expressions once inlined), then
 composes it into the mesh module (`compose_engine`: common + custom types + binding helpers +
 generated `Params` and hook wrappers + user code + mesh shader) and validates that again.
 `create_custom_shader` creates the GPU module from that validated naga module
@@ -455,8 +551,12 @@ Draws are batched by shader (`0` = built-in): each custom shader has its own for
 prepass, shadow and outline pipelines (rigid always, deformed when a skinned or morphed mesh
 uses it). They are built on worker threads, each inside its own error scopes (scopes are
 per thread): `create_custom_shader` prewarms the rigid set at the last frame's sample count,
-and a frame that needs a missing set starts its build and draws those materials with the
-built-in pipelines until it is ready. `render_to_rgba` and reflection probe captures wait for
+and a frame that needs a missing set starts its build and **hides** the draws of those
+materials (ordinary draws and instance batches, in every pass) until it is ready: a
+material appears with its own look or not at all, never briefly with the built-in shading
+(a cut-out or displaced material would show the wrong silhouette). Precompiling everything
+up front was rejected: the deformed and multisampled sets are only known once a frame needs
+them, and compiling them on the frame thread is the stall the workers exist to avoid. `render_to_rgba` and reflection probe captures wait for
 the sets they need (`wait_for_custom_shaders` waits for all;
 `custom_shader_builds_pending` and `custom_shader_ready` report progress). No wgpu pipeline
 cache is used (Vulkan-only and optional); driver shader caches make rebuilds cheap. A shader
@@ -467,7 +567,14 @@ culling bounds), and `// @alpha_clip` shaders bind their material in the prepass
 pass. The hook wrappers replace non-finite results with the material's own values (checked
 on bit patterns, since GPU compilers fold `x != x`), and parameters are clamped to ±1e6
 before upload. The material textures are visible to the vertex stage so `vertex` can call
-`sample_material_level`.
+`sample_material_level`. Loops are allowed but bounded: an endless loop ends after 1024
+iterations instead of hanging the GPU (the counter is a function-local variable, so a loop
+with a uniform condition stays uniform for naga and may sample textures). The bound limits
+the damage, not the cost: a heavy body × 1024 iterations per pixel can still make a frame
+slow, which is the shader author's to avoid. The overdraw and wireframe debug views use the
+shader's own module for its draws (built on the frame thread inside error scopes the first
+time a view needs them; a refused pipeline falls back to the built-in, undisplaced one), so
+they show `vertex` displacement like the lit image.
 
 ### Decals
 
@@ -477,18 +584,32 @@ the opaque surfaces inside it. They are screen-space decals in two steps:
 
 1. **Decal pass** (after the depth/normal prepass, before SSAO): each decal draws its box's
    back faces (front-face culled, no depth test, so the camera may be inside the box) into a
-   two-layer `Rgba16Float` array target at the render size. The fragment shader rebuilds the
+   four-layer `Rgba16Float` array target at the render size (32 bytes per pixel, about
+   66 MB at 1080p; allocated only while decals are drawn). The fragment shader rebuilds the
    world position from the resolved prepass depth, moves it into box space, discards outside
    the box, fades over `depth_fade` near the front and back and by the angle between the
    prepass normal and the projection (`angle_fade` is the cosine where the fade ends; it
    reaches full strength 0.25 later), samples the colour texture (sRGB) and normal map
-   (tangent space in box axes) and blends: layer 0 accumulates colour × alpha (premultiplied
-   "over"), layer 1 the world normal × weight. Decals are drawn in ascending `sort`, equal
-   values in submission order, so overlaps layer deterministically.
+   (tangent space in box axes) and blends ("over", in draw order): layer 0 accumulates
+   colour × alpha, layer 1 the world normal × weight, layer 2 the decal's roughness and
+   metalness × alpha (only with `affect_surface`) and layer 3 its emission × the texture's
+   colour × alpha (only with a non-zero `emission`). Decals are drawn in ascending `sort`, equal
+   values in submission order, so overlaps layer deterministically. A decal only paints
+   pixels whose draw shares one of its `cull_mask` bits with `DrawItem::decal_layers`
+   (read from the prepass target's blue channel; layers 1–8, `DECAL_LAYER_COUNT`): draws
+   default to layer 1 and decals to every layer, so a car on layer 2 keeps its own blob
+   shadow (mask without layer 2) off its roof.
 2. **Apply** (`decal_apply.wgsl`, in the opaque forward pass): the surface's base colour
-   becomes `decal.rgb + base × (1 − decal.a)` and its shading normal
-   `normalize(decal_normal + normal × (1 − weight))`, before any lighting, so decals are lit,
-   shadowed, fogged and reflect like the surface they lie on.
+   becomes `decal.rgb + base × (1 − decal.a)`, its shading normal
+   `normalize(decal_normal + normal × (1 − weight))`, its roughness and metalness
+   `decal + own × (1 − surface weight)`, and the decal emission is added to its own, before
+   any lighting, so decals are lit, shadowed, fogged and reflect like the surface they lie
+   on (a puddle with roughness 0.05 mirrors the sky, a glowing crack blooms).
+
+Moving objects are kept out with decal layers: a decal paints everything in its box,
+including a character walking through it, unless the character's draw is on a layer the
+decal's `cull_mask` leaves out (e.g. characters on layer 2, static decals painting only
+layer 1, `ember_core::decal::STATIC_DECAL_LAYERS`).
 
 Invalid decals (non-finite or degenerate transforms) are skipped; mirrored transforms are
 drawn unmirrored along X; colours, strengths and fades are clamped. Without decals a 1×1
@@ -501,7 +622,9 @@ lighting group.
 field of view on a 24 mm sensor, the aperture is `focal / f_stop`, and the circle of
 confusion of a point at view depth `d` is `aperture × focal / (focus − focal) × |d − focus|
 / d`, converted to pixels for the view height. `max_blur` caps the radius (in pixels at 1080
-lines, scaled with the view height). A thin lens assumes world units are metres (like the physics and audio): in a game built at another scale, scale `focus_distance` and expect the blur to differ. The lens is physical, so wide
+lines, scaled with the view height). World units are metres (an engine-wide convention, see `architecture.md`, which
+physics, audio and light falloff share), so the lens needs no unit setting: a scene built at
+another scale is out of scale for all of them, not only for the depth of field. The lens is physical, so wide
 angles keep a deep focus: with the defaults (focus 10 m, f/2.8) and a 60° field of view the
 radius only approaches ~0.35 px towards infinity at 1080 lines (1.4 px at 2 m). For a
 visible effect focus closer, open the aperture (f/1.4) or narrow the field of view.
@@ -540,8 +663,32 @@ image-based lighting inside a box.
   objects present at that moment. They use the draws of `frame` as given, so the culling and LOD choices of the
   view the frame was built for (the runtime passes the main camera's) also apply to the
   capture: objects culled or simplified for that camera are missing or coarse in the probe.
-  A capture renders six views, so probes are meant to stay put: the runtime captures on
-  load, on change and on a bake, at most one probe per frame.
+  The runtime captures on load, when a probe moves or changes resolution and on a bake, at
+  most one probe per live frame.
+- **Refresh.** `refresh_reflection_probe(ctx, probe, frame, position, resolution, faces)`
+  re-renders up to `faces` (1–6) cube faces of an existing probe, continuing a cycle where
+  the last call stopped; the call that renders the sixth face filters them and replaces
+  the probe's cubemaps (the probe shows its previous capture until then, and is re-copied
+  into the atlas), and the next call starts a new cycle. A different position or size
+  restarts the cycle. The cycle's faces live in a texture kept per probe (allocated once
+  for a probe refreshed all the time, freed with the probe). The runtime uses it for the
+  dynamic update modes of probe entities (`ProbeUpdate`): `OnChange` probes refresh when a
+  mesh or local light inside their box changes (from the world's change log), `Realtime`
+  probes continuously; each renders `faces_per_frame` faces per frame and all dynamic
+  probes of a live view share six faces per frame (`PROBE_FACE_BUDGET`), served in turn;
+  screenshots refresh due probes whole. Captures keep storage of their own (prepared
+  draws and their GPU buffers, sun cascades of at most 1024², a local-light atlas of at
+  most 2048² with tiles of at most 256², and the shadow caches), swapped in for the
+  capture: the main view keeps its prepared draws and shadows across frames with
+  captures, and a face rendered in a later frame (or another probe's) prepares only the
+  draws the frame's `DrawChanges` report changed, plus the volatile ones, and keeps the
+  shadow tiles whose light and casters did not change. On `projects/tps_demo` (3,400
+  draws, 14 shadowed spot lights, 174 skinned draws prepared every face) a face costs
+  about 1.8 ms of CPU (0.96 ms planning, of it 0.34 ms shadow batches and 0.19 ms
+  collecting draws; 0.26 ms recording, 0.49 ms finishing, 0.11 ms submitting), against
+  2.3 ms when faces in different frames shared nothing. One realtime probe at one face
+  per frame costs the benchmark 1.6 → 3.3-4.1 ms per frame (5.6-6.3 ms before), three
+  of them 1.6 → 7.4-8.1 ms (11.4-12.2 ms before).
 - **Shading.** `FrameDesc::reflection_probes` lists the volumes of the frame (a box transform
   mapping `[-1, 1]³` to the world, the capture position, `box_projection`, `blend_distance`,
   `intensity`, `priority`). Up to `MAX_FRAME_PROBES` (4) visible volumes are kept per frame,
@@ -585,20 +732,40 @@ The module docs of `lighting.rs` explain the choices; in short:
   screen effects off) and projects them onto spherical harmonics in a compute pass;
   `step_irradiance_bake_faces` counts cube faces instead and may stop between the faces
   of a probe, so a host can keep a step within its frame budget even when one probe (six
-  renders, each redrawing the shadow maps its view needs) costs more. The
+  renders) costs more. The faces of a probe share its shadow maps and prepared draws (see
+  *Shadows of captures*): on `projects/tps_demo` (3,400 draws, 14 shadowed spot lights) a
+  probe went from 7.35 to 2.95 ms (`lighting_perf::tps_demo_bake_cost`: 6 × 3 × 6 probes,
+  16² faces), most of it the CPU work of culling and recording six views. The
   first bounce sees the volume black, so a closed room gets no sky light; each later bounce
   sees the previous one. Back faces of one-sided surfaces mark probes inside geometry as
   invalid. The result is read back with `map_async` and picked up by a later call: nothing
   in a bake waits for the GPU. One probe costs about six renders of the scene at the capture
   size, so its cost follows the scene's draw and shadow work, not its pixel count.
 - **Area lights.** Rectangles and discs (`AreaLightShape`), one- or two-sided, with a
-  range. Diffuse light is the exact form factor of the polygon (a disc is an octagon of the
-  same area), integrated edge by edge and clipped at the shaded surface's horizon; specular
-  light uses the representative point on the shape nearest the reflection ray, with the
-  material's own GGX lobe renormalised by the ratio of that lobe to the lobe widened by the
-  light's size (Karis), so a mirror shows the light at its true brightness. Each edge's
-  angle is `atan2` of the cross product whose length divides it, so thin strips and tiny
-  lights keep their energy (an `acos` of a clamped dot product over-counts short edges).
+  range. Both terms integrate the polygon (a disc is an octagon of the same area) edge by
+  edge. Diffuse light is its exact form factor. Specular light uses linearly transformed
+  cosines (LTC; Heitz, Dupuy, Hill and Neubelt, SIGGRAPH 2016): in the frame of the normal
+  and the view direction, the polygon is transformed by the fitted inverse matrix for the
+  roughness and view angle, which turns the GGX lobe into a clamped cosine, so the lobe's
+  integral is the transformed polygon's form factor, scaled by the fit's magnitude and
+  Fresnel terms (`f0 · m + (1 − f0) · f`). Both are clipped at the horizon with the fit's
+  sphere table. A glossy floor shows a rectangle as a rectangle, stretched towards the
+  viewer; against a brute-force integral of the GGX lobe over the light
+  (`glossy_reflections_of_area_lights_match_the_integrated_ggx_lobe`) the highlight is
+  within about 12 %; the faint glow around it (a few percent of the highlight's brightness)
+  is up to half as bright, as fitted cosines have shorter tails than GGX. The fit (`src/luts/ltc.bin`, two 64² RGBA tables from the paper's code,
+  `selfshadow/ltc_code`, converted unchanged by `tools/make_ltc_table.py`; licence in
+  `src/luts/LICENSE-ltc` and below) is uploaded as layers 1 and 2 of the 256² split-sum
+  BRDF texture, so the forward shader needs no extra texture binding (it uses all 16): each
+  texel's inverse matrix is scaled to fit half floats (only its direction matters) and the
+  tables are resampled so the 256² grid reproduces the fit's bilinear lookup (`src/ltc.rs`).
+  Each light integrates its corners twice (diffuse and specular) and takes one texture
+  lookup; the lobe's frame and matrix are looked up once per pixel. Each edge's weight
+  `θ / sin θ` is Hill's rational fit in `cos θ` (from the paper's code, within 0.001 %),
+  which needs no inverse trigonometry and tends to 1 for vanishing edges, so thin strips and
+  tiny lights keep their energy (an `acos` of a clamped dot product over-counts short
+  edges). On an RTX 3080 at 1920 × 1080 with a glossy floor filling the view, 16 area
+  lights cost 0.63 ms of opaque shading (the representative point it replaced: 0.60 ms).
   `intensity` is the luminous intensity straight in front of the light, like a point
   light's; `range` is measured from the nearest point of the shape, so a long strip lights
   its whole length. At most 16 area lights shade a frame (`MAX_AREA_LIGHTS`, those whose
@@ -629,7 +796,15 @@ The module docs of `lighting.rs` explain the choices; in short:
 - **Screen-space reflections.** Surfaces smoother than `max_roughness` march their
   reflection ray through the linear depth (16, 32 or 64 steps by `quality`, up to
   `max_distance`, `thickness` for hits) and read the hit from the previous frame's HDR
-  image, reprojected; rougher surfaces read blurrier mips of it. Where the ray misses, the
+  image, reprojected; rougher surfaces read blurrier mips of it. That history is taken
+  after the particles, or, with volumetric fog on, before the fog: the forward pass is
+  split after the sky and the opaque scene and the sky are kept, unfogged (the reflecting
+  surface fogs what it reflects along its own view ray; a fogged history fogged
+  reflections twice). Transparents and particles are then not in the reflections (they
+  fog themselves). The split costs a pass boundary, and with MSAA a second resolve: on the
+  sandbox at 1920 × 1080 (RTX 3080, `lighting_perf`) reflections and fog together went
+  from 1.31 to 1.38 ms without MSAA and from 1.60 to 1.71 ms with 4× MSAA. Analytic fog
+  stays in the history (as in Godot, whose reflections read the fogged opaque image). Where the ray misses, the
   result fades to the reflection probes or the sky, also towards the screen edges, the end
   of the ray and the roughness cut-off. The steps are offset by a per-pixel noise that
   stays fixed from frame to frame: the reflections are not accumulated over frames, so a
@@ -695,8 +870,11 @@ procedural soft round dot), a flipbook grid and a `ParticleBlendMode`.
 - **Lit particles.** `ParticleBatch::lit` (0–1) blends the particle colour from emissive
   (0, fire and sparks) to lit (1, smoke and dust): the sky's irradiance, the sun with its
   cascaded shadow, the extra directional lights and the local lights (with their range
-  window and spot cones, without local shadows) shade a camera-facing normal with wrapped
-  diffuse (wrap 0.5), so a billboard is lit from behind as well, like a thin volume.
+  window, spot cones and atlas shadows) shade a camera-facing normal with wrapped diffuse
+  (wrap 0.5), so a billboard is lit from behind as well, like a thin volume. Local shadows
+  take one bilinear comparison per light, offset towards the light (like the volumetric
+  fog's injection): a puff has no surface for a filtered penumbra, its own size and its
+  neighbours blur the edge, and a 16-tap filter would be paid for every layer of overdraw.
 - **Trails.** `FrameDesc::trail_points` holds the centre lines of trails and ribbons (world
   position, width, linear colour with alpha, texture coordinate `u` along the trail),
   `trail_strips` ranges of them (head first) and `trail_batches` ranges of strips that share
@@ -779,6 +957,21 @@ for every animated light energy, light range or node visibility) are skipped wit
 along with animations left without channels, so such files still load with their node
 animations; both extensions may be listed in `extensionsRequired`.
 
+### WebP textures and glTF physics
+
+`EXT_texture_webp` textures are decoded from their WebP image (preferred over a PNG/JPEG
+`source` fallback); a texture without a fallback is accepted even when the extension is
+required. The decoder (`image_data::decode_rgba8*`) accepts WebP wherever it accepts PNG and
+JPEG, with the same size limits.
+
+`OMI_physics_body` and `OMI_physics_shape` (what Godot 4 exports for physics bodies and
+collision shapes) are read into `GltfNode::physics` (`gltf_physics.rs`): a node's motion
+(static, kinematic or dynamic, mass, initial velocities, centre of mass, gravity factor), its
+collider shape and its trigger shape (box, sphere, capsule, cylinder, or the convex hull or
+triangles of a mesh by index — collision meshes need not be drawn by any node). Malformed
+shapes and references are skipped with a warning in `GltfScene::warnings`. The renderer keeps
+no ECS knowledge: the runtime's `instantiate_model` adds the components (`model_physics.rs`).
+
 ### Import settings
 
 Textures and models can have *import settings* next to them in `<asset>.import.ron`
@@ -797,14 +990,61 @@ over RPC `texture.import_settings` / `texture.set_import_settings`):
 | `color_space` | `Auto` (default), `Srgb`, `Linear` | `Auto` follows the use: base colour and emissive slots sample sRGB, normal/metallic-roughness/occlusion slots linear, and an image whose name ends in a data-map word (`rock_normal.png`, `metal_rough.png`, `_nrm`, `_ao`, `_orm`, `_mask`, ...) is linear even in a colour slot. Only the last word counts, after resolution tokens (`_2k`), numbers, `gl`/`dx` and `map`: `rough_plaster_diff_2k.jpg` and `health_mask_color.png` stay sRGB, `rock_nor_gl_4k.png` is a normal map. `Srgb`/`Linear` force it |
 | `max_size` | `None` (default) or 32–8192 (powers of two) | Images with a longer edge are downscaled on load, keeping the aspect ratio (colour in linear light with premultiplied alpha, data on its stored values). Big reductions first average whole blocks of texels down to twice the target, so an 8K image loaded at 1K needs a 64 MiB working copy, not 1 GiB |
 | `mipmaps` | `true` (default) | Off: one level (pixel art, UI images shown at their size) |
+| `compression` | `Auto` (default), `Off` | GPU block compression. `Auto` stores textures with mipmaps as BC7 (colour and data maps) or BC5 (textures in a normal-map slot): 1 byte per texel instead of 4, sampled directly by the GPU. Textures without mipmaps stay RGBA8 (pixel art and UI images keep exact texels). `Off`: always RGBA8 |
 
-Not implemented: GPU block compression (BC7/ASTC would need an encoder and per-platform
-format selection; textures stay RGBA8, which `max_size` keeps in check), and per-texture
-filter and wrap modes (the sampler is chosen per material, `MaterialParams::sampler`).
-Textures embedded in a glTF model (GLB buffers, `data:` URIs) follow the model's material
-slots. Image files referenced by an external `.gltf` are assets of their own: when one has an
-`.import.ron`, its `color_space` and `max_size` apply inside the model too (model textures always
-get mipmaps), and editing it reloads the model.
+Filter and wrap are sampler settings, not image settings: they live on the material
+(`filter`, `wrap_u`, `wrap_v`, and `texture_samplers` per slot) and glTF models bring their
+own (see *glTF samplers*). Textures embedded in a glTF model (GLB buffers, `data:` URIs) take
+their colour space from the material slot and their size and compression from the model's
+`texture_max_size` and `texture_compression` (below). Image files referenced by an external
+`.gltf` are assets of their own: when one has an `.import.ron`, its `color_space`, `max_size`,
+`mipmaps` and `compression` apply inside the model too, and editing it reloads the model;
+without one it follows the model like an embedded image.
+
+**Texture compression** (`ember_renderer::texture_compress`, `ember_runtime::texture_cache`).
+Compression is on by default because it quarters the video memory of every material (a 2K
+texture with mipmaps: 21.3 MiB as RGBA8, 5.3 MiB compressed) and samples faster, at a quality
+loss that is hard to see on photographic and painted textures (BC7 keeps all four channels;
+BC5 gives each of a normal map's two channels the precision of a BC4 block). Encoding uses the
+pure-Rust `texture-compressor` crate (deterministic, so cache and bundle entries are
+reproducible; its *Balanced* effort), with mipmaps built on the CPU (colour in linear light with
+premultiplied alpha, data as stored): on a 20-thread desktop a 2048² colour texture takes
+0.24 s, a 2048² normal map 0.02 s (`cargo test --release -p ember-renderer --lib
+compression_timings -- --ignored --nocapture`). Sizes that are not a multiple of four are
+resampled to the nearest one first (block formats need whole blocks; UVs are unaffected).
+
+Compressing once is enough: the result is stored in `<project>/.ember/cache/textures/` (one
+entry per image and format, keyed by a hash of the image file's bytes, or of the decoded pixels
+for embedded images, and of the settings, so a changed image or setting misses; written
+atomically, validated on read). A cached texture is not even decoded on later loads. The
+editor's live viewport never compresses on the UI thread: a texture without a cache entry is
+uploaded as RGBA8 at once and compressed on the import pool, then swapped in (the status bar
+shows *Compressing <image>*); asynchronous scene loads and the player compress on their worker
+threads. Exports bake the entries into the bundle (`.ember/textures/`): every image for each
+use the project's scenes, prefabs and material assets give it (the use picks BC7 or BC5),
+unreferenced images for the use their name suggests, and every model's embedded images
+(`ExportReport::baked_textures`). A bundle has no cache, so an image without a baked entry (a
+texture only a script loads) is loaded as RGBA8 rather than compressed at every start.
+
+Normal maps are read as two channels everywhere: the forward shader, decals and custom shaders
+(`unpack_normal_map`) rebuild the third component from the first two, so an RGBA8 normal map
+and a BC5 one shade the same. GPUs without BC support (`wgpu::Features::TEXTURE_COMPRESSION_BC`:
+some mobile and web adapters; every desktop GPU has it) get RGBA8: the renderer reports it
+(`Renderer::block_compression`), loads skip compression, and a compressed entry read by a
+worker is replaced by the decoded image at upload. ASTC/ETC2 for such devices are not
+implemented.
+
+**glTF samplers.** Each glTF texture's sampler is imported into `GltfMaterial::samplers` (one
+per slot) and from there into `MaterialParams::texture_samplers`: the magnification filter
+decides between linear and nearest (the minification filter when the sampler has none; a
+nearest mag filter with mipmapped minification still reads as pixel art), and `wrapS`/`wrapT`
+map to repeat, clamp or mirror. Textures without a sampler use glTF's defaults (linear,
+repeat). Materials extracted from a model (`.material.ron`) keep them: the sampler most of the
+textured slots share becomes the material's `filter`/`wrap_u`/`wrap_v`, and slots that differ
+get an entry in `texture_samplers` (omitted from the file when empty, so older material assets
+load and save unchanged). The material inspector shows a *<slot> sampling* switch under the
+material's filter and wrap for every textured slot, off by default (the slot follows the
+material); on, the slot gets its own filter and wrap rows.
 
 **Models** (`.glb`/`.gltf`; the *Import settings…* dialog of the asset's context menu, over RPC
 `model.import_settings` / `model.set_import_settings`). Placement settings are applied when the
@@ -818,26 +1058,90 @@ except skinned ones). Geometry settings are applied by the glTF importer on ever
 | `normals: Import \| Smooth \| Flat`, `smoothing_angle` | Smooth: angle-weighted vertex normals where faces meeting at more than the angle (default 60°) keep a hard edge; texture seams keep their own vertices. Flat: faceted. Both regenerate tangents |
 | `tangents: Import \| Generate` | Regenerate tangents from normals and UVs (files with wrong tangents) |
 | `optimize` | Merge exactly identical vertices (skin and morph data included), drop degenerate triangles, reorder triangles for a 32-entry vertex cache (Forsyth) and number vertices in first-use order |
+| `texture_max_size` (`None` or 32–8192), `texture_compression` (`Auto`, `Off`) | Largest edge and block compression of the images embedded in the model (and of external images without settings of their own); see *Texture compression* above |
 | `lod_count` (0–4), `lod_reduction` (0.1–0.9) | Generated levels of detail: each level keeps `lod_reduction` of the previous level's triangles (quadric-error edge collapse onto existing vertices, so every attribute, skin weight and morph delta is kept; borders and UV/normal seams only collapse along themselves; collapses that flip a triangle or pinch the surface are refused). They become sibling nodes `<node>_LOD1`... appended after the file's nodes (node indices stay valid), level by level (every node's `_LOD1`, then every `_LOD2`, ...), so a level's node index does not depend on the level count; `instantiate_model` groups them into a `Lod` like hand-made levels (same-named siblings pair up in document order). Nodes that already have `_LOD<n>` siblings keep theirs; the levels of meshes above 1,000,000 triangles reuse the full mesh (warning), so the node layout never depends on triangle counts |
 
 Consumers that only need a model's structure (layouts for placement, clip libraries, physics
 mesh colliders) parse with `ModelDetail::Layout`: the same nodes, generated levels pointing at
 the original meshes, no processing work.
 
+Processing runs on the import thread pool (`ember_runtime::asset_import::import_pool`, one
+thread fewer than the machine has, so a frame's own parallel work never waits behind it):
+primitives are processed in parallel, and the levels of detail of a primitive come from one
+collapse sequence (each level continues from the previous one) instead of one simplification
+per level. On a 20-thread desktop (release build, smooth normals, optimisation, four levels
+at half the triangles each) a 126,000-triangle mesh takes 0.3 s (0.7 s before) and a
+983,000-triangle one 2.8 s (6.7–7.7 s before); `cargo test --release -p ember-renderer --lib
+processing_timings -- --ignored --nocapture` measures it.
+
 Processing is cached: the first load after an import or a settings change processes the
-geometry (about 1 s for 125,000 triangles and 11 s for a million with optimisation and four
-levels) and stores the result in `<project>/.ember/cache/geometry/` (one entry per model,
+geometry and stores the result in `<project>/.ember/cache/geometry/` (one entry per model,
 written atomically; `ember_renderer::geometry_cache`). Later loads (scene opens, play, previews,
 the player run from a project folder) read it back while the model's geometry, node structure
 and settings are unchanged; the key is a hash of exactly that input, so stale entries are never
-used, and a damaged entry is processed again. Packed bundles (exported games) have no cache
-directory and process on every load.
+used, and a damaged entry is processed again.
+
+**In the editor nothing waits for it.** The viewport's `SceneRenderer` loads models in the
+background (`SceneRenderer::set_background_loading`, `render/model_loads.rs`): a model that is
+not loaded yet is parsed, processed and its textures decoded on the import pool while frames
+keep coming; it draws nothing until it is uploaded (a model being reloaded after a file or
+settings change keeps drawing its previous version), and the status bar shows *Processing
+<model> (n%)* meanwhile (`SceneRenderer::model_loads`). The UI thread only uploads the result:
+the longest frame while a 983,000-triangle model with four levels first appears is about
+0.14 s (the GPU upload), where the editor used to stop for the whole processing (3.0 s;
+`cargo test --release -p ember-runtime --test import_settings freeze_times -- --ignored
+--nocapture`). Offscreen renders (screenshots, `render.screenshot`, lighting bakes) wait for
+the models their world uses, so they never miss one. Placing a model needs only its node
+layout (`ModelDetail::Layout`, no processing). Asset previews and asynchronous scene loads
+also process on the import pool.
+
+**Exported games ship it processed.** A packed bundle has no cache, so the export bakes the
+processed geometry of every model whose settings process it into the bundle
+(`.ember/geometry/<model>.geom`, the cache entry format: magic, format version, the key of
+the input, every length and index checked on read, at most 1 GiB per model; `ExportReport::
+baked_models`). The game reads it instead of processing; an entry that does not match the
+model and its settings (or is damaged) is ignored and the model is processed as before. A
+model that cannot be baked is listed in the export's notes.
 
 Placed instances store their levels in a `Lod` component by node index. Saving a model's
 settings in the editor rewrites the `Lod` of its instances in the open scene (one undo step),
 keeping their tuned screen sizes and culling; a `Lod` that also lists other meshes is left
-alone. In scenes that were not open, a level whose node no longer exists draws the next finer
-level until the instance is placed again or the settings are saved with the scene open.
+alone. The project's other scenes and prefab files get the same rewrite on disk (atomically,
+not undoable; the console lists the files), so their instances draw the new levels too.
+
+### Model formats
+
+The renderer loads glTF 2.0 (`.gltf` with its files, `.glb`). Other formats are converted
+to `.glb` when they are imported, so the rest of the engine (import settings, LODs,
+materials, bundles) only ever sees glTF.
+
+**OBJ** (`obj_import::obj_to_glb`, `tobj` without its unsafe "merging" feature): faces are
+triangulated, points and lines are dropped, every `o`/`g` object becomes a node with one
+primitive per material (`usemtl`), UVs are flipped to glTF's top-left origin and missing
+normals are generated smooth. The `.mtl` library and its textures are read next to the
+`.obj` (by the referenced path, then by file name alone). MTL maps onto the metallic-
+roughness model like this:
+
+| MTL | glTF material |
+|-----|---------------|
+| `Kd`, `map_Kd` | base colour |
+| `d` / `Tr` | alpha (below 1: alpha blending) |
+| `Pr`, else `Ns` | roughness (`sqrt(2 / (Ns + 2))`, the Blinn-Phong equivalent) |
+| `Pm` | metalness |
+| `Ke`, `map_Ke` | emission |
+| `norm`, or a `bump` map that is a normal map | normal map (grey height maps are skipped with a warning) |
+
+PNG and JPEG textures are embedded as they are, other image formats are re-encoded to PNG.
+`map_Pr`/`map_Pm`/`map_Ks`/`map_Ns` are not converted (reported as warnings). The editor
+writes `<name>.glb` (not the `.obj`) into the project and lists the conversion in
+`ImportReport::converted`; sizes are bounded (`MAX_MTL_BYTES`, `MAX_TEXTURE_BYTES`,
+`MAX_VERTICES`, 1 GiB per `.obj`).
+
+**FBX is not supported.** The only pure-Rust reader, `fbxcel-dom`, is pre-1.0, reads binary
+FBX only, and has not been maintained since 2023; the robust option, `ufbx`, is a C library
+that needs a C toolchain and unsafe FFI, which the engine does not take on for an import
+format. Export FBX assets to glTF from the modelling tool (Blender: *File → Export → glTF
+2.0*), which keeps skins, animations and PBR materials.
 
 ### Image-based lighting (computed on the GPU at load)
 
@@ -858,15 +1162,34 @@ IBL always works. `EnvironmentOptions::max_radiance` clamps radiance in steps 3�
 the skybox. Use it to remove an HDRI's sun when a `DirectionalLightDesc` already represents that
 sun. Otherwise the sun's energy is counted twice and leaks into shadows.
 
+Filtering is the expensive part of switching skies (uploading the panorama and a few hundred
+dispatches: about 5 ms for a 1K HDRI, 10 ms for 2K, 38 ms for 4K and 142 ms for 8K of CPU and
+GPU time, release build). `Renderer::filter_environment` filters without switching and
+`Renderer::set_filtered_environment` switches to a `FilteredEnvironment` (cheap to clone, the
+textures are shared) without GPU work. An `EnvironmentFilter` does the same filtering with
+pipelines of its own on any thread of the same device (`filter_and_wait` also waits for the GPU),
+so a worker can prepare skies the drawing thread then switches to in well under a millisecond
+(the editor's asset previews do, with panoramas scaled down by `RgbaF32Image::downscaled`).
+
+Two settings change the ambient light without touching the visible sky:
+`RenderSettings::ibl_tint` multiplies the diffuse and specular IBL (on top of `sky_tint`,
+which tints both), and `RenderSettings::ambient_light` adds a constant radiance to the
+diffuse and specular ambient of every surface, particle and fog froxel (Bevy's
+`AmbientLight`; with `ibl_intensity` 0 it replaces the sky's ambient). Both are two vec4s
+of the lights uniform, so they cost nothing per draw.
+
 ## Scene integration (runtime `SceneRenderer`)
 
 - Decals: the `decal` component (`ember_core::decal::Decal`: `size`, `color`, `texture`,
   `normal_texture`, `normal_strength`, `max_angle` in degrees, `depth_fade`, `affect_color`,
-  `sort`) of active entities becomes a `DecalDesc` (`crate::decals` in the runtime), box =
+  `affect_surface`, `roughness`, `metallic`, `emission` × `emission_strength`, `sort`,
+  `cull_mask`) of active entities becomes a `DecalDesc` (`crate::decals` in the runtime), box =
   entity transform × `size`, in ascending entity order. A decal whose colour texture fails to
   load is skipped (the error is reported) instead of drawing a solid box; a failed normal map
   only drops the normals. Created from the editor's Create menu (*Decal*, facing the surface
-  it was placed on).
+  it was placed on). Mesh renderers' `decal_layers` (default layer 1) and
+  `double_sided_shadows` (default on; off culls back faces in shadow passes, Godot's
+  single-sided shadows) become the draw's `decal_layers` and `single_sided_shadows`.
 - Custom shaders: a material's `shader` (`builtin:<preset>` or a project `.wgsl`) and
   `shader_params` are compiled by the runtime's `ShaderCache` (`material_shaders.rs`): one GPU
   shader per reference, reloaded when the file changes, a magenta error material plus a
@@ -876,15 +1199,29 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   `use_temperature` + `temperature` (Kelvin) and `cast_shadows`; the `camera` component has
   `orthographic`, `ortho_size` (half height), `exposure_compensation` and `override_grading` +
   `grading`. Scene `environment` settings mirror the renderer's (`fog`, `grading`,
-  `color_lut`, `auto_exposure`, `msaa_samples`, `fxaa`, `sky_intensity`, `sky_tint`,
+  `color_lut` and `color_lut_input` (`Display` or `AcesCct`), `auto_exposure`, `msaa_samples`, `fxaa`, `sky_intensity`, `sky_tint`,
+  `ibl_tint`, `flat_ambient_color` × `flat_ambient_intensity` (the renderer's
+  `ambient_light`), `ibl_max_radiance` (unset: the HDRI is clamped to 20 when the scene has
+  a shadow-casting sun, otherwise not at all; set: that limit, sun or not),
   `hdri_rotation` in degrees, `sky_gradient` (the colours and curves of the procedural sky
   used without an HDRI, Godot's `ProceduralSkyMaterial` formula; the runtime renders it
   with `vertical_gradient_equirect` and uploads it like an HDRI), `ssao.direct_lighting`, `shadows.local_*`).
 - Material assets: a mesh renderer's `material_asset` (`.material.ron`, every `material`
   field optional) replaces its inline material and, for glTF meshes, the model's own
-  materials. glTF meshes also have per-primitive `material_slots` (one optional material
-  asset per primitive of the node's mesh, in primitive order; editor "Extract materials"
-  fills them). Precedence per primitive: slot asset, material asset, the inline material with
+  materials. glTF meshes also have per-primitive `material_slots` (optional material
+  assets; editor "Extract materials" and dropping a material on a part fill them). Each slot
+  is keyed in `material_slot_names` by its glTF material (`material_slot_key`): the
+  material's name when no other material of the model has it, `#<n>` for the n-th unnamed
+  material and `#<n>:<name>` for the n-th material of a name several share (document order;
+  a generated key that equals a real name gets more leading `#`). So a slot stays on its
+  material when a re-export reorders the primitives or meshes, or adds and removes other
+  materials; only reordering unnamed (or same-named) materials among themselves moves
+  their slots. Slots apply to the coarser LOD levels' primitives with that material,
+  including a level's own materials (extra slots past the node's primitives). Slots without
+  a key (scenes written before keys existed) go by primitive index, and a LOD level
+  uses the slot of the own primitive with the same glTF material
+  (`MeshRenderer::material_slot_for`). The model's import settings remember extracted
+  materials by key the same way (`ModelImportSettings::extracted_materials`). Precedence per primitive: slot asset, material asset, the inline material with
   `override_asset`, then the glTF's own material. `material_overrides` (`metallic`,
   `roughness`, `emissive`, `emissive_strength`, `normal_scale`, `occlusion_strength`,
   `uv_transform`, each optional) then replace single values of whichever material applies,
@@ -943,10 +1280,15 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   rotation) and `cast_shadows`. The size (with `size_over_lifetime`) scales the mesh
   uniformly; the particle colour (start colour × `color_over_lifetime`, clamped to 0–1)
   tints the material's base colour, alpha included (use a `Blend` material to fade meshes
-  out), and `intensity` scales the material's emission. They are ordinary `DrawItem`s, so
-  they are lit, shadowed, fogged and batched like any mesh (`ember_runtime::particle_meshes`
-  computes the transforms; local-space emitters carry them with their drawn position and
-  rotation, not their scale).
+  out), and `intensity` scales the material's emission. Each emitter (per mesh primitive)
+  reaches the renderer as one `InstanceBatch` over `FrameDesc::mesh_instances` (a
+  `MeshInstance` is a transform and a tint): the renderer resolves its mesh, material and
+  pipeline once, writes every instance's draw data in one loop and culls, sorts and
+  shadow-casts the batch as one object, so it is one instanced call per pass, lit, shadowed
+  and fogged like any mesh (`ember_runtime::particle_meshes` computes the transforms;
+  local-space emitters carry them with their drawn position and rotation, not their scale).
+  At most `MAX_FRAME_MESH_INSTANCES` (131 072) instances are drawn per frame, fewer when the
+  device's storage-binding limit is small; the rest are dropped with one warning.
 - Trails: `particle_emitter.trails` (off by default): `enabled`, `mode` (`PerParticle`:
   each particle records its path; `Ribbon`: one strip through the live particles, newest to
   oldest), `max_points` (2–64 per trail), `min_distance` (metres moved before a point is
@@ -959,18 +1301,50 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   2²⁰ points, so recording and extraction do not allocate in a steady state either; a
   trail ends with its particle. The emitter's blend mode, soft fade and lit amount apply to
   its trails.
+- Collisions: `particle_emitter.collision` (off by default): `enabled`, `planes` (up to 8
+  infinite world-space planes `{point, normal}`; particles stay on the side the normal
+  points to, and one spawned behind a plane is pushed out), `colliders` (also hit the
+  physics colliders on `layers`, a physics layer mask), `radius` (how far from a surface a
+  particle rests), `bounce` (0–1: share of the speed into the surface kept), `friction`
+  (0–1: share of the speed along the surface lost per hit), `lifetime_loss` (0–1: share of
+  the lifetime lost per impact) and `kill_on_hit`. Each step tests the segment a particle
+  travelled (`ember_runtime::particle_collisions`), so fast particles do not tunnel
+  through thin walls: planes analytically, colliders with one rapier ray cast per particle
+  (deterministic for the same physics world; at most `MAX_COLLISION_QUERIES` = 4096 per
+  emitter and step, taken round robin so every particle is tested in turn when there are
+  more). The earliest surface wins; the particle is placed `radius` in front of it and its
+  velocity reflected. Contacts slower than `MIN_IMPACT_SPEED` (0.5 m/s, e.g. a particle
+  resting on the floor) are not impacts: they cost no lifetime and fire no collision
+  sub-emitters. The game loop collides with the physics world as the frame's last step
+  left it; the editor's preview, script prewarms and other updates without a physics world
+  (`ParticleSystem::update`) collide with the planes only. A depth-buffer collision tier
+  was not chosen: it would depend on the camera and the GPU, and miss what is off screen.
+- Sub-emitters: `particle_emitter.sub_emitters` (up to 8): `trigger` (`Birth`, `Death` of
+  age or by a hit, `Collision` impacts), `emitter` (the entity whose `particle_emitter`
+  spawns, usually a child with `play_on_start` off; the edit-mode preview does not auto-play
+  targets either), `count` (particles per event, at most 100), `inherit_velocity` (0–1) and
+  `inherit_color` (multiplies the start colour). The target emits from its own shape,
+  rotated like its entity, centred on the event, in its own space. Each emitter records at
+  most `MAX_SUB_EMITTER_EVENTS` (1024) events per frame; once every emitter has stepped, the
+  events are applied emitter by emitter in ascending entity id, so runs stay reproducible.
+  Particles a sub-emitter spawns fire their own sub-emitters a frame later (a chain, even
+  an emitter targeting itself, advances one hop per frame and is capped by
+  `max_particles`). Script bursts fire birth sub-emitters at the next update. Events of
+  inactive targets, or targets that never ran, are dropped. Sub-emitter references are
+  entity references: prefab instantiation and scene copies remap them like joint targets.
 - Editing particles: the inspector's Particle Emitter card edits curves in a graph (drag a
   key, or drag the line to add a key there and move it; click selects a key, whose exact
   age and value are in the row below, and ‹ › in the toolbar step through the keys; double-click adds or
   removes; right-click and Delete remove; the toolbar sets Linear/Smooth and applies presets:
   Constant, Grow, Shrink, Fade in, Fade out, Pulse, Ease in, Ease out) and gradients on a bar
   with draggable key markers (same selection, add and remove gestures, presets such as
-  Fire, Smoke, Sparks, Magic and Rainbow). *Mesh particles* and *Trails* each start with one
-  checkbox and show their settings once switched on.
+  Fire, Smoke, Sparks, Magic and Rainbow). *Mesh particles*, *Trails* and *Collision* each
+  start with one checkbox and show their settings once switched on; *Sub-emitters* is a
+  list with an entity picker per entry.
 - Level of detail: a `lod` component lists coarser meshes for an entity's mesh renderer
   (`levels: [{mesh, screen_size}]`, at most 8; the mesh renderer's own mesh is LOD 0 and its
-  material applies to every level), plus `cull_screen_size`, `cull_distance`, `hysteresis`
-  and `force_level`. During extraction `SceneRenderer` measures the bounding sphere of the
+  material applies to every level), plus `cull_screen_size`, `cull_distance`, `hysteresis`,
+  `fade_time` and `force_level`. During extraction `SceneRenderer` measures the bounding sphere of the
   LOD 0 bounds under the drawn transform against the view's camera: its screen size is the
   fraction of the view height the sphere's diameter covers (`r / (d · tan(fov/2))`, or
   `r / half_height` for orthographic cameras). Level `i` is used while the size is below
@@ -980,7 +1354,16 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   offscreen captures of `render_to_rgba` remember separately, so a screenshot from another
   camera does not disturb the viewport): a finer level only returns once the
   size exceeds its threshold by `hysteresis` (default 10 %), and a distance-culled object only
-  reappears inside `cull_distance / (1 + hysteresis)`. Shadows use the chosen mesh too. A
+  reappears inside `cull_distance / (1 + hysteresis)`. In the live view a switch
+  **cross-fades** over `fade_time` seconds (default 0.25, at most 5; 0 switches instantly):
+  both levels draw, the new one with `DrawItem::fade = t` and the old one with `-t`, and the
+  mesh shader discards each pixel by interleaved gradient noise, so the two cover
+  complementary pixels (a screen-door fade: both stay opaque, depth-tested and shadowed,
+  with no transparency sorting). Fading draws use the alpha-masked pipelines. A switch back
+  mid-fade reverses from where it was. Fades advance by the time between live frames
+  (capped at 0.1 s) or a fixed step (`SceneRenderer::set_lod_fade_step`);
+  `SceneRenderer::lod_fade(id)` reports one in progress. Screenshots, offscreen captures and
+  editor previews switch instantly. Shadows use the chosen mesh too. A
   coarser glTF level is skinned only when it uses the same skin as LOD 0. Model import groups
   sibling nodes named `<name>_LOD0`, `<name>_LOD1`, ... (case-insensitive; a plain `<name>`
   sibling counts as LOD 0) into one entity with a `lod` component (thresholds 0.5, 0.25, ...);
@@ -999,7 +1382,8 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   and `lit` (0–1) map onto its batch.
 - Reflection probes: a `reflection_probe` component (`size`: full box size in local units,
   `box_projection`, `blend_distance` in world units, `intensity`, `resolution`: 32, 64, 128,
-  256 or 512, `priority`) on an entity. `SceneRenderer` keeps one capture per probe entity
+  256 or 512, `priority`, `update`: `Static`, `OnChange` or `Realtime`, `faces_per_frame`:
+  1–6) on an entity. `SceneRenderer` keeps one capture per probe entity
   (`render_effects::ProbeCache`): a probe is captured from the entity's drawn position when
   it first appears, when it moves (more than 1 mm; at most every 0.3 s while it keeps moving) or its
   resolution changes, and on `bake_reflection_probes()` (the editor's *Bake Reflection
@@ -1009,6 +1393,10 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
   (`render_to_rgba`) capture everything due at once and are never throttled, so they never
   show a stale probe. Captures use the culling and LOD of the camera being rendered. Probes
   should not move during play: a moving probe recaptures every 0.3 s and its lighting jumps.
+  `OnChange` and `Realtime` probes are also refreshed a few faces per frame (see
+  *Reflection probes*, *Refresh*): `OnChange` when the world's change log shows an edited
+  mesh, blockout, decal or point, spot or area light inside the box (grown by the blend
+  distance), an edited directional light or a despawned entity; `Realtime` all the time.
   Inactive or removed probes are destroyed. The box follows the entity's rotation and scale.
   A scene without probes or volumes costs no extra activation scan per frame.
 - Lighting (`render_lighting`): an `irradiance_volume` component (`size`: full box size,
@@ -1055,7 +1443,8 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
 ## Resource lifetime and resizing
 
 - Size-dependent targets (depth, normals, HDR, AO ×2, bloom chain, LDR) are recreated lazily
-  when `render` sees a new `width × height`. Render several views of different sizes (an editor
+  when `render` sees a new `width × height` (with a render scale, the scaled size; the
+  intermediate render-scale target exists only while the scale is not 1). Render several views of different sizes (an editor
   viewport and a game view) through separate `Renderer` instances to avoid recreating targets
   every frame.
 - The shadow map is recreated when `cascades` or `resolution` changes. The local shadow atlas
@@ -1119,8 +1508,14 @@ sun. Otherwise the sun's energy is counted twice and leaks into shadows.
 ## Portability
 
 The renderer runs on any adapter that meets the WebGPU default limits, on every wgpu backend:
-Vulkan, DirectX 12, Metal and OpenGL / OpenGL ES (the fallback of GPUs without a modern API;
-on OpenGL some lighting still renders wrong, see `docs/backlog.md`, "OpenGL rendering").
+Vulkan, DirectX 12, Metal and OpenGL / OpenGL ES (the fallback of GPUs without a modern API).
+On OpenGL Ember builds a patched wgpu-hal (`third_party/wgpu-hal`, see its README): upstream
+cannot sample multisampled textures there (MSAA frames were black), copies only the first layer
+of a multi-layer copy and no cube map (reflection probes), binds 3D storage textures one slice
+deep (volumetric fog rendered nothing), panics when two devices of one instance are used from
+two threads (and stops drawing once another device of the instance is created), and asks desktop drivers for exactly OpenGL 3.3, which NVIDIA's driver returns
+without cube-map arrays. The patch fixes all of these; `tests/opengl.rs` checks each fix with a
+readback on an OpenGL-only instance, whatever backend the machine prefers.
 Optional hardware features only add things: adapter-specific MSAA counts (else 4x),
 timestamp queries (else no GPU pass times), 32-bit float colour targets (else the soft-particle
 depth copy is `R16Float`). Rules for shaders, all enforced by the check below:
@@ -1160,10 +1555,31 @@ comparison samplers. The remaining adapters are tried in this order:
 
 Within each group, Vulkan, Metal and DirectX 12 come before OpenGL. If device creation fails,
 the next adapter is tried. Skipped adapters are logged at `info` level with their reasons. When
-none is usable, `RenderError::NoAdapter` lists every adapter and why it was skipped. For
-example, NVIDIA's OpenGL driver gets a GL 3.3 context from wgpu, which has no cube-map arrays.
+none is usable, `RenderError::NoAdapter` lists every adapter and why it was skipped (an OpenGL ES
+3.0 driver without compute shaders, say). Desktop OpenGL contexts are requested newest first
+(4.6, 4.5, 4.3, then 3.3), so drivers that return exactly the version asked for (NVIDIA's) run
+the renderer too.
 `WGPU_BACKEND` (for example `vulkan`, `dx12`, `metal` or `gl`) limits the search to those
 backends.
+
+**Device lifecycle.** Creating and destroying Vulkan devices from several threads at once is
+not safe on every driver. On NVIDIA 580.x (RTX 3080), a thread creating a device while another
+tore one down deadlocked (threads parked in `rt_mutex_schedule`) or segfaulted, and wgpu's
+EGL adapters panicked when enumerated concurrently. `GpuContext` therefore serialises its
+lifecycle through one process-wide lock: adapter enumeration and device creation take it, and
+so does teardown. Clones of a context share one owner (`Arc`), whose `Drop` holds the lock
+while the instance, adapter, device and queue drop. Using the device never takes it. The
+headless instance (`create_instance`) is created once per process and shared, because
+instance churn on one thread crashed the Vulkan loader under the validation layer while other
+threads named new objects (`vkSetDebugUtilsObjectNameEXT`). wgpu resources keep their device
+alive too, so drop renderers and other resource holders before the last context clone (the
+renderer borrows the context and stores no device). `tests/device_lifecycle.rs` creates,
+renders with and drops contexts from many threads at once. One copy of it crashed in 9 of 11
+runs and hung in 4 of 5 without validation; with the lock and the shared instance, 22 of 22
+runs passed, including 4 copies in parallel. Threads that use the GPU and exit while
+another thread destroys a device are not covered (thread exit cannot take the lock), so tests
+that spawn such threads still run in binaries of their own (`ember-runtime/tests/submit.rs`,
+`ember-editor/tests/preview_skies.rs`).
 
 **Shader check.** A test machine only compiles shaders for its own backend. In test builds every
 module `gpu_util::shader` or `create_custom_shader` creates is also translated with naga to
@@ -1176,7 +1592,9 @@ whole workspace's tests (games, editor, every lazily built pipeline) check their
 **Other backends locally.** Mesa's software drivers render on any Linux machine:
 `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json WGPU_BACKEND=vulkan cargo test -p
 ember-renderer` (lavapipe Vulkan) and `__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
-WGPU_BACKEND=gl cargo test -p ember-renderer` (llvmpipe OpenGL).
+WGPU_BACKEND=gl cargo test -p ember-renderer` (llvmpipe OpenGL); `WGPU_BACKEND=gl` alone uses the
+GPU vendor's OpenGL driver. Every renderer test passes on all three, and on NVIDIA's OpenGL
+driver (580.x), in parallel.
 
 ## Testing
 
@@ -1213,8 +1631,8 @@ WGPU_BACKEND=gl cargo test -p ember-renderer` (llvmpipe OpenGL).
   sky, lit vs unlit faces, shadows on vs off, contact shadows without acne, cascade coverage near
   and far, SSAO, bloom, the three tonemappers, FXAA, resizing, 3,600 draws, debug-line depth
   testing, HDRI IBL, glTF rendering, double-sided materials, point lights, non-sRGB targets,
-  invalid input and NaN/garbage frame values. They share one device per test binary and skip
-  when no adapter exists.
+  invalid input and NaN/garbage frame values. They share one device per test binary (for speed)
+  and skip when no adapter exists.
 - Effects GPU tests (`tests/effects.rs`) check that toon bands quantize the lighting into the
   requested number of steps, that the rim light brightens only the silhouette, that outlines
   surround the silhouette with the requested pixel width, that depth of field blurs only out
@@ -1275,39 +1693,38 @@ WGPU_BACKEND=gl cargo test -p ember-renderer` (llvmpipe OpenGL).
   imported.
 - `KHR_animation_pointer` channels are not played (only node transforms and morph weights
   animate).
-- Particles are simulated on the CPU (no GPU simulation, collisions or sub-emitters).
-  Trails are CPU-built strips; mesh particles are ordinary mesh draws the runtime
-  prepares per particle (about 1 ms per thousand; at most 10 000 drawn per emitter, keep
-  an emitter at 2 000 or fewer). Alpha particles are sorted within a
+- Particles are simulated on the CPU by design (see *Scene integration*: scripts drive and
+  count them deterministically, headless runs need no GPU, collisions use the physics
+  world). Trails are CPU-built strips; mesh particles are GPU-instanced (one call per
+  emitter and pass) but their per-instance draw data is still written on the CPU every
+  frame (about 0.1 ms per thousand; at most 50 000 drawn per emitter, keep an emitter at
+  10 000 or fewer). Alpha particles are sorted within a
   batch; separate alpha emitters that overlap in depth are ordered per batch. Lit
-  particles take no local light shadows.
+  particles take one unfiltered tap of local light shadows (see *Particles*).
 - Screen-space reflections only show what is on screen: off-screen and hidden objects fall
   back to the reflection probes or the sky, and the reflection fades at the screen edges.
-  They lag the image by one frame. With volumetric fog on, the history they read already
-  has the fog composited, so a reflection seen through fog is fogged along the reflected
-  path and again along the view ray (slightly too hazy); capturing the history before
-  the fog would need the forward pass split in two.
+  They lag the image by one frame. With volumetric fog on they do not show transparents or
+  particles (the history is taken before them), and the fog along the reflected path
+  itself is not simulated (the froxel grid only follows view rays).
 - Irradiance volumes are static: a bake sees the scene as it is, moving lights or objects do
   not update it, and dynamic objects receive but do not contribute bounce light. L1
   harmonics hold smooth light only; probes spaced wider than a wall is thick can leak light
   through it (add probes or move the volume's box to the walls).
-- Area lights cast no shadows and use a representative point for specular light instead of
-  linearly transformed cosines, so large, close glossy highlights are slightly too round.
+- Area lights cast no shadows, and discs are shaded as octagons of the same area.
 - Volumetric fog ends at `distance` and has the froxel resolution: thin shafts blur at the
   Low preset (and above 1280 × 720 at High, where the capped grid has larger tiles), and
   fast camera turns show brief ghosting from the temporal blend.
-- An irradiance bake re-renders the shadow maps for every cube face it captures (the sun's
-  cascades are fitted to each face's view), so scenes with many shadowed lights bake
-  slowly; steps end between faces to keep the editor responsive.
-- Reflection probes are static captures: they update on load, when moved and on a bake, not
-  when their surroundings change, and should not move at run time. At most 4 probes shade a
-  frame, a capture sees other probes' areas lit by the sky, and captures use the culling and
-  LOD of the camera being rendered.
+- Reflection probes are static captures unless their update mode is `OnChange` or
+  `Realtime`; `OnChange` only sees changes inside the probe's box (any despawn counts), and
+  every dynamic face costs a render of the scene from the probe (about 1.8 ms of CPU on
+  `projects/tps_demo`, with its draws and shadows kept between faces). At most 4 probes shade a frame, a
+  capture sees other probes' areas lit by the sky, and captures use the culling and LOD of
+  the camera being rendered.
 - Post-process volumes blend only their overridden fields, but the scene's LUT texture is
   shared: only its strength blends.
 - Outlines are inverted hulls: corners of meshes with split normals show gaps; blended and
   masked materials and open meshes get none.
-- Depth of field assumes metres, and gathered blur shows slight noise at the edges of large
+- Gathered depth-of-field blur shows slight noise at the edges of large
   out-of-focus highlights (the per-pixel sample rotation trades banding for noise).
 - LOD switches instantly (with hysteresis) rather than cross-fading, and selection is per
   view: the shadow cascades use the camera's choice.
@@ -1317,8 +1734,52 @@ WGPU_BACKEND=gl cargo test -p ember-renderer` (llvmpipe OpenGL).
 - MSAA: depth and normals for SSAO/lines are resolved from the nearest sample; alpha-tested
   edges are not anti-aliased (no alpha-to-coverage).
 - LUT values are clamped to 0–1 (display LUTs); HDR `.cube` LUTs are not supported.
-- Decals affect opaque and masked surfaces only (blended surfaces have no prepass depth),
-  and change base colour and normals only (not roughness, metallic or emission). They are
-  projected onto everything in the box, including moving objects; keep boxes tight.
-- Custom shaders cannot loop, declare bindings or read engine data beyond the documented
-  inputs; the overdraw and wireframe debug views ignore `vertex` displacement.
+- Decals affect opaque and masked surfaces only (blended surfaces have no prepass depth)
+  and take one colour texture plus a normal map (roughness, metalness and emission are
+  per-decal constants, not textures). They paint everything in the box on their layers;
+  keep moving objects on a layer the decal leaves out.
+- Custom shaders cannot declare bindings or read engine data beyond the documented inputs;
+  loops run at most 1024 iterations per function call and may not nest through calls.
+
+### Third-party data
+
+The area lights' LTC fit (`src/luts/ltc.bin`, see *Indirect, area and volumetric
+lighting*) is from the code of "Real-Time Polygonal-Light Shading with Linearly Transformed
+Cosines", Eric Heitz, Jonathan Dupuy, Stephen Hill and David Neubelt, ACM Transactions on
+Graphics (Proceedings of ACM SIGGRAPH 2016) 35(4), 2016
+(<https://eheitzresearch.wordpress.com/415-2/>, <https://github.com/selfshadow/ltc_code>).
+Its licence, reproduced here because the table is compiled into every Ember binary:
+
+```text
+Copyright (c) 2017, Eric Heitz, Jonathan Dupuy, Stephen Hill and David Neubelt.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* If you use (or adapt) the source code in your own work, please include a
+  reference to the paper:
+
+  Real-Time Polygonal-Light Shading with Linearly Transformed Cosines.
+  Eric Heitz, Jonathan Dupuy, Stephen Hill and David Neubelt.
+  ACM Transactions on Graphics (Proceedings of ACM SIGGRAPH 2016) 35(4), 2016.
+  Project page: https://eheitzresearch.wordpress.com/415-2/
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```

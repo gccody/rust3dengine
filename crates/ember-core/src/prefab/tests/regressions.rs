@@ -121,6 +121,13 @@ fn remapping_a_record_remaps_override_values() {
                 ),
                 ("joint".into(), fields(&[("target", serde_json::json!(6))])),
                 (
+                    "particle_emitter".into(),
+                    fields(&[(
+                        "sub_emitters",
+                        serde_json::json!([{"emitter": 5, "count": 6}, {"emitter": 99}]),
+                    )]),
+                ),
+                (
                     "skin".into(),
                     fields(&[("joints", serde_json::json!([5, 6, 0, 99]))]),
                 ),
@@ -158,6 +165,11 @@ fn remapping_a_record_remaps_override_values() {
         serde_json::json!([6.0, 6.0, 6.0])
     );
     assert_eq!(set["joint"]["target"], serde_json::json!(60));
+    assert_eq!(
+        set["particle_emitter"]["sub_emitters"],
+        serde_json::json!([{"emitter": 50, "count": 6}, {"emitter": 0}]),
+        "sub-emitter targets are references, counts are not"
+    );
     // Dropped references become invalid; invalid ones stay invalid.
     assert_eq!(set["skin"]["joints"], serde_json::json!([50, 60, 0, 0]));
 }

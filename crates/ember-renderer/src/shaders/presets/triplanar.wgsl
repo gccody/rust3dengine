@@ -16,9 +16,9 @@ fn surface(input: SurfaceInput, s: Surface) -> Surface {
 
     // Whiteout-blended triplanar normal mapping: each projection's tangent-space normal is
     // reoriented onto its axis, then blended like the colours.
-    let tx = sample_material(SLOT_NORMAL, p.zy).xyz * 2.0 - vec3<f32>(1.0);
-    let ty = sample_material(SLOT_NORMAL, p.xz).xyz * 2.0 - vec3<f32>(1.0);
-    let tz = sample_material(SLOT_NORMAL, p.xy).xyz * 2.0 - vec3<f32>(1.0);
+    let tx = unpack_normal_map(sample_material(SLOT_NORMAL, p.zy));
+    let ty = unpack_normal_map(sample_material(SLOT_NORMAL, p.xz));
+    let tz = unpack_normal_map(sample_material(SLOT_NORMAL, p.xy));
     let nx = vec3<f32>(tx.xy + n.zy, abs(tx.z) * n.x);
     let ny = vec3<f32>(ty.xy + n.xz, abs(ty.z) * n.y);
     let nz = vec3<f32>(tz.xy + n.xy, abs(tz.z) * n.z);

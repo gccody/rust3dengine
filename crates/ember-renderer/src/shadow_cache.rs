@@ -20,6 +20,8 @@ use std::hash::Hasher;
 
 use glam::Mat4;
 
+use crate::shadow_atlas::AtlasRect;
+
 /// A fast, non-cryptographic 64-bit hasher (multiply-rotate per word) for
 /// frame-local cache keys. Not stable across versions; never stored.
 #[derive(Clone, Copy, Debug)]
@@ -81,17 +83,21 @@ struct CachedTile {
     contents: Option<u64>,
 }
 
-/// The remembered contents of every tile of the local shadow atlas.
+/// The remembered contents of the tiles of the local shadow atlas.
+///
+/// Tiles have several sizes and move between frames, so they are remembered by their place
+/// in the atlas. Rendering a tile overwrites whatever tiles of earlier frames it overlaps,
+/// so those are forgotten; the remembered tiles never overlap.
 #[derive(Debug, Default)]
 pub(crate) struct ShadowTileCache {
-    tiles: Vec<Option<CachedTile>>,
-    /// Atlas and tile edge the tiles were rendered with.
+    tiles: Vec<(AtlasRect, CachedTile)>,
+    /// Atlas and largest tile edge the tiles were rendered with.
     layout: (u32, u32),
 }
 
 impl ShadowTileCache {
-    /// Sets the atlas layout `(atlas edge, tile edge)`; a different layout
-    /// moves every tile, so the cache is cleared.
+    /// Sets the atlas layout `(atlas edge, largest tile edge)`; a different layout
+    /// changes every tile, so the cache is cleared.
     pub(crate) fn set_layout(&mut self, layout: (u32, u32)) {
         if self.layout != layout {
             self.layout = layout;
@@ -105,32 +111,41 @@ impl ShadowTileCache {
         self.tiles.clear();
     }
 
-    /// The view-projection last rendered into each tile, for stable tile
-    /// placement.
-    pub(crate) fn previous(&self) -> Vec<Option<Mat4>> {
-        self.tiles.iter().map(|t| t.map(|t| t.view_proj)).collect()
+    /// The remembered tiles with the view-projection last rendered into each, for stable
+    /// tile placement.
+    pub(crate) fn previous(&self) -> Vec<(AtlasRect, Mat4)> {
+        self.tiles.iter().map(|(r, t)| (*r, t.view_proj)).collect()
     }
 
-    /// Does tile `tile` have to be rendered for `view_proj` and casters
-    /// hashing to `contents` (`None`: volatile)? Records the new contents
-    /// either way (callers render the tile when this returns `true`).
+    /// Whether tile `rect` holds depth rendered for `view_proj` from casters that were not
+    /// volatile (whose contents only change when their draws do).
+    pub(crate) fn holds(&self, rect: AtlasRect, view_proj: Mat4) -> bool {
+        self.tiles
+            .iter()
+            .any(|(r, t)| *r == rect && t.view_proj == view_proj && t.contents.is_some())
+    }
+
+    /// Does tile `rect` have to be rendered for `view_proj` and casters hashing to
+    /// `contents` (`None`: volatile)? Records the new contents either way (callers render
+    /// the tile when this returns `true`), forgetting the tiles it overwrites.
     pub(crate) fn needs_render(
         &mut self,
-        tile: u32,
+        rect: AtlasRect,
         view_proj: Mat4,
         contents: Option<u64>,
     ) -> bool {
-        let i = tile as usize;
-        if self.tiles.len() <= i {
-            self.tiles.resize(i + 1, None);
-        }
         let next = CachedTile {
             view_proj,
             contents,
         };
-        let reuse = contents.is_some() && self.tiles[i] == Some(next);
-        self.tiles[i] = Some(next);
-        !reuse
+        if let Some(entry) = self.tiles.iter_mut().find(|(r, _)| *r == rect) {
+            let reuse = contents.is_some() && entry.1 == next;
+            entry.1 = next;
+            return !reuse;
+        }
+        self.tiles.retain(|(r, _)| !r.overlaps(&rect));
+        self.tiles.push((rect, next));
+        true
     }
 }
 
@@ -138,26 +153,55 @@ impl ShadowTileCache {
 mod tests {
     use super::*;
 
+    fn rect(x: u32, y: u32, size: u32) -> AtlasRect {
+        AtlasRect { x, y, size }
+    }
+
     #[test]
     fn tiles_render_once_until_their_light_or_casters_change() {
         let mut cache = ShadowTileCache::default();
         let a = Mat4::from_translation(glam::Vec3::X);
         let b = Mat4::from_translation(glam::Vec3::Y);
-        assert!(cache.needs_render(2, a, Some(7)), "first use");
-        assert!(!cache.needs_render(2, a, Some(7)), "unchanged");
-        assert!(cache.needs_render(2, a, Some(8)), "a caster changed");
-        assert!(cache.needs_render(2, b, Some(8)), "the light moved");
-        assert!(!cache.needs_render(2, b, Some(8)));
-        assert!(cache.needs_render(2, b, None), "volatile casters");
-        assert!(cache.needs_render(2, b, None), "volatile tiles never reuse");
-        assert_eq!(cache.previous(), vec![None, None, Some(b)]);
+        let t = rect(512, 0, 512);
+        assert!(cache.needs_render(t, a, Some(7)), "first use");
+        assert!(!cache.needs_render(t, a, Some(7)), "unchanged");
+        assert!(cache.needs_render(t, a, Some(8)), "a caster changed");
+        assert!(cache.needs_render(t, b, Some(8)), "the light moved");
+        assert!(!cache.needs_render(t, b, Some(8)));
+        assert!(cache.holds(t, b) && !cache.holds(t, a));
+        assert!(cache.needs_render(t, b, None), "volatile casters");
+        assert!(!cache.holds(t, b), "volatile tiles are never held");
+        assert!(cache.needs_render(t, b, None), "volatile tiles never reuse");
+        assert_eq!(cache.previous(), vec![(t, b)]);
         cache.clear();
-        assert!(cache.needs_render(2, b, Some(8)), "cleared");
+        assert!(cache.needs_render(t, b, Some(8)), "cleared");
         cache.set_layout((4096, 512));
-        assert!(cache.needs_render(2, b, Some(8)), "new layout");
-        assert!(!cache.needs_render(2, b, Some(8)));
+        assert!(cache.needs_render(t, b, Some(8)), "new layout");
+        assert!(!cache.needs_render(t, b, Some(8)));
         cache.set_layout((4096, 512));
-        assert!(!cache.needs_render(2, b, Some(8)), "same layout");
+        assert!(!cache.needs_render(t, b, Some(8)), "same layout");
+    }
+
+    #[test]
+    fn rendering_a_tile_forgets_the_tiles_it_overwrites() {
+        let mut cache = ShadowTileCache::default();
+        let (a, b) = (Mat4::IDENTITY, Mat4::from_translation(glam::Vec3::Z));
+        assert!(cache.needs_render(rect(0, 0, 512), a, Some(1)));
+        assert!(cache.needs_render(rect(512, 0, 256), b, Some(1)));
+        // A small tile inside the big one overwrites part of its depth.
+        assert!(cache.needs_render(rect(256, 256, 256), b, Some(2)));
+        assert_eq!(
+            cache.previous(),
+            vec![(rect(512, 0, 256), b), (rect(256, 256, 256), b)]
+        );
+        assert!(
+            cache.needs_render(rect(0, 0, 512), a, Some(1)),
+            "the big tile's depth is gone"
+        );
+        assert!(
+            !cache.needs_render(rect(512, 0, 256), b, Some(1)),
+            "untouched"
+        );
     }
 
     #[test]

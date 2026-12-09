@@ -30,13 +30,23 @@
 //! the GUI thread. Names are first looked up in the open worlds (no I/O).
 //! Only a name missing there needs the project, whose facts are gathered
 //! into one snapshot that is reused until the editor writes or deletes a
-//! project file ([`project_files_changed`]) or [`MAX_AGE`] passes (files
-//! changed by other programs); each file is parsed once and re-read only
-//! when its size or modification time changes. Typing next to an
-//! unresolved name therefore costs a set lookup, not a walk of the project.
+//! project file ([`project_files_changed`]) or another program changes one;
+//! each file is parsed once and re-read only when its size or modification
+//! time changes. Typing next to an unresolved name therefore costs a set
+//! lookup, not a walk of the project.
+//!
+//! Files other programs change (a text editor, a checkout) are noticed by
+//! the GUI's disk watcher ([`NameIndex::watch`], about once a second): it
+//! compares the stamps of the files the snapshot read and of the folders
+//! that hold project files (a new or deleted file changes its folder's
+//! time), with no walk of the project. When the names or tags it finds
+//! differ, [`NameIndex::version`] moves on and the open scripts are checked
+//! again. Without a watcher (headless mode, RPC clients) a snapshot is
+//! trusted for at most [`MAX_AGE`].
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -52,8 +62,13 @@ use ember_runtime::{ScriptDiagnostic, script_diagnostics};
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// How long a project snapshot is trusted without the editor writing a
-/// file: files changed by other programs are seen after at most this long.
+/// file while no watcher looks at the files ([`NameIndex::watch`]): files
+/// changed by other programs are then seen after at most this long.
 pub(crate) const MAX_AGE: Duration = Duration::from_secs(5);
+
+/// Most folders [`NameIndex::watch`] keeps an eye on; in a project with more,
+/// snapshots also age out after [`MAX_AGE`] as without a watcher.
+const MAX_WATCHED_FOLDERS: usize = 4096;
 
 /// Bumped whenever the editor writes or deletes a project file.
 static PROJECT_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -120,6 +135,13 @@ struct Snapshot {
     taken: Instant,
     generation: u64,
     names: Arc<ProjectNames>,
+    /// Modification times of the folders holding project files when the
+    /// snapshot was taken (a file added or removed changes its folder's).
+    folders: BTreeMap<String, Option<SystemTime>>,
+    /// `false` when the project has more folders than are watched.
+    watchable: bool,
+    /// The project folder's own time, taken by the first [`NameIndex::watch`].
+    root: Option<Option<SystemTime>>,
 }
 
 /// Cache of the project's entity names and tags (see the module docs).
@@ -131,6 +153,10 @@ pub(crate) struct NameIndex {
     /// process-wide [`PROJECT_GENERATION`], or a test's own counter, so tests
     /// that write files in parallel cannot invalidate another test's cache.
     generation: &'static AtomicU64,
+    /// Moves on whenever a new snapshot finds different names or tags.
+    version: Cell<u64>,
+    /// When [`NameIndex::watch`] last looked at the files.
+    watched: Cell<Option<Instant>>,
 }
 
 impl Default for NameIndex {
@@ -139,6 +165,8 @@ impl Default for NameIndex {
             files: RefCell::default(),
             snapshot: RefCell::default(),
             generation: &PROJECT_GENERATION,
+            version: Cell::new(0),
+            watched: Cell::new(None),
         }
     }
 }
@@ -158,19 +186,83 @@ impl NameIndex {
     /// otherwise a new one.
     pub(crate) fn project(&self, assets: &dyn AssetSource) -> Arc<ProjectNames> {
         let generation = self.generation.load(Ordering::Relaxed);
+        // A watcher that looked recently vouches for the files; without one
+        // the snapshot ages out.
+        let watched = self.watched.get().is_some_and(|w| w.elapsed() < MAX_AGE);
         if let Some(s) = self.snapshot.borrow().as_ref()
             && s.generation == generation
-            && s.taken.elapsed() < MAX_AGE
+            && ((watched && s.watchable) || s.taken.elapsed() < MAX_AGE)
         {
             return s.names.clone();
         }
-        let names = Arc::new(self.read_project(assets));
-        *self.snapshot.borrow_mut() = Some(Snapshot {
+        self.take_snapshot(assets, generation)
+    }
+
+    /// Reads the project into a new snapshot (unchanged files are not
+    /// parsed again), moving [`Self::version`] on when its names or tags
+    /// differ from the last one's.
+    fn take_snapshot(&self, assets: &dyn AssetSource, generation: u64) -> Arc<ProjectNames> {
+        let (names, folders) = self.read_project(assets);
+        let watchable = folders.len() <= MAX_WATCHED_FOLDERS;
+        let names = Arc::new(names);
+        let mut snapshot = self.snapshot.borrow_mut();
+        if snapshot.as_ref().is_none_or(|s| *s.names != *names) {
+            self.version.set(self.version.get().wrapping_add(1));
+        }
+        *snapshot = Some(Snapshot {
             taken: Instant::now(),
             generation,
             names: names.clone(),
+            folders,
+            watchable,
+            root: None,
         });
         names
+    }
+
+    /// Changes whenever the project's names or tags (as far as the checks
+    /// have read them) change: the script editor checks open scripts again.
+    pub(crate) fn version(&self) -> u64 {
+        self.version.get()
+    }
+
+    /// The disk watcher's look at the project (the GUI calls it about once a
+    /// second): when a file the snapshot read, a folder holding project
+    /// files or the project folder `root` itself changed, or the editor wrote
+    /// a file, the project is read again at once. Costs one `stat` per
+    /// file and folder, never a walk. Returns `true` when the names or tags
+    /// changed ([`Self::version`] moved on).
+    pub(crate) fn watch(&self, assets: &dyn AssetSource, root: &Path) -> bool {
+        self.watched.set(Some(Instant::now()));
+        let generation = self.generation.load(Ordering::Relaxed);
+        // Taken before the files are read, so a change during the read is
+        // seen at the next look.
+        let root_now = std::fs::metadata(root).and_then(|m| m.modified()).ok();
+        let stale = {
+            let mut snapshot = self.snapshot.borrow_mut();
+            let Some(s) = snapshot.as_mut() else {
+                // Nothing read yet: the first check reads the project.
+                return false;
+            };
+            let root_moved = *s.root.get_or_insert(root_now) != root_now;
+            s.generation != generation
+                || root_moved
+                || s.folders.iter().any(|(f, t)| assets.modified(f) != *t)
+                || self
+                    .files
+                    .borrow()
+                    .iter()
+                    .any(|(p, f)| assets.modified(p) != f.modified || assets.size(p) != f.size)
+        };
+        if !stale {
+            return false;
+        }
+        let before = self.version.get();
+        self.take_snapshot(assets, generation);
+        if let Some(s) = self.snapshot.borrow_mut().as_mut() {
+            s.root = Some(root_now);
+        }
+        self.version.get() != before
     }
 
     /// Forgets the snapshot (the next [`NameIndex::project`] reads the
@@ -180,9 +272,25 @@ impl NameIndex {
         *self.snapshot.borrow_mut() = None;
     }
 
-    fn read_project(&self, assets: &dyn AssetSource) -> ProjectNames {
-        let paths: Vec<String> = assets
-            .list()
+    /// The project's names and tags, and the times of the folders holding
+    /// its files.
+    fn read_project(
+        &self,
+        assets: &dyn AssetSource,
+    ) -> (ProjectNames, BTreeMap<String, Option<SystemTime>>) {
+        let listed = assets.list();
+        let mut folders = BTreeMap::new();
+        for path in &listed {
+            let mut dir = path.as_str();
+            while let Some((parent, _)) = dir.rsplit_once('/') {
+                if folders.contains_key(parent) || folders.len() > MAX_WATCHED_FOLDERS {
+                    break;
+                }
+                folders.insert(parent.to_string(), assets.modified(parent));
+                dir = parent;
+            }
+        }
+        let paths: Vec<String> = listed
             .into_iter()
             .filter(|p| {
                 p.ends_with(".scene.ron") || p.ends_with(".prefab.ron") || p.ends_with(".spk")
@@ -216,7 +324,7 @@ impl NameIndex {
             out.given.extend(facts.names.iter().cloned());
         }
         self.files.borrow_mut().retain(|p, _| seen.contains(p));
-        out
+        (out, folders)
     }
 
     /// The facts of one file, parsed again only when its stamp changed.
@@ -665,7 +773,7 @@ mod tests {
         );
     }
 
-    fn write(dir: &std::path::Path, path: &str, text: &str) {
+    fn write(dir: &Path, path: &str, text: &str) {
         let full = dir.join(path);
         std::fs::create_dir_all(full.parent().unwrap()).unwrap();
         std::fs::write(full, text).unwrap();
@@ -818,6 +926,68 @@ mod tests {
         fn file_path(&self, path: &str) -> Option<PathBuf> {
             self.inner.file_path(path)
         }
+    }
+
+    #[test]
+    fn the_watcher_sees_files_other_programs_change_without_walking() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "scripts/game.spk", "fn on_start() {\n}\n");
+        let assets = Counting {
+            inner: FsAssetSource::new(dir.path()),
+            lists: AtomicUsize::new(0),
+        };
+        static GENERATION: AtomicU64 = AtomicU64::new(0);
+        let index = NameIndex::with_generation(&GENERATION);
+        let open = World::new();
+        let src = "fn on_start() {\n    let b = world.find(\"Boss\")\n    let g = world.find(\"Ghost\")\n}\n";
+        let check = || find_warnings(&index, &assets, &[&open], "scripts/game.spk", src).len();
+        // Nothing read yet: nothing to watch.
+        assert!(!index.watch(&assets, dir.path()));
+        assert_eq!(check(), 2);
+        let version = index.version();
+        // Nothing changed: one look, no walk, no new version.
+        let walks = assets.lists.load(Ordering::Relaxed);
+        assert!(!index.watch(&assets, dir.path()));
+        assert_eq!(assets.lists.load(Ordering::Relaxed), walks);
+        assert_eq!(index.version(), version);
+        // Another program adds a script naming a "Boss": seen at the next look,
+        // long before the snapshot would age out.
+        write(
+            dir.path(),
+            "scripts/spawner.spk",
+            "fn on_start() {\n    world.spawn(\"Boss\")\n}\n",
+        );
+        assert!(index.watch(&assets, dir.path()));
+        assert_ne!(index.version(), version);
+        assert_eq!(check(), 1);
+        // ... edits it ...
+        write(
+            dir.path(),
+            "scripts/spawner.spk",
+            "fn on_start() {\n    world.spawn(\"Bossy\")\n}\n",
+        );
+        assert!(index.watch(&assets, dir.path()));
+        assert_eq!(check(), 2);
+        // ... adds a scene in a new top-level folder ...
+        let mut level = World::new();
+        level.spawn_named("Ghost");
+        let scene = SceneFile::from_world(&level, "Level", Default::default());
+        write(dir.path(), "levels/one.scene.ron", &scene.to_ron().unwrap());
+        assert!(index.watch(&assets, dir.path()));
+        assert_eq!(check(), 1);
+        // ... and deletes it.
+        std::fs::remove_file(dir.path().join("levels/one.scene.ron")).unwrap();
+        assert!(index.watch(&assets, dir.path()));
+        assert_eq!(check(), 2);
+        // A change that leaves the names as they were is no new version.
+        let version = index.version();
+        write(
+            dir.path(),
+            "scripts/game.spk",
+            "fn on_start() {\n    print(1)\n}\n",
+        );
+        assert!(!index.watch(&assets, dir.path()));
+        assert_eq!(index.version(), version);
     }
 
     #[test]

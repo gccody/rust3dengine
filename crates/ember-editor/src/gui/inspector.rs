@@ -195,7 +195,7 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
             "Mesh Collider",
             icons::POLYGON,
             "Physics",
-            "Collision from a model's triangles, its convex hull, or a heightfield.",
+            "Collision from a model's triangles or convex hull, a heightfield, or points and triangles stored in the scene.",
         ),
         "reflection_probe" => (
             "Reflection Probe",
@@ -568,6 +568,23 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             core.begin_edit("Inspector edit");
             ui.inspector.editing = true;
         }
+        // Planned before the world is borrowed for writing: a floor made of a mesh
+        // collider is measured with the editor's mesh cache.
+        let reached_up = if actions
+            .iter()
+            .any(|a| matches!(a, InspectorAction::TriggerReachUp))
+        {
+            crate::core::trigger_check::reached_up(
+                core.active_world(),
+                id,
+                crate::core::trigger_check::DEFAULT_REACH,
+                Some(core.collider_meshes()),
+            )
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
         let world = core.active_world_mut();
         if let Err(e) = world.set_record(&rec) {
             log::warn!("inspector: {e}");
@@ -673,11 +690,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     let _ = world.insert(id, *t);
                 }
                 InspectorAction::TriggerReachUp => {
-                    let _ = crate::core::trigger_check::reach_up(
-                        world,
-                        id,
-                        crate::core::trigger_check::DEFAULT_REACH,
-                    );
+                    if let Some(c) = reached_up {
+                        let _ = world.insert(id, c);
+                    }
                 }
                 _ => {}
             }
@@ -1064,6 +1079,25 @@ fn component_body(
                         .changed()
                     },
                 );
+                let casts = mr.cast_shadows && !blended;
+                c |= row_with_tip(
+                    u,
+                    "Double-sided shadows",
+                    Some(
+                        "On: both faces cast shadows. Off: faces turned away from the light cast none (unless the material is double sided), so an open-topped mesh such as a roof tile lets light through its open side, like Godot's default. Closed meshes look the same either way.",
+                    ),
+                    |u| {
+                        u.add_enabled(casts, egui::Checkbox::new(&mut mr.double_sided_shadows, ""))
+                            .changed()
+                    },
+                );
+                c |= super::inspector_decal::decal_layers_row(
+                    u,
+                    "Decal layers",
+                    "Decal layers this mesh is on: a decal paints it only when the decal's cull mask shares one. None keeps every decal off it.",
+                    (id.0, "decal_layers"),
+                    &mut mr.decal_layers,
+                );
                 let mut requests = Vec::new();
                 c |= super::material_ui::mesh_section(u, core, id, mr, ctx, &mut requests);
                 actions.extend(requests.into_iter().map(InspectorAction::Material));
@@ -1429,6 +1463,16 @@ fn component_body(
                 c |= super::inspector_decal::decal_ui(u, id.0, j, ctx);
             }
         }
+        "mesh_collider" => {
+            if let Some(j) = json.get_mut(&kind) {
+                c |= super::inspector_mesh_collider::mesh_collider_ui(
+                    u,
+                    rec.mesh_collider.as_ref(),
+                    j,
+                    ctx,
+                );
+            }
+        }
         "irradiance_volume" => {
             if let Some(j) = json.get_mut(&kind) {
                 let (changed, cmd) = super::lighting_ui::irradiance_volume_ui(u, core, id, j, ctx);
@@ -1462,7 +1506,7 @@ fn component_body(
             let mut cmds = Vec::new();
             super::ui_tools::extra_rows(u, core, id, kind.name(), &mut cmds);
             if kind.name() == "nav_mesh_surface" {
-                super::nav_tools::surface_rows(u, core, &mut cmds);
+                super::nav_tools::surface_rows(u, core, id, &mut cmds);
             }
             actions.extend(cmds.into_iter().map(InspectorAction::Command));
         }
@@ -1801,7 +1845,7 @@ fn camera_buttons(u: &mut Ui, core: &EditorCore, actions: &mut Vec<InspectorActi
 }
 
 /// A row of per-layer checkboxes editing a 32-bit layer mask.
-fn layer_mask_row(
+pub(super) fn layer_mask_row(
     u: &mut Ui,
     label: &str,
     tip: &str,

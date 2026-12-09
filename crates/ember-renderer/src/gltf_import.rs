@@ -24,7 +24,8 @@ use std::collections::HashMap;
 use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 
 use crate::error::RenderError;
-use crate::frame::{AlphaMode, UvTransform};
+use crate::frame::{AlphaMode, SamplerOptions, TextureFilter, TextureWrap, UvTransform};
+use crate::gltf_physics::{self, GltfNodePhysics};
 use crate::image_data::{Rgba8Image, decode_base64, decode_rgba8_limited};
 use crate::mesh::{MAX_MORPH_TARGETS, MeshData, MorphTarget, SkinVertex, Vertex};
 use crate::mesh_process::{MeshProcessing, process_scene};
@@ -94,6 +95,9 @@ pub struct GltfMaterial {
     /// `KHR_texture_transform` of each texture slot (base color, metallic-roughness, normal,
     /// occlusion, emissive).
     pub uv_transforms: [UvTransform; 5],
+    /// Filtering and wrapping of each texture slot, from its texture's glTF sampler (same
+    /// order as `uv_transforms`; slots without a texture keep the default).
+    pub samplers: [SamplerOptions; 5],
 }
 
 impl Default for GltfMaterial {
@@ -116,6 +120,7 @@ impl Default for GltfMaterial {
             double_sided: false,
             alpha_mode: AlphaMode::Opaque,
             uv_transforms: [UvTransform::IDENTITY; 5],
+            samplers: [SamplerOptions::default(); 5],
         }
     }
 }
@@ -132,6 +137,15 @@ pub struct GltfTexture {
     /// image's own import settings; `None` for images embedded in a buffer or a `data:`
     /// URI.
     pub uri: Option<String>,
+    /// Upload with a mipmap chain (always `true` from the importer; the host may turn it off
+    /// from the external image's import settings).
+    pub mipmaps: bool,
+    /// Sampled as a tangent-space normal map (the material's normal slot), which decides
+    /// its compressed format.
+    pub normal: bool,
+    /// The image block-compressed by the host ([`crate::texture_compress`]; never set by
+    /// the importer). Uploaded instead of [`Self::image`] where the device supports it.
+    pub compressed: Option<crate::texture_compress::CompressedTexture>,
 }
 
 /// One triangle-list primitive.
@@ -167,6 +181,9 @@ pub struct GltfNode {
     /// `KHR_node_visibility` (`"visible": false` hides a whole subtree). True without the
     /// extension.
     pub visible: bool,
+    /// The node's `OMI_physics_body` (rigid body, collider and trigger shapes), `None`
+    /// without the extension. Generated level-of-detail nodes never have one.
+    pub physics: Option<GltfNodePhysics>,
 }
 
 /// A skin: the joint nodes and their inverse bind matrices.
@@ -294,6 +311,7 @@ fn read_document(bytes: &[u8]) -> Result<gltf::Gltf, RenderError> {
         return Err(first.into());
     };
     let (channels, animations) = drop_pointer_channels(&mut value);
+    use_webp_sources(&mut value);
     let root: gltf::json::Root =
         gltf::json::deserialize::from_value(value).map_err(|e| RenderError::Gltf(e.to_string()))?;
     let document = gltf::Document::from_json(root)?;
@@ -313,9 +331,35 @@ fn read_document(bytes: &[u8]) -> Result<gltf::Gltf, RenderError> {
 }
 
 /// Extensions the `gltf` crate does not know but the importer handles:
-/// `KHR_node_visibility` is read into [`GltfNode::visible`], and `KHR_animation_pointer`
-/// channels are dropped (the rest of the model does not depend on them).
-const HANDLED_EXTENSIONS: [&str; 2] = ["KHR_node_visibility", "KHR_animation_pointer"];
+/// `KHR_node_visibility` is read into [`GltfNode::visible`], `KHR_animation_pointer`
+/// channels are dropped (the rest of the model does not depend on them), and
+/// `EXT_texture_webp` textures are decoded from their WebP image (a texture without a
+/// fallback `source` gets the WebP one, which the `gltf` crate requires).
+const HANDLED_EXTENSIONS: [&str; 3] = [
+    "KHR_node_visibility",
+    "KHR_animation_pointer",
+    "EXT_texture_webp",
+];
+
+/// Gives every texture that has no `source` but an `EXT_texture_webp` image that image as
+/// its `source`, so the document validates.
+fn use_webp_sources(root: &mut gltf::json::Value) {
+    let Some(textures) = root.get_mut("textures").and_then(|t| t.as_array_mut()) else {
+        return;
+    };
+    for texture in textures.iter_mut() {
+        let webp = texture
+            .get("extensions")
+            .and_then(|e| e.get("EXT_texture_webp"))
+            .and_then(|w| w.get("source"))
+            .cloned();
+        if let (Some(source), Some(object)) = (webp, texture.as_object_mut())
+            && !object.contains_key("source")
+        {
+            object.insert("source".into(), source);
+        }
+    }
+}
 
 /// Removes the animation channels without a target node from a glTF JSON document, then the
 /// animations left without channels, and [`HANDLED_EXTENSIONS`] from `extensionsRequired`.
@@ -394,11 +438,12 @@ pub(crate) fn parse_gltf_with_budget(
         .collect();
     let buffer_data = |buffer: gltf::Buffer<'_>| buffers.get(buffer.index()).copied();
 
-    // Textures: decoded lazily per (image, color space) pair actually referenced.
+    // Textures: decoded lazily per (image, color space, normal map) actually referenced.
     let mut textures: Vec<GltfTexture> = Vec::new();
-    let mut texture_slots: HashMap<(usize, bool), usize> = HashMap::new();
+    let mut texture_slots: HashMap<(usize, bool, bool), usize> = HashMap::new();
     let mut texture_index = |texture: gltf::Texture<'_>,
                              srgb: bool,
+                             normal: bool,
                              tex_coord: u32|
      -> Result<Option<usize>, RenderError> {
         if tex_coord != 0 {
@@ -407,8 +452,8 @@ pub(crate) fn parse_gltf_with_budget(
         if !options.decode_textures {
             return Ok(None);
         }
-        let image = texture.source();
-        let key = (image.index(), srgb);
+        let image = webp_source(&texture, document).unwrap_or_else(|| texture.source());
+        let key = (image.index(), srgb, normal);
         if let Some(&slot) = texture_slots.get(&key) {
             return Ok(Some(slot));
         }
@@ -423,6 +468,9 @@ pub(crate) fn parse_gltf_with_budget(
             image: decoded,
             srgb,
             uri,
+            mipmaps: true,
+            normal,
+            compressed: None,
         });
         texture_slots.insert(key, textures.len() - 1);
         Ok(Some(textures.len() - 1))
@@ -456,12 +504,15 @@ pub(crate) fn parse_gltf_with_budget(
             ),
         };
         if let Some(info) = pbr.base_color_texture() {
-            m.base_color_texture = texture_index(info.texture(), true, info.tex_coord())?;
+            m.base_color_texture = texture_index(info.texture(), true, false, info.tex_coord())?;
             m.uv_transforms[0] = info_transform(&info);
+            m.samplers[0] = sampler_options(&info.texture());
         }
         if let Some(info) = pbr.metallic_roughness_texture() {
-            m.metallic_roughness_texture = texture_index(info.texture(), false, info.tex_coord())?;
+            m.metallic_roughness_texture =
+                texture_index(info.texture(), false, false, info.tex_coord())?;
             m.uv_transforms[1] = info_transform(&info);
+            m.samplers[1] = sampler_options(&info.texture());
         }
         if let Some(normal) = material.normal_texture() {
             m.normal_scale = if normal.scale().is_finite() {
@@ -469,7 +520,8 @@ pub(crate) fn parse_gltf_with_budget(
             } else {
                 1.0
             };
-            m.normal_texture = texture_index(normal.texture(), false, normal.tex_coord())?;
+            m.normal_texture = texture_index(normal.texture(), false, true, normal.tex_coord())?;
+            m.samplers[2] = sampler_options(&normal.texture());
             m.uv_transforms[2] = extension_transform(
                 normal
                     .extensions()
@@ -478,7 +530,9 @@ pub(crate) fn parse_gltf_with_budget(
         }
         if let Some(occlusion) = material.occlusion_texture() {
             m.occlusion_strength = finite_unit(occlusion.strength(), 1.0);
-            m.occlusion_texture = texture_index(occlusion.texture(), false, occlusion.tex_coord())?;
+            m.occlusion_texture =
+                texture_index(occlusion.texture(), false, false, occlusion.tex_coord())?;
+            m.samplers[3] = sampler_options(&occlusion.texture());
             m.uv_transforms[3] = extension_transform(
                 occlusion
                     .extensions()
@@ -486,8 +540,9 @@ pub(crate) fn parse_gltf_with_budget(
             );
         }
         if let Some(info) = material.emissive_texture() {
-            m.emissive_texture = texture_index(info.texture(), true, info.tex_coord())?;
+            m.emissive_texture = texture_index(info.texture(), true, false, info.tex_coord())?;
             m.uv_transforms[4] = info_transform(&info);
+            m.samplers[4] = sampler_options(&info.texture());
         }
         materials.push(m);
     }
@@ -512,8 +567,8 @@ pub(crate) fn parse_gltf_with_budget(
 
     let skins = read_skins(document, &buffer_data, &mut budget)?;
     let animations = read_animations(document, &buffer_data, &mut budget)?;
-    let mut nodes = read_nodes(document)?;
     let mut warnings = Vec::new();
+    let mut nodes = read_nodes(document, &mut warnings)?;
     resolve_skins_and_weights(document, &mut nodes, &meshes, &skins, &mut warnings);
     let mut scene = GltfScene {
         nodes,
@@ -547,6 +602,38 @@ fn uv_transform(
         offset: finite2(offset, Vec2::ZERO),
         rotation: if rotation.is_finite() { rotation } else { 0.0 },
         scale: finite2(scale, Vec2::ONE),
+    }
+}
+
+/// The filter and wrap modes of a texture's glTF sampler (the default sampler, linear and
+/// repeating, when it names none). The magnification filter decides the filter (the
+/// minification filter when only it is given): `NEAREST` samples nearest texels and mips,
+/// `LINEAR` trilinearly with anisotropy; mip selection modes of the minification filter
+/// are not distinguished.
+fn sampler_options(texture: &gltf::Texture<'_>) -> SamplerOptions {
+    use gltf::texture::{MagFilter, MinFilter, WrappingMode};
+    let sampler = texture.sampler();
+    let nearest = match (sampler.mag_filter(), sampler.min_filter()) {
+        (Some(mag), _) => mag == MagFilter::Nearest,
+        (None, Some(min)) => matches!(
+            min,
+            MinFilter::Nearest | MinFilter::NearestMipmapNearest | MinFilter::NearestMipmapLinear
+        ),
+        (None, None) => false,
+    };
+    let wrap = |mode: WrappingMode| match mode {
+        WrappingMode::ClampToEdge => TextureWrap::Clamp,
+        WrappingMode::MirroredRepeat => TextureWrap::Mirror,
+        WrappingMode::Repeat => TextureWrap::Repeat,
+    };
+    SamplerOptions {
+        filter: if nearest {
+            TextureFilter::Nearest
+        } else {
+            TextureFilter::Linear
+        },
+        wrap_u: wrap(sampler.wrap_s()),
+        wrap_v: wrap(sampler.wrap_t()),
     }
 }
 
@@ -1353,8 +1440,12 @@ pub(crate) fn find_parent_cycle(parents: &[Option<usize>]) -> Option<usize> {
     None
 }
 
-fn read_nodes(document: &gltf::Document) -> Result<Vec<GltfNode>, RenderError> {
+fn read_nodes(
+    document: &gltf::Document,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<GltfNode>, RenderError> {
     let count = document.nodes().len();
+    let shapes = gltf_physics::read_shapes(document, warnings);
     let mut parents: Vec<Option<usize>> = vec![None; count];
     for node in document.nodes() {
         for child in node.children() {
@@ -1402,6 +1493,7 @@ fn read_nodes(document: &gltf::Document) -> Result<Vec<GltfNode>, RenderError> {
             skin: None,
             weights: Vec::new(),
             visible: node_visible(&node),
+            physics: gltf_physics::node_physics(&node, &shapes, warnings),
         });
     }
     // A hidden node hides its subtree. The hierarchy has no cycles (checked above). Each
@@ -1438,6 +1530,19 @@ fn node_visible(node: &gltf::Node<'_>) -> bool {
         .and_then(|v| v.get("visible"))
         .and_then(gltf::json::Value::as_bool)
         .unwrap_or(true)
+}
+
+/// The `EXT_texture_webp` image of a texture, when it names one that exists. Preferred over
+/// the texture's `source`, which the extension makes an optional PNG/JPEG fallback.
+fn webp_source<'a>(
+    texture: &gltf::Texture<'a>,
+    document: &'a gltf::Document,
+) -> Option<gltf::Image<'a>> {
+    let index = texture
+        .extension_value("EXT_texture_webp")?
+        .get("source")?
+        .as_u64()?;
+    document.images().nth(usize::try_from(index).ok()?)
 }
 
 #[cfg(test)]
@@ -2345,6 +2450,61 @@ mod tests {
     }
 
     #[test]
+    fn samplers_are_imported_per_texture() {
+        // NEAREST = 9728, NEAREST_MIPMAP_NEAREST = 9984, NEAREST_MIPMAP_LINEAR = 9986,
+        // LINEAR_MIPMAP_LINEAR = 9987, CLAMP_TO_EDGE = 33071, MIRRORED_REPEAT = 33648.
+        let json = r#"{"asset":{"version":"2.0"},
+            "images":[{"uri":"data:image/png;base64,AAAA"}],
+            "samplers":[{"magFilter":9728,"minFilter":9984,"wrapS":33071,"wrapT":33648},
+                        {"minFilter":9986},{"minFilter":9987,"wrapT":33071}],
+            "textures":[{"source":0,"sampler":0},{"source":0,"sampler":1},
+                        {"source":0,"sampler":2},{"source":0}],
+            "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},
+                            "metallicRoughnessTexture":{"index":1}},
+                          "normalTexture":{"index":2},"occlusionTexture":{"index":3},
+                          "emissiveTexture":{"index":0}},{}]}"#;
+        // Samplers are read without decoding the (broken) image.
+        let scene = parse_gltf_with_options(
+            json.as_bytes(),
+            &no_loader,
+            ParseOptions {
+                decode_textures: false,
+                ..ParseOptions::default()
+            },
+        )
+        .unwrap();
+        let s = scene.materials[0].samplers;
+        let pixel = SamplerOptions {
+            filter: TextureFilter::Nearest,
+            wrap_u: TextureWrap::Clamp,
+            wrap_v: TextureWrap::Mirror,
+        };
+        assert_eq!(s[0], pixel, "base colour");
+        assert_eq!(s[4], pixel, "emissive shares the texture");
+        assert_eq!(
+            s[1],
+            SamplerOptions {
+                filter: TextureFilter::Nearest,
+                ..SamplerOptions::default()
+            },
+            "only a nearest minification filter"
+        );
+        assert_eq!(
+            s[2],
+            SamplerOptions {
+                wrap_v: TextureWrap::Clamp,
+                ..SamplerOptions::default()
+            }
+        );
+        assert_eq!(
+            s[3],
+            SamplerOptions::default(),
+            "no sampler: glTF's default"
+        );
+        assert_eq!(scene.materials[1].samplers, [SamplerOptions::default(); 5]);
+    }
+
+    #[test]
     fn texture_transforms_are_imported_per_slot() {
         let mut b = GlbBuilder::new();
         let tex = b.add_png_image(checker_png(2));
@@ -2473,5 +2633,248 @@ mod tests {
             "animations":[{"channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}],
                            "samplers":[{"input":0,"output":1}]}]}"#;
         assert!(parse_gltf(json.as_bytes(), &no_loader).is_err());
+    }
+
+    /// A 2x2 lossless WebP image of one color.
+    fn solid_webp(rgba: [u8; 4]) -> Vec<u8> {
+        use image::ImageEncoder;
+        let mut out = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut out)
+            .write_image(&rgba.repeat(4), 2, 2, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        out
+    }
+
+    /// A one-cube model whose material samples texture 0 (a red PNG); image 1 is a blue
+    /// WebP. Returns the GLB's JSON and binary chunk for editing.
+    fn webp_model() -> (gltf::json::Value, Option<Vec<u8>>) {
+        let mut b = GlbBuilder::new();
+        let mut png = Vec::new();
+        for _ in 0..4 {
+            png.extend_from_slice(&[255, 0, 0, 255]);
+        }
+        let red = b.add_png_image(crate::glb::encode_png(2, 2, &png).unwrap());
+        b.add_png_image(solid_webp([0, 0, 255, 255]));
+        let mat = b.add_material(GlbMaterial {
+            base_color_texture: Some(red),
+            ..GlbMaterial::default()
+        });
+        let mesh = b.add_mesh(
+            "Cube",
+            &[(
+                &MeshData::cube(1.0),
+                Some(mat),
+                PrimitiveAttributes::default(),
+            )],
+        );
+        let node = b.add_node(GlbNode {
+            mesh: Some(mesh),
+            ..GlbNode::default()
+        });
+        b.set_scene_roots(vec![node]);
+        let glb = b.to_glb().unwrap();
+        let parsed = gltf::Glb::from_slice(&glb).unwrap();
+        let mut json: gltf::json::Value =
+            gltf::json::deserialize::from_slice(&parsed.json).unwrap();
+        json["images"][1]["mimeType"] = "image/webp".into();
+        json["extensionsUsed"] = gltf::json::Value::Array(vec!["EXT_texture_webp".into()]);
+        json["textures"][0]["extensions"] = gltf::json::Value::Object(Default::default());
+        json["textures"][0]["extensions"]["EXT_texture_webp"] =
+            gltf::json::Value::Object(Default::default());
+        json["textures"][0]["extensions"]["EXT_texture_webp"]["source"] = 1.into();
+        (json, parsed.bin.map(|b| b.into_owned()))
+    }
+
+    #[test]
+    fn webp_textures_are_decoded() {
+        let base_color = |glb: &[u8]| {
+            let scene = parse_gltf(glb, &no_loader).unwrap();
+            let tex = scene.materials[0].base_color_texture.unwrap();
+            scene.textures[tex].image.pixels[..4].to_vec()
+        };
+        // The WebP image wins over the PNG fallback in `source`.
+        let (json, bin) = webp_model();
+        let edited = glb_from_json(&gltf::json::serialize::to_string(&json).unwrap(), bin);
+        assert_eq!(base_color(&edited), [0, 0, 255, 255]);
+
+        // A WebP-only texture (no fallback; the extension is required): the gltf crate
+        // alone refuses the document.
+        let (mut json, bin) = webp_model();
+        json["textures"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("source");
+        json["extensionsRequired"] = json["extensionsUsed"].clone();
+        let edited = glb_from_json(&gltf::json::serialize::to_string(&json).unwrap(), bin);
+        assert!(gltf::Gltf::from_slice(&edited).is_err());
+        assert_eq!(base_color(&edited), [0, 0, 255, 255]);
+
+        // A broken WebP is a decode error like any broken image, never a panic.
+        let (json, bin) = webp_model();
+        let mut bin = bin.unwrap();
+        let webp = solid_webp([0, 0, 255, 255]);
+        let at = bin.windows(4).position(|w| w == b"RIFF").unwrap();
+        bin[at + 12..at + webp.len()].fill(0xAB);
+        let edited = glb_from_json(&gltf::json::serialize::to_string(&json).unwrap(), Some(bin));
+        assert!(matches!(
+            parse_gltf(&edited, &no_loader),
+            Err(RenderError::ImageDecode(_))
+        ));
+        assert!(crate::image_data::decode_rgba8(&solid_webp([1, 2, 3, 255])).is_ok());
+    }
+
+    #[test]
+    fn omi_physics_bodies_and_shapes_are_read() {
+        use crate::gltf_physics::{GltfMotionType, GltfPhysicsShape};
+        use gltf::json::Value;
+        let mut b = GlbBuilder::new();
+        let cube = MeshData::cube(1.0);
+        let visual = b.add_mesh("Visual", &[(&cube, None, PrimitiveAttributes::default())]);
+        // A collision mesh no node draws, as Godot exports trimesh shapes.
+        b.add_mesh(
+            "Collision",
+            &[(&cube, None, PrimitiveAttributes::default())],
+        );
+        let names = ["Collider", "Visual", "Trigger", "Bad", "Missing", "Plain"];
+        let children: Vec<usize> = names
+            .iter()
+            .map(|n| {
+                b.add_node(GlbNode {
+                    name: (*n).into(),
+                    mesh: (*n == "Visual").then_some(visual),
+                    ..GlbNode::default()
+                })
+            })
+            .collect();
+        let body = b.add_node(GlbNode {
+            name: "Body".into(),
+            children: children.clone(),
+            ..GlbNode::default()
+        });
+        b.set_scene_roots(vec![body]);
+        let glb = b.to_glb().unwrap();
+        let parsed = gltf::Glb::from_slice(&glb).unwrap();
+        let mut json: Value = gltf::json::deserialize::from_slice(&parsed.json).unwrap();
+        let v = |s: &str| -> Value { gltf::json::deserialize::from_str(s).unwrap() };
+        json["extensionsUsed"] = v(r#"["OMI_physics_shape", "OMI_physics_body"]"#);
+        json["extensions"] = v(r#"{"OMI_physics_shape": {"shapes": [
+            {"type": "trimesh", "trimesh": {"mesh": 1}},
+            {"type": "box", "box": {"size": [2, 4, 6]}},
+            {"type": "capsule", "capsule": {"radius": 0.5, "height": 3}},
+            {"type": "sphere", "sphere": {"radius": -1}},
+            {"type": "convex", "convex": {"mesh": 7}},
+            {"type": "cone"},
+            {"type": "cylinder"},
+            {"type": "convex", "convex": {"mesh": 0}}
+        ]}}"#);
+        let set = |json: &mut Value, node: usize, body: &str| {
+            json["nodes"][node]["extensions"] = v(&format!(r#"{{"OMI_physics_body": {body}}}"#));
+        };
+        set(
+            &mut json,
+            body,
+            r#"{"motion": {"type": "dynamic", "mass": 5, "linearVelocity": [1, 0, 0],
+                "centerOfMass": [0, 1, 0], "gravityFactor": 0.5}, "collider": {"shape": 1}}"#,
+        );
+        set(&mut json, children[0], r#"{"collider": {"shape": 0}}"#);
+        set(
+            &mut json,
+            children[1],
+            r#"{"collider": {"shape": 7}, "trigger": {"shape": 6}}"#,
+        );
+        set(&mut json, children[2], r#"{"trigger": {"shape": 2}}"#);
+        set(&mut json, children[3], r#"{"collider": {"shape": 3}}"#);
+        set(
+            &mut json,
+            children[4],
+            r#"{"collider": {"shape": 99}, "motion": {"type": "floating"}}"#,
+        );
+        let edited = glb_from_json(
+            &gltf::json::serialize::to_string(&json).unwrap(),
+            parsed.bin.map(|b| b.into_owned()),
+        );
+        let scene = parse_gltf(&edited, &no_loader).unwrap();
+        let physics = |i: usize| scene.nodes[i].physics;
+
+        let root = physics(body).unwrap();
+        let motion = root.motion.unwrap();
+        assert_eq!(motion.kind, GltfMotionType::Dynamic);
+        assert_eq!(motion.mass, Some(5.0));
+        assert_eq!(motion.linear_velocity, Vec3::X);
+        assert_eq!(motion.center_of_mass, Some(Vec3::Y));
+        assert_eq!(motion.gravity_factor, 0.5);
+        assert_eq!(
+            root.collider,
+            Some(GltfPhysicsShape::Box {
+                size: Vec3::new(2.0, 4.0, 6.0)
+            })
+        );
+        assert_eq!(
+            physics(children[0]).unwrap().collider,
+            Some(GltfPhysicsShape::Trimesh { mesh: 1 })
+        );
+        let visual_node = physics(children[1]).unwrap();
+        assert_eq!(
+            visual_node.collider,
+            Some(GltfPhysicsShape::Convex { mesh: 0 })
+        );
+        assert_eq!(
+            visual_node.trigger,
+            Some(GltfPhysicsShape::Cylinder {
+                radius: 0.5,
+                height: 2.0
+            }),
+            "defaults from the specification"
+        );
+        let trigger = physics(children[2]).unwrap();
+        assert_eq!(
+            trigger.trigger,
+            Some(GltfPhysicsShape::Capsule {
+                radius: 0.5,
+                height: 3.0
+            })
+        );
+        assert!(trigger.collider.is_none() && trigger.motion.is_none());
+        // Invalid shapes and references leave the node without physics.
+        assert_eq!(physics(children[3]), None);
+        assert_eq!(physics(children[4]), None);
+        assert_eq!(physics(children[5]), None);
+        // The collision mesh is imported even though no node draws it.
+        assert_eq!(scene.meshes.len(), 2);
+        assert!(!scene.meshes[1].is_empty());
+        let warnings = scene.warnings.join("\n");
+        for expected in [
+            "shape 3: sphere radius must be a positive number",
+            "shape 4: mesh 7 does not exist",
+            "shape 5: unknown shape type `cone`",
+            "collider shape 3 is missing or invalid",
+            "collider shape 99 is missing or invalid",
+            "unknown motion type `floating`",
+        ] {
+            assert!(warnings.contains(expected), "{expected}\n{warnings}");
+        }
+        // The builder writes the extensions itself (the sample model).
+        let yard = parse_gltf(&crate::samples::physics_yard_glb().unwrap(), &no_loader).unwrap();
+        let with: Vec<&str> = yard
+            .nodes
+            .iter()
+            .filter(|n| n.physics.is_some())
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(
+            with,
+            [
+                "GroundCollider",
+                "Terrain",
+                "CrateCollider",
+                "Crate",
+                "Zone"
+            ]
+        );
+        assert!(yard.warnings.is_empty(), "{:?}", yard.warnings);
+        // Without the extensions nothing has physics.
+        let plain = parse_gltf(&glb, &no_loader).unwrap();
+        assert!(plain.nodes.iter().all(|n| n.physics.is_none()));
+        assert!(plain.warnings.is_empty());
     }
 }

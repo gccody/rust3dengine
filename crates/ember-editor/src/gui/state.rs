@@ -120,6 +120,8 @@ pub enum Dialog {
     Preferences,
     /// Keyboard shortcut reference.
     Shortcuts,
+    /// The project's input actions and bindings.
+    InputActions,
     /// About Ember.
     About,
     /// Starting play mode with script errors.
@@ -188,6 +190,9 @@ pub enum Action {
         path: String,
         /// Viewport-local position in points.
         pos: Vec2,
+        /// Shift was held: a material goes onto the whole mesh instead of
+        /// the primitive under the cursor.
+        whole: bool,
     },
     /// Quit the editor (after confirmation).
     Quit,
@@ -204,6 +209,9 @@ pub struct ScriptDoc {
     pub diagnostics: Vec<ScriptDiagnostic>,
     /// Text the diagnostics belong to.
     pub last_checked: String,
+    /// The project's names and tags the diagnostics were checked against
+    /// (`EditorCore::project_names_version`).
+    pub names_version: u64,
     /// Disk modification time when loaded/saved (external-change detection).
     pub disk_mtime: Option<std::time::SystemTime>,
     /// The file changed on disk while this document had unsaved edits.
@@ -541,6 +549,21 @@ pub struct UiState {
     pub prefs_dirty: bool,
     /// Preferences changed in a way that should be saved at once.
     pub prefs_save_now: bool,
+    /// The preferences file and what it held when last read or saved, so
+    /// saves merge with other editors' changes (see `gui::prefs_file`).
+    pub prefs_file: super::prefs_file::PrefsFile,
+    /// Scripts opened in the external editor (to notice its saves).
+    pub external_watch: super::external_editor::ExternalWatch,
+    /// Code editors found installed (`None` until Preferences looks).
+    pub detected_editors: Option<Vec<super::external_editor::DetectedEditor>>,
+    /// Pictures of the documentation window.
+    pub doc_images: super::doc_images::DocImages,
+    /// Who asked to read the system clipboard this frame (the app reads it
+    /// after the frame, see `clipboard_text`).
+    pub clipboard_wanted: Option<String>,
+    /// The system clipboard's text, read for the requester named first
+    /// (empty when the clipboard holds no text).
+    pub clipboard_text: Option<(String, String)>,
     /// Command palette (Ctrl+P) state.
     pub palette: Option<PaletteState>,
     /// Smoothed frame time in milliseconds (viewport statistics).
@@ -553,6 +576,8 @@ pub struct UiState {
     /// Draw calls, triangles and GPU pass timings of the last viewport
     /// frame (updated while the statistics overlay is shown).
     pub render_stats: Option<ember_runtime::renderer::FrameStats>,
+    /// Models the viewport is loading in the background (shown in the status bar).
+    pub model_loads: Vec<ember_runtime::render::ModelLoad>,
     /// Asset path being dragged (from the asset browser).
     pub dragging_asset: Option<String>,
     /// Last known pointer position over the viewport (drop target).
@@ -603,6 +628,8 @@ pub struct UiState {
     pub keymap: super::keymap::KeymapCache,
     /// The shortcut editor's state (key capture, pending conflict).
     pub keymap_edit: super::keymap_ui::KeymapEditState,
+    /// The Input Actions dialog's state.
+    pub input_actions: super::input_actions_ui::InputActionsEdit,
     /// The documentation viewer window, when open.
     pub doc_viewer: Option<super::doc_viewer::DocViewer>,
     /// The exported game being zipped (or the last zip made); outlives the
@@ -610,6 +637,9 @@ pub struct UiState {
     pub export_zip: Option<super::export_dialog::ZipJob>,
     /// Rendered previews of materials, models and skies (thumbnails, material inspector).
     pub previews: super::previews::Previews,
+    /// The system file dialogs (File → Import); unavailable by default (tests), detected
+    /// by the editor app.
+    pub native_dialogs: super::native_dialog::NativeDialogs,
     /// The material asset the inspector shows instead of the entity selection.
     pub material_asset: Option<super::material_ui::MaterialAssetEdit>,
     /// The image, HDRI or LUT the inspector shows instead of the entity selection.
@@ -740,10 +770,17 @@ impl Default for UiState {
             prefs: Prefs::default(),
             prefs_dirty: false,
             prefs_save_now: false,
+            prefs_file: Default::default(),
+            external_watch: Default::default(),
+            detected_editors: None,
+            doc_images: Default::default(),
+            clipboard_wanted: None,
+            clipboard_text: None,
             palette: None,
             frame_ms: 0.0,
             frame_parts: [0.0; 3],
             render_stats: None,
+            model_loads: Vec::new(),
             dragging_asset: None,
             viewport_hover: None,
             renaming: None,
@@ -767,9 +804,11 @@ impl Default for UiState {
             focus: Default::default(),
             keymap: Default::default(),
             keymap_edit: Default::default(),
+            input_actions: Default::default(),
             doc_viewer: None,
             export_zip: None,
             previews: Default::default(),
+            native_dialogs: Default::default(),
             material_asset: None,
             texture_asset: None,
         }

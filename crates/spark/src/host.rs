@@ -9,6 +9,15 @@
 //! The registry is generic over the host context type `C`, a value the host
 //! passes (as `&mut C`) to every script invocation and which is forwarded to
 //! every host function.
+//!
+//! A host signature cannot name a type a script declares (`struct`, `enum`),
+//! so functions that take or return *any* script value (a save game storing a
+//! struct, a serializer) are registered as **generic functions**
+//! ([`HostRegistry::generic_function`]): one parameter has the type variable
+//! `T`, the return type may be `T`, and the compiler instantiates the call at
+//! the argument's static type. Each instantiation is still a plain import
+//! with a concrete signature (the VM and JIT never see `T`); the host
+//! function receives the instantiated type so it can build values of it.
 
 use crate::builtins;
 use crate::lexer::TokenKind;
@@ -24,6 +33,15 @@ use std::rc::Rc;
 /// accessors the receiver comes first). Returning `Err(message)` aborts the
 /// script with a [`RuntimeError`](crate::RuntimeError) located at the call.
 pub type HostFn<C> = Rc<dyn Fn(&mut C, &[Value]) -> Result<Value, String>>;
+
+/// A generic host function (see [`HostRegistry::generic_function`]):
+/// receives the host context, the arguments and the type `T` the call was
+/// instantiated at.
+pub type GenericHostFn<C> = Rc<dyn Fn(&mut C, &[Value], &Type) -> Result<Value, String>>;
+
+/// Decides at compile time whether a generic host function accepts a type
+/// for `T`; `Err` holds the reason, reported at the call.
+pub type GenericFilter = fn(&Type) -> Result<(), String>;
 
 /// Identifies a registered host function (or property accessor).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -86,8 +104,72 @@ pub(crate) struct HostEntry<C> {
     pub(crate) params: Vec<Type>,
     /// Return type.
     pub(crate) ret: Type,
-    /// The implementation.
+    /// The implementation (a stub that fails for generic functions, which
+    /// are instantiated through `generic`).
     pub(crate) func: HostFn<C>,
+    /// Set for generic functions.
+    pub(crate) generic: Option<GenericEntry<C>>,
+}
+
+/// The generic part of a [`HostEntry`]: `params[param]` is `T` (stored as
+/// `unit`, which no other parameter can have).
+pub(crate) struct GenericEntry<C> {
+    /// Index of the `T` parameter (receiver included).
+    pub(crate) param: usize,
+    /// The function returns `T` (`ret` is then `unit`).
+    pub(crate) returns_param: bool,
+    /// The types `T` may be.
+    pub(crate) accepts: GenericFilter,
+    /// The implementation.
+    pub(crate) func: GenericHostFn<C>,
+}
+
+impl<C> HostEntry<C> {
+    /// The parameter and return types of a call instantiated at `ty` (`ty`
+    /// is ignored for non-generic functions).
+    pub(crate) fn instantiate(&self, ty: Option<&Type>) -> (Vec<Type>, Type) {
+        match (&self.generic, ty) {
+            (Some(g), Some(ty)) => {
+                let mut params = self.params.clone();
+                if let Some(p) = params.get_mut(g.param) {
+                    *p = ty.clone();
+                }
+                let ret = if g.returns_param {
+                    ty.clone()
+                } else {
+                    self.ret.clone()
+                };
+                (params, ret)
+            }
+            _ => (self.params.clone(), self.ret.clone()),
+        }
+    }
+
+    /// `(T, str) -> T`-style display of the signature (`T` for the type
+    /// variable of a generic function).
+    pub(crate) fn signature_text(&self) -> String {
+        let generic = self.generic.as_ref();
+        let list = self
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                if generic.is_some_and(|g| g.param == i) {
+                    "T".to_string()
+                } else {
+                    p.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        if generic.is_some_and(|g| g.returns_param) {
+            format!("({list}) -> T")
+        } else if self.ret == Type::Unit {
+            format!("({list})")
+        } else {
+            format!("({list}) -> {}", self.ret)
+        }
+    }
 }
 
 /// A registered property.
@@ -229,6 +311,7 @@ impl<C> HostRegistry<C> {
             params,
             ret,
             func,
+            generic: None,
         });
         HostFnId(id)
     }
@@ -276,6 +359,92 @@ impl<C> HostRegistry<C> {
             .entry(module.to_string())
             .or_default()
             .insert(name.to_string(), id.0);
+        Ok(id)
+    }
+
+    /// Registers a generic module function callable as `module.name(args)`
+    /// with an argument of any script type for its type variable `T`.
+    ///
+    /// Exactly one entry of `params` is `None`: that parameter has type `T`.
+    /// `ret` is the return type, or `None` for `T`. At each call the
+    /// compiler sets `T` to the static type of that argument (the argument
+    /// is checked without an expected type, so an empty `[]` or `{}` needs a
+    /// typed variable), asks `accepts` whether the function takes it (its
+    /// `Err` is reported at the call), and compiles the call as an import
+    /// with the concrete signature, so `f` receives arguments and must
+    /// return a value of exactly the instantiated types. `f` gets `T` as its
+    /// third argument to inspect struct fields and enum variants or to build
+    /// values (see [`Value::new_struct`] and [`Value::new_enum`]).
+    ///
+    /// ```
+    /// use spark::{HostRegistry, Type, Value};
+    /// let mut r: HostRegistry<()> = HostRegistry::new();
+    /// // `debug.same(v: T) -> T` accepts anything but entities.
+    /// r.generic_function(
+    ///     "debug",
+    ///     "same",
+    ///     &[None],
+    ///     None,
+    ///     |t| if *t == Type::Entity { Err("no entities".into()) } else { Ok(()) },
+    ///     |_ctx: &mut (), args: &[Value], _ty: &Type| Ok(args[0].clone()),
+    /// )
+    /// .unwrap();
+    /// ```
+    ///
+    /// # Errors
+    /// Fails like [`function`](Self::function), and if `params` does not
+    /// have exactly one `None`.
+    pub fn generic_function<F>(
+        &mut self,
+        module: &str,
+        name: &str,
+        params: &[Option<Type>],
+        ret: Option<Type>,
+        accepts: GenericFilter,
+        f: F,
+    ) -> Result<HostFnId, RegistryError>
+    where
+        F: Fn(&mut C, &[Value], &Type) -> Result<Value, String> + 'static,
+    {
+        let generic: Vec<usize> = params
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.is_none().then_some(i))
+            .collect();
+        let [param] = generic[..] else {
+            return Err(RegistryError::InvalidType(format!(
+                "a generic function has exactly one parameter of type `T`, `{module}.{name}` has {}",
+                generic.len()
+            )));
+        };
+        let concrete: Vec<Type> = params.iter().flatten().cloned().collect();
+        let returns_param = ret.is_none();
+        let ret = ret.unwrap_or(Type::Unit);
+        let qualified = format!("{module}.{name}");
+        let stub_name = qualified.clone();
+        let id = self.function(
+            module,
+            name,
+            &concrete,
+            ret,
+            move |_: &mut C, _: &[Value]| {
+                Err(format!(
+                    "generic function `{stub_name}` called without a type"
+                ))
+            },
+        )?;
+        let entry = &mut self.entries[id.index()];
+        // `unit` marks `T`: no other parameter may have it.
+        entry.params = params
+            .iter()
+            .map(|p| p.clone().unwrap_or(Type::Unit))
+            .collect();
+        entry.generic = Some(GenericEntry {
+            param,
+            returns_param,
+            accepts,
+            func: Rc::new(f),
+        });
         Ok(id)
     }
 
@@ -726,6 +895,42 @@ mod tests {
                 .to_string()
                 .contains("reserved")
         );
+    }
+
+    #[test]
+    fn generic_signatures_display_and_instantiate() {
+        let mut r: HostRegistry<()> = HostRegistry::new();
+        let f = |_: &mut (), _: &[Value], _: &Type| Ok(Value::Unit);
+        let get = r
+            .generic_function("save", "get", &[Some(Type::Str), None], None, |_| Ok(()), f)
+            .unwrap();
+        let put = r
+            .generic_function(
+                "save",
+                "put",
+                &[None, Some(Type::Int)],
+                Some(Type::Bool),
+                |_| Ok(()),
+                f,
+            )
+            .unwrap();
+        let plain = r.function("save", "n", &[], Type::Int, noop).unwrap();
+        let entry = |id: HostFnId| r.entry(id.0).unwrap();
+        assert_eq!(entry(get).signature_text(), "(str, T) -> T");
+        assert_eq!(entry(put).signature_text(), "(T, int) -> bool");
+        assert_eq!(entry(plain).signature_text(), "() -> int");
+        let at = Type::array(Type::Float);
+        assert_eq!(
+            entry(get).instantiate(Some(&at)),
+            (vec![Type::Str, at.clone()], at.clone())
+        );
+        assert_eq!(
+            entry(put).instantiate(Some(&at)),
+            (vec![at.clone(), Type::Int], Type::Bool)
+        );
+        assert_eq!(entry(plain).instantiate(Some(&at)), (vec![], Type::Int));
+        // The stub never runs for a compiled call; calling it directly fails.
+        assert!((entry(get).func)(&mut (), &[]).is_err());
     }
 
     #[test]

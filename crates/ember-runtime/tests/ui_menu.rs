@@ -287,6 +287,31 @@ fn main_menu_with_the_pointer() {
 }
 
 #[test]
+fn input_method_compositions_show_in_the_field_until_committed() {
+    let mut sim = demo();
+    click_on(&mut sim, "Name Field");
+    typed(&mut sim, "Ad");
+    // The input method composes: shown at the caret, not yet part of the text.
+    sim.state.input.set_composition("にほ", Some("に".len()));
+    sim.step_frames(1, DT);
+    assert!(
+        shows_text(&sim, "Adにほ"),
+        "the composition is drawn at the caret"
+    );
+    assert_eq!(text(&sim, "player_name"), "Ad", "not committed");
+    // Composing in the middle of the text.
+    tap(&mut sim, Key::Left);
+    assert!(shows_text(&sim, "Aにほd"));
+    // Committing: the composition ends and its text is typed.
+    sim.state.input.set_composition("", None);
+    typed(&mut sim, "日本");
+    assert!(shows_text(&sim, "A日本d"));
+    assert_eq!(text(&sim, "player_name"), "A日本d");
+    assert!(!shows_text(&sim, "A日本にほd"));
+    assert_no_errors(&sim);
+}
+
+#[test]
 fn keyboard_only_navigation() {
     let mut sim = demo();
     // Park the pointer away from the UI.
@@ -313,6 +338,36 @@ fn keyboard_only_navigation() {
     let v = float(&sim, "volume");
     assert!(v < 0.75 - 0.05 * 3.0, "repeat: {v}");
     tap(&mut sim, Key::Down);
+    assert_eq!(focused(&sim).as_deref(), Some("Quality Dropdown"));
+    // Enter opens the list on the current option; arrows move the highlight (scrolling the
+    // list past its five visible rows), Enter picks it.
+    tap(&mut sim, Key::Enter);
+    let quality = id(&sim, "Quality Dropdown");
+    assert_eq!(sim.state.ui_system.open_dropdown(), Some(quality));
+    assert_eq!(highlight(&sim), Some(3));
+    tap(&mut sim, Key::Down);
+    tap(&mut sim, Key::Down);
+    assert_eq!(highlight(&sim), Some(5));
+    assert!(
+        sim.state.ui_system.open_list().unwrap().scroll > 0.0,
+        "scrolled to the row"
+    );
+    tap(&mut sim, Key::Enter);
+    assert_eq!(text(&sim, "quality"), "Cinematic");
+    assert_eq!(int(&sim, "quality_index"), 5);
+    assert_eq!(sim.state.ui_system.open_dropdown(), None);
+    assert_eq!(focused(&sim).as_deref(), Some("Quality Dropdown"));
+    assert!(shows_text(&sim, "Cinematic"), "the label shows the choice");
+    // Escape closes the list without choosing; neither the game nor the pause menu sees it.
+    tap(&mut sim, Key::Space);
+    tap(&mut sim, Key::Up);
+    assert_eq!(highlight(&sim), Some(4));
+    tap(&mut sim, Key::Escape);
+    assert_eq!(sim.state.ui_system.open_dropdown(), None);
+    assert_eq!(text(&sim, "quality"), "Cinematic");
+    assert_eq!(int(&sim, "quality_changes"), 1);
+    assert_eq!(int(&sim, "escapes"), 0, "the open list kept Escape");
+    tap(&mut sim, Key::Down);
     assert_eq!(focused(&sim).as_deref(), Some("Name Field"));
     // Focusing a text field by keyboard selects its text; typing replaces it.
     typed(&mut sim, "Kay");
@@ -330,7 +385,7 @@ fn keyboard_only_navigation() {
     tap(&mut sim, Key::Tab);
     sim.state.input.release_key(Key::Shift);
     assert_eq!(focused(&sim).as_deref(), Some("Minimap Toggle"));
-    for _ in 0..5 {
+    for _ in 0..6 {
         tap(&mut sim, Key::Up);
     }
     assert_eq!(focused(&sim).as_deref(), Some("Start Button"));
@@ -369,6 +424,104 @@ fn keyboard_only_navigation() {
     assert_eq!(focused(&sim).as_deref(), Some("Start Button"));
     assert_eq!(int(&sim, "game_clicks"), 0);
     assert_eq!(int(&sim, "quit_clicks"), 0);
+    assert_no_errors(&sim);
+}
+
+fn highlight(sim: &Simulation) -> Option<usize> {
+    sim.state.ui_system.open_list().map(|o| o.highlighted)
+}
+
+/// Does a retained text box show `s` this frame?
+fn shows_text(sim: &Simulation, s: &str) -> bool {
+    sim.state
+        .ui
+        .iter()
+        .any(|c| matches!(c, UiCommand::TextBox(t) if t.style.text() == s))
+}
+
+/// Screen centre of row `i` of the open dropdown list.
+fn row_center(sim: &Simulation, i: usize) -> Vec2 {
+    let layout = sim.state.ui_system.layout().unwrap();
+    let open = sim.state.ui_system.open_list().expect("a list is open");
+    let g = ember_runtime::ui::dropdown::geometry(&sim.state.world, layout, open).unwrap();
+    layout.to_screen(g.node, g.row_rect(i).center()).unwrap()
+}
+
+#[test]
+fn dropdown_with_the_pointer() {
+    let mut sim = demo();
+    let quality = id(&sim, "Quality Dropdown");
+    assert!(
+        shows_text(&sim, "High"),
+        "the label shows the selected option"
+    );
+    click_on(&mut sim, "Quality Dropdown");
+    assert_eq!(sim.state.ui_system.open_dropdown(), Some(quality));
+    assert_eq!(focused(&sim).as_deref(), Some("Quality Dropdown"));
+    // The open list is drawn (its first five rows).
+    assert!(shows_text(&sim, "Very Low") && shows_text(&sim, "Ultra"));
+    assert!(!shows_text(&sim, "Custom"), "beyond the visible rows");
+
+    // The highlight follows the pointer; the wheel scrolls the list (and not the game).
+    let p = row_center(&sim, 1);
+    move_to(&mut sim, p);
+    assert_eq!(highlight(&sim), Some(1));
+    assert!(sim.state.ui_system.pointer_over_ui());
+    sim.state.input.add_scroll(Vec2::new(0.0, -3.0));
+    sim.step_frames(1, DT);
+    assert!(sim.state.ui_system.open_list().unwrap().scroll > 0.0);
+    assert!(shows_text(&sim, "Custom"));
+    // Click the last option.
+    let p = row_center(&sim, 6);
+    click(&mut sim, p);
+    assert_eq!(text(&sim, "quality"), "Custom");
+    assert_eq!(int(&sim, "quality_index"), 6);
+    assert_eq!(sim.state.ui_system.open_dropdown(), None);
+    assert!(shows_text(&sim, "Custom"));
+
+    // Reopened, the list scrolls to the selection: rows 2..=6 show.
+    click_on(&mut sim, "Quality Dropdown");
+    assert_eq!(highlight(&sim), Some(6));
+    assert!(!shows_text(&sim, "Low") && shows_text(&sim, "Medium"));
+    // The list covers the name field below it: a click on a row picks the row only.
+    let p = row_center(&sim, 2);
+    let (field_min, field_size) = rect(&sim, "Name Field");
+    assert!(
+        p.y > field_min.y && p.y < field_min.y + field_size.y,
+        "row 2 lies over the field: {p} vs {field_min} {field_size}"
+    );
+    click(&mut sim, p);
+    assert_eq!(text(&sim, "quality"), "Medium");
+    assert_eq!(focused(&sim).as_deref(), Some("Quality Dropdown"));
+
+    // A click outside closes the list and is consumed; so is a click on the dropdown.
+    click_on(&mut sim, "Quality Dropdown");
+    click(&mut sim, Vec2::new(30.0, 690.0));
+    assert_eq!(sim.state.ui_system.open_dropdown(), None);
+    assert_eq!(
+        int(&sim, "game_clicks"),
+        0,
+        "the closing click stayed in the UI"
+    );
+    click_on(&mut sim, "Quality Dropdown");
+    assert!(sim.state.ui_system.open_dropdown().is_some());
+    click_on(&mut sim, "Quality Dropdown");
+    assert_eq!(
+        sim.state.ui_system.open_dropdown(),
+        None,
+        "clicking it again closes"
+    );
+    assert_eq!(int(&sim, "quality_changes"), 2);
+
+    // Scripts drive it too; a hidden dropdown closes its list.
+    click_on(&mut sim, "Quality Dropdown");
+    sim.state
+        .world
+        .get_mut::<UiRect>(id(&sim, "Main Menu"))
+        .unwrap()
+        .visible = false;
+    sim.step_frames(2, DT);
+    assert_eq!(sim.state.ui_system.open_dropdown(), None);
     assert_no_errors(&sim);
 }
 
@@ -765,4 +918,31 @@ fn hidpi_layout_is_logical_and_typed_text_is_shared() {
             .unconsumed_input(&hidpi.state.input)
             .is_some()
     );
+}
+
+#[test]
+fn right_to_left_text_fields_edit_in_reading_order() {
+    let mut sim = demo();
+    click_on(&mut sim, "Name Field");
+    typed(&mut sim, "שלום");
+    assert_eq!(text(&sim, "player_name"), "שלום");
+    assert_eq!(sim.state.ui_system.text_edit().unwrap().0, 4);
+    // Hebrew reads right to left: the right arrow moves the caret back towards the start.
+    tap(&mut sim, Key::Right);
+    assert_eq!(sim.state.ui_system.text_edit().unwrap().0, 3);
+    tap(&mut sim, Key::Backspace);
+    assert_eq!(text(&sim, "player_name"), "שלם");
+    tap(&mut sim, Key::Left);
+    assert_eq!(sim.state.ui_system.text_edit().unwrap().0, 3, "the end");
+    // The paragraph starts at the right edge: a click there puts the caret at the start,
+    // a click left of the text at the end.
+    let (min, size) = rect(&sim, "Name Text");
+    click(
+        &mut sim,
+        Vec2::new(min.x + size.x - 2.0, min.y + size.y * 0.5),
+    );
+    assert_eq!(sim.state.ui_system.text_edit().unwrap().0, 0);
+    click(&mut sim, Vec2::new(min.x + 2.0, min.y + size.y * 0.5));
+    assert_eq!(sim.state.ui_system.text_edit().unwrap().0, 3);
+    assert_no_errors(&sim);
 }

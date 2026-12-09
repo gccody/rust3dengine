@@ -809,6 +809,65 @@ fn array_basics() {
 }
 
 #[test]
+fn arrays_sort_and_reverse() {
+    assert_eq!(
+        run_body("str", "let a = [3, -1, 2, -1]\na.sort()\nreturn str(a)"),
+        Value::str("[-1, -1, 2, 3]")
+    );
+    assert_eq!(
+        run_body(
+            "str",
+            "var a: [float] = [2.5, -0.0, 1, 0.0]\na.sort()\na.reverse()\nreturn str(a)"
+        ),
+        Value::str("[2.5, 1.0, 0.0, -0.0]")
+    );
+    assert_eq!(
+        run_body(
+            "str",
+            "var w = [\"pear\", \"Fig\", \"apple\"]\nlet b = w\nw.sort()\nreturn b.join(\",\")"
+        ),
+        Value::str("Fig,apple,pear"),
+        "sort works in place on the shared array"
+    );
+    // Ordering other elements by a key array.
+    let src = "
+struct Racer { name: str, time: float }
+fn main() -> str {
+    let racers = [Racer { name: \"a\", time: 3.5 }, Racer { name: \"b\", time: 1.25 }, Racer { name: \"c\", time: 3.5 }]
+    var times: [float] = []
+    for r in racers { times.push(r.time) }
+    var out = \"\"
+    for i in times.sorted_indices() { out += racers[i].name }
+    return out
+}
+";
+    assert_eq!(Harness::new(src).call_ok("main", &[]), Value::str("bac"));
+    let e = run_err("int", "let a = [1.0, math.sqrt(-1.0)]\na.sort()\nreturn 0");
+    assert!(
+        e.message.contains("sort: element 1 is NaN"),
+        "{}",
+        e.message
+    );
+    let d = assert_error(
+        "fn f() { [true].sort() }",
+        "unknown method `sort` on type `[bool]`",
+        1,
+        17,
+    );
+    assert!(
+        d.notes.iter().any(|n| n.contains("sorted_indices")),
+        "{:?}",
+        d.notes
+    );
+    assert_error(
+        "fn f() -> [int] { return [vec2(0, 0)].sorted_indices() }",
+        "unknown method `sorted_indices` on type `[vec2]`",
+        1,
+        39,
+    );
+}
+
+#[test]
 fn arrays_have_reference_semantics() {
     assert_eq!(
         run_body(

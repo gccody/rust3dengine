@@ -3,8 +3,10 @@
 //!
 //! Queries work on the running game's navmesh ([`crate::navigation`]); without one they
 //! return empty results rather than errors, so scripts can check `nav.has_mesh()` once
-//! and degrade gracefully. Agent methods require a live entity with a `NavAgent`
-//! component. Every float argument must be finite.
+//! and degrade gracefully. The plain queries use the default mesh (the lowest agent
+//! type); the `*_for` variants take an agent type and use the mesh agents of that type
+//! walk on. Agent methods require a live entity with a `NavAgent` component. Every float
+//! argument must be finite.
 
 use ember_core::glam::Vec3;
 use ember_core::{EntityId, NavAgent};
@@ -44,11 +46,45 @@ fn agent(s: &GameState, a: &[Value]) -> Result<(EntityId, NavAgent), String> {
     Ok((id, agent))
 }
 
-/// A smoothed path between two points (empty without a mesh or a start on it).
-fn find_path(s: &mut GameState, from: Vec3, to: Vec3) -> Option<ember_navigation::NavPath> {
-    let filter = s.navigation.filter();
-    let (mesh, query) = s.navigation.query_parts();
-    query.find_path(mesh?, from, to, QUERY_EXTENTS, &filter)
+/// The agent type argument `i` (a non-negative int).
+fn agent_type(a: &[Value], i: usize) -> Result<u32, String> {
+    let t = int(a, i)?;
+    u32::try_from(t).map_err(|_| format!("agent_type must be in 0..={}, got {t}", u32::MAX))
+}
+
+/// A smoothed path between two points on the mesh of `agent_type` (`None`: the default
+/// mesh), empty without a mesh or a start on it, with its length as travelled (jump arcs
+/// at their arc length).
+fn find_path(
+    s: &mut GameState,
+    agent_type: Option<u32>,
+    from: Vec3,
+    to: Vec3,
+) -> Option<(ember_navigation::NavPath, f32)> {
+    let filter = match agent_type {
+        Some(t) => s.navigation.filter_for(t),
+        None => s.navigation.filter(),
+    };
+    let t = agent_type.unwrap_or_else(|| s.navigation.agent_types().next().unwrap_or(0));
+    let (mesh, query) = s.navigation.query_parts_for(t);
+    let mesh = mesh?;
+    let path = query.find_path(mesh, from, to, QUERY_EXTENTS, &filter)?;
+    let len = path.length_on(mesh);
+    Some((path, len))
+}
+
+fn path_points(path: Option<(ember_navigation::NavPath, f32)>) -> Value {
+    vec3_array(
+        path.into_iter()
+            .flat_map(|(p, _)| p.points.into_iter().map(|c| c.pos)),
+    )
+}
+
+fn path_len(path: Option<(ember_navigation::NavPath, f32)>) -> Value {
+    Value::Float(match path {
+        Some((p, len)) if !p.partial => f64::from(len),
+        _ => -1.0,
+    })
 }
 
 /// Registers the navigation bindings.
@@ -76,12 +112,23 @@ fn register_queries(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |s: &mut GameState, a: &[Value]| {
             let from = point(a, 0, "from")?;
             let to = point(a, 1, "to")?;
-            let path = find_path(s, from, to);
-            s.navigation.last_partial = path.as_ref().is_some_and(|p| p.partial);
-            Ok(vec3_array(
-                path.into_iter()
-                    .flat_map(|p| p.points.into_iter().map(|c| c.pos)),
-            ))
+            let path = find_path(s, None, from, to);
+            s.navigation.last_partial = path.as_ref().is_some_and(|(p, _)| p.partial);
+            Ok(path_points(path))
+        }
+    ));
+    reg!(r.function(
+        "nav",
+        "find_path_for",
+        &[Type::Int, v3.clone(), v3.clone()],
+        Type::Array(Box::new(Type::Vec3)),
+        |s: &mut GameState, a: &[Value]| {
+            let t = agent_type(a, 0)?;
+            let from = point(a, 1, "from")?;
+            let to = point(a, 2, "to")?;
+            let path = find_path(s, Some(t), from, to);
+            s.navigation.last_partial = path.as_ref().is_some_and(|(p, _)| p.partial);
+            Ok(path_points(path))
         }
     ));
     reg!(r.function(
@@ -99,10 +146,19 @@ fn register_queries(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |s: &mut GameState, a: &[Value]| {
             let from = point(a, 0, "from")?;
             let to = point(a, 1, "to")?;
-            Ok(Value::Float(match find_path(s, from, to) {
-                Some(p) if !p.partial => f64::from(p.length()),
-                _ => -1.0,
-            }))
+            Ok(path_len(find_path(s, None, from, to)))
+        }
+    ));
+    reg!(r.function(
+        "nav",
+        "path_length_for",
+        &[Type::Int, v3.clone(), v3.clone()],
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| {
+            let t = agent_type(a, 0)?;
+            let from = point(a, 1, "from")?;
+            let to = point(a, 2, "to")?;
+            Ok(path_len(find_path(s, Some(t), from, to)))
         }
     ));
     reg!(r.function(
@@ -114,7 +170,62 @@ fn register_queries(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let from = point(a, 0, "from")?;
             let to = point(a, 1, "to")?;
             Ok(Value::Bool(
-                find_path(s, from, to).is_some_and(|p| !p.partial),
+                find_path(s, None, from, to).is_some_and(|(p, _)| !p.partial),
+            ))
+        }
+    ));
+    reg!(r.function(
+        "nav",
+        "is_reachable_for",
+        &[Type::Int, v3.clone(), v3.clone()],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            let t = agent_type(a, 0)?;
+            let from = point(a, 1, "from")?;
+            let to = point(a, 2, "to")?;
+            Ok(Value::Bool(
+                find_path(s, Some(t), from, to).is_some_and(|(p, _)| !p.partial),
+            ))
+        }
+    ));
+    reg!(r.function(
+        "nav",
+        "closest_point_for",
+        &[Type::Int, v3.clone()],
+        v3.clone(),
+        |s: &mut GameState, a: &[Value]| {
+            let t = agent_type(a, 0)?;
+            let p = point(a, 1, "point")?;
+            let filter = s.navigation.filter_for(t);
+            let q = s
+                .navigation
+                .agent_mesh(t)
+                .and_then(|m| m.find_nearest_poly(p, QUERY_EXTENTS, &filter))
+                .map_or(p, |(_, q)| q);
+            Ok(Value::Vec3(q))
+        }
+    ));
+    reg!(r.function(
+        "nav",
+        "has_mesh_for",
+        &[Type::Int],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            let t = agent_type(a, 0)?;
+            Ok(Value::Bool(s.navigation.mesh_for(t).is_some()))
+        }
+    ));
+    reg!(r.function(
+        "nav",
+        "agent_types",
+        &[],
+        Type::Array(Box::new(Type::Int)),
+        |s: &mut GameState, _a: &[Value]| {
+            Ok(Value::array(
+                s.navigation
+                    .agent_types()
+                    .map(|t| Value::Int(i64::from(t)))
+                    .collect(),
             ))
         }
     ));
@@ -220,7 +331,8 @@ fn register_queries(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             }
             let filter = s.navigation.filter();
             let mut rng = *s.navigation.rng();
-            let (mesh, query) = s.navigation.query_parts();
+            let default = s.navigation.agent_types().next().unwrap_or(0);
+            let (mesh, query) = s.navigation.query_parts_for(default);
             let p = mesh
                 .and_then(|m| {
                     let (start, sp) = m.find_nearest_poly(center, QUERY_EXTENTS, &filter)?;
@@ -387,10 +499,10 @@ fn register_agents(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |s: &mut GameState, a: &[Value]| {
             let (id, ag) = agent(s, a)?;
             let p = point(a, 1, "position")?;
-            let filter = s.navigation.filter();
+            let filter = s.navigation.filter_for(ag.agent_type);
             let Some(q) = s
                 .navigation
-                .mesh()
+                .agent_mesh(ag.agent_type)
                 .and_then(|m| {
                     m.find_nearest_poly(p - Vec3::Y * ag.base_offset, QUERY_EXTENTS, &filter)
                 })
@@ -425,6 +537,36 @@ fn register_agents(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             Ok(Value::Bool(s.navigation.agent(id).is_some_and(|ag| {
                 matches!(ag.state, AgentState::OnLink { .. })
             })))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "nav_link_kind",
+        &[],
+        Type::Str,
+        |s: &mut GameState, a: &[Value]| {
+            let (id, _) = agent(s, a)?;
+            let kind = s
+                .navigation
+                .agent(id)
+                .and_then(|ag| ag.link_progress())
+                .map_or("", |(_, k, _)| k.name());
+            Ok(Value::str(kind))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "nav_link_progress",
+        &[],
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| {
+            let (id, _) = agent(s, a)?;
+            let t = s
+                .navigation
+                .agent(id)
+                .and_then(|ag| ag.link_progress())
+                .map_or(-1.0, |(_, _, t)| f64::from(t));
+            Ok(Value::Float(t))
         }
     ));
     reg!(r.method(

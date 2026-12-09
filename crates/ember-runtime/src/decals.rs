@@ -6,7 +6,7 @@
 //! texture does not load (a decal whose colour texture is missing is skipped rather than
 //! drawn as a solid box over the scene; a missing normal map only drops the normals).
 
-use ember_core::glam::Mat4;
+use ember_core::glam::{Mat4, Vec3};
 use ember_core::world::Uid;
 use ember_core::{Decal, EntityId, IdSet, World};
 use ember_renderer::{DecalDesc, TextureHandle};
@@ -41,7 +41,8 @@ pub fn describe(
 ) -> Option<DecalDesc> {
     let texture = texture.ok()?;
     let normal_texture = normal_texture.unwrap_or(None);
-    let paints = decal.affect_color && decal.color.w > 0.0;
+    let paints = decal.color.w > 0.0
+        && (decal.affect_color || decal.affect_surface || decal.emission_linear() != Vec3::ZERO);
     let bends = normal_texture.is_some() && decal.normal_strength > 0.0;
     if !paints && !bends {
         return None;
@@ -55,7 +56,12 @@ pub fn describe(
         angle_fade: decal.angle_fade_cos(),
         depth_fade: decal.depth_fade,
         affect_color: decal.affect_color,
+        affect_surface: decal.affect_surface,
+        roughness: decal.roughness,
+        metallic: decal.metallic,
+        emission: decal.emission_linear(),
         sort: decal.sort,
+        cull_mask: decal.cull_mask,
     })
 }
 
@@ -104,12 +110,14 @@ mod tests {
             size: Vec3::new(2.0, 1.0, 0.5),
             texture: Some("t.png".into()),
             sort: 3,
+            cull_mask: 0b101,
             ..Decal::default()
         };
         let global = Mat4::from_translation(Vec3::X);
         let desc = describe(&d, global, Ok(None), Ok(None)).unwrap();
         assert_eq!(desc.transform, d.box_matrix(global));
         assert_eq!(desc.sort, 3);
+        assert_eq!(desc.cull_mask, 0b101);
         assert!((desc.angle_fade - d.angle_fade_cos()).abs() < 1e-6);
         // A colour texture that failed: skipped instead of a solid box.
         assert!(describe(&d, global, Err(()), Ok(None)).is_none());
@@ -127,5 +135,35 @@ mod tests {
         };
         let desc = describe(&both, global, Ok(None), Err(())).unwrap();
         assert_eq!(desc.normal_texture, None);
+    }
+
+    #[test]
+    fn surface_and_emission_reach_the_renderer() {
+        let global = Mat4::IDENTITY;
+        let wet = Decal {
+            affect_color: false,
+            affect_surface: true,
+            roughness: 0.1,
+            metallic: 0.3,
+            ..Decal::default()
+        };
+        let desc = describe(&wet, global, Ok(None), Ok(None)).expect("surface-only draws");
+        assert!(desc.affect_surface && !desc.affect_color);
+        assert_eq!((desc.roughness, desc.metallic), (0.1, 0.3));
+        assert_eq!(desc.emission, Vec3::ZERO);
+        let glow = Decal {
+            affect_color: false,
+            emission: Vec3::new(1.0, 0.5, 0.0),
+            emission_strength: 4.0,
+            ..Decal::default()
+        };
+        let desc = describe(&glow, global, Ok(None), Ok(None)).expect("emission-only draws");
+        assert_eq!(desc.emission, Vec3::new(4.0, 2.0, 0.0));
+        // Neither colour, surface, emission nor normals: nothing to draw.
+        let nothing = Decal {
+            affect_color: false,
+            ..Decal::default()
+        };
+        assert!(describe(&nothing, global, Ok(None), Ok(None)).is_none());
     }
 }

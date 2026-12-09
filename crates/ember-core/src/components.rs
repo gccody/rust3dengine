@@ -5,6 +5,7 @@
 //! over the JSON-RPC control server. Runtime-only state (for example the
 //! computed [`GlobalTransform`]) is not serialized.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use glam::{Affine3A, EulerRot, Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
@@ -13,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::EntityId;
 use crate::audio::AudioRolloff;
 use crate::lookdev::{
-    ColorGradingSettings, DEFAULT_TEMPERATURE, MaterialOverrides, TextureFilter, TextureTransforms,
-    TextureWrap, UvTransform,
+    ColorGradingSettings, DEFAULT_TEMPERATURE, MaterialOverrides, TextureFilter, TextureSamplers,
+    TextureSampling, TextureTransforms, TextureWrap, UvTransform,
 };
 use crate::render_features::{DepthOfField, StylizedShading};
 
@@ -358,6 +359,11 @@ pub struct Material {
     pub wrap_u: TextureWrap,
     /// Texture wrapping along V.
     pub wrap_v: TextureWrap,
+    /// Texture slots with their own filter and wrap modes (the others use `filter`,
+    /// `wrap_u` and `wrap_v`). Not written when empty, so materials without them keep
+    /// their files unchanged.
+    #[serde(skip_serializing_if = "TextureSamplers::is_empty")]
+    pub texture_samplers: TextureSamplers,
     /// Toon bands, rim light and outlines (plain PBR by default).
     pub stylized: StylizedShading,
     /// Custom material shader: `builtin:<id>` (a preset such as `builtin:dissolve`) or a
@@ -392,6 +398,7 @@ impl Default for Material {
             filter: TextureFilter::Linear,
             wrap_u: TextureWrap::Repeat,
             wrap_v: TextureWrap::Repeat,
+            texture_samplers: TextureSamplers::default(),
             stylized: StylizedShading::default(),
             shader: None,
             shader_params: BTreeMap::new(),
@@ -400,6 +407,21 @@ impl Default for Material {
 }
 
 impl Material {
+    /// The material-wide filter and wrap modes (what slots without their own use).
+    pub fn sampling(&self) -> TextureSampling {
+        TextureSampling {
+            filter: self.filter,
+            wrap_u: self.wrap_u,
+            wrap_v: self.wrap_v,
+        }
+    }
+
+    /// The filter and wrap modes of each texture slot: its own, else the material's.
+    pub fn slot_samplings(&self) -> [TextureSampling; 5] {
+        let own = self.sampling();
+        self.texture_samplers.slots().map(|s| s.unwrap_or(own))
+    }
+
     /// A plain colored dielectric material.
     pub fn color(rgb: Vec3) -> Self {
         Self {
@@ -422,6 +444,10 @@ impl Material {
     }
 }
 
+/// The decal layers of a mesh renderer that does not choose them
+/// ([`MeshRenderer::decal_layers`]): layer 1.
+pub const DEFAULT_DECAL_LAYERS: u8 = 1;
+
 /// Renders a mesh with a material at the entity's global transform.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -432,6 +458,16 @@ pub struct MeshRenderer {
     pub material: Material,
     /// Whether the mesh casts shadows (sun cascades and shadowed point/spot lights).
     pub cast_shadows: bool,
+    /// Whether both faces of the mesh cast shadows (the default). Off: the faces turned
+    /// away from the light cast none unless the material is double sided, so an
+    /// open-topped mesh (a roof tile, a lampshade) lets light through its open side, like
+    /// Godot's default shadow mode. Closed meshes cast the same shadow either way, and
+    /// alpha-masked materials always cast from both faces.
+    pub double_sided_shadows: bool,
+    /// Decal layers the mesh is on (bit `i` = layer `i + 1`, eight layers): a decal paints
+    /// it only when its [`crate::decal::Decal::cull_mask`] shares a layer. Layer 1 by
+    /// default; 0 receives no decals (e.g. a car under its own blob shadow).
+    pub decal_layers: u8,
     /// Whether the mesh is drawn at all.
     pub visible: bool,
     /// Optional `.material.ron` asset. When set (and loadable) it replaces `material`,
@@ -439,12 +475,26 @@ pub struct MeshRenderer {
     /// emissive_strength` is added, and a non-opaque `material.alpha_mode` overrides the
     /// asset's (for fading). It also replaces a glTF mesh's own materials.
     pub material_asset: Option<String>,
-    /// Material assets per primitive of a glTF mesh node, in the node's primitive order
-    /// (the editor writes them when it extracts a model's materials). A loadable entry
-    /// replaces that primitive's material and wins over `material_asset`; `None`, a missing
-    /// entry or an unloadable file leaves the primitive to the other rules. Tinting by
-    /// `material` works as for `material_asset`. Ignored for primitive meshes.
+    /// Material assets for the primitives of a glTF mesh node (the editor writes them when
+    /// it extracts a model's materials or a material is dropped on a primitive). A loadable
+    /// entry replaces its primitive's material and wins over `material_asset`; `None`, a
+    /// missing entry or an unloadable file leaves the primitive to the other rules. Tinting
+    /// by `material` works as for `material_asset`. Ignored for primitive meshes.
+    ///
+    /// An entry with a key in [`Self::material_slot_names`] belongs to the primitives
+    /// whose glTF material has that key ([`material_slot_key`]: the material's name, or a
+    /// generated key for unnamed and duplicate names), wherever they are, so the assignment
+    /// survives a re-export that reorders the primitives, and also reaches the model's
+    /// coarser LOD levels that have materials of their own (entries past the node's
+    /// primitives). An entry without a key (scenes written before keys, or before unnamed
+    /// materials had them) is addressed by the primitive's index. See
+    /// [`Self::material_slot_for`].
     pub material_slots: Vec<Option<String>>,
+    /// The glTF material slot key ([`material_slot_key`]) each entry of
+    /// [`Self::material_slots`] was assigned for, in the same order; a missing or empty
+    /// key addresses the entry by index.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub material_slot_names: Vec<String>,
     /// Per-parameter overrides applied on top of the resolved material (asset, slot, glTF
     /// or inline), keeping its textures. See [`MaterialOverrides`] and
     /// [`crate::lookdev::layer_material`].
@@ -457,12 +507,95 @@ impl Default for MeshRenderer {
             mesh: MeshSource::default(),
             material: Material::default(),
             cast_shadows: true,
+            double_sided_shadows: true,
+            decal_layers: DEFAULT_DECAL_LAYERS,
             visible: true,
             material_asset: None,
             material_slots: Vec::new(),
+            material_slot_names: Vec::new(),
             material_overrides: MaterialOverrides::default(),
         }
     }
+}
+
+/// The key that addresses glTF material `index` of a model in
+/// [`MeshRenderer::material_slot_names`], from the model's material names in document
+/// order (empty: `index` is out of range).
+///
+/// * A name that no other material of the model has is its own key.
+/// * An unnamed material is keyed by its position among the model's unnamed materials:
+///   `#0`, `#1`, ...
+/// * A name shared by several materials is keyed by the material's position among them:
+///   `#0:Metal`, `#1:Metal`, ...
+///
+/// So a slot stays with its material when a re-export reorders the primitives or the
+/// meshes, and when other materials are added or removed; only reordering the unnamed (or
+/// same-named) materials among themselves moves their slots. A generated key that happens
+/// to be another material's name gets another leading `#` (`##0`) until it is not; the
+/// generated keys are distinct from each other by construction (the ordinal ends at the
+/// first `:`). Borrowed for names, allocated for generated keys.
+pub fn material_slot_key<S: AsRef<str>>(names: &[S], index: usize) -> Cow<'_, str> {
+    let Some(name) = names.get(index).map(AsRef::as_ref) else {
+        return Cow::Borrowed("");
+    };
+    let mut same = names.iter().map(AsRef::as_ref).filter(|n| *n == name);
+    if !name.is_empty() && same.nth(1).is_none() {
+        return Cow::Borrowed(name);
+    }
+    let ordinal = names[..index].iter().filter(|n| n.as_ref() == name).count();
+    let mut key = if name.is_empty() {
+        format!("#{ordinal}")
+    } else {
+        format!("#{ordinal}:{name}")
+    };
+    while names.iter().any(|n| n.as_ref() == key) {
+        key.insert(0, '#');
+    }
+    Cow::Owned(key)
+}
+
+/// Whether `key` is the [`material_slot_key`] of one of the model's materials (allocates
+/// only for materials with generated keys).
+pub fn is_material_slot_key<S: AsRef<str>>(names: &[S], key: &str) -> bool {
+    !key.is_empty() && (0..names.len()).any(|m| material_slot_key(names, m) == key)
+}
+
+/// Which of a list of entries keyed by glTF material slot keys (`keys[j]` is entry `j`'s;
+/// missing or empty: addressed by position) applies to a material with key `key` found at
+/// position `index`: an entry with its key (the one at `index` first), else the entry at
+/// `index` when it has no key or one that `is_material` no longer knows (a renamed
+/// material), never one that belongs to another material. `len` is the number of entries;
+/// the result may be past it. This is how [`MeshRenderer::material_slot_for`] finds slots
+/// and how extracted materials remembered by glTF material are matched to a re-exported
+/// model.
+pub fn keyed_entry(
+    keys: &[String],
+    len: usize,
+    index: Option<usize>,
+    key: &str,
+    is_material: impl Fn(&str) -> bool,
+) -> Option<usize> {
+    let key_of = |j: usize| keys.get(j).map_or("", String::as_str);
+    if !key.is_empty() {
+        if let Some(i) = index
+            && key_of(i) == key
+        {
+            return Some(i);
+        }
+        if let Some(j) = (0..len.max(keys.len())).find(|&j| key_of(j) == key) {
+            return Some(j);
+        }
+    }
+    let i = index?;
+    let own = key_of(i);
+    (own.is_empty() || !is_material(own)).then_some(i)
+}
+
+/// [`material_slot_key`] of every material.
+pub fn material_slot_keys<S: AsRef<str>>(names: &[S]) -> Vec<String> {
+    (0..names.len())
+        .map(|i| material_slot_key(names, i).into_owned())
+        .collect()
 }
 
 impl MeshRenderer {
@@ -472,6 +605,119 @@ impl MeshRenderer {
             mesh: MeshSource::Primitive(primitive),
             material,
             ..Self::default()
+        }
+    }
+
+    /// The slot key of entry `j` of [`Self::material_slots`] (empty: addressed by index).
+    fn slot_key(&self, j: usize) -> &str {
+        self.material_slot_names.get(j).map_or("", String::as_str)
+    }
+
+    /// Which entry of [`Self::material_slots`] applies to a primitive whose glTF material
+    /// has slot key `key` ([`material_slot_key`]; empty when it has none). `index` is the
+    /// primitive's position in the mesh renderer's own node; for a primitive of a coarser
+    /// LOD level it is the position of the own primitive with the same glTF material, if
+    /// any. `is_material` tells whether a key belongs to a material of the model.
+    ///
+    /// An entry with the primitive's key wins (the one at `index` first); otherwise the
+    /// entry at `index` applies when it has no key or a key the model no longer has (the
+    /// material was renamed), never when it belongs to another material of the model. The
+    /// result may be past the end of `material_slots` (no asset).
+    pub fn material_slot_for(
+        &self,
+        index: Option<usize>,
+        key: &str,
+        is_material: impl Fn(&str) -> bool,
+    ) -> Option<usize> {
+        keyed_entry(
+            &self.material_slot_names,
+            self.material_slots.len(),
+            index,
+            key,
+            is_material,
+        )
+    }
+
+    /// The material asset of a primitive's slot (see [`Self::material_slot_for`]), when one
+    /// is set.
+    pub fn material_slot(
+        &self,
+        index: Option<usize>,
+        key: &str,
+        is_material: impl Fn(&str) -> bool,
+    ) -> Option<&str> {
+        if self.material_slots.is_empty() {
+            return None;
+        }
+        let j = self.material_slot_for(index, key, is_material)?;
+        self.material_slots
+            .get(j)?
+            .as_deref()
+            .filter(|p| !p.is_empty())
+    }
+
+    /// Sets (or with `None` clears) the material asset of primitive `index` of the own
+    /// node, whose glTF material has slot key `key`: the entry that applies to it now is
+    /// changed, or the primitive gets its own (an entry of another material of the model at
+    /// its index moves to the end). Trailing empty entries are dropped.
+    pub fn set_material_slot(
+        &mut self,
+        index: usize,
+        key: &str,
+        path: Option<String>,
+        is_material: impl Fn(&str) -> bool,
+    ) {
+        let path = path.filter(|p| !p.is_empty());
+        let j = match self.material_slot_for(Some(index), key, &is_material) {
+            Some(j) => j,
+            None if path.is_none() => return,
+            None => {
+                // Entry `index` belongs to another material: move it out of the way.
+                let moved = self.material_slots.get(index).cloned().flatten();
+                let moved_key = self.slot_key(index).to_string();
+                self.material_slots.push(moved);
+                self.material_slot_names
+                    .resize(self.material_slots.len() - 1, String::new());
+                self.material_slot_names.push(moved_key);
+                index
+            }
+        };
+        if self.material_slots.len() <= j {
+            self.material_slots.resize(j + 1, None);
+        }
+        if self.material_slot_names.len() <= j {
+            self.material_slot_names.resize(j + 1, String::new());
+        }
+        self.material_slots[j] = path;
+        self.material_slot_names[j] = key.to_string();
+        self.compact_material_slots();
+    }
+
+    /// Normalises [`Self::material_slots`] and its keys: empty paths become `None`, unset
+    /// entries lose their key, trailing unset entries and keys are dropped.
+    pub fn compact_material_slots(&mut self) {
+        for s in &mut self.material_slots {
+            if s.as_deref().is_some_and(str::is_empty) {
+                *s = None;
+            }
+        }
+        for (j, s) in self.material_slots.iter().enumerate() {
+            if s.is_none()
+                && let Some(k) = self.material_slot_names.get_mut(j)
+            {
+                k.clear();
+            }
+        }
+        while self.material_slots.last().is_some_and(Option::is_none) {
+            self.material_slots.pop();
+        }
+        self.material_slot_names.truncate(self.material_slots.len());
+        while self
+            .material_slot_names
+            .last()
+            .is_some_and(String::is_empty)
+        {
+            self.material_slot_names.pop();
         }
     }
 }
@@ -887,6 +1133,139 @@ impl Default for AudioListener {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn slots(mr: &MeshRenderer) -> Vec<(Option<&str>, &str)> {
+        mr.material_slots
+            .iter()
+            .enumerate()
+            .map(|(j, s)| {
+                (
+                    s.as_deref(),
+                    mr.material_slot_names.get(j).map_or("", String::as_str),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn material_slot_keys_are_unique_names_or_ordinals() {
+        assert_eq!(
+            material_slot_keys(&["rock", "", "moss", "rock", "bark", ""]),
+            ["#0:rock", "#0", "moss", "#1:rock", "bark", "#1"]
+        );
+        assert_eq!(material_slot_key(&["a"], 1), "", "out of range");
+        // A generated key never equals another material's name, nor another generated key.
+        let names = ["#0", "", "##0", "x", "x", "#0:x"];
+        let keys = material_slot_keys(&names);
+        assert_eq!(keys, ["#0", "###0", "##0", "##0:x", "#1:x", "#0:x"]);
+        let mut unique = keys.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), keys.len());
+        assert!(is_material_slot_key(&names, "###0"));
+        assert!(!is_material_slot_key(&names, "x"), "x is shared, not a key");
+        assert!(!is_material_slot_key(&names, ""));
+    }
+
+    #[test]
+    fn unnamed_material_slots_survive_a_primitive_reorder() {
+        // Two unnamed materials and two named "metal": every slot gets a key of its own.
+        let names = ["", "metal", "", "metal"];
+        let keys = material_slot_keys(&names);
+        let is_material = |k: &str| is_material_slot_key(&names, k);
+        let mut mr = MeshRenderer::default();
+        // Primitive i uses material i; slots for materials 2 and 3.
+        mr.set_material_slot(2, &keys[2], Some("u1.ron".into()), is_material);
+        mr.set_material_slot(3, &keys[3], Some("m1.ron".into()), is_material);
+        // A re-export reverses the primitives: primitive i now uses material 3 - i.
+        let slot = |i: usize| {
+            mr.material_slot(Some(i), &keys[3 - i], is_material)
+                .map(str::to_string)
+        };
+        assert_eq!(slot(0).as_deref(), Some("m1.ron"));
+        assert_eq!(slot(1).as_deref(), Some("u1.ron"));
+        assert_eq!(slot(2), None);
+        assert_eq!(slot(3), None);
+        // Slots written before generated keys existed (no key) still go by index.
+        let old = MeshRenderer {
+            material_slots: vec![None, None, Some("old.ron".into())],
+            ..MeshRenderer::default()
+        };
+        assert_eq!(
+            old.material_slot(Some(2), &keys[2], is_material),
+            Some("old.ron")
+        );
+    }
+
+    #[test]
+    fn material_slots_follow_their_material() {
+        let in_model = |k: &str| ["a", "b", "lod"].contains(&k);
+        let mr = MeshRenderer {
+            material_slots: vec![
+                Some("a.ron".into()),
+                Some("b.ron".into()),
+                Some("l.ron".into()),
+            ],
+            material_slot_names: vec!["a".into(), "b".into(), "lod".into()],
+            ..MeshRenderer::default()
+        };
+        // The same order, then the primitives swapped by a re-export.
+        assert_eq!(mr.material_slot(Some(0), "a", in_model), Some("a.ron"));
+        assert_eq!(mr.material_slot(Some(0), "b", in_model), Some("b.ron"));
+        assert_eq!(mr.material_slot(Some(1), "a", in_model), Some("a.ron"));
+        // A LOD level's own material, and its copy of an own one.
+        assert_eq!(mr.material_slot(None, "lod", in_model), Some("l.ron"));
+        assert_eq!(mr.material_slot(Some(1), "b", in_model), Some("b.ron"));
+        // An unnamed material at a position that belongs to a named one: nothing.
+        assert_eq!(mr.material_slot(Some(1), "", in_model), None);
+        // A renamed material keeps the entry at its position.
+        let renamed = |k: &str| ["a2", "b"].contains(&k);
+        assert_eq!(mr.material_slot(Some(0), "a2", renamed), Some("a.ron"));
+        assert_eq!(mr.material_slot(Some(1), "", renamed), None, "b's");
+        assert_eq!(mr.material_slot(None, "x", in_model), None);
+
+        // Older scenes: no keys, by index.
+        let old = MeshRenderer {
+            material_slots: vec![None, Some("b.ron".into())],
+            ..MeshRenderer::default()
+        };
+        assert_eq!(old.material_slot(Some(1), "a", in_model), Some("b.ron"));
+        assert_eq!(old.material_slot(Some(0), "b", in_model), None);
+        assert_eq!(
+            MeshRenderer::default().material_slot(Some(0), "a", in_model),
+            None
+        );
+    }
+
+    #[test]
+    fn setting_a_slot_keeps_the_others() {
+        let in_model = |k: &str| ["a", "b"].contains(&k);
+        let mut mr = MeshRenderer::default();
+        mr.set_material_slot(1, "b", Some("b.ron".into()), in_model);
+        assert_eq!(slots(&mr), [(None, ""), (Some("b.ron"), "b")]);
+        // After a reorder `a` is primitive 1, where `b`'s entry is: that one moves.
+        mr.set_material_slot(1, "a", Some("a.ron".into()), in_model);
+        assert_eq!(
+            slots(&mr),
+            [(None, ""), (Some("a.ron"), "a"), (Some("b.ron"), "b")]
+        );
+        assert_eq!(mr.material_slot(Some(0), "b", in_model), Some("b.ron"));
+        // Clearing goes through the key too; clearing what is not set changes nothing.
+        mr.set_material_slot(0, "b", None, in_model);
+        assert_eq!(slots(&mr), [(None, ""), (Some("a.ron"), "a")]);
+        let before = mr.clone();
+        mr.set_material_slot(0, "b", None, in_model);
+        assert_eq!(mr, before);
+        // An unkeyed entry of an older scene is taken over (and keyed).
+        let mut old = MeshRenderer {
+            material_slots: vec![Some("x.ron".into())],
+            ..MeshRenderer::default()
+        };
+        old.set_material_slot(0, "a", Some("a.ron".into()), in_model);
+        assert_eq!(slots(&old), [(Some("a.ron"), "a")]);
+        old.set_material_slot(0, "a", Some(String::new()), in_model);
+        assert!(old.material_slots.is_empty() && old.material_slot_names.is_empty());
+    }
 
     #[test]
     fn transform_affine_round_trip() {

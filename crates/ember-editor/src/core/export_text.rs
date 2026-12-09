@@ -48,6 +48,8 @@ mod tests {
             executable: PathBuf::from("/out/game/space-game.exe"),
             bundle: PathBuf::from("/out/game/space-game.pak"),
             asset_count: 12,
+            baked_models: 0,
+            baked_textures: 0,
             bundle_bytes: 3 << 20,
             executable_bytes: 30 << 20,
             signed: false,

@@ -17,7 +17,7 @@ use ember_runtime::core::lookdev::ColorGradingSettings;
 use ember_runtime::core::render_features::{
     DepthOfField, DofQuality, GRADING_PROFILE_EXTENSION, GradingField, GradingOverrides,
     GradingPreset, MAX_OUTLINE_WIDTH, MAX_TOON_BANDS, MAX_VOLUME_SIZE, PROBE_RESOLUTIONS,
-    PostProcessVolume, ReflectionProbe, StylizedShading, nearest_resolution,
+    PostProcessVolume, ProbeUpdate, ReflectionProbe, StylizedShading, nearest_resolution,
 };
 use serde_json::Value as Json;
 
@@ -309,6 +309,35 @@ pub fn reflection_probe_ui(
         Some("Where probes overlap, the higher priority wins (then the smaller box)."),
         |u| u.add(egui::DragValue::new(&mut p.priority)).changed(),
     );
+    let mut ui_index = update_index(p.update);
+    let labels = ProbeUpdate::ALL.map(ProbeUpdate::label);
+    if row_with_tip(
+        u,
+        "Update",
+        Some(
+            "When the probe is captured again. Static: on load, move and bake only. On Change: also when a mesh or light inside its box changes. Realtime: all the time. Dynamic probes refresh a few faces per frame.",
+        ),
+        |u| widgets::combo(u, ("probe_update", id.0), &mut ui_index, &labels),
+    ) && let Some(mode) = ProbeUpdate::ALL.get(ui_index)
+    {
+        p.update = *mode;
+        c = true;
+    }
+    let dynamic = p.update != ProbeUpdate::Static;
+    c |= row_with_tip(
+        u,
+        "Faces per frame",
+        Some(
+            "Cube faces a refresh renders per frame (1 to 6): 1 spreads it over six frames. Dynamic probes share six faces per frame.",
+        ),
+        |u| {
+            u.add_enabled(
+                dynamic,
+                egui::DragValue::new(&mut p.faces_per_frame).range(1..=6),
+            )
+            .changed()
+        },
+    );
     let mut cmd = None;
     u.horizontal(|u| {
         if widgets::icon_text_button(u, icons::ARROWS_CLOCKWISE, "Bake probes")
@@ -324,6 +353,14 @@ pub fn reflection_probe_ui(
         *json = v;
     }
     (c, cmd)
+}
+
+/// Menu entry of a probe update mode.
+fn update_index(mode: ProbeUpdate) -> usize {
+    ProbeUpdate::ALL
+        .iter()
+        .position(|m| *m == mode)
+        .unwrap_or(0)
 }
 
 /// The post-process volume section. Returns whether it changed, and a profile operation
@@ -544,6 +581,14 @@ mod tests {
         for name in ["Cave Volume", "../../etc", "", "a/b\\c"] {
             let p = default_profile_path(name);
             assert!(crate::core::profile_path(&p).is_ok(), "{p}");
+        }
+    }
+
+    #[test]
+    fn update_modes_map_to_menu_entries() {
+        for (i, mode) in ProbeUpdate::ALL.iter().enumerate() {
+            assert_eq!(update_index(*mode), i);
+            assert_eq!(ProbeUpdate::ALL[update_index(*mode)], *mode);
         }
     }
 

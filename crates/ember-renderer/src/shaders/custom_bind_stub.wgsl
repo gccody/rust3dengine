@@ -25,6 +25,13 @@ fn pbr_light(light: LightInput, s: Surface) -> vec3<f32> {
     return light.color * light.shadow * s.base_color * 0.0;
 }
 
+// The engine's `unpack_normal_map` lives in `common.wgsl`, which the sandbox does not
+// include: the same function, so user code validates against it.
+fn unpack_normal_map(texel: vec4<f32>) -> vec3<f32> {
+    let xy = texel.xy * 2.0 - vec2<f32>(1.0);
+    return vec3<f32>(xy, sqrt(max(1.0 - dot(xy, xy), 0.0)));
+}
+
 fn tangent_to_world(input: SurfaceInput, tangent_normal: vec3<f32>) -> vec3<f32> {
     return normalize(input.normal + tangent_normal * 0.0);
 }

@@ -12,6 +12,13 @@
 //! than the physics. Without interpolated poses (edit mode) this is simply
 //! the global transform.
 //!
+//! The draw list is kept between frames ([`RetainedDraws`]): an extraction redoes only
+//! the entities the world's change log lists (and those that change on their own), and
+//! tells the renderer which draws changed ([`ember_renderer::DrawChanges`]), so a large
+//! level standing still costs almost nothing to extract and prepare. Entities that start
+//! or stop being drawn are spliced into the list (removed draws leave holes that later
+//! ones fill), so spawning one entity into such a level costs what that entity costs.
+//!
 //! Skinned glTF meshes ([`Skin`] component) get their joint palette built
 //! here from the joint entities' world transforms and the asset's inverse
 //! bind matrices; morphed meshes pass their [`MorphWeights`] (or the asset's
@@ -33,36 +40,48 @@
 //! assets the new world does not reference are freed, so GPU memory does
 //! not grow across scene changes.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use ember_core::assets::AssetSource;
 use ember_core::glam::{Mat4, Vec2, Vec3, Vec4};
-use ember_core::import_settings::settings_path;
+use ember_core::import_settings::{TextureUse, settings_path};
 use ember_core::lookdev::{self, TextureFilter, TextureWrap};
 use ember_core::physics::render_transform;
-use ember_core::scene::{EnvironmentSettings, FogMode, SceneSettings, SkyGradient, Tonemapping};
+use ember_core::scene::{
+    ColorLutInput, EnvironmentSettings, FogMode, SceneSettings, SkyGradient, Tonemapping,
+};
 use ember_core::{
     Animator, Camera, DirectionalLight, EntityId, GlobalTransform, IdMap, IdSet, InterpolatedPose,
     Lod, LodChoice, Material, MeshRenderer, MeshSource, MorphWeights, Name, Parent, PointLight,
     Primitive, Skin, SpotLight, Transform, World, world::Uid,
 };
 use ember_renderer::color::kelvin_to_linear_rgb;
+use ember_renderer::texture_options::BlockCompression;
 use ember_renderer::{
     Aabb, BakeProgress, BakeStatus, CameraDesc, ColorLut, DebugLine as RDebugLine, DebugView,
-    Deform, DirectionalLightDesc, DrawItem, EnvironmentOptions, FrameDesc, GpuContext,
-    ImportedModel, MaterialParams, MeshData, MeshHandle, PointLightDesc, RenderError,
-    RenderSettings, Renderer, SamplerOptions, SpotLightDesc, TextureHandle, Tonemapper,
-    UvTransform,
+    Deform, DirectionalLightDesc, DrawItem, EnvironmentOptions, FilteredEnvironment, FrameDesc,
+    GpuContext, ImportedModel, LutInput, MaterialParams, MeshData, MeshHandle, PointLightDesc,
+    RenderError, RenderSettings, Renderer, SamplerOptions, SpotLightDesc, TextureHandle,
+    Tonemapper, UvTransform,
 };
 
+mod model_loads;
 mod particle_draws;
+
+pub use model_loads::ModelLoad;
 
 use crate::hud::{HudRenderer, UiCommand};
 use crate::scene_manager::{AssetUploadQueue, DecodedAsset, scene_assets};
 use crate::simulation::active_camera;
 use crate::state::DebugLine;
+use crate::texture_cache::TexturePixels;
+
+/// Most overlay triangles [`SceneRenderer::set_overlay_triangles`] keeps (a large navmesh).
+pub const MAX_OVERLAY_TRIANGLES: usize = 1 << 20;
 
 /// How often rendering checks cached assets for changed files.
 pub const ASSET_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -78,8 +97,39 @@ type FileTimes = Vec<(String, Option<SystemTime>)>;
 #[derive(Debug, PartialEq)]
 struct EnvironmentKey {
     hdri: Option<String>,
-    has_sun: bool,
+    /// Bits of the ambient light's radiance limit (follows the sun when automatic).
+    max_radiance: u32,
     gradient: Option<[u32; 15]>,
+}
+
+/// What lighting with `env` builds on (see [`EnvironmentKey`]) and its gradient sky, if
+/// it shows one. The gradient only matters without an HDRI; it is compared by bits so a
+/// scene can never make the key unequal to itself (NaN).
+fn environment_key(
+    env: &EnvironmentSettings,
+    has_sun: bool,
+) -> (EnvironmentKey, Option<SkyGradient>) {
+    let gradient = env
+        .sky_gradient
+        .filter(|_| env.hdri.is_none())
+        .map(SkyGradient::sanitized);
+    let key = EnvironmentKey {
+        hdri: env.hdri.clone(),
+        max_radiance: env.ibl_radiance_limit(has_sun).to_bits(),
+        gradient: gradient.map(gradient_bits),
+    };
+    (key, gradient)
+}
+
+/// How the sky of `env` is filtered for lighting when the scene has a directional light
+/// (`has_sun`) or not: with a sun, the HDRI's own sun is clamped out of the lighting so it
+/// is not counted twice, unless the scene sets its own limit (`ibl_max_radiance`). For
+/// filtering a sky elsewhere ([`SceneRenderer::set_filtered_environment`]).
+#[must_use]
+pub fn environment_options(env: &EnvironmentSettings, has_sun: bool) -> EnvironmentOptions {
+    EnvironmentOptions {
+        max_radiance: env.ibl_radiance_limit(has_sun),
+    }
 }
 
 /// The exact bits of a gradient sky, for change detection.
@@ -119,6 +169,7 @@ fn files_changed(assets: &dyn AssetSource, files: &FileTimes) -> bool {
 }
 
 /// A cached model (`None` when loading failed).
+#[derive(Debug)]
 struct CachedModel {
     model: Option<Arc<ImportedModel>>,
     files: FileTimes,
@@ -142,6 +193,7 @@ pub fn render_settings(env: &EnvironmentSettings) -> RenderSettings {
             Tonemapping::AgX => Tonemapper::AgX,
             Tonemapping::None => Tonemapper::None,
             Tonemapping::HuePreserving => Tonemapper::HuePreserving,
+            Tonemapping::TonyMcMapface => Tonemapper::TonyMcMapface,
         },
         ibl_intensity: env.ibl_intensity,
         show_skybox: env.show_skybox,
@@ -166,6 +218,8 @@ pub fn render_settings(env: &EnvironmentSettings) -> RenderSettings {
     s.shadows.local_tile_resolution = env.shadows.local_tile_resolution;
     s.sky_intensity = env.sky_intensity;
     s.sky_tint = env.sky_tint;
+    s.ibl_tint = env.ibl_tint;
+    s.ambient_light = env.flat_ambient_radiance();
     s.environment_rotation = env.hdri_rotation.to_radians();
     s.fxaa = env.fxaa;
     s.msaa_samples = env.msaa_samples;
@@ -436,13 +490,20 @@ struct DeformFrame {
     /// The skins whose slices of `joint_matrices` the extraction reserved and
     /// [`Self::pose`] fills (cleared every frame, capacity reused).
     skin_jobs: Vec<SkinJob>,
-    /// The joint handles of each skinned entity posed last frame, by entity: handed to its
-    /// [`SkinJob`] and back.
-    skin_handles: IdMap<Vec<hecs::Entity>>,
+    /// The joint handles of each skin posed last frame, in job order: handed to this
+    /// frame's [`SkinJob`]s and back (see [`Self::pose`]).
+    skin_handles: Vec<(EntityId, Vec<hecs::Entity>)>,
     morph_weights: Vec<f32>,
 }
 
 impl DeformFrame {
+    /// Forgets the reservations of the frame (keeping the buffers' capacity).
+    fn reset(&mut self) {
+        self.joint_len = 0;
+        self.skin_jobs.clear();
+        self.morph_weights.clear();
+    }
+
     /// The skinning palette and morph weights of a glTF mesh entity, appended to the frame
     /// buffers (`skinned`: the entity has a `Skin`). `None` for rigid meshes.
     #[allow(clippy::too_many_arguments)]
@@ -476,7 +537,8 @@ impl DeformFrame {
                 mesh_world,
                 model: Arc::clone(model),
                 skin: skin_index,
-                handles: self.skin_handles.remove(&id).unwrap_or_default(),
+                // Handed over by `pose`.
+                handles: Vec::new(),
             });
             self.joint_len += count;
             if self.joint_matrices.len() < self.joint_len {
@@ -510,8 +572,10 @@ impl DeformFrame {
     fn pose(&mut self, world: &World) {
         let _scope = ember_core::profiler::scope("extract: skin palettes");
         if self.skin_jobs.is_empty() {
+            self.skin_handles.clear();
             return;
         }
+        self.hand_over_handles();
         // Views, not per-entity gets: those take a dynamic borrow of the component column
         // each, which every thread of the pool would contend for.
         let globals = world.ecs().view::<(&Uid, &GlobalTransform)>();
@@ -585,9 +649,180 @@ impl DeformFrame {
         drop((globals, skins));
         // Hand the handles back; skins not posed this frame drop theirs.
         self.skin_handles.clear();
-        for job in &mut self.skin_jobs {
-            self.skin_handles
-                .insert(job.entity, std::mem::take(&mut job.handles));
+        self.skin_handles.extend(
+            self.skin_jobs
+                .iter_mut()
+                .map(|job| (job.entity, std::mem::take(&mut job.handles))),
+        );
+    }
+
+    /// Gives each of this frame's skin jobs the joint handles its entity's job had last
+    /// frame. The jobs usually come in the same order (the same entities drawn again), so
+    /// each takes the handles at its own position; from the first that does not, the rest
+    /// are found by entity.
+    fn hand_over_handles(&mut self) {
+        let mut previous = self.skin_handles.iter_mut();
+        let mut jobs = self.skin_jobs.iter_mut();
+        for job in jobs.by_ref() {
+            match previous.next() {
+                Some((id, handles)) if *id == job.entity => job.handles = std::mem::take(handles),
+                _ => {
+                    let mut by_entity: IdMap<Vec<hecs::Entity>> = self
+                        .skin_handles
+                        .drain(..)
+                        .filter(|(_, h)| !h.is_empty())
+                        .collect();
+                    job.handles = by_entity.remove(&job.entity).unwrap_or_default();
+                    for job in jobs {
+                        job.handles = by_entity.remove(&job.entity).unwrap_or_default();
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// The mesh draws of the last extraction, kept so the next one of the same view redoes
+/// only what changed: the entities the world's change log lists (with their subtrees,
+/// whose world transforms and activation follow them) and the volatile ones (levels of
+/// detail, deformed meshes, custom shaders), each rewritten in place. 20,000 resting
+/// meshes then cost nothing to extract, and the renderer reuses everything it derived
+/// from the draws that stayed (see [`ember_renderer::DrawChanges`]).
+///
+/// The list's layout changes in place too. An entity that stops being drawn (despawned,
+/// hidden, deactivated) leaves a hole: its draws become [`hole`] draws, which the renderer
+/// skips, and the range is kept free. One that starts being drawn, or now draws a
+/// different number of primitives, takes a free range of exactly its size or is appended.
+/// Entities spawned and despawned every frame (projectiles, effects) then reuse the same
+/// slots, and the renderer prepares only their draws. Once holes make up more than a
+/// quarter of the list, the next extraction is a full one, which packs the list again.
+#[derive(Debug)]
+struct RetainedDraws {
+    /// Where the next extraction reads the change log from (see
+    /// [`World::changes_since_for_globals`]).
+    cursor: ember_core::ChangeCursor,
+    /// The view the draws were extracted for.
+    view: LodView,
+    /// [`SceneRenderer::draw_epoch`] when they were extracted.
+    epoch: u64,
+    /// Every drawn entity in ascending id order, with its slice of the draws.
+    entities: Vec<RetainedEntity>,
+    /// The volatile entities, ascending.
+    volatile: Vec<EntityId>,
+    /// Number of mesh draws, holes included (the mesh particles' draws follow).
+    mesh_draws: usize,
+    /// Free ranges of [`hole`] draws by length: the first draw of each.
+    holes: BTreeMap<u32, Vec<u32>>,
+    /// Number of [`hole`] draws among the mesh draws.
+    hole_draws: usize,
+    /// Storage `entities` is merged into when entities start being drawn (kept for its
+    /// capacity).
+    spare: Vec<RetainedEntity>,
+}
+
+impl RetainedDraws {
+    /// Turns `draws[first..first + count]` into holes and keeps the range free.
+    fn free(&mut self, draws: &mut [DrawItem], changed: &mut Vec<u32>, first: u32, count: u32) {
+        if count == 0 {
+            return;
+        }
+        let hole = hole();
+        for i in first..first + count {
+            draws[i as usize] = hole;
+            changed.push(i);
+        }
+        self.holes.entry(count).or_default().push(first);
+        self.hole_draws += count as usize;
+    }
+
+    /// Takes a free range of exactly `count` draws, if there is one.
+    fn take_hole(&mut self, count: u32) -> Option<u32> {
+        let ranges = self.holes.get_mut(&count)?;
+        let first = ranges.pop()?;
+        if ranges.is_empty() {
+            self.holes.remove(&count);
+        }
+        self.hole_draws -= count as usize;
+        Some(first)
+    }
+
+    /// Whether holes make up enough of the list that a full extraction should pack it.
+    fn fragmented(&self) -> bool {
+        self.hole_draws > (self.mesh_draws - self.hole_draws) / 4 + 64
+    }
+}
+
+/// The draw a removed entity's draws are replaced with while their range is free (see
+/// [`RetainedDraws`]): its mesh never resolves, so the renderer skips it.
+fn hole() -> DrawItem {
+    DrawItem {
+        mesh: MeshHandle::NONE,
+        material: MaterialParams::default(),
+        transform: Mat4::IDENTITY,
+        cast_shadows: false,
+        single_sided_shadows: false,
+        decal_layers: 0,
+        deform: None,
+        fade: 0.0,
+    }
+}
+
+/// [`RetainedEntity::count`] of an entity removed from the list during an extraction.
+const REMOVED: u32 = u32::MAX;
+
+/// Merges `added` (ascending ids, none of them in `entities`) into `entities` (ascending
+/// ids) through `spare`, which keeps its capacity between frames.
+fn merge_by_id(
+    entities: &mut Vec<RetainedEntity>,
+    added: &[RetainedEntity],
+    spare: &mut Vec<RetainedEntity>,
+) {
+    spare.clear();
+    spare.reserve(entities.len() + added.len());
+    let (mut a, mut b) = (entities.iter().peekable(), added.iter().peekable());
+    loop {
+        let next = match (a.peek(), b.peek()) {
+            (Some(x), Some(y)) if x.id < y.id => a.next(),
+            (Some(_), Some(_)) | (None, Some(_)) => b.next(),
+            (Some(_), None) => a.next(),
+            (None, None) => break,
+        };
+        spare.extend(next);
+    }
+    std::mem::swap(entities, spare);
+}
+
+/// One entity of [`RetainedDraws`]: its draws are `draws[first..first + count]`.
+#[derive(Clone, Copy, Debug)]
+struct RetainedEntity {
+    id: EntityId,
+    first: u32,
+    count: u32,
+    /// Extracted again every frame (see [`SceneRenderer::extract_renderable`]).
+    volatile: bool,
+}
+
+/// How the extracted draws differ from the previous extraction's, for the renderer (see
+/// [`ember_renderer::DrawChanges`]).
+#[derive(Debug, Default)]
+struct DrawDelta {
+    revision: u64,
+    base: Option<u64>,
+    kept: u32,
+    changed: Vec<u32>,
+    /// Mesh draws appended behind the kept ones (for [`SceneRenderer::reextracted_draws`]).
+    added: usize,
+}
+
+impl DrawDelta {
+    /// The delta as the renderer takes it.
+    fn changes(&self) -> ember_renderer::DrawChanges<'_> {
+        ember_renderer::DrawChanges {
+            revision: self.revision,
+            base: self.base,
+            kept: self.kept,
+            changed: &self.changed,
         }
     }
 }
@@ -598,7 +833,7 @@ pub struct SceneRenderer {
     pub renderer: Renderer,
     primitives: HashMap<Primitive, MeshHandle>,
     models: HashMap<String, CachedModel>,
-    textures: HashMap<(String, bool), CachedTexture>,
+    textures: HashMap<(String, TextureUse), CachedTexture>,
     environment: Option<EnvironmentKey>,
     environment_files: FileTimes,
     /// An environment HDRI decoded ahead of time by an asynchronous scene
@@ -609,8 +844,8 @@ pub struct SceneRenderer {
     reloaded: Vec<String>,
     /// Parsed `.material.ron` assets by normalized path, with the file time they were read at.
     material_assets: HashMap<String, CachedMaterial>,
-    /// Path of the color LUT currently uploaded (`Some(None)`: no LUT).
-    lut: Option<Option<String>>,
+    /// Path and input of the color LUT currently uploaded (`Some((None, _))`: no LUT).
+    lut: Option<(Option<String>, ColorLutInput)>,
     /// Modification time of the uploaded LUT file.
     lut_files: FileTimes,
     debug_view: DebugView,
@@ -621,6 +856,8 @@ pub struct SceneRenderer {
     spot_lights: Vec<SpotLightDesc>,
     directional_lights: Vec<DirectionalLightDesc>,
     lines: Vec<RDebugLine>,
+    /// Depth-tested overlay triangles the host set ([`Self::set_overlay_triangles`]).
+    triangles: Vec<ember_renderer::DebugTriangle>,
     /// Per renderable of the extraction, whether its cached draws are valid (kept for its
     /// capacity).
     cache_hits: Vec<bool>,
@@ -632,6 +869,8 @@ pub struct SceneRenderer {
     particles: crate::particles::ParticleExtraction,
     /// This frame's mesh particles (drawn through [`Self::draws`]).
     mesh_particles: crate::particle_meshes::MeshExtraction,
+    /// This frame's mesh particle batches (over `mesh_particles.instances`).
+    instance_batches: Vec<ember_renderer::InstanceBatch>,
     /// This frame's particle trails.
     trails: crate::particle_trails::TrailExtraction,
     /// Level-of-detail hysteresis memory per view: the live view ([`Self::render`]) and
@@ -643,6 +882,13 @@ pub struct SceneRenderer {
     /// Editor previews: entities that always draw one level (see
     /// [`Self::set_lod_overrides`]).
     lod_overrides: BTreeMap<EntityId, u32>,
+    /// Fixed time step of level-of-detail cross-fades (see [`Self::set_lod_fade_step`]);
+    /// `None` uses the time between live frames.
+    lod_fade_step: Option<f32>,
+    /// When the last live view was extracted (the clock of cross-fades).
+    lod_clock: Option<Instant>,
+    /// Seconds cross-fades advance this extraction (0 offscreen).
+    lod_dt: f32,
     /// Particle texture handles by path, so a textured emitter costs no key allocation per
     /// frame; cleared whenever a cached texture is dropped.
     particle_textures: HashMap<String, Option<TextureHandle>>,
@@ -666,6 +912,12 @@ pub struct SceneRenderer {
     draw_epoch: u64,
     /// Extractions so far (marks the cache entries still in use).
     extract_count: u64,
+    /// The last extraction's mesh draws, kept for the next one (see [`RetainedDraws`]).
+    retained: Option<RetainedDraws>,
+    /// How this extraction's draws differ from the last one's.
+    delta: DrawDelta,
+    /// Background model loading, when the host turned it on (see [`model_loads`]).
+    background: Option<model_loads::BackgroundModels>,
 }
 
 /// The draws a mesh renderer resolved to (meshes and complete material parameters, without
@@ -685,19 +937,60 @@ struct CachedDraws {
     /// [`SceneRenderer::deformation`]); `None` for rigid meshes.
     deform: Option<(Arc<ImportedModel>, usize)>,
     epoch: u64,
-    last_used: u64,
+    /// [`SceneRenderer::extract_count`] of the last extraction that drew them (marked
+    /// while the cache is checked on the thread pool).
+    last_used: AtomicU64,
     items: Vec<DrawItem>,
+}
+
+/// From this many draws a frame of cached draws is copied on rayon's thread pool (see
+/// [`fill_draws`]).
+const PARALLEL_FILL: usize = 1024;
+
+/// One entity's cached draws as a frame draws them: copied to `first` onwards with the
+/// entity's world matrix and deformation.
+#[derive(Debug)]
+struct CachedFill<'a> {
+    first: usize,
+    items: &'a [DrawItem],
+    transform: Mat4,
+    deform: Option<Deform>,
+}
+
+/// Replaces `draws` with the draws of `fills` (`owners`: the fill of each draw). Each draw
+/// is a copy of a cached one (480 bytes) with its own matrix: thousands of them are copied
+/// on the thread pool, straight into the list.
+fn fill_draws(draws: &mut Vec<DrawItem>, fills: &[CachedFill<'_>], owners: &[u32]) {
+    let draw = |i: usize| {
+        let fill = &fills[owners[i] as usize];
+        DrawItem {
+            transform: fill.transform,
+            deform: fill.deform,
+            ..fill.items[i - fill.first]
+        }
+    };
+    if owners.len() >= PARALLEL_FILL {
+        use rayon::prelude::*;
+        (0..owners.len())
+            .into_par_iter()
+            .map(draw)
+            .collect_into_vec(draws);
+    } else {
+        draws.clear();
+        draws.extend((0..owners.len()).map(draw));
+    }
 }
 
 /// Period of the custom-shader clock (seconds): long enough that a wrap is rare, short
 /// enough that `f32` keeps sub-millisecond precision.
 pub const SHADER_TIME_WRAP: f32 = 4096.0;
 
-/// Level of detail drawn per entity by a view's last frame (hysteresis), and this frame's.
+/// Level of detail drawn per entity by a view's last frame (hysteresis) with its
+/// cross-fade, and this frame's.
 #[derive(Debug, Default)]
 struct LodMemory {
-    choices: HashMap<EntityId, LodChoice>,
-    next: HashMap<EntityId, LodChoice>,
+    choices: HashMap<EntityId, (LodChoice, Option<crate::lod::LodFade>)>,
+    next: HashMap<EntityId, (LodChoice, Option<crate::lod::LodFade>)>,
 }
 
 /// Which hysteresis memory an extraction uses (see `SceneRenderer::lod_views`).
@@ -754,15 +1047,20 @@ impl SceneRenderer {
             spot_lights: Vec::new(),
             directional_lights: Vec::new(),
             lines: Vec::new(),
+            triangles: Vec::new(),
             cache_hits: Vec::new(),
             deform_frame: DeformFrame::default(),
             decals: Vec::new(),
             particles: crate::particles::ParticleExtraction::default(),
             mesh_particles: crate::particle_meshes::MeshExtraction::default(),
+            instance_batches: Vec::new(),
             trails: crate::particle_trails::TrailExtraction::default(),
             lod_views: Default::default(),
             lod_view: LodView::Live,
             lod_overrides: BTreeMap::new(),
+            lod_fade_step: None,
+            lod_clock: None,
+            lod_dt: 0.0,
             particle_textures: HashMap::new(),
             hud: HudRenderer::new(),
             probes: crate::render_effects::ProbeCache::default(),
@@ -773,7 +1071,29 @@ impl SceneRenderer {
             draw_cache: IdMap::default(),
             draw_epoch: 0,
             extract_count: 0,
+            retained: None,
+            delta: DrawDelta::default(),
+            background: None,
         })
+    }
+
+    /// How many draws the last extraction changed: `None` when it extracted every mesh
+    /// renderer, else the draws that differ among those of the entities it extracted
+    /// again (edited since the extraction before, or volatile: levels of detail, deformed
+    /// meshes, custom shaders), the draws of entities that stopped being drawn (now holes)
+    /// and those of entities that started (in holes or appended); it kept the others.
+    /// For tests and diagnostics.
+    pub fn reextracted_draws(&self) -> Option<usize> {
+        self.delta
+            .base
+            .map(|_| self.delta.changed.len() + self.delta.added)
+    }
+
+    /// The length of the retained mesh draw list and how many of its draws are holes left
+    /// by entities that stopped being drawn (see `RetainedDraws`); `None` before the first
+    /// extraction. For tests and diagnostics.
+    pub fn retained_draw_slots(&self) -> Option<(usize, usize)> {
+        self.retained.as_ref().map(|r| (r.mesh_draws, r.hole_draws))
     }
 
     /// The color format this renderer draws into (must match the target).
@@ -793,7 +1113,10 @@ impl SceneRenderer {
         for path in models {
             self.drop_model(&path);
         }
-        let textures: Vec<(String, bool)> = self.textures.keys().cloned().collect();
+        for path in self.background_paths() {
+            self.forget_background(&path);
+        }
+        let textures: Vec<(String, TextureUse)> = self.textures.keys().cloned().collect();
         for key in textures {
             self.drop_texture(&key);
         }
@@ -807,7 +1130,14 @@ impl SceneRenderer {
 
     fn drop_model(&mut self, path: &str) {
         self.draw_epoch += 1;
-        if let Some(model) = self.models.remove(path).and_then(|c| c.model) {
+        if let Some(cached) = self.models.remove(path) {
+            self.destroy_model(cached.model);
+        }
+    }
+
+    /// Frees the GPU resources of a model that is no longer cached.
+    fn destroy_model(&mut self, model: Option<Arc<ImportedModel>>) {
+        if let Some(model) = model {
             for m in &model.meshes {
                 self.renderer.destroy_mesh(*m);
             }
@@ -817,9 +1147,10 @@ impl SceneRenderer {
         }
     }
 
-    fn drop_texture(&mut self, key: &(String, bool)) {
+    fn drop_texture(&mut self, key: &(String, TextureUse)) {
         self.draw_epoch += 1;
         self.particle_textures.clear();
+        self.forget_compression(key);
         if let Some(t) = self.textures.remove(key).and_then(|c| c.texture) {
             self.renderer.destroy_texture(t);
         }
@@ -836,7 +1167,7 @@ impl SceneRenderer {
         if let Some(t) = self.particle_textures.get(path) {
             return *t;
         }
-        let t = self.texture(ctx, assets, path, true);
+        let t = self.texture(ctx, assets, path, TextureUse::Color);
         self.particle_textures.insert(path.to_string(), t);
         t
     }
@@ -848,6 +1179,12 @@ impl SceneRenderer {
         if self.lod_overrides != *overrides {
             self.lod_overrides.clone_from(overrides);
         }
+    }
+
+    /// Makes level-of-detail cross-fades advance by `step` seconds per live frame instead
+    /// of the time between frames (`None`), for reproducible captures and tests.
+    pub fn set_lod_fade_step(&mut self, step: Option<f32>) {
+        self.lod_fade_step = step.filter(|s| s.is_finite() && *s >= 0.0);
     }
 
     /// Selects what the following frames show (lit image or a debug visualisation).
@@ -919,11 +1256,17 @@ impl SceneRenderer {
     }
 
     /// Uploads the color LUT named by the environment when it changed.
-    fn sync_lut(&mut self, ctx: &GpuContext, assets: &dyn AssetSource, path: Option<&String>) {
+    fn sync_lut(
+        &mut self,
+        ctx: &GpuContext,
+        assets: &dyn AssetSource,
+        path: Option<&String>,
+        input: ColorLutInput,
+    ) {
         if self
             .lut
             .as_ref()
-            .is_some_and(|current| current.as_ref() == path)
+            .is_some_and(|(current, i)| current.as_ref() == path && *i == input)
         {
             return;
         }
@@ -932,7 +1275,14 @@ impl SceneRenderer {
                 if bytes.len() > MAX_LUT_BYTES {
                     return Err(format!("LUT file is larger than {MAX_LUT_BYTES} bytes"));
                 }
-                ColorLut::from_file_bytes(p, &bytes).map_err(|e| e.to_string())
+                ColorLut::from_file_bytes(p, &bytes)
+                    .map(|l| {
+                        l.with_input(match input {
+                            ColorLutInput::Display => LutInput::Display,
+                            ColorLutInput::AcesCct => LutInput::AcesCct,
+                        })
+                    })
+                    .map_err(|e| e.to_string())
             });
             match result {
                 Ok(l) => Some(l),
@@ -943,13 +1293,31 @@ impl SceneRenderer {
             }
         });
         self.renderer.set_color_lut(ctx, lut.as_ref());
-        self.lut = Some(path.cloned());
+        self.lut = Some((path.cloned(), input));
         self.lut_files = file_times(assets, path.cloned());
     }
 
     /// Number of cached models and textures (failed loads included).
     pub fn cached_asset_count(&self) -> (usize, usize) {
         (self.models.len(), self.textures.len())
+    }
+
+    /// Storage format of the loaded texture at `path` used as `usage` (`None` when it is not
+    /// loaded or failed to load): RGBA8, or BC7/BC5 once compressed.
+    pub fn texture_format(
+        &self,
+        path: &str,
+        usage: TextureUse,
+    ) -> Option<ember_renderer::wgpu::TextureFormat> {
+        let texture = self.textures.get(&(path.to_string(), usage))?.texture?;
+        self.renderer.texture_format(texture)
+    }
+
+    /// Turns the use of block-compressed textures off (every texture then uploads as RGBA8,
+    /// as on devices without BC support) or back on where the device supports it. Loaded
+    /// textures are not changed: clear the asset cache to reload them.
+    pub fn set_block_compression(&mut self, ctx: &GpuContext, on: bool) {
+        self.renderer.set_block_compression(ctx, on);
     }
 
     /// Is the model or texture at `path` cached (loaded or failed)?
@@ -974,10 +1342,13 @@ impl SceneRenderer {
             .map(|(p, _)| p.clone())
             .collect();
         for path in models {
-            self.drop_model(&path);
+            // With background loading the old version draws until the new one is ready.
+            if !self.keep_while_reloading(&path) {
+                self.drop_model(&path);
+            }
             changed.push(path);
         }
-        let textures: Vec<(String, bool)> = self
+        let textures: Vec<(String, TextureUse)> = self
             .textures
             .iter()
             .filter(|(_, c)| files_changed(assets, &c.files))
@@ -1031,7 +1402,12 @@ impl SceneRenderer {
         for path in models {
             self.drop_model(&path);
         }
-        let textures: Vec<(String, bool)> = self
+        for path in self.background_paths() {
+            if !used.models.contains(&path) {
+                self.forget_background(&path);
+            }
+        }
+        let textures: Vec<(String, TextureUse)> = self
             .textures
             .keys()
             .filter(|k| !used.textures.contains(*k))
@@ -1064,24 +1440,22 @@ impl SceneRenderer {
             match asset {
                 DecodedAsset::Texture {
                     path,
-                    srgb,
+                    usage,
                     options,
-                    image,
+                    pixels,
                 } => {
-                    let key = (path.clone(), srgb);
+                    let key = (path.clone(), usage);
                     if self.textures.contains_key(&key) {
                         continue;
                     }
-                    let texture = match self
-                        .renderer
-                        .create_texture_image_with(ctx, image, &options)
-                    {
-                        Ok(t) => Some(t),
-                        Err(e) => {
-                            self.errors.push(format!("{path}: {e}"));
-                            None
-                        }
-                    };
+                    let texture =
+                        match self.upload_texture_pixels(ctx, assets, &path, pixels, &options) {
+                            Ok(t) => Some(t),
+                            Err(e) => {
+                                self.errors.push(format!("{path}: {e}"));
+                                None
+                            }
+                        };
                     let settings = settings_path(&path);
                     let files = file_times(assets, [path, settings]);
                     self.textures.insert(key, CachedTexture { texture, files });
@@ -1093,6 +1467,8 @@ impl SceneRenderer {
                     if self.models.contains_key(&path) {
                         continue;
                     }
+                    // Decoded already: a background load of it is not needed any more.
+                    self.forget_background(&path);
                     let model = match self.renderer.import_parsed_gltf(ctx, &scene) {
                         Ok(m) => Some(Arc::new(m)),
                         Err(e) => {
@@ -1157,6 +1533,9 @@ impl SceneRenderer {
         if let Some(m) = self.models.get(path) {
             return m.model.clone();
         }
+        if let Some(drawn) = self.background_model(ctx, assets, path) {
+            return drawn;
+        }
         // External buffers, images and the import settings are watched for changes as well.
         let (entry, files) = match crate::asset_import::parse_model(
             assets,
@@ -1194,20 +1573,27 @@ impl SceneRenderer {
         ctx: &GpuContext,
         assets: &dyn AssetSource,
         path: &str,
-        srgb: bool,
+        usage: TextureUse,
     ) -> Option<TextureHandle> {
-        let key = (path.to_string(), srgb);
+        let key = (path.to_string(), usage);
         if let Some(t) = self.textures.get(&key) {
             return t.texture;
         }
         let files = file_times(assets, [path.to_string(), settings_path(path)]);
-        let (options, problem) = crate::asset_import::texture_options(assets, path, srgb);
+        let (mut options, problem) = crate::asset_import::texture_options(assets, path, usage);
         self.errors.extend(problem);
-        let result = assets.read(path).map_err(|e| e.to_string()).and_then(|b| {
-            self.renderer
-                .create_texture_from_bytes_with(ctx, &b, &options)
-                .map_err(|e| e.to_string())
-        });
+        if !self.renderer.block_compression() {
+            options.compression = BlockCompression::None;
+        }
+        // A live interactive view never compresses on this thread: without a stored entry
+        // the texture is uploaded uncompressed now and swapped when the import pool is done.
+        let defer = options.compression != BlockCompression::None && self.defers_encoding(assets);
+        let pixels = crate::texture_cache::load_texture_with(assets, path, &options, !defer);
+        let compress_later = defer
+            && matches!(pixels, Ok(TexturePixels::Rgba(_)))
+            && crate::texture_cache::needs_encoding(assets, path, &options);
+        let result = pixels
+            .and_then(|pixels| self.upload_texture_pixels(ctx, assets, path, pixels, &options));
         let entry = match result {
             Ok(t) => Some(t),
             Err(e) => {
@@ -1216,13 +1602,62 @@ impl SceneRenderer {
             }
         };
         self.textures.insert(
-            key,
+            key.clone(),
             CachedTexture {
                 texture: entry,
                 files,
             },
         );
+        if compress_later && entry.is_some() {
+            self.compress_in_background(key, options);
+        }
         entry
+    }
+
+    /// Uploads texture pixels from a loader: a compressed texture where the device takes
+    /// block-compressed formats, else the image decoded again from `path` (a worker may have
+    /// read a compressed entry without knowing the device).
+    fn upload_texture_pixels(
+        &mut self,
+        ctx: &GpuContext,
+        assets: &dyn AssetSource,
+        path: &str,
+        pixels: TexturePixels,
+        options: &ember_renderer::TextureOptions,
+    ) -> Result<TextureHandle, String> {
+        let image = match pixels {
+            TexturePixels::Compressed(t) if self.renderer.block_compression() => {
+                return self
+                    .renderer
+                    .create_compressed_texture(ctx, &t)
+                    .map_err(|e| e.to_string());
+            }
+            TexturePixels::Compressed(_) => {
+                crate::texture_cache::decode_texture(assets, path, options)?
+            }
+            TexturePixels::Rgba(image) => image,
+        };
+        self.renderer
+            .create_texture_image_with(ctx, image, options)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Lights the following frames with an environment filtered elsewhere (an
+    /// [`ember_renderer::EnvironmentFilter`] on a worker thread, or a cache of earlier
+    /// results) from `env`'s sky with [`environment_options`] for `has_sun`: drawing `env`
+    /// then filters nothing on this thread. Changes to the HDRI file are noticed as usual.
+    pub fn set_filtered_environment(
+        &mut self,
+        assets: &dyn AssetSource,
+        env: &EnvironmentSettings,
+        has_sun: bool,
+        filtered: &FilteredEnvironment,
+    ) {
+        let (key, _) = environment_key(env, has_sun);
+        self.renderer.set_filtered_environment(filtered);
+        self.environment_files = file_times(assets, env.hdri.clone());
+        self.environment = Some(key);
+        self.predecoded_environment = None;
     }
 
     fn sync_environment(
@@ -1233,25 +1668,14 @@ impl SceneRenderer {
         has_sun: bool,
     ) {
         // With a directional light in the scene the HDRI's own sun is clamped
-        // out of the lighting so it is not counted twice.
-        // The gradient only matters without an HDRI; compared by bits so a
-        // scene can never make the key unequal to itself (NaN).
-        let gradient = env
-            .sky_gradient
-            .filter(|_| env.hdri.is_none())
-            .map(SkyGradient::sanitized);
-        let key = EnvironmentKey {
-            hdri: env.hdri.clone(),
-            has_sun,
-            gradient: gradient.map(gradient_bits),
-        };
+        // out of the lighting so it is not counted twice, unless the scene sets
+        // its own limit (`ibl_max_radiance`).
+        let (key, gradient) = environment_key(env, has_sun);
         if self.environment.as_ref() == Some(&key) {
             return;
         }
         self.environment_files = file_times(assets, env.hdri.clone());
-        let options = EnvironmentOptions {
-            max_radiance: if has_sun { 20.0 } else { f32::INFINITY },
-        };
+        let options = environment_options(env, has_sun);
         if let Some(sky) = gradient {
             let (w, h) = ember_renderer::PROCEDURAL_SKY_SIZE;
             let image = ember_renderer::vertical_gradient_equirect(w, h, |d| sky.radiance(d));
@@ -1293,8 +1717,8 @@ impl SceneRenderer {
         assets: &dyn AssetSource,
         m: &Material,
     ) -> MaterialParams {
-        let mut tex = |p: &Option<String>, srgb: bool| {
-            p.as_ref().and_then(|p| self.texture(ctx, assets, p, srgb))
+        let mut tex = |p: &Option<String>, usage: TextureUse| {
+            p.as_ref().and_then(|p| self.texture(ctx, assets, p, usage))
         };
         let mut params = MaterialParams {
             base_color: m.base_color,
@@ -1304,16 +1728,17 @@ impl SceneRenderer {
             emissive_strength: m.emissive_strength,
             normal_scale: m.normal_scale,
             occlusion_strength: m.occlusion_strength,
-            base_color_texture: tex(&m.base_color_texture, true),
-            metallic_roughness_texture: tex(&m.metallic_roughness_texture, false),
-            normal_texture: tex(&m.normal_texture, false),
-            occlusion_texture: tex(&m.occlusion_texture, false),
-            emissive_texture: tex(&m.emissive_texture, true),
+            base_color_texture: tex(&m.base_color_texture, TextureUse::Color),
+            metallic_roughness_texture: tex(&m.metallic_roughness_texture, TextureUse::Data),
+            normal_texture: tex(&m.normal_texture, TextureUse::Normal),
+            occlusion_texture: tex(&m.occlusion_texture, TextureUse::Data),
+            emissive_texture: tex(&m.emissive_texture, TextureUse::Color),
             double_sided: m.double_sided,
             alpha_mode: alpha_mode(m.alpha_mode),
             uv_transforms: m.texture_transforms.slots().map(|t| uv_transform(&t)),
             uv_transform: uv_transform(&m.uv_transform),
             sampler: sampler_options(m),
+            texture_samplers: slot_samplers(m),
             stylized: crate::render_effects::stylized(&m.stylized),
             custom: None,
         };
@@ -1361,19 +1786,14 @@ impl SceneRenderer {
         ))
     }
 
-    /// The material of primitive `index` of a glTF mesh from its slot asset, if it has a
-    /// loadable one.
+    /// The material of a glTF primitive from its slot asset `path` (see [`slot_asset`]), if
+    /// it loads.
     fn slot_material(
         &mut self,
         assets: &dyn AssetSource,
         mr: &MeshRenderer,
-        index: usize,
+        path: &str,
     ) -> Option<Material> {
-        let path = mr
-            .material_slots
-            .get(index)?
-            .as_deref()
-            .filter(|p| !p.is_empty())?;
         self.layered_asset(assets, mr, path)
     }
 
@@ -1389,165 +1809,72 @@ impl SceneRenderer {
         view: LodView,
     ) -> Option<DirectionalLightDesc> {
         let gather = ember_core::profiler::scope("extract: gather");
+        self.lod_view = view;
+        self.finish_model_loads(ctx);
+        if view == LodView::Offscreen {
+            self.wait_for_world_models(ctx, world);
+        }
         self.maintain(world, assets);
         let inactive = world.inactive_entities();
         let scene = SceneContents::gather_lights(world, &inactive);
         self.sync_environment(ctx, assets, &settings.environment, !scene.suns.is_empty());
-        self.draws.clear();
         self.point_lights.clear();
         self.spot_lights.clear();
         self.directional_lights.clear();
         self.lines.clear();
-        self.deform_frame.joint_len = 0;
-        self.deform_frame.skin_jobs.clear();
-        self.deform_frame.morph_weights.clear();
         self.decals.clear();
-
-        // Borrowed straight from the world: nothing is cloned per frame.
-        let mut query = world.ecs().query::<(
-            &Uid,
-            &MeshRenderer,
-            Option<&GlobalTransform>,
-            Option<&Lod>,
-            hecs::Satisfies<&Skin>,
-        )>();
-        let mut renderables: Vec<Renderable<'_>> = query
-            .iter()
-            .filter(|(u, mr, ..)| mr.visible && !inactive.contains(&u.0))
-            .map(|(u, mr, g, lod, skinned)| {
-                let transform = g.map_or(Mat4::IDENTITY, GlobalTransform::matrix);
-                (u.0, mr, transform, lod, skinned)
-            })
-            .collect();
-        renderables.sort_by_key(|r| r.0);
         drop(gather);
-        let interpolated = has_interpolation(world);
-        if interpolated {
-            let posed: IdSet = world
-                .ecs()
-                .query::<(&Uid, &InterpolatedPose)>()
-                .iter()
-                .map(|(u, _)| u.0)
-                .collect();
-            // Whether an entity or one of its ancestors has a render pose, memoized
-            // along the parent chains.
-            let mut memo: IdMap<bool> = IdMap::default();
-            for (id, _, transform, _, _) in &mut renderables {
-                if posed_in_chain(world, *id, &posed, &mut memo) {
-                    *transform = render_transform(world, *id).matrix();
-                }
-            }
-        }
         self.lod_view = view;
         self.lod_views[view as usize].next.clear();
+        self.lod_dt = match view {
+            // Offscreen captures switch levels instantly.
+            LodView::Offscreen => 0.0,
+            LodView::Live => {
+                let now = Instant::now();
+                let wall = self
+                    .lod_clock
+                    .map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.1));
+                self.lod_clock = Some(now);
+                self.lod_fade_step.unwrap_or(wall)
+            }
+        };
         self.extract_count += 1;
         let meshes = ember_core::profiler::scope("extract: meshes");
-        // Which cached draws are still valid: a comparison per entity, on the thread pool
-        // for large scenes (it reads only the world and the cache).
-        let (cache, epoch) = (&self.draw_cache, self.draw_epoch);
-        let valid = |&(id, mr, _, lod, _): &Renderable<'_>| {
-            lod.is_none()
-                && cache
-                    .get(&id)
-                    .is_some_and(|c| c.epoch == epoch && c.mesh_renderer == *mr)
+        // Only what changed since the last extraction of this view when the draws are still
+        // there, else everything.
+        let retained = self
+            .retained
+            .as_ref()
+            .filter(|r| r.view == view && r.epoch == self.draw_epoch);
+        // Edits of more than half the world: everything again. Measured against the whole
+        // world, not the drawn entities: animated skeletons edit hundreds of bones a frame
+        // that are not drawn and cost the incremental path a lookup each (a crowd whose
+        // bones are most of the world still takes the full path).
+        let limit = retained.map_or(0, |_| world.len() / 2 + 64);
+        let (changes, cursor) = world.changes_since_for_globals(retained.map(|r| r.cursor), limit);
+        let incremental = match changes {
+            ember_core::Changes::Entities(ids) if retained.is_some() => {
+                self.extract_changes(ctx, world, assets, camera, &inactive, &ids)
+            }
+            _ => false,
         };
-        let mut hits = std::mem::take(&mut self.cache_hits);
-        hits.clear();
-        if renderables.len() >= PARALLEL_CACHE_CHECK {
-            use rayon::prelude::*;
-            renderables
-                .par_iter()
-                .map(valid)
-                .collect_into_vec(&mut hits);
-        } else {
-            hits.extend(renderables.iter().map(valid));
+        if !incremental {
+            self.extract_all(ctx, world, assets, camera, &inactive, view);
         }
-        for ((id, mr, transform, lod, skinned), &hit) in renderables.into_iter().zip(&hits) {
-            let cacheable = lod.is_none();
-            // Resolving an earlier entity may have replaced an asset (a new epoch). One
-            // lookup per hit: the cache, the draw list and the deformation buffers are
-            // borrowed side by side.
-            if hit
-                && let Some(cached) = self.draw_cache.get_mut(&id)
-                && cached.epoch == self.draw_epoch
-            {
-                cached.last_used = self.extract_count;
-                let deform = cached.deform.as_ref().and_then(|(model, node)| {
-                    self.deform_frame
-                        .reserve(world, id, skinned, model, *node, transform)
-                });
-                self.draws.extend(cached.items.iter().map(|item| DrawItem {
-                    transform,
-                    deform,
-                    ..*item
-                }));
-                continue;
-            }
-            let first = self.draws.len();
-            let mesh = match &lod {
-                Some(lod) => {
-                    match self.select_lod(ctx, assets, camera, id, lod, &mr.mesh, &transform) {
-                        // A level whose model node is gone (its model now generates fewer
-                        // levels than the component was made for) draws the next finer
-                        // level that exists instead of nothing.
-                        LodChoice::Level(i) => (0..=i)
-                            .rev()
-                            .filter_map(|level| lod.mesh(level, &mr.mesh))
-                            .find(|mesh| self.mesh_node_exists(ctx, assets, mesh)),
-                        LodChoice::Culled => None,
-                    }
-                }
-                None => Some(&mr.mesh),
-            };
-            if let Some(mesh) = mesh {
-                self.push_mesh(ctx, world, assets, id, mr, mesh, transform);
-            }
-            // Only entities with a mesh of their own are cached (no level of detail): the
-            // deforming node is the mesh renderer's own.
-            let deform = match mesh {
-                Some(MeshSource::Gltf { path, node }) if cacheable => self
-                    .model(ctx, assets, path)
-                    .filter(|m| {
-                        m.nodes
-                            .get(*node)
-                            .is_some_and(|n| n.skin.is_some() || !n.weights.is_empty())
-                    })
-                    .map(|m| (m, *node)),
-                _ => None,
-            };
-            let items = &self.draws[first..];
-            if cacheable && items.iter().all(|d| d.material.custom.is_none()) {
-                self.draw_cache.insert(
-                    id,
-                    CachedDraws {
-                        mesh_renderer: mr.clone(),
-                        deform,
-                        epoch: self.draw_epoch,
-                        last_used: self.extract_count,
-                        items: items.to_vec(),
-                    },
-                );
-            } else {
-                self.draw_cache.remove(&id);
-            }
+        match (cursor, &mut self.retained) {
+            (Some(cursor), Some(retained)) => retained.cursor = cursor,
+            _ => self.retained = None,
         }
-        drop(query);
-        self.cache_hits = hits;
         self.deform_frame
             .joint_matrices
             .truncate(self.deform_frame.joint_len);
         self.deform_frame.pose(world);
-        // Entries of entities that were not drawn this time (despawned, hidden) go once
-        // they outnumber the rest.
-        if self.draw_cache.len() > 64 + 2 * self.draws.len() {
-            let now = self.extract_count;
-            self.draw_cache.retain(|_, c| c.last_used == now);
-        }
         let memory = &mut self.lod_views[view as usize];
         std::mem::swap(&mut memory.choices, &mut memory.next);
         drop(meshes);
-        let lights = ember_core::profiler::scope("extract: lights & effects");
 
+        let lights = ember_core::profiler::scope("extract: lights & effects");
+        let interpolated = has_interpolation(world);
         let suns = scene.suns;
         let drawn = |id: EntityId| {
             if interpolated {
@@ -1616,12 +1943,12 @@ impl SceneRenderer {
         );
         self.particles = particles;
         for (id, decal) in crate::decals::gather(world, &inactive) {
-            let mut load = |path: &Option<String>, srgb: bool| match path {
-                Some(p) => self.texture(ctx, assets, p, srgb).map(Some).ok_or(()),
+            let mut load = |path: &Option<String>, usage: TextureUse| match path {
+                Some(p) => self.texture(ctx, assets, p, usage).map(Some).ok_or(()),
                 None => Ok(None),
             };
-            let texture = load(&decal.texture, true);
-            let normal = load(&decal.normal_texture, false);
+            let texture = load(&decal.texture, TextureUse::Color);
+            let normal = load(&decal.normal_texture, TextureUse::Normal);
             if let Some(desc) = crate::decals::describe(&decal, drawn(id).matrix(), texture, normal)
             {
                 self.decals.push(desc);
@@ -1630,6 +1957,467 @@ impl SceneRenderer {
         self.extract_particle_draws(ctx, world, assets, &|id| drawn(id).matrix());
         drop(lights);
         sun
+    }
+
+    /// Extracts the draws of every mesh renderer of `world` (after `self.draws` was
+    /// cleared) and keeps them for the next extraction of `view` (see [`RetainedDraws`]).
+    fn extract_all(
+        &mut self,
+        ctx: &GpuContext,
+        world: &World,
+        assets: &dyn AssetSource,
+        camera: &CameraDesc,
+        inactive: &IdSet,
+        view: LodView,
+    ) {
+        self.draws.clear();
+        self.deform_frame.reset();
+        let gather = ember_core::profiler::scope("extract: renderables");
+        // Borrowed straight from the world: nothing is cloned per frame.
+        let mut query = world.ecs().query::<(
+            &Uid,
+            &MeshRenderer,
+            Option<&GlobalTransform>,
+            Option<&Lod>,
+            hecs::Satisfies<&Skin>,
+        )>();
+        let mut renderables: Vec<Renderable<'_>> = query
+            .iter()
+            .filter(|(u, mr, ..)| mr.visible && !inactive.contains(&u.0))
+            .map(|(u, mr, g, lod, skinned)| {
+                let transform = g.map_or(Mat4::IDENTITY, GlobalTransform::matrix);
+                (u.0, mr, transform, lod, skinned)
+            })
+            .collect();
+        renderables.sort_by_key(|r| r.0);
+        if has_interpolation(world) {
+            let posed: IdSet = world
+                .ecs()
+                .query::<(&Uid, &InterpolatedPose)>()
+                .iter()
+                .map(|(u, _)| u.0)
+                .collect();
+            // Whether an entity or one of its ancestors has a render pose, memoized
+            // along the parent chains.
+            let mut memo: IdMap<bool> = IdMap::default();
+            for (id, _, transform, _, _) in &mut renderables {
+                if posed_in_chain(world, *id, &posed, &mut memo) {
+                    *transform = render_transform(world, *id).matrix();
+                }
+            }
+        }
+        // Which cached draws are still valid: a comparison per entity, on the thread pool
+        // for large scenes (it reads only the world and the cache). Valid entries are
+        // marked as used.
+        let (cache, epoch, now) = (&self.draw_cache, self.draw_epoch, self.extract_count);
+        let valid = |&(id, mr, _, lod, _): &Renderable<'_>| {
+            let cached = cache
+                .get(&id)
+                .filter(|c| lod.is_none() && c.epoch == epoch && c.mesh_renderer == *mr)?;
+            cached.last_used.store(now, Ordering::Relaxed);
+            Some(cached)
+        };
+        let mut hits: Vec<Option<&CachedDraws>> = Vec::new();
+        if renderables.len() >= PARALLEL_CACHE_CHECK {
+            use rayon::prelude::*;
+            renderables
+                .par_iter()
+                .map(valid)
+                .collect_into_vec(&mut hits);
+        } else {
+            hits.extend(renderables.iter().map(valid));
+        }
+        drop(gather);
+        let _scope = ember_core::profiler::scope("extract: draws");
+        let (mut entities, mut volatile, spare) = self
+            .retained
+            .take()
+            .map(|r| (r.entities, r.volatile, r.spare))
+            .unwrap_or_default();
+        entities.clear();
+        volatile.clear();
+        if hits.iter().all(Option::is_some) {
+            // Every entity draws its cached draws (a crowd that only moved): no asset is
+            // resolved, so the draws are copied on the thread pool once each one's place
+            // in the list and its deformation are reserved.
+            let mut fills = Vec::with_capacity(renderables.len());
+            // The fill each draw comes from.
+            let mut owners: Vec<u32> = Vec::with_capacity(renderables.len());
+            let mut total = 0usize;
+            for (&(id, _, transform, _, skinned), cached) in renderables.iter().zip(&hits) {
+                let Some(cached) = *cached else { continue };
+                let deform = cached.deform.as_ref().and_then(|(model, node)| {
+                    self.deform_frame
+                        .reserve(world, id, skinned, model, *node, transform)
+                });
+                let count = cached.items.len();
+                if cached.deform.is_some() {
+                    volatile.push(id);
+                }
+                entities.push(RetainedEntity {
+                    id,
+                    first: total as u32,
+                    count: count as u32,
+                    volatile: cached.deform.is_some(),
+                });
+                owners.extend(std::iter::repeat_n(fills.len() as u32, count));
+                fills.push(CachedFill {
+                    first: total,
+                    items: &cached.items,
+                    transform,
+                    deform,
+                });
+                total += count;
+            }
+            fill_draws(&mut self.draws, &fills, &owners);
+        } else {
+            let mut cached = std::mem::take(&mut self.cache_hits);
+            cached.clear();
+            cached.extend(hits.iter().map(Option::is_some));
+            drop(hits);
+            for (renderable, &hit) in renderables.into_iter().zip(&cached) {
+                let (id, first) = (renderable.0, self.draws.len());
+                let is_volatile =
+                    self.extract_renderable(ctx, world, assets, camera, renderable, hit);
+                if is_volatile {
+                    volatile.push(id);
+                }
+                entities.push(RetainedEntity {
+                    id,
+                    first: first as u32,
+                    count: (self.draws.len() - first) as u32,
+                    volatile: is_volatile,
+                });
+            }
+            self.cache_hits = cached;
+        }
+        drop(query);
+        // Entries of entities that were not drawn this time (despawned, hidden) go once
+        // they outnumber the rest.
+        if self.draw_cache.len() > 64 + 2 * self.draws.len() {
+            let now = self.extract_count;
+            self.draw_cache.retain(|_, c| *c.last_used.get_mut() == now);
+        }
+        self.delta.revision += 1;
+        self.delta.base = None;
+        self.delta.kept = 0;
+        self.delta.changed.clear();
+        self.delta.added = 0;
+        self.retained = Some(RetainedDraws {
+            // Replaced by the caller (or the whole entry dropped without a cursor).
+            cursor: world.change_cursor(),
+            view,
+            epoch: self.draw_epoch,
+            entities,
+            volatile,
+            mesh_draws: self.draws.len(),
+            holes: BTreeMap::new(),
+            hole_draws: 0,
+            spare,
+        });
+    }
+
+    /// Extracts again only the entities edited since the last extraction (`ids`, from the
+    /// change log, with their subtrees) and the volatile ones, rewriting their draws in
+    /// place in the retained list and splicing in or out the entities that start or stop
+    /// being drawn (see [`RetainedDraws`]). Returns `false`, having changed nothing that
+    /// [`Self::extract_all`] does not redo, when a full extraction is cheaper (most of the
+    /// world changed) or due (the list is fragmented).
+    fn extract_changes(
+        &mut self,
+        ctx: &GpuContext,
+        world: &World,
+        assets: &dyn AssetSource,
+        camera: &CameraDesc,
+        inactive: &IdSet,
+        ids: &[EntityId],
+    ) -> bool {
+        let Some(mut retained) = self.retained.take() else {
+            return false;
+        };
+        let kept = retained.mesh_draws as u32;
+        let done = self.redo_entities(ctx, world, assets, camera, inactive, ids, &mut retained);
+        if done {
+            self.delta.revision += 1;
+            self.delta.base = Some(self.delta.revision - 1);
+            self.delta.kept = kept;
+            self.delta.added = retained.mesh_draws - kept as usize;
+        }
+        self.retained = Some(retained);
+        done
+    }
+
+    /// The work of [`Self::extract_changes`] (`retained` taken out of `self`).
+    #[allow(clippy::too_many_arguments)]
+    fn redo_entities(
+        &mut self,
+        ctx: &GpuContext,
+        world: &World,
+        assets: &dyn AssetSource,
+        camera: &CameraDesc,
+        inactive: &IdSet,
+        ids: &[EntityId],
+        retained: &mut RetainedDraws,
+    ) -> bool {
+        // Everything whose world transform or activation follows an edit, and the
+        // entities extracted every frame, in ascending id order (the order the deformation
+        // buffers are reserved in by a full extraction too).
+        let affected = world.with_subtrees(ids);
+        if affected.len() > world.len() / 2 + 64 {
+            // Most of the world (a moved level root): the full extraction checks its
+            // cache on the thread pool.
+            return false;
+        }
+        let mut work: Vec<EntityId> = Vec::with_capacity(affected.len() + retained.volatile.len());
+        work.extend(affected);
+        let edited = work.len();
+        work.extend_from_slice(&retained.volatile);
+        if edited > 0 && edited < work.len() {
+            work.sort_unstable();
+            work.dedup();
+        }
+        self.draws.truncate(retained.mesh_draws);
+        self.deform_frame.reset();
+        self.delta.changed.clear();
+        let interpolated = has_interpolation(world);
+        let renderers = world.ecs().view::<(
+            &MeshRenderer,
+            Option<&GlobalTransform>,
+            Option<&Lod>,
+            hecs::Satisfies<&Skin>,
+        )>();
+        // Entities that start being drawn (ascending, like `work`), and whether any entity
+        // stopped being drawn or changed whether it is volatile.
+        let mut added: Vec<RetainedEntity> = Vec::new();
+        let (mut removed, mut volatile_changed) = (false, false);
+        for id in work {
+            let index = retained.entities.binary_search_by_key(&id, |e| e.id).ok();
+            let handle = world.handle(id);
+            let drawn = handle
+                .and_then(|h| renderers.get(h))
+                .filter(|(mr, ..)| mr.visible && !inactive.contains(&id));
+            let Some((mr, global, lod, skinned)) = drawn else {
+                if handle.is_none() {
+                    // Despawned: its cached draws can go (hidden and inactive entities
+                    // keep theirs for when they come back).
+                    self.draw_cache.remove(&id);
+                }
+                if let Some(i) = index {
+                    // Stops being drawn: its draws become a hole.
+                    let entry = retained.entities[i];
+                    retained.free(
+                        &mut self.draws,
+                        &mut self.delta.changed,
+                        entry.first,
+                        entry.count,
+                    );
+                    retained.entities[i].count = REMOVED;
+                    removed = true;
+                    volatile_changed |= entry.volatile;
+                }
+                continue;
+            };
+            let transform = if interpolated {
+                render_transform(world, id).matrix()
+            } else {
+                global.map_or(Mat4::IDENTITY, GlobalTransform::matrix)
+            };
+            let hit = lod.is_none()
+                && self
+                    .draw_cache
+                    .get(&id)
+                    .is_some_and(|c| c.epoch == self.draw_epoch && c.mesh_renderer == *mr);
+            let first = self.draws.len();
+            let volatile = self.extract_renderable(
+                ctx,
+                world,
+                assets,
+                camera,
+                (id, mr, transform, lod, skinned),
+                hit,
+            );
+            let count = (self.draws.len() - first) as u32;
+            match index.map(|i| (i, retained.entities[i])) {
+                Some((i, entry)) if entry.count == count => {
+                    // Only draws that differ are reported (an edit that changed nothing
+                    // drawn, a volatile entity standing still, keeps the renderer's work).
+                    let start = entry.first as usize;
+                    for k in 0..count as usize {
+                        if self.draws[first + k] != self.draws[start + k] {
+                            self.draws[start + k] = self.draws[first + k];
+                            self.delta.changed.push((start + k) as u32);
+                        }
+                    }
+                    self.draws.truncate(first);
+                    volatile_changed |= volatile != entry.volatile;
+                    retained.entities[i].volatile = volatile;
+                }
+                slot => {
+                    // Starts being drawn or draws a different number of primitives: into a
+                    // free range of its size, else it stays where it was appended.
+                    if let Some((_, entry)) = slot {
+                        retained.free(
+                            &mut self.draws,
+                            &mut self.delta.changed,
+                            entry.first,
+                            entry.count,
+                        );
+                    }
+                    let placed = match retained.take_hole(count) {
+                        Some(start) => {
+                            let (start, n) = (start as usize, count as usize);
+                            self.draws.copy_within(first..first + n, start);
+                            self.delta.changed.extend(start as u32..(start + n) as u32);
+                            self.draws.truncate(first);
+                            start as u32
+                        }
+                        None => first as u32,
+                    };
+                    let entry = RetainedEntity {
+                        id,
+                        first: placed,
+                        count,
+                        volatile,
+                    };
+                    match slot {
+                        Some((i, old)) => {
+                            volatile_changed |= volatile != old.volatile;
+                            retained.entities[i] = entry;
+                        }
+                        None => {
+                            volatile_changed |= volatile;
+                            added.push(entry);
+                        }
+                    }
+                }
+            }
+        }
+        drop(renderers);
+        if removed {
+            retained.entities.retain(|e| e.count != REMOVED);
+        }
+        if !added.is_empty() {
+            merge_by_id(&mut retained.entities, &added, &mut retained.spare);
+        }
+        if volatile_changed {
+            retained.volatile.clear();
+            retained.volatile.extend(
+                retained
+                    .entities
+                    .iter()
+                    .filter(|e| e.volatile)
+                    .map(|e| e.id),
+            );
+        }
+        retained.mesh_draws = self.draws.len();
+        // Holes and the ranges they were filled from are reported out of order.
+        self.delta.changed.sort_unstable();
+        self.delta.changed.dedup();
+        !retained.fragmented()
+    }
+
+    /// Appends the draws of one renderable: its cached draws when `hit` (they are valid),
+    /// else resolved from its mesh renderer (and cached when they can be). Returns whether
+    /// it must be extracted again every frame even when nothing about it is edited: a
+    /// level of detail (it follows the camera), a deformed mesh (its palette and weights
+    /// are reserved per frame) or a custom shader (never cached).
+    #[inline]
+    fn extract_renderable(
+        &mut self,
+        ctx: &GpuContext,
+        world: &World,
+        assets: &dyn AssetSource,
+        camera: &CameraDesc,
+        renderable: Renderable<'_>,
+        hit: bool,
+    ) -> bool {
+        let (id, _, transform, _, skinned) = renderable;
+        // Resolving an earlier entity may have replaced an asset (a new epoch). One
+        // lookup per hit: the cache, the draw list and the deformation buffers are
+        // borrowed side by side.
+        if hit
+            && let Some(cached) = self.draw_cache.get_mut(&id)
+            && cached.epoch == self.draw_epoch
+        {
+            *cached.last_used.get_mut() = self.extract_count;
+            let deform = cached.deform.as_ref().and_then(|(model, node)| {
+                self.deform_frame
+                    .reserve(world, id, skinned, model, *node, transform)
+            });
+            self.draws.extend(cached.items.iter().map(|item| DrawItem {
+                transform,
+                deform,
+                ..*item
+            }));
+            return cached.deform.is_some();
+        }
+        self.resolve_renderable(ctx, world, assets, camera, renderable)
+    }
+
+    /// [`Self::extract_renderable`] for a renderable whose cached draws are not valid:
+    /// resolves them from the mesh renderer and caches them when they can be.
+    fn resolve_renderable(
+        &mut self,
+        ctx: &GpuContext,
+        world: &World,
+        assets: &dyn AssetSource,
+        camera: &CameraDesc,
+        (id, mr, transform, lod, _): Renderable<'_>,
+    ) -> bool {
+        let cacheable = lod.is_none();
+        let first = self.draws.len();
+        let (mesh, fading) = match &lod {
+            Some(lod) => {
+                let (choice, fade) =
+                    self.select_lod(ctx, assets, camera, id, lod, &mr.mesh, &transform);
+                let mesh = self.lod_mesh(ctx, assets, lod, &mr.mesh, choice);
+                // A fade between two levels that draw the same mesh is no fade.
+                let fading = fade.and_then(|f| {
+                    let old = self.lod_mesh(ctx, assets, lod, &mr.mesh, f.from);
+                    (old != mesh).then_some((old, f.fades()))
+                });
+                (mesh, fading)
+            }
+            None => (Some(&mr.mesh), None),
+        };
+        let (fade_in, fade_out) = fading.map_or((0.0, 0.0), |(_, fades)| fades);
+        if let Some(mesh) = mesh {
+            self.push_mesh(ctx, world, assets, id, mr, mesh, transform, fade_in);
+        }
+        if let Some((Some(old), _)) = fading {
+            self.push_mesh(ctx, world, assets, id, mr, old, transform, fade_out);
+        }
+        // Only entities with a mesh of their own are cached (no level of detail): the
+        // deforming node is the mesh renderer's own.
+        let deform = match mesh {
+            Some(MeshSource::Gltf { path, node }) if cacheable => self
+                .model(ctx, assets, path)
+                .filter(|m| {
+                    m.nodes
+                        .get(*node)
+                        .is_some_and(|n| n.skin.is_some() || !n.weights.is_empty())
+                })
+                .map(|m| (m, *node)),
+            _ => None,
+        };
+        let items = &self.draws[first..];
+        if cacheable && items.iter().all(|d| d.material.custom.is_none()) {
+            let volatile = deform.is_some();
+            self.draw_cache.insert(
+                id,
+                CachedDraws {
+                    mesh_renderer: mr.clone(),
+                    deform,
+                    epoch: self.draw_epoch,
+                    last_used: AtomicU64::new(self.extract_count),
+                    items: items.to_vec(),
+                },
+            );
+            volatile
+        } else {
+            self.draw_cache.remove(&id);
+            true
+        }
     }
 
     /// Appends the draws of `mesh` (the mesh renderer's own mesh or one of its LOD levels)
@@ -1644,6 +2432,7 @@ impl SceneRenderer {
         mr: &MeshRenderer,
         mesh: &MeshSource,
         transform: Mat4,
+        fade: f32,
     ) {
         match mesh {
             MeshSource::Primitive(p) => {
@@ -1659,7 +2448,10 @@ impl SceneRenderer {
                     material,
                     transform,
                     cast_shadows: mr.cast_shadows,
+                    single_sided_shadows: !mr.double_sided_shadows,
+                    decal_layers: mr.decal_layers,
                     deform: None,
+                    fade,
                 });
             }
             MeshSource::Gltf { path, node } => {
@@ -1689,8 +2481,8 @@ impl SceneRenderer {
                     None
                 };
                 for (index, (mesh, asset_material)) in n.primitives.iter().enumerate() {
-                    let slot = slot_index(&model, &mr.mesh, path, *node, index)
-                        .and_then(|i| self.slot_material(assets, mr, i));
+                    let slot = slot_asset(&model, mr, path, *node, index)
+                        .and_then(|p| self.slot_material(assets, mr, p));
                     let material = match (slot, &override_material) {
                         (Some(m), _) => self.material(ctx, assets, &m),
                         (None, Some(m)) => *m,
@@ -1714,7 +2506,10 @@ impl SceneRenderer {
                         material,
                         transform,
                         cast_shadows: mr.cast_shadows,
+                        single_sided_shadows: !mr.double_sided_shadows,
+                        decal_layers: mr.decal_layers,
                         deform,
+                        fade,
                     });
                 }
             }
@@ -1737,10 +2532,30 @@ impl SceneRenderer {
         }
     }
 
+    /// The mesh drawn for `choice` of `lod`. A level whose model node is gone (its model now
+    /// generates fewer levels than the component was made for) draws the next finer level
+    /// that exists instead of nothing.
+    fn lod_mesh<'a>(
+        &mut self,
+        ctx: &GpuContext,
+        assets: &dyn AssetSource,
+        lod: &'a Lod,
+        lod0: &'a MeshSource,
+        choice: LodChoice,
+    ) -> Option<&'a MeshSource> {
+        match choice {
+            LodChoice::Level(i) => (0..=i)
+                .rev()
+                .filter_map(|level| lod.mesh(level, lod0))
+                .find(|mesh| self.mesh_node_exists(ctx, assets, mesh)),
+            LodChoice::Culled => None,
+        }
+    }
+
     /// What a [`Lod`] draws this frame for `camera`, with hysteresis against the previous
-    /// frame's choice of the same view (an editor preview override wins). The bounds of the
-    /// mesh renderer's own mesh `lod0` measure it; an entity whose mesh is not loaded yet
-    /// keeps full detail.
+    /// frame's choice of the same view (an editor preview override wins), and the live
+    /// view's cross-fade from an earlier choice. The bounds of the mesh renderer's own mesh
+    /// `lod0` measure it; an entity whose mesh is not loaded yet keeps full detail.
     #[allow(clippy::too_many_arguments)]
     fn select_lod(
         &mut self,
@@ -1751,9 +2566,11 @@ impl SceneRenderer {
         lod: &Lod,
         lod0: &MeshSource,
         transform: &Mat4,
-    ) -> LodChoice {
+    ) -> (LodChoice, Option<crate::lod::LodFade>) {
         let memory = self.lod_view as usize;
-        let choice = if let Some(&level) = self.lod_overrides.get(&id) {
+        let previous = self.lod_views[memory].choices.get(&id).copied();
+        let overridden = self.lod_overrides.get(&id).copied();
+        let choice = if let Some(level) = overridden {
             LodChoice::Level((level as usize).min(lod.level_count()))
         } else {
             let (size, distance) = match self.mesh_bounds(ctx, assets, lod0) {
@@ -1763,11 +2580,24 @@ impl SceneRenderer {
                 }
                 None => (f32::INFINITY, 0.0),
             };
-            let previous = self.lod_views[memory].choices.get(&id).copied();
-            lod.select(size, distance, previous)
+            lod.select(size, distance, previous.map(|(c, _)| c))
         };
-        self.lod_views[memory].next.insert(id, choice);
-        choice
+        // Editor previews and offscreen captures switch instantly.
+        let fade = (self.lod_view == LodView::Live && overridden.is_none())
+            .then(|| {
+                crate::lod::advance_fade(previous, choice, lod.fade_time_clamped(), self.lod_dt)
+            })
+            .flatten();
+        self.lod_views[memory].next.insert(id, (choice, fade));
+        (choice, fade)
+    }
+
+    /// The level-of-detail cross-fade `id` drew in the last live frame, if it was fading.
+    pub fn lod_fade(&self, id: EntityId) -> Option<crate::lod::LodFade> {
+        self.lod_views[LodView::Live as usize]
+            .choices
+            .get(&id)
+            .and_then(|(_, fade)| *fade)
     }
 
     /// The level of detail drawn for `id` by the last frame (`None` without a [`Lod`]).
@@ -1775,7 +2605,7 @@ impl SceneRenderer {
         self.lod_views[self.lod_view as usize]
             .choices
             .get(&id)
-            .copied()
+            .map(|(choice, _)| *choice)
     }
 
     /// Particles drawn by the last frame (after culling).
@@ -1798,6 +2628,14 @@ impl SceneRenderer {
     /// [`ember_renderer::Renderer::set_gpu_timing`]).
     pub fn set_gpu_timing(&mut self, timing: ember_renderer::GpuTiming) {
         self.renderer.set_gpu_timing(timing);
+    }
+
+    /// Renders live frames ([`Self::prepare`] / [`Self::prepare_extracted`] and
+    /// [`Self::record`]) at `scale` times the target's resolution and resamples them to it;
+    /// the HUD is drawn over the result at full resolution. See
+    /// [`ember_renderer::Renderer::set_render_scale`].
+    pub fn set_render_scale(&mut self, scale: f32) {
+        self.renderer.set_render_scale(scale);
     }
 
     /// Keeps GPU pass timing on for the next frames (see
@@ -1879,7 +2717,12 @@ impl SceneRenderer {
         }
         let extract = ember_core::profiler::scope("render: extract");
         let sun = self.extract(ctx, world, settings, assets, &camera, lines, LodView::Live);
-        self.sync_lut(ctx, assets, settings.environment.color_lut.as_ref());
+        self.sync_lut(
+            ctx,
+            assets,
+            settings.environment.color_lut.as_ref(),
+            settings.environment.color_lut_input,
+        );
         drop(extract);
         let render_settings = render_settings(&settings.environment);
         let mode = crate::render_effects::CaptureMode::Live;
@@ -1918,7 +2761,9 @@ impl SceneRenderer {
             point_lights: &self.point_lights,
             spot_lights: &self.spot_lights,
             draws: &self.draws,
+            draw_changes: Some(self.delta.changes()),
             debug_lines: &self.lines,
+            debug_triangles: &self.triangles,
             settings: &extracted.settings,
             joint_matrices: &self.deform_frame.joint_matrices,
             morph_weights: &self.deform_frame.morph_weights,
@@ -1929,6 +2774,8 @@ impl SceneRenderer {
             trail_batches: &self.trails.batches,
             trail_strips: &self.trails.strips,
             trail_points: &self.trails.points,
+            instance_batches: &self.instance_batches,
+            mesh_instances: &self.mesh_particles.instances,
             reflection_probes: self.probes.descs(),
             time: self.time,
             decals: &self.decals,
@@ -1954,6 +2801,7 @@ impl SceneRenderer {
     ) -> ember_renderer::wgpu::CommandEncoder {
         // The HUD writes its buffers through the queue too.
         self.renderer.before_queue_writes();
+        let has_frame = prepared.frame.is_some();
         let mut encoder = match prepared.frame {
             Some(frame) => self.renderer.record(ctx, frame, target),
             None => {
@@ -1968,9 +2816,24 @@ impl SceneRenderer {
         }
         let format = self.renderer.output_format();
         let _hud = ember_core::profiler::scope("hud");
+        // World-space canvases are depth-tested against the frame just recorded.
+        let depth = if has_frame {
+            self.renderer.scene_depth()
+        } else {
+            None
+        };
         self.hud
-            .encode(ctx, &mut encoder, target, format, prepared.size, ui);
+            .encode(ctx, &mut encoder, target, format, prepared.size, ui, depth);
         encoder
+    }
+
+    /// Translucent triangles drawn into every following frame (live and screenshots) until
+    /// replaced, hidden behind scene geometry and under the debug lines: the editor's
+    /// navmesh fill. At most [`MAX_OVERLAY_TRIANGLES`] are kept.
+    pub fn set_overlay_triangles(&mut self, triangles: &[ember_renderer::DebugTriangle]) {
+        self.triangles.clear();
+        self.triangles
+            .extend_from_slice(&triangles[..triangles.len().min(MAX_OVERLAY_TRIANGLES)]);
     }
 
     /// Sets the hook called before the renderer writes to the queue; see
@@ -2008,7 +2871,12 @@ impl SceneRenderer {
             lines,
             LodView::Offscreen,
         );
-        self.sync_lut(ctx, assets, settings.environment.color_lut.as_ref());
+        self.sync_lut(
+            ctx,
+            assets,
+            settings.environment.color_lut.as_ref(),
+            settings.environment.color_lut_input,
+        );
         let render_settings = render_settings(&settings.environment);
         // Screenshots capture every due probe now: never a stale or missing reflection.
         let mode = crate::render_effects::CaptureMode::Immediate;
@@ -2022,7 +2890,9 @@ impl SceneRenderer {
             point_lights: &self.point_lights,
             spot_lights: &self.spot_lights,
             draws: &self.draws,
+            draw_changes: Some(self.delta.changes()),
             debug_lines: &self.lines,
+            debug_triangles: &self.triangles,
             settings: &render_settings,
             joint_matrices: &self.deform_frame.joint_matrices,
             morph_weights: &self.deform_frame.morph_weights,
@@ -2033,6 +2903,8 @@ impl SceneRenderer {
             trail_batches: &self.trails.batches,
             trail_strips: &self.trails.strips,
             trail_points: &self.trails.points,
+            instance_batches: &self.instance_batches,
+            mesh_instances: &self.mesh_particles.instances,
             reflection_probes: self.probes.descs(),
             time: self.time,
             decals: &self.decals,
@@ -2045,8 +2917,8 @@ impl SceneRenderer {
             &frame,
             width,
             height,
-            &mut |ctx, encoder, view, format| {
-                hud.encode(ctx, encoder, view, format, (width, height), ui);
+            &mut |ctx, encoder, view, format, depth| {
+                hud.encode(ctx, encoder, view, format, (width, height), ui, depth);
             },
         )
     }
@@ -2067,6 +2939,9 @@ impl SceneRenderer {
             point_lights: &self.point_lights,
             spot_lights: &self.spot_lights,
             draws: &self.draws,
+            // Captures keep their own prepared draws (`ember_renderer`'s capture storage):
+            // a probe refreshed every frame prepares only what changed.
+            draw_changes: Some(self.delta.changes()),
             joint_matrices: &self.deform_frame.joint_matrices,
             morph_weights: &self.deform_frame.morph_weights,
             time: self.time,
@@ -2472,6 +3347,10 @@ pub struct ModelNode {
     /// Whether the node is shown (false when it or an ancestor is hidden with the glTF
     /// `KHR_node_visibility` extension): its mesh renderer starts hidden.
     pub visible: bool,
+    /// The node's glTF physics (`OMI_physics_body`): [`instantiate_model`] gives its entity
+    /// the body, collider and trigger (see [`crate::model_physics`]). Known from CPU parses
+    /// only (layouts of GPU-imported models have none).
+    pub physics: Option<ember_renderer::gltf_physics::GltfNodePhysics>,
 }
 
 /// The node structure of a glTF model plus the names of its animation clips.
@@ -2513,6 +3392,7 @@ pub fn model_nodes(model: &ImportedModel) -> ModelLayout {
                     .map(|s| s.joints.clone()),
                 bounds: None,
                 visible: n.visible,
+                physics: None,
             })
             .collect(),
         animations: model.animations.iter().map(|a| a.name.clone()).collect(),
@@ -2561,6 +3441,7 @@ pub fn scene_layout(scene: &ember_renderer::gltf_import::GltfScene) -> ModelLayo
                     })
                     .map(|b| (b.min, b.max)),
                 visible: n.visible,
+                physics: n.physics,
             })
             .collect(),
         animations: scene.animations.iter().map(|a| a.name.clone()).collect(),
@@ -2573,8 +3454,9 @@ pub fn scene_layout(scene: &ember_renderer::gltf_import::GltfScene) -> ModelLayo
 /// [`Animator`] for its clips (nothing plays until a script, the animator's
 /// `autoplay` or an RPC client starts a clip). Meshes of nodes hidden with
 /// `KHR_node_visibility` (or under a hidden node) start with
-/// [`MeshRenderer::visible`] off. Returns the new root entity (all model roots
-/// are parented under it).
+/// [`MeshRenderer::visible`] off. Nodes with glTF physics (`OMI_physics_body`) get
+/// their rigid body, collider and trigger (see [`crate::model_physics`]). Returns the
+/// new root entity (all model roots are parented under it).
 ///
 /// Level-of-detail meshes (siblings named `<name>_LOD0`, `<name>_LOD1`, ...; see
 /// [`crate::lod::lod_groups`]) become one entity: the finest level's node gets the
@@ -2657,6 +3539,13 @@ pub fn instantiate_model(
             let _ = world.insert(ids[i], Skin { joints });
         }
     }
+    for (i, node) in nodes.iter().enumerate() {
+        if let Some(physics) = &node.physics
+            && ids[i].is_valid()
+        {
+            crate::model_physics::apply(world, ids[i], physics, path);
+        }
+    }
     if !layout.animations.is_empty() {
         let _ = world.insert(root, Animator::new(path, ids));
     }
@@ -2701,57 +3590,82 @@ fn uv_transform(t: &lookdev::UvTransform) -> UvTransform {
     }
 }
 
-/// The renderer sampler for a material's filter and wrap modes.
-fn sampler_options(m: &Material) -> SamplerOptions {
+/// The renderer sampler for filter and wrap modes.
+fn sampler_from(s: lookdev::TextureSampling) -> SamplerOptions {
     let wrap = |w: TextureWrap| match w {
         TextureWrap::Repeat => ember_renderer::TextureWrap::Repeat,
         TextureWrap::Clamp => ember_renderer::TextureWrap::Clamp,
         TextureWrap::Mirror => ember_renderer::TextureWrap::Mirror,
     };
     SamplerOptions {
-        filter: match m.filter {
+        filter: match s.filter {
             TextureFilter::Linear => ember_renderer::TextureFilter::Linear,
             TextureFilter::Nearest => ember_renderer::TextureFilter::Nearest,
         },
-        wrap_u: wrap(m.wrap_u),
-        wrap_v: wrap(m.wrap_v),
+        wrap_u: wrap(s.wrap_u),
+        wrap_v: wrap(s.wrap_v),
     }
+}
+
+/// The renderer sampler for a material's filter and wrap modes.
+fn sampler_options(m: &Material) -> SamplerOptions {
+    sampler_from(m.sampling())
+}
+
+/// The renderer samplers of the texture slots that have their own.
+fn slot_samplers(m: &Material) -> [Option<SamplerOptions>; 5] {
+    m.texture_samplers.slots().map(|s| s.map(sampler_from))
 }
 
 /// A glTF model's own material with the entity's overrides and inline tint layered on, the
 /// same rules as [`lookdev::layer_material`] in renderer terms.
-/// Which material slot of the mesh renderer applies to primitive `index` of node `node` of
-/// the model at `path`. Slots are numbered by the primitives of the mesh renderer's own node
-/// (`own`); a LOD level drawn instead uses the slot of the own primitive with the same glTF
-/// material, so an extracted material follows the model to its coarser levels instead of
-/// landing on whatever primitive has the same position.
-fn slot_index(
+/// The slot asset of the mesh renderer that applies to primitive `index` of node `node` of
+/// the model at `path` ([`MeshRenderer::material_slot`]). Slots belong to the model of the
+/// mesh renderer's own node (`mr.mesh`): they are found by the primitive's glTF material
+/// name, else by its position in the own node; a LOD level drawn instead uses the position
+/// of the own primitive with the same glTF material, so an extracted material follows the
+/// model to its coarser levels instead of landing on whatever primitive has the same
+/// position, and a level's own materials find their slots by name.
+fn slot_asset<'a>(
     model: &ImportedModel,
-    own: &MeshSource,
+    mr: &'a MeshRenderer,
     path: &str,
     node: usize,
     index: usize,
-) -> Option<usize> {
+) -> Option<&'a str> {
+    if mr.material_slots.is_empty() {
+        return None;
+    }
     let MeshSource::Gltf {
         path: own_path,
         node: own_node,
-    } = own
+    } = &mr.mesh
     else {
         return None;
     };
     if own_path != path {
         return None;
     }
-    if *own_node == node {
-        return Some(index);
-    }
-    let material = (*model.nodes.get(node)?.primitive_materials.get(index)?)?;
-    model
-        .nodes
-        .get(*own_node)?
-        .primitive_materials
-        .iter()
-        .position(|m| *m == Some(material))
+    let material = *model.nodes.get(node)?.primitive_materials.get(index)?;
+    let position = if *own_node == node {
+        Some(index)
+    } else {
+        material.and_then(|m| {
+            model
+                .nodes
+                .get(*own_node)?
+                .primitive_materials
+                .iter()
+                .position(|o| *o == Some(m))
+        })
+    };
+    let names = &model.material_names;
+    let key = material.map_or(Cow::Borrowed(""), |m| {
+        ember_core::material_slot_key(names, m)
+    });
+    mr.material_slot(position, &key, |k| {
+        ember_core::is_material_slot_key(names, k)
+    })
 }
 
 fn layer_params(mut m: MaterialParams, mr: &MeshRenderer) -> MaterialParams {
@@ -2888,6 +3802,9 @@ mod tests {
         env.fxaa = false;
         env.ssao.direct_lighting = 0.75;
         env.shadows.max_local_shadows = 2;
+        env.ibl_tint = Vec3::new(1.0, 0.5, 0.25);
+        env.flat_ambient_color = Vec3::new(1.0, 0.5, 0.0);
+        env.flat_ambient_intensity = 0.25;
         let s = render_settings(&env);
         assert_eq!(s.tonemapper, Tonemapper::AgX);
         assert_eq!(s.exposure, 2.0);
@@ -2904,6 +3821,8 @@ mod tests {
         assert!(!s.fxaa);
         assert_eq!(s.ssao.direct_lighting_strength, 0.75);
         assert_eq!(s.shadows.max_local_shadows, 2);
+        assert_eq!(s.ibl_tint, Vec3::new(1.0, 0.5, 0.25));
+        assert_eq!(s.ambient_light, Vec3::new(0.25, 0.125, 0.0));
     }
 
     #[test]
@@ -2971,6 +3890,7 @@ mod tests {
 
     /// Slots number the primitives of the mesh renderer's own node; a LOD level uses the
     /// slot of the own primitive with the same glTF material, not the same position.
+    /// Named slots follow their material through reorders and onto a level's own materials.
     #[test]
     fn lod_levels_use_the_slot_of_their_gltf_material() {
         let node = |materials: Vec<Option<usize>>| ember_renderer::ImportedNode {
@@ -2991,22 +3911,45 @@ mod tests {
                 // A coarser level with the materials in the other order and a third one.
                 node(vec![Some(1), Some(0), Some(2), None]),
             ],
+            material_names: vec!["a".into(), "b".into(), "c".into()],
             ..ImportedModel::default()
         };
         let own = MeshSource::Gltf {
             path: "m.glb".into(),
             node: 0,
         };
-        assert_eq!(slot_index(&model, &own, "m.glb", 0, 1), Some(1));
-        assert_eq!(slot_index(&model, &own, "m.glb", 1, 0), Some(1));
-        assert_eq!(slot_index(&model, &own, "m.glb", 1, 1), Some(0));
-        assert_eq!(slot_index(&model, &own, "m.glb", 1, 2), None, "no slot");
-        assert_eq!(slot_index(&model, &own, "m.glb", 1, 3), None, "default");
-        assert_eq!(slot_index(&model, &own, "other.glb", 0, 0), None);
-        assert_eq!(
-            slot_index(&model, &MeshSource::default(), "m.glb", 0, 0),
-            None
-        );
+        // Unnamed slots (older scenes): by position.
+        let by_index = MeshRenderer {
+            mesh: own.clone(),
+            material_slots: vec![Some("0".into()), Some("1".into())],
+            ..MeshRenderer::default()
+        };
+        let slot = |mr: &MeshRenderer, path: &str, node: usize, index: usize| {
+            slot_asset(&model, mr, path, node, index).map(str::to_string)
+        };
+        assert_eq!(slot(&by_index, "m.glb", 0, 1).as_deref(), Some("1"));
+        assert_eq!(slot(&by_index, "m.glb", 1, 0).as_deref(), Some("1"));
+        assert_eq!(slot(&by_index, "m.glb", 1, 1).as_deref(), Some("0"));
+        assert_eq!(slot(&by_index, "m.glb", 1, 2), None, "no slot");
+        assert_eq!(slot(&by_index, "m.glb", 1, 3), None, "default");
+        assert_eq!(slot(&by_index, "other.glb", 0, 0), None);
+        let elsewhere = MeshRenderer {
+            mesh: MeshSource::default(),
+            ..by_index.clone()
+        };
+        assert_eq!(slot(&elsewhere, "m.glb", 0, 0), None);
+        // Named slots, written for the opposite primitive order, plus the level's own `c`.
+        let named = MeshRenderer {
+            mesh: own,
+            material_slots: vec![Some("B".into()), Some("A".into()), Some("C".into())],
+            material_slot_names: vec!["b".into(), "a".into(), "c".into()],
+            ..MeshRenderer::default()
+        };
+        assert_eq!(slot(&named, "m.glb", 0, 0).as_deref(), Some("A"));
+        assert_eq!(slot(&named, "m.glb", 0, 1).as_deref(), Some("B"));
+        assert_eq!(slot(&named, "m.glb", 1, 0).as_deref(), Some("B"));
+        assert_eq!(slot(&named, "m.glb", 1, 2).as_deref(), Some("C"));
+        assert_eq!(slot(&named, "m.glb", 1, 3), None, "default");
     }
 
     #[test]
@@ -3081,6 +4024,13 @@ mod tests {
         assert_eq!(s.filter, ember_renderer::TextureFilter::Nearest);
         assert_eq!(s.wrap_u, ember_renderer::TextureWrap::Clamp);
         assert_eq!(s.wrap_v, ember_renderer::TextureWrap::Mirror);
+        // Slots with their own sampler keep it; the others follow the material.
+        let mut own = m.clone();
+        own.texture_samplers.normal = Some(lookdev::TextureSampling::default());
+        let slots = slot_samplers(&own);
+        assert_eq!(slots[2], Some(SamplerOptions::default()));
+        assert!(slots[0].is_none() && slots[4].is_none());
+        assert_eq!(slot_samplers(&m), [None; 5]);
     }
 
     #[test]
@@ -3165,6 +4115,7 @@ mod tests {
             skin: None,
             bounds: None,
             visible: true,
+            physics: None,
         };
         let mut hidden = node("hidden", Some(0), true);
         hidden.visible = false;

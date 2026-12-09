@@ -19,7 +19,7 @@
 //! by exactly one `on_update` and exactly one `on_fixed_update`, even when
 //! the key went down and up again between two steps.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use glam::Vec2;
@@ -277,6 +277,8 @@ struct Pad {
     name: String,
     buttons: BTreeSet<GamepadButton>,
     axes: [f32; 6],
+    /// Press serial of each button (see [`InputState::gamepad_button_press_serial`]).
+    serials: BTreeMap<GamepadButton, u64>,
 }
 
 /// Edge events of one consumer rate (see the module docs).
@@ -329,6 +331,12 @@ pub struct InputState {
     frame: Edges,
     fixed: Edges,
     fixed_context: bool,
+    /// Number of presses recorded so far (the serial of the latest one).
+    presses: u64,
+    /// Serial of the latest press of each key.
+    key_serials: HashMap<Key, u64>,
+    /// Serial of the latest press of each mouse button.
+    mouse_serials: [u64; 5],
 }
 
 impl InputState {
@@ -366,6 +374,8 @@ impl InputState {
     /// Records a key press. Repeated presses of a held key are ignored.
     pub fn press_key(&mut self, key: Key) {
         if self.down.insert(key) {
+            self.presses += 1;
+            self.key_serials.insert(key, self.presses);
             self.both(|e| {
                 e.keys_pressed.insert(key);
             });
@@ -411,6 +421,14 @@ impl InputState {
         keys
     }
 
+    /// A number that changes with every press of the key (0 if it was never
+    /// pressed). Unlike the edge layers it is never cleared, so code that
+    /// remembers it can tell later whether a key held then was released and
+    /// pressed again in between (input actions use it when re-baselining).
+    pub fn key_press_serial(&self, key: Key) -> u64 {
+        self.key_serials.get(&key).copied().unwrap_or(0)
+    }
+
     /// `-1`, `0` or `1` depending on which of two keys is held.
     pub fn axis(&self, negative: Key, positive: Key) -> f32 {
         let mut v = 0.0;
@@ -430,6 +448,8 @@ impl InputState {
         let i = button.index();
         if !self.mouse_down[i] {
             self.mouse_down[i] = true;
+            self.presses += 1;
+            self.mouse_serials[i] = self.presses;
             self.both(|e| e.mouse_pressed[i] = true);
         }
     }
@@ -456,6 +476,12 @@ impl InputState {
     /// Was the mouse button released this frame (or since the last fixed step)?
     pub fn mouse_released(&self, button: MouseButton) -> bool {
         self.edges().mouse_released[button.index()]
+    }
+
+    /// A number that changes with every press of the mouse button (see
+    /// [`InputState::key_press_serial`]).
+    pub fn mouse_press_serial(&self, button: MouseButton) -> u64 {
+        self.mouse_serials[button.index()]
     }
 
     /// Sets the cursor position (pixels from the top-left of the view),
@@ -574,6 +600,8 @@ impl InputState {
     ) -> Result<(), InputError> {
         let pad = self.pads.get_mut(&id).ok_or(InputError::NotConnected(id))?;
         if pad.buttons.insert(button) {
+            self.presses += 1;
+            pad.serials.insert(button, self.presses);
             self.both(|e| {
                 e.pad_pressed.insert((id, button));
             });
@@ -658,6 +686,16 @@ impl InputState {
     /// Also true for buttons that were held when their pad disconnected.
     pub fn gamepad_button_released(&self, id: u32, button: GamepadButton) -> bool {
         self.edges().pad_released.contains(&(id, button))
+    }
+
+    /// A number that changes with every press of the button on pad `id` (0
+    /// for unknown pads and buttons never pressed; see
+    /// [`InputState::key_press_serial`]).
+    pub fn gamepad_button_press_serial(&self, id: u32, button: GamepadButton) -> u64 {
+        self.pads
+            .get(&id)
+            .and_then(|p| p.serials.get(&button).copied())
+            .unwrap_or(0)
     }
 
     /// Raw axis value of pad `id` (0 for unknown pads; no deadzone applied).
@@ -933,6 +971,29 @@ mod tests {
         assert!(!i.mouse_down(MouseButton::Left));
         i.end_fixed_step();
         assert!(!i.mouse_pressed(MouseButton::Left));
+    }
+
+    #[test]
+    fn press_serials_change_with_every_press() {
+        let mut s = InputState::new();
+        assert_eq!(s.key_press_serial(Key::A), 0);
+        s.press_key(Key::A);
+        let first = s.key_press_serial(Key::A);
+        s.press_key(Key::A); // a repeat of a held key is no press
+        assert_eq!(s.key_press_serial(Key::A), first);
+        s.end_frame();
+        s.end_fixed_step();
+        assert_eq!(s.key_press_serial(Key::A), first, "never cleared");
+        s.release_key(Key::A);
+        s.press_key(Key::A);
+        assert!(s.key_press_serial(Key::A) > first);
+        s.press_mouse(MouseButton::Right);
+        assert!(s.mouse_press_serial(MouseButton::Right) > s.key_press_serial(Key::A));
+        let pad = s.connect_gamepad("p").unwrap();
+        assert_eq!(s.gamepad_button_press_serial(pad, GamepadButton::South), 0);
+        s.press_gamepad_button(pad, GamepadButton::South).unwrap();
+        assert!(s.gamepad_button_press_serial(pad, GamepadButton::South) > 0);
+        assert_eq!(s.gamepad_button_press_serial(5, GamepadButton::South), 0);
     }
 
     #[test]

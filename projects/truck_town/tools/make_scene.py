@@ -251,8 +251,16 @@ def write_scene(rel, name, settings, doc):
     write(rel, HEADER + f"(\n  version: 2,\n  name: {ron_str(name)},\n  settings: {settings},\n  entities: [\n{body}  ],\n)\n")
 
 
-def gltf_mesh(path, node):
-    return f'(mesh: Gltf(path: "{path}", node: {node}))'
+def gltf_mesh(path, node, extra=""):
+    return f'(mesh: Gltf(path: "{path}", node: {node}){extra})'
+
+
+# Godot puts every vehicle mesh on render layer 2 and gives the blob shadow
+# decals a cull mask without it, so a car's shadow never darkens the car.
+# Ember's decal layers do the same: vehicles on layer 2, blob shadows paint
+# every layer but 2.
+VEHICLE = ", decal_layers: 2"
+BLOB_CULL_MASK = 0b11111101
 
 
 # ------------------------------------------------------------------ vehicles
@@ -273,7 +281,7 @@ def wheel(doc, parent, name, pos, radius, traction, steering, stiffness, travel=
         f"traction: {str(traction).lower()}, steering: {str(steering).lower()})"
     )
     m = doc.add("Mesh", w)
-    m.parts["mesh_renderer"] = gltf_mesh(VEHICLES, WHEEL_MESH)
+    m.parts["mesh_renderer"] = gltf_mesh(VEHICLES, WHEEL_MESH, VEHICLE)
     return w
 
 
@@ -299,15 +307,15 @@ def smoke(doc, parent):
 
 def blob_shadow(doc, parent, pos, size):
     """Godot's blob shadow Decal (projecting down its -Y, size (x, depth, z)).
-    Ember decals project along -Z: turn the box to face down. Godot keeps the
-    car out of it with a cull mask; here the box only reaches 0.5 m above the
-    wheels' contact points instead."""
+    Ember decals project along -Z: turn the box to face down. The box is
+    Godot's; its cull mask keeps the vehicles (decal layer 2) out of it."""
     e = doc.add("BlobShadow", parent)
-    e.t = (pos[0], pos[1] - 0.6, pos[2])
+    e.t = pos
     e.r = axis_angle((1, 0, 0), -math.pi / 2)
     e.parts["decal"] = (
-        f"(size: {vec((size[0], size[2], 1.2))}, color: (1.0, 1.0, 1.0, 1.0), "
-        'texture: "assets/textures/blob_shadow.png", max_angle: 80.0, depth_fade: 0.4)'
+        f"(size: {vec((size[0], size[2], size[1]))}, color: (1.0, 1.0, 1.0, 1.0), "
+        'texture: "assets/textures/blob_shadow.png", max_angle: 80.0, depth_fade: 0.4, '
+        f"cull_mask: {BLOB_CULL_MASK})"
     )
     return e
 
@@ -369,7 +377,7 @@ def vehicle_body(doc, root, mass, friction, mesh_node, collider_parts, tags=("ca
     if script:
         body.parts["script"] = '(path: "scripts/vehicle.spk")'
     m = doc.add("Mesh", body)
-    m.parts["mesh_renderer"] = gltf_mesh(VEHICLES, mesh_node)
+    m.parts["mesh_renderer"] = gltf_mesh(VEHICLES, mesh_node, VEHICLE)
     if len(collider_parts) == 1:
         size, offset = collider_parts[0]
         body.parts["collider"] = box_collider(size, offset, friction)
@@ -428,7 +436,7 @@ def trailer_truck():
                              ("TWheel3", -0.573678, -1.53277, 0.1, 28.0), ("TWheel4", -0.573678, -0.600809, 0.23, 20.0)):
         wheel(doc, trailer, name, (x, -0.402732, z), r, False, False, k)
     m = doc.add("Mesh", trailer)
-    m.parts["mesh_renderer"] = gltf_mesh(VEHICLES, TRAILER_MESH)
+    m.parts["mesh_renderer"] = gltf_mesh(VEHICLES, TRAILER_MESH, VEHICLE)
     for i, (size, offset) in enumerate([((1.24025, 1.12246, 4.19928), (-0.00484031, 0.553366, 0.0936975)),
                                         ((1.24025, 0.429309, 1.85267), (-0.00484031, -0.222499, -1.05542))]):
         s = doc.add(f"Shape{i + 1}", trailer)
@@ -474,7 +482,7 @@ def tow_truck():
         # capsule primitive is 0.5 m in radius and 2 m tall.
         vis = doc.add("Mesh", link)
         vis.s = (0.1, 0.21, 0.1)
-        vis.parts["mesh_renderer"] = f"(mesh: Primitive(Capsule), {metal})"
+        vis.parts["mesh_renderer"] = f"(mesh: Primitive(Capsule), {metal}{VEHICLE})"
         inv = invert_rigid(m)
         link.parts["joint"] = f"(kind: Ball, target: {previous.id}, anchor: {vec(apply(inv, pins[i]))})"
         previous = link

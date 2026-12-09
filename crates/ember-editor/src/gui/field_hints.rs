@@ -31,6 +31,9 @@ pub enum FieldHint {
     OptionalAsset(&'static [&'static str]),
     /// Free text that may span lines.
     Multiline,
+    /// A list of strings (a dropdown's options, fallback fonts), edited as text with one
+    /// entry per line.
+    Lines,
     /// An optional 3-vector (`null` or `[x, y, z]`) that starts at this value when enabled.
     OptionalVec3([f32; 3]),
     /// A light intensity in Ember units, shown with its physical unit as well.
@@ -71,7 +74,15 @@ pub fn hint(path: &str, key: &str) -> Option<FieldHint> {
         ("ui_text", "valign") => Enum(ALIGN_V),
         ("ui_text", "overflow") => Enum(&["Overflow", "Clip", "Ellipsis", "Shrink"]),
         ("ui_text", "font") => Asset(&[".ttf", ".otf"]),
+        ("ui_text", "fallback_fonts") => Lines,
         ("ui_text", "text") => Multiline,
+        ("ui_text", "direction") => Enum(&["Auto", "LeftToRight", "RightToLeft"]),
+        ("ui_dropdown", "options") => Lines,
+        ("ui_dropdown", "option_icons") => Lines,
+        ("ui_dropdown", "list_image") => Asset(IMAGES),
+        ("ui_dropdown", "item_image") => Asset(IMAGES),
+        ("ui_dropdown", "item_align") => Enum(ALIGN_H),
+        ("ui_dropdown", "label") => Entity,
         ("transition", "hover_image" | "pressed_image" | "disabled_image") => Asset(IMAGES),
         ("ui_toggle", "graphic") => Entity,
         ("ui_slider", "direction") => {
@@ -102,6 +113,8 @@ pub fn hint(path: &str, key: &str) -> Option<FieldHint> {
             Tagged(&[("Box", obstacle_box), ("Cylinder", obstacle_cylinder)])
         }
         ("nav_area", "volume") => OptionalVec3([1.0, 1.0, 1.0]),
+        ("nav_area", "shape") => Enum(&["Box", "Cylinder", "Polygon"]),
+        ("nav_link", "kind") => Enum(&["Straight", "Jump"]),
         ("spot_light" | "point_light", "intensity") => {
             LightIntensity(super::light_units::LightQuantity::LuminousIntensity)
         }
@@ -122,6 +135,27 @@ pub const MATERIAL_EXT: &str = ember_runtime::core::lookdev::MATERIAL_EXTENSION;
 
 /// Files accepted as a color LUT: an Adobe `.cube` file or a PNG strip.
 pub const LUT_EXTS: &[&str] = &[".cube", ".png"];
+
+/// The text a [`FieldHint::Lines`] list is edited as (one entry per line); `None` when the
+/// value is not a list of strings.
+pub fn lines_text(v: &Value) -> Option<String> {
+    let items = v.as_array()?;
+    let lines: Option<Vec<&str>> = items.iter().map(Value::as_str).collect();
+    Some(lines?.join("\n"))
+}
+
+/// The list a [`FieldHint::Lines`] text stands for: one entry per non-empty line (trailing
+/// whitespace and `\r` trimmed, at most `max` entries).
+pub fn lines_value(text: &str, max: usize) -> Value {
+    Value::Array(
+        text.lines()
+            .map(str::trim_end)
+            .filter(|l| !l.is_empty())
+            .take(max)
+            .map(|l| Value::String(l.to_string()))
+            .collect(),
+    )
+}
 
 /// Display label of a serialized variant name: `"ScreenOverlay"` → `"Screen overlay"`.
 pub fn variant_label(variant: &str) -> String {
@@ -160,7 +194,7 @@ pub fn entity_of(v: &Value) -> Option<ember_runtime::core::EntityId> {
 mod tests {
     use super::*;
     use ember_runtime::core::lookdev::{FogMode, TextureFilter, TextureWrap};
-    use ember_runtime::core::navigation::{NavGeometrySource, NavObstacleShape};
+    use ember_runtime::core::navigation::{NavGeometrySource, NavLinkKind, NavObstacleShape};
     use ember_runtime::core::ui::*;
     use serde::de::DeserializeOwned;
 
@@ -198,6 +232,7 @@ mod tests {
         check::<UiHAlign>("ui_text", "align", 3);
         check::<UiVAlign>("ui_text", "valign", 3);
         check::<UiTextOverflow>("ui_text", "overflow", 4);
+        check::<UiTextDirection>("ui_text", "direction", 3);
         check::<UiSliderDirection>("ui_slider", "direction", 4);
         check::<UiContentType>("ui_text_field", "content", 3);
         check::<UiLayoutKind>("ui_layout", "kind", 3);
@@ -206,6 +241,7 @@ mod tests {
         check::<UiFit>("ui_content_fit", "vertical", 3);
         check::<UiNavMode>("ui_navigation", "mode", 3);
         check::<NavGeometrySource>("nav_mesh_surface", "geometry", 3);
+        check::<NavLinkKind>("nav_link", "kind", 2);
         check::<FogMode>("env.fog", "mode", 3);
         check::<TextureFilter>("mesh_renderer.material", "filter", 2);
         check::<TextureWrap>("mesh_renderer.material", "wrap_u", 3);
@@ -239,12 +275,25 @@ mod tests {
     }
 
     #[test]
+    fn nav_area_shapes_are_listed_by_their_serde_names() {
+        use ember_runtime::core::NavAreaShape;
+        let Some(FieldHint::Enum(names)) = hint("nav_area", "shape") else {
+            panic!("nav_area.shape is an enum");
+        };
+        for name in names {
+            serde_json::from_value::<NavAreaShape>(serde_json::json!(name)).unwrap();
+        }
+        assert_eq!(names.len(), 3);
+    }
+
+    #[test]
     fn entity_and_asset_hints() {
         for (path, key) in [
             ("ui_toggle", "graphic"),
             ("ui_slider", "fill"),
             ("ui_slider", "handle"),
             ("ui_text_field", "text_entity"),
+            ("ui_dropdown", "label"),
             ("ui_scroll_view", "content"),
             ("ui_navigation", "left"),
         ] {
@@ -271,6 +320,30 @@ mod tests {
         assert_eq!(hint("ui_canvas", "sort_order"), None);
         // The owner is the last path segment only.
         assert_eq!(hint("fog.material", "mode"), None);
+    }
+
+    #[test]
+    fn option_lists_edit_as_lines() {
+        assert_eq!(hint("ui_dropdown", "options"), Some(FieldHint::Lines));
+        assert_eq!(hint("ui_dropdown", "option_icons"), Some(FieldHint::Lines));
+        assert_eq!(
+            hint("ui_dropdown", "item_image"),
+            Some(FieldHint::Asset(IMAGES))
+        );
+        assert_eq!(hint("ui_text", "fallback_fonts"), Some(FieldHint::Lines));
+        let v = json!(["Low", "High"]);
+        assert_eq!(lines_text(&v).as_deref(), Some("Low\nHigh"));
+        assert_eq!(lines_text(&json!([1, 2])), None, "not strings");
+        assert_eq!(lines_text(&json!("Low")), None, "not a list");
+        assert_eq!(
+            lines_value("Low\r\n\n High  \n", 10),
+            json!(["Low", " High"])
+        );
+        assert_eq!(lines_value("a\nb\nc", 2), json!(["a", "b"]));
+        // The engine reads the list back.
+        let d: UiDropdown =
+            serde_json::from_value(json!({"options": lines_value("x\ny", 10)})).unwrap();
+        assert_eq!(d.options, ["x", "y"]);
     }
 
     #[test]

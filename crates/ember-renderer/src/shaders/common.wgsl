@@ -21,7 +21,7 @@ struct DrawData {
     // Inverse transpose of the model matrix (upper 3x3 used).
     normal_matrix: mat4x4<f32>,
     base_color: vec4<f32>,
-    // rgb: emissive * strength.
+    // rgb: emissive * strength, w: decal layer bits (written by the prepass).
     emissive: vec4<f32>,
     // metallic, roughness, normal scale, occlusion strength.
     params: vec4<f32>,
@@ -32,7 +32,8 @@ struct DrawData {
     // Deformed draws: x first joint matrix, y joint count (0: not skinned), z first morph
     // weight, w morph target count (0: not morphed).
     deform: vec4<u32>,
-    // Toon shading: x bands (0 = PBR), y band smoothness, z highlight strength.
+    // Toon shading: x bands (0 = PBR), y band smoothness, z highlight strength; w: the
+    // level-of-detail cross-fade (`lod_fade_keeps`).
     toon: vec4<f32>,
     // Rim light: rgb color * strength, w falloff power.
     rim: vec4<f32>,
@@ -47,6 +48,22 @@ struct DrawData {
 @group(0) @binding(2) var<storage, read> instance_indices: array<u32>;
 @group(0) @binding(3) var<storage, read> joint_matrices: array<mat4x4<f32>>;
 @group(0) @binding(4) var<storage, read> morph_weights: array<f32>;
+
+// Level-of-detail cross-fade (`DrawItem::fade`): whether a draw fading by `fade` covers the
+// pixel at `frag` (framebuffer coordinates). Interleaved gradient noise spreads the kept
+// pixels evenly; a level fading in at t keeps the pixels below t and the one fading out
+// (-t) the others, so together they cover every pixel exactly once.
+fn lod_fade_keeps(fade: f32, frag: vec2<f32>) -> bool {
+    if fade == 0.0 {
+        return true;
+    }
+    let p = floor(frag);
+    let noise = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+    if fade > 0.0 {
+        return noise < fade;
+    }
+    return noise >= -fade;
+}
 
 // Direction from a world point towards the viewer. Orthographic cameras (camera_pos.w = 0)
 // have parallel view rays along the camera's forward axis.
@@ -70,4 +87,12 @@ fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
     let lo = x / 12.92;
     let hi = pow((x + 0.055) / 1.055, vec3<f32>(2.4));
     return select(hi, lo, x <= vec3<f32>(0.04045));
+}
+
+// A tangent-space normal from a normal-map texel: x and y from red and green, z rebuilt from
+// them. Normal maps may be stored block-compressed as two channels (BC5, whose blue reads 0),
+// so the third channel is never read.
+fn unpack_normal_map(texel: vec4<f32>) -> vec3<f32> {
+    let xy = texel.xy * 2.0 - vec2<f32>(1.0);
+    return vec3<f32>(xy, sqrt(max(1.0 - dot(xy, xy), 0.0)));
 }

@@ -7,12 +7,16 @@
 //! view's camera, remembers the previous choice per entity and view (hysteresis) and draws
 //! the chosen mesh. Keeping the measurement here (not in the renderer) respects the crate boundary:
 //! the renderer only ever sees the mesh that was picked.
+//!
+//! Cross-fades ([`LodFade`], [`advance_fade`]) are plain state too: the bridge draws both
+//! levels of a fading entity with complementary [`ember_renderer::DrawItem::fade`] values
+//! ([`LodFade::fades`]) and the renderer dithers them per pixel.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use ember_core::glam::{Mat4, Vec3};
 use ember_core::lod::{default_screen_size, parse_lod_suffix};
-use ember_core::{Lod, LodLevel, MeshSource};
+use ember_core::{Lod, LodChoice, LodLevel, MeshSource};
 use ember_renderer::{Aabb, CameraDesc};
 
 use crate::render::ModelNode;
@@ -54,6 +58,65 @@ pub fn screen_size(camera: &CameraDesc, centre: Vec3, radius: f32) -> (f32, f32)
         std::f32::consts::FRAC_PI_3
     };
     (radius / (distance * (fov * 0.5).tan()), distance)
+}
+
+/// A level-of-detail switch being cross-faded in the live view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LodFade {
+    /// What was drawn before the switch (it fades out).
+    pub from: LodChoice,
+    /// How far the fade is, in `0..1` (the new level's share of the pixels).
+    pub progress: f32,
+}
+
+impl LodFade {
+    /// The [`ember_renderer::DrawItem::fade`] values `(new level, old level)`: complementary
+    /// dither ranges, so every pixel shows exactly one of them. Never 0 (that would draw a
+    /// level whole).
+    #[must_use]
+    pub fn fades(&self) -> (f32, f32) {
+        let p = if self.progress.is_finite() {
+            self.progress.clamp(1.0 / 256.0, 1.0 - 1.0 / 256.0)
+        } else {
+            0.5
+        };
+        (p, -p)
+    }
+}
+
+/// This frame's cross-fade of an entity that draws `choice` now and drew `previous` (its
+/// choice and fade) last frame, `dt` seconds ago; `fade_time` is the sanitized
+/// [`Lod::fade_time`]. A new switch starts a fade, a switch back to the level a fade came
+/// from reverses it from where it was (no jump), and a fade ends once it is complete. The
+/// first frame and a `fade_time` of 0 switch instantly.
+#[must_use]
+pub fn advance_fade(
+    previous: Option<(LodChoice, Option<LodFade>)>,
+    choice: LodChoice,
+    fade_time: f32,
+    dt: f32,
+) -> Option<LodFade> {
+    if fade_time.is_nan() || fade_time <= 0.0 {
+        return None;
+    }
+    let (last, fade) = previous?;
+    let fade = if last == choice {
+        fade?
+    } else {
+        match fade {
+            Some(f) if f.from == choice => LodFade {
+                from: last,
+                progress: 1.0 - f.progress,
+            },
+            _ => LodFade {
+                from: last,
+                progress: 0.0,
+            },
+        }
+    };
+    let step = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+    let progress = fade.progress + step / fade_time;
+    (progress < 1.0).then_some(LodFade { progress, ..fade })
 }
 
 /// A level-of-detail group found in a model: node indices of LOD 0 and the coarser levels
@@ -158,6 +221,64 @@ pub fn lod_level_nodes(groups: &[LodGroup]) -> BTreeSet<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fades_start_advance_reverse_and_end() {
+        use super::{LodFade, advance_fade};
+        use ember_core::LodChoice::{Culled, Level};
+        // The first frame and a zero fade time switch instantly.
+        assert_eq!(advance_fade(None, Level(1), 0.5, 0.1), None);
+        assert_eq!(
+            advance_fade(Some((Level(0), None)), Level(1), 0.0, 0.1),
+            None
+        );
+        assert_eq!(
+            advance_fade(Some((Level(0), None)), Level(1), f32::NAN, 0.1),
+            None
+        );
+        // A switch starts a fade from the old level, advanced by this frame's time.
+        let f = advance_fade(Some((Level(0), None)), Level(1), 0.5, 0.1).unwrap();
+        assert_eq!(f.from, Level(0));
+        assert!((f.progress - 0.2).abs() < 1e-6);
+        // It keeps going while the choice stays, and ends when complete.
+        let f = advance_fade(Some((Level(1), Some(f))), Level(1), 0.5, 0.2).unwrap();
+        assert!((f.progress - 0.6).abs() < 1e-6);
+        assert_eq!(
+            advance_fade(Some((Level(1), Some(f))), Level(1), 0.5, 0.2),
+            None
+        );
+        // Switching back mid-fade reverses it from where it was.
+        let back = advance_fade(Some((Level(1), Some(f))), Level(0), 0.5, 0.0).unwrap();
+        assert_eq!(back.from, Level(1));
+        assert!((back.progress - 0.4).abs() < 1e-6);
+        // A third level starts over from the level drawn last.
+        let other = advance_fade(Some((Level(1), Some(f))), Culled, 0.5, 0.0).unwrap();
+        assert_eq!((other.from, other.progress), (Level(1), 0.0));
+        // Garbage time does not advance.
+        let stuck = advance_fade(Some((Level(1), Some(f))), Level(1), 0.5, f32::NAN).unwrap();
+        assert_eq!(stuck.progress, f.progress);
+        // The draw fades are complementary and never 0.
+        let (new, old) = LodFade {
+            from: Level(0),
+            progress: 0.0,
+        }
+        .fades();
+        assert!(new > 0.0 && old == -new);
+        let (new, _) = LodFade {
+            from: Level(0),
+            progress: f32::NAN,
+        }
+        .fades();
+        assert_eq!(new, 0.5);
+        assert!(
+            LodFade {
+                from: Level(0),
+                progress: 2.0
+            }
+            .fades()
+            .0 < 1.0
+        );
+    }
+
     use ember_core::glam::Quat;
     use ember_core::{LodChoice, Transform};
 
@@ -172,6 +293,7 @@ mod tests {
             skin: None,
             bounds: None,
             visible: true,
+            physics: None,
         }
     }
 

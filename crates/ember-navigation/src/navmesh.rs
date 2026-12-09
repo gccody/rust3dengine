@@ -1,6 +1,12 @@
 //! The runtime navigation mesh: a grid of tiles of convex polygons, stitched together
 //! along tile borders, plus off-mesh links.
 //!
+//! Off-mesh links have a [`LinkKind`]: walked in a straight line (ladders, ramps the bake
+//! missed), jumped along a parabolic arc (gaps, ledges, drops) or crossed instantly
+//! (teleporters). The traversal length of every link (the arc length for jumps) is
+//! computed once when the link is attached, so path costs and agents use the same
+//! number without recomputing the curve.
+//!
 //! Tiles can be replaced one at a time (local rebakes for carving obstacles); every slot
 //! carries a *salt* that is part of each polygon reference, so references held by agents
 //! into a replaced tile become invalid instead of silently pointing at a different
@@ -222,6 +228,102 @@ impl PolyVerts {
     }
 }
 
+/// Segments of the polyline that approximates a jump arc (for its length and drawing).
+pub const ARC_SEGMENTS: usize = 16;
+
+/// Highest jump arc accepted (m above the higher end of the link).
+pub const MAX_JUMP_HEIGHT: f32 = 1000.0;
+
+/// How agents traverse an off-mesh link.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum LinkKind {
+    /// Along the straight line from entry to exit at the agent's speed (ladders, ramps).
+    #[default]
+    Straight,
+    /// Along a parabolic arc whose apex is `height` meters above the higher end (gaps,
+    /// ledges, drops). Progress is uniform in the horizontal direction, like a thrown
+    /// body, so the arc reads as a real jump.
+    Jump {
+        /// Apex height above the higher end of the link (m, ≥ 0).
+        height: f32,
+    },
+    /// Instantly from entry to exit (teleporters, doors to another place).
+    Teleport,
+}
+
+impl LinkKind {
+    /// Short lowercase name (`"straight"`, `"jump"`, `"teleport"`), e.g. for scripts.
+    pub fn name(self) -> &'static str {
+        match self {
+            LinkKind::Straight => "straight",
+            LinkKind::Jump { .. } => "jump",
+            LinkKind::Teleport => "teleport",
+        }
+    }
+
+    /// Are the values usable (a finite, non-negative jump height up to
+    /// [`MAX_JUMP_HEIGHT`])?
+    pub fn is_valid(self) -> bool {
+        match self {
+            LinkKind::Jump { height } => {
+                height.is_finite() && (0.0..=MAX_JUMP_HEIGHT).contains(&height)
+            }
+            _ => true,
+        }
+    }
+
+    /// The point at progress `t` (clamped to `[0, 1]`) of the traversal from `from` to
+    /// `to`: on the arc for jumps, on the line otherwise (teleports jump at the end, but
+    /// the line is what a debug view draws).
+    pub fn point(self, from: Vec3, to: Vec3, t: f32) -> Vec3 {
+        let t = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut p = from.lerp(to, t);
+        if let LinkKind::Jump { height } = self {
+            p.y = jump_arc_height(from.y, to.y, height, t);
+        }
+        p
+    }
+
+    /// Length of the traversal from `from` to `to`: the arc length for jumps (a
+    /// [`ARC_SEGMENTS`]-segment polyline), the distance otherwise.
+    pub fn length(self, from: Vec3, to: Vec3) -> f32 {
+        match self {
+            LinkKind::Jump { height } if height > 0.0 => {
+                let mut len = 0.0;
+                let mut prev = from;
+                for k in 1..=ARC_SEGMENTS {
+                    let p = self.point(from, to, k as f32 / ARC_SEGMENTS as f32);
+                    len += p.distance(prev);
+                    prev = p;
+                }
+                len
+            }
+            _ => from.distance(to),
+        }
+    }
+}
+
+/// Height at progress `t` of the parabola from height `a` (t = 0) to `b` (t = 1) whose
+/// apex is `height` above `max(a, b)`.
+///
+/// With `y(t) = a + q t + c t²`, `y(1) = b` and a maximum of `apex` at `t* = -q / 2c`
+/// give `q = 2 (p + sqrt(p (p - d)))` and `c = d - q`, where `d = b - a` and
+/// `p = apex - a ≥ max(0, d)`; `t*` always lies in `[0, 1]`.
+fn jump_arc_height(a: f32, b: f32, height: f32, t: f32) -> f32 {
+    let d = b - a;
+    let p = a.max(b) + height.max(0.0) - a;
+    if p <= 1e-6 {
+        return a + d * t;
+    }
+    let q = 2.0 * (p + (p * (p - d)).max(0.0).sqrt());
+    let c = d - q;
+    a + q * t + c * t * t
+}
+
 /// An off-mesh connection: a jump, drop, ladder or teleporter between two points of the
 /// mesh that walking cannot connect.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -238,8 +340,8 @@ pub struct OffMeshLink {
     pub cost: f32,
     /// Area type (filters can exclude it, its cost applies too).
     pub area: u8,
-    /// Agents jump to the end instantly instead of moving along the link.
-    pub teleport: bool,
+    /// How agents traverse it.
+    pub kind: LinkKind,
     /// Caller data (e.g. the entity that defines the link).
     pub user_id: u64,
 }
@@ -255,6 +357,9 @@ pub struct LinkConnection {
     pub start: Vec3,
     /// End point on the mesh.
     pub end: Vec3,
+    /// Traversal length between the two points on the mesh ([`LinkKind::length`]): what
+    /// path costs and agents use.
+    pub length: f32,
 }
 
 /// A connection from a polygon to a neighbouring node.
@@ -304,6 +409,7 @@ pub struct NavMesh {
     offmesh_conn: Vec<LinkConnection>,
     link_salt: u32,
     version: u64,
+    agent_type: u32,
 }
 
 impl NavMesh {
@@ -327,7 +433,20 @@ impl NavMesh {
             offmesh_conn: Vec::new(),
             link_salt: 1,
             version: 1,
+            agent_type: 0,
         }
+    }
+
+    /// The caller-defined agent type this mesh was baked for (0 by default). Games bake
+    /// one mesh per agent size (radius, height, step, slope); the type tells them apart
+    /// and is stored in `.navmesh` files.
+    pub fn agent_type(&self) -> u32 {
+        self.agent_type
+    }
+
+    /// Sets the agent type (see [`NavMesh::agent_type`]).
+    pub fn set_agent_type(&mut self, agent_type: u32) {
+        self.agent_type = agent_type;
     }
 
     /// Grid placement.
@@ -422,7 +541,8 @@ impl NavMesh {
     }
 
     /// Replaces many tiles at once (cheaper than [`NavMesh::set_tile`] in a loop: links
-    /// are rebuilt once). Inconsistent or out-of-grid tiles are skipped and counted.
+    /// are rebuilt once); tiles without polygons clear their cell. Inconsistent or
+    /// out-of-grid tiles are skipped and counted.
     pub fn set_tiles(&mut self, tiles: Vec<NavTile>) -> usize {
         let mut rejected = 0;
         let mut affected = Vec::new();
@@ -547,6 +667,7 @@ impl NavMesh {
                     && l.cost.is_finite()
                     && l.cost >= 0.0
                     && (l.area as usize) < MAX_AREAS
+                    && l.kind.is_valid()
             })
             .take(MAX_OFF_MESH_LINKS)
             .collect();
@@ -579,11 +700,14 @@ impl NavMesh {
         let all = QueryFilter::default();
         let s = self.find_nearest_poly(l.start, ext, &all);
         let e = self.find_nearest_poly(l.end, ext, &all);
+        let start = s.map_or(l.start, |(_, p)| p);
+        let end = e.map_or(l.end, |(_, p)| p);
         LinkConnection {
             start_poly: s.map(|(r, _)| r),
             end_poly: e.map(|(r, _)| r),
-            start: s.map_or(l.start, |(_, p)| p),
-            end: e.map_or(l.end, |(_, p)| p),
+            start,
+            end,
+            length: l.kind.length(start, end),
         }
     }
 
@@ -762,6 +886,15 @@ impl NavMesh {
         }
     }
 
+    /// Traversal length of a link node ([`LinkConnection::length`]; the same in both
+    /// directions). `None` for polygons and invalid references.
+    pub fn link_length(&self, r: NodeRef) -> Option<f32> {
+        if !r.is_link() || !self.is_valid(r) {
+            return None;
+        }
+        self.offmesh_conn.get(r.index()).map(|c| c.length)
+    }
+
     /// Area of a node.
     pub fn area_of(&self, r: NodeRef) -> Option<u8> {
         if r.is_link() {
@@ -828,9 +961,46 @@ impl NavMesh {
 
     /// Height of the detail surface of polygon `r` at `p` (x, z), if `p` is over it.
     pub fn poly_height(&self, r: NodeRef, p: Vec3) -> Option<f32> {
+        self.poly_surface(r, p).map(|(h, _)| h)
+    }
+
+    /// Upward unit normal of the surface of polygon `r` around `p` (x, z), if `p` is over
+    /// it: the slope an agent standing there is on (e.g. to tilt it with the ground).
+    ///
+    /// The detail triangles are voxelised (their heights snap to cells), so one triangle's
+    /// normal is noisy; this averages the normals of the polygon's detail triangles,
+    /// weighted by their area and by `1 / (1 + (d / radius)²)` of their distance `d` from
+    /// `p`, so the result follows the ground over about `radius` (an agent's footprint).
+    pub fn poly_normal(&self, r: NodeRef, p: Vec3, radius: f32) -> Option<Vec3> {
+        let (_, under) = self.poly_surface(r, p)?;
+        let (tile, poly) = self.poly(r)?;
+        let radius = if radius.is_finite() {
+            radius.max(0.01)
+        } else {
+            1.0
+        };
+        let mut sum = Vec3::ZERO;
+        for [a, b, c] in tile.detail_triangles(poly) {
+            // Twice the area times the unit normal.
+            let n = (b - a).cross(c - a);
+            let n = if n.y < 0.0 { -n } else { n };
+            let centre = (a + b + c) / 3.0;
+            let d2 = (centre.x - p.x).powi(2) + (centre.z - p.z).powi(2);
+            sum += n / (1.0 + d2 / (radius * radius));
+        }
+        Some(sum.try_normalize().unwrap_or(under))
+    }
+
+    /// Height and upward normal of the detail triangle of polygon `r` under `p`.
+    fn poly_surface(&self, r: NodeRef, p: Vec3) -> Option<(f32, Vec3)> {
         let (tile, poly) = self.poly(r)?;
         let q = Vec3::new(p.x, 0.0, p.z);
-        let mut nearest: Option<(f32, f32)> = None;
+        let normal = |a: Vec3, b: Vec3, c: Vec3| {
+            let n = (b - a).cross(c - a);
+            let n = if n.y < 0.0 { -n } else { n };
+            n.try_normalize().unwrap_or(Vec3::Y)
+        };
+        let mut nearest: Option<(f32, f32, [Vec3; 3])> = None;
         for [a, b, c] in tile.detail_triangles(poly) {
             let area = area2(a, b, c);
             if area <= 1e-12 {
@@ -842,16 +1012,16 @@ impl NavMesh {
             let h = a.y * w0 + b.y * w1 + c.y * w2;
             const EPS: f32 = -1e-3;
             if w0 >= EPS && w1 >= EPS && w2 >= EPS {
-                return Some(h);
+                return Some((h, normal(a, b, c)));
             }
             let outside = -(w0.min(0.0) + w1.min(0.0) + w2.min(0.0));
-            if nearest.is_none_or(|(d, _)| outside < d) {
-                nearest = Some((outside, h));
+            if nearest.is_none_or(|(d, _, _)| outside < d) {
+                nearest = Some((outside, h, [a, b, c]));
             }
         }
         // On the polygon boundary, rounding can miss every triangle: use the closest one.
         if point_in_poly(tile.poly_verts(poly).as_slice(), p, 1e-3) {
-            return nearest.map(|(_, h)| h);
+            return nearest.map(|(_, h, [a, b, c])| (h, normal(a, b, c)));
         }
         None
     }
@@ -1001,6 +1171,44 @@ mod tests {
         assert!(f.passes(3));
         assert_eq!(f.min_cost(), 1.0);
         assert!(!f.passes(40));
+    }
+
+    #[test]
+    fn jump_arcs_meet_both_ends_and_peak_at_the_height() {
+        for (a, b, h) in [
+            (Vec3::ZERO, Vec3::new(4.0, 0.0, 0.0), 1.0),
+            (Vec3::ZERO, Vec3::new(3.0, 2.0, 0.0), 0.5),
+            (Vec3::new(0.0, 3.0, 0.0), Vec3::new(0.0, 0.0, 2.0), 0.25),
+            (Vec3::ZERO, Vec3::new(2.0, 0.0, 0.0), 0.0),
+        ] {
+            let k = LinkKind::Jump { height: h };
+            assert!(k.point(a, b, 0.0).distance(a) < 1e-5);
+            assert!(k.point(a, b, 1.0).distance(b) < 1e-4);
+            let top = (0..=1000)
+                .map(|i| k.point(a, b, i as f32 / 1000.0).y)
+                .fold(f32::MIN, f32::max);
+            assert!(
+                (top - (a.y.max(b.y) + h)).abs() < 1e-3,
+                "{a} {b} {h}: {top}"
+            );
+            // Horizontal progress is uniform.
+            let mid = k.point(a, b, 0.5);
+            assert!((mid.x - (a.x + b.x) * 0.5).abs() < 1e-5);
+            // The arc is longer than the chord (or equal when flat).
+            let len = k.length(a, b);
+            assert!(len + 1e-4 >= a.distance(b), "{len}");
+            if h > 0.0 {
+                assert!(len > a.distance(b) + 0.01);
+            }
+        }
+        assert_eq!(LinkKind::Straight.length(Vec3::ZERO, Vec3::X * 3.0), 3.0);
+        assert_eq!(
+            LinkKind::Straight.point(Vec3::ZERO, Vec3::X * 2.0, 0.5),
+            Vec3::X
+        );
+        assert!(!LinkKind::Jump { height: f32::NAN }.is_valid());
+        assert!(!LinkKind::Jump { height: -1.0 }.is_valid());
+        assert_eq!(LinkKind::Teleport.name(), "teleport");
     }
 
     #[test]

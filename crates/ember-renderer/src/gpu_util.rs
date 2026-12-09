@@ -32,6 +32,7 @@ pub(crate) mod src {
     pub const CUSTOM_BIND_STUB: &str = include_str!("shaders/custom_bind_stub.wgsl");
     pub const DECAL: &str = include_str!("shaders/decal.wgsl");
     pub const DECAL_APPLY: &str = include_str!("shaders/decal_apply.wgsl");
+    pub const NORMAL_PACK: &str = include_str!("shaders/normal_pack.wgsl");
     pub const SKY: &str = include_str!("shaders/sky.wgsl");
     pub const LINES: &str = include_str!("shaders/lines.wgsl");
     pub const PARTICLES: &str = include_str!("shaders/particles.wgsl");
@@ -44,6 +45,7 @@ pub(crate) mod src {
     pub const DOF: &str = include_str!("shaders/dof.wgsl");
     pub const MIPGEN: &str = include_str!("shaders/mipgen.wgsl");
     pub const FXAA: &str = include_str!("shaders/fxaa.wgsl");
+    pub const UPSCALE: &str = include_str!("shaders/upscale.wgsl");
     pub const EXPOSURE: &str = include_str!("shaders/exposure.wgsl");
     pub const MSAA_RESOLVE: &str = include_str!("shaders/msaa_resolve.wgsl");
     pub const IBL_COMMON: &str = include_str!("shaders/ibl_common.wgsl");
@@ -537,6 +539,69 @@ pub(crate) fn upload_rgba8(
     }
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     Ok(GpuTexture { texture, view })
+}
+
+/// Uploads a block-compressed texture ([`crate::texture_compress`]) with its levels. The
+/// caller checks that the device supports the format.
+pub(crate) fn upload_compressed(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &crate::texture_compress::CompressedTexture,
+    label: &str,
+) -> Result<GpuTexture, RenderError> {
+    if !texture.is_consistent() {
+        return Err(RenderError::InvalidInput(format!(
+            "texture '{label}': compressed levels do not match its size {}x{}",
+            texture.width, texture.height
+        )));
+    }
+    let (width, height) = (texture.width, texture.height);
+    let max = device.limits().max_texture_dimension_2d;
+    if width > max || height > max {
+        return Err(RenderError::LimitExceeded(format!(
+            "texture '{label}' is {width}x{height}, device maximum is {max}"
+        )));
+    }
+    let format = texture.wgpu_format();
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let gpu = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size,
+        mip_level_count: texture.levels.len() as u32,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for (level, bytes) in texture.levels.iter().enumerate() {
+        let level = level as u32;
+        // Levels smaller than a block still copy whole blocks.
+        let extent = size
+            .mip_level_size(level, wgpu::TextureDimension::D2)
+            .physical_size(format);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &gpu,
+                mip_level: level,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(extent.width / 4 * 16),
+                rows_per_image: Some(extent.height / 4),
+            },
+            extent,
+        );
+    }
+    let view = gpu.create_view(&wgpu::TextureViewDescriptor::default());
+    Ok(GpuTexture { texture: gpu, view })
 }
 
 /// WebGPU guarantees 16 sampled textures per shader stage.

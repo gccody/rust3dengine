@@ -50,7 +50,9 @@ fn helper(a: float, b: float) -> float { return a * b }   // params need types
   `length normalized dot cross distance lerp`, quat `inverse slerp rotate
   to_euler`, `quat.from_axis_angle`, `quat.look_rotation`; strings `len
   contains starts_with ends_with to_upper to_lower find substring replace
-  split`, `[str].join(sep)`, `a.copy()`/`m.copy()` (deep copies).
+  split`, `[str].join(sep)`, `a.copy()`/`m.copy()` (deep copies),
+  `a.sort()`/`a.reverse()` (in place; sort on `[int]`/`[float]`/`[str]`),
+  `keys.sorted_indices()` (order other arrays by a key array).
 
 ## Structured data, modules and messages
 
@@ -133,6 +135,7 @@ tween.ease("quad_out", t)  tween.vec3(a, b, t, "back_out")  tween.quat(a, b, t, 
 ui.text/rect/image/button(...) (immediate HUD)   retained UI entities (docs/ui.md):
 fn on_ui_click(e: entity)  on_ui_value_changed(e, v: float)  on_ui_text_changed(e, t: str)  on_ui_submit(e, t: str)
 on_ui_hover(e, entered: bool)  on_ui_focus(e, focused: bool)  on_ui_cancel(e)   (bubble to the nearest ancestor script)
+on_ui_selection_changed(e, index: int, text: str)   ui.get_selected(e) set_selected(e, i) set_options(e, ["a", "b"])
 ui.set_text(e, s) set_value(e, v) set_on(e, b) set_fill(e, f) set_visible(e, b) focus(e) pointer_over_ui()
 scene.load_async(path)  scene.progress()  scene.is_loading()  self.persistent = true
 scene.load_additive(path) -> int  scene.unload(handle)  scene.is_loaded(handle)

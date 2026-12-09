@@ -26,7 +26,7 @@
       name: "Mesh",
       parent: 2,
       transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
-      mesh_renderer: (mesh: Gltf(path: "assets/models/vehicles.glb", node: 3)),
+      mesh_renderer: (mesh: Gltf(path: "assets/models/vehicles.glb", node: 3), decal_layers: 2),
     ),
     (
       id: 4,
@@ -40,7 +40,7 @@
       name: "Mesh",
       parent: 4,
       transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
-      mesh_renderer: (mesh: Gltf(path: "assets/models/vehicles.glb", node: 2)),
+      mesh_renderer: (mesh: Gltf(path: "assets/models/vehicles.glb", node: 2), decal_layers: 2),
     ),
     (
       id: 6,
@@ -54,7 +54,7 @@
       name: "Mesh",
       parent: 6,
       transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
-      mesh_renderer: (mesh: Gltf(path: "assets/models/vehicles.glb", node: 2)),
+      mesh_renderer: (mesh: Gltf(path: "assets/models/vehicles.glb", node: 2), decal_layers: 2),
     ),
     (
       id: 8,
@@ -68,7 +68,7 @@
       name: "Mesh",
       parent: 8,
       transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
-      mesh_renderer: (mesh: Gltf(path: "assets/models/vehicles.glb", node: 2)),
+      mesh_renderer: (mesh: Gltf(path: "assets/models/vehicles.glb", node: 2), decal_layers: 2),
     ),
     (
       id: 10,
@@ -82,7 +82,7 @@
       name: "Mesh",
       parent: 10,
       transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
-      mesh_renderer: (mesh: Gltf(path: "assets/models/vehicles.glb", node: 2)),
+      mesh_renderer: (mesh: Gltf(path: "assets/models/vehicles.glb", node: 2), decal_layers: 2),
     ),
     (
       id: 12,
@@ -95,8 +95,8 @@
       id: 13,
       name: "BlobShadow",
       parent: 2,
-      transform: (translation: (0.001696, -0.822867, 0.145518), rotation: (-0.707107, 0.0, 0.0, 0.707107), scale: (1.0, 1.0, 1.0)),
-      decal: (size: (1.6, 3.0, 1.2), color: (1.0, 1.0, 1.0, 1.0), texture: "assets/textures/blob_shadow.png", max_angle: 80.0, depth_fade: 0.4),
+      transform: (translation: (0.001696, -0.222867, 0.145518), rotation: (-0.707107, 0.0, 0.0, 0.707107), scale: (1.0, 1.0, 1.0)),
+      decal: (size: (1.6, 3.0, 4.0), color: (1.0, 1.0, 1.0, 1.0), texture: "assets/textures/blob_shadow.png", max_angle: 80.0, depth_fade: 0.4, cull_mask: 253),
     ),
     (
       id: 14,
@@ -128,7 +128,7 @@
       name: "Mesh",
       parent: 16,
       transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.1, 0.21, 0.1)),
-      mesh_renderer: (mesh: Primitive(Capsule), material: (base_color: (0.361, 0.361, 0.361, 1.0), metallic: 1.0, roughness: 0.5)),
+      mesh_renderer: (mesh: Primitive(Capsule), material: (base_color: (0.361, 0.361, 0.361, 1.0), metallic: 1.0, roughness: 0.5), decal_layers: 2),
     ),
     (
       id: 18,
@@ -144,7 +144,7 @@
       name: "Mesh",
       parent: 18,
       transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.1, 0.21, 0.1)),
-      mesh_renderer: (mesh: Primitive(Capsule), material: (base_color: (0.361, 0.361, 0.361, 1.0), metallic: 1.0, roughness: 0.5)),
+      mesh_renderer: (mesh: Primitive(Capsule), material: (base_color: (0.361, 0.361, 0.361, 1.0), metallic: 1.0, roughness: 0.5), decal_layers: 2),
     ),
     (
       id: 20,
@@ -160,7 +160,7 @@
       name: "Mesh",
       parent: 20,
       transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.1, 0.21, 0.1)),
-      mesh_renderer: (mesh: Primitive(Capsule), material: (base_color: (0.361, 0.361, 0.361, 1.0), metallic: 1.0, roughness: 0.5)),
+      mesh_renderer: (mesh: Primitive(Capsule), material: (base_color: (0.361, 0.361, 0.361, 1.0), metallic: 1.0, roughness: 0.5), decal_layers: 2),
     ),
     (
       id: 22,
@@ -176,7 +176,7 @@
       name: "Mesh",
       parent: 22,
       transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.1, 0.21, 0.1)),
-      mesh_renderer: (mesh: Primitive(Capsule), material: (base_color: (0.361, 0.361, 0.361, 1.0), metallic: 1.0, roughness: 0.5)),
+      mesh_renderer: (mesh: Primitive(Capsule), material: (base_color: (0.361, 0.361, 0.361, 1.0), metallic: 1.0, roughness: 0.5), decal_layers: 2),
     ),
     (
       id: 24,
@@ -192,7 +192,7 @@
       name: "Mesh",
       parent: 24,
       transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.1, 0.21, 0.1)),
-      mesh_renderer: (mesh: Primitive(Capsule), material: (base_color: (0.361, 0.361, 0.361, 1.0), metallic: 1.0, roughness: 0.5)),
+      mesh_renderer: (mesh: Primitive(Capsule), material: (base_color: (0.361, 0.361, 0.361, 1.0), metallic: 1.0, roughness: 0.5), decal_layers: 2),
     ),
     (
       id: 26,
@@ -209,7 +209,7 @@
       name: "Mesh",
       parent: 26,
       transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
-      mesh_renderer: (mesh: Gltf(path: "assets/models/vehicles.glb", node: 4)),
+      mesh_renderer: (mesh: Gltf(path: "assets/models/vehicles.glb", node: 4), decal_layers: 2),
     ),
     (
       id: 28,
@@ -223,7 +223,7 @@
       name: "Mesh",
       parent: 28,
       transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
-      mesh_renderer: (mesh: Gltf(path: "assets/models/vehicles.glb", node: 2)),
+      mesh_renderer: (mesh: Gltf(path: "assets/models/vehicles.glb", node: 2), decal_layers: 2),
     ),
     (
       id: 30,
@@ -237,7 +237,7 @@
       name: "Mesh",
       parent: 30,
       transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
-      mesh_renderer: (mesh: Gltf(path: "assets/models/vehicles.glb", node: 2)),
+      mesh_renderer: (mesh: Gltf(path: "assets/models/vehicles.glb", node: 2), decal_layers: 2),
     ),
     (
       id: 32,
@@ -251,7 +251,7 @@
       name: "Mesh",
       parent: 32,
       transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
-      mesh_renderer: (mesh: Gltf(path: "assets/models/vehicles.glb", node: 2)),
+      mesh_renderer: (mesh: Gltf(path: "assets/models/vehicles.glb", node: 2), decal_layers: 2),
     ),
     (
       id: 34,
@@ -265,14 +265,14 @@
       name: "Mesh",
       parent: 34,
       transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
-      mesh_renderer: (mesh: Gltf(path: "assets/models/vehicles.glb", node: 2)),
+      mesh_renderer: (mesh: Gltf(path: "assets/models/vehicles.glb", node: 2), decal_layers: 2),
     ),
     (
       id: 36,
       name: "BlobShadow",
       parent: 26,
-      transform: (translation: (0.001696, -0.722867, 0.02518), rotation: (-0.707107, 0.0, 0.0, 0.707107), scale: (1.0, 1.0, 1.0)),
-      decal: (size: (1.6, 3.0, 1.2), color: (1.0, 1.0, 1.0, 1.0), texture: "assets/textures/blob_shadow.png", max_angle: 80.0, depth_fade: 0.4),
+      transform: (translation: (0.001696, -0.122867, 0.02518), rotation: (-0.707107, 0.0, 0.0, 0.707107), scale: (1.0, 1.0, 1.0)),
+      decal: (size: (1.6, 3.0, 4.0), color: (1.0, 1.0, 1.0, 1.0), texture: "assets/textures/blob_shadow.png", max_angle: 80.0, depth_fade: 0.4, cull_mask: 253),
     ),
     (
       id: 37,

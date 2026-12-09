@@ -28,12 +28,15 @@
 //!   parse ([`MeshProcessing::layout_only`]) and a full parse always agree.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
-use glam::{DMat4, DVec3, DVec4, Vec3};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use glam::{DVec3, Vec3};
 
 use crate::gltf_import::{GltfNode, GltfPrimitive, GltfScene};
-use crate::mesh::{MeshData, SkinVertex, Vertex};
+use crate::mesh::{MeshData, MorphTarget, SkinVertex, Vertex};
 
 /// Largest triangle count a mesh may have for levels of detail to be simplified (the
 /// levels of bigger meshes reuse the full mesh and a warning is reported; simplification
@@ -140,77 +143,179 @@ fn has_lod_suffix(name: &str) -> bool {
 /// Applies `p` to every mesh of `scene` and appends the generated level-of-detail meshes
 /// and nodes. Problems that do not stop the import are added to `scene.warnings`.
 pub fn process_scene(scene: &mut GltfScene, p: &MeshProcessing) {
-    let _ = process_scene_traced(scene, p);
+    let _ = process_scene_traced(scene, p, None);
+}
+
+/// How far a [`process_scene`] run is, shared with other threads (an editor shows it while a
+/// worker processes a big model). Work is counted in triangles: every primitive's
+/// normals and optimisation, and every triangle a simplification removes.
+#[derive(Debug, Default)]
+pub struct ProcessProgress {
+    done: AtomicU64,
+    total: AtomicU64,
+}
+
+impl ProcessProgress {
+    /// The finished fraction, 0–1 (0 before the work is known).
+    #[must_use]
+    pub fn fraction(&self) -> f32 {
+        let total = self.total.load(AtomicOrdering::Relaxed);
+        if total == 0 {
+            return 0.0;
+        }
+        (self.done.load(AtomicOrdering::Relaxed) as f64 / total as f64).clamp(0.0, 1.0) as f32
+    }
+
+    fn plan(&self, work: u64) {
+        self.total.fetch_add(work, AtomicOrdering::Relaxed);
+    }
+
+    fn advance(&self, work: u64) {
+        self.done.fetch_add(work, AtomicOrdering::Relaxed);
+    }
+}
+
+/// [`process_scene`] reporting to `progress`.
+pub fn process_scene_with_progress(
+    scene: &mut GltfScene,
+    p: &MeshProcessing,
+    progress: &ProcessProgress,
+) {
+    let _ = process_scene_traced(scene, p, Some(progress));
 }
 
 /// [`process_scene`], returning the source node of every appended node (in order), for
 /// the geometry cache ([`crate::geometry_cache`]).
-pub(crate) fn process_scene_traced(scene: &mut GltfScene, p: &MeshProcessing) -> Vec<usize> {
+///
+/// Primitives are independent, so their normals, optimisation and levels of detail are
+/// computed on rayon's thread pool; results are collected in document order, so the
+/// output does not depend on the number of threads.
+pub(crate) fn process_scene_traced(
+    scene: &mut GltfScene,
+    p: &MeshProcessing,
+    progress: Option<&ProcessProgress>,
+) -> Vec<usize> {
+    use rayon::prelude::*;
     if p.is_identity() {
         return Vec::new();
     }
-    if p.build_geometry {
-        for prims in &mut scene.meshes {
-            for prim in prims.iter_mut() {
-                process_mesh(&mut prim.mesh, p);
-            }
+    let levels = p.lod_count_clamped() as usize;
+    let sources = if levels > 0 {
+        lod_sources(scene)
+    } else {
+        Vec::new()
+    };
+    // Each distinct mesh of a source node is simplified once (meshes shared by several
+    // nodes too), in document order, with its triangle count.
+    let mut lod_meshes: Vec<(usize, usize)> = Vec::new();
+    let mut seen = FxHashSet::default();
+    for &i in &sources {
+        if let Some(m) = scene.nodes[i].mesh
+            && seen.insert(m)
+        {
+            let triangles = scene.meshes[m]
+                .iter()
+                .map(|g| g.mesh.triangle_count())
+                .sum();
+            lod_meshes.push((m, triangles));
         }
     }
-    let levels = p.lod_count_clamped() as usize;
+    if let Some(progress) = progress {
+        let mut work: u64 = 0;
+        if p.build_geometry {
+            work += scene
+                .meshes
+                .iter()
+                .flatten()
+                .map(|g| g.mesh.triangle_count() as u64)
+                .sum::<u64>();
+            // A chain of levels removes all but `reduction^levels` of the triangles.
+            let removed = 1.0 - f64::from(p.reduction_clamped()).powi(levels as i32);
+            work += lod_meshes
+                .iter()
+                .filter(|(_, t)| *t <= MAX_SIMPLIFY_TRIANGLES)
+                .map(|(_, t)| (*t as f64 * removed) as u64)
+                .sum::<u64>();
+        }
+        progress.plan(work.max(1));
+    }
+    if p.build_geometry {
+        scene.meshes.par_iter_mut().flatten().for_each(|prim| {
+            process_mesh(&mut prim.mesh, p);
+            if let Some(progress) = progress {
+                progress.advance(prim.mesh.triangle_count() as u64);
+            }
+        });
+    }
     if levels == 0 {
         return Vec::new();
     }
-    let sources = lod_sources(scene);
-    // Generated meshes per original mesh index (a mesh shared by several nodes is
-    // simplified once).
-    let mut generated: HashMap<usize, Vec<usize>> = HashMap::new();
     let reduction = p.reduction_clamped();
-    for &i in &sources {
-        let Some(mesh) = scene.nodes[i].mesh else {
-            continue;
-        };
-        if generated.contains_key(&mesh) {
-            continue;
-        }
-        let list = if p.build_geometry {
-            let source = scene.meshes[mesh].clone();
-            let triangles: usize = source.iter().map(|g| g.mesh.triangle_count()).sum();
-            if triangles > MAX_SIMPLIFY_TRIANGLES {
+    // Generated meshes per original mesh index.
+    let mut generated: HashMap<usize, Vec<usize>> = HashMap::new();
+    if p.build_geometry {
+        for &(m, triangles) in &lod_meshes {
+            if triangles > MAX_SIMPLIFY_TRIANGLES
+                && let Some(&node) = sources.iter().find(|&&i| scene.nodes[i].mesh == Some(m))
+            {
                 scene.warnings.push(format!(
                     "mesh of node '{}' has {triangles} triangles; levels of detail are simplified for meshes up to {MAX_SIMPLIFY_TRIANGLES}, its levels reuse the full mesh",
-                    scene.nodes[i].name
+                    scene.nodes[node].name
                 ));
-                vec![mesh; levels]
-            } else {
-                let mut out = Vec::with_capacity(levels);
-                let mut previous = source;
-                for _ in 0..levels {
-                    let level: Vec<GltfPrimitive> = previous
-                        .iter()
-                        .map(|g| {
-                            let target = ((g.mesh.triangle_count() as f32 * reduction).round()
-                                as usize)
-                                .max(1);
-                            let mut mesh = simplify(&g.mesh, target);
-                            if p.optimize {
-                                optimize(&mut mesh);
-                            }
-                            GltfPrimitive {
-                                mesh,
-                                material: g.material,
-                            }
-                        })
-                        .collect();
-                    scene.meshes.push(level.clone());
-                    out.push(scene.meshes.len() - 1);
-                    previous = level;
-                }
-                out
             }
-        } else {
-            vec![mesh; levels]
-        };
-        generated.insert(mesh, list);
+        }
+        // Every (mesh, primitive) chain in parallel: `chains[k][prim][level]`.
+        let meshes = &scene.meshes;
+        let chains: Vec<Option<Vec<Vec<MeshData>>>> = lod_meshes
+            .par_iter()
+            .map(|&(m, triangles)| {
+                (triangles <= MAX_SIMPLIFY_TRIANGLES).then(|| {
+                    meshes[m]
+                        .par_iter()
+                        .map(|g| {
+                            let report = |removed: usize| {
+                                if let Some(progress) = progress {
+                                    progress.advance(removed as u64);
+                                }
+                            };
+                            let mut chain = simplify_chain(&g.mesh, levels, reduction, &report);
+                            if p.optimize {
+                                chain.par_iter_mut().for_each(optimize);
+                            }
+                            chain
+                        })
+                        .collect()
+                })
+            })
+            .collect();
+        for (&(m, _), chain) in lod_meshes.iter().zip(chains) {
+            let list = match chain {
+                None => vec![m; levels],
+                Some(mut per_prim) => {
+                    let materials: Vec<Option<usize>> =
+                        scene.meshes[m].iter().map(|g| g.material).collect();
+                    let mut out = Vec::with_capacity(levels);
+                    for level in 0..levels {
+                        let prims = per_prim
+                            .iter_mut()
+                            .zip(&materials)
+                            .map(|(chain, &material)| GltfPrimitive {
+                                mesh: std::mem::take(&mut chain[level]),
+                                material,
+                            })
+                            .collect();
+                        scene.meshes.push(prims);
+                        out.push(scene.meshes.len() - 1);
+                    }
+                    out
+                }
+            };
+            generated.insert(m, list);
+        }
+    } else {
+        for &(m, _) in &lod_meshes {
+            generated.insert(m, vec![m; levels]);
+        }
     }
     // Level-major: the node of source `s` at level `k` (1-based) is always
     // `original + (k - 1) * sources.len() + s`, whatever the level count.
@@ -224,6 +329,7 @@ pub(crate) fn process_scene_traced(scene: &mut GltfScene, p: &MeshProcessing) ->
             let lod = GltfNode {
                 name: format!("{}_LOD{}", node.name, level + 1),
                 mesh: Some(mesh),
+                physics: None,
                 ..node.clone()
             };
             scene.nodes.push(lod);
@@ -327,12 +433,29 @@ fn triangles(mesh: &MeshData) -> Vec<[usize; 3]> {
         .collect()
 }
 
+/// Position ids of every vertex (vertices at exactly the same point share one) and the
+/// number of distinct positions.
+fn position_ids(mesh: &MeshData) -> (Vec<usize>, usize) {
+    let mut ids: FxHashMap<[u32; 3], usize> =
+        FxHashMap::with_capacity_and_hasher(mesh.vertices.len(), Default::default());
+    let of = mesh
+        .vertices
+        .iter()
+        .map(|v| {
+            let next = ids.len();
+            *ids.entry(position_key(v.position)).or_insert(next)
+        })
+        .collect();
+    (of, ids.len())
+}
+
 /// Smooth vertex normals with a crease angle (degrees): each triangle corner averages the
 /// angle-weighted normals of the triangles around its position whose facing is within
 /// `angle` of its own triangle's, so edges sharper than the angle stay hard. Vertices split
 /// by texture seams keep their own texture coordinates; corners that end up with the same
 /// vertex and normal are shared again. Out-of-range triangles are dropped.
 pub fn smooth_normals(mesh: &mut MeshData, angle: f32) {
+    use rayon::prelude::*;
     let angle = if angle.is_finite() {
         angle.clamp(0.0, 180.0)
     } else {
@@ -340,51 +463,77 @@ pub fn smooth_normals(mesh: &mut MeshData, angle: f32) {
     };
     let cos = angle.to_radians().cos() - 1e-5;
     let tris = triangles(mesh);
-    let mut pos_ids: HashMap<[u32; 3], usize> = HashMap::new();
-    let pos_of: Vec<usize> = mesh
-        .vertices
-        .iter()
-        .map(|v| {
-            let next = pos_ids.len();
-            *pos_ids.entry(position_key(v.position)).or_insert(next)
+    let (pos_of, positions) = position_ids(mesh);
+    // Unit normal and corner angles of every triangle.
+    let faces: Vec<(Vec3, [f32; 3])> = tris
+        .par_iter()
+        .map(|t| {
+            let p = t.map(|i| Vec3::from(mesh.vertices[i].position));
+            let n = (p[1] - p[0]).cross(p[2] - p[0]);
+            let n = if n.is_finite() {
+                n.normalize_or_zero()
+            } else {
+                Vec3::ZERO
+            };
+            let corners = [0, 1, 2].map(|k| {
+                let e1 = p[(k + 1) % 3] - p[k];
+                let e2 = p[(k + 2) % 3] - p[k];
+                let corner = e1.angle_between(e2);
+                if corner.is_finite() { corner } else { 0.0 }
+            });
+            (n, corners)
         })
         .collect();
-    // Triangles around each position with the corner angle they have there.
-    let mut faces_at: Vec<Vec<(usize, f32)>> = vec![Vec::new(); pos_ids.len()];
-    let mut unit_n = Vec::with_capacity(tris.len());
-    for (f, t) in tris.iter().enumerate() {
-        let p = t.map(|i| Vec3::from(mesh.vertices[i].position));
-        let n = (p[1] - p[0]).cross(p[2] - p[0]);
-        unit_n.push(if n.is_finite() {
-            n.normalize_or_zero()
-        } else {
-            Vec3::ZERO
-        });
-        for k in 0..3 {
-            let e1 = p[(k + 1) % 3] - p[k];
-            let e2 = p[(k + 2) % 3] - p[k];
-            let corner = e1.angle_between(e2);
-            let corner = if corner.is_finite() { corner } else { 0.0 };
-            let list = &mut faces_at[pos_of[t[k]]];
-            if list.last().map(|e| e.0) != Some(f) {
-                list.push((f, corner));
-            }
+    // Triangles around each position with the corner angle they have there, in triangle
+    // order (compressed rows: `start[p]..start[p] + len[p]`).
+    let mut start = vec![0usize; positions + 1];
+    for t in &tris {
+        for &v in t {
+            start[pos_of[v] + 1] += 1;
         }
     }
+    for i in 0..positions {
+        start[i + 1] += start[i];
+    }
+    let mut len = vec![0usize; positions];
+    let mut around: Vec<(u32, f32)> = vec![(0, 0.0); start[positions]];
+    for (f, t) in tris.iter().enumerate() {
+        for k in 0..3 {
+            let p = pos_of[t[k]];
+            let row = start[p];
+            // A triangle touching the position twice (degenerate) counts once.
+            if len[p] > 0 && around[row + len[p] - 1].0 == f as u32 {
+                continue;
+            }
+            around[row + len[p]] = (f as u32, faces[f].1[k]);
+            len[p] += 1;
+        }
+    }
+    let corner_normals: Vec<[Vec3; 3]> = tris
+        .par_iter()
+        .enumerate()
+        .map(|(f, t)| {
+            t.map(|v| {
+                let p = pos_of[v];
+                let mut sum = Vec3::ZERO;
+                for &(g, corner) in &around[start[p]..start[p] + len[p]] {
+                    let g = g as usize;
+                    if g == f || faces[g].0.dot(faces[f].0) >= cos {
+                        sum += faces[g].0 * corner;
+                    }
+                }
+                let original = Vec3::from(mesh.vertices[v].normal);
+                sum.normalize_or(original.normalize_or(Vec3::Y))
+            })
+        })
+        .collect();
     let mut vertices = Vec::with_capacity(mesh.vertices.len());
     let mut sources = Vec::with_capacity(mesh.vertices.len());
-    let mut lookup: HashMap<(usize, [u32; 3]), u32> = HashMap::new();
+    let mut lookup: FxHashMap<(usize, [u32; 3]), u32> =
+        FxHashMap::with_capacity_and_hasher(mesh.vertices.len(), Default::default());
     let mut indices = Vec::with_capacity(tris.len() * 3);
-    for (f, t) in tris.iter().enumerate() {
-        for &v in t {
-            let mut sum = Vec3::ZERO;
-            for &(g, corner) in &faces_at[pos_of[v]] {
-                if g == f || unit_n[g].dot(unit_n[f]) >= cos {
-                    sum += unit_n[g] * corner;
-                }
-            }
-            let original = Vec3::from(mesh.vertices[v].normal);
-            let n = sum.normalize_or(original.normalize_or(Vec3::Y));
+    for (t, normals) in tris.iter().zip(&corner_normals) {
+        for (&v, n) in t.iter().zip(normals) {
             let key = (v, n.to_array().map(f32::to_bits));
             let index = *lookup.entry(key).or_insert_with(|| {
                 let mut vertex = mesh.vertices[v];
@@ -399,43 +548,72 @@ pub fn smooth_normals(mesh: &mut MeshData, angle: f32) {
     rebuild(mesh, vertices, &sources, indices);
 }
 
+/// Every attribute of every vertex as fixed-size rows of 32-bit words (vertex, skin
+/// weights, morph deltas; missing data reads as zero), and the row length: vertices with
+/// equal rows are identical.
+fn vertex_keys(mesh: &MeshData) -> (Vec<u32>, usize) {
+    use rayon::prelude::*;
+    const VERTEX_WORDS: usize = size_of::<Vertex>() / 4;
+    const SKIN_WORDS: usize = size_of::<SkinVertex>() / 4;
+    let skin_words = if mesh.skin.is_some() { SKIN_WORDS } else { 0 };
+    let morph_words: usize = mesh
+        .morph_targets
+        .iter()
+        .map(|t| if t.normals.is_empty() { 3 } else { 6 })
+        .sum();
+    let stride = VERTEX_WORDS + skin_words + morph_words;
+    let mut keys = vec![0u32; mesh.vertices.len() * stride];
+    keys.par_chunks_mut(stride.max(1))
+        .enumerate()
+        .for_each(|(i, row)| {
+            let v = &mesh.vertices[i];
+            row[..VERTEX_WORDS]
+                .copy_from_slice(bytemuck::cast_slice::<Vertex, u32>(std::slice::from_ref(v)));
+            let mut at = VERTEX_WORDS;
+            if let Some(skin) = &mesh.skin {
+                let s = skin.get(i).copied().unwrap_or_default();
+                row[at..at + SKIN_WORDS].copy_from_slice(bytemuck::cast_slice::<SkinVertex, u32>(
+                    std::slice::from_ref(&s),
+                ));
+                at += SKIN_WORDS;
+            }
+            for t in &mesh.morph_targets {
+                let p = t.positions.get(i).copied().unwrap_or_default();
+                row[at..at + 3].copy_from_slice(&p.map(f32::to_bits));
+                at += 3;
+                if !t.normals.is_empty() {
+                    let n = t.normals.get(i).copied().unwrap_or_default();
+                    row[at..at + 3].copy_from_slice(&n.map(f32::to_bits));
+                    at += 3;
+                }
+            }
+        });
+    (keys, stride)
+}
+
 /// Merges exactly identical vertices (every attribute, skin weights and morph deltas
 /// included), drops triangles that repeat a vertex or index out of range, reorders the
 /// triangles for a [`CACHE_SIZE`]-entry vertex cache and renumbers the vertices in the order
 /// the triangles first use them (unused vertices are dropped).
 pub fn optimize(mesh: &mut MeshData) {
     // 1. Weld identical vertices.
-    let mut keys: HashMap<Vec<u32>, u32> = HashMap::new();
+    let (keys, stride) = vertex_keys(mesh);
+    let mut ids: FxHashMap<&[u32], u32> =
+        FxHashMap::with_capacity_and_hasher(mesh.vertices.len(), Default::default());
     let mut remap = Vec::with_capacity(mesh.vertices.len());
     let mut welded = Vec::new();
     let mut sources = Vec::new();
     for (i, v) in mesh.vertices.iter().enumerate() {
-        let mut key: Vec<u32> =
-            bytemuck::cast_slice::<Vertex, u32>(std::slice::from_ref(v)).to_vec();
-        if let Some(skin) = &mesh.skin {
-            let s = skin.get(i).copied().unwrap_or_default();
-            key.extend(bytemuck::cast_slice::<SkinVertex, u32>(
-                std::slice::from_ref(&s),
-            ));
-        }
-        for t in &mesh.morph_targets {
-            key.extend(
-                t.positions
-                    .get(i)
-                    .into_iter()
-                    .flatten()
-                    .map(|c| c.to_bits()),
-            );
-            key.extend(t.normals.get(i).into_iter().flatten().map(|c| c.to_bits()));
-        }
+        let key = &keys[i * stride..(i + 1) * stride];
         let next = welded.len() as u32;
-        let id = *keys.entry(key).or_insert_with(|| {
+        let id = *ids.entry(key).or_insert_with(|| {
             welded.push(*v);
             sources.push(i);
             next
         });
         remap.push(id);
     }
+    drop(ids);
     // 2. Valid, non-degenerate triangles.
     let tris: Vec<[u32; 3]> = triangles(mesh)
         .into_iter()
@@ -481,24 +659,32 @@ fn vertex_score(cache_position: Option<usize>, valence: usize) -> f32 {
 /// Triangle order for a [`CACHE_SIZE`]-entry LRU vertex cache (Tom Forsyth, "Linear-Speed
 /// Vertex Cache Optimisation"). Deterministic: ties go to the lower triangle index.
 fn cache_order(tris: &[[u32; 3]], vertex_count: usize) -> Vec<usize> {
-    let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); vertex_count];
+    // Remaining triangles of each vertex as compressed rows: `start[v]..start[v] +
+    // live[v]` (a used triangle is swapped out of the live part).
+    let mut start = vec![0usize; vertex_count + 1];
+    for tri in tris {
+        for &v in tri {
+            start[v as usize + 1] += 1;
+        }
+    }
+    for i in 0..vertex_count {
+        start[i + 1] += start[i];
+    }
+    let mut live = vec![0usize; vertex_count];
+    let mut adjacency = vec![0u32; start[vertex_count]];
     for (t, tri) in tris.iter().enumerate() {
         for &v in tri {
-            adjacency[v as usize].push(t);
+            let v = v as usize;
+            adjacency[start[v] + live[v]] = t as u32;
+            live[v] += 1;
         }
     }
     let mut cache_pos: Vec<Option<usize>> = vec![None; vertex_count];
-    let mut score: Vec<f32> = adjacency
-        .iter()
-        .map(|a| vertex_score(None, a.len()))
-        .collect();
-    let mut tri_score: Vec<f32> = tris
-        .iter()
-        .map(|t| t.iter().map(|&v| score[v as usize]).sum())
-        .collect();
+    let mut score: Vec<f32> = live.iter().map(|&n| vertex_score(None, n)).collect();
     let mut emitted = vec![false; tris.len()];
     let mut order = Vec::with_capacity(tris.len());
     let mut cache: Vec<u32> = Vec::with_capacity(CACHE_SIZE + 3);
+    let mut evicted: Vec<u32> = Vec::with_capacity(3);
     let mut scan = 0usize;
     let mut best: Option<usize> = None;
     while order.len() < tris.len() {
@@ -518,42 +704,45 @@ fn cache_order(tris: &[[u32; 3]], vertex_count: usize) -> Vec<usize> {
         emitted[t] = true;
         order.push(t);
         for &v in &tris[t] {
-            let list = &mut adjacency[v as usize];
-            if let Some(i) = list.iter().position(|&x| x == t) {
-                list.swap_remove(i);
+            let vi = v as usize;
+            let row = &mut adjacency[start[vi]..start[vi] + live[vi]];
+            if let Some(i) = row.iter().position(|&x| x as usize == t) {
+                let last = row.len() - 1;
+                row.swap(i, last);
+                live[vi] -= 1;
             }
             if let Some(i) = cache.iter().position(|&x| x == v) {
                 cache.remove(i);
             }
             cache.insert(0, v);
         }
-        let evicted: Vec<u32> = if cache.len() > CACHE_SIZE {
-            cache.split_off(CACHE_SIZE)
-        } else {
-            Vec::new()
-        };
+        evicted.clear();
+        if cache.len() > CACHE_SIZE {
+            evicted.extend(cache.drain(CACHE_SIZE..));
+        }
         for &v in &evicted {
             cache_pos[v as usize] = None;
         }
         for (i, &v) in cache.iter().enumerate() {
             cache_pos[v as usize] = Some(i);
         }
-        // Rescore the vertices whose cache position or valence changed, then their
-        // triangles, and pick the best triangle touching the cache.
+        // Rescore the vertices whose cache position or valence changed, then pick the best
+        // triangle touching the cache.
         let mut best_score = f32::NEG_INFINITY;
         for &v in cache.iter().chain(&evicted) {
             let v = v as usize;
-            score[v] = vertex_score(cache_pos[v], adjacency[v].len());
+            score[v] = vertex_score(cache_pos[v], live[v]);
         }
-        for &v in cache.iter().chain(&evicted) {
-            for &u in &adjacency[v as usize] {
+        for &v in &cache {
+            let v = v as usize;
+            for &u in &adjacency[start[v]..start[v] + live[v]] {
+                let u = u as usize;
                 let s: f32 = tris[u].iter().map(|&x| score[x as usize]).sum();
-                tri_score[u] = s;
                 let better = match best {
                     None => true,
                     Some(b) => s > best_score || (s == best_score && u < b),
                 };
-                if cache_pos[v as usize].is_some() && better {
+                if better {
                     best = Some(u);
                     best_score = s;
                 }
@@ -578,23 +767,63 @@ enum Kind {
     Locked,
 }
 
-/// A quadric (symmetric 4×4 error matrix) in double precision.
-#[derive(Clone, Copy, Debug, Default)]
-struct Quadric(DMat4);
+/// A quadric (symmetric 4×4 error matrix) in double precision, stored as its ten distinct
+/// entries (upper triangle, row by row): adding two and evaluating one are the inner loop
+/// of the simplification.
+#[derive(Clone, Copy, Debug)]
+struct Quadric([f64; 10]);
+
+impl Default for Quadric {
+    /// Every position starts from the identity, not from zero: a small cost (`|p|² + 1`)
+    /// that grows with the number of positions merged into a target, so collapses spread
+    /// over the surface instead of piling onto one vertex (long thin fans that drift
+    /// inside out over many steps).
+    fn default() -> Self {
+        Self([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0])
+    }
+}
 
 impl Quadric {
     fn plane(n: DVec3, d: f64, weight: f64) -> Self {
-        let p = DVec4::new(n.x, n.y, n.z, d);
-        Self(DMat4::from_cols(p * p.x, p * p.y, p * p.z, p * p.w) * weight)
+        let (a, b, c) = (n.x, n.y, n.z);
+        Self(
+            [
+                a * a,
+                a * b,
+                a * c,
+                a * d,
+                b * b,
+                b * c,
+                b * d,
+                c * c,
+                c * d,
+                d * d,
+            ]
+            .map(|v| v * weight),
+        )
     }
 
     fn add(&mut self, o: &Self) {
-        self.0 += o.0;
+        for (a, b) in self.0.iter_mut().zip(&o.0) {
+            *a += b;
+        }
     }
 
-    fn error(&self, p: DVec3) -> f64 {
-        let v = DVec4::new(p.x, p.y, p.z, 1.0);
-        v.dot(self.0 * v).max(0.0)
+    /// The error of the summed quadric `self + o` at `p`.
+    fn error_with(&self, o: &Self, p: DVec3) -> f64 {
+        let q: [f64; 10] = std::array::from_fn(|i| self.0[i] + o.0[i]);
+        let (x, y, z) = (p.x, p.y, p.z);
+        let e = q[0] * x * x
+            + 2.0 * q[1] * x * y
+            + 2.0 * q[2] * x * z
+            + 2.0 * q[3] * x
+            + q[4] * y * y
+            + 2.0 * q[5] * y * z
+            + 2.0 * q[6] * y
+            + q[7] * z * z
+            + 2.0 * q[8] * z
+            + q[9];
+        e.max(0.0)
     }
 }
 
@@ -604,27 +833,130 @@ struct Candidate {
     cost: f64,
     from: usize,
     to: usize,
-    version: u32,
 }
 
-impl PartialEq for Candidate {
-    fn eq(&self, o: &Self) -> bool {
-        self.cmp(o) == Ordering::Equal
+impl Candidate {
+    /// Whether `self` collapses before `o`.
+    fn before(&self, o: &Self) -> bool {
+        self.cost
+            .total_cmp(&o.cost)
+            .then_with(|| self.from.cmp(&o.from))
+            .then_with(|| self.to.cmp(&o.to))
+            == Ordering::Less
     }
 }
-impl Eq for Candidate {}
-impl PartialOrd for Candidate {
-    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
-        Some(self.cmp(o))
-    }
+
+/// The cheapest collapse of every position, as a binary min-heap indexed by position: a
+/// position's candidate is replaced in place when its neighbourhood changes, so the queue
+/// never holds stale entries (a lazy heap grew to several entries per position, and
+/// popping the dead ones cost more than the collapses).
+struct CandidateQueue {
+    heap: Vec<Candidate>,
+    /// Heap index of each position's candidate (`u32::MAX`: none).
+    slot: Vec<u32>,
 }
-impl Ord for Candidate {
-    fn cmp(&self, o: &Self) -> Ordering {
-        // Reversed: BinaryHeap is a max-heap.
-        o.cost
-            .total_cmp(&self.cost)
-            .then_with(|| o.from.cmp(&self.from))
-            .then_with(|| o.to.cmp(&self.to))
+
+impl CandidateQueue {
+    fn new(positions: usize, candidates: Vec<Candidate>) -> Self {
+        let mut q = Self {
+            heap: candidates,
+            slot: vec![u32::MAX; positions],
+        };
+        for (i, c) in q.heap.iter().enumerate() {
+            q.slot[c.from] = i as u32;
+        }
+        for i in (0..q.heap.len() / 2).rev() {
+            q.sift_down(i);
+        }
+        q
+    }
+
+    fn place(&mut self, i: usize) {
+        self.slot[self.heap[i].from] = i as u32;
+    }
+
+    fn sift_up(&mut self, mut i: usize) {
+        while i > 0 {
+            let parent = (i - 1) / 2;
+            if !self.heap[i].before(&self.heap[parent]) {
+                break;
+            }
+            self.heap.swap(i, parent);
+            self.place(i);
+            i = parent;
+        }
+        self.place(i);
+    }
+
+    fn sift_down(&mut self, mut i: usize) {
+        let n = self.heap.len();
+        loop {
+            let (l, r) = (2 * i + 1, 2 * i + 2);
+            let mut first = i;
+            if l < n && self.heap[l].before(&self.heap[first]) {
+                first = l;
+            }
+            if r < n && self.heap[r].before(&self.heap[first]) {
+                first = r;
+            }
+            if first == i {
+                break;
+            }
+            self.heap.swap(i, first);
+            self.place(i);
+            i = first;
+        }
+        self.place(i);
+    }
+
+    /// Sets the candidate of `c.from`, replacing the one it had.
+    fn set(&mut self, c: Candidate) {
+        match self.slot[c.from] {
+            u32::MAX => {
+                self.heap.push(c);
+                self.sift_up(self.heap.len() - 1);
+            }
+            i => {
+                let i = i as usize;
+                let earlier = c.before(&self.heap[i]);
+                self.heap[i] = c;
+                if earlier {
+                    self.sift_up(i);
+                } else {
+                    self.sift_down(i);
+                }
+            }
+        }
+    }
+
+    /// Drops the candidate of position `p`, if it has one.
+    fn remove(&mut self, p: usize) {
+        let i = self.slot[p];
+        if i == u32::MAX {
+            return;
+        }
+        self.slot[p] = u32::MAX;
+        let i = i as usize;
+        let last = self.heap.len() - 1;
+        if i == last {
+            self.heap.pop();
+            return;
+        }
+        self.heap.swap(i, last);
+        self.heap.pop();
+        let moved = self.heap[i];
+        if i > 0 && moved.before(&self.heap[(i - 1) / 2]) {
+            self.sift_up(i);
+        } else {
+            self.sift_down(i);
+        }
+    }
+
+    /// Takes the cheapest candidate.
+    fn pop(&mut self) -> Option<Candidate> {
+        let top = *self.heap.first()?;
+        self.remove(top.from);
+        Some(top)
     }
 }
 
@@ -642,12 +974,20 @@ struct Simplifier {
     quadrics: Vec<Quadric>,
     kind: Vec<Kind>,
     /// Border and seam edges (position pairs, smaller first).
-    special_edges: std::collections::HashSet<(usize, usize)>,
+    special_edges: FxHashSet<(usize, usize)>,
     /// Position removed by a collapse.
     removed: Vec<bool>,
-    version: Vec<u32>,
-    /// Vertex replacing each vertex (itself while alive).
-    vertex_target: Vec<usize>,
+}
+
+/// Reused buffers of a simplification (neighbour lists are needed for every candidate, so
+/// allocating them each time cost more than the geometry).
+#[derive(Default)]
+struct Scratch {
+    a: Vec<usize>,
+    b: Vec<usize>,
+    faces: Vec<usize>,
+    moved: Vec<(usize, usize)>,
+    dead_at: Vec<usize>,
 }
 
 fn edge(a: usize, b: usize) -> (usize, usize) {
@@ -656,21 +996,14 @@ fn edge(a: usize, b: usize) -> (usize, usize) {
 
 impl Simplifier {
     fn new(mesh: &MeshData) -> Self {
-        let mut pos_ids: HashMap<[u32; 3], usize> = HashMap::new();
-        let mut positions = Vec::new();
-        let pos_of: Vec<usize> = mesh
-            .vertices
-            .iter()
-            .map(|v| {
-                let next = positions.len();
-                *pos_ids.entry(position_key(v.position)).or_insert_with(|| {
-                    positions.push(Vec3::from(v.position).as_dvec3());
-                    next
-                })
-            })
-            .collect();
-        let mut verts_at = vec![Vec::new(); positions.len()];
+        use rayon::prelude::*;
+        let (pos_of, count) = position_ids(mesh);
+        let mut positions = vec![DVec3::ZERO; count];
+        let mut verts_at = vec![Vec::new(); count];
         for (v, &p) in pos_of.iter().enumerate() {
+            if verts_at[p].is_empty() {
+                positions[p] = Vec3::from(mesh.vertices[v].position).as_dvec3();
+            }
             verts_at[p].push(v);
         }
         let tris: Vec<Option<[usize; 3]>> = triangles(mesh)
@@ -683,8 +1016,10 @@ impl Simplifier {
             .collect();
         let mut faces_at = vec![Vec::new(); positions.len()];
         let mut quadrics = vec![Quadric::default(); positions.len()];
-        // Edge (positions) -> the triangles using it with their vertex pair.
-        let mut edges: HashMap<(usize, usize), Vec<(usize, (usize, usize))>> = HashMap::new();
+        // Every triangle edge as (positions, triangle, its vertex pair), sorted so the uses
+        // of one edge are adjacent and in triangle order.
+        let mut edges: Vec<((usize, usize), usize, (usize, usize))> =
+            Vec::with_capacity(tris.len() * 3);
         for (f, t) in tris.iter().enumerate() {
             let Some(t) = t else { continue };
             let p = t.map(|v| pos_of[v]);
@@ -703,17 +1038,17 @@ impl Simplifier {
                 let (va, vb) = (t[k], t[(k + 1) % 3]);
                 let (pa, pb) = (pos_of[va], pos_of[vb]);
                 let pair = if pa < pb { (va, vb) } else { (vb, va) };
-                edges.entry(edge(pa, pb)).or_default().push((f, pair));
+                edges.push((edge(pa, pb), f, pair));
             }
         }
+        edges.par_sort_unstable_by_key(|&(e, f, _)| (e, f));
         let mut kind = vec![Kind::Interior; positions.len()];
-        let mut special_edges = std::collections::HashSet::new();
+        let mut special_edges = FxHashSet::default();
         let mut border = vec![false; positions.len()];
         let mut seam = vec![false; positions.len()];
         let mut locked = vec![false; positions.len()];
-        let mut sorted: Vec<_> = edges.into_iter().collect();
-        sorted.sort_by_key(|(e, _)| *e);
-        for ((pa, pb), uses) in sorted {
+        for uses in edges.chunk_by(|x, y| x.0 == y.0) {
+            let (pa, pb) = uses[0].0;
             match uses.len() {
                 1 => {
                     border[pa] = true;
@@ -721,7 +1056,7 @@ impl Simplifier {
                     special_edges.insert((pa, pb));
                     // Keep the border in place: a plane through the edge, perpendicular to
                     // the face, weighted strongly.
-                    let f = uses[0].0;
+                    let f = uses[0].1;
                     if let Some(t) = tris[f] {
                         let p = t.map(|v| positions[pos_of[v]]);
                         let fn_ = (p[1] - p[0]).cross(p[2] - p[0]);
@@ -736,7 +1071,7 @@ impl Simplifier {
                     }
                 }
                 2 => {
-                    if uses[0].1 != uses[1].1 {
+                    if uses[0].2 != uses[1].2 {
                         seam[pa] = true;
                         seam[pb] = true;
                         special_edges.insert((pa, pb));
@@ -770,8 +1105,6 @@ impl Simplifier {
             kind,
             special_edges,
             removed: vec![false; n],
-            version: vec![0; n],
-            vertex_target: (0..mesh.vertices.len()).collect(),
         }
     }
 
@@ -788,17 +1121,17 @@ impl Simplifier {
             .filter(|&f| self.tris[f].is_some())
     }
 
-    /// Positions sharing a live triangle with `p`.
-    fn neighbours(&self, p: usize) -> Vec<usize> {
-        let mut out: Vec<usize> = self
-            .faces(p)
-            .filter_map(|f| self.tris[f])
-            .flat_map(|t| t.map(|v| self.pos_of[v]))
-            .filter(|&q| q != p)
-            .collect();
+    /// Positions sharing a live triangle with `p`, sorted, into `out`.
+    fn neighbours(&self, p: usize, out: &mut Vec<usize>) {
+        out.clear();
+        out.extend(
+            self.faces(p)
+                .filter_map(|f| self.tris[f])
+                .flat_map(|t| t.map(|v| self.pos_of[v]))
+                .filter(|&q| q != p),
+        );
         out.sort_unstable();
         out.dedup();
-        out
     }
 
     fn allowed(&self, from: usize, to: usize) -> bool {
@@ -809,37 +1142,36 @@ impl Simplifier {
         }
     }
 
-    /// The cheapest allowed collapse of `from`, if any.
-    fn best(&self, from: usize) -> Option<Candidate> {
+    /// The cheapest allowed collapse of `from`, if any (`scratch`: a reused buffer).
+    fn best(&self, from: usize, scratch: &mut Vec<usize>) -> Option<Candidate> {
         if self.removed[from] || self.kind[from] == Kind::Locked {
             return None;
         }
+        self.neighbours(from, scratch);
         let mut best: Option<Candidate> = None;
-        for to in self.neighbours(from) {
+        for &to in scratch.iter() {
             if !self.allowed(from, to) {
                 continue;
             }
-            let mut q = self.quadrics[from];
-            q.add(&self.quadrics[to]);
-            let cost = q.error(self.positions[to]);
+            let cost = self.quadrics[from].error_with(&self.quadrics[to], self.positions[to]);
             if best.is_none_or(|b| cost < b.cost) {
-                best = Some(Candidate {
-                    cost,
-                    from,
-                    to,
-                    version: self.version[from],
-                });
+                best = Some(Candidate { cost, from, to });
             }
         }
         best
     }
 
     /// Whether moving `from` onto `to` keeps the surface manifold and no triangle flips.
-    fn valid(&self, from: usize, to: usize) -> bool {
+    fn valid(&self, from: usize, to: usize, scratch: &mut Scratch) -> bool {
         // Link condition: the shared neighbours are exactly the triangles' third corners.
-        let a = self.neighbours(from);
-        let b = self.neighbours(to);
-        let common = a.iter().filter(|x| b.binary_search(x).is_ok()).count();
+        self.neighbours(from, &mut scratch.a);
+        self.neighbours(to, &mut scratch.b);
+        let b = &scratch.b;
+        let common = scratch
+            .a
+            .iter()
+            .filter(|x| b.binary_search(x).is_ok())
+            .count();
         let shared = self
             .faces(from)
             .filter(|&f| self.tris[f].is_some_and(|t| t.iter().any(|&v| self.pos_of[v] == to)))
@@ -891,18 +1223,25 @@ impl Simplifier {
     }
 
     /// Collapses `from` onto `to`. Returns the number of triangles removed.
-    fn collapse(&mut self, from: usize, to: usize, mesh: &MeshData) -> usize {
-        let moved: Vec<(usize, usize)> = self.verts_at[from]
-            .iter()
-            .map(|&v| (v, self.vertex_target(v, to, mesh)))
-            .collect();
+    fn collapse(
+        &mut self,
+        from: usize,
+        to: usize,
+        mesh: &MeshData,
+        scratch: &mut Scratch,
+    ) -> usize {
+        scratch.moved.clear();
+        for &v in &self.verts_at[from] {
+            scratch.moved.push((v, self.vertex_target(v, to, mesh)));
+        }
         let mut removed = 0;
-        let mut dead_at = Vec::new();
-        let faces: Vec<usize> = self.faces(from).collect();
-        for f in faces {
+        scratch.dead_at.clear();
+        scratch.faces.clear();
+        scratch.faces.extend(self.faces(from));
+        for &f in &scratch.faces {
             let Some(mut t) = self.tris[f] else { continue };
             for v in &mut t {
-                if let Some(&(_, w)) = moved.iter().find(|(m, _)| m == v) {
+                if let Some(&(_, w)) = scratch.moved.iter().find(|(m, _)| m == v) {
                     *v = w;
                 }
             }
@@ -910,19 +1249,16 @@ impl Simplifier {
             if p[0] == p[1] || p[1] == p[2] || p[0] == p[2] {
                 self.tris[f] = None;
                 removed += 1;
-                dead_at.extend(p);
+                scratch.dead_at.extend(p);
             } else {
                 self.tris[f] = Some(t);
                 self.faces_at[to].push(f);
             }
         }
-        for (v, w) in moved {
-            self.vertex_target[v] = w;
-        }
         // Keep the lists of the positions that lost triangles short.
-        dead_at.sort_unstable();
-        dead_at.dedup();
-        for q in dead_at {
+        scratch.dead_at.sort_unstable();
+        scratch.dead_at.dedup();
+        for &q in &scratch.dead_at {
             if q != from {
                 let tris = &self.tris;
                 self.faces_at[q].retain(|&f| tris[f].is_some());
@@ -935,6 +1271,136 @@ impl Simplifier {
         self.verts_at[from].clear();
         removed
     }
+
+    /// The live triangles as a mesh over `mesh`'s vertices (surviving vertices in their
+    /// original order, unused ones dropped).
+    fn snapshot(&self, mesh: &MeshData) -> MeshData {
+        let mut used = vec![false; mesh.vertices.len()];
+        for t in self.tris.iter().flatten() {
+            for &v in t {
+                used[v] = true;
+            }
+        }
+        let mut new_index = vec![u32::MAX; mesh.vertices.len()];
+        let mut vertices = Vec::new();
+        let mut sources = Vec::new();
+        for (v, &u) in used.iter().enumerate() {
+            if u {
+                new_index[v] = vertices.len() as u32;
+                vertices.push(mesh.vertices[v]);
+                sources.push(v);
+            }
+        }
+        let indices: Vec<u32> = self
+            .tris
+            .iter()
+            .flatten()
+            .flat_map(|t| t.map(|v| new_index[v]))
+            .collect();
+        let gather = |data: &[[f32; 3]]| -> Vec<[f32; 3]> {
+            sources
+                .iter()
+                .map(|&i| data.get(i).copied().unwrap_or_default())
+                .collect()
+        };
+        MeshData {
+            skin: mesh.skin.as_ref().map(|skin| {
+                sources
+                    .iter()
+                    .map(|&i| skin.get(i).copied().unwrap_or_default())
+                    .collect()
+            }),
+            morph_targets: mesh
+                .morph_targets
+                .iter()
+                .map(|t| MorphTarget {
+                    positions: gather(&t.positions),
+                    normals: if t.normals.is_empty() {
+                        Vec::new()
+                    } else {
+                        gather(&t.normals)
+                    },
+                })
+                .collect(),
+            vertices,
+            indices,
+        }
+    }
+}
+
+/// A run of edge collapses over one mesh that can stop at several triangle counts.
+struct Simplification<'a> {
+    mesh: &'a MeshData,
+    s: Simplifier,
+    queue: CandidateQueue,
+    live: usize,
+    scratch: Scratch,
+}
+
+impl<'a> Simplification<'a> {
+    fn new(mesh: &'a MeshData) -> Self {
+        let s = Simplifier::new(mesh);
+        let live = s.tris.iter().flatten().count();
+        let candidates = {
+            use rayon::prelude::*;
+            (0..s.positions.len())
+                .into_par_iter()
+                .map_init(Vec::new, |buffer, p| s.best(p, buffer))
+                .flatten_iter()
+                .collect()
+        };
+        let queue = CandidateQueue::new(s.positions.len(), candidates);
+        Self {
+            mesh,
+            s,
+            queue,
+            live,
+            scratch: Scratch::default(),
+        }
+    }
+
+    /// Collapses edges until at most `target` triangles are left or no collapse that keeps
+    /// the surface intact remains; `report` hears about removed triangles.
+    fn run_to(&mut self, target: usize, report: &(dyn Fn(usize) + Sync)) {
+        let Self {
+            mesh,
+            s,
+            queue,
+            live,
+            scratch,
+        } = self;
+        let mut unreported = 0;
+        let mut touched = Vec::new();
+        while *live > target {
+            let Some(c) = queue.pop() else { break };
+            if s.removed[c.from] || s.removed[c.to] {
+                continue;
+            }
+            if !s.valid(c.from, c.to, scratch) {
+                // Try this position's next option later, when a neighbour's collapse
+                // touches it (its quadric grows, so the same edge may become valid).
+                continue;
+            }
+            let removed = s.collapse(c.from, c.to, mesh, scratch);
+            *live -= removed;
+            unreported += removed;
+            if unreported >= 4096 {
+                report(unreported);
+                unreported = 0;
+            }
+            s.neighbours(c.to, &mut touched);
+            touched.push(c.to);
+            for &p in &touched {
+                match s.best(p, &mut scratch.a) {
+                    Some(next) => queue.set(next),
+                    None => queue.remove(p),
+                }
+            }
+        }
+        if unreported > 0 {
+            report(unreported);
+        }
+    }
 }
 
 /// A simplified copy of `mesh` with at most about `target_triangles` triangles (see the
@@ -943,56 +1409,37 @@ impl Simplifier {
 /// attributes; unused ones are dropped.
 #[must_use]
 pub fn simplify(mesh: &MeshData, target_triangles: usize) -> MeshData {
-    let mut s = Simplifier::new(mesh);
-    let mut live = s.tris.iter().flatten().count();
-    let mut heap: BinaryHeap<Candidate> =
-        (0..s.positions.len()).filter_map(|p| s.best(p)).collect();
-    while live > target_triangles {
-        let Some(c) = heap.pop() else { break };
-        if s.removed[c.from] || s.removed[c.to] || c.version != s.version[c.from] {
-            continue;
-        }
-        if !s.valid(c.from, c.to) {
-            // Try this position's next option later (its quadric grows as neighbours
-            // collapse into it, so the same edge may become valid).
-            s.version[c.from] = s.version[c.from].wrapping_add(1);
-            continue;
-        }
-        live -= s.collapse(c.from, c.to, mesh);
-        let mut touched = s.neighbours(c.to);
-        touched.push(c.to);
-        for p in touched {
-            s.version[p] = s.version[p].wrapping_add(1);
-            if let Some(next) = s.best(p) {
-                heap.push(next);
-            }
-        }
+    let mut run = Simplification::new(mesh);
+    run.run_to(target_triangles, &|_| {});
+    run.s.snapshot(mesh)
+}
+
+/// `levels` successively simplified copies of `mesh`, each with about `reduction` of the
+/// previous one's triangles (the first: of `mesh`'s). One collapse sequence produces them
+/// all (each level continues from the previous one with the quadrics it accumulated), so
+/// the analysis of the full mesh is done once instead of once per level. `report` hears
+/// about removed triangles as the work proceeds.
+#[must_use]
+pub fn simplify_chain(
+    mesh: &MeshData,
+    levels: usize,
+    reduction: f32,
+    report: &(dyn Fn(usize) + Sync),
+) -> Vec<MeshData> {
+    let reduction = if reduction.is_finite() {
+        reduction.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let mut run = Simplification::new(mesh);
+    let mut base = mesh.triangle_count();
+    let mut out = Vec::with_capacity(levels);
+    for _ in 0..levels {
+        let target = ((base as f32 * reduction).round() as usize).max(1);
+        run.run_to(target, report);
+        out.push(run.s.snapshot(mesh));
+        base = run.live;
     }
-    // Compact: surviving vertices in their original order.
-    let mut used = vec![false; mesh.vertices.len()];
-    for t in s.tris.iter().flatten() {
-        for &v in t {
-            used[v] = true;
-        }
-    }
-    let mut new_index = vec![u32::MAX; mesh.vertices.len()];
-    let mut vertices = Vec::new();
-    let mut sources = Vec::new();
-    for (v, &u) in used.iter().enumerate() {
-        if u {
-            new_index[v] = vertices.len() as u32;
-            vertices.push(mesh.vertices[v]);
-            sources.push(v);
-        }
-    }
-    let indices: Vec<u32> = s
-        .tris
-        .iter()
-        .flatten()
-        .flat_map(|t| t.map(|v| new_index[v]))
-        .collect();
-    let mut out = mesh.clone();
-    rebuild(&mut out, vertices, &sources, indices);
     out
 }
 
@@ -1224,6 +1671,7 @@ mod tests {
                 skin: None,
                 weights: Vec::new(),
                 visible: true,
+                physics: None,
             });
         }
         scene
@@ -1456,5 +1904,182 @@ mod tests {
         let m = &flat.meshes[0][0].mesh;
         assert_eq!(m.vertices.len(), m.indices.len());
         assert!(MeshProcessing::default().is_identity());
+    }
+
+    /// One collapse sequence gives every level: each is smaller than the one before (about
+    /// `reduction` of it), keeps the original vertices' attributes and is a valid mesh, and
+    /// the progress reaches the planned work.
+    #[test]
+    fn a_chain_of_levels_shrinks_step_by_step() {
+        let sphere = MeshData::uv_sphere(1.0, 48, 32);
+        let removed = std::sync::atomic::AtomicUsize::new(0);
+        let chain = simplify_chain(&sphere, 3, 0.5, &|n| {
+            removed.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        });
+        assert_eq!(chain.len(), 3);
+        let mut previous = sphere.triangle_count();
+        for level in &chain {
+            level.validate().unwrap();
+            let n = level.triangle_count();
+            assert!(n < previous && n * 3 > previous, "{n} after {previous}");
+            for v in &level.vertices {
+                assert!(sphere.vertices.contains(v));
+            }
+            previous = n;
+        }
+        // Every removed triangle was reported (the sphere's degenerate pole triangles are
+        // never live).
+        let live = triangles(&sphere)
+            .into_iter()
+            .filter(|t| {
+                let p = t.map(|v| position_key(sphere.vertices[v].position));
+                p[0] != p[1] && p[1] != p[2] && p[0] != p[2]
+            })
+            .count();
+        assert_eq!(
+            removed.load(std::sync::atomic::Ordering::Relaxed),
+            live - chain[2].triangle_count()
+        );
+        // The first level is what a single simplification to that target gives.
+        let single = simplify(
+            &sphere,
+            (sphere.triangle_count() as f32 * 0.5).round() as usize,
+        );
+        assert_eq!(single, chain[0]);
+        assert!(simplify_chain(&MeshData::default(), 2, 0.5, &|_| {}).len() == 2);
+    }
+
+    /// The indexed candidate queue pops in exactly the order of a sorted list, through
+    /// replacements and removals.
+    #[test]
+    fn the_candidate_queue_keeps_heap_order() {
+        let cost = |i: usize| ((i * 7919) % 101) as f64 * 0.5;
+        let n = 64;
+        let candidates: Vec<Candidate> = (0..n)
+            .filter(|i| i % 5 != 0)
+            .map(|from| Candidate {
+                cost: cost(from),
+                from,
+                to: from + 1,
+            })
+            .collect();
+        let mut q = CandidateQueue::new(n, candidates.clone());
+        let mut expected = candidates;
+        // Replace some, remove some, add some.
+        for from in [3usize, 17, 40] {
+            let c = Candidate {
+                cost: 0.25 * from as f64,
+                from,
+                to: 0,
+            };
+            q.set(c);
+            expected.retain(|e| e.from != from);
+            expected.push(c);
+        }
+        for from in [1usize, 22, 63, 5] {
+            q.remove(from);
+            expected.retain(|e| e.from != from);
+        }
+        let added = Candidate {
+            cost: 1e9,
+            from: 10,
+            to: 2,
+        };
+        q.set(added);
+        expected.push(added);
+        expected.sort_by(|a, b| {
+            if a.before(b) {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        });
+        let mut popped = Vec::new();
+        while let Some(c) = q.pop() {
+            popped.push((c.from, c.to));
+        }
+        let want: Vec<_> = expected.iter().map(|c| (c.from, c.to)).collect();
+        assert_eq!(popped, want);
+    }
+
+    /// Processing reports its progress, finishes at (about) all the planned work, and gives
+    /// the same result however many threads run it.
+    #[test]
+    fn processing_reports_progress_and_is_deterministic() {
+        let mut scene = scene_with(MeshData::uv_sphere(1.0, 32, 16), &["A", "B"]);
+        scene.meshes.push(vec![GltfPrimitive {
+            mesh: MeshData::cylinder(0.5, 2.0, 24),
+            material: None,
+        }]);
+        scene.nodes[1].mesh = Some(1);
+        let p = MeshProcessing {
+            normals: NormalGeneration::Smooth { angle: 50.0 },
+            optimize: true,
+            lod_count: 3,
+            ..MeshProcessing::default()
+        };
+        let progress = ProcessProgress::default();
+        let mut a = scene.clone();
+        process_scene_with_progress(&mut a, &p, &progress);
+        assert!(progress.fraction() > 0.9, "{}", progress.fraction());
+        let mut b = scene.clone();
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| process_scene(&mut b, &p));
+        assert_eq!(a.meshes, b.meshes);
+        assert_eq!(a.nodes, b.nodes);
+        assert_eq!(ProcessProgress::default().fraction(), 0.0);
+    }
+
+    /// Timing of the processing steps on big meshes (release:
+    /// `cargo test --release -p ember-renderer --lib processing_timings -- --ignored --nocapture`).
+    /// Normals, optimisation and four levels at half the triangles each, as in
+    /// `docs/renderer.md` (before the parallel, single-pass simplification: 0.7 s for 126k
+    /// triangles and 6.7–7.7 s for 983k on a 20-thread desktop; after: 0.3 s and 3.2 s).
+    #[test]
+    #[ignore = "timing report"]
+    fn processing_timings() {
+        // Rolling terrain: valence-6 interior, a border, no poles (a UV sphere's poles
+        // touch every sector and dominate the cost).
+        for n in [250u32, 700] {
+            let mut mesh = MeshData::plane(Vec2::splat(100.0), n);
+            for v in &mut mesh.vertices {
+                let [x, _, z] = v.position;
+                v.position[1] =
+                    (x * 0.31).sin() * 3.0 + (z * 0.17).cos() * 5.0 + (x * z * 0.01).sin();
+            }
+            let tris = mesh.triangle_count();
+            let mut m = mesh.clone();
+            let t = std::time::Instant::now();
+            smooth_normals(&mut m, 60.0);
+            let smooth = t.elapsed();
+            let t = std::time::Instant::now();
+            optimize(&mut m);
+            let opt = t.elapsed();
+            let t = std::time::Instant::now();
+            let chain = simplify_chain(&m, 4, 0.5, &|_| {});
+            let levels = t.elapsed();
+            assert_eq!(chain.len(), 4);
+            let mut scene = scene_with(mesh, &["Ground"]);
+            let progress = ProcessProgress::default();
+            let t = std::time::Instant::now();
+            process_scene_with_progress(
+                &mut scene,
+                &MeshProcessing {
+                    normals: NormalGeneration::Smooth { angle: 60.0 },
+                    optimize: true,
+                    lod_count: 4,
+                    ..MeshProcessing::default()
+                },
+                &progress,
+            );
+            let total = t.elapsed();
+            eprintln!(
+                "{tris} triangles: smooth {smooth:?}, optimize {opt:?}, four levels {levels:?}; whole model {total:?} (progress {})",
+                progress.fraction()
+            );
+        }
     }
 }

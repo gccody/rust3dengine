@@ -40,6 +40,8 @@ var mix_pos = 0.0
 // Spark language features (modules, structs, enums, maps, messages).
 enum Phase { Boot, Running(int), Done }
 enum Reading { Temp(int), Depth(str, int), Off }
+struct SaveItem { name: str, count: int = 1 }
+struct SaveGame { items: [SaveItem], phase: Phase, best: {int: float}, facing: quat }
 var phase = Phase.Boot
 var pings = 0
 var pongs = 0
@@ -93,6 +95,15 @@ fn language_features() {
     check(csv.substring(3, 5) == "70", "str.substring")
     check(csv.replace("=", ": ") == "hp: 70;name: Ada", "str.replace")
     check(parts.join(" & ") == "hp=70 & name=Ada", "[str].join")
+    var lap_times = [3.5, 1.25, 2.0, 1.25]
+    let podium = lap_times.sorted_indices()
+    check(podium[0] == 1 and podium[1] == 3 and podium[3] == 0 and lap_times[0] == 3.5, "[float].sorted_indices")
+    lap_times.sort()
+    check(lap_times[0] == 1.25 and lap_times[3] == 3.5, "[float].sort")
+    var names = ["pear", "Fig", "apple"]
+    names.sort()
+    names.reverse()
+    check(names.join(",") == "pear,apple,Fig", "[str].sort / reverse")
     var mask = 1 << 3
     mask |= 1
     mask ^= 3
@@ -325,6 +336,12 @@ fn on_start() {
     env.set_bloom_intensity(0.3)
     check(near(env.bloom_intensity(), 0.3), "env.bloom_intensity")
     env.set_bloom_intensity(bloom)
+    let shadow_distance = env.shadow_distance()
+    env.set_shadow_distance(150.0)
+    check(near(env.shadow_distance(), 150.0), "env.shadow_distance")
+    env.set_shadow_distance(-5.0)
+    check(near(env.shadow_distance(), 1.0), "env.set_shadow_distance clamps")
+    env.set_shadow_distance(shadow_distance)
 
     // ---- physics queries
     check(physics.raycast(vec3(0, 50, 0), vec3(0, -1, 0), 100.0), "raycast hits")
@@ -374,6 +391,12 @@ fn on_start() {
     check(flat.cast_shadows, "cast_shadows defaults to true")
     flat.cast_shadows = false
     check(not flat.cast_shadows, "cast_shadows set")
+    check(flat.double_sided_shadows, "double_sided_shadows defaults to true")
+    flat.double_sided_shadows = false
+    check(not flat.double_sided_shadows, "double_sided_shadows set")
+    check(flat.decal_layers == 1, "decal_layers defaults to layer 1")
+    flat.decal_layers = 6
+    check(flat.decal_layers == 6, "decal_layers set")
     // world_position of a child follows a parent moved this frame
     let pivot = world.spawn("Pivot")
     flat.parent = pivot
@@ -623,6 +646,27 @@ fn ui_retained_checks() {
     ui.set_interactable(probe_button, false)
     check(not ui.is_interactable(probe_button), "ui.set_interactable")
     ui.set_interactable(probe_button, true)
+    let dropdown = world.find("Probe Dropdown")
+    check(ui.get_selected(dropdown) == 1 and ui.selected_text(dropdown) == "Medium", "ui.get_selected / selected_text")
+    ui.set_selected(dropdown, 2)
+    check(ui.selected_text(dropdown) == "High", "ui.set_selected")
+    ui.set_selected(dropdown, -1)
+    check(ui.get_selected(dropdown) == -1 and ui.selected_text(dropdown) == "", "ui.set_selected(-1) clears")
+    ui.set_options(dropdown, ["Off", "On"])
+    let options = ui.get_options(dropdown)
+    check(options.len() == 2 and options[1] == "On", "ui.set_options / get_options")
+    ui.set_selected(dropdown, 1)
+    ui.set_options(dropdown, ["Only"])
+    check(ui.get_selected(dropdown) == -1, "ui.set_options drops a selection that no longer exists")
+    ui.set_option_icons(dropdown, ["assets/ui/check.png", ""])
+    let icons = ui.get_option_icons(dropdown)
+    check(icons.len() == 2 and icons[0] == "assets/ui/check.png" and icons[1] == "", "ui.set_option_icons / get_option_icons")
+    check(not ui.is_open(dropdown), "ui.is_open")
+    ui.set_open(dropdown, true)
+    check(ui.is_open(dropdown), "ui.set_open")
+    ui.set_open(dropdown, false)
+    check(not ui.is_open(dropdown) and ui.is_interactable(dropdown), "ui.set_open(false) / dropdown interactable")
+    ui.text_font("שלום עולם", "assets/fonts/NotoSansHebrew-Regular.ttf", vec2(10, 200), 20.0, vec3(1, 1, 1))
     check(ui.is_visible(image), "ui.is_visible")
     ui.set_visible(image, false)
     check(not ui.is_visible(image), "ui.set_visible")
@@ -880,6 +924,16 @@ fn physics_lab_setup() {
     lab_terrain.position = vec3(80, 0, 0)
     lab_terrain.add_heightfield_collider(3, 3, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0], vec3(10, 1, 10))
     check(lab_terrain.has_component("mesh_collider"), "add_heightfield_collider")
+    // Inline shapes: geometry stored with the entity instead of a mesh asset.
+    let wedge = world.spawn("Lab Wedge")
+    wedge.position = vec3(64, 4, -10)
+    wedge.add_rigid_body("dynamic")
+    wedge.add_convex_collider([vec3(-0.5, 0, -0.5), vec3(0.5, 0, -0.5), vec3(0.5, 0, 0.5), vec3(-0.5, 0, 0.5), vec3(0, 1, 0)])
+    check(wedge.has_component("mesh_collider"), "add_convex_collider")
+    let ramp = world.spawn("Lab Ramp")
+    ramp.position = vec3(64, 0, -10)
+    ramp.add_trimesh_collider([vec3(-2, 0, -2), vec3(2, 0, -2), vec3(2, 1, 2), vec3(-2, 1, 2)], [0, 2, 1, 0, 3, 2])
+    check(ramp.has_component("mesh_collider"), "add_trimesh_collider")
 
     // Mass, centre of mass and axis locks.
     lab_heavy = lab_box(vec3(52, 0.5, 6), vec3(1, 1, 1), "dynamic")
@@ -1138,8 +1192,10 @@ fn animation_checks_update() {
 // ======================================================================
 // ---- navigation: the "Nav Lab" around x = -50 (floor split by a wall
 // from z = -8 to 4, a platform at x -44..-40 / z -8..-4 reached by the
-// "Nav Ladder" link, a carving crate and a mud area). The navmesh is baked
-// at play start (bake_at_runtime). "Nav Probe" is the agent driven here.
+// "Nav Ladder" link and left by the "Nav Jump" arc, a carving crate and a
+// mud area). Two navmeshes are baked at play start (bake_at_runtime): agent
+// type 0 ("NavMesh") and the wider agent type 1 ("NavMesh Large", walked by
+// "Nav Jumper"). "Nav Probe" is the agent driven here.
 // ======================================================================
 
 let nav_west = vec3(-54, 0, -2)
@@ -1163,6 +1219,15 @@ fn nav_checks_start() {
     check(nav.is_on_mesh(near_point) and near_point.distance(nav_west) < 6.0, "nav.random_point_near")
     check(nav.is_reachable(nav_west, vec3(-42, 1.5, -6)), "nav_link reaches the platform")
     check(not nav.is_on_mesh(vec3(-50, 0, -2)), "nav.is_on_mesh (inside the wall)")
+    check(nav.agent_types().len() == 2 and nav.agent_types()[1] == 1, "nav.agent_types")
+    check(nav.has_mesh_for(1) and not nav.has_mesh_for(5), "nav.has_mesh_for")
+    let large_path = nav.find_path_for(1, nav_west, nav_east)
+    check(large_path.len() >= 3 and not nav.last_path_partial(), "nav.find_path_for")
+    check(nav.is_reachable_for(1, nav_west, nav_east), "nav.is_reachable_for")
+    check(nav.path_length_for(1, nav_west, nav_east) > 10.0, "nav.path_length_for")
+    // The large agents' mesh keeps 0.7 m from the wall (0.4 m for the default).
+    let large_near_wall = nav.closest_point_for(1, vec3(-50, 1, -2))
+    check(math.abs(large_near_wall.x + 50.0) > math.abs(inside_wall.x + 50.0) + 0.2, "nav.closest_point_for")
     check(near(nav.area_cost(2), 3.0), "nav_mesh_surface.area_costs")
     nav.set_area_cost(2, 4.0)
     check(near(nav.area_cost(2), 4.0), "nav.set_area_cost / nav.area_cost")
@@ -1189,6 +1254,7 @@ fn nav_checks_update() {
         check(flat_distance(probe.next_nav_corner(), probe_goal) < 0.2, "next_nav_corner")
         check(not probe.is_path_partial(), "is_path_partial")
         check(not probe.is_on_nav_link(), "is_on_nav_link")
+        check(probe.nav_link_kind() == "" and probe.nav_link_progress() < 0.0, "nav_link_kind / nav_link_progress off links")
     }
     if at(100) {
         check(probe.get_int("arrivals") == 1, "on_destination_reached")
@@ -1198,6 +1264,15 @@ fn nav_checks_update() {
         check(not probe.has_path() and probe.nav_path().len() == 0, "stop_navigation")
         let walker = world.find("Nav Walker")
         check(walker.has_path() and walker.world_position.distance(vec3(-54, 1, 6)) > 1.0, "auto-moving nav agent walks")
+    }
+    if at(140) {
+        let jumper = world.find("Nav Jumper")
+        check(jumper.get_str("link_kind") == "jump", "nav_link_kind (jump link)")
+        check(jumper.get_float("link_progress") > 0.8, "nav_link_progress")
+        // Base offset 1: the ends are at 2.5 (platform) and 1.0 (floor); the arc
+        // peaks 0.5 m above the platform.
+        check(jumper.get_float("top") > 2.8, "jump arc rises above the platform")
+        check(jumper.get_int("arrivals") == 1 and jumper.world_position.distance(vec3(-42, 1, -1.5)) < 0.5, "agent type 1 walks its navmesh over the jump")
     }
 }
 
@@ -1418,6 +1493,20 @@ fn lookdev_checks() {
     env.set_sky_tint(vec3(1.0, 0.8, 0.7))
     check(near3(env.sky_tint(), vec3(1.0, 0.8, 0.7)), "env.sky_tint")
     env.set_sky_tint(tint)
+    env.set_ibl_tint(vec3(1.0, 0.7, 0.5))
+    check(near3(env.ibl_tint(), vec3(1.0, 0.7, 0.5)), "env.ibl_tint")
+    env.set_ibl_tint(vec3(1.0, 1.0, 1.0))
+    check(near(env.ibl_max_radiance(), 0.0), "env.ibl_max_radiance is automatic by default")
+    env.set_ibl_max_radiance(200.0)
+    check(near(env.ibl_max_radiance(), 200.0), "env.set_ibl_max_radiance")
+    env.set_ibl_max_radiance(0.0)
+    check(near(env.ibl_max_radiance(), 0.0), "env.set_ibl_max_radiance(0) is automatic")
+    env.set_flat_ambient_color(vec3(0.5, 0.6, 1.0))
+    check(near3(env.flat_ambient_color(), vec3(0.5, 0.6, 1.0)), "env.flat_ambient_color")
+    env.set_flat_ambient_intensity(0.002)
+    check(near(env.flat_ambient_intensity(), 0.002), "env.flat_ambient_intensity")
+    env.set_flat_ambient_intensity(-1.0)
+    check(near(env.flat_ambient_intensity(), 0.0), "env.flat_ambient_intensity is clamped")
     env.set_sky_colors(vec3(0.0, 0.43, 0.77), vec3(0.49, 0.83, 1.0), vec3(0.49, 0.83, 1.0), vec3(0.03, 0.02, 0.02))
     check(near3(env.sky_top_color(), vec3(0.0, 0.43, 0.77)), "env.set_sky_colors")
     env.set_sky_curves(0.09, 0.02)
@@ -1588,6 +1677,8 @@ fn gameplay_services_checks() {
     check(not input.action_released("jump"), "input.action_released")
     check(input.action_value("fire") == 0.0, "input.action_value")
     check(input.action_vector("move").length() == 0.0, "input.action_vector")
+    check(input.vector("fire", "jump", "pause", "charge") == vec2(0, 0), "input.vector")
+    check(input.vector_deadzone("fire", "jump", "pause", "charge", 0.2) == vec2(0, 0), "input.vector_deadzone")
     let jump_bindings = input.action_bindings("jump")
     check(jump_bindings.len() == 2 and jump_bindings[0] == "key:Space", "input.action_bindings")
     input.add_binding("jump", "key:J")
@@ -1628,6 +1719,34 @@ fn gameplay_services_checks() {
     check(input.binding_label("keys:W,S,A,D", "generic") == "W/A/S/D", "input.binding_label of a composite")
     check(gamepad.is_connected(7) or gamepad.family(7) == "generic", "gamepad.family")
 
+    // ---- binding modifiers, the input buffer and local players
+    check(input.set_invert("move", false, true) == 2, "input.set_invert")
+    check(input.action_bindings("move")[2].contains("~invert_y"), "modifiers in the binding text")
+    check(input.set_sensitivity("move", 1.5) == 2, "input.set_sensitivity")
+    check(input.set_response_curve("fire", 2.0) == 1, "input.set_response_curve")
+    input.reset_bindings()
+    check(not input.buffered("jump", 0.2), "input.buffered")
+    check(not input.consume("jump"), "input.consume")
+    check(input.devices()[0] == "keyboard", "input.devices")
+    let player = input.add_player()
+    check(player >= 0 and input.players().contains(player), "input.add_player / input.players")
+    input.assign_device(player, "keyboard")
+    check(input.device_player("keyboard") == player and input.player_devices(player)[0] == "keyboard", "input.assign_device / device_player / player_devices")
+    check(not input.player_action_down(player, "jump") and not input.player_action_pressed(player, "jump"), "input.player_action_down / player_action_pressed")
+    check(not input.player_action_released(player, "jump") and not input.player_action_triggered(player, "charge"), "input.player_action_released / player_action_triggered")
+    check(input.player_action_value(player, "fire") == 0.0 and input.player_action_vector(player, "move").length() == 0.0, "input.player_action_value / player_action_vector")
+    check(not input.player_buffered(player, "jump", 0.2) and not input.player_consume(player, "jump"), "input.player_buffered / player_consume")
+    check(not input.player_joined(player), "input.player_joined")
+    input.set_player_context(player, "menu", true)
+    check(input.player_context_enabled(player, "menu") and not input.context_enabled("menu"), "input.set_player_context / player_context_enabled")
+    input.reset_player_contexts(player)
+    check(not input.player_context_enabled(player, "menu"), "input.reset_player_contexts")
+    check(input.unassign_device("keyboard") == player and input.device_player("keyboard") == -1, "input.unassign_device")
+    check(input.remove_player(player) and not input.remove_player(player), "input.remove_player")
+    input.set_joining(2, "pause")
+    input.set_joining(0, "")
+    check(input.players().len() == 0, "input.set_joining")
+
     // ---- typed text
     check(input.text() == "", "input.text")
     check(input.edit_text("abc", 2) == "ab", "input.edit_text")
@@ -1665,6 +1784,63 @@ fn gameplay_services_checks() {
     check(not save.load("never_saved"), "save.load of a missing slot")
     check(save.delete("api_test") and not save.delete("api_test"), "save.delete")
 
+    // ---- structured values
+    save.clear()
+    save.set_ints("levels", [1, 2, 5])
+    save.set_strs("visited", ["forest", "cave"])
+    save.set_floats("times", [61.5, 42.25])
+    save.set_bools("doors", [true, false])
+    save.set_vec2s("marks", [vec2(1, 2)])
+    save.set_vec3s("path", [vec3(1, 2, 3), vec3(4, 5, 6)])
+    save.set_int_map("items", {"potion": 3, "key": 1})
+    save.set_float_map("records", {"lap": 12.5})
+    save.set_bool_map("quests", {"rescue": true})
+    save.set_str_map("names", {"hero": "Ada"})
+    save.set_vec2_map("aims", {"left": vec2(-1, 0)})
+    save.set_vec3_map("spawns", {"start": vec3(0, 1, 0)})
+    check(save.type_of("levels") == "list" and save.type_of("items") == "map", "save.type_of of structured values")
+    check(save.commit("api_struct"), "save.commit of structured values")
+    save.clear()
+    check(save.load("api_struct"), "save.load of structured values")
+    let levels = save.get_ints("levels", [])
+    check(levels.len() == 3 and levels[2] == 5, "save.set_ints / get_ints")
+    check(save.get_strs("visited", [])[1] == "cave", "save.set_strs / get_strs")
+    check(near(save.get_floats("times", [])[0], 61.5), "save.set_floats / get_floats")
+    check(save.get_bools("doors", [false, true])[0], "save.set_bools / get_bools")
+    check(save.get_vec2s("marks", []).len() == 1, "save.set_vec2s / get_vec2s")
+    check(near3(save.get_vec3s("path", [])[1], vec3(4, 5, 6)), "save.set_vec3s / get_vec3s")
+    check(save.get_int_map("items", {})["potion"] == 3, "save.set_int_map / get_int_map")
+    check(near(save.get_float_map("records", {})["lap"], 12.5), "save.set_float_map / get_float_map")
+    check(save.get_bool_map("quests", {})["rescue"], "save.set_bool_map / get_bool_map")
+    check(save.get_str_map("names", {})["hero"] == "Ada", "save.set_str_map / get_str_map")
+    check(save.get_vec2_map("aims", {}).has("left"), "save.set_vec2_map / get_vec2_map")
+    check(near3(save.get_vec3_map("spawns", {})["start"], vec3(0, 1, 0)), "save.set_vec3_map / get_vec3_map")
+    check(save.get_strs("levels", ["fallback"])[0] == "fallback", "a list of another type reads the default")
+    check(save.delete("api_struct"), "save.delete of structured values")
+    prefs.set_int_map("api_counts", {"a": 1})
+    check(prefs.get_int_map("api_counts", {}).len() == 1 and prefs.remove("api_counts"), "prefs.set_int_map / get_int_map")
+    prefs.set_strs("api_recent", ["x"])
+    check(prefs.get_strs("api_recent", []).len() == 1 and prefs.remove("api_recent"), "prefs.set_strs / get_strs")
+    // Structs, enums and nested containers.
+    save.clear()
+    let progress = SaveGame { items: [SaveItem { name: "sword" }, SaveItem { name: "potion", count: 3 }], phase: Phase.Running(4), best: {2: 61.5}, facing: quat.from_euler(0.0, 1.0, 0.0) }
+    save.set_value("game", progress)
+    save.set_value("grid", [[1, 2], [3]])
+    check(save.type_of("game") == "map", "save.set_value stores a struct as a map")
+    check(save.commit("api_values"), "save.commit of script values")
+    save.clear()
+    check(save.load("api_values"), "save.load of script values")
+    let empty: [SaveItem] = []
+    let back = save.get_value("game", SaveGame { items: empty, phase: Phase.Boot, best: {}, facing: quat.identity() })
+    check(back.items.len() == 2 and back.items[1].count == 3 and back.items[0].count == 1, "save.get_value of a struct with an array of structs")
+    check(back.phase == Phase.Running(4) and near(back.best[2], 61.5), "save.get_value of enums and int-keyed maps")
+    check(near3(back.facing.to_euler(), progress.facing.to_euler()), "save.get_value of a quat")
+    check(save.get_value("grid", [[0]])[1][0] == 3, "save.set_value / get_value of nested arrays")
+    check(save.get_value("game", 7) == 7 and save.get_value("missing", SaveItem { name: "d" }).name == "d", "save.get_value of another type or a missing key reads the default")
+    check(save.delete("api_values"), "save.delete of script values")
+    prefs.set_value("api_item", SaveItem { name: "lamp", count: 2 })
+    check(prefs.get_value("api_item", SaveItem { name: "" }).count == 2 and prefs.remove("api_item"), "prefs.set_value / get_value")
+
     // ---- slot metadata, schema versions and background saves
     save.clear()
     save.set_meta("title", "Sandbox - 5 min")
@@ -1672,7 +1848,8 @@ fn gameplay_services_checks() {
     save.set_schema_version(2)
     check(save.schema_version() == 2, "save.set_schema_version / schema_version")
     check(save.commit_async("api_meta"), "save.commit_async")
-    check(save.exists("api_meta"), "save.exists sees a queued commit")
+    check(save.is_committing("api_meta") or save.slot_size("api_meta") > 0, "save.is_committing")
+    check(save.exists("api_meta"), "save.exists waits for a queued first commit")
     check(save.slot_meta("api_meta", "title", "") == "Sandbox - 5 min", "save.slot_meta")
     check(save.slot_time("api_meta") > 0, "save.slot_time")
     check(save.slot_size("api_meta") > 0, "save.slot_size")
@@ -1737,6 +1914,14 @@ fn gameplay_services_checks() {
     resolutions_seen = modes.len()
     scale_seen = ui.scale_factor()
     check(scale_seen > 0.0, "ui.scale_factor")
+    // Monitors: none headless; in a window, the one it is on is among them.
+    let monitors = display.monitors()
+    let on = display.monitor()
+    check(on < monitors.len() and (on == -1) == (monitors.len() == 0), "display.monitors / monitor")
+    // Render scale: the 3D view at a fraction of the window's resolution.
+    check(display.render_scale() == 1.0, "display.render_scale")
+    display.set_render_scale(0.5)
+    check(display.render_scale() == 0.5, "display.set_render_scale")
 
     // ---- frame caps and the settings helper
     check(display.max_fps() == 0, "display.max_fps")
@@ -1748,10 +1933,13 @@ fn gameplay_services_checks() {
     check(display.refresh_rates().len() == 0, "display.refresh_rates without a monitor")
     check(prefs.save_settings(), "prefs.save_settings")
     display.set_max_fps(0)
+    display.set_render_scale(1.0)
     check(prefs.apply_settings() > 0 and display.max_fps() == 144, "prefs.apply_settings")
+    check(display.render_scale() == 0.5, "prefs.apply_settings restores the render scale")
     check(prefs.forget_settings() > 0, "prefs.forget_settings")
     display.set_max_fps(0)
     display.set_background_fps(30)
+    display.set_render_scale(1.0)
 
     // ---- real time
     check(time.unscaled_elapsed() >= 0.0, "time.unscaled_elapsed")

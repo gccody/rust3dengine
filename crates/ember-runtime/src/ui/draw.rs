@@ -6,7 +6,9 @@
 //! space) and are batched by texture and clip rect; text becomes [`UiTextBox`]es whose wrap
 //! points, ellipses and shrunk sizes are decided here with the same measurer the layout uses.
 //! Widgets add their state: transition tints and images, the text field's selection and caret,
-//! and scroll bars.
+//! scroll bars and an open dropdown's list (drawn last, over its canvas). The commands of a
+//! world-space canvas with a depth test are bracketed by [`UiCommand::DepthTest`] markers so
+//! the HUD renderer hides them behind scene geometry.
 
 use std::collections::HashMap;
 
@@ -20,9 +22,9 @@ use ember_core::world::Uid;
 use ember_core::{EntityId, World};
 
 use super::image::{Geometry, UiTexture, image_geometry};
-use super::layout::{ComputedLayout, Rect2, UiResources, element_text_style};
+use super::layout::{ComputedLayout, DrivenText, NodeClip, Rect2, UiResources, element_text_style};
 use super::text::{TextStyle, shrink_to_fit};
-use crate::hud::{UiCommand, UiMesh, UiTextBox, UiVertex, push_mesh};
+use crate::hud::{DepthPlane, UiCommand, UiMesh, UiTextBox, UiVertex, push_mesh};
 
 /// Interaction state that changes how widgets look.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -35,6 +37,8 @@ pub struct VisualState {
     pub focused: Option<EntityId>,
     /// The text field being edited.
     pub field: Option<FieldVisual>,
+    /// The dropdown whose list is open.
+    pub dropdown: Option<super::dropdown::OpenList>,
     /// Draw empty texts as a faint placeholder naming their entity (the editor's
     /// edit-mode preview: a text the game fills at runtime stays visible and pickable
     /// without a stand-in string that would look like real content). Never set in games.
@@ -66,7 +70,7 @@ pub fn placeholder_text(world: &World, e: EntityId, text: &UiText) -> UiText {
     }
 }
 
-/// Caret and selection of the focused text field.
+/// Caret, selection and input-method composition of the focused text field.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FieldVisual {
     /// The text field.
@@ -79,6 +83,46 @@ pub struct FieldVisual {
     pub caret_visible: bool,
     /// Horizontal text scroll in pixels (kept so the caret stays visible).
     pub scroll_x: f32,
+    /// Text an input method is composing (IME preedit), shown underlined at the caret
+    /// until it is committed; empty when nothing is being composed.
+    pub composition: String,
+    /// The input method's cursor inside [`Self::composition`] (characters); `None` puts
+    /// the caret after it.
+    pub composition_cursor: Option<usize>,
+}
+
+impl FieldVisual {
+    /// Characters of the composition.
+    fn composition_len(&self) -> usize {
+        self.composition.chars().count()
+    }
+
+    /// The text a field shows while composing: `driven`'s text with the composition
+    /// inserted at the caret (masked like the text for passwords), never the placeholder.
+    /// `None` when nothing is being composed.
+    pub fn composed(&self, driven: &DrivenText, password: bool) -> Option<DrivenText> {
+        if self.composition.is_empty() {
+            return None;
+        }
+        let base = if driven.placeholder { "" } else { &driven.text };
+        let at = base
+            .char_indices()
+            .nth(self.caret)
+            .map_or(base.len(), |(b, _)| b);
+        let mut text = String::with_capacity(base.len() + self.composition.len());
+        text.push_str(&base[..at]);
+        if password {
+            text.extend(std::iter::repeat_n('\u{2022}', self.composition_len()));
+        } else {
+            text.push_str(&self.composition);
+        }
+        text.push_str(&base[at..]);
+        Some(DrivenText {
+            text,
+            placeholder: false,
+            ..driven.clone()
+        })
+    }
 }
 
 /// How the focused field's text was placed (for mapping clicks to characters).
@@ -178,8 +222,21 @@ fn collect_tints(
     out
 }
 
+/// Starts testing the following commands against `plane` (`None`: no depth test) unless
+/// they already are.
+fn set_plane(
+    cmds: &mut Vec<UiCommand>,
+    current: &mut Option<DepthPlane>,
+    plane: Option<DepthPlane>,
+) {
+    if *current != plane {
+        cmds.push(UiCommand::DepthTest(plane));
+        *current = plane;
+    }
+}
+
 /// Physical pixels per logical pixel of the layout.
-fn display_scale(layout: &ComputedLayout) -> f32 {
+pub(super) fn display_scale(layout: &ComputedLayout) -> f32 {
     if layout.dpi.is_finite() && layout.dpi > 0.0 {
         layout.dpi
     } else {
@@ -189,7 +246,7 @@ fn display_scale(layout: &ComputedLayout) -> f32 {
 
 /// Converts a text box measured in physical pixels to the HUD's logical pixels (its
 /// `origin` already is); the host scales it back when drawing.
-fn logical(mut tb: UiTextBox, dpi: f32) -> UiTextBox {
+pub(super) fn logical(mut tb: UiTextBox, dpi: f32) -> UiTextBox {
     if dpi == 1.0 {
         return tb;
     }
@@ -205,7 +262,7 @@ fn logical(mut tb: UiTextBox, dpi: f32) -> UiTextBox {
     tb
 }
 
-fn uniform_scale(layout: &ComputedLayout, i: usize) -> f32 {
+pub(super) fn uniform_scale(layout: &ComputedLayout, i: usize) -> f32 {
     let d = layout.nodes[i].xform.matrix2.determinant().abs();
     if d.is_finite() && d > 1e-12 {
         d.sqrt()
@@ -214,20 +271,52 @@ fn uniform_scale(layout: &ComputedLayout, i: usize) -> f32 {
     }
 }
 
-/// Maps element-space geometry of node `i` to a screen mesh.
-fn map_geometry(
+/// Maps element-space geometry of node `i` to a screen mesh clipped by `clip`. On a
+/// world-space canvas, geometry reaching behind the camera's near plane is cut at it first
+/// (in element space, where the cut is a straight line), so only its visible part is
+/// projected.
+pub(super) fn map_geometry(
     layout: &ComputedLayout,
     i: usize,
     g: &Geometry,
     color: Vec4,
     texture: Option<UiTexture>,
-    clip: Option<Rect2>,
+    clip: &NodeClip,
 ) -> Option<UiMesh> {
     if g.indices.is_empty() {
         return None;
     }
-    let mut vertices = Vec::with_capacity(g.pos.len());
-    for (p, uv) in g.pos.iter().zip(&g.uv) {
+    let near = layout
+        .visible_half_plane(i)
+        .filter(|h| g.pos.iter().any(|p| h.distance(*p) < 0.0));
+    let cut;
+    let (pos, uv, indices) = match near {
+        Some(h) => {
+            let mut verts: Vec<(Vec2, Vec2)> =
+                g.pos.iter().copied().zip(g.uv.iter().copied()).collect();
+            let mut indices = g.indices.clone();
+            super::clip::clip_triangles(
+                &[h],
+                &mut verts,
+                &mut indices,
+                |v| v.0,
+                |a, b, t| (a.0.lerp(b.0, t), a.1.lerp(b.1, t)),
+            );
+            if indices.is_empty() {
+                return None;
+            }
+            super::clip::compact(&mut verts, &mut indices);
+            cut = verts;
+            (
+                cut.iter().map(|v| v.0).collect::<Vec<_>>(),
+                cut.iter().map(|v| v.1).collect::<Vec<_>>(),
+                indices,
+            )
+        }
+        None => (g.pos.clone(), g.uv.clone(), g.indices.clone()),
+    };
+    let mut vertices = Vec::with_capacity(pos.len());
+    for (p, uv) in pos.iter().zip(&uv) {
         vertices.push(UiVertex {
             pos: layout.to_screen(i, *p)?,
             uv: *uv,
@@ -236,9 +325,10 @@ fn map_geometry(
     }
     Some(UiMesh {
         vertices,
-        indices: g.indices.clone(),
+        indices,
         texture,
-        clip,
+        clip: clip.rect,
+        clip_shape: clip.shape.clone(),
     })
 }
 
@@ -283,13 +373,17 @@ pub fn draw(
     };
     // Scroll bars are drawn when the scroll view's subtree is done: (last descendant, node).
     let mut deferred: Vec<(usize, usize)> = Vec::new();
+    // The depth plane each list currently tests against (world canvases with a depth test).
+    let mut planes: [Option<DepthPlane>; 2] = [None, None];
     for i in 0..layout.nodes.len() {
-        let below = layout.canvases[layout.nodes[i].canvas].sort_order < 0;
+        let canvas = &layout.canvases[layout.nodes[i].canvas];
+        let below = canvas.sort_order < 0;
         let mut cmds = std::mem::take(if below {
             &mut d.out.below
         } else {
             &mut d.out.above
         });
+        set_plane(&mut cmds, &mut planes[usize::from(below)], canvas.depth);
         d.node(i, &mut cmds);
         if world.has::<UiScrollView>(layout.nodes[i].entity) {
             deferred.push((layout.nodes[i].last_descendant, i));
@@ -307,6 +401,22 @@ pub fn draw(
             &mut d.out.above
         }) = cmds;
     }
+    // An open dropdown list covers everything else on its side of the immediate HUD.
+    if let Some(open) = &vs.dropdown
+        && let Some(n) = layout.node(open.entity)
+    {
+        let canvas = &layout.canvases[n.canvas];
+        let below = canvas.sort_order < 0;
+        let cmds = if below {
+            &mut d.out.below
+        } else {
+            &mut d.out.above
+        };
+        set_plane(cmds, &mut planes[usize::from(below)], canvas.depth);
+        super::dropdown::draw(world, d.res, d.assets, layout, open, cmds);
+    }
+    set_plane(&mut d.out.above, &mut planes[0], None);
+    set_plane(&mut d.out.below, &mut planes[1], None);
     d.res.measurer.finish();
     d.out
 }
@@ -336,7 +446,7 @@ impl Drawer<'_> {
             return;
         }
         let g = image_geometry(node.rect, img, tex.as_ref().map(UiTexture::size));
-        if let Some(mesh) = map_geometry(self.layout, i, &g, color, tex, node.clip) {
+        if let Some(mesh) = map_geometry(self.layout, i, &g, color, tex, &NodeClip::of(node)) {
             push_mesh(cmds, mesh);
         }
     }
@@ -365,8 +475,20 @@ impl Drawer<'_> {
         }
         let rect = node.rect;
         let box_px = rect.size() * px;
-        let font = self.res.fonts.get(self.assets, &text.font);
-        let driven = layout.drives.text.get(&e);
+        let font = self.res.fonts.for_text(self.assets, text);
+        let mut driven = layout.drives.text.get(&e);
+        // While an input method composes, the field shows the composition at the caret.
+        let composed = driven.and_then(|d| {
+            let f = self.vs.field.as_ref().filter(|f| f.field == d.field)?;
+            let password = self
+                .world
+                .get::<UiTextField>(d.field)
+                .is_some_and(|t| t.password);
+            f.composed(d, password)
+        });
+        if composed.is_some() {
+            driven = composed.as_ref();
+        }
         let mut style = element_text_style(text, driven, font.clone(), px, Some(box_px.x));
         // Text tinted by its widget when the widget has no image.
         if let Some((tint, _)) = self.tints.get(&e)
@@ -379,7 +501,7 @@ impl Drawer<'_> {
         for s in &mut style.sections {
             s.color.w *= node.alpha;
         }
-        let mut clip = node.clip;
+        let mut clip = NodeClip::of(node);
         let field = driven.and_then(|d| {
             self.vs
                 .field
@@ -387,13 +509,7 @@ impl Drawer<'_> {
                 .filter(|f| f.field == d.field)
                 .map(|f| (d.clone(), f.clone()))
         });
-        let text_rect_clip = || {
-            let r = layout.screen_rect(i);
-            Some(match node.clip {
-                Some(c) => c.intersect(&r),
-                None => r,
-            })
-        };
+        let text_rect_clip = || NodeClip::of(node).within(&layout.screen_polygon(i));
         match text.overflow {
             UiTextOverflow::Overflow => {}
             UiTextOverflow::Clip => clip = text_rect_clip(),
@@ -426,6 +542,16 @@ impl Drawer<'_> {
         }
         if field.is_some() {
             clip = text_rect_clip();
+        } else if super::bidi::needs_bidi(&style) {
+            // Right-to-left text: lines broken and reordered here, drawn as given.
+            style = self.res.measurer.visual(&style);
+        }
+        // Text is drawn as a flat, rotated box at its projected origin: on a world-space
+        // canvas that only holds while the whole box is in front of the camera.
+        if let Some(h) = layout.visible_half_plane(i)
+            && rect.corners().iter().any(|c| h.distance(*c) < 0.0)
+        {
+            return;
         }
         let Some(origin) = layout.to_screen(i, rect.min) else {
             return;
@@ -456,7 +582,8 @@ impl Drawer<'_> {
                     )
                 },
             ),
-            clip,
+            clip: clip.rect,
+            clip_shape: clip.shape,
         };
         if let Some((d, f)) = field {
             self.field_text(i, &d, &f, &mut tb, px, cmds);
@@ -475,7 +602,7 @@ impl Drawer<'_> {
     fn field_text(
         &mut self,
         i: usize,
-        driven: &super::layout::DrivenText,
+        driven: &DrivenText,
         f: &FieldVisual,
         tb: &mut UiTextBox,
         px: f32,
@@ -486,13 +613,31 @@ impl Drawer<'_> {
         let size = tb.style.size;
         let shown: &str = if driven.placeholder { "" } else { &driven.text };
         let measurer = &mut self.res.measurer;
-        let full = measurer.line_width(font.as_ref(), size, shown);
         let row = measurer.row_height(font.as_ref(), size, tb.style.line_spacing);
-        let prefix = |m: &mut super::text::TextMeasurer, n: usize| -> f32 {
-            let s: String = shown.chars().take(n).collect();
-            m.line_width(font.as_ref(), size, &s)
+        // The text stays in logical order; right-to-left text is drawn reordered and the
+        // caret and selection are mapped onto that visual line.
+        let line = super::bidi::FieldLine::new(shown, tb.style.direction);
+        if super::bidi::needs_bidi(&tb.style) {
+            tb.style = measurer.visual(&tb.style);
+        }
+        let mut measure = |t: &str| measurer.raw_width(font.as_ref(), size, 1.0, t);
+        let full = line.total_width(&mut measure);
+        // Composing: the caret moves inside the composition, which is underlined instead
+        // of a selection being shown (committing replaces the selection).
+        let composing = f.composition_len();
+        let caret = if composing > 0 {
+            f.caret + f.composition_cursor.unwrap_or(composing).min(composing)
+        } else {
+            f.caret
         };
-        let caret_px = prefix(measurer, f.caret);
+        let caret_px = line.caret_x(caret, &mut measure);
+        let (a, b) = if composing > 0 { (0, 0) } else { f.selection };
+        let spans = line.selection_spans(a, b, &mut measure);
+        let underline = if composing > 0 {
+            line.selection_spans(f.caret, f.caret + composing, &mut measure)
+        } else {
+            Vec::new()
+        };
         // Keep the caret inside the box; overflowing text is left-aligned and scrolled.
         let room = (tb.size.x - 2.0).max(1.0);
         let mut scroll = f.scroll_x;
@@ -518,13 +663,15 @@ impl Drawer<'_> {
             px_per_unit: px,
         });
         let to_local = |x_px: f32, y_px: f32| node.rect.min + Vec2::new(x_px, y_px) / px;
-        let (a, b) = f.selection;
-        if a != b {
-            let (xa, xb) = (prefix(measurer, a), prefix(measurer, b));
-            let r = Rect2 {
-                min: to_local(offset.x + xa, offset.y),
-                max: to_local(offset.x + xb, offset.y + row),
-            };
+        if !spans.is_empty() {
+            let mut g = Geometry::default();
+            for (xa, xb) in spans {
+                let r = Rect2 {
+                    min: to_local(offset.x + xa, offset.y),
+                    max: to_local(offset.x + xb, offset.y + row),
+                };
+                g.quad(r, Rect2::from_min_size(Vec2::ZERO, Vec2::ONE));
+            }
             let color = self
                 .world
                 .get::<UiTextField>(driven.field)
@@ -532,10 +679,10 @@ impl Drawer<'_> {
             if let Some(m) = map_geometry(
                 self.layout,
                 i,
-                &rect_geometry(r),
+                &g,
                 with_alpha(color, node.alpha),
                 None,
-                tb.clip,
+                &tb_clip(tb),
             ) {
                 push_mesh(cmds, m);
             }
@@ -546,7 +693,23 @@ impl Drawer<'_> {
                 display_scale(self.layout),
             ))));
         }
-        if f.caret_visible {
+        if !underline.is_empty() {
+            // Under the composed text, in its color, as thick as the caret.
+            let thickness = (1.0f32).max(px * 0.06);
+            let mut g = Geometry::default();
+            for (xa, xb) in underline {
+                let r = Rect2 {
+                    min: to_local(offset.x + xa, offset.y + row - thickness),
+                    max: to_local(offset.x + xb, offset.y + row),
+                };
+                g.quad(r, Rect2::from_min_size(Vec2::ZERO, Vec2::ONE));
+            }
+            let color = tb.style.sections.first().map_or(Vec4::ONE, |s| s.color);
+            if let Some(m) = map_geometry(self.layout, i, &g, color, None, &tb_clip(tb)) {
+                push_mesh(cmds, m);
+            }
+        }
+        if f.caret_visible || composing > 0 {
             let x = offset.x + caret_px;
             let w = (1.5f32).max(px * 0.08);
             let r = Rect2 {
@@ -563,7 +726,7 @@ impl Drawer<'_> {
                 &rect_geometry(r),
                 with_alpha(color, node.alpha),
                 None,
-                tb.clip,
+                &tb_clip(tb),
             ) {
                 push_mesh(cmds, m);
             }
@@ -616,7 +779,7 @@ impl Drawer<'_> {
                 Rect2::default(),
             );
         }
-        if let Some(m) = map_geometry(self.layout, i, &g, color, None, node.clip) {
+        if let Some(m) = map_geometry(self.layout, i, &g, color, None, &NodeClip::of(node)) {
             push_mesh(cmds, m);
         }
     }
@@ -634,6 +797,15 @@ pub fn immediate_text(style: TextStyle, pos: Vec2) -> UiTextBox {
         outline: None,
         shadow: None,
         clip: None,
+        clip_shape: None,
+    }
+}
+
+/// The clip of a text box (for the selection, caret and underline drawn with it).
+fn tb_clip(tb: &UiTextBox) -> NodeClip {
+    NodeClip {
+        rect: tb.clip,
+        shape: tb.clip_shape.clone(),
     }
 }
 
@@ -669,6 +841,156 @@ mod tests {
         );
         assert_eq!(transition_look(&t, WidgetState::Hover), (t.hover, None));
         assert_eq!(transition_look(&t, WidgetState::Disabled).0, t.disabled);
+    }
+
+    #[test]
+    fn compositions_are_inserted_at_the_caret() {
+        let driven = DrivenText {
+            field: EntityId(1),
+            text: "Ada".into(),
+            placeholder: false,
+            placeholder_color: Vec4::ONE,
+        };
+        let mut f = FieldVisual {
+            caret: 1,
+            ..FieldVisual::default()
+        };
+        assert_eq!(f.composed(&driven, false), None, "nothing composed");
+        f.composition = "にほ".into();
+        assert_eq!(f.composed(&driven, false).unwrap().text, "Aにほda");
+        assert_eq!(
+            f.composed(&driven, true).unwrap().text,
+            "A\u{2022}\u{2022}da"
+        );
+        f.caret = 99;
+        assert_eq!(
+            f.composed(&driven, false).unwrap().text,
+            "Adaにほ",
+            "caret past the end"
+        );
+        let empty = DrivenText {
+            text: "Your name".into(),
+            placeholder: true,
+            ..driven
+        };
+        let shown = f.composed(&empty, false).unwrap();
+        assert_eq!(shown.text, "にほ", "the placeholder gives way");
+        assert!(!shown.placeholder);
+    }
+
+    /// Draws a canvas with one focused text field showing `field`; returns the texts and the
+    /// solid quads (min, max) drawn for it.
+    fn draw_field(field: FieldVisual) -> (Vec<String>, Vec<(Vec2, Vec2)>) {
+        use ember_core::glam::Vec3;
+        use ember_core::pak::{PakAssetSource, PakWriter};
+        use ember_core::ui::{UiCanvas, UiRect};
+        use ember_renderer::CameraDesc;
+        let mut w = World::new();
+        let canvas = w.spawn_named("Canvas");
+        w.insert(canvas, UiCanvas::default()).unwrap();
+        let input = w.spawn_named("Field");
+        w.set_parent(input, Some(canvas)).unwrap();
+        w.insert(input, UiRect::stretch()).unwrap();
+        let label = w.spawn_named("Label");
+        w.set_parent(label, Some(input)).unwrap();
+        w.insert(label, UiRect::stretch()).unwrap();
+        w.insert(label, UiText::default()).unwrap();
+        w.insert(
+            input,
+            UiTextField {
+                text: "Ada".into(),
+                text_entity: label,
+                ..UiTextField::default()
+            },
+        )
+        .unwrap();
+        let assets = PakAssetSource::from_bytes(PakWriter::new().to_bytes()).unwrap();
+        let mut res = UiResources::default();
+        let camera = CameraDesc::look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, 1.0, 0.1, 50.0);
+        let layout = super::super::layout::compute_layout(
+            &w,
+            &assets,
+            &mut res,
+            &super::super::layout::LayoutParams {
+                screen: Vec2::new(1280.0, 720.0),
+                dpi: 1.0,
+                camera: &camera,
+            },
+        );
+        let vs = VisualState {
+            focused: Some(input),
+            field: Some(FieldVisual {
+                field: input,
+                ..field
+            }),
+            ..VisualState::default()
+        };
+        let out = draw(&w, &assets, &mut res, &layout, &vs);
+        let mut texts = Vec::new();
+        let mut quads = Vec::new();
+        for c in &out.above {
+            match c {
+                UiCommand::TextBox(t) => texts.push(t.style.text()),
+                UiCommand::Mesh(m) if m.texture.is_none() => {
+                    for q in m.vertices.chunks(4) {
+                        let min = q.iter().fold(Vec2::MAX, |a, v| a.min(v.pos));
+                        let max = q.iter().fold(Vec2::MIN, |a, v| a.max(v.pos));
+                        quads.push((min, max));
+                    }
+                }
+                _ => {}
+            }
+        }
+        (texts, quads)
+    }
+
+    #[test]
+    fn compositions_are_drawn_underlined_with_the_caret_inside() {
+        let plain = FieldVisual {
+            caret: 3,
+            ..FieldVisual::default()
+        };
+        let (texts, quads) = draw_field(plain.clone());
+        assert_eq!(texts, vec!["Ada".to_string()]);
+        assert!(
+            quads.is_empty(),
+            "caret blinked off, nothing selected: {quads:?}"
+        );
+
+        let composing = FieldVisual {
+            composition: "xyz".into(),
+            composition_cursor: Some(1),
+            selection: (0, 3),
+            ..plain
+        };
+        let (texts, quads) = draw_field(composing.clone());
+        assert_eq!(texts, vec!["Adaxyz".to_string()]);
+        let width = |q: &(Vec2, Vec2)| q.1.x - q.0.x;
+        let height = |q: &(Vec2, Vec2)| q.1.y - q.0.y;
+        // The underline (wide and thin) and the caret (narrow and tall); no selection.
+        assert_eq!(quads.len(), 2, "{quads:?}");
+        let underline = quads.iter().find(|q| width(q) > height(q)).unwrap();
+        let caret = quads.iter().find(|q| height(q) > width(q)).unwrap();
+        assert!(height(underline) <= 3.0, "{underline:?}");
+        // The caret sits inside the underlined composition, after its first character.
+        assert!(caret.0.x > underline.0.x + 1.0, "{caret:?} {underline:?}");
+        assert!(caret.0.x < underline.1.x - 1.0, "{caret:?} {underline:?}");
+        assert!(
+            underline.1.y <= caret.1.y + 0.5,
+            "under the text, not below the row"
+        );
+
+        // Without a cursor the caret goes after the composition.
+        let (_, quads) = draw_field(FieldVisual {
+            composition_cursor: None,
+            ..composing
+        });
+        let underline = quads.iter().find(|q| width(q) > height(q)).unwrap();
+        let caret = quads.iter().find(|q| height(q) > width(q)).unwrap();
+        assert!(
+            (caret.0.x - underline.1.x).abs() < 1.0,
+            "{caret:?} {underline:?}"
+        );
     }
 
     /// The texts drawn by the edit-mode preview and by the game, with their alpha.

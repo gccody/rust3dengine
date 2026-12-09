@@ -79,6 +79,9 @@ fn on_start() {
     let p = vec3(radius * 1.25 * zoom, radius * 0.5 * zoom, radius * 1.5 * zoom)
     cam.position = p
     cam.look_at(vec3(p.x, 0.0, p.z) * 0.2)
+    // Bevy's cascade reach: 2.8 times the outer radius (106.4 m for 1000
+    // foxes, as the scene has it; more for larger crowds).
+    env.set_shadow_distance(2.8 * radius)
     ready_s = time.clock() - t0
     print(f"spawned {foxes.len()} foxes in {rings.len()} rings ({ready_s * 1000.0:.1} ms)")
 }
@@ -139,24 +142,6 @@ fn controls() {
     }
 }
 
-fn sorted(values: [float]) -> [float] {
-    var a = values.copy()
-    var gap = a.len() / 2
-    while gap > 0 {
-        for i in gap..a.len() {
-            let v = a[i]
-            var j = i
-            while j >= gap and a[j - gap] > v {
-                a[j] = a[j - gap]
-                j -= gap
-            }
-            a[j] = v
-        }
-        gap = gap / 2
-    }
-    return a
-}
-
 fn measure() {
     frames += 1
     if frames <= warmup_frames {
@@ -166,7 +151,8 @@ fn measure() {
     if samples.len() < bench_frames {
         return
     }
-    let s = sorted(samples)
+    let s = samples.copy()
+    s.sort()
     var total = 0.0
     for v in s {
         total += v

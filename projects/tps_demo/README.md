@@ -106,10 +106,11 @@ Forward+), averaged. Frame times in milliseconds, vsync off.
 | Engine | Avg | p50 | p95 | p99 | Max | FPS |
 |--------|----:|----:|----:|----:|----:|----:|
 | Godot | 2.385 | 2.340 | 3.060 | 3.643 | 4.648 | 419 |
-| Ember | **1.823** | **1.780** | **2.140** | **2.407** | **3.382** | **548** |
+| Ember | **1.570** | **1.528** | **2.115** | **2.400** | **3.348** | **637** |
 
-Ember renders the level with 24% less frame time (31% more frames per
-second) and steadier frames. When the port landed, Ember trailed at 2.747 ms
+Ember renders the level with 34% less frame time (52% more frames per
+second) and steadier frames (four runs; Godot's numbers are from the same
+machine earlier). When the port landed, Ember trailed at 2.747 ms
 average against Godot's 2.459. The level has 1,150 unique meshes and about
 3,400 draw calls a frame, and the draw path was CPU-bound on the render and
 submit threads (the GPU needs about 1.3 ms).
@@ -130,3 +131,10 @@ Porting the demo drove these engine changes (each its own pull request):
   use a fast hash: collect draws 1.10 -> 0.70 ms.
 * Rigid meshes share pooled vertex and index buffers (#62), so a draw no
   longer rebinds two buffers: submit 1.68 -> 0.74 ms, frame 2.52 -> 1.89 ms.
+* Animated skeletons no longer force a full scene extraction every frame
+  (the limit on edits for the incremental path counts the whole world, not
+  the drawn entities; the level's few hundred bone edits a frame went over
+  it): frame 2.22 -> 1.57 ms. Reflection probe captures keep their own
+  prepared draws and shadow maps between faces: with the level's first probe
+  set to `Realtime`, 5.6-6.3 -> 3.3-4.1 ms; with all three, 11.4-12.2 ->
+  7.4-8.1 ms.

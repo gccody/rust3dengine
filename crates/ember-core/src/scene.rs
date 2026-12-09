@@ -309,6 +309,23 @@ pub enum Tonemapping {
     /// colour scaled along: saturated highlights (emissive, neon, fire) keep
     /// their hue instead of turning white.
     HuePreserving,
+    /// Tony McMapface (Tomasz Stachowiak's LUT-based display transform, Bevy's
+    /// default): neutral and close to linear in the mid-tones, bright saturated
+    /// colours desaturate smoothly towards white without hue skews.
+    TonyMcMapface,
+}
+
+/// What the values a colour LUT ([`EnvironmentSettings::color_lut`]) was authored
+/// against are, and so where it applies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ColorLutInput {
+    /// Display colours after tone mapping (a LUT made over a screenshot): a final
+    /// grade on top of the tone mapper.
+    #[default]
+    Display,
+    /// The HDR scene in ACEScct (a LUT exported from an ACEScct grading timeline):
+    /// it maps the scene to display colours and replaces the tone mapper.
+    AcesCct,
 }
 
 /// Bloom post-process settings.
@@ -431,6 +448,23 @@ pub struct EnvironmentSettings {
     pub sky_intensity: f32,
     /// Linear RGB tint of the environment (sky and ambient light).
     pub sky_tint: Vec3,
+    /// Linear RGB tint of the ambient light the environment gives (image-based diffuse
+    /// light and reflections) on top of `sky_tint`; the visible sky is unaffected.
+    pub ibl_tint: Vec3,
+    /// Brightest sky radiance counted in the ambient light: brighter texels of the
+    /// environment (an HDRI's sun) are clamped to it in the diffuse light and reflections,
+    /// never in the visible sky. `None` (automatic): [`AUTO_IBL_MAX_RADIANCE`] while a
+    /// directional light represents the sun, so it is not counted twice, and unclamped
+    /// without one. [`MAX_IBL_RADIANCE`] keeps the sun's warm bounce (Godot's behaviour).
+    /// Changing it reprocesses the environment (a few milliseconds on the GPU).
+    pub ibl_max_radiance: Option<f32>,
+    /// Colour (linear RGB) of the flat ambient light (see `flat_ambient_intensity`).
+    pub flat_ambient_color: Vec3,
+    /// Flat ambient light: a constant radiance arriving from every direction, added to the
+    /// diffuse and specular ambient light of every lit surface, particle and fog cell
+    /// (Bevy's `AmbientLight`), independent of the sky. In the units of the light
+    /// intensities (1 = 39,321.6 cd/m², see `docs/renderer.md`); 0 (the default) is off.
+    pub flat_ambient_intensity: f32,
     /// Rotation of the environment around the vertical axis, in degrees.
     pub hdri_rotation: f32,
     /// Colours of the procedural sky used without an HDRI (`None` keeps Ember's
@@ -452,6 +486,9 @@ pub struct EnvironmentSettings {
     pub grading: ColorGradingSettings,
     /// Optional 3D color LUT asset: a `.cube` file or a PNG strip (size² × size pixels).
     pub color_lut: Option<String>,
+    /// What [`Self::color_lut`] was authored against (display colours, or the HDR scene in
+    /// ACEScct).
+    pub color_lut_input: ColorLutInput,
     /// Eye adaptation.
     pub auto_exposure: AutoExposureSettings,
     /// MSAA samples: 1 (off), 2, 4 or 8 (unsupported counts fall back).
@@ -474,6 +511,10 @@ impl Default for EnvironmentSettings {
             ibl_intensity: 1.0,
             sky_intensity: 1.0,
             sky_tint: Vec3::ONE,
+            ibl_tint: Vec3::ONE,
+            ibl_max_radiance: None,
+            flat_ambient_color: Vec3::ONE,
+            flat_ambient_intensity: 0.0,
             hdri_rotation: 0.0,
             sky_gradient: None,
             show_skybox: true,
@@ -484,6 +525,7 @@ impl Default for EnvironmentSettings {
             fog: FogSettings::default(),
             grading: ColorGradingSettings::default(),
             color_lut: None,
+            color_lut_input: ColorLutInput::Display,
             auto_exposure: AutoExposureSettings::default(),
             msaa_samples: 1,
             fxaa: true,
@@ -492,6 +534,22 @@ impl Default for EnvironmentSettings {
         }
     }
 }
+
+/// The ambient light's radiance limit while a directional light represents the sun
+/// ([`EnvironmentSettings::ibl_max_radiance`] `None`): the HDRI's own sun is clamped out of
+/// the ambient light so it is not counted twice.
+pub const AUTO_IBL_MAX_RADIANCE: f32 = 20.0;
+
+/// The largest [`EnvironmentSettings::ibl_max_radiance`] (the half-float maximum of the
+/// environment maps): no clamping at all.
+pub const MAX_IBL_RADIANCE: f32 = 65504.0;
+
+/// The smallest [`EnvironmentSettings::ibl_max_radiance`].
+pub const MIN_IBL_RADIANCE: f32 = 0.001;
+
+/// The largest [`EnvironmentSettings::flat_ambient_intensity`] (a radiance of about 2.6
+/// million cd/m², far above any sky).
+pub const MAX_FLAT_AMBIENT_INTENSITY: f32 = 64.0;
 
 /// Serde default of [`EnvironmentSettings::exposure_ev`] when a document
 /// does not have the field (see its docs).
@@ -510,6 +568,38 @@ pub enum ExposureMigration {
 }
 
 impl EnvironmentSettings {
+    /// The radiance limit of the ambient light the environment gives (see
+    /// [`Self::ibl_max_radiance`]), with `has_sun` telling whether a directional light
+    /// represents the sun. Always finite and in `MIN_IBL_RADIANCE..=MAX_IBL_RADIANCE`.
+    pub fn ibl_radiance_limit(&self, has_sun: bool) -> f32 {
+        match self.ibl_max_radiance {
+            Some(v) if v.is_finite() => v.clamp(MIN_IBL_RADIANCE, MAX_IBL_RADIANCE),
+            Some(_) => MAX_IBL_RADIANCE,
+            None if has_sun => AUTO_IBL_MAX_RADIANCE,
+            None => MAX_IBL_RADIANCE,
+        }
+    }
+
+    /// The flat ambient light's radiance (colour × intensity), sanitised: non-finite or
+    /// negative values count as 0 and the intensity is capped at
+    /// [`MAX_FLAT_AMBIENT_INTENSITY`].
+    pub fn flat_ambient_radiance(&self) -> Vec3 {
+        let intensity = if self.flat_ambient_intensity.is_finite() {
+            self.flat_ambient_intensity
+                .clamp(0.0, MAX_FLAT_AMBIENT_INTENSITY)
+        } else {
+            0.0
+        };
+        let color = Vec3::from_array(self.flat_ambient_color.to_array().map(|c| {
+            if c.is_finite() {
+                c.clamp(0.0, 64.0)
+            } else {
+                0.0
+            }
+        }));
+        color * intensity
+    }
+
     /// The exposure in stops including a not yet migrated legacy multiplier:
     /// `exposure_ev` when it is set (finite), else the legacy multiplier in
     /// stops (non-finite or non-positive legacy values count as 0 EV).
@@ -626,6 +716,25 @@ impl SceneSettings {
                 ),
             );
         }
+        if let Some(v) = env.ibl_max_radiance
+            && !(MIN_IBL_RADIANCE..=MAX_IBL_RADIANCE).contains(&v)
+        {
+            bad(
+                "environment.ibl_max_radiance",
+                format!(
+                    "must be {MIN_IBL_RADIANCE} to {MAX_IBL_RADIANCE} (or None for automatic), got {v}"
+                ),
+            );
+        }
+        if !(0.0..=MAX_FLAT_AMBIENT_INTENSITY).contains(&env.flat_ambient_intensity) {
+            bad(
+                "environment.flat_ambient_intensity",
+                format!(
+                    "must be 0 to {MAX_FLAT_AMBIENT_INTENSITY}, got {}",
+                    env.flat_ambient_intensity
+                ),
+            );
+        }
         if !(512..=8192).contains(&sh.local_atlas_resolution) {
             bad(
                 "environment.shadows.local_atlas_resolution",
@@ -738,6 +847,27 @@ impl SceneSettings {
             "environment.shadows.local_tile_resolution",
             &mut sh.local_tile_resolution,
             tile,
+        );
+        let mut fix_f32 = |field: &str, v: &mut f32, fixed: f32| {
+            if *v != fixed {
+                notes.push(format!(
+                    "setting `{field}`: {} is not supported; using {fixed}",
+                    *v
+                ));
+                *v = fixed;
+            }
+        };
+        if let Some(v) = &mut env.ibl_max_radiance {
+            let fixed = v.clamp(MIN_IBL_RADIANCE, MAX_IBL_RADIANCE);
+            fix_f32("environment.ibl_max_radiance", v, fixed);
+        }
+        let ambient = env
+            .flat_ambient_intensity
+            .clamp(0.0, MAX_FLAT_AMBIENT_INTENSITY);
+        fix_f32(
+            "environment.flat_ambient_intensity",
+            &mut env.flat_ambient_intensity,
+            ambient,
         );
         notes
     }
@@ -1144,6 +1274,49 @@ mod tests {
         s.environment.shadows.local_tile_resolution = 512;
         s.gravity.y = f32::NAN;
         assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn ambient_settings_validate_sanitize_and_resolve() {
+        // Old documents load with the defaults: no tint, automatic clamp, no flat light.
+        let env: EnvironmentSettings = ron::from_str("(ibl_intensity: 0.5)").unwrap();
+        assert_eq!(env.ibl_tint, Vec3::ONE);
+        assert_eq!(env.ibl_max_radiance, None);
+        assert_eq!(env.flat_ambient_intensity, 0.0);
+        assert_eq!(env.flat_ambient_radiance(), Vec3::ZERO);
+        assert_eq!(env.ibl_radiance_limit(true), AUTO_IBL_MAX_RADIANCE);
+        assert_eq!(env.ibl_radiance_limit(false), MAX_IBL_RADIANCE);
+
+        let mut s = SceneSettings::default();
+        s.environment.ibl_max_radiance = Some(500.0);
+        s.environment.flat_ambient_color = Vec3::new(1.0, 0.5, 0.25);
+        s.environment.flat_ambient_intensity = 0.01;
+        s.validate().unwrap();
+        assert_eq!(s.environment.ibl_radiance_limit(true), 500.0);
+        assert_eq!(s.environment.ibl_radiance_limit(false), 500.0);
+        assert_eq!(
+            s.environment.flat_ambient_radiance(),
+            Vec3::new(0.01, 0.005, 0.0025)
+        );
+        let back: SceneSettings = ron::from_str(&ron::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+
+        s.environment.ibl_max_radiance = Some(0.0);
+        s.environment.flat_ambient_intensity = -1.0;
+        let fields: Vec<String> = s.problems().into_iter().map(|p| p.field).collect();
+        assert!(fields.contains(&"environment.ibl_max_radiance".to_string()));
+        assert!(fields.contains(&"environment.flat_ambient_intensity".to_string()));
+        assert_eq!(s.environment.flat_ambient_radiance(), Vec3::ZERO);
+        assert_eq!(s.environment.ibl_radiance_limit(true), MIN_IBL_RADIANCE);
+        let notes = s.sanitize();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert_eq!(s.environment.ibl_max_radiance, Some(MIN_IBL_RADIANCE));
+        assert_eq!(s.environment.flat_ambient_intensity, 0.0);
+        s.validate().unwrap();
+        // A non-finite limit is a problem, and the renderer never sees it.
+        s.environment.ibl_max_radiance = Some(f32::NAN);
+        assert!(s.validate().is_err());
+        assert_eq!(s.environment.ibl_radiance_limit(true), MAX_IBL_RADIANCE);
     }
 
     #[test]

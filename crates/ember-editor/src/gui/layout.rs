@@ -287,6 +287,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             commands::menu_item(m, Command::Import, core, ui);
             commands::menu_item(m, Command::Export, core, ui);
             m.separator();
+            commands::menu_item(m, Command::InputActions, core, ui);
             commands::menu_item(m, Command::Preferences, core, ui);
             m.separator();
             if m.button(format!("{}  Quit", icons::X)).clicked() {
@@ -649,6 +650,12 @@ fn status_bar(u: &mut Ui, core: &EditorCore, ui: &UiState) {
             }
         }
         u.with_layout(Layout::right_to_left(Align::Center), |u| {
+            if let Some(text) = model_loads_text(&ui.model_loads) {
+                u.label(RichText::new(text).small().color(PALETTE.accent))
+                    .on_hover_text(model_loads_tooltip(&ui.model_loads));
+                u.add(egui::Spinner::new().size(12.0));
+                u.separator();
+            }
             if let Some(p) = &core.play {
                 u.label(
                     RichText::new(format!(
@@ -685,6 +692,50 @@ fn status_bar(u: &mut Ui, core: &EditorCore, ui: &UiState) {
             );
         });
     });
+}
+
+/// The status bar's note about models loading (and textures compressing) in the
+/// background: the one that started first, its processing progress, and how many others
+/// wait.
+pub(super) fn model_loads_text(loads: &[ember_runtime::render::ModelLoad]) -> Option<String> {
+    let first = loads
+        .iter()
+        .max_by(|a, b| a.seconds.total_cmp(&b.seconds))?;
+    let name = first.path.rsplit('/').next().unwrap_or(&first.path);
+    let mut text = if first.texture {
+        format!("Compressing {name}")
+    } else if first.progress > 0.0 {
+        format!(
+            "Processing {name} ({:.0}%)",
+            (first.progress * 100.0).clamp(0.0, 100.0)
+        )
+    } else {
+        format!("Loading {name}")
+    };
+    if loads.len() > 1 {
+        text.push_str(&format!(" +{} more", loads.len() - 1));
+    }
+    Some(text)
+}
+
+/// Every background model load with its progress, one per line.
+fn model_loads_tooltip(loads: &[ember_runtime::render::ModelLoad]) -> String {
+    loads
+        .iter()
+        .map(|l| {
+            if l.texture {
+                format!("{}: compressing ({:.1} s)", l.path, l.seconds)
+            } else {
+                format!(
+                    "{}: {:.0}% ({:.1} s)",
+                    l.path,
+                    (l.progress * 100.0).clamp(0.0, 100.0),
+                    l.seconds
+                )
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn toasts(ctx: &egui::Context, ui: &mut UiState) {
@@ -840,4 +891,43 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
     }
     super::input_guard::end_frame(&mut ui.input_guard, ui.game_input);
     let _ = Action::Quit;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ember_runtime::render::ModelLoad;
+
+    fn load(path: &str, progress: f32, seconds: f32, texture: bool) -> ModelLoad {
+        ModelLoad {
+            path: path.into(),
+            progress,
+            seconds,
+            texture,
+        }
+    }
+
+    #[test]
+    fn the_status_bar_names_the_oldest_background_load() {
+        assert_eq!(model_loads_text(&[]), None);
+        assert_eq!(
+            model_loads_text(&[load("m/terrain.glb", 0.62, 3.0, false)]).as_deref(),
+            Some("Processing terrain.glb (62%)")
+        );
+        assert_eq!(
+            model_loads_text(&[load("m/rock.glb", 0.0, 1.0, false)]).as_deref(),
+            Some("Loading rock.glb")
+        );
+        let both = [
+            load("m/rock.glb", 0.0, 0.5, false),
+            load("t/wall.png", 0.0, 2.0, true),
+        ];
+        assert_eq!(
+            model_loads_text(&both).as_deref(),
+            Some("Compressing wall.png +1 more")
+        );
+        let tip = model_loads_tooltip(&both);
+        assert!(tip.contains("t/wall.png: compressing"), "{tip}");
+        assert!(tip.contains("m/rock.glb: 0%"), "{tip}");
+    }
 }

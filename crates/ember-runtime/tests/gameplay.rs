@@ -227,6 +227,137 @@ fn actions_union_keyboard_and_gamepads() {
 }
 
 #[test]
+fn four_actions_combine_into_a_vector() {
+    let actions = r#"(
+        version: 1,
+        actions: {
+            "left": (bindings: [Key(A), Axis(axis: LeftX, half: Negative, deadzone: 0.0)]),
+            "right": (bindings: [Key(D), Axis(axis: LeftX, half: Positive, deadzone: 0.0)]),
+            "forward": (bindings: [Key(W)]),
+            "back": (bindings: [Key(S)]),
+        },
+    )"#;
+    // Plain (not exported) variables: the test reads them directly.
+    let src = r#"
+        var mv = vec2(0, 0)
+        var soft = vec2(0, 0)
+        var bad_deadzone = false
+        fn on_update(dt: float) {
+            mv = input.vector("left", "right", "forward", "back")
+            soft = input.vector_deadzone("left", "right", "forward", "back", 0.5)
+            if bad_deadzone {
+                soft = input.vector_deadzone("left", "right", "forward", "back", 2.0)
+            }
+        }
+    "#;
+    let mut id = EntityId::INVALID;
+    let scene = scene_with(|w| id = scripted(w, "Probe", "probe.spk"));
+    let mut s = sim(&scene, &[("probe.spk", src), ("input.ron", actions)]);
+    let pad = s.state.input.connect_gamepad("Test Pad").unwrap();
+    let vec =
+        |s: &Simulation, name: &str| s.state.script_global(id, name).unwrap().as_vec2().unwrap();
+    let near = |a: Vec2, b: Vec2| (a - b).length() < 1e-5;
+
+    s.frame(DT);
+    assert_eq!(vec(&s, "mv"), Vec2::ZERO);
+    // Two keys: a unit diagonal (Godot's y grows towards `back`).
+    s.state.input.press_key(Key::D);
+    s.state.input.press_key(Key::S);
+    s.frame(DT);
+    assert!(
+        near(vec(&s, "mv"), Vec2::ONE.normalize()),
+        "{}",
+        vec(&s, "mv")
+    );
+    // Opposite keys cancel.
+    s.state.input.press_key(Key::A);
+    s.state.input.release_key(Key::S);
+    s.frame(DT);
+    assert_eq!(vec(&s, "mv"), Vec2::ZERO);
+    s.state.input.release_key(Key::A);
+    s.state.input.release_key(Key::D);
+    // A partial stick deflection stays partial; the circular deadzone
+    // rescales what lies outside it.
+    s.state
+        .input
+        .set_gamepad_axis(pad, GamepadAxis::LeftX, -0.6)
+        .unwrap();
+    s.frame(DT);
+    assert!(
+        near(vec(&s, "mv"), Vec2::new(-0.6, 0.0)),
+        "{}",
+        vec(&s, "mv")
+    );
+    assert!(
+        near(vec(&s, "soft"), Vec2::new(-0.2, 0.0)),
+        "{}",
+        vec(&s, "soft")
+    );
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+
+    // A test switches the error path on through a plain variable.
+    s.state
+        .set_script_global(id, "bad_deadzone", Value::Bool(true))
+        .unwrap();
+    s.frame(DT);
+    let errs = errors(&s).join("\n");
+    assert!(
+        errs.contains("deadzone must be between 0 and 0.95"),
+        "{errs}"
+    );
+}
+
+#[test]
+fn tests_read_and_write_plain_script_variables() {
+    let src = r#"
+        export var shown: int = 1
+        var speed = 2.0
+        var names: [str] = []
+        let LIMIT = 3
+        var seen = 0.0
+        fn on_update(dt: float) { seen = speed }
+    "#;
+    let mut id = EntityId::INVALID;
+    let scene = scene_with(|w| id = scripted(w, "Probe", "probe.spk"));
+    let mut s = sim(&scene, &[("probe.spk", src)]);
+    s.frame(DT);
+    let st = &mut s.state;
+    assert_eq!(st.script_global(id, "speed"), Some(Value::Float(2.0)));
+    assert_eq!(st.script_global(id, "LIMIT"), Some(Value::Int(3)));
+    assert_eq!(
+        st.script_global(id, "shown"),
+        Some(Value::Int(1)),
+        "exports too"
+    );
+    assert_eq!(st.script_global(id, "nope"), None);
+    // An int is accepted for a float, like exports.
+    st.set_script_global(id, "speed", Value::Int(5)).unwrap();
+    st.set_script_global(id, "names", Value::array(vec![Value::str("a")]))
+        .unwrap();
+    let e = st
+        .set_script_global(id, "LIMIT", Value::Int(4))
+        .unwrap_err();
+    assert!(e.contains("LIMIT"), "{e}");
+    let e = st
+        .set_script_global(id, "speed", Value::str("fast"))
+        .unwrap_err();
+    assert!(e.contains("speed"), "{e}");
+    assert!(st.set_script_global(id, "nope", Value::Int(1)).is_err());
+    assert!(
+        st.set_script_global(EntityId::INVALID, "speed", Value::Int(1))
+            .unwrap_err()
+            .contains("no running script")
+    );
+    s.frame(DT);
+    assert_eq!(s.state.script_global(id, "seen"), Some(Value::Float(5.0)));
+    assert_eq!(
+        s.state.script_global(id, "names").unwrap().to_string(),
+        "[\"a\"]"
+    );
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}
+
+#[test]
 fn malformed_input_actions_fail_with_a_location() {
     let scene = scene_with(|_| {});
     let bad = "(\n  actions: {\n    \"jump\": (bindings: [Key(Spcae)]),\n  },\n)";

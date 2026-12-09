@@ -351,6 +351,7 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     register_environment(&mut r)?;
     crate::bindings_input::register(&mut r)?;
     crate::bindings_rebind::register(&mut r)?;
+    crate::bindings_players::register(&mut r)?;
     crate::bindings_save::register(&mut r)?;
     crate::bindings_platform::register(&mut r)?;
     crate::bindings_physics::register(&mut r)?;
@@ -2163,9 +2164,9 @@ fn register_camera_fov(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     Ok(())
 }
 
-/// `cast_shadows`: lets scripts that build geometry at run time (roads,
-/// decals, ground tiles) keep flat pieces out of the shadow maps, as the
-/// scene file can.
+/// `cast_shadows`, `double_sided_shadows` and `decal_layers`: lets scripts
+/// that build geometry at run time (roads, decals, ground tiles) keep flat
+/// pieces out of the shadow maps or away from decals, as the scene file can.
 fn register_mesh_flags(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     reg!(r.property(
         Type::Entity,
@@ -2177,6 +2178,32 @@ fn register_mesh_flags(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |s: &mut GameState, a: &[Value]| {
             let v = boolean(a, 1)?;
             edit_mesh(s, entity(a, 0)?, |m| m.cast_shadows = v)
+        }
+    ));
+    reg!(r.property(
+        Type::Entity,
+        "double_sided_shadows",
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| Ok(Value::Bool(
+            mesh_renderer(s, entity(a, 0)?)?.double_sided_shadows
+        )),
+        |s: &mut GameState, a: &[Value]| {
+            let v = boolean(a, 1)?;
+            edit_mesh(s, entity(a, 0)?, |m| m.double_sided_shadows = v)
+        }
+    ));
+    reg!(r.property(
+        Type::Entity,
+        "decal_layers",
+        Type::Int,
+        |s: &mut GameState, a: &[Value]| Ok(Value::Int(i64::from(
+            mesh_renderer(s, entity(a, 0)?)?.decal_layers
+        ))),
+        |s: &mut GameState, a: &[Value]| {
+            let v = int(a, 1)?;
+            let layers = u8::try_from(v)
+                .map_err(|_| format!("decal_layers is a mask of 8 layers (0–255), got {v}"))?;
+            edit_mesh(s, entity(a, 0)?, |m| m.decal_layers = layers)
         }
     ));
     Ok(())

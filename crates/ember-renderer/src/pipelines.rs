@@ -52,12 +52,18 @@ const CS: wgpu::ShaderStages = wgpu::ShaderStages::COMPUTE;
 /// The lighting group's stages: forward shading and the volumetric fog injection.
 const LIT: wgpu::ShaderStages = FS.union(CS);
 
-/// Per-output-format pipelines (tonemap, FXAA, debug lines).
+/// Per-output-format pipelines (tonemap, FXAA, debug lines, render-scale resampling).
 #[derive(Clone, Debug)]
 pub(crate) struct OutputPipelines {
     pub tonemap: wgpu::RenderPipeline,
+    /// Resamples a frame rendered below the output size (Catmull-Rom).
+    pub upscale: wgpu::RenderPipeline,
+    /// Resamples a frame rendered above the output size (bilinear: a box filter at 2x).
+    pub downscale: wgpu::RenderPipeline,
     pub lines_depth: wgpu::RenderPipeline,
     pub lines_overlay: wgpu::RenderPipeline,
+    /// Translucent debug triangles, depth tested, no depth writes.
+    pub triangles_depth: wgpu::RenderPipeline,
     pub fxaa: wgpu::RenderPipeline,
 }
 
@@ -68,7 +74,8 @@ pub(crate) struct ShadowPipelines {
     pub shadow: wgpu::RenderPipeline,
     /// Closed meshes: only the faces turned away from the light, half the rasterization for
     /// the same silhouette (and no self-shadowing acne on lit faces). Indexed by mirrored
-    /// winding.
+    /// winding. Single-sided shadow casters (`DrawItem::single_sided_shadows`) use the
+    /// opposite winding's pipeline, which culls their back faces instead.
     pub shadow_closed: [wgpu::RenderPipeline; 2],
     /// Shadow casters with alpha-masked materials.
     pub shadow_mask: wgpu::RenderPipeline,
@@ -96,6 +103,29 @@ struct CustomPipelines {
     /// `[rigid, deformed]`.
     shadow: [Option<ShadowPipelines>; 2],
     forward: HashMap<(bool, u32), ForwardPipelines>,
+    /// Debug-view pipelines with the shader's `vertex` displacement (built on demand by
+    /// [`Pipelines::custom_debug_build`]; `None` when the GPU refused them, so the view
+    /// falls back to the undisplaced built-in ones).
+    overdraw: HashMap<(bool, u32), Option<[wgpu::RenderPipeline; 4]>>,
+    wire: HashMap<(wgpu::TextureFormat, bool), Option<wgpu::RenderPipeline>>,
+}
+
+/// Which debug-view pipelines of a custom shader to build ([`Pipelines::custom_debug_build`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CustomDebug {
+    /// The overdraw heat map at a sample count.
+    Overdraw { samples: u32 },
+    /// The wireframe overlay for an output format.
+    Wire { format: wgpu::TextureFormat },
+}
+
+/// Built debug-view pipelines of a custom shader, for [`Pipelines::install_custom_debug`].
+#[derive(Debug)]
+pub(crate) enum CustomDebugBuilt {
+    /// See [`CustomDebug::Overdraw`].
+    Overdraw([wgpu::RenderPipeline; 4]),
+    /// See [`CustomDebug::Wire`].
+    Wire(wgpu::RenderPipeline),
 }
 
 /// The inputs of building a custom shader's missing pipelines for one vertex flavour and
@@ -127,6 +157,41 @@ impl CustomBuilt {
             samples,
             shadow: None,
             forward: None,
+        }
+    }
+}
+
+/// The inputs of building one custom shader's debug-view pipelines, detached from
+/// [`Pipelines`] like [`CustomBuild`].
+#[derive(Debug)]
+pub(crate) struct CustomDebugBuild {
+    module: wgpu::ShaderModule,
+    layouts: MeshLayoutSet,
+    debug: CustomDebug,
+    deformed: bool,
+}
+
+impl CustomDebugBuild {
+    /// Creates the pipelines (the caller wraps this in wgpu error scopes).
+    pub(crate) fn build(self, device: &wgpu::Device) -> CustomDebugBuilt {
+        match self.debug {
+            CustomDebug::Overdraw { samples } => {
+                CustomDebugBuilt::Overdraw(Pipelines::build_overdraw(
+                    device,
+                    &self.layouts,
+                    &self.module,
+                    self.deformed,
+                    samples,
+                ))
+            }
+            CustomDebug::Wire { format } => CustomDebugBuilt::Wire(Pipelines::build_wire(
+                device,
+                &self.layouts,
+                &self.module,
+                format,
+                self.deformed,
+                true,
+            )),
         }
     }
 }
@@ -226,6 +291,7 @@ pub(crate) struct Pipelines {
     tonemap_pl: wgpu::PipelineLayout,
     fxaa_module: wgpu::ShaderModule,
     fxaa_pl: wgpu::PipelineLayout,
+    upscale_module: wgpu::ShaderModule,
     lines_module: wgpu::ShaderModule,
     lines_pl: wgpu::PipelineLayout,
     outputs: HashMap<wgpu::TextureFormat, OutputPipelines>,
@@ -487,9 +553,15 @@ impl Pipelines {
                 float_texture(2, VS_FS, true),
                 float_texture(3, VS_FS, true),
                 float_texture(4, VS_FS, true),
+                // The base colour sampler (`s_material`), then the other slots' (11..=14;
+                // 7 and 8 are the particle texture's in the particle shader).
                 sampler_entry(5, VS_FS, wgpu::SamplerBindingType::Filtering),
                 // Texture-coordinate transforms of the five textures.
                 uniform_entry(6, FS, false),
+                sampler_entry(11, VS_FS, wgpu::SamplerBindingType::Filtering),
+                sampler_entry(12, VS_FS, wgpu::SamplerBindingType::Filtering),
+                sampler_entry(13, VS_FS, wgpu::SamplerBindingType::Filtering),
+                sampler_entry(14, VS_FS, wgpu::SamplerBindingType::Filtering),
             ],
         });
         let cube = |binding| {
@@ -522,7 +594,8 @@ impl Pipelines {
                 sampler_entry(2, LIT, wgpu::SamplerBindingType::Comparison),
                 lit_texture(3, filterable, wgpu::TextureViewDimension::Cube),
                 lit_texture(4, filterable, wgpu::TextureViewDimension::Cube),
-                float_texture(5, LIT, true),
+                // BRDF lookup layers: split sum, then the area lights' LTC tables.
+                lit_texture(5, filterable, wgpu::TextureViewDimension::D2Array),
                 sampler_entry(6, LIT, wgpu::SamplerBindingType::Filtering),
                 float_texture(7, LIT, false),
                 // Fog.
@@ -625,6 +698,12 @@ impl Pipelines {
                     wgpu::TextureViewDimension::D3,
                 ),
                 storage_entry(5, FS),
+                texture_entry(
+                    6,
+                    FS,
+                    wgpu::TextureSampleType::Float { filterable: true },
+                    wgpu::TextureViewDimension::D3,
+                ),
             ],
         });
         let exposure_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -710,7 +789,7 @@ impl Pipelines {
         let prepare_module = shader(
             device,
             "ssao prepare",
-            &[src::FULLSCREEN, src::SSAO_PREPARE],
+            &[src::FULLSCREEN, src::NORMAL_PACK, src::SSAO_PREPARE],
         );
         let prepare_pl = layout(device, "ssao prepare pl", &[&ssao_layout]);
         let ssao_prepare = fullscreen(
@@ -731,7 +810,11 @@ impl Pipelines {
             AO_FORMAT,
             None,
         );
-        let blur_module = shader(device, "ssao blur", &[src::FULLSCREEN, src::SSAO_BLUR]);
+        let blur_module = shader(
+            device,
+            "ssao blur",
+            &[src::FULLSCREEN, src::NORMAL_PACK, src::SSAO_BLUR],
+        );
         let blur_pl = layout(device, "ssao blur pl", &[&blur_layout]);
         let ssao_blur_h = fullscreen(
             "ssao blur h",
@@ -845,6 +928,8 @@ impl Pipelines {
         let tonemap_pl = layout(device, "tonemap pl", &[&tonemap_layout]);
         let fxaa_module = shader(device, "fxaa", &[src::FULLSCREEN, src::FXAA]);
         let fxaa_pl = layout(device, "fxaa pl", &[&fxaa_layout]);
+        // Same bindings as FXAA (one texture and a filtering sampler).
+        let upscale_module = shader(device, "upscale", &[src::FULLSCREEN, src::UPSCALE]);
         let lines_module = shader(device, "lines", &[src::COMMON, src::FULLSCREEN, src::LINES]);
         let lines_pl = layout(device, "lines pl", &[&view_layout]);
 
@@ -893,6 +978,7 @@ impl Pipelines {
             tonemap_pl,
             fxaa_module,
             fxaa_pl,
+            upscale_module,
             lines_module,
             lines_pl,
             outputs: HashMap::new(),
@@ -978,6 +1064,8 @@ impl Pipelines {
                 module,
                 shadow: [None, None],
                 forward: HashMap::new(),
+                overdraw: HashMap::new(),
+                wire: HashMap::new(),
             },
         );
     }
@@ -1263,15 +1351,32 @@ impl Pipelines {
         if self.overdraw.contains_key(&(deformed, samples)) {
             return;
         }
-        let layout = &self.mesh_layouts[usize::from(deformed)].masked;
+        let set = Self::build_overdraw(
+            device,
+            &self.mesh_layouts[usize::from(deformed)],
+            &self.mesh_module,
+            deformed,
+            samples,
+        );
+        self.overdraw.insert((deformed, samples), set);
+    }
+
+    /// The overdraw pipelines (additive, no depth test) of a module.
+    fn build_overdraw(
+        device: &wgpu::Device,
+        layouts: &MeshLayoutSet,
+        module: &wgpu::ShaderModule,
+        deformed: bool,
+        samples: u32,
+    ) -> [wgpu::RenderPipeline; 4] {
         let depth = depth_state(false, wgpu::CompareFunction::Always);
-        let set = MESH_VARIANTS.map(|raster| {
+        MESH_VARIANTS.map(|raster| {
             Self::mesh_pipeline(
                 device,
                 &MeshPipelineDesc {
                     label: "overdraw pipeline",
-                    module: &self.mesh_module,
-                    layout,
+                    module,
+                    layout: &layouts.masked,
                     fragment: Some(MeshFragment {
                         entry: "fs_overdraw",
                         format: Some(HDR_FORMAT),
@@ -1286,8 +1391,7 @@ impl Pipelines {
                     samples,
                 },
             )
-        });
-        self.overdraw.insert((deformed, samples), set);
+        })
     }
 
     /// Overdraw pipelines (created by [`Self::ensure_overdraw`]).
@@ -1310,14 +1414,39 @@ impl Pipelines {
         if self.wire.contains_key(&(format, deformed)) {
             return;
         }
+        let pipeline = Self::build_wire(
+            device,
+            &self.mesh_layouts[usize::from(deformed)],
+            &self.mesh_module,
+            format,
+            deformed,
+            false,
+        );
+        self.wire.insert((format, deformed), pipeline);
+    }
+
+    /// The wireframe overlay pipeline of a module. Custom shaders (`custom`) read the
+    /// material group (their `vertex` function may sample the material's textures).
+    fn build_wire(
+        device: &wgpu::Device,
+        layouts: &MeshLayoutSet,
+        module: &wgpu::ShaderModule,
+        format: wgpu::TextureFormat,
+        deformed: bool,
+        custom: bool,
+    ) -> wgpu::RenderPipeline {
         let depth = depth_state(false, wgpu::CompareFunction::GreaterEqual);
         let constants = [("WIRE_ENCODE_SRGB", if format.is_srgb() { 0.0 } else { 1.0 })];
-        let pipeline = Self::mesh_pipeline(
+        Self::mesh_pipeline(
             device,
             &MeshPipelineDesc {
                 label: "wireframe pipeline",
-                module: &self.mesh_module,
-                layout: &self.mesh_layouts[usize::from(deformed)].depth_only,
+                module,
+                layout: if custom {
+                    &layouts.masked
+                } else {
+                    &layouts.depth_only
+                },
                 fragment: Some(MeshFragment {
                     entry: "fs_wire",
                     format: Some(format),
@@ -1331,8 +1460,88 @@ impl Pipelines {
                 vertex: VertexStage::Wire,
                 samples: 1,
             },
-        );
-        self.wire.insert((format, deformed), pipeline);
+        )
+    }
+
+    /// What building a custom shader's debug-view pipelines takes: `None` when the shader
+    /// is not registered or they were built (or refused) already. Call
+    /// [`Self::install_custom_debug`] with the result of [`CustomDebugBuild::build`].
+    pub(crate) fn custom_debug_build(
+        &self,
+        key: u32,
+        debug: CustomDebug,
+        deformed: bool,
+    ) -> Option<CustomDebugBuild> {
+        let set = self.custom.get(&key)?;
+        let missing = match debug {
+            CustomDebug::Overdraw { samples } => !set.overdraw.contains_key(&(deformed, samples)),
+            CustomDebug::Wire { format } => !set.wire.contains_key(&(format, deformed)),
+        };
+        missing.then(|| CustomDebugBuild {
+            module: set.module.clone(),
+            layouts: self.mesh_layouts[usize::from(deformed)].clone(),
+            debug,
+            deformed,
+        })
+    }
+
+    /// Stores debug-view pipelines of a custom shader (`None`: the GPU refused them; the
+    /// view keeps using the built-in ones for this shader).
+    pub(crate) fn install_custom_debug(
+        &mut self,
+        key: u32,
+        debug: CustomDebug,
+        deformed: bool,
+        built: Option<CustomDebugBuilt>,
+    ) {
+        let Some(set) = self.custom.get_mut(&key) else {
+            return;
+        };
+        match (debug, built) {
+            (CustomDebug::Overdraw { samples }, Some(CustomDebugBuilt::Overdraw(p))) => {
+                set.overdraw.insert((deformed, samples), Some(p));
+            }
+            (CustomDebug::Wire { format }, Some(CustomDebugBuilt::Wire(p))) => {
+                set.wire.insert((format, deformed), Some(p));
+            }
+            (CustomDebug::Overdraw { samples }, _) => {
+                set.overdraw.insert((deformed, samples), None);
+            }
+            (CustomDebug::Wire { format }, _) => {
+                set.wire.insert((format, deformed), None);
+            }
+        }
+    }
+
+    /// Overdraw pipelines for draws of custom shader `shader` (0: built-in): the shader's
+    /// own, which displace vertices like its lit pipelines, else the built-in ones.
+    pub(crate) fn overdraw_for(
+        &self,
+        shader: u32,
+        deformed: bool,
+        samples: u32,
+    ) -> Option<&[wgpu::RenderPipeline; 4]> {
+        self.custom
+            .get(&shader)
+            .and_then(|set| set.overdraw.get(&(deformed, samples)))
+            .and_then(Option::as_ref)
+            .or_else(|| self.overdraw(deformed, samples))
+    }
+
+    /// The wireframe pipeline for draws of custom shader `shader` and whether it reads the
+    /// material group (a custom one), else the built-in pipeline.
+    pub(crate) fn wire_for(
+        &self,
+        shader: u32,
+        format: wgpu::TextureFormat,
+        deformed: bool,
+    ) -> Option<(&wgpu::RenderPipeline, bool)> {
+        self.custom
+            .get(&shader)
+            .and_then(|set| set.wire.get(&(format, deformed)))
+            .and_then(Option::as_ref)
+            .map(|p| (p, true))
+            .or_else(|| self.wire(format, deformed).map(|p| (p, false)))
     }
 
     /// Wireframe overlay pipeline (created by [`Self::ensure_wire`]).
@@ -1344,7 +1553,7 @@ impl Pipelines {
         self.wire.get(&(format, deformed))
     }
 
-    /// Tonemap, FXAA and debug-line pipelines for `format`, created on first use.
+    /// Tonemap, FXAA, debug-line and resampling pipelines for `format`, created on first use.
     pub(crate) fn output(
         &mut self,
         device: &wgpu::Device,
@@ -1374,39 +1583,40 @@ impl Pipelines {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &LINE_ATTRIBUTES,
         })];
-        let lines = |label: &str, compare: wgpu::CompareFunction| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&self.lines_pl),
-                vertex: wgpu::VertexState {
-                    module: &self.lines_module,
-                    entry_point: Some("vs_line"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &line_layout,
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::LineList,
-                    ..Default::default()
-                },
-                depth_stencil: Some(depth_state(false, compare)),
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &self.lines_module,
-                    entry_point: Some("fs_line"),
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &constants,
+        let lines =
+            |label: &str, compare: wgpu::CompareFunction, topology: wgpu::PrimitiveTopology| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&self.lines_pl),
+                    vertex: wgpu::VertexState {
+                        module: &self.lines_module,
+                        entry_point: Some("vs_line"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        buffers: &line_layout,
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology,
                         ..Default::default()
                     },
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
+                    depth_stencil: Some(depth_state(false, compare)),
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.lines_module,
+                        entry_point: Some("fs_line"),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &constants,
+                            ..Default::default()
+                        },
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
         let srgb_constants = [("OUTPUT_IS_SRGB", 1.0 - encode)];
         let fxaa = fullscreen_pipeline(
             device,
@@ -1422,14 +1632,42 @@ impl Pipelines {
                 samples: 1,
             },
         );
+        let resample = |label: &str, fragment: &str| {
+            fullscreen_pipeline(
+                device,
+                &FullscreenPipeline {
+                    label,
+                    layout: &self.fxaa_pl,
+                    module: &self.upscale_module,
+                    fragment,
+                    format,
+                    blend: None,
+                    depth: None,
+                    constants: &[],
+                    samples: 1,
+                },
+            )
+        };
         let pipelines = OutputPipelines {
             fxaa,
             tonemap,
+            upscale: resample("render scale upscale pipeline", "fs_upscale_bicubic"),
+            downscale: resample("render scale downscale pipeline", "fs_upscale_bilinear"),
             lines_depth: lines(
                 "debug lines (depth tested)",
                 wgpu::CompareFunction::GreaterEqual,
+                wgpu::PrimitiveTopology::LineList,
             ),
-            lines_overlay: lines("debug lines (overlay)", wgpu::CompareFunction::Always),
+            lines_overlay: lines(
+                "debug lines (overlay)",
+                wgpu::CompareFunction::Always,
+                wgpu::PrimitiveTopology::LineList,
+            ),
+            triangles_depth: lines(
+                "debug triangles (depth tested)",
+                wgpu::CompareFunction::GreaterEqual,
+                wgpu::PrimitiveTopology::TriangleList,
+            ),
         };
         self.outputs.insert(format, pipelines.clone());
         pipelines
@@ -1484,7 +1722,8 @@ impl Samplers {
         samplers
     }
 
-    /// The sampler for a material's options (created on first use; at most 18 exist).
+    /// The sampler for a texture's options (created on first use and shared; at most 18
+    /// exist, so a material with a different sampler per texture costs no new objects).
     pub(crate) fn material(
         &mut self,
         device: &wgpu::Device,

@@ -10,9 +10,9 @@ without a human at the keyboard.
 
 | | |
 |---|---|
-| **Rendering** | wgpu (Vulkan / Metal / DX12): PBR metallic-roughness, image-based lighting from rotatable HDRIs, directional, point and spot lights with color temperatures, cascaded sun shadows and a budgeted shadow atlas for point/spot lights, distance and height fog, SSAO, MSAA or FXAA, HDR pipeline with bloom, eye adaptation, ACES/AgX tonemapping and color grading (white balance, lift/gamma/gain, LUTs, vignette), orthographic cameras, debug views, `.material.ron` material assets with hot reload, glTF/GLB import with vertex colors and texture transforms |
+| **Rendering** | wgpu (Vulkan / Metal / DX12): PBR metallic-roughness, image-based lighting from rotatable HDRIs, directional, point and spot lights with color temperatures, cascaded sun shadows and a budgeted shadow atlas for point/spot lights, distance and height fog, SSAO, MSAA or FXAA, HDR pipeline with bloom, eye adaptation, ACES/AgX tonemapping and color grading (white balance, lift/gamma/gain, LUTs, vignette), orthographic cameras, debug views, `.material.ron` material assets with hot reload, glTF/GLB import with vertex colors, texture transforms and WebP textures |
 | **Animation** | glTF clips (translation/rotation/scale and morph weights; step, linear, cubic spline), GPU skinning and morph targets in every pass, layered animators with crossfades and additive blending, exactly-once animation events, root motion, easing curves for tweening |
-| **Physics** | rapier3d rigid bodies (dynamic, fixed, kinematic) with per-axis locks and explicit mass/centre of mass; box/sphere/capsule/cylinder, convex-hull, triangle-mesh and heightfield colliders; named collision layers and masks; sensors; collision and contact-impact events (point, normal, impulse); ray, ray-all, shape-cast and overlap queries; fixed/hinge/slider/ball/distance/spring joints with limits, motors and break force; kinematic character controller; render interpolation; deterministic |
+| **Physics** | rapier3d rigid bodies (dynamic, fixed, kinematic) with per-axis locks and explicit mass/centre of mass; box/sphere/capsule/cylinder, convex-hull, triangle-mesh and heightfield colliders (from models, from point and triangle lists stored in the scene, or from a glTF file's `OMI_physics_*` collision); named collision layers and masks; sensors; collision and contact-impact events (point, normal, impulse); ray, ray-all, shape-cast and overlap queries; fixed/hinge/slider/ball/distance/spring joints with limits, motors and break force; kinematic character controller; render interpolation; deterministic |
 | **Audio** | kira playback: music streaming, mixer buses with effects, voice priorities and stealing, pause-aware buses, 3D attenuation/cones/doppler ([docs](docs/audio.md)) |
 | **Scripting** | Spark: a statically typed language compiled to a register bytecode VM, with `vec2`/`vec3`/`quat`/`entity` as first-class types, modules (`import`), structs, enums with exhaustive `match`, maps, format strings, typed messages between entities, "did you mean" diagnostics, lifecycle hooks, reference counting instead of a GC, and hot reload that keeps scene state (and migrates changed struct layouts) |
 | **ECS** | Archetype ECS (hecs) with stable entity ids, RON scenes and prefabs, subtree activation (inactive entities are not drawn, simulated or scripted) |
@@ -21,7 +21,7 @@ without a human at the keyboard.
 | **Saves** | Typed save slots and player preferences in the per-user data directory: atomic writes, checksummed versioned format, validated slot names; in-memory while playing in the editor |
 | **Editor** | egui: hierarchy, inspector, transform gizmos, play/pause/step, console, asset browser, script editor with live diagnostics, undo/redo |
 | **Automation** | Localhost JSON-RPC server (100+ methods, including simulated gamepads and typed text), `ember-ctl` CLI client, headless mode |
-| **Shipping** | `ember-editor export` produces a standalone executable (a `.app` bundle on macOS) and a checksummed `.pak` asset bundle for Windows, macOS or Linux, from any of them given a player built for the target (`tools/build_dist.py` packages the editor with stripped ~25 MB release players for Linux and Windows, found automatically; the export dialog warns before shipping a debug player and says what is missing and how to get it); exported games pause on Escape with a Resume / Quit menu unless the game uses Escape; the player writes rotating log files and crash reports to the per-user data directory, recovers from lost surfaces and GPU devices, scales HUDs on HiDPI displays, lets games switch fullscreen/resolution/vsync at runtime, and runs without a console window on Windows; every file the engine saves is written atomically |
+| **Shipping** | `ember-editor export` produces a standalone executable (a `.app` bundle on macOS) and a checksummed `.pak` asset bundle for Windows, macOS or Linux, from any of them given a player built for the target (`tools/build_dist.py` packages the editor, also cross-built for Windows on Linux, with ~40 MB release players for Linux and Windows, found automatically; the export dialog warns before shipping a debug player and says what is missing and how to get it); exported games pause on Escape with a Resume / Quit menu unless the game uses Escape; the player writes rotating log files and crash reports to the per-user data directory, recovers from lost surfaces and GPU devices, scales HUDs on HiDPI displays, lets games switch fullscreen/resolution/vsync at runtime, and runs without a console window on Windows; every file the engine saves is written atomically |
 
 ## Quick start
 
@@ -59,9 +59,10 @@ cargo build --release -p ember-runtime --bin ember-player --target x86_64-pc-win
 cargo run --release -p ember-editor -- export --project projects/sandbox --out dist/sandbox-win --target windows
 
 # Package the editor for people without a Rust toolchain: a folder with the
-# editor and stripped release players for Linux and Windows (players/),
+# editor and release players for Linux and Windows (players/),
 # which the export dialog and command line find automatically
 python3 tools/build_dist.py
+python3 tools/build_dist.py --os windows   # the Windows editor package, cross-built
 dist/ember-0.1.0-linux/ember-editor export --project projects/sandbox --out dist/sandbox-win --target windows
 ```
 

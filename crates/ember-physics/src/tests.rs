@@ -1461,3 +1461,63 @@ fn simultaneous_small_steps_finish_alike() {
         assert_eq!(r, alone);
     }
 }
+
+/// Edits that outnumber the physics objects (an animated crowd writing its
+/// bones every frame) make the sync compare every object once instead of
+/// following each edit; a body moved among them is still synced.
+#[test]
+fn edits_beyond_the_cap_take_the_full_pass() {
+    assert_eq!(sync_edit_cap(140_000, 2), 264);
+    assert_eq!(sync_edit_cap(100, 1000), 100);
+    assert_eq!(sync_edit_cap(usize::MAX, usize::MAX), usize::MAX);
+    let mut w = World::new();
+    let mut p = Physics::new(Vec3::ZERO);
+    let b = ball(&mut w, Vec3::ZERO);
+    let bones: Vec<EntityId> = (0..2000)
+        .map(|i| {
+            let e = w.spawn();
+            w.insert(e, Transform::from_translation(Vec3::X * i as f32))
+                .unwrap();
+            e
+        })
+        .collect();
+    step(&mut p, &mut w, 1);
+    for (i, &e) in bones.iter().enumerate() {
+        w.get_mut::<Transform>(e).unwrap().translation.y = i as f32;
+    }
+    w.get_mut::<Transform>(b).unwrap().translation = Vec3::new(3.0, 4.0, 5.0);
+    assert!(
+        matches!(
+            w.changes_since_skipping(p.change_cursor, &p.own_writes, sync_edit_cap(w.len(), 2)),
+            (Changes::All, _)
+        ),
+        "the edits exceed the cap"
+    );
+    step(&mut p, &mut w, 1);
+    let t = w.get::<Transform>(b).unwrap().translation;
+    assert!(t.abs_diff_eq(Vec3::new(3.0, 4.0, 5.0), 1e-3), "{t}");
+    let (at, _) = p.body_pose(b).unwrap();
+    assert!(at.abs_diff_eq(Vec3::new(3.0, 4.0, 5.0), 1e-3), "{at}");
+}
+
+/// A pile spawned at once is stepped on every thread, not on the small-step
+/// pool: its bodies count before rapier has woken them.
+#[test]
+fn a_spawned_pile_is_not_a_small_step() {
+    let mut w = World::new();
+    floor(&mut w);
+    let mut p = Physics::default();
+    step(&mut p, &mut w, 1);
+    assert!(p.small_step(), "a floor alone");
+    for i in 0..SMALL_STEP_BODIES + 1 {
+        ball(&mut w, Vec3::new(i as f32 * 1.5 - 200.0, 1.0, 0.0));
+    }
+    w.update_global_transforms();
+    p.sync_from_world(&w);
+    assert_eq!(
+        p.world.islands.num_active_bodies(),
+        0,
+        "rapier wakes them in the step"
+    );
+    assert!(!p.small_step(), "{} new bodies", SMALL_STEP_BODIES + 1);
+}

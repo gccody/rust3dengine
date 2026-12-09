@@ -14,6 +14,25 @@
 //! not disturb the next frame. Probes are captured without other probes (one bounce) and
 //! without particles, debug lines, bloom, eye adaptation or depth of field.
 //!
+//! The six faces of a capture are one *capture session* ([`Renderer::begin_capture`]):
+//! they prepare the frame's draws once, share omnidirectional sun cascades and the local
+//! lights chosen around the capture point (`shadow.rs`), so the shadow maps are rendered
+//! by the first face and kept by the other five.
+//!
+//! Captures render with storage of their own (`ViewStorage`: prepared draws, their GPU
+//! buffers, shadow maps and shadow caches, swapped in by `begin_capture`), at most
+//! 1024² cascades and a 2048² local-light atlas. So a capture leaves the main view's
+//! prepared draws and shadows alone, and the next capture (another face of a refresh in a
+//! later frame, another probe) prepares only the draws the frame's [`crate::DrawChanges`]
+//! report changed and keeps the shadow depth whose light and casters did not change.
+//!
+//! A probe can also be refreshed a few faces at a time
+//! ([`Renderer::refresh_reflection_probe`]): the faces of a cycle render into a texture kept
+//! per probe, possibly over several frames, and when the sixth face is done the cubemaps are
+//! refiltered and replace the probe's, which keeps showing its previous capture until then.
+//! That is how probes that follow their surroundings spread a capture over frames (one face
+//! per frame costs about a sixth of a capture), the scheduling is the caller's.
+//!
 //! Every probe keeps its own cubemaps, but the shader samples the (up to four) probes of a
 //! frame from two cube arrays, the probe atlas: separate cubemaps would need eight more
 //! sampled textures than the WebGPU per-stage limit leaves. A probe is copied into its atlas
@@ -42,11 +61,26 @@ use crate::uniforms::{GpuProbe, MAX_HALF, ProbesUniform};
 /// Near plane of the capture cameras.
 const CAPTURE_NEAR: f32 = 0.05;
 
+/// Largest edge of a capture's sun shadow cascades (probe faces are at most 512² and cover
+/// 90°, so the main view's 2048² cascades would only cost memory).
+pub(super) const CAPTURE_SHADOW_RESOLUTION: u32 = 1024;
+/// Largest edge of a capture's local-light shadow atlas.
+pub(super) const CAPTURE_ATLAS_RESOLUTION: u32 = 2048;
+/// Largest edge of a tile of a capture's local-light shadow atlas.
+pub(super) const CAPTURE_TILE_RESOLUTION: u32 = 256;
+
 /// The settings of capture frames: radiance only, so no eye adaptation, bloom, FXAA, depth
 /// of field or MSAA, and none of the view-dependent screen effects (reflections and
-/// volumetric fog read the regular view's previous frames).
+/// volumetric fog read the regular view's previous frames). Captures keep shadow maps of
+/// their own (see `ViewStorage`), sized for their small faces: cascades of at most
+/// [`CAPTURE_SHADOW_RESOLUTION`]² and a local-light atlas of at most
+/// [`CAPTURE_ATLAS_RESOLUTION`]² with tiles of at most [`CAPTURE_TILE_RESOLUTION`]².
 pub(super) fn capture_settings(base: &RenderSettings) -> RenderSettings {
     let mut settings = base.clone();
+    let shadows = &mut settings.shadows;
+    shadows.resolution = shadows.resolution.min(CAPTURE_SHADOW_RESOLUTION);
+    shadows.local_atlas_resolution = shadows.local_atlas_resolution.min(CAPTURE_ATLAS_RESOLUTION);
+    shadows.local_tile_resolution = shadows.local_tile_resolution.min(CAPTURE_TILE_RESOLUTION);
     settings.auto_exposure.enabled = false;
     settings.bloom.enabled = false;
     settings.fxaa = false;
@@ -78,6 +112,36 @@ pub(super) fn capture_faces_texture(
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     })
+}
+
+/// A time-sliced recapture of a probe (see [`Renderer::refresh_reflection_probe`]).
+#[derive(Debug)]
+pub(crate) struct ProbeRefresh {
+    /// The cycle's faces (kept between cycles, so a probe refreshed all the time allocates
+    /// it once).
+    faces: wgpu::Texture,
+    /// Where the cycle captures from.
+    position: Vec3,
+    /// Faces of the cycle rendered so far (0..6).
+    done: u32,
+}
+
+/// What one [`Renderer::refresh_reflection_probe`] call did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProbeRefreshStep {
+    /// Cube faces rendered by the call.
+    pub faces: u32,
+    /// Whether the call rendered the last face of a cycle and replaced the probe's
+    /// cubemaps.
+    pub completed: bool,
+}
+
+/// The cube face size of a capture asked for at `resolution`.
+fn capture_size(resolution: u32) -> u32 {
+    resolution
+        .clamp(PROBE_RESOLUTION_RANGE.0, PROBE_RESOLUTION_RANGE.1)
+        .next_power_of_two()
+        .min(PROBE_RESOLUTION_RANGE.1)
 }
 
 /// The cube arrays the shader reads probes from: slot `i` is layers `6i..6i + 6`.
@@ -233,8 +297,111 @@ impl Renderer {
         Ok(ProbeHandle { index, generation })
     }
 
+    /// Re-renders up to `faces` (1–6) cube faces of `probe` from `position`, continuing the
+    /// cycle where the last call stopped. When a call renders the sixth face of a cycle,
+    /// the faces are prefiltered and replace the probe's cubemaps (the probe keeps showing
+    /// its previous capture until then) and the next call starts a new cycle. A different
+    /// `position` or capture size restarts the cycle. `frame` is used like in
+    /// [`Self::capture_reflection_probe`]; faces of one cycle rendered by different calls
+    /// see the scene at different times.
+    ///
+    /// A face costs about a sixth of a capture (the shadow maps it needs are rendered once
+    /// per call), the filtering when a cycle completes about as much as a face at 128².
+    pub fn refresh_reflection_probe(
+        &mut self,
+        ctx: &GpuContext,
+        probe: ProbeHandle,
+        frame: &FrameDesc<'_>,
+        position: Vec3,
+        resolution: u32,
+        faces: u32,
+    ) -> Result<ProbeRefreshStep, RenderError> {
+        if !self.is_reflection_probe(probe) {
+            return Err(RenderError::InvalidInput(
+                "refresh of a reflection probe that does not exist".into(),
+            ));
+        }
+        if !position.is_finite() {
+            return Err(RenderError::InvalidInput(
+                "reflection probe position is not finite".into(),
+            ));
+        }
+        let size = capture_size(resolution);
+        self.before_queue_writes();
+        // Taken out of the map while its faces render (they borrow the renderer).
+        let mut refresh = match self.probe_refresh.remove(&probe) {
+            Some(r) if r.faces.width() == size => r,
+            _ => ProbeRefresh {
+                faces: capture_faces_texture(&ctx.device, "probe refresh faces", size),
+                position,
+                done: 0,
+            },
+        };
+        if refresh.position.distance_squared(position) > 0.0 {
+            refresh.position = position;
+            refresh.done = 0;
+        }
+        let settings = capture_settings(frame.settings);
+        let count = faces.clamp(1, 6).min(6 - refresh.done);
+        let saved = self.begin_capture();
+        for _ in 0..count {
+            let face = refresh.done as usize;
+            self.capture_face(ctx, frame, &settings, position, face, &refresh.faces);
+            refresh.done += 1;
+        }
+        self.end_capture(saved);
+        self.probe_faces_rendered += u64::from(count);
+        let completed = refresh.done == 6;
+        if completed {
+            let maps = self
+                .ibl
+                .generate_probe(&ctx.device, &ctx.queue, &refresh.faces, size);
+            if let Some(env) = self.probe_envs.get_index_mut(probe.index) {
+                *env = maps;
+            }
+            // Copied into the atlas again when next drawn.
+            for slot in &mut self.probe_atlas.slots {
+                if *slot == Some(probe) {
+                    *slot = None;
+                }
+            }
+            refresh.done = 0;
+        }
+        self.probe_refresh.insert(probe, refresh);
+        Ok(ProbeRefreshStep {
+            faces: count,
+            completed,
+        })
+    }
+
+    /// Cube faces rendered by [`Self::refresh_reflection_probe`] since the renderer was
+    /// created.
+    #[must_use]
+    pub fn probe_faces_rendered(&self) -> u64 {
+        self.probe_faces_rendered
+    }
+
+    /// Draws prepared (packed, bounded and given sort keys; see [`crate::DrawChanges`])
+    /// since the renderer was created, by regular frames, probe captures and bakes alike.
+    /// Draws reused from an earlier frame of the same view are not counted: this shows
+    /// what the reuse saves.
+    #[must_use]
+    pub fn draws_prepared(&self) -> u64 {
+        self.draws_prepared
+    }
+
+    /// Draws culled against a view (and sorted into its lists and shadow casters) since
+    /// the renderer was created, by regular frames, probe captures and bakes alike. A
+    /// still view over unchanged draws culls none; over a few changed draws it culls only
+    /// those (see [`crate::DrawChanges`]): this shows what keeping the lists saves.
+    #[must_use]
+    pub fn draws_culled(&self) -> u64 {
+        self.draws_culled
+    }
+
     /// Frees a captured probe. Returns `false` if the handle was already invalid.
     pub fn destroy_reflection_probe(&mut self, probe: ProbeHandle) -> bool {
+        self.probe_refresh.remove(&probe);
         let removed = self
             .probe_envs
             .remove(probe.index, probe.generation)
@@ -283,10 +450,7 @@ impl Renderer {
                 "reflection probe position is not finite".into(),
             ));
         }
-        let size = resolution
-            .clamp(PROBE_RESOLUTION_RANGE.0, PROBE_RESOLUTION_RANGE.1)
-            .next_power_of_two()
-            .min(PROBE_RESOLUTION_RANGE.1);
+        let size = capture_size(resolution);
         let settings = capture_settings(frame.settings);
         let faces = capture_faces_texture(&ctx.device, "probe capture faces", size);
         // Set the regular view's targets aside; capture-sized ones are created on demand.
@@ -304,7 +468,16 @@ impl Renderer {
     /// returned, to hand to [`Self::end_capture`]) and every frame encoded until then
     /// outputs raw radiance.
     pub(super) fn begin_capture(&mut self) -> Option<crate::targets::Targets> {
+        if self.unrecorded_plan {
+            // The main view's last prepared frame will not be recorded (the capture
+            // rewrites the shared uniforms, so `record` refuses it): the shadow depth it
+            // planned was never drawn.
+            self.shadow_cache.clear();
+            self.cascade_cache = [None; crate::shadow::MAX_CASCADES];
+        }
+        self.swap_view_storage();
         let saved = self.targets.take();
+        self.capture_session = self.capture_session.wrapping_add(1);
         self.lighting_group = None;
         self.tonemap_group = None;
         self.tonemap_dof_group = None;
@@ -315,10 +488,31 @@ impl Renderer {
     /// Leaves capture mode and restores the regular view's targets.
     pub(super) fn end_capture(&mut self, saved: Option<crate::targets::Targets>) {
         self.capturing = false;
+        self.swap_view_storage();
         self.targets = saved;
         self.lighting_group = None;
         self.tonemap_group = None;
         self.tonemap_dof_group = None;
+    }
+
+    /// Exchanges the main view's draws and shadows with the captures' (see
+    /// `ViewStorage`): called on entering and leaving capture mode.
+    fn swap_view_storage(&mut self) {
+        let other = &mut *self.capture_storage;
+        std::mem::swap(&mut self.scratch, &mut other.scratch);
+        std::mem::swap(&mut self.draw_buffer, &mut other.draw_buffer);
+        std::mem::swap(&mut self.instance_buffer, &mut other.instance_buffer);
+        std::mem::swap(&mut self.joint_buffer, &mut other.joint_buffer);
+        std::mem::swap(
+            &mut self.morph_weight_buffer,
+            &mut other.morph_weight_buffer,
+        );
+        std::mem::swap(&mut self.view_group, &mut other.view_group);
+        std::mem::swap(&mut self.shadow_map, &mut other.shadow_map);
+        std::mem::swap(&mut self.shadow_atlas, &mut other.shadow_atlas);
+        std::mem::swap(&mut self.shadow_cache, &mut other.shadow_cache);
+        std::mem::swap(&mut self.cascade_cache, &mut other.cascade_cache);
+        std::mem::swap(&mut self.shadow_session, &mut other.shadow_session);
     }
 
     /// Renders cube face `face` of the view from `position` into layer `face` of `faces`
@@ -350,6 +544,7 @@ impl Renderer {
             camera,
             settings,
             debug_lines: &[],
+            debug_triangles: &[],
             debug_view: DebugView::Lit,
             delta_time: 0.0,
             particle_batches: &[],

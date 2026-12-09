@@ -91,6 +91,16 @@ pub fn frame_stats_json(stats: &ember_runtime::renderer::FrameStats) -> Value {
             .iter()
             .map(|t| json!({"name": t.name, "ms": t.ms}))
             .collect::<Vec<_>>()),
+        "gpu_details": stats.gpu_details.as_ref().map(|p| p
+            .iter()
+            .map(|t| {
+                let group = ember_runtime::renderer::GPU_DETAILS
+                    .iter()
+                    .find(|(n, _)| *n == t.name)
+                    .and_then(|(_, g)| ember_runtime::renderer::GPU_PASS_GROUPS.get(*g));
+                json!({"name": t.name, "group": group, "ms": t.ms})
+            })
+            .collect::<Vec<_>>()),
     })
 }
 
@@ -99,6 +109,9 @@ pub fn frame_stats_json(stats: &ember_runtime::renderer::FrameStats) -> Value {
 pub struct Effects {
     /// The client asked the editor to quit.
     pub quit: bool,
+    /// Preferences changed in the preferences file (setting names, see
+    /// [`super::prefs`]): a running editor window takes them over.
+    pub prefs_changed: Vec<String>,
 }
 
 /// Method documentation entry.
@@ -462,7 +475,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "ui.create",
         params: "preset: string, parent?: int",
-        doc: "Create a UI element from a preset (canvas, world_canvas, panel, text, image, button, toggle, slider, text_field, scroll_view, vertical_layout, horizontal_layout, grid_layout). Non-canvas presets go under `parent` if it is a canvas or UI element, else under the first screen canvas (created if missing). Undoable. Returns {id}.",
+        doc: "Create a UI element from a preset (canvas, world_canvas, panel, text, image, button, toggle, slider, text_field, dropdown, scroll_view, vertical_layout, horizontal_layout, grid_layout). Non-canvas presets go under `parent` if it is a canvas or UI element, else under the first screen canvas (created if missing). Undoable. Returns {id}.",
     },
     MethodDoc {
         name: "ui.layout",
@@ -572,7 +585,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "render.stats",
         params: "",
-        doc: "Statistics of the last rendered frame (the viewport, or the last render.screenshot in headless mode): {draw_calls, triangles, gpu_ms, gpu_passes: [{name, ms}] or null without GPU timestamp support}.",
+        doc: "Statistics of the last rendered frame (the viewport, or the last render.screenshot in headless mode): {draw_calls, triangles, gpu_ms, gpu_passes: [{name, ms}] or null without GPU timestamp support, gpu_details: [{name, group, ms}] (each shadow cascade, local-light shadows and, where the GPU times inside passes, the forward pass's draw groups)}.",
     },
     MethodDoc {
         name: "profiler.start",
@@ -621,8 +634,8 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "material.assign",
-        params: "id: int, path: string",
-        doc: "Make a material asset the material of an entity's mesh renderer (one undo step): per-primitive slots are cleared and the inline tint (base colour, emissive, fading alpha mode) is reset so the object looks like the asset. Returns {path, replaced_slots}.",
+        params: "id: int, path: string, primitive?: int",
+        doc: "Make a material asset the material of an entity's mesh renderer (one undo step): per-primitive slots are cleared and the inline tint (base colour, emissive, fading alpha mode) is reset so the object looks like the asset. With `primitive`, only that primitive's material slot is set (what dropping a material on a model part in the scene view does; a single-primitive mesh takes it whole). Returns {path, replaced_slots} or {path, primitive, slot: bool}.",
     },
     MethodDoc {
         name: "material.extract_gltf",
@@ -635,6 +648,11 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Render the picture the asset browser shows for a material (on a sphere), a .glb/.gltf model or an .hdr sky to a PNG (`out`: a `.png` path, absolute or project-relative and not hidden, replaced atomically; default .ember/preview.png). `size` 16-1024, default 256. Returns {path, width, height}.",
     },
     MethodDoc {
+        name: "asset.preview_environment",
+        params: "environment?: string",
+        doc: "Where material and model previews (thumbnails, the material inspector, `asset.preview`) are lit: \"scene\" (default: the open scene's sky, ambient light, exposure, tone mapping and first active directional light), \"studio\" (the built-in sky and a fixed key light) or the path of a project .hdr sky (with the studio key light). With `environment`, changes it (saved per project in .ember/viewport.ron). Returns {environment}.",
+    },
+    MethodDoc {
         name: "material.effective",
         params: "id: int",
         doc: "The material each primitive of an entity's mesh renderer renders with: [{source: slot|asset|inline|model, label, material, warning}] (values after overrides and tint).",
@@ -642,32 +660,32 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "asset.import",
         params: "files: string[], dir?: string, scale?: number, up_axis?: \"Y\"|\"Z\", extract_materials?: bool",
-        doc: "Copy files from outside the project into it (a folder per type unless `dir`; free names on collision; a .gltf brings its buffers and images). Models store `scale`, `up_axis` and (with `extract_materials`) their extracted materials as import settings. Returns {imported, dependencies, materials, textures, warnings}.",
+        doc: "Copy files from outside the project into it (a folder per type unless `dir`; free names on collision; a .gltf brings its buffers and images). A folder imports every file below it (hidden files and symbolic links skipped) into a new folder of its name under `dir` (or assets/), keeping its layout. A Wavefront .obj is converted to a .glb with its .mtl materials and textures embedded. Models store `scale`, `up_axis` and (with `extract_materials`) their extracted materials as import settings. Returns {imported, dependencies, materials, textures, warnings, converted}.",
     },
     MethodDoc {
         name: "model.import_settings",
         params: "path: string",
-        doc: "A model's import settings: {scale, up_axis, materials, collision, normals, smoothing_angle, tangents, optimize, lod_count, lod_reduction}. Scale, up axis, materials and collision (\"None\"|\"Box\"|\"ConvexHull\"|\"Mesh\") apply when it is placed in a scene; normals (\"Import\"|\"Smooth\"|\"Flat\"), tangents (\"Import\"|\"Generate\"), optimize and generated levels of detail (`<node>_LOD<n>` nodes) apply every time it loads.",
+        doc: "A model's import settings: {scale, up_axis, materials, collision, normals, smoothing_angle, tangents, optimize, lod_count, lod_reduction, texture_max_size, texture_compression}. Scale, up axis, materials and collision (\"None\"|\"Box\"|\"ConvexHull\"|\"Mesh\") apply when it is placed in a scene; normals (\"Import\"|\"Smooth\"|\"Flat\"), tangents (\"Import\"|\"Generate\"), optimize, generated levels of detail (`<node>_LOD<n>` nodes) and the embedded images' texture_max_size (int|null) and texture_compression (\"Auto\"|\"Off\") apply every time it loads.",
     },
     MethodDoc {
         name: "model.set_import_settings",
-        params: "path: string, settings: {scale?, up_axis?, materials?, collision?, normals?, smoothing_angle?, tangents?, optimize?, lod_count?, lod_reduction?}",
-        doc: "Change a model's import settings (missing fields keep their values; values are clamped: smoothing_angle 0-180, lod_count 0-4, lod_reduction 0.1-0.9). Placement settings affect placements made afterwards, geometry settings reload the model everywhere. Returns the stored settings.",
+        params: "path: string, settings: {scale?, up_axis?, materials?, collision?, normals?, smoothing_angle?, tangents?, optimize?, lod_count?, lod_reduction?, texture_max_size?, texture_compression?}",
+        doc: "Change a model's import settings (missing fields keep their values; values are clamped: smoothing_angle 0-180, lod_count 0-4, lod_reduction 0.1-0.9). Placement settings affect placements made afterwards, geometry settings reload the model everywhere and rewrite the `lod` of its instances in the open scene (one undo step) and in other scenes and prefabs (on disk). Returns the stored settings.",
     },
     MethodDoc {
         name: "texture.import_settings",
         params: "path: string",
-        doc: "A PNG/JPEG texture's import settings and what they give: {settings: {color_space: \"Auto\"|\"Srgb\"|\"Linear\", max_size: int|null, mipmaps}, info: {width, height, loaded_width, loaded_height, format, data_map, srgb_as_color, srgb_as_data, gpu_bytes}}.",
+        doc: "A PNG/JPEG texture's import settings and what they give: {settings: {color_space: \"Auto\"|\"Srgb\"|\"Linear\", max_size: int|null, mipmaps, compression: \"Auto\"|\"Off\"}, info: {width, height, loaded_width, loaded_height, format, data_map, srgb_as_color, srgb_as_data, compressed, gpu_bytes}}.",
     },
     MethodDoc {
         name: "texture.set_import_settings",
-        params: "path: string, settings: {color_space?, max_size?, mipmaps?}",
+        params: "path: string, settings: {color_space?, max_size?, mipmaps?, compression?}",
         doc: "Change a texture's import settings (missing fields keep their values; `max_size` null for the file's size, else rounded down to a power of two 32-8192). Every use of the texture reloads with them. Returns {settings, info} like texture.import_settings.",
     },
     MethodDoc {
         name: "export.game",
         params: "out_dir: string, target?: string, player?: string, zip?: bool",
-        doc: "Export a standalone game (player executable + .pak bundle; a .app for macOS) for `target` (linux, windows or macos; default: this system). `player` is an ember-player built for the target (default: found next to the editor or in cargo's target folder). With `zip`, the game is also zipped for sharing as `<game>-<target>.zip` (executable permission recorded): next to `out_dir` when that folder is named after the target (`my-game-build/linux`), else inside it. Returns {target, package, executable, bundle, asset_count, bundle_bytes, signed, notes, zip?: {path, bytes, files}, zip_error?: string}; a zip that fails leaves the export in place and comes back as `zip_error`. Notes say what to do before sharing (macOS signing, lost executable permissions).",
+        doc: "Export a standalone game (player executable + .pak bundle; a .app for macOS) for `target` (linux, windows or macos; default: this system). `player` is an ember-player built for the target (default: found next to the editor or in cargo's target folder). With `zip`, the game is also zipped for sharing as `<game>-<target>.zip` (executable permission recorded): next to `out_dir` when that folder is named after the target (`my-game-build/linux`), else inside it. Returns {target, package, executable, bundle, asset_count, baked_models, baked_textures, bundle_bytes, signed, notes, zip?: {path, bytes, files}, zip_error?: string}; a zip that fails leaves the export in place and comes back as `zip_error`. Notes say what to do before sharing (macOS signing, lost executable permissions).",
     },
     MethodDoc {
         name: "export.targets",
@@ -676,28 +694,28 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "nav.bake",
-        params: "settings?: object",
-        doc: "Bake the scene's navmesh (from its nav_mesh_surface; `settings` overrides surface fields for this bake) into baked_path (default navmesh/<scene>.navmesh). Returns {path, polys, tiles, verts, detail_tris, input_triangles, entities, links, bytes, collect_ms, bake_ms, save_ms, total_ms, warnings}.",
+        params: "agent_type?: int, settings?: object",
+        doc: "Bake the scene's navmeshes, one per nav_mesh_surface (one per agent type), or with `agent_type` only that type's; `settings` overrides surface fields for this bake. Each goes to its baked_path (default navmesh/<scene>.navmesh for type 0, navmesh/<scene>.agent<N>.navmesh for type N). Returns the default (or requested) mesh's {agent_type, surface, path, polys, tiles, verts, detail_tris, input_triangles, entities, links, bytes, collect_ms, bake_ms, save_ms, total_ms, warnings} plus `bakes`: every report.",
     },
     MethodDoc {
         name: "nav.info",
-        params: "",
-        doc: "Navmesh status: surface, settings, baked_path, asset_exists, loaded, polys, tiles, links, bounds, stale (asset out of date with the scene), play-mode status and agent count.",
+        params: "agent_type?: int",
+        doc: "Navmesh status of the default (or `agent_type`'s) mesh: agent_type, surface, settings, baked_path, asset_exists, loaded, polys, tiles, links, bounds, stale (asset out of date with the scene), play-mode status and agent count, plus `agent_types`: a summary per agent type.",
     },
     MethodDoc {
         name: "nav.clear",
-        params: "",
-        doc: "Delete the baked navmesh asset (the surface and its settings stay). Returns {path, deleted}.",
+        params: "agent_type?: int",
+        doc: "Delete the baked navmesh assets (of every agent type, or of `agent_type`; the surfaces and their settings stay). Returns {path, deleted} of the first and `cleared`: [{agent_type, path, deleted}].",
     },
     MethodDoc {
         name: "nav.path",
-        params: "from: [x,y,z], to: [x,y,z], agent?: id",
-        doc: "Debug path query on the baked navmesh (the running game's in play mode); `agent` applies its area mask. Returns {found, partial, length, points, kinds, polygons}.",
+        params: "from: [x,y,z], to: [x,y,z], agent?: id, agent_type?: int",
+        doc: "Debug path query on the baked navmesh (the running game's in play mode); `agent` applies its area mask and agent type, `agent_type` picks the navmesh. Returns {found, agent_type, partial, length (jump links at their arc length), points, kinds, polygons}.",
     },
     MethodDoc {
         name: "nav.debug",
-        params: "max_lines?: int, max_triangles?: int",
-        doc: "Navmesh debug geometry in world space: {lines: [[ax,ay,az,bx,by,bz,r,g,b,a]], triangles: [[ax,ay,az,bx,by,bz,cx,cy,cz,r,g,b,a]], total_lines, total_triangles} (polygon edges, links, obstacles; detail triangles colored by area).",
+        params: "max_lines?: int, max_triangles?: int, agent_type?: int",
+        doc: "Navmesh debug geometry in world space (of the default or `agent_type`'s mesh): {lines: [[ax,ay,az,bx,by,bz,r,g,b,a]], triangles: [[ax,ay,az,bx,by,bz,cx,cy,cz,r,g,b,a]], total_lines, total_triangles} (polygon edges, links with jump arcs, obstacles; detail triangles colored by area).",
     },
 ];
 
@@ -785,6 +803,20 @@ pub(super) fn req_id(params: &Value, name: &str) -> Result<EntityId, RpcError> {
         .and_then(Value::as_u64)
         .map(EntityId)
         .ok_or_else(|| RpcError::invalid_params(format!("missing entity id parameter `{name}`")))
+}
+
+/// The optional `agent_type` parameter (a non-negative 32-bit int).
+fn opt_agent_type(params: &Value) -> Result<Option<u32>, RpcError> {
+    match param(params, "agent_type") {
+        None => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|t| u32::try_from(t).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                RpcError::invalid_params("`agent_type` must be an integer in 0..=4294967295")
+            }),
+    }
 }
 
 pub(super) fn opt_id(params: &Value, name: &str) -> Result<Option<EntityId>, RpcError> {
@@ -1965,6 +1997,13 @@ pub fn dispatch(
             write_png(&path, width, height, &pixels).map_err(RpcError::app)?;
             Ok(json!({"path": path.display().to_string(), "width": width, "height": height}))
         }
+        "asset.preview_environment" => {
+            if let Some(text) = opt_str(p, "environment")? {
+                let env = crate::core::PreviewEnvironment::parse(text).map_err(from_editor)?;
+                core.set_preview_environment(env).map_err(from_editor)?;
+            }
+            Ok(json!({"environment": core.preview_environment().as_str()}))
+        }
         "asset.preview" => {
             let size = match param(p, "size") {
                 None | Some(Value::Null) => 256,
@@ -2062,6 +2101,18 @@ pub fn dispatch(
         "material.assign" => {
             let id = req_id(p, "id")?;
             let path = req_str(p, "path")?;
+            if let Some(primitive) = p.get("primitive").filter(|v| !v.is_null()) {
+                let primitive = primitive
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| {
+                        RpcError::invalid_params("`primitive` must be a non-negative integer")
+                    })?;
+                let slot = core
+                    .assign_material_slot(id, primitive, path)
+                    .map_err(from_editor)?;
+                return Ok(json!({"path": path, "primitive": primitive, "slot": slot}));
+            }
             let replaced = core.assign_material(id, path).map_err(from_editor)?;
             Ok(json!({"path": path, "replaced_slots": replaced}))
         }
@@ -2181,6 +2232,7 @@ pub fn dispatch(
                 extract_materials: param(p, "extract_materials")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                folders: Vec::new(),
             };
             let report = core.import_files(&files, &options).map_err(from_editor)?;
             serde_json::to_value(&report).map_err(|e| RpcError::app(e.to_string()))
@@ -2312,17 +2364,24 @@ pub fn dispatch(
             serde_json::to_value(&all).map_err(|e| RpcError::app(e.to_string()))
         }
         "nav.bake" => {
-            let report = core.nav_bake(param(p, "settings")).map_err(from_editor)?;
-            serde_json::to_value(report).map_err(|e| RpcError::app(e.to_string()))
+            let reports = core
+                .nav_bake(opt_agent_type(p)?, param(p, "settings"))
+                .map_err(from_editor)?;
+            let all = serde_json::to_value(&reports).map_err(|e| RpcError::app(e.to_string()))?;
+            let mut first = all.get(0).cloned().unwrap_or_else(|| json!({}));
+            if let Some(o) = first.as_object_mut() {
+                o.insert("bakes".into(), all);
+            }
+            Ok(first)
         }
-        "nav.info" => core.nav_info().map_err(from_editor),
-        "nav.clear" => core.nav_clear().map_err(from_editor),
+        "nav.info" => core.nav_info(opt_agent_type(p)?).map_err(from_editor),
+        "nav.clear" => core.nav_clear(opt_agent_type(p)?).map_err(from_editor),
         "nav.path" => {
             let from = vec3_param(p, "from")?
                 .ok_or_else(|| RpcError::invalid_params("missing `from` ([x, y, z])"))?;
             let to = vec3_param(p, "to")?
                 .ok_or_else(|| RpcError::invalid_params("missing `to` ([x, y, z])"))?;
-            core.nav_path(from, to, opt_id(p, "agent")?)
+            core.nav_path(from, to, opt_id(p, "agent")?, opt_agent_type(p)?)
                 .map_err(from_editor)
         }
         "nav.debug" => {
@@ -2334,7 +2393,9 @@ pub fn dispatch(
             };
             let max_lines = limit("max_lines", 50_000);
             let max_tris = limit("max_triangles", 50_000);
-            let geo = core.nav_debug_geometry().unwrap_or_default();
+            let geo = core
+                .nav_debug_geometry_for(opt_agent_type(p)?)
+                .unwrap_or_default();
             let lines: Vec<Value> = geo
                 .lines
                 .iter()
@@ -2359,7 +2420,8 @@ pub fn dispatch(
                 "total_triangles": geo.triangles.len(),
             }))
         }
-        _ => super::gameplay::dispatch(core, method, p)
+        _ => super::prefs::dispatch(core, method, p, effects)
+            .or_else(|| super::gameplay::dispatch(core, method, p))
             .or_else(|| super::debug::dispatch(core, method, p))
             .or_else(|| super::level::dispatch(core, method, p))
             .or_else(|| super::workflow::dispatch(core, method, p))
@@ -2423,6 +2485,7 @@ pub fn all_methods() -> impl Iterator<Item = &'static MethodDoc> {
         .chain(super::rendering::METHODS)
         .chain(super::lighting::METHODS)
         .chain(super::authoring::METHODS)
+        .chain(super::prefs::METHODS)
 }
 
 fn play_state(core: &EditorCore) -> Value {
@@ -2557,9 +2620,12 @@ mod tests {
         .unwrap();
         assert_eq!(
             r["settings"],
-            json!({"color_space": "Auto", "max_size": null, "mipmaps": true})
+            json!({"color_space": "Auto", "max_size": null, "mipmaps": true, "compression": "Auto"})
         );
         assert_eq!(r["info"]["width"], json!(640));
+        // Compressed by default: 1 byte per texel with mips (640 x 320: 267 KiB).
+        assert_eq!(r["info"]["compressed"], json!(true));
+        assert_eq!(r["info"]["gpu_bytes"], json!(273_200));
         assert_eq!(r["info"]["format"], json!("PNG"));
         assert_eq!(r["info"]["data_map"], json!("normal map"));
         assert_eq!(
@@ -2581,6 +2647,23 @@ mod tests {
         assert_eq!(r["info"]["loaded_width"], json!(256));
         assert_eq!(r["info"]["loaded_height"], json!(128));
         assert_eq!(r["info"]["srgb_as_data"], json!(true));
+        let r = rpc(
+            &mut core,
+            "texture.set_import_settings",
+            json!({"path": "art/wall_normal.png", "settings": {"compression": "Off"}}),
+        )
+        .unwrap();
+        assert_eq!(r["settings"]["compression"], json!("Off"));
+        assert_eq!(r["info"]["compressed"], json!(false));
+        assert_eq!(r["info"]["gpu_bytes"], json!(174_764), "RGBA8 with mips");
+        assert!(
+            rpc(
+                &mut core,
+                "texture.set_import_settings",
+                json!({"path": "art/wall_normal.png", "settings": {"compression": "Bc9"}}),
+            )
+            .is_err()
+        );
         assert!(
             core.assets
                 .full_path("art/wall_normal.png.import.ron")
@@ -2591,7 +2674,7 @@ mod tests {
         rpc(
             &mut core,
             "texture.set_import_settings",
-            json!({"path": "art/wall_normal.png", "settings": {"max_size": null, "color_space": "Auto"}}),
+            json!({"path": "art/wall_normal.png", "settings": {"max_size": null, "color_space": "Auto", "compression": "Auto"}}),
         )
         .unwrap();
         assert!(
@@ -2626,6 +2709,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s["smoothing_angle"], json!(180.0));
+        let t = rpc(
+            &mut core,
+            "model.set_import_settings",
+            json!({"path": "art/crate.glb", "settings": {"texture_max_size": 100, "texture_compression": "Off"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            t["texture_max_size"],
+            json!(64),
+            "snapped down to a power of two"
+        );
+        assert_eq!(t["texture_compression"], json!("Off"));
         assert_eq!(s["lod_count"], json!(4));
         assert!((s["lod_reduction"].as_f64().unwrap() - 0.1).abs() < 1e-6);
         assert!(
@@ -2676,6 +2771,167 @@ mod tests {
             .count();
         // One hull for the rock's LOD group, not one per level.
         assert_eq!(hulls, 1);
+    }
+
+    /// Importing a model that carries glTF physics (`OMI_physics_body` / `OMI_physics_shape`)
+    /// gives its nodes their bodies, colliders and triggers, as one undo step; the import
+    /// settings' generated colliders do not replace them.
+    #[test]
+    fn model_import_creates_gltf_physics() {
+        use ember_runtime::core::{BodyType, Collider, MeshColliderShape, RigidBody};
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut fx = Effects::default();
+        let glb = ember_runtime::renderer::samples::physics_yard_glb().unwrap();
+        core.write_asset_bytes("art/yard.glb", &glb).unwrap();
+        dispatch(
+            &mut core,
+            None,
+            "model.set_import_settings",
+            &json!({"path": "art/yard.glb", "settings": {"collision": "Box"}}),
+            &mut fx,
+        )
+        .unwrap();
+        let before = core.world.entities().len();
+        let root = dispatch(
+            &mut core,
+            None,
+            "model.import",
+            &json!({"path": "art/yard.glb"}),
+            &mut fx,
+        )
+        .unwrap();
+        let root = EntityId(root["id"].as_u64().unwrap());
+        let find = |core: &EditorCore, name: &str| {
+            core.world
+                .descendants(root)
+                .into_iter()
+                .find(|&e| core.world.name(e) == name)
+                .unwrap()
+        };
+        let crate_ = find(&core, "Crate");
+        assert_eq!(
+            core.world.get::<RigidBody>(crate_).unwrap().body_type,
+            BodyType::Dynamic
+        );
+        let ground = find(&core, "GroundCollider");
+        assert!(matches!(
+            core.world
+                .get::<ember_runtime::core::MeshCollider>(ground)
+                .unwrap()
+                .shape,
+            MeshColliderShape::GltfMesh {
+                mesh: 1,
+                convex: false,
+                ..
+            }
+        ));
+        assert!(
+            core.world
+                .get::<Collider>(find(&core, "Zone"))
+                .unwrap()
+                .is_sensor
+        );
+        // The drawn ground still gets its generated box (it has no glTF collider).
+        assert!(core.world.has::<Collider>(find(&core, "GroundVisual")));
+        // One undo removes everything.
+        core.undo().unwrap();
+        assert_eq!(core.world.entities().len(), before);
+    }
+
+    /// Scenes and prefabs that are not open get their instances' `Lod` rewritten on disk
+    /// too (tuning kept), files without the model are not touched, and the open scene is
+    /// left to the editor (its in-memory instances are updated as an undo step).
+    #[test]
+    fn model_settings_rewrite_lods_in_closed_scenes_and_prefabs() {
+        use ember_runtime::core::assets::AssetSource;
+        use ember_runtime::core::scene::{Prefab, SceneFile, SceneSettings};
+        use ember_runtime::core::{Lod, World};
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        let crate_glb = ember_runtime::renderer::samples::crate_glb().unwrap();
+        core.write_asset_bytes("art/crate.glb", &crate_glb).unwrap();
+        let lods = |n: u32| json!({"path": "art/crate.glb", "settings": {"lod_count": n}});
+        rpc(&mut core, "model.set_import_settings", lods(3)).unwrap();
+        // Another scene and a prefab with an instance each (tuned), plus an unrelated scene.
+        let layout =
+            ember_runtime::render::load_model_nodes(core.assets.as_ref(), "art/crate.glb").unwrap();
+        let mut world = World::new();
+        let root =
+            ember_runtime::render::instantiate_model(&mut world, &layout, "art/crate.glb", "Crate");
+        let mesh_entity = world
+            .descendants(root)
+            .into_iter()
+            .find(|id| world.has::<Lod>(*id))
+            .expect("a Lod");
+        let mut tuned = world.get::<Lod>(mesh_entity).as_deref().cloned().unwrap();
+        assert_eq!(tuned.levels.len(), 3);
+        tuned.levels[0].screen_size = 0.42;
+        tuned.cull_distance = 80.0;
+        world.insert(mesh_entity, tuned).unwrap();
+        let scene = SceneFile::from_world(&world, "Other", SceneSettings::default());
+        core.write_asset_text("scenes/other.scene.ron", &scene.to_ron().unwrap())
+            .unwrap();
+        let prefab = Prefab::from_world(&world, root).unwrap();
+        core.write_asset_text("prefabs/crate.prefab.ron", &prefab.to_ron().unwrap())
+            .unwrap();
+        let unrelated = SceneFile::from_world(&World::new(), "Empty", SceneSettings::default())
+            .to_ron()
+            .unwrap();
+        core.write_asset_text("scenes/empty.scene.ron", &unrelated)
+            .unwrap();
+        let open_scene = core.scene_path.clone();
+        let open_before = std::fs::read(dir.path().join(&open_scene)).unwrap();
+
+        rpc(&mut core, "model.set_import_settings", lods(1)).unwrap();
+        let lod_in = |text: &str, prefab: bool| -> Lod {
+            let records = if prefab {
+                Prefab::from_ron(text).unwrap().entities
+            } else {
+                SceneFile::from_ron(text).unwrap().entities
+            };
+            records
+                .into_iter()
+                .find(|r| r.id == mesh_entity)
+                .and_then(|r| r.lod)
+                .expect("still a Lod")
+        };
+        for (file, prefab) in [
+            ("scenes/other.scene.ron", false),
+            ("prefabs/crate.prefab.ron", true),
+        ] {
+            let text = core.assets.read_string(file).unwrap();
+            let lod = lod_in(&text, prefab);
+            assert_eq!(lod.levels.len(), 1, "{file}");
+            assert_eq!(lod.levels[0].screen_size, 0.42, "{file}: tuning kept");
+            assert_eq!(lod.cull_distance, 80.0, "{file}");
+        }
+        assert_eq!(
+            core.assets.read_string("scenes/empty.scene.ron").unwrap(),
+            unrelated
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(&open_scene)).unwrap(),
+            open_before,
+            "the open scene is saved by the user, not rewritten"
+        );
+        // Nothing left to change: no file is written again.
+        assert!(core.sync_model_lods_in_files("art/crate.glb").is_empty());
+        // Removing the levels removes the component.
+        rpc(&mut core, "model.set_import_settings", lods(0)).unwrap();
+        let text = core.assets.read_string("scenes/other.scene.ron").unwrap();
+        let record = SceneFile::from_ron(&text)
+            .unwrap()
+            .entities
+            .into_iter()
+            .find(|r| r.id == mesh_entity)
+            .unwrap();
+        assert!(record.lod.is_none());
+        assert!(record.mesh_renderer.is_some());
     }
 
     /// Changing a model's level count rewrites the `Lod` of its placed instances (keeping
@@ -2977,6 +3233,77 @@ mod tests {
         );
         assert!(refused(&mut core, &mut fx, ".git/hooks/x.png"));
         assert!(!dir.path().join(".git/hooks/x.png").exists());
+
+        // Where previews are lit: the scene by default, a studio, or a project sky.
+        assert_eq!(
+            dispatch(
+                &mut core,
+                None,
+                "asset.preview_environment",
+                &json!({}),
+                &mut fx
+            )
+            .unwrap(),
+            json!({"environment": "scene"})
+        );
+        assert_eq!(
+            dispatch(
+                &mut core,
+                None,
+                "asset.preview_environment",
+                &json!({"environment": "studio"}),
+                &mut fx
+            )
+            .unwrap()["environment"],
+            json!("studio")
+        );
+        assert!(
+            dispatch(
+                &mut core,
+                None,
+                "asset.preview_environment",
+                &json!({"environment": "sky.hdr"}),
+                &mut fx
+            )
+            .is_err(),
+            "missing"
+        );
+        assert!(
+            dispatch(
+                &mut core,
+                None,
+                "asset.preview_environment",
+                &json!({"environment": "../sky.hdr"}),
+                &mut fx
+            )
+            .is_err()
+        );
+        assert!(
+            dispatch(
+                &mut core,
+                None,
+                "asset.preview_environment",
+                &json!({"environment": "art/a.png"}),
+                &mut fx
+            )
+            .is_err()
+        );
+        std::fs::write(dir.path().join("sky.hdr"), b"#?RADIANCE").unwrap();
+        assert_eq!(
+            dispatch(
+                &mut core,
+                None,
+                "asset.preview_environment",
+                &json!({"environment": "sky.hdr"}),
+                &mut fx
+            )
+            .unwrap()["environment"],
+            json!("sky.hdr")
+        );
+        let job = crate::asset_preview::PreviewJob::for_asset(&core, "art/textured_crate.glb", 32)
+            .unwrap();
+        assert_eq!(job.stage.environment.hdri.as_deref(), Some("sky.hdr"));
+        assert_eq!(job.sky().map(|(p, _)| p).as_deref(), Some("sky.hdr"));
     }
 
     /// A mono 16-bit PCM WAV of `seconds` of silence.
@@ -3204,7 +3531,10 @@ mod tests {
         rpc(
             &mut core,
             "component.patch",
-            json!({"id": id, "component": "decal", "value": {"affect_color": false}}),
+            json!({"id": id, "component": "decal", "value": {
+                "affect_color": false, "affect_surface": true, "roughness": 0.05,
+                "emission_strength": 4.0,
+            }}),
         )
         .unwrap();
         let d = rpc(
@@ -3214,6 +3544,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d["affect_color"], false);
+        assert_eq!(d["affect_surface"], true);
+        assert_eq!(d["roughness"], 0.05_f32 as f64);
+        assert_eq!(d["emission_strength"], 4.0);
+        assert_eq!(d["metallic"], 0.0, "defaults fill in");
         assert_eq!(d["texture"], "decals/scorch.png");
     }
 
@@ -3249,7 +3583,7 @@ mod tests {
         assert_eq!(check["shader"]["alpha_clip"], json!(true));
         core.write_asset_text(
             "shaders/dissolve.wgsl",
-            "fn surface(input: SurfaceInput, s: Surface) -> Surface {\n    loop { }\n    return s;\n}\n",
+            "fn surface(input: SurfaceInput, s: Surface) -> Surface {\n    loop { ember_loop_count = 0u; }\n    return s;\n}\n",
         )
         .unwrap();
         let check = rpc(

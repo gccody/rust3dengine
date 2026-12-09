@@ -1,5 +1,5 @@
-//! Spark bindings for the platform around the game: window settings and
-//! frame caps (`display.*`), the player's settings as a whole
+//! Spark bindings for the platform around the game: window settings,
+//! monitors, render scale and frame caps (`display.*`), the player's settings as a whole
 //! (`prefs.save_settings` / `prefs.apply_settings`, see
 //! [`crate::settings`]), real time (`time.unscaled_*`), the display scale
 //! (`ui.scale_factor`) and entity activation (`e.active`).
@@ -7,7 +7,7 @@
 use ember_core::glam::Vec2;
 use spark::{HostRegistry, Type, Value};
 
-use crate::bindings::{alive, boolean, entity, int, string, unit};
+use crate::bindings::{alive, boolean, entity, float, int, string, unit};
 use crate::frame_pacing::validate_fps;
 use crate::state::GameState;
 use crate::window_settings::FullscreenMode;
@@ -114,6 +114,62 @@ fn register_window(r: &mut HostRegistry<GameState>) -> Result<(), String> {
                     .map(|(w, h)| Value::Vec2(Vec2::new(*w as f32, *h as f32)))
                     .collect(),
             ))
+        }
+    ));
+    reg!(r.function(
+        "display",
+        "monitors",
+        &[],
+        Type::array(Type::Str),
+        |s: &mut GameState, _a: &[Value]| {
+            Ok(Value::array(
+                s.window
+                    .monitors
+                    .iter()
+                    .map(|m| Value::str(&m.name))
+                    .collect(),
+            ))
+        }
+    ));
+    reg!(r.function(
+        "display",
+        "monitor",
+        &[],
+        Type::Int,
+        |s: &mut GameState, _a: &[Value]| {
+            Ok(Value::Int(
+                s.window
+                    .monitor
+                    .and_then(|i| i64::try_from(i).ok())
+                    .unwrap_or(-1),
+            ))
+        }
+    ));
+    reg!(r.function(
+        "display",
+        "set_monitor",
+        &[Type::Int],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            s.window.request_monitor(int(a, 0)?)?;
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "display",
+        "render_scale",
+        &[],
+        Type::Float,
+        |s: &mut GameState, _a: &[Value]| { Ok(Value::Float(f64::from(s.window.render_scale))) }
+    ));
+    reg!(r.function(
+        "display",
+        "set_render_scale",
+        &[Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            s.window.request_render_scale(float(a, 0)?)?;
+            unit()
         }
     ));
     reg!(r.function(

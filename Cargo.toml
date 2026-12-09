@@ -65,10 +65,21 @@ egui-winit = "0.37"
 egui_dock = { version = "0.22", features = ["serde"] }
 # Validates untrusted game-UI font files before egui parses them (same parser egui uses).
 ab_glyph = "0.2.32"
+# The Unicode bidirectional algorithm (UAX #9) for right-to-left game-UI text (Hebrew,
+# Arabic): paragraph levels and the visual order of each line.
+unicode-bidi = "0.3.18"
+# The shaper egui 0.37 lays text out with (same version, so no second copy): game-UI text
+# asks it which direction it will shape a run in before handing the run to egui.
+harfrust = "0.12"
 bytemuck = { version = "1", features = ["derive"] }
+half = { version = "2.7", default-features = false }
 gltf = { version = "1.4", features = ["names", "utils", "extensions", "KHR_materials_emissive_strength", "KHR_lights_punctual", "KHR_texture_transform"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "hdr"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "hdr", "webp"] }
 pollster = "1"
+# The system file dialog of the editor's Import (xdg-desktop-portal through libdbus loaded at
+# run time, zenity as its fallback, the platform dialogs on Windows/macOS). No GTK: the
+# default features only add the wayland crates winit already uses.
+rfd = "0.18"
 
 # Physics / audio / gamepads
 # `parallel`: rayon-parallel narrow phase and solver, bit-identical to the
@@ -107,6 +118,24 @@ cranelift-native = "0.138.1"
 # `GetCurrentThreadStackLimits`.
 libc = "0.2.180"
 windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
+
+# Fast non-cryptographic hashing for the import-time geometry processing
+# (`ember-renderer/src/mesh_process.rs`: millions of welding and edge lookups,
+# where SipHash dominated). Already in the tree through wgpu/naga.
+rustc-hash = "2.1"
+# GPU block compression of textures at import (BC7 colour, BC5 normal maps;
+# `ember-renderer/src/texture_compress.rs`). Pure Rust and deterministic, so
+# cache and bundle entries are reproducible; 10-17x faster than the
+# `block_compression` CPU path at the same quality (measured on 1K textures).
+# Its unsafe code is confined to an audited SIMD module.
+texture-compressor = { version = "0.2.4", features = ["parallel"] }
+# Project file watching in the editor (inotify/FSEvents/ReadDirectoryChangesW):
+# files changed by other programs refresh the asset browser and its thumbnails
+# while the editor is idle. The 8.x line is the long-stable release.
+notify = "8.2"
+# Wavefront OBJ/MTL parsing for model import (converted to GLB at import time).
+# Pure Rust, no unsafe; widely used and maintained.
+tobj = { version = "4.0.5", default-features = false }
 
 # Dev
 tempfile = "3"
@@ -147,21 +176,26 @@ codegen-units = 1
 strip = "debuginfo"
 
 # Binaries that ship to players and users (`tools/build_dist.py`): the
-# release profile with whole-program LTO and no debug info or symbol table.
-# Measured Linux player: 233 MB debug build, 31 MB with `release` (thin LTO,
-# symbols kept), 25 MB with `dist` (Windows player 23 MB, editor 37 MB).
-# A cold `dist` build of editor + both players took ~16 min on a busy
-# 20-core machine.
+# release profile with whole-program LTO and no debug info. The symbol table
+# stays, so crash-report backtraces name the functions (std symbolizes from
+# it on Linux and on Windows/MinGW alike). Measured players (2026-12): Linux
+# 44.2 MB with symbols vs 38.1 MB without (16.8 vs 15.9 MB gzipped),
+# Windows 41.4 vs 35.8 MB (15.9 vs 15.1 MB gzipped): +0.8 MB per download.
+# A debug build is ~233 MB. A cold `dist` build of one player takes ~7 min
+# on a busy 20-core machine.
 [profile.dist]
 inherits = "release"
 lto = "fat"
 codegen-units = 1
 debug = false
-strip = true
+strip = "debuginfo"
 
 [profile.bench]
 debug = true
 
-# rapier3d with Ember's patches for pile-ups (see third_party/README.md).
+# Patched upstream crates (see third_party/README.md).
+# rapier3d: pile-up performance.
 [patch.crates-io]
 rapier3d = { path = "third_party/rapier3d" }
+# wgpu-hal: OpenGL fixes (sampled MSAA textures, cube and array copies).
+wgpu-hal = { path = "third_party/wgpu-hal" }

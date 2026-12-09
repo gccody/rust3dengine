@@ -229,8 +229,8 @@ fn prepass_normal(in: VertexOut, front: bool) -> vec4<f32> {
         n = -n;
     }
     let vn = normalize((view.view * vec4<f32>(n, 0.0)).xyz);
-    // Unsigned normal target (`NORMAL_FORMAT`).
-    return vec4<f32>(vn * 0.5 + vec3<f32>(0.5), 1.0);
+    // Octahedral normal and the draw's decal layers (`normal_pack.wgsl`).
+    return pack_prepass_normal(vn, u32(draws[in.draw].emissive.w));
 }
 
 @fragment
@@ -246,10 +246,16 @@ fn fs_prepass(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0)
 @group(1) @binding(2) var t_normal: texture_2d<f32>;
 @group(1) @binding(3) var t_occlusion: texture_2d<f32>;
 @group(1) @binding(4) var t_emissive: texture_2d<f32>;
+// One sampler per texture (glTF samplers and material slots choose filter and wrap per
+// texture); `s_material` is the base colour's.
 @group(1) @binding(5) var s_material: sampler;
 // KHR_texture_transform rows per texture (base color, metallic-roughness, normal, occlusion,
 // emissive): uv' = (dot(row0.xyz, (uv, 1)), dot(row1.xyz, (uv, 1))).
 @group(1) @binding(6) var<uniform> uv_transforms: array<vec4<f32>, 10>;
+@group(1) @binding(11) var s_metallic_roughness: sampler;
+@group(1) @binding(12) var s_normal: sampler;
+@group(1) @binding(13) var s_occlusion: sampler;
+@group(1) @binding(14) var s_emissive: sampler;
 
 fn material_uv(slot: u32, uv: vec2<f32>) -> vec2<f32> {
     let h = vec3<f32>(uv, 1.0);
@@ -312,14 +318,19 @@ struct Lights {
     cascade_bias: vec4<f32>,
     // x: normal bias (texels), y: PCF radius (texels), z: cascade count, w: 1 / resolution.
     shadow_params: vec4<f32>,
-    // x: fade start distance, y: max shadow distance.
+    // x: fade start distance, y: max shadow distance, z: 1 when cascades are picked by the
+    // distance from the camera (a capture's omnidirectional cascades) instead of view depth.
     shadow_fade: vec4<f32>,
     // x: IBL intensity, y: max prefiltered mip, z: SSAO enabled, w: SSAO direct strength.
     env_params: vec4<f32>,
     // x, y: cos/sin of the environment rotation, z: debug view id.
     env_rotation: vec4<f32>,
-    // rgb: environment tint.
+    // rgb: environment (visible sky) tint, for the fog's sky colour.
     env_tint: vec4<f32>,
+    // rgb: tint x intensity of the image-based light (sky tint x IBL tint x IBL intensity).
+    ibl_tint: vec4<f32>,
+    // rgb: flat ambient radiance added to every surface (diffuse and specular).
+    ambient_light: vec4<f32>,
     // x: local light count, y: additional directional light count.
     counts: vec4<u32>,
     // x: local PCF radius (atlas texels), y: 1 / atlas size.
@@ -349,7 +360,9 @@ struct Fog {
 @group(2) @binding(2) var s_shadow: sampler_comparison;
 @group(2) @binding(3) var t_irradiance: texture_cube<f32>;
 @group(2) @binding(4) var t_prefiltered: texture_cube<f32>;
-@group(2) @binding(5) var t_brdf_lut: texture_2d<f32>;
+// Layer 0: split-sum BRDF (x = N.V, y = perceptual roughness); layers 1 and 2: the area
+// lights' LTC tables (`area.wgsl`).
+@group(2) @binding(5) var t_brdf_lut: texture_2d_array<f32>;
 @group(2) @binding(6) var s_ibl: sampler;
 @group(2) @binding(7) var t_ssao: texture_2d<f32>;
 @group(2) @binding(8) var<uniform> fog: Fog;
@@ -423,7 +436,7 @@ struct Ambient {
 };
 
 fn ambient_light(world_pos: vec3<f32>, n: vec3<f32>, r: vec3<f32>, perceptual_roughness: f32) -> Ambient {
-    let tint = lights.env_tint.rgb * lights.env_params.x;
+    let tint = lights.ibl_tint.rgb;
     var remaining = 1.0;
     var radiance = vec3<f32>(0.0);
     var irradiance = vec3<f32>(0.0);
@@ -457,7 +470,10 @@ fn ambient_light(world_pos: vec3<f32>, n: vec3<f32>, r: vec3<f32>, perceptual_ro
         irradiance += remaining * sky_irradiance;
     }
     irradiance = gi_light.rgb + (1.0 - gi_light.w) * irradiance;
-    return Ambient(radiance, irradiance);
+    // Flat ambient light: the same radiance from every direction, so it is both the
+    // irradiance (cosine-weighted average) and the radiance of every reflection.
+    let flat = lights.ambient_light.rgb;
+    return Ambient(radiance + flat, irradiance + flat);
 }
 
 // Poisson disc for shadow filtering. The first four taps are the outermost, one per
@@ -551,7 +567,10 @@ fn shadow_cascade_taps(world_pos: vec3<f32>, geo_normal: vec3<f32>, n_dot_l: f32
     return sum / f32(n);
 }
 
-fn sun_shadow(world_pos: vec3<f32>, geo_normal: vec3<f32>, n_dot_l: f32, view_depth: f32) -> f32 {
+fn sun_shadow(world_pos: vec3<f32>, geo_normal: vec3<f32>, n_dot_l: f32, depth_in: f32) -> f32 {
+    // Captures share omnidirectional cascades between their faces: spheres around the
+    // capture point, picked by distance.
+    let view_depth = select(depth_in, distance(world_pos, view.camera_pos.xyz), lights.shadow_fade.z > 0.5);
     if lights.sun_color.w < 0.5 || view_depth >= lights.shadow_fade.y {
         return 1.0;
     }
@@ -853,15 +872,15 @@ fn sanitize_surface(s: Surface, fallback: Surface) -> Surface {
 fn surface_at(in: VertexOut, front: bool) -> Surface {
     let d = draws[in.draw];
     let base_tex = textureSample(t_base_color, s_material, material_uv(0u, in.uv));
-    let mr_tex = textureSample(t_metallic_roughness, s_material, material_uv(1u, in.uv));
-    let normal_tex = textureSample(t_normal, s_material, material_uv(2u, in.uv)).xyz;
-    let occlusion_tex = textureSample(t_occlusion, s_material, material_uv(3u, in.uv)).r;
-    let emissive_tex = textureSample(t_emissive, s_material, material_uv(4u, in.uv)).rgb;
+    let mr_tex = textureSample(t_metallic_roughness, s_metallic_roughness, material_uv(1u, in.uv));
+    let normal_tex = textureSample(t_normal, s_normal, material_uv(2u, in.uv));
+    let occlusion_tex = textureSample(t_occlusion, s_occlusion, material_uv(3u, in.uv)).r;
+    let emissive_tex = textureSample(t_emissive, s_emissive, material_uv(4u, in.uv)).rgb;
     let frame = geometric_frame(in, front);
     var n = frame.normal;
     if any(frame.tangent != vec3<f32>(0.0)) {
         let b = cross(frame.normal, frame.tangent) * in.tangent.w;
-        var tn = normal_tex * 2.0 - vec3<f32>(1.0);
+        var tn = unpack_normal_map(normal_tex);
         tn = vec3<f32>(tn.xy * d.params.z, tn.z);
         n = normalize(frame.tangent * tn.x + b * tn.y + frame.normal * max(tn.z, 1e-3));
     }
@@ -898,7 +917,7 @@ fn surface_at(in: VertexOut, front: bool) -> Surface {
 // Prepass for alpha-masked materials: discards fragments below the cutoff.
 @fragment
 fn fs_prepass_mask(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    if coverage(in, front) < draws[in.draw].alpha.x {
+    if !lod_fade_keeps(draws[in.draw].toon.w, in.clip.xy) || coverage(in, front) < draws[in.draw].alpha.x {
         discard;
     }
     return prepass_normal(in, facing(in, front));
@@ -907,7 +926,7 @@ fn fs_prepass_mask(in: VertexOut, @builtin(front_facing) front: bool) -> @locati
 // Shadow casters with alpha-masked materials (depth only, cut-out texels cast no shadow).
 @fragment
 fn fs_shadow_mask(in: VertexOut, @builtin(front_facing) front: bool) {
-    if coverage(in, front) < draws[in.draw].alpha.x {
+    if !lod_fade_keeps(draws[in.draw].toon.w, in.clip.xy) || coverage(in, front) < draws[in.draw].alpha.x {
         discard;
     }
 }
@@ -915,6 +934,9 @@ fn fs_shadow_mask(in: VertexOut, @builtin(front_facing) front: bool) {
 // Opaque and masked materials.
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if !lod_fade_keeps(draws[in.draw].toon.w, in.clip.xy) {
+        discard;
+    }
     let is_front = facing(in, front);
     let c = shade(in, is_front, true);
     let d = draws[in.draw];
@@ -934,6 +956,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 // the volumetric fog is applied here (the opaque scene gets it from the composite pass).
 @fragment
 fn fs_blend(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if !lod_fade_keeps(draws[in.draw].toon.w, in.clip.xy) {
+        discard;
+    }
     let c = shade(in, facing(in, front), false);
     return vec4<f32>(c.rgb * c.a, c.a);
 }
@@ -1126,7 +1151,7 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
         radiance = mix(radiance, traced.rgb, traced.a);
     }
     let irradiance = ambient.irradiance;
-    let f_ab = textureSampleLevel(t_brdf_lut, s_ibl, vec2<f32>(n_dot_v, perceptual_roughness), 0.0).rg;
+    let f_ab = textureSampleLevel(t_brdf_lut, s_ibl, vec2<f32>(n_dot_v, perceptual_roughness), 0, 0.0).rg;
     let fr = max(vec3<f32>(1.0 - perceptual_roughness), f0) - f0;
     let k_s = f0 + fr * pow(1.0 - n_dot_v, 5.0);
     let fss_ess = k_s * f_ab.x + f_ab.y;

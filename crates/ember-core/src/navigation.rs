@@ -3,12 +3,15 @@
 //!
 //! They are plain data (scene files, undo, reflection and RPC handle them generically);
 //! `ember-navigation` does the work and `ember-runtime` connects the two. A scene has one
-//! navmesh, described by the lowest-id entity with a [`NavMeshSurface`]: it holds the bake
-//! settings and the path of the baked asset. Which geometry is baked follows a fixed,
+//! navmesh per *agent type*: agents of different sizes (a rat, a soldier, a tank) need
+//! meshes eroded and filtered for their radius, height, step and slope, so each
+//! [`NavMeshSurface`] bakes the mesh of one `agent_type` and each [`NavAgent`] walks on the
+//! mesh of its own type (the lowest-id surface wins when two share a type). The surface
+//! holds the bake settings and the path of the baked asset. Which geometry is baked follows a fixed,
 //! documented rule (see [`NavGeometrySource`]): static colliders by default, so the navmesh
 //! matches what agents collide with.
 
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
 /// Which scene geometry a [`NavMeshSurface`] bakes.
@@ -28,11 +31,15 @@ pub enum NavGeometrySource {
     Both,
 }
 
-/// Bake settings of the scene's navmesh and where the baked result is stored. The bake
-/// covers the whole scene, or the box `bounds` around this entity when it is non-zero.
+/// Bake settings of one navmesh of the scene (the one for agents of `agent_type`) and
+/// where the baked result is stored. The bake covers the whole scene, or the box `bounds`
+/// around this entity when it is non-zero.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NavMeshSurface {
+    /// Which agents walk on this mesh ([`NavAgent::agent_type`]); one surface per type.
+    /// Type 0 is the default (scenes from before agent types have only type 0).
+    pub agent_type: u32,
     /// Radius of the agents (m); walls are kept this far away.
     pub agent_radius: f32,
     /// Height of the agents (m); lower spaces are not walkable.
@@ -77,6 +84,7 @@ pub struct NavMeshSurface {
 impl Default for NavMeshSurface {
     fn default() -> Self {
         Self {
+            agent_type: 0,
             agent_radius: 0.4,
             agent_height: 1.8,
             max_slope_degrees: 45.0,
@@ -107,6 +115,9 @@ impl Default for NavMeshSurface {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NavAgent {
+    /// Which navmesh the agent walks on: the one whose [`NavMeshSurface::agent_type`]
+    /// matches (the default type's mesh, with a console warning, when there is none).
+    pub agent_type: u32,
     /// Top speed (m/s).
     pub speed: f32,
     /// Largest change of velocity per second (m/s²).
@@ -129,11 +140,16 @@ pub struct NavAgent {
     pub auto_move: bool,
     /// Height of the entity's origin above the navmesh surface (e.g. half a capsule).
     pub base_offset: f32,
+    /// Tilt the entity with the slope of the navmesh under it (at `angular_speed`) instead
+    /// of keeping it upright, e.g. for vehicles and animals on hills. Off: only the yaw
+    /// turns, and the entity's rotation is replaced by an upright one.
+    pub align_to_surface: bool,
 }
 
 impl Default for NavAgent {
     fn default() -> Self {
         Self {
+            agent_type: 0,
             speed: 3.5,
             acceleration: 8.0,
             angular_speed: 360.0,
@@ -145,6 +161,7 @@ impl Default for NavAgent {
             avoidance: true,
             auto_move: true,
             base_offset: 0.0,
+            align_to_surface: false,
         }
     }
 }
@@ -201,6 +218,17 @@ impl Default for NavObstacle {
     }
 }
 
+/// How agents traverse a [`NavLink`] (unless it is a teleporter).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NavLinkKind {
+    /// Along the straight line at the agent's speed (ladders, ramps).
+    #[default]
+    Straight,
+    /// Along a parabolic arc peaking `jump_height` above the higher end (gaps, ledges,
+    /// drops).
+    Jump,
+}
+
 /// An off-mesh link (jump, drop, ladder, teleporter) from `start` to `end`, both in the
 /// entity's local space, so moving the entity moves the link.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -218,8 +246,13 @@ pub struct NavLink {
     pub area: u8,
     /// How far from the mesh each end may be (m).
     pub radius: f32,
-    /// Agents jump to the end instantly instead of moving along the link.
+    /// Agents jump to the end instantly instead of moving along the link (overrides
+    /// `kind`).
     pub teleport: bool,
+    /// Straight line or jump arc.
+    pub kind: NavLinkKind,
+    /// Apex of a `Jump` arc above the higher end (m).
+    pub jump_height: f32,
 }
 
 impl Default for NavLink {
@@ -232,20 +265,47 @@ impl Default for NavLink {
             area: 1,
             radius: 0.5,
             teleport: false,
+            kind: NavLinkKind::Straight,
+            jump_height: 1.0,
         }
     }
 }
 
+/// Shape of a [`NavArea`] volume.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NavAreaShape {
+    /// A box of half size `volume`.
+    #[default]
+    Box,
+    /// An upright cylinder (along the entity's local Y): radius `volume.x`, half height
+    /// `volume.y`.
+    Cylinder,
+    /// The outline [`NavArea::points`] (local X/Z) extruded `volume.y` up and down; convex
+    /// or not (it should not cross itself).
+    Polygon,
+}
+
+/// Most corners of a [`NavAreaShape::Polygon`] outline.
+pub const MAX_NAV_AREA_POINTS: usize = 256;
+
 /// Marks the navmesh area of this entity's baked geometry (roads, mud, no-go: area 0), or,
-/// with `volume`, of the walkable surface inside a box around the entity.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+/// with `volume`, of the walkable surface inside a box, cylinder or extruded polygon
+/// around the entity.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NavArea {
     /// Area id (0 = not walkable, 1 = default, up to 31).
     pub area: u8,
-    /// Half size of a box volume (local space, entity scale applies); `None` applies the
-    /// area to the entity's own geometry only.
+    /// Size of the volume in local space (entity scale applies), read by `shape`: a box's
+    /// half size, a cylinder's radius (`x`) and half height (`y`), a polygon's half height
+    /// (`y`). `None` applies the area to the entity's own geometry only.
     pub volume: Option<Vec3>,
+    /// Shape of the volume.
+    pub shape: NavAreaShape,
+    /// Outline corners `(x, z)` of a [`NavAreaShape::Polygon`] volume in local space
+    /// (3 to [`MAX_NAV_AREA_POINTS`], either winding).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<Vec2>,
 }
 
 impl Default for NavArea {
@@ -253,6 +313,8 @@ impl Default for NavArea {
         Self {
             area: 1,
             volume: None,
+            shape: NavAreaShape::Box,
+            points: Vec::new(),
         }
     }
 }
@@ -260,6 +322,26 @@ impl Default for NavArea {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn area_shapes_round_trip_and_old_areas_load_as_boxes() {
+        let a = NavArea {
+            area: 0,
+            volume: Some(Vec3::new(0.0, 1.0, 0.0)),
+            shape: NavAreaShape::Polygon,
+            points: vec![Vec2::ZERO, Vec2::X, Vec2::Y],
+        };
+        assert_eq!(
+            ron::from_str::<NavArea>(&ron::to_string(&a).unwrap()).unwrap(),
+            a
+        );
+        let old = ron::from_str::<NavArea>("(area: 3, volume: Some((1.0, 2.0, 3.0)))").unwrap();
+        assert_eq!(old.shape, NavAreaShape::Box);
+        assert!(old.points.is_empty());
+        assert!(!ron::to_string(&old).unwrap().contains("points"));
+        let agent = ron::from_str::<NavAgent>("(speed: 2.0)").unwrap();
+        assert!(!agent.align_to_surface, "older agents stay upright");
+    }
 
     #[test]
     fn components_round_trip_through_ron_and_json() {
@@ -287,14 +369,28 @@ mod tests {
             ron::from_str::<NavObstacle>(&ron::to_string(&o).unwrap()).unwrap(),
             o
         );
-        let l = NavLink::default();
+        let l = NavLink {
+            kind: NavLinkKind::Jump,
+            jump_height: 2.5,
+            ..NavLink::default()
+        };
         assert_eq!(
             ron::from_str::<NavLink>(&ron::to_string(&l).unwrap()).unwrap(),
             l
         );
+        // Scenes from before link kinds and agent types load with the defaults.
+        let old = ron::from_str::<NavLink>("(start: (0.0, 0.0, 0.0), teleport: true)").unwrap();
+        assert_eq!((old.kind, old.teleport), (NavLinkKind::Straight, true));
+        assert_eq!(
+            ron::from_str::<NavMeshSurface>("(agent_radius: 0.8)")
+                .unwrap()
+                .agent_type,
+            0
+        );
         let v = NavArea {
             area: 3,
             volume: Some(Vec3::ONE),
+            ..NavArea::default()
         };
         assert_eq!(
             ron::from_str::<NavArea>(&ron::to_string(&v).unwrap()).unwrap(),

@@ -29,6 +29,7 @@ mod disk_sync;
 mod effects;
 mod find_lint;
 mod gameplay;
+mod input_actions;
 mod script_attach;
 mod sound_log;
 pub use sound_log::{PlayingSound, SOUND_LOG_SOURCE};
@@ -53,6 +54,7 @@ mod search;
 pub mod trash;
 mod usages;
 pub mod viewport;
+pub use viewport::PreviewEnvironment;
 
 pub use debugger::{DebugAction, DebugSettings, DebugState, WatchResult, shift_breakpoints};
 
@@ -214,6 +216,10 @@ pub struct EditorCore {
     find_names: find_lint::NameIndex,
     /// The game's sounds already reported in the console.
     sound_watch: sound_log::SoundWatch,
+    /// The user's editor preferences file, read and changed by the
+    /// `prefs.*` RPC methods. `None` (the default) until the editor binary
+    /// sets it, so tests and embedders never touch the user's settings.
+    pub prefs_path: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for EditorCore {
@@ -293,6 +299,7 @@ impl EditorCore {
             light_bake: lighting::LightBake::default(),
             find_names: find_lint::NameIndex::default(),
             sound_watch: sound_log::SoundWatch::default(),
+            prefs_path: None,
         };
         core.load_debug_settings();
         core.load_viewport_state();
@@ -1313,6 +1320,22 @@ impl EditorCore {
         diags
     }
 
+    /// Looks at the project files the script checker's names and tags came
+    /// from and reads them again when another program changed one (the
+    /// GUI's disk watcher calls this about once a second; see
+    /// [`find_lint`]). Returns `true` when the names or tags changed, so
+    /// open scripts should be checked again.
+    pub fn watch_project_names(&self) -> bool {
+        self.find_names
+            .watch(self.assets.as_ref(), &self.project_dir)
+    }
+
+    /// Changes whenever the project's names or tags as the script checker
+    /// knows them change (see [`EditorCore::watch_project_names`]).
+    pub fn project_names_version(&self) -> u64 {
+        self.find_names.version()
+    }
+
     /// Warnings about a script that compiles which need the project to
     /// find: a `world.find("Name")` that no scene or prefab has an entity
     /// for (see [`find_lint`]).
@@ -1483,11 +1506,14 @@ impl EditorCore {
         // The game rebuilds linked instances from their prefabs and the
         // overrides, which must therefore be current.
         self.prefabs.sync_all(&mut self.world);
-        let audio = if self.audio_enabled {
+        let mut audio = if self.audio_enabled {
             Audio::new()
         } else {
             Audio::silent()
         };
+        // Every sound the game starts gets a console line, also one that ends within a
+        // frame (`sound_log`).
+        audio.record_starts(true);
         let assets: Arc<dyn AssetSource> = self.assets.clone();
         let scene = self.scene_file();
         let mut sim = Simulation::new(&scene, assets, audio, &self.manifest.simulation)
@@ -1781,15 +1807,17 @@ mod animation;
 mod export_text;
 pub use export_text::{export_summary, identifier_message};
 mod navigation;
-pub use navigation::{NavBakeReport, default_navmesh_path};
+pub use navigation::{NavBakeReport, default_navmesh_path, default_navmesh_path_for};
 mod import;
 pub use import::{
     CollisionImport, ColorSpace, IMPORT_SUFFIX, ImportOptions, ImportReport, MAX_IMPORT_FILES,
-    ModelImportSettings, NormalsImport, TEXTURE_SIZES, TangentsImport, TextureImportSettings,
-    TextureInfo, UpAxis, default_import_dir, gltf_dependencies, has_import_settings,
-    is_import_settings, is_model_path, is_texture_path, settings_path as import_settings_path,
+    ModelImportSettings, NormalsImport, TEXTURE_SIZES, TangentsImport, TextureCompression,
+    TextureImportSettings, TextureInfo, UpAxis, collect_folder, default_import_dir,
+    gltf_dependencies, has_import_settings, is_import_settings, is_model_path, is_texture_path,
+    settings_path as import_settings_path,
 };
 mod materials;
+pub(crate) use materials::lod_level_nodes;
 pub use materials::{
     EffectiveMaterial, ExtractedMaterials, MaterialSource, ModelMaterials, reset_asset_tint,
 };

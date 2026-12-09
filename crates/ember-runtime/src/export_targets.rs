@@ -16,7 +16,7 @@
 //!   command line, `player` over RPC). macOS players cannot be
 //!   cross-compiled without Apple's SDK, so this is the macOS route.
 //!
-//! Editors packaged with `tools/build_dist.py` ship stripped release players
+//! Editors packaged with `tools/build_dist.py` ship release players
 //! for every target the build machine can produce in a `players/<target>/`
 //! folder next to the editor, so people who download the editor never need
 //! a Rust toolchain. [`target_status`] also reports what kind of build the
@@ -339,7 +339,7 @@ pub fn shipped_player_dir(target: ExportTarget, exe_dir: &Path) -> PathBuf {
     exe_dir.join("players").join(target.name())
 }
 
-/// Cargo profiles whose output ships, best first: `dist` (stripped, LTO;
+/// Cargo profiles whose output ships, best first: `dist` (no debug info, LTO;
 /// what `tools/build_dist.py` builds) and `release`.
 pub const RELEASE_PROFILES: [&str; 2] = ["dist", "release"];
 

@@ -17,24 +17,87 @@
 //! ([`AssetSource::cache_dir`], `<project>/.ember/cache/geometry`) and reused while the
 //! model's geometry, node structure and settings are unchanged
 //! ([`ember_renderer::geometry_cache`]): only the first load after an import or a settings
-//! change pays for it. Sources without a cache directory (packed bundles) process on every
-//! load.
+//! change pays for it. Packed bundles have no cache directory; the export bakes the
+//! processed geometry into them instead ([`bake_geometry`], [`baked_geometry_path`]), and
+//! a load reads that entry when it matches. Background work runs on its own thread pool
+//! ([`import_pool`]) so it never holds up a frame's parallel work.
 //!
 //! Images referenced by an external `.gltf` file are separate assets: when one has its own
-//! `.import.ron`, its colour space and size settings apply to the model's textures too (the
-//! model's textures always get mipmaps); without one the model's material slots decide, as
-//! for images embedded in the model.
+//! `.import.ron`, its colour space, size, mipmap and compression settings apply to the
+//! model's textures too. Images embedded in the model (and external ones without settings)
+//! follow the model: their colour space comes from the material slot, their largest size
+//! and compression from [`ModelImportSettings::texture_max_size`] and
+//! [`ModelImportSettings::texture_compression`]. Textures are block-compressed and cached
+//! by [`crate::texture_cache`].
 
 use ember_core::assets::{AssetSource, resolve_relative};
 use ember_core::import_settings::{
-    self, ModelImportSettings, NormalsImport, TangentsImport, TextureImportSettings,
+    self, ModelImportSettings, NormalsImport, TangentsImport, TextureImportSettings, TextureUse,
 };
 use ember_renderer::TextureOptions;
 use ember_renderer::geometry_cache;
 use ember_renderer::gltf_import::{GltfScene, ParseOptions, parse_gltf_with_options};
 use ember_renderer::image_data::Rgba8Image;
-use ember_renderer::mesh_process::{MeshProcessing, NormalGeneration, process_scene};
+use ember_renderer::mesh_process::{
+    MeshProcessing, NormalGeneration, ProcessProgress, process_scene, process_scene_with_progress,
+};
 use ember_renderer::texture_options::fit_image;
+
+/// The thread pool that background asset work (model parsing and geometry processing,
+/// texture decoding) runs on, one thread fewer than the machine has (at least one); `None`
+/// when the operating system refused the threads.
+///
+/// Import processing spreads over rayon's workers for seconds at a time; on rayon's global
+/// pool it would hold the workers that the frame's own parallel work (draw lists, physics)
+/// waits for, so a loading model would make the editor or the game stutter. Work run here
+/// ([`on_import_pool`], [`spawn_import`]) keeps its inner parallelism on this pool.
+#[must_use]
+pub fn import_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map_or(2, std::num::NonZeroUsize::get)
+            .saturating_sub(1)
+            .max(1);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("ember-import-{i}"))
+            .build()
+            .map_err(|e| log::warn!("import thread pool: {e}; importing on the caller's threads"))
+            .ok()
+    })
+    .as_ref()
+}
+
+/// Runs `f` on the [`import_pool`] and waits for it (on the calling thread when there is no
+/// pool).
+pub fn on_import_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    match import_pool() {
+        Some(pool) => pool.install(f),
+        None => f(),
+    }
+}
+
+/// Starts `f` on the [`import_pool`] without waiting (on a new thread when there is no
+/// pool). Returns `false`, without running `f`, when no thread could be started.
+pub fn spawn_import(f: impl FnOnce() + Send + 'static) -> bool {
+    match import_pool() {
+        Some(pool) => {
+            pool.spawn(f);
+            true
+        }
+        None => match std::thread::Builder::new()
+            .name("ember-import".into())
+            .spawn(f)
+        {
+            Ok(_) => true,
+            Err(e) => {
+                log::error!("could not start an import thread: {e}");
+                false
+            }
+        },
+    }
+}
 
 /// The renderer processing for model settings.
 #[must_use]
@@ -56,33 +119,19 @@ pub fn mesh_processing(settings: &ModelImportSettings) -> MeshProcessing {
     }
 }
 
-/// The renderer upload options for texture settings, for a use that expects sRGB colour
-/// (`use_srgb`) or linear data.
-#[must_use]
-pub fn texture_options_for(
-    settings: &TextureImportSettings,
-    path: &str,
-    use_srgb: bool,
-) -> TextureOptions {
-    let s = settings.sanitized();
-    TextureOptions {
-        srgb: s.srgb(path, use_srgb),
-        max_size: s.max_size,
-        mipmaps: s.mipmaps,
-    }
-}
+pub use crate::texture_cache::{decode_texture, load_texture, texture_options_for};
 
-/// The upload options of the texture at `path` used as colour (`use_srgb`) or data, and the
-/// problem with its settings file when it has an unreadable one (defaults are used then).
+/// The upload options of the texture at `path` used as `usage`, and the problem with its
+/// settings file when it has an unreadable one (defaults are used then).
 pub fn texture_options(
     assets: &dyn AssetSource,
     path: &str,
-    use_srgb: bool,
+    usage: TextureUse,
 ) -> (TextureOptions, Option<String>) {
     match import_settings::texture_settings(assets, path) {
-        Ok(s) => (texture_options_for(&s, path, use_srgb), None),
+        Ok(s) => (texture_options_for(&s, path, usage), None),
         Err(e) => (
-            texture_options_for(&TextureImportSettings::default(), path, use_srgb),
+            texture_options_for(&TextureImportSettings::default(), path, usage),
             Some(e.to_string()),
         ),
     }
@@ -98,21 +147,6 @@ pub fn model_settings(
         Ok(s) => (s, None),
         Err(e) => (ModelImportSettings::default(), Some(e.to_string())),
     }
-}
-
-/// A texture image decoded and fitted to its import settings on the CPU (what the
-/// asynchronous loader does on its worker thread).
-///
-/// # Errors
-/// The image cannot be read or decoded.
-pub fn decode_texture(
-    assets: &dyn AssetSource,
-    path: &str,
-    options: &TextureOptions,
-) -> Result<Rgba8Image, String> {
-    let bytes = assets.read(path).map_err(|e| e.to_string())?;
-    let image = ember_renderer::image_data::decode_rgba8(&bytes).map_err(|e| e.to_string())?;
-    Ok(fit_image(image, options))
 }
 
 /// What a model parse produces besides the scene.
@@ -149,6 +183,20 @@ pub fn parse_model(
     path: &str,
     detail: ModelDetail,
 ) -> Result<ParsedModel, String> {
+    parse_model_with_progress(assets, path, detail, None)
+}
+
+/// [`parse_model`] reporting the geometry processing to `progress` (it stays at zero when
+/// the geometry cache already holds the result).
+///
+/// # Errors
+/// The model cannot be read or parsed.
+pub fn parse_model_with_progress(
+    assets: &dyn AssetSource,
+    path: &str,
+    detail: ModelDetail,
+    progress: Option<&ProcessProgress>,
+) -> Result<ParsedModel, String> {
     let (settings, problem) = model_settings(assets, path);
     let mut processing = mesh_processing(&settings);
     if detail == ModelDetail::Layout {
@@ -164,6 +212,70 @@ pub fn parse_model(
             processing
         },
     };
+    let (mut scene, files) = parse_raw(assets, path, options)?;
+    if cached {
+        process_geometry(assets, path, &mut scene, &processing, progress);
+    }
+    let mut warnings: Vec<String> = problem.into_iter().collect();
+    warnings.extend(scene.warnings.iter().map(|w| format!("{path}: {w}")));
+    let mut files = files;
+    let own = apply_image_settings(assets, path, &mut scene, &mut files, &mut warnings);
+    if detail == ModelDetail::Full {
+        crate::texture_cache::compress_model_textures(
+            assets,
+            path,
+            &settings.embedded_texture_settings(),
+            &own,
+            &mut scene,
+            false,
+        );
+    }
+    Ok(ParsedModel {
+        scene,
+        files,
+        warnings,
+    })
+}
+
+/// The model at `path` parsed for its textures only (no geometry processing), with every
+/// texture its settings compress compressed even without a cache directory, and the entry
+/// name and key of each (for the export's bake, `crate::texture_cache::bake_model_textures`).
+///
+/// # Errors
+/// The model cannot be read or parsed, or its settings file is unreadable.
+pub(crate) fn parse_model_textures(
+    assets: &dyn AssetSource,
+    path: &str,
+) -> Result<(GltfScene, Vec<Option<(String, geometry_cache::CacheKey)>>), String> {
+    let (settings, problem) = model_settings(assets, path);
+    if let Some(problem) = problem {
+        return Err(problem);
+    }
+    let options = ParseOptions {
+        decode_textures: true,
+        processing: MeshProcessing::default(),
+    };
+    let (mut scene, mut files) = parse_raw(assets, path, options)?;
+    let mut warnings = Vec::new();
+    let own = apply_image_settings(assets, path, &mut scene, &mut files, &mut warnings);
+    let entries = crate::texture_cache::compress_model_textures(
+        assets,
+        path,
+        &settings.embedded_texture_settings(),
+        &own,
+        &mut scene,
+        true,
+    );
+    Ok((scene, entries))
+}
+
+/// Reads and parses the model at `path` with `options`, recording every file read (the
+/// model, its settings, external buffers and images) for hot reload.
+fn parse_raw(
+    assets: &dyn AssetSource,
+    path: &str,
+    options: ParseOptions,
+) -> Result<(GltfScene, Vec<String>), String> {
     let files =
         std::cell::RefCell::new(vec![path.to_string(), import_settings::settings_path(path)]);
     let bytes = assets.read(path).map_err(|e| format!("{path}: {e}"))?;
@@ -172,20 +284,104 @@ pub fn parse_model(
         files.borrow_mut().push(p.clone());
         assets.read(&p).ok()
     };
-    let mut scene =
+    let scene =
         parse_gltf_with_options(&bytes, &loader, options).map_err(|e| format!("{path}: {e}"))?;
-    if cached {
-        process_geometry(assets, path, &mut scene, &processing);
+    Ok((scene, files.into_inner()))
+}
+
+/// Folder of an exported bundle that holds the processed geometry of its models (a dot
+/// folder: no project file can be packed there, see `crate::export::is_packable`).
+pub const BAKED_GEOMETRY_DIR: &str = ".ember/geometry";
+
+/// Largest baked geometry entry read or written (bigger models process on load).
+pub const MAX_BAKED_GEOMETRY_BYTES: u64 = 1 << 30;
+
+/// Where an exported bundle keeps the processed geometry of the model at `path`.
+#[must_use]
+pub fn baked_geometry_path(path: &str) -> String {
+    format!("{BAKED_GEOMETRY_DIR}/{path}.geom")
+}
+
+/// The processed geometry of the model at `path` as a bundle entry
+/// ([`baked_geometry_path`]), so an exported game loads it instead of processing the model
+/// on every start; `None` when its settings process nothing. Reuses the project's geometry
+/// cache entry when it is current, else processes the model (on the calling thread).
+///
+/// # Errors
+/// The model cannot be read or parsed, or the entry is larger than
+/// [`MAX_BAKED_GEOMETRY_BYTES`].
+pub fn bake_geometry(assets: &dyn AssetSource, path: &str) -> Result<Option<Vec<u8>>, String> {
+    let (settings, problem) = model_settings(assets, path);
+    if let Some(problem) = problem {
+        return Err(problem);
     }
-    let mut warnings: Vec<String> = problem.into_iter().collect();
-    warnings.extend(scene.warnings.iter().map(|w| format!("{path}: {w}")));
-    let mut files = files.into_inner();
-    apply_image_settings(assets, path, &mut scene, &mut files, &mut warnings);
-    Ok(ParsedModel {
-        scene,
-        files,
-        warnings,
-    })
+    let processing = mesh_processing(&settings);
+    if processing.is_identity() {
+        return Ok(None);
+    }
+    let options = ParseOptions {
+        decode_textures: false,
+        processing: MeshProcessing::default(),
+    };
+    let (mut scene, _) = parse_raw(assets, path, options)?;
+    let key = geometry_cache::key(&scene, &processing);
+    let cached = geometry_cache_file(assets, path)
+        .and_then(|file| std::fs::read(file).ok())
+        .filter(|entry| geometry_cache::apply(&mut scene.clone(), entry, key).is_ok());
+    let entry = match cached {
+        Some(entry) => entry,
+        None => geometry_cache::process_and_encode(&mut scene, &processing, key),
+    };
+    if entry.len() as u64 > MAX_BAKED_GEOMETRY_BYTES {
+        return Err(format!(
+            "{path}: processed geometry is {} MiB, more than a bundle holds per model ({} MiB); it is processed on load",
+            entry.len() >> 20,
+            MAX_BAKED_GEOMETRY_BYTES >> 20
+        ));
+    }
+    Ok(Some(entry))
+}
+
+/// Restores processed geometry baked into the asset source (an exported bundle) when it is
+/// there and matches this model and its settings.
+fn apply_baked(
+    assets: &dyn AssetSource,
+    path: &str,
+    scene: &mut GltfScene,
+    key: geometry_cache::CacheKey,
+) -> bool {
+    let baked = baked_geometry_path(path);
+    if !assets.exists(&baked) {
+        return false;
+    }
+    if assets
+        .size(&baked)
+        .is_some_and(|size| size > MAX_BAKED_GEOMETRY_BYTES)
+    {
+        log::warn!("{path}: baked geometry is too large; processing it");
+        return false;
+    }
+    let entry = match assets.read(&baked) {
+        Ok(entry) if entry.len() as u64 <= MAX_BAKED_GEOMETRY_BYTES => entry,
+        Ok(_) => {
+            log::warn!("{path}: baked geometry is too large; processing it");
+            return false;
+        }
+        Err(e) => {
+            log::warn!("{path}: baked geometry unreadable ({e}); processing it");
+            return false;
+        }
+    };
+    match geometry_cache::apply(scene, &entry, key) {
+        Ok(()) => {
+            log::debug!("{path}: processed geometry read from the bundle");
+            true
+        }
+        Err(e) => {
+            log::warn!("{path}: baked geometry not used ({e}); processing it");
+            false
+        }
+    }
 }
 
 /// The cache entry of the model at `path`, one per model (a changed model or settings
@@ -212,12 +408,19 @@ fn process_geometry(
     path: &str,
     scene: &mut GltfScene,
     p: &MeshProcessing,
+    progress: Option<&ProcessProgress>,
 ) {
+    let key = geometry_cache::key(scene, p);
+    if apply_baked(assets, path, scene, key) {
+        return;
+    }
     let Some(file) = geometry_cache_file(assets, path) else {
-        process_scene(scene, p);
+        match progress {
+            Some(progress) => process_scene_with_progress(scene, p, progress),
+            None => process_scene(scene, p),
+        }
         return;
     };
-    let key = geometry_cache::key(scene, p);
     if let Ok(entry) = std::fs::read(&file) {
         match geometry_cache::apply(scene, &entry, key) {
             Ok(()) => {
@@ -227,7 +430,7 @@ fn process_geometry(
             Err(e) => log::debug!("{path}: geometry cache entry not used: {e}"),
         }
     }
-    let entry = geometry_cache::process_and_encode(scene, p, key);
+    let entry = geometry_cache::process_and_encode_with_progress(scene, p, key, progress);
     let stored = file
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
@@ -241,17 +444,19 @@ fn process_geometry(
 }
 
 /// Applies the import settings of the external image files a `.gltf` model uses (colour
-/// space and largest size; see the module docs) to its decoded textures, and records the
-/// settings files for hot reload.
+/// space, largest size and mipmaps; see the module docs) to its decoded textures, and
+/// records the settings files for hot reload. Returns the settings applied per texture
+/// (`None` for images without settings of their own, which follow the model's).
 fn apply_image_settings(
     assets: &dyn AssetSource,
     path: &str,
     scene: &mut GltfScene,
     files: &mut Vec<String>,
     warnings: &mut Vec<String>,
-) {
+) -> Vec<Option<TextureImportSettings>> {
     let mut seen = std::collections::BTreeSet::new();
-    for texture in &mut scene.textures {
+    let mut own = vec![None; scene.textures.len()];
+    for (texture, own) in scene.textures.iter_mut().zip(&mut own) {
         let Some(image) = texture
             .uri
             .as_deref()
@@ -277,8 +482,17 @@ fn apply_image_settings(
                 continue;
             }
         };
-        let options = texture_options_for(&settings, &image, texture.srgb);
+        let usage = if texture.normal {
+            TextureUse::Normal
+        } else if texture.srgb {
+            TextureUse::Color
+        } else {
+            TextureUse::Data
+        };
+        let options = texture_options_for(&settings, &image, usage);
+        *own = Some(settings);
         texture.srgb = options.srgb;
+        texture.mipmaps = options.mipmaps;
         let empty = Rgba8Image {
             width: 0,
             height: 0,
@@ -287,6 +501,7 @@ fn apply_image_settings(
         let decoded = std::mem::replace(&mut texture.image, empty);
         texture.image = fit_image(decoded, &options);
     }
+    own
 }
 
 #[cfg(test)]
@@ -316,22 +531,45 @@ mod tests {
 
     #[test]
     fn texture_settings_become_upload_options() {
+        use ember_renderer::texture_options::BlockCompression;
         let settings = TextureImportSettings {
             color_space: ColorSpace::Auto,
             max_size: Some(300),
             mipmaps: false,
+            ..TextureImportSettings::default()
         };
-        let o = texture_options_for(&settings, "textures/rock_normal.png", true);
+        let o = texture_options_for(&settings, "textures/rock_normal.png", TextureUse::Color);
         // Auto: a normal map is data even in a colour slot; max size snaps to a power of two.
         assert!(!o.srgb);
         assert_eq!(o.max_size, Some(256));
         assert!(!o.mipmaps);
-        assert!(texture_options_for(&settings, "textures/rock.png", true).srgb);
+        // Without mipmaps nothing is compressed (pixel art, UI images stay exact).
+        assert_eq!(o.compression, BlockCompression::None);
+        assert!(texture_options_for(&settings, "textures/rock.png", TextureUse::Color).srgb);
         let forced = TextureImportSettings {
             color_space: ColorSpace::Srgb,
             ..settings
         };
-        assert!(texture_options_for(&forced, "textures/rock_normal.png", false).srgb);
+        assert!(texture_options_for(&forced, "textures/rock_normal.png", TextureUse::Data).srgb);
+        // Compression by default: BC7 for colour and data, BC5 for normal maps; an sRGB
+        // normal map (forced colour space) cannot be BC5.
+        let auto = TextureImportSettings::default();
+        let format = |s: &TextureImportSettings, usage| {
+            texture_options_for(s, "textures/rock.png", usage).compression
+        };
+        assert_eq!(format(&auto, TextureUse::Color), BlockCompression::Bc7);
+        assert_eq!(format(&auto, TextureUse::Data), BlockCompression::Bc7);
+        assert_eq!(format(&auto, TextureUse::Normal), BlockCompression::Bc5);
+        let srgb = TextureImportSettings {
+            color_space: ColorSpace::Srgb,
+            ..auto
+        };
+        assert_eq!(format(&srgb, TextureUse::Normal), BlockCompression::Bc7);
+        let off = TextureImportSettings {
+            compression: import_settings::TextureCompression::Off,
+            ..auto
+        };
+        assert_eq!(format(&off, TextureUse::Normal), BlockCompression::None);
     }
 
     #[test]
@@ -347,13 +585,19 @@ mod tests {
             ("t/bad.png", &png(8, 8)),
             ("t/bad.png.import.ron", b"(max_size: \"nope\""),
         ]);
-        let (options, problem) = texture_options(&assets, "t/big.png", true);
+        let (options, problem) = texture_options(&assets, "t/big.png", TextureUse::Color);
         assert!(problem.is_none());
         let image = decode_texture(&assets, "t/big.png", &options).unwrap();
         assert_eq!((image.width, image.height), (64, 32));
         // A broken settings file falls back to the defaults and says why.
-        let (options, problem) = texture_options(&assets, "t/bad.png", true);
-        assert_eq!(options, TextureOptions::COLOR);
+        let (options, problem) = texture_options(&assets, "t/bad.png", TextureUse::Color);
+        assert_eq!(
+            options,
+            TextureOptions {
+                compression: ember_renderer::texture_options::BlockCompression::Bc7,
+                ..TextureOptions::COLOR
+            }
+        );
         assert!(problem.unwrap().contains("bad.png.import.ron"));
         assert!(decode_texture(&assets, "t/missing.png", &options).is_err());
     }

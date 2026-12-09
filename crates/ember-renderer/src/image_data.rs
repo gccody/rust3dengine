@@ -43,12 +43,12 @@ fn limits() -> Limits {
     limits
 }
 
-/// Decodes a PNG or JPEG image (format detected from the content) into RGBA8.
+/// Decodes a PNG, JPEG or WebP image (format detected from the content) into RGBA8.
 pub fn decode_rgba8(bytes: &[u8]) -> Result<Rgba8Image, RenderError> {
     decode_rgba8_with_hint(bytes, None)
 }
 
-/// Decodes PNG/JPEG data, optionally using a MIME type hint when content sniffing fails.
+/// Decodes PNG/JPEG/WebP data, optionally using a MIME type hint when content sniffing fails.
 pub fn decode_rgba8_with_hint(
     bytes: &[u8],
     mime_type: Option<&str>,
@@ -70,17 +70,18 @@ pub fn decode_rgba8_limited(
     }
     let guessed = image::guess_format(bytes).ok();
     let format = match (guessed, mime_type) {
-        (Some(f @ (ImageFormat::Png | ImageFormat::Jpeg)), _) => f,
+        (Some(f @ (ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP)), _) => f,
         (None, Some("image/png")) => ImageFormat::Png,
         (None, Some("image/jpeg")) => ImageFormat::Jpeg,
+        (None, Some("image/webp")) => ImageFormat::WebP,
         (Some(other), _) => {
             return Err(RenderError::ImageDecode(format!(
-                "unsupported image format {other:?} (expected PNG or JPEG)"
+                "unsupported image format {other:?} (expected PNG, JPEG or WebP)"
             )));
         }
         (None, _) => {
             return Err(RenderError::ImageDecode(
-                "unrecognized image format (expected PNG or JPEG)".into(),
+                "unrecognized image format (expected PNG, JPEG or WebP)".into(),
             ));
         }
     };
@@ -236,6 +237,49 @@ pub fn vertical_gradient_equirect(
     }
 }
 
+impl RgbaF32Image {
+    /// This image scaled down to at most `max_width` pixels across (aspect kept), each new
+    /// pixel the average of the source pixels it covers; `None` when it is not wider. Small
+    /// pictures of a sky (asset previews) do not need a 4K or 8K panorama, and filtering a
+    /// smaller one for lighting is far cheaper.
+    #[must_use]
+    pub fn downscaled(&self, max_width: u32) -> Option<RgbaF32Image> {
+        let (sw, sh) = (self.width as usize, self.height as usize);
+        if max_width == 0 || self.width <= max_width || self.pixels.len() != sw * sh * 4 {
+            return None;
+        }
+        let w = max_width as usize;
+        let h = ((sh * w + sw / 2) / sw).max(1);
+        // Source column/row range of each destination column/row (never empty: w <= sw).
+        let span = |i: usize, n: usize, src: usize| {
+            (i * src / n, ((i + 1) * src / n).max(i * src / n + 1))
+        };
+        let mut pixels = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            let (y0, y1) = span(y, h, sh);
+            for x in 0..w {
+                let (x0, x1) = span(x, w, sw);
+                let mut sum = [0.0f32; 4];
+                for row in y0..y1 {
+                    let run = &self.pixels[(row * sw + x0) * 4..(row * sw + x1) * 4];
+                    for px in run.as_chunks::<4>().0 {
+                        for (s, v) in sum.iter_mut().zip(px) {
+                            *s += v;
+                        }
+                    }
+                }
+                let n = ((y1 - y0) * (x1 - x0)) as f32;
+                pixels.extend(sum.map(|s| s / n));
+            }
+        }
+        Some(RgbaF32Image {
+            width: max_width,
+            height: h as u32,
+            pixels,
+        })
+    }
+}
+
 /// Decodes standard (RFC 4648) base64, ignoring ASCII whitespace. Used for glTF data URIs.
 pub fn decode_base64(input: &str) -> Result<Vec<u8>, RenderError> {
     fn value(c: u8) -> Option<u32> {
@@ -279,6 +323,43 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, RenderError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn panoramas_scale_down_by_averaging() {
+        // 8x4 with a bright left half: 4x2 keeps the split, energy and aspect.
+        let mut pixels = Vec::new();
+        for _ in 0..4 {
+            for x in 0..8 {
+                let v = if x < 4 { 2.0 } else { 0.0 };
+                pixels.extend_from_slice(&[v, v * 0.5, 1.0, 1.0]);
+            }
+        }
+        let image = RgbaF32Image {
+            width: 8,
+            height: 4,
+            pixels,
+        };
+        assert!(image.downscaled(8).is_none() && image.downscaled(16).is_none());
+        assert!(image.downscaled(0).is_none());
+        let small = image.downscaled(4).unwrap();
+        assert_eq!((small.width, small.height), (4, 2));
+        assert_eq!(small.pixels.len(), 4 * 2 * 4);
+        assert_eq!(&small.pixels[..4], &[2.0, 1.0, 1.0, 1.0]);
+        assert_eq!(&small.pixels[12..16], &[0.0, 0.0, 1.0, 1.0]);
+        // Uneven factors still cover every source pixel.
+        let odd = image.downscaled(3).unwrap();
+        assert_eq!((odd.width, odd.height), (3, 2));
+        let mean = |img: &RgbaF32Image| {
+            img.pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p[0])
+                .sum::<f32>()
+                / (img.pixels.len() / 4) as f32
+        };
+        assert!((mean(&odd) - mean(&image)).abs() < 0.2);
+    }
+
     use super::*;
 
     fn encode_png(w: u32, h: u32, pixels: &[u8]) -> Vec<u8> {

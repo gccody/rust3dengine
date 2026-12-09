@@ -9,7 +9,10 @@
 //! Drawing goes through egui's tessellator and wgpu renderer: text is laid out and rasterized
 //! by egui's font system (custom fonts are registered on demand), images are uploaded once per
 //! load as egui textures, consecutive meshes sharing a texture and clip rect are batched into
-//! one draw ([`push_mesh`]), and clip rects become scissor rects. Colors are display-space
+//! one draw ([`push_mesh`]), and clip rects become scissor rects. Commands under a clipper
+//! that is not axis-aligned on screen also carry its exact convex outline: their run of
+//! shapes is tessellated on its own and its triangles cut to it ([`crate::ui::clip`]).
+//! Colors are display-space
 //! (sRGB) RGBA with straight alpha. egui premultiplies them in display space (images are
 //! uploaded to sRGB textures and premultiplied the same way, so edges have no dark fringes)
 //! and, on the sRGB targets every host renders to, composites them over the target in linear
@@ -17,16 +20,27 @@
 //! Everything is CPU-deterministic, so headless screenshots used by automated tests match the
 //! window.
 //!
+//! World-space canvases are drawn after the 3D frame too, but they belong to the scene: the
+//! commands after a [`UiCommand::DepthTest`] marker are hidden where the scene's depth buffer
+//! is nearer than the canvas plane. egui's pipeline has no depth test, so such a group is
+//! tessellated by egui as usual and drawn by a small pipeline of ours inside egui's pass (an
+//! egui paint callback, [`depth_ui`]) whose fragment shader compares the plane's depth at
+//! each pixel with the scene's; colors, blending and dithering are egui's. Hosts without a
+//! scene depth buffer of the target's size draw the group without the test.
+//!
 //! Coordinates are physical pixels with the origin at the top-left corner of
 //! the game view; [`GameState::screen_size`](crate::GameState::screen_size)
 //! tells scripts the current size.
 
 use std::collections::{BTreeMap, HashMap};
 
-use ember_core::glam::{Vec2, Vec4};
+use ember_core::glam::{Vec2, Vec3, Vec4};
 use ember_core::ui::{UiHAlign, UiVAlign};
 use ember_renderer::{GpuContext, wgpu};
 
+pub(crate) mod depth_ui;
+
+use crate::ui::clip::ClipShape;
 use crate::ui::image::UiTexture;
 use crate::ui::layout::Rect2;
 use crate::ui::text::{TextStyle, UiFont, color32, font_definitions, layout_job};
@@ -42,9 +56,37 @@ pub enum TextAlign {
     Right,
 }
 
+/// The depth of a world-space canvas's plane on screen: at pixel `(x, y)` its normalized
+/// device depth is `coeffs.x * x + coeffs.y * y + coeffs.z` (reverse Z like the scene's depth
+/// buffer: larger is nearer). Depth is affine in screen space for any plane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DepthPlane {
+    /// `(a, b, c)` of `a·x + b·y + c`.
+    pub coeffs: Vec3,
+}
+
+impl DepthPlane {
+    /// The plane for pixel coordinates scaled by `k` (`x' = k.x · x`, `y' = k.y · y`).
+    pub fn scaled(self, k: Vec2) -> Self {
+        let k = k.max(Vec2::splat(1e-6));
+        Self {
+            coeffs: Vec3::new(self.coeffs.x / k.x, self.coeffs.y / k.y, self.coeffs.z),
+        }
+    }
+
+    /// The plane's depth at pixel `p`.
+    pub fn depth_at(&self, p: Vec2) -> f32 {
+        self.coeffs.x * p.x + self.coeffs.y * p.y + self.coeffs.z
+    }
+}
+
 /// One HUD drawing command (colors are display-space RGBA in 0..1).
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiCommand {
+    /// The commands after this one (up to the next marker) are hidden where scene geometry is
+    /// nearer than this plane; `None` draws them over everything again. The retained UI emits
+    /// these around world-space canvases with [`UiCanvas::depth_test`](ember_core::ui::UiCanvas).
+    DepthTest(Option<DepthPlane>),
     /// A line of text.
     Text {
         /// Text to draw.
@@ -117,6 +159,9 @@ pub struct UiMesh {
     pub texture: Option<UiTexture>,
     /// Screen-space scissor rect.
     pub clip: Option<Rect2>,
+    /// Exact convex clip region when `clip` is not exact (rotated or perspective clipping
+    /// parents): the triangles are cut to it.
+    pub clip_shape: Option<ClipShape>,
 }
 
 /// Vertices per batched mesh before a new batch starts.
@@ -127,6 +172,7 @@ impl UiMesh {
     pub fn batches_with(&self, other: &UiMesh) -> bool {
         self.texture == other.texture
             && self.clip == other.clip
+            && self.clip_shape == other.clip_shape
             && self.vertices.len() + other.vertices.len() <= MAX_BATCH_VERTICES
     }
 
@@ -176,6 +222,9 @@ pub struct UiTextBox {
     pub shadow: Option<(Vec2, Vec4)>,
     /// Screen-space scissor rect.
     pub clip: Option<Rect2>,
+    /// Exact convex clip region when `clip` is not exact (rotated or perspective clipping
+    /// parents): the tessellated glyphs are cut to it.
+    pub clip_shape: Option<ClipShape>,
 }
 
 impl UiTextBox {
@@ -259,6 +308,7 @@ pub fn scale_commands(commands: &[UiCommand], from: Vec2, to: Vec2) -> Vec<UiCom
                     v.pos *= k;
                 }
                 m.clip = m.clip.map(|c| scale_rect(c, k));
+                m.clip_shape = m.clip_shape.map(|c| c.scaled(k));
                 UiCommand::Mesh(m)
             }
             UiCommand::TextBox(mut t) => {
@@ -272,8 +322,10 @@ pub fn scale_commands(commands: &[UiCommand], from: Vec2, to: Vec2) -> Vec<UiCom
                 t.outline = t.outline.map(|(w, c)| (w * ks, c));
                 t.shadow = t.shadow.map(|(o, c)| (o * k, c));
                 t.clip = t.clip.map(|c| scale_rect(c, k));
+                t.clip_shape = t.clip_shape.map(|c| c.scaled(k));
                 UiCommand::TextBox(t)
             }
+            UiCommand::DepthTest(p) => UiCommand::DepthTest(p.map(|p| p.scaled(k))),
         })
         .collect()
 }
@@ -303,6 +355,7 @@ pub fn fade_commands(commands: &mut [UiCommand], alpha: f32) {
                     fade(c);
                 }
             }
+            UiCommand::DepthTest(_) => {}
         }
     }
 }
@@ -322,6 +375,8 @@ struct FormatRenderer {
     /// Uploaded images: (path, generation) → (egui texture, last frame used).
     textures: HashMap<(String, u64), (egui::TextureHandle, u64)>,
     frame: u64,
+    /// The depth-tested pipeline (created when a world-space canvas first needs it).
+    depth: Option<depth_ui::DepthUi>,
 }
 
 impl FormatRenderer {
@@ -519,6 +574,56 @@ fn paint(painter: &egui::Painter, fr: &FormatRenderer, cmd: &UiCommand) {
         },
         UiCommand::Mesh(m) => paint_mesh(painter, fr, m),
         UiCommand::TextBox(t) => paint_text_box(painter, &fr.fonts, t),
+        // Split out by `HudRenderer::encode`.
+        UiCommand::DepthTest(_) => {}
+    }
+}
+
+/// Marks the start of a segment in egui's shape list (index into the frame's segments): the
+/// shapes up to the next marker share a depth plane and a clip shape.
+struct SegmentMarker(usize);
+
+/// What a run of shapes is drawn with: the depth plane (`None`: plain drawing) and the
+/// convex clip shape its triangles are cut to.
+type Segment = (Option<DepthPlane>, Option<ClipShape>);
+
+/// The exact clip shape a command asks for.
+fn clip_shape_of(cmd: &UiCommand) -> Option<&ClipShape> {
+    match cmd {
+        UiCommand::Mesh(m) => m.clip_shape.as_ref(),
+        UiCommand::TextBox(t) => t.clip_shape.as_ref(),
+        _ => None,
+    }
+}
+
+/// The point `t` of the way from `a` to `b` (colors interpolated in egui's premultiplied
+/// gamma space, as the rasterizer interpolates the vertex attribute).
+fn lerp_vertex(a: &egui::epaint::Vertex, b: &egui::epaint::Vertex, t: f32) -> egui::epaint::Vertex {
+    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    let (ca, cb) = (a.color.to_array(), b.color.to_array());
+    egui::epaint::Vertex {
+        pos: a.pos.lerp(b.pos, t),
+        uv: a.uv.lerp(b.uv, t),
+        color: egui::Color32::from_rgba_premultiplied(
+            mix(ca[0], cb[0]),
+            mix(ca[1], cb[1]),
+            mix(ca[2], cb[2]),
+            mix(ca[3], cb[3]),
+        ),
+    }
+}
+
+/// Cuts the triangles of tessellated `prims` to `shape`.
+fn clip_primitives(prims: &mut [egui::ClippedPrimitive], shape: &ClipShape) {
+    for prim in prims {
+        if let egui::epaint::Primitive::Mesh(mesh) = &mut prim.primitive {
+            shape.clip_triangles(
+                &mut mesh.vertices,
+                &mut mesh.indices,
+                |v| Vec2::new(v.pos.x, v.pos.y),
+                lerp_vertex,
+            );
+        }
     }
 }
 
@@ -543,7 +648,11 @@ impl HudRenderer {
     }
 
     /// Encodes the HUD into `encoder`, drawing over the existing contents
-    /// of `target` (a `size` pixel view of `format`).
+    /// of `target` (a `size` pixel view of `format`). `scene_depth` is the frame's resolved
+    /// depth buffer (`Depth32Float`, reverse Z; smaller or larger than the target when the
+    /// frame was rendered at a render scale): depth-tested world-space UI is hidden behind
+    /// the scene when it is given, and drawn over it otherwise.
+    #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
         ctx: &GpuContext,
@@ -552,6 +661,7 @@ impl HudRenderer {
         format: wgpu::TextureFormat,
         size: (u32, u32),
         commands: &[UiCommand],
+        scene_depth: Option<&wgpu::TextureView>,
     ) {
         if commands.is_empty() || size.0 == 0 || size.1 == 0 {
             return;
@@ -560,7 +670,7 @@ impl HudRenderer {
             .per_format
             .entry(format)
             .or_insert_with(|| FormatRenderer {
-                egui: egui::Context::default(),
+                egui: crate::ui::text::ui_context(),
                 renderer: egui_wgpu::Renderer::new(
                     &ctx.device,
                     format,
@@ -569,6 +679,7 @@ impl HudRenderer {
                 fonts: BTreeMap::new(),
                 textures: HashMap::new(),
                 frame: 0,
+                depth: None,
             });
         fr.egui.set_pixels_per_point(1.0);
         fr.prepare(commands);
@@ -579,14 +690,44 @@ impl HudRenderer {
             )),
             ..Default::default()
         };
+        let depth_view = scene_depth.filter(|v| {
+            v.texture().format() == wgpu::TextureFormat::Depth32Float
+                && commands
+                    .iter()
+                    .any(|c| matches!(c, UiCommand::DepthTest(Some(_))))
+        });
+        // The depth plane and clip shape of each segment, in order.
+        let mut segments: Vec<Segment> = Vec::new();
         let mut output = {
             let shared: &FormatRenderer = fr;
             shared.egui.run_ui(raw, |ui| {
+                segments.clear();
                 let painter = ui.ctx().layer_painter(egui::LayerId::new(
                     egui::Order::Foreground,
                     egui::Id::unique("ember-hud"),
                 ));
+                let mut current: Segment = (None, None);
+                let mark = |segments: &mut Vec<Segment>, current: &Segment| {
+                    segments.push(current.clone());
+                    painter.add(egui::Shape::Callback(egui::PaintCallback {
+                        rect: egui::Rect::NOTHING,
+                        callback: std::sync::Arc::new(SegmentMarker(segments.len() - 1)),
+                    }));
+                };
                 for cmd in commands.iter().take(MAX_UI_COMMANDS) {
+                    if let UiCommand::DepthTest(p) = cmd {
+                        let p = p.filter(|_| depth_view.is_some());
+                        if p != current.0 {
+                            current.0 = p;
+                            mark(&mut segments, &current);
+                        }
+                        continue;
+                    }
+                    let shape = clip_shape_of(cmd);
+                    if shape != current.1.as_ref() {
+                        current.1 = shape.cloned();
+                        mark(&mut segments, &current);
+                    }
                     paint(&painter, shared, cmd);
                 }
             })
@@ -598,14 +739,69 @@ impl HudRenderer {
                     .update_texture(&ctx.device, &ctx.queue, *id, delta);
             }
         }
-        let jobs = fr
-            .egui
-            .tessellate(std::mem::take(&mut output.shapes), output.pixels_per_point);
+        // Split the shapes at the markers and tessellate each run on its own (then cut it to
+        // its clip shape: tessellating at the end of the pass keeps the glyph atlas final).
+        let mut runs: Vec<(Segment, Vec<egui::epaint::ClippedShape>)> =
+            vec![((None, None), Vec::new())];
+        for shape in std::mem::take(&mut output.shapes) {
+            if let egui::Shape::Callback(cb) = &shape.shape
+                && let Some(m) = cb.callback.downcast_ref::<SegmentMarker>()
+            {
+                let segment = segments.get(m.0).cloned().unwrap_or((None, None));
+                runs.push((segment, Vec::new()));
+            } else if let Some(run) = runs.last_mut() {
+                run.1.push(shape);
+            }
+        }
+        let mut plain: Vec<Option<Vec<egui::ClippedPrimitive>>> = Vec::new();
+        let mut groups: Vec<(DepthPlane, Vec<egui::ClippedPrimitive>)> = Vec::new();
+        for ((plane, clip_shape), shapes) in runs {
+            if shapes.is_empty() {
+                continue;
+            }
+            let mut prims = fr.egui.tessellate(shapes, output.pixels_per_point);
+            if let Some(shape) = &clip_shape {
+                clip_primitives(&mut prims, shape);
+            }
+            match plane {
+                Some(p) => {
+                    plain.push(None);
+                    groups.push((p, prims));
+                }
+                None => plain.push(Some(prims)),
+            }
+        }
+        let mut callbacks = match depth_view {
+            Some(view) if !groups.is_empty() => fr
+                .depth
+                .get_or_insert_with(|| depth_ui::DepthUi::new(&ctx.device, format))
+                .prepare(ctx, &fr.renderer, view, size, &groups),
+            _ => Vec::new(),
+        }
+        .into_iter();
+        let full =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size.0 as f32, size.1 as f32));
+        let mut jobs: Vec<egui::ClippedPrimitive> = Vec::new();
+        for run in plain {
+            match run {
+                Some(prims) => jobs.extend(prims),
+                None => {
+                    if let Some(cb) = callbacks.next() {
+                        jobs.push(egui::ClippedPrimitive {
+                            clip_rect: full,
+                            primitive: egui::epaint::Primitive::Callback(
+                                egui_wgpu::Callback::new_paint_callback(full, cb),
+                            ),
+                        });
+                    }
+                }
+            }
+        }
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [size.0, size.1],
             pixels_per_point: output.pixels_per_point,
         };
-        // No paint callbacks are used, so there are no extra command buffers.
+        // The depth groups uploaded their buffers in `prepare`: no extra command buffers.
         let _ = fr
             .renderer
             .update_buffers(&ctx.device, &ctx.queue, encoder, &jobs, &screen);
@@ -653,7 +849,7 @@ impl HudRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("ember hud"),
             });
-        self.encode(ctx, &mut encoder, target, format, size, commands);
+        self.encode(ctx, &mut encoder, target, format, size, commands, None);
         ctx.queue.submit([encoder.finish()]);
     }
 }
@@ -686,6 +882,7 @@ mod tests {
                 indices: vec![],
                 texture: None,
                 clip: Some(Rect2::from_min_size(Vec2::ZERO, Vec2::splat(10.0))),
+                clip_shape: None,
             })),
             UiCommand::TextBox(Box::new(UiTextBox {
                 style: TextStyle::plain("x", 10.0, Vec4::ONE),
@@ -697,6 +894,7 @@ mod tests {
                 outline: Some((1.0, Vec4::ONE)),
                 shadow: None,
                 clip: None,
+                clip_shape: None,
             })),
         ];
         let out = scale_commands(&cmds, Vec2::new(200.0, 100.0), Vec2::new(400.0, 200.0));
@@ -731,6 +929,30 @@ mod tests {
     }
 
     #[test]
+    fn depth_planes_follow_the_pixel_scale() {
+        let plane = DepthPlane {
+            coeffs: Vec3::new(0.002, -0.001, 0.5),
+        };
+        let p = Vec2::new(30.0, 40.0);
+        let cmds = [
+            UiCommand::DepthTest(Some(plane)),
+            UiCommand::DepthTest(None),
+        ];
+        let out = scale_commands(&cmds, Vec2::new(200.0, 100.0), Vec2::new(400.0, 300.0));
+        let UiCommand::DepthTest(Some(scaled)) = out[0] else {
+            panic!("{out:?}");
+        };
+        // The same surface point, now at twice / three times the pixel coordinates.
+        let q = p * Vec2::new(2.0, 3.0);
+        assert!((scaled.depth_at(q) - plane.depth_at(p)).abs() < 1e-6);
+        assert_eq!(out[1], UiCommand::DepthTest(None));
+        // Fading leaves the markers alone.
+        let mut faded = cmds.to_vec();
+        fade_commands(&mut faded, 0.5);
+        assert_eq!(faded, cmds.to_vec());
+    }
+
+    #[test]
     fn fading_commands() {
         let half = Vec4::new(1.0, 1.0, 1.0, 0.5);
         let mut cmds = vec![
@@ -756,6 +978,7 @@ mod tests {
                 outline: Some((1.0, Vec4::ONE)),
                 shadow: Some((Vec2::ONE, Vec4::ONE)),
                 clip: None,
+                clip_shape: None,
             })),
         ];
         let before = cmds.clone();
@@ -800,6 +1023,7 @@ mod tests {
             indices: vec![0, 1, 2],
             texture,
             clip: None,
+            clip_shape: None,
         }
     }
 
@@ -843,6 +1067,7 @@ mod tests {
             outline: None,
             shadow: None,
             clip: None,
+            clip_shape: None,
         };
         let block = Vec2::new(20.0, 10.0);
         assert_eq!(t.block_offset(block), Vec2::ZERO);

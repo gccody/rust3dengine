@@ -9,6 +9,8 @@
 //! be NaN or infinite. Sampling therefore never fails and never panics, which matters because
 //! clips come from untrusted asset files and are sampled every frame.
 
+use std::collections::HashMap;
+
 use glam::{Quat, Vec3, Vec4};
 
 /// Largest number of morph targets a weights channel may animate.
@@ -309,37 +311,34 @@ impl Channel {
         self.element(key, 1)
     }
 
+    /// Where time `t` falls among the keyframes (clamped to the keyframe range): the
+    /// search [`Self::sample_into`] starts with. Channels with the same keyframe times share
+    /// it, so a clip searches once per [timeline](Clip::timeline_of), not per channel.
+    #[must_use]
+    pub fn key_at(&self, t: f32) -> KeyPos {
+        key_at(&self.times, t)
+    }
+
     /// Samples the channel at time `t` (clamped to the keyframe range) into `out`, which
     /// must hold [`Self::width`] floats (shorter buffers receive a prefix).
     ///
     /// Keyframe times return the keyframe value exactly. Rotations use shortest-path
     /// spherical interpolation and are returned normalized.
     pub fn sample_into(&self, t: f32, out: &mut [f32]) {
-        let n = self.times.len();
-        let last = n - 1;
-        let t = if t.is_finite() { t } else { 0.0 };
-        // Index of the first keyframe strictly after `t`.
-        let next = self.times.partition_point(|&k| k <= t);
-        if next == 0 {
-            copy_prefix(out, self.key_value(0));
+        self.sample_key_into(self.key_at(t), out);
+    }
+
+    /// [`Self::sample_into`] at a position found by [`Self::key_at`] (on this channel or
+    /// one with the same keyframe times).
+    pub fn sample_key_into(&self, key: KeyPos, out: &mut [f32]) {
+        let Some((k0, k1, s, span)) = self.segment(key) else {
+            copy_prefix(out, self.key_value(self.clamp_key(key.k0)));
             return;
-        }
-        if next > last {
-            copy_prefix(out, self.key_value(last));
-            return;
-        }
-        let k0 = next - 1;
-        let (t0, t1) = (self.times[k0], self.times[next]);
-        let span = t1 - t0;
-        if t <= t0 || span <= 0.0 {
-            copy_prefix(out, self.key_value(k0));
-            return;
-        }
-        let s = ((t - t0) / span).clamp(0.0, 1.0);
+        };
         match self.interpolation {
             Interpolation::Step => copy_prefix(out, self.key_value(k0)),
             Interpolation::Linear => {
-                let (a, b) = (self.key_value(k0), self.key_value(next));
+                let (a, b) = (self.key_value(k0), self.key_value(k1));
                 if self.property == Property::Rotation {
                     let q = slerp_shortest(Quat::from_slice(a), Quat::from_slice(b), s);
                     copy_prefix(out, &q.to_array());
@@ -352,14 +351,9 @@ impl Channel {
             Interpolation::CubicSpline => {
                 let v0 = self.element(k0, 1);
                 let b0 = self.element(k0, 2);
-                let a1 = self.element(next, 0);
-                let v1 = self.element(next, 1);
-                let s2 = s * s;
-                let s3 = s2 * s;
-                let h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
-                let h10 = (s3 - 2.0 * s2 + s) * span;
-                let h01 = -2.0 * s3 + 3.0 * s2;
-                let h11 = (s3 - s2) * span;
+                let a1 = self.element(k1, 0);
+                let v1 = self.element(k1, 1);
+                let [h00, h10, h01, h11] = hermite(s, span);
                 for (i, o) in out.iter_mut().enumerate().take(self.width) {
                     *o = h00 * v0[i] + h10 * b0[i] + h01 * v1[i] + h11 * a1[i];
                 }
@@ -374,6 +368,84 @@ impl Channel {
                 }
             }
         }
+    }
+
+    /// A translation or scale channel's value at a position found by [`Self::key_at`]:
+    /// [`Self::sample_key_into`] without the width-generic buffer (the same arithmetic, so
+    /// the same bits). Other channels give their first three floats.
+    #[must_use]
+    pub fn vec3_at(&self, key: KeyPos) -> Vec3 {
+        if self.width != 3 {
+            let mut out = [0.0; 3];
+            self.sample_key_into(key, &mut out);
+            return Vec3::from_array(out);
+        }
+        let v = |k: usize, e: usize| Vec3::from_slice(self.element(k, e));
+        let Some((k0, k1, s, span)) = self.segment(key) else {
+            return v(self.clamp_key(key.k0), 1);
+        };
+        match self.interpolation {
+            Interpolation::Step => v(k0, 1),
+            Interpolation::Linear => {
+                let (a, b) = (v(k0, 1), v(k1, 1));
+                a + (b - a) * s
+            }
+            Interpolation::CubicSpline => {
+                let [h00, h10, h01, h11] = hermite(s, span);
+                v(k0, 1) * h00 + v(k0, 2) * h10 + v(k1, 1) * h01 + v(k1, 0) * h11
+            }
+        }
+    }
+
+    /// A rotation channel's value at a position found by [`Self::key_at`]:
+    /// [`Self::sample_key_into`] without the width-generic buffer (the same arithmetic, so
+    /// the same bits). Other channels give the identity.
+    #[must_use]
+    pub fn quat_at(&self, key: KeyPos) -> Quat {
+        if self.property != Property::Rotation {
+            let mut out = [0.0, 0.0, 0.0, 1.0];
+            self.sample_key_into(key, &mut out);
+            return Quat::from_array(out);
+        }
+        let q = |k: usize, e: usize| Quat::from_slice(self.element(k, e));
+        let Some((k0, k1, s, span)) = self.segment(key) else {
+            return q(self.clamp_key(key.k0), 1);
+        };
+        match self.interpolation {
+            Interpolation::Step => q(k0, 1),
+            Interpolation::Linear => slerp_shortest(q(k0, 1), q(k1, 1), s),
+            Interpolation::CubicSpline => {
+                let v = |k: usize, e: usize| Vec4::from_slice(self.element(k, e));
+                let [h00, h10, h01, h11] = hermite(s, span);
+                let r = v(k0, 1) * h00 + v(k0, 2) * h10 + v(k1, 1) * h01 + v(k1, 0) * h11;
+                let r = Quat::from_vec4(r);
+                if r.is_finite() && r.length_squared() > 1e-12 {
+                    r.normalize()
+                } else {
+                    q(k0, 1)
+                }
+            }
+        }
+    }
+
+    /// `key` clamped to this channel's keyframes (a position found on another channel's
+    /// times is only meaningful when they are equal; this keeps a mismatch from panicking).
+    fn clamp_key(&self, k: u32) -> usize {
+        (k as usize).min(self.times.len() - 1)
+    }
+
+    /// The keyframes `(k0, k1, s, span)` to interpolate between at `key`, or `None` when it
+    /// is exactly keyframe `key.k0`.
+    #[inline]
+    fn segment(&self, key: KeyPos) -> Option<(usize, usize, f32, f32)> {
+        if key.k1 == key.k0 {
+            return None;
+        }
+        let (k0, k1) = (key.k0 as usize, key.k1 as usize);
+        if k1 >= self.times.len() {
+            return None;
+        }
+        Some((k0, k1, key.s, key.span))
     }
 
     /// Samples a translation or scale channel.
@@ -396,6 +468,64 @@ impl Channel {
 fn copy_prefix(out: &mut [f32], src: &[f32]) {
     let n = out.len().min(src.len());
     out[..n].copy_from_slice(&src[..n]);
+}
+
+/// The cubic Hermite basis `[h00, h10, h01, h11]` at `s` for a segment `span` seconds long
+/// (the tangent terms scaled by it).
+#[inline]
+fn hermite(s: f32, span: f32) -> [f32; 4] {
+    let s2 = s * s;
+    let s3 = s2 * s;
+    [
+        2.0 * s3 - 3.0 * s2 + 1.0,
+        (s3 - 2.0 * s2 + s) * span,
+        -2.0 * s3 + 3.0 * s2,
+        (s3 - s2) * span,
+    ]
+}
+
+/// Where a time falls among a channel's keyframes ([`Channel::key_at`]): either exactly
+/// keyframe `k0` (`k1 == k0`; also before the first and after the last keyframe), or `s`
+/// (`0..=1`) of the way from `k0` to `k1 = k0 + 1`, which are `span` seconds apart.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct KeyPos {
+    k0: u32,
+    k1: u32,
+    s: f32,
+    span: f32,
+}
+
+/// [`Channel::key_at`] on keyframe times `times` (sorted, not empty, at most
+/// [`MAX_KEYFRAMES`]).
+fn key_at(times: &[f32], t: f32) -> KeyPos {
+    let exact = |k: usize| KeyPos {
+        k0: k as u32,
+        k1: k as u32,
+        s: 0.0,
+        span: 0.0,
+    };
+    let last = times.len().saturating_sub(1);
+    let t = if t.is_finite() { t } else { 0.0 };
+    // Index of the first keyframe strictly after `t`.
+    let next = times.partition_point(|&k| k <= t);
+    if next == 0 {
+        return exact(0);
+    }
+    if next > last {
+        return exact(last);
+    }
+    let k0 = next - 1;
+    let (t0, t1) = (times[k0], times[next]);
+    let span = t1 - t0;
+    if t <= t0 || span <= 0.0 {
+        return exact(k0);
+    }
+    KeyPos {
+        k0: k0 as u32,
+        k1: next as u32,
+        s: ((t - t0) / span).clamp(0.0, 1.0),
+        span,
+    }
 }
 
 /// Spherical linear interpolation along the shortest arc. `s == 0` returns `a` and `s == 1`
@@ -438,6 +568,11 @@ pub struct Clip {
     name: String,
     duration: f32,
     channels: Vec<Channel>,
+    /// Per channel, its timeline: channels with equal keyframe times share one (see
+    /// [`Clip::keys_at`]).
+    timelines: Vec<u32>,
+    /// Per timeline, the first channel on it.
+    timeline_heads: Vec<u32>,
 }
 
 impl Clip {
@@ -475,10 +610,26 @@ impl Clip {
             });
         }
         let duration = channels.iter().map(Channel::end_time).fold(0.0, f32::max);
+        // Exporters usually key every channel of a clip at the same times (glTF samplers
+        // often share one input accessor): those channels share one keyframe search.
+        let mut timelines = Vec::with_capacity(channels.len());
+        let mut timeline_heads: Vec<u32> = Vec::new();
+        let mut by_times: HashMap<Vec<u32>, u32> = HashMap::new();
+        for (i, c) in channels.iter().enumerate() {
+            let bits = c.times.iter().map(|t| t.to_bits()).collect();
+            let next = timeline_heads.len() as u32;
+            let timeline = *by_times.entry(bits).or_insert(next);
+            if timeline == next {
+                timeline_heads.push(i as u32);
+            }
+            timelines.push(timeline);
+        }
         Ok(Self {
             name,
             duration,
             channels,
+            timelines,
+            timeline_heads,
         })
     }
 
@@ -498,6 +649,32 @@ impl Clip {
     #[must_use]
     pub fn channels(&self) -> &[Channel] {
         &self.channels
+    }
+
+    /// Number of distinct keyframe timelines among the channels (channels keyed at the same
+    /// times share one).
+    #[must_use]
+    pub fn timeline_count(&self) -> usize {
+        self.timeline_heads.len()
+    }
+
+    /// The timeline of channel `index` (an index into [`Self::keys_at`]'s output); 0 for an
+    /// index out of range.
+    #[must_use]
+    pub fn timeline_of(&self, index: usize) -> usize {
+        self.timelines.get(index).map_or(0, |&t| t as usize)
+    }
+
+    /// Where time `t` falls on each timeline ([`Channel::key_at`], one search per timeline
+    /// instead of one per channel), written over `out` (which keeps its capacity). Sample
+    /// channel `i` at `out[self.timeline_of(i)]`.
+    pub fn keys_at(&self, t: f32, out: &mut Vec<KeyPos>) {
+        out.clear();
+        out.extend(
+            self.timeline_heads
+                .iter()
+                .map(|&c| self.channels[c as usize].key_at(t)),
+        );
     }
 
     /// The channel animating `property` of `node`, if any.
@@ -808,5 +985,101 @@ mod tests {
         // Sampling the wrapped end of a loop gives the first key.
         let t = clip.wrap_time(clip.duration(), true);
         assert_eq!(clip.channels()[0].sample_vec3(t), Vec3::ZERO);
+    }
+
+    #[test]
+    fn channels_keyed_at_the_same_times_share_a_timeline() {
+        let times = vec![0.0, 0.5, 1.0];
+        let t = |node| {
+            Channel::translation(node, Interpolation::Linear, times.clone(), &[Vec3::ONE; 3])
+                .unwrap()
+        };
+        let r =
+            Channel::rotation(1, Interpolation::Step, times.clone(), &[Quat::IDENTITY; 3]).unwrap();
+        let other = Channel::scale(
+            2,
+            Interpolation::Linear,
+            vec![0.0, 2.0],
+            &[Vec3::ONE, Vec3::ONE],
+        )
+        .unwrap();
+        let clip = Clip::new("c", vec![t(0), r, other, t(2)], 3).unwrap();
+        assert_eq!(clip.timeline_count(), 2);
+        let timelines: Vec<usize> = (0..4).map(|i| clip.timeline_of(i)).collect();
+        assert_eq!(timelines, [0, 0, 1, 0]);
+        let mut keys = Vec::new();
+        clip.keys_at(0.75, &mut keys);
+        assert_eq!(
+            keys,
+            [
+                clip.channels()[0].key_at(0.75),
+                clip.channels()[2].key_at(0.75)
+            ]
+        );
+        // Out of range: the first timeline, never a panic.
+        assert_eq!(clip.timeline_of(99), 0);
+    }
+
+    /// The shared keyframe search and the typed samplers give exactly the bits of the
+    /// width-generic [`Channel::sample_into`], for every interpolation and property.
+    #[test]
+    fn typed_sampling_matches_sample_into_bit_for_bit() {
+        let times = vec![0.0, 0.3, 0.3, 0.7, 1.6];
+        let n = times.len();
+        let vecs = |per_key: usize| -> Vec<Vec3> {
+            (0..n * per_key)
+                .map(|i| Vec3::new(i as f32 * 0.37, -(i as f32).sin(), 2.0 - i as f32 * 0.11))
+                .collect()
+        };
+        let quats = |per_key: usize| -> Vec<Quat> {
+            (0..n * per_key)
+                .map(|i| {
+                    Quat::from_euler(
+                        glam::EulerRot::YXZ,
+                        i as f32 * 0.9,
+                        (i as f32 * 0.4).cos(),
+                        -0.3 * i as f32,
+                    )
+                })
+                .collect()
+        };
+        let modes = [
+            Interpolation::Step,
+            Interpolation::Linear,
+            Interpolation::CubicSpline,
+        ];
+        let samples: Vec<f32> = (-4..=40)
+            .map(|i| i as f32 * 0.047)
+            .chain([0.3, 0.7, 1.6, f32::NAN, f32::INFINITY])
+            .collect();
+        for mode in modes {
+            let per_key = mode.elements_per_key();
+            let channels = [
+                Channel::translation(0, mode, times.clone(), &vecs(per_key)).unwrap(),
+                Channel::scale(0, mode, times.clone(), &vecs(per_key)).unwrap(),
+                Channel::rotation(0, mode, times.clone(), &quats(per_key)).unwrap(),
+            ];
+            for c in &channels {
+                for &t in &samples {
+                    let mut expected = [0.0, 0.0, 0.0, 1.0];
+                    c.sample_into(t, &mut expected[..c.width()]);
+                    let key = c.key_at(t);
+                    let mut generic = [0.0, 0.0, 0.0, 1.0];
+                    c.sample_key_into(key, &mut generic[..c.width()]);
+                    assert_eq!(generic.map(f32::to_bits), expected.map(f32::to_bits));
+                    let typed = if c.property() == Property::Rotation {
+                        c.quat_at(key).to_array()
+                    } else {
+                        c.vec3_at(key).extend(1.0).to_array()
+                    };
+                    assert_eq!(
+                        typed.map(f32::to_bits),
+                        expected.map(f32::to_bits),
+                        "{mode:?} {:?} at {t}",
+                        c.property()
+                    );
+                }
+            }
+        }
     }
 }

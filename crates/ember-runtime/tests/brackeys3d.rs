@@ -16,7 +16,8 @@ use ember_runtime::core::glam::{EulerRot, Quat, Vec2, Vec3};
 use ember_runtime::core::input::{Key, MouseButton};
 use ember_runtime::core::project::ProjectManifest;
 use ember_runtime::core::{
-    BodyType, EntityId, MeshRenderer, PointLight, PrefabInstance, RigidBody, Transform,
+    BodyType, EntityId, MeshCollider, MeshColliderShape, MeshRenderer, PointLight, PrefabInstance,
+    RigidBody, Transform,
 };
 use ember_runtime::spark::Value;
 use ember_runtime::{LogLevel, ScriptRuntime, Simulation};
@@ -96,7 +97,7 @@ fn place_player(sim: &mut Simulation, at: Vec3, yaw_degrees: f32) {
     // The script keeps its own look angles (like the Godot controller).
     let look = Value::Vec2(Vec2::new(0.0, yaw_degrees.to_radians()));
     sim.state
-        .set_script_export(p, "look_rotation", look)
+        .set_script_global(p, "look_rotation", look)
         .unwrap();
     sim.step_frames(2, DT);
 }
@@ -171,6 +172,28 @@ fn the_converted_level_loads_complete() {
         .collect();
     assert_eq!(barrels.len(), 8);
     assert!(barrels.iter().all(|(_, b)| b.mass == 1.0));
+
+    // Godot's convex and concave shapes are inline mesh colliders (no
+    // collision files), and every one of them became a physics collider.
+    let meshes = with::<MeshCollider>(&sim);
+    let count = |convex: bool| {
+        meshes
+            .iter()
+            .filter(|(_, m)| match m.shape {
+                MeshColliderShape::ConvexPoints { .. } => convex,
+                MeshColliderShape::TriangleList { .. } => !convex,
+                _ => false,
+            })
+            .count()
+    };
+    assert!(count(true) >= 8, "barrels, crates and kegs");
+    assert!(count(false) >= 2, "the doorway frames");
+    assert_eq!(count(true) + count(false), meshes.len());
+    assert!(
+        meshes
+            .iter()
+            .all(|(id, _)| sim.state.physics.has_collider(*id))
+    );
 
     // Models use the converted StandardMaterial3D assets.
     let dungeon = with::<MeshRenderer>(&sim)
@@ -289,7 +312,7 @@ fn walls_stop_the_player_and_freefly_passes_through_them() {
     // ` toggles freefly: no gravity, no collisions, flying where the head looks.
     tap(&mut sim, Key::Grave);
     assert_eq!(
-        sim.state.script_export(p, "freeflying"),
+        sim.state.script_global(p, "freeflying"),
         Some(Value::Bool(true))
     );
     hold(&mut sim, &[Key::W], 30);
@@ -299,7 +322,7 @@ fn walls_stop_the_player_and_freefly_passes_through_them() {
 
     tap(&mut sim, Key::Grave);
     assert_eq!(
-        sim.state.script_export(p, "freeflying"),
+        sim.state.script_global(p, "freeflying"),
         Some(Value::Bool(false))
     );
     assert_clean(&sim);

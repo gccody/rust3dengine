@@ -31,7 +31,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "lod.info",
         params: "id: int",
-        doc: "Level-of-detail setup of an entity: {id, levels: [{level, mesh, screen_size}] (level 0 is the mesh renderer's mesh), cull_screen_size, cull_distance, hysteresis, force_level (authored), preview_level (editor override), camera_distance (from the editor camera)}.",
+        doc: "Level-of-detail setup of an entity: {id, levels: [{level, mesh, screen_size}] (level 0 is the mesh renderer's mesh), cull_screen_size, cull_distance, hysteresis, fade_time (cross-fade seconds), force_level (authored), preview_level (editor override), camera_distance (from the editor camera)}.",
     },
     MethodDoc {
         name: "lod.preview",

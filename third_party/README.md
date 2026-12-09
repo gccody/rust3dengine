@@ -66,7 +66,83 @@ their worst step from 614–1131 ms to 117–542 ms; the islands stages' average
 step from 15.0–22.9 ms to 10.7–19.2 ms and their worst step from 597–1680 ms
 to 297–1412 ms.
 
+**Position iterations** (`dynamics/solver/contact_constraint/position_correction.rs`,
+new; `IntegrationParameters::num_position_iterations` and its
+`position_correction_factor`, `normalized_position_correction_slop` and
+`normalized_max_position_correction`; `generate`, `update` and
+`correct_positions` of `contact_with_{twist,coulomb}_friction.rs`;
+`staged_island_solver/{init,mod,worker}.rs`). rapier separates overlapping
+bodies through a bias velocity capped at 3 m/s, so a pile spawned into one
+spot kept its ~300,000 overlapping contacts for a dozen steps, and the bias
+velocity threw the bodies out once they were apart. Like Jolt, the solver now
+ends a step with position iterations: each contact point deeper than the slop
+(2 cm) moves its bodies apart along the normal through the constraint's
+Jacobian and inverse masses, in the solver's colour or island-unit order, so
+the result is deterministic and the same on any number of threads. Where it
+corrects a contact, that contact's velocity bias stops at the slop. A body
+touching something the pass cannot move (fixed, kinematic or sleeping) is
+anchored for the step and only the other bodies move off it, so a pile
+spawned onto a floor is not pushed through it. The pass is off by default
+(`num_position_iterations = 0`), and when enabled it runs only in steps where
+some contact is deeper than the slop: resting stacks and ordinary contacts
+stay bit-identical (`tests/position_correction.rs`). Ember enables two
+iterations at factor 0.5 (`ember-physics`).
+
+**Sleep after spawning** (`dynamics/rigid_body_set.rs`). The sleep check
+compares each step's pose with the previous step's, which started as the
+identity, so a body's first step read its spawn as a jump and a resting body
+fell asleep one step after `time_until_sleep` (`tests/sleep_wake.rs`). The
+previous pose now starts at the inserted pose.
+
 Vehicles (`control/ray_cast_vehicle_controller.rs`): a wheel's
 `roll_influence` and `skid_info` are public, so `ember-physics` can set the
 roll influence vehicles are tuned with (Godot's `wheel_roll_influence`) and
 scripts can read how much a wheel slips.
+
+## wgpu-hal 30.0.2 (MIT OR Apache-2.0, `wgpu-hal/LICENSE.{MIT,APACHE}`)
+
+OpenGL fixes, all in `src/gles/`. Without them 29 of the renderer's tests
+failed on Mesa's llvmpipe OpenGL (`WGPU_BACKEND=gl`) and NVIDIA's OpenGL
+driver was not used at all; with them every one passes on both, in
+parallel too. `crates/ember-renderer/tests/opengl.rs` checks each fix on an
+OpenGL-only instance. The Vulkan, Metal and DirectX 12 backends are
+untouched.
+
+* **Sampled multisampled textures** (`mod.rs`, `conv.rs`, `queue.rs`,
+  `device.rs`). A multisampled 2D texture that is also bound for sampling
+  (`texture_multisampled_2d`) got the `TEXTURE_2D` target, so
+  `glTexStorage2DMultisample` failed, every framebuffer using it was
+  incomplete and every MSAA frame came out black. It now gets
+  `TEXTURE_2D_MULTISAMPLE` (and no sampler state, which GL rejects there).
+* **Texture copies of every layer, and from cube maps** (`queue.rs`).
+  `copy_texture_to_texture` and `copy_texture_to_buffer` copied only the
+  first layer of a multi-layer copy, attached a cube-map source as
+  `TEXTURE_CUBE_MAP` (an error), and refused cube maps as the source of a
+  readback. They now copy layer by layer, attaching cube faces by their face
+  targets and array layers with `glFramebufferTextureLayer`. Reflection
+  probes copy their captures into the probe atlas this way.
+* **3D storage textures bind every slice** (`device.rs`). A `texture_storage_3d`
+  was bound as a single layer of the image, so writes to every other slice
+  were lost (volumetric fog rendered nothing). 3D views now bind layered.
+* **One EGL context shared by several devices** (`egl.rs`). Every adapter an
+  instance enumerates shares its EGL context, and Ember shares one instance
+  per process (see `ember_renderer::context`). Two devices used from two
+  threads at once made the context current on both (`EGL_BAD_ACCESS`, a
+  panic inside wgpu). Making the context current now also takes a lock
+  shared by every adapter of the instance (always before the adapter's own),
+  so such devices take turns. Each device's vertex array was bound only when
+  the device was created, so after another device of the instance was
+  created (or dropped, deleting its array) every draw failed; the queue now
+  binds its device's array at the start of every submission (`queue.rs`,
+  `adapter.rs`, `mod.rs`).
+* **Desktop OpenGL 4.x contexts** (`egl.rs`). wgpu asked EGL for exactly
+  OpenGL 3.3. Mesa returns its newest version anyway, but NVIDIA's driver
+  returned 3.3, whose downlevel flags lack cube-map arrays, so its GPUs were
+  skipped on OpenGL. Contexts are now requested newest first (4.6, 4.5, 4.3,
+  then 3.3).
+
+Every changed file starts with `// Modified for Ember`, and each change is
+marked with an `Ember:` comment. Check after an update whether upstream has
+fixed these (then drop the patch) by running the renderer's tests on
+llvmpipe: `__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
+WGPU_BACKEND=gl cargo test -p ember-renderer`.

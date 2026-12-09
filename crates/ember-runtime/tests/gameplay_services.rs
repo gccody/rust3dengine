@@ -288,6 +288,68 @@ fn a_save_key_whose_type_changed_reads_as_the_default() {
 }
 
 #[test]
+fn saved_structs_survive_new_and_changed_fields() {
+    // Version 1 saved `Hero { name, hp }` with `hp` as a str; version 2
+    // reads `Hero { name, hp: int, level }`: the name is kept, `hp` falls
+    // back to the default's value (with one warning) and the new `level`
+    // takes the default's value silently.
+    let src = r#"
+        struct Hero { name: str, hp: int = 10, level: int = 1 }
+        export var name: str = ""
+        export var hp: int = -1
+        export var level: int = -1
+        export var reads: int = 0
+        fn on_start() {
+            save.load("slot1")
+            let h = save.get_value("hero", Hero { name: "nobody", hp: 50, level: 3 })
+            let again = save.get_value("hero", Hero { name: "x" })
+            name = h.name
+            hp = h.hp
+            level = h.level
+            reads = again.hp
+        }
+    "#;
+    let backend = Arc::new(MemorySaveBackend::new());
+    let mut old = SaveData::new();
+    let hero = SaveValue::Map(
+        [
+            ("name".to_string(), SaveValue::Str("Ada".into())),
+            ("hp".to_string(), SaveValue::Str("lots".into())),
+        ]
+        .into(),
+    );
+    old.set("hero", hero).unwrap();
+    SaveBackend::write(
+        backend.as_ref(),
+        StoreKind::Saves,
+        "slot1",
+        &old.encode().unwrap(),
+    )
+    .unwrap();
+    let mut s = Simulation::new(
+        &probe_scene(),
+        pak(&[("probe.spk", src)]),
+        Audio::silent(),
+        &SimulationSettings::default(),
+    )
+    .unwrap();
+    s.set_save_backend(backend);
+    s.start();
+    s.frame(DT);
+    let id = s.state.world.find_by_name("Probe").unwrap();
+    no_errors(&s);
+    assert_eq!(export(&s, id, "name"), Value::str("Ada"));
+    assert_eq!(int(&s, id, "hp"), 50);
+    assert_eq!(int(&s, id, "level"), 3);
+    assert_eq!(int(&s, id, "reads"), 10, "the second default's value");
+    let warnings: Vec<String> = lines(&s, LogLevel::Warn)
+        .into_iter()
+        .filter(|w| w.contains("`hero` field .hp held the wrong type"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "warned once: {warnings:?}");
+}
+
+#[test]
 fn slot_metadata_and_background_commits() {
     let src = r#"
         export var frame: int = 0
@@ -576,4 +638,118 @@ fn settings_persist_through_the_preferences() {
     assert_eq!(s.state.window.pacing.max_fps, 120);
     assert!(!s.state.window.vsync);
     assert_eq!(s.state.audio.bus_volume("music").unwrap(), 0.5);
+}
+
+#[test]
+fn local_players_join_with_their_pads_and_play_apart() {
+    use ember_runtime::core::input::GamepadButton;
+    let src = r#"
+        export var joined: int = 0
+        export var fixed_joined: int = 0
+        export var jumps0: int = 0
+        export var jumps1: int = 0
+        export var merged: int = 0
+        fn on_start() { input.set_joining(2, "") }
+        fn on_update(dt: float) {
+            let ps = input.players()
+            for i in 0..ps.len() {
+                if input.player_joined(ps[i]) { joined += 1 }
+            }
+        }
+        fn on_fixed_update(dt: float) {
+            let ps = input.players()
+            for i in 0..ps.len() {
+                if input.player_joined(ps[i]) { fixed_joined += 1 }
+            }
+            if input.action_pressed("jump") { merged += 1 }
+            if ps.contains(0) and input.player_action_pressed(0, "jump") { jumps0 += 1 }
+            if ps.contains(1) and input.player_action_pressed(1, "jump") { jumps1 += 1 }
+        }
+    "#;
+    let actions = r#"(actions: {"jump": (bindings: [Key(Space), Button(South)])})"#;
+    let (mut s, id) = game(src, &[("input.ron", actions)]);
+    let pad_a = s.state.input.connect_gamepad("A").unwrap();
+    let pad_b = s.state.input.connect_gamepad("B").unwrap();
+    s.step_frames(2, DT);
+    // Pad B joins with South: player 0, which does not jump from it (the
+    // merged action, which knows nothing of players, does).
+    s.state
+        .input
+        .press_gamepad_button(pad_b, GamepadButton::South)
+        .unwrap();
+    s.step_frames(2, DT);
+    assert_eq!(int(&s, id, "joined"), 1);
+    assert_eq!(int(&s, id, "fixed_joined"), 1);
+    assert_eq!(int(&s, id, "jumps0"), 0);
+    assert_eq!(int(&s, id, "merged"), 1);
+    // The keyboard joins as player 1.
+    s.state.input.press_key(Key::Space);
+    s.step_frames(2, DT);
+    assert_eq!(int(&s, id, "joined"), 2);
+    assert_eq!(int(&s, id, "jumps1"), 0);
+    // Now each jumps only with its own device.
+    s.state.input.release_key(Key::Space);
+    s.state
+        .input
+        .release_gamepad_button(pad_b, GamepadButton::South)
+        .unwrap();
+    s.step_frames(2, DT);
+    s.state
+        .input
+        .press_gamepad_button(pad_b, GamepadButton::South)
+        .unwrap();
+    s.step_frames(2, DT);
+    assert_eq!((int(&s, id, "jumps0"), int(&s, id, "jumps1")), (1, 0));
+    s.state.input.press_key(Key::Space);
+    s.step_frames(2, DT);
+    assert_eq!((int(&s, id, "jumps0"), int(&s, id, "jumps1")), (1, 1));
+    // The limit is 2: pad A does not join.
+    s.state
+        .input
+        .press_gamepad_button(pad_a, GamepadButton::South)
+        .unwrap();
+    s.step_frames(2, DT);
+    assert_eq!(s.state.actions.players(), vec![0, 1]);
+    no_errors(&s);
+}
+
+#[test]
+fn buffered_jumps_land_once() {
+    let src = r#"
+        export var grounded: bool = false
+        export var jumps: int = 0
+        fn on_fixed_update(dt: float) {
+            if grounded and input.buffered("jump", 0.15) {
+                input.consume("jump")
+                jumps += 1
+            }
+        }
+    "#;
+    let (mut s, id) = game(src, &[("input.ron", ACTIONS)]);
+    s.step_frames(2, DT);
+    // Jump pressed in the air, a few frames before landing.
+    s.state.input.press_key(Key::Space);
+    s.step_frames(1, DT);
+    s.state.input.release_key(Key::Space);
+    s.step_frames(4, DT);
+    assert_eq!(int(&s, id, "jumps"), 0);
+    s.state
+        .set_script_export(id, "grounded", Value::Bool(true))
+        .unwrap();
+    s.step_frames(3, DT);
+    assert_eq!(int(&s, id, "jumps"), 1, "buffered press used once");
+    // Pressed too long before landing: no jump.
+    s.state
+        .set_script_export(id, "grounded", Value::Bool(false))
+        .unwrap();
+    s.state.input.press_key(Key::Space);
+    s.step_frames(1, DT);
+    s.state.input.release_key(Key::Space);
+    s.step_frames(20, DT);
+    s.state
+        .set_script_export(id, "grounded", Value::Bool(true))
+        .unwrap();
+    s.step_frames(3, DT);
+    assert_eq!(int(&s, id, "jumps"), 1);
+    no_errors(&s);
 }

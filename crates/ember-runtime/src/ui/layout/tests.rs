@@ -845,6 +845,59 @@ fn world_space_canvases_project_and_unproject() {
 }
 
 #[test]
+fn world_space_canvases_carry_their_depth_plane() {
+    let mut w = World::new();
+    let canvas = w.spawn_named("Tilted Canvas");
+    w.insert(
+        canvas,
+        UiCanvas {
+            render_mode: UiRenderMode::WorldSpace,
+            reference_resolution: Vec2::new(200.0, 100.0),
+            world_scale: 0.01,
+            ..UiCanvas::default()
+        },
+    )
+    .unwrap();
+    let mut t = Transform::from_translation(Vec3::new(0.5, 0.2, -1.0));
+    t.rotation = Quat::from_rotation_y(0.7) * Quat::from_rotation_x(-0.3);
+    w.insert(canvas, t).unwrap();
+    element(&mut w, canvas, UiRect::stretch());
+    let l = run(&w, Vec2::new(800.0, 600.0), 1.0);
+    let info = &l.canvases[0];
+    let CanvasMap::World(map) = info.map else {
+        panic!("world canvas expected");
+    };
+    let plane = info.depth.expect("depth-tested by default");
+    // Anywhere on the canvas, the plane gives the projected point's own depth.
+    for p in [
+        Vec2::new(10.0, 10.0),
+        Vec2::new(190.0, 20.0),
+        Vec2::new(100.0, 90.0),
+    ] {
+        let world = map.plane_to_world.transform_point3(p.extend(0.0));
+        let clip = map.view_proj * world.extend(1.0);
+        let ndc_z = clip.z / clip.w;
+        let screen = map.project(p).unwrap();
+        let got = plane.depth_at(screen);
+        assert!(
+            (got - ndc_z).abs() <= ndc_z.abs() * 1e-4 + 1e-7,
+            "{p}: {got} vs {ndc_z}"
+        );
+    }
+    // Off: no plane; screen canvases never have one.
+    w.get_mut::<UiCanvas>(canvas).unwrap().depth_test = false;
+    assert!(
+        run(&w, Vec2::new(800.0, 600.0), 1.0).canvases[0]
+            .depth
+            .is_none()
+    );
+    let screen = pixel_canvas(&mut w);
+    let l = run(&w, Vec2::new(800.0, 600.0), 1.0);
+    let i = l.canvases.iter().position(|c| c.entity == screen).unwrap();
+    assert!(l.canvases[i].depth.is_none());
+}
+
+#[test]
 fn ordering_and_robustness() {
     let mut w = World::new();
     // No canvas: nothing to do.
@@ -923,4 +976,129 @@ fn inactive_entities_are_not_laid_out() {
     assert!(run(&w, screen, 1.0).nodes.is_empty());
     w.set_active(root, true).unwrap();
     assert_eq!(run(&w, screen, 1.0).nodes.len(), 3);
+}
+
+#[test]
+fn rotated_clipping_parents_clip_exactly() {
+    let mut w = World::new();
+    let c = pixel_canvas(&mut w);
+    // A 200×200 panel centred on the screen, rotated by 45°: its bounding box is 283 wide.
+    let panel = element(
+        &mut w,
+        c,
+        UiRect {
+            size: Vec2::new(200.0, 200.0),
+            rotation: 45.0,
+            clip_children: true,
+            ..UiRect::default()
+        },
+    );
+    // A child much larger than the panel.
+    let child = element(
+        &mut w,
+        panel,
+        UiRect::centered(Vec2::ZERO, Vec2::new(600.0, 600.0)),
+    );
+    let any = |_: &UiNode| true;
+    let hit = |l: &ComputedLayout, p: Vec2| l.hit_test(p, any).map(|i| l.nodes[i].entity);
+    let l = run(&w, Vec2::new(800.0, 600.0), 1.0);
+    let node = l.node(child).unwrap();
+    let shape = node
+        .clip_shape
+        .as_ref()
+        .expect("rotated clipper: exact shape");
+    let bbox = node.clip.unwrap();
+    assert!(
+        (bbox.size().x - 200.0 * 2f32.sqrt()).abs() < 0.1,
+        "{bbox:?}"
+    );
+    assert_eq!(shape.points().len(), 4);
+    // Inside the bounding box but outside the diamond (its top-left corner): not hit.
+    let corner = bbox.min + Vec2::splat(20.0);
+    assert!(bbox.contains(corner) && !shape.contains(corner));
+    assert_eq!(hit(&l, corner), None);
+    assert_eq!(hit(&l, Vec2::new(400.0, 300.0)), Some(child));
+    // Unrotated clippers keep using the (exact) scissor rect alone, also under a rotated
+    // grandparent that does not clip.
+    w.get_mut::<UiRect>(panel).unwrap().rotation = 0.0;
+    let l = run(&w, Vec2::new(800.0, 600.0), 1.0);
+    assert!(l.node(child).unwrap().clip_shape.is_none());
+    // Nested clippers intersect: a rotated clipper inside an axis-aligned one.
+    let inner = element(
+        &mut w,
+        child,
+        UiRect {
+            size: Vec2::new(100.0, 100.0),
+            rotation: 30.0,
+            clip_children: true,
+            ..UiRect::default()
+        },
+    );
+    let leaf = element(&mut w, inner, UiRect::stretch());
+    let l = run(&w, Vec2::new(800.0, 600.0), 1.0);
+    let s = l.node(leaf).unwrap().clip_shape.clone().unwrap();
+    assert!(s.contains(Vec2::new(400.0, 300.0)));
+    assert!(
+        !s.contains(Vec2::new(352.0, 252.0)),
+        "outside the rotated square"
+    );
+}
+
+#[test]
+fn world_canvases_partly_behind_the_camera_are_cut_at_the_near_plane() {
+    let mut w = World::new();
+    let canvas = w.spawn_named("Floor Canvas");
+    // A 20 m × 20 m canvas lying flat under the camera (which sits at z = 10 looking down
+    // -Z): it stretches from z = 0 to z = 20, so its far half is behind the camera.
+    w.insert(
+        canvas,
+        UiCanvas {
+            render_mode: UiRenderMode::WorldSpace,
+            reference_resolution: Vec2::new(2000.0, 2000.0),
+            world_scale: 0.01,
+            depth_test: false,
+            ..UiCanvas::default()
+        },
+    )
+    .unwrap();
+    let mut t = Transform::from_translation(Vec3::new(0.0, -1.0, 10.0));
+    t.rotation = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+    w.insert(canvas, t).unwrap();
+    let floor = element(&mut w, canvas, UiRect::stretch());
+    let l = run(&w, Vec2::new(800.0, 600.0), 1.0);
+    assert_eq!(l.canvases.len(), 1, "kept, not culled");
+    let i = l.index_of(floor).unwrap();
+    let poly = l.screen_polygon(i);
+    assert!(
+        poly.len() >= 3 && poly.iter().all(|p| p.is_finite()),
+        "{poly:?}"
+    );
+    let r = l.screen_rect(i);
+    assert!(
+        r.size().x > 0.0 && r.max.y > 300.0,
+        "below the horizon: {r:?}"
+    );
+    // The visible half-plane separates the canvas points in front of the near plane.
+    let CanvasMap::World(map) = l.canvases[0].map else {
+        panic!("world canvas expected");
+    };
+    let h = l.visible_half_plane(i).expect("cut");
+    for p in [Vec2::new(1000.0, 100.0), Vec2::new(1000.0, 1900.0)] {
+        assert_eq!(h.distance(p) >= 0.0, map.w_at(p) >= map.near_w, "{p}");
+    }
+    // A point of the floor in view is hit; the screen point "behind" (above the horizon)
+    // never hits the part behind the camera.
+    let any = |_: &UiNode| true;
+    let below = Vec2::new(400.0, 500.0);
+    assert_eq!(
+        l.hit_test(below, any).map(|j| l.nodes[j].entity),
+        Some(floor)
+    );
+    assert_eq!(l.hit_test(Vec2::new(400.0, 100.0), any), None);
+    // A clipping element straddling the near plane clips its children to its visible part.
+    w.get_mut::<UiRect>(floor).unwrap().clip_children = true;
+    let leaf = element(&mut w, floor, UiRect::stretch());
+    let l = run(&w, Vec2::new(800.0, 600.0), 1.0);
+    let clip = l.node(leaf).unwrap().clip.unwrap();
+    assert!(clip.size().x > 0.0 && clip.min.is_finite() && clip.max.is_finite());
 }

@@ -19,6 +19,10 @@ pub enum Tonemapper {
     /// The ACES curve on each pixel's brightest channel, the colour scaled with it (see
     /// [`crate::color::hue_preserving_tonemap`]): bright saturated colours keep their hue.
     HuePreserving,
+    /// Tomasz Stachowiak's Tony McMapface (a 48³ LUT, see [`crate::color::tony_mc_mapface`]):
+    /// neutral, close to linear below middle grey, bright saturated colours desaturate
+    /// smoothly towards white without hue skews. Bevy's default.
+    TonyMcMapface,
 }
 
 impl Tonemapper {
@@ -30,6 +34,7 @@ impl Tonemapper {
             Self::AgX => 1,
             Self::None => 2,
             Self::HuePreserving => 4,
+            Self::TonyMcMapface => 5,
         }
     }
 }
@@ -123,8 +128,9 @@ pub struct ShadowSettings {
     /// Edge length of the local-light shadow atlas, clamped to `512..=8192` and the device
     /// limit. Allocated only while a shadowed local light is visible.
     pub local_atlas_resolution: u32,
-    /// Edge length of one atlas tile (a spot light uses one tile, a point light six),
-    /// clamped to `64..=local_atlas_resolution`.
+    /// Edge length of the largest atlas tile (a spot light uses one tile, a point light six),
+    /// clamped to `64..=local_atlas_resolution`. Lights that cover less of the screen get
+    /// tiles of half or a quarter of this edge (never below 64 texels).
     pub local_tile_resolution: u32,
 }
 
@@ -160,22 +166,15 @@ impl ShadowSettings {
         self.resolution.clamp(256, 8192)
     }
 
-    /// `(atlas edge, tile edge, tiles per row)` of the local-light shadow atlas, clamped to
-    /// the supported ranges and to `max_dimension` (the device's texture limit). The tile
-    /// count is limited to [`crate::uniforms::MAX_SHADOW_TILES`].
+    /// `(atlas edge, largest tile edge)` of the local-light shadow atlas, clamped to the
+    /// supported ranges and to `max_dimension` (the device's texture limit).
     #[must_use]
-    pub fn local_atlas_layout(&self, max_dimension: u32) -> (u32, u32, u32) {
+    pub fn local_atlas_layout(&self, max_dimension: u32) -> (u32, u32) {
         let atlas = self
             .local_atlas_resolution
             .clamp(512, 8192)
             .min(max_dimension.max(512));
-        let mut tile = self.local_tile_resolution.clamp(64, atlas);
-        // Never more tiles than the uniform can describe.
-        while (atlas / tile).pow(2) > crate::uniforms::MAX_SHADOW_TILES as u32 {
-            tile *= 2;
-        }
-        let tile = tile.min(atlas);
-        (atlas, tile, (atlas / tile).max(1))
+        (atlas, self.local_tile_resolution.clamp(64, atlas))
     }
 
     /// Local shadow budget clamped to the supported range.
@@ -469,6 +468,15 @@ pub struct RenderSettings {
     pub sky_intensity: f32,
     /// Linear RGB tint of the environment (skybox and image-based lighting).
     pub sky_tint: Vec3,
+    /// Linear RGB tint of the image-based (ambient) light only, on top of `sky_tint`: the
+    /// visible sky and the fog's sky colour are unaffected. Lets a scene warm or cool the
+    /// light the environment gives without recolouring the sky.
+    pub ibl_tint: Vec3,
+    /// Flat ambient light: a constant linear RGB radiance (colour × intensity, in the units
+    /// of the light intensities, see `docs/renderer.md`) arriving from every direction, added
+    /// to the diffuse and specular ambient light of every lit surface, particle and fog
+    /// cell, like Bevy's `AmbientLight`. Zero (the default) adds nothing.
+    pub ambient_light: Vec3,
     /// Rotation of the environment around +Y in radians (counter-clockwise seen from above).
     pub environment_rotation: f32,
     /// Draws the environment as background; otherwise `clear_color` is used.
@@ -508,6 +516,8 @@ impl Default for RenderSettings {
             ibl_intensity: 1.0,
             sky_intensity: 1.0,
             sky_tint: Vec3::ONE,
+            ibl_tint: Vec3::ONE,
+            ambient_light: Vec3::ZERO,
             environment_rotation: 0.0,
             show_skybox: true,
             clear_color: Vec3::new(0.05, 0.05, 0.06),
@@ -551,6 +561,8 @@ mod tests {
             ibl_intensity: 0.3,
             sky_intensity: 0.5,
             sky_tint: Vec3::new(1.0, 0.9, 0.8),
+            ibl_tint: Vec3::new(0.9, 0.8, 0.7),
+            ambient_light: Vec3::new(0.01, 0.02, 0.03),
             environment_rotation: 1.25,
             show_skybox: false,
             clear_color: Vec3::new(0.1, 0.2, 0.3),
@@ -691,6 +703,7 @@ mod tests {
         assert_eq!(Tonemapper::None.shader_id(), 2);
         // 3 is the reflection probe capture pass-through.
         assert_eq!(Tonemapper::HuePreserving.shader_id(), 4);
+        assert_eq!(Tonemapper::TonyMcMapface.shader_id(), 5);
         assert_eq!(FogMode::Linear.shader_id(), 0.0);
         assert_eq!(FogMode::ExponentialSquared.shader_id(), 2.0);
         let mut r = RenderSettings::default();
@@ -750,25 +763,22 @@ mod tests {
     #[test]
     fn local_atlas_layout_is_bounded() {
         let s = ShadowSettings::default();
-        assert_eq!(s.local_atlas_layout(16384), (4096, 512, 8));
+        assert_eq!(s.local_atlas_layout(16384), (4096, 512));
         // Device limit caps the atlas.
-        assert_eq!(s.local_atlas_layout(2048), (2048, 512, 4));
-        // Tiny tiles are grown until the tile count fits the uniform.
+        assert_eq!(s.local_atlas_layout(2048), (2048, 512));
+        // Tiny tiles are raised to the smallest tile.
         let tiny = ShadowSettings {
             local_tile_resolution: 1,
             ..ShadowSettings::default()
         };
-        let (atlas, tile, per_row) = tiny.local_atlas_layout(16384);
-        assert_eq!(atlas, 4096);
-        assert!((per_row * per_row) as usize <= crate::uniforms::MAX_SHADOW_TILES);
-        assert_eq!(atlas / tile, per_row);
+        assert_eq!(tiny.local_atlas_layout(16384), (4096, 64));
         // Garbage sizes are clamped.
         let odd = ShadowSettings {
             local_atlas_resolution: 0,
             local_tile_resolution: 100_000,
             ..ShadowSettings::default()
         };
-        assert_eq!(odd.local_atlas_layout(16384), (512, 512, 1));
+        assert_eq!(odd.local_atlas_layout(16384), (512, 512));
     }
 
     fn serde_json_like(value: &RenderSettings) -> String {

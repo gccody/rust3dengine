@@ -20,8 +20,9 @@
 //! hidden windows and the game must keep simulating.
 //!
 //! Rendering is pipelined: each frame the main thread extracts the scene the last
-//! simulation step left, then simulates the next step while an `ember-render`
-//! thread prepares and records the extracted frame and an `ember-submit` thread
+//! simulation step left, then simulates the next step while the long-lived
+//! `ember-render` thread (`ember_runtime::worker`)
+//! prepares and records the extracted frame and an `ember-submit` thread
 //! submits and presents the one before (`ember_runtime::submit`). A frame costs
 //! about the extraction plus the longer of the two halves and shows the game
 //! one step old.
@@ -42,12 +43,12 @@
 //! (`ember_runtime::movie`).
 //!
 //! Release builds for Windows use the GUI subsystem (no console window
-//! pops up behind the game), and such programs have no standard output:
-//! `--version` and `--help` print nothing there, even from a terminal.
-//! Attaching to the parent console would need unsafe Win32 calls, which
-//! this crate avoids. The same information is in the first lines of the
-//! game's log file (`player.log` in its data folder) and in the editor's
-//! Export dialog, which reads the build marker from the file itself.
+//! pops up behind the game), and such programs start without standard
+//! output: `--version`, `--help` and errors found before the game starts
+//! attach to the terminal's console first (`ember_runtime::console`), so
+//! they print there. The build is also in the first lines of the game's
+//! log file (`player.log` in its data folder) and in the editor's Export
+//! dialog, which reads the build marker from the file itself.
 
 // Release builds of a game must not open a console window on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -64,6 +65,7 @@ use ember_renderer::{GpuContext, WindowSurface};
 use ember_runtime::Simulation;
 use ember_runtime::audio::Audio;
 use ember_runtime::build_info;
+use ember_runtime::console;
 use ember_runtime::core::assets::{AssetSource, FsAssetSource};
 use ember_runtime::core::glam::Vec2;
 use ember_runtime::core::pak::PakAssetSource;
@@ -88,14 +90,16 @@ use ember_runtime::surface_recovery::{AcquireOutcome, RecoveryAction, SurfaceRec
 use ember_runtime::text_input::{ImeApplier, ImeTarget, ime_request};
 use ember_runtime::window::{GpuHealth, create_window_gpu, recreate_window_surface, watch_device};
 use ember_runtime::window_settings::{
-    FullscreenMode, VideoMode, choose_video_mode, distinct_refresh_rates, distinct_resolutions,
-    exclusive_size,
+    FullscreenMode, MAX_MONITORS, MonitorInfo, VideoMode, centered_on, choose_video_mode,
+    distinct_refresh_rates, distinct_resolutions, exclusive_size, find_monitor,
 };
+use ember_runtime::worker::Worker;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, Ime, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::PhysicalKey;
+use winit::monitor::MonitorHandle;
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 const LOG_FILTER: &str =
@@ -106,15 +110,21 @@ const LOG_FILTER: &str =
 /// runs from the event loop at the idle rate.
 const REDRAW_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// The window's GPU device, surface and renderer.
+///
+/// Fields drop in declaration order, which is the safe teardown order: the
+/// submit thread finishes (presenting the last frame) and exits first, then
+/// the GPU resources go, the device (the last context clone) after them and
+/// the window last.
 struct Gfx {
-    window: Arc<Window>,
-    ctx: GpuContext,
-    surface: WindowSurface,
-    renderer: SceneRenderer,
-    health: Arc<GpuHealth>,
     /// Submits and presents the last frame on a render thread while the next
     /// one is simulated.
     submitter: FrameSubmitter,
+    renderer: SceneRenderer,
+    surface: WindowSurface,
+    health: Arc<GpuHealth>,
+    ctx: GpuContext,
+    window: Arc<Window>,
 }
 
 impl Gfx {
@@ -156,6 +166,10 @@ struct Player {
     /// recreated).
     window: Option<Arc<Window>>,
     gfx: Option<Gfx>,
+    /// Prepares and records frames while the main thread simulates (`None`
+    /// if it could not be started: frames are then rendered on the main
+    /// thread after the step).
+    render_thread: Option<RenderThread>,
     gamepads: GamepadBackend,
     recovery: SurfaceRecovery,
     /// When the last frame started.
@@ -193,6 +207,24 @@ struct RenderJob {
     ui: Vec<UiCommand>,
     /// The logical screen size the HUD was laid out for.
     screen_size: Vec2,
+    /// The game's render scale (`display.set_render_scale`).
+    render_scale: f32,
+}
+
+/// What the render thread gets for a frame: the GPU state, moved there and
+/// back every frame (see `ember_runtime::worker`), and the extracted frame.
+type RenderInput = (Gfx, SurfaceRecovery, PresentTracker, RenderJob);
+
+/// What comes back from the render thread: the GPU state and the outcome.
+type RenderOutput = (Gfx, SurfaceRecovery, PresentTracker, Rendered);
+
+/// The player's render thread, which lives as long as the player.
+type RenderThread = Worker<RenderInput, RenderOutput>;
+
+/// [`render`] on owned state (the render thread's job).
+fn render_owned((mut gfx, mut recovery, mut present_misses, job): RenderInput) -> RenderOutput {
+    let rendered = render(&mut gfx, &mut recovery, &mut present_misses, job);
+    (gfx, recovery, present_misses, rendered)
 }
 
 /// What the render thread did with a frame.
@@ -216,6 +248,7 @@ fn render(
 ) -> Rendered {
     let render = ember_runtime::core::profiler::scope("render");
     let (width, height) = gfx.surface.size();
+    gfx.renderer.set_render_scale(job.render_scale);
     let mut prepared = gfx
         .renderer
         .prepare_extracted(&gfx.ctx, &job.extracted, width, height);
@@ -276,13 +309,16 @@ fn fullscreen_mode(window: &Window) -> FullscreenMode {
     }
 }
 
-/// The current monitor's video modes; empty when the platform reports
-/// none or its backend panics on what the driver reports (see
-/// `crash::catch_platform_panic`).
-fn monitor_modes(window: &Window) -> Vec<(VideoMode, winit::monitor::VideoModeHandle)> {
+/// The video modes of `monitor` (the window's current one when `None`);
+/// empty when the platform reports none or its backend panics on what the
+/// driver reports (see `crash::catch_platform_panic`).
+fn monitor_modes(
+    window: &Window,
+    monitor: Option<MonitorHandle>,
+) -> Vec<(VideoMode, winit::monitor::VideoModeHandle)> {
     crash::catch_platform_panic("listing the monitor's video modes", || {
-        window
-            .current_monitor()
+        monitor
+            .or_else(|| window.current_monitor())
             .map(|m| {
                 m.video_modes()
                     .map(|h| {
@@ -299,6 +335,25 @@ fn monitor_modes(window: &Window) -> Vec<(VideoMode, winit::monitor::VideoModeHa
                     .collect()
             })
             .unwrap_or_default()
+    })
+    .unwrap_or_default()
+}
+
+/// What scripts see of a monitor.
+fn monitor_info(m: &MonitorHandle) -> MonitorInfo {
+    let size = m.size();
+    let position = m.position();
+    MonitorInfo {
+        name: m.name().unwrap_or_default(),
+        size: (size.width, size.height),
+        position: (position.x, position.y),
+    }
+}
+
+/// The connected monitors in the system's order (at most `MAX_MONITORS`).
+fn monitors(window: &Window) -> Vec<MonitorHandle> {
+    crash::catch_platform_panic("listing the monitors", || {
+        window.available_monitors().take(MAX_MONITORS).collect()
     })
     .unwrap_or_default()
 }
@@ -326,6 +381,10 @@ impl Player {
         let (ctx, surface) = create_window_gpu(event_loop, window.clone(), vsync, false)
             .context("initializing GPU")?;
         let health = watch_device(&ctx);
+        // Crash reports name the GPU and driver (driver crashes are often version-specific).
+        let gpu = crash::GpuInfo::from_adapter(&ctx.adapter.get_info());
+        log::info!("GPU: {}", gpu.describe());
+        crash::set_gpu(Some(gpu));
         let mut renderer =
             SceneRenderer::new(&ctx, surface.format()).context("creating renderer")?;
         let submitter = FrameSubmitter::new(ctx.queue.clone());
@@ -351,9 +410,17 @@ impl Player {
         state
             .window
             .set_actual(fullscreen_mode(window), (size.width, size.height), vsync);
-        let modes: Vec<VideoMode> = monitor_modes(window).into_iter().map(|(m, _)| m).collect();
+        let modes: Vec<VideoMode> = monitor_modes(window, None)
+            .into_iter()
+            .map(|(m, _)| m)
+            .collect();
         state.window.resolutions = distinct_resolutions(&modes);
         state.window.refresh_rates = distinct_refresh_rates(&modes);
+        state.window.monitors = monitors(window).iter().map(monitor_info).collect();
+        state.window.monitor = window.current_monitor().and_then(|m| {
+            let m = monitor_info(&m);
+            find_monitor(&state.window.monitors, &m.name, Some(m.position))
+        });
         state.scale_factor = (window.scale_factor() as f32).clamp(0.25, 8.0);
     }
 
@@ -476,40 +543,51 @@ impl Player {
         // simulates the next step (one frame of latency, as with Bevy's pipelined
         // rendering). The two only meet again at the end of the frame.
         let job = if minimized { None } else { self.extract() };
-        let Player {
-            sim,
-            gfx,
-            recovery,
-            present_misses,
-            gamepads,
-            ..
-        } = self;
-        let rendered = std::thread::scope(|scope| {
-            let render = gfx.as_mut().zip(job).map(|(gfx, job)| {
-                std::thread::Builder::new()
-                    .name("ember-render".into())
-                    .spawn_scoped(scope, move || render(gfx, recovery, present_misses, job))
-            });
-            // Script output and errors are forwarded to the `log` crate by the
-            // engine log, so they appear on stderr and in the log file.
-            // While the pause menu is open the game stands still, input given
-            // to it meanwhile is dropped and unpausable audio keeps playing.
-            pause_menu::advance(sim, dt);
-            for request in std::mem::take(&mut sim.state.rumble_requests) {
-                gamepads.rumble(&request);
-            }
-            match render {
-                Some(Ok(handle)) => Some(
-                    handle
-                        .join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-                ),
-                Some(Err(e)) => {
-                    log::error!("cannot start the render thread: {e}");
-                    None
+        // The GPU state moves to the render thread for the frame and comes back
+        // with the outcome.
+        let input = match (job, self.gfx.is_some()) {
+            (Some(job), true) => self.gfx.take().map(|gfx| {
+                let recovery = std::mem::replace(&mut self.recovery, SurfaceRecovery::new());
+                let present_misses = std::mem::take(&mut self.present_misses);
+                (gfx, recovery, present_misses, job)
+            }),
+            _ => None,
+        };
+        let (started, inline) = match (input, self.render_thread.as_mut()) {
+            (Some(input), Some(thread)) => match thread.start(input) {
+                Ok(()) => (true, None),
+                Err(input) => (false, Some(input)),
+            },
+            (input, _) => (false, input),
+        };
+        // Script output and errors are forwarded to the `log` crate by the
+        // engine log, so they appear on stderr and in the log file.
+        // While the pause menu is open the game stands still, input given
+        // to it meanwhile is dropped and unpausable audio keeps playing.
+        pause_menu::advance(&mut self.sim, dt);
+        for request in std::mem::take(&mut self.sim.state.rumble_requests) {
+            self.gamepads.rumble(&request);
+        }
+        let output = if started {
+            match self.render_thread.as_mut().and_then(RenderThread::finish) {
+                Some(Ok(output)) => Some(output),
+                Some(Err(panic)) => std::panic::resume_unwind(panic),
+                None => {
+                    // The GPU state went with the thread (it cannot exit while
+                    // frames are pending, so this is not expected).
+                    self.error = Some(anyhow::anyhow!("the render thread is gone"));
+                    event_loop.exit();
+                    return;
                 }
-                None => None,
             }
+        } else {
+            inline.map(render_owned)
+        };
+        let rendered = output.map(|(gfx, recovery, present_misses, rendered)| {
+            self.gfx = Some(gfx);
+            self.recovery = recovery;
+            self.present_misses = present_misses;
+            rendered
         });
         match rendered {
             Some(Rendered::Presented(presenting)) => self.presenting = presenting,
@@ -559,6 +637,7 @@ impl Player {
             extracted,
             ui,
             screen_size: state.screen_size,
+            render_scale: state.window.render_scale,
         })
     }
 
@@ -689,10 +768,14 @@ impl Player {
         if let Some(vsync) = changes.vsync {
             gfx.surface.set_vsync(&gfx.ctx, vsync);
         }
-        if changes.fullscreen.is_some() || changes.size.is_some() {
+        if changes.fullscreen.is_some() || changes.size.is_some() || changes.monitor.is_some() {
             let state = &self.sim.state.window;
             let mode = changes.fullscreen.unwrap_or(state.fullscreen);
             let size = changes.size.unwrap_or(state.size);
+            // The chosen monitor; `None` keeps the one the window is on.
+            let target = changes
+                .monitor
+                .and_then(|i| monitors(&gfx.window).into_iter().nth(i));
             match mode {
                 FullscreenMode::Windowed => {
                     gfx.window.set_fullscreen(None);
@@ -701,18 +784,29 @@ impl Player {
                             .window
                             .request_inner_size(PhysicalSize::new(size.0, size.1));
                     }
+                    if let Some(m) = &target {
+                        // Centered on the new monitor (ignored where windows cannot
+                        // place themselves, e.g. on Wayland).
+                        let outer = gfx.window.outer_size();
+                        let (x, y) = centered_on(&monitor_info(m), (outer.width, outer.height));
+                        gfx.window.set_outer_position(PhysicalPosition::new(x, y));
+                    }
                 }
                 FullscreenMode::Borderless => {
                     gfx.window
-                        .set_fullscreen(Some(Fullscreen::Borderless(None)));
+                        .set_fullscreen(Some(Fullscreen::Borderless(target)));
                 }
                 FullscreenMode::Exclusive => {
-                    let monitor = gfx.window.current_monitor().map(|m| {
-                        let s = m.size();
-                        (s.width, s.height)
-                    });
+                    let monitor =
+                        target
+                            .clone()
+                            .or_else(|| gfx.window.current_monitor())
+                            .map(|m| {
+                                let s = m.size();
+                                (s.width, s.height)
+                            });
                     let size = exclusive_size(changes.size, monitor, state.size);
-                    let modes = monitor_modes(&gfx.window);
+                    let modes = monitor_modes(&gfx.window, target.clone());
                     let list: Vec<VideoMode> = modes.iter().map(|(m, _)| *m).collect();
                     let chosen = choose_video_mode(&list, size.0, size.1)
                         .and_then(|c| modes.into_iter().find(|(m, _)| *m == c).map(|(_, h)| h));
@@ -727,7 +821,7 @@ impl Player {
                                 size.1
                             );
                             gfx.window
-                                .set_fullscreen(Some(Fullscreen::Borderless(None)));
+                                .set_fullscreen(Some(Fullscreen::Borderless(target)));
                         }
                     }
                 }
@@ -972,6 +1066,14 @@ impl ApplicationHandler for Player {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // GPU teardown in a fixed order while the event loop still runs: the
+        // render thread exits first (it is idle between frames), then the GPU
+        // state drops here (see `Gfx`), so no thread that used the driver exits
+        // while the device is destroyed.
+        if let Some(mut thread) = self.render_thread.take() {
+            thread.stop();
+        }
+        self.gfx = None;
         self.shutdown();
         self.finish_profile();
     }
@@ -987,6 +1089,7 @@ fn open_assets() -> Result<Arc<dyn AssetSource>> {
         return Ok(Arc::new(FsAssetSource::new(dir)));
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
+        console::attach_parent_console();
         println!(
             "usage: ember-player [--project <dir>] [--version]\n       \
              ember-player [--project <dir>] --write-movie <dir> [--movie-fps 60] [--movie-frames 600]\n       \
@@ -998,6 +1101,7 @@ fn open_assets() -> Result<Arc<dyn AssetSource>> {
         std::process::exit(0);
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
+        console::attach_parent_console();
         let build = build_info::this_build();
         println!("ember-player: {} for {}", build.describe(), build.target);
         std::process::exit(0);
@@ -1030,7 +1134,10 @@ fn configure_session_env() -> Vec<(&'static str, String)> {
 
 fn main() -> Result<()> {
     let session_env = configure_session_env();
-    let assets = open_assets()?;
+    let assets = open_assets().inspect_err(|_| {
+        // `main` prints the error to stderr: make it visible in a terminal.
+        console::attach_parent_console();
+    })?;
     let manifest = ProjectManifest::from_ron(&assets.read_string(PROJECT_FILE)?)
         .context("reading project manifest")?;
     let game_dir = userdata::game_data_dir(&manifest.data_identity());
@@ -1155,6 +1262,11 @@ fn run(
         sim,
         window: None,
         gfx: None,
+        render_thread: Worker::spawn("ember-render", render_owned)
+            .inspect_err(|e| {
+                log::warn!("cannot start the render thread ({e}); rendering on the main thread");
+            })
+            .ok(),
         gamepads: GamepadBackend::new(),
         recovery: SurfaceRecovery::new(),
         last_frame: Instant::now(),

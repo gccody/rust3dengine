@@ -407,21 +407,53 @@ impl GameState {
         name: &str,
         value: spark::Value,
     ) -> Result<(), String> {
+        self.instance_mut_of(id)?
+            .set_export(name, value)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Reads any top-level variable of a running instance, exported or not
+    /// (`var` and `let`). Tests and tools use it to observe script state
+    /// that is not meant for the inspector, as Godot code reads any
+    /// property of a node.
+    pub fn script_global(&self, id: EntityId, name: &str) -> Option<spark::Value> {
+        self.instance_of(id)?.get_global(name).cloned()
+    }
+
+    /// Writes any mutable top-level variable (`var`, exported or not) of a
+    /// running instance, also while one of its hooks is paused in the
+    /// debugger; `int` values are accepted for `float` variables.
+    ///
+    /// # Errors
+    ///
+    /// No running script, no such variable, a `let` constant, or a value
+    /// of the wrong type.
+    pub fn set_script_global(
+        &mut self,
+        id: EntityId,
+        name: &str,
+        value: spark::Value,
+    ) -> Result<(), String> {
+        self.instance_mut_of(id)?
+            .set_global(name, value)
+            .map_err(|e| e.to_string())
+    }
+
+    /// The script instance of an entity for writing, also while its hook
+    /// is paused in the debugger.
+    fn instance_mut_of(&mut self, id: EntityId) -> Result<&mut spark::Instance<GameState>, String> {
         let slot = self
             .instances
             .get_mut(&id)
             .ok_or_else(|| format!("entity {id} has no running script"))?;
-        let inst = match slot.instance.as_mut() {
-            Some(inst) => inst,
+        match slot.instance.as_mut() {
+            Some(inst) => Ok(inst),
             None => match self.parked.as_mut() {
-                Some((parked, inst)) if *parked == id => inst,
-                _ => {
-                    return Err(format!(
-                        "entity {id}'s script is executing; access its fields directly"
-                    ));
-                }
+                Some((parked, inst)) if *parked == id => Ok(inst),
+                _ => Err(format!(
+                    "entity {id}'s script is executing; access its fields directly"
+                )),
             },
-        };
-        inst.set_export(name, value).map_err(|e| e.to_string())
+        }
     }
 }

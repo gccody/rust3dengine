@@ -169,11 +169,7 @@ impl<C> Checker<'_, C> {
                 .lookup_module_fn(module, name)
                 .and_then(|id| self.reg.entry(id))
             {
-                out.push(member(
-                    name,
-                    MemberKind::Function,
-                    signature(&entry.params, &entry.ret),
-                ));
+                out.push(member(name, MemberKind::Function, entry.signature_text()));
             }
         }
         self.record(None, format!("module {module}"), out);

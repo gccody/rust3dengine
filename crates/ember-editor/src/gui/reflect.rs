@@ -44,7 +44,8 @@ pub fn pretty(key: &str) -> String {
 /// Known enum variants for string-valued fields, keyed by field name.
 pub fn enum_variants(key: &str) -> Option<&'static [&'static str]> {
     Some(match key {
-        "tonemapping" | "tonemapper" => &["Aces", "AgX", "HuePreserving", "None"],
+        "tonemapping" | "tonemapper" => &["Aces", "AgX", "HuePreserving", "TonyMcMapface", "None"],
+        "color_lut_input" => &["Display", "AcesCct"],
         "body_type" => &["Dynamic", "Fixed", "KinematicPosition", "KinematicVelocity"],
         "friction_combine" | "restitution_combine" => &["Average", "Min", "Multiply", "Max"],
         _ => return None,
@@ -600,6 +601,16 @@ fn edit_hinted(
         (FieldHint::Multiline, Value::String(s)) => {
             Some(widgets::row(ui, label, |ui| commit_multiline(ui, id, s)))
         }
+        (FieldHint::Lines, Value::Array(_)) => {
+            let mut text = field_hints::lines_text(v)?;
+            let changed = widgets::row(ui, label, |ui| {
+                commit_multiline_with(ui, id, &mut text, LINES_HINT)
+            });
+            if changed {
+                *v = field_hints::lines_value(&text, ember_runtime::core::ui::MAX_DROPDOWN_OPTIONS);
+            }
+            Some(changed)
+        }
         (FieldHint::OptionalVec3(default), Value::Null | Value::Array(_)) => {
             let current = as_f32s::<3>(v);
             if current.is_none() && !v.is_null() {
@@ -639,8 +650,16 @@ fn edit_hinted(
 /// starts (the scene view previews it as a faint `‹name›`).
 pub const EMPTY_TEXT_HINT: &str = "Empty: a script fills it (ui.set_text)";
 
+/// Shown in an empty list edited as lines (a dropdown's options).
+pub const LINES_HINT: &str = "One option per line";
+
 /// A multi-line text edit that applies when it loses focus (Enter inserts a line break).
 pub fn commit_multiline(ui: &mut Ui, id: &str, value: &mut String) -> bool {
+    commit_multiline_with(ui, id, value, EMPTY_TEXT_HINT)
+}
+
+/// [`commit_multiline`] showing `hint` while empty.
+pub fn commit_multiline_with(ui: &mut Ui, id: &str, value: &mut String, hint: &str) -> bool {
     let buf_id = ui.make_persistent_id(("commit_ml", id));
     let mut buf: String = ui
         .data_mut(|d| d.get_temp::<String>(buf_id))
@@ -649,7 +668,7 @@ pub fn commit_multiline(ui: &mut Ui, id: &str, value: &mut String) -> bool {
         egui::TextEdit::multiline(&mut buf)
             .desired_rows(2)
             .desired_width(f32::INFINITY)
-            .hint_text(EMPTY_TEXT_HINT),
+            .hint_text(hint),
     );
     let mut changed = false;
     if r.has_focus() {
@@ -740,11 +759,18 @@ mod tests {
             Tonemapping::AgX,
             Tonemapping::None,
             Tonemapping::HuePreserving,
+            Tonemapping::TonyMcMapface,
         ] {
             let name = serde_json::to_value(t).unwrap();
             assert!(offered.contains(&name.as_str().unwrap()), "{name}");
         }
-        assert_eq!(offered.len(), 4);
+        assert_eq!(offered.len(), 5);
+        use ember_runtime::core::scene::ColorLutInput;
+        let inputs = enum_variants("color_lut_input").unwrap();
+        for i in [ColorLutInput::Display, ColorLutInput::AcesCct] {
+            let name = serde_json::to_value(i).unwrap();
+            assert!(inputs.contains(&name.as_str().unwrap()), "{name}");
+        }
     }
 
     #[test]

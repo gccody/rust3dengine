@@ -98,9 +98,9 @@ pub struct Launcher {
     browse_path_text: String,
     selected: Option<PathBuf>,
     error: Option<String>,
-    /// Where changed preferences are saved (`None`: kept in memory, as in
+    /// Where changed preferences are saved (no path: kept in memory, as in
     /// tests).
-    prefs_path: Option<PathBuf>,
+    prefs_file: super::prefs_file::PrefsFile,
     /// The project the user chose.
     pub chosen: Option<PathBuf>,
 }
@@ -119,7 +119,7 @@ impl Launcher {
             browse_path_text: start_dir.display().to_string(),
             selected: None,
             error: None,
-            prefs_path: None,
+            prefs_file: Default::default(),
             chosen: None,
         };
         l.browse(start_dir);
@@ -128,7 +128,7 @@ impl Launcher {
 
     /// Saves preference changes (a removed recent project) to `path`.
     pub fn with_prefs_path(mut self, path: Option<PathBuf>) -> Self {
-        self.prefs_path = path;
+        self.prefs_file = super::prefs_file::PrefsFile::new(path, &self.prefs);
         self
     }
 
@@ -137,25 +137,15 @@ impl Launcher {
         &self.prefs
     }
 
-    /// Saves the recent list. Only that list is written, into the file as
-    /// it is on disk now (read, change, write): the launcher's copy of the
-    /// other preferences is stale when an editor is running and saving its
-    /// own changes.
+    /// Saves the recent list, merged into the file as it is on disk now
+    /// (see [`super::prefs_file`]): the launcher changes only that list, and
+    /// an editor that is running may have saved other changes meanwhile.
     fn save_prefs(&mut self) {
-        let Some(path) = &self.prefs_path else {
-            return;
-        };
-        let mut on_disk = super::load_prefs(Some(path));
-        if on_disk.save_blocked {
-            self.error = Some(format!(
-                "Cannot save the recent list: {} could not be read",
-                path.display()
-            ));
-            return;
-        }
-        on_disk.recent_projects = self.prefs.recent_projects.clone();
-        if let Err(e) = super::store_prefs(path, &on_disk) {
+        if let Err(e) = self.prefs_file.save(&mut self.prefs) {
             self.error = Some(format!("Cannot save the recent list: {e}"));
+        } else if self.prefs.save_blocked {
+            self.error =
+                Some("Cannot save the recent list: the preferences file could not be read".into());
         }
     }
 
@@ -575,15 +565,13 @@ pub fn run_launcher(start_dir: PathBuf) -> Result<Option<PathBuf>, String> {
     event_loop.set_control_flow(ControlFlow::Wait);
     let egui_ctx = egui::Context::default();
     theme::install(&egui_ctx);
-    let prefs = super::load_prefs(
-        super::config_dir()
-            .map(|d| d.join("editor_prefs.json"))
-            .as_deref(),
-    );
+    let (prefs, file) = super::prefs_file::PrefsFile::load(super::prefs_path());
+    let mut launcher = Launcher::new(prefs, start_dir);
+    launcher.prefs_file = file;
     let mut app = LauncherApp {
         egui_ctx,
         gpu: None,
-        launcher: Launcher::new(prefs, start_dir).with_prefs_path(super::prefs_path()),
+        launcher,
         error: None,
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;

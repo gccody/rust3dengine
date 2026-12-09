@@ -7,6 +7,16 @@
 //! the overdraw view), particles (read-only depth), the reflection history, eye
 //! adaptation, bloom, depth of field, tonemap/grading (+ FXAA), wireframe overlay and debug
 //! lines.
+//!
+//! The CPU preparation is retained across frames where the host allows it
+//! ([`crate::DrawChanges`]): what each draw resolves to apart from the view is kept and
+//! only changed draws are prepared and uploaded again, and a still view over unchanged
+//! draws keeps its culled lists and batches. A still view over a few changed draws
+//! patches them: the changed draws leave the sorted lists (found by binary search from
+//! what they were prepared as), are culled again and are merged back in, and each sun
+//! cascade's caster list and content hash (an order-independent sum, `CasterSet`) is
+//! patched the same way. A level of 20,000 resting props then costs a fraction of a
+//! millisecond to prepare instead of several, even in a frame that spawns or hides one.
 
 use std::hash::{Hash, Hasher};
 use std::sync::mpsc;
@@ -14,25 +24,30 @@ use std::sync::mpsc;
 use glam::{Mat3, Mat4, Vec3};
 
 use super::screen_fx::{FxCamera, FxPlan};
+use super::stats;
 use super::{
-    DeformCapacity, DeformCull, Geometry, GpuDeform, GpuMesh, MAX_DRAW_JOINTS, MAX_MORPH_WEIGHT,
-    Renderer, Scratch, TILE_VIEW_SLOT, ViewBuffers,
+    CasterSet, DeformCapacity, DeformCull, Geometry, GpuDeform, GpuMesh, MAX_DRAW_JOINTS,
+    MAX_MORPH_WEIGHT, PreparedDraw, Renderer, Scratch, TILE_VIEW_SLOT, ViewBuffers,
+    merge_sorted_tail, outline_item, remove_positions,
 };
 use crate::color::white_balance_matrix;
 use crate::context::GpuContext;
 use crate::frame::{AlphaMode, DebugView, DrawItem, FrameDesc, MaterialParams};
 use crate::gpu_util::{DOF_TILE, LDR_FORMAT};
-use crate::lights::{LocalLightPlan, LocalShadowConfig, directional_lights, plan_local_lights};
+use crate::lights::{
+    LocalLightPlan, LocalShadowConfig, ScreenProjection, directional_lights, plan_local_lights,
+};
 use crate::math::Frustum;
 use crate::mesh::Aabb;
-use crate::pipelines::OutputPipelines;
+use crate::pipelines::{CustomDebug, OutputPipelines};
 use crate::shadow::{Cascade, CascadeParams, compute_cascades};
 use crate::shadow_cache::FastHasher;
 use crate::targets::{DofTargets, Targets};
 use crate::uniforms::{
     Batch, BloomUniform, DofUniform, ExposureUniform, FogUniform, GpuDraw, LightsUniform,
     LineVertex, MAX_HALF, MAX_SSAO_SAMPLES, SkyUniform, SortItem, SsaoUniform, TonemapUniform,
-    UvTransformUniform, ViewUniform, build_batches, clamp_radiance, merge_batches,
+    UvTransformUniform, ViewUniform, build_batches, clamp_radiance, merge_batches, sort_items,
+    sort_key,
 };
 
 /// The vertex and index buffers bound in a pass: a pool page or one mesh's own.
@@ -44,6 +59,57 @@ pub(super) enum Bound {
 
 /// Deformed draws from which their culling data is computed on rayon's thread pool.
 const PARALLEL_CULL_MIN: usize = 256;
+
+/// A still view patches its culled lists while at most one in this many draws was
+/// prepared again; past that it culls every draw (as cheap, and simpler).
+const PATCH_MAX_FRACTION: usize = 4;
+
+/// What the view half of [`Renderer::collect_draws`] depends on besides the prepared draws.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ViewKey {
+    view: Mat4,
+    proj: Mat4,
+    position: Vec3,
+    debug_view: DebugView,
+    collect_casters: bool,
+    /// Number of draws: a list that lost its last draws prepares none again, yet the
+    /// culled lists must lose them too.
+    draws: usize,
+}
+
+impl ViewKey {
+    /// Same camera and passes, whatever the number of draws: the culled lists of one can
+    /// be patched into the other's.
+    fn same_view(&self, other: &Self) -> bool {
+        self.view == other.view
+            && self.proj == other.proj
+            && self.position == other.position
+            && self.debug_view == other.debug_view
+            && self.collect_casters == other.collect_casters
+    }
+
+    fn new(view: &FrameCamera, debug_view: DebugView, collect_casters: bool, draws: usize) -> Self {
+        Self {
+            view: view.view,
+            proj: view.proj,
+            position: view.position,
+            debug_view,
+            collect_casters,
+            draws,
+        }
+    }
+}
+
+/// One draw for [`Renderer::prepare_draw`] to prepare.
+#[derive(Clone, Copy)]
+struct DrawRequest {
+    /// Its index in [`FrameDesc::draws`].
+    index: u32,
+    /// Its deformed bounds and palette (deformed draws with a valid palette).
+    culled: Option<DeformCull>,
+    capacity: DeformCapacity,
+    samples: u32,
+}
 
 /// Tonemapper id of the raw-radiance pass-through used by reflection probe captures.
 const CAPTURE_TONEMAPPER: f32 = 3.0;
@@ -79,9 +145,10 @@ impl Renderer {
     ) -> FramePlan {
         let device = &ctx.device;
         if std::mem::take(&mut self.unrecorded_plan) {
-            // The last prepared frame was never recorded: the shadow tiles it planned
-            // were remembered as rendered but never drawn.
+            // The last prepared frame was never recorded: the shadow tiles and cascades
+            // it planned were remembered as rendered but never drawn.
             self.shadow_cache.clear();
+            self.cascade_cache = [None; crate::shadow::MAX_CASCADES];
         }
         let shadow_settings = &frame.settings.shadows;
         let samples = self.supported_samples(ctx, frame.settings.msaa_sample_count());
@@ -180,24 +247,37 @@ impl Renderer {
         let local_config = (shadow_settings.local_shadows
             && shadow_settings.local_shadow_budget() > 0)
             .then(|| {
-                let (atlas, tile, per_row) = shadow_settings.local_atlas_layout(max_dimension);
+                let (atlas, tile) = shadow_settings.local_atlas_layout(max_dimension);
                 LocalShadowConfig {
                     budget: shadow_settings.local_shadow_budget(),
                     atlas,
                     tile,
-                    per_row,
                     pcf_radius: finite_or(shadow_settings.pcf_radius, 1.5).clamp(0.0, 16.0),
                     depth_bias: finite_or(shadow_settings.depth_bias, 1.0).clamp(0.0, 64.0),
                     normal_bias: finite_or(shadow_settings.normal_bias, 1.5).clamp(0.0, 64.0),
+                    screen: ScreenProjection {
+                        position: view.position,
+                        height: view.height as f32,
+                        scale_y: finite_or(view.proj.y_axis.y.abs(), 1.0),
+                        orthographic: view.ortho_half_height.is_some(),
+                    },
                 }
             });
         if let Some(cfg) = &local_config {
             self.shadow_cache.set_layout((cfg.atlas, cfg.tile));
         }
+        // A capture's six faces share their shadows: lights are chosen around the capture
+        // point instead of in the face's frustum, so every face picks the same lights and
+        // keeps the tiles the first face rendered.
+        let light_frustum = if self.capturing {
+            omni_frustum(view.position, view.far)
+        } else {
+            view.frustum
+        };
         let local = plan_local_lights(
             frame.point_lights,
             frame.spot_lights,
-            &view.frustum,
+            &light_frustum,
             view.position,
             local_config.as_ref(),
             &self.shadow_cache.previous(),
@@ -223,26 +303,41 @@ impl Renderer {
                 if scratch.any_deformed {
                     self.pipelines.ensure_overdraw(device, true, samples);
                 }
+                self.prepare_custom_debug(
+                    device,
+                    CustomDebug::Overdraw { samples },
+                    main_batches.iter().chain(&transparent_batches),
+                );
             }
             DebugView::Wireframe => {
                 self.pipelines.ensure_wire(device, format, false);
                 if scratch.any_deformed {
                     self.pipelines.ensure_wire(device, format, true);
                 }
+                self.prepare_custom_debug(
+                    device,
+                    CustomDebug::Wire { format },
+                    main_batches.iter().chain(&transparent_batches),
+                );
                 self.before_queue_writes();
                 self.prepare_wireframes(ctx, &scratch.drawn_meshes);
             }
             _ => {}
         }
 
+        // Shadow work of a capture is checked once per capture session: its faces share
+        // one prepared draw list, the omnidirectional cascades and the light selection.
+        let trusted = self.capturing && self.shadow_session == Some(self.capture_session);
         let mut cascades = Vec::new();
         let mut cascade_batches = Vec::new();
         if let (true, Some(dir)) = (sun_shadows, sun_dir) {
+            // The least deep corner of each box along the light: per axis, the minimum
+            // where the direction is positive, else the maximum.
+            let positive = dir.cmpge(Vec3::ZERO);
             let caster_min_depth = scratch
                 .casters
                 .iter()
-                .flat_map(|(_, aabb, _)| aabb.corners())
-                .map(|c| c.dot(dir))
+                .map(|(_, aabb, _)| Vec3::select(positive, aabb.min, aabb.max).dot(dir))
                 .reduce(f32::min);
             cascades = compute_cascades(&CascadeParams {
                 view: view.view,
@@ -258,22 +353,87 @@ impl Renderer {
                 split_lambda: shadow_settings.split_lambda,
                 caster_min_depth,
                 ortho_half_height: view.ortho_half_height,
+                omni: self.capturing,
             });
-            for cascade in &cascades {
+            // Each cascade's casters in batch order and their content hash; the last
+            // frame's stand when the casters and the cascade did not change, and are
+            // patched with the casters that changed when only those did.
+            let mut lists = std::mem::take(&mut scratch.cascade_lists);
+            let mut hashes = std::mem::take(&mut scratch.cascade_hashes);
+            let keys: Vec<Mat4> = cascades.iter().map(|c| c.view_proj).collect();
+            let same_keys = scratch.cascade_keys == keys;
+            let same = scratch.view_reused && same_keys;
+            let patch = scratch.view_patched && same_keys;
+            scratch.cascade_keys = keys;
+            lists.resize_with(cascades.len(), Vec::new);
+            hashes.resize(cascades.len(), CasterSet::default());
+            let casters = &scratch.casters;
+            let cull = |cf: &Frustum, items: &mut Vec<SortItem>| -> CasterSet {
+                items.clear();
+                let mut set = CasterSet::default();
+                for (item, aabb, h) in casters {
+                    if cf.intersects_aabb(aabb) {
+                        items.push(*item);
+                        set.apply(*h, true);
+                    }
+                }
+                sort_items(items);
+                set
+            };
+            for (i, cascade) in cascades.iter().enumerate() {
+                // An earlier face of this capture checked the casters of this projection
+                // (the faces share one prepared draw list): its depth stands.
+                if trusted && self.cascade_cache[i].is_some_and(|(vp, _)| vp == cascade.view_proj) {
+                    cascade_batches.push(None);
+                    continue;
+                }
                 let cf = Frustum::from_view_proj(&cascade.view_proj);
-                scratch.cascade_items.clear();
-                scratch.cascade_items.extend(
-                    scratch
-                        .casters
-                        .iter()
-                        .filter(|(_, aabb, _)| cf.intersects_aabb(aabb))
-                        .map(|(item, _, _)| *item),
-                );
-                cascade_batches.push(build_batches(
-                    &mut scratch.cascade_items,
-                    &mut scratch.instances,
-                ));
+                if patch {
+                    // The same frustum as last frame: the removed casters were in this
+                    // list exactly when their old bounds intersect it.
+                    let list = &mut lists[i];
+                    let set = &mut hashes[i];
+                    let positions = &mut scratch.positions.0;
+                    positions.clear();
+                    for (item, aabb, h) in &scratch.removed_casters {
+                        if cf.intersects_aabb(aabb)
+                            && let Ok(at) = list.binary_search_by_key(&sort_key(item), sort_key)
+                        {
+                            set.apply(*h, false);
+                            positions.push(at);
+                        }
+                    }
+                    positions.sort_unstable();
+                    remove_positions(list, positions);
+                    let sorted = list.len();
+                    for (item, aabb, h) in &scratch.added_casters {
+                        if cf.intersects_aabb(aabb) {
+                            list.push(*item);
+                            set.apply(*h, true);
+                        }
+                    }
+                    merge_sorted_tail(list, sorted, &mut scratch.merge_tmp);
+                } else if !same {
+                    hashes[i] = cull(&cf, &mut lists[i]);
+                }
+                // A cascade rendered from the same projection and casters keeps its depth.
+                let key = hashes[i].hash().map(|h| (cascade.view_proj, h));
+                let keep = key.is_some() && self.cascade_cache[i] == key;
+                self.cascade_cache[i] = key;
+                cascade_batches
+                    .push((!keep).then(|| merge_batches(&lists[i], &mut scratch.instances)));
             }
+            scratch.cascade_lists = lists;
+            scratch.cascade_hashes = hashes;
+        }
+        if cascades.is_empty() {
+            // The lists were not kept up to date this frame: never patch or reuse them.
+            scratch.cascade_keys.clear();
+        }
+        let cascades_rendered = cascade_batches.iter().filter(|b| b.is_some()).count();
+        self.shadow_renders.cascades += cascades_rendered as u64;
+        if !self.capturing {
+            self.last_cascades_rendered = cascades_rendered as u32;
         }
         // The atlas is allocated the first time a tile is needed and then kept (lights that
         // flicker in and out of view must not reallocate it every frame); it is resized when
@@ -287,6 +447,10 @@ impl Renderer {
         // Tiles whose light and casters did not change keep their depth (`shadow_cache`).
         let mut tile_batches = Vec::with_capacity(local.views.len());
         for tile in &local.views {
+            if trusted && self.shadow_cache.holds(tile.rect, tile.view_proj) {
+                tile_batches.push(None);
+                continue;
+            }
             scratch.cascade_items.clear();
             let mut contents = FastHasher::default();
             let mut volatile = false;
@@ -304,9 +468,25 @@ impl Renderer {
             let contents = (!volatile).then(|| contents.finish());
             tile_batches.push(
                 self.shadow_cache
-                    .needs_render(tile.tile, tile.view_proj, contents)
+                    .needs_render(tile.rect, tile.view_proj, contents)
                     .then(|| build_batches(&mut scratch.cascade_items, &mut scratch.instances)),
             );
+        }
+        self.shadow_renders.tiles += tile_batches.iter().filter(|b| b.is_some()).count() as u64;
+        self.shadow_session = self.capturing.then_some(self.capture_session);
+        if !self.capturing {
+            self.last_shadow_tiles.clear();
+            self.last_shadow_tiles
+                .extend(
+                    local
+                        .views
+                        .iter()
+                        .zip(&tile_batches)
+                        .map(|(view, batches)| super::ShadowTileStats {
+                            size: view.rect.size,
+                            rendered: batches.is_some(),
+                        }),
+                );
         }
         self.cpu_phase("prepare: shadow batches", shadow_start);
 
@@ -327,6 +507,9 @@ impl Renderer {
                 atlas_size,
             },
         );
+        if frame.settings.tonemapper == crate::settings::Tonemapper::TonyMcMapface {
+            self.ensure_tony_lut(ctx);
+        }
         let post = self.upload_post_params(ctx, frame, &view);
         let dof_active = self.upload_dof(ctx, frame, &view);
         self.prepare_probes(ctx, frame, view.position, &view.frustum);
@@ -352,7 +535,8 @@ impl Renderer {
             samples,
             !debug.is_data_view(),
         );
-        let (depth_line_vertices, line_vertices) = self.upload_lines(ctx, frame, scratch);
+        let (depth_line_vertices, line_vertices, triangle_vertices) =
+            self.upload_lines(ctx, frame, scratch);
         self.cpu_phase("prepare: uploads & effects", uploads);
 
         FramePlan {
@@ -367,7 +551,11 @@ impl Renderer {
             fx,
             cascade_batches,
             tile_batches,
-            tile_viewports: local.views.iter().map(|v| v.viewport).collect(),
+            tile_viewports: local
+                .views
+                .iter()
+                .map(|v| (v.rect.x, v.rect.y, v.rect.size))
+                .collect(),
             ssao_enabled: settings.ssao.enabled,
             bloom_active: post.bloom_active,
             auto_exposure: post.auto_exposure,
@@ -382,6 +570,7 @@ impl Renderer {
             format,
             depth_line_vertices,
             line_vertices,
+            triangle_vertices,
         }
     }
 
@@ -495,6 +684,11 @@ impl Renderer {
     /// (for the sun cascades and the local shadow atlas).
     /// Returns the opaque/masked batches, the back-to-front sorted transparent batches and
     /// the outline batches.
+    ///
+    /// Two halves: preparing each draw (packed data, world bounds, sort keys; see
+    /// [`PreparedDraw`]) only for the draws that changed since the frame prepared last
+    /// ([`crate::DrawChanges`]; every draw without that hint), then culling and batching
+    /// all of them for this view.
     fn collect_draws(
         &mut self,
         device: &wgpu::Device,
@@ -504,20 +698,8 @@ impl Renderer {
         samples: u32,
         scratch: &mut Scratch,
     ) -> (Vec<Batch>, Vec<Batch>, Vec<Batch>) {
-        scratch.draws.clear();
-        scratch.outlines.clear();
-        scratch.instances.clear();
-        scratch.visible.clear();
-        scratch.transparent.clear();
-        scratch.casters.clear();
-        scratch.drawn_meshes.clear();
-        scratch.material_keys.clear();
-        scratch.material_lookup.clear();
         scratch.joints.clear();
         scratch.morph_weights.clear();
-        scratch.any_deformed = false;
-        let mut uv_uniforms: Vec<UvTransformUniform> = Vec::new();
-        let mut bad_deform = false;
         // The per-frame palette and weight buffers are bound whole: keep them within the
         // device's storage binding limit; half of it, because they grow to the next power of
         // two (draws beyond it render undeformed).
@@ -528,186 +710,202 @@ impl Renderer {
         };
         scratch.frame_palettes =
             !self.copy_palettes && frame.joint_matrices.len() <= capacity.joints;
+        let rebuilt = !self.plan_draw_preparation(frame, scratch);
         // The deformed draws' bounds and mirrored joints need nothing but the frame's own
         // palettes, so a crowd's (120,000 joint boxes for 5000 skinned characters) are
         // computed at once on the thread pool; the loop below then only fills the buffers.
         let meshes = &self.meshes;
-        let cull = |item: &DrawItem| {
+        let cull = |&index: &u32| {
+            let item = &frame.draws[index as usize];
             let mesh = meshes.get(item.mesh.index, item.mesh.generation)?;
             Self::deform_cull(frame, item, mesh.deform.as_ref()?, mesh.aabb?)
         };
         // Only deformed draws have culling data to compute: a level of rigid meshes
         // stays off the thread pool (waking it costs more than the empty checks).
-        let deformed_draws = frame.draws.iter().filter(|d| d.deform.is_some()).count();
+        let deformed_draws = scratch
+            .redo
+            .iter()
+            .filter(|&&i| frame.draws[i as usize].deform.is_some())
+            .count();
         if deformed_draws >= PARALLEL_CULL_MIN {
             use rayon::prelude::*;
-            frame
-                .draws
+            scratch
+                .redo
                 .par_iter()
                 .map(cull)
                 .collect_into_vec(&mut scratch.deform_cull);
         } else {
             scratch.deform_cull.clear();
-            scratch.deform_cull.extend(frame.draws.iter().map(cull));
+            scratch.deform_cull.extend(scratch.redo.iter().map(cull));
         }
         let deform_cull = std::mem::take(&mut scratch.deform_cull);
-        let mut last_material: Option<(&MaterialParams, usize)> = None;
-        for (item, &culled) in frame.draws.iter().zip(&deform_cull) {
-            let Some(mesh) = self.meshes.get(item.mesh.index, item.mesh.generation) else {
-                continue;
-            };
-            let Some(aabb) = mesh.aabb else { continue };
-            if mesh.index_count == 0 || !item.transform.is_finite() {
-                continue;
-            }
-            let mut gpu_draw = GpuDraw::new(item);
-            // Determinant signs of the joints the mesh uses: (any positive, any negative).
-            let mut joint_signs = (true, false);
-            let (local, deformed) = match (&mesh.deform, item.deform) {
-                (Some(deform), Some(_)) => {
-                    let words = culled.and_then(|culled| {
-                        let words = Self::fill_deform(
-                            frame,
-                            item,
-                            deform,
-                            culled.joints,
-                            scratch,
-                            capacity,
-                        )?;
-                        Some((culled, words))
-                    });
-                    match words {
-                        // Nothing to skin or morph (e.g. an empty palette): rigid.
-                        Some((_, [_, 0, _, 0])) => (aabb, false),
-                        Some((culled, words)) => {
-                            gpu_draw.deform = words;
-                            joint_signs = culled.signs;
-                            (culled.bounds, true)
-                        }
-                        None => {
-                            bad_deform = true;
-                            (aabb, false)
-                        }
+        let redo = std::mem::take(&mut scratch.redo);
+        self.draws_prepared += redo.len() as u64;
+        // The view half depends on nothing but the prepared draws and the view: when no
+        // draw is prepared again and the view is the last one (a still camera over an
+        // idle scene, an editor viewport), last frame's lists and batches stand. When a
+        // few draws were prepared again for the same view (a spawn, a hidden prop, the
+        // skinned characters of a level), the lists are patched: the redone draws leave
+        // them and are culled again, so the frame costs what changed.
+        let key = ViewKey::new(view, frame.debug_view, collect_casters, frame.draws.len());
+        let wireframe = frame.debug_view == DebugView::Wireframe;
+        // Instance batches (mesh particles) change every frame: a frame with them, or
+        // after one, culls and batches again.
+        let had_instances = scratch.instanced.0 != scratch.instanced.1;
+        // A list that lost its last draws (no longer in `prepared`) is culled again.
+        let same_view = !rebuilt
+            && !self.capturing
+            && frame.instance_batches.is_empty()
+            && !had_instances
+            && scratch
+                .view_key
+                .as_ref()
+                .is_some_and(|last| last.same_view(&key) && last.draws <= key.draws);
+        scratch.view_reused =
+            same_view && redo.is_empty() && scratch.view_key.as_ref() == Some(&key);
+        // Patching visits every kept list entry once; past a quarter of the draws a full
+        // pass is as cheap. The wireframe view's mesh list is not patched.
+        let patching = same_view
+            && !scratch.view_reused
+            && !wireframe
+            && redo.len() <= frame.draws.len() / PATCH_MAX_FRACTION;
+        scratch.view_patched = patching;
+        scratch.removed_casters.clear();
+        scratch.added_casters.clear();
+        if patching {
+            scratch.view_key = Some(key);
+            scratch.remove_redone(&redo);
+        } else if !scratch.view_reused {
+            scratch.view_key = (!self.capturing).then_some(key);
+            scratch.outlines.clear();
+            scratch.instances.clear();
+            scratch.visible.clear();
+            scratch.transparent.clear();
+            scratch.casters.clear();
+            scratch.drawn_meshes.clear();
+            scratch.any_deformed = false;
+        }
+        // The sorted prefixes the redone draws are merged into when patching.
+        let kept = (
+            scratch.visible.len(),
+            scratch.outlines.len(),
+            scratch.casters.len(),
+        );
+        // Every volatile draw is redone (see `plan_draw_preparation`): the list is rebuilt.
+        scratch.volatile.clear();
+        let mut bad_deform = false;
+        let mut last_material = None;
+        let data_view = frame.debug_view.is_data_view();
+        // The next due draw, as a position in `redo` (ascending draw indices).
+        let mut due = 0;
+        // One pass: each draw is prepared (when it is due) and culled for the view. A
+        // patch visits the redone draws only.
+        let culled_draws = if scratch.view_reused {
+            0
+        } else if patching {
+            redo.len()
+        } else {
+            frame.draws.len()
+        };
+        self.draws_culled += culled_draws as u64;
+        for step in 0..culled_draws {
+            let slot = if patching { redo[step] as usize } else { step };
+            let prepared = match redo.get(due) {
+                Some(&index) if index as usize == slot => {
+                    let culled = deform_cull[due];
+                    due += 1;
+                    let item = &frame.draws[index as usize];
+                    if item.deform.is_some() || item.material.custom.is_some() {
+                        scratch.volatile.push(index);
                     }
+                    let request = DrawRequest {
+                        index,
+                        culled,
+                        capacity,
+                        samples,
+                    };
+                    let prepared = self.prepare_draw(
+                        frame,
+                        request,
+                        scratch,
+                        &mut last_material,
+                        &mut bad_deform,
+                    );
+                    scratch.prepared[index as usize] = prepared;
+                    prepared
                 }
-                _ => (aabb, false),
+                _ => scratch.prepared[slot],
             };
-            scratch.any_deformed |= deformed;
-            let (shader, padding) =
-                self.custom_shader_key(item.material.custom.as_ref(), deformed, samples);
-            let mut world = local.transformed(&item.transform);
-            if padding > 0.0 {
-                // A vertex hook moves vertices up to `padding` world units.
-                world = Aabb {
-                    min: world.min - Vec3::splat(padding),
-                    max: world.max + Vec3::splat(padding),
-                };
-            }
-            let draw_index = scratch.draws.len() as u32;
-            scratch.draws.push(gpu_draw);
-            // Crowds draw runs of one material: compare with the last draw's before hashing.
-            let material = match last_material {
-                Some((params, index)) if *params == item.material => index,
-                _ => {
-                    let key = item.material.material_key();
-                    *scratch.material_lookup.entry(key).or_insert_with(|| {
-                        scratch.material_keys.push(key);
-                        uv_uniforms.push(UvTransformUniform::new(&item.material));
-                        scratch.material_keys.len() - 1
-                    })
+            let Some(prepared) = prepared else {
+                continue;
+            };
+            let sort = prepared.sort;
+            scratch.any_deformed |= sort.deformed;
+            if view.frustum.intersects_aabb(&prepared.world) {
+                if wireframe {
+                    scratch.drawn_meshes.push(sort.mesh);
                 }
-            };
-            last_material = Some((&item.material, material));
-            let blend = item.material.alpha_mode == AlphaMode::Blend;
-            let masked = matches!(item.material.alpha_mode, AlphaMode::Mask(_));
-            // Mirrored joints (negative scale) flip the winding of the triangles they move. All
-            // joints mirrored: the whole draw is mirrored. A mix: render both faces and let
-            // the shader decide facing per vertex from the skinning matrix's determinant.
-            let model_mirrored = Mat3::from_mat4(item.transform).determinant() < 0.0;
-            let mixed_mirror = joint_signs.0 && joint_signs.1;
-            if mixed_mirror {
-                // The draw data was already pushed: flag it in place.
-                scratch.draws[draw_index as usize].alpha[2] = 1.0;
-            }
-            let sort = SortItem {
-                // Irradiance bakes see back faces (to flag them) and so render both sides.
-                double_sided: item.material.double_sided || mixed_mirror || self.gi.is_capturing(),
-                mirrored: model_mirrored != (joint_signs.1 && !joint_signs.0),
-                masked,
-                deformed,
-                shader,
-                material,
-                mesh: item.mesh.index as usize,
-                draw: draw_index,
-            };
-            if view.frustum.intersects_aabb(&world) {
-                if frame.debug_view == DebugView::Wireframe {
-                    scratch.drawn_meshes.push(item.mesh.index as usize);
-                }
-                if blend {
-                    let distance = (world.center() - view.position).length_squared();
+                if prepared.blend {
+                    let distance = (prepared.world.center() - view.position).length_squared();
                     scratch.transparent.push((distance, sort));
                 } else {
                     scratch.visible.push(sort);
-                    // Outlines: closed meshes only (an open mesh's hull shows through it),
-                    // opaque materials only (the hull has no alpha test), and not in the
-                    // data debug views.
-                    if item.material.stylized.has_outline()
-                        && mesh.closed
-                        && item.material.alpha_mode == AlphaMode::Opaque
-                        && !frame.debug_view.is_data_view()
-                    {
-                        // The hull only needs the outline pipelines' culling and winding.
-                        scratch.outlines.push(SortItem {
-                            double_sided: false,
-                            masked: false,
-                            ..sort
-                        });
+                    // Outlines are not drawn in the data debug views.
+                    if prepared.outline && !data_view {
+                        scratch.outlines.push(outline_item(sort));
                     }
                 }
             }
-            // Blended surfaces cast no shadow; masked ones cast cut-out shadows.
-            if collect_casters && item.cast_shadows && !blend {
-                // Shadow batches ignore the material's culling mode: closed meshes cull the faces
-                // towards the light (same silhouette, half the work), open ones render both
-                // (`double_sided`). Only masked and custom-shaded casters need the material.
-                let closed = mesh.closed && !masked && shader == 0 && !mixed_mirror;
-                let caster = SortItem {
-                    double_sided: !closed,
-                    mirrored: closed && sort.mirrored,
-                    material: if masked || shader != 0 { material } else { 0 },
-                    ..sort
-                };
-                // What the caster's depth depends on (see `shadow_cache`).
-                let contents = (!deformed && shader == 0).then(|| {
-                    let mut h = FastHasher::default();
-                    h.write_u32(item.mesh.index);
-                    h.write_u32(item.mesh.generation);
-                    for v in item.transform.to_cols_array() {
-                        h.write_u32(v.to_bits());
-                    }
-                    if masked {
-                        scratch.material_keys[material].hash(&mut h);
-                        let draw = &scratch.draws[draw_index as usize];
-                        h.write_u32(draw.base_color[3].to_bits());
-                        h.write_u32(draw.alpha[0].to_bits());
-                    }
-                    h.finish()
-                });
-                scratch.casters.push((caster, world, contents));
+            if collect_casters && let Some((caster, contents)) = prepared.caster {
+                scratch.casters.push((caster, prepared.world, contents));
             }
         }
+        debug_assert!(
+            scratch.view_reused || due == redo.len(),
+            "every due draw was prepared"
+        );
+        if patching {
+            // The redone draws were appended in draw order: sort them into the kept lists.
+            scratch.merge_patch(kept);
+        }
+        scratch.redo = redo;
         scratch.deform_cull = deform_cull;
+        if rebuilt {
+            scratch.rebuilt_materials = scratch.material_keys.len();
+        }
+        let n = frame.draws.len() as u32;
+        scratch.instanced = (n, n);
+        if !scratch.view_reused && !frame.instance_batches.is_empty() {
+            self.collect_instances(
+                frame,
+                &super::instances::InstanceView {
+                    frustum: &view.frustum,
+                    position: view.position,
+                    collect_casters,
+                    samples,
+                },
+                scratch,
+            );
+        }
         if bad_deform && !self.warned_bad_deform {
             self.warned_bad_deform = true;
             log::warn!(
                 "draws with out-of-range or non-finite joint matrices (or beyond the per-frame deformation capacity) were rendered undeformed"
             );
         }
-        for (key, uv) in scratch.material_keys.iter().zip(&uv_uniforms) {
-            self.ensure_material_group(device, *key, uv);
+        self.ensure_material_groups(device, &scratch.material_keys, &scratch.material_uvs);
+        if scratch.view_reused {
+            scratch.instances.truncate(scratch.view_instances);
+            return scratch.view_batches.clone();
         }
-        let main = build_batches(&mut scratch.visible, &mut scratch.instances);
+        if patching {
+            // The patched lists are sorted: rebuild the instance list and batches from them.
+            scratch.instances.clear();
+        } else {
+            sort_items(&mut scratch.visible);
+            sort_items(&mut scratch.outlines);
+        }
+        let main = merge_batches(&scratch.visible, &mut scratch.instances);
         // Back to front; ties keep submission order so the result is deterministic.
         scratch
             .transparent
@@ -717,8 +915,246 @@ impl Renderer {
             .sorted_transparent
             .extend(scratch.transparent.iter().map(|(_, item)| *item));
         let transparent = merge_batches(&scratch.sorted_transparent, &mut scratch.instances);
-        let outlines = build_batches(&mut scratch.outlines, &mut scratch.instances);
+        let outlines = merge_batches(&scratch.outlines, &mut scratch.instances);
+        scratch.view_instances = scratch.instances.len();
+        scratch.view_batches = (main.clone(), transparent.clone(), outlines.clone());
         (main, transparent, outlines)
+    }
+
+    /// Decides which draws [`Self::collect_draws`] prepares (`scratch.redo`) and sizes the
+    /// per-draw buffers for the frame. Returns whether earlier draws are reused: the
+    /// frame's [`crate::DrawChanges`] are relative to the frame this scratch prepared last
+    /// (the main view and captures have one each, see `ViewStorage`), and nothing changed
+    /// since (no destroyed mesh or texture). Volatile draws
+    /// (deformed, custom shaders) and new ones are always prepared; without reuse, all.
+    fn plan_draw_preparation(&self, frame: &FrameDesc<'_>, scratch: &mut Scratch) -> bool {
+        let n = frame.draws.len();
+        let context = (self.resource_epoch, self.gi.is_capturing());
+        // The faces of a capture session render one frame: after the first face, only the
+        // volatile draws are prepared again.
+        let capture_kept = (self.capturing
+            && scratch.prepared_context == context
+            && scratch.prepared_capture == Some(self.capture_session)
+            && scratch.prepared.len() == n)
+            .then_some(n);
+        let kept = capture_kept.or_else(|| {
+            frame.draw_changes.and_then(|changes| {
+                // Captures prepare into their own scratch (`ViewStorage`), so their faces
+                // reuse draws across frames like the main view.
+                if scratch.prepared_context != context {
+                    return None;
+                }
+                let last = scratch.prepared_revision?;
+                let kept = if last == changes.revision {
+                    // The same list again (prepared for another target): nothing changed.
+                    n
+                } else if changes.base == Some(last) {
+                    changes.kept as usize
+                } else {
+                    return None;
+                };
+                // Reused frames only add materials: start over once they doubled.
+                let materials = scratch.material_keys.len() <= 2 * scratch.rebuilt_materials + 64;
+                (kept <= n && kept <= scratch.prepared.len() && materials).then_some(kept)
+            })
+        });
+        scratch.redo.clear();
+        match kept {
+            Some(kept) => {
+                let below = |i: &u32| (*i as usize) < kept;
+                scratch
+                    .redo
+                    .extend(scratch.volatile.iter().copied().filter(below));
+                if let Some(changes) = frame.draw_changes
+                    && scratch.prepared_revision != Some(changes.revision)
+                {
+                    scratch
+                        .redo
+                        .extend(changes.changed.iter().copied().filter(below));
+                }
+                scratch.redo.sort_unstable();
+                scratch.redo.dedup();
+                scratch.redo.extend(kept as u32..n as u32);
+            }
+            None => {
+                scratch.material_keys.clear();
+                scratch.material_uvs.clear();
+                scratch.material_lookup.clear();
+                scratch.redo.extend(0..n as u32);
+            }
+        }
+        let reusing = kept.is_some();
+        scratch.reused = kept.is_some_and(|kept| kept > 0);
+        // Every entry past the kept ones is prepared (written) again.
+        scratch.prepared.resize(n, None);
+        scratch.draws.resize(n, bytemuck::Zeroable::zeroed());
+        scratch.prepared_revision = frame.draw_changes.map(|c| c.revision);
+        scratch.prepared_context = context;
+        scratch.prepared_capture = self.capturing.then_some(self.capture_session);
+        reusing
+    }
+
+    /// Prepares one draw: writes its packed data to `scratch.draws` (zeroed when it is
+    /// skipped: unknown or empty mesh, non-finite transform) and returns what the view
+    /// half of [`Self::collect_draws`] needs.
+    fn prepare_draw<'f>(
+        &self,
+        frame: &FrameDesc<'f>,
+        request: DrawRequest,
+        scratch: &mut Scratch,
+        last_material: &mut Option<(&'f MaterialParams, usize)>,
+        bad_deform: &mut bool,
+    ) -> Option<PreparedDraw> {
+        let DrawRequest {
+            index,
+            culled,
+            capacity,
+            samples,
+        } = request;
+        let item = &frame.draws[index as usize];
+        let mesh = self
+            .meshes
+            .get(item.mesh.index, item.mesh.generation)
+            .filter(|m| m.index_count > 0 && item.transform.is_finite());
+        let Some((mesh, aabb)) = mesh.and_then(|m| Some((m, m.aabb?))) else {
+            scratch.draws[index as usize] = bytemuck::Zeroable::zeroed();
+            return None;
+        };
+        let mut gpu_draw = GpuDraw::new(item);
+        // Determinant signs of the joints the mesh uses: (any positive, any negative).
+        let mut joint_signs = (true, false);
+        let (local, deformed) = match (&mesh.deform, item.deform) {
+            (Some(deform), Some(_)) => {
+                let words = culled.and_then(|culled| {
+                    let words =
+                        Self::fill_deform(frame, item, deform, culled.joints, scratch, capacity)?;
+                    Some((culled, words))
+                });
+                match words {
+                    // Nothing to skin or morph (e.g. an empty palette): rigid.
+                    Some((_, [_, 0, _, 0])) => (aabb, false),
+                    Some((culled, words)) => {
+                        gpu_draw.deform = words;
+                        joint_signs = culled.signs;
+                        (culled.bounds, true)
+                    }
+                    None => {
+                        *bad_deform = true;
+                        (aabb, false)
+                    }
+                }
+            }
+            _ => (aabb, false),
+        };
+        // Hidden while its custom pipelines build (see `custom_shader_key`).
+        let Some((shader, padding)) =
+            self.custom_shader_key(item.material.custom.as_ref(), deformed, samples)
+        else {
+            scratch.draws[index as usize] = bytemuck::Zeroable::zeroed();
+            return None;
+        };
+        let mut world = local.transformed(&item.transform);
+        if padding > 0.0 {
+            // A vertex hook moves vertices up to `padding` world units.
+            world = Aabb {
+                min: world.min - Vec3::splat(padding),
+                max: world.max + Vec3::splat(padding),
+            };
+        }
+        // Crowds draw runs of one material: compare with the last draw's before hashing.
+        let material = match *last_material {
+            Some((params, material)) if *params == item.material => material,
+            _ => Self::material_index(scratch, &item.material),
+        };
+        *last_material = Some((&item.material, material));
+        let blend = item.material.alpha_mode == AlphaMode::Blend;
+        // A level-of-detail cross-fade discards dithered pixels, like an alpha test.
+        let fading = gpu_draw.toon[3] != 0.0;
+        let masked = matches!(item.material.alpha_mode, AlphaMode::Mask(_)) || fading;
+        // Mirrored joints (negative scale) flip the winding of the triangles they move. All
+        // joints mirrored: the whole draw is mirrored. A mix: render both faces and let
+        // the shader decide facing per vertex from the skinning matrix's determinant.
+        let model_mirrored = Mat3::from_mat4(item.transform).determinant() < 0.0;
+        let mixed_mirror = joint_signs.0 && joint_signs.1;
+        if mixed_mirror {
+            gpu_draw.alpha[2] = 1.0;
+        }
+        let sort = SortItem {
+            // Irradiance bakes see back faces (to flag them) and so render both sides.
+            double_sided: item.material.double_sided || mixed_mirror || self.gi.is_capturing(),
+            mirrored: model_mirrored != (joint_signs.1 && !joint_signs.0),
+            masked,
+            deformed,
+            shader,
+            material,
+            mesh: item.mesh.index as usize,
+            draw: index,
+            count: 1,
+        };
+        // Outlines: closed meshes only (an open mesh's hull shows through it) and opaque
+        // materials only (the hull has no alpha test).
+        let outline = item.material.stylized.has_outline()
+            && mesh.closed
+            && item.material.alpha_mode == AlphaMode::Opaque;
+        // Blended surfaces cast no shadow; masked ones cast cut-out shadows.
+        let caster = (item.cast_shadows && !blend).then(|| {
+            // Shadow batches ignore the material's culling mode: closed meshes cull the faces
+            // towards the light (same silhouette, half the work), open ones render both
+            // (`double_sided`) unless the draw asks for single-sided shadows, which cull the
+            // faces turned away from the light. That is the closed pipeline with the
+            // winding flipped (`mirrored` inverted), so it needs no pipelines of its own.
+            // Only masked and custom-shaded casters need the material.
+            let closed = mesh.closed && !masked && shader == 0 && !mixed_mirror;
+            let single_sided = !closed
+                && item.single_sided_shadows
+                && !item.material.double_sided
+                && !masked
+                && !mixed_mirror;
+            let caster = SortItem {
+                double_sided: !closed && !single_sided,
+                mirrored: (closed && sort.mirrored) || (single_sided && !sort.mirrored),
+                material: if masked || shader != 0 { material } else { 0 },
+                ..sort
+            };
+            // What the caster's depth depends on (see `shadow_cache`).
+            let contents = (!deformed && shader == 0).then(|| {
+                let mut h = FastHasher::default();
+                h.write_u32(item.mesh.index);
+                h.write_u32(item.mesh.generation);
+                // The faces cast (both, or those towards or away from the light).
+                h.write_u8(u8::from(caster.double_sided) | u8::from(caster.mirrored) << 1);
+                for v in item.transform.to_cols_array() {
+                    h.write_u32(v.to_bits());
+                }
+                if masked {
+                    scratch.material_keys[material].hash(&mut h);
+                    h.write_u32(gpu_draw.base_color[3].to_bits());
+                    h.write_u32(gpu_draw.alpha[0].to_bits());
+                    h.write_u32(gpu_draw.toon[3].to_bits());
+                }
+                h.finish()
+            });
+            (caster, contents)
+        });
+        scratch.draws[index as usize] = gpu_draw;
+        Some(PreparedDraw {
+            world,
+            sort,
+            blend,
+            outline,
+            caster,
+        })
+    }
+
+    /// The index of `material`'s bind group key in the frame's material tables, added
+    /// when new.
+    pub(super) fn material_index(scratch: &mut Scratch, material: &MaterialParams) -> usize {
+        let key = material.material_key();
+        *scratch.material_lookup.entry(key).or_insert_with(|| {
+            scratch.material_keys.push(key);
+            scratch.material_uvs.push(UvTransformUniform::new(material));
+            scratch.material_keys.len() - 1
+        })
     }
 
     /// A deformed draw's palette (validated: at most [`MAX_DRAW_JOINTS`] matrices, inside
@@ -865,8 +1301,28 @@ impl Renderer {
                 },
             );
         }
+        // Reused draws are in the buffer already (the frame prepared last uploaded them,
+        // see `plan_draw_preparation`): only the prepared ones are written.
+        if scratch.reused && !grew_draws {
+            write_draw_ranges(
+                queue,
+                &self.draw_buffer.buffer,
+                &scratch.draws,
+                &scratch.redo,
+            );
+            // The instance draws behind them are new every frame.
+            let (start, end) = (scratch.instanced.0 as usize, scratch.instanced.1 as usize);
+            if start < end {
+                queue.write_buffer(
+                    &self.draw_buffer.buffer,
+                    (start * size_of::<GpuDraw>()) as u64,
+                    bytemuck::cast_slice(&scratch.draws[start..end]),
+                );
+            }
+        } else if !draw_bytes.is_empty() {
+            queue.write_buffer(&self.draw_buffer.buffer, 0, draw_bytes);
+        }
         for (buffer, bytes) in [
-            (&self.draw_buffer.buffer, draw_bytes),
             (&self.instance_buffer.buffer, instance_bytes),
             (&self.joint_buffer.buffer, joint_bytes),
             (&self.morph_weight_buffer.buffer, weight_bytes),
@@ -877,14 +1333,15 @@ impl Renderer {
         }
     }
 
-    /// Uploads debug lines (depth-tested first, then overlay lines). Returns
-    /// `(depth-tested vertex count, total vertex count)`.
+    /// Uploads debug lines (depth-tested first, then overlay lines) and, after them, debug
+    /// triangles. Returns `(depth-tested line vertex count, line vertex count, triangle
+    /// vertex count)`.
     fn upload_lines(
         &mut self,
         ctx: &GpuContext,
         frame: &FrameDesc<'_>,
         scratch: &mut Scratch,
-    ) -> (u32, u32) {
+    ) -> (u32, u32, u32) {
         scratch.lines.clear();
         let mut depth_tested_vertices = 0;
         for depth_tested in [true, false] {
@@ -910,13 +1367,26 @@ impl Renderer {
                 depth_tested_vertices = scratch.lines.len() as u32;
             }
         }
+        let lines = scratch.lines.len() as u32;
+        for t in frame.debug_triangles {
+            if !(t.points.iter().all(|p| p.is_finite()) && t.color.is_finite()) {
+                continue;
+            }
+            let color = t.color.to_array();
+            for p in t.points {
+                scratch.lines.push(LineVertex {
+                    position: p.to_array(),
+                    color,
+                });
+            }
+        }
         let total = scratch.lines.len() as u32;
         if total > 0 {
             let bytes: &[u8] = bytemuck::cast_slice(&scratch.lines);
             self.line_buffer.ensure(&ctx.device, bytes.len() as u64);
             ctx.queue.write_buffer(&self.line_buffer.buffer, 0, bytes);
         }
-        (depth_tested_vertices, total)
+        (depth_tested_vertices, lines, total - lines)
     }
 
     fn upload_views(
@@ -996,7 +1466,10 @@ impl Renderer {
             input.cascades.len() as f32,
             1.0 / self.shadow_map.resolution as f32,
         ];
-        lights.shadow_fade = [shadow_end * 0.9, shadow_end, 0.0, 0.0];
+        // Captures pick cascades by the distance from the capture point (omnidirectional
+        // cascades, see `shadow.rs`), the regular view by view depth.
+        let radial = if self.capturing { 1.0 } else { 0.0 };
+        lights.shadow_fade = [shadow_end * 0.9, shadow_end, radial, 0.0];
         let debug = frame.debug_view;
         let ibl = finite_or(settings.ibl_intensity, 1.0).clamp(0.0, MAX_HALF);
         lights.env_params = [
@@ -1014,6 +1487,14 @@ impl Renderer {
             0.0,
         ];
         lights.env_tint = tint.extend(0.0).to_array();
+        let ibl_tint = sanitized_color(settings.ibl_tint, Vec3::ONE, 64.0);
+        lights.ibl_tint = (tint * ibl_tint * ibl)
+            .min(Vec3::splat(MAX_HALF))
+            .extend(0.0)
+            .to_array();
+        lights.ambient_light = sanitized_color(settings.ambient_light, Vec3::ZERO, MAX_HALF)
+            .extend(0.0)
+            .to_array();
         let dirs = directional_lights(frame.directional_lights);
         lights.counts = [input.local.lights.len() as u32, dirs.len() as u32, 0, 0];
         lights.local_shadow = [
@@ -1157,14 +1638,18 @@ impl Renderer {
         }
         let wb = white_balance_matrix(grading.temperature, grading.tint);
         let col = |i: usize| wb.col(i).extend(0.0).to_array();
-        let (lut_strength, lut_size, lut_min, lut_scale) = match self.lut {
+        let (lut_strength, lut_size, lut_min, lut_scale, lut_input) = match self.lut {
             Some(info) => (
                 finite_or(grading.lut_strength, 1.0).clamp(0.0, 1.0),
                 info.size as f32,
                 info.domain_min,
                 Vec3::ONE / (info.domain_max - info.domain_min).max(Vec3::splat(1e-6)),
+                match info.input {
+                    crate::lut::LutInput::Display => 0.0,
+                    crate::lut::LutInput::AcesCct => 1.0,
+                },
             ),
-            None => (0.0, 2.0, Vec3::ZERO, Vec3::ONE),
+            None => (0.0, 2.0, Vec3::ZERO, Vec3::ONE, 0.0),
         };
         let clamp3 = |v: Vec3, lo: f32, hi: f32, fallback: f32| {
             Vec3::from_array(v.to_array().map(|c| finite_or(c, fallback).clamp(lo, hi)))
@@ -1203,7 +1688,7 @@ impl Renderer {
                 if auto_exposure { 1.0 } else { 0.0 },
                 debug.shader_id() as f32,
             ],
-            lut_min: lut_min.extend(0.0).to_array(),
+            lut_min: lut_min.extend(lut_input).to_array(),
             lut_scale: lut_scale.extend(0.0).to_array(),
         };
         queue.write_buffer(&self.tonemap_buffer, 0, bytemuck::bytes_of(&tonemap));
@@ -1283,7 +1768,7 @@ impl Renderer {
             self.encode_fx_pre(encoder, &plan.fx, targets, lighting_group);
         }
         let particles = plan.debug != DebugView::Overdraw && self.has_particle_draws();
-        self.encode_forward(encoder, plan, scratch, targets, particles);
+        let history_kept = self.encode_forward(encoder, plan, scratch, targets, particles);
         // With MSAA the hulls are only in the multisampled depth: resolve it again so soft
         // particles, depth of field, lines and the wireframe see the outlines.
         if let Some(ms) = &targets.msaa
@@ -1296,7 +1781,9 @@ impl Renderer {
         if particles {
             self.encode_particles(encoder, targets);
         }
-        self.encode_ssr_history(encoder, &plan.fx, targets);
+        if !history_kept {
+            self.encode_ssr_history(encoder, &plan.fx, targets);
+        }
         mark(encoder, 4);
         if plan.auto_exposure {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1333,7 +1820,7 @@ impl Renderer {
             );
         }
         mark(encoder, 5);
-        self.encode_output(encoder, plan, targets, target);
+        self.encode_output(encoder, plan, scratch, targets, target);
         mark(encoder, 6);
     }
 
@@ -1420,7 +1907,8 @@ impl Renderer {
             let Some(set) = self.pipelines.shadow_for(batch.shader, batch.deformed) else {
                 continue;
             };
-            // Casters are marked double sided unless they are closed (see `collect_draws`).
+            // Casters are marked double sided unless they are closed or single sided; the
+            // latter use the closed pipeline of the other winding (see `prepare_draw`).
             let state = (batch.masked, batch.deformed, batch.shader, batch.variant());
             if current != Some(state) {
                 pass.set_pipeline(if batch.masked {
@@ -1446,20 +1934,30 @@ impl Renderer {
         plan: &FramePlan,
         scratch: &Scratch,
     ) {
+        let timer = self.gpu_timer.as_ref().filter(|_| !self.capturing);
         for (i, batches) in plan.cascade_batches.iter().enumerate() {
-            let mut pass = depth_pass(
-                encoder,
-                "shadow cascade pass",
-                &self.shadow_map.layer_views[i],
-                1.0,
-            );
-            let offset = (self.view_stride * (i as u64 + 1)) as u32;
-            pass.set_bind_group(0, &self.view_group, &[offset]);
-            self.draw_shadow_batches(&mut pass, batches, scratch);
+            // A cascade whose projection and casters did not change keeps its depth.
+            let Some(batches) = batches else { continue };
+            let timed = timer.and_then(|t| t.detail_start(encoder, stats::DETAIL_CASCADE + i));
+            {
+                let mut pass = depth_pass(
+                    encoder,
+                    "shadow cascade pass",
+                    &self.shadow_map.layer_views[i],
+                    1.0,
+                );
+                let offset = (self.view_stride * (i as u64 + 1)) as u32;
+                pass.set_bind_group(0, &self.view_group, &[offset]);
+                self.draw_shadow_batches(&mut pass, batches, scratch);
+            }
+            if let Some(t) = timer {
+                t.detail_end(encoder, timed);
+            }
         }
         if plan.tile_batches.iter().all(Option::is_none) {
             return;
         }
+        let timed = timer.and_then(|t| t.detail_start(encoder, stats::DETAIL_LOCAL_SHADOWS));
         // One pass over the whole atlas, keeping the tiles that are still valid: each changed
         // tile is a viewport, reset to the far depth and rendered again.
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1492,6 +1990,10 @@ impl Renderer {
             let offset = (self.view_stride * (TILE_VIEW_SLOT + i as u64)) as u32;
             pass.set_bind_group(0, &self.view_group, &[offset]);
             self.draw_shadow_batches(&mut pass, batches, scratch);
+        }
+        drop(pass);
+        if let Some(t) = timer {
+            t.detail_end(encoder, timed);
         }
     }
 
@@ -1636,6 +2138,10 @@ impl Renderer {
         }
     }
 
+    /// Records the forward pass. Returns whether it already kept the reflection history:
+    /// with volumetric fog and screen-space reflections both on, the pass is split after
+    /// the sky, so the history holds the scene before the fog (the reflecting surface
+    /// fogs what it reflects; a fogged history would fog reflections twice).
     fn encode_forward(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1643,7 +2149,7 @@ impl Renderer {
         scratch: &Scratch,
         targets: &Targets,
         particles: bool,
-    ) {
+    ) -> bool {
         let lighting_group = self
             .lighting_group
             .as_ref()
@@ -1655,27 +2161,27 @@ impl Renderer {
         } else {
             plan.clear_color
         };
+        let composite = self.fog_composite(&plan.fx, targets, plan.samples);
+        let split = !overdraw && plan.fx.ssr && composite.is_some();
+        let keep = |b: bool| {
+            if b {
+                wgpu::StoreOp::Store
+            } else {
+                wgpu::StoreOp::Discard
+            }
+        };
         // With MSAA the color resolves here unless the particle pass follows (it draws into
         // the multisampled color and resolves it); the multisampled depth is kept when the
         // particles or the post-outline depth resolve read it.
         let (color_view, resolve_target, depth_view, color_store, depth_store) = match &targets.msaa
         {
-            Some(ms) => {
-                let keep = |b: bool| {
-                    if b {
-                        wgpu::StoreOp::Store
-                    } else {
-                        wgpu::StoreOp::Discard
-                    }
-                };
-                (
-                    &ms.hdr_view,
-                    (!particles).then_some(&targets.hdr_view),
-                    &ms.depth_view,
-                    keep(particles),
-                    keep(particles || !plan.outline_batches.is_empty()),
-                )
-            }
+            Some(ms) => (
+                &ms.hdr_view,
+                (!particles).then_some(&targets.hdr_view),
+                &ms.depth_view,
+                keep(particles),
+                keep(particles || !plan.outline_batches.is_empty()),
+            ),
             None => (
                 &targets.hdr_view,
                 None,
@@ -1684,34 +2190,31 @@ impl Renderer {
                 wgpu::StoreOp::Store,
             ),
         };
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("forward pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: color_view,
-                depth_slice: None,
-                resolve_target,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: f64::from(clear.x),
-                        g: f64::from(clear.y),
-                        b: f64::from(clear.z),
-                        a: 1.0,
-                    }),
-                    store: color_store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: depth_store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
+        let clear_color = wgpu::LoadOp::Clear(wgpu::Color {
+            r: f64::from(clear.x),
+            g: f64::from(clear.y),
+            b: f64::from(clear.z),
+            a: 1.0,
         });
+        // A split pass's first half keeps everything for the second and resolves the
+        // multisampled color, which the history is blitted from.
+        let mut pass = if split {
+            forward_pass(
+                encoder,
+                "forward pass (opaque)",
+                (color_view, clear_color, wgpu::StoreOp::Store),
+                targets.msaa.as_ref().map(|_| &targets.hdr_view),
+                (depth_view, wgpu::StoreOp::Store),
+            )
+        } else {
+            forward_pass(
+                encoder,
+                "forward pass",
+                (color_view, clear_color, color_store),
+                resolve_target,
+                (depth_view, depth_store),
+            )
+        };
         pass.set_bind_group(0, &self.view_group, &[0]);
         pass.set_bind_group(2, lighting_group, &[]);
         if overdraw {
@@ -1719,7 +2222,10 @@ impl Renderer {
             let mut current_material: Option<usize> = None;
             let mut bound = None;
             for batch in plan.main_batches.iter().chain(&plan.transparent_batches) {
-                let Some(set) = self.pipelines.overdraw(batch.deformed, plan.samples) else {
+                let Some(set) =
+                    self.pipelines
+                        .overdraw_for(batch.shader, batch.deformed, plan.samples)
+                else {
                     continue;
                 };
                 pass.set_pipeline(&set[batch.variant()]);
@@ -1729,8 +2235,11 @@ impl Renderer {
                 }
                 self.draw_batch(&mut pass, batch, &mut bound);
             }
-            return;
+            return false;
         }
+        // Draw groups are timed inside the pass where the device can.
+        let timer = self.gpu_timer.as_ref().filter(|_| !self.capturing);
+        let timed = timer.and_then(|t| t.pass_detail_start(&mut pass, stats::DETAIL_OPAQUE));
         let mut current_pipeline: Option<(u32, bool, usize)> = None;
         let mut current_material: Option<usize> = None;
         let mut bound = None;
@@ -1752,6 +2261,12 @@ impl Renderer {
             }
             self.draw_batch(&mut pass, batch, &mut bound);
         }
+        if let Some(t) = timer {
+            t.pass_detail_end(&mut pass, timed);
+        }
+        let timed = (!plan.outline_batches.is_empty())
+            .then(|| timer.and_then(|t| t.pass_detail_start(&mut pass, stats::DETAIL_OPAQUE + 1)))
+            .flatten();
         // Inverted hulls of outlined materials: back faces only, so the surface itself
         // covers the hull everywhere but at the silhouette.
         let mut current_pipeline: Option<(u32, bool, bool)> = None;
@@ -1776,6 +2291,10 @@ impl Renderer {
             }
             self.draw_batch(&mut pass, batch, &mut bound);
         }
+        if let Some(t) = timer {
+            t.pass_detail_end(&mut pass, timed);
+        }
+        let timed = timer.and_then(|t| t.pass_detail_start(&mut pass, stats::DETAIL_OPAQUE + 2));
         if plan.show_skybox
             && let Some(sky) = self.pipelines.sky(plan.samples)
         {
@@ -1784,10 +2303,38 @@ impl Renderer {
             pass.set_bind_group(1, sky_group, &[]);
             pass.draw(0..3, 0..1);
         }
-        // Volumetric fog over the opaque scene and the sky (transparents fog themselves).
-        if self.draw_fog_composite(&mut pass, &plan.fx, targets, plan.samples) {
-            pass.set_bind_group(0, &self.view_group, &[0]);
+        let mut timed = timed;
+        if split {
+            // The opaque scene and the sky, unfogged, become the next frame's reflection
+            // source; the fog and the transparents continue in a second pass.
+            if let Some(t) = timer {
+                t.pass_detail_end(&mut pass, timed);
+            }
+            drop(pass);
+            self.encode_ssr_history(encoder, &plan.fx, targets);
+            pass = forward_pass(
+                encoder,
+                "forward pass (fog and transparents)",
+                (color_view, wgpu::LoadOp::Load, color_store),
+                resolve_target,
+                (depth_view, depth_store),
+            );
+            pass.set_bind_group(2, lighting_group, &[]);
+            timed = timer.and_then(|t| t.pass_detail_start(&mut pass, stats::DETAIL_OPAQUE + 2));
         }
+        // Volumetric fog over the opaque scene and the sky (transparents fog themselves).
+        if let Some((pipeline, group)) = composite {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        pass.set_bind_group(0, &self.view_group, &[0]);
+        if let Some(t) = timer {
+            t.pass_detail_end(&mut pass, timed);
+        }
+        let timed = (!plan.transparent_batches.is_empty())
+            .then(|| timer.and_then(|t| t.pass_detail_start(&mut pass, stats::DETAIL_OPAQUE + 3)))
+            .flatten();
         // Alpha-blended surfaces last, back to front over the opaque scene and the sky.
         let mut current_pipeline: Option<(u32, bool, usize)> = None;
         let mut current_material: Option<usize> = None;
@@ -1810,6 +2357,10 @@ impl Renderer {
             }
             self.draw_batch(&mut pass, batch, &mut bound);
         }
+        if let Some(t) = timer {
+            t.pass_detail_end(&mut pass, timed);
+        }
+        split
     }
 
     fn encode_bloom(
@@ -1854,6 +2405,7 @@ impl Renderer {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         plan: &FramePlan,
+        scratch: &Scratch,
         targets: &Targets,
         target: &wgpu::TextureView,
     ) {
@@ -1891,7 +2443,7 @@ impl Renderer {
         }
 
         let wireframe = plan.debug == DebugView::Wireframe;
-        if plan.line_vertices == 0 && !wireframe {
+        if plan.line_vertices == 0 && plan.triangle_vertices == 0 && !wireframe {
             return;
         }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1920,17 +2472,30 @@ impl Renderer {
         pass.set_bind_group(0, &self.view_group, &[0]);
         if wireframe {
             for batch in plan.main_batches.iter().chain(&plan.transparent_batches) {
-                let Some(pipeline) = self.pipelines.wire(plan.format, batch.deformed) else {
+                let Some((pipeline, custom)) =
+                    self.pipelines
+                        .wire_for(batch.shader, plan.format, batch.deformed)
+                else {
                     continue;
                 };
                 pass.set_pipeline(pipeline);
+                if custom {
+                    // The shader's `vertex` function may read the material.
+                    pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
+                }
                 self.draw_wire_batch(&mut pass, batch);
             }
         }
-        if plan.line_vertices == 0 {
+        if plan.line_vertices == 0 && plan.triangle_vertices == 0 {
             return;
         }
         pass.set_vertex_buffer(0, self.line_buffer.buffer.slice(..));
+        // Triangles (fills) first, so the lines outlining them stay on top.
+        if plan.triangle_vertices > 0 {
+            pass.set_pipeline(&output.triangles_depth);
+            let first = plan.line_vertices;
+            pass.draw(first..first + plan.triangle_vertices, 0..1);
+        }
         if plan.depth_line_vertices > 0 {
             pass.set_pipeline(&output.lines_depth);
             pass.draw(0..plan.depth_line_vertices, 0..1);
@@ -1939,6 +2504,30 @@ impl Renderer {
             pass.set_pipeline(&output.lines_overlay);
             pass.draw(plan.depth_line_vertices..plan.line_vertices, 0..1);
         }
+    }
+
+    /// Resamples a frame rendered at the [render scale](super::Renderer::set_render_scale)
+    /// into the output `target`.
+    pub(super) fn record_resample(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        plan: &FramePlan,
+        scaled: &super::scale::ScaledOutput,
+        target: &wgpu::TextureView,
+        upscale: bool,
+    ) {
+        let pipeline = if upscale {
+            &plan.output.upscale
+        } else {
+            &plan.output.downscale
+        };
+        fullscreen_pass(
+            encoder,
+            "render scale resample",
+            target,
+            Some((pipeline, &scaled.group)),
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+        );
     }
 
     /// A mesh's index buffer and its first index in it.
@@ -2084,7 +2673,8 @@ pub(super) struct FramePlan {
     outline_batches: Vec<Batch>,
     /// The depth-of-field pass runs and the tonemap pass reads its output.
     dof_active: bool,
-    cascade_batches: Vec<Vec<Batch>>,
+    /// Each sun cascade's batches; `None` keeps the cascade's depth (`cascade_cache`).
+    cascade_batches: Vec<Option<Vec<Batch>>>,
     /// Caster batches of each local shadow atlas tile.
     /// Batches of every planned atlas tile; `None` for tiles whose depth is reused.
     tile_batches: Vec<Option<Vec<Batch>>>,
@@ -2099,6 +2689,8 @@ pub(super) struct FramePlan {
     clear_color: Vec3,
     depth_line_vertices: u32,
     line_vertices: u32,
+    /// Debug triangle vertices, after the line vertices in the line buffer.
+    triangle_vertices: u32,
 }
 
 /// Sanitized camera matrices for one frame.
@@ -2171,6 +2763,45 @@ fn depth_pass<'e>(
     })
 }
 
+/// A frustum holding everything within `radius` of `center` (every direction): the light
+/// selection of a capture, shared by its six faces.
+fn omni_frustum(center: Vec3, radius: f32) -> Frustum {
+    let r = finite_or(radius, 1.0).clamp(1e-3, 1e7);
+    let proj = glam::camera::rh::proj::directx::orthographic(-r, r, -r, r, -r, r);
+    Frustum::from_view_proj(&(proj * Mat4::from_translation(-center)))
+}
+
+/// Begins (a part of) the forward pass: one HDR color attachment, optionally resolved, and
+/// the prepass depth, loaded.
+fn forward_pass<'e>(
+    encoder: &'e mut wgpu::CommandEncoder,
+    label: &str,
+    (view, load, store): (&wgpu::TextureView, wgpu::LoadOp<wgpu::Color>, wgpu::StoreOp),
+    resolve_target: Option<&wgpu::TextureView>,
+    (depth_view, depth_store): (&wgpu::TextureView, wgpu::StoreOp),
+) -> wgpu::RenderPass<'e> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target,
+            ops: wgpu::Operations { load, store },
+        })],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: depth_view,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: depth_store,
+            }),
+            stencil_ops: None,
+        }),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    })
+}
+
 /// Records a render pass with one color attachment, optionally drawing a fullscreen triangle.
 fn fullscreen_pass(
     encoder: &mut wgpu::CommandEncoder,
@@ -2223,9 +2854,68 @@ fn aabb_sphere_overlap(aabb: &Aabb, center: Vec3, radius: f32) -> bool {
     (closest - center).length_squared() <= radius * radius
 }
 
+/// Draws apart by at most this many are written in one range (rewriting a few unchanged
+/// ones costs less than another write).
+const DRAW_RANGE_GAP: u32 = 16;
+
+/// Most separate ranges [`write_draw_ranges`] writes; past it, one range from the first
+/// draw to the last.
+const MAX_DRAW_RANGES: usize = 64;
+
+/// Writes the draws at `indices` (ascending) of `draws` to `buffer`, nearby ones merged
+/// into one write.
+fn write_draw_ranges(
+    queue: &wgpu::Queue,
+    buffer: &wgpu::Buffer,
+    draws: &[GpuDraw],
+    indices: &[u32],
+) {
+    for (start, end) in draw_ranges(indices, DRAW_RANGE_GAP, MAX_DRAW_RANGES) {
+        let (start, end) = (start as usize, (end as usize).min(draws.len()));
+        if start < end {
+            let offset = (start * size_of::<GpuDraw>()) as u64;
+            queue.write_buffer(buffer, offset, bytemuck::cast_slice(&draws[start..end]));
+        }
+    }
+}
+
+/// The half-open ranges covering `indices` (ascending), merging indices at most `gap`
+/// apart; when that leaves more than `max` ranges, the one range from the first to the
+/// last index.
+fn draw_ranges(indices: &[u32], gap: u32, max: usize) -> Vec<(u32, u32)> {
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for &i in indices {
+        match ranges.last_mut() {
+            Some((_, end)) if i <= end.saturating_add(gap) => *end = (*end).max(i + 1),
+            _ => ranges.push((i, i + 1)),
+        }
+    }
+    if ranges.len() > max
+        && let (Some(first), Some(last)) = (ranges.first(), ranges.last())
+    {
+        return vec![(first.0, last.1)];
+    }
+    ranges
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draw_ranges_merge_nearby_draws() {
+        assert_eq!(draw_ranges(&[], 16, 64), vec![]);
+        assert_eq!(draw_ranges(&[3], 16, 64), vec![(3, 4)]);
+        assert_eq!(
+            draw_ranges(&[0, 1, 2, 10, 40], 16, 64),
+            vec![(0, 11), (40, 41)]
+        );
+        assert_eq!(draw_ranges(&[0, 100, 200], 16, 2), vec![(0, 201)]);
+        assert_eq!(
+            draw_ranges(&[0, 100, 200], 16, 3),
+            vec![(0, 1), (100, 101), (200, 201)]
+        );
+    }
 
     #[test]
     fn sanitizers() {

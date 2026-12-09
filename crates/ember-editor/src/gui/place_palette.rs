@@ -619,6 +619,7 @@ mod tests {
             point: p,
             normal: Vec3::Y,
             distance: 1.0,
+            primitive: None,
         }
     }
 
@@ -797,6 +798,7 @@ mod tests {
             point: Vec3::new(5.0, 1.5, 0.0),
             normal: Vec3::X,
             distance: 1.0,
+            primitive: None,
         };
         let cube = place(&mut core, &mut ui, &PaletteItem::Preset("Cube"), &wall).unwrap();
         let p = core.world.global_transform(cube).translation();

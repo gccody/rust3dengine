@@ -8,6 +8,13 @@
 //! (absolute, or leaving the model's folder) are skipped with a warning rather than
 //! followed.
 //!
+//! A folder imports everything below it (hidden files and symbolic links aside) with its
+//! layout kept, into a new folder of the same name (under the destination, or `assets/`),
+//! so a model kit's `.gltf` files, textures and sub-folders keep finding each other. A
+//! Wavefront `.obj` is converted to a `.glb` on the way in
+//! ([`ember_runtime::renderer::obj_import`]), with its `.mtl` materials and their textures
+//! embedded; FBX is not supported (see `docs/renderer.md`, *Model formats*).
+//!
 //! Models get *import settings* stored next to them in `<model>.import.ron`: a uniform
 //! scale (centimetre models), the source's up axis (Z-up exports from CAD and some DCC
 //! tools) and the material assets extracted from the model. The file is the model's memory:
@@ -18,8 +25,10 @@
 //!
 //! Geometry settings apply on every load, but placed instances store their generated levels
 //! of detail in a [`Lod`] component, by node index. Saving a model's settings therefore
-//! rewrites the `Lod` of its instances in the open scene (one undo step) to the new layout:
-//! levels added, dropped or removed with the setting.
+//! rewrites the `Lod` of its instances in the open scene (one undo step) to the new layout,
+//! levels added, dropped or removed with the setting, and does the same in the project's
+//! other scene and prefab files on disk (instances there would otherwise keep levels that no
+//! longer exist until placed again).
 
 use std::collections::BTreeSet;
 use std::io;
@@ -29,6 +38,7 @@ use ember_runtime::core::assets::{AssetSource, normalize_path, resolve_relative}
 use ember_runtime::core::fsutil::atomic_create_with;
 use ember_runtime::core::glam::Vec3;
 use ember_runtime::core::lookdev;
+use ember_runtime::core::scene::{Prefab, SceneFile};
 use ember_runtime::core::{EntityId, Lod, MeshRenderer, MeshSource};
 use serde::Serialize;
 
@@ -36,8 +46,8 @@ use super::{EditorCore, EditorError, EditorResult, invalid};
 
 pub use ember_runtime::core::import_settings::{
     CollisionImport, ColorSpace, IMPORT_SUFFIX, ModelImportSettings, NormalsImport, TEXTURE_SIZES,
-    TangentsImport, TextureImportSettings, UpAxis, has_import_settings, is_import_settings,
-    is_model_path, is_texture_path, settings_path,
+    TangentsImport, TextureCompression, TextureImportSettings, UpAxis, has_import_settings,
+    is_import_settings, is_model_path, is_texture_path, settings_path,
 };
 
 /// Largest file accepted by an import.
@@ -60,6 +70,9 @@ pub struct ImportOptions {
     pub up_axis: UpAxis,
     /// Extract imported models' materials (and textures) into material assets.
     pub extract_materials: bool,
+    /// Folders whose layout is kept: files below one of them import into a new folder of
+    /// its name with their sub-folders (folders given as sources are added on their own).
+    pub folders: Vec<PathBuf>,
 }
 
 impl Default for ImportOptions {
@@ -69,6 +82,7 @@ impl Default for ImportOptions {
             scale: 1.0,
             up_axis: UpAxis::Y,
             extract_materials: false,
+            folders: Vec::new(),
         }
     }
 }
@@ -93,7 +107,11 @@ pub struct TextureInfo {
     pub srgb_as_color: bool,
     /// Sampled as sRGB where data is expected (normal, roughness, occlusion).
     pub srgb_as_data: bool,
-    /// GPU memory of the loaded texture in bytes (RGBA8, with its mipmaps).
+    /// Stored block-compressed (BC7, or BC5 where it is a normal map) on devices with BC
+    /// support.
+    pub compressed: bool,
+    /// GPU memory of the loaded texture in bytes, with its mipmaps (compressed where
+    /// [`Self::compressed`]; normal maps take the same as BC7).
     pub gpu_bytes: u64,
 }
 
@@ -116,6 +134,19 @@ pub struct ImportReport {
     pub textures: Vec<String>,
     /// Problems that did not stop the import (skipped URIs, failed extraction).
     pub warnings: Vec<String>,
+    /// Files converted on the way in (`model.obj -> assets/models/model.glb`).
+    pub converted: Vec<String>,
+}
+
+/// Where one file of an import goes.
+#[derive(Clone, Copy, Debug)]
+struct ImportTarget<'a> {
+    /// Project folder (`None`: a folder per file type).
+    dir: Option<&'a str>,
+    /// The file is part of a kept folder layout: a `.gltf` stays beside its files.
+    keep_layout: bool,
+    /// Every file of the import (dependencies among them are not copied twice).
+    listed: &'a BTreeSet<PathBuf>,
 }
 
 /// The folder a file of this name goes to when the import names none.
@@ -124,7 +155,7 @@ pub fn default_import_dir(file_name: &str) -> &'static str {
     let ends = |exts: &[&str]| exts.iter().any(|e| lower.ends_with(e));
     if ends(&[".spk"]) {
         "scripts"
-    } else if ends(&[".glb", ".gltf"]) {
+    } else if ends(&[".glb", ".gltf", ".obj"]) {
         "assets/models"
     } else if ends(&[".png", ".jpg", ".jpeg"]) {
         "assets/textures"
@@ -338,6 +369,80 @@ fn source_file_name(src: &Path) -> EditorResult<String> {
     Ok(name.to_string())
 }
 
+/// Largest `.obj` file converted on import.
+const MAX_OBJ_BYTES: u64 = 1024 * 1024 * 1024;
+/// Deepest folder level an imported folder is searched to.
+const MAX_FOLDER_DEPTH: usize = 32;
+
+/// Whether `path` is a folder (not a symbolic link to one).
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+/// Every file below `root` that an import takes, sorted (hidden entries, symbolic links
+/// and anything deeper than [`MAX_FOLDER_DEPTH`] levels skipped), at most `limit`. The
+/// second value is true when more files were left out.
+pub fn collect_folder(root: &Path, limit: usize) -> (Vec<PathBuf>, bool) {
+    let mut out = Vec::new();
+    let mut more = false;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(std::fs::DirEntry::file_name);
+        let mut subdirs = Vec::new();
+        for e in entries {
+            let name = e.file_name();
+            if name
+                .to_str()
+                .is_none_or(|n| n.starts_with('.') || is_import_settings(n))
+            {
+                continue;
+            }
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_dir() && depth < MAX_FOLDER_DEPTH {
+                subdirs.push(e.path());
+            } else if kind.is_file() {
+                if out.len() >= limit {
+                    more = true;
+                    break;
+                }
+                out.push(e.path());
+            }
+        }
+        // Depth first, in name order.
+        stack.extend(subdirs.into_iter().rev().map(|d| (d, depth + 1)));
+    }
+    out.sort();
+    (out, more)
+}
+
+/// Reads a file an `.obj` or `.mtl` names, relative to the model's folder: a path that is
+/// absolute or leaves the folder (exporters write full paths of the machine they ran on)
+/// is looked up by its file name in the folder instead.
+fn read_beside(src_dir: &Path, rel: &str) -> Result<Vec<u8>, String> {
+    let rel = rel.replace('\\', "/");
+    let safe = normalize_path(&rel).ok().filter(|_| !rel.starts_with('/'));
+    let mut candidates: Vec<String> = safe.into_iter().collect();
+    if let Some(name) = rel
+        .rsplit('/')
+        .next()
+        .filter(|n| !n.is_empty() && *n != "..")
+        && !candidates.iter().any(|c| c == name)
+    {
+        candidates.push(name.to_string());
+    }
+    for c in candidates {
+        let from = src_dir.join(&c);
+        if dependency_ok(src_dir, &from) {
+            return std::fs::read(&from).map_err(|e| e.to_string());
+        }
+    }
+    Err("not found beside the model (or a symbolic link, or too large)".into())
+}
+
 /// The format (PNG or JPEG) of an image file from its first bytes, and its dimensions read
 /// from the header alone (no pixels are decoded).
 fn image_header(bytes: &[u8]) -> (Option<&'static str>, Result<(u32, u32), String>) {
@@ -371,7 +476,8 @@ impl EditorCore {
     /// Placement settings (scale, up axis, materials, colliders) apply to placements made
     /// afterwards; geometry settings (normals, tangents, optimisation, levels of detail)
     /// apply to every load, so instances already in scenes reload with them. The [`Lod`]
-    /// components of the model's instances in the open scene are rewritten to the new
+    /// components of the model's instances in the open scene (and in closed scenes and
+    /// prefabs, [`EditorCore::sync_model_lods_in_files`]) are rewritten to the new
     /// levels of detail ([`EditorCore::sync_model_lods`]).
     pub fn set_model_import_settings(
         &mut self,
@@ -403,6 +509,16 @@ impl EditorCore {
                 );
             }
         }
+        let files = self.sync_model_lods_in_files(&model);
+        if !files.is_empty() {
+            self.log.info(
+                "editor",
+                format!(
+                    "updated the levels of detail of {model} in {}",
+                    files.join(", ")
+                ),
+            );
+        }
         Ok(settings)
     }
 
@@ -423,35 +539,11 @@ impl EditorCore {
         let world = self.active_world();
         let mut plan: Vec<(EntityId, Option<Lod>)> = Vec::new();
         for id in world.entities() {
-            let Some(node) = world.get::<MeshRenderer>(id).and_then(|mr| match &mr.mesh {
-                MeshSource::Gltf { path, node } if path == model => Some(*node),
-                _ => None,
-            }) else {
+            let Some(mr) = world.get::<MeshRenderer>(id) else {
                 continue;
             };
             let current = world.get::<Lod>(id).as_deref().cloned();
-            let from_model =
-                |m: &MeshSource| matches!(m, MeshSource::Gltf { path, .. } if path == model);
-            if current
-                .as_ref()
-                .is_some_and(|l| !l.levels.iter().all(|level| from_model(&level.mesh)))
-            {
-                continue;
-            }
-            let wanted = groups.iter().find(|g| g.primary == node).map(|g| {
-                let mut lod = ember_runtime::lod::group_component(g, model);
-                if let Some(old) = &current {
-                    for (new, previous) in lod.levels.iter_mut().zip(&old.levels) {
-                        new.screen_size = previous.screen_size;
-                    }
-                    lod.cull_screen_size = old.cull_screen_size;
-                    lod.cull_distance = old.cull_distance;
-                    lod.hysteresis = old.hysteresis;
-                    lod.force_level = old.force_level;
-                }
-                lod
-            });
-            if wanted != current {
+            if let Some(wanted) = synced_lod(model, &groups, &mr, current.as_ref()) {
                 plan.push((id, wanted));
             }
         }
@@ -471,6 +563,91 @@ impl EditorCore {
             Ok(())
         })?;
         Ok(count)
+    }
+
+    /// [`Self::sync_model_lods`] for the scenes and prefabs that are not open: their files
+    /// are rewritten (atomically, not undoable; the files the editor has open are left to
+    /// it), so instances there draw the model's new levels too. A file that cannot be read
+    /// or parsed is skipped with a console warning. Returns the rewritten paths, sorted.
+    pub fn sync_model_lods_in_files(&mut self, model: &str) -> Vec<String> {
+        let layout = match ember_runtime::render::load_model_nodes(self.assets.as_ref(), model) {
+            Ok(layout) => layout,
+            Err(e) => {
+                self.log.warn(
+                    "editor",
+                    format!("could not update the levels of detail of {model}: {e}"),
+                );
+                return Vec::new();
+            }
+        };
+        let groups = ember_runtime::lod::lod_groups(&layout.nodes);
+        let mut open = vec![self.scene_path.clone()];
+        open.extend(self.waiting_scene_path());
+        open.extend(self.prefab_mode.as_ref().map(|m| m.path.clone()));
+        // A file mentions the model by its quoted path (plain or escaped, see
+        // `usages::escape_quoted`); others are not parsed at all.
+        let quoted = [
+            format!("\"{model}\""),
+            format!("\"{}\"", super::usages::escape_quoted(model)),
+        ];
+        let mut changed = Vec::new();
+        for file in self.assets.list() {
+            let scene = file.ends_with(".scene.ron");
+            if !(scene || file.ends_with(".prefab.ron"))
+                || open.contains(&file)
+                || file.split('/').any(|s| s.starts_with('.'))
+            {
+                continue;
+            }
+            let Ok(text) = self.assets.read_string(&file) else {
+                continue;
+            };
+            if !quoted.iter().any(|q| text.contains(q.as_str())) {
+                continue;
+            }
+            let rewritten = if scene {
+                SceneFile::from_ron(&text).and_then(|mut doc| {
+                    let n = sync_records(model, &groups, &mut doc.entities);
+                    if n == 0 {
+                        Ok(None)
+                    } else {
+                        doc.to_ron().map(Some)
+                    }
+                })
+            } else {
+                Prefab::from_ron(&text).and_then(|mut doc| {
+                    let n = sync_records(model, &groups, &mut doc.entities);
+                    if n == 0 {
+                        Ok(None)
+                    } else {
+                        doc.to_ron().map(Some)
+                    }
+                })
+            };
+            match rewritten {
+                Ok(None) => {}
+                Ok(Some(new)) => match self.write_asset_text(&file, &new) {
+                    Ok(()) => {
+                        self.prefabs.invalidate(&file);
+                        changed.push(file);
+                    }
+                    Err(e) => {
+                        self.log.warn(
+                            "editor",
+                            format!("could not update the levels of detail in {file}: {e}"),
+                        );
+                    }
+                },
+                Err(e) => {
+                    self.log.warn(
+                        "editor",
+                        format!("levels of detail of {model} not updated in {file}: {e}"),
+                    );
+                }
+            }
+        }
+        changed.sort();
+        changed
     }
 
     /// The settings a change to a model's import settings starts from: the stored ones, or
@@ -597,16 +774,25 @@ impl EditorCore {
             Err(e) => return Err(invalid(format!("{texture}: {e}"))),
         };
         let (loaded_width, loaded_height) = settings.loaded_size(width, height);
-        let mut gpu_bytes = 0u64;
-        let (mut w, mut h) = (u64::from(loaded_width), u64::from(loaded_height));
-        loop {
-            gpu_bytes += w * h * 4;
-            if !settings.mipmaps || (w <= 1 && h <= 1) {
-                break;
+        let compressed = settings.compresses();
+        let gpu_bytes = if compressed {
+            use ember_runtime::renderer::texture_compress::{block_aligned_size, level_bytes};
+            let (w, h) = block_aligned_size(loaded_width, loaded_height);
+            let levels = 32 - w.max(h).leading_zeros();
+            (0..levels).map(|l| level_bytes(w, h, l) as u64).sum()
+        } else {
+            let mut bytes = 0u64;
+            let (mut w, mut h) = (u64::from(loaded_width), u64::from(loaded_height));
+            loop {
+                bytes += w * h * 4;
+                if !settings.mipmaps || (w <= 1 && h <= 1) {
+                    break;
+                }
+                w = (w / 2).max(1);
+                h = (h / 2).max(1);
             }
-            w = (w / 2).max(1);
-            h = (h / 2).max(1);
-        }
+            bytes
+        };
         Ok(TextureInfo {
             width,
             height,
@@ -617,6 +803,7 @@ impl EditorCore {
                 .map(str::to_string),
             srgb_as_color: settings.srgb(&texture, true),
             srgb_as_data: settings.srgb(&texture, false),
+            compressed,
             gpu_bytes,
         })
     }
@@ -668,8 +855,75 @@ impl EditorCore {
         let mut report = ImportReport::default();
         let mut errors = Vec::new();
         let mut taken = BTreeSet::new();
+        // Folders given as sources import everything below them, keeping their layout.
+        let mut roots: Vec<PathBuf> = options.folders.clone();
+        let mut files: Vec<PathBuf> = Vec::new();
         for src in sources {
-            match self.import_one(src, dest_dir.as_deref(), options, &mut report, &mut taken) {
+            if is_real_dir(src) {
+                let (found, more) = collect_folder(src, MAX_IMPORT_FILES + 1);
+                if more {
+                    return Err(invalid(format!(
+                        "{} holds more than {MAX_IMPORT_FILES} files",
+                        src.display()
+                    )));
+                }
+                roots.push(src.clone());
+                files.extend(found);
+            } else {
+                files.push(src.clone());
+            }
+        }
+        let mut seen = BTreeSet::new();
+        files.retain(|f| seen.insert(f.clone()));
+        if files.is_empty() {
+            return Err(invalid("the folders hold no files to import"));
+        }
+        if files.len() > MAX_IMPORT_FILES {
+            return Err(invalid(format!(
+                "at most {MAX_IMPORT_FILES} files can be imported at once"
+            )));
+        }
+        // Each kept folder gets a new project folder of its name.
+        let base = dest_dir.clone().unwrap_or_else(|| "assets".to_string());
+        let mut root_dirs: Vec<(PathBuf, String)> = Vec::new();
+        roots.sort();
+        roots.dedup();
+        for root in &roots {
+            if !files.iter().any(|f| f.starts_with(root)) {
+                continue;
+            }
+            let name = root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.starts_with('.'))
+                .unwrap_or("imported");
+            let folder = free_path(self, &base, name, &taken)?;
+            taken.insert(folder.clone());
+            root_dirs.push((root.clone(), folder));
+        }
+        let listed: BTreeSet<PathBuf> = files.iter().cloned().collect();
+        for src in &files {
+            // The innermost kept folder decides where the file goes.
+            let layout = root_dirs
+                .iter()
+                .filter(|(r, _)| src.starts_with(r))
+                .max_by_key(|(r, _)| r.components().count())
+                .and_then(|(root, folder)| {
+                    let rel = src.parent()?.strip_prefix(root).ok()?;
+                    let mut dir = folder.clone();
+                    for c in rel.components() {
+                        dir.push('/');
+                        dir.push_str(&project_file_name(c.as_os_str().to_str()?));
+                    }
+                    Some(dir)
+                });
+            let dir = layout.as_deref().or(dest_dir.as_deref());
+            let ctx = ImportTarget {
+                dir,
+                keep_layout: layout.is_some(),
+                listed: &listed,
+            };
+            match self.import_one(src, ctx, options, &mut report, &mut taken) {
                 Ok(()) => {}
                 Err(e) => errors.push(e.to_string()),
             }
@@ -689,16 +943,21 @@ impl EditorCore {
     fn import_one(
         &mut self,
         src: &Path,
-        dest_dir: Option<&str>,
+        target: ImportTarget<'_>,
         options: &ImportOptions,
         report: &mut ImportReport,
         taken: &mut BTreeSet<String>,
     ) -> EditorResult<()> {
         let name = source_file_name(src)?;
-        let dir = dest_dir
+        let dir = target
+            .dir
             .unwrap_or_else(|| default_import_dir(&name))
             .to_string();
         let lower = name.to_ascii_lowercase();
+        if ember_runtime::renderer::obj_import::is_obj_path(&lower) {
+            let model_path = self.import_obj(src, &name, &dir, report, taken)?;
+            return self.store_model_settings(&model_path, options, report);
+        }
         // A .gltf with external files goes into a folder of its own with them.
         let deps = if lower.ends_with(".gltf") {
             let size = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
@@ -720,7 +979,16 @@ impl EditorCore {
         } else {
             Vec::new()
         };
-        let model_path = if deps.is_empty() {
+        // Files imported in their own right (a kept folder layout) are not copied again
+        // as dependencies.
+        let deps: Vec<String> = deps
+            .into_iter()
+            .filter(|d| {
+                !src.parent()
+                    .is_some_and(|p| target.listed.contains(&p.join(d)))
+            })
+            .collect();
+        let model_path = if deps.is_empty() || target.keep_layout {
             free_path(self, &dir, &name, taken)?
         } else {
             let folder = free_path(self, &dir, file_stem(&name), taken)?;
@@ -757,8 +1025,61 @@ impl EditorCore {
         taken.insert(model_path.clone());
         report.dependencies.extend(copied_deps);
         report.imported.push(model_path.clone());
+        self.store_model_settings(&model_path, options, report)
+    }
 
-        if is_model_path(&model_path) {
+    /// Converts an `.obj` (with its materials and textures) to a `.glb` in `dir`; returns
+    /// the model's project path.
+    fn import_obj(
+        &mut self,
+        src: &Path,
+        name: &str,
+        dir: &str,
+        report: &mut ImportReport,
+        taken: &mut BTreeSet<String>,
+    ) -> EditorResult<String> {
+        let size = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+        if size > MAX_OBJ_BYTES {
+            return Err(invalid(format!(
+                "{name} is larger than {} MB",
+                MAX_OBJ_BYTES >> 20
+            )));
+        }
+        let bytes = std::fs::read(src).map_err(|e| invalid(format!("{}: {e}", src.display())))?;
+        let src_dir = src.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let converted = ember_runtime::renderer::obj_import::obj_to_glb(&bytes, &mut |rel| {
+            read_beside(&src_dir, rel)
+        })
+        .map_err(|e| invalid(format!("{name}: {e}")))?;
+        report
+            .warnings
+            .extend(converted.warnings.iter().map(|w| format!("{name}: {w}")));
+        let model_path = free_path(self, dir, &format!("{}.glb", file_stem(name)), taken)?;
+        let (_, full) = super::writable_path(&self.assets, &model_path)?;
+        if let Some(d) = full.parent() {
+            std::fs::create_dir_all(d).map_err(|e| EditorError::Io(e.to_string()))?;
+        }
+        atomic_create_with(&full, |file| {
+            use std::io::Write as _;
+            file.write_all(&converted.glb)
+        })
+        .map_err(|e| EditorError::Io(format!("{model_path}: {e}")))?;
+        taken.insert(model_path.clone());
+        report.imported.push(model_path.clone());
+        report.converted.push(format!("{name} -> {model_path}"));
+        Ok(model_path)
+    }
+
+    /// Stores an imported model's import settings (scale, up axis and, when asked, the
+    /// extracted materials); other files are left alone.
+    fn store_model_settings(
+        &mut self,
+        model_path: &str,
+        options: &ImportOptions,
+        report: &mut ImportReport,
+    ) -> EditorResult<()> {
+        if is_model_path(model_path) {
+            let model_path = model_path.to_string();
             let mut settings = ModelImportSettings {
                 scale: options.scale,
                 up_axis: options.up_axis,
@@ -769,6 +1090,10 @@ impl EditorCore {
                     Ok(extracted) => {
                         settings.materials =
                             extracted.materials.iter().cloned().map(Some).collect();
+                        settings.material_names = self
+                            .model_materials(&model_path)
+                            .map(|m| m.keys.clone())
+                            .unwrap_or_default();
                         report.materials.extend(extracted.materials);
                         report.textures.extend(extracted.textures);
                     }
@@ -819,6 +1144,59 @@ impl EditorCore {
             );
         }
     }
+}
+
+/// The `Lod` a mesh renderer of `model` should have after the model's node layout changed
+/// (its `groups`): what placing it again would give it, keeping the existing tuning (screen
+/// sizes of the levels that remain, culling, hysteresis, a forced level). `None` when
+/// nothing changes: not an instance of `model`, already up to date, or a `Lod` that also
+/// lists meshes from elsewhere (set up by hand, left alone). `Some(None)` removes the `Lod`.
+fn synced_lod(
+    model: &str,
+    groups: &[ember_runtime::lod::LodGroup],
+    mr: &MeshRenderer,
+    current: Option<&Lod>,
+) -> Option<Option<Lod>> {
+    let node = match &mr.mesh {
+        MeshSource::Gltf { path, node } if path == model => *node,
+        _ => return None,
+    };
+    let from_model = |m: &MeshSource| matches!(m, MeshSource::Gltf { path, .. } if path == model);
+    if current.is_some_and(|l| !l.levels.iter().all(|level| from_model(&level.mesh))) {
+        return None;
+    }
+    let wanted = groups.iter().find(|g| g.primary == node).map(|g| {
+        let mut lod = ember_runtime::lod::group_component(g, model);
+        if let Some(old) = current {
+            for (new, previous) in lod.levels.iter_mut().zip(&old.levels) {
+                new.screen_size = previous.screen_size;
+            }
+            lod.cull_screen_size = old.cull_screen_size;
+            lod.cull_distance = old.cull_distance;
+            lod.hysteresis = old.hysteresis;
+            lod.force_level = old.force_level;
+        }
+        lod
+    });
+    (wanted.as_ref() != current).then_some(wanted)
+}
+
+/// Applies [`synced_lod`] to the entity records of a scene or prefab file. Returns how many
+/// changed.
+fn sync_records(
+    model: &str,
+    groups: &[ember_runtime::lod::LodGroup],
+    records: &mut [ember_runtime::core::world::EntityRecord],
+) -> usize {
+    let mut changed = 0;
+    for r in records {
+        let Some(mr) = &r.mesh_renderer else { continue };
+        if let Some(wanted) = synced_lod(model, groups, mr, r.lod.as_ref()) {
+            r.lod = wanted;
+            changed += 1;
+        }
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -1289,5 +1667,139 @@ mod tests {
         assert!(is_import_settings("m/a.GLB.import.ron"));
         assert_eq!(default_import_dir("x.material.ron"), "assets/materials");
         assert_eq!(default_import_dir("Song.OGG"), "assets/audio");
+    }
+
+    /// A folder imports everything below it with its layout: a `.gltf` stays beside its
+    /// buffers and images (copied once), hidden files stay behind.
+    #[test]
+    fn folders_import_with_their_layout() {
+        let (d, mut core) = core();
+        let src = tempfile::tempdir().unwrap();
+        let kit = src.path().join("Fence Kit");
+        std::fs::create_dir_all(kit.join("models/tex")).unwrap();
+        std::fs::create_dir_all(kit.join(".git")).unwrap();
+        std::fs::write(kit.join(".git/HEAD"), b"ref").unwrap();
+        std::fs::write(kit.join(".DS_Store"), b"x").unwrap();
+        std::fs::write(kit.join("readme.txt"), b"hi").unwrap();
+        std::fs::write(kit.join("models/post.bin"), b"bin").unwrap();
+        std::fs::write(kit.join("models/tex/wood.png"), b"png").unwrap();
+        std::fs::write(
+            kit.join("models/post.gltf"),
+            br#"{"asset":{"version":"2.0"},"buffers":[{"uri":"post.bin","byteLength":3}],
+                "images":[{"uri":"tex/wood.png"}]}"#,
+        )
+        .unwrap();
+        let (found, more) = collect_folder(&kit, 100);
+        assert!(!more);
+        assert_eq!(found.len(), 4, "{found:?}");
+        assert!(collect_folder(&kit, 2).1, "more than the limit");
+
+        let r = core
+            .import_files(std::slice::from_ref(&kit), &ImportOptions::default())
+            .unwrap();
+        let mut imported = r.imported.clone();
+        imported.sort();
+        assert_eq!(
+            imported,
+            [
+                "assets/Fence Kit/models/post.bin",
+                "assets/Fence Kit/models/post.gltf",
+                "assets/Fence Kit/models/tex/wood.png",
+                "assets/Fence Kit/readme.txt",
+            ]
+        );
+        assert!(
+            r.dependencies.is_empty(),
+            "listed files are not copied twice"
+        );
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert!(!d.path().join("assets/Fence Kit/.DS_Store").exists());
+        // Picked files of a kept folder (the dialog's list), into a destination; a second
+        // import never merges into the first.
+        let options = ImportOptions {
+            dest_dir: Some("art".into()),
+            folders: vec![kit.clone()],
+            ..ImportOptions::default()
+        };
+        let picked = [kit.join("models/post.gltf"), kit.join("readme.txt")];
+        let r = core.import_files(&picked, &options).unwrap();
+        assert_eq!(
+            r.imported,
+            ["art/Fence Kit/models/post.gltf", "art/Fence Kit/readme.txt"]
+        );
+        assert_eq!(
+            r.dependencies,
+            [
+                "art/Fence Kit/models/post.bin",
+                "art/Fence Kit/models/tex/wood.png"
+            ],
+            "dependencies left off the list still come along, in place"
+        );
+        let again = core
+            .import_files(std::slice::from_ref(&kit), &ImportOptions::default())
+            .unwrap();
+        assert!(again.imported[0].starts_with("assets/Fence Kit (2)/"));
+        let empty = src.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(
+            core.import_files(&[empty], &ImportOptions::default())
+                .is_err()
+        );
+    }
+
+    /// An `.obj` becomes a `.glb` with its materials and textures (found beside the model
+    /// even when the `.mtl` names them by a path of another machine).
+    #[test]
+    fn obj_models_are_converted_to_glb() {
+        let (d, mut core) = core();
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(
+            src.path().join("crate.obj"),
+            "mtllib crate.mtl\no Crate\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\n\
+             vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nusemtl wood\nf 1/1 2/2 3/3 4/4\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.path().join("crate.mtl"),
+            "newmtl wood\nKd 0.6 0.4 0.2\nmap_Kd C:\\Users\\artist\\crate_diffuse.png\n\
+             map_Bump missing_normal.png\n",
+        )
+        .unwrap();
+        let png = ember_runtime::renderer::glb::encode_png(2, 2, &[200; 16]).unwrap();
+        std::fs::write(src.path().join("crate_diffuse.png"), png).unwrap();
+        let options = ImportOptions {
+            extract_materials: true,
+            scale: 0.01,
+            ..ImportOptions::default()
+        };
+        let r = core
+            .import_files(&[src.path().join("crate.obj")], &options)
+            .unwrap();
+        assert_eq!(r.imported, ["assets/models/crate.glb"]);
+        assert_eq!(r.converted, ["crate.obj -> assets/models/crate.glb"]);
+        assert!(
+            r.warnings.iter().any(|w| w.contains("missing_normal.png")),
+            "{:?}",
+            r.warnings
+        );
+        assert_eq!(r.materials.len(), 1, "the wood material was extracted");
+        assert_eq!(r.textures.len(), 1, "with its texture");
+        let settings = core
+            .model_import_settings("assets/models/crate.glb")
+            .unwrap();
+        assert_eq!(settings.scale, 0.01);
+        let bytes = std::fs::read(d.path().join("assets/models/crate.glb")).unwrap();
+        let scene = ember_runtime::renderer::gltf_import::parse_gltf(&bytes, &|_| None).unwrap();
+        assert_eq!(scene.nodes[0].name, "Crate");
+        assert_eq!(scene.materials[0].name, "wood");
+        assert!(scene.materials[0].base_color_texture.is_some());
+        // A broken OBJ is an error, not a file.
+        std::fs::write(src.path().join("bad.obj"), "v 1 2 3\n").unwrap();
+        assert!(
+            core.import_files(&[src.path().join("bad.obj")], &ImportOptions::default())
+                .is_err()
+        );
+        assert!(!d.path().join("assets/models/bad.glb").exists());
+        assert_eq!(default_import_dir("Tree.OBJ"), "assets/models");
     }
 }

@@ -5,8 +5,15 @@
 //! the decal projects along the box's local -Z (the way the entity faces, like a spot
 //! light) onto every opaque surface inside it. It can replace the surface colour (a tinted
 //! texture with alpha), bend its normals (a normal map, for dents and cracks without
-//! colour), or both. Overlapping decals are layered by [`Decal::sort`], then by entity
-//! order, so the result never depends on hash order.
+//! colour), replace its roughness and metalness (a wet puddle on dry asphalt, rust on
+//! paint) and add emission (a glowing sign or lava crack), in any combination.
+//! Overlapping decals are layered by [`Decal::sort`], then by entity order, so the result
+//! never depends on hash order.
+//!
+//! **Moving objects.** A decal paints whatever is inside its box, including a character
+//! walking through it. Decal layers keep them apart: put moving objects on a layer the
+//! decal's [`Decal::cull_mask`] leaves out (for example meshes with
+//! `decal_layers = 2` and decals painting only layer 1, [`STATIC_DECAL_LAYERS`]).
 //!
 //! This module holds the scene-side data and its sanitising rules (sizes, angles and
 //! colours come from scenes, the inspector and RPC, so every value is clamped to something
@@ -22,6 +29,11 @@ pub const MAX_DECAL_SIZE: f32 = 1_000.0;
 pub const MIN_DECAL_SIZE: f32 = 0.001;
 /// Largest normal map strength.
 pub const MAX_DECAL_NORMAL_STRENGTH: f32 = 8.0;
+/// Largest emission strength.
+pub const MAX_DECAL_EMISSION: f32 = 1_000.0;
+/// A [`Decal::cull_mask`] painting layer 1 only: the default layer of mesh renderers, so
+/// moving objects moved to layer 2 are left alone.
+pub const STATIC_DECAL_LAYERS: u8 = 1;
 
 /// A projected box decal (see the module docs).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -46,8 +58,24 @@ pub struct Decal {
     pub depth_fade: f32,
     /// Whether the decal changes the surface colour. Off: only the normal map applies.
     pub affect_color: bool,
+    /// Whether the decal replaces the surface's roughness and metalness with its own
+    /// (weighted by its opacity and the texture's alpha).
+    pub affect_surface: bool,
+    /// Roughness painted where [`Self::affect_surface`] is on (0–1).
+    pub roughness: f32,
+    /// Metalness painted where [`Self::affect_surface`] is on (0–1).
+    pub metallic: f32,
+    /// Linear emission colour, multiplied with the colour texture and the opacity, added to
+    /// the surface's own emission.
+    pub emission: Vec3,
+    /// Multiplier of [`Self::emission`] (0 = no emission, at most [`MAX_DECAL_EMISSION`]).
+    pub emission_strength: f32,
     /// Layer order where decals overlap: higher values are drawn on top.
     pub sort: i32,
+    /// Decal layers the decal paints (bit `i` = layer `i + 1`): only meshes whose
+    /// [`crate::components::MeshRenderer::decal_layers`] share one receive it. All eight
+    /// layers by default.
+    pub cull_mask: u8,
 }
 
 impl Default for Decal {
@@ -61,7 +89,13 @@ impl Default for Decal {
             max_angle: 80.0,
             depth_fade: 0.1,
             affect_color: true,
+            affect_surface: false,
+            roughness: 0.5,
+            metallic: 0.0,
+            emission: Vec3::ONE,
+            emission_strength: 0.0,
             sort: 0,
+            cull_mask: u8::MAX,
         }
     }
 }
@@ -112,8 +146,25 @@ impl Decal {
             max_angle: clamp_or(self.max_angle, 0.0, 90.0, d.max_angle),
             depth_fade: clamp_or(self.depth_fade, 0.0, 1.0, d.depth_fade),
             affect_color: self.affect_color,
+            affect_surface: self.affect_surface,
+            roughness: clamp_or(self.roughness, 0.0, 1.0, d.roughness),
+            metallic: clamp_or(self.metallic, 0.0, 1.0, d.metallic),
+            emission: Vec3::new(
+                clamp_or(self.emission.x, 0.0, 64.0, 1.0),
+                clamp_or(self.emission.y, 0.0, 64.0, 1.0),
+                clamp_or(self.emission.z, 0.0, 64.0, 1.0),
+            ),
+            emission_strength: clamp_or(self.emission_strength, 0.0, MAX_DECAL_EMISSION, 0.0),
             sort: self.sort,
+            cull_mask: self.cull_mask,
         }
+    }
+
+    /// The linear emission the decal adds (colour × strength; zero when it adds none).
+    #[must_use]
+    pub fn emission_linear(&self) -> Vec3 {
+        let d = self.sanitized();
+        d.emission * d.emission_strength
     }
 
     /// The box-to-world matrix for an entity at `global`: the unit box scaled by
@@ -134,13 +185,14 @@ impl Decal {
             .clamp(-1.0, 0.99)
     }
 
-    /// Whether the decal draws anything: it paints colour with some opacity, or has a
-    /// normal map with some strength.
+    /// Whether the decal draws anything: it paints at least one layer, and paints colour
+    /// with some opacity or has a normal map with some strength.
     #[must_use]
     pub fn is_visible(&self) -> bool {
         let d = self.sanitized();
-        (d.affect_color && d.color.w > 0.0)
-            || (d.normal_texture.is_some() && d.normal_strength > 0.0)
+        let paints = d.color.w > 0.0
+            && (d.affect_color || d.affect_surface || d.emission_linear() != Vec3::ZERO);
+        d.cull_mask != 0 && (paints || (d.normal_texture.is_some() && d.normal_strength > 0.0))
     }
 }
 
@@ -159,9 +211,19 @@ mod tests {
             max_angle: f32::NAN,
             depth_fade: -1.0,
             affect_color: false,
+            affect_surface: true,
+            roughness: 2.0,
+            metallic: f32::NAN,
+            emission: Vec3::new(f32::NAN, -1.0, 100.0),
+            emission_strength: f32::INFINITY,
             sort: -4,
+            cull_mask: 0b10,
         }
         .sanitized();
+        assert_eq!((d.roughness, d.metallic), (1.0, 0.0));
+        assert_eq!(d.emission, Vec3::new(1.0, 0.0, 64.0));
+        assert_eq!(d.emission_strength, 0.0);
+        assert!(d.affect_surface);
         assert_eq!(d.size, Vec3::new(2.0, 1.0, MAX_DECAL_SIZE));
         assert_eq!(d.color, Vec4::new(1.0, 0.0, 0.5, 1.0));
         assert_eq!(d.texture, None);
@@ -170,6 +232,7 @@ mod tests {
         assert_eq!(d.max_angle, 80.0);
         assert_eq!(d.depth_fade, 0.0);
         assert_eq!(d.sort, -4);
+        assert_eq!(d.cull_mask, 0b10);
         let tiny = Decal {
             size: Vec3::ZERO,
             ..Decal::default()
@@ -195,6 +258,7 @@ mod tests {
     fn angle_fade_and_visibility() {
         let d = Decal::default();
         assert!((d.angle_fade_cos() - 80f32.to_radians().cos()).abs() < 1e-6);
+        assert_eq!(d.cull_mask, u8::MAX, "every layer by default");
         let flat = Decal {
             max_angle: 0.0,
             ..Decal::default()
@@ -212,6 +276,27 @@ mod tests {
             ..Decal::default()
         };
         assert!(dent.is_visible());
+        let masked_out = Decal {
+            cull_mask: 0,
+            ..Decal::default()
+        };
+        assert!(!masked_out.is_visible(), "paints no layer");
+        // Surface-only and emission-only decals draw too.
+        let wet = Decal {
+            affect_color: false,
+            affect_surface: true,
+            roughness: 0.05,
+            ..Decal::default()
+        };
+        assert!(wet.is_visible());
+        let glow = Decal {
+            affect_color: false,
+            emission_strength: 4.0,
+            ..Decal::default()
+        };
+        assert!(glow.is_visible());
+        assert_eq!(glow.emission_linear(), Vec3::splat(4.0));
+        assert_eq!(Decal::default().emission_linear(), Vec3::ZERO);
     }
 
     #[test]
@@ -220,6 +305,8 @@ mod tests {
         assert_eq!(d.size, Vec3::new(2.0, 2.0, 0.5));
         assert_eq!(d.color, Vec4::ONE);
         assert!(d.affect_color);
+        assert!(!d.affect_surface, "old scenes keep the surface's roughness");
+        assert_eq!(d.emission_strength, 0.0, "and add no emission");
         let back: Decal = ron::from_str(&ron::to_string(&d).unwrap()).unwrap();
         assert_eq!(back, d);
     }

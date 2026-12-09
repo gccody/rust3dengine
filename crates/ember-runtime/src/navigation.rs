@@ -1,5 +1,6 @@
-//! Navigation in a running game: loading or baking the scene's navmesh, moving
-//! [`NavAgent`]s every fixed step, carving [`NavObstacle`]s and attaching [`NavLink`]s.
+//! Navigation in a running game: loading or baking the scene's navmeshes (one per agent
+//! type), moving [`NavAgent`]s every fixed step, carving [`NavObstacle`]s and attaching
+//! [`NavLink`]s.
 //!
 //! `ember-navigation` knows nothing about entities, so this module is the glue:
 //!
@@ -9,39 +10,58 @@
 //!   default, mesh renderers on request. Primitive colliders and convex shapes are baked
 //!   as solids (nothing walkable inside them); triangle meshes and heightfields as
 //!   surfaces. [`NavArea`]s set the area of an entity's triangles or paint a box volume.
-//! * **Loading.** At play start the lowest-id [`NavMeshSurface`] is used: its baked asset
-//!   is loaded, or — if there is none (or it cannot be read) and `bake_at_runtime` is set —
-//!   the scene is baked on the spot. Either way the engine console says what happened, and
-//!   when no navmesh is available navigation queries return nothing instead of failing.
+//! * **Agent types.** Agents of different sizes need different meshes (a wide agent must
+//!   keep farther from walls, a short one fits under tables), so every active
+//!   [`NavMeshSurface`] defines the mesh of one `agent_type` (the lowest-id surface wins
+//!   when two share a type). Each mesh is a [`NavLayer`]; agents walk on the layer of
+//!   their own type, or on the default layer (the lowest type) with a console warning
+//!   when their type has none. All agents share one crowd, so they avoid each other
+//!   whatever their type.
+//! * **Loading.** At play start every surface's baked asset is loaded, or — if there is
+//!   none (or it cannot be read, or was baked for another agent type) and
+//!   `bake_at_runtime` is set — the scene is baked on the spot. Either way the engine
+//!   console says what happened, and when no navmesh is available navigation queries
+//!   return nothing instead of failing.
 //! * **Agents.** Each fixed step (before the physics step, after `on_fixed_update`) agents
 //!   are synchronised from their entities, the crowd is updated, and auto-moving agents are
 //!   moved: through their character controller if they have one, through their velocity
-//!   if they have a dynamic body, through their transform otherwise. Agents re-plan when
-//!   their destination or the mesh changes; `on_destination_reached()` is called once per
+//!   if they have a dynamic body, through their transform otherwise (and along the link,
+//!   e.g. a jump arc, while they cross an off-mesh link). Agents re-plan when their
+//!   destination or the mesh changes; `on_destination_reached()` is called once per
 //!   destination.
-//! * **Obstacles.** Carving obstacles rebake the tiles they touch when they move more than
-//!   their threshold (the input geometry is collected lazily the first time); the result
-//!   depends only on the obstacles' current poses, so it is deterministic. Non-carving
-//!   obstacles are avoided by agents' local steering.
+//! * **Obstacles.** Carving obstacles rebake the tiles they touch, on every layer, when
+//!   they move more than their threshold (the input geometry is collected lazily the
+//!   first time). Rebakes run on rayon's thread pool ([`carve`]) so a moving door does not
+//!   stall the frame: the old tiles stay in use until the new ones are installed, which
+//!   happens at the start of the next navigation step, in submission order. The result
+//!   depends only on the obstacles' poses at submission, never on thread timing, so it is
+//!   deterministic. Obstacles present when play starts are carved at once, so the first
+//!   frame already routes around them. Non-carving obstacles are avoided by agents'
+//!   local steering.
 //!
 //! Everything iterates entities in ascending id order.
 
-use std::collections::BTreeMap;
+mod carve;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 use ember_core::assets::AssetSource;
-use ember_core::glam::{Affine3A, Quat, Vec3, Vec4};
+use ember_core::glam::{Affine3A, Mat3, Quat, Vec2, Vec3, Vec4};
+use ember_core::navigation::MAX_NAV_AREA_POINTS;
 use ember_core::world::Uid;
 use ember_core::{
     BodyType, CharacterController, Collider, ColliderShape, EntityId, MeshCollider,
-    MeshColliderShape, MeshRenderer, MeshSource, NavAgent, NavArea, NavGeometrySource, NavLink,
-    NavMeshSurface, NavObstacle, NavObstacleShape, Primitive, RigidBody, Transform, Velocity,
-    World,
+    MeshColliderShape, MeshRenderer, MeshSource, NavAgent, NavArea, NavAreaShape,
+    NavGeometrySource, NavLink, NavLinkKind, NavMeshSurface, NavObstacle, NavObstacleShape,
+    Primitive, RigidBody, Transform, Velocity, World,
 };
 use ember_navigation::{
-    AREA_DEFAULT, Aabb, AgentId, AgentParams, AgentState, AreaVolume, BakeConfig, BakeStats, Crowd,
-    CrowdEvent, CrowdObstacle, InputGeometry, MAX_AREAS, MoveRequest, NavMesh, NavMeshBuilder,
-    NavRng, Obstacle, ObstacleShape, OffMeshLink, QueryFilter,
+    AREA_DEFAULT, Aabb, AgentId, AgentParams, AgentState, AreaShape, AreaVolume, BakeConfig,
+    BakeStats, Crowd, CrowdAgent, CrowdEvent, CrowdObstacle, InputGeometry, LinkKind, MAX_AREAS,
+    MAX_JUMP_HEIGHT, MoveRequest, NavMesh, NavMeshBuilder, NavRng, Obstacle, ObstacleShape,
+    OffMeshLink, QueryFilter,
 };
 use ember_physics::MeshProvider;
 
@@ -50,25 +70,69 @@ use crate::state::GameState;
 /// Half size of the box searched around script query points to find the mesh.
 pub const QUERY_EXTENTS: Vec3 = Vec3::new(2.0, 4.0, 2.0);
 
+/// The navmesh of one agent type in a running game.
+#[derive(Debug)]
+pub struct NavLayer {
+    agent_type: u32,
+    surface: Option<EntityId>,
+    mesh: NavMesh,
+    /// Keeps the bake input for carving rebakes (shared with rebake workers).
+    builder: Option<Arc<NavMeshBuilder>>,
+    /// Carving is impossible (the asset does not match the scene); obstacles only steer.
+    carving_disabled: bool,
+    status: String,
+    /// Increases when the mesh is replaced, so rebakes started for the old mesh are
+    /// dropped instead of installed into the new one.
+    generation: u64,
+}
+
+impl NavLayer {
+    /// The agent type this mesh is for.
+    pub fn agent_type(&self) -> u32 {
+        self.agent_type
+    }
+
+    /// The entity whose [`NavMeshSurface`] defined the mesh (none for meshes set by code).
+    pub fn surface(&self) -> Option<EntityId> {
+        self.surface
+    }
+
+    /// The navmesh.
+    pub fn mesh(&self) -> &NavMesh {
+        &self.mesh
+    }
+
+    /// How the mesh was obtained ("loaded navmesh/main.navmesh", "baked at start", ...).
+    pub fn status(&self) -> &str {
+        &self.status
+    }
+}
+
 /// Navigation state of a running game (see the module docs).
 #[derive(Debug, Default)]
 pub struct Navigation {
-    mesh: Option<NavMesh>,
-    builder: Option<NavMeshBuilder>,
-    /// Carving is impossible (the asset does not match the scene); obstacles only steer.
-    carving_disabled: bool,
-    surface: Option<EntityId>,
+    /// One per agent type, in ascending type order; the first is the default.
+    layers: Vec<NavLayer>,
+    /// Status when no layer exists ("unavailable", "bake failed: ...").
     status: String,
     crowd: Crowd,
     query: ember_navigation::NavQuery,
     rng: Option<NavRng>,
-    costs: Option<[f32; MAX_AREAS]>,
+    /// Area costs set by scripts (`nav.set_area_cost`), applied to every layer.
+    cost_overrides: BTreeMap<u8, f32>,
     requests: BTreeMap<EntityId, MoveRequest>,
     warps: BTreeMap<EntityId, Vec3>,
     destinations: BTreeMap<EntityId, Vec3>,
     params: BTreeMap<EntityId, AgentParams>,
     carved: BTreeMap<EntityId, (Obstacle, f32)>,
     steering: BTreeMap<EntityId, Vec3>,
+    /// Rebakes running on worker threads.
+    carve: carve::CarveQueue,
+    /// The first navigation step ran (obstacles present at start are carved in it, on
+    /// the calling thread).
+    stepped: bool,
+    /// Agent types already reported as having no mesh of their own.
+    missing_types: BTreeSet<u32>,
     /// Result of the last `nav.raycast`: (point, normal).
     pub(crate) last_hit: (Vec3, Vec3),
     /// Whether the last `nav.find_path` was partial.
@@ -77,19 +141,56 @@ pub struct Navigation {
 }
 
 impl Navigation {
-    /// The navmesh in use, if any.
+    /// The default navmesh (of the lowest agent type), if any.
     pub fn mesh(&self) -> Option<&NavMesh> {
-        self.mesh.as_ref()
+        self.layers.first().map(|l| &l.mesh)
     }
 
-    /// The entity whose [`NavMeshSurface`] defined the mesh.
+    /// The navmesh of exactly `agent_type`, if the scene has one.
+    pub fn mesh_for(&self, agent_type: u32) -> Option<&NavMesh> {
+        self.layers
+            .iter()
+            .find(|l| l.agent_type == agent_type)
+            .map(|l| &l.mesh)
+    }
+
+    /// The navmesh agents of `agent_type` walk on: their own, else the default one.
+    pub fn agent_mesh(&self, agent_type: u32) -> Option<&NavMesh> {
+        self.layer_index(agent_type).map(|i| &self.layers[i].mesh)
+    }
+
+    /// Index of the layer agents of `agent_type` use (their own, else the default).
+    fn layer_index(&self, agent_type: u32) -> Option<usize> {
+        if self.layers.is_empty() {
+            return None;
+        }
+        Some(
+            self.layers
+                .iter()
+                .position(|l| l.agent_type == agent_type)
+                .unwrap_or(0),
+        )
+    }
+
+    /// Every navmesh, one per agent type in ascending type order.
+    pub fn layers(&self) -> &[NavLayer] {
+        &self.layers
+    }
+
+    /// The agent types that have a navmesh, ascending.
+    pub fn agent_types(&self) -> impl Iterator<Item = u32> + '_ {
+        self.layers.iter().map(|l| l.agent_type)
+    }
+
+    /// The entity whose [`NavMeshSurface`] defined the default mesh.
     pub fn surface(&self) -> Option<EntityId> {
-        self.surface
+        self.layers.first().and_then(|l| l.surface)
     }
 
-    /// How the mesh was obtained ("loaded navmesh/main.navmesh", "baked at start", ...).
+    /// How the default mesh was obtained ("loaded navmesh/main.navmesh", "baked at
+    /// start", ...), or why there is none.
     pub fn status(&self) -> &str {
-        &self.status
+        self.layers.first().map_or(&self.status, |l| &l.status)
     }
 
     /// The crowd of agents.
@@ -97,37 +198,73 @@ impl Navigation {
         &self.crowd
     }
 
-    /// Replaces the mesh (agents re-plan).
+    /// Installs `mesh` as the navmesh of its [`NavMesh::agent_type`], replacing that
+    /// type's mesh if there is one (agents re-plan; rebakes still running for the old
+    /// mesh are dropped).
     pub fn set_mesh(&mut self, mesh: NavMesh, status: impl Into<String>) {
-        self.mesh = Some(mesh);
-        self.builder = None;
-        self.carving_disabled = false;
+        self.install(None, mesh, None, status.into());
+    }
+
+    fn install(
+        &mut self,
+        surface: Option<EntityId>,
+        mut mesh: NavMesh,
+        builder: Option<NavMeshBuilder>,
+        status: String,
+    ) {
+        for (&a, &c) in &self.cost_overrides {
+            mesh.set_area_cost(a, c);
+        }
+        let agent_type = mesh.agent_type();
+        let layer = NavLayer {
+            agent_type,
+            surface,
+            mesh,
+            builder: builder.map(Arc::new),
+            carving_disabled: false,
+            status,
+            generation: 0,
+        };
+        match self
+            .layers
+            .binary_search_by_key(&agent_type, |l| l.agent_type)
+        {
+            Ok(i) => {
+                let generation = self.layers[i].generation + 1;
+                self.layers[i] = NavLayer {
+                    generation,
+                    surface: surface.or(self.layers[i].surface),
+                    ..layer
+                };
+            }
+            Err(i) => self.layers.insert(i, layer),
+        }
+        // The new mesh carries no carving yet: carve every obstacle again.
         self.carved.clear();
-        self.status = status.into();
     }
 
-    /// Area costs scripts see and set (the mesh's defaults plus `nav.set_area_cost`).
+    /// Area costs scripts see (the default mesh's, with `nav.set_area_cost` applied).
     pub fn area_costs(&self) -> [f32; MAX_AREAS] {
-        self.costs
-            .or_else(|| self.mesh.as_ref().map(|m| *m.area_costs()))
-            .unwrap_or([1.0; MAX_AREAS])
+        let mut costs = self.mesh().map_or([1.0; MAX_AREAS], |m| *m.area_costs());
+        for (&a, &c) in &self.cost_overrides {
+            costs[a as usize] = c;
+        }
+        costs
     }
 
-    /// Overrides the cost of one area for every query and agent.
+    /// Overrides the cost of one area for every query and agent, on every mesh.
     pub fn set_area_cost(&mut self, area: u8, cost: f32) -> bool {
         if (area as usize) >= MAX_AREAS || !cost.is_finite() || cost < 0.0 {
             return false;
         }
-        let mut costs = self.area_costs();
-        costs[area as usize] = cost;
-        self.costs = Some(costs);
-        if let Some(m) = &mut self.mesh {
-            m.set_area_cost(area, cost);
+        self.cost_overrides.insert(area, cost);
+        for l in &mut self.layers {
+            l.mesh.set_area_cost(area, cost);
         }
         true
     }
 
-    /// The query filter scripts use (every area, current costs).
+    /// The query filter scripts use on the default mesh (every area, current costs).
     pub fn filter(&self) -> QueryFilter {
         QueryFilter {
             include: ember_navigation::ALL_AREAS,
@@ -135,9 +272,23 @@ impl Navigation {
         }
     }
 
-    /// The query object (scratch memory reused between script queries).
-    pub(crate) fn query_parts(&mut self) -> (Option<&NavMesh>, &mut ember_navigation::NavQuery) {
-        (self.mesh.as_ref(), &mut self.query)
+    /// The query filter for queries on the mesh of `agent_type` (every area, that mesh's
+    /// costs).
+    pub fn filter_for(&self, agent_type: u32) -> QueryFilter {
+        match self.agent_mesh(agent_type) {
+            Some(m) => QueryFilter::for_mesh(m),
+            None => self.filter(),
+        }
+    }
+
+    /// The query object (scratch memory reused between script queries) and the mesh
+    /// agents of `agent_type` use.
+    pub(crate) fn query_parts_for(
+        &mut self,
+        agent_type: u32,
+    ) -> (Option<&NavMesh>, &mut ember_navigation::NavQuery) {
+        let mesh = self.layer_index(agent_type).map(|i| &self.layers[i].mesh);
+        (mesh, &mut self.query)
     }
 
     /// The deterministic random generator of `nav.random_point`.
@@ -146,16 +297,29 @@ impl Navigation {
             .get_or_insert_with(|| NavRng::new(0x0005_eed0_fea7))
     }
 
-    /// Forgets everything (scene change).
+    /// Forgets everything (scene change). Rebakes still running are abandoned.
     pub fn reset(&mut self) {
         *self = Navigation::default();
+    }
+
+    /// Number of carving rebakes submitted to worker threads and not installed yet.
+    pub fn carving_pending(&self) -> usize {
+        self.carve.pending()
+    }
+
+    /// Blocks until every submitted carving rebake has finished baking. The tiles are
+    /// still installed at the start of the next navigation step (as they would be
+    /// without waiting), so waiting never changes the simulation; tests and tools use it
+    /// to know the work is done without sleeping.
+    pub fn wait_for_carving(&mut self) {
+        self.carve.wait_all();
     }
 
     /// Asks an agent to walk to `target`. Returns `false` without a navmesh. Agents
     /// already in the crowd get the request at once (the path is searched at the next
     /// step); new ones when they join it.
     pub fn set_destination(&mut self, id: EntityId, target: Vec3) -> bool {
-        if self.mesh.is_none() {
+        if self.layers.is_empty() {
             return false;
         }
         self.request(id, MoveRequest::Target(target));
@@ -198,16 +362,15 @@ impl Navigation {
     }
 
     /// Crowd state of an agent (after its first step).
-    pub fn agent(&self, id: EntityId) -> Option<&ember_navigation::CrowdAgent> {
+    pub fn agent(&self, id: EntityId) -> Option<&CrowdAgent> {
         self.crowd.agent(AgentId(id.0))
     }
 }
 
 // ------------------------------------------------------------------ settings
 
-/// The surface that defines the scene's navmesh: the lowest-id active entity
-/// with a [`NavMeshSurface`].
-pub fn surface_entity(world: &World) -> Option<(EntityId, NavMeshSurface)> {
+/// Every active surface, by agent type then entity id (duplicates of a type included).
+fn all_surfaces(world: &World) -> Vec<(EntityId, NavMeshSurface)> {
     let mut v: Vec<(EntityId, NavMeshSurface)> = world
         .ecs()
         .query::<(&Uid, &NavMeshSurface)>()
@@ -215,8 +378,29 @@ pub fn surface_entity(world: &World) -> Option<(EntityId, NavMeshSurface)> {
         .map(|(u, s)| (u.0, s.clone()))
         .filter(|(id, _)| world.is_active(*id))
         .collect();
-    v.sort_by_key(|(id, _)| *id);
-    v.into_iter().next()
+    v.sort_by_key(|(id, s)| (s.agent_type, *id));
+    v
+}
+
+/// The surfaces that define the scene's navmeshes: for each agent type, the lowest-id
+/// active entity with a [`NavMeshSurface`] of that type, in ascending type order.
+pub fn surface_entities(world: &World) -> Vec<(EntityId, NavMeshSurface)> {
+    let mut v = all_surfaces(world);
+    v.dedup_by_key(|(_, s)| s.agent_type);
+    v
+}
+
+/// The surface of the default navmesh: the one of the lowest agent type (with a single
+/// surface, simply that surface).
+pub fn surface_entity(world: &World) -> Option<(EntityId, NavMeshSurface)> {
+    surface_entities(world).into_iter().next()
+}
+
+/// The surface that defines the navmesh of exactly `agent_type`.
+pub fn surface_for(world: &World, agent_type: u32) -> Option<(EntityId, NavMeshSurface)> {
+    surface_entities(world)
+        .into_iter()
+        .find(|(_, s)| s.agent_type == agent_type)
 }
 
 /// Bake settings of a surface.
@@ -490,34 +674,25 @@ pub fn collect_geometry(
                             .push(format!("entity {id}: invalid heightfield collider skipped"));
                     }
                 }
-                Some(
-                    shape @ (MeshColliderShape::TriMesh { .. }
-                    | MeshColliderShape::ConvexHull { .. }),
-                ) => {
-                    let (MeshColliderShape::TriMesh { mesh }
-                    | MeshColliderShape::ConvexHull { mesh }) = &shape
-                    else {
-                        continue;
-                    };
-                    let convex = matches!(shape, MeshColliderShape::ConvexHull { .. });
-                    match provider.mesh(mesh) {
-                        Ok(geo) => {
-                            let scaled: Vec<Vec3> = geo.vertices.iter().map(|&p| p * s).collect();
-                            transform_into(
-                                &mut out.geometry,
-                                &scaled,
-                                &geo.triangles,
-                                pose,
-                                area,
-                                convex,
-                            );
-                            contributed = true;
-                        }
-                        Err(e) => out
-                            .warnings
-                            .push(format!("entity {id}: mesh collider skipped: {e}")),
+                Some(shape) => match ember_physics::collider_geometry(&shape, Some(provider)) {
+                    Some(Ok((geo, convex))) => {
+                        let scaled: Vec<Vec3> = geo.vertices.iter().map(|&p| p * s).collect();
+                        transform_into(
+                            &mut out.geometry,
+                            &scaled,
+                            &geo.triangles,
+                            pose,
+                            area,
+                            convex,
+                        );
+                        contributed = true;
                     }
-                }
+                    Some(Err(e)) => out
+                        .warnings
+                        .push(format!("entity {id}: mesh collider skipped: {e}")),
+                    // Heightfields are handled above.
+                    None => {}
+                },
                 None => {
                     let radial = s.x.max(s.z);
                     let f = |v: f32| if v.is_finite() { v.abs() } else { 0.0 };
@@ -568,23 +743,56 @@ pub fn collect_geometry(
                 Err(e) => out.warnings.push(format!("entity {id}: mesh skipped: {e}")),
             }
         }
-        if let Some(a) = world.get::<NavArea>(id).map(|a| *a)
-            && let Some(half) = a.volume
-            && half.is_finite()
+        if let Some(a) = world.get::<NavArea>(id)
+            && let Some(volume) = area_volume(&a, global)
         {
-            let (scale, rot, pos) = global.to_scale_rotation_translation();
-            out.geometry.volumes.push(AreaVolume {
-                center: pos,
-                rotation: if rot.is_finite() { rot } else { Quat::IDENTITY },
-                half_extents: half.abs() * sanitize_scale(scale),
-                area: a.area.min(MAX_AREAS as u8 - 1),
-            });
+            if volume.is_valid() {
+                out.geometry.volumes.push(volume);
+            } else {
+                out.warnings.push(format!(
+                    "entity {id}: nav area volume skipped (a polygon needs 3 to \
+                     {MAX_NAV_AREA_POINTS} finite corners enclosing some area)"
+                ));
+            }
         }
         if contributed {
             out.entities += 1;
         }
     }
     out
+}
+
+/// The world-space area volume of a [`NavArea`] with a `volume` (`None` without one, or
+/// with a non-finite size). The entity's scale scales the shape: a cylinder's radius by
+/// the larger of its X and Z scale, a polygon's corners by X and Z.
+fn area_volume(a: &NavArea, global: Affine3A) -> Option<AreaVolume> {
+    let size = a.volume.filter(|v| v.is_finite())?.abs();
+    let (scale, rot, pos) = global.to_scale_rotation_translation();
+    let scale = sanitize_scale(scale);
+    let shape = match a.shape {
+        NavAreaShape::Box => AreaShape::Box {
+            half_extents: size * scale,
+        },
+        NavAreaShape::Cylinder => AreaShape::Cylinder {
+            radius: size.x * scale.x.max(scale.z),
+            half_height: size.y * scale.y,
+        },
+        NavAreaShape::Polygon => AreaShape::Prism {
+            points: a
+                .points
+                .iter()
+                .take(MAX_NAV_AREA_POINTS + 1)
+                .map(|p| *p * Vec2::new(scale.x, scale.z))
+                .collect(),
+            half_height: size.y * scale.y,
+        },
+    };
+    Some(AreaVolume {
+        center: pos,
+        rotation: if rot.is_finite() { rot } else { Quat::IDENTITY },
+        shape,
+        area: a.area.min(MAX_AREAS as u8 - 1),
+    })
 }
 
 /// A finished scene bake.
@@ -618,6 +826,7 @@ pub fn bake_scene(
     let builder = NavMeshBuilder::new(bake_config(surface), collected.geometry, bounds)
         .map_err(|e| e.to_string())?;
     let (mut mesh, stats) = builder.bake(&[], 0).map_err(|e| e.to_string())?;
+    mesh.set_agent_type(surface.agent_type);
     mesh.set_area_costs(ember_navigation::sanitize_area_costs(&surface.area_costs));
     mesh.set_off_mesh_links(off_mesh_links(world));
     let mut warnings = collected.warnings;
@@ -636,6 +845,40 @@ pub fn bake_scene(
 pub fn load_navmesh(assets: &dyn AssetSource, path: &str) -> Result<NavMesh, String> {
     let bytes = assets.read(path).map_err(|e| e.to_string())?;
     ember_navigation::decode(&bytes).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Loads a surface's baked asset and checks it was baked for the surface's agent type.
+pub fn load_surface_navmesh(
+    assets: &dyn AssetSource,
+    surface: &NavMeshSurface,
+) -> Result<NavMesh, String> {
+    let mesh = load_navmesh(assets, &surface.baked_path)?;
+    if mesh.agent_type() != surface.agent_type {
+        return Err(format!(
+            "{}: baked for agent type {}, but the surface is for agent type {} (rebake it)",
+            surface.baked_path,
+            mesh.agent_type(),
+            surface.agent_type
+        ));
+    }
+    Ok(mesh)
+}
+
+/// How agents traverse a [`NavLink`] (finite, clamped jump heights).
+pub fn link_kind(l: &NavLink) -> LinkKind {
+    if l.teleport {
+        return LinkKind::Teleport;
+    }
+    match l.kind {
+        NavLinkKind::Straight => LinkKind::Straight,
+        NavLinkKind::Jump => LinkKind::Jump {
+            height: if l.jump_height.is_finite() {
+                l.jump_height.clamp(0.0, MAX_JUMP_HEIGHT)
+            } else {
+                1.0
+            },
+        },
+    }
 }
 
 /// The scene's off-mesh links in world space (in entity id order).
@@ -666,7 +909,7 @@ pub fn off_mesh_links(world: &World) -> Vec<OffMeshLink> {
                     1.0
                 },
                 area: l.area.min(MAX_AREAS as u8 - 1),
-                teleport: l.teleport,
+                kind: link_kind(&l),
                 user_id: id.0,
             }
         })
@@ -714,28 +957,49 @@ fn obstacles(world: &World) -> Vec<(EntityId, NavObstacle)> {
 
 // ------------------------------------------------------------------ lifecycle
 
-/// Loads (or bakes) the scene's navmesh at play start (see the module docs).
+/// Loads (or bakes) the scene's navmeshes at play start, one per agent type (see the
+/// module docs).
 pub fn start(state: &mut GameState) {
     state.navigation.reset();
-    let Some((id, surface)) = surface_entity(&state.world) else {
-        return;
+    let mut seen: BTreeMap<u32, EntityId> = BTreeMap::new();
+    for (id, surface) in all_surfaces(&state.world) {
+        if let Some(winner) = seen.get(&surface.agent_type) {
+            state.log.warn(
+                "navigation",
+                format!(
+                    "entity {id}'s nav_mesh_surface is ignored: entity {winner} already defines the navmesh of agent type {}",
+                    surface.agent_type
+                ),
+            );
+            continue;
+        }
+        seen.insert(surface.agent_type, id);
+        start_surface(state, id, &surface);
+    }
+}
+
+/// Loads or bakes the navmesh of one surface.
+fn start_surface(state: &mut GameState, id: EntityId, surface: &NavMeshSurface) {
+    let of_type = if surface.agent_type == 0 {
+        String::new()
+    } else {
+        format!(" for agent type {}", surface.agent_type)
     };
-    state.navigation.surface = Some(id);
     if !surface.baked_path.is_empty() {
-        match load_navmesh(state.assets.as_ref(), &surface.baked_path) {
+        match load_surface_navmesh(state.assets.as_ref(), surface) {
             Ok(mut mesh) => {
                 mesh.set_off_mesh_links(off_mesh_links(&state.world));
                 state.log.info(
                     "navigation",
                     format!(
-                        "loaded navmesh {} ({} polygons in {} tiles)",
+                        "loaded navmesh {}{of_type} ({} polygons in {} tiles)",
                         surface.baked_path,
                         mesh.poly_count(),
                         mesh.tile_count()
                     ),
                 );
                 let status = format!("loaded {}", surface.baked_path);
-                state.navigation.set_mesh(mesh, status);
+                state.navigation.install(Some(id), mesh, None, status);
                 return;
             }
             Err(e) if state.assets.exists(&surface.baked_path) => {
@@ -749,13 +1013,15 @@ pub fn start(state: &mut GameState) {
     if !surface.bake_at_runtime {
         state.log.warn(
             "navigation",
-            "no navigation mesh is available: bake one in the editor (Bake Navigation Mesh) or turn on Bake At Runtime on the NavMeshSurface",
+            format!(
+                "no navigation mesh{of_type} is available: bake one in the editor (Bake Navigation Mesh) or turn on Bake At Runtime on the NavMeshSurface"
+            ),
         );
         state.navigation.status = "unavailable".into();
         return;
     }
     let provider = crate::physics_meshes::AssetMeshProvider::new(state.assets.clone());
-    match bake_scene(&state.world, &provider, id, &surface) {
+    match bake_scene(&state.world, &provider, id, surface) {
         Ok(bake) => {
             for w in &bake.warnings {
                 state.log.warn("navigation", w.clone());
@@ -763,26 +1029,30 @@ pub fn start(state: &mut GameState) {
             state.log.info(
                 "navigation",
                 format!(
-                    "baked the navmesh at start: {} polygons in {} tiles from {} entities ({:.1} ms; bake it in the editor to skip this)",
+                    "baked the navmesh{of_type} at start: {} polygons in {} tiles from {} entities ({:.1} ms; bake it in the editor to skip this)",
                     bake.stats.polys,
                     bake.stats.tiles,
                     bake.entities,
                     bake.stats.millis + bake.collect_ms
                 ),
             );
-            state.navigation.set_mesh(bake.mesh, "baked at start");
-            state.navigation.builder = Some(bake.builder);
+            state.navigation.install(
+                Some(id),
+                bake.mesh,
+                Some(bake.builder),
+                "baked at start".into(),
+            );
         }
         Err(e) => {
             state
                 .log
-                .error("navigation", format!("navmesh bake failed: {e}"));
+                .error("navigation", format!("navmesh{of_type} bake failed: {e}"));
             state.navigation.status = format!("bake failed: {e}");
         }
     }
 }
 
-fn agent_params(a: &NavAgent, costs: &[f32; MAX_AREAS]) -> AgentParams {
+fn agent_params(a: &NavAgent, costs: &[f32; MAX_AREAS], mesh: usize) -> AgentParams {
     let f = |v: f32, d: f32| if v.is_finite() { v } else { d };
     AgentParams {
         radius: f(a.radius, 0.4).max(0.01),
@@ -798,6 +1068,7 @@ fn agent_params(a: &NavAgent, costs: &[f32; MAX_AREAS]) -> AgentParams {
         separation_weight: 1.0,
         time_horizon: 1.5,
         avoidance: a.avoidance,
+        mesh,
     }
 }
 
@@ -821,9 +1092,26 @@ fn set_world_position(world: &mut World, id: EntityId, p: Vec3) {
     let _ = world.insert(id, Transform::from_translation(local));
 }
 
-/// Turns an entity's yaw towards `dir` by at most `max_angle` radians (-Z is forward).
-fn face(world: &mut World, id: EntityId, dir: Vec3, max_angle: f32) {
-    if dir.x * dir.x + dir.z * dir.z < 1e-4 || max_angle <= 0.0 {
+/// Upward normal of the navmesh under a crowd agent (its current polygon, else the one
+/// nearest to it), averaged over about twice its radius.
+fn surface_normal(mesh: &NavMesh, ca: &CrowdAgent) -> Option<Vec3> {
+    let r = if mesh.is_valid(ca.poly()) {
+        ca.poly()
+    } else {
+        let ext = Vec3::new(0.5, mesh.config().step_height.max(0.5), 0.5);
+        mesh.find_nearest_poly(ca.pos, ext, &QueryFilter::for_mesh(mesh))?
+            .0
+    };
+    mesh.poly_normal(r, ca.pos, ca.params.radius * 2.0)
+}
+
+/// Turns an entity towards its motion `dir` (yaw only, -Z is forward) and, with `up`,
+/// tilts it so its local +Y moves towards `up`, both by at most `max_angle` radians. Without
+/// `up` the rotation becomes upright (yaw only), and a still entity (no horizontal `dir`)
+/// is left alone.
+fn orient(world: &mut World, id: EntityId, dir: Vec3, up: Option<Vec3>, max_angle: f32) {
+    let moving = dir.x * dir.x + dir.z * dir.z >= 1e-4;
+    if max_angle <= 0.0 || (!moving && up.is_none()) {
         return;
     }
     let Some(mut t) = world.get_mut::<Transform>(id) else {
@@ -831,28 +1119,59 @@ fn face(world: &mut World, id: EntityId, dir: Vec3, max_angle: f32) {
     };
     let fwd = t.rotation * Vec3::NEG_Z;
     let cur = (-fwd.x).atan2(-fwd.z);
-    let want = (-dir.x).atan2(-dir.z);
-    let mut delta = want - cur;
-    while delta > std::f32::consts::PI {
-        delta -= std::f32::consts::TAU;
-    }
-    while delta < -std::f32::consts::PI {
-        delta += std::f32::consts::TAU;
-    }
-    let step = delta.clamp(-max_angle, max_angle);
-    let r = Quat::from_rotation_y(cur + step);
+    let yaw = if moving {
+        let want = (-dir.x).atan2(-dir.z);
+        let mut delta = want - cur;
+        while delta > std::f32::consts::PI {
+            delta -= std::f32::consts::TAU;
+        }
+        while delta < -std::f32::consts::PI {
+            delta += std::f32::consts::TAU;
+        }
+        cur + delta.clamp(-max_angle, max_angle)
+    } else {
+        cur
+    };
+    let r = match up.and_then(Vec3::try_normalize) {
+        None => Quat::from_rotation_y(yaw),
+        Some(n) => {
+            let cur_up = (t.rotation * Vec3::Y).try_normalize().unwrap_or(Vec3::Y);
+            let up = step_towards(cur_up, n, max_angle);
+            // Keep the heading: the yaw's forward, laid onto the tilted plane.
+            let heading = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
+            let Some(forward) = (heading - up * heading.dot(up)).try_normalize() else {
+                return;
+            };
+            let right = forward.cross(up);
+            Quat::from_mat3(&Mat3::from_cols(right, up, -forward)).normalize()
+        }
+    };
     if r.is_finite() {
         t.rotation = r;
     }
 }
 
+/// `from` turned towards `to` (unit vectors) by at most `max_angle` radians.
+fn step_towards(from: Vec3, to: Vec3, max_angle: f32) -> Vec3 {
+    let angle = from.angle_between(to);
+    if !angle.is_finite() || angle <= max_angle {
+        return to;
+    }
+    let q = Quat::from_rotation_arc(from, to);
+    let (axis, _) = q.to_axis_angle();
+    (Quat::from_axis_angle(axis, max_angle) * from).normalize()
+}
+
 fn update_obstacles(state: &mut GameState) {
     let list = obstacles(&state.world);
+    // Carving obstacles steer agents too while some layer cannot carve (harmless where
+    // they also carve: agents path around the hole anyway).
+    let carve_everywhere = state.navigation.layers.iter().all(|l| !l.carving_disabled);
     // Steering obstacles: velocity from the last pose.
     let mut steer = Vec::new();
     let mut seen = BTreeMap::new();
     for (id, o) in &list {
-        if o.carve && !state.navigation.carving_disabled {
+        if o.carve && carve_everywhere {
             continue;
         }
         let ob = obstacle_of(&state.world, *id, o);
@@ -874,7 +1193,7 @@ fn update_obstacles(state: &mut GameState) {
     }
     state.navigation.steering = seen;
     state.navigation.crowd.set_obstacles(steer);
-    if state.navigation.carving_disabled {
+    if state.navigation.layers.iter().all(|l| l.carving_disabled) {
         return;
     }
     // Carving obstacles: rebake the tiles of those that moved past their threshold.
@@ -918,73 +1237,136 @@ fn update_obstacles(state: &mut GameState) {
         state.navigation.carved = applied;
         return;
     }
-    if state.navigation.builder.is_none() {
-        let Some((sid, surface)) = surface_entity(&state.world) else {
-            state.navigation.carving_disabled = true;
-            return;
+    ensure_builders(state);
+    let carving: Arc<[Obstacle]> = applied.values().map(|(o, _)| *o).collect();
+    let tasks: Vec<carve::CarveTask> = state
+        .navigation
+        .layers
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| !l.carving_disabled)
+        .filter_map(|(i, l)| {
+            let builder = l.builder.clone()?;
+            let coords = builder.tiles_touching_any(&changed);
+            (!coords.is_empty()).then_some(carve::CarveTask {
+                layer: i,
+                generation: l.generation,
+                builder,
+                coords,
+            })
+        })
+        .collect();
+    state.navigation.carved = applied;
+    if tasks.is_empty() {
+        return;
+    }
+    if state.navigation.stepped {
+        // The old tiles stay in use; the new ones are installed at the next step.
+        state.navigation.carve.submit(tasks, carving);
+    } else {
+        // Obstacles present when play starts: carve before the first plans.
+        let result = carve::bake(&tasks, &carving);
+        install_carving(state, vec![result]);
+    }
+}
+
+/// Makes sure every layer that may carve has its builder (collecting the scene's geometry
+/// the first time); layers whose asset does not match the scene stop carving.
+fn ensure_builders(state: &mut GameState) {
+    for i in 0..state.navigation.layers.len() {
+        let layer = &state.navigation.layers[i];
+        if layer.builder.is_some() || layer.carving_disabled {
+            continue;
+        }
+        let agent_type = layer.agent_type;
+        let surface = layer
+            .surface
+            .and_then(|id| {
+                let s: NavMeshSurface = (*state.world.get::<NavMeshSurface>(id)?).clone();
+                Some((id, s))
+            })
+            .or_else(|| surface_for(&state.world, agent_type));
+        let of_type = if agent_type == 0 {
+            String::new()
+        } else {
+            format!(" of agent type {agent_type}")
+        };
+        let Some((sid, surface)) = surface else {
+            state.navigation.layers[i].carving_disabled = true;
+            continue;
         };
         let provider = crate::physics_meshes::AssetMeshProvider::new(state.assets.clone());
         let collected = collect_geometry(&state.world, &provider, &surface);
         let bounds = bake_bounds(&state.world, sid, &surface);
-        let config = state
-            .navigation
-            .mesh
-            .as_ref()
-            .map_or_else(|| bake_config(&surface), |m| m.config().clone());
-        match NavMeshBuilder::new(config, collected.geometry, bounds) {
-            Ok(b)
-                if state
-                    .navigation
-                    .mesh
-                    .as_ref()
-                    .is_some_and(|m| *m.params() == b.params()) =>
-            {
-                if state
-                    .navigation
-                    .mesh
-                    .as_ref()
-                    .is_some_and(|m| m.fingerprint() != b.fingerprint())
-                {
+        let layer = &mut state.navigation.layers[i];
+        match NavMeshBuilder::new(layer.mesh.config().clone(), collected.geometry, bounds) {
+            Ok(b) if *layer.mesh.params() == b.params() => {
+                if layer.mesh.fingerprint() != b.fingerprint() {
                     state.log.warn(
                         "navigation",
-                        "the baked navmesh is out of date with the scene; rebake it (carving uses the current scene)",
+                        format!(
+                            "the baked navmesh{of_type} is out of date with the scene; rebake it (carving uses the current scene)"
+                        ),
                     );
                 }
-                state.navigation.builder = Some(b);
+                layer.builder = Some(Arc::new(b));
             }
             Ok(_) => {
                 state.log.warn(
                     "navigation",
-                    "the baked navmesh does not match the scene's extent; rebake it. Carving obstacles only steer agents until then",
+                    format!(
+                        "the baked navmesh{of_type} does not match the scene's extent; rebake it. Carving obstacles only steer agents until then"
+                    ),
                 );
-                state.navigation.carving_disabled = true;
-                return;
+                layer.carving_disabled = true;
             }
             Err(e) => {
-                state
-                    .log
-                    .warn("navigation", format!("obstacles cannot carve: {e}"));
-                state.navigation.carving_disabled = true;
-                return;
+                state.log.warn(
+                    "navigation",
+                    format!("obstacles cannot carve the navmesh{of_type}: {e}"),
+                );
+                layer.carving_disabled = true;
             }
         }
     }
-    let carving: Vec<Obstacle> = applied.values().map(|(o, _)| *o).collect();
-    if let (Some(builder), Some(mesh)) = (&state.navigation.builder, &mut state.navigation.mesh)
-        && let Err(e) = builder.rebake_region(mesh, &changed, &carving, 0)
-    {
-        state
-            .log
-            .error("navigation", format!("obstacle rebake failed: {e}"));
+}
+
+/// Installs finished rebakes into their layers, in submission order. Results for a mesh
+/// that was replaced since are dropped.
+fn install_carving(state: &mut GameState, results: Vec<carve::CarveResult>) {
+    for result in results {
+        for (layer, generation, tiles) in result.layers {
+            let Some(l) = state.navigation.layers.get_mut(layer) else {
+                continue;
+            };
+            if l.generation != generation {
+                continue;
+            }
+            match tiles {
+                Ok(tiles) => {
+                    let rejected = l.mesh.set_tiles(tiles);
+                    if rejected > 0 {
+                        state.log.error(
+                            "navigation",
+                            format!("obstacle rebake produced {rejected} unusable tile(s)"),
+                        );
+                    }
+                }
+                Err(e) => {
+                    state
+                        .log
+                        .error("navigation", format!("obstacle rebake failed: {e}"));
+                }
+            }
+        }
     }
-    state.navigation.carved = applied;
 }
 
 /// Advances navigation by one fixed step; returns the agents that reached their
 /// destination (for `on_destination_reached`).
 pub fn fixed_update(state: &mut GameState, dt: f64) -> Vec<EntityId> {
     let dt = dt as f32;
-    if state.navigation.mesh.is_none() || !(dt.is_finite() && dt > 0.0) {
+    if state.navigation.layers.is_empty() || !(dt.is_finite() && dt > 0.0) {
         if !state.navigation.requests.is_empty() && !state.navigation.warned {
             state.navigation.warned = true;
             state.log.warn(
@@ -995,12 +1377,17 @@ pub fn fixed_update(state: &mut GameState, dt: f64) -> Vec<EntityId> {
         state.navigation.requests.clear();
         return Vec::new();
     }
+    // The defined point where rebakes submitted by earlier steps take effect.
+    if state.navigation.carve.pending() > 0 {
+        let results = state.navigation.carve.take_all();
+        install_carving(state, results);
+    }
     let links = off_mesh_links(&state.world);
-    if let Some(m) = &mut state.navigation.mesh {
-        m.set_off_mesh_links(links);
+    for l in &mut state.navigation.layers {
+        l.mesh.set_off_mesh_links(links.clone());
     }
     update_obstacles(state);
-    let costs = state.navigation.area_costs();
+    state.navigation.stepped = true;
     let mut agents: Vec<(EntityId, NavAgent)> = state
         .world
         .ecs()
@@ -1010,9 +1397,28 @@ pub fn fixed_update(state: &mut GameState, dt: f64) -> Vec<EntityId> {
         .filter(|(id, _)| state.is_alive(*id) && state.world.is_active(*id))
         .collect();
     agents.sort_by_key(|(id, _)| *id);
+    // Agent types without a mesh of their own use the default one (reported once).
+    for (_, a) in &agents {
+        if state.navigation.mesh_for(a.agent_type).is_none()
+            && state.navigation.missing_types.insert(a.agent_type)
+        {
+            let default = state.navigation.layers[0].agent_type;
+            state.log.warn(
+                "navigation",
+                format!(
+                    "no navmesh for agent type {} (add a nav_mesh_surface with agent_type {}); its agents use agent type {default}'s",
+                    a.agent_type, a.agent_type
+                ),
+            );
+        }
+    }
     let nav = &mut state.navigation;
-    let Some(mesh) = nav.mesh.as_ref() else {
-        return Vec::new();
+    let meshes: Vec<&NavMesh> = nav.layers.iter().map(|l| &l.mesh).collect();
+    let layer_of = |t: u32| {
+        nav.layers
+            .iter()
+            .position(|l| l.agent_type == t)
+            .unwrap_or(0)
     };
     // Agents that lost their component or entity, or were deactivated. A
     // deactivated agent keeps its destination and resumes when reactivated.
@@ -1035,7 +1441,9 @@ pub fn fixed_update(state: &mut GameState, dt: f64) -> Vec<EntityId> {
     }
     for (id, a) in &agents {
         let aid = AgentId(id.0);
-        let params = agent_params(a, &costs);
+        let li = layer_of(a.agent_type);
+        let mesh = meshes[li];
+        let params = agent_params(a, mesh.area_costs(), li);
         let pos = state.world.compute_global_transform(*id).translation() - Vec3::Y * a.base_offset;
         if nav.crowd.agent(aid).is_none() {
             nav.crowd.add_agent(aid, params, pos, mesh);
@@ -1062,7 +1470,7 @@ pub fn fixed_update(state: &mut GameState, dt: f64) -> Vec<EntityId> {
     }
     nav.requests.retain(|id, _| state.world.contains(*id));
     nav.warps.clear();
-    let events = nav.crowd.update(mesh, dt);
+    let events = nav.crowd.update_meshes(&meshes, dt);
     let mut reached = Vec::new();
     for ev in events {
         match ev {
@@ -1087,8 +1495,24 @@ pub fn fixed_update(state: &mut GameState, dt: f64) -> Vec<EntityId> {
         let target = ca.pos + Vec3::Y * a.base_offset;
         let vel = ca.vel;
         let on_link = matches!(ca.state, AgentState::OnLink { .. });
+        let turn = if a.angular_speed.is_finite() {
+            a.angular_speed.max(0.0).to_radians() * dt
+        } else {
+            0.0
+        };
+        // The ground's slope (not along a link: a jump keeps the agent's tilt).
+        let up = (a.align_to_surface && !on_link)
+            .then(|| {
+                let li = state.navigation.layer_index(a.agent_type)?;
+                surface_normal(&state.navigation.layers[li].mesh, ca)
+            })
+            .flatten();
         let current = state.world.compute_global_transform(*id).translation();
         if (target - current).length_squared() < 1e-10 && vel.length_squared() < 1e-10 {
+            // Standing still: an aligned agent still settles onto the slope.
+            if let Some(up) = up {
+                orient(&mut state.world, *id, Vec3::ZERO, Some(up), turn);
+            }
             continue;
         }
         let dynamic = state
@@ -1096,6 +1520,8 @@ pub fn fixed_update(state: &mut GameState, dt: f64) -> Vec<EntityId> {
             .get::<RigidBody>(*id)
             .is_some_and(|b| b.body_type == BodyType::Dynamic);
         if on_link {
+            // Along the link (a jump follows its arc), whatever moves the entity
+            // otherwise.
             set_world_position(&mut state.world, *id, target);
         } else if state.world.has::<CharacterController>(*id) && state.world.has::<Collider>(*id) {
             let v = (target - current) / dt;
@@ -1122,12 +1548,7 @@ pub fn fixed_update(state: &mut GameState, dt: f64) -> Vec<EntityId> {
         } else {
             set_world_position(&mut state.world, *id, target);
         }
-        let turn = if a.angular_speed.is_finite() {
-            a.angular_speed.max(0.0).to_radians() * dt
-        } else {
-            0.0
-        };
-        face(&mut state.world, *id, vel, turn);
+        orient(&mut state.world, *id, vel, up, turn);
     }
     reached
 }
@@ -1215,14 +1636,28 @@ pub fn debug_geometry(mesh: &NavMesh, world: Option<&World>) -> NavDebugGeometry
         } else {
             Vec4::new(1.0, 0.2, 0.2, 1.0)
         };
-        // An arc from start to end.
-        let h = (a.distance(b) * 0.25).clamp(0.3, 2.0);
-        let mut prev = a;
-        for k in 1..=8 {
-            let t = k as f32 / 8.0;
-            let p = a.lerp(b, t) + Vec3::Y * (4.0 * h * t * (1.0 - t));
-            out.lines.push((prev, p, color));
-            prev = p;
+        // The path agents take: the jump arc, the straight line, or a dashed line for
+        // teleporters (they do not travel it).
+        match l.kind {
+            LinkKind::Jump { .. } => {
+                let mut prev = a;
+                for k in 1..=ember_navigation::ARC_SEGMENTS {
+                    let p = l
+                        .kind
+                        .point(a, b, k as f32 / ember_navigation::ARC_SEGMENTS as f32);
+                    out.lines.push((prev, p, color));
+                    prev = p;
+                }
+            }
+            LinkKind::Straight => out.lines.push((a, b, color)),
+            LinkKind::Teleport => {
+                const DASHES: usize = 8;
+                for k in 0..DASHES {
+                    let t0 = k as f32 / DASHES as f32;
+                    let t1 = t0 + 0.5 / DASHES as f32;
+                    out.lines.push((a.lerp(b, t0), a.lerp(b, t1), color));
+                }
+            }
         }
         if !l.bidirectional {
             let dir = (b - a).normalize_or_zero();
@@ -1313,6 +1748,50 @@ mod tests {
         }
     }
 
+    /// A provider without any mesh: inline shapes need none.
+    struct NoMeshes;
+
+    impl MeshProvider for NoMeshes {
+        fn mesh(&self, _: &MeshSource) -> Result<Arc<ember_physics::MeshGeometry>, String> {
+            Err("no meshes here".into())
+        }
+    }
+
+    #[test]
+    fn inline_collider_shapes_are_baked() {
+        let mut w = World::new();
+        let mut add = |shape: MeshColliderShape| {
+            let e = w.spawn();
+            w.insert(e, Transform::default()).unwrap();
+            w.insert(e, Collider::default()).unwrap();
+            w.insert(e, MeshCollider { shape }).unwrap();
+        };
+        add(MeshColliderShape::triangle_list(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Z, Vec3::new(1.0, 0.0, 1.0)],
+            vec![[0, 2, 1], [1, 2, 3]],
+        )
+        .unwrap());
+        add(MeshColliderShape::convex_points(vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z]).unwrap());
+        // Bad inline data (a flat point set) is a warning, not a panic.
+        add(MeshColliderShape::ConvexPoints {
+            points: vec![Vec3::ZERO, Vec3::X, Vec3::Z, Vec3::ONE.with_y(0.0)].into(),
+        });
+        let surface = NavMeshSurface {
+            geometry: NavGeometrySource::Colliders,
+            ..NavMeshSurface::default()
+        };
+        let collected = collect_geometry(&w, &NoMeshes, &surface);
+        assert_eq!(collected.entities, 2, "{:?}", collected.warnings);
+        // Two triangles and the tetrahedron's four faces.
+        assert_eq!(collected.geometry.triangles.len(), 6);
+        assert_eq!(collected.warnings.len(), 1);
+        assert!(
+            collected.warnings[0].contains("flat"),
+            "{:?}",
+            collected.warnings
+        );
+    }
+
     #[test]
     fn agent_params_sanitize_bad_numbers() {
         let a = NavAgent {
@@ -1321,7 +1800,7 @@ mod tests {
             avoidance_priority: 500.0,
             ..NavAgent::default()
         };
-        let p = agent_params(&a, &[1.0; MAX_AREAS]);
+        let p = agent_params(&a, &[1.0; MAX_AREAS], 0);
         assert_eq!(p.max_speed, 3.5);
         assert!(p.radius > 0.0);
         assert_eq!(p.avoidance_priority, 99.0);

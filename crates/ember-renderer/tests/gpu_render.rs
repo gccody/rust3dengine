@@ -7,8 +7,8 @@ use common::*;
 use ember_renderer::glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use ember_renderer::wgpu;
 use ember_renderer::{
-    CameraDesc, DebugLine, DirectionalLightDesc, FrameDesc, MaterialParams, MeshData,
-    PointLightDesc, RenderError, RenderSettings, Tonemapper,
+    CameraDesc, DebugLine, DebugTriangle, DirectionalLightDesc, FrameDesc, MaterialParams,
+    MeshData, PointLightDesc, RenderError, RenderSettings, Tonemapper,
 };
 
 #[test]
@@ -536,6 +536,7 @@ fn debug_lines_are_visible_and_depth_tested() {
     let frame = FrameDesc {
         draws: &draws,
         debug_lines: &lines,
+        debug_triangles: &[],
         ..FrameDesc::new(camera, &settings)
     };
     let (w, h) = (128, 96);
@@ -561,6 +562,58 @@ fn debug_lines_are_visible_and_depth_tested() {
     assert!(
         column_has(x_mid, 1),
         "overlay line visible in front of the cube"
+    );
+}
+
+#[test]
+fn debug_triangles_are_translucent_and_depth_tested() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(1.0));
+    let mut settings = plain_settings();
+    settings.show_skybox = false;
+    settings.clear_color = Vec3::ZERO;
+    settings.ibl_intensity = 0.0;
+    let draws = [draw(cube, gray(0.5, 0.5), Mat4::IDENTITY, false)];
+    // A wide half-transparent red quad behind the cube.
+    let (a, b, c, d) = (
+        Vec3::new(-3.0, -1.5, -1.0),
+        Vec3::new(3.0, -1.5, -1.0),
+        Vec3::new(3.0, 1.5, -1.0),
+        Vec3::new(-3.0, 1.5, -1.0),
+    );
+    let color = Vec4::new(1.0, 0.0, 0.0, 0.5);
+    let triangles = [
+        DebugTriangle {
+            points: [a, b, c],
+            color,
+        },
+        DebugTriangle {
+            points: [a, c, d],
+            color,
+        },
+    ];
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO, 0.9, 0.1, 50.0);
+    let frame = FrameDesc {
+        draws: &draws,
+        debug_triangles: &triangles,
+        ..FrameDesc::new(camera, &settings)
+    };
+    let (w, h) = (128, 96);
+    let img = render(&mut renderer, &ctx, &frame, w, h);
+    img.save("debug_triangles");
+    let (x_side, y) = project(&camera, w, h, Vec3::new(-2.5, 0.0, -1.0));
+    let (x_mid, _) = project(&camera, w, h, Vec3::new(0.0, 0.0, -1.0));
+    let side = img.pixel(x_side, y);
+    assert!(
+        side[0] > 60 && side[0] < 250 && side[1] < 30,
+        "translucent fill beside the cube: {side:?}"
+    );
+    let mid = img.pixel(x_mid, y);
+    assert!(
+        (i32::from(mid[0]) - i32::from(mid[1])).abs() < 20,
+        "fill hidden behind the cube: {mid:?}"
     );
 }
 
@@ -870,6 +923,7 @@ fn render_to_custom_non_srgb_target_matches_readback() {
         sun: Some(DirectionalLightDesc::default()),
         draws: &draws,
         debug_lines: &lines,
+        debug_triangles: &[],
         ..FrameDesc::new(camera, &settings)
     };
     let (w, h) = (64u32, 48u32);
@@ -1307,4 +1361,254 @@ fn oversized_render_requests_do_not_panic() {
     // The renderer is still usable afterwards.
     renderer.render(&ctx, &frame, &view, 4, 4);
     assert_eq!(render(&mut renderer, &ctx, &frame, 8, 8).pixels.len(), 256);
+}
+
+/// Floor lit by a sun (or a spot light) straight down, with a 3×3 single-sided plane
+/// hovering 2 m above it. `facing_down`: the plane's front faces the floor (an open-topped
+/// roof seen from below); otherwise it faces the light. Returns the luminance of the floor
+/// under the plane, or `None` without a GPU. `single_sided: None` makes the plane cast no
+/// shadow at all (the reference).
+fn roof_shadow(
+    single_sided: Option<bool>,
+    facing_down: bool,
+    mirrored: bool,
+    spot: bool,
+) -> Option<f32> {
+    let (ctx, mut renderer) = setup()?;
+    let floor = ground(&mut renderer, &ctx, 20.0);
+    let roof_mesh = ground(&mut renderer, &ctx, 3.0);
+    let mut settings = plain_settings();
+    settings.shadows.enabled = true;
+    settings.ibl_intensity = 0.0;
+    let flip = if facing_down {
+        Mat4::from_rotation_x(std::f32::consts::PI)
+    } else {
+        Mat4::IDENTITY
+    };
+    let mirror = if mirrored {
+        Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0))
+    } else {
+        Mat4::IDENTITY
+    };
+    let mut roof = draw(
+        roof_mesh,
+        gray(0.7, 0.9),
+        Mat4::from_translation(Vec3::new(0.0, 2.0, 0.0)) * mirror * flip,
+        single_sided.is_some(),
+    );
+    roof.single_sided_shadows = single_sided == Some(true);
+    let draws = [draw(floor, gray(0.7, 0.9), Mat4::IDENTITY, true), roof];
+    // Looking at the floor from the side, under the roof's edge.
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 1.0, 8.0), Vec3::ZERO, 0.9, 0.1, 100.0);
+    let spots = [ember_renderer::SpotLightDesc {
+        position: Vec3::new(0.0, 6.0, 0.0),
+        direction: Vec3::NEG_Y,
+        color: Vec3::ONE,
+        intensity: 150.0,
+        range: 20.0,
+        inner_angle: 0.6,
+        outer_angle: 0.8,
+        cast_shadows: true,
+    }];
+    let frame = FrameDesc {
+        sun: (!spot).then_some(DirectionalLightDesc {
+            direction: Vec3::new(0.0, -1.0, 0.0),
+            color: Vec3::ONE,
+            intensity: 4.0,
+            cast_shadows: true,
+        }),
+        spot_lights: if spot { &spots } else { &[] },
+        draws: &draws,
+        ..FrameDesc::new(camera, &settings)
+    };
+    let (w, h) = (160, 120);
+    let img = render(&mut renderer, &ctx, &frame, w, h);
+    img.save(&format!(
+        "roof_shadow_{}_{}_{}_{}",
+        match single_sided {
+            None => "none",
+            Some(true) => "single",
+            Some(false) => "double",
+        },
+        if facing_down { "down" } else { "up" },
+        if mirrored { "mirrored" } else { "plain" },
+        if spot { "spot" } else { "sun" },
+    ));
+    let (x, y) = project(&camera, w, h, Vec3::new(0.0, 0.0, 0.5));
+    Some(img.mean_luma(x, y, 2))
+}
+
+#[test]
+fn single_sided_shadows_cull_faces_turned_away_from_the_light() {
+    for spot in [false, true] {
+        for mirrored in [false, true] {
+            let case = format!("spot {spot}, mirrored {mirrored}");
+            let Some(open) = roof_shadow(None, true, mirrored, spot) else {
+                return;
+            };
+            assert!(open > 60.0, "{case}: the light reaches the floor: {open}");
+            let shade = |single, down| roof_shadow(Some(single), down, mirrored, spot).unwrap();
+            // Both faces cast (the default): the roof shades the floor either way round.
+            for down in [false, true] {
+                let under = shade(false, down);
+                assert!(
+                    under < open - 30.0,
+                    "{case}: double sided, down {down}: {under} vs {open}"
+                );
+            }
+            // Single sided: only the faces towards the light cast.
+            let under = shade(true, false);
+            assert!(
+                under < open - 30.0,
+                "{case}: single sided, facing up: {under} vs {open}"
+            );
+            let under = shade(true, true);
+            assert!(
+                (under - open).abs() < 3.0,
+                "{case}: single sided, facing down casts nothing: {under} vs {open}"
+            );
+        }
+    }
+}
+
+#[test]
+fn double_sided_materials_keep_both_shadow_faces() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let floor = ground(&mut renderer, &ctx, 20.0);
+    let roof_mesh = ground(&mut renderer, &ctx, 3.0);
+    let mut settings = plain_settings();
+    settings.shadows.enabled = true;
+    settings.ibl_intensity = 0.0;
+    let mut material = gray(0.7, 0.9);
+    material.double_sided = true;
+    let mut roof = draw(
+        roof_mesh,
+        material,
+        Mat4::from_translation(Vec3::new(0.0, 2.0, 0.0))
+            * Mat4::from_rotation_x(std::f32::consts::PI),
+        true,
+    );
+    roof.single_sided_shadows = true;
+    let draws = [draw(floor, gray(0.7, 0.9), Mat4::IDENTITY, true), roof];
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 1.0, 8.0), Vec3::ZERO, 0.9, 0.1, 100.0);
+    let frame = FrameDesc {
+        sun: Some(DirectionalLightDesc {
+            direction: Vec3::new(0.0, -1.0, 0.0),
+            color: Vec3::ONE,
+            intensity: 4.0,
+            cast_shadows: true,
+        }),
+        draws: &draws,
+        ..FrameDesc::new(camera, &settings)
+    };
+    let (w, h) = (160, 120);
+    let img = render(&mut renderer, &ctx, &frame, w, h);
+    let (xs, ys) = project(&camera, w, h, Vec3::new(0.0, 0.0, 0.5));
+    let (xl, yl) = project(&camera, w, h, Vec3::new(2.4, 0.0, 2.4));
+    let (under, open) = (img.mean_luma(xs, ys, 2), img.mean_luma(xl, yl, 2));
+    assert!(
+        under < open - 30.0,
+        "double-sided material still casts: {under} vs {open}"
+    );
+}
+
+/// A grey floor seen from above with no lights, lit only by the environment and the flat
+/// ambient light.
+fn ambient_scene(settings: &RenderSettings, hdri: bool) -> Option<Image> {
+    let (ctx, mut renderer) = setup()?;
+    if hdri {
+        renderer
+            .set_environment_hdr(&ctx, Some(common::hdri()))
+            .unwrap();
+    }
+    let floor = ground(&mut renderer, &ctx, 4.0);
+    let draws = [draw(floor, gray(0.8, 1.0), Mat4::IDENTITY, false)];
+    // The floor fills the bottom half, the sky the top half.
+    let camera = CameraDesc::look_at(
+        Vec3::new(0.0, 0.5, 2.0),
+        Vec3::new(0.0, 0.5, 0.0),
+        1.2,
+        0.1,
+        100.0,
+    );
+    let frame = FrameDesc {
+        draws: &draws,
+        ..FrameDesc::new(camera, settings)
+    };
+    Some(render(&mut renderer, &ctx, &frame, 64, 64))
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    let c = c / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[test]
+fn flat_ambient_light_lights_every_surface_evenly() {
+    let mut settings = plain_settings();
+    settings.ibl_intensity = 0.0;
+    settings.show_skybox = false;
+    settings.clear_color = Vec3::ZERO;
+    settings.tonemapper = Tonemapper::None;
+    settings.fxaa = false;
+    let Some(dark) = ambient_scene(&settings, false) else {
+        return;
+    };
+    assert!(dark.mean_luma(32, 56, 3) < 1.0, "no light at all");
+    settings.ambient_light = Vec3::new(0.5, 0.25, 0.125);
+    let Some(lit) = ambient_scene(&settings, false) else {
+        return;
+    };
+    lit.save("flat_ambient");
+    let rgb = lit.mean_rgb(32, 56, 3);
+    let linear = Vec3::new(
+        srgb_to_linear(rgb.x),
+        srgb_to_linear(rgb.y),
+        srgb_to_linear(rgb.z),
+    );
+    // Diffuse albedo × radiance, plus a little ambient specular (F0 = 0.04).
+    let expected = Vec3::new(0.5, 0.25, 0.125) * 0.8;
+    for (got, want) in linear.to_array().into_iter().zip(expected.to_array()) {
+        assert!(
+            got > want * 0.95 && got < want * 1.2,
+            "flat ambient {linear} vs albedo × radiance {expected}"
+        );
+    }
+    // The background (no skybox) does not receive it.
+    assert_eq!(lit.pixel(32, 4), dark.pixel(32, 4));
+}
+
+#[test]
+fn ibl_tint_colours_the_ambient_light_but_not_the_sky() {
+    let mut settings = plain_settings();
+    settings.fxaa = false;
+    settings.tonemapper = Tonemapper::None;
+    settings.exposure = 0.5;
+    let Some(reference) = ambient_scene(&settings, true) else {
+        return;
+    };
+    settings.ibl_tint = Vec3::new(1.0, 0.2, 0.2);
+    let Some(tinted) = ambient_scene(&settings, true) else {
+        return;
+    };
+    tinted.save("ibl_tint");
+    // The sky is unchanged.
+    assert_eq!(tinted.pixel(32, 4), reference.pixel(32, 4));
+    // The floor turns red: green and blue drop, red stays.
+    let before = reference.mean_rgb(32, 56, 3);
+    let after = tinted.mean_rgb(32, 56, 3);
+    assert!(
+        (after.x - before.x).abs() < 3.0,
+        "red kept: {before} → {after}"
+    );
+    assert!(
+        after.y < before.y * 0.7 && after.z < before.z * 0.7,
+        "green and blue drop: {before} → {after}"
+    );
 }

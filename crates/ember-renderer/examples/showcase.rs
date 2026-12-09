@@ -78,7 +78,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             material,
             transform,
             cast_shadows,
+            single_sided_shadows: false,
+            decal_layers: ember_renderer::DEFAULT_DECAL_LAYERS,
             deform: None,
+            fade: 0.0,
         });
     };
     add(
@@ -334,7 +337,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
         point_lights: &point_lights,
         draws: &draws,
+        draw_changes: None,
         debug_lines: &lines,
+        debug_triangles: &[],
         settings: &settings,
         joint_matrices: &[],
         morph_weights: &[],
@@ -350,6 +355,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         trail_batches: &[],
         trail_strips: &[],
         trail_points: &[],
+        instance_batches: &[],
+        mesh_instances: &[],
         irradiance_volumes: &[],
         area_lights: &[],
     };

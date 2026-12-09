@@ -29,8 +29,8 @@ use crate::physics::{CharacterController, Joint, MeshCollider};
 use crate::prefab::PrefabInstance;
 use crate::render_features::{PostProcessVolume, ReflectionProbe};
 use crate::ui::{
-    UiButton, UiCanvas, UiContentFit, UiGroup, UiImage, UiLayout, UiLayoutElement, UiNavigation,
-    UiRect, UiScrollView, UiSlider, UiText, UiTextField, UiToggle,
+    UiButton, UiCanvas, UiContentFit, UiDropdown, UiGroup, UiImage, UiLayout, UiLayoutElement,
+    UiNavigation, UiRect, UiScrollView, UiSlider, UiText, UiTextField, UiToggle,
 };
 use crate::vehicle::{Vehicle, VehicleWheel};
 use crate::{EntityId, IdMap};
@@ -377,6 +377,7 @@ define_components! {
     UiToggle => ui_toggle: UiToggle,
     UiSlider => ui_slider: UiSlider,
     UiTextField => ui_text_field: UiTextField,
+    UiDropdown => ui_dropdown: UiDropdown,
     UiScrollView => ui_scroll_view: UiScrollView,
     UiLayout => ui_layout: UiLayout,
     UiLayoutElement => ui_layout_element: UiLayoutElement,
@@ -414,7 +415,8 @@ impl EntityRecord {
     /// Rewrites every entity reference the record holds: the parent link,
     /// a joint target, entity-typed script fields, skin joints, animator
     /// nodes, UI widget references (slider fill/handle, toggle graphic,
-    /// text-field text, scroll-view content, navigation targets), the entity
+    /// text-field text, scroll-view content, navigation targets), particle
+    /// sub-emitter targets, the entity
     /// map of a prefab instance and the references held by its override
     /// values. `f` maps an id to its replacement, or to `None` to
     /// drop the reference (the parent is removed, a joint target or script
@@ -473,6 +475,14 @@ impl EntityRecord {
         }
         if let Some(s) = &mut self.ui_scroll_view {
             remap_one(&mut s.content);
+        }
+        if let Some(d) = &mut self.ui_dropdown {
+            remap_one(&mut d.label);
+        }
+        if let Some(e) = &mut self.particle_emitter {
+            for sub in &mut e.sub_emitters {
+                remap_one(&mut sub.emitter);
+            }
         }
         if let Some(n) = &mut self.ui_navigation {
             for t in n.targets_mut() {
@@ -758,6 +768,26 @@ impl World {
             .and_then(|c| log.since(c.seq, max))
             .map_or(Changes::All, Changes::Entities);
         (changes, now)
+    }
+
+    /// [`World::changes_since_at_most`] for readers of the cached
+    /// [`GlobalTransform`]s (rendering): the cursor it returns does not pass
+    /// the last [`World::update_global_transforms`], so an edit whose world
+    /// transforms were not recomputed yet is reported again by the next
+    /// read, by which time they are. Reading from that cursor reports such
+    /// edits more than once, never too late. The cursor is `None` while the
+    /// world transforms were never updated from the log; every read is
+    /// then [`Changes::All`].
+    pub fn changes_since_for_globals(
+        &self,
+        cursor: Option<ChangeCursor>,
+        max: usize,
+    ) -> (Changes, Option<ChangeCursor>) {
+        let (changes, _) = self.changes_since_at_most(cursor, max);
+        let seen = self
+            .globals_seen
+            .filter(|c| c.generation == self.generation);
+        (changes, seen)
     }
 
     /// [`World::changes_since_at_most`] leaving out the edits logged inside
@@ -2568,6 +2598,20 @@ mod tests {
                 target: EntityId(1),
                 ..Joint::default()
             }),
+            // A sub-emitter firing its parent (inside) and an unrelated entity (outside).
+            particle_emitter: Some(ParticleEmitter {
+                sub_emitters: vec![
+                    crate::particles::SubEmitter {
+                        emitter: EntityId(10),
+                        ..Default::default()
+                    },
+                    crate::particles::SubEmitter {
+                        emitter: EntityId(1),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
             ..EntityRecord::default()
         };
         vec![root, child]
@@ -2585,6 +2629,15 @@ mod tests {
         assert_eq!(fields["outside"], FieldValue::Entity(EntityId::INVALID));
         assert_eq!(fields["inside"], FieldValue::Entity(ids[1]));
         assert_eq!(w.get::<Joint>(ids[1]).unwrap().target, EntityId::INVALID);
+        let subs = w
+            .get::<ParticleEmitter>(ids[1])
+            .unwrap()
+            .sub_emitters
+            .clone();
+        assert_eq!(
+            (subs[0].emitter, subs[1].emitter),
+            (ids[0], EntityId::INVALID)
+        );
         assert_eq!(w.parent(ids[0]), None);
         assert_eq!(w.parent(ids[1]), Some(ids[0]));
         // Keeping them points at whatever has that id here.
@@ -2904,6 +2957,48 @@ mod tests {
             let _ = w.insert(target, Transform::from_translation(Vec3::splat(i as f32)));
         }
         assert_eq!(w.changes_since(Some(behind)).0, Changes::All);
+    }
+
+    #[test]
+    fn global_transform_readers_see_edits_once_transforms_follow() {
+        let mut w = World::new();
+        let a = w.spawn();
+        let b = w.spawn();
+        // Never updated from the log: everything, and no cursor to resume from.
+        assert_eq!(
+            w.changes_since_for_globals(None, usize::MAX),
+            (Changes::All, None)
+        );
+        w.update_global_transforms();
+        let (changes, cursor) = w.changes_since_for_globals(None, usize::MAX);
+        assert_eq!(changes, Changes::All);
+        assert!(cursor.is_some());
+        // An edit not followed by a transform update yet is reported again by
+        // the next read, which then sees the new world transform.
+        w.component_mut::<Transform>(a).unwrap().translation = Vec3::X;
+        let (changes, next) = w.changes_since_for_globals(cursor, usize::MAX);
+        assert_eq!(changes, Changes::Entities(vec![a]));
+        assert_eq!(next, cursor);
+        assert_eq!(w.global_transform(a).translation(), Vec3::ZERO);
+        w.update_global_transforms();
+        let (changes, next) = w.changes_since_for_globals(next, usize::MAX);
+        assert_eq!(changes, Changes::Entities(vec![a]));
+        assert_eq!(w.global_transform(a).translation(), Vec3::X);
+        // Once read after the update, it is not reported again.
+        w.component_mut::<Transform>(b).unwrap().translation = Vec3::Y;
+        w.update_global_transforms();
+        let (changes, next) = w.changes_since_for_globals(next, usize::MAX);
+        assert_eq!(changes, Changes::Entities(vec![b]));
+        assert_eq!(
+            w.changes_since_for_globals(next, usize::MAX).0,
+            Changes::Entities(vec![])
+        );
+        // A cleared world has no cursor until its transforms are updated again.
+        w.clear();
+        assert_eq!(
+            w.changes_since_for_globals(next, usize::MAX),
+            (Changes::All, None)
+        );
     }
 
     #[test]

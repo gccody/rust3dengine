@@ -7,6 +7,7 @@ pub mod gameplay;
 pub mod level;
 pub mod lighting;
 pub mod methods;
+pub mod prefs;
 pub mod rendering;
 pub mod server;
 pub mod vfx;

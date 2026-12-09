@@ -12,6 +12,7 @@
 //! The decisions themselves (which vertex, where an object rests, how a
 //! group follows) live in [`crate::snapping`].
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -19,7 +20,7 @@ use std::time::SystemTime;
 use ember_runtime::core::assets::AssetSource;
 use ember_runtime::core::glam::{Mat4, Quat, Vec2, Vec3};
 use ember_runtime::core::{EntityId, MeshRenderer, MeshSource, Name, Transform, World};
-use ember_runtime::physics::MeshProvider;
+use ember_runtime::physics::{MeshGeometry, MeshProvider};
 use ember_runtime::physics_meshes::AssetMeshProvider;
 use ember_runtime::renderer::CameraDesc;
 use serde::Serialize;
@@ -49,6 +50,10 @@ const MAX_GROUND_DISTANCE: f32 = 10_000.0;
 struct LocalMesh {
     vertices: Vec<Vec3>,
     triangles: Vec<[u32; 3]>,
+    /// Where each primitive's triangles end in `triangles` (exclusive,
+    /// ascending): triangle `t` belongs to the first primitive whose end is
+    /// above `t`. Empty when the split is unknown.
+    part_ends: Vec<u32>,
     /// Distinct vertex positions (a cube has 24 vertices but 8 corners).
     corners: Vec<Vec3>,
     min: Vec3,
@@ -56,12 +61,40 @@ struct LocalMesh {
 }
 
 impl LocalMesh {
+    #[cfg(test)]
     fn new(vertices: Vec<Vec3>, triangles: Vec<[u32; 3]>) -> Option<Self> {
+        Self::with_parts(vertices, triangles, &[])
+    }
+
+    /// A mesh whose triangles come from primitives of `parts` triangles each
+    /// (in order; ignored unless they add up to the triangle count).
+    fn with_parts(vertices: Vec<Vec3>, triangles: Vec<[u32; 3]>, parts: &[u32]) -> Option<Self> {
         let count = u32::try_from(vertices.len()).ok()?;
-        let triangles: Vec<[u32; 3]> = triangles
-            .into_iter()
-            .filter(|t| t.iter().all(|i| *i < count))
-            .collect();
+        let total: u64 = parts.iter().map(|&p| u64::from(p)).sum();
+        let parts = if total == triangles.len() as u64 {
+            parts
+        } else {
+            &[]
+        };
+        // Drop broken triangles, keeping each primitive's range right.
+        let mut part_ends = Vec::with_capacity(parts.len());
+        let mut kept = Vec::with_capacity(triangles.len());
+        let mut part = 0;
+        let mut part_end = parts.first().copied().unwrap_or(0) as usize;
+        for (i, t) in triangles.into_iter().enumerate() {
+            while !parts.is_empty() && i >= part_end && part < parts.len() {
+                part_ends.push(kept.len() as u32);
+                part += 1;
+                part_end += parts.get(part).copied().unwrap_or(0) as usize;
+            }
+            if t.iter().all(|i| *i < count) {
+                kept.push(t);
+            }
+        }
+        while part_ends.len() < parts.len() {
+            part_ends.push(kept.len() as u32);
+        }
+        let triangles = kept;
         let vertices: Vec<Vec3> = vertices.into_iter().map(sanitize).collect();
         let (min, max) = vertices.iter().fold(
             (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
@@ -88,10 +121,20 @@ impl LocalMesh {
         Some(Self {
             vertices,
             triangles,
+            part_ends,
             corners,
             min,
             max,
         })
+    }
+
+    /// The primitive (material slot index) triangle `t` belongs to.
+    fn part_of(&self, t: usize) -> Option<usize> {
+        if self.part_ends.is_empty() {
+            return None;
+        }
+        Some(self.part_ends.partition_point(|&end| end as usize <= t))
+            .filter(|&p| p < self.part_ends.len())
     }
 
     /// Ray parameter where the local-space ray enters the bounding box.
@@ -129,8 +172,9 @@ pub(crate) struct LevelGeometry {
     provider: AssetMeshProvider,
     assets: Arc<dyn AssetSource>,
     meshes: HashMap<MeshSource, Option<Arc<LocalMesh>>>,
-    /// Modification times of the model files the cache read.
-    stamps: HashMap<String, Option<SystemTime>>,
+    /// Modification times of the model files the cache read (interior: mesh colliders
+    /// read through [`MeshProvider`], which takes `&self`).
+    stamps: RefCell<HashMap<String, Option<SystemTime>>>,
 }
 
 impl std::fmt::Debug for LevelGeometry {
@@ -147,28 +191,35 @@ impl LevelGeometry {
             provider: AssetMeshProvider::new(assets.clone()),
             assets,
             meshes: HashMap::new(),
-            stamps: HashMap::new(),
+            stamps: RefCell::new(HashMap::new()),
         }
     }
 
-    fn mesh(&mut self, source: &MeshSource) -> Option<Arc<LocalMesh>> {
+    /// Remembers when the model file `path` was last changed (first read only), so
+    /// [`Self::refresh`] notices when it changes.
+    fn stamp(&self, path: &str) {
+        let mut stamps = self.stamps.borrow_mut();
+        if !stamps.contains_key(path) {
+            stamps.insert(path.to_string(), self.assets.modified(path));
+        }
+    }
+
+    fn local_mesh(&mut self, source: &MeshSource) -> Option<Arc<LocalMesh>> {
         if let Some(m) = self.meshes.get(source) {
             return m.clone();
         }
         if self.meshes.len() >= MAX_CACHED_MESHES {
             self.provider.clear();
             self.meshes.clear();
-            self.stamps.clear();
+            self.stamps.get_mut().clear();
         }
-        if let MeshSource::Gltf { path, .. } = source
-            && !self.stamps.contains_key(path)
-        {
-            self.stamps.insert(path.clone(), self.assets.modified(path));
+        if let MeshSource::Gltf { path, .. } = source {
+            self.stamp(path);
         }
-        let mesh =
-            self.provider.mesh(source).ok().and_then(|g| {
-                LocalMesh::new(g.vertices.clone(), g.triangles.clone()).map(Arc::new)
-            });
+        let parts = self.provider.primitive_parts(source).unwrap_or_default();
+        let mesh = self.provider.mesh(source).ok().and_then(|g| {
+            LocalMesh::with_parts(g.vertices.clone(), g.triangles.clone(), &parts).map(Arc::new)
+        });
         self.meshes.insert(source.clone(), mesh.clone());
         mesh
     }
@@ -177,13 +228,30 @@ impl LevelGeometry {
     pub(crate) fn refresh(&mut self) {
         let changed = self
             .stamps
+            .get_mut()
             .iter()
             .any(|(path, stamp)| self.assets.modified(path) != *stamp);
         if changed {
             self.provider.clear();
             self.meshes.clear();
-            self.stamps.clear();
+            self.stamps.get_mut().clear();
         }
+    }
+}
+
+/// Mesh colliders' geometry for the trigger checks, from the same loader and cache
+/// (forgotten by [`LevelGeometry::refresh`] when a model file changes).
+impl MeshProvider for LevelGeometry {
+    fn mesh(&self, source: &MeshSource) -> Result<Arc<MeshGeometry>, String> {
+        if let MeshSource::Gltf { path, .. } = source {
+            self.stamp(path);
+        }
+        self.provider.mesh(source)
+    }
+
+    fn gltf_mesh(&self, path: &str, mesh: usize) -> Result<Arc<MeshGeometry>, String> {
+        self.stamp(path);
+        self.provider.gltf_mesh(path, mesh)
     }
 }
 
@@ -198,6 +266,10 @@ pub struct SurfaceHit {
     pub normal: Vec3,
     /// Distance from the ray origin.
     pub distance: f32,
+    /// The primitive of the entity's mesh that was hit (its material slot
+    /// index, see `MeshRenderer::material_slots`), when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primitive: Option<usize>,
 }
 
 /// What [`EditorCore::snap_vertex`] did.
@@ -301,7 +373,7 @@ fn raycast(
     }
     let mut best: Option<SurfaceHit> = None;
     for (id, source) in mesh_entities(world, exclude) {
-        let Some(mesh) = geo.mesh(&source) else {
+        let Some(mesh) = geo.local_mesh(&source) else {
             continue;
         };
         let m = world.compute_global_transform(id).matrix();
@@ -317,7 +389,7 @@ fn raycast(
             continue;
         }
         let normal_matrix = inv.transpose();
-        for t in &mesh.triangles {
+        for (index, t) in mesh.triangles.iter().enumerate() {
             let [a, b, c] = t.map(|i| mesh.vertices[i as usize]);
             let Some((t, n)) = ray_triangle(lo, ld, a, b, c) else {
                 continue;
@@ -335,6 +407,7 @@ fn raycast(
                     point: origin + d * t,
                     normal: wn,
                     distance: t,
+                    primitive: mesh.part_of(index),
                 });
             }
         }
@@ -347,6 +420,7 @@ fn raycast(
                 point: Vec3::new(origin.x + d.x * t, 0.0, origin.z + d.z * t),
                 normal: Vec3::Y,
                 distance: t,
+                primitive: None,
             });
         }
     }
@@ -360,7 +434,7 @@ fn entity_corners(
     id: EntityId,
     source: &MeshSource,
 ) -> Vec<Vec3> {
-    let Some(mesh) = geo.mesh(source) else {
+    let Some(mesh) = geo.local_mesh(source) else {
         return Vec::new();
     };
     let m = world.compute_global_transform(id).matrix();
@@ -430,6 +504,12 @@ fn screen_rect(
 
 impl EditorCore {
     /// Splits the borrow: the active world and the geometry cache.
+    /// The geometry of mesh colliders (the trigger checks' mesh floors), cached with the
+    /// level geometry.
+    pub(crate) fn collider_meshes(&self) -> &dyn MeshProvider {
+        &self.level
+    }
+
     fn world_and_geometry(&mut self) -> (&World, &mut LevelGeometry) {
         let world = match &self.play {
             Some(p) => &p.sim.state.world,
@@ -504,7 +584,7 @@ impl EditorCore {
         }
         let mut best: Option<(Vec3, f32)> = None;
         for (id, source) in mesh_entities(world, &skip) {
-            let Some(mesh) = geo.mesh(&source) else {
+            let Some(mesh) = geo.local_mesh(&source) else {
                 continue;
             };
             let m = world.compute_global_transform(id).matrix();
@@ -805,9 +885,12 @@ mod tests {
                 path: format!("models/missing_{i}.glb"),
                 node: 0,
             };
-            assert!(geo.mesh(&source).is_none());
+            assert!(geo.local_mesh(&source).is_none());
             assert!(geo.meshes.len() <= MAX_CACHED_MESHES);
         }
-        assert!(geo.mesh(&MeshSource::Primitive(Primitive::Cube)).is_some());
+        assert!(
+            geo.local_mesh(&MeshSource::Primitive(Primitive::Cube))
+                .is_some()
+        );
     }
 }

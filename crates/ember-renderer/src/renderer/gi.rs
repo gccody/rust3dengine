@@ -6,7 +6,8 @@
 //! volumes hold a 256-byte placeholder and write nothing per frame.
 //!
 //! **Baking** renders, for every probe, the six cube faces around it with the regular
-//! frame graph (the reflection probe capture, at a small resolution), then a compute pass
+//! frame graph (the reflection probe capture, at a small resolution; the faces share one
+//! set of omnidirectional shadow maps and one draw preparation), then a compute pass
 //! projects the faces onto L1 spherical harmonics straight into a GPU buffer. Bounces
 //! ping-pong between two buffers: the first bounce is captured with the volume bound but
 //! black (no sky light leaks into closed rooms), every later one with the previous
@@ -488,7 +489,9 @@ impl Renderer {
 
     /// [`Self::step_irradiance_bake`] by up to `max_faces` cube faces (at least one): a
     /// probe capture spans steps, so a host can keep each step within a frame budget in
-    /// scenes where a whole probe (six shadowed renders) costs more than the budget.
+    /// scenes where a whole probe (six renders) costs more than the budget. The faces of a
+    /// probe captured in one step share its shadow maps and prepared draws; a probe split
+    /// over two steps prepares them again in the second.
     pub fn step_irradiance_bake_faces(
         &mut self,
         ctx: &GpuContext,

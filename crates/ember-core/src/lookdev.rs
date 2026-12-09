@@ -117,6 +117,67 @@ pub enum TextureWrap {
     Mirror,
 }
 
+/// Filtering and wrapping of one texture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextureSampling {
+    /// Filtering between texels.
+    pub filter: TextureFilter,
+    /// Wrapping along U.
+    pub wrap_u: TextureWrap,
+    /// Wrapping along V.
+    pub wrap_v: TextureWrap,
+}
+
+/// The texture slots' own samplers of a material (an imported model's textures can
+/// differ: a pixel-art albedo next to a smooth normal map, a clamped decal texture next to
+/// a tiling one). `None` uses the material's `filter` and `wrap_u`/`wrap_v`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextureSamplers {
+    /// Base color texture.
+    pub base_color: Option<TextureSampling>,
+    /// Metallic-roughness texture.
+    pub metallic_roughness: Option<TextureSampling>,
+    /// Normal map.
+    pub normal: Option<TextureSampling>,
+    /// Occlusion texture.
+    pub occlusion: Option<TextureSampling>,
+    /// Emissive texture.
+    pub emissive: Option<TextureSampling>,
+}
+
+impl TextureSamplers {
+    /// The five samplers in renderer slot order (base color, metallic-roughness, normal,
+    /// occlusion, emissive).
+    pub fn slots(&self) -> [Option<TextureSampling>; 5] {
+        [
+            self.base_color,
+            self.metallic_roughness,
+            self.normal,
+            self.occlusion,
+            self.emissive,
+        ]
+    }
+
+    /// Mutable access to slot `slot` (renderer slot order); `None` past the last.
+    pub fn slot_mut(&mut self, slot: usize) -> Option<&mut Option<TextureSampling>> {
+        match slot {
+            0 => Some(&mut self.base_color),
+            1 => Some(&mut self.metallic_roughness),
+            2 => Some(&mut self.normal),
+            3 => Some(&mut self.occlusion),
+            4 => Some(&mut self.emissive),
+            _ => None,
+        }
+    }
+
+    /// Whether no slot has its own sampler (the material's applies to every texture).
+    pub fn is_empty(&self) -> bool {
+        self.slots().iter().all(Option::is_none)
+    }
+}
+
 /// A texture-coordinate transform: `uv' = offset + rotate(rotation) · (scale · uv)`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -705,6 +766,17 @@ mod tests {
         let m = rot.matrix();
         assert!((m[0][1] - 1.0).abs() < 1e-6 && (m[1][0] + 1.0).abs() < 1e-6);
         assert_eq!(TextureTransforms::default().slots(), [id; 5]);
+        let mut samplers = TextureSamplers::default();
+        assert!(samplers.is_empty());
+        let pixel = TextureSampling {
+            filter: TextureFilter::Nearest,
+            ..TextureSampling::default()
+        };
+        *samplers.slot_mut(3).unwrap() = Some(pixel);
+        assert!(samplers.slot_mut(5).is_none());
+        assert!(!samplers.is_empty());
+        assert_eq!(samplers.slots(), [None, None, None, Some(pixel), None]);
+        assert_eq!(samplers.occlusion, Some(pixel));
     }
 
     #[test]
@@ -896,6 +968,30 @@ mod tests {
         };
         let text = material_to_ron(&m).unwrap();
         assert_eq!(parse_material(&text).unwrap(), m);
+        // Without per-texture samplers nothing is written for them; with one it round-trips
+        // and only that slot changes.
+        assert!(!text.contains("texture_samplers"), "{text}");
+        let mut own = m.clone();
+        own.texture_samplers.normal = Some(TextureSampling {
+            wrap_v: TextureWrap::Clamp,
+            ..TextureSampling::default()
+        });
+        let text = material_to_ron(&own).unwrap();
+        assert!(text.contains("texture_samplers"));
+        assert_eq!(parse_material(&text).unwrap(), own);
+        let slots = own.slot_samplings();
+        assert_eq!(slots[0], m.sampling());
+        assert_eq!(slots[2].filter, TextureFilter::Linear);
+        assert_eq!(slots[2].wrap_v, TextureWrap::Clamp);
+        let partial =
+            parse_material("(texture_samplers: (emissive: Some((filter: Nearest))))").unwrap();
+        assert_eq!(
+            partial.texture_samplers.emissive,
+            Some(TextureSampling {
+                filter: TextureFilter::Nearest,
+                ..TextureSampling::default()
+            })
+        );
         // Sparse files use defaults; texture paths are normalized.
         let sparse = parse_material("(roughness: 0.9, normal_texture: \"a/./n.png\")").unwrap();
         assert_eq!(sparse.roughness, 0.9);

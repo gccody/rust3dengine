@@ -25,199 +25,106 @@ file.
 
 * **Export:** the Windows player of a `tools/build_dist.py` package runs
   under Wine on the vdesk test desktop (renders the starter game, built-in
-  pause menu, quits) but has not been run on real Windows. macOS exports are
-  tested with fake Mach-O players only; packages carry no macOS player
-  unless built on a Mac. Packages are built for the host OS only (no
-  Windows-hosted editor package cross-built from Linux). Stripped `dist`
-  players have no symbol names, so crash-report backtraces show addresses
-  (the panic message and source location remain). `ember-player --version`
-  prints nothing on Windows release builds (GUI subsystem, no console;
-  attaching to the parent console needs unsafe Win32 calls); the log file
-  and the export dialog show the build instead.
-* **Game UI tools:** handles inside rotated parents or on tilted
-  world-space canvases (today those elements are edited in the inspector);
-  the navmesh fill overlay is drawn without depth and tints walls in front
-  of it (the outline lines are depth-tested).
-
-## Editor input (round-5 follow-ups)
-
-* Editor preferences (keymap, external script editor, recent projects) are
-  GUI-only: RPC cannot read or change them (they are per-user settings, not
-  project state, like the other preferences).
-* The documentation window renders a Markdown subset: headings, paragraphs,
-  lists, code blocks, quotes, tables and links; images are not drawn (they
-  appear as a link to the image file).
-* The external script editor is a command template with presets; installed
-  editors are not detected, and the editor does not learn when the external
-  program saves (the file watcher reloads clean script tabs).
-* Debug Pause takes its key from a running game even when it is a plain
-  letter (only the debugger's keys reach the editor while the game has the
-  input); the shortcut editor does not warn about binding it to one.
-* A running editor saves its whole preferences file, so a recent project
-  removed in another editor's launcher comes back when the first editor
-  saves (the launcher itself now writes only the recent list).
-
-## Materials and import (r5)
-
-* Import copies glTF/GLB, images, HDRIs, audio and scripts; there is no
-  FBX/OBJ conversion, and the Import dialog uses its own file browser (no
-  native file dialog). Dropping a folder on the window opens the dialog on
-  it instead of importing it recursively.
-* Material slots address a node's primitives by index; a model whose
-  primitive order changes on re-export keeps the old assignment.
-* LOD levels use the slot of the finest level's primitive with the same
-  glTF material; a level with materials of its own (e.g. `lod_rock.glb`,
-  one material per level) keeps the model's materials, not the extracted
-  assets of those materials.
-* An HDRI preview is still filtered for image-based lighting on the UI
-  thread (a GPU pass, after the worker decoded the file); previewing many
-  different HDRIs in a row filters each one once.
-* Import settings (r6): processed geometry (normals, optimisation,
-  generated levels of detail) is cached in `.ember/cache/geometry`, but the
-  first load after an import or a settings change still processes it on the
-  calling thread, which is the UI thread for synchronous loads (editor
-  viewport, previews): about 1 s for 125k triangles, 5.6 s for 500k and
-  11 s for 1M with optimisation and four levels, during which the editor
-  freezes. Exported games (packed bundles) have no cache and process on
-  every load; baking the processed geometry into the bundle at export would
-  fix that. Saving model settings rewrites the `Lod` of instances in the
-  open scene only; other scenes and prefab files keep their components
-  (missing levels draw the next finer one, new levels stay unused) until
-  saved with the scene open or placed again. No GPU texture compression and
-  no per-texture filter/wrap (samplers are per material); textures embedded
-  in a GLB follow the model's slots, and external `.gltf` images ignore the
-  `mipmaps` setting inside the model.
-* Asset previews render with the procedural sky and a fixed key light; a
-  file changed outside the editor gets a new thumbnail on the next repaint
-  (within about a second of activity), not while the editor is idle.
+  pause menu, quits; `--version` prints through the attached console,
+  `tests/windows_player.rs`) but has not been run on real Windows: check
+  `ember-player --version` in `cmd.exe` and PowerShell (Wine hands GUI
+  programs its terminal's output either way, so it cannot prove the
+  `AttachConsole` path) and the cross-built Windows editor package
+  (`build_dist.py --os windows`). macOS exports are tested with fake
+  Mach-O players only; packages carry no macOS player unless built on a
+  Mac.
 
 ## Look-dev UI (r6)
 
-* A material dropped on a model in the viewport goes onto the mesh entity
-  under the cursor (all of its primitives); assigning one primitive's slot
-  still goes through the inspector's material slots.
-* Scene Settings "Paste settings" reads the editor's own clipboard (what
-  "Copy settings" put there in this session); the copy also goes to the
-  system clipboard, but text copied elsewhere is not read.
-* GPU pass timings are per pass group (seven groups), not per draw or per
-  shadow cascade; draw calls count mesh draws only. The marker-pass
-  fallback for devices without timestamps inside encoders (Metal) is
-  exercised on Vulkan by forcing it; it has not been run on a Mac.
-
-## Lighting (r6 review)
-
-* Screen-space reflections read a history captured after the volumetric fog
-  composite, so reflections seen through fog are fogged twice (slightly too
-  hazy). Capturing before the fog needs the forward pass split into an
-  opaque pass and a fog composite.
-* An irradiance bake re-renders the shadow maps for every cube face (the
-  sun's cascades are fitted to each face's view). Steps now end between
-  faces, so the editor stays within its budget per face, but scenes with
-  many shadowed lights still bake slowly; one set of view-independent
-  shadow maps per bake (or per probe) would make the faces cheap.
+* GPU timings cover the pass groups, each shadow cascade, the local-light
+  shadow atlas and the forward pass's draw groups, not single draws; draw
+  calls count mesh draws only. Devices without timestamps inside passes
+  (Metal's marker-pass path) report no forward draw-group timings. The
+  marker-pass fallback for devices without timestamps inside encoders
+  (Metal) is exercised on Vulkan by forcing it; it has not been run on a
+  Mac.
 
 ## Gameplay services (independent review)
 
 Remaining after the r4-gameplay fixes:
 
-* Editor: no input-action editor; RPC cannot rebind actions or seed save
-  slots (`save.write`).
-* Per-player device assignment and per-player action instances (actions
-  merge every pad, so local co-op must use raw `gamepad.*`).
-* Structured save values (arrays, maps, structs); cloud/platform save hooks.
-* Input modifiers: invert, sensitivity, response curves, an input buffer.
-* Display: monitor choice and render scale; text fields do not draw the IME
-  composition (scripts can read `input.composition()`); no minidumps or GPU
-  info in crash reports.
-* A real IME test (an input method under `vdesk`); the player's IME policy
-  is unit-tested through `text_input::ImeApplier` only.
-* Re-baselining lifts every control that was held before the change, so a
-  bounce of such a control within the very frame of the change is not a
-  press (no release is reported either).
-* A rebinding document over 64 KiB (hundreds of actions with many bindings
-  each) cannot be stored by `prefs.save_settings` (it fails and stores
-  nothing); it would need splitting over several preference keys.
-* `save.exists()` is optimistic while a slot's first background commit is
-  queued (true until the failure is reported).
-* Plain `cargo build --release` binaries still embed build-machine paths
-  (crash reports scrub them at run time); `tools/build_dist.py` remaps them,
-  stable cargo has no per-profile path trimming.
+* Crash reports cover panics only (with the GPU and driver): a segfault or
+  abort (inside a graphics driver) leaves no report. Minidumps need a
+  signal/exception handler plus an out-of-process monitor
+  (`crash-handler` + `minidumper`), and installing the handler takes
+  `unsafe` engine code (`crash_handler::make_crash_event` is an `unsafe fn`)
+  that would need its own isolated module and review.
+* Plain `cargo build --release` binaries still embed the build machine's
+  cargo registry path (`~/.cargo/registry/src/...`, in panic locations of
+  dependencies; workspace paths are already relative). Blocked on cargo's
+  `trim-paths` (`profile.*.trim-paths`, still unstable on cargo 1.100):
+  `.cargo/config.toml` rustflags cannot name the machine's own paths
+  (no variable expansion), so a checked-in `--remap-path-prefix` would be
+  wrong everywhere else. Crash reports scrub these paths at run time and
+  `tools/build_dist.py` remaps them for shipped binaries; switch to
+  `trim-paths = "all"` in `[profile.release]` once it is stable.
 
 ## Beginner gameplay (r6 notes)
 
-* "The lava never fires" had two real causes, both now reported (inspector
-  in red, play-start console line, `triggers.check`): a trigger whose top is
-  within a character controller's 2 cm skin of the floor (flush or sunk; a
-  thin slab sticking out of the floor fires, only about 0.2 m of travel
-  later than a thick one), and a hazard or pickup waiting for a tag nobody
-  carries. The checks work on world-space bounding boxes: exact for
-  upright boxes, conservative for rotated or round colliders; "buried" is
-  only reported more than 2 cm inside an axis-aligned solid box. **Make it
-  reach up** stretches upright box triggers only (turned around Y is fine).
-  A floor made of a mesh collider is not seen by the checks.
-* The tag checks know the tags of the open world, the project's prefabs
-  and literal `add_tag("…")` calls of its scripts; a tag built at run time
-  from strings gives a warning that can be ignored. The play-mode hint of
-  the Hazard and Collectible templates is printed once per hazard or pickup
-  (the console's Collapse groups them).
-* The script checker's name and tag warnings read the project at most once
-  per editor write or every 5 seconds (files changed by other programs are
-  seen after that). Names built from strings at run time and glTF node
-  names of models spawned by a computed path give a warning that can be
-  ignored.
-* A character model on a rolling ball rolls with it; the Character
-  animation script is meant for character controllers (it reads a rigid
-  body's velocity but does not counter its spin).
-* The console's "Playing …" line is per voice start: a sound that starts
-  and finishes within one editor frame (under ~16 ms) is not reported.
+* The trigger checks judge box and round colliders by their world-space
+  bounding boxes (exact for upright boxes, conservative for rotated or round
+  ones) and mesh-collider floors by a 5 × 5 grid of vertical rays over the
+  trigger's footprint (a dip narrower than the grid's spacing is missed);
+  "buried" is only reported inside an axis-aligned solid box. **Make it
+  reach up** stretches upright box triggers only.
+* The script checker's name and tag warnings are static: a name or tag
+  built from strings at run time, or a node name of a model spawned by a
+  computed path, gives a warning that can be ignored. Without the GUI's
+  disk watcher (headless mode, RPC clients) files changed by other programs
+  are seen after at most 5 s.
 
 ## Engine (from merged branches' own notes)
 
-* Navigation: links are straight lines (no jump arcs), one navmesh per scene
-  and agent size, carving rebakes tiles synchronously.
-* Game UI: no dropdown, no right-to-left text, world-space canvases have no
-  depth test.
-* Rendering: equal-size shadow atlas tiles, no HDR LUTs, glTF samplers not
-  imported. Reflection probes are static captures (they refresh on load,
-  when moved and on *Bake Reflection Probes*, not when their surroundings
-  change; at most 4 per frame; captures use the main camera's culling and
-  LOD); screen-space reflections only cover what is on screen. Irradiance
-  volumes are static bakes (no dynamic GI); area lights cast no shadows and
-  use representative-point specular, not LTC. Lit particles take
-  no local-light shadows. Outlines need closed, opaque meshes. Depth of field
-  assumes metres.
-* Custom shaders (r6): WGSL hooks only (no node graph); no loops, no extra
-  bindings or textures beyond the material's five; the overdraw and wireframe
-  debug views ignore `vertex` displacement. Decals: opaque and masked surfaces
-  only, colour and normals only (no roughness/metallic/emission), a colour
-  texture plus a normal map rather than a full material asset; they project
-  onto everything in the box, moving objects included.
-* Particles: CPU simulation only; no collisions or sub-emitters. Trails are
-  CPU-expanded strips (at most 2¹⁹ points per frame); mesh particles are one
-  draw per particle (batched by the renderer, not GPU-instanced from the
-  simulation): about 1 ms of CPU per thousand, so at most 10 000 are drawn
-  per emitter and the inspector warns above 2 000; GPU instancing straight
-  from the particle buffer would lift this. Custom shader pipelines build on
-  worker threads, so a material can show the built-in shading for its first
-  frames. LOD: instant switches with hysteresis, no cross-fade.
-* GPU: creating/destroying several Vulkan devices at once in one process
-  can deadlock inside the NVIDIA driver (threads parked in
-  `rt_mutex_schedule`). This was the intermittent `rpc_workflow` hang
-  (reproduced with 4-10 copies of the test binary in parallel; fixed there
-  by giving only the screenshot test a GPU). Other test binaries that open
-  several `GpuContext::new_headless()` in parallel may still hit it; a
-  process-wide lock around GPU context creation and teardown in
-  `ember-renderer` would close it for good.
-* `ui_render` hung twice in full workspace runs (two tests parked in the
-  driver while creating their own devices in parallel); it and
-  `lod_particles` now share one device per test binary, like the renderer's
-  own tests. A process-wide lock around GPU device *creation* alone was
-  tried (NVIDIA RTX 3080) and made `rpc_workflow` segfault in 2 of 5
-  parallel runs, so it was not kept: creation and teardown would both have
-  to be serialized, and teardown happens wherever the last `GpuContext`
-  clone drops (public fields, no single owner). Test binaries that still
-  create a device per test (`animation`, `scenes`: one GPU test each) are
-  safe as long as they keep a single GPU test.
+* Rendering: reflection probes: at most 4 per frame; captures use the main
+  camera's culling and LOD; a dynamic (`OnChange`/`Realtime`) probe face still
+  costs about 1.8 ms of CPU on tps_demo although captures keep their own
+  prepared draws and shadows between faces (0.96 ms planning: 0.34 ms shadow
+  batches re-hashing 16 local-light tiles' casters, 0.19 ms collecting draws
+  with the 174 skinned draws prepared again every face; 0.26 ms recording,
+  0.49 ms finishing, 0.11 ms submitting). One realtime probe takes the
+  benchmark from 1.6 to 3.3-4.1 ms, three to 7.4-8.1 ms. Next: share one
+  preparation of the volatile draws and the shadow batches across the faces of
+  a frame and across probes (a face differs only in its view), and cull lights
+  and shadow tiles to what a 90° face can see.
+  `OnChange` sees only edits inside the probe's box (any despawn counts).
+  Screen-space reflections only cover what is on screen. Irradiance
+  volumes are static bakes (no dynamic GI).
+* Area lights cast no shadows (not done in the r6 lighting follow-up: no
+  robust design that fits the budgets yet). Plan: give each shadowed area
+  light one atlas tile rendered from its centre as a spot light with a wide
+  cone (up to ~150°, the hemisphere in front; a cube of tiles for two-sided
+  lights), and filter it PCSS-style: a blocker search over the tile, then a
+  penumbra width from the light's size × (receiver − blocker) / blocker,
+  clamped to the tile. Open issues: a single centre view gives wrong contact
+  shadows for long strips (they need several views or a per-light
+  projection along the strip), wide cones waste atlas resolution at the
+  edges, and the forward shader has no texture slot left, so it must reuse
+  `t_local_shadow` and the 64-entry tile table (`MAX_SHADOW_TILES`) shared
+  with point and spot lights. Needs GPU tests for the penumbra width and
+  the tile budget.
+* Outlines need closed, opaque meshes (inverted hulls, see renderer.md
+  *Stylised materials*); open meshes, masked and blended materials get none.
+  Not done in the r6 follow-up. Plan: an optional screen-space outline for
+  those materials: draw their ids (or a 1-bit mask per outline colour) into
+  an `R8`/`R16Uint` target in the depth prepass, then a jump-flood pass
+  (log2(width) steps) gives each pixel the distance to the nearest masked
+  pixel, and the composite draws the outline colour where 0 < distance <=
+  width, depth-tested against the outlined object's depth so it stays
+  behind closer geometry. Costs one extra target and ~log2(32) = 5
+  fullscreen passes when any such material is on screen; blended surfaces
+  need their own mask draw since they are not in the prepass.
+* Custom shaders (r6): WGSL hooks only (no node graph, by design); no extra
+  bindings or textures beyond the material's five: the mesh fragment stage
+  already binds 16 sampled textures, WebGPU's default limit, so more slots need
+  raised device limits (with a fallback) or a texture array. Decals: opaque and
+  masked surfaces only; a colour texture plus a normal map rather than a full
+  material asset (roughness, metalness and emission are constants per decal).
+* Particles: trails are CPU-expanded strips (at most 2¹⁹ points per frame).
 
 ## Godot comparison (`projects/brackeys3d`, 2026-12-04)
 
@@ -226,58 +133,51 @@ Godot 4.3's 0.89 ms on the same flythrough (RTX 3080, 1280×720). After the
 frame-time work it runs at 0.834 ms against Godot's 0.873 ms (2026-12-05; see
 the project README). Gaps it showed:
 
-* **No control over the HDRI sun in ambient light.** With a directional
-  light, `max_radiance` is always 20, so a scene cannot keep the sky's warm
-  bounce the way Godot does. The port fakes it with `sky_tint`, which also
-  tints the visible sky. Expose the clamp (or a separate ambient tint) in
-  the environment settings.
-* **Shadow casting ignores back-face culling.** Open-topped meshes (the kit's
-  ceiling tiles) shadow the floor below them. Godot culls back faces in
-  the shadow pass unless a mesh is set to double-sided shadows. Ember's
-  behaviour is more correct, but there is no per-renderer "single-sided
-  shadows" option for ported content.
-* **Wayland presentation adds ~0.23 ms per frame** with vsync off (1.07 ms
-  versus 0.834 ms through X11 in a wlroots compositor).
-* **No inline collision geometry.** There are no convex-point or
-  triangle-list collider shapes; the converter writes a `.glb` for Godot's
-  `ConcavePolygonShape3D`.
-* **Spark:** there is no `input.vector(left, right, up, down)` over four
-  actions (`Input.get_vector`); tests can set only exported script
-  variables.
+* **Wayland presentation without explicit sync serializes CPU and GPU**
+  with vsync off: 1.044 ms per frame against 0.830 ms through Xwayland in
+  cage 0.2.1 (median of three runs each, 2026-12-09; RTX 3080, NVIDIA
+  580.196.07). Measured cause (`EMBER_PROFILE`): `gpu: total` is the same
+  on both paths (0.68 / 0.70 ms), but on Wayland `present` takes 0.77 ms
+  and `acquire` nothing, while on X11 `present` takes 0.07 ms and `acquire`
+  absorbs the wait (0.37 ms). Cage does not offer
+  `wp_linux_drm_syncobj_manager_v1` (wlroots has it, cage 0.2.1 does not
+  create it), so NVIDIA's Wayland WSI waits on the CPU inside
+  `vkQueuePresentKHR` until the frame has finished rendering. wgpu holds
+  the queue's submission lock during present, so the next frame cannot be
+  submitted meanwhile and the GPU idles for the hand-over (about 0.2 ms).
+  Wayland itself is not slower: vkcube costs 85 µs per frame through
+  Wayland (mailbox; NVIDIA offers no immediate mode there) against 163 µs
+  through Xwayland (immediate). Compositors with explicit sync (mutter 46+,
+  KWin 6.1+, sway 1.10+) should not show this; that is not measured here,
+  as none of them runs headless without touching the user's session.
+  Hiding it on such compositors would need the frame split so the next
+  frame's offscreen passes are submitted before the current frame is
+  presented (one extra frame of latency), or a wgpu that presents without
+  the submission lock.
 
 ## Physics comparison (`projects/physics_tests`, 2026-12-07)
 
 The port of Godot's 3D physics tests compares rapier with Jolt (see the
 project README). The fixed problems are listed there; still open:
 
-* **20,000 idle meshes cost 8.7 ms per frame.** With every body of the
-  broadphase test asleep the physics step is 0.03 ms, but a frame takes
-  8.7 ms against Godot's 4.6 ms: render extraction and draw preparation
-  still walk every mesh each frame. Reusing last frame's instance data for
-  entities whose transform and renderable did not change (the world's
-  change log, `World::changes_since`, already lists them) would close it.
-* **Pile-ups separate more slowly than in Jolt, and every slow step solves
-  ~300,000 contacts.** One step after the sixteen sphere piles of "Contact
-  Islands" spawn, Jolt has 88,500 of 318,400 overlapping pairs left; rapier
-  keeps all of them for three steps (velocity-based correction capped at
-  3 m/s) and takes a dozen to separate them, at 130–160 ms a step against
-  Jolt's 20 ms. That keeps the contact stages' averages 1.1–2× above
-  Jolt's. A Jolt-like contact response (damping ratio 2, 50 m/s cap)
-  separates as fast but flings boxes of the 500-box pile off the 100 m
-  plane; four stabilisation iterations stop that but double the solver
-  passes. What
-  would close it: a position-based depenetration pass (as in Jolt), or
-  pushing overlapping spawns apart before their first step.
 * **The first step of a pile-up is still slower than Jolt's for cylinders
-  and for the sixteen piles** (526 ms against 311 ms for 500 cylinders,
-  289–1345 ms against 126–330 ms for the islands). It is creating ~300,000
-  pairs: rapier's narrow phase (EPA on round shapes: ~12 µs a cylinder pair),
-  applying the begin-touch transitions serially (~90 ms) and the first
-  solve. Ideas: a faster EPA or a cylinder-specific contact, and a parallel
+  and for the sixteen piles** (535 ms against 311 ms for 500 cylinders,
+  298–1364 ms against 126–330 ms for the islands). It creates ~300,000
+  pairs: rapier's narrow phase (EPA on round shapes: ~12 µs a cylinder
+  pair), applying the begin-touch transitions on one thread (~90 ms: the
+  island merges and contact links are serial, the sorts and the colour
+  bookkeeping need not be) and the first solve. The second step now
+  costs about three quarters of the first: the position iterations moved
+  every overlapping body, so every pair's contacts are computed again. Ideas: a faster EPA or
+  a cylinder-specific contact, parallel sorts and body lookups in the
   transition apply.
-* **Jolt puts the 20,000 floating boxes to sleep sooner** (its median add
-  step is 0.01 ms against Ember's 6.0 ms), and an idle step with every body
-  asleep costs 0.03 ms against 0.01 ms.
+* **Pile-ups stay compact once separated, so their median step is
+  0.1–1.9 ms above what it was** (position iterations remove overlap
+  without the velocity that used to scatter the bodies; the averages fell
+  20–43%). Jolt's medians are lower for the sphere and box islands (4.1
+  and 4.8 ms against 5.0 and 5.6 ms) and the sphere and capsule piles.
+* **An idle step with every body asleep costs 0.03 ms against Jolt's
+  0.01 ms** (20,000 floating boxes).
 
 ## Bevy comparison (`projects/many_foxes`, 2026-12-07)
 
@@ -285,26 +185,44 @@ The port of Bevy's `many_foxes` stress test compares skeletal animation and
 skinning throughput with Bevy 0.20.1 (see the project README). The fixed
 problems are listed there.
 
-Ember is now faster at both sizes (1.74 against 3.26 ms with 1000 foxes,
-10.85 against 11.54 ms with 5000). What remains of its 5000-fox frame:
+Ember is faster at both sizes (1.43 against 3.26 ms with 1000 foxes,
+8.90 against 11.54 ms with 5000). Its 5000-fox frame is extraction (2.3 ms)
+plus the simulation (6.0 ms), which hides the render thread (4.7 ms); what
+remains of those (player profile, ten cores):
 
-* **The full transform pass is memory bound at ~2.5 ms** for 140,000
-  entities on ten cores: it streams the local transforms into a buffer, the
-  products into another and those into the components. Fusing the gather
-  into the per-subtree multiplication would drop one buffer.
-* **Clip sampling costs ~2.3 ms on the thread pool** (100,000 bones,
-  ~150 ns a channel): every channel binary-searches its keyframes and goes
-  through a width-generic scratch buffer. Remembering each playback's last
-  key and specialised translation/rotation/scale paths would cut it.
-* **Extraction is serial apart from the palettes and the cache check**
-  (~1.1 ms of its 2.5 ms): the per-draw loop copies each cached 480-byte
-  `DrawItem` and reserves its palette slice. A per-component change tick
-  would make the cache check free, and cached draws could be copied on the
-  thread pool once their offsets are known.
-* **Missing features met while porting:** no flat ambient light (a dim
-  procedural sky stands in), no TonyMcMapface tonemapper (AgX is used), no
-  `env` binding for the shadow distance (the port sets it in the scene) and
-  no array sort in Spark (the port carries a shell sort).
+* **Writing the poses costs 1.5 ms and the transform pass 2.0 ms, both
+  memory bound.** The pose writes visit the 140,000 `Transform`s in ECS
+  order and find each bone's slot and pose; the transform pass reads each
+  local transform through its ECS handle while multiplying (1.2 ms) and
+  stores the 140,000 results in ECS order through its slot table (0.8 ms).
+  What is left is the traffic itself: storing the world transforms in the
+  order they are computed needs mutable access to components by handle
+  from many threads, which hecs offers only unsafely.
+* **Sampling costs 1.2–1.4 ms** (105,000 channels, ~47 ns a channel on one
+  thread): the shortest-arc slerp (an `acos` and three `sin` per rotation)
+  and the pose's per-node
+  slots (`NodeSlot`, 96 bytes with an `Option<Quat>` padded to 32 and a
+  weights `Vec`, written, read and written again per frame). A cheaper
+  slerp changes the poses' bits; slimmer slots change `ember-animation`'s
+  public pose type.
+* **Scheduling the animators costs 0.6 ms**: the runtimes live in a
+  `BTreeMap` of large values, walked twice (scheduling, then the stepping
+  list).
+* **Extraction: 1.1 ms of skin palettes, 0.56 ms finding and checking the
+  renderables, 0.58 ms writing the draws.** The palettes take a checked
+  ECS lookup and two `Mat4` products per joint (120,000; affine products
+  would halve the arithmetic). The cache check is a hash lookup and a full
+  `MeshRenderer` comparison per entity (per-component change ticks would
+  skip it). The palettes are bound by reading the joints' scattered
+  `GlobalTransform`s, not by the arithmetic: computing them with affine
+  (3×4) products measured the same (1.21–1.37 against 1.29–1.33 ms,
+  three interleaved runs each). The draws are copied on the thread pool when every entity hits
+  the cache, but reserving each palette slice stays serial (~60 ns an
+  entity), and a crowd standing in place still extracts in full: its bone
+  edits outnumber the change log's limit.
+* **The render thread follows at 4.7 ms** (collecting the draws 2.2 ms,
+  uploads 2.1 ms; the 120,000-matrix palette alone is 7.7 MB a frame):
+  once the simulation drops below it, it bounds the frame.
 
 ## Godot vehicle comparison (`projects/truck_town`, 2026-12-08)
 
@@ -318,28 +236,18 @@ ahead on every stage except two numbers:
   town's triangle mesh), rapier 0.19 ms, the write-back 0.09 ms (the
   global transforms of 64 car subtrees) and the sync 0.05 ms.
 * **Spawning a trailer or tow truck** takes 0.53–0.59 ms against Godot's
-  0.36–0.42 ms (prefab instancing plus building the joints and wheels).
-* **Missing features met while porting:** decals have no cull mask (the
-  cars' blob shadows also darken their own wheels), and glTF
-  `EXT_texture_webp` and `OMI_physics_shape` are not imported (the port's
-  `tools/make_assets.py` converts the textures to JPEG and splits the
-  collision shapes into their own file).
-
-## OpenGL rendering (portability audit, 2026-12-08)
-
-The renderer starts on wgpu's OpenGL backend and passes every shader
-translation check (`src/shader_portability.rs`); sky, image-based and
-direct lighting and shadows render as on Vulkan. 17 renderer tests still
-fail there (llvmpipe GL, `WGPU_BACKEND=gl`; all pass on lavapipe Vulkan):
-
-* **MSAA frames come out black** (decals, outlines, particles, the
-  everything-on scene).
-* **Reflection probes**: captures are copied from the filtered cubes into
-  the probe atlas, and wgpu's GL backend cannot copy cube maps (a cube
-  read back to a buffer is all zero too).
-* **Volumetric fog** (3D storage textures) renders nothing.
-* Custom-shader readbacks, soft particles.
-* **NVIDIA's OpenGL driver is skipped.** wgpu asks it for a GL 3.3 core
-  context, which reports no cube-map arrays. Adapter selection skips it
-  with that reason, and the Vulkan adapter of the same GPU is used.
-  Running on it would need wgpu to request a 4.x context.
+  0.36–0.42 ms. The spawn is the first `world.instantiate` of the prefab
+  (the joints and wheels are built by the next physics step, outside it):
+  reading and parsing the 12–14 KB RON file 0.27–0.32 ms (`ron` itself:
+  deserializing the `Prefab` without the unknown-field tracking costs
+  0.26 ms, parsing to a `ron::Value` 0.39 ms), expanding it 0.13–0.14 ms
+  (a scratch `World` built from the records to order the hierarchy) and
+  copying 33–37 records into the world 0.12–0.13 ms (0.05–0.06 ms once the
+  archetypes exist; `cargo test --release -p ember-core --test
+  prefab_spawn_cost -- --ignored --nocapture`). Inserting each record's
+  components at once (`hecs::EntityBuilder`) and moving instead of cloning
+  the records saved 0.01–0.02 ms of the first copy and cost as much on the
+  next ones, so it was dropped. What would cut it: a faster prefab format
+  or parser (a binary cache of parsed prefabs), expanding prefabs without
+  nested instances straight from the records, or loading the prefabs a
+  scene's scripts name ahead of their first spawn.

@@ -12,6 +12,7 @@ use ember_core::assets::{extension, normalize_path};
 use ember_core::glam::Vec3;
 use ember_core::lighting::AreaLight;
 use ember_core::lookdev::{self, SkyGradient, SpotLight};
+use ember_core::scene::{MAX_FLAT_AMBIENT_INTENSITY, MAX_IBL_RADIANCE, MIN_IBL_RADIANCE};
 use ember_core::{Camera, DirectionalLight, EntityId, MeshRenderer, PointLight};
 use spark::{HostRegistry, Type, Value};
 
@@ -502,6 +503,39 @@ fn register_environment(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     env_float!(r, "sky_intensity", "set_sky_intensity", 0.0, 1000.0, |e| e
         .sky_intensity);
     env_color!(r, "sky_tint", "set_sky_tint", |e| e.sky_tint);
+    // Ambient light: the sky's tint and clamp, and the flat ambient term.
+    env_color!(r, "ibl_tint", "set_ibl_tint", |e| e.ibl_tint);
+    env_color!(r, "flat_ambient_color", "set_flat_ambient_color", |e| e
+        .flat_ambient_color);
+    env_float!(
+        r,
+        "flat_ambient_intensity",
+        "set_flat_ambient_intensity",
+        0.0,
+        MAX_FLAT_AMBIENT_INTENSITY,
+        |e| e.flat_ambient_intensity
+    );
+    reg!(r.function(
+        "env",
+        "ibl_max_radiance",
+        &[],
+        Type::Float,
+        |s: &mut GameState, _a: &[Value]| {
+            Ok(f(s.settings.environment.ibl_max_radiance.unwrap_or(0.0)))
+        }
+    ));
+    reg!(r.function(
+        "env",
+        "set_ibl_max_radiance",
+        &[Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let v = finite(a, 0, "ibl_max_radiance")?;
+            s.settings.environment.ibl_max_radiance =
+                (v > 0.0).then(|| v.clamp(MIN_IBL_RADIANCE, MAX_IBL_RADIANCE));
+            unit()
+        }
+    ));
     env_float!(
         r,
         "hdri_rotation",
@@ -699,6 +733,17 @@ fn register_environment(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             unit()
         }
     ));
+    // Sun shadows: how far from the camera the cascades reach (Bevy's
+    // `CascadeShadowConfig::maximum_distance`, Godot's
+    // `directional_shadow_max_distance`), e.g. to fit a level that grows.
+    env_float!(
+        r,
+        "shadow_distance",
+        "set_shadow_distance",
+        1.0,
+        10_000.0,
+        |e| e.shadows.max_distance
+    );
     // Eye adaptation and anti-aliasing.
     env_bool!(r, "auto_exposure", "set_auto_exposure", |e| e
         .auto_exposure

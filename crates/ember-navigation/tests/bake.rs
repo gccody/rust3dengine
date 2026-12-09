@@ -263,3 +263,40 @@ fn detail_mesh_follows_curved_terrain() {
         "height error {worst}"
     );
 }
+
+#[test]
+fn the_surface_normal_follows_a_ramp() {
+    // A 20° ramp rising along +x, and a flat floor next to it.
+    let slope = 20f32.to_radians().tan();
+    let mut g = InputGeometry::new();
+    g.add_quad(
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 10.0),
+        Vec3::new(10.0, 10.0 * slope, 10.0),
+        Vec3::new(10.0, 10.0 * slope, 0.0),
+        1,
+    );
+    g.add_quad(
+        Vec3::new(0.0, 0.0, 12.0),
+        Vec3::new(0.0, 0.0, 20.0),
+        Vec3::new(10.0, 0.0, 20.0),
+        Vec3::new(10.0, 0.0, 12.0),
+        1,
+    );
+    let mesh = bake(g);
+    let filter = ember_navigation::QueryFilter::default();
+    let normal_at = |p: Vec3| {
+        let (r, q) = mesh
+            .find_nearest_poly(p, Vec3::new(0.2, 1.0, 0.2), &filter)
+            .unwrap();
+        mesh.poly_normal(r, q, 1.0).unwrap()
+    };
+    let want = Vec3::new(-slope, 1.0, 0.0).normalize();
+    for x in [3.0, 5.0, 7.0] {
+        let n = normal_at(Vec3::new(x, x * slope, 5.0));
+        assert!((n.length() - 1.0).abs() < 1e-4);
+        assert!(n.angle_between(want).to_degrees() < 4.0, "{n} vs {want}");
+    }
+    let flat = normal_at(Vec3::new(5.0, 0.0, 16.0));
+    assert!(flat.angle_between(Vec3::Y).to_degrees() < 1.0, "{flat}");
+}

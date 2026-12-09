@@ -265,6 +265,9 @@ pub(super) fn builtin_arity(b: Builtin) -> usize {
         | B::ArrayPop
         | B::ArrayClear
         | B::ArrayCopy
+        | B::ArraySort
+        | B::ArraySortedIndices
+        | B::ArrayReverse
         | B::MapLen
         | B::MapKeys
         | B::MapValues

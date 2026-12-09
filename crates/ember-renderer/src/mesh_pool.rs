@@ -261,17 +261,19 @@ mod tests {
         }
     }
 
-    fn device() -> Option<wgpu::Device> {
+    /// A context (not a bare device clone, so the device is torn down with the context).
+    fn gpu() -> Option<crate::GpuContext> {
         let ctx = crate::GpuContext::new_headless().ok();
         if ctx.is_none() {
             log::warn!("no GPU adapter; skipping");
         }
-        ctx.map(|c| c.device)
+        ctx
     }
 
     #[test]
     fn pages_grow_hold_big_meshes_and_are_released_when_empty() {
-        let Some(device) = device() else { return };
+        let Some(ctx) = gpu() else { return };
+        let device = ctx.device.clone();
         let mut pool = MeshPool::default();
         let a = pool.alloc(&device, 1000, 3000).unwrap();
         let b = pool.alloc(&device, 1000, 3000).unwrap();
