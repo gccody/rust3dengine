@@ -725,4 +725,52 @@ fn lit_particles_take_the_scene_light() {
     };
     let p = render(&mut renderer, &ctx, &frame, SIZE, SIZE).pixel(cx, cy);
     assert!(p[0] > 100, "{p:?}");
+
+    // A shadow-casting point light beside the puff, a cube between them: the cube's
+    // atlas shadow darkens the puff (beside it on screen, so it does not cover it).
+    let mut shadowed = settings.clone();
+    shadowed.shadows.enabled = true;
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(0.5));
+    let side = |renderer: &mut ember_renderer::Renderer, blocked: bool| {
+        let point = [ember_renderer::PointLightDesc {
+            position: Vec3::new(2.5, 0.0, 0.0),
+            color: Vec3::ONE,
+            intensity: 40.0,
+            range: 8.0,
+            cast_shadows: true,
+        }];
+        let at = if blocked {
+            Vec3::X * 1.4
+        } else {
+            Vec3::new(1.4, 3.0, 0.0)
+        };
+        let draws = [draw(
+            cube,
+            MaterialParams::color(Vec4::new(0.0, 0.0, 0.0, 1.0), 0.0, 1.0),
+            Mat4::from_translation(at),
+            true,
+        )];
+        let frame = FrameDesc {
+            draws: &draws,
+            particle_batches: &batches,
+            particles: &particles,
+            point_lights: &point,
+            ..FrameDesc::new(camera(), &shadowed)
+        };
+        let img = render(renderer, &ctx, &frame, SIZE, SIZE);
+        img.save(if blocked {
+            "particle_lit_shadowed"
+        } else {
+            "particle_lit_open"
+        });
+        img.pixel(cx, cy)
+    };
+    let open = side(&mut renderer, false);
+    let blocked = side(&mut renderer, true);
+    assert!(open[0] > 80, "the side light reaches it: {open:?}");
+    assert!(
+        (blocked[0] as f32) < open[0] as f32 * 0.4,
+        "the cube shadows it: {blocked:?} vs {open:?}"
+    );
+    renderer.destroy_mesh(cube);
 }

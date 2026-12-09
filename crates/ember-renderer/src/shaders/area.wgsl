@@ -1,13 +1,20 @@
 // Rectangle and disc area lights. Appended to mesh.wgsl.
 //
-// Diffuse light is the exact form factor of the light's polygon (a disc is an octagon of
-// the same area), integrated edge by edge (Lambert's formula) with the part below the
-// surface's horizon removed by the sphere approximation of the clipped form factor.
-// Specular light uses the representative point: the point of the shape closest to the
-// reflection ray is lit like a point light, and the highlight is renormalized by the
-// ratio of the GGX lobe to the lobe widened by the light's size (Karis 2013), so it keeps
-// its energy. Both need no lookup tables. A light's range is measured from the nearest
-// point of its shape, so long strips light their whole length.
+// Both terms integrate the light's polygon (a disc is an octagon of the same area) edge by
+// edge (Lambert's formula for the vector form factor), with linearly transformed cosines
+// (Heitz, Dupuy, Hill and Neubelt, SIGGRAPH 2016; tables in `ltc.rs`):
+//
+// * Diffuse light is the polygon's form factor seen from the surface.
+// * Specular light is the GGX lobe's integral over the polygon: the polygon is moved into
+//   the frame of the normal and the view direction and transformed by the fitted inverse
+//   matrix for the roughness and view angle, which turns the lobe into a clamped cosine, so
+//   the integral becomes the transformed polygon's form factor; the fit's magnitude and
+//   Fresnel terms scale it.
+//
+// The part of the polygon below the horizon is removed with the fit's sphere table
+// ("clipless" variant: the polygon is replaced by the sphere cap with the same vector form
+// factor). A light's range is measured from the nearest point of its shape, so long strips
+// light their whole length.
 
 struct AreaLight {
     // xyz: centre, w: range.
@@ -44,43 +51,96 @@ fn area_corner(light: AreaLight, i: u32) -> vec3<f32> {
     return c + light.right.xyz * sx + light.up.xyz * sy;
 }
 
-// Integral of the cosine lobe over one polygon edge, as a vector (Lambert). The angle
-// comes from atan2 of the same cross product whose length divides it, so tiny edges (thin
-// strips, far lights) keep the ratio theta / len -> 1 instead of a clamped acos's floor.
+// Integral of the cosine lobe over one polygon edge, as a vector (Lambert): the edge's
+// normal `cross(a, b)` times theta / sin(theta). The ratio is Hill's rational fit in
+// cos(theta) (from the LTC paper's code, within 0.001 %), which needs no inverse
+// trigonometry; it tends to 1 as the edge vanishes, so tiny edges (thin strips, far
+// lights) keep their weight, where a clamped acos would have a floor.
 fn area_edge(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
-    let c = cross(a, b);
-    let len = length(c);
-    let theta = atan2(len, dot(a, b));
-    // theta / len tends to 1 as the edge vanishes.
-    let k = select(theta / len, 1.0, len < 1e-12);
-    return c * k;
+    let x = dot(a, b);
+    let y = abs(x);
+    let fit = (5.3683 + (3.1197 + 0.09124 * y) * y) / (3.4175940 + (4.1616724 + y) * y);
+    let k = select(PI * inverseSqrt(max(1.0 - x * x, 1e-7)) - fit, fit, x > 0.0);
+    return cross(a, b) * k;
 }
 
-// Vector form factor of the polygon seen from `p`, oriented towards the light: its length
-// is the light's projected solid angle / pi along its own direction.
-fn area_form_factor(light: AreaLight, p: vec3<f32>) -> vec3<f32> {
+// Edge length of the LTC tables in the BRDF lookup texture (layers 1 and 2).
+const LTC_LUT_SIZE: f32 = 256.0;
+
+// Texture coordinates of the parameters `x` (along the table's rows) and `y` in 0..1:
+// texel centres hold the ends of the range.
+fn ltc_uv(x: f32, y: f32) -> vec2<f32> {
+    return vec2<f32>(x, y) * ((LTC_LUT_SIZE - 1.0) / LTC_LUT_SIZE) + vec2<f32>(0.5 / LTC_LUT_SIZE);
+}
+
+// `v` normalized; zero for a zero vector (a corner exactly at the shaded point).
+fn area_dir(v: vec3<f32>) -> vec3<f32> {
+    return v * inverseSqrt(max(dot(v, v), 1e-24));
+}
+
+// Vector form factor of the light's polygon after the linear map `m` (the identity for
+// diffuse light), seen from `p`, oriented towards the polygon: its length is the polygon's
+// projected solid angle / pi along its own direction. The corners wind counter-clockwise
+// seen from the emitting side, so the summed vector points away from the light there and is
+// flipped (`front`); a positive determinant (true of every fitted matrix) keeps the winding.
+fn area_form_factor(light: AreaLight, p: vec3<f32>, m: mat3x3<f32>, front: bool) -> vec3<f32> {
     let corners = select(4u, 8u, light.right.w > 0.5);
     var sum = vec3<f32>(0.0);
-    var first = normalize(area_corner(light, 0u) - p);
+    let first = area_dir(m * (area_corner(light, 0u) - p));
     var prev = first;
     for (var i = 1u; i < corners; i++) {
-        let v = normalize(area_corner(light, i) - p);
+        let v = area_dir(m * (area_corner(light, i) - p));
         sum += area_edge(prev, v);
         prev = v;
     }
     sum += area_edge(prev, first);
     let f = sum / (2.0 * PI);
-    // The winding's sign depends on the side the point is on: point it at the light.
-    return select(-f, f, dot(f, light.position_range.xyz - p) >= 0.0);
+    return select(f, -f, front);
 }
 
-// Horizon-clipped form factor for a surface with normal n (sphere approximation).
+// Horizon-clipped form factor of a polygon with vector form factor `f` above a surface
+// whose normal is `n`: the form factor of the sphere cap with the same vector form factor,
+// cut at the horizon (the LTC fit's tabulated `len · scale(cos, len)`).
 fn area_clipped(f: vec3<f32>, n: vec3<f32>) -> f32 {
     let len = length(f);
     if len < 1e-7 {
         return 0.0;
     }
-    return max((len * len + dot(f, n)) / (len + 1.0), 0.0);
+    let z = clamp(dot(f, n) / len, -1.0, 1.0);
+    let uv = ltc_uv(z * 0.5 + 0.5, clamp(len, 0.0, 1.0));
+    return len * textureSampleLevel(t_brdf_lut, s_ibl, uv, 2, 0.0).w;
+}
+
+// World to the LTC space of a GGX lobe: the frame of the normal `n` and the view direction
+// `v` (tangent towards v, normal along z), then the fitted inverse matrix for perceptual
+// roughness `roughness`. Also returns the lobe's magnitude and Fresnel weight (`t2.xy`).
+struct LtcFrame {
+    m: mat3x3<f32>,
+    magnitude_fresnel: vec2<f32>,
+};
+
+fn ltc_frame(n: vec3<f32>, v: vec3<f32>, roughness: f32) -> LtcFrame {
+    let n_dot_v = clamp(dot(n, v), 0.0, 1.0);
+    let uv = ltc_uv(roughness, sqrt(1.0 - n_dot_v));
+    let t1 = textureSampleLevel(t_brdf_lut, s_ibl, uv, 1, 0.0);
+    let t2 = textureSampleLevel(t_brdf_lut, s_ibl, uv, 2, 0.0);
+    // The table's matrix is scaled to fit half floats; its middle entry travels in t2.z.
+    let m_inv = mat3x3<f32>(
+        vec3<f32>(t1.x, 0.0, t1.y),
+        vec3<f32>(0.0, t2.z, 0.0),
+        vec3<f32>(t1.z, 0.0, t1.w),
+    );
+    // Looking straight down the normal the lobe is round: any tangent does.
+    var t = v - n * dot(v, n);
+    if dot(t, t) < 1e-8 {
+        t = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.x) > 0.9);
+        t = t - n * dot(t, n);
+    }
+    let t_1 = normalize(t);
+    let t_2 = cross(n, t_1);
+    // Rows t_1, t_2, n: world to the right-handed frame (t_1 × t_2 = n).
+    let to_frame = transpose(mat3x3<f32>(t_1, t_2, n));
+    return LtcFrame(m_inv * to_frame, t2.xy);
 }
 
 // `hit` (a point of the light's plane) moved onto the light's shape.
@@ -103,23 +163,6 @@ fn area_clamp_to_shape(light: AreaLight, hit: vec3<f32>) -> vec3<f32> {
     return c + rd * local.x + ud * local.y;
 }
 
-// Closest point of the light's shape to the ray from `p` along `r`.
-fn area_representative(light: AreaLight, p: vec3<f32>, r: vec3<f32>) -> vec3<f32> {
-    let c = light.position_range.xyz;
-    let ln = normalize(cross(light.right.xyz, light.up.xyz));
-    let denom = dot(r, ln);
-    var hit = c;
-    let t = dot(c - p, ln) / select(denom, 1e-6, abs(denom) < 1e-6);
-    if t > 0.0 {
-        hit = p + r * t;
-    } else {
-        // The ray leaves the light's plane: aim at the point the ray passes closest to the
-        // centre, projected onto the plane.
-        hit = p + r * max(dot(c - p, r), 0.0);
-    }
-    return area_clamp_to_shape(light, hit);
-}
-
 // Smooth range window of an area light: 1 at the light, 0 at its range, measured from the
 // nearest point of its shape (a point under the end of a long strip is as lit as one
 // under its middle).
@@ -133,10 +176,10 @@ fn area_window(light: AreaLight, p: vec3<f32>) -> f32 {
     return w * w;
 }
 
-// Whether `p` is on an emitting side of the light.
-fn area_faces(light: AreaLight, p: vec3<f32>) -> bool {
+// Whether `p` is in front of the light (the side its corners wind counter-clockwise on).
+fn area_front(light: AreaLight, p: vec3<f32>) -> bool {
     let ln = cross(light.right.xyz, light.up.xyz);
-    return light.up.w > 0.5 || dot(p - light.position_range.xyz, ln) > 0.0;
+    return dot(p - light.position_range.xyz, ln) > 0.0;
 }
 
 // Reflected radiance of all area lights at a surface point (PBR materials). `count` is
@@ -144,16 +187,24 @@ fn area_faces(light: AreaLight, p: vec3<f32>) -> bool {
 fn area_lighting(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, diffuse_color: vec3<f32>, f0: vec3<f32>, a: f32, toon: vec4<f32>, highlight: vec3<f32>, count: ptr<function, f32>) -> vec3<f32> {
     var out = vec3<f32>(0.0);
     let lights = min(area_lights.count.x, MAX_AREA);
-    let n_dot_v = max(abs(dot(n, v)), 1e-4);
+    if lights == 0u {
+        return out;
+    }
+    // The lobe's frame depends only on the surface: one lookup for all lights.
+    let ltc = ltc_frame(n, v, sqrt(a));
+    let identity = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
+    let k_f = f_schlick(clamp(dot(n, v), 0.0, 1.0), f0);
+    let spec_color = f0 * ltc.magnitude_fresnel.x + (vec3<f32>(1.0) - f0) * ltc.magnitude_fresnel.y;
     for (var i = 0u; i < lights; i++) {
         let light = area_lights.lights[i];
         let window = area_window(light, p);
-        if window <= 0.0 || !area_faces(light, p) {
+        let front = area_front(light, p);
+        // One-sided lights emit in front only.
+        if window <= 0.0 || !(front || light.up.w > 0.5) {
             continue;
         }
         *count += 1.0;
-        let f = area_form_factor(light, p);
-        let ff = area_clipped(f, n);
+        let f = area_form_factor(light, p, identity, front);
         let radiance = light.radiance.rgb * window;
         if toon.x > 0.5 {
             // Toon materials: the light as a directional source of the same strength.
@@ -162,33 +213,11 @@ fn area_lighting(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, diffuse_color: vec3<f
             continue;
         }
         // Diffuse: (albedo / pi) * L * (pi * form factor).
-        let k_f = f_schlick(clamp(dot(n, v), 0.0, 1.0), f0);
-        out += (vec3<f32>(1.0) - k_f) * diffuse_color * radiance * ff;
-        // Specular: GGX towards the representative point.
-        let r = reflect(-v, n);
-        let rp = area_representative(light, p, r);
-        let to_l = rp - p;
-        let dist = length(to_l);
-        if dist < 1e-5 {
-            continue;
-        }
-        let l = to_l / dist;
-        let n_dot_l = dot(n, l);
-        if n_dot_l <= 0.0 {
-            continue;
-        }
-        let size = max(length(light.right.xyz), length(light.up.xyz));
-        let a_wide = clamp(a + size / (2.0 * dist), a, 1.0);
-        let norm = (a / a_wide) * (a / a_wide);
-        let h = normalize(v + l);
-        // The lobe at the representative point is the material's own; `norm` accounts
-        // for the light's size (widening the lobe as well would count it twice).
-        let d = d_ggx(clamp(dot(n, h), 0.0, 1.0), a);
-        let vis = v_smith_ggx_correlated(n_dot_v, n_dot_l, a);
-        let fr = f_schlick(clamp(dot(v, h), 0.0, 1.0), f0);
-        // Solid angle of the light seen from the point (pi * |form factor vector|).
-        let solid = PI * length(f);
-        out += d * vis * fr * n_dot_l * norm * radiance * solid;
+        out += (vec3<f32>(1.0) - k_f) * diffuse_color * radiance * area_clipped(f, n);
+        // Specular: the form factor of the polygon in the lobe's cosine space, whose
+        // normal is z.
+        let f_spec = area_form_factor(light, p, ltc.m, front);
+        out += spec_color * radiance * area_clipped(f_spec, vec3<f32>(0.0, 0.0, 1.0));
     }
     return out;
 }

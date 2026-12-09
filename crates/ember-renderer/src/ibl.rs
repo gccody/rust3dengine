@@ -1,6 +1,6 @@
 //! Image based lighting precomputation on the GPU: equirectangular -> cubemap conversion,
 //! environment mip chain, diffuse irradiance convolution, GGX specular prefiltering and the
-//! split-sum BRDF lookup table.
+//! split-sum BRDF lookup table (with the area lights' LTC tables in its other layers).
 //!
 //! Reflection probes take a shorter path: their six rendered faces are remapped into a
 //! cubemap by a compute pass (no read-back, no panorama), filtered like the sky, and only
@@ -28,6 +28,9 @@ use crate::image_data::RgbaF32Image;
 pub(crate) const IRRADIANCE_SIZE: u32 = 32;
 /// Edge length of the BRDF lookup table.
 pub(crate) const BRDF_LUT_SIZE: u32 = 256;
+/// Layers of the BRDF lookup texture: the split-sum table and the two LTC tables of area
+/// lights (`ltc.rs`), which share it to save a texture binding in the forward shader.
+const BRDF_LUT_LAYERS: u32 = 3;
 /// Maximum edge length of the prefiltered specular cubemap.
 const MAX_PREFILTER_SIZE: u32 = 256;
 /// Maximum number of roughness levels in the prefiltered cubemap.
@@ -430,28 +433,67 @@ impl IblGenerator {
         let sampler =
             gpu_util::linear_sampler(device, "ibl sampler", wgpu::AddressMode::ClampToEdge, true);
 
-        // BRDF LUT (environment independent, computed once).
+        // BRDF LUT (environment independent, computed once): layer 0 the split-sum table,
+        // layers 1 and 2 the area lights' LTC tables (see `ltc.rs`), uploaded.
         let lut = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("brdf lut"),
             size: wgpu::Extent3d {
                 width: BRDF_LUT_SIZE,
                 height: BRDF_LUT_SIZE,
-                depth_or_array_layers: 1,
+                depth_or_array_layers: BRDF_LUT_LAYERS,
             },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: HDR_FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let brdf_lut_view = lut.create_view(&wgpu::TextureViewDescriptor::default());
+        for (i, layer) in crate::ltc::ltc_layers(BRDF_LUT_SIZE).iter().enumerate() {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &lut,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: i as u32 + 1,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(layer),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(BRDF_LUT_SIZE * 8),
+                    rows_per_image: Some(BRDF_LUT_SIZE),
+                },
+                wgpu::Extent3d {
+                    width: BRDF_LUT_SIZE,
+                    height: BRDF_LUT_SIZE,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        let brdf_lut_view = lut.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("brdf lut layers"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let split_sum_view = lut.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("brdf lut split sum"),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            base_array_layer: 0,
+            array_layer_count: Some(1),
+            ..Default::default()
+        });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("brdf lut bind group"),
             layout: &brdf_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
-                resource: wgpu::BindingResource::TextureView(&brdf_lut_view),
+                resource: wgpu::BindingResource::TextureView(&split_sum_view),
             }],
         });
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {

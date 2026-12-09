@@ -35,6 +35,7 @@ pub mod image_data;
 pub mod lighting;
 mod lighting_uniforms;
 mod lights;
+mod ltc;
 pub mod lut;
 pub mod math;
 pub mod mesh;

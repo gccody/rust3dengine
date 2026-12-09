@@ -16,6 +16,7 @@ wgpu = { workspace = true, features = ["naga-ir"] }
 naga.workspace = true
 glam.workspace = true
 bytemuck.workspace = true
+half.workspace = true
 gltf.workspace = true
 image.workspace = true
 serde.workspace = true
