@@ -160,7 +160,7 @@ benchmark):
 | ECS sync with 3,200 awake bodies | 1.02 ms | 0.01 ms | the sync skips the simulation's own writes (#35) |
 | Write-back of 3,200 awake bodies | 0.77 ms | 0.57 ms | written in parallel (#36) |
 | Frame with 20,000 resting boxes | 8.7 ms | 0.96 ms | the renderer keeps the draws of unchanged entities, their prepared draw data and the still view's culled lists (#66) |
-| Overlapping pairs one step after 16 sphere piles spawn | 318,400 (all) | 32,800 | rapier patch: position iterations, only in steps with a contact deeper than 2 cm (#PR) |
+| Overlapping pairs one step after 16 sphere piles spawn | 318,400 (all) | 32,800 | rapier patch: position iterations, only in steps with a contact deeper than 2 cm (#72) |
 | Average step of the pile-ups | 3.3–25.3 ms | 2.2–14.3 ms | same |
-| First step of a pile-up (500 cylinders / 16 cylinder piles) | 1372 / 3518 ms | 535 / 1364 ms | a step counts the bodies it just spawned when choosing between the 4-thread small-step pool and all threads (#PR) |
-| Median step while 20,000 floating boxes fall asleep | 5.1 ms | 0.06 ms | a new body's sleep check starts from its spawn pose, not the origin (#PR) |
+| First step of a pile-up (500 cylinders / 16 cylinder piles) | 1372 / 3518 ms | 535 / 1364 ms | a step counts the bodies it just spawned when choosing between the 4-thread small-step pool and all threads (#72) |
+| Median step while 20,000 floating boxes fall asleep | 5.1 ms | 0.06 ms | a new body's sleep check starts from its spawn pose, not the origin (#72) |
