@@ -51,14 +51,20 @@ file.
 Remaining after the r4-gameplay fixes:
 
 * Minidumps of native crashes (`ember_runtime::crash::monitor`) are tested
-  on Linux only. Windows and macOS compile (Windows checked with
-  `cargo check --target x86_64-pc-windows-gnu`; macOS not compiled on the
-  Linux build machine, which has no macOS target installed) and use the
-  same crates (exception filter / exception ports), but no dump has been
-  written there yet: run `ember-player --ember-crash-test segv` (and
-  `abort`) on each and open the dump with `minidump-stackwalk`. On Windows
-  `std::process::abort` uses `__fastfail`, which bypasses every handler, so
-  aborts leave no minidump there by design.
+  on Linux only. Windows and macOS compile and pass clippy with the same
+  crates (exception filter / exception ports): Windows with
+  `cargo check --target x86_64-pc-windows-gnu`, macOS with
+  `cargo clippy -p ember-runtime --lib --bins --tests --target
+  x86_64-apple-darwin` and `aarch64-apple-darwin` (2026-12-09, `-D
+  warnings`, clean). Linking for macOS cannot be done on the Linux build
+  machine: rustc's Apple targets need the macOS SDK (`xcrun --sdk macosx`
+  for `libSystem.tbd` and the system frameworks), which only comes with
+  Xcode; `ld64.lld` is installed but has nothing to link against. No dump
+  has been written on either system yet: run `ember-player
+  --ember-crash-test segv` (and `abort`) on each and open the dump with
+  `minidump-stackwalk`. On Windows `std::process::abort` uses
+  `__fastfail`, which bypasses every handler, so aborts leave no minidump
+  there by design.
 * Plain `cargo build --release` binaries still embed the build machine's
   cargo registry path (`~/.cargo/registry/src/...`, in panic locations of
   dependencies; workspace paths are already relative). Blocked on cargo's
