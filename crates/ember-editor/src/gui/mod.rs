@@ -91,6 +91,7 @@ pub mod ui_tools;
 pub mod view_menu;
 pub mod view_tools;
 pub mod viewport;
+pub mod watcher;
 pub mod widgets;
 #[cfg(test)]
 mod workflow_tests;
@@ -211,6 +212,9 @@ struct App {
     gamepads: Option<ember_runtime::gamepad::GamepadBackend>,
     /// Files dropped onto the window since the last frame (see `import_dialog`).
     dropped: Vec<PathBuf>,
+    /// Wakes the editor when project files change on disk (`None` when the system
+    /// refused to watch the folder: changes then show on the next periodic check).
+    watcher: Option<watcher::ProjectWatcher>,
 }
 
 /// What a click in the scene view on the object `id` selects. By default
@@ -595,6 +599,8 @@ impl App {
             Some(max_side),
         );
         let scene = SceneRenderer::new(&ctx, VIEWPORT_FORMAT).map_err(|e| e.to_string())?;
+        // The previews' worker filters skies on this device (never the UI thread).
+        self.ui.previews.set_gpu(ctx.clone());
         self.gpu = Some(Gpu {
             window,
             ctx,
@@ -978,6 +984,11 @@ impl App {
     /// are decoded (only the GPU upload and the render happen on this thread).
     fn render_preview(&mut self) {
         let Some(gpu) = &mut self.gpu else { return };
+        // A change of the lighting (the scene's sky, the chosen preview sky) renders the
+        // shown previews again, even when nothing else repaints.
+        if self.ui.previews.sync_stage(&self.core) {
+            self.egui_ctx.request_repaint();
+        }
         self.ui.previews.dispatch(&self.core, &self.egui_ctx);
         let Some((task, prepared)) = self.ui.previews.take_prepared() else {
             return;
@@ -996,8 +1007,25 @@ impl App {
         self.egui_ctx.request_repaint();
     }
 
+    /// Files other programs changed (the watcher woke this frame): the asset list is read
+    /// again, image thumbnails of changed files are decoded again and rendered previews
+    /// check their files now instead of within a second of the next repaint.
+    fn apply_file_changes(&mut self) {
+        let Some(changes) = self
+            .watcher
+            .as_ref()
+            .and_then(watcher::ProjectWatcher::take)
+        else {
+            return;
+        };
+        assets::refresh(&self.core, &mut self.ui, true);
+        self.thumbs.forget(&changes);
+        self.ui.previews.recheck_all();
+    }
+
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        self.apply_file_changes();
         // Ages the cached scene-view UI layout (see `ui_tools::ViewLayout`).
         self.ui.ui_tools.frame += 1;
         let dt = now.duration_since(self.last_frame).as_secs_f64();
@@ -1588,7 +1616,12 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
         focused: true,
         gamepads: None,
         dropped: Vec::new(),
+        watcher: None,
     };
+    let wake = app.egui_ctx.clone();
+    app.watcher = watcher::ProjectWatcher::start(&project_dir, move || wake.request_repaint())
+        .map_err(|e| log::warn!("not watching the project for changes: {e}"))
+        .ok();
     let result = event_loop.run_app(&mut app).map_err(|e| e.to_string());
     save_session(&app.core, &app.ui);
     save_prefs(&mut app.ui);

@@ -40,7 +40,7 @@ use crate::error::RenderError;
 use crate::frame::{FrameDesc, MaterialKey, MaterialParams, MeshHandle, TextureHandle};
 use crate::gltf_import::{GltfAnimation, GltfMaterial, GltfSkin, parse_gltf};
 use crate::gpu_util::{self, GpuTexture, MipGenerator};
-use crate::ibl::{Environment, EnvironmentOptions, IblGenerator};
+use crate::ibl::{Environment, EnvironmentOptions, FilteredEnvironment, IblGenerator};
 use crate::image_data::{ProceduralSky, Rgba8Image, RgbaF32Image, decode_hdr, decode_rgba8};
 use crate::lut::ColorLut;
 use crate::mesh::{Aabb, MeshData, SkinVertex, Vertex};
@@ -1442,11 +1442,34 @@ impl Renderer {
         image: &RgbaF32Image,
         options: &EnvironmentOptions,
     ) -> Result<(), RenderError> {
+        let env = self.filter_environment(ctx, image, options)?;
+        self.set_filtered_environment(&env);
+        Ok(())
+    }
+
+    /// Filters an equirectangular radiance image for image-based lighting without making it
+    /// the current environment (keep it and switch with [`Self::set_filtered_environment`]).
+    ///
+    /// # Errors
+    /// The image is empty, malformed or larger than the device allows.
+    pub fn filter_environment(
+        &self,
+        ctx: &GpuContext,
+        image: &RgbaF32Image,
+        options: &EnvironmentOptions,
+    ) -> Result<FilteredEnvironment, RenderError> {
         self.before_queue_writes();
-        self.environment = self.ibl.generate(&ctx.device, &ctx.queue, image, options)?;
+        let env = self.ibl.generate(&ctx.device, &ctx.queue, image, options)?;
+        Ok(FilteredEnvironment::new(env, &ctx.device, image.width))
+    }
+
+    /// Lights the scene with an environment filtered earlier (by this renderer or an
+    /// [`crate::EnvironmentFilter`] on the same device): no GPU work, only the bind groups
+    /// are rebuilt.
+    pub fn set_filtered_environment(&mut self, env: &FilteredEnvironment) {
+        self.environment = env.env.clone();
         self.lighting_group = None;
         self.sky_group = None;
-        Ok(())
     }
 
     // ------------------------------------------------------------------------------------

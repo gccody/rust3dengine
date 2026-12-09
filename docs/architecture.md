@@ -838,11 +838,24 @@ effective values instead of inline fields that do not apply. Asset
 thumbnails and the material preview sphere are rendered by separate
 offscreen `SceneRenderer`s in the GUI (one for materials and models, one for
 HDRIs, so neither evicts the other's environment). A worker thread reads and
-decodes each preview's files (`asset_preview::prepare`); the UI thread only
-uploads them and draws, one preview per frame (`gui::previews`). Pictures
-are cached by the modification times of the asset and its dependencies
-(textures, `.gltf` buffers and images, import settings, extracted
-materials), least recently shown first out. Imports never replace a project
+decodes each preview's files (`asset_preview::prepare`) and, holding a clone
+of the GPU context, filters skies for image-based lighting itself
+(`asset_preview::PreviewSkies`: panoramas scaled down to 1024 pixels, an
+`ember_renderer::EnvironmentFilter`, the last eight results kept, installed
+with `SceneRenderer::set_filtered_environment`); the UI thread only uploads
+the decoded data and draws, one preview per frame (`gui::previews`). The
+worker is joined when the previews are dropped, so a thread that used the
+GPU never exits while the device is destroyed. Materials and models are lit
+by a `PreviewStage`: the open scene's sky, ambient light, exposure and first
+active sun by default, or a studio or chosen HDRI
+(`core::PreviewEnvironment`, per project in `.ember/viewport.ron`,
+`asset.preview_environment` over RPC). Pictures are cached by the
+modification times of the asset and its dependencies (textures, `.gltf`
+buffers and images, import settings, extracted materials) and the stage's
+fingerprint, least recently shown first out. A `notify` watcher on the
+project folder (`gui::watcher`) wakes the idle editor when another program
+changes a file: the asset list refreshes, changed image thumbnails decode
+again and every preview checks its files at once. Imports never replace a project
 file (`fsutil::atomic_create_with`), and refuse `.gltf` dependencies that
 are symbolic links or leave the model's folder.
 

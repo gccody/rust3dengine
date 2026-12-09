@@ -67,8 +67,9 @@ impl Default for EnvironmentOptions {
     }
 }
 
-/// GPU resources of one processed environment.
-#[derive(Debug)]
+/// GPU resources of one processed environment (cheap to clone: the views are reference
+/// counted and share the textures).
+#[derive(Clone, Debug)]
 pub(crate) struct Environment {
     /// Radiance cubemap with full mip chain (skybox and source of the convolutions).
     pub env_view: wgpu::TextureView,
@@ -76,6 +77,108 @@ pub(crate) struct Environment {
     pub prefiltered_view: wgpu::TextureView,
     /// Number of mips in the prefiltered cubemap (roughness = mip / (count - 1)).
     pub prefiltered_mips: u32,
+}
+
+/// An environment processed for image-based lighting (radiance cube, irradiance and
+/// prefiltered specular maps), ready to light a [`crate::Renderer`] with
+/// [`crate::Renderer::set_filtered_environment`].
+///
+/// Filtering a sky is the expensive part of switching to it (uploading the panorama and
+/// recording a few hundred compute dispatches), so callers that switch between skies often
+/// (asset previews) keep the results and hand them back instead of filtering again; an
+/// [`EnvironmentFilter`] does the work on any thread. Cloning is cheap (the GPU textures are
+/// shared).
+#[derive(Clone, Debug)]
+pub struct FilteredEnvironment {
+    pub(crate) env: Environment,
+    gpu_bytes: u64,
+}
+
+impl FilteredEnvironment {
+    /// GPU memory of the maps in bytes.
+    #[must_use]
+    pub fn gpu_bytes(&self) -> u64 {
+        self.gpu_bytes
+    }
+}
+
+/// Filters environments for image-based lighting on whichever thread owns it, with
+/// pipelines of its own (the `Renderer` does not have to be at hand). Every submitted pass
+/// is ordered before later submissions on the same queue, so a renderer can draw with the
+/// result right away; [`Self::filter_and_wait`] also waits for the GPU, so the thread that
+/// draws next never waits for the filtering.
+#[derive(Debug)]
+pub struct EnvironmentFilter {
+    ibl: IblGenerator,
+}
+
+impl EnvironmentFilter {
+    /// Builds the filtering pipelines (a few milliseconds of shader compilation).
+    #[must_use]
+    pub fn new(ctx: &crate::GpuContext) -> Self {
+        Self {
+            ibl: IblGenerator::new(&ctx.device, &ctx.queue),
+        }
+    }
+
+    /// Filters an equirectangular radiance image (linear RGBA32F) and submits the work.
+    ///
+    /// # Errors
+    /// The image is empty, malformed or larger than the device allows.
+    pub fn filter(
+        &self,
+        ctx: &crate::GpuContext,
+        equirect: &RgbaF32Image,
+        options: &EnvironmentOptions,
+    ) -> Result<FilteredEnvironment, RenderError> {
+        Ok(self.filter_submitted(ctx, equirect, options)?.0)
+    }
+
+    /// [`Self::filter`], then blocks this thread until the GPU finished the work.
+    ///
+    /// # Errors
+    /// As [`Self::filter`], or the device was lost while waiting.
+    pub fn filter_and_wait(
+        &self,
+        ctx: &crate::GpuContext,
+        equirect: &RgbaF32Image,
+        options: &EnvironmentOptions,
+    ) -> Result<FilteredEnvironment, RenderError> {
+        let (env, index) = self.filter_submitted(ctx, equirect, options)?;
+        ctx.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(index),
+                timeout: None,
+            })
+            .map_err(|e| RenderError::Wait(format!("filtering the environment: {e}")))?;
+        Ok(env)
+    }
+
+    fn filter_submitted(
+        &self,
+        ctx: &crate::GpuContext,
+        equirect: &RgbaF32Image,
+        options: &EnvironmentOptions,
+    ) -> Result<(FilteredEnvironment, wgpu::SubmissionIndex), RenderError> {
+        let (env, index) =
+            self.ibl
+                .generate_sized(&ctx.device, &ctx.queue, equirect, options, None)?;
+        Ok((
+            FilteredEnvironment::new(env, &ctx.device, equirect.width),
+            index,
+        ))
+    }
+}
+
+impl FilteredEnvironment {
+    pub(crate) fn new(env: Environment, device: &wgpu::Device, width: u32) -> Self {
+        let size = env_size_for(width, device.limits().max_texture_dimension_2d);
+        let prefilter = size.min(MAX_PREFILTER_SIZE);
+        let gpu_bytes = cube_bytes(size, mip_count(size, size))
+            + cube_bytes(prefilter, env.prefiltered_mips)
+            + cube_bytes(IRRADIANCE_SIZE, 1);
+        Self { env, gpu_bytes }
+    }
 }
 
 /// The filtered cubemaps of a reflection probe (the source cube is not kept).
@@ -395,7 +498,9 @@ impl IblGenerator {
         equirect: &RgbaF32Image,
         options: &EnvironmentOptions,
     ) -> Result<Environment, RenderError> {
-        self.generate_sized(device, queue, equirect, options, None)
+        Ok(self
+            .generate_sized(device, queue, equirect, options, None)?
+            .0)
     }
 
     /// Filters the six rendered faces of a reflection probe capture (`faces`: a
@@ -613,7 +718,7 @@ impl IblGenerator {
         equirect: &RgbaF32Image,
         options: &EnvironmentOptions,
         prefilter: Option<(u32, u32)>,
-    ) -> Result<Environment, RenderError> {
+    ) -> Result<(Environment, wgpu::SubmissionIndex), RenderError> {
         let max_radiance = if options.max_radiance.is_finite() && options.max_radiance > 0.0 {
             options.max_radiance.min(65504.0)
         } else {
@@ -701,14 +806,17 @@ impl IblGenerator {
             max_radiance,
             prefilter,
         );
-        queue.submit([encoder.finish()]);
+        let index = queue.submit([encoder.finish()]);
 
-        Ok(Environment {
-            env_view,
-            irradiance_view: cube_view(&irradiance),
-            prefiltered_view: cube_view(&prefiltered),
-            prefiltered_mips: prefilter.1,
-        })
+        Ok((
+            Environment {
+                env_view,
+                irradiance_view: cube_view(&irradiance),
+                prefiltered_view: cube_view(&prefiltered),
+                prefiltered_mips: prefilter.1,
+            },
+            index,
+        ))
     }
 }
 

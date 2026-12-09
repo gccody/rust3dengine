@@ -6,9 +6,10 @@
 //! The scene view and the JSON-RPC methods (`camera.*`, `selection.box`,
 //! `level.placement_point`, `level.place_prefab`, `level.bounds`,
 //! `level.measure`) call the same functions here, so a level built over
-//! RPC behaves exactly like one built by hand. Bookmarks and the grid
-//! height are per project and survive restarts (`.ember/viewport.ron`,
-//! written atomically), in headless mode too.
+//! RPC behaves exactly like one built by hand. Bookmarks, the grid
+//! height and the lighting of asset previews ([`PreviewEnvironment`]) are
+//! per project and survive restarts (`.ember/viewport.ron`, written
+//! atomically), in headless mode too.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -35,7 +36,73 @@ const MAX_STATE_BYTES: u64 = 64 * 1024;
 /// grid plane in front of the camera.
 const MAX_PLACE_DISTANCE: f32 = 10_000.0;
 
-/// Per-project viewport state: saved views and the grid height.
+/// Where asset previews (material spheres, model thumbnails) are lit.
+///
+/// A material that looks right under a neutral studio sky can look wrong in
+/// the game's own light, so previews follow the open scene by default; a
+/// fixed choice keeps thumbnails stable while the scene's lighting is
+/// being worked on. HDRI previews always show their own sky. Stored as its
+/// RPC form ([`PreviewEnvironment::as_str`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub enum PreviewEnvironment {
+    /// The open scene's sky (HDRI or gradient), ambient light, exposure,
+    /// tone mapping and first active directional light.
+    #[default]
+    Scene,
+    /// A neutral studio: the built-in sky and a fixed key light.
+    Studio,
+    /// A chosen `.hdr` sky of the project (path) with the studio key light.
+    Hdri(String),
+}
+
+impl PreviewEnvironment {
+    /// Parses the form the RPC methods use: `"scene"`, `"studio"` or the
+    /// project path of an `.hdr` file (normalized, not checked for
+    /// existence).
+    pub fn parse(text: &str) -> EditorResult<Self> {
+        match text.trim() {
+            "scene" => Ok(Self::Scene),
+            "studio" => Ok(Self::Studio),
+            path => {
+                let path = ember_runtime::core::assets::normalize_path(path)
+                    .map_err(|e| invalid(e.to_string()))?;
+                if !path.to_ascii_lowercase().ends_with(".hdr") {
+                    return Err(invalid(format!(
+                        "preview environment must be \"scene\", \"studio\" or an .hdr path, not `{path}`"
+                    )));
+                }
+                Ok(Self::Hdri(path))
+            }
+        }
+    }
+
+    /// The RPC form ([`Self::parse`] reads it back).
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Scene => "scene",
+            Self::Studio => "studio",
+            Self::Hdri(path) => path,
+        }
+    }
+}
+
+impl From<PreviewEnvironment> for String {
+    fn from(env: PreviewEnvironment) -> Self {
+        env.as_str().to_string()
+    }
+}
+
+impl TryFrom<String> for PreviewEnvironment {
+    type Error = EditorError;
+
+    fn try_from(text: String) -> EditorResult<Self> {
+        Self::parse(&text)
+    }
+}
+
+/// Per-project viewport state: saved views, the grid height and the
+/// lighting of asset previews.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViewportState {
@@ -44,6 +111,8 @@ pub struct ViewportState {
     pub grid_height: f32,
     /// Saved camera views, slot 1 first.
     pub bookmarks: [Option<CameraBookmark>; BOOKMARK_SLOTS],
+    /// Where asset previews are lit.
+    pub preview_environment: PreviewEnvironment,
     /// Changed since the last save (a grid-height drag saves on release).
     #[serde(skip)]
     unsaved: bool,
@@ -79,6 +148,12 @@ fn parse_viewport_state(text: &str) -> Result<(ViewportState, usize), String> {
         Some(_) => dropped += 1,
         None => {}
     }
+    if let Some(v) = field("preview_environment") {
+        match v.into_rust::<PreviewEnvironment>() {
+            Ok(e) => state.preview_environment = e,
+            Err(_) => dropped += 1,
+        }
+    }
     Ok((state, dropped))
 }
 
@@ -93,6 +168,11 @@ impl ViewportState {
             if b.is_some_and(|b| !b.is_valid()) {
                 *b = None;
             }
+        }
+        if let PreviewEnvironment::Hdri(path) = &self.preview_environment
+            && PreviewEnvironment::parse(path).is_err()
+        {
+            self.preview_environment = PreviewEnvironment::Scene;
         }
         self
     }
@@ -368,6 +448,27 @@ impl EditorCore {
         Ok(had)
     }
 
+    /// Where asset previews are lit.
+    pub fn preview_environment(&self) -> &PreviewEnvironment {
+        &self.viewport.preview_environment
+    }
+
+    /// Changes where asset previews are lit (an HDRI must exist) and saves
+    /// the choice with the project's viewport state.
+    pub fn set_preview_environment(&mut self, env: PreviewEnvironment) -> EditorResult<()> {
+        if let PreviewEnvironment::Hdri(path) = &env {
+            PreviewEnvironment::parse(path)?;
+            if !self.assets.exists(path) {
+                return Err(invalid(format!("`{path}` does not exist")));
+            }
+        }
+        if self.viewport.preview_environment != env {
+            self.viewport.preview_environment = env;
+            self.persist_viewport_state();
+        }
+        Ok(())
+    }
+
     /// Sets the grid height (finite, within ±[`MAX_GRID_HEIGHT`]).
     pub fn set_grid_height(&mut self, height: f32) -> EditorResult<()> {
         if !height.is_finite() || height.abs() > MAX_GRID_HEIGHT {
@@ -629,6 +730,41 @@ mod tests {
         assert!(core.clear_bookmark(3).unwrap());
         assert!(!core.clear_bookmark(3).unwrap());
         assert!(core.restore_bookmark(3).is_err());
+    }
+
+    #[test]
+    fn the_preview_environment_is_validated_and_persists() {
+        let (dir, mut core) = project();
+        assert_eq!(core.preview_environment(), &PreviewEnvironment::Scene);
+        assert_eq!(
+            PreviewEnvironment::parse("studio").unwrap(),
+            PreviewEnvironment::Studio
+        );
+        assert_eq!(
+            PreviewEnvironment::parse("./skies//noon.HDR").unwrap(),
+            PreviewEnvironment::Hdri("skies/noon.HDR".into())
+        );
+        for bad in ["../sky.hdr", "sky.png", "/etc/passwd"] {
+            assert!(PreviewEnvironment::parse(bad).is_err(), "{bad}");
+        }
+        let sky = PreviewEnvironment::Hdri("sky.hdr".into());
+        assert!(
+            core.set_preview_environment(sky.clone()).is_err(),
+            "missing"
+        );
+        std::fs::write(dir.path().join("sky.hdr"), b"#?RADIANCE").unwrap();
+        core.set_preview_environment(sky.clone()).unwrap();
+        assert_eq!(PreviewEnvironment::parse(sky.as_str()).unwrap(), sky);
+        drop(core);
+        let core = EditorCore::open(dir.path(), false).unwrap();
+        assert_eq!(core.preview_environment(), &sky);
+        // A bad path in the (user-editable) file falls back to the scene.
+        let s = ViewportState {
+            preview_environment: PreviewEnvironment::Hdri("../x.hdr".into()),
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(s.preview_environment, PreviewEnvironment::Scene);
     }
 
     #[test]

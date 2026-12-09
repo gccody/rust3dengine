@@ -12,8 +12,17 @@
 //! the CPU work (reading and decoding the model, its textures, the HDRI) and can run on a
 //! worker thread; [`render_prepared`] uploads what was decoded and draws, on the thread that
 //! owns the GPU. [`render`] does both in a row for callers without a worker (RPC hosts).
+//!
+//! Materials and models are lit the way the project chose ([`PreviewEnvironment`]): by
+//! default like the open scene (its sky, ambient light, exposure and sun), so a thumbnail
+//! shows what placing the asset will show. Skies are expensive to switch to (the panorama is
+//! filtered for image-based lighting on the GPU), so a worker with a GPU filters them
+//! itself, scaled down to [`PREVIEW_SKY_WIDTH`], and keeps the last few
+//! ([`PreviewSkies`]); the thread that draws then only switches bind groups.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::time::SystemTime;
 
 use ember_runtime::asset_import::{self, ModelDetail};
 use ember_runtime::core::assets::AssetSource;
@@ -24,17 +33,29 @@ use ember_runtime::core::scene::SceneSettings;
 use ember_runtime::core::{
     DirectionalLight, Material, MeshRenderer, MeshSource, Primitive, Transform, World,
 };
-use ember_runtime::render::{ModelLayout, SceneRenderer, instantiate_model, scene_layout};
-use ember_runtime::renderer::{CameraDesc, GpuContext};
+use ember_runtime::render::{
+    ModelLayout, SceneRenderer, environment_options, instantiate_model, scene_layout,
+};
+use ember_runtime::renderer::image_data::RgbaF32Image;
+use ember_runtime::renderer::{
+    CameraDesc, EnvironmentFilter, EnvironmentOptions, FilteredEnvironment, GpuContext,
+};
 use ember_runtime::scene_manager::{
     AssetUploadQueue, DecodedAsset, add_material_textures, material_asset_textures,
 };
 use ember_runtime::texture_cache;
+use serde::Serialize;
 
+pub use crate::core::PreviewEnvironment;
 use crate::core::{EditorCore, EditorError, EditorResult};
 
 /// HDRI files larger than this are not previewed (decoding would stall the editor).
 const MAX_HDRI_BYTES: u64 = 256 * 1024 * 1024;
+/// Widest sky panorama a preview uses (a 4K or 8K HDRI is scaled down first): enough for a
+/// sharp sky behind a 256-pixel preview, and filtering it takes a fraction of the time.
+pub const PREVIEW_SKY_WIDTH: u32 = 1024;
+/// Filtered skies a [`PreviewSkies`] keeps (about 8 MiB of GPU memory each).
+pub const MAX_PREVIEW_SKIES: usize = 8;
 /// Smallest and largest preview edge in pixels.
 pub const SIZE_RANGE: (u32, u32) = (16, 1024);
 
@@ -79,6 +100,8 @@ pub struct PreviewJob {
     /// A model's extracted material assets by glTF material index (its import settings):
     /// the preview shows what placing the model shows.
     pub materials: Vec<Option<String>>,
+    /// How materials and models are lit (HDRI previews light with their own sky).
+    pub stage: PreviewStage,
 }
 
 impl PreviewJob {
@@ -95,54 +118,174 @@ impl PreviewJob {
             PreviewKind::Model => core.model_import_settings(&path).unwrap_or_default(),
             _ => crate::core::ModelImportSettings::default(),
         };
+        let stage = match kind {
+            PreviewKind::Hdri => PreviewStage::studio(),
+            _ => PreviewStage::of(core, core.preview_environment()),
+        };
         Ok(Self {
             path,
             size: size.clamp(SIZE_RANGE.0, SIZE_RANGE.1),
             kind,
             root_rotation: settings.rotation(),
             materials: settings.materials,
+            stage,
         })
+    }
+
+    /// The sky this preview is lit with and how it is filtered (the same options the
+    /// renderer would use), if it is an HDRI.
+    pub fn sky(&self) -> Option<(String, EnvironmentOptions)> {
+        let settings = stage_settings(self);
+        let env = &settings.environment;
+        let hdri = env.hdri.clone()?;
+        Some((hdri, environment_options(env, self.light().is_some())))
+    }
+
+    /// The directional light of the preview.
+    fn light(&self) -> Option<PreviewSun> {
+        match self.kind {
+            PreviewKind::Hdri => PreviewStage::studio().sun,
+            _ => self.stage.sun,
+        }
     }
 }
 
-/// Settings of the preview stage: a neutral background lit by the procedural sky (or the
-/// previewed HDRI), no fog or eye adaptation.
-fn stage_settings(job: &PreviewJob) -> SceneSettings {
-    let mut s = SceneSettings::default();
-    let env = &mut s.environment;
-    match job.kind {
-        PreviewKind::Hdri => {
-            env.hdri = Some(job.path.clone());
-            env.show_skybox = true;
-        }
-        _ => {
-            env.show_skybox = false;
-            env.clear_color = Vec3::new(0.035, 0.037, 0.045);
+/// The directional light of a preview.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct PreviewSun {
+    /// World rotation of the light (it shines along its -Z).
+    pub rotation: Quat,
+    /// Colour and intensity (never casts shadows here).
+    pub light: DirectionalLight,
+}
+
+/// The lighting of a material or model preview: the sky and ambient settings (the sky
+/// itself is not shown; previews sit on a neutral background) and the key light.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PreviewStage {
+    /// Sky, ambient light, exposure and tone mapping (no fog, no eye adaptation).
+    pub environment: ember_runtime::core::scene::EnvironmentSettings,
+    /// The key light, if any.
+    pub sun: Option<PreviewSun>,
+}
+
+impl PreviewStage {
+    /// The neutral studio: the built-in sky and a fixed key light from the upper left.
+    pub fn studio() -> Self {
+        let mut environment = SceneSettings::default().environment;
+        environment.show_skybox = false;
+        environment.clear_color = Vec3::new(0.035, 0.037, 0.045);
+        environment.fog.enabled = false;
+        environment.auto_exposure.enabled = false;
+        Self {
+            environment,
+            sun: Some(PreviewSun {
+                rotation: Quat::from_euler(EulerRot::YXZ, -0.7, -0.75, 0.0),
+                light: DirectionalLight {
+                    cast_shadows: false,
+                    ..DirectionalLight::default()
+                },
+            }),
         }
     }
-    env.fog.enabled = false;
-    env.auto_exposure.enabled = false;
+
+    /// The stage `choice` describes in `core`'s project and open scene.
+    pub fn of(core: &EditorCore, choice: &PreviewEnvironment) -> Self {
+        let mut stage = Self::studio();
+        match choice {
+            PreviewEnvironment::Studio => {}
+            PreviewEnvironment::Hdri(path) => stage.environment.hdri = Some(path.clone()),
+            PreviewEnvironment::Scene => {
+                let scene = &core.settings.environment;
+                let env = &mut stage.environment;
+                env.hdri = scene.hdri.clone();
+                env.sky_gradient = scene.sky_gradient;
+                env.hdri_rotation = scene.hdri_rotation;
+                env.ibl_intensity = scene.ibl_intensity;
+                env.ibl_tint = scene.ibl_tint;
+                env.ibl_max_radiance = scene.ibl_max_radiance;
+                env.flat_ambient_color = scene.flat_ambient_color;
+                env.flat_ambient_intensity = scene.flat_ambient_intensity;
+                env.exposure_ev = scene.exposure_ev;
+                env.legacy_exposure = scene.legacy_exposure;
+                env.tonemapping = scene.tonemapping;
+                stage.sun = scene_sun(&core.world);
+            }
+        }
+        stage
+    }
+
+    /// A number that changes when the stage's settings or its sky file change (cached
+    /// previews lit by an older stage render again).
+    pub fn fingerprint(&self, assets: &dyn AssetSource) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        serde_json::to_string(self).unwrap_or_default().hash(&mut h);
+        let modified: Option<SystemTime> = self
+            .environment
+            .hdri
+            .as_deref()
+            .and_then(|p| assets.modified(p));
+        modified.hash(&mut h);
+        h.finish()
+    }
+}
+
+/// The first active directional light of `world` (lowest id), for previews lit like the
+/// scene.
+fn scene_sun(world: &World) -> Option<PreviewSun> {
+    let mut ids = world.entities();
+    ids.sort();
+    ids.into_iter().find_map(|id| {
+        if !world.is_active(id) {
+            return None;
+        }
+        let light = *world.get::<DirectionalLight>(id)?;
+        let rotation = world.global_transform(id).to_transform().rotation;
+        Some(PreviewSun {
+            rotation: if rotation.is_finite() {
+                rotation.normalize()
+            } else {
+                Quat::IDENTITY
+            },
+            light: DirectionalLight {
+                cast_shadows: false,
+                ..light
+            },
+        })
+    })
+}
+
+/// Settings of the preview stage: an HDRI preview shows its sky; materials and models sit
+/// on a neutral background lit by the job's stage. No fog or eye adaptation.
+fn stage_settings(job: &PreviewJob) -> SceneSettings {
+    let mut s = SceneSettings::default();
+    match job.kind {
+        PreviewKind::Hdri => {
+            let env = &mut s.environment;
+            env.hdri = Some(job.path.clone());
+            env.show_skybox = true;
+            env.fog.enabled = false;
+            env.auto_exposure.enabled = false;
+        }
+        _ => s.environment = job.stage.environment.clone(),
+    }
     s
 }
 
-/// A world with a key light for the preview.
-fn stage_world() -> World {
+/// A world with the preview's key light.
+fn stage_world(job: &PreviewJob) -> World {
     let mut world = World::new();
-    let sun = world.spawn_named("Preview light");
-    let _ = world.insert(
-        sun,
-        Transform {
-            rotation: Quat::from_euler(EulerRot::YXZ, -0.7, -0.75, 0.0),
-            ..Transform::default()
-        },
-    );
-    let _ = world.insert(
-        sun,
-        DirectionalLight {
-            cast_shadows: false,
-            ..DirectionalLight::default()
-        },
-    );
+    if let Some(sun) = job.light() {
+        let id = world.spawn_named("Preview light");
+        let _ = world.insert(
+            id,
+            Transform {
+                rotation: sun.rotation,
+                ..Transform::default()
+            },
+        );
+        let _ = world.insert(id, sun.light);
+    }
     world
 }
 
@@ -171,6 +314,131 @@ pub struct Prepared {
     pub layout: Option<ModelLayout>,
     /// Material slots for each node of the model, from the extracted materials.
     pub node_slots: Vec<Vec<Option<String>>>,
+    /// The sky, filtered by a worker ([`PreviewSkies`]); without it the renderer filters
+    /// the sky itself when it draws.
+    pub environment: Option<FilteredEnvironment>,
+}
+
+/// Reads and decodes an HDRI for a preview, scaled down to [`PREVIEW_SKY_WIDTH`].
+fn read_sky(assets: &dyn AssetSource, path: &str) -> Result<RgbaF32Image, String> {
+    let size = assets.size(path).unwrap_or(0);
+    if size > MAX_HDRI_BYTES {
+        return Err(format!("{path} is too large to preview"));
+    }
+    let bytes = assets.read(path).map_err(|e| format!("{path}: {e}"))?;
+    let image = ember_runtime::renderer::image_data::decode_hdr(&bytes)
+        .map_err(|e| format!("{path}: {e}"))?;
+    Ok(image.downscaled(PREVIEW_SKY_WIDTH).unwrap_or(image))
+}
+
+/// What a filtered sky was made from: the file and its state, and the radiance limit.
+type SkyKey = (String, Option<SystemTime>, u32);
+
+/// Filters the skies previews are lit with on the thread that owns it (the previews'
+/// worker) and keeps the last [`MAX_PREVIEW_SKIES`], so browsing a folder of HDRIs, or
+/// thumbnails lit by the scene's sky, never filters on the UI thread and never filters a
+/// sky twice while it is in use.
+pub struct PreviewSkies {
+    ctx: GpuContext,
+    /// Built on first use (compiling the pipelines takes a moment).
+    filter: Option<EnvironmentFilter>,
+    /// Least recently used first.
+    cache: VecDeque<(SkyKey, FilteredEnvironment)>,
+    /// Skies filtered so far (for tests and statistics).
+    filtered: usize,
+}
+
+impl std::fmt::Debug for PreviewSkies {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreviewSkies")
+            .field("cached", &self.cache.len())
+            .field("filtered", &self.filtered)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PreviewSkies {
+    /// Skies filtered on the device of `ctx`.
+    pub fn new(ctx: GpuContext) -> Self {
+        Self {
+            ctx,
+            filter: None,
+            cache: VecDeque::new(),
+            filtered: 0,
+        }
+    }
+
+    /// How many skies were filtered (cache misses) so far.
+    pub fn filtered(&self) -> usize {
+        self.filtered
+    }
+
+    /// The filtered sky `job` is lit with (`None` when it has no HDRI), from the cache or
+    /// filtered now; blocks until the GPU finished it.
+    pub fn sky(
+        &mut self,
+        assets: &dyn AssetSource,
+        job: &PreviewJob,
+    ) -> Result<Option<FilteredEnvironment>, String> {
+        let Some((path, options)) = job.sky() else {
+            return Ok(None);
+        };
+        let key = (
+            path.clone(),
+            assets.modified(&path),
+            options.max_radiance.to_bits(),
+        );
+        if let Some(i) = self.cache.iter().position(|(k, _)| *k == key) {
+            let entry = self.cache.remove(i).ok_or("sky cache")?;
+            let env = entry.1.clone();
+            self.cache.push_back(entry);
+            return Ok(Some(env));
+        }
+        let image = read_sky(assets, &path)?;
+        let filter = self
+            .filter
+            .get_or_insert_with(|| EnvironmentFilter::new(&self.ctx));
+        let env = filter
+            .filter_and_wait(&self.ctx, &image, &options)
+            .map_err(|e| format!("{path}: {e}"))?;
+        self.filtered += 1;
+        // An older state of the same sky is useless now.
+        self.cache.retain(|(k, _)| k.0 != key.0 || k.2 != key.2);
+        if self.cache.len() >= MAX_PREVIEW_SKIES {
+            self.cache.pop_front();
+        }
+        self.cache.push_back((key, env.clone()));
+        Ok(Some(env))
+    }
+}
+
+/// [`prepare`] on a worker that owns [`PreviewSkies`]: the sky is filtered here as well
+/// (on the calling thread; the decoding runs on the import pool), so the thread that draws
+/// does no filtering. An HDRI preview whose sky is cached reads nothing at all. A sky that
+/// fails to load is left to the renderer (which reports it when it draws), except for an
+/// HDRI preview, whose sky is the picture.
+pub fn prepare_with_skies(
+    assets: &dyn AssetSource,
+    job: &PreviewJob,
+    skies: &mut PreviewSkies,
+) -> Result<Prepared, String> {
+    let environment = match skies.sky(assets, job) {
+        Ok(env) => env,
+        Err(e) if job.kind == PreviewKind::Hdri => return Err(e),
+        Err(e) => {
+            log::debug!("preview sky of {}: {e}", job.path);
+            None
+        }
+    };
+    if job.kind == PreviewKind::Hdri && environment.is_some() {
+        return Ok(Prepared {
+            environment,
+            ..Prepared::default()
+        });
+    }
+    let mut prepared = asset_import::on_import_pool(|| prepare(assets, job))?;
+    prepared.environment = environment;
+    Ok(prepared)
 }
 
 /// Reads a material asset (bounded).
@@ -225,13 +493,7 @@ pub fn prepare(assets: &dyn AssetSource, job: &PreviewJob) -> Result<Prepared, S
             out.material = Some(material);
         }
         PreviewKind::Hdri => {
-            let size = assets.size(&job.path).unwrap_or(0);
-            if size > MAX_HDRI_BYTES {
-                return Err(format!("{} is too large to preview", job.path));
-            }
-            let bytes = assets.read(&job.path).map_err(|e| e.to_string())?;
-            let image = ember_runtime::renderer::image_data::decode_hdr(&bytes)
-                .map_err(|e| format!("{}: {e}", job.path))?;
+            let image = read_sky(assets, &job.path)?;
             out.decoded.push(DecodedAsset::Environment {
                 path: job.path.clone(),
                 image: Box::new(image),
@@ -303,7 +565,15 @@ pub fn render_prepared(
     }
     renderer.upload_pending(ctx, assets, &mut queue, u64::MAX);
     let settings = stage_settings(job);
-    let mut world = stage_world();
+    if let Some(env) = &prepared.environment {
+        renderer.set_filtered_environment(
+            assets,
+            &settings.environment,
+            job.light().is_some(),
+            env,
+        );
+    }
+    let mut world = stage_world(job);
     let camera = match job.kind {
         PreviewKind::Material => {
             // Drawn inline (same values as the asset with nothing layered on it), so the

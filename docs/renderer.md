@@ -35,6 +35,7 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
 | `create_texture_from_bytes_with` / `create_texture_image_with` | The same with `TextureOptions { srgb, max_size, mipmaps }`: larger images are downscaled on the CPU first (`texture_options::fit_image`, in linear light with premultiplied alpha for color), mipmaps can be turned off (see *Import settings*) |
 | `import_gltf(ctx, bytes, loader)` | glTF/GLB → `ImportedModel { nodes, meshes, textures, skins, animations }`. External URIs go through `loader` |
 | `set_environment_hdr(ctx, Option<&[u8]>)` | Radiance `.hdr` panorama → IBL. `None` restores the procedural sky. `_with_options` adds sun clamping (`EnvironmentOptions::max_radiance`) |
+| `filter_environment(ctx, image, options)` / `set_filtered_environment(env)` | Filter a panorama into a `FilteredEnvironment` without using it; switch to one filtered earlier (here or by an `EnvironmentFilter` on another thread) without GPU work |
 | `render(ctx, frame, view, w, h)` | Renders into any `w`×`h` view of `output_format` |
 | `DrawItem::deform`, `FrameDesc::{joint_matrices, morph_weights}` | Skinning palettes and morph-target weights of deformed draws (see *Skinning and morph targets*) |
 | `render_with_format(..)` | The same, for a target with another color format (pipelines are created on first use) |
@@ -1009,6 +1010,15 @@ Without an HDRI, a procedural gradient sky (`ProceduralSky`) goes through the sa
 IBL always works. `EnvironmentOptions::max_radiance` clamps radiance in steps 3–4 only, never in
 the skybox. Use it to remove an HDRI's sun when a `DirectionalLightDesc` already represents that
 sun. Otherwise the sun's energy is counted twice and leaks into shadows.
+
+Filtering is the expensive part of switching skies (uploading the panorama and a few hundred
+dispatches: about 5 ms for a 1K HDRI, 10 ms for 2K, 38 ms for 4K and 142 ms for 8K of CPU and
+GPU time, release build). `Renderer::filter_environment` filters without switching and
+`Renderer::set_filtered_environment` switches to a `FilteredEnvironment` (cheap to clone, the
+textures are shared) without GPU work. An `EnvironmentFilter` does the same filtering with
+pipelines of its own on any thread of the same device (`filter_and_wait` also waits for the GPU),
+so a worker can prepare skies the drawing thread then switches to in well under a millisecond
+(the editor's asset previews do, with panoramas scaled down by `RgbaF32Image::downscaled`).
 
 Two settings change the ambient light without touching the visible sky:
 `RenderSettings::ibl_tint` multiplies the diffuse and specular IBL (on top of `sky_tint`,

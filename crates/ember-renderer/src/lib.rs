@@ -60,7 +60,7 @@ mod uniforms;
 pub use context::{GpuContext, SurfaceFrame, WindowSurface};
 /// Re-export of the glam version used in the public API.
 pub use glam;
-pub use ibl::EnvironmentOptions;
+pub use ibl::{EnvironmentFilter, EnvironmentOptions, FilteredEnvironment};
 pub use image_data::{ProceduralSky, vertical_gradient_equirect};
 pub use lut::{ColorLut, LutInput};
 pub use renderer::{

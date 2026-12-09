@@ -875,9 +875,19 @@ fn hdri_body(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, view: &Texture
         }
     }
     u.add_space(6.0);
-    if widgets::icon_text_button(u, icons::SUN_HORIZON, "Use as sky").clicked() {
-        super::commands::drop_asset(core, ui, &view.path, None, None);
-    }
+    u.horizontal(|u| {
+        if widgets::icon_text_button(u, icons::SUN_HORIZON, "Use as sky").clicked() {
+            super::commands::drop_asset(core, ui, &view.path, None, None);
+        }
+        let env = crate::core::PreviewEnvironment::Hdri(view.path.clone());
+        if core.preview_environment() != &env
+            && widgets::icon_text_button(u, icons::SUN, "Light previews")
+                .on_hover_text("Light material and model thumbnails with this sky")
+                .clicked()
+        {
+            super::assets::set_preview_environment(core, ui, env);
+        }
+    });
     widgets::hint(
         u,
         "The panorama is exposed for its median brightness; the scene's exposure decides how the sky really looks.",
