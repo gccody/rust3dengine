@@ -6,8 +6,9 @@
 //! files (typed paths, an in-app file browser, or files dragged onto the window), shows the
 //! model options only when a model is among them, and runs [`EditorCore::import_files`],
 //! which stores the model options as import settings so every later placement applies
-//! them. The browser is built in because the editor has no native file dialog dependency
-//! and must work on a bare X session.
+//! them. A folder (dropped, or added from the browser) lists every file below it, each
+//! removable, and imports with its layout kept. The browser is built in because the
+//! editor has no native file dialog dependency and must work on a bare X session.
 
 use std::path::{Path, PathBuf};
 
@@ -21,8 +22,14 @@ use super::widgets;
 use crate::core::{
     CollisionImport, EditorCore, ImportOptions, ImportReport, MAX_IMPORT_FILES,
     ModelImportSettings, NormalsImport, TEXTURE_SIZES, TangentsImport, TextureCompression, UpAxis,
-    is_model_path,
+    collect_folder, is_model_path,
 };
+
+/// Whether a file is a model the model options apply to (`.obj` files become `.glb`).
+fn is_model_file(path: &Path) -> bool {
+    path.to_str()
+        .is_some_and(|p| is_model_path(p) || ember_runtime::renderer::obj_import::is_obj_path(p))
+}
 
 /// Entries listed per folder at most by the browser.
 const MAX_LISTED: usize = 2000;
@@ -43,6 +50,8 @@ pub struct BrowseEntry {
 pub struct ImportDialog {
     /// Files to import (outside the project).
     pub files: Vec<PathBuf>,
+    /// Folders added whole: their files keep the folder's layout.
+    pub folders: Vec<PathBuf>,
     /// Folder shown by the browser.
     pub browse_dir: PathBuf,
     /// Cached listing of `browse_dir`.
@@ -108,6 +117,7 @@ impl ImportDialog {
             .unwrap_or_else(home_dir);
         let mut d = Self {
             files: Vec::new(),
+            folders: Vec::new(),
             entries: list_entries(&browse_dir),
             browse_dir,
             path_entry: String::new(),
@@ -123,13 +133,57 @@ impl ImportDialog {
         d
     }
 
-    /// Adds a file (a folder is browsed instead). Duplicates are ignored.
+    /// Adds a file, or every file below a folder (imported with the folder's layout).
+    /// Duplicates are ignored.
     pub fn add(&mut self, path: PathBuf) {
         self.error = None;
         if path.is_dir() {
-            self.browse(path);
+            self.add_folder(path);
             return;
         }
+        self.add_file(path);
+    }
+
+    /// Adds every file below `dir` (hidden files and symbolic links skipped); the folder is
+    /// browsed too.
+    pub fn add_folder(&mut self, dir: PathBuf) {
+        self.error = None;
+        let room = MAX_IMPORT_FILES.saturating_sub(self.files.len());
+        let (found, more) = collect_folder(&dir, room);
+        if more {
+            self.error = Some(format!(
+                "{} holds too many files (at most {MAX_IMPORT_FILES} at once)",
+                dir.display()
+            ));
+            return;
+        }
+        if found.is_empty() {
+            self.error = Some(format!("{} holds no files to import", dir.display()));
+            return;
+        }
+        for f in found {
+            self.add_file(f);
+        }
+        if !self.folders.contains(&dir) {
+            self.folders.push(dir.clone());
+        }
+        self.browse(dir);
+    }
+
+    /// How a file is listed: below its folder (`kit/textures/a.png`) or by its full path.
+    pub fn label(&self, file: &Path) -> String {
+        self.folders
+            .iter()
+            .filter(|r| file.starts_with(r))
+            .max_by_key(|r| r.components().count())
+            .and_then(|root| {
+                let rel = file.strip_prefix(root.parent()?).ok()?;
+                Some(rel.to_string_lossy().replace('\\', "/"))
+            })
+            .unwrap_or_else(|| file.display().to_string())
+    }
+
+    fn add_file(&mut self, path: PathBuf) {
         if !path.is_file() {
             self.error = Some(format!("{} is not a file", path.display()));
             return;
@@ -152,7 +206,13 @@ impl ImportDialog {
         }
         let path = PathBuf::from(typed);
         self.path_entry.clear();
-        self.add(path);
+        // A typed folder is browsed (its files can then be picked, or all added).
+        if path.is_dir() {
+            self.error = None;
+            self.browse(path);
+        } else {
+            self.add(path);
+        }
     }
 
     /// Shows `dir` in the browser.
@@ -163,9 +223,7 @@ impl ImportDialog {
 
     /// Whether a model is among the files (the model options apply).
     pub fn has_models(&self) -> bool {
-        self.files
-            .iter()
-            .any(|f| f.to_str().is_some_and(is_model_path))
+        self.files.iter().any(|f| is_model_file(f))
     }
 
     /// The import options chosen.
@@ -180,6 +238,12 @@ impl ImportDialog {
             },
             up_axis: self.up_axis,
             extract_materials: self.extract_materials,
+            folders: self
+                .folders
+                .iter()
+                .filter(|r| self.files.iter().any(|f| f.starts_with(r)))
+                .cloned()
+                .collect(),
         }
     }
 }
@@ -222,7 +286,7 @@ pub fn import_dropped(core: &mut EditorCore, ui: &mut UiState, files: Vec<PathBu
         return;
     }
     let dest = ui.assets.dir.clone();
-    let has_model = files.iter().any(|f| f.to_str().is_some_and(is_model_path));
+    let has_model = files.iter().any(|f| is_model_file(f));
     if has_model || files.iter().any(|f| f.is_dir()) {
         if ui.dialog.is_none() {
             ui.dialog = Some(Dialog::Import(Box::new(ImportDialog::new(files, &dest))));
@@ -241,6 +305,7 @@ pub fn import_dropped(core: &mut EditorCore, ui: &mut UiState, files: Vec<PathBu
 fn browser(u: &mut Ui, d: &mut ImportDialog) {
     let mut go: Option<PathBuf> = None;
     let mut pick: Option<PathBuf> = None;
+    let mut add_all = false;
     u.horizontal(|u| {
         if widgets::icon_button(u, icons::ARROW_UP, "Parent folder").clicked()
             && let Some(p) = d.browse_dir.parent()
@@ -249,6 +314,15 @@ fn browser(u: &mut Ui, d: &mut ImportDialog) {
         }
         if widgets::icon_button(u, icons::HOUSE, "Home folder").clicked() {
             go = Some(home_dir());
+        }
+        if widgets::icon_button(
+            u,
+            icons::FOLDER_PLUS,
+            "Add every file in this folder (its layout is kept)",
+        )
+        .clicked()
+        {
+            add_all = true;
         }
         u.add(
             egui::Label::new(
@@ -298,6 +372,9 @@ fn browser(u: &mut Ui, d: &mut ImportDialog) {
     if let Some(dir) = go {
         d.browse(dir);
     }
+    if add_all {
+        d.add_folder(d.browse_dir.clone());
+    }
     if let Some(p) = pick {
         if let Some(i) = d.files.iter().position(|f| *f == p) {
             d.files.remove(i);
@@ -318,7 +395,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
         |u| {
             widgets::hint(
                 u,
-                "Copies files into the project. Click files below to add them, type a path, or drag files onto the editor window.",
+                "Copies files into the project. Click files below to add them (or add a whole folder), type a path, or drag files and folders onto the editor window. OBJ models are converted to glTF.",
             );
             u.add_space(4.0);
             browser(u, &mut d);
@@ -346,19 +423,19 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
             let mut remove = None;
             egui::ScrollArea::vertical()
                 .id_salt("import_files")
-                .max_height(110.0)
+                .max_height(160.0)
                 .show(u, |u| {
                     for (i, f) in d.files.iter().enumerate() {
                         u.horizontal(|u| {
                             if widgets::icon_button(u, icons::X, "Remove").clicked() {
                                 remove = Some(i);
                             }
-                            let full = f.display().to_string();
+                            let label = d.label(f);
                             u.add(
-                                egui::Label::new(RichText::new(&full).color(PALETTE.text))
+                                egui::Label::new(RichText::new(&label).color(PALETTE.text))
                                     .truncate(),
                             )
-                            .on_hover_text(full);
+                            .on_hover_text(f.display().to_string());
                         });
                     }
                 });
@@ -738,6 +815,61 @@ mod tests {
             "LOD1 50% · LOD2 25% · LOD3 12% · LOD4 6% of the triangles"
         );
         assert!(lod_summary(1, 5.0).starts_with("LOD1 90%"));
+    }
+
+    #[test]
+    fn dropped_folders_list_every_file_and_keep_their_layout() {
+        let project = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let kit = outside.path().join("kit");
+        std::fs::create_dir_all(kit.join("tex")).unwrap();
+        std::fs::write(
+            kit.join("rock.obj"),
+            "o Rock\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n",
+        )
+        .unwrap();
+        std::fs::write(kit.join("tex/rock.png"), b"png").unwrap();
+        std::fs::write(kit.join("notes.txt"), b"notes").unwrap();
+        std::fs::write(kit.join(".hidden"), b"x").unwrap();
+        let mut core = EditorCore::open(project.path(), true).unwrap();
+        let mut ui = UiState::default();
+        import_dropped(&mut core, &mut ui, vec![kit.clone()]);
+        let Some(Dialog::Import(d)) = &mut ui.dialog else {
+            panic!("a folder opens the dialog");
+        };
+        assert_eq!(
+            d.files.len(),
+            3,
+            "every visible file below it: {:?}",
+            d.files
+        );
+        assert!(d.has_models(), "an OBJ counts as a model");
+        assert_eq!(d.browse_dir, kit);
+        let labels: Vec<String> = d.files.iter().map(|f| d.label(f)).collect();
+        assert_eq!(
+            labels,
+            ["kit/notes.txt", "kit/rock.obj", "kit/tex/rock.png"]
+        );
+        // One is taken off the list; the rest keep their places.
+        d.files.retain(|f| !f.ends_with("notes.txt"));
+        let (files, options) = (d.files.clone(), d.options());
+        assert_eq!(options.folders, std::slice::from_ref(&kit));
+        let report = run_import(&mut core, &mut ui, &files, &options).unwrap();
+        assert_eq!(
+            report.imported,
+            ["assets/kit/rock.glb", "assets/kit/tex/rock.png"]
+        );
+        assert!(!project.path().join("assets/kit/notes.txt").exists());
+
+        // The browser's "add this folder" does the same; a typed folder is only browsed.
+        let mut d = ImportDialog::new(Vec::new(), "");
+        d.path_entry = kit.display().to_string();
+        d.add_typed();
+        assert!(d.files.is_empty() && d.browse_dir == kit);
+        d.add_folder(kit.clone());
+        assert_eq!(d.files.len(), 3);
+        d.add_folder(outside.path().join("missing"));
+        assert!(d.error.is_some());
     }
 
     #[test]

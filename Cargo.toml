@@ -128,6 +128,9 @@ texture-compressor = { version = "0.2.4", features = ["parallel"] }
 # files changed by other programs refresh the asset browser and its thumbnails
 # while the editor is idle. The 8.x line is the long-stable release.
 notify = "8.2"
+# Wavefront OBJ/MTL parsing for model import (converted to GLB at import time).
+# Pure Rust, no unsafe; widely used and maintained.
+tobj = { version = "4.0.5", default-features = false }
 
 # Dev
 tempfile = "3"

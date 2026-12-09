@@ -264,10 +264,17 @@ impl GlbBuilder {
     /// Adds a PNG-encoded image (stored in the binary chunk) and a texture referencing it.
     /// Returns the texture index.
     pub fn add_png_image(&mut self, png: Vec<u8>) -> usize {
-        let view = self.push_view(&png, None);
+        self.add_image(&png, "image/png")
+    }
+
+    /// Adds an encoded image of `mime_type` (`image/png` or `image/jpeg`, the two glTF
+    /// core formats) stored in the binary chunk, and a texture referencing it. Returns the
+    /// texture index.
+    pub fn add_image(&mut self, bytes: &[u8], mime_type: &str) -> usize {
+        let view = self.push_view(bytes, None);
         self.images.push(obj([
             ("bufferView", Value::from(view as u64)),
-            ("mimeType", Value::from("image/png")),
+            ("mimeType", Value::from(mime_type)),
         ]));
         self.image_samplers.push(SamplerOptions::default());
         self.images.len() - 1

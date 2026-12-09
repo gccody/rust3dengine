@@ -992,6 +992,40 @@ keeping their tuned screen sizes and culling; a `Lod` that also lists other mesh
 alone. The project's other scenes and prefab files get the same rewrite on disk (atomically,
 not undoable; the console lists the files), so their instances draw the new levels too.
 
+### Model formats
+
+The renderer loads glTF 2.0 (`.gltf` with its files, `.glb`). Other formats are converted
+to `.glb` when they are imported, so the rest of the engine (import settings, LODs,
+materials, bundles) only ever sees glTF.
+
+**OBJ** (`obj_import::obj_to_glb`, `tobj` without its unsafe "merging" feature): faces are
+triangulated, points and lines are dropped, every `o`/`g` object becomes a node with one
+primitive per material (`usemtl`), UVs are flipped to glTF's top-left origin and missing
+normals are generated smooth. The `.mtl` library and its textures are read next to the
+`.obj` (by the referenced path, then by file name alone). MTL maps onto the metallic-
+roughness model like this:
+
+| MTL | glTF material |
+|-----|---------------|
+| `Kd`, `map_Kd` | base colour |
+| `d` / `Tr` | alpha (below 1: alpha blending) |
+| `Pr`, else `Ns` | roughness (`sqrt(2 / (Ns + 2))`, the Blinn-Phong equivalent) |
+| `Pm` | metalness |
+| `Ke`, `map_Ke` | emission |
+| `norm`, or a `bump` map that is a normal map | normal map (grey height maps are skipped with a warning) |
+
+PNG and JPEG textures are embedded as they are, other image formats are re-encoded to PNG.
+`map_Pr`/`map_Pm`/`map_Ks`/`map_Ns` are not converted (reported as warnings). The editor
+writes `<name>.glb` (not the `.obj`) into the project and lists the conversion in
+`ImportReport::converted`; sizes are bounded (`MAX_MTL_BYTES`, `MAX_TEXTURE_BYTES`,
+`MAX_VERTICES`, 1 GiB per `.obj`).
+
+**FBX is not supported.** The only pure-Rust reader, `fbxcel-dom`, is pre-1.0, reads binary
+FBX only, and has not been maintained since 2023; the robust option, `ufbx`, is a C library
+that needs a C toolchain and unsafe FFI, which the engine does not take on for an import
+format. Export FBX assets to glTF from the modelling tool (Blender: *File → Export → glTF
+2.0*), which keeps skins, animations and PBR materials.
+
 ### Image-based lighting (computed on the GPU at load)
 
 `IblGenerator` runs compute shaders:

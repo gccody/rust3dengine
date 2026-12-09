@@ -660,7 +660,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "asset.import",
         params: "files: string[], dir?: string, scale?: number, up_axis?: \"Y\"|\"Z\", extract_materials?: bool",
-        doc: "Copy files from outside the project into it (a folder per type unless `dir`; free names on collision; a .gltf brings its buffers and images). Models store `scale`, `up_axis` and (with `extract_materials`) their extracted materials as import settings. Returns {imported, dependencies, materials, textures, warnings}.",
+        doc: "Copy files from outside the project into it (a folder per type unless `dir`; free names on collision; a .gltf brings its buffers and images). A folder imports every file below it (hidden files and symbolic links skipped) into a new folder of its name under `dir` (or assets/), keeping its layout. A Wavefront .obj is converted to a .glb with its .mtl materials and textures embedded. Models store `scale`, `up_axis` and (with `extract_materials`) their extracted materials as import settings. Returns {imported, dependencies, materials, textures, warnings, converted}.",
     },
     MethodDoc {
         name: "model.import_settings",
@@ -2232,6 +2232,7 @@ pub fn dispatch(
                 extract_materials: param(p, "extract_materials")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                folders: Vec::new(),
             };
             let report = core.import_files(&files, &options).map_err(from_editor)?;
             serde_json::to_value(&report).map_err(|e| RpcError::app(e.to_string()))
