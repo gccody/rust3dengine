@@ -1499,3 +1499,25 @@ fn edits_beyond_the_cap_take_the_full_pass() {
     let (at, _) = p.body_pose(b).unwrap();
     assert!(at.abs_diff_eq(Vec3::new(3.0, 4.0, 5.0), 1e-3), "{at}");
 }
+
+/// A pile spawned at once is stepped on every thread, not on the small-step
+/// pool: its bodies count before rapier has woken them.
+#[test]
+fn a_spawned_pile_is_not_a_small_step() {
+    let mut w = World::new();
+    floor(&mut w);
+    let mut p = Physics::default();
+    step(&mut p, &mut w, 1);
+    assert!(p.small_step(), "a floor alone");
+    for i in 0..SMALL_STEP_BODIES + 1 {
+        ball(&mut w, Vec3::new(i as f32 * 1.5 - 200.0, 1.0, 0.0));
+    }
+    w.update_global_transforms();
+    p.sync_from_world(&w);
+    assert_eq!(
+        p.world.islands.num_active_bodies(),
+        0,
+        "rapier wakes them in the step"
+    );
+    assert!(!p.small_step(), "{} new bodies", SMALL_STEP_BODIES + 1);
+}

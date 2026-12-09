@@ -326,7 +326,9 @@ test) cost 8.8 ms a frame before and 0.96 ms after (now GPU-bound).
   synchronises its workers several times per step, and with a few dozen
   bodies waiting for twenty hardware threads (ten cores) costs more than
   the work.
-  A step with at most 256 awake bodies therefore runs on a dedicated
+  A step with at most 256 awake bodies (counting the bodies the sync just
+  created, moved or woke, so a pile spawned at once uses the full pool)
+  therefore runs on a dedicated
   4-thread pool (`small_step_pool`, one step at a time; others use their
   own pool), together with the vehicles' update, whose wheel casts run in
   parallel there (`vehicle_model::cast` only reads the scene; the impulses
@@ -340,6 +342,10 @@ test) cost 8.8 ms a frame before and 0.96 ms after (now GPU-bound).
   new pairs skip the per-pair adjacency walk, the contact workers keep
   their own begin/end-touch lists, and many separate islands are solved
   island by island instead of colour by colour (bit-identical results).
+  Bodies spawned into each other are moved apart by Jolt-style position
+  iterations (two per step, only in steps where a contact is deeper than
+  2 cm, so resting contacts are simulated exactly as before) instead of
+  being pushed apart at the velocity solver's 3 m/s cap.
   `third_party/README.md` lists them and explains how to update rapier.
 * **Collision layers.** `Collider::layers`/`mask` become rapier interaction
   groups (contacts and sensors); names live in the project manifest

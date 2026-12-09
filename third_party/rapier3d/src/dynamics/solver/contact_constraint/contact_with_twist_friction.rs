@@ -1,3 +1,6 @@
+// Modified for Ember: see third_party/README.md.
+#[cfg(feature = "dim3")]
+use super::position_correction::{PositionCorrection, PositionPoint};
 use super::{
     ContactConstraintNormalPartSlim, ContactConstraintTangentPartSlim,
     ContactConstraintTwistPartSlim,
@@ -62,7 +65,7 @@ impl ContactWithTwistFrictionBuilder<SimdReal> {
         solver_bodies: &SolverBodies,
         out_builder: &mut ContactWithTwistFrictionBuilder<SimdReal>,
         out_constraint: &mut ContactWithTwistFriction<SimdReal>,
-    ) {
+    ) -> Real {
         // The solver-body ids were stamped on the manifolds by the narrow-phase's
         // solver-graph maintenance (`u32::MAX` for world-attached sides: fixed bodies, or a
         // frontier pair's sleeping body acting as a world-attached wall), so the rigid-body
@@ -171,6 +174,8 @@ impl ContactWithTwistFrictionBuilder<SimdReal> {
         let mut points: [<SimdReal as ScalarType>::Vector; MAX_MANIFOLD_POINTS] =
             [Default::default(); MAX_MANIFOLD_POINTS];
 
+        // The deepest build-time separation, returned for the position pass's gate.
+        let mut min_dist = SimdReal::splat(Real::MAX);
         for k in 0..num_points {
             // Per-(point, lane) averaging weight: `1/count` for the lane's own points, zero
             // beyond — inactive slots must not feed the per-manifold averages, and unlike the
@@ -224,6 +229,7 @@ impl ContactWithTwistFrictionBuilder<SimdReal> {
             let p1 = poses1.transform_point(solver_contact.anchor1);
             let p2 = poses2.transform_point(solver_contact.anchor2);
             let dist = (p1 - p2).gdot(force_dir1);
+            min_dist = min_dist.simd_min(dist);
 
             // World-space lever arms frozen at the pair's last full narrow-phase
             // update (anchor freezing, see `ContactData::solver_dp1`),
@@ -421,6 +427,38 @@ impl ContactWithTwistFrictionBuilder<SimdReal> {
                 out_constraint.normal_part[k1].r_mat_elts = [SimdReal::zero(); 2];
             }
         }
+        min_dist.simd_horizontal_min()
+    }
+
+    /// One position iteration (see [`super::position_correction`]) over this chunk's points.
+    #[cfg(feature = "dim3")]
+    pub fn correct_positions(
+        &self,
+        correction: &PositionCorrection<'_>,
+        constraint: &ContactWithTwistFriction<SimdReal>,
+        bodies: &mut SolverBodies,
+    ) {
+        let num = constraint.num_contacts as usize;
+        let points = self.infos[..num]
+            .iter()
+            .zip(&constraint.normal_part[..num])
+            .map(|(info, part)| PositionPoint {
+                local_p1: info.local_p1,
+                local_p2: info.local_p2,
+                dist: info.dist,
+                r: part.r,
+                torque_dir1: part.torque_dir1,
+                torque_dir2: part.torque_dir2,
+                ii_torque_dir1: part.ii_torque_dir1,
+                ii_torque_dir2: part.ii_torque_dir2,
+            });
+        correction.solve(
+            constraint.dir1,
+            [constraint.im1, constraint.im2],
+            [constraint.solver_vel1, constraint.solver_vel2],
+            points,
+            bodies,
+        );
     }
 
     pub fn update(
@@ -430,6 +468,9 @@ impl ContactWithTwistFrictionBuilder<SimdReal> {
         bodies: &SolverBodies,
         _multibodies: &MultibodyJointSet,
         constraint: &mut ContactWithTwistFriction<SimdReal>,
+        // Per lane, the deepest penetration the bias corrects (see
+        // `position_correction::bias_depth`; `-Real::MAX`: unlimited).
+        bias_depth: SimdReal,
     ) {
         // Contacts touching a fixed body (world-attached side ⇒ solver-vel id `u32::MAX`)
         // use a stiffer "static" softness. Blend per lane with a 0/1 mask.
@@ -485,8 +526,8 @@ impl ContactWithTwistFrictionBuilder<SimdReal> {
                 // No slop deadzone on the bias:
                 // `allowed_linear_error` is geometric slop, not a solver deadzone.
                 // A deadzone makes large piles settle deep, wedge, and creep.
-                let rhs_bias =
-                    (dist * erp_inv_dt).simd_clamp(-max_corrective_velocity, SimdReal::zero());
+                let rhs_bias = (dist.simd_max(bias_depth) * erp_inv_dt)
+                    .simd_clamp(-max_corrective_velocity, SimdReal::zero());
                 let new_rhs = rhs_wo_bias + rhs_bias;
 
                 normal_part.rhs_wo_bias = rhs_wo_bias;

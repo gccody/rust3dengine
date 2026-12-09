@@ -66,6 +66,34 @@ their worst step from 614–1131 ms to 117–542 ms; the islands stages' average
 step from 15.0–22.9 ms to 10.7–19.2 ms and their worst step from 597–1680 ms
 to 297–1412 ms.
 
+**Position iterations** (`dynamics/solver/contact_constraint/position_correction.rs`,
+new; `IntegrationParameters::num_position_iterations` and its
+`position_correction_factor`, `normalized_position_correction_slop` and
+`normalized_max_position_correction`; `generate`, `update` and
+`correct_positions` of `contact_with_{twist,coulomb}_friction.rs`;
+`staged_island_solver/{init,mod,worker}.rs`). rapier separates overlapping
+bodies through a bias velocity capped at 3 m/s, so a pile spawned into one
+spot kept its ~300,000 overlapping contacts for a dozen steps, and the bias
+velocity threw the bodies out once they were apart. Like Jolt, the solver now
+ends a step with position iterations: each contact point deeper than the slop
+(2 cm) moves its bodies apart along the normal through the constraint's
+Jacobian and inverse masses, in the solver's colour or island-unit order, so
+the result is deterministic and the same on any number of threads. Where it
+corrects a contact, that contact's velocity bias stops at the slop. A body
+touching something the pass cannot move (fixed, kinematic or sleeping) is
+anchored for the step and only the other bodies move off it, so a pile
+spawned onto a floor is not pushed through it. The pass is off by default
+(`num_position_iterations = 0`), and when enabled it runs only in steps where
+some contact is deeper than the slop: resting stacks and ordinary contacts
+stay bit-identical (`tests/position_correction.rs`). Ember enables two
+iterations at factor 0.5 (`ember-physics`).
+
+**Sleep after spawning** (`dynamics/rigid_body_set.rs`). The sleep check
+compares each step's pose with the previous step's, which started as the
+identity, so a body's first step read its spawn as a jump and a resting body
+fell asleep one step after `time_until_sleep` (`tests/sleep_wake.rs`). The
+previous pose now starts at the inserted pose.
+
 Vehicles (`control/ray_cast_vehicle_controller.rs`): a wheel's
 `roll_influence` and `skid_info` are public, so `ember-physics` can set the
 roll influence vehicles are tuned with (Godot's `wheel_roll_influence`) and

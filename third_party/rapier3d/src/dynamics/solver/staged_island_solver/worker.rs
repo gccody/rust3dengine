@@ -17,10 +17,16 @@ use crate::dynamics::solver::solver_contact_graph::ContactRef;
 use crate::dynamics::{JointGraphEdge, RigidBodyType, RigidBodyVelocity};
 use crate::geometry::ContactManifold;
 use crate::math::Real;
-use parry::math::SIMD_WIDTH;
+use parry::math::{SIMD_WIDTH, SimdReal};
+
+type SimdVector = <SimdReal as crate::utils::ScalarType>::Vector;
 
 use super::solve::solve_pass;
 use super::{BODY_BATCH, SharedCtx, chunk_at, contact_stages, stage_batch};
+#[cfg(feature = "dim3")]
+use crate::dynamics::solver::contact_constraint::position_correction::{
+    self, PositionCorrection, is_deep as is_deep_penetration,
+};
 
 /// Per-full-step angular rotation cap (0.25π ≈ 45°): bodies without
 /// `allow_fast_rotation` get their angular velocity clamped each substep so the full-step
@@ -111,6 +117,11 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
         let bodies = unsafe { &*ctx.bodies };
         let mut done = 0;
         let mut local_bouncy = false;
+        // The deepest build-time separation this worker saw (position-pass gate).
+        #[cfg_attr(not(feature = "dim3"), allow(unused_mut, unused_variables))]
+        let mut local_min_dist = Real::MAX;
+        #[cfg_attr(not(feature = "dim3"), allow(unused_variables))]
+        let position_pass = ctx.base_params.num_position_iterations > 0;
         while let Some(claimed) = sync.claim(
             stage,
             &all_chunks,
@@ -153,7 +164,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                 if ctx.use_twist {
                     let builder = unsafe { &mut *ctx.twist_builders.add(chunk_id) };
                     let constraint = unsafe { &mut *ctx.twist_constraints.add(chunk_id) };
-                    ContactWithTwistFrictionBuilder::generate(
+                    let min_dist = ContactWithTwistFrictionBuilder::generate(
                         cref_ids,
                         manifold_refs,
                         bodies,
@@ -161,12 +172,22 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                         builder,
                         constraint,
                     );
+                    local_min_dist = local_min_dist.min(min_dist);
+                    if position_pass {
+                        position_correction::mark_anchors(
+                            ctx.anchored,
+                            constraint.solver_vel1,
+                            constraint.solver_vel2,
+                            &constraint.im1,
+                            &constraint.im2,
+                        );
+                    }
                     local_bouncy |= builder.has_bouncy_seed(constraint.num_contacts);
                 }
                 if !ctx.use_twist {
                     let builder = unsafe { &mut *ctx.coulomb_builders.add(chunk_id) };
                     let constraint = unsafe { &mut *ctx.coulomb_constraints.add(chunk_id) };
-                    ContactWithCoulombFrictionBuilder::generate(
+                    let min_dist = ContactWithCoulombFrictionBuilder::generate(
                         cref_ids,
                         manifold_refs,
                         bodies,
@@ -174,6 +195,17 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                         builder,
                         constraint,
                     );
+                    local_min_dist = local_min_dist.min(min_dist);
+                    #[cfg(feature = "dim3")]
+                    if position_pass {
+                        position_correction::mark_anchors(
+                            ctx.anchored,
+                            constraint.solver_vel1,
+                            constraint.solver_vel2,
+                            &constraint.im1,
+                            &constraint.im2,
+                        );
+                    }
                     local_bouncy |= builder.has_bouncy_seed(constraint.num_contacts);
                 }
             }
@@ -183,6 +215,10 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
         // every worker reads a settled value after the stage barrier.
         if local_bouncy {
             unsafe { &*ctx.any_bouncy }.store(true, Ordering::Relaxed);
+        }
+        #[cfg(feature = "dim3")]
+        if position_pass && is_deep_penetration(local_min_dist, ctx.base_params) {
+            unsafe { &*ctx.any_deep }.store(true, Ordering::Relaxed);
         }
         // One completion flush per worker per stage: per-batch RMWs on the
         // shared counter measurably throttle scalar builds (4x the chunks).
@@ -205,6 +241,27 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
     // constraint-generation barrier so every worker agrees. Bounce-free steps (the common
     // case) skip the end-of-step restitution stages entirely.
     let has_bouncy = unsafe { &*ctx.any_bouncy }.load(Ordering::Relaxed);
+    // Whether the end-of-step position pass runs (published like `has_bouncy`).
+    #[cfg(feature = "dim3")]
+    let has_deep = unsafe { &*ctx.any_deep }.load(Ordering::Relaxed);
+    // The deepest penetration the velocity bias of a chunk's lanes corrects: the slop where the
+    // position pass corrects the rest (see `position_correction::bias_depth`).
+    let bias_depth = |ids: [[u32; SIMD_WIDTH]; 2], im1: &SimdVector, im2: &SimdVector| {
+        #[cfg(feature = "dim3")]
+        return position_correction::bias_depth(
+            has_deep,
+            ctx.base_params,
+            ctx.anchored,
+            ids,
+            im1,
+            im2,
+        );
+        #[cfg(not(feature = "dim3"))]
+        {
+            let _ = (ids, im1, im2);
+            SimdReal::splat(-Real::MAX)
+        }
+    };
     let has_soft = !unsafe { &*ctx.soft_constraints }.is_empty();
     // Soft bodies solved by the FEM path: their implicit elastic step is one stage per substep,
     // and their pass stages live in `solve_pass`. Read-only during the solve, so every worker
@@ -431,15 +488,15 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                         #[cfg(feature = "dim3")]
                         if ctx.use_twist {
                             let builder = unsafe { &*ctx.twist_builders.add(chunk_id) };
-                            builder.update(params, solved_dt, solver_bodies, multibodies, unsafe {
-                                &mut *ctx.twist_constraints.add(chunk_id)
-                            });
+                            let c = unsafe { &mut *ctx.twist_constraints.add(chunk_id) };
+                            let depth = bias_depth([c.solver_vel1, c.solver_vel2], &c.im1, &c.im2);
+                            builder.update(params, solved_dt, solver_bodies, multibodies, c, depth);
                         }
                         if !ctx.use_twist {
                             let builder = unsafe { &*ctx.coulomb_builders.add(chunk_id) };
-                            builder.update(params, solved_dt, solver_bodies, multibodies, unsafe {
-                                &mut *ctx.coulomb_constraints.add(chunk_id)
-                            });
+                            let c = unsafe { &mut *ctx.coulomb_constraints.add(chunk_id) };
+                            let depth = bias_depth([c.solver_vel1, c.solver_vel2], &c.im1, &c.im2);
+                            builder.update(params, solved_dt, solver_bodies, multibodies, c, depth);
                         }
                     }
                     done += claimed_len;
@@ -518,13 +575,37 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                     if ctx.use_twist {
                         let builder = unsafe { &*ctx.twist_builders.add(chunk_id) };
                         let constraint = unsafe { &mut *ctx.twist_constraints.add(chunk_id) };
-                        builder.update(params, solved_dt, solver_bodies, multibodies, constraint);
+                        let depth = bias_depth(
+                            [constraint.solver_vel1, constraint.solver_vel2],
+                            &constraint.im1,
+                            &constraint.im2,
+                        );
+                        builder.update(
+                            params,
+                            solved_dt,
+                            solver_bodies,
+                            multibodies,
+                            constraint,
+                            depth,
+                        );
                         constraint.warmstart(solver_bodies);
                     }
                     if !ctx.use_twist {
                         let builder = unsafe { &*ctx.coulomb_builders.add(chunk_id) };
                         let constraint = unsafe { &mut *ctx.coulomb_constraints.add(chunk_id) };
-                        builder.update(params, solved_dt, solver_bodies, multibodies, constraint);
+                        let depth = bias_depth(
+                            [constraint.solver_vel1, constraint.solver_vel2],
+                            &constraint.im1,
+                            &constraint.im2,
+                        );
+                        builder.update(
+                            params,
+                            solved_dt,
+                            solver_bodies,
+                            multibodies,
+                            constraint,
+                            depth,
+                        );
                         constraint.warmstart(solver_bodies);
                     }
                 };
@@ -539,24 +620,36 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                         if ctx.use_twist {
                             let builder = unsafe { &*ctx.twist_builders.add(chunk_id) };
                             let constraint = unsafe { &mut *ctx.twist_constraints.add(chunk_id) };
+                            let depth = bias_depth(
+                                [constraint.solver_vel1, constraint.solver_vel2],
+                                &constraint.im1,
+                                &constraint.im2,
+                            );
                             builder.update(
                                 params,
                                 solved_dt,
                                 solver_bodies,
                                 multibodies,
                                 constraint,
+                                depth,
                             );
                             constraint.warmstart(solver_bodies);
                         }
                         if !ctx.use_twist {
                             let builder = unsafe { &*ctx.coulomb_builders.add(chunk_id) };
                             let constraint = unsafe { &mut *ctx.coulomb_constraints.add(chunk_id) };
+                            let depth = bias_depth(
+                                [constraint.solver_vel1, constraint.solver_vel2],
+                                &constraint.im1,
+                                &constraint.im2,
+                            );
                             builder.update(
                                 params,
                                 solved_dt,
                                 solver_bodies,
                                 multibodies,
                                 constraint,
+                                depth,
                             );
                             constraint.warmstart(solver_bodies);
                         }
@@ -698,6 +791,38 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                         solved_dt + params.dt,
                     )
                 };
+            }
+        }
+
+        /*
+         * Stages: position correction of deep penetrations (see
+         * `IntegrationParameters::num_position_iterations`), color by color like the velocity
+         * passes: same-color chunks move disjoint bodies. Poses only, velocities untouched.
+         */
+        #[cfg(feature = "dim3")]
+        if has_deep {
+            let correction = PositionCorrection::new(params, ctx.anchored);
+            for _ in 0..params.num_position_iterations {
+                let chunk_op = |chunk_id: usize| {
+                    let solver_bodies = unsafe { &mut (*ctx.velocity_solver).solver_bodies };
+                    if ctx.use_twist {
+                        let builder = unsafe { &*ctx.twist_builders.add(chunk_id) };
+                        let constraint = unsafe { &*ctx.twist_constraints.add(chunk_id) };
+                        builder.correct_positions(&correction, constraint, solver_bodies);
+                    } else {
+                        let builder = unsafe { &*ctx.coulomb_builders.add(chunk_id) };
+                        let constraint = unsafe { &*ctx.coulomb_constraints.add(chunk_id) };
+                        builder.correct_positions(&correction, constraint, solver_bodies);
+                    }
+                };
+                stage = unsafe { contact_stages(ctx, group, worker_id, stage, chunk_op) };
+                if worker_id == 0 {
+                    for chunk_id in group.overflow.clone() {
+                        chunk_op(chunk_id);
+                    }
+                    sync.complete(stage, 1, 1);
+                }
+                stage = sync.sync(stage, 1);
             }
         }
 
