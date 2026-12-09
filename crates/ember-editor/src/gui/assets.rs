@@ -3,7 +3,9 @@
 //! fields, and file operations (new folder/script/scene, rename, delete).
 //!
 //! The file list is cached and refreshed on a timer instead of walking the
-//! project directory every frame.
+//! project directory every frame, and at once when the project watcher
+//! ([`super::watcher`]) reports a change. The Sun menu chooses how material
+//! and model thumbnails are lit ([`PreviewEnvironment`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
@@ -15,7 +17,7 @@ use super::icons;
 use super::state::{Dialog, PendingAction, UiState};
 use super::theme::PALETTE;
 use super::widgets;
-use crate::core::EditorCore;
+use crate::core::{EditorCore, PreviewEnvironment};
 
 const REFRESH: Duration = Duration::from_secs(2);
 
@@ -23,6 +25,17 @@ const REFRESH: Duration = Duration::from_secs(2);
 #[derive(Default)]
 pub struct Thumbnails {
     map: HashMap<String, Option<egui::TextureHandle>>,
+}
+
+impl Thumbnails {
+    /// Drops the thumbnails of changed files (decoded again when next shown).
+    pub fn forget(&mut self, changes: &super::watcher::FileChanges) {
+        if changes.everything {
+            self.map.clear();
+        } else {
+            self.map.retain(|path, _| !changes.paths.contains(path));
+        }
+    }
 }
 
 impl std::fmt::Debug for Thumbnails {
@@ -322,6 +335,14 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut Th
             }
         }
         u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+            u.menu_button(RichText::new(icons::SUN), |m| {
+                preview_lighting_menu(m, core, ui);
+            })
+            .response
+            .on_hover_text(format!(
+                "Preview lighting: {}",
+                preview_environment_label(core.preview_environment())
+            ));
             if widgets::icon_toggle(u, ui.assets.list_view, icons::LIST, "List view").clicked() {
                 ui.assets.list_view = true;
             }
@@ -330,8 +351,14 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut Th
             {
                 ui.assets.list_view = false;
             }
-            u.set_max_width(220.0);
-            widgets::search_field(u, &mut ui.assets.filter, "Search project");
+            // A left-to-right box of its own: laid out right to left, the field's frame
+            // covered the view and lighting buttons next to it.
+            let width = u.available_width().min(220.0);
+            u.allocate_ui_with_layout(
+                egui::vec2(width, u.available_height()),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |u| widgets::search_field(u, &mut ui.assets.filter, "Search project"),
+            );
         });
     });
     u.separator();
@@ -677,6 +704,14 @@ fn asset_context_menu(
         if k == AssetKind::Model {
             model_context_items(m, core, ui, path);
         }
+        if k == AssetKind::Hdri
+            && m.button(format!("{}  Light previews with this sky", icons::SUN))
+                .on_hover_text("Material and model thumbnails and the material inspector use this sky (the Sun menu above the files switches back)")
+                .clicked()
+        {
+            set_preview_environment(core, ui, PreviewEnvironment::Hdri(path.to_string()));
+            m.close();
+        }
         if k == AssetKind::Script
             && let Some(id) = core.selection.primary()
             && m.button(format!(
@@ -710,6 +745,64 @@ fn asset_context_menu(
     {
         super::asset_tools::request_delete(core, ui, path);
         m.close();
+    }
+}
+
+/// How a preview environment reads in menus.
+pub fn preview_environment_label(env: &PreviewEnvironment) -> String {
+    match env {
+        PreviewEnvironment::Scene => "Scene lighting".into(),
+        PreviewEnvironment::Studio => "Studio".into(),
+        PreviewEnvironment::Hdri(path) => file_name(path).to_string(),
+    }
+}
+
+/// The lightings previews can use: the scene, the studio, then every sky in `files`.
+pub fn preview_environment_choices(files: &[String]) -> Vec<PreviewEnvironment> {
+    let mut out = vec![PreviewEnvironment::Scene, PreviewEnvironment::Studio];
+    out.extend(
+        files
+            .iter()
+            .filter(|f| kind_of(f) == AssetKind::Hdri)
+            .map(|f| PreviewEnvironment::Hdri(f.clone())),
+    );
+    out
+}
+
+/// Lights material and model previews with `env` (they render again).
+pub fn set_preview_environment(core: &mut EditorCore, ui: &mut UiState, env: PreviewEnvironment) {
+    let label = preview_environment_label(&env);
+    match core.set_preview_environment(env) {
+        Ok(()) => ui.status(format!("Previews lit by: {label}")),
+        Err(e) => ui.error(e.to_string()),
+    }
+}
+
+/// The toolbar's preview lighting menu.
+fn preview_lighting_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    m.label(RichText::new("Light material and model previews with").color(PALETTE.text_dim));
+    let current = core.preview_environment().clone();
+    for (i, env) in preview_environment_choices(&ui.assets.files)
+        .into_iter()
+        .enumerate()
+    {
+        if i == 2 {
+            m.separator();
+        }
+        let hint = match &env {
+            PreviewEnvironment::Scene => {
+                "The open scene's sky, ambient light, exposure and sun: what placing the asset shows"
+            }
+            PreviewEnvironment::Studio => "A neutral sky and a fixed key light",
+            PreviewEnvironment::Hdri(_) => "This sky with the studio key light",
+        };
+        if m.selectable_label(current == env, preview_environment_label(&env))
+            .on_hover_text(hint)
+            .clicked()
+        {
+            set_preview_environment(core, ui, env);
+            m.close();
+        }
     }
 }
 
@@ -992,5 +1085,56 @@ mod tests {
             !ui.assets.files.iter().any(|f| f.ends_with(".import.ron")),
             "import settings are edited through their model"
         );
+    }
+
+    #[test]
+    fn preview_lighting_choices_and_thumbnail_invalidation() {
+        let files = ["a.png", "skies/noon.hdr", "m.material.ron"].map(String::from);
+        let choices = preview_environment_choices(&files);
+        assert_eq!(
+            choices,
+            [
+                PreviewEnvironment::Scene,
+                PreviewEnvironment::Studio,
+                PreviewEnvironment::Hdri("skies/noon.hdr".into())
+            ]
+        );
+        assert_eq!(preview_environment_label(&choices[2]), "noon.hdr");
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("sky.hdr"), b"#?RADIANCE").unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        set_preview_environment(
+            &mut core,
+            &mut ui,
+            PreviewEnvironment::Hdri("sky.hdr".into()),
+        );
+        assert_eq!(
+            core.preview_environment(),
+            &PreviewEnvironment::Hdri("sky.hdr".into())
+        );
+        set_preview_environment(
+            &mut core,
+            &mut ui,
+            PreviewEnvironment::Hdri("gone.hdr".into()),
+        );
+        assert_eq!(
+            core.preview_environment(),
+            &PreviewEnvironment::Hdri("sky.hdr".into()),
+            "a missing sky is refused"
+        );
+
+        // Changed images lose their thumbnail; everything clears all of them.
+        let mut thumbs = Thumbnails::default();
+        thumbs.map.insert("a.png".into(), None);
+        thumbs.map.insert("b.png".into(), None);
+        let mut changes = super::super::watcher::FileChanges::default();
+        changes.paths.insert("a.png".into());
+        thumbs.forget(&changes);
+        assert!(!thumbs.map.contains_key("a.png") && thumbs.map.contains_key("b.png"));
+        changes.everything = true;
+        thumbs.forget(&changes);
+        assert!(thumbs.map.is_empty());
     }
 }

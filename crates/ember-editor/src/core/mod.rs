@@ -54,6 +54,7 @@ mod search;
 pub mod trash;
 mod usages;
 pub mod viewport;
+pub use viewport::PreviewEnvironment;
 
 pub use debugger::{DebugAction, DebugSettings, DebugState, WatchResult, shift_breakpoints};
 

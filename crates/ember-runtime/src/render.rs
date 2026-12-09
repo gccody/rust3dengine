@@ -60,10 +60,10 @@ use ember_renderer::color::kelvin_to_linear_rgb;
 use ember_renderer::texture_options::BlockCompression;
 use ember_renderer::{
     Aabb, BakeProgress, BakeStatus, CameraDesc, ColorLut, DebugLine as RDebugLine, DebugView,
-    Deform, DirectionalLightDesc, DrawItem, EnvironmentOptions, FrameDesc, GpuContext,
-    ImportedModel, LutInput, MaterialParams, MeshData, MeshHandle, PointLightDesc, RenderError,
-    RenderSettings, Renderer, SamplerOptions, SpotLightDesc, TextureHandle, Tonemapper,
-    UvTransform,
+    Deform, DirectionalLightDesc, DrawItem, EnvironmentOptions, FilteredEnvironment, FrameDesc,
+    GpuContext, ImportedModel, LutInput, MaterialParams, MeshData, MeshHandle, PointLightDesc,
+    RenderError, RenderSettings, Renderer, SamplerOptions, SpotLightDesc, TextureHandle,
+    Tonemapper, UvTransform,
 };
 
 mod model_loads;
@@ -97,6 +97,36 @@ struct EnvironmentKey {
     /// Bits of the ambient light's radiance limit (follows the sun when automatic).
     max_radiance: u32,
     gradient: Option<[u32; 15]>,
+}
+
+/// What lighting with `env` builds on (see [`EnvironmentKey`]) and its gradient sky, if
+/// it shows one. The gradient only matters without an HDRI; it is compared by bits so a
+/// scene can never make the key unequal to itself (NaN).
+fn environment_key(
+    env: &EnvironmentSettings,
+    has_sun: bool,
+) -> (EnvironmentKey, Option<SkyGradient>) {
+    let gradient = env
+        .sky_gradient
+        .filter(|_| env.hdri.is_none())
+        .map(SkyGradient::sanitized);
+    let key = EnvironmentKey {
+        hdri: env.hdri.clone(),
+        max_radiance: env.ibl_radiance_limit(has_sun).to_bits(),
+        gradient: gradient.map(gradient_bits),
+    };
+    (key, gradient)
+}
+
+/// How the sky of `env` is filtered for lighting when the scene has a directional light
+/// (`has_sun`) or not: with a sun, the HDRI's own sun is clamped out of the lighting so it
+/// is not counted twice, unless the scene sets its own limit (`ibl_max_radiance`). For
+/// filtering a sky elsewhere ([`SceneRenderer::set_filtered_environment`]).
+#[must_use]
+pub fn environment_options(env: &EnvironmentSettings, has_sun: bool) -> EnvironmentOptions {
+    EnvironmentOptions {
+        max_radiance: env.ibl_radiance_limit(has_sun),
+    }
 }
 
 /// The exact bits of a gradient sky, for change detection.
@@ -1491,6 +1521,24 @@ impl SceneRenderer {
             .map_err(|e| e.to_string())
     }
 
+    /// Lights the following frames with an environment filtered elsewhere (an
+    /// [`ember_renderer::EnvironmentFilter`] on a worker thread, or a cache of earlier
+    /// results) from `env`'s sky with [`environment_options`] for `has_sun`: drawing `env`
+    /// then filters nothing on this thread. Changes to the HDRI file are noticed as usual.
+    pub fn set_filtered_environment(
+        &mut self,
+        assets: &dyn AssetSource,
+        env: &EnvironmentSettings,
+        has_sun: bool,
+        filtered: &FilteredEnvironment,
+    ) {
+        let (key, _) = environment_key(env, has_sun);
+        self.renderer.set_filtered_environment(filtered);
+        self.environment_files = file_times(assets, env.hdri.clone());
+        self.environment = Some(key);
+        self.predecoded_environment = None;
+    }
+
     fn sync_environment(
         &mut self,
         ctx: &GpuContext,
@@ -1501,23 +1549,12 @@ impl SceneRenderer {
         // With a directional light in the scene the HDRI's own sun is clamped
         // out of the lighting so it is not counted twice, unless the scene sets
         // its own limit (`ibl_max_radiance`).
-        // The gradient only matters without an HDRI; compared by bits so a
-        // scene can never make the key unequal to itself (NaN).
-        let gradient = env
-            .sky_gradient
-            .filter(|_| env.hdri.is_none())
-            .map(SkyGradient::sanitized);
-        let max_radiance = env.ibl_radiance_limit(has_sun);
-        let key = EnvironmentKey {
-            hdri: env.hdri.clone(),
-            max_radiance: max_radiance.to_bits(),
-            gradient: gradient.map(gradient_bits),
-        };
+        let (key, gradient) = environment_key(env, has_sun);
         if self.environment.as_ref() == Some(&key) {
             return;
         }
         self.environment_files = file_times(assets, env.hdri.clone());
-        let options = EnvironmentOptions { max_radiance };
+        let options = environment_options(env, has_sun);
         if let Some(sky) = gradient {
             let (w, h) = ember_renderer::PROCEDURAL_SKY_SIZE;
             let image = ember_renderer::vertical_gradient_equirect(w, h, |d| sky.radiance(d));

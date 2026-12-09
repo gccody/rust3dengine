@@ -9,13 +9,22 @@
 //! untouched).
 //!
 //! A big model or HDRI takes a while to read and decode, so that part runs on a worker
-//! thread ([`crate::asset_preview::prepare`]); the UI thread only uploads the decoded data
-//! and draws, at most one preview per frame, so browsing a folder of models never stalls
-//! the editor. Pictures are cached per asset and size with the modification times of the
-//! files they depend on (the asset, a material's textures, a `.gltf`'s buffers and images,
-//! a model's import settings and extracted materials); a changed file renders again while
-//! the old picture stays visible, and a render that fails keeps the old picture too. The
-//! cache is bounded and drops the least recently shown pictures first.
+//! thread ([`crate::asset_preview::prepare`]); with the GPU handed over
+//! ([`Previews::set_gpu`]) the worker also filters skies for lighting and keeps the last few
+//! ([`crate::asset_preview::PreviewSkies`]). The UI thread only uploads the decoded data
+//! and draws, at most one preview per frame, so browsing a folder of models or HDRIs never
+//! stalls the editor. Pictures are cached per asset and size with the modification times of
+//! the files they depend on (the asset, a material's textures, a `.gltf`'s buffers and
+//! images, a model's import settings and extracted materials) and the lighting they were
+//! drawn with ([`crate::asset_preview::PreviewStage`], see [`Previews::sync_stage`]); a
+//! changed file or lighting renders again while the old picture stays visible, and a
+//! render that fails keeps the old picture too. The cache is bounded and drops the least
+//! recently shown pictures first.
+//!
+//! Files are checked at most once a [`RECHECK`] interval while the editor repaints; the
+//! project watcher ([`super::watcher`]) wakes an idle editor when a file changes and calls
+//! [`Previews::recheck_all`], so a file saved by another program gets a new picture without
+//! anyone touching the editor.
 //!
 //! The panels only *ask* for a preview ([`Previews::request`]); the app hands queued jobs
 //! to the worker after the frame's UI ([`Previews::dispatch`]) and draws finished ones
@@ -27,8 +36,9 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use ember_runtime::core::assets::{AssetSource, FsAssetSource, resolve_relative};
+use ember_runtime::renderer::GpuContext;
 
-pub use crate::asset_preview::{Prepared, PreviewJob, PreviewKind, render};
+pub use crate::asset_preview::{Prepared, PreviewJob, PreviewKind, PreviewStage, render};
 use crate::core::{EditorCore, IMPORT_SUFFIX};
 
 /// Edge length of asset browser thumbnails, in pixels.
@@ -58,6 +68,8 @@ pub struct PreviewTask {
     pub job: PreviewJob,
     /// The files' state when the task was made (stored with the result).
     pub signature: Signature,
+    /// Fingerprint of the lighting it is drawn with ([`PreviewStage::fingerprint`]).
+    pub stage: u64,
 }
 
 /// What the worker returns: the task and its decoded assets (or why reading failed).
@@ -65,6 +77,8 @@ type Decoded = (PreviewTask, Result<Prepared, String>);
 
 struct Entry {
     signature: Signature,
+    /// The lighting the picture was drawn with.
+    stage: u64,
     texture: Option<egui::TextureHandle>,
     error: Option<String>,
     checked: Instant,
@@ -72,26 +86,42 @@ struct Entry {
     used: u64,
 }
 
+/// A job for the worker: the task, the project's files and the context to wake (boxed: a
+/// task carries a whole stage of lighting settings).
+type WorkerJob = Box<(PreviewTask, Arc<FsAssetSource>, egui::Context)>;
+
 /// The decoding thread and its channels.
 struct Worker {
-    jobs: mpsc::Sender<(PreviewTask, Arc<FsAssetSource>, egui::Context)>,
+    /// `None` once dropping (closing the channel ends the thread).
+    jobs: Option<mpsc::Sender<WorkerJob>>,
     results: mpsc::Receiver<Decoded>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Worker {
-    /// Starts the thread; `None` when the OS refuses (previews then decode in place).
-    fn spawn() -> Option<Self> {
-        let (jobs, job_rx) = mpsc::channel::<(PreviewTask, Arc<FsAssetSource>, egui::Context)>();
+    /// Starts the thread; `None` when the OS refuses (previews then decode in place). With
+    /// `gpu`, the thread also filters skies for lighting.
+    fn spawn(gpu: Option<GpuContext>) -> Option<Self> {
+        let (jobs, job_rx) = mpsc::channel::<WorkerJob>();
         let (result_tx, results) = mpsc::channel();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("asset-previews".into())
             .spawn(move || {
+                let mut skies = gpu.map(crate::asset_preview::PreviewSkies::new);
                 // Ends when the editor drops its `Previews` (the sender goes away).
-                while let Ok((task, assets, wake)) = job_rx.recv() {
-                    // On the import pool: model processing keeps off the frame's workers.
-                    let prepared = ember_runtime::asset_import::on_import_pool(|| {
-                        crate::asset_preview::prepare(assets.as_ref(), &task.job)
-                    });
+                while let Ok(job) = job_rx.recv() {
+                    let (task, assets, wake) = *job;
+                    let prepared = match &mut skies {
+                        Some(skies) => crate::asset_preview::prepare_with_skies(
+                            assets.as_ref(),
+                            &task.job,
+                            skies,
+                        ),
+                        // On the import pool: model processing keeps off the frame's workers.
+                        None => ember_runtime::asset_import::on_import_pool(|| {
+                            crate::asset_preview::prepare(assets.as_ref(), &task.job)
+                        }),
+                    };
                     if result_tx.send((task, prepared)).is_err() {
                         break;
                     }
@@ -100,7 +130,34 @@ impl Worker {
             })
             .map_err(|e| log::warn!("asset previews decode on the UI thread: {e}"))
             .ok()?;
-        Some(Self { jobs, results })
+        Some(Self {
+            jobs: Some(jobs),
+            results,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Worker {
+    /// Hands a job to the thread; gives it back when the thread is gone.
+    fn send(&self, job: WorkerJob) -> Result<(), WorkerJob> {
+        match &self.jobs {
+            Some(jobs) => jobs.send(job).map_err(|mpsc::SendError(job)| job),
+            None => Err(job),
+        }
+    }
+}
+
+impl Drop for Worker {
+    /// Waits for the thread to end (after the job it is working on): a thread that used
+    /// the GPU must not exit while the device is being destroyed (some drivers deadlock).
+    fn drop(&mut self) {
+        self.jobs = None;
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            log::warn!("the asset preview worker panicked");
+        }
     }
 }
 
@@ -118,6 +175,11 @@ pub struct Previews {
     in_flight: usize,
     /// Results decoded in place (no worker thread).
     ready: VecDeque<Decoded>,
+    /// The device the worker filters skies on.
+    gpu: Option<GpuContext>,
+    /// Fingerprint of the current lighting of material and model previews (`None` until
+    /// the first [`Self::sync_stage`]).
+    stage: Option<u64>,
 }
 
 impl std::fmt::Debug for Previews {
@@ -126,11 +188,37 @@ impl std::fmt::Debug for Previews {
             .field("cached", &self.entries.len())
             .field("queued", &self.queue.len())
             .field("in_flight", &self.in_flight)
-            .finish()
+            .field("stage", &self.stage)
+            .finish_non_exhaustive()
     }
 }
 
 impl Previews {
+    /// Lets the worker filter skies on `gpu` (the device the previews are drawn on), so
+    /// the UI thread never does. Takes effect when the worker starts (on first use).
+    pub fn set_gpu(&mut self, gpu: GpuContext) {
+        self.gpu = Some(gpu);
+    }
+
+    /// Notes the lighting material and model previews are drawn with now (call once per
+    /// frame); cached pictures drawn with other lighting render again (shown meanwhile).
+    /// Returns whether it changed.
+    pub fn sync_stage(&mut self, core: &EditorCore) -> bool {
+        let stage = PreviewStage::of(core, core.preview_environment());
+        let fingerprint = Some(stage.fingerprint(core.assets.as_ref()));
+        let changed = self.stage.is_some() && self.stage != fingerprint;
+        self.stage = fingerprint;
+        changed
+    }
+
+    /// Makes every cached preview check its files on its next request (a file watcher
+    /// saw a change).
+    pub fn recheck_all(&mut self) {
+        for e in self.entries.values_mut() {
+            e.checked = e.checked.checked_sub(RECHECK).unwrap_or(e.checked);
+        }
+    }
+
     /// The files a preview of `path` depends on and their modification times: the asset, a
     /// material's textures; for a model its import settings, its extracted materials and
     /// their textures, and a `.gltf`'s external buffers and images.
@@ -209,11 +297,12 @@ impl Previews {
     /// missing or its files changed (the previous picture is returned meanwhile). `None`
     /// for assets without previews and until the first picture is ready.
     pub fn request(&mut self, core: &EditorCore, path: &str, size: u32) -> Option<egui::TextureId> {
-        PreviewKind::of(path)?;
+        let kind = PreviewKind::of(path)?;
         let key = (path.to_string(), size);
         let now = Instant::now();
         self.clock += 1;
         let clock = self.clock;
+        let stage = self.stage.filter(|_| kind != PreviewKind::Hdri);
         let due = match self.entries.get_mut(&key) {
             Some(e) => {
                 e.used = clock;
@@ -221,14 +310,14 @@ impl Previews {
                 if due {
                     e.checked = now;
                 }
-                Some(due)
+                Some((due, stage.is_some_and(|s| s != e.stage)))
             }
             None => None,
         };
         let stale = match due {
-            None => true,
-            Some(false) => false,
-            Some(true) => {
+            None | Some((_, true)) => true,
+            Some((false, false)) => false,
+            Some((true, false)) => {
                 let signature = self.signature(core, path);
                 self.entries
                     .get(&key)
@@ -286,7 +375,12 @@ impl Previews {
                 continue;
             };
             let signature = self.signature(core, &path);
-            return Some(PreviewTask { job, signature });
+            let stage = job.stage.fingerprint(core.assets.as_ref());
+            return Some(PreviewTask {
+                job,
+                signature,
+                stage,
+            });
         }
         None
     }
@@ -295,7 +389,7 @@ impl Previews {
     /// repainted when one is decoded). Without a worker thread they decode right here.
     pub fn dispatch(&mut self, core: &EditorCore, wake: &egui::Context) {
         if self.worker.is_none() && !self.queue.is_empty() {
-            self.worker = Worker::spawn();
+            self.worker = Worker::spawn(self.gpu.clone());
         }
         while self.in_flight < MAX_IN_FLIGHT {
             let Some(task) = self.next_job(core) else {
@@ -304,9 +398,8 @@ impl Previews {
             match &self.worker {
                 Some(w) => {
                     let assets = core.assets.clone();
-                    if let Err(mpsc::SendError((task, _, _))) =
-                        w.jobs.send((task, assets, wake.clone()))
-                    {
+                    if let Err(job) = w.send(Box::new((task, assets, wake.clone()))) {
+                        let (task, _, _) = *job;
                         // The thread is gone (it panicked): decode here from now on.
                         self.worker = None;
                         let prepared =
@@ -353,7 +446,11 @@ impl Previews {
         task: PreviewTask,
         result: Result<Vec<u8>, String>,
     ) {
-        let PreviewTask { job, signature } = task;
+        let PreviewTask {
+            job,
+            signature,
+            stage,
+        } = task;
         let key = (job.path.clone(), job.size);
         let previous = self.entries.remove(&key);
         if self.entries.len() >= MAX_ENTRIES
@@ -389,6 +486,7 @@ impl Previews {
             key,
             Entry {
                 signature,
+                stage,
                 texture,
                 error,
                 checked: Instant::now(),
@@ -401,6 +499,7 @@ impl Previews {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::PreviewEnvironment;
 
     fn editor_with_crate() -> (tempfile::TempDir, EditorCore) {
         let dir = tempfile::tempdir().unwrap();
@@ -560,6 +659,109 @@ mod tests {
         assert!(
             p.entries
                 .contains_key(&("new.material.ron".to_string(), 16))
+        );
+    }
+
+    /// Material and model previews follow the lighting; HDRI previews do not. A watcher's
+    /// change makes every preview check its files at once.
+    #[test]
+    fn lighting_changes_and_watcher_wakes_render_again() {
+        let (dir, mut core) = editor_with_crate();
+        core.create_material("m.material.ron", None, false).unwrap();
+        std::fs::write(dir.path().join("sky.hdr"), b"#?RADIANCE").unwrap();
+        let ctx = egui::Context::default();
+        let mut p = Previews::default();
+        assert!(!p.sync_stage(&core), "the first stage is no change");
+        assert!(!p.sync_stage(&core));
+        for path in ["m.material.ron", "sky.hdr"] {
+            p.request(&core, path, 16);
+            let task = p.next_job(&core).unwrap();
+            p.finish(&ctx, task, Ok(vec![0; 16 * 16 * 4]));
+        }
+        assert!(!p.has_work());
+        p.request(&core, "m.material.ron", 16);
+        assert!(!p.has_work(), "same lighting: cached");
+
+        // The scene's sky changes: the material renders again (old picture shown).
+        core.settings.environment.ibl_intensity = 0.25;
+        assert!(p.sync_stage(&core));
+        assert!(p.request(&core, "m.material.ron", 16).is_some());
+        assert!(p.request(&core, "sky.hdr", 16).is_some());
+        let task = p.next_job(&core).unwrap();
+        assert_eq!(task.job.path, "m.material.ron");
+        assert_eq!(task.job.stage.environment.ibl_intensity, 0.25);
+        assert!(p.next_job(&core).is_none(), "an HDRI shows its own sky");
+        p.finish(&ctx, task, Ok(vec![0; 16 * 16 * 4]));
+
+        // A chosen studio ignores the scene.
+        core.set_preview_environment(PreviewEnvironment::Studio)
+            .unwrap();
+        assert!(p.sync_stage(&core));
+        p.request(&core, "m.material.ron", 16);
+        let task = p.next_job(&core).unwrap();
+        assert_eq!(task.job.stage, PreviewStage::studio());
+        p.finish(&ctx, task, Ok(vec![0; 16 * 16 * 4]));
+        core.settings.environment.ibl_intensity = 3.0;
+        assert!(!p.sync_stage(&core));
+
+        // A file changed outside the editor is noticed without waiting for the interval.
+        touch(&dir.path().join("m.material.ron"));
+        p.request(&core, "m.material.ron", 16);
+        assert!(!p.has_work(), "checked less than a second ago");
+        p.recheck_all();
+        p.request(&core, "m.material.ron", 16);
+        assert!(p.has_work());
+    }
+
+    /// The scene stage takes the scene's sky and its first active sun.
+    #[test]
+    fn scene_stages_follow_the_scene() {
+        use ember_runtime::core::{DirectionalLight, Transform};
+        let (_dir, mut core) = editor_with_crate();
+        let studio = PreviewStage::of(&core, &PreviewEnvironment::Studio);
+        assert_eq!(studio, PreviewStage::studio());
+        core.settings.environment.hdri = Some("sky.hdr".into());
+        core.settings.environment.exposure_ev = 1.5;
+        core.settings.environment.show_skybox = true;
+        core.settings.environment.fog.enabled = true;
+        let ids: Vec<_> = core.world.entities();
+        for id in ids {
+            if core.world.get::<DirectionalLight>(id).is_some() {
+                core.world.despawn(id).unwrap();
+            }
+        }
+        let off = core.world.spawn_named("Off sun");
+        let _ = core.world.insert(off, DirectionalLight::default());
+        core.world.set_active(off, false).unwrap();
+        let sun = core.world.spawn_named("Sun");
+        let rotation = glam::Quat::from_rotation_x(-1.0);
+        let _ = core.world.insert(
+            sun,
+            Transform {
+                rotation,
+                ..Transform::default()
+            },
+        );
+        let _ = core.world.insert(
+            sun,
+            DirectionalLight {
+                intensity: 7.0,
+                cast_shadows: true,
+                ..DirectionalLight::default()
+            },
+        );
+        core.world.update_global_transforms();
+        let stage = PreviewStage::of(&core, &PreviewEnvironment::Scene);
+        assert_eq!(stage.environment.hdri.as_deref(), Some("sky.hdr"));
+        assert_eq!(stage.environment.exposure_ev, 1.5);
+        assert!(!stage.environment.show_skybox && !stage.environment.fog.enabled);
+        let light = stage.sun.unwrap();
+        assert_eq!(light.light.intensity, 7.0);
+        assert!(!light.light.cast_shadows);
+        assert!(light.rotation.angle_between(rotation) < 1e-4);
+        assert_ne!(
+            stage.fingerprint(core.assets.as_ref()),
+            studio.fingerprint(core.assets.as_ref())
         );
     }
 

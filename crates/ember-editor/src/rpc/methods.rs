@@ -648,6 +648,11 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Render the picture the asset browser shows for a material (on a sphere), a .glb/.gltf model or an .hdr sky to a PNG (`out`: a `.png` path, absolute or project-relative and not hidden, replaced atomically; default .ember/preview.png). `size` 16-1024, default 256. Returns {path, width, height}.",
     },
     MethodDoc {
+        name: "asset.preview_environment",
+        params: "environment?: string",
+        doc: "Where material and model previews (thumbnails, the material inspector, `asset.preview`) are lit: \"scene\" (default: the open scene's sky, ambient light, exposure, tone mapping and first active directional light), \"studio\" (the built-in sky and a fixed key light) or the path of a project .hdr sky (with the studio key light). With `environment`, changes it (saved per project in .ember/viewport.ron). Returns {environment}.",
+    },
+    MethodDoc {
         name: "material.effective",
         params: "id: int",
         doc: "The material each primitive of an entity's mesh renderer renders with: [{source: slot|asset|inline|model, label, material, warning}] (values after overrides and tint).",
@@ -1992,6 +1997,13 @@ pub fn dispatch(
             write_png(&path, width, height, &pixels).map_err(RpcError::app)?;
             Ok(json!({"path": path.display().to_string(), "width": width, "height": height}))
         }
+        "asset.preview_environment" => {
+            if let Some(text) = opt_str(p, "environment")? {
+                let env = crate::core::PreviewEnvironment::parse(text).map_err(from_editor)?;
+                core.set_preview_environment(env).map_err(from_editor)?;
+            }
+            Ok(json!({"environment": core.preview_environment().as_str()}))
+        }
         "asset.preview" => {
             let size = match param(p, "size") {
                 None | Some(Value::Null) => 256,
@@ -3220,6 +3232,77 @@ mod tests {
         );
         assert!(refused(&mut core, &mut fx, ".git/hooks/x.png"));
         assert!(!dir.path().join(".git/hooks/x.png").exists());
+
+        // Where previews are lit: the scene by default, a studio, or a project sky.
+        assert_eq!(
+            dispatch(
+                &mut core,
+                None,
+                "asset.preview_environment",
+                &json!({}),
+                &mut fx
+            )
+            .unwrap(),
+            json!({"environment": "scene"})
+        );
+        assert_eq!(
+            dispatch(
+                &mut core,
+                None,
+                "asset.preview_environment",
+                &json!({"environment": "studio"}),
+                &mut fx
+            )
+            .unwrap()["environment"],
+            json!("studio")
+        );
+        assert!(
+            dispatch(
+                &mut core,
+                None,
+                "asset.preview_environment",
+                &json!({"environment": "sky.hdr"}),
+                &mut fx
+            )
+            .is_err(),
+            "missing"
+        );
+        assert!(
+            dispatch(
+                &mut core,
+                None,
+                "asset.preview_environment",
+                &json!({"environment": "../sky.hdr"}),
+                &mut fx
+            )
+            .is_err()
+        );
+        assert!(
+            dispatch(
+                &mut core,
+                None,
+                "asset.preview_environment",
+                &json!({"environment": "art/a.png"}),
+                &mut fx
+            )
+            .is_err()
+        );
+        std::fs::write(dir.path().join("sky.hdr"), b"#?RADIANCE").unwrap();
+        assert_eq!(
+            dispatch(
+                &mut core,
+                None,
+                "asset.preview_environment",
+                &json!({"environment": "sky.hdr"}),
+                &mut fx
+            )
+            .unwrap()["environment"],
+            json!("sky.hdr")
+        );
+        let job = crate::asset_preview::PreviewJob::for_asset(&core, "art/textured_crate.glb", 32)
+            .unwrap();
+        assert_eq!(job.stage.environment.hdri.as_deref(), Some("sky.hdr"));
+        assert_eq!(job.sky().map(|(p, _)| p).as_deref(), Some("sky.hdr"));
     }
 
     /// A mono 16-bit PCM WAV of `seconds` of silence.

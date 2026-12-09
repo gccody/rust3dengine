@@ -124,6 +124,10 @@ rustc-hash = "2.1"
 # `block_compression` CPU path at the same quality (measured on 1K textures).
 # Its unsafe code is confined to an audited SIMD module.
 texture-compressor = { version = "0.2.4", features = ["parallel"] }
+# Project file watching in the editor (inotify/FSEvents/ReadDirectoryChangesW):
+# files changed by other programs refresh the asset browser and its thumbnails
+# while the editor is idle. The 8.x line is the long-stable release.
+notify = "8.2"
 
 # Dev
 tempfile = "3"

@@ -47,12 +47,6 @@ file.
   glTF material; a level with materials of its own (e.g. `lod_rock.glb`,
   one material per level) keeps the model's materials, not the extracted
   assets of those materials.
-* An HDRI preview is still filtered for image-based lighting on the UI
-  thread (a GPU pass, after the worker decoded the file); previewing many
-  different HDRIs in a row filters each one once.
-* Asset previews render with the procedural sky and a fixed key light; a
-  file changed outside the editor gets a new thumbnail on the next repaint
-  (within about a second of activity), not while the editor is idle.
 
 ## Look-dev UI (r6)
 

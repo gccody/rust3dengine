@@ -35,6 +35,9 @@ pub enum RenderError {
     /// Reading back GPU memory failed.
     #[error("GPU readback failed: {0}")]
     Readback(String),
+    /// Waiting for submitted GPU work failed (device lost or timed out).
+    #[error("waiting for the GPU failed: {0}")]
+    Wait(String),
 }
 
 impl From<gltf::Error> for RenderError {
