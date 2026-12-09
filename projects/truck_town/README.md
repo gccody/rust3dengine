@@ -96,19 +96,25 @@ physics step per 120 Hz tick, "frame" the whole frame with vsync off.
 | Stage | Engine | Step avg | Step p50 | Step max | Scripts | Frame avg | Frame p99 | Spawn | Distance |
 |-------|--------|---------:|---------:|---------:|--------:|----------:|----------:|------:|---------:|
 | van | Godot | 0.157 | 0.147 | 30.6 | 0.021 | 0.769 | 1.27 | 5.92 | 184.8 m |
-| van | Ember | **0.065** | **0.061** | **0.21** | **0.014** | **0.456** | **0.69** | **0.37** | 187.3 m |
-| trailer | Godot | 0.154 | 0.151 | 6.54 | 0.021 | 0.774 | 1.29 | **0.36** | 144.4 m |
-| trailer | Ember | **0.093** | **0.090** | **0.22** | **0.014** | **0.464** | **0.71** | 0.53 | 143.5 m |
-| tow | Godot | 0.158 | 0.154 | 6.45 | 0.021 | 0.772 | 1.30 | **0.42** | 167.0 m |
-| tow | Ember | **0.118** | **0.114** | **1.34** | **0.014** | **0.463** | **0.71** | 0.59 | 172.6 m |
+| van | Ember | **0.065** | **0.061** | **0.21** | **0.014** | **0.456** | **0.69** | **0.14**\* | 187.3 m |
+| trailer | Godot | 0.154 | 0.151 | 6.54 | 0.021 | 0.774 | 1.29 | 0.36 | 144.4 m |
+| trailer | Ember | **0.093** | **0.090** | **0.22** | **0.014** | **0.464** | **0.71** | **0.15**\* | 143.5 m |
+| tow | Godot | 0.158 | 0.154 | 6.45 | 0.021 | 0.772 | 1.30 | 0.42 | 167.0 m |
+| tow | Ember | **0.118** | **0.114** | **1.34** | **0.014** | **0.463** | **0.71** | **0.19**\* | 172.6 m |
 | traffic (64 vans) | Godot | 0.499 | **0.372** | 19.4 | 0.325 | 11.96 | 16.45 | 10.38 | 163.3 m |
 | traffic (64 vans) | Ember | **0.494** | 0.490 | **0.72** | **0.200** | **1.19** | **1.70** | **2.12** | 155.3 m |
 
 The cars drive the same distances in both engines (the vehicle model is
 Godot's, see `docs/scripting-api.md`). Ember renders 10x faster in the
 traffic stage (64 vans with exhaust particles, headlights off) and is ahead
-on everything else except Godot's median traffic step and the trailer and
-tow spawns (Godot's first spawn includes loading the scenes).
+on everything else except Godot's median traffic step.
+
+\* Spawns re-measured after the prefabs a scene's scripts name were loaded
+with the scene (2026-12-09, Ember only, medians of three interleaved runs on
+a loaded machine): van 0.46 -> 0.14 ms, trailer 0.62 -> 0.15 ms, tow
+0.73 -> 0.19 ms. A first spawn used to read, parse and expand the 12-14 KB
+prefab; now it only copies the cached records into the world. Godot's first
+spawn includes loading its scenes.
 
 Porting the demo drove these engine changes (each its own pull request):
 

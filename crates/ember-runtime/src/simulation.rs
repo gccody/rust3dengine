@@ -1034,8 +1034,15 @@ impl Simulation {
     pub fn poll_asset_changes(&mut self) -> Vec<String> {
         let mut changed = self.reload_changed_scripts();
         let prefabs = self.state.prefabs.changed_paths();
-        for p in &prefabs {
-            self.state.prefabs.invalidate(p);
+        if !prefabs.is_empty() {
+            // The prefabs the game had loaded are loaded again now (those that changed,
+            // and those nesting them), not by the next `world.instantiate`.
+            let loaded = self.state.prefabs.cached_paths();
+            for p in &prefabs {
+                self.state.prefabs.invalidate(p);
+            }
+            self.state
+                .preload_prefabs(loaded.iter().chain(&prefabs).map(String::as_str));
         }
         changed.extend(prefabs);
         let assets = self.state.assets.clone();

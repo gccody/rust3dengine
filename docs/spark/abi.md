@@ -444,6 +444,7 @@ pub struct ResolvedImport { pub path: String, pub source: String }
 | `warnings() -> &[Diagnostic]` | compile warnings |
 | `function_names()`, `has_function(name)` | the script's own top-level functions (not imported functions or methods) |
 | `dependencies() -> &[Dependency]` | imported modules: `Dependency { path, hash }`, sorted by path |
+| `string_constants() -> Vec<Rc<str>>` | every string literal the code can produce (the script's and its imports' functions, global initializers, constant arrays), sorted and deduplicated; hosts load the assets a script names ahead of use (Ember preloads the prefabs) |
 | `message_type() -> Option<&Type>` | the type the message handler accepts |
 | `has_hook(name)`, `has_hook_id(HookId)`, `hook_id(name)` | hook lookup |
 | `instruction_count()`, `disassemble()` | introspection / debugging |

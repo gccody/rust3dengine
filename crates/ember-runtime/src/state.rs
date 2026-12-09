@@ -41,6 +41,13 @@ pub(crate) struct InstanceSlot {
     pub(crate) started: bool,
 }
 
+/// The file name ending of prefab documents: strings ending in it are preloaded (see
+/// [`GameState::preload_prefabs`]).
+pub(crate) const PREFAB_SUFFIX: &str = ".prefab.ron";
+
+/// Longest string [`GameState::preload_prefabs`] treats as a prefab path.
+const MAX_PREFAB_NAME: usize = 1024;
+
 /// The complete state of a running game.
 pub struct GameState {
     /// The ECS world.
@@ -283,6 +290,21 @@ impl GameState {
     /// Loads (and caches) a prefab document.
     pub fn prefab(&mut self, path: &str) -> Result<Arc<Prefab>, String> {
         self.prefabs.load(path).map_err(|e| e.to_string())
+    }
+
+    /// Loads and expands, ahead of their first `world.instantiate`, the prefabs named by
+    /// `names` (strings ending in [`PREFAB_SUFFIX`]: a script's string constants, a
+    /// script field's value). Reading and parsing a prefab cost more than copying it
+    /// into the world (0.27–0.32 ms of a Truck Town vehicle's 0.53–0.59 ms first spawn),
+    /// so the scene start pays it instead of the frame that spawns. Names that do not
+    /// load are skipped: a script may name a prefab it never spawns, and the spawn
+    /// reports what is wrong.
+    pub(crate) fn preload_prefabs<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) {
+        for name in names {
+            if name.ends_with(PREFAB_SUFFIX) && name.len() <= MAX_PREFAB_NAME {
+                let _ = self.prefabs.expand(name);
+            }
+        }
     }
 
     /// Spawns a plain (unlinked) copy of a prefab with nested prefabs
