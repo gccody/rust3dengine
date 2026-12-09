@@ -120,7 +120,11 @@ Remaining after the r4-gameplay fixes:
   fullscreen passes when any such material is on screen; blended surfaces
   need their own mask draw since they are not in the prepass.
 * Custom shaders (r6): WGSL hooks only (no node graph, by design).
-* Particles: trails are CPU-expanded strips (at most 2¹⁹ points per frame).
+* Particles: trails are expanded on the CPU (in parallel since 2026-12-09:
+  0.58 ms per 32k points, 11.7 ms at the 2¹⁹-point cap, memory bound).
+  GPU expansion would upload 36 instead of 152 bytes a point and save about
+  0.8 ms per 32k points. That is worth it only for scenes with tens of
+  thousands of trail points (see renderer.md, *Trails*).
 
 ## Godot comparison (`projects/brackeys3d`, 2026-12-04)
 

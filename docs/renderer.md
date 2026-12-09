@@ -55,7 +55,7 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
 | `drawn_particle_count()` | Particles drawn by the last frame after culling |
 | `FrameDesc::{trail_batches, trail_strips, trail_points}` | Particle trails and ribbons as camera-facing strips (see *Particles*): `TrailPoint { position, width, color, u }` slices, `TrailStrip { first, count }` ranges of them (head first) and `TrailBatch` ranges of strips sharing a texture, blend mode, soft distance and lit amount |
 | `drawn_trail_vertex_count()` | Trail strip vertices drawn by the last frame after culling |
-| `trails::{expand_strip, strip_indices, Facing}` | The CPU strip expansion the trail pass uses (testable without a GPU) |
+| `trails::{expand_strip, expand_strip_with, strip_indices, Facing}` | The CPU strip expansion the trail pass uses (testable without a GPU; `expand_strip_with` hands each vertex pair to a closure) |
 | `ParticleBatch::{soft_distance, lit}` | Soft-particle depth fade distance and scene-lighting amount of a batch (see *Particles*) |
 | `MaterialParams::stylized` | `StylizedShading`: toon bands, hard highlight, rim light, outline (see *Stylised materials*) |
 | `CameraDesc::depth_of_field`, `RenderSettings::depth_of_field` | `DepthOfFieldSettings { enabled, focus_distance, f_stop, max_blur, quality }` (see *Depth of field*) |
@@ -950,6 +950,20 @@ procedural soft round dot), a flipbook grid and a `ParticleBlendMode`.
   edges. Alpha strips are sorted back to front by their centre's view depth and the draws of
   billboards and trails are interleaved by depth, so a trail behind a smoke puff stays
   behind it.
+
+  The expansion is the CPU cost of trails. Each strip gets its slots before expanding (two
+  vertices per point, six indices per segment; the unused index slots of skipped points
+  become degenerate triangles), so strips expand independently and straight into the
+  upload data, on rayon's pool once a frame has more than 4096 points. The output is the
+  same on any number of threads. Release numbers (`trail_expansion_cost`, 32-point trails,
+  20 threads): 2,048 points 0.104 → 0.053 ms, 32,768 points 1.81 → 0.58 ms, 131,072 points
+  8.0 → 3.3 ms, 524,288 points 33.4 → 11.7 ms. The large frames are then bound by writing
+  the 152 bytes a point uploads (vertices and indices). Expanding on the GPU would upload
+  the 36-byte points instead, but the side direction is chosen point after point along a
+  strip, so it would still walk each strip in one invocation, and the culling and
+  back-to-front order stay on the CPU. It would save about 0.8 ms of CPU per 32k points
+  per frame (expansion plus the upload copy) and nothing measurable at the few thousand
+  points that 16-point trails on a few hundred particles make, so it is not done.
 
 ### Skinning and morph targets
 

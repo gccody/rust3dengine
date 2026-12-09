@@ -175,6 +175,25 @@ fn any_perpendicular(v: Vec3) -> Vec3 {
 /// where the trail points straight at the viewer the previous side is kept.
 pub fn expand_strip(points: &[TrailPoint], facing: Facing, out: &mut Vec<StripVertex>) -> usize {
     let start = out.len();
+    let used = expand_strip_with(points, facing, |left, right| {
+        out.push(left);
+        out.push(right);
+    });
+    if used < 2 {
+        out.truncate(start);
+        return 0;
+    }
+    used
+}
+
+/// [`expand_strip`] handing each point's left and right vertex to `emit` instead of
+/// pushing them (the renderer writes them straight into its upload slots). Returns how
+/// many points were emitted, which can be 1 (the caller drops such a strip).
+pub fn expand_strip_with(
+    points: &[TrailPoint],
+    facing: Facing,
+    mut emit: impl FnMut(StripVertex, StripVertex),
+) -> usize {
     let mut used = 0usize;
     let mut prev_pos: Option<Vec3> = None;
     let mut prev_side: Option<Vec3> = None;
@@ -220,23 +239,21 @@ pub fn expand_strip(points: &[TrailPoint], facing: Facing, out: &mut Vec<StripVe
         prev_side = Some(side);
         prev_pos = Some(p.position);
         let half = side * (p.width.min(MAX_WIDTH) * 0.5);
-        out.push(StripVertex {
-            position: p.position - half,
-            across: -0.5,
-            color: p.color,
-            u: p.u,
-        });
-        out.push(StripVertex {
-            position: p.position + half,
-            across: 0.5,
-            color: p.color,
-            u: p.u,
-        });
+        emit(
+            StripVertex {
+                position: p.position - half,
+                across: -0.5,
+                color: p.color,
+                u: p.u,
+            },
+            StripVertex {
+                position: p.position + half,
+                across: 0.5,
+                color: p.color,
+                u: p.u,
+            },
+        );
         used += 1;
-    }
-    if used < 2 {
-        out.truncate(start);
-        return 0;
     }
     used
 }
