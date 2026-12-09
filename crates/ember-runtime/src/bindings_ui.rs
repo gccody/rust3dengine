@@ -497,6 +497,54 @@ fn register_dropdown(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     ));
     reg!(r.function(
         "ui",
+        "get_option_icons",
+        &[Type::Entity],
+        Type::Array(Box::new(Type::Str)),
+        |s: &mut GameState, a: &[Value]| {
+            let e = ui_entity(s, a, 0)?;
+            let d = s
+                .world
+                .get::<UiDropdown>(e)
+                .ok_or_else(|| missing(e, "ui_dropdown"))?;
+            Ok(Value::array(
+                d.option_icons.iter().map(|o| Value::str(o)).collect(),
+            ))
+        }
+    ));
+    reg!(r.function(
+        "ui",
+        "set_option_icons",
+        &[Type::Entity, Type::Array(Box::new(Type::Str))],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let e = ui_entity(s, a, 0)?;
+            let list = a
+                .get(1)
+                .and_then(Value::as_array)
+                .ok_or("argument 1 must be a [str]")?;
+            let list = list
+                .try_borrow()
+                .map_err(|_| "the icon array is in use".to_string())?;
+            if list.len() > MAX_DROPDOWN_OPTIONS {
+                return Err(format!(
+                    "a dropdown holds at most {MAX_DROPDOWN_OPTIONS} icons, got {}",
+                    list.len()
+                ));
+            }
+            let mut icons = Vec::with_capacity(list.len());
+            for (i, v) in list.iter().enumerate() {
+                let p = v.as_str().ok_or_else(|| format!("icon {i} is not a str"))?;
+                icons.push(asset_path(p)?);
+            }
+            drop(list);
+            edit::<UiDropdown>(&mut s.world, e, "ui_dropdown", |d| {
+                d.option_icons = icons;
+                Ok(())
+            })
+        }
+    ));
+    reg!(r.function(
+        "ui",
         "is_open",
         &[Type::Entity],
         Type::Bool,

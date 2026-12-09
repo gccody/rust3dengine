@@ -78,6 +78,10 @@ pub fn hint(path: &str, key: &str) -> Option<FieldHint> {
         ("ui_text", "text") => Multiline,
         ("ui_text", "direction") => Enum(&["Auto", "LeftToRight", "RightToLeft"]),
         ("ui_dropdown", "options") => Lines,
+        ("ui_dropdown", "option_icons") => Lines,
+        ("ui_dropdown", "list_image") => Asset(IMAGES),
+        ("ui_dropdown", "item_image") => Asset(IMAGES),
+        ("ui_dropdown", "item_align") => Enum(ALIGN_H),
         ("ui_dropdown", "label") => Entity,
         ("transition", "hover_image" | "pressed_image" | "disabled_image") => Asset(IMAGES),
         ("ui_toggle", "graphic") => Entity,
@@ -321,6 +325,11 @@ mod tests {
     #[test]
     fn option_lists_edit_as_lines() {
         assert_eq!(hint("ui_dropdown", "options"), Some(FieldHint::Lines));
+        assert_eq!(hint("ui_dropdown", "option_icons"), Some(FieldHint::Lines));
+        assert_eq!(
+            hint("ui_dropdown", "item_image"),
+            Some(FieldHint::Asset(IMAGES))
+        );
         assert_eq!(hint("ui_text", "fallback_fonts"), Some(FieldHint::Lines));
         let v = json!(["Low", "High"]);
         assert_eq!(lines_text(&v).as_deref(), Some("Low\nHigh"));

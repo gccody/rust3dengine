@@ -154,7 +154,7 @@ image), and optional replacement textures for hover, pressed and disabled.
 | `ui_toggle` | Flips `is_on`; shows `graphic` only while on. Toggles with the same non-empty `group` on one canvas form a radio group. | `on_ui_value_changed(e, 1 or 0)` and `on_ui_click(e)` |
 | `ui_slider` | `value` between `min` and `max`, snapped to `step`; dragging, or the arrow keys along its `direction` while focused. It drives the anchors of its `fill` (stretched from the minimum end to the value) and `handle` (placed at the value) elements, so they move without scripts. | `on_ui_value_changed(e, value)` |
 | `ui_text_field` | Single-line text input showing `text` (or `placeholder`) in its `text_entity`'s `ui_text`. Caret, selection (Shift+arrows, drag, Ctrl+A), Backspace/Delete/Home/End with key repeat, Ctrl+C/X/V (an engine clipboard), `max_length` (characters, never splitting UTF-8), `content` filtering (integers, decimals), `password` masking. Enter submits, Escape cancels. | `on_ui_text_changed(e, text)`, `on_ui_submit(e, text)`, `on_ui_cancel(e)` |
-| `ui_dropdown` | Shows the selected option of its `options` (or `placeholder`) in its `label` element's `ui_text`. Click, Enter or Space opens a list below it (above it when there is no room) of at most `max_visible_items` rows of `item_height`; it scrolls with the wheel, and the arrow keys/gamepad move a highlight that the pointer also follows. Clicking a row, or Enter, selects it and closes the list; Escape, Tab, a click outside or moving the focus away closes it unchanged. While the list is open it owns the pointer and the navigation keys. `list_color`, `highlight_color`, `selected_color`, `text_color`, `text_size` and `corner_radius` style the list. | `on_ui_selection_changed(e, index, text)` |
+| `ui_dropdown` | Shows the selected option of its `options` (or `placeholder`) in its `label` element's `ui_text`. Click, Enter or Space opens a list below it (above it when there is no room) of at most `max_visible_items` rows of `item_height`; it scrolls with the wheel, and the arrow keys/gamepad move a highlight that the pointer also follows. Clicking a row, or Enter, selects it and closes the list; Escape, Tab, a click outside or moving the focus away closes it unchanged. While the list is open it owns the pointer and the navigation keys. `list_color`, `highlight_color`, `selected_color`, `text_color`, `highlight_text_color`, `text_size` and `corner_radius` style the list; `list_image` and `item_image` (behind the selected and highlighted rows, tinted by their colors) replace the solid backgrounds with 9-sliced images (`slice_border`, `slice_scale`); `item_align` and `item_padding` place the row texts; `option_icons` gives options an icon (by index, tinted by `icon_color`) drawn at the row's start, and `separator_color` draws lines between rows. Rows use the label's font and fallback fonts. | `on_ui_selection_changed(e, index, text)` |
 | `ui_scroll_view` | Clips its descendants and offsets its `content` element by `offset` (clamped to the content's size); mouse wheel over it, or dragging the content (a press that moves more than 8 pixels becomes a scroll instead of a click). Optional thin scroll bars. | — |
 
 Every widget also reports `on_ui_hover(e, entered)` and
@@ -293,8 +293,8 @@ In the GUI editor:
   fields are drop-downs; images and fonts use asset pickers; widget parts
   (a slider's fill and handle, a toggle's graphic, a scroll view's content,
   navigation targets, a dropdown's label) use entity pickers; texts are
-  edited in a multi-line box, and a dropdown's options and a text's
-  fallback fonts one per line.
+  edited in a multi-line box, and a dropdown's options and icons and a
+  text's fallback fonts one per line.
 
 ## Rendering notes
 
@@ -324,8 +324,9 @@ draw these canvases untested.
 * Rotated elements under a clipping parent are clipped to the parent's
   bounding box; world-space canvases are culled entirely when partly behind
   the camera.
-* A dropdown's list is drawn by the dropdown itself (no per-row prefab or
-  icons) on top of the whole canvas.
+* A dropdown's rows are styled by the dropdown's fields (images, icon,
+  colors, alignment), not built from a per-row prefab, so a row cannot hold
+  other widgets.
 * The text-field clipboard is internal to the game (hosts may sync
   `UiSystem::clipboard` with the OS clipboard).
 * Navigation reads keys (`NavBindings`: arrows, Tab, Enter/Space, Escape),

@@ -617,8 +617,32 @@ pub struct UiDropdown {
     pub text_color: Vec4,
     /// Text size of the rows in canvas units (0: the label's size).
     pub text_size: f32,
-    /// Rounded corners of the list in canvas units.
+    /// Rounded corners of the list in canvas units (solid lists only).
     pub corner_radius: f32,
+    /// Image of the list background, tinted by `list_color` (empty: a solid rect).
+    pub list_image: String,
+    /// Image behind the selected and the highlighted row, tinted by `selected_color` and
+    /// `highlight_color` (empty: solid rows).
+    pub item_image: String,
+    /// 9-slice borders of `list_image` and `item_image` in texture pixels (left, top, right,
+    /// bottom); all zero stretches the images.
+    pub slice_border: Vec4,
+    /// Canvas units per texture pixel of the slice borders.
+    pub slice_scale: f32,
+    /// Horizontal alignment of the row texts.
+    pub item_align: UiHAlign,
+    /// Inset of a row's icon and text from the row's sides, in canvas units.
+    pub item_padding: f32,
+    /// Text of the highlighted row.
+    pub highlight_text_color: Vec4,
+    /// Icon of each option, by index (`""` or past the end: none): a project image drawn
+    /// square, keeping its aspect, at the row's start (the right side when the label reads
+    /// right to left).
+    pub option_icons: Vec<String>,
+    /// Tint of the option icons.
+    pub icon_color: Vec4,
+    /// Line between rows (transparent: none).
+    pub separator_color: Vec4,
 }
 
 impl Default for UiDropdown {
@@ -638,6 +662,16 @@ impl Default for UiDropdown {
             text_color: Vec4::ONE,
             text_size: 0.0,
             corner_radius: 6.0,
+            list_image: String::new(),
+            item_image: String::new(),
+            slice_border: Vec4::ZERO,
+            slice_scale: 1.0,
+            item_align: UiHAlign::Left,
+            item_padding: 12.0,
+            highlight_text_color: Vec4::ONE,
+            option_icons: Vec::new(),
+            icon_color: Vec4::ONE,
+            separator_color: Vec4::ZERO,
         }
     }
 }
