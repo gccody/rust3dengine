@@ -34,14 +34,6 @@ file.
   Mach-O players only; packages carry no macOS player unless built on a
   Mac.
 
-## Materials and import (r5)
-
-* The Import dialog uses its own file browser, not the system's file
-  dialog (a native dialog needs a portal/GTK dependency per platform).
-* Material slots follow their glTF material by name; slots of unnamed
-  materials, or of names used by several materials of one model, still go
-  by primitive index and move with a reorder.
-
 ## Look-dev UI (r6)
 
 * GPU timings cover the pass groups, each shadow cascade, the local-light

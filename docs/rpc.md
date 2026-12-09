@@ -138,7 +138,8 @@ mesh renderer references one through its `material_asset` field (set it with
 `material.extract_gltf` turns a glTF model's materials into material assets and
 its textures into PNG files next to it (or in `out_dir`); with `assign` the
 model's instances use them through per-primitive `material_slots` (keyed by
-glTF material name in `material_slot_names`, so a re-exported model with its
+glTF material in `material_slot_names`, its name or a generated `#<n>` /
+`#<n>:<name>` key for unnamed and duplicate names, so a re-exported model with its
 primitives in another order keeps them) and the model remembers them for later
 placements. A mesh renderer's `material_overrides`
 (`metallic`, `roughness`, `emissive`, `emissive_strength`, `normal_scale`,

@@ -637,6 +637,9 @@ pub struct UiState {
     pub export_zip: Option<super::export_dialog::ZipJob>,
     /// Rendered previews of materials, models and skies (thumbnails, material inspector).
     pub previews: super::previews::Previews,
+    /// The system file dialogs (File → Import); unavailable by default (tests), detected
+    /// by the editor app.
+    pub native_dialogs: super::native_dialog::NativeDialogs,
     /// The material asset the inspector shows instead of the entity selection.
     pub material_asset: Option<super::material_ui::MaterialAssetEdit>,
     /// The image, HDRI or LUT the inspector shows instead of the entity selection.
@@ -805,6 +808,7 @@ impl Default for UiState {
             doc_viewer: None,
             export_zip: None,
             previews: Default::default(),
+            native_dialogs: Default::default(),
             material_asset: None,
             texture_asset: None,
         }

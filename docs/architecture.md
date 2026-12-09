@@ -869,7 +869,13 @@ are skipped), an `.obj` is converted to a `.glb` with its `.mtl` materials and
 textures (`ember_renderer::obj_import`; FBX is not supported, see
 `docs/renderer.md`), and a folder (`ImportOptions::folders`, a folder dropped
 on the window) is imported recursively with its layout under a free folder
-name, the dialog listing every file (`core::collect_folder`). Models keep *import settings* next to them
+name, the dialog listing every file (`core::collect_folder`). File → Import
+opens the system file dialog first when the desktop has one
+(`gui::native_dialog`: `rfd` through the xdg-desktop-portal, libdbus loaded at
+run time and no GTK, `zenity` when no portal answers, the platform dialogs on
+Windows and macOS; `EMBER_FILE_DIALOG=builtin|system` overrides the probe);
+the Import dialog's built-in browser stays next to it and is the only one on a
+bare X session. Models keep *import settings* next to them
 (`<model>.import.ron`: scale, up axis, extracted materials and generated
 colliders, which every later placement applies to the instance; normals,
 tangents, optimisation and generated levels of detail, which every load
@@ -883,7 +889,8 @@ inspector shows an image's settings, sizes and previews (HDRI panoramas, LUT
 before/after) when it is clicked (`gui::texture_ui`).
 Extraction writes a model's materials as `.material.ron` assets (embedded
 textures as PNG files) and assigns them as per-primitive `material_slots`,
-keyed by glTF material name (`material_slot_names`) so they survive a
+keyed by glTF material (`material_slot_names`: the name, or `#<n>` /
+`#<n>:<name>` for unnamed and duplicate names, see `material_slot_key`) so they survive a
 re-export that reorders primitives and reach LOD levels with materials of
 their own (`ModelMaterials::slots_for`).
 `EditorCore::effective_materials` resolves what each primitive renders with

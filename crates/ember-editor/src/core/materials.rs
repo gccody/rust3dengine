@@ -49,7 +49,8 @@ pub struct ModelMaterials {
     /// primitive order (`None`: the glTF default material). Empty for nodes without a mesh.
     pub nodes: Vec<Vec<Option<usize>>>,
     /// The slot key of every glTF material ([`ember_runtime::core::material_slot_key`]:
-    /// its name when unique, else empty), what [`MeshRenderer::material_slot_names`] holds.
+    /// its name when unique, else a generated `#<n>` / `#<n>:<name>`), what
+    /// [`MeshRenderer::material_slot_names`] holds.
     pub keys: Vec<String>,
 }
 
@@ -1359,6 +1360,97 @@ mod tests {
         mr.set_material_slot(0, info.slot_key(Some(0)), None, |k| info.has_slot_key(k));
         assert_eq!(info.slot_of(&mr, 0, 0), None);
         assert_eq!(info.slot_of(&mr, 0, 2), Some(blue.as_str()));
+    }
+
+    /// A model of one node whose glTF materials are `materials` (document order, may be
+    /// unnamed or repeat names) and whose primitives use the materials `order`, in that
+    /// order.
+    fn ordered_parts_glb(materials: &[&str], order: &[usize]) -> Vec<u8> {
+        use ember_runtime::renderer::MeshData;
+        use ember_runtime::renderer::glb::{GlbBuilder, GlbMaterial, GlbNode, PrimitiveAttributes};
+        let mut b = GlbBuilder::new();
+        let ids: Vec<usize> = materials
+            .iter()
+            .map(|name| {
+                b.add_material(GlbMaterial {
+                    name: (*name).into(),
+                    ..GlbMaterial::default()
+                })
+            })
+            .collect();
+        let parts: Vec<MeshData> = (0..order.len())
+            .map(|i| {
+                let mut cube = MeshData::cube(1.0);
+                for v in &mut cube.vertices {
+                    v.position[0] += 3.0 * i as f32;
+                }
+                cube
+            })
+            .collect();
+        let refs: Vec<_> = parts
+            .iter()
+            .zip(order)
+            .map(|(mesh, &m)| (mesh, Some(ids[m]), PrimitiveAttributes::default()))
+            .collect();
+        let mesh = b.add_mesh("Parts", &refs);
+        let root = b.add_node(GlbNode {
+            name: "Parts".into(),
+            mesh: Some(mesh),
+            ..GlbNode::default()
+        });
+        b.set_scene_roots(vec![root]);
+        b.to_glb().unwrap()
+    }
+
+    /// Unnamed materials and materials sharing a name get generated slot keys, so their
+    /// slots also stay with them when a re-export reorders the primitives and adds a
+    /// material.
+    #[test]
+    fn unnamed_and_duplicate_material_slots_follow_a_re_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.new_scene("scenes/empty.scene.ron", "Empty").unwrap();
+        let model = "models/anon.glb";
+        let materials = ["", "Metal", "", "Metal"];
+        core.write_asset_bytes(model, &ordered_parts_glb(&materials, &[0, 1, 2, 3]))
+            .unwrap();
+        let root = core.import_model(model, None, None).unwrap();
+        let mesh = mesh_entities(&core, root)[0];
+        let info = core.model_materials(model).unwrap();
+        assert_eq!(info.keys, ["#0", "#0:Metal", "#1", "#1:Metal"]);
+        let custom: Vec<String> = (0..4)
+            .map(|i| {
+                let path = format!("mats/custom{i}.material.ron");
+                core.create_material(&path, None, false).unwrap();
+                assert!(core.assign_material_slot(mesh, i, &path).unwrap());
+                path
+            })
+            .collect();
+        let labels = |core: &EditorCore| -> Vec<String> {
+            core.effective_materials(mesh)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.label)
+                .collect()
+        };
+        assert_eq!(labels(&core), custom);
+        let keys = core
+            .active_world()
+            .get::<MeshRenderer>(mesh)
+            .unwrap()
+            .material_slot_names
+            .clone();
+        assert_eq!(keys, info.keys, "every slot has a key");
+
+        // Re-exported with a new material first and the primitives reversed.
+        let materials = ["Wood", "", "Metal", "", "Metal"];
+        core.write_asset_bytes(model, &ordered_parts_glb(&materials, &[4, 3, 2, 1]))
+            .unwrap();
+        assert_eq!(
+            labels(&core),
+            [3, 2, 1, 0].map(|i| custom[i].clone()),
+            "each slot stays with its material"
+        );
     }
 
     /// A LOD level with a material of its own (one material per level, like
