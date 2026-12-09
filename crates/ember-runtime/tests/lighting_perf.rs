@@ -96,6 +96,16 @@ fn lighting_feature_costs() {
         s.environment.ssr.quality = q;
         configs.push((format!("screen-space reflections {}", q.label()), s));
     }
+    // Reflections and fog together split the forward pass (the reflection history is
+    // taken before the fog); with MSAA that adds a resolve.
+    for msaa in [1, 4] {
+        let mut s = base.clone();
+        s.environment.msaa_samples = msaa;
+        configs.push((format!("MSAA {msaa}x"), s.clone()));
+        s.environment.volumetric_fog.enabled = true;
+        s.environment.ssr.enabled = true;
+        configs.push((format!("reflections + fog Medium, MSAA {msaa}x"), s));
+    }
     // One renderer per configuration (targets and pipelines stay allocated), measured in
     // interleaved rounds so load changes on the machine hit every configuration alike.
     let mut renderers: Vec<SceneRenderer> = configs
@@ -147,5 +157,100 @@ fn lighting_feature_costs() {
         steps.len(),
         steps[steps.len() / 2],
         steps[steps.len() - 1]
+    );
+}
+
+/// Bake time of the TPS demo's level (`projects/tps_demo`, a large level lit by the sun
+/// and shadowed point lights): a 6 x 3 x 6 probe sub-volume around the reactor, one
+/// bounce, 16² faces. The numbers in `docs/renderer.md` ("Baking") come from here.
+#[test]
+#[ignore = "performance measurement"]
+fn tps_demo_bake_cost() {
+    use ember_runtime::core::lighting::IrradianceVolume;
+    let Ok(ctx) = GpuContext::new_headless() else {
+        println!("no GPU adapter");
+        return;
+    };
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/tps_demo");
+    let text = std::fs::read_to_string(dir.join("scenes/level.scene.ron")).unwrap();
+    let scene = SceneFile::from_ron(&text).unwrap();
+    let mut world = scene.to_world().unwrap();
+    world.update_global_transforms();
+    let assets = FsAssetSource::new(&dir);
+    let volume = world
+        .entities()
+        .into_iter()
+        .find(|&e| world.get::<IrradianceVolume>(e).is_some())
+        .expect("the level has an irradiance volume");
+    if let Some(mut v) = world.get_mut::<IrradianceVolume>(volume) {
+        v.probe_counts = [6, 3, 6];
+        v.bounces = 1;
+        v.resolution = 16;
+    }
+    let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("perf target"),
+        size: wgpu::Extent3d {
+            width: 640,
+            height: 360,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    // Load the level's meshes and textures first: the bake times only the captures.
+    let camera = game_camera(&world);
+    for _ in 0..3 {
+        renderer.render(
+            &ctx,
+            &world,
+            &scene.settings,
+            &assets,
+            camera,
+            &[],
+            &[],
+            &[],
+            &view,
+            640,
+            360,
+        );
+    }
+    ctx.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    let mut best = Duration::MAX;
+    for _ in 0..3 {
+        renderer
+            .start_irradiance_bake(&ctx, &world, &scene.settings, volume)
+            .unwrap();
+        let started = Instant::now();
+        loop {
+            let status = renderer
+                .step_irradiance_bake_within(
+                    &ctx,
+                    &world,
+                    &scene.settings,
+                    &assets,
+                    Duration::from_millis(50),
+                )
+                .unwrap();
+            if matches!(status, BakeStatus::Finished(_)) {
+                break;
+            }
+        }
+        ctx.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        best = best.min(started.elapsed());
+    }
+    println!(
+        "tps_demo bake of 6x3x6 probes, 1 bounce, 16² faces: best of 3 {:.0} ms ({:.2} ms per probe)",
+        best.as_secs_f64() * 1e3,
+        best.as_secs_f64() * 1e3 / 108.0
     );
 }

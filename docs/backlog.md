@@ -53,18 +53,6 @@ file.
   (Metal) is exercised on Vulkan by forcing it; it has not been run on a
   Mac.
 
-## Lighting (r6 review)
-
-* Screen-space reflections read a history captured after the volumetric fog
-  composite, so reflections seen through fog are fogged twice (slightly too
-  hazy). Capturing before the fog needs the forward pass split into an
-  opaque pass and a fog composite.
-* An irradiance bake re-renders the shadow maps for every cube face (the
-  sun's cascades are fitted to each face's view). Steps now end between
-  faces, so the editor stays within its budget per face, but scenes with
-  many shadowed lights still bake slowly; one set of view-independent
-  shadow maps per bake (or per probe) would make the faces cheap.
-
 ## Gameplay services (independent review)
 
 Remaining after the r4-gameplay fixes:

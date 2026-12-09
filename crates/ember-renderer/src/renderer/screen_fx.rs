@@ -4,7 +4,9 @@
 //! Both screen effects need the linear view depth of the frame (a small fullscreen pass
 //! after the depth prepass). Reflections are traced inside the forward shader and read the
 //! previous frame's HDR image, which is blitted into a mip chain after the particles
-//! (glossy surfaces read blurrier mips). Volumetric fog is two compute passes before the
+//! (glossy surfaces read blurrier mips). With volumetric fog the forward pass is split after
+//! the sky and the history is taken there, before the fog: the reflecting surface already
+//! fogs what it reflects, so a fogged history would fog reflections twice. Volumetric fog is two compute passes before the
 //! forward pass, light injection into a froxel grid and integration along the view rays,
 //! then a fullscreen composite over the opaque scene and the sky inside the forward pass
 //! (transparents and particles apply it themselves).
@@ -817,17 +819,25 @@ impl Renderer {
     }
 
     /// Whether rendering `frame` would trace reflections without a previous frame to read
-    /// (the first frame after enabling them, or after a resize).
-    pub(super) fn ssr_needs_history(&self, frame: &FrameDesc<'_>, width: u32, height: u32) -> bool {
+    /// (the first frame after enabling them, or after a resize or an MSAA change, which
+    /// recreate the targets and the history with them).
+    pub(super) fn ssr_needs_history(
+        &mut self,
+        ctx: &GpuContext,
+        frame: &FrameDesc<'_>,
+        width: u32,
+        height: u32,
+    ) -> bool {
         let settings = &frame.settings.ssr;
         if !settings.enabled || frame.debug_view.is_data_view() {
             return false;
         }
-        let same_size = self
+        let samples = self.supported_samples(ctx, frame.settings.msaa_sample_count());
+        let same_targets = self
             .targets
             .as_ref()
-            .is_some_and(|t| t.width == width && t.height == height);
-        !(same_size
+            .is_some_and(|t| t.width == width && t.height == height && t.samples == samples);
+        !(same_targets
             && self
                 .fx
                 .history_frame
@@ -876,34 +886,23 @@ impl Renderer {
         }
     }
 
-    /// Draws the fog composite inside the forward pass (after the sky). Leaves group 0
-    /// bound to the composite group: the caller rebinds the view group.
-    pub(super) fn draw_fog_composite(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
+    /// The fog composite's pipeline and bind group when the frame draws it (inside the
+    /// forward pass, after the sky, with the group at index 0).
+    pub(super) fn fog_composite<'a>(
+        &'a self,
         plan: &FxPlan,
-        targets: &Targets,
+        targets: &'a Targets,
         samples: u32,
-    ) -> bool {
-        if plan.vfog.is_none() {
-            return false;
-        }
-        let (Some(pipelines), Some(fx_targets)) = (&self.fx.pipelines, &targets.fx) else {
-            return false;
-        };
-        let (Some(pipeline), Some((_, group))) =
-            (pipelines.composite.get(&samples), &fx_targets.composite)
-        else {
-            return false;
-        };
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, group, &[]);
-        pass.draw(0..3, 0..1);
-        true
+    ) -> Option<(&'a wgpu::RenderPipeline, &'a wgpu::BindGroup)> {
+        plan.vfog?;
+        let pipelines = self.fx.pipelines.as_ref()?;
+        let (_, group) = targets.fx.as_ref()?.composite.as_ref()?;
+        Some((pipelines.composite.get(&samples)?, group))
     }
 
-    /// Keeps this frame's HDR image (after particles) as the next frame's reflection
-    /// source, with its mip chain.
+    /// Keeps this frame's HDR image as the next frame's reflection source, with its mip
+    /// chain: after the particles, or, with volumetric fog, after the sky (before the fog,
+    /// the transparents and the particles; see `encode_forward`).
     pub(super) fn encode_ssr_history(
         &self,
         encoder: &mut wgpu::CommandEncoder,

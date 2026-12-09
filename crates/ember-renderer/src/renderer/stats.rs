@@ -115,6 +115,16 @@ pub struct ShadowTileStats {
     pub rendered: bool,
 }
 
+/// Shadow passes a renderer rendered since it was created
+/// ([`super::Renderer::shadow_render_counts`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShadowRenderCounts {
+    /// Sun cascades rendered (each one layer of the cascaded shadow map).
+    pub cascades: u64,
+    /// Local-light atlas tiles rendered (a spot light's tile, a point light's cube face).
+    pub tiles: u64,
+}
+
 /// What the last rendered frame cost.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FrameStats {
@@ -135,6 +145,9 @@ pub struct FrameStats {
     pub cpu: Vec<CpuTiming>,
     /// The local-light shadow tiles of the last frame, light by light.
     pub local_shadow_tiles: Vec<ShadowTileStats>,
+    /// Sun shadow cascades rendered by the last frame (the others kept their depth: their
+    /// projection and casters did not change).
+    pub shadow_cascades_rendered: u32,
 }
 
 impl FrameStats {
@@ -513,24 +526,31 @@ fn ms(ticks: u64, period_ns: f32) -> f32 {
 }
 
 /// Milliseconds of the measured details: each span's start and end query
-/// (ticks of `period_ns`, backwards counts as zero).
+/// (ticks of `period_ns`, backwards counts as zero). A detail timed in
+/// several spans (the forward pass split around the reflection history
+/// times "Sky & fog" in both halves) reports their sum, in the order of its
+/// first span.
 pub(crate) fn detail_timings(
     ticks: &[u64],
     spans: &[(usize, u32)],
     period_ns: f32,
 ) -> Vec<PassTiming> {
-    spans
-        .iter()
-        .filter_map(|&(detail, start)| {
-            let (name, _) = GPU_DETAILS.get(detail)?;
-            let a = ticks.get(start as usize)?;
-            let b = ticks.get(start as usize + 1)?;
-            Some(PassTiming {
-                name,
-                ms: ms(b.saturating_sub(*a), period_ns),
-            })
-        })
-        .collect()
+    let mut out: Vec<(usize, PassTiming)> = Vec::new();
+    for &(detail, start) in spans {
+        let (Some((name, _)), Some(a), Some(b)) = (
+            GPU_DETAILS.get(detail),
+            ticks.get(start as usize),
+            ticks.get(start as usize + 1),
+        ) else {
+            continue;
+        };
+        let t = ms(b.saturating_sub(*a), period_ns);
+        match out.iter_mut().find(|(d, _)| *d == detail) {
+            Some((_, p)) => p.ms += t,
+            None => out.push((detail, PassTiming { name, ms: t })),
+        }
+    }
+    out.into_iter().map(|(_, p)| p).collect()
 }
 
 /// Per-group milliseconds from consecutive timestamps (ticks of
@@ -611,5 +631,22 @@ mod tests {
                 .count(),
             crate::shadow::MAX_CASCADES
         );
+    }
+
+    #[test]
+    fn a_detail_timed_twice_reports_the_sum() {
+        let mut ticks = vec![0u64; MARKS as usize];
+        ticks.extend([100, 300, 300, 350, 1000, 1500]);
+        let spans = [
+            (DETAIL_OPAQUE + 2, MARKS),
+            (DETAIL_OPAQUE + 3, MARKS + 2),
+            (DETAIL_OPAQUE + 2, MARKS + 4),
+        ];
+        let d = detail_timings(&ticks, &spans, 1000.0);
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[0].name, "Sky & fog");
+        assert!((d[0].ms - 0.7).abs() < 1e-6);
+        assert_eq!(d[1].name, "Transparent draws");
+        assert!((d[1].ms - 0.05).abs() < 1e-6);
     }
 }

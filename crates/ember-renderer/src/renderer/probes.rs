@@ -14,6 +14,11 @@
 //! not disturb the next frame. Probes are captured without other probes (one bounce) and
 //! without particles, debug lines, bloom, eye adaptation or depth of field.
 //!
+//! The six faces of a capture are one *capture session* ([`Renderer::begin_capture`]):
+//! they prepare the frame's draws once, share omnidirectional sun cascades and the local
+//! lights chosen around the capture point (`shadow.rs`), so the shadow maps are rendered
+//! by the first face and kept by the other five.
+//!
 //! Every probe keeps its own cubemaps, but the shader samples the (up to four) probes of a
 //! frame from two cube arrays, the probe atlas: separate cubemaps would need eight more
 //! sampled textures than the WebGPU per-stage limit leaves. A probe is copied into its atlas
@@ -305,6 +310,7 @@ impl Renderer {
     /// outputs raw radiance.
     pub(super) fn begin_capture(&mut self) -> Option<crate::targets::Targets> {
         let saved = self.targets.take();
+        self.capture_session = self.capture_session.wrapping_add(1);
         self.lighting_group = None;
         self.tonemap_group = None;
         self.tonemap_dof_group = None;

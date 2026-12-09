@@ -17,8 +17,9 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
                           ▼
    (probe atlas copies) → sun cascades + local shadow atlas → depth/normal prepass (→ MSAA
    resolve) → SSAO input + SSAO + bilateral blur (→ linear depth → volumetric fog inject + integrate)
-   → forward PBR + area lights + irradiance volumes + reflections + outlines + fog + sky
-   + transparents (MSAA) → particles (MSAA, then resolve) (→ reflection history) → eye adaptation → bloom chain → depth of field (tiles,
+   → forward PBR + area lights + irradiance volumes + reflections + outlines + sky
+   (→ reflection history, with volumetric fog) + fog + transparents (MSAA) → particles (MSAA,
+   then resolve) (→ reflection history, without) → eye adaptation → bloom chain → depth of field (tiles,
    dilate, gather) → tonemap + grading + LUT
    (→ FXAA) → wireframe overlay + debug lines → target view
 ```
@@ -171,7 +172,7 @@ strip parsing).
 | 3a | SSAO input | `Rgba16Float`, half resolution | Packs the normal and linear view depth of the top-left full-resolution pixel of each 2×2 block into one texel. The occlusion spiral and both blurs read this instead of the full-resolution depth and normal targets: one small fetch per tap from a texture a quarter the size (it stays in cache), and depth is unprojected once per pixel instead of once per tap |
 | 3 | SSAO | `R8Unorm` raw, half resolution | Computed at half resolution from the packed input (a quarter of the full-resolution cost, as in most engines). 4–32 samples (default 16) on a golden-angle spiral inside the screen projection of a view-space sphere of `radius`, rotated per pixel by interleaved gradient noise. Each sample is the visible surface point there; it occludes by the sine of its elevation above the receiver's tangent plane (normal-aware, flat surfaces never self-occlude) with a range falloff. Calibrated so a 90° crease reads ≈ 0.5; `intensity` is an exponent |
 | 3b | SSAO blur | `R8Unorm` half then full resolution | Separable 7-tap bilateral Gaussian (horizontal at half resolution, then vertical writing full resolution) weighted by linear-depth and normal similarity (taps from the packed input, the vertical pass's centre from the full-resolution targets), so noise disappears and the half-resolution term is upsampled without bleeding across silhouettes or creases. A packed texel holds the top-left pixel of its 2×2 block, so a pixel in a block's right column blurs the next block's column when its depth is closer (otherwise a silhouette between them would reject every tap). With SSAO disabled the target is cleared to 1 |
-| 4 | Forward PBR + fog + sky + transparents | `Rgba16Float` HDR (multisampled with MSAA, resolved at the end), depth loaded from the prepass | Cook-Torrance GGX, height-correlated Smith visibility, Schlick Fresnel, Lambert diffuse. Sun with 16-tap Poisson PCF over blended cascades; up to 4 extra directional lights; up to 64 point + 64 spot lights in one loop (spot cone `saturate(cos θ · scale + offset)²`), atlas shadows with 16-tap PCF clamped to the tile. Both filters stop after five taps (the four outermost and one at the centre) when those agree, so only penumbra fragments pay for all sixteen; the centre tap keeps the shadows of casters narrower than the kernel. Split-sum IBL with multiple-scattering energy compensation (Fdez-Agüera), environment rotated and tinted; inside reflection probe volumes the probes replace the sky (see *Reflection probes*). SSAO and occlusion textures affect ambient and IBL light plus specular occlusion; `direct_lighting_strength` of the SSAO also darkens direct light. Fog is applied per fragment (see *Fog*). Toon and rim shading are part of this shader; outline hulls are drawn right after the opaque batches (see *Stylised materials*). The sky is a fullscreen triangle at depth 0 with the same rotation, tint and (height-integrated) fog. Alpha-blended draws follow in the same pass (see *Transparency*) |
+| 4 | Forward PBR + fog + sky + transparents | `Rgba16Float` HDR (multisampled with MSAA, resolved at the end), depth loaded from the prepass | Cook-Torrance GGX, height-correlated Smith visibility, Schlick Fresnel, Lambert diffuse. Sun with 16-tap Poisson PCF over blended cascades; up to 4 extra directional lights; up to 64 point + 64 spot lights in one loop (spot cone `saturate(cos θ · scale + offset)²`), atlas shadows with 16-tap PCF clamped to the tile. Both filters stop after five taps (the four outermost and one at the centre) when those agree, so only penumbra fragments pay for all sixteen; the centre tap keeps the shadows of casters narrower than the kernel. Split-sum IBL with multiple-scattering energy compensation (Fdez-Agüera), environment rotated and tinted; inside reflection probe volumes the probes replace the sky (see *Reflection probes*). SSAO and occlusion textures affect ambient and IBL light plus specular occlusion; `direct_lighting_strength` of the SSAO also darkens direct light. Fog is applied per fragment (see *Fog*). Toon and rim shading are part of this shader; outline hulls are drawn right after the opaque batches (see *Stylised materials*). The sky is a fullscreen triangle at depth 0 with the same rotation, tint and (height-integrated) fog. Alpha-blended draws follow in the same pass (see *Transparency*). With screen-space reflections and volumetric fog both on, the pass is split after the sky: the reflection history is taken there, before the fog (see *Indirect, area and volumetric lighting*) |
 | 4a | Particles and trails | `Rgba16Float` HDR (multisampled with MSAA, then resolved), scene depth as a load/store attachment (never written: the pipelines have depth writes off) | A fullscreen pass first copies the scene depth into an `R32Float` image (each pixel's farthest sample with MSAA) for the soft fade, so the particle pass never samples its own depth attachment. Billboards and trail strips then draw in one pass, interleaved back to front. With MSAA they draw into the multisampled colour before its resolve, so silhouettes in front of them stay anti-aliased (see *Particles*). Skipped when there are no particle or trail draws and in the overdraw view |
 | 4b | Eye adaptation | Compute (one 16×16 workgroup) | Only when enabled: see *Eye adaptation* |
 | 5 | Bloom | Half-resolution `Rgba16Float` mip chain (≤ 6 levels) | Prefilter: 13-tap downsample with Karis average, exposure (incl. eye adaptation) and soft-knee threshold. Downsample: 13-tap (Call of Duty: Advanced Warfare). Upsample: 9-tap tent, additive blend |
@@ -226,6 +227,24 @@ strip parsing).
   is packed again from empty). Rendering a tile forgets the cached tiles it overlaps. Skinned or morphed casters and casters with a custom shader make a tile
   render every frame (their depth can change while the draw does not). A five-torch dungeon
   (`projects/brackeys3d`) went from 30 cube faces per frame to none once the level settled.
+- **Reused cascades.** The sun's cascades follow the camera, but a still camera over a
+  still scene (an editor viewport, a paused game, a cutscene's held shot) renders the same
+  depth every frame. Each layer of the cascaded shadow map remembers the view-projection
+  and the hash of the casters it was rendered from (as local tiles do), and a cascade whose
+  projection and casters are unchanged keeps its depth; skinned, morphed or custom-shaded
+  casters make it render every frame. `FrameStats::shadow_cascades_rendered` counts the
+  cascades the last frame rendered, `Renderer::shadow_render_counts()` the cascades and
+  tiles rendered since creation (captures included).
+- **Shadows of captures.** Reflection probe captures and irradiance bakes render six 90°
+  views from one point. Their sun cascades are *omnidirectional*: spheres of the split
+  distances around the capture point, which all six faces share (the shader then picks the
+  cascade by distance instead of view depth), with centres snapped to a world grid of a
+  quarter of their radius (the radius grows to cover the snap) so neighbouring probes of a
+  bake share the outer cascades. Local lights are chosen around the capture point instead
+  of in each face's frustum, so every face keeps the tiles the first one rendered. The
+  faces of one capture also prepare the frame's draws once and trust the shadow caches
+  without hashing the casters again. A capture renders one set of cascades and each
+  shadowed light's tiles once, not once per face.
 - **Shadow filtering.** Tiles are widened by the PCF kernel so filtering never leaves a tile
   (point faces use a slightly wider than 90° field of view). Receivers are offset along the
   normal (`normal_bias` texels, growing at grazing angles) and towards the light (`depth_bias`
@@ -389,7 +408,9 @@ off by default.
 
 `Renderer::frame_stats()` reports the last frame (reflection probe captures excluded):
 `draw_calls` and `triangles` count the mesh draws of the shadow, depth prepass, forward and
-outline passes (instances included; full-screen passes are not counted), and `gpu_passes`
+outline passes (instances included; full-screen passes are not counted),
+`shadow_cascades_rendered` the sun cascades rendered (unchanged ones keep their depth, see
+*Reused cascades*), and `gpu_passes`
 holds the GPU time of seven pass groups (`GPU_PASS_GROUPS`: shadows, depth prepass, ambient
 occlusion, opaque & transparent, particles, post (exposure, bloom, DoF), tone map & output).
 A pass added to `encode_passes` counts towards the group it is encoded in. `gpu_details` times
@@ -397,8 +418,9 @@ the passes inside the groups that usually dominate (`GPU_DETAILS`): every shadow
 the local-light shadow atlas (separate passes, measured wherever the groups are), and the
 forward pass's draw groups (opaque, outlines, sky & fog, transparent), which share one render
 pass and are measured only where the device writes timestamps inside passes
-(`TIMESTAMP_QUERY_INSIDE_PASSES`; not with marker passes). A frame lists the details it drew
-(no cascades without a shadowing sun); detail timestamps follow the group marks in the same
+(`TIMESTAMP_QUERY_INSIDE_PASSES`; not with marker passes; when the forward pass is split
+around the reflection history, "Sky & fog" sums both halves). A frame lists the details it drew
+(no cascades without a shadowing sun, none that kept their depth); detail timestamps follow the group marks in the same
 query set and a frame resolves only the queries it wrote. Like the groups, nothing of this
 runs while timing is off. `cpu` holds the
 wall-clock time of the renderer's CPU phases (`renderer: prepare` with its sub-phases
@@ -650,7 +672,10 @@ The module docs of `lighting.rs` explain the choices; in short:
   screen effects off) and projects them onto spherical harmonics in a compute pass;
   `step_irradiance_bake_faces` counts cube faces instead and may stop between the faces
   of a probe, so a host can keep a step within its frame budget even when one probe (six
-  renders, each redrawing the shadow maps its view needs) costs more. The
+  renders) costs more. The faces of a probe share its shadow maps and prepared draws (see
+  *Shadows of captures*): on `projects/tps_demo` (3,400 draws, 14 shadowed spot lights) a
+  probe went from 7.35 to 2.95 ms (`lighting_perf::tps_demo_bake_cost`: 6 × 3 × 6 probes,
+  16² faces), most of it the CPU work of culling and recording six views. The
   first bounce sees the volume black, so a closed room gets no sky light; each later bounce
   sees the previous one. Back faces of one-sided surfaces mark probes inside geometry as
   invalid. The result is read back with `map_async` and picked up by a later call: nothing
@@ -694,7 +719,15 @@ The module docs of `lighting.rs` explain the choices; in short:
 - **Screen-space reflections.** Surfaces smoother than `max_roughness` march their
   reflection ray through the linear depth (16, 32 or 64 steps by `quality`, up to
   `max_distance`, `thickness` for hits) and read the hit from the previous frame's HDR
-  image, reprojected; rougher surfaces read blurrier mips of it. Where the ray misses, the
+  image, reprojected; rougher surfaces read blurrier mips of it. That history is taken
+  after the particles, or, with volumetric fog on, before the fog: the forward pass is
+  split after the sky and the opaque scene and the sky are kept, unfogged (the reflecting
+  surface fogs what it reflects along its own view ray; a fogged history fogged
+  reflections twice). Transparents and particles are then not in the reflections (they
+  fog themselves). The split costs a pass boundary, and with MSAA a second resolve: on the
+  sandbox at 1920 × 1080 (RTX 3080, `lighting_perf`) reflections and fog together went
+  from 1.31 to 1.38 ms without MSAA and from 1.60 to 1.71 ms with 4× MSAA. Analytic fog
+  stays in the history (as in Godot, whose reflections read the fogged opaque image). Where the ray misses, the
   result fades to the reflection probes or the sky, also towards the screen edges, the end
   of the ray and the roughness cut-off. The steps are offset by a per-pixel noise that
   stays fixed from frame to frame: the reflections are not accumulated over frames, so a
@@ -1550,10 +1583,9 @@ WGPU_BACKEND=gl cargo test -p ember-renderer` (llvmpipe OpenGL).
   particles take no local light shadows.
 - Screen-space reflections only show what is on screen: off-screen and hidden objects fall
   back to the reflection probes or the sky, and the reflection fades at the screen edges.
-  They lag the image by one frame. With volumetric fog on, the history they read already
-  has the fog composited, so a reflection seen through fog is fogged along the reflected
-  path and again along the view ray (slightly too hazy); capturing the history before
-  the fog would need the forward pass split in two.
+  They lag the image by one frame. With volumetric fog on they do not show transparents or
+  particles (the history is taken before them), and the fog along the reflected path
+  itself is not simulated (the froxel grid only follows view rays).
 - Irradiance volumes are static: a bake sees the scene as it is, moving lights or objects do
   not update it, and dynamic objects receive but do not contribute bounce light. L1
   harmonics hold smooth light only; probes spaced wider than a wall is thick can leak light

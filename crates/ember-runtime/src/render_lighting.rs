@@ -460,8 +460,8 @@ impl IrradianceBaker {
     /// How many cube face captures (six per probe) fit in `budget`, judged by the cost of
     /// the captures so far (one before anything was measured; always at least one, so a
     /// bake progresses even when a single face costs more than the budget). Steps end
-    /// between faces, so a scene whose probes cost several budgets (six shadowed renders
-    /// each) still keeps each frame's step near the budget.
+    /// between faces, so a scene whose probes cost several budgets (six renders each) still
+    /// keeps each frame's step near the budget.
     #[must_use]
     pub fn faces_within(&self, budget: Duration) -> u32 {
         match self.face_cost {

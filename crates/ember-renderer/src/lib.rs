@@ -67,7 +67,8 @@ pub use lut::{ColorLut, LutInput};
 pub use renderer::{
     CpuTiming, FrameStats, GPU_DETAILS, GPU_PASS_GROUPS, GPU_TIMING_LEASE_FRAMES, GpuTiming,
     ImportedModel, ImportedNode, MAX_DECALS, MAX_FRAME_MESH_INSTANCES, PROCEDURAL_SKY_SIZE,
-    PassTiming, PreparedFrame, QueueGate, Renderer, ShadowTileStats, srgb_to_linear,
+    PassTiming, PreparedFrame, QueueGate, Renderer, ShadowRenderCounts, ShadowTileStats,
+    srgb_to_linear,
 };
 pub use texture_options::TextureOptions;
 pub use uniforms::{MAX_DIRECTIONAL_LIGHTS, MAX_POINT_LIGHTS, MAX_SHADOW_TILES, MAX_SPOT_LIGHTS};
