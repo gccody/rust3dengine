@@ -30,7 +30,7 @@ contributor. Read it before changing code.
 | `projects/truck_town` | Port of Godot's MIT "Truck Town" vehicle demo (minivan, trailer truck, tow truck on a chain; moods, HUD; town assets CC-BY-4.0) comparing raycast vehicles, joints and rendering with Godot 4.7/Jolt (`crates/ember-runtime/tests/truck_town.rs` plays the menu, moods and every vehicle's autopilot loop); `tools/make_assets.py`/`make_scene.py` regenerate it from the demo, `tools/bench.sh` benchmarks both engines (results in its README) |
 | `projects/tps_demo` | Port of Godot's TPS demo (MIT code, CC-BY 3.0 assets): the reactor level with baked irradiance, a third-person player (root-motion blend spaces, additive aim layers, spring-arm camera) and laser-firing red robots, comparing a large lit level and skinned characters with Godot 4.7 (`crates/ember-runtime/tests/tps_demo.rs` plays the player, the robots and the respawns); `tools/make_assets.py`/`make_scene.py` regenerate it from the demo via a headless Godot export, `tools/bench.sh` benchmarks both engines (results in its README) |
 | `third_party/` | Patched copies of upstream crates wired in by `[patch.crates-io]` (rapier3d: parallel pile-up colouring, batched pair registration, per-worker touch lists); what changed, why, and how to update in `third_party/README.md` |
-| `tools/build_dist.py` | Distribution build (into `target/dist-build`): a self-contained editor folder (`dist/ember-<version>-<os>/`, swapped in only when complete) with stripped `dist`-profile players for every target this machine can build in `players/<target>/` (found by the export dialog/CLI/RPC), build-machine paths remapped; `--install-targets` lets it run `rustup target add` |
+| `tools/build_dist.py` | Distribution build (into `target/dist-build`): a self-contained editor folder (`dist/ember-<version>-<os>/`, swapped in only when complete) with `dist`-profile players for every target this machine can build in `players/<target>/` (found by the export dialog/CLI/RPC), build-machine paths remapped; `--os windows` cross-builds the Windows editor package on Linux/macOS; `--install-targets` lets it run `rustup target add` |
 | `tools/vdesk` | Private virtual desktop (Xvfb + xfwm4 + XTEST + ffmpeg) to drive and screenshot the real GUI in tests and reviews; `ime_test.py` drives `ember-player` through a real input method (IBus on a private bus; `crates/ember-runtime/tests/ime_vdesk.rs`, ignored by default) |
 | `docs/` | `getting-started.md` (tutorial), `architecture.md`, `scripting-api.md`, `rpc.md`, `renderer.md`, `profiling.md` (frame profiler: `EMBER_PROFILE`, `profiler.*` RPC, Perfetto traces), `movie.md` (fixed-rate offscreen recording: `ember-player --write-movie`), `ui.md` (game UI guide), `navigation.md`, `spark/spec.md` (grammar), `spark/coming-from-lua.md`, `spark/abi.md` (host ABI), `spark/jit.md` (native-code tier); `backlog.md` (open findings from reviews and user tests) |
 | `.claude/skills/` | Task-specific playbooks (development, Spark scripting, building games through the editor API) |
@@ -70,7 +70,10 @@ cargo run -p ember-editor -- export --project projects/sandbox --out dist/sandbo
   with a `// SAFETY:` comment explaining the invariants. The only current
   use: `ember_runtime::display::apply_env` (process-start environment setup
   so the editor/player find the desktop session without user-set variables),
-  called once as the first statement of each binary's `main`, and the Spark
+  called once as the first statement of each binary's `main`;
+  `ember_runtime::console::attach_parent_console` (one Win32
+  `AttachConsole` call, Windows only, so the GUI-subsystem release player
+  can print `--version`/`--help` in a terminal); and the Spark
   JIT tier `crates/spark/src/jit/` (`#![allow(unsafe_code)]` on that module
   tree only: calling Cranelift-generated code and rebuilding references in
   its helpers; safety argument in `docs/spark/jit.md`). Test-only: the

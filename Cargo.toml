@@ -172,17 +172,19 @@ codegen-units = 1
 strip = "debuginfo"
 
 # Binaries that ship to players and users (`tools/build_dist.py`): the
-# release profile with whole-program LTO and no debug info or symbol table.
-# Measured Linux player: 233 MB debug build, 31 MB with `release` (thin LTO,
-# symbols kept), 25 MB with `dist` (Windows player 23 MB, editor 37 MB).
-# A cold `dist` build of editor + both players took ~16 min on a busy
-# 20-core machine.
+# release profile with whole-program LTO and no debug info. The symbol table
+# stays, so crash-report backtraces name the functions (std symbolizes from
+# it on Linux and on Windows/MinGW alike). Measured players (2026-12): Linux
+# 44.2 MB with symbols vs 38.1 MB without (16.8 vs 15.9 MB gzipped),
+# Windows 41.4 vs 35.8 MB (15.9 vs 15.1 MB gzipped): +0.8 MB per download.
+# A debug build is ~233 MB. A cold `dist` build of one player takes ~7 min
+# on a busy 20-core machine.
 [profile.dist]
 inherits = "release"
 lto = "fat"
 codegen-units = 1
 debug = false
-strip = true
+strip = "debuginfo"
 
 [profile.bench]
 debug = true

@@ -33,6 +33,7 @@ mod bindings_shaders;
 pub mod bindings_ui;
 mod bindings_vehicle;
 pub mod build_info;
+pub mod console;
 pub mod crash;
 pub mod decals;
 pub mod display;

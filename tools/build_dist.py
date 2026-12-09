@@ -3,8 +3,8 @@
 
 People who download the editor must be able to export games for every
 system without installing Rust. This script builds, with cargo's `dist`
-profile (release + whole-program LTO, no debug info, stripped; see the root
-Cargo.toml), the editor, `ember-ctl` and an `ember-player` for every target
+profile (release + whole-program LTO, no debug info; the symbol table stays
+so crash-report backtraces name functions; see the root Cargo.toml), the editor, `ember-ctl` and an `ember-player` for every target
 this machine can build, and lays them out the way the editor's export code
 looks for them (`ember_runtime::export_targets::player_candidates`):
 
@@ -18,7 +18,12 @@ looks for them (`ember_runtime::export_targets::player_candidates`):
         dist-info.json              what was built, sizes, build markers
 
 Targets: the host system always; Windows from Linux or macOS through the
-`x86_64-pc-windows-gnu` Rust target and MinGW-w64. A missing Rust target is
+`x86_64-pc-windows-gnu` Rust target and MinGW-w64.
+
+`--os windows` on Linux or macOS cross-builds the editor package itself for
+Windows (`dist/ember-<version>-windows/` with `ember-editor.exe`, `ember-ctl.exe`
+and the same players: Windows, plus the build machine's own), so one Linux
+machine produces the downloads for both systems. A missing Rust target is
 added with rustup only when you agree: pass --install-targets, or answer
 the question when running in a terminal. MinGW must be installed: `sudo apt
 install gcc-mingw-w64-x86-64`. macOS players need Apple's SDK and only
@@ -42,6 +47,7 @@ Usage:
     python3 tools/build_dist.py                     # build + assemble
     python3 tools/build_dist.py --targets linux     # host player only
     python3 tools/build_dist.py --require windows   # fail if Windows can't build
+    python3 tools/build_dist.py --os windows        # Windows editor package (cross-built)
     python3 tools/build_dist.py --install-targets   # rustup target add as needed
     python3 tools/build_dist.py --out /tmp/ember    # another output folder
     python3 tools/build_dist.py --layout            # print the plan as JSON
@@ -130,8 +136,30 @@ def planned_targets(host: str, wanted: list[str] | None) -> list[str]:
     return [t for t in candidates if t in wanted]
 
 
+def package_os(machine: str, wanted: str | None) -> str:
+    """The system the editor package is for: this machine's, or Windows
+    cross-built from Linux or macOS."""
+    if wanted is None:
+        return machine
+    wanted = wanted.strip().lower()
+    if wanted == machine or (wanted == "windows" and machine != "windows"):
+        return wanted
+    if wanted not in KNOWN_TARGETS:
+        raise DistError(f"unknown --os {wanted}: choose from {', '.join(KNOWN_TARGETS)}")
+    raise DistError(f"a {wanted} editor package cannot be built on {machine} "
+                    f"(this machine builds {machine}" + (" and windows" if machine != "windows" else "") + ")")
+
+
+def bin_dir(target_dir: Path, os_name: str, machine: str) -> Path:
+    """Where cargo puts the `dist` binaries for `os_name` built on `machine`."""
+    if os_name == machine:
+        return target_dir / PROFILE
+    return target_dir / WINDOWS_TRIPLE / PROFILE
+
+
 def layout(out: Path, host: str, targets: list[str]) -> dict:
-    """The folder this script produces, as a JSON-able plan."""
+    """The folder this script produces, as a JSON-able plan. `host` is the
+    system the package runs on."""
     sfx = exe_suffix(host)
     return {
         "out": str(out),
@@ -291,18 +319,24 @@ def check_out(out: Path) -> None:
 
 
 def fill(stage: Path, workspace: Path, target_dir: Path, host: str, targets: list[str],
-         skipped: dict[str, str], version: str) -> dict:
+         skipped: dict[str, str], version: str, machine: str | None = None) -> dict:
     """Copies the built binaries and docs into the empty folder `stage` and
-    checks every player; writes dist-info.json last and returns it."""
+    checks the editor and every player; writes dist-info.json last and
+    returns it. `host` is the system the package is for, `machine` the one
+    that built it (the same by default)."""
+    machine = machine or host
     plan = layout(stage, host, targets)
-    host_bins = target_dir / PROFILE
     sfx = exe_suffix(host)
     for name in ("ember-editor", "ember-ctl"):
-        shutil.copy2(host_bins / f"{name}{sfx}", stage / f"{name}{sfx}")
-    info = {"version": version, "host": host, "profile": PROFILE, "players": {}, "skipped": skipped}
+        dst = stage / f"{name}{sfx}"
+        shutil.copy2(bin_dir(target_dir, host, machine) / dst.name, dst)
+        found = executable_format(dst)
+        if found != host:
+            raise DistError(f"{dst.name} is a {found} executable, not a {host} one")
+    info = {"version": version, "host": host, "built_on": machine, "profile": PROFILE, "players": {},
+            "skipped": skipped}
     for t in targets:
-        src = host_bins if t == host else target_dir / WINDOWS_TRIPLE / PROFILE
-        src = src / f"ember-player{exe_suffix(t)}"
+        src = bin_dir(target_dir, t, machine) / f"ember-player{exe_suffix(t)}"
         dst = Path(plan["players"][t])
         dst.parent.mkdir(parents=True)
         shutil.copy2(src, dst)
@@ -324,7 +358,7 @@ def fill(stage: Path, workspace: Path, target_dir: Path, host: str, targets: lis
 
 
 def assemble(workspace: Path, target_dir: Path, out: Path, host: str, targets: list[str],
-             skipped: dict[str, str], version: str) -> dict:
+             skipped: dict[str, str], version: str, machine: str | None = None) -> dict:
     """Builds the dist folder as a temporary sibling of `out` and swaps it
     into place only when it is complete; until then (and if anything
     fails) the previous `out` stays as it was."""
@@ -337,7 +371,7 @@ def assemble(workspace: Path, target_dir: Path, out: Path, host: str, targets: l
             shutil.rmtree(leftover)
     stage.mkdir()
     try:
-        info = fill(stage, workspace, target_dir, host, targets, skipped, version)
+        info = fill(stage, workspace, target_dir, host, targets, skipped, version, machine)
     except BaseException:
         shutil.rmtree(stage, ignore_errors=True)
         raise
@@ -358,7 +392,7 @@ def main(argv: list[str]) -> int:
     extra = argv[argv.index("--") + 1:] if "--" in argv else []
     args = argv[:argv.index("--")] if "--" in argv else argv
     flags = {"--dry-run", "--layout", "--install-targets"}
-    valued = {"--out", "--targets", "--require"}
+    valued = {"--out", "--targets", "--require", "--os"}
     i = 0
     while i < len(args):
         if args[i] in valued:
@@ -381,26 +415,31 @@ def main(argv: list[str]) -> int:
 
     dry_run = "--dry-run" in args
     workspace = Path(__file__).resolve().parent.parent
-    host = host_os()
+    machine = host_os()
+    # The system the editor package is for; players are built for the
+    # machine and, cross-compiled, for Windows either way.
+    host = package_os(machine, option("--os"))
     version = workspace_version(workspace)
     out = Path(option("--out") or workspace / "dist" / f"ember-{version}-{host}").resolve()
     wanted_list = parse_targets(option("--targets"))
     required = parse_targets(option("--require")) or []
-    targets = planned_targets(host, wanted_list)
+    targets = planned_targets(machine, wanted_list)
     if "--layout" in args:
         print(json.dumps(layout(out, host, targets), indent=2))
         return 0
     if host not in targets:
-        raise DistError(f"the host target ({host}) is always built; it cannot be left out")
+        raise DistError(f"the package's own target ({host}) is always built; it cannot be left out")
     check_out(out)
 
     skipped: dict[str, str] = {}
-    if "windows" in targets and host != "windows":
+    if "windows" in targets and machine != "windows":
         why = windows_blocker("--install-targets" in args, dry_run)
+        if why and host == "windows":
+            raise DistError(f"a Windows editor package cannot be built here: {why}")
         if why:
             skipped["windows"] = why
             targets.remove("windows")
-    if host != "macos":
+    if machine != "macos":
         skipped["macos"] = "macOS players can only be built on a Mac (Apple's SDK)"
     for t in required:
         if t not in targets:
@@ -416,15 +455,25 @@ def main(argv: list[str]) -> int:
     env["EMBER_REMAPPED_BUILD"] = "1"
     target_dir = workspace.joinpath(*TARGET_DIR)
     base = ["cargo", "build", "--profile", PROFILE, "--target-dir", str(target_dir)] + config
-    run(base + ["-p", "ember-editor", "-p", "ember-runtime"] + extra, workspace, env, dry_run)
-    if "windows" in targets and host != "windows":
-        run(base + ["-p", "ember-runtime", "--bin", "ember-player", "--target", WINDOWS_TRIPLE] + extra,
-            workspace, env, dry_run)
+    editor = ["-p", "ember-editor", "--bin", "ember-editor", "--bin", "ember-ctl"]
+    player = ["-p", "ember-runtime", "--bin", "ember-player"]
+    cross = ["--target", WINDOWS_TRIPLE]
+    if host == machine:
+        run(base + editor + player + extra, workspace, env, dry_run)
+        if "windows" in targets and machine != "windows":
+            run(base + player + cross + extra, workspace, env, dry_run)
+    else:
+        # A Windows package from Linux or macOS: everything for Windows in
+        # one build, plus this machine's own player.
+        run(base + editor + player + cross + extra, workspace, env, dry_run)
+        if machine in targets:
+            run(base + player + extra, workspace, env, dry_run)
     if dry_run:
         print(json.dumps(layout(out, host, targets), indent=2))
         return 0
-    info = assemble(workspace, target_dir, out, host, targets, skipped, version)
-    print(f"\nEmber {version} editor for {host}: {out}")
+    info = assemble(workspace, target_dir, out, host, targets, skipped, version, machine)
+    built_on = "" if host == machine else f" (built on {machine})"
+    print(f"\nEmber {version} editor for {host}{built_on}: {out}")
     print(f"  editor            {mib(info['editor_bytes'])}")
     for t, p in info["players"].items():
         print(f"  players/{t:<9} {mib(p['bytes'])}  ({p['build'].get('profile')} profile, {p['build'].get('target')})")

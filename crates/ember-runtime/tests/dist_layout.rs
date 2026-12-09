@@ -6,7 +6,8 @@
 //! who downloaded the editor could no longer export, so this test asks the
 //! script for its layout (`--layout`, no build) and checks the export code
 //! finds every player in it. It also pins the `dist` profile: shipped
-//! players were 240 MB when they carried debug info.
+//! players were 240 MB when they carried debug info, and keep their symbol
+//! table so crash reports name functions.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -50,7 +51,7 @@ fn the_dist_profile_strips_and_optimises_shipped_binaries() {
     let dist = section(&toml, "profile.dist");
     for line in [
         "inherits=\"release\"",
-        "strip=true",
+        "strip=\"debuginfo\"",
         "debug=false",
         "lto=\"fat\"",
         "codegen-units=1",
@@ -173,8 +174,79 @@ with tempfile.TemporaryDirectory(dir=sys.argv[2]) as tmp:
     env = {}
     cfg = bd.rustflags_setup(env, ["a", "b c"])
     assert cfg == ["--config", 'build.rustflags=["a", "b c"]'], cfg
+    # A Windows editor package cross-built on Linux: the editor and the
+    # Windows player come from the cross target's folder, the Linux player
+    # from the native one.
+    win = td / bd.WINDOWS_TRIPLE / "dist"
+    win.mkdir(parents=True)
+    mz = b"MZ" + b"\0" * 64
+    for n in ("ember-editor.exe", "ember-ctl.exe"):
+        (win / n).write_bytes(mz)
+    (win / "ember-player.exe").write_bytes(mz + good[4:])
+    wout = tmp / "dist" / "ember-0.1.0-windows"
+    info = bd.assemble(ws, td, wout, "windows", ["linux", "windows"], {}, "0.1.0", "linux")
+    assert info["host"] == "windows" and info["built_on"] == "linux", info
+    assert (wout / "ember-editor.exe").read_bytes() == mz
+    assert (wout / "players/windows/ember-player.exe").is_file()
+    assert (wout / "players/linux/ember-player").read_bytes()[:4] == b"\x7fELF"
+    assert "ember-editor.exe" in (wout / "README.txt").read_text()
+    # A Linux editor where the Windows one belongs is refused.
+    (win / "ember-editor.exe").write_bytes(b"\x7fELF editor")
+    try:
+        bd.assemble(ws, td, wout, "windows", ["linux", "windows"], {}, "0.1.0", "linux")
+        raise SystemExit("expected failure")
+    except bd.DistError as e:
+        assert "not a windows one" in str(e), e
+    # Which packages a machine builds.
+    assert bd.package_os("linux", None) == "linux"
+    assert bd.package_os("linux", "Windows") == "windows"
+    assert bd.package_os("macos", "windows") == "windows"
+    for machine, wanted in (("linux", "macos"), ("windows", "linux"), ("linux", "beos")):
+        try:
+            bd.package_os(machine, wanted)
+            raise SystemExit(f"expected refusal of {wanted} on {machine}")
+        except bd.DistError as e:
+            print("refused:", e)
     print("all ok")
 "#;
+
+#[test]
+fn a_windows_editor_package_has_the_same_layout() {
+    let out = tempfile::tempdir().unwrap();
+    let dist = out.path().join("ember-dist");
+    let Some(python) = python() else {
+        eprintln!("skipping: no Python 3.7+ interpreter");
+        return;
+    };
+    if ExportTarget::host() == Some(ExportTarget::Windows) {
+        return;
+    }
+    let output = Command::new(python)
+        .arg("-B")
+        .arg(workspace().join("tools/build_dist.py"))
+        .args(["--layout", "--os", "windows", "--out"])
+        .arg(&dist)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(plan["host"], "windows");
+    assert!(
+        plan["editor"]
+            .as_str()
+            .unwrap()
+            .ends_with("ember-editor.exe")
+    );
+    let players = plan["players"].as_object().unwrap();
+    assert!(
+        players.contains_key("windows")
+            && players.contains_key(ExportTarget::host().unwrap().name())
+    );
+}
 
 #[test]
 fn the_dist_folder_is_swapped_in_only_when_complete() {

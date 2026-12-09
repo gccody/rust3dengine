@@ -566,7 +566,8 @@ next.
   different systems never mix.
 
 Every target needs an `ember-player` built for that system. Editors
-downloaded as a package (built with `tools/build_dist.py`) bring players
+downloaded as a package (built with `tools/build_dist.py`; the Windows
+package is cross-built on Linux with `--os windows`) bring players
 for Linux and Windows in their `players/` folder, and the dialog finds them
 automatically: choose a target and click **Export** — no Rust toolchain
 needed. The dialog shows the player it will ship, what kind of build it is
@@ -582,7 +583,8 @@ computer:
 | Any target | A prebuilt `ember-player` for that system, chosen in the **Player** field. The editor remembers it per target and refuses a player built for another system. |
 
 **Game size.** A release player (cargo's `dist` profile: whole-program
-optimisation, no debug information, stripped) is about 25 MB; a debug build
+optimisation, no debug information; function names are kept so crash
+reports are readable) is about 40 MB (16 MB zipped); a debug build
 of the same player is about 233 MB and much slower. Every player records
 how it was built, and the dialog (like `ember-editor export` and the
 `export.game` RPC) warns before shipping a debug player, says how big it
