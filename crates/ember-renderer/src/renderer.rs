@@ -472,6 +472,8 @@ pub struct Renderer {
     pipelines: Pipelines,
     samplers: Samplers,
     mipgen: MipGenerator,
+    /// Block-compressed textures can be uploaded (see [`Self::block_compression`]).
+    block_compression: bool,
     ibl: IblGenerator,
     environment: Environment,
 
@@ -744,6 +746,9 @@ impl Renderer {
             output_format,
             samplers,
             mipgen,
+            block_compression: device
+                .features()
+                .contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
             ibl,
             environment,
             meshes: Pool::default(),
@@ -1132,6 +1137,46 @@ impl Renderer {
         )
     }
 
+    /// Whether block-compressed textures ([`crate::texture_compress`]) can be uploaded:
+    /// the device supports BC formats and compression was not turned off with
+    /// [`Self::set_block_compression`]. Hosts upload RGBA8 otherwise.
+    #[must_use]
+    pub fn block_compression(&self) -> bool {
+        self.block_compression
+    }
+
+    /// Turns the use of block-compressed textures off (`false`: every texture, including
+    /// the compressed images of glTF models, uploads as RGBA8) or back on where the device
+    /// supports it. Already uploaded textures are not changed.
+    pub fn set_block_compression(&mut self, ctx: &GpuContext, on: bool) {
+        self.block_compression = on
+            && ctx
+                .device
+                .features()
+                .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+    }
+
+    /// Uploads a block-compressed texture with its mip levels.
+    ///
+    /// # Errors
+    /// Block compression is unavailable ([`Self::block_compression`]), the texture's levels
+    /// do not match its size, or it exceeds the device limits.
+    pub fn create_compressed_texture(
+        &mut self,
+        ctx: &GpuContext,
+        texture: &crate::texture_compress::CompressedTexture,
+    ) -> Result<TextureHandle, RenderError> {
+        if !self.block_compression {
+            return Err(RenderError::InvalidInput(
+                "block-compressed textures are not available on this device".into(),
+            ));
+        }
+        let texture =
+            gpu_util::upload_compressed(&ctx.device, &ctx.queue, texture, "user texture")?;
+        let (index, generation) = self.textures.insert(texture);
+        Ok(TextureHandle { index, generation })
+    }
+
     /// Uploads tightly packed RGBA8 pixels with a full mip chain.
     pub fn create_texture_rgba8(
         &mut self,
@@ -1200,6 +1245,15 @@ impl Renderer {
             .map(|t| t.texture.mip_level_count())
     }
 
+    /// Storage format of a texture (`None` for unknown handles): RGBA8 or a
+    /// block-compressed format.
+    #[must_use]
+    pub fn texture_format(&self, texture: TextureHandle) -> Option<wgpu::TextureFormat> {
+        self.textures
+            .get(texture.index, texture.generation)
+            .map(|t| t.texture.format())
+    }
+
     /// Number of live textures.
     #[must_use]
     pub fn texture_count(&self) -> usize {
@@ -1252,14 +1306,19 @@ impl Renderer {
         model: &mut ImportedModel,
     ) -> Result<(), RenderError> {
         for tex in &scene.textures {
-            let handle = self.upload_texture(
-                ctx,
-                tex.image.width,
-                tex.image.height,
-                &tex.image.pixels,
-                tex.srgb,
-                tex.mipmaps,
-            )?;
+            let handle = match &tex.compressed {
+                Some(compressed) if self.block_compression => {
+                    self.create_compressed_texture(ctx, compressed)?
+                }
+                _ => self.upload_texture(
+                    ctx,
+                    tex.image.width,
+                    tex.image.height,
+                    &tex.image.pixels,
+                    tex.srgb,
+                    tex.mipmaps,
+                )?,
+            };
             model.textures.push(handle);
         }
         let to_params = |m: &GltfMaterial, textures: &[TextureHandle]| MaterialParams {

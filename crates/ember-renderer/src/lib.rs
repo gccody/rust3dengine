@@ -52,6 +52,7 @@ pub mod shadow;
 mod shadow_atlas;
 mod shadow_cache;
 mod targets;
+pub mod texture_compress;
 pub mod texture_options;
 pub mod trails;
 mod uniforms;

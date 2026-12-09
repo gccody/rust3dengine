@@ -78,6 +78,7 @@ Helpers you may call:
 |--------|-----|
 | `sample_material(slot, uv)`, `sample_material_grad(slot, uv, dx, dy)`, `sample_material_level(slot, uv, level)` | Sample the material's own textures. `slot` is `SLOT_BASE_COLOR`, `SLOT_METALLIC_ROUGHNESS`, `SLOT_NORMAL`, `SLOT_OCCLUSION` or `SLOT_EMISSIVE`. In `vertex`, only `sample_material_level` works. |
 | `sample_triplanar(slot, position, normal, scale, sharpness)` | Triplanar projection of a material texture. |
+| `unpack_normal_map(texel)` | The tangent-space normal stored in a normal-map texel (`sample_material(SLOT_NORMAL, uv)`): x and y from red and green, z rebuilt. Normal maps are usually block-compressed to two channels (BC5), so never read their blue channel. |
 | `tangent_to_world(input, n)` | A tangent-space normal (e.g. from a normal map) in world space. |
 | `pbr_light(input, s)` | The engine's PBR light response (inside `light`). |
 | `hash13`, `noise3`, `fbm3` | Stable pseudo-random values, value noise and four-octave noise. |

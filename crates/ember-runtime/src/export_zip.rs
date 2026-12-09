@@ -634,6 +634,7 @@ mod tests {
             bundle,
             asset_count: 1,
             baked_models: 0,
+            baked_textures: 0,
             bundle_bytes: 0,
             executable_bytes: 0,
             signed: false,

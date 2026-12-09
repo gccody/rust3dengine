@@ -1,4 +1,5 @@
-//! How an image becomes a GPU texture: colour space, largest edge and mipmaps.
+//! How an image becomes a GPU texture: colour space, largest edge, mipmaps and block
+//! compression ([`crate::texture_compress`]).
 //!
 //! Projects keep source art at full resolution and choose per texture what the game loads
 //! (a 4K rock texture loaded at 1K on a small prop, a pixel-art sprite without mipmaps). The
@@ -28,6 +29,24 @@ pub struct TextureOptions {
     pub max_size: Option<u32>,
     /// Generate a full mipmap chain on the GPU (otherwise one level).
     pub mipmaps: bool,
+    /// GPU block compression ([`crate::texture_compress`]); [`BlockCompression::None`]
+    /// uploads RGBA8.
+    pub compression: BlockCompression,
+}
+
+/// The GPU block-compressed format a texture is stored in (see
+/// [`crate::texture_compress`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BlockCompression {
+    /// Uncompressed RGBA8 (4 bytes per texel).
+    #[default]
+    None,
+    /// BC7: RGBA at 1 byte per texel (colour and packed data maps).
+    Bc7,
+    /// BC5: two channels (red and green) at 1 byte per texel, each with the precision of a
+    /// BC4 block: tangent-space normal maps, whose third component the shaders
+    /// reconstruct.
+    Bc5,
 }
 
 impl TextureOptions {
@@ -36,12 +55,14 @@ impl TextureOptions {
         srgb: true,
         max_size: None,
         mipmaps: true,
+        compression: BlockCompression::None,
     };
     /// Linear data with mipmaps at full size (normal, metallic-roughness, occlusion).
     pub const DATA: Self = Self {
         srgb: false,
         max_size: None,
         mipmaps: true,
+        compression: BlockCompression::None,
     };
 
     /// The defaults for a colour (`srgb`) or data texture.
@@ -90,9 +111,21 @@ pub fn fit_image(image: Rgba8Image, options: &TextureOptions) -> Rgba8Image {
     fit_image_with(image, options, true)
 }
 
+/// `image` resampled to exactly `width × height` with the filtering of [`fit_image`]
+/// (colour in linear light when `srgb`). Returned unchanged when it already has that size.
+#[must_use]
+pub fn resize_image(image: Rgba8Image, width: u32, height: u32, srgb: bool) -> Rgba8Image {
+    resample(image, (width.max(1), height.max(1)), srgb, true)
+}
+
 /// [`fit_image`], optionally without the block pre-filter (the reference in tests).
 fn fit_image_with(image: Rgba8Image, options: &TextureOptions, prefilter: bool) -> Rgba8Image {
-    let (w, h) = options.fitted_size(image.width, image.height);
+    let size = options.fitted_size(image.width, image.height);
+    resample(image, size, options.srgb, prefilter)
+}
+
+/// Resamples `image` to `(w, h)` (see [`fit_image`]).
+fn resample(image: Rgba8Image, (w, h): (u32, u32), srgb: bool, prefilter: bool) -> Rgba8Image {
     if (w, h) == (image.width, image.height) {
         return image;
     }
@@ -106,7 +139,7 @@ fn fit_image_with(image: Rgba8Image, options: &TextureOptions, prefilter: bool) 
     } else {
         1
     };
-    if options.srgb {
+    if srgb {
         let lut: Vec<f32> = (0..=255u8)
             .map(|v| srgb_to_linear([v, 0, 0, 0]).x)
             .collect();
@@ -307,6 +340,7 @@ mod tests {
                 srgb,
                 max_size: Some(100),
                 mipmaps: true,
+                compression: BlockCompression::None,
             };
             assert!(prefilter_factor((1000, 600), o.fitted_size(1000, 600)) > 1);
             let fast = fit_image(gradient.clone(), &o);

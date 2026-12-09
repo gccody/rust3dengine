@@ -148,9 +148,12 @@ impl GpuContext {
             label: Some("ember device"),
             // Adapter-specific format features unlock MSAA sample counts besides 4 (2x, 8x)
             // where the hardware supports them; timestamp queries (where available) time
-            // the passes for the statistics overlay. Everything else stays WebGPU-portable.
+            // the passes for the statistics overlay; BC texture compression (every desktop
+            // GPU) stores textures in a quarter of the memory. Everything else stays
+            // WebGPU-portable.
             required_features: adapter.features()
                 & (wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+                    | wgpu::Features::TEXTURE_COMPRESSION_BC
                     | crate::renderer::TIMING_FEATURES),
             required_limits: Self::required_limits(adapter),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),

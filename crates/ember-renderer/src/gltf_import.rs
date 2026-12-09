@@ -140,6 +140,12 @@ pub struct GltfTexture {
     /// Upload with a mipmap chain (always `true` from the importer; the host may turn it off
     /// from the external image's import settings).
     pub mipmaps: bool,
+    /// Sampled as a tangent-space normal map (the material's normal slot), which decides
+    /// its compressed format.
+    pub normal: bool,
+    /// The image block-compressed by the host ([`crate::texture_compress`]; never set by
+    /// the importer). Uploaded instead of [`Self::image`] where the device supports it.
+    pub compressed: Option<crate::texture_compress::CompressedTexture>,
 }
 
 /// One triangle-list primitive.
@@ -432,11 +438,12 @@ pub(crate) fn parse_gltf_with_budget(
         .collect();
     let buffer_data = |buffer: gltf::Buffer<'_>| buffers.get(buffer.index()).copied();
 
-    // Textures: decoded lazily per (image, color space) pair actually referenced.
+    // Textures: decoded lazily per (image, color space, normal map) actually referenced.
     let mut textures: Vec<GltfTexture> = Vec::new();
-    let mut texture_slots: HashMap<(usize, bool), usize> = HashMap::new();
+    let mut texture_slots: HashMap<(usize, bool, bool), usize> = HashMap::new();
     let mut texture_index = |texture: gltf::Texture<'_>,
                              srgb: bool,
+                             normal: bool,
                              tex_coord: u32|
      -> Result<Option<usize>, RenderError> {
         if tex_coord != 0 {
@@ -446,7 +453,7 @@ pub(crate) fn parse_gltf_with_budget(
             return Ok(None);
         }
         let image = webp_source(&texture, document).unwrap_or_else(|| texture.source());
-        let key = (image.index(), srgb);
+        let key = (image.index(), srgb, normal);
         if let Some(&slot) = texture_slots.get(&key) {
             return Ok(Some(slot));
         }
@@ -462,6 +469,8 @@ pub(crate) fn parse_gltf_with_budget(
             srgb,
             uri,
             mipmaps: true,
+            normal,
+            compressed: None,
         });
         texture_slots.insert(key, textures.len() - 1);
         Ok(Some(textures.len() - 1))
@@ -495,12 +504,13 @@ pub(crate) fn parse_gltf_with_budget(
             ),
         };
         if let Some(info) = pbr.base_color_texture() {
-            m.base_color_texture = texture_index(info.texture(), true, info.tex_coord())?;
+            m.base_color_texture = texture_index(info.texture(), true, false, info.tex_coord())?;
             m.uv_transforms[0] = info_transform(&info);
             m.samplers[0] = sampler_options(&info.texture());
         }
         if let Some(info) = pbr.metallic_roughness_texture() {
-            m.metallic_roughness_texture = texture_index(info.texture(), false, info.tex_coord())?;
+            m.metallic_roughness_texture =
+                texture_index(info.texture(), false, false, info.tex_coord())?;
             m.uv_transforms[1] = info_transform(&info);
             m.samplers[1] = sampler_options(&info.texture());
         }
@@ -510,7 +520,7 @@ pub(crate) fn parse_gltf_with_budget(
             } else {
                 1.0
             };
-            m.normal_texture = texture_index(normal.texture(), false, normal.tex_coord())?;
+            m.normal_texture = texture_index(normal.texture(), false, true, normal.tex_coord())?;
             m.samplers[2] = sampler_options(&normal.texture());
             m.uv_transforms[2] = extension_transform(
                 normal
@@ -520,7 +530,8 @@ pub(crate) fn parse_gltf_with_budget(
         }
         if let Some(occlusion) = material.occlusion_texture() {
             m.occlusion_strength = finite_unit(occlusion.strength(), 1.0);
-            m.occlusion_texture = texture_index(occlusion.texture(), false, occlusion.tex_coord())?;
+            m.occlusion_texture =
+                texture_index(occlusion.texture(), false, false, occlusion.tex_coord())?;
             m.samplers[3] = sampler_options(&occlusion.texture());
             m.uv_transforms[3] = extension_transform(
                 occlusion
@@ -529,7 +540,7 @@ pub(crate) fn parse_gltf_with_budget(
             );
         }
         if let Some(info) = material.emissive_texture() {
-            m.emissive_texture = texture_index(info.texture(), true, info.tex_coord())?;
+            m.emissive_texture = texture_index(info.texture(), true, false, info.tex_coord())?;
             m.uv_transforms[4] = info_transform(&info);
             m.samplers[4] = sampler_options(&info.texture());
         }

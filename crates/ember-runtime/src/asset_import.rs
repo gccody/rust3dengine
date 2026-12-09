@@ -23,13 +23,16 @@
 //! ([`import_pool`]) so it never holds up a frame's parallel work.
 //!
 //! Images referenced by an external `.gltf` file are separate assets: when one has its own
-//! `.import.ron`, its colour space, size and mipmap settings apply to the model's textures
-//! too; without one the model's material slots decide (with mipmaps), as for images
-//! embedded in the model.
+//! `.import.ron`, its colour space, size, mipmap and compression settings apply to the
+//! model's textures too. Images embedded in the model (and external ones without settings)
+//! follow the model: their colour space comes from the material slot, their largest size
+//! and compression from [`ModelImportSettings::texture_max_size`] and
+//! [`ModelImportSettings::texture_compression`]. Textures are block-compressed and cached
+//! by [`crate::texture_cache`].
 
 use ember_core::assets::{AssetSource, resolve_relative};
 use ember_core::import_settings::{
-    self, ModelImportSettings, NormalsImport, TangentsImport, TextureImportSettings,
+    self, ModelImportSettings, NormalsImport, TangentsImport, TextureImportSettings, TextureUse,
 };
 use ember_renderer::TextureOptions;
 use ember_renderer::geometry_cache;
@@ -116,33 +119,19 @@ pub fn mesh_processing(settings: &ModelImportSettings) -> MeshProcessing {
     }
 }
 
-/// The renderer upload options for texture settings, for a use that expects sRGB colour
-/// (`use_srgb`) or linear data.
-#[must_use]
-pub fn texture_options_for(
-    settings: &TextureImportSettings,
-    path: &str,
-    use_srgb: bool,
-) -> TextureOptions {
-    let s = settings.sanitized();
-    TextureOptions {
-        srgb: s.srgb(path, use_srgb),
-        max_size: s.max_size,
-        mipmaps: s.mipmaps,
-    }
-}
+pub use crate::texture_cache::{decode_texture, load_texture, texture_options_for};
 
-/// The upload options of the texture at `path` used as colour (`use_srgb`) or data, and the
-/// problem with its settings file when it has an unreadable one (defaults are used then).
+/// The upload options of the texture at `path` used as `usage`, and the problem with its
+/// settings file when it has an unreadable one (defaults are used then).
 pub fn texture_options(
     assets: &dyn AssetSource,
     path: &str,
-    use_srgb: bool,
+    usage: TextureUse,
 ) -> (TextureOptions, Option<String>) {
     match import_settings::texture_settings(assets, path) {
-        Ok(s) => (texture_options_for(&s, path, use_srgb), None),
+        Ok(s) => (texture_options_for(&s, path, usage), None),
         Err(e) => (
-            texture_options_for(&TextureImportSettings::default(), path, use_srgb),
+            texture_options_for(&TextureImportSettings::default(), path, usage),
             Some(e.to_string()),
         ),
     }
@@ -158,21 +147,6 @@ pub fn model_settings(
         Ok(s) => (s, None),
         Err(e) => (ModelImportSettings::default(), Some(e.to_string())),
     }
-}
-
-/// A texture image decoded and fitted to its import settings on the CPU (what the
-/// asynchronous loader does on its worker thread).
-///
-/// # Errors
-/// The image cannot be read or decoded.
-pub fn decode_texture(
-    assets: &dyn AssetSource,
-    path: &str,
-    options: &TextureOptions,
-) -> Result<Rgba8Image, String> {
-    let bytes = assets.read(path).map_err(|e| e.to_string())?;
-    let image = ember_renderer::image_data::decode_rgba8(&bytes).map_err(|e| e.to_string())?;
-    Ok(fit_image(image, options))
 }
 
 /// What a model parse produces besides the scene.
@@ -245,12 +219,54 @@ pub fn parse_model_with_progress(
     let mut warnings: Vec<String> = problem.into_iter().collect();
     warnings.extend(scene.warnings.iter().map(|w| format!("{path}: {w}")));
     let mut files = files;
-    apply_image_settings(assets, path, &mut scene, &mut files, &mut warnings);
+    let own = apply_image_settings(assets, path, &mut scene, &mut files, &mut warnings);
+    if detail == ModelDetail::Full {
+        crate::texture_cache::compress_model_textures(
+            assets,
+            path,
+            &settings.embedded_texture_settings(),
+            &own,
+            &mut scene,
+            false,
+        );
+    }
     Ok(ParsedModel {
         scene,
         files,
         warnings,
     })
+}
+
+/// The model at `path` parsed for its textures only (no geometry processing), with every
+/// texture its settings compress compressed even without a cache directory, and the entry
+/// name and key of each (for the export's bake, `crate::texture_cache::bake_model_textures`).
+///
+/// # Errors
+/// The model cannot be read or parsed, or its settings file is unreadable.
+pub(crate) fn parse_model_textures(
+    assets: &dyn AssetSource,
+    path: &str,
+) -> Result<(GltfScene, Vec<Option<(String, geometry_cache::CacheKey)>>), String> {
+    let (settings, problem) = model_settings(assets, path);
+    if let Some(problem) = problem {
+        return Err(problem);
+    }
+    let options = ParseOptions {
+        decode_textures: true,
+        processing: MeshProcessing::default(),
+    };
+    let (mut scene, mut files) = parse_raw(assets, path, options)?;
+    let mut warnings = Vec::new();
+    let own = apply_image_settings(assets, path, &mut scene, &mut files, &mut warnings);
+    let entries = crate::texture_cache::compress_model_textures(
+        assets,
+        path,
+        &settings.embedded_texture_settings(),
+        &own,
+        &mut scene,
+        true,
+    );
+    Ok((scene, entries))
 }
 
 /// Reads and parses the model at `path` with `options`, recording every file read (the
@@ -429,16 +445,18 @@ fn process_geometry(
 
 /// Applies the import settings of the external image files a `.gltf` model uses (colour
 /// space, largest size and mipmaps; see the module docs) to its decoded textures, and
-/// records the settings files for hot reload.
+/// records the settings files for hot reload. Returns the settings applied per texture
+/// (`None` for images without settings of their own, which follow the model's).
 fn apply_image_settings(
     assets: &dyn AssetSource,
     path: &str,
     scene: &mut GltfScene,
     files: &mut Vec<String>,
     warnings: &mut Vec<String>,
-) {
+) -> Vec<Option<TextureImportSettings>> {
     let mut seen = std::collections::BTreeSet::new();
-    for texture in &mut scene.textures {
+    let mut own = vec![None; scene.textures.len()];
+    for (texture, own) in scene.textures.iter_mut().zip(&mut own) {
         let Some(image) = texture
             .uri
             .as_deref()
@@ -464,7 +482,15 @@ fn apply_image_settings(
                 continue;
             }
         };
-        let options = texture_options_for(&settings, &image, texture.srgb);
+        let usage = if texture.normal {
+            TextureUse::Normal
+        } else if texture.srgb {
+            TextureUse::Color
+        } else {
+            TextureUse::Data
+        };
+        let options = texture_options_for(&settings, &image, usage);
+        *own = Some(settings);
         texture.srgb = options.srgb;
         texture.mipmaps = options.mipmaps;
         let empty = Rgba8Image {
@@ -475,6 +501,7 @@ fn apply_image_settings(
         let decoded = std::mem::replace(&mut texture.image, empty);
         texture.image = fit_image(decoded, &options);
     }
+    own
 }
 
 #[cfg(test)]
@@ -504,22 +531,45 @@ mod tests {
 
     #[test]
     fn texture_settings_become_upload_options() {
+        use ember_renderer::texture_options::BlockCompression;
         let settings = TextureImportSettings {
             color_space: ColorSpace::Auto,
             max_size: Some(300),
             mipmaps: false,
+            ..TextureImportSettings::default()
         };
-        let o = texture_options_for(&settings, "textures/rock_normal.png", true);
+        let o = texture_options_for(&settings, "textures/rock_normal.png", TextureUse::Color);
         // Auto: a normal map is data even in a colour slot; max size snaps to a power of two.
         assert!(!o.srgb);
         assert_eq!(o.max_size, Some(256));
         assert!(!o.mipmaps);
-        assert!(texture_options_for(&settings, "textures/rock.png", true).srgb);
+        // Without mipmaps nothing is compressed (pixel art, UI images stay exact).
+        assert_eq!(o.compression, BlockCompression::None);
+        assert!(texture_options_for(&settings, "textures/rock.png", TextureUse::Color).srgb);
         let forced = TextureImportSettings {
             color_space: ColorSpace::Srgb,
             ..settings
         };
-        assert!(texture_options_for(&forced, "textures/rock_normal.png", false).srgb);
+        assert!(texture_options_for(&forced, "textures/rock_normal.png", TextureUse::Data).srgb);
+        // Compression by default: BC7 for colour and data, BC5 for normal maps; an sRGB
+        // normal map (forced colour space) cannot be BC5.
+        let auto = TextureImportSettings::default();
+        let format = |s: &TextureImportSettings, usage| {
+            texture_options_for(s, "textures/rock.png", usage).compression
+        };
+        assert_eq!(format(&auto, TextureUse::Color), BlockCompression::Bc7);
+        assert_eq!(format(&auto, TextureUse::Data), BlockCompression::Bc7);
+        assert_eq!(format(&auto, TextureUse::Normal), BlockCompression::Bc5);
+        let srgb = TextureImportSettings {
+            color_space: ColorSpace::Srgb,
+            ..auto
+        };
+        assert_eq!(format(&srgb, TextureUse::Normal), BlockCompression::Bc7);
+        let off = TextureImportSettings {
+            compression: import_settings::TextureCompression::Off,
+            ..auto
+        };
+        assert_eq!(format(&off, TextureUse::Normal), BlockCompression::None);
     }
 
     #[test]
@@ -535,13 +585,19 @@ mod tests {
             ("t/bad.png", &png(8, 8)),
             ("t/bad.png.import.ron", b"(max_size: \"nope\""),
         ]);
-        let (options, problem) = texture_options(&assets, "t/big.png", true);
+        let (options, problem) = texture_options(&assets, "t/big.png", TextureUse::Color);
         assert!(problem.is_none());
         let image = decode_texture(&assets, "t/big.png", &options).unwrap();
         assert_eq!((image.width, image.height), (64, 32));
         // A broken settings file falls back to the defaults and says why.
-        let (options, problem) = texture_options(&assets, "t/bad.png", true);
-        assert_eq!(options, TextureOptions::COLOR);
+        let (options, problem) = texture_options(&assets, "t/bad.png", TextureUse::Color);
+        assert_eq!(
+            options,
+            TextureOptions {
+                compression: ember_renderer::texture_options::BlockCompression::Bc7,
+                ..TextureOptions::COLOR
+            }
+        );
         assert!(problem.unwrap().contains("bad.png.import.ron"));
         assert!(decode_texture(&assets, "t/missing.png", &options).is_err());
     }

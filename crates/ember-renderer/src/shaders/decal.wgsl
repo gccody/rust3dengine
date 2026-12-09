@@ -109,7 +109,7 @@ fn fs_decal(in: DecalOut) -> DecalTargets {
     var n = surface_n;
     var normal_weight = 0.0;
     if decal.params.w > 0.5 {
-        let t = textureSampleLevel(t_decal_normal, s_decal, tex_uv, 0.0).xyz * 2.0 - vec3<f32>(1.0);
+        let t = unpack_normal_map(textureSampleLevel(t_decal_normal, s_decal, tex_uv, 0.0));
         let strength = decal.params.x;
         let tn = normalize(vec3<f32>(t.xy * strength, max(t.z, 1e-3)));
         // Tangent frame of the projection: X right, Y up, Z towards the projector.

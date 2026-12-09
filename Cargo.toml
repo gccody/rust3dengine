@@ -118,6 +118,12 @@ windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
 # (`ember-renderer/src/mesh_process.rs`: millions of welding and edge lookups,
 # where SipHash dominated). Already in the tree through wgpu/naga.
 rustc-hash = "2.1"
+# GPU block compression of textures at import (BC7 colour, BC5 normal maps;
+# `ember-renderer/src/texture_compress.rs`). Pure Rust and deterministic, so
+# cache and bundle entries are reproducible; 10-17x faster than the
+# `block_compression` CPU path at the same quality (measured on 1K textures).
+# Its unsafe code is confined to an audited SIMD module.
+texture-compressor = { version = "0.2.4", features = ["parallel"] }
 
 # Dev
 tempfile = "3"

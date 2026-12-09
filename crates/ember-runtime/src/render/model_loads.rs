@@ -14,17 +14,44 @@
 //!
 //! Offscreen renders (screenshots, previews, lighting bakes) must show the complete scene,
 //! so they wait for a pending load (or load synchronously) instead.
+//!
+//! Textures are handled the same way where it matters: block-compressing one
+//! ([`crate::texture_cache`]) takes a quarter of a second for a 2K image, so a live view
+//! that finds no stored compressed entry uploads the texture uncompressed at once and
+//! compresses it on the import pool; the compressed version replaces it when done.
+//! Offscreen renders draw whichever version is uploaded (both show the whole image).
 
 use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
 use ember_core::assets::AssetSource;
-use ember_renderer::GpuContext;
+use ember_core::import_settings::TextureUse;
 use ember_renderer::mesh_process::ProcessProgress;
+use ember_renderer::{GpuContext, TextureOptions};
 
 use super::{CachedModel, FileTimes, LodView, SceneRenderer, file_times};
 use crate::asset_import::{self, ModelDetail, ParsedModel};
+use crate::texture_cache::TexturePixels;
+
+/// A texture cache key: asset path and use.
+type TextureKey = (String, TextureUse);
+
+/// A texture being compressed on the import pool.
+#[derive(Debug)]
+struct PendingTexture {
+    ticket: u64,
+    started: Instant,
+}
+
+/// What a background texture compression sends back.
+#[derive(Debug)]
+struct CompressedResult {
+    key: TextureKey,
+    ticket: u64,
+    pixels: Result<TexturePixels, String>,
+    options: TextureOptions,
+}
 
 /// A model being loaded on the import pool.
 #[derive(Debug)]
@@ -57,6 +84,10 @@ pub(super) struct BackgroundModels {
     /// Models drawn while their reload is pending.
     previous: HashMap<String, CachedModel>,
     next_ticket: u64,
+    texture_sender: mpsc::Sender<CompressedResult>,
+    texture_receiver: mpsc::Receiver<CompressedResult>,
+    /// Textures drawn uncompressed while their compression runs.
+    textures: HashMap<TextureKey, PendingTexture>,
 }
 
 /// A model load in flight (see [`SceneRenderer::model_loads`]).
@@ -69,11 +100,14 @@ pub struct ModelLoad {
     pub progress: f32,
     /// Seconds since the load started.
     pub seconds: f32,
+    /// A texture being block-compressed (drawn uncompressed meanwhile), not a model.
+    pub texture: bool,
 }
 
 impl BackgroundModels {
     fn new(assets: Arc<dyn AssetSource>) -> Self {
         let (sender, receiver) = mpsc::channel();
+        let (texture_sender, texture_receiver) = mpsc::channel();
         Self {
             assets,
             sender,
@@ -81,6 +115,9 @@ impl BackgroundModels {
             pending: HashMap::new(),
             previous: HashMap::new(),
             next_ticket: 0,
+            texture_sender,
+            texture_receiver,
+            textures: HashMap::new(),
         }
     }
 
@@ -183,18 +220,31 @@ impl SceneRenderer {
                 path: path.clone(),
                 progress: p.progress.fraction(),
                 seconds: p.started.elapsed().as_secs_f32(),
+                texture: false,
             })
             .collect();
-        loads.sort_by(|a, b| a.path.cmp(&b.path));
+        loads.extend(bg.textures.iter().map(|((path, _), p)| ModelLoad {
+            path: path.clone(),
+            progress: 0.0,
+            seconds: p.started.elapsed().as_secs_f32(),
+            texture: true,
+        }));
+        loads.sort_by(|a, b| (a.texture, &a.path).cmp(&(b.texture, &b.path)));
+        loads.dedup_by(|a, b| a.texture == b.texture && a.path == b.path);
         loads
     }
 
-    /// Uploads the models that finished loading in the background. Returns how many.
+    /// Uploads the models that finished loading and the textures that finished compressing
+    /// in the background. Returns how many.
     pub fn finish_model_loads(&mut self, ctx: &GpuContext) -> usize {
         let mut finished = Vec::new();
+        let mut textures = Vec::new();
         if let Some(bg) = &self.background {
             while let Ok(f) = bg.receiver.try_recv() {
                 finished.push(f);
+            }
+            while let Ok(t) = bg.texture_receiver.try_recv() {
+                textures.push(t);
             }
         }
         let mut count = 0;
@@ -203,7 +253,106 @@ impl SceneRenderer {
                 count += 1;
             }
         }
+        for t in textures {
+            if self.accept_compressed(ctx, t) {
+                count += 1;
+            }
+        }
         count
+    }
+
+    /// Whether a texture load for `assets` should leave compression to the background (a
+    /// live view with background loading for that source).
+    pub(super) fn defers_encoding(&self, assets: &dyn AssetSource) -> bool {
+        self.lod_view == LodView::Live
+            && self.background.as_ref().is_some_and(|bg| bg.serves(assets))
+    }
+
+    /// Starts compressing the texture `key` (uploaded uncompressed) on the import pool.
+    pub(super) fn compress_in_background(&mut self, key: TextureKey, options: TextureOptions) {
+        let Some(bg) = &mut self.background else {
+            return;
+        };
+        let ticket = bg.next_ticket;
+        bg.next_ticket += 1;
+        let job = {
+            let assets = Arc::clone(&bg.assets);
+            let sender = bg.texture_sender.clone();
+            let key = key.clone();
+            move || {
+                let pixels = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::texture_cache::load_texture(assets.as_ref(), &key.0, &options)
+                }))
+                .unwrap_or_else(|_| Err(format!("{}: compression failed", key.0)));
+                // The renderer may be gone (editor closed): nothing to deliver to.
+                let _ = sender.send(CompressedResult {
+                    key,
+                    ticket,
+                    pixels,
+                    options,
+                });
+            }
+        };
+        if asset_import::spawn_import(job) {
+            bg.textures.insert(
+                key,
+                PendingTexture {
+                    ticket,
+                    started: Instant::now(),
+                },
+            );
+        }
+    }
+
+    /// Replaces an uncompressed texture by its compressed version if it is still wanted.
+    fn accept_compressed(&mut self, ctx: &GpuContext, done: CompressedResult) -> bool {
+        let Some(bg) = &mut self.background else {
+            return false;
+        };
+        if bg
+            .textures
+            .get(&done.key)
+            .is_none_or(|p| p.ticket != done.ticket)
+        {
+            return false;
+        }
+        bg.textures.remove(&done.key);
+        let Some(old) = self.textures.get(&done.key).and_then(|c| c.texture) else {
+            return false;
+        };
+        let pixels = match done.pixels {
+            Ok(pixels @ TexturePixels::Compressed(_)) => pixels,
+            // Not compressed after all (the encoder failed): the uploaded version stays.
+            Ok(TexturePixels::Rgba(_)) => return false,
+            Err(e) => {
+                log::warn!("{e}");
+                return false;
+            }
+        };
+        let assets = Arc::clone(&bg.assets);
+        let path = done.key.0.clone();
+        match self.upload_texture_pixels(ctx, assets.as_ref(), &path, pixels, &done.options) {
+            Ok(new) => {
+                if let Some(cached) = self.textures.get_mut(&done.key) {
+                    cached.texture = Some(new);
+                }
+                self.renderer.destroy_texture(old);
+                self.particle_textures.clear();
+                self.draw_epoch += 1;
+                true
+            }
+            Err(e) => {
+                log::warn!("{path}: compressed texture not uploaded ({e})");
+                false
+            }
+        }
+    }
+
+    /// Forgets a pending compression of the texture `key` (it is being dropped).
+    pub(super) fn forget_compression(&mut self, key: &TextureKey) {
+        if let Some(bg) = &mut self.background {
+            bg.textures.remove(key);
+        }
     }
 
     /// Uploads one background result if it is still wanted.

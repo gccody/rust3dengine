@@ -50,8 +50,6 @@ file.
 * An HDRI preview is still filtered for image-based lighting on the UI
   thread (a GPU pass, after the worker decoded the file); previewing many
   different HDRIs in a row filters each one once.
-* Import settings (r6): no GPU texture compression; textures embedded in a
-  GLB follow the model's slots.
 * Asset previews render with the procedural sky and a fixed key light; a
   file changed outside the editor gets a new thumbnail on the next repaint
   (within about a second of activity), not while the editor is idle.
