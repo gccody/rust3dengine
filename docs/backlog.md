@@ -247,12 +247,14 @@ the project README). Gaps it showed:
 The port of Godot's 3D physics tests compares rapier with Jolt (see the
 project README). The fixed problems are listed there; still open:
 
-* **20,000 idle meshes cost 8.7 ms per frame.** With every body of the
-  broadphase test asleep the physics step is 0.03 ms, but a frame takes
-  8.7 ms against Godot's 4.6 ms: render extraction and draw preparation
-  still walk every mesh each frame. Reusing last frame's instance data for
-  entities whose transform and renderable did not change (the world's
-  change log, `World::changes_since`, already lists them) would close it.
+* **One spawned, despawned, hidden or deactivated mesh re-extracts every
+  draw.** Idle and moving entities only cost their own draws now (20,000
+  resting boxes: 0.96 ms a frame, was 8.7 ms), but an entity that starts or
+  stops being drawn changes the retained draw list's layout, and
+  `SceneRenderer::extract` and the renderer then rebuild everything, as
+  every frame did before (~9 ms for the 20,000 boxes). Splicing the list
+  (or leaving holes the renderer skips) would make such frames cost what
+  they change.
 * **Pile-ups separate more slowly than in Jolt, and every slow step solves
   ~300,000 contacts.** One step after the sixteen sphere piles of "Contact
   Islands" spawn, Jolt has 88,500 of 318,400 overlapping pairs left; rapier
@@ -293,11 +295,15 @@ Ember is now faster at both sizes (1.74 against 3.26 ms with 1000 foxes,
   ~150 ns a channel): every channel binary-searches its keyframes and goes
   through a width-generic scratch buffer. Remembering each playback's last
   key and specialised translation/rotation/scale paths would cut it.
-* **Extraction is serial apart from the palettes and the cache check**
-  (~1.1 ms of its 2.5 ms): the per-draw loop copies each cached 480-byte
-  `DrawItem` and reserves its palette slice. A per-component change tick
-  would make the cache check free, and cached draws could be copied on the
-  thread pool once their offsets are known.
+* **Animated crowds still extract every draw each frame**
+  (~1.1 ms of the 5000 foxes' 2.5 ms extraction is a serial loop copying
+  each cached 480-byte `DrawItem` and reserving its palette slice). Their
+  bone edits outnumber the change-log limit (a quarter of the drawn
+  entities), so the retained path that idle scenes take falls back to the
+  full one; and skinned draws are re-extracted anyway, as volatile. Reading
+  only the renderers' own edits from the log (bones reach a draw through
+  its palette, not its `DrawItem`) and copying unchanged draws on the
+  thread pool would leave the palettes as the per-frame cost.
 * **Missing features met while porting:** no flat ambient light (a dim
   procedural sky stands in) and no TonyMcMapface tonemapper (AgX is used).
 

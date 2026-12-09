@@ -334,6 +334,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
         point_lights: &point_lights,
         draws: &draws,
+        draw_changes: None,
         debug_lines: &lines,
         settings: &settings,
         joint_matrices: &[],

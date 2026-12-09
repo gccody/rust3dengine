@@ -666,6 +666,32 @@ pub struct DrawItem {
     pub deform: Option<Deform>,
 }
 
+/// Which of a frame's [draws](FrameDesc::draws) are the same as in an earlier frame, so
+/// the renderer reuses what it derived from them (world bounds, packed draw data, sort
+/// keys, shadow-cache hashes and the uploaded draw buffer) instead of preparing every draw
+/// again. A level of 20,000 static props then costs its culling and batching per frame,
+/// not 20,000 matrix inverses, material comparisons and a 7 MB upload.
+///
+/// A host that keeps its draw list between frames numbers each list it hands over
+/// (`revision`) and says how it differs from one handed over before (`base`). The renderer
+/// reuses its work only when the frame it prepared last was exactly `base` (or this very
+/// revision again, e.g. the same extraction prepared for a second target); any other frame
+/// prepared in between (a probe capture, a frame without changes) makes it prepare every
+/// draw, which is always correct. Draws that are deformed or use a custom shader are
+/// prepared again every frame whatever the hint says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrawChanges<'a> {
+    /// Names this frame's draw list; unique per renderer for each list that differs.
+    pub revision: u64,
+    /// The list this one was derived from (`None`: nothing is known to be the same).
+    pub base: Option<u64>,
+    /// Draws below this index are the base list's draw at the same index, except those in
+    /// `changed`; the base list had at least this many. Draws from here on are new.
+    pub kept: u32,
+    /// Ascending indices below `kept` whose draw differs from the base list's.
+    pub changed: &'a [u32],
+}
+
 /// A world-space debug line segment, drawn after tonemapping.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DebugLine {
@@ -695,6 +721,8 @@ pub struct FrameDesc<'a> {
     pub spot_lights: &'a [SpotLightDesc],
     /// Mesh draws.
     pub draws: &'a [DrawItem],
+    /// Which draws equal an earlier frame's (`None`: prepare every draw).
+    pub draw_changes: Option<DrawChanges<'a>>,
     /// Debug lines.
     pub debug_lines: &'a [DebugLine],
     /// Render settings.
@@ -789,6 +817,7 @@ impl<'a> FrameDesc<'a> {
             point_lights: &[],
             spot_lights: &[],
             draws: &[],
+            draw_changes: None,
             debug_lines: &[],
             settings,
             joint_matrices: &[],

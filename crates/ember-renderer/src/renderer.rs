@@ -53,8 +53,8 @@ use crate::targets::{
 use crate::texture_options::TextureOptions;
 
 use crate::uniforms::{
-    BloomUniform, DofUniform, ExposureUniform, FogUniform, GpuDraw, LightsUniform, LineVertex,
-    MAX_SHADOW_TILES, ProbesUniform, SkyUniform, SortItem, SsaoUniform, TonemapUniform,
+    Batch, BloomUniform, DofUniform, ExposureUniform, FogUniform, GpuDraw, LightsUniform,
+    LineVertex, MAX_SHADOW_TILES, ProbesUniform, SkyUniform, SortItem, SsaoUniform, TonemapUniform,
     UvTransformUniform, ViewUniform,
 };
 
@@ -372,10 +372,49 @@ impl GrowBuffer {
     }
 }
 
+/// What a draw resolved to apart from the view: world bounds, sort keys and shadow-cache
+/// hash. Kept between frames (in `Scratch::prepared`) for draws the host reports unchanged
+/// (see [`crate::DrawChanges`]).
+#[derive(Clone, Copy, Debug)]
+struct PreparedDraw {
+    /// World-space bounds (deformed, and padded for a custom vertex hook).
+    world: Aabb,
+    /// The draw's key in the main passes.
+    sort: SortItem,
+    /// Alpha blended: drawn back to front, casts no shadow.
+    blend: bool,
+    /// Closed, opaque and with an outline: gets an outline hull in the lit views.
+    outline: bool,
+    /// The draw's key in the shadow passes and what its depth depends on (see
+    /// `shadow_cache`); `None` when it casts no shadow.
+    caster: Option<(SortItem, Option<u64>)>,
+}
+
 /// Per-frame scratch storage reused between frames to avoid allocations.
 #[derive(Debug, Default)]
 struct Scratch {
+    /// The packed draw data of each draw of the frame, by draw index (zeroed for draws
+    /// that are skipped). Kept between frames with `prepared`.
     draws: Vec<GpuDraw>,
+    /// What each draw resolved to, by draw index (`None`: skipped, e.g. a missing mesh).
+    prepared: Vec<Option<PreparedDraw>>,
+    /// The draw list `draws`, `prepared`, the material tables and the GPU draw buffer
+    /// hold (see [`crate::DrawChanges::revision`]; `None`: an unnamed one).
+    prepared_revision: Option<u64>,
+    /// [`Renderer::resource_epoch`] and whether an irradiance bake was capturing when
+    /// `prepared` was filled: prepared draws depend on both.
+    prepared_context: (u64, bool),
+    /// Number of material keys when the tables were last rebuilt (reused frames only
+    /// append; past twice as many they are rebuilt).
+    rebuilt_materials: usize,
+    /// Draws prepared again every frame whatever the host reports (deformed or with a
+    /// custom shader), ascending.
+    volatile: Vec<u32>,
+    /// The draws prepared this frame, ascending (the rest were reused).
+    redo: Vec<u32>,
+    /// Some draws were reused, so only `redo` needs uploading (unless the draw buffer
+    /// was reallocated).
+    reused: bool,
     instances: Vec<u32>,
     visible: Vec<SortItem>,
     /// Visible alpha-blended draws with their squared camera distance.
@@ -385,12 +424,27 @@ struct Scratch {
     /// can change while the draw does not, see `shadow_cache`).
     casters: Vec<(SortItem, Aabb, Option<u64>)>,
     cascade_items: Vec<SortItem>,
+    /// The casters of each sun cascade, in batch order.
+    cascade_lists: Vec<Vec<SortItem>>,
+    /// The view-projections of the cascades `cascade_lists` were culled for.
+    cascade_keys: Vec<Mat4>,
+    /// The view the lists of the view half of `collect_draws` (`visible`, `transparent`,
+    /// `outlines`, `casters`, `drawn_meshes`) were culled for; `None` after a capture.
+    view_key: Option<passes::ViewKey>,
+    /// The batches built from those lists and the length of their prefix of `instances`.
+    view_batches: (Vec<Batch>, Vec<Batch>, Vec<Batch>),
+    view_instances: usize,
+    /// This frame reuses the view half of the last one (no draw changed, same view).
+    view_reused: bool,
     /// Visible opaque/masked draws with an outline.
     outlines: Vec<SortItem>,
     /// Meshes drawn this frame (wireframe edge lists are built for them on demand).
     drawn_meshes: Vec<usize>,
     lines: Vec<LineVertex>,
+    /// The materials of the prepared draws (their `SortItem::material` indexes it).
     material_keys: Vec<MaterialKey>,
+    /// The UV transforms of each material of `material_keys`.
+    material_uvs: Vec<UvTransformUniform>,
     /// Index of each material key in `material_keys`, looked up for most draws of a
     /// level whose consecutive draws change material (a fast hasher: the key is ~180
     /// bytes of handles and bit patterns, nothing an attacker controls).
@@ -519,6 +573,9 @@ pub struct Renderer {
     unrecorded_plan: bool,
     /// Counts planned frames, so [`Renderer::record`] only records the latest.
     plan_generation: u64,
+    /// Bumped whenever a mesh or texture is destroyed: draws prepared before may refer
+    /// to it (or to a new resource in its slot) and are prepared again.
+    resource_epoch: u64,
 }
 
 /// A hook the renderer calls before writing to the GPU queue; see
@@ -757,6 +814,7 @@ impl Renderer {
             queue_gate: GateSlot::default(),
             unrecorded_plan: false,
             plan_generation: 0,
+            resource_epoch: 0,
             pipelines: {
                 // Pre-create the pipelines for the primary output and readback formats.
                 pipelines.output(device, output_format);
@@ -1004,6 +1062,7 @@ impl Renderer {
     pub fn destroy_mesh(&mut self, mesh: MeshHandle) -> bool {
         match self.meshes.remove(mesh.index, mesh.generation) {
             Some(removed) => {
+                self.resource_epoch += 1;
                 if let Some(Geometry::Pooled(slot)) = removed.geometry {
                     self.mesh_pool.free(slot);
                 }
@@ -1107,6 +1166,7 @@ impl Renderer {
             .remove(texture.index, texture.generation)
             .is_some();
         if removed {
+            self.resource_epoch += 1;
             self.material_groups
                 .retain(|key, _| !key.textures.contains(&Some(texture)));
             self.particles.forget_texture(texture);
@@ -1917,6 +1977,29 @@ impl Renderer {
             .map_or_else(|| fallback.view.clone(), |t| t.view.clone())
     }
 
+    /// Creates the bind groups of the frame's materials that have none. Keys include UV
+    /// transforms, so animated transforms would grow the cache without bound: it starts
+    /// over when the frame's new groups would take it past [`MAX_MATERIAL_GROUPS`]
+    /// (groups are recreated on demand), before any is created, so every group of the
+    /// frame exists when it is encoded.
+    fn ensure_material_groups(
+        &mut self,
+        device: &wgpu::Device,
+        keys: &[MaterialKey],
+        uvs: &[UvTransformUniform],
+    ) {
+        let missing = keys
+            .iter()
+            .filter(|k| !self.material_groups.contains_key(*k))
+            .count();
+        if missing > 0 && self.material_groups.len() + missing > MAX_MATERIAL_GROUPS {
+            self.material_groups.clear();
+        }
+        for (key, uv) in keys.iter().zip(uvs) {
+            self.ensure_material_group(device, *key, uv);
+        }
+    }
+
     fn ensure_material_group(
         &mut self,
         device: &wgpu::Device,
@@ -1925,11 +2008,6 @@ impl Renderer {
     ) {
         if self.material_groups.contains_key(&key) {
             return;
-        }
-        // Keys include UV transforms, so animated transforms would grow the cache without
-        // bound: start over when it gets large (groups are recreated on demand).
-        if self.material_groups.len() >= MAX_MATERIAL_GROUPS {
-            self.material_groups.clear();
         }
         let t = key.textures;
         let views = [
