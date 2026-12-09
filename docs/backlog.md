@@ -97,10 +97,11 @@ Remaining after the r4-gameplay fixes:
   no local-light shadows. Outlines need closed, opaque meshes. Depth of field
   assumes metres.
 * Custom shaders (r6): WGSL hooks only (no node graph, by design); no extra
-  bindings or textures beyond the material's five. Decals: opaque and masked surfaces
-  only, colour and normals only (no roughness/metallic/emission), a colour
-  texture plus a normal map rather than a full material asset; they project
-  onto everything in the box, moving objects included.
+  bindings or textures beyond the material's five: the mesh fragment stage
+  already binds 16 sampled textures, WebGPU's default limit, so more slots need
+  raised device limits (with a fallback) or a texture array. Decals: opaque and
+  masked surfaces only; a colour texture plus a normal map rather than a full
+  material asset (roughness, metalness and emission are constants per decal).
 * Particles: trails are CPU-expanded strips (at most 2¹⁹ points per frame).
 * GPU: creating/destroying several Vulkan devices at once in one process
   can deadlock inside the NVIDIA driver (threads parked in

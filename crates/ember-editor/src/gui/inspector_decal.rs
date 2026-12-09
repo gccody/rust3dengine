@@ -9,7 +9,7 @@
 
 use egui::Ui;
 use ember_runtime::core::decal::{
-    Decal, MAX_DECAL_NORMAL_STRENGTH, MAX_DECAL_SIZE, MIN_DECAL_SIZE,
+    Decal, MAX_DECAL_EMISSION, MAX_DECAL_NORMAL_STRENGTH, MAX_DECAL_SIZE, MIN_DECAL_SIZE,
 };
 use ember_runtime::core::glam::Vec3;
 use serde_json::Value as Json;
@@ -149,6 +149,40 @@ pub fn decal_ui(u: &mut Ui, salt: u64, json: &mut Json, ctx: &mut FieldCtx<'_>) 
         "Affects colour",
         Some("Off: only the normal map changes the surface (a dent without paint)."),
         |u| u.checkbox(&mut d.affect_color, "").changed(),
+    );
+    c |= row_with_tip(
+        u,
+        "Affects surface",
+        Some(
+            "Replace the surface's roughness and metalness (wet puddles on dry asphalt, rust on paint), weighted by the opacity and the texture's alpha.",
+        ),
+        |u| u.checkbox(&mut d.affect_surface, "").changed(),
+    );
+    let surface = d.affect_surface;
+    c |= row_with_tip(u, "Roughness", None, |u| {
+        u.add_enabled(
+            surface,
+            egui::Slider::new(&mut d.roughness, 0.0..=1.0).fixed_decimals(2),
+        )
+        .changed()
+    });
+    c |= row_with_tip(u, "Metallic", None, |u| {
+        u.add_enabled(
+            surface,
+            egui::Slider::new(&mut d.metallic, 0.0..=1.0).fixed_decimals(2),
+        )
+        .changed()
+    });
+    c |= widgets::color3_row(u, "Emission", &mut d.emission);
+    c |= row_with_tip(
+        u,
+        "Emission strength",
+        Some(
+            "Light the decal adds (times the emission colour and the texture's colour); 0 = none. Glowing signs, lava cracks.",
+        ),
+        |u| {
+            widgets::drag_f32(u, &mut d.emission_strength, 0.05, 0.0..=MAX_DECAL_EMISSION).changed()
+        },
     );
     c |= row_with_tip(
         u,

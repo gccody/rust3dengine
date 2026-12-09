@@ -308,3 +308,80 @@ fn cull_masks_limit_decals_to_matching_layers() {
         "an empty mask paints nothing"
     );
 }
+
+/// [`shoot`] in a debug view.
+fn shoot_view(
+    renderer: &mut Renderer,
+    ctx: &GpuContext,
+    decals: &[DecalDesc],
+    view: ember_renderer::DebugView,
+) -> Image {
+    let floor = ground(renderer, ctx, 20.0);
+    let draws = [draw(floor, gray(0.8, 0.8), Mat4::IDENTITY, false)];
+    let s = settings();
+    let frame = FrameDesc {
+        draws: &draws,
+        sun: Some(sun()),
+        decals,
+        debug_view: view,
+        ..FrameDesc::new(camera(), &s)
+    };
+    render(renderer, ctx, &frame, W, H)
+}
+
+#[test]
+fn decals_paint_roughness_metalness_and_emission() {
+    use ember_renderer::DebugView::{Metallic, Roughness};
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    // Polished metal on the rough, dielectric grey floor (roughness 0.8), seen through the
+    // roughness and metalness views (greyscale, sRGB-encoded values).
+    let metal = DecalDesc {
+        affect_color: false,
+        affect_surface: true,
+        roughness: 0.25,
+        metallic: 1.0,
+        ..floor_decal(Vec3::ZERO, 2.0, Vec4::ONE)
+    };
+    let outside = Vec3::new(3.0, 0.0, 0.0);
+    let value = |renderer: &mut Renderer, decal: DecalDesc, view, at| {
+        px(&shoot_view(renderer, &ctx, &[decal], view), at)[0]
+    };
+    let near = |got: u8, want: f32| (f32::from(got) - want * 255.0).abs() <= 3.0;
+    let r = value(&mut renderer, metal, Roughness, Vec3::ZERO);
+    assert!(near(r, 0.25), "painted roughness: {r}");
+    let m = value(&mut renderer, metal, Metallic, Vec3::ZERO);
+    assert!(near(m, 1.0), "painted metalness: {m}");
+    let r = value(&mut renderer, metal, Roughness, outside);
+    assert!(near(r, 0.8), "the floor's own outside the box: {r}");
+    // Half opacity blends halfway; `affect_surface` off leaves the surface alone.
+    let half = DecalDesc {
+        color: Vec4::new(1.0, 1.0, 1.0, 0.5),
+        ..metal
+    };
+    let r = value(&mut renderer, half, Roughness, Vec3::ZERO);
+    assert!(near(r, 0.525), "half: {r}");
+    let m = value(&mut renderer, half, Metallic, Vec3::ZERO);
+    assert!(near(m, 0.5), "half: {m}");
+    let off = DecalDesc {
+        affect_surface: false,
+        ..metal
+    };
+    let m = value(&mut renderer, off, Metallic, Vec3::ZERO);
+    assert!(near(m, 0.0), "off: {m}");
+
+    // Emission adds light of its own on top of the lit surface, without painting colour.
+    let reference = shoot(&mut renderer, &ctx, &[], 1);
+    let r = px(&reference, Vec3::ZERO);
+    let glow = DecalDesc {
+        affect_color: false,
+        emission: Vec3::new(0.0, 2.0, 0.0),
+        ..floor_decal(Vec3::ZERO, 2.0, Vec4::ONE)
+    };
+    let img = shoot(&mut renderer, &ctx, &[glow], 4);
+    img.save("decal_glow");
+    let g = px(&img, Vec3::ZERO);
+    assert!(g[1] > 250 && g[0].abs_diff(r[0]) <= 4, "{g:?} vs {r:?}");
+    assert_eq!(px(&img, outside)[1], px(&reference, outside)[1]);
+}

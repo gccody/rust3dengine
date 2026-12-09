@@ -572,22 +572,32 @@ the opaque surfaces inside it. They are screen-space decals in two steps:
 
 1. **Decal pass** (after the depth/normal prepass, before SSAO): each decal draws its box's
    back faces (front-face culled, no depth test, so the camera may be inside the box) into a
-   two-layer `Rgba16Float` array target at the render size. The fragment shader rebuilds the
+   four-layer `Rgba16Float` array target at the render size (32 bytes per pixel, about
+   66 MB at 1080p; allocated only while decals are drawn). The fragment shader rebuilds the
    world position from the resolved prepass depth, moves it into box space, discards outside
    the box, fades over `depth_fade` near the front and back and by the angle between the
    prepass normal and the projection (`angle_fade` is the cosine where the fade ends; it
    reaches full strength 0.25 later), samples the colour texture (sRGB) and normal map
-   (tangent space in box axes) and blends: layer 0 accumulates colour × alpha (premultiplied
-   "over"), layer 1 the world normal × weight. Decals are drawn in ascending `sort`, equal
+   (tangent space in box axes) and blends ("over", in draw order): layer 0 accumulates
+   colour × alpha, layer 1 the world normal × weight, layer 2 the decal's roughness and
+   metalness × alpha (only with `affect_surface`) and layer 3 its emission × the texture's
+   colour × alpha (only with a non-zero `emission`). Decals are drawn in ascending `sort`, equal
    values in submission order, so overlaps layer deterministically. A decal only paints
    pixels whose draw shares one of its `cull_mask` bits with `DrawItem::decal_layers`
    (read from the prepass target's blue channel; layers 1–8, `DECAL_LAYER_COUNT`): draws
    default to layer 1 and decals to every layer, so a car on layer 2 keeps its own blob
    shadow (mask without layer 2) off its roof.
 2. **Apply** (`decal_apply.wgsl`, in the opaque forward pass): the surface's base colour
-   becomes `decal.rgb + base × (1 − decal.a)` and its shading normal
-   `normalize(decal_normal + normal × (1 − weight))`, before any lighting, so decals are lit,
-   shadowed, fogged and reflect like the surface they lie on.
+   becomes `decal.rgb + base × (1 − decal.a)`, its shading normal
+   `normalize(decal_normal + normal × (1 − weight))`, its roughness and metalness
+   `decal + own × (1 − surface weight)`, and the decal emission is added to its own, before
+   any lighting, so decals are lit, shadowed, fogged and reflect like the surface they lie
+   on (a puddle with roughness 0.05 mirrors the sky, a glowing crack blooms).
+
+Moving objects are kept out with decal layers: a decal paints everything in its box,
+including a character walking through it, unless the character's draw is on a layer the
+decal's `cull_mask` leaves out (e.g. characters on layer 2, static decals painting only
+layer 1, `ember_core::decal::STATIC_DECAL_LAYERS`).
 
 Invalid decals (non-finite or degenerate transforms) are skipped; mirrored transforms are
 drawn unmirrored along X; colours, strengths and fades are clamped. Without decals a 1×1
@@ -1114,7 +1124,8 @@ of the lights uniform, so they cost nothing per draw.
 
 - Decals: the `decal` component (`ember_core::decal::Decal`: `size`, `color`, `texture`,
   `normal_texture`, `normal_strength`, `max_angle` in degrees, `depth_fade`, `affect_color`,
-  `sort`, `cull_mask`) of active entities becomes a `DecalDesc` (`crate::decals` in the runtime), box =
+  `affect_surface`, `roughness`, `metallic`, `emission` × `emission_strength`, `sort`,
+  `cull_mask`) of active entities becomes a `DecalDesc` (`crate::decals` in the runtime), box =
   entity transform × `size`, in ascending entity order. A decal whose colour texture fails to
   load is skipped (the error is reported) instead of drawing a solid box; a failed normal map
   only drops the normals. Created from the editor's Create menu (*Decal*, facing the surface
@@ -1628,8 +1639,9 @@ WGPU_BACKEND=gl cargo test -p ember-renderer` (llvmpipe OpenGL).
 - MSAA: depth and normals for SSAO/lines are resolved from the nearest sample; alpha-tested
   edges are not anti-aliased (no alpha-to-coverage).
 - LUT values are clamped to 0–1 (display LUTs); HDR `.cube` LUTs are not supported.
-- Decals affect opaque and masked surfaces only (blended surfaces have no prepass depth),
-  and change base colour and normals only (not roughness, metallic or emission). They are
-  projected onto everything in the box, including moving objects; keep boxes tight.
+- Decals affect opaque and masked surfaces only (blended surfaces have no prepass depth)
+  and take one colour texture plus a normal map (roughness, metalness and emission are
+  per-decal constants, not textures). They paint everything in the box on their layers;
+  keep moving objects on a layer the decal leaves out.
 - Custom shaders cannot declare bindings or read engine data beyond the documented inputs;
   loops run at most 1024 iterations per function call and may not nest through calls.

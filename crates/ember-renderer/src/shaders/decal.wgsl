@@ -1,9 +1,11 @@
 // Projected box decals (composed after common.wgsl). Each decal draws the back faces of its
-// box; every pixel whose prepass depth lies inside the box receives the decal. Two layers
+// box; every pixel whose prepass depth lies inside the box receives the decal. Four layers
 // are written into the decal buffer that the opaque forward pass reads (see
 // decal_apply.wgsl):
 //   layer 0: rgb = colour composited over black, a = coverage;
-//   layer 1: rgb = world normal composited over zero, a = normal weight.
+//   layer 1: rgb = world normal composited over zero, a = normal weight;
+//   layer 2: rg = roughness and metalness composited over zero, a = their weight;
+//   layer 3: rgb = emission composited over black (added to the surface's own).
 // Blending (src alpha, one minus src alpha for colour; one, one minus src alpha for alpha)
 // layers decals in draw order, which follows their sort order.
 
@@ -20,6 +22,10 @@ struct Decal {
     // x: fade over the last fraction of the depth, y: 1 when the colour layer is written,
     // z: cull mask (decal layer bits the decal paints).
     params2: vec4<f32>,
+    // x: roughness, y: metalness, z: 1 when they are written.
+    surface: vec4<f32>,
+    // rgb: linear emission.
+    emission: vec4<f32>,
 };
 
 @group(1) @binding(0) var t_depth: texture_2d<f32>;
@@ -61,6 +67,8 @@ fn vs_decal(@builtin(vertex_index) vi: u32) -> DecalOut {
 struct DecalTargets {
     @location(0) color: vec4<f32>,
     @location(1) normal: vec4<f32>,
+    @location(2) surface: vec4<f32>,
+    @location(3) emission: vec4<f32>,
 };
 
 @fragment
@@ -99,8 +107,10 @@ fn fs_decal(in: DecalOut) -> DecalTargets {
     let tex_uv = vec2<f32>(local.x + 0.5, 0.5 - local.y);
     // Derivatives of a projected UV jump at depth edges: sample the top mip level only.
     var color = decal.color;
+    var texel = vec4<f32>(1.0);
     if decal.params.z > 0.5 {
-        color = color * textureSampleLevel(t_color, s_decal, tex_uv, 0.0);
+        texel = textureSampleLevel(t_color, s_decal, tex_uv, 0.0);
+        color = color * texel;
     }
     let alpha = clamp(color.a * angle_fade * depth_fade, 0.0, 1.0);
     if alpha <= 0.002 {
@@ -119,5 +129,9 @@ fn fs_decal(in: DecalOut) -> DecalTargets {
     var out: DecalTargets;
     out.color = vec4<f32>(color.rgb, alpha * decal.params2.y);
     out.normal = vec4<f32>(n, normal_weight);
+    out.surface = vec4<f32>(decal.surface.xy, 0.0, alpha * decal.surface.z);
+    // Emission takes the texture's colour, not the decal's tint (that is the paint).
+    let glow = decal.emission.rgb * texel.rgb;
+    out.emission = vec4<f32>(glow, select(0.0, alpha, any(glow > vec3<f32>(0.0))));
     return out;
 }
