@@ -818,7 +818,11 @@ On small screens the first frame picks the compact dock layout
 **Import and materials.** `EditorCore::import_files` (File → Import, files
 dropped on the window, `asset.import`) copies outside files into the
 project; a `.gltf` brings the buffers and images it references (unsafe URIs
-are skipped). Models keep *import settings* next to them
+are skipped), an `.obj` is converted to a `.glb` with its `.mtl` materials and
+textures (`ember_renderer::obj_import`; FBX is not supported, see
+`docs/renderer.md`), and a folder (`ImportOptions::folders`, a folder dropped
+on the window) is imported recursively with its layout under a free folder
+name, the dialog listing every file (`core::collect_folder`). Models keep *import settings* next to them
 (`<model>.import.ron`: scale, up axis, extracted materials and generated
 colliders, which every later placement applies to the instance; normals,
 tangents, optimisation and generated levels of detail, which every load

@@ -37,10 +37,8 @@ file.
 
 ## Materials and import (r5)
 
-* Import copies glTF/GLB, images, HDRIs, audio and scripts; there is no
-  FBX/OBJ conversion, and the Import dialog uses its own file browser (no
-  native file dialog). Dropping a folder on the window opens the dialog on
-  it instead of importing it recursively.
+* The Import dialog uses its own file browser, not the system's file
+  dialog (a native dialog needs a portal/GTK dependency per platform).
 * Material slots address a node's primitives by index; a model whose
   primitive order changes on re-export keeps the old assignment.
 * LOD levels use the slot of the finest level's primitive with the same

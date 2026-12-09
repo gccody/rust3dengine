@@ -1812,8 +1812,8 @@ mod import;
 pub use import::{
     CollisionImport, ColorSpace, IMPORT_SUFFIX, ImportOptions, ImportReport, MAX_IMPORT_FILES,
     ModelImportSettings, NormalsImport, TEXTURE_SIZES, TangentsImport, TextureCompression,
-    TextureImportSettings, TextureInfo, UpAxis, default_import_dir, gltf_dependencies,
-    has_import_settings, is_import_settings, is_model_path, is_texture_path,
+    TextureImportSettings, TextureInfo, UpAxis, collect_folder, default_import_dir,
+    gltf_dependencies, has_import_settings, is_import_settings, is_model_path, is_texture_path,
     settings_path as import_settings_path,
 };
 mod materials;

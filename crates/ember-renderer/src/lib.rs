@@ -40,6 +40,7 @@ pub mod math;
 pub mod mesh;
 mod mesh_pool;
 pub mod mesh_process;
+pub mod obj_import;
 pub mod particles;
 mod pipelines;
 mod pool;
