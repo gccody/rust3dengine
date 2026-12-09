@@ -73,36 +73,112 @@ pub struct EvalOptions {
     pub root_motion_yaw: bool,
 }
 
-/// The pose of one node in a [`PoseBuffer`].
-#[derive(Clone, Debug, Default, PartialEq)]
+/// [`NodeSlot::animated`] bit of the translation.
+const TRANSLATION: u32 = 1;
+/// [`NodeSlot::animated`] bit of the rotation.
+const ROTATION: u32 = 2;
+/// [`NodeSlot::animated`] bit of the scale.
+const SCALE: u32 = 4;
+/// [`NodeSlot::animated`] bit of the morph-target weights.
+const WEIGHTS: u32 = 8;
+
+/// The pose of one node in a [`PoseBuffer`]: which of its properties are animated and their
+/// values (the morph-target weights are kept by the buffer, see [`PoseBuffer::weights`]).
+///
+/// 48 bytes: a crowd's poses are written by the evaluation and read again by whoever applies
+/// them, 100,000 nodes a frame for 5000 characters, more than the processor's caches hold.
+/// Slots with optional values and their weights inline took twice that.
+#[derive(Clone, Copy, Debug)]
 pub struct NodeSlot {
-    /// Local translation, if animated.
-    pub translation: Option<Vec3>,
-    /// Local rotation, if animated.
-    pub rotation: Option<Quat>,
-    /// Local scale, if animated.
-    pub scale: Option<Vec3>,
-    /// Morph-target weights (meaningful when [`Self::has_weights`]).
-    pub weights: Vec<f32>,
-    /// The weights are animated.
-    pub has_weights: bool,
+    rotation: Quat,
+    translation: Vec3,
+    /// The properties animated, as `TRANSLATION`, `ROTATION`, `SCALE` and `WEIGHTS` bits; the
+    /// values of the others are meaningless.
+    animated: u32,
+    scale: Vec3,
+}
+
+impl Default for NodeSlot {
+    fn default() -> Self {
+        Self {
+            rotation: Quat::IDENTITY,
+            translation: Vec3::ZERO,
+            animated: 0,
+            scale: Vec3::ONE,
+        }
+    }
+}
+
+impl PartialEq for NodeSlot {
+    /// Equal animated properties (the values of properties not animated are ignored).
+    fn eq(&self, other: &Self) -> bool {
+        self.translation() == other.translation()
+            && self.rotation() == other.rotation()
+            && self.scale() == other.scale()
+            && self.has_weights() == other.has_weights()
+    }
 }
 
 impl NodeSlot {
     fn clear(&mut self) {
-        self.translation = None;
-        self.rotation = None;
-        self.scale = None;
-        self.has_weights = false;
+        self.animated = 0;
+    }
+
+    /// Local translation, if animated.
+    #[inline]
+    #[must_use]
+    pub fn translation(&self) -> Option<Vec3> {
+        (self.animated & TRANSLATION != 0).then_some(self.translation)
+    }
+
+    /// Local rotation, if animated.
+    #[inline]
+    #[must_use]
+    pub fn rotation(&self) -> Option<Quat> {
+        (self.animated & ROTATION != 0).then_some(self.rotation)
+    }
+
+    /// Local scale, if animated.
+    #[inline]
+    #[must_use]
+    pub fn scale(&self) -> Option<Vec3> {
+        (self.animated & SCALE != 0).then_some(self.scale)
+    }
+
+    /// Whether the morph-target weights are animated (see [`PoseBuffer::weights`]).
+    #[inline]
+    #[must_use]
+    pub fn has_weights(&self) -> bool {
+        self.animated & WEIGHTS != 0
+    }
+
+    /// Whether the translation, rotation or scale is animated.
+    #[inline]
+    #[must_use]
+    pub fn moves(&self) -> bool {
+        self.animated & (TRANSLATION | ROTATION | SCALE) != 0
     }
 
     /// Returns `true` when any property of the node is animated.
+    #[inline]
     #[must_use]
     pub fn is_animated(&self) -> bool {
-        self.translation.is_some()
-            || self.rotation.is_some()
-            || self.scale.is_some()
-            || self.has_weights
+        self.animated != 0
+    }
+
+    fn set_translation(&mut self, v: Vec3) {
+        self.translation = v;
+        self.animated |= TRANSLATION;
+    }
+
+    fn set_rotation(&mut self, q: Quat) {
+        self.rotation = q;
+        self.animated |= ROTATION;
+    }
+
+    fn set_scale(&mut self, v: Vec3) {
+        self.scale = v;
+        self.animated |= SCALE;
     }
 }
 
@@ -199,6 +275,9 @@ impl NodeAccum {
 #[derive(Clone, Debug, Default)]
 pub struct PoseBuffer {
     nodes: Vec<NodeSlot>,
+    /// Morph-target weights per node (meaningful where [`NodeSlot::has_weights`]); empty
+    /// until a node's weights are animated.
+    weights: Vec<Vec<f32>>,
     /// Scratch of [`evaluate_into`] (left empty by [`evaluate_with`]).
     scratch: PoseScratch,
 }
@@ -239,6 +318,16 @@ impl PoseBuffer {
         &self.nodes
     }
 
+    /// The animated morph-target weights of `node`, if any.
+    #[must_use]
+    pub fn weights(&self, node: usize) -> Option<&[f32]> {
+        self.nodes
+            .get(node)
+            .filter(|n| n.has_weights())
+            .and_then(|_| self.weights.get(node))
+            .map(Vec::as_slice)
+    }
+
     /// Converts the buffer into an owned [`Pose`] map of the animated nodes.
     #[must_use]
     pub fn to_pose(&self) -> Pose {
@@ -250,10 +339,10 @@ impl PoseBuffer {
                 (
                     i,
                     NodePose {
-                        translation: n.translation,
-                        rotation: n.rotation,
-                        scale: n.scale,
-                        weights: n.has_weights.then(|| n.weights.clone()),
+                        translation: n.translation(),
+                        rotation: n.rotation(),
+                        scale: n.scale(),
+                        weights: self.weights(i).map(<[f32]>::to_vec),
                     },
                 )
             })
@@ -335,8 +424,12 @@ pub fn evaluate_into(
     options: EvalOptions,
     buffer: &mut PoseBuffer,
 ) {
-    let PoseBuffer { nodes, scratch } = buffer;
-    evaluate_nodes(player, clips, rest, options, nodes, scratch);
+    let PoseBuffer {
+        nodes,
+        weights,
+        scratch,
+    } = buffer;
+    evaluate_nodes(player, clips, rest, options, nodes, weights, scratch);
 }
 
 /// [`evaluate_into`] with working storage of the caller's (see [`PoseScratch`]): the same
@@ -350,7 +443,15 @@ pub fn evaluate_with(
     buffer: &mut PoseBuffer,
     scratch: &mut PoseScratch,
 ) {
-    evaluate_nodes(player, clips, rest, options, &mut buffer.nodes, scratch);
+    evaluate_nodes(
+        player,
+        clips,
+        rest,
+        options,
+        &mut buffer.nodes,
+        &mut buffer.weights,
+        scratch,
+    );
 }
 
 fn evaluate_nodes(
@@ -359,11 +460,15 @@ fn evaluate_nodes(
     rest: &[RestPose],
     options: EvalOptions,
     nodes: &mut Vec<NodeSlot>,
+    weights: &mut Vec<Vec<f32>>,
     scratch: &mut PoseScratch,
 ) {
     let node_count = rest.len();
     if nodes.len() != node_count {
         nodes.resize_with(node_count, NodeSlot::default);
+    }
+    if weights.len() != node_count {
+        weights.resize_with(node_count, Vec::new);
     }
     for n in nodes.iter_mut() {
         n.clear();
@@ -449,10 +554,11 @@ fn evaluate_nodes(
                 continue;
             }
             let slot = &mut nodes[node];
+            let weights = &mut weights[node];
             if additive {
-                apply_additive(slot, &rest[node], acc, layer.weight());
+                apply_additive(slot, weights, &rest[node], acc, layer.weight());
             } else {
-                apply_override(slot, &rest[node], acc, layer.weight());
+                apply_override(slot, weights, &rest[node], acc, layer.weight());
             }
         }
     }
@@ -467,33 +573,45 @@ fn normalized_quat(v: Vec4, fallback: Quat) -> Quat {
     }
 }
 
-fn base_weights<'a>(slot: &'a mut NodeSlot, rest: &RestPose, len: usize) -> &'a mut Vec<f32> {
-    if !slot.has_weights {
-        slot.weights.clear();
-        slot.weights.extend_from_slice(&rest.weights);
-        slot.has_weights = true;
+/// The node's weights to blend onto: the ones below (or the rest weights), at least `len`.
+fn base_weights<'a>(
+    slot: &mut NodeSlot,
+    weights: &'a mut Vec<f32>,
+    rest: &RestPose,
+    len: usize,
+) -> &'a mut Vec<f32> {
+    if !slot.has_weights() {
+        weights.clear();
+        weights.extend_from_slice(&rest.weights);
+        slot.animated |= WEIGHTS;
     }
-    if slot.weights.len() < len {
-        slot.weights.resize(len, 0.0);
+    if weights.len() < len {
+        weights.resize(len, 0.0);
     }
-    &mut slot.weights
+    weights
 }
 
-fn apply_override(slot: &mut NodeSlot, rest: &RestPose, acc: &NodeAccum, layer_weight: f32) {
+fn apply_override(
+    slot: &mut NodeSlot,
+    weights: &mut Vec<f32>,
+    rest: &RestPose,
+    acc: &NodeAccum,
+    layer_weight: f32,
+) {
     let coverage = |w: f32| w.min(1.0) * layer_weight;
     if acc.t_w > 0.0 {
-        let base = slot.translation.unwrap_or(rest.translation);
-        slot.translation = Some(base.lerp(acc.t / acc.t_w, coverage(acc.t_w)));
+        let base = slot.translation().unwrap_or(rest.translation);
+        slot.set_translation(base.lerp(acc.t / acc.t_w, coverage(acc.t_w)));
     }
     if acc.s_w > 0.0 {
-        let base = slot.scale.unwrap_or(rest.scale);
-        slot.scale = Some(base.lerp(acc.s / acc.s_w, coverage(acc.s_w)));
+        let base = slot.scale().unwrap_or(rest.scale);
+        slot.set_scale(base.lerp(acc.s / acc.s_w, coverage(acc.s_w)));
     }
     if acc.r_w > 0.0 {
-        let base = slot.rotation.unwrap_or(rest.rotation);
+        let base = slot.rotation().unwrap_or(rest.rotation);
         let target = normalized_quat(acc.r / acc.r_w, base);
         let c = coverage(acc.r_w);
-        slot.rotation = Some(if c >= 1.0 {
+        slot.set_rotation(if c >= 1.0 {
             target
         } else {
             slerp_shortest(base, target, c)
@@ -501,33 +619,39 @@ fn apply_override(slot: &mut NodeSlot, rest: &RestPose, acc: &NodeAccum, layer_w
     }
     if acc.w_w > 0.0 {
         let c = coverage(acc.w_w);
-        let weights = base_weights(slot, rest, acc.w.len());
+        let weights = base_weights(slot, weights, rest, acc.w.len());
         for (b, v) in weights.iter_mut().zip(&acc.w) {
             *b += (v / acc.w_w - *b) * c;
         }
     }
 }
 
-fn apply_additive(slot: &mut NodeSlot, rest: &RestPose, acc: &NodeAccum, layer_weight: f32) {
+fn apply_additive(
+    slot: &mut NodeSlot,
+    weights: &mut Vec<f32>,
+    rest: &RestPose,
+    acc: &NodeAccum,
+    layer_weight: f32,
+) {
     // Deltas are summed with the playback weights (they already sum to at most one).
     if acc.t_w > 0.0 {
-        let base = slot.translation.unwrap_or(rest.translation);
-        slot.translation = Some(base + acc.t * layer_weight);
+        let base = slot.translation().unwrap_or(rest.translation);
+        slot.set_translation(base + acc.t * layer_weight);
     }
     if acc.s_w > 0.0 {
-        let base = slot.scale.unwrap_or(rest.scale);
-        slot.scale = Some(base * (Vec3::ONE + acc.s * layer_weight));
+        let base = slot.scale().unwrap_or(rest.scale);
+        slot.set_scale(base * (Vec3::ONE + acc.s * layer_weight));
     }
     if acc.r_w > 0.0 {
-        let base = slot.rotation.unwrap_or(rest.rotation);
+        let base = slot.rotation().unwrap_or(rest.rotation);
         // Weighted deltas plus the identity for the missing weight, normalized.
         let missing = (1.0 - acc.r_w).max(0.0);
         let d = normalized_quat(acc.r + Vec4::new(0.0, 0.0, 0.0, missing), Quat::IDENTITY);
         let d = slerp_shortest(Quat::IDENTITY, d, layer_weight);
-        slot.rotation = Some((d * base).normalize());
+        slot.set_rotation((d * base).normalize());
     }
     if acc.w_w > 0.0 {
-        let weights = base_weights(slot, rest, acc.w.len());
+        let weights = base_weights(slot, weights, rest, acc.w.len());
         for (b, d) in weights.iter_mut().zip(&acc.w) {
             *b += d * layer_weight;
         }
@@ -958,7 +1082,42 @@ mod tests {
         assert_eq!(buffer.to_pose(), pose);
         evaluate_into(&p, &clips, &rest(), EvalOptions::default(), &mut buffer);
         assert_eq!(buffer.to_pose(), pose);
-        assert!(!buffer.nodes()[0].scale.is_some());
+        assert!(buffer.nodes()[0].scale().is_none());
+    }
+
+    #[test]
+    fn buffer_slots_are_compact_and_keep_weights_aside() {
+        assert!(size_of::<NodeSlot>() <= 48);
+        let clips = vec![walk(), wave()];
+        let mut p = AnimationPlayer::new();
+        p.layer_mut(0).unwrap().play(0, true, 1.0);
+        p.layer_mut(1).unwrap().play(1, true, 1.0);
+        p.advance(0.75, &clips);
+        let mut buffer = PoseBuffer::new();
+        evaluate_into(&p, &clips, &rest(), EvalOptions::default(), &mut buffer);
+        let [moving, turning, morphing] = buffer.nodes() else {
+            panic!("three nodes");
+        };
+        assert!(moving.moves() && moving.translation().is_some());
+        assert!(moving.rotation().is_none() && moving.scale().is_none());
+        assert!(!moving.has_weights() && buffer.weights(0).is_none());
+        assert!(turning.moves() && turning.rotation().is_some());
+        assert!(!morphing.moves() && morphing.is_animated() && morphing.has_weights());
+        assert_eq!(buffer.weights(2), Some(&[1.0, 0.5][..]));
+        assert_eq!(buffer.weights(7), None);
+        // A pose that stops animating a node clears its slot.
+        let mut walking = AnimationPlayer::new();
+        walking.layer_mut(0).unwrap().play(0, true, 1.0);
+        evaluate_into(
+            &walking,
+            &clips,
+            &rest(),
+            EvalOptions::default(),
+            &mut buffer,
+        );
+        assert!(!buffer.nodes()[2].is_animated());
+        assert_eq!(buffer.weights(2), None);
+        assert_eq!(buffer.nodes()[2], NodeSlot::default());
     }
 
     #[test]

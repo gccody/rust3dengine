@@ -189,36 +189,27 @@ Ember is faster at both sizes (1.43 against 3.26 ms with 1000 foxes,
 plus the simulation (6.0 ms), which hides the render thread (4.7 ms); what
 remains of those (player profile, ten cores):
 
-* **Writing the poses costs 1.5 ms and the transform pass 2.0 ms, both
-  memory bound.** The pose writes visit the 140,000 `Transform`s in ECS
-  order and find each bone's slot and pose; the transform pass reads each
-  local transform through its ECS handle while multiplying (1.2 ms) and
-  stores the 140,000 results in ECS order through its slot table (0.8 ms).
-  What is left is the traffic itself: storing the world transforms in the
-  order they are computed needs mutable access to components by handle
-  from many threads, which hecs offers only unsafely.
-* **Sampling costs 1.2–1.4 ms** (105,000 channels, ~47 ns a channel on one
-  thread): the shortest-arc slerp (an `acos` and three `sin` per rotation)
-  and the pose's per-node
-  slots (`NodeSlot`, 96 bytes with an `Option<Quat>` padded to 32 and a
-  weights `Vec`, written, read and written again per frame). A cheaper
-  slerp changes the poses' bits; slimmer slots change `ember-animation`'s
-  public pose type.
-* **Scheduling the animators costs 0.5–0.8 ms**, bound by touching 5000
-  runtimes and their strings (2026-12-09, `crowd_simulation_profile` with
-  temporary scopes, setup 0.8 ms on a loaded machine): the ECS query and
-  sort 0.08 ms, dropping runtimes of removed animators 0.1 ms, the
-  scheduling loop 0.6 ms, then the walk that lists the stepping runtimes
-  0.11 ms. In the loop, comparing each
-  runtime's source path with its animator's (two scattered heap strings)
-  costs ~0.25 ms: comparing only the lengths took the loop to 0.28–0.36 ms.
-  Skipping the comparison needs to know the `Animator` did not change
-  (per-component change ticks; the world's change log overflows with a
-  crowd's bone edits). Two layouts measured worse or no better: boxing the
-  runtimes in the map (small tree nodes, scattered runtimes) took setup
-  from 0.48 to 1.47 ms (p50, five interleaved runs), and grouping the
-  scheduled fields at the start of the runtime (`repr(C)`) changed it by
-  5%, within the noise.
+* **The crowd simulation is bound by memory traffic** (2026-12-09,
+  `crowd_simulation_profile`, 5000 foxes, p50 on a loaded machine: 4.61 ms
+  for the simulation, of which pose writes 1.06, sampling 0.95, the
+  transform pass 0.97 + 0.78 and scheduling 0.48). The pose writes visit the
+  140,000 `Transform`s in ECS order, find each bone's slot and read its
+  48-byte pose slot; the transform pass reads each local transform through
+  its ECS handle while multiplying and stores the 140,000 results in ECS
+  order through its slot table. Writing the poses while sampling (the pose
+  still in cache) or storing the world transforms as they are computed needs
+  mutable access to components by handle from many threads, which hecs
+  offers only unsafely; collecting `&mut` references in slot order instead
+  is a sequential scatter of 100,000–140,000 handles a frame, about what it
+  would save. Measured and dropped (2026-12-09, interleaved runs): a cheaper
+  slerp (normalized lerp for every rotation) changed sampling by 2%, within
+  the noise: sampling is bound by reading each fox's own state (player,
+  pose, bone lists; not reading the bone lists took 18% off it), not by the
+  rotation arithmetic; skipping the map `retain` of removed
+  animators when none was removed saved nothing measurable. Not tried:
+  quantised tracks (the clip is shared by every fox and stays in cache),
+  dropping the id check of the pose writes' slot table while no raw ECS
+  access happened (16 of ~170 bytes read per bone).
 * **Extraction: 1.1 ms of skin palettes, 0.56 ms finding and checking the
   renderables, 0.58 ms writing the draws.** The palettes take a checked
   ECS lookup and two `Mat4` products per joint (120,000; affine products

@@ -19,6 +19,10 @@
 //! and [`World::clear`](crate::World::clear) cannot be followed, so they
 //! turn every cursor stale the same way.
 //!
+//! A parallel write of more than half the world (a crowd's bones, see
+//! [`World::par_write`](crate::World::par_write)) is not listed entity by
+//! entity: it turns every cursor stale, as raw access does.
+//!
 //! Readers that re-read everything past some number of edits anyway (the
 //! world's transform refresh, the physics sync) pass that number as a cap
 //! ([`World::changes_since_at_most`](crate::World::changes_since_at_most)):

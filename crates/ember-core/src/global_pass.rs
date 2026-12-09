@@ -18,7 +18,12 @@
 //! 2. stores the results.
 //!
 //! The layout (an id lookup per parent and a cycle-safe walk) is only
-//! rebuilt when something was spawned, despawned or re-parented. In a large
+//! rebuilt when something was spawned, despawned or re-parented. Checking
+//! every entity's id and parent link costs as much as a third of the walk
+//! (two more components read per entity), so it is only done when the
+//! world's *hierarchy epoch* changed since the last check: the world bumps
+//! it on every edit that may change a parent link (and on raw ECS access);
+//! otherwise each handle is only checked to still be alive. In a large
 //! world (from [`PARALLEL_MIN`] entities) both steps run on rayon's thread
 //! pool: the first computes the few entities above the first depth that
 //! holds many subtrees, then those subtrees (the characters) in parallel.
@@ -31,7 +36,7 @@
 //! well: allocating them anew made every frame touch fresh memory (20 MB at
 //! 140,000 entities), which cost more than the arithmetic.
 
-use glam::Affine3A;
+use glam::{Affine3A, Vec3};
 use hecs::Entity;
 use rayon::prelude::*;
 
@@ -76,9 +81,12 @@ pub(crate) struct GlobalPass {
     /// ECS entity index -> slot, or [`NO_SLOT`].
     slot_of: Vec<u32>,
     /// The world transforms this frame.
-    worlds: Vec<Affine3A>,
+    worlds: Vec<Packed>,
     /// The layout describes the world's current entities.
     laid_out: bool,
+    /// The world's hierarchy epoch when every slot's id and parent link
+    /// were last checked against the layout (see the module docs).
+    checked: Option<u64>,
     /// Run on the thread pool whatever the world's size (tests).
     pub(crate) force_parallel: bool,
     /// Layouts built so far (tests).
@@ -93,19 +101,25 @@ impl GlobalPass {
     }
 
     /// Recomputes and stores every entity's [`GlobalTransform`]; entities
-    /// without one get it inserted. `index` maps ids to ECS entities.
-    pub(crate) fn run(&mut self, ecs: &mut hecs::World, index: &IdMap<Entity>) {
+    /// without one get it inserted. `index` maps ids to ECS entities;
+    /// `epoch` is the world's hierarchy epoch (see the module docs).
+    pub(crate) fn run(&mut self, ecs: &mut hecs::World, index: &IdMap<Entity>, epoch: u64) {
         let parallel = self.force_parallel || index.len() >= PARALLEL_MIN;
         let current = {
             let _scope = crate::profiler::scope("transforms: compute");
-            self.laid_out && self.entities.len() == index.len() && self.compute(ecs, parallel)
+            let checked = self.checked != Some(epoch);
+            self.laid_out
+                && self.entities.len() == index.len()
+                && self.compute(ecs, parallel, checked)
         };
         if !current {
             let _scope = crate::profiler::scope("transforms: lay out");
             self.lay_out(ecs, index);
-            let found = self.compute(ecs, parallel);
+            let found = self.compute(ecs, parallel, false);
             debug_assert!(found, "a fresh layout matches the world");
         }
+        // Every slot was checked (or laid out) at this epoch.
+        self.checked = Some(epoch);
         let _scope = crate::profiler::scope("transforms: write");
         self.write(ecs, parallel);
     }
@@ -298,27 +312,51 @@ impl GlobalPass {
 
     /// World transforms from the local ones, parents first, reading each
     /// local transform as its slot is reached; `false` if an entity of the
-    /// layout is gone or has another id or parent link (the results are then
-    /// incomplete).
-    fn compute(&mut self, ecs: &mut hecs::World, parallel: bool) -> bool {
-        let view = ecs.view_mut::<(&Uid, Option<&Transform>, Option<&Parent>)>();
-        let (entities, ids, parents, links) =
-            (&self.entities, &self.ids, &self.parents, &self.links);
-        // The local transform of slot `k`, if its entity is the one laid out.
-        let local = |k: usize| match view.get(entities[k]) {
-            Some((uid, t, p)) if uid.0 == ids[k] && p.map(|p| p.0) == parents[k] => {
-                Some(t.map_or(Affine3A::IDENTITY, Transform::to_affine))
-            }
-            _ => None,
+    /// layout is gone or, when `checked`, has another id or parent link (the
+    /// results are then incomplete).
+    fn compute(&mut self, ecs: &mut hecs::World, parallel: bool, checked: bool) -> bool {
+        let mut worlds = std::mem::take(&mut self.worlds);
+        worlds.resize(self.entities.len(), Packed::IDENTITY);
+        let entities = &self.entities;
+        let complete = if checked {
+            let view = ecs.view_mut::<(&Uid, Option<&Transform>, Option<&Parent>)>();
+            let (ids, parents) = (&self.ids, &self.parents);
+            // The local transform of slot `k`, if its entity is the one laid out.
+            let local = |k: usize| match view.get(entities[k]) {
+                Some((uid, t, p)) if uid.0 == ids[k] && p.map(|p| p.0) == parents[k] => {
+                    Some(t.map_or(Affine3A::IDENTITY, Transform::to_affine))
+                }
+                _ => None,
+            };
+            self.multiply(&mut worlds, parallel, local)
+        } else {
+            let view = ecs.view_mut::<Option<&Transform>>();
+            // The local transform of slot `k`, if its entity is alive.
+            let local = |k: usize| {
+                view.get(entities[k])
+                    .map(|t| t.map_or(Affine3A::IDENTITY, Transform::to_affine))
+            };
+            self.multiply(&mut worlds, parallel, local)
         };
-        self.worlds.resize(entities.len(), Affine3A::IDENTITY);
-        let worlds = &mut self.worlds;
+        self.worlds = worlds;
+        complete
+    }
+
+    /// The walk of [`GlobalPass::compute`], with `local` giving each slot's
+    /// local transform (`None` stops it: the layout is out of date).
+    fn multiply(
+        &self,
+        worlds: &mut [Packed],
+        parallel: bool,
+        local: impl Fn(usize) -> Option<Affine3A> + Sync,
+    ) -> bool {
+        let links = &self.links;
         if !parallel || self.subtrees.is_empty() {
             for k in 0..worlds.len() {
                 let Some(l) = local(k) else {
                     return false;
                 };
-                worlds[k] = world_at(links[k], l, |p| worlds[p]);
+                worlds[k] = world_at(links[k], l, |p| worlds[p].get()).into();
             }
             return true;
         }
@@ -327,21 +365,21 @@ impl GlobalPass {
             let Some(l) = local(k) else {
                 return false;
             };
-            worlds[k] = world_at(links[k], l, |p| worlds[p]);
+            worlds[k] = world_at(links[k], l, |p| worlds[p].get()).into();
         }
         // Each subtree's slice, with the world transform of its root's
         // parent (a top entity, computed above).
-        let mut jobs: Vec<(usize, Affine3A, &mut [Affine3A])> =
+        let mut jobs: Vec<(usize, Affine3A, &mut [Packed])> =
             Vec::with_capacity(self.subtrees.len());
         let bases: Vec<Affine3A> = self
             .subtrees
             .iter()
             .map(|&(start, _)| match links[start as usize] {
                 ROOT | TRAPPED => Affine3A::IDENTITY,
-                p => worlds[p as usize],
+                p => worlds[p as usize].get(),
             })
             .collect();
-        let mut rest: &mut [Affine3A] = worlds;
+        let mut rest: &mut [Packed] = worlds;
         let mut at = 0;
         for (&(start, end), &base) in self.subtrees.iter().zip(&bases) {
             let (start, end) = (start as usize, end as usize);
@@ -359,8 +397,9 @@ impl GlobalPass {
                         return false;
                     };
                     out[j] = world_at(links[start + j], l, |p| {
-                        p.checked_sub(start).map_or(base, |i| out[i])
-                    });
+                        p.checked_sub(start).map_or(base, |i| out[i].get())
+                    })
+                    .into();
                 }
                 true
             })
@@ -370,7 +409,7 @@ impl GlobalPass {
     fn write(&self, ecs: &mut hecs::World, parallel: bool) {
         let store = |e: Entity, g: &mut GlobalTransform| {
             if let Some(i) = self.slot(e) {
-                g.0 = self.worlds[i];
+                g.0 = self.worlds[i].get();
             }
         };
         if parallel {
@@ -390,11 +429,41 @@ impl GlobalPass {
             .query::<(Entity, &Uid)>()
             .without::<&GlobalTransform>()
             .iter()
-            .filter_map(|(e, _)| self.slot(e).map(|i| (e, self.worlds[i])))
+            .filter_map(|(e, _)| self.slot(e).map(|i| (e, self.worlds[i].get())))
             .collect();
         for (e, m) in missing {
             let _ = ecs.insert_one(e, GlobalTransform(m));
         }
+    }
+}
+
+/// A world transform as the pass keeps it between computing and storing it:
+/// an [`Affine3A`]'s four columns without their padding lanes (48 bytes
+/// instead of 64). The buffer is written and read again for every entity of
+/// a frame, more than the processor's caches hold, so the smaller entries
+/// are a quarter less memory traffic; the values are the same bits.
+#[derive(Clone, Copy, Debug)]
+struct Packed([Vec3; 4]);
+
+impl Packed {
+    const IDENTITY: Self = Self([Vec3::X, Vec3::Y, Vec3::Z, Vec3::ZERO]);
+
+    #[inline]
+    fn get(self) -> Affine3A {
+        let [x, y, z, w] = self.0;
+        Affine3A::from_cols(x.into(), y.into(), z.into(), w.into())
+    }
+}
+
+impl From<Affine3A> for Packed {
+    #[inline]
+    fn from(m: Affine3A) -> Self {
+        Self([
+            m.matrix3.x_axis.into(),
+            m.matrix3.y_axis.into(),
+            m.matrix3.z_axis.into(),
+            m.translation.into(),
+        ])
     }
 }
 
