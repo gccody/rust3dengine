@@ -1,3 +1,4 @@
+// Modified for Ember: see third_party/README.md.
 //! Implementation details of the `contact` and `contacts` functions.
 
 pub use self::contact::Contact;
@@ -20,6 +21,9 @@ pub use self::contact_shape_shape::contact;
 pub use self::contact_support_map_support_map::{
     contact_support_map_support_map, contact_support_map_support_map_with_params,
 };
+// Modified for Ember: the variant the pfm-pfm manifolds certify exact penetrations with.
+#[cfg(feature = "alloc")]
+pub(crate) use self::contact_support_map_support_map::contact_support_map_support_map_or_exact;
 
 mod contact;
 mod contact_ball_ball;

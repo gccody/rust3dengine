@@ -1,4 +1,6 @@
 // Modified for Ember: see third_party/README.md.
+#[cfg(feature = "dim3")]
+use crate::math::VectorExt;
 use crate::math::{Pose, Real, Vector};
 use crate::query::contact_manifolds::{NormalConstraints, NormalConstraintsPair};
 use crate::query::{
@@ -46,6 +48,39 @@ pub fn contact_manifold_pfm_pfm_shapes<ManifoldData, ContactData>(
         shape1.as_polygonal_feature_map(),
         shape2.as_polygonal_feature_map(),
     ) {
+        // Modified for Ember: an overlap that leaves through a flat face of a
+        // cuboid or cylinder, or between two crossing cylinder sides, can be
+        // certified exact without EPA (see `FlatFaces` and
+        // `crossing_cylinders`). Round shapes (a tilted cylinder on a box, on
+        // another cylinder's cap) spent several µs a pair in EPA.
+        #[cfg(feature = "dim3")]
+        if border_radius1 == 0.0 && border_radius2 == 0.0 {
+            let (faces1, faces2) = (FlatFaces::of(shape1), FlatFaces::of(shape2));
+            if faces1.is_some() || faces2.is_some() {
+                pfm_pfm_with(
+                    pos12,
+                    pfm1,
+                    0.0,
+                    normal_constraints1,
+                    pfm2,
+                    0.0,
+                    normal_constraints2,
+                    manifold,
+                    |init_dir| {
+                        query::contact::contact_support_map_support_map_or_exact(
+                            pos12,
+                            pfm1,
+                            pfm2,
+                            prediction,
+                            &mut VoronoiSimplex::new(),
+                            init_dir,
+                            || face_penetration(pos12, (faces1, pfm1), (faces2, pfm2)),
+                        )
+                    },
+                );
+                return;
+            }
+        }
         contact_manifold_pfm_pfm(
             pos12,
             pfm1,
@@ -58,6 +93,226 @@ pub fn contact_manifold_pfm_pfm_shapes<ManifoldData, ContactData>(
             manifold,
         );
     }
+}
+
+/// The flat faces of a cuboid or a cylinder (Modified for Ember), which can
+/// certify the way out of an overlap exactly.
+///
+/// Take a face of the first shape `A`, with outward normal `n` and plane
+/// `x·n = offset`, and the second shape's deepest point below it, its
+/// support point `p` toward `-n`, at depth `d = offset - p·n`. Moving the
+/// second shape by `d` along `n` separates them, so the penetration depth
+/// is at most `d`. If the ball of radius `d` around `p` lies inside `A`,
+/// every translation shorter than `d` keeps `p` inside `A`, so it is at least
+/// `d` too: the depth is exactly `d`, along `n`. The same holds with the
+/// roles swapped for the second shape's faces. Only the shallowest face can
+/// pass (a passing face is the depth, which no face exceeds), so that one is
+/// checked; when it fails (the deepest point sits near an edge or a rim, or
+/// the shapes leave through a round side) EPA decides as before.
+#[cfg(feature = "dim3")]
+#[derive(Copy, Clone, Debug)]
+enum FlatFaces {
+    /// A cuboid's six faces (its half extents).
+    Cuboid(Vector),
+    /// A cylinder's two caps.
+    Cylinder { half_height: Real, radius: Real },
+}
+
+#[cfg(feature = "dim3")]
+impl FlatFaces {
+    fn of(shape: &dyn Shape) -> Option<Self> {
+        if let Some(c) = shape.as_cuboid() {
+            return Some(Self::Cuboid(c.half_extents));
+        }
+        shape.as_cylinder().map(|c| Self::Cylinder {
+            half_height: c.half_height,
+            radius: c.radius,
+        })
+    }
+
+    /// The outward normal and plane offset of face `face` (`< self.len()`).
+    fn face(&self, face: usize) -> (Vector, Real) {
+        let sign = if face % 2 == 0 { 1.0 } else { -1.0 };
+        match *self {
+            Self::Cuboid(half) => {
+                let axis = face / 2;
+                (Vector::ith(axis, sign), half[axis])
+            }
+            Self::Cylinder { half_height, .. } => (Vector::Y * sign, half_height),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Cuboid(_) => 6,
+            Self::Cylinder { .. } => 2,
+        }
+    }
+
+    /// Whether the ball of radius `depth` around `p`, which lies `depth`
+    /// below face `face`'s plane, is inside the shape: at least `depth`
+    /// away from every other side (the face's own plane is the ball's
+    /// tangent by construction, so rounding there cannot reject it).
+    fn holds_ball(&self, face: usize, p: Vector, depth: Real) -> bool {
+        let sign = if face % 2 == 0 { 1.0 } else { -1.0 };
+        match *self {
+            Self::Cuboid(half) => (0..3).all(|axis| {
+                if axis == face / 2 {
+                    half[axis] + sign * p[axis] >= depth
+                } else {
+                    half[axis] - p[axis].abs() >= depth
+                }
+            }),
+            Self::Cylinder {
+                half_height,
+                radius,
+            } => {
+                half_height + sign * p.y >= depth
+                    && radius - (p.x * p.x + p.z * p.z).sqrt() >= depth
+            }
+        }
+    }
+}
+
+/// The exact way out of an overlap through a flat face of either shape (see
+/// [`FlatFaces`]) or, for two cylinders, between their sides (see
+/// [`crossing_cylinders`]), as `contact_support_map_support_map_with_params`
+/// reports it, or `None` when neither certifies it.
+#[cfg(feature = "dim3")]
+fn face_penetration(
+    pos12: &Pose,
+    (faces1, pfm1): (Option<FlatFaces>, &dyn PolygonalFeatureMap),
+    (faces2, pfm2): (Option<FlatFaces>, &dyn PolygonalFeatureMap),
+) -> Option<GJKResult> {
+    // The shallowest face: (depth, face, of the first shape, deepest point of
+    // the other shape in the face's space and in the first shape's space).
+    let mut best: Option<(Real, usize, bool, Vector, Vector)> = None;
+    if let Some(faces) = faces1 {
+        for face in 0..faces.len() {
+            let (n, offset) = faces.face(face);
+            let p = pos12 * pfm2.local_support_point_toward(pos12.rotation.inverse() * -n);
+            let depth = offset - p.dot(n);
+            if best.is_none_or(|b| depth < b.0) {
+                best = Some((depth, face, true, p, p));
+            }
+        }
+    }
+    if let Some(faces) = faces2 {
+        let pos21 = pos12.inverse();
+        for face in 0..faces.len() {
+            let (n, offset) = faces.face(face);
+            let p1 = pfm1.local_support_point_toward(pos12.rotation * -n);
+            let p = pos21 * p1;
+            let depth = offset - p.dot(n);
+            if best.is_none_or(|b| depth < b.0) {
+                best = Some((depth, face, false, p, p1));
+            }
+        }
+    }
+    let (depth, face, first, p, p1) = best?;
+    if !(depth >= 0.0 && depth.is_finite()) {
+        return None;
+    }
+    let through_face = face_contact(pos12, (faces1, faces2), (depth, face, first, p, p1));
+    if through_face.is_some() {
+        return through_face;
+    }
+    match (faces1?, faces2?) {
+        (
+            FlatFaces::Cylinder {
+                half_height: h1,
+                radius: r1,
+            },
+            FlatFaces::Cylinder {
+                half_height: h2,
+                radius: r2,
+            },
+        ) => crossing_cylinders(pos12, (h1, r1), (h2, r2)),
+        _ => None,
+    }
+}
+
+/// The contact [`face_penetration`] found through face `face`, if its ball
+/// test passes.
+#[cfg(feature = "dim3")]
+fn face_contact(
+    pos12: &Pose,
+    (faces1, faces2): (Option<FlatFaces>, Option<FlatFaces>),
+    (depth, face, first, p, p1): (Real, usize, bool, Vector, Vector),
+) -> Option<GJKResult> {
+    if first {
+        let faces = faces1?;
+        if !faces.holds_ball(face, p, depth) {
+            return None;
+        }
+        let n = faces.face(face).0;
+        Some(GJKResult::ClosestPoints(p1 + n * depth, p1, n))
+    } else {
+        let faces = faces2?;
+        if !faces.holds_ball(face, p, depth) {
+            return None;
+        }
+        // `p1` is the first shape's deepest point (`p` in the second one's
+        // space); the normal points from the first shape toward the second.
+        let n = faces.face(face).0;
+        Some(GJKResult::ClosestPoints(
+            p1,
+            pos12 * (p + n * depth),
+            pos12.rotation * -n,
+        ))
+    }
+}
+
+/// The exact way out of two cylinders crossing side against side (Modified
+/// for Ember), or `None` when they do not.
+///
+/// Let `u` be the unit common perpendicular from the first axis to the
+/// second, at the axes' closest points `s` (along the first axis) and `t`
+/// (along the second), `dist` apart. Both sides have `u` as a normal there,
+/// so moving the second cylinder by `r1 + r2 - dist` along `u` separates
+/// them. When the second cylinder's side point `p` on that perpendicular
+/// lies within its height (`|t| <= h2`) and the ball of that radius around
+/// it fits in the first cylinder (`dist >= r2` keeps it within the radius,
+/// `|s| + depth <= h1` within the caps), no shorter move does (see
+/// [`FlatFaces`]); likewise with the cylinders' roles swapped.
+#[cfg(feature = "dim3")]
+fn crossing_cylinders(
+    pos12: &Pose,
+    (h1, r1): (Real, Real),
+    (h2, r2): (Real, Real),
+) -> Option<GJKResult> {
+    /// The axes must cross at more than about half a degree: closer to
+    /// parallel, the closest points along them are ill-conditioned.
+    const MIN_SINE: Real = 1.0e-2;
+    let c2 = pos12.translation;
+    let a2 = pos12.rotation * Vector::Y;
+    let cos = a2.y;
+    let sin2 = 1.0 - cos * cos;
+    if !(sin2 >= MIN_SINE * MIN_SINE) {
+        return None;
+    }
+    // Closest points of the lines `s Y` and `c2 + t a2`.
+    let (d, e) = (c2.y, a2.dot(c2));
+    let s = (d - cos * e) / sin2;
+    let t = (cos * d - e) / sin2;
+    let on1 = Vector::Y * s;
+    let on2 = c2 + a2 * t;
+    let gap = on2 - on1;
+    let dist = gap.length();
+    if !(dist > 0.0) {
+        return None;
+    }
+    let u = gap / dist;
+    let depth = r1 + r2 - dist;
+    if !(depth >= 0.0 && depth.is_finite()) {
+        return None;
+    }
+    let ball_in_first = dist >= r2 && t.abs() <= h2 && s.abs() + depth <= h1;
+    let ball_in_second = dist >= r1 && s.abs() <= h1 && t.abs() + depth <= h2;
+    if !(ball_in_first || ball_in_second) {
+        return None;
+    }
+    Some(GJKResult::ClosestPoints(on1 + u * r1, on2 - u * r2, u))
 }
 
 /// Computes the contact manifold between two convex shapes implementing the `PolygonalSupportMap` trait.
