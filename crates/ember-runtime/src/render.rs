@@ -1845,7 +1845,11 @@ impl SceneRenderer {
             .retained
             .as_ref()
             .filter(|r| r.view == view && r.epoch == self.draw_epoch);
-        let limit = retained.map_or(0, |r| r.entities.len() / 4 + 64);
+        // Edits of more than half the world: everything again. Measured against the whole
+        // world, not the drawn entities: animated skeletons edit hundreds of bones a frame
+        // that are not drawn and cost the incremental path a lookup each (a crowd whose
+        // bones are most of the world still takes the full path).
+        let limit = retained.map_or(0, |_| world.len() / 2 + 64);
         let (changes, cursor) = world.changes_since_for_globals(retained.map(|r| r.cursor), limit);
         let incremental = match changes {
             ember_core::Changes::Entities(ids) if retained.is_some() => {
@@ -2158,7 +2162,7 @@ impl SceneRenderer {
         // entities extracted every frame, in ascending id order (the order the deformation
         // buffers are reserved in by a full extraction too).
         let affected = world.with_subtrees(ids);
-        if affected.len() > retained.entities.len() / 2 + 64 {
+        if affected.len() > world.len() / 2 + 64 {
             // Most of the world (a moved level root): the full extraction checks its
             // cache on the thread pool.
             return false;
@@ -2934,6 +2938,9 @@ impl SceneRenderer {
             point_lights: &self.point_lights,
             spot_lights: &self.spot_lights,
             draws: &self.draws,
+            // Captures keep their own prepared draws (`ember_renderer`'s capture storage):
+            // a probe refreshed every frame prepares only what changed.
+            draw_changes: Some(self.delta.changes()),
             joint_matrices: &self.deform_frame.joint_matrices,
             morph_weights: &self.deform_frame.morph_weights,
             time: self.time,

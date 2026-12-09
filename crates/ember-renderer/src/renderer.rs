@@ -402,6 +402,68 @@ struct PreparedDraw {
     caster: Option<(SortItem, Option<u64>)>,
 }
 
+/// What a view keeps between its frames and a probe capture or irradiance bake must not
+/// disturb: the prepared draws and their GPU buffers, and the shadow maps with what they
+/// were rendered from. Captures render with their own set ([`Renderer::capture_storage`],
+/// swapped in by `begin_capture`), so the main view keeps reusing its prepared draws and
+/// shadows across frames with captures, and the faces of a probe refreshed over several
+/// frames reuse the capture's draws (through [`crate::DrawChanges`] like the main view)
+/// and shadow depth (when the capture point and the casters did not change).
+#[derive(Debug)]
+struct ViewStorage {
+    scratch: Scratch,
+    draw_buffer: GrowBuffer,
+    instance_buffer: GrowBuffer,
+    joint_buffer: GrowBuffer,
+    morph_weight_buffer: GrowBuffer,
+    view_group: wgpu::BindGroup,
+    shadow_map: ShadowMap,
+    shadow_atlas: ShadowAtlas,
+    shadow_cache: crate::shadow_cache::ShadowTileCache,
+    cascade_cache: [Option<(Mat4, u64)>; MAX_CASCADES],
+    shadow_session: Option<u64>,
+}
+
+impl ViewStorage {
+    /// Empty storage: small buffers that grow on use, a placeholder shadow map and atlas.
+    fn new(device: &wgpu::Device, pipelines: &Pipelines, view_buffer: &wgpu::Buffer) -> Self {
+        let storage = wgpu::BufferUsages::STORAGE;
+        let draw_buffer = GrowBuffer::new(
+            device,
+            "draw data",
+            storage,
+            64 * size_of::<GpuDraw>() as u64,
+        );
+        let instance_buffer = GrowBuffer::new(device, "instance indices", storage, 1024);
+        let joint_buffer = GrowBuffer::new(device, "joint matrices", storage, 64 * 64);
+        let morph_weight_buffer = GrowBuffer::new(device, "morph weights", storage, 1024);
+        let view_group = Renderer::create_view_group(
+            device,
+            pipelines,
+            &ViewBuffers {
+                view: view_buffer,
+                draws: &draw_buffer.buffer,
+                instances: &instance_buffer.buffer,
+                joints: &joint_buffer.buffer,
+                morph_weights: &morph_weight_buffer.buffer,
+            },
+        );
+        Self {
+            scratch: Scratch::default(),
+            draw_buffer,
+            instance_buffer,
+            joint_buffer,
+            morph_weight_buffer,
+            view_group,
+            shadow_map: ShadowMap::new(device, 1024, 1),
+            shadow_atlas: ShadowAtlas::new(device, 1),
+            shadow_cache: crate::shadow_cache::ShadowTileCache::default(),
+            cascade_cache: [None; MAX_CASCADES],
+            shadow_session: None,
+        }
+    }
+}
+
 /// Per-frame scratch storage reused between frames to avoid allocations.
 #[derive(Debug, Default)]
 struct Scratch {
@@ -586,6 +648,9 @@ pub struct Renderer {
     tonemap_group: Option<wgpu::BindGroup>,
     readback: Option<Readback>,
     scratch: Scratch,
+    /// The draws and shadows of captures, swapped with the main view's while capturing
+    /// (see [`ViewStorage`]).
+    capture_storage: Box<ViewStorage>,
     /// Particle pipelines, instance buffer and per-frame draws.
     particles: particles::ParticleRenderer,
     dof_buffer: wgpu::Buffer,
@@ -601,6 +666,8 @@ pub struct Renderer {
     probe_refresh: std::collections::BTreeMap<crate::effects::ProbeHandle, probes::ProbeRefresh>,
     /// Faces rendered by probe refreshes (see [`Renderer::probe_faces_rendered`]).
     probe_faces_rendered: u64,
+    /// Draws prepared since creation (see [`Renderer::draws_prepared`]).
+    draws_prepared: u64,
     /// Set while a reflection probe is captured: the tonemap pass writes raw radiance.
     capturing: bool,
     /// Projected decals: pipeline, screen buffer and this frame's draws.
@@ -773,6 +840,7 @@ impl Renderer {
                 morph_weights: &morph_weight_buffer.buffer,
             },
         );
+        let capture_storage = Box::new(ViewStorage::new(device, &pipelines, &view_buffer));
         let empty_deform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("empty morph deltas"),
             size: 32,
@@ -866,6 +934,7 @@ impl Renderer {
             tonemap_group: None,
             readback: None,
             scratch: Scratch::default(),
+            capture_storage,
             particles: particles::ParticleRenderer::new(device),
             dof_buffer: uniform_buffer(device, "dof params", size_of::<DofUniform>() as u64),
             tonemap_dof_group: None,
@@ -878,6 +947,7 @@ impl Renderer {
             probe_atlas: probes::ProbeAtlas::placeholder(device),
             probe_refresh: std::collections::BTreeMap::new(),
             probe_faces_rendered: 0,
+            draws_prepared: 0,
             capturing: false,
             decals: decals::DecalPass::new(device, &pipelines.view_layout),
             gi: gi::GiState::new(device),

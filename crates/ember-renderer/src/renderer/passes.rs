@@ -692,6 +692,7 @@ impl Renderer {
         }
         let deform_cull = std::mem::take(&mut scratch.deform_cull);
         let redo = std::mem::take(&mut scratch.redo);
+        self.draws_prepared += redo.len() as u64;
         // The view half depends on nothing but the prepared draws and the view: when no
         // draw is prepared again and the view is the last one (a still camera over an
         // idle scene, an editor viewport), last frame's lists and batches stand.
@@ -837,8 +838,9 @@ impl Renderer {
 
     /// Decides which draws [`Self::collect_draws`] prepares (`scratch.redo`) and sizes the
     /// per-draw buffers for the frame. Returns whether earlier draws are reused: the
-    /// frame's [`crate::DrawChanges`] are relative to the frame prepared last, which
-    /// nothing changed since (no capture, no destroyed mesh or texture). Volatile draws
+    /// frame's [`crate::DrawChanges`] are relative to the frame this scratch prepared last
+    /// (the main view and captures have one each, see `ViewStorage`), and nothing changed
+    /// since (no destroyed mesh or texture). Volatile draws
     /// (deformed, custom shaders) and new ones are always prepared; without reuse, all.
     fn plan_draw_preparation(&self, frame: &FrameDesc<'_>, scratch: &mut Scratch) -> bool {
         let n = frame.draws.len();
@@ -852,7 +854,9 @@ impl Renderer {
             .then_some(n);
         let kept = capture_kept.or_else(|| {
             frame.draw_changes.and_then(|changes| {
-                if self.capturing || scratch.prepared_context != context {
+                // Captures prepare into their own scratch (`ViewStorage`), so their faces
+                // reuse draws across frames like the main view.
+                if scratch.prepared_context != context {
                     return None;
                 }
                 let last = scratch.prepared_revision?;
@@ -899,10 +903,7 @@ impl Renderer {
         // Every entry past the kept ones is prepared (written) again.
         scratch.prepared.resize(n, None);
         scratch.draws.resize(n, bytemuck::Zeroable::zeroed());
-        scratch.prepared_revision = frame
-            .draw_changes
-            .filter(|_| !self.capturing)
-            .map(|c| c.revision);
+        scratch.prepared_revision = frame.draw_changes.map(|c| c.revision);
         scratch.prepared_context = context;
         scratch.prepared_capture = self.capturing.then_some(self.capture_session);
         reusing
