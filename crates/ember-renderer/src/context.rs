@@ -7,18 +7,36 @@
 //! APIs before OpenGL, the user's `WGPU_ADAPTER_NAME`/`WGPU_POWER_PREF` first), and tried in
 //! that order, so a driver that cannot run the engine (an OpenGL 3.3 context without compute
 //! shaders, say) falls through to the next GPU or backend with its reason logged.
+//!
+//! # One device lifecycle at a time
+//!
+//! Creating and destroying several Vulkan devices at the same time in one process is not
+//! safe on every driver: NVIDIA's (580.x, RTX 3080) deadlocked (threads parked in
+//! `rt_mutex_schedule`) or segfaulted when one thread created a device while another tore
+//! one down, which parallel GPU tests do all the time (`tests/device_lifecycle.rs` crashed
+//! in 9 of 11 runs). Every instance creation, adapter enumeration and device creation, and
+//! every teardown of a context, therefore runs under one process-wide lock
+//! ([`LifecycleLock`]). Teardown has a single place to take it: a [`GpuContext`] is a cheap
+//! handle to one shared [`GpuHandles`] owner, and the owner's `Drop` takes the lock and
+//! releases it only after the instance, adapter, device and queue have been dropped. Using
+//! the device never touches the lock.
+//!
+//! wgpu resources (buffers, textures, pipelines) also keep the device alive. Drop them
+//! before the last context clone (the renderer and every engine object holding GPU
+//! resources borrow the context instead of storing a device), or the device is destroyed
+//! by whichever resource drops last, outside the lock.
 
-use std::sync::Arc;
+use std::ops::Deref;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::thread::ThreadId;
 
 use crate::error::RenderError;
 
-/// The wgpu instance, adapter, device and queue shared by the renderer and (optionally) other
-/// wgpu users such as `egui-wgpu`.
+/// The wgpu instance, adapter, device and queue of one [`GpuContext`].
 ///
-/// All fields are public so the editor can hand `device`/`queue` to its UI renderer. Cloning
-/// is cheap (all wgpu handles are reference counted).
-#[derive(Clone, Debug)]
-pub struct GpuContext {
+/// Reached through the context (`ctx.device`, `ctx.queue`, ...), which dereferences to it.
+#[derive(Debug)]
+pub struct GpuHandles {
     /// wgpu instance.
     pub instance: wgpu::Instance,
     /// Selected adapter.
@@ -29,13 +47,161 @@ pub struct GpuContext {
     pub queue: wgpu::Queue,
 }
 
+/// The wgpu instance, adapter, device and queue shared by the renderer and (optionally) other
+/// wgpu users such as `egui-wgpu`.
+///
+/// The handles are reached through `Deref` ([`GpuHandles`]: `ctx.device`, `ctx.queue`), so
+/// the editor can hand them to its UI renderer. Cloning is cheap (one reference count); the
+/// device is torn down, under the process-wide lifecycle lock (see the module docs), when the
+/// last clone drops.
+#[derive(Clone, Debug)]
+pub struct GpuContext {
+    owner: Arc<DeviceOwner>,
+}
+
+impl Deref for GpuContext {
+    type Target = GpuHandles;
+
+    fn deref(&self) -> &GpuHandles {
+        &self.owner.handles
+    }
+}
+
+/// The single owner of a context's handles: its `Drop` takes the lifecycle lock, the handles
+/// drop with it held, and `unlock` (declared after them, so dropped after them) releases it.
+#[derive(Debug)]
+struct DeviceOwner {
+    handles: GpuHandles,
+    unlock: Unlock,
+}
+
+impl Drop for DeviceOwner {
+    fn drop(&mut self) {
+        // Released by `self.unlock`'s drop, after the handles' drops (field order). Waits
+        // for the queue (wgpu does on queue drop) before the device goes.
+        LIFECYCLE.acquire();
+        self.unlock.armed = true;
+    }
+}
+
+/// Releases the lifecycle lock when dropped, if [`DeviceOwner::drop`] took it.
+#[derive(Debug)]
+struct Unlock {
+    armed: bool,
+}
+
+impl Drop for Unlock {
+    fn drop(&mut self) {
+        if self.armed {
+            LIFECYCLE.release();
+        }
+    }
+}
+
+/// The process-wide lock serialising GPU instance/device creation and teardown (see the
+/// module docs).
+///
+/// Re-entrant on one thread (a wgpu callback fired during a teardown may drop another
+/// context), and not a guard-based mutex because the context's teardown takes it in one
+/// `Drop` and releases it in another.
+#[derive(Debug)]
+struct LifecycleLock {
+    /// Thread holding the lock and how many times it took it.
+    state: Mutex<Option<(ThreadId, u32)>>,
+    released: Condvar,
+}
+
+static LIFECYCLE: LifecycleLock = LifecycleLock {
+    state: Mutex::new(None),
+    released: Condvar::new(),
+};
+
+impl LifecycleLock {
+    fn acquire(&self) {
+        let me = std::thread::current().id();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            match &mut *state {
+                None => {
+                    *state = Some((me, 1));
+                    return;
+                }
+                Some((owner, depth)) if *owner == me => {
+                    *depth += 1;
+                    return;
+                }
+                Some(_) => {
+                    state = self
+                        .released
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+        }
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, depth)) = &mut *state {
+            *depth -= 1;
+            if *depth == 0 {
+                *state = None;
+                self.released.notify_one();
+            }
+        }
+    }
+
+    /// Holds the lock until the returned guard drops (creation paths).
+    fn hold(&'static self) -> LifecycleGuard {
+        self.acquire();
+        LifecycleGuard(self)
+    }
+
+    /// Whether some thread holds the lock (tests).
+    #[cfg(test)]
+    fn is_held(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// A lock of its own (tests; the engine uses [`LIFECYCLE`]).
+    #[cfg(test)]
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(None),
+            released: Condvar::new(),
+        }
+    }
+}
+
+/// [`LifecycleLock::hold`]'s guard.
+struct LifecycleGuard(&'static LifecycleLock);
+
+impl Drop for LifecycleGuard {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 impl GpuContext {
     /// Creates a wgpu instance with the engine's defaults (all native backends, overridable
     /// with the `WGPU_BACKEND` environment variable). Use it to create window surfaces before
     /// calling [`Self::new_for_surface`].
+    ///
+    /// The instance is created once per process and shared by every later call and every
+    /// [`Self::new_headless`] context (see the module docs: instance churn in one thread
+    /// crashed the Vulkan loader under other threads' object creation).
     #[must_use]
     pub fn create_instance() -> wgpu::Instance {
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env())
+        static SHARED: OnceLock<wgpu::Instance> = OnceLock::new();
+        SHARED
+            .get_or_init(|| {
+                let _lock = LIFECYCLE.hold();
+                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env())
+            })
+            .clone()
     }
 
     /// Creates a context without any surface (tests, tools, offscreen rendering).
@@ -57,7 +223,8 @@ impl GpuContext {
     }
 
     /// Wraps an existing device (for hosts that create their own, e.g. an eframe-based editor).
-    /// The device must satisfy [`Self::required_limits`].
+    /// The device must satisfy [`Self::required_limits`]. Its teardown (when the last clone
+    /// of the returned context drops) runs under the lifecycle lock like any other.
     #[must_use]
     pub fn from_parts(
         instance: wgpu::Instance,
@@ -66,10 +233,15 @@ impl GpuContext {
         queue: wgpu::Queue,
     ) -> Self {
         Self {
-            instance,
-            adapter,
-            device,
-            queue,
+            owner: Arc::new(DeviceOwner {
+                handles: GpuHandles {
+                    instance,
+                    adapter,
+                    device,
+                    queue,
+                },
+                unlock: Unlock { armed: false },
+            }),
         }
     }
 
@@ -93,6 +265,10 @@ impl GpuContext {
         instance: wgpu::Instance,
         surface: Option<&wgpu::Surface<'_>>,
     ) -> Result<Self, RenderError> {
+        // Enumerating adapters creates (and the rejected ones destroy) driver contexts too.
+        let _lock = LIFECYCLE.hold();
+        // Rebound after the lock so that, on failure, it is destroyed while the lock is held.
+        let instance = instance;
         let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
         let preference = AdapterPreference::from_env();
         let infos: Vec<wgpu::AdapterInfo> = adapters.iter().map(wgpu::Adapter::get_info).collect();
@@ -121,12 +297,7 @@ impl GpuContext {
                     if let Some(warning) = software_adapter_warning(info) {
                         log::warn!("{warning}");
                     }
-                    return Ok(Self {
-                        instance,
-                        adapter: adapter.clone(),
-                        device,
-                        queue,
-                    });
+                    return Ok(Self::from_parts(instance, adapter.clone(), device, queue));
                 }
                 Err(e) => rejected.push(format!("{}: device creation failed: {e}", describe(info))),
             }
@@ -573,6 +744,57 @@ mod tests {
             ..full
         };
         assert!(missing_requirements(&limits, &limits, &unused).is_empty());
+    }
+
+    #[test]
+    fn the_lifecycle_lock_is_reentrant_and_exclusive() {
+        static LOCK: LifecycleLock = LifecycleLock::new();
+        let outer = LOCK.hold();
+        // A teardown callback dropping another context on the same thread must not deadlock.
+        LOCK.acquire();
+        LOCK.release();
+        assert!(LOCK.is_held());
+        // Another thread waits until the lock is free.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let _held = LOCK.hold();
+            tx.send(()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "the lock is exclusive"
+        );
+        drop(outer);
+        rx.recv().unwrap();
+        waiter.join().unwrap();
+        assert!(!LOCK.is_held());
+        // A release without an acquire (never done) leaves it free rather than underflowing.
+        LOCK.release();
+        assert!(!LOCK.is_held());
+    }
+
+    #[test]
+    fn a_clone_keeps_the_device_after_the_original_drops() {
+        let ctx = match GpuContext::new_headless() {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                eprintln!("skipping GPU test: {e}");
+                return;
+            }
+        };
+        let clone = ctx.clone();
+        drop(ctx);
+        // The shared owner keeps the device usable through any remaining clone.
+        let buffer = clone.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        drop(buffer);
+        clone.queue.submit([]);
+        drop(clone);
     }
 
     #[test]

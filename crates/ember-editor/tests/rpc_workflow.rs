@@ -20,11 +20,10 @@ fn serve<T: Send + 'static>(
     serve_inner(core, false, client)
 }
 
-/// [`serve`] with a headless GPU renderer for screenshots. Only one test
-/// uses it: creating and destroying several Vulkan devices at once in one
-/// process deadlocked inside the NVIDIA driver (test threads parked in
-/// `rt_mutex_schedule`, the driver's priority-inheritance locks), which
-/// made this binary hang when its tests ran in parallel under load.
+/// [`serve`] with a headless GPU renderer (a device of its own) for
+/// screenshots; the other tests need none. Devices created and destroyed by
+/// parallel tests used to deadlock inside the NVIDIA driver; `GpuContext`
+/// now serialises creation and teardown process-wide.
 fn serve_with_gpu<T: Send + 'static>(
     core: &mut EditorCore,
     client: impl FnOnce(SessionInfo) -> T + Send + 'static,

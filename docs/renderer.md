@@ -28,7 +28,7 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
 
 | Item | Purpose |
 |------|---------|
-| `GpuContext { instance, adapter, device, queue }` | `new_headless()`, `new_for_surface(instance, &surface)`, `from_parts(..)`, `create_instance()` |
+| `GpuContext` (derefs to `GpuHandles { instance, adapter, device, queue }`) | `new_headless()`, `new_for_surface(instance, &surface)`, `from_parts(..)`, `create_instance()`; clones share one owner, see *Device lifecycle* |
 | `WindowSurface` | Owns `wgpu::Surface<'static>` plus its configuration: `new(ctx, surface, w, h, vsync)`, `resize`, `set_vsync`, `acquire() -> Option<SurfaceFrame>`, `present`, `format()` |
 | `Renderer::new(ctx, output_format)` | Builds the pipelines, the BRDF LUT and the procedural sky environment |
 | `create_mesh` / `try_create_mesh` / `destroy_mesh` / `mesh_bounds` | `MeshData` → `MeshHandle` (generational, `Copy + Eq + Hash`) |
@@ -1540,6 +1540,25 @@ example, NVIDIA's OpenGL driver gets a GL 3.3 context from wgpu, which has no cu
 `WGPU_BACKEND` (for example `vulkan`, `dx12`, `metal` or `gl`) limits the search to those
 backends.
 
+**Device lifecycle.** Creating and destroying Vulkan devices from several threads at once is
+not safe on every driver. On NVIDIA 580.x (RTX 3080), a thread creating a device while another
+tore one down deadlocked (threads parked in `rt_mutex_schedule`) or segfaulted, and wgpu's
+EGL adapters panicked when enumerated concurrently. `GpuContext` therefore serialises its
+lifecycle through one process-wide lock: adapter enumeration and device creation take it, and
+so does teardown. Clones of a context share one owner (`Arc`), whose `Drop` holds the lock
+while the instance, adapter, device and queue drop. Using the device never takes it. The
+headless instance (`create_instance`) is created once per process and shared, because
+instance churn on one thread crashed the Vulkan loader under the validation layer while other
+threads named new objects (`vkSetDebugUtilsObjectNameEXT`). wgpu resources keep their device
+alive too, so drop renderers and other resource holders before the last context clone (the
+renderer borrows the context and stores no device). `tests/device_lifecycle.rs` creates,
+renders with and drops contexts from many threads at once. One copy of it crashed in 9 of 11
+runs and hung in 4 of 5 without validation; with the lock and the shared instance, 22 of 22
+runs passed, including 4 copies in parallel. Threads that use the GPU and exit while
+another thread destroys a device are not covered (thread exit cannot take the lock), so tests
+that spawn such threads still run in binaries of their own (`ember-runtime/tests/submit.rs`,
+`ember-editor/tests/preview_skies.rs`).
+
 **Shader check.** A test machine only compiles shaders for its own backend. In test builds every
 module `gpu_util::shader` or `create_custom_shader` creates is also translated with naga to
 HLSL shader model 5.1 (DirectX 12 with FXC), MSL 2.1 (macOS 10.14 / iOS 12) and GLSL ES 3.10, with
@@ -1588,8 +1607,8 @@ WGPU_BACKEND=gl cargo test -p ember-renderer` (llvmpipe OpenGL).
   sky, lit vs unlit faces, shadows on vs off, contact shadows without acne, cascade coverage near
   and far, SSAO, bloom, the three tonemappers, FXAA, resizing, 3,600 draws, debug-line depth
   testing, HDRI IBL, glTF rendering, double-sided materials, point lights, non-sRGB targets,
-  invalid input and NaN/garbage frame values. They share one device per test binary and skip
-  when no adapter exists.
+  invalid input and NaN/garbage frame values. They share one device per test binary (for speed)
+  and skip when no adapter exists.
 - Effects GPU tests (`tests/effects.rs`) check that toon bands quantize the lighting into the
   requested number of steps, that the rim light brightens only the silhouette, that outlines
   surround the silhouette with the requested pixel width, that depth of field blurs only out

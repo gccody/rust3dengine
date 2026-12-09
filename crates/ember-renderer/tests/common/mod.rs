@@ -18,9 +18,8 @@ pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 /// Returns the shared GPU context, or `None` (after logging) when the machine has no usable
 /// adapter so GPU tests can skip gracefully on CI.
 ///
-/// All tests of a binary share one device, like the engine does (one device per process).
-/// Creating and destroying many Vulkan devices concurrently in one process is not reliable
-/// on every driver.
+/// All tests of a binary share one device, like the engine does (one device per process),
+/// for speed. `tests/device_lifecycle.rs` checks that per-test devices are safe too.
 pub fn gpu() -> Option<GpuContext> {
     static CONTEXT: OnceLock<Option<GpuContext>> = OnceLock::new();
     let ctx = CONTEXT.get_or_init(|| match GpuContext::new_headless() {
