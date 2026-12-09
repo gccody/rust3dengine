@@ -65,6 +65,12 @@ egui-winit = "0.37"
 egui_dock = { version = "0.22", features = ["serde"] }
 # Validates untrusted game-UI font files before egui parses them (same parser egui uses).
 ab_glyph = "0.2.32"
+# The Unicode bidirectional algorithm (UAX #9) for right-to-left game-UI text (Hebrew,
+# Arabic): paragraph levels and the visual order of each line.
+unicode-bidi = "0.3.18"
+# The shaper egui 0.37 lays text out with (same version, so no second copy): game-UI text
+# asks it which direction it will shape a run in before handing the run to egui.
+harfrust = "0.12"
 bytemuck = { version = "1", features = ["derive"] }
 gltf = { version = "1.4", features = ["names", "utils", "extensions", "KHR_materials_emissive_strength", "KHR_lights_punctual", "KHR_texture_transform"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "hdr", "webp"] }

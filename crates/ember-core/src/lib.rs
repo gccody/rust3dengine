@@ -121,8 +121,8 @@ pub use physics::{
 };
 pub use prefab::{EntityOverride, PrefabInstance};
 pub use ui::{
-    UiButton, UiCanvas, UiContentFit, UiGroup, UiImage, UiLayout, UiLayoutElement, UiNavigation,
-    UiRect, UiScrollView, UiSlider, UiText, UiTextField, UiToggle,
+    UiButton, UiCanvas, UiContentFit, UiDropdown, UiGroup, UiImage, UiLayout, UiLayoutElement,
+    UiNavigation, UiRect, UiScrollView, UiSlider, UiText, UiTextField, UiToggle,
 };
 pub use vehicle::{Vehicle, VehicleWheel};
 pub use world::{ComponentKind, ComponentWriter, HandleCache, OutsideRefs, World, WorldError};

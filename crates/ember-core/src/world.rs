@@ -29,8 +29,8 @@ use crate::physics::{CharacterController, Joint, MeshCollider};
 use crate::prefab::PrefabInstance;
 use crate::render_features::{PostProcessVolume, ReflectionProbe};
 use crate::ui::{
-    UiButton, UiCanvas, UiContentFit, UiGroup, UiImage, UiLayout, UiLayoutElement, UiNavigation,
-    UiRect, UiScrollView, UiSlider, UiText, UiTextField, UiToggle,
+    UiButton, UiCanvas, UiContentFit, UiDropdown, UiGroup, UiImage, UiLayout, UiLayoutElement,
+    UiNavigation, UiRect, UiScrollView, UiSlider, UiText, UiTextField, UiToggle,
 };
 use crate::vehicle::{Vehicle, VehicleWheel};
 use crate::{EntityId, IdMap};
@@ -377,6 +377,7 @@ define_components! {
     UiToggle => ui_toggle: UiToggle,
     UiSlider => ui_slider: UiSlider,
     UiTextField => ui_text_field: UiTextField,
+    UiDropdown => ui_dropdown: UiDropdown,
     UiScrollView => ui_scroll_view: UiScrollView,
     UiLayout => ui_layout: UiLayout,
     UiLayoutElement => ui_layout_element: UiLayoutElement,
@@ -473,6 +474,9 @@ impl EntityRecord {
         }
         if let Some(s) = &mut self.ui_scroll_view {
             remap_one(&mut s.content);
+        }
+        if let Some(d) = &mut self.ui_dropdown {
+            remap_one(&mut d.label);
         }
         if let Some(n) = &mut self.ui_navigation {
             for t in n.targets_mut() {

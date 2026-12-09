@@ -6,7 +6,9 @@
 //! space) and are batched by texture and clip rect; text becomes [`UiTextBox`]es whose wrap
 //! points, ellipses and shrunk sizes are decided here with the same measurer the layout uses.
 //! Widgets add their state: transition tints and images, the text field's selection and caret,
-//! and scroll bars.
+//! scroll bars and an open dropdown's list (drawn last, over its canvas). The commands of a
+//! world-space canvas with a depth test are bracketed by [`UiCommand::DepthTest`] markers so
+//! the HUD renderer hides them behind scene geometry.
 
 use std::collections::HashMap;
 
@@ -22,7 +24,7 @@ use ember_core::{EntityId, World};
 use super::image::{Geometry, UiTexture, image_geometry};
 use super::layout::{ComputedLayout, Rect2, UiResources, element_text_style};
 use super::text::{TextStyle, shrink_to_fit};
-use crate::hud::{UiCommand, UiMesh, UiTextBox, UiVertex, push_mesh};
+use crate::hud::{DepthPlane, UiCommand, UiMesh, UiTextBox, UiVertex, push_mesh};
 
 /// Interaction state that changes how widgets look.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -35,6 +37,8 @@ pub struct VisualState {
     pub focused: Option<EntityId>,
     /// The text field being edited.
     pub field: Option<FieldVisual>,
+    /// The dropdown whose list is open.
+    pub dropdown: Option<super::dropdown::OpenList>,
     /// Draw empty texts as a faint placeholder naming their entity (the editor's
     /// edit-mode preview: a text the game fills at runtime stays visible and pickable
     /// without a stand-in string that would look like real content). Never set in games.
@@ -178,8 +182,21 @@ fn collect_tints(
     out
 }
 
+/// Starts testing the following commands against `plane` (`None`: no depth test) unless
+/// they already are.
+fn set_plane(
+    cmds: &mut Vec<UiCommand>,
+    current: &mut Option<DepthPlane>,
+    plane: Option<DepthPlane>,
+) {
+    if *current != plane {
+        cmds.push(UiCommand::DepthTest(plane));
+        *current = plane;
+    }
+}
+
 /// Physical pixels per logical pixel of the layout.
-fn display_scale(layout: &ComputedLayout) -> f32 {
+pub(super) fn display_scale(layout: &ComputedLayout) -> f32 {
     if layout.dpi.is_finite() && layout.dpi > 0.0 {
         layout.dpi
     } else {
@@ -189,7 +206,7 @@ fn display_scale(layout: &ComputedLayout) -> f32 {
 
 /// Converts a text box measured in physical pixels to the HUD's logical pixels (its
 /// `origin` already is); the host scales it back when drawing.
-fn logical(mut tb: UiTextBox, dpi: f32) -> UiTextBox {
+pub(super) fn logical(mut tb: UiTextBox, dpi: f32) -> UiTextBox {
     if dpi == 1.0 {
         return tb;
     }
@@ -205,7 +222,7 @@ fn logical(mut tb: UiTextBox, dpi: f32) -> UiTextBox {
     tb
 }
 
-fn uniform_scale(layout: &ComputedLayout, i: usize) -> f32 {
+pub(super) fn uniform_scale(layout: &ComputedLayout, i: usize) -> f32 {
     let d = layout.nodes[i].xform.matrix2.determinant().abs();
     if d.is_finite() && d > 1e-12 {
         d.sqrt()
@@ -215,7 +232,7 @@ fn uniform_scale(layout: &ComputedLayout, i: usize) -> f32 {
 }
 
 /// Maps element-space geometry of node `i` to a screen mesh.
-fn map_geometry(
+pub(super) fn map_geometry(
     layout: &ComputedLayout,
     i: usize,
     g: &Geometry,
@@ -283,13 +300,17 @@ pub fn draw(
     };
     // Scroll bars are drawn when the scroll view's subtree is done: (last descendant, node).
     let mut deferred: Vec<(usize, usize)> = Vec::new();
+    // The depth plane each list currently tests against (world canvases with a depth test).
+    let mut planes: [Option<DepthPlane>; 2] = [None, None];
     for i in 0..layout.nodes.len() {
-        let below = layout.canvases[layout.nodes[i].canvas].sort_order < 0;
+        let canvas = &layout.canvases[layout.nodes[i].canvas];
+        let below = canvas.sort_order < 0;
         let mut cmds = std::mem::take(if below {
             &mut d.out.below
         } else {
             &mut d.out.above
         });
+        set_plane(&mut cmds, &mut planes[usize::from(below)], canvas.depth);
         d.node(i, &mut cmds);
         if world.has::<UiScrollView>(layout.nodes[i].entity) {
             deferred.push((layout.nodes[i].last_descendant, i));
@@ -307,6 +328,22 @@ pub fn draw(
             &mut d.out.above
         }) = cmds;
     }
+    // An open dropdown list covers everything else on its side of the immediate HUD.
+    if let Some(open) = &vs.dropdown
+        && let Some(n) = layout.node(open.entity)
+    {
+        let canvas = &layout.canvases[n.canvas];
+        let below = canvas.sort_order < 0;
+        let cmds = if below {
+            &mut d.out.below
+        } else {
+            &mut d.out.above
+        };
+        set_plane(cmds, &mut planes[usize::from(below)], canvas.depth);
+        super::dropdown::draw(world, d.res, d.assets, layout, open, cmds);
+    }
+    set_plane(&mut d.out.above, &mut planes[0], None);
+    set_plane(&mut d.out.below, &mut planes[1], None);
     d.res.measurer.finish();
     d.out
 }
@@ -426,6 +463,9 @@ impl Drawer<'_> {
         }
         if field.is_some() {
             clip = text_rect_clip();
+        } else if super::bidi::needs_bidi(&style) {
+            // Right-to-left text: lines broken and reordered here, drawn as given.
+            style = self.res.measurer.visual(&style);
         }
         let Some(origin) = layout.to_screen(i, rect.min) else {
             return;
@@ -486,13 +526,18 @@ impl Drawer<'_> {
         let size = tb.style.size;
         let shown: &str = if driven.placeholder { "" } else { &driven.text };
         let measurer = &mut self.res.measurer;
-        let full = measurer.line_width(font.as_ref(), size, shown);
         let row = measurer.row_height(font.as_ref(), size, tb.style.line_spacing);
-        let prefix = |m: &mut super::text::TextMeasurer, n: usize| -> f32 {
-            let s: String = shown.chars().take(n).collect();
-            m.line_width(font.as_ref(), size, &s)
-        };
-        let caret_px = prefix(measurer, f.caret);
+        // The text stays in logical order; right-to-left text is drawn reordered and the
+        // caret and selection are mapped onto that visual line.
+        let line = super::bidi::FieldLine::new(shown, tb.style.direction);
+        if super::bidi::needs_bidi(&tb.style) {
+            tb.style = measurer.visual(&tb.style);
+        }
+        let mut measure = |t: &str| measurer.raw_width(font.as_ref(), size, 1.0, t);
+        let full = line.total_width(&mut measure);
+        let caret_px = line.caret_x(f.caret, &mut measure);
+        let (a, b) = f.selection;
+        let spans = line.selection_spans(a, b, &mut measure);
         // Keep the caret inside the box; overflowing text is left-aligned and scrolled.
         let room = (tb.size.x - 2.0).max(1.0);
         let mut scroll = f.scroll_x;
@@ -518,13 +563,15 @@ impl Drawer<'_> {
             px_per_unit: px,
         });
         let to_local = |x_px: f32, y_px: f32| node.rect.min + Vec2::new(x_px, y_px) / px;
-        let (a, b) = f.selection;
-        if a != b {
-            let (xa, xb) = (prefix(measurer, a), prefix(measurer, b));
-            let r = Rect2 {
-                min: to_local(offset.x + xa, offset.y),
-                max: to_local(offset.x + xb, offset.y + row),
-            };
+        if !spans.is_empty() {
+            let mut g = Geometry::default();
+            for (xa, xb) in spans {
+                let r = Rect2 {
+                    min: to_local(offset.x + xa, offset.y),
+                    max: to_local(offset.x + xb, offset.y + row),
+                };
+                g.quad(r, Rect2::from_min_size(Vec2::ZERO, Vec2::ONE));
+            }
             let color = self
                 .world
                 .get::<UiTextField>(driven.field)
@@ -532,7 +579,7 @@ impl Drawer<'_> {
             if let Some(m) = map_geometry(
                 self.layout,
                 i,
-                &rect_geometry(r),
+                &g,
                 with_alpha(color, node.alpha),
                 None,
                 tb.clip,

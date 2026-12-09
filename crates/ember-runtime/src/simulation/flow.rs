@@ -457,6 +457,10 @@ impl Simulation {
             UiEvent::Submit(e, t) => (Hook::UiSubmit, vec![Value::Entity(e.0), Value::str(t)]),
             UiEvent::Focus(e, on) => (Hook::UiFocus, vec![Value::Entity(e.0), Value::Bool(*on)]),
             UiEvent::Cancel(e) => (Hook::UiCancel, vec![Value::Entity(e.0)]),
+            UiEvent::SelectionChanged(e, i, t) => (
+                Hook::UiSelectionChanged,
+                vec![Value::Entity(e.0), Value::Int(i64::from(*i)), Value::str(t)],
+            ),
         };
         let mut target = Some(ev.entity());
         let mut depth = 0;

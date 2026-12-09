@@ -8,6 +8,10 @@
 //! the same [`TextStyle`], which guarantees that measured sizes, wrap points and ellipses are
 //! the ones that get drawn.
 //!
+//! Right-to-left and mixed-direction text is reordered into visual order before egui sees it
+//! ([`super::bidi`], through [`TextMeasurer::visual`]); styles without right-to-left text are
+//! passed through untouched.
+//!
 //! Font files are untrusted: they are size-bounded and parsed with `ab_glyph` before egui sees
 //! them (egui panics on malformed fonts), and the number of loaded fonts is bounded.
 
@@ -17,7 +21,7 @@ use std::sync::Arc;
 
 use ember_core::assets::{AssetSource, normalize_path};
 use ember_core::glam::{Vec2, Vec4};
-use ember_core::ui::UiHAlign;
+use ember_core::ui::{UiHAlign, UiTextDirection};
 
 /// Largest accepted font file.
 pub const MAX_FONT_BYTES: usize = 16 << 20;
@@ -81,6 +85,13 @@ impl std::fmt::Debug for UiFont {
 /// asset path that falls back to the default proportional fonts for missing glyphs.
 pub fn font_definitions<'a>(fonts: impl IntoIterator<Item = &'a UiFont>) -> egui::FontDefinitions {
     let mut defs = egui::FontDefinitions::default();
+    // Hack (egui's bundled monospace font) covers arrows, box drawing and geometric shapes
+    // (▼ ► ✓) that Ubuntu-Light lacks: game UI draws them instead of empty boxes.
+    if let Some(p) = defs.families.get_mut(&egui::FontFamily::Proportional)
+        && !p.iter().any(|f| f == "Hack")
+    {
+        p.push("Hack".to_string());
+    }
     let fallback = defs
         .families
         .get(&egui::FontFamily::Proportional)
@@ -97,6 +108,14 @@ pub fn font_definitions<'a>(fonts: impl IntoIterator<Item = &'a UiFont>) -> egui
             .insert(egui::FontFamily::Name(font.key().into()), family);
     }
     defs
+}
+
+/// An egui context for game-UI text: the built-in fonts of [`font_definitions`] (set before
+/// any custom font loads, so measuring and drawing always use the same fallbacks).
+pub fn ui_context() -> egui::Context {
+    let ctx = egui::Context::default();
+    ctx.set_fonts(font_definitions(std::iter::empty()));
+    ctx
 }
 
 /// Fonts loaded from a game's assets, by path.
@@ -280,6 +299,11 @@ pub struct TextStyle {
     pub ellipsis: bool,
     /// Alignment of rows relative to each other.
     pub align: UiHAlign,
+    /// Paragraph direction (right-to-left text is reordered by [`TextMeasurer::visual`]).
+    pub direction: UiTextDirection,
+    /// Already in visual order with lines broken (the output of [`TextMeasurer::visual`]):
+    /// drawn exactly as given.
+    pub visual: bool,
 }
 
 impl TextStyle {
@@ -297,6 +321,8 @@ impl TextStyle {
             max_rows: 0,
             ellipsis: false,
             align: UiHAlign::Left,
+            direction: UiTextDirection::Auto,
+            visual: false,
         }
     }
 
@@ -317,6 +343,8 @@ impl TextStyle {
         self.wrap_width.to_bits().hash(&mut h);
         self.max_rows.hash(&mut h);
         self.ellipsis.hash(&mut h);
+        self.direction.hash(&mut h);
+        self.visual.hash(&mut h);
         h.finish()
     }
 }
@@ -406,6 +434,8 @@ pub struct TextMeasurer {
     fonts: Vec<String>,
     in_pass: bool,
     cache: HashMap<u64, TextMetrics>,
+    /// Visual (reordered) styles of right-to-left text, by the logical style's key.
+    visual_cache: HashMap<u64, TextStyle>,
     painter: Option<egui::Painter>,
 }
 
@@ -431,10 +461,11 @@ impl TextMeasurer {
     /// A measurer with the built-in fonts.
     pub fn new() -> Self {
         Self {
-            ctx: egui::Context::default(),
+            ctx: ui_context(),
             fonts: Vec::new(),
             in_pass: false,
             cache: HashMap::new(),
+            visual_cache: HashMap::new(),
             painter: None,
         }
     }
@@ -449,6 +480,7 @@ impl TextMeasurer {
         self.ctx.set_fonts(font_definitions(fonts));
         self.fonts = keys;
         self.cache.clear();
+        self.visual_cache.clear();
     }
 
     fn painter(&mut self) -> &egui::Painter {
@@ -472,13 +504,18 @@ impl TextMeasurer {
     }
 
     /// Lays out `style` and returns its extent. A font that is not registered with
-    /// [`TextMeasurer::set_fonts`] falls back to the built-in font.
+    /// [`TextMeasurer::set_fonts`] falls back to the built-in font. Right-to-left text is
+    /// measured as [`TextMeasurer::visual`] lays it out.
     pub fn measure(&mut self, style: &TextStyle) -> TextMetrics {
         let key = style.cache_key();
         if let Some(m) = self.cache.get(&key) {
             return *m;
         }
-        let mut style = style.clone();
+        let mut style = if super::bidi::needs_bidi(style) {
+            self.visual(style)
+        } else {
+            style.clone()
+        };
         if let Some(f) = &style.font
             && !self.fonts.iter().any(|k| k == f.key())
         {
@@ -496,6 +533,60 @@ impl TextMeasurer {
         }
         self.cache.insert(key, metrics);
         metrics
+    }
+
+    /// `style` in visual order, ready to draw: right-to-left and mixed-direction paragraphs
+    /// are broken into lines and reordered (see [`super::bidi`]). Styles without
+    /// right-to-left text come back unchanged. Results are cached.
+    pub fn visual(&mut self, style: &TextStyle) -> TextStyle {
+        if !super::bidi::needs_bidi(style) {
+            return style.clone();
+        }
+        let key = style.cache_key();
+        if let Some(v) = self.visual_cache.get(&key) {
+            return v.clone();
+        }
+        let font = style.font.clone();
+        let parsed = font
+            .as_ref()
+            .and_then(|f| ab_glyph::FontRef::try_from_slice(f.bytes()).ok());
+        let covered = parsed.as_ref().map(|f| {
+            move |c: char| {
+                use ab_glyph::Font as _;
+                f.glyph_id(c).0 != 0
+            }
+        });
+        let size = style.size;
+        let line_spacing = style.line_spacing;
+        let mut measure = |text: &str| self.raw_width(font.as_ref(), size, line_spacing, text);
+        let v = super::bidi::visual_style(
+            style,
+            covered.as_ref().map(|c| c as &dyn Fn(char) -> bool),
+            &mut measure,
+        );
+        if self.visual_cache.len() >= MAX_CACHED_MEASUREMENTS {
+            self.visual_cache.clear();
+        }
+        self.visual_cache.insert(key, v.clone());
+        v
+    }
+
+    /// Width of `text` laid out as one run in logical order (no reordering).
+    pub fn raw_width(
+        &mut self,
+        font: Option<&UiFont>,
+        size: f32,
+        line_spacing: f32,
+        text: &str,
+    ) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let mut style = TextStyle::plain(text, size, Vec4::ONE);
+        style.font = font.cloned();
+        style.line_spacing = line_spacing;
+        style.visual = true;
+        self.measure(&style).size.x
     }
 
     /// Height of one row of text at `size` pixels with `line_spacing`.

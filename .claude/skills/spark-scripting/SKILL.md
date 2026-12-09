@@ -135,6 +135,7 @@ tween.ease("quad_out", t)  tween.vec3(a, b, t, "back_out")  tween.quat(a, b, t, 
 ui.text/rect/image/button(...) (immediate HUD)   retained UI entities (docs/ui.md):
 fn on_ui_click(e: entity)  on_ui_value_changed(e, v: float)  on_ui_text_changed(e, t: str)  on_ui_submit(e, t: str)
 on_ui_hover(e, entered: bool)  on_ui_focus(e, focused: bool)  on_ui_cancel(e)   (bubble to the nearest ancestor script)
+on_ui_selection_changed(e, index: int, text: str)   ui.get_selected(e) set_selected(e, i) set_options(e, ["a", "b"])
 ui.set_text(e, s) set_value(e, v) set_on(e, b) set_fill(e, f) set_visible(e, b) focus(e) pointer_over_ui()
 scene.load_async(path)  scene.progress()  scene.is_loading()  self.persistent = true
 scene.load_additive(path) -> int  scene.unload(handle)  scene.is_loaded(handle)

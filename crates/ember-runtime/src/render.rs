@@ -70,6 +70,9 @@ use crate::scene_manager::{AssetUploadQueue, DecodedAsset, scene_assets};
 use crate::simulation::active_camera;
 use crate::state::DebugLine;
 
+/// Most overlay triangles [`SceneRenderer::set_overlay_triangles`] keeps (a large navmesh).
+pub const MAX_OVERLAY_TRIANGLES: usize = 1 << 20;
+
 /// How often rendering checks cached assets for changed files.
 pub const ASSET_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -724,6 +727,8 @@ pub struct SceneRenderer {
     spot_lights: Vec<SpotLightDesc>,
     directional_lights: Vec<DirectionalLightDesc>,
     lines: Vec<RDebugLine>,
+    /// Depth-tested overlay triangles the host set ([`Self::set_overlay_triangles`]).
+    triangles: Vec<ember_renderer::DebugTriangle>,
     /// Per renderable of the extraction, whether its cached draws are valid (kept for its
     /// capacity).
     cache_hits: Vec<bool>,
@@ -901,6 +906,7 @@ impl SceneRenderer {
             spot_lights: Vec::new(),
             directional_lights: Vec::new(),
             lines: Vec::new(),
+            triangles: Vec::new(),
             cache_hits: Vec::new(),
             deform_frame: DeformFrame::default(),
             decals: Vec::new(),
@@ -2342,6 +2348,7 @@ impl SceneRenderer {
             draws: &self.draws,
             draw_changes: Some(self.delta.changes()),
             debug_lines: &self.lines,
+            debug_triangles: &self.triangles,
             settings: &extracted.settings,
             joint_matrices: &self.deform_frame.joint_matrices,
             morph_weights: &self.deform_frame.morph_weights,
@@ -2377,6 +2384,7 @@ impl SceneRenderer {
     ) -> ember_renderer::wgpu::CommandEncoder {
         // The HUD writes its buffers through the queue too.
         self.renderer.before_queue_writes();
+        let has_frame = prepared.frame.is_some();
         let mut encoder = match prepared.frame {
             Some(frame) => self.renderer.record(ctx, frame, target),
             None => {
@@ -2391,9 +2399,24 @@ impl SceneRenderer {
         }
         let format = self.renderer.output_format();
         let _hud = ember_core::profiler::scope("hud");
+        // World-space canvases are depth-tested against the frame just recorded.
+        let depth = if has_frame {
+            self.renderer.scene_depth()
+        } else {
+            None
+        };
         self.hud
-            .encode(ctx, &mut encoder, target, format, prepared.size, ui);
+            .encode(ctx, &mut encoder, target, format, prepared.size, ui, depth);
         encoder
+    }
+
+    /// Translucent triangles drawn into every following frame (live and screenshots) until
+    /// replaced, hidden behind scene geometry and under the debug lines: the editor's
+    /// navmesh fill. At most [`MAX_OVERLAY_TRIANGLES`] are kept.
+    pub fn set_overlay_triangles(&mut self, triangles: &[ember_renderer::DebugTriangle]) {
+        self.triangles.clear();
+        self.triangles
+            .extend_from_slice(&triangles[..triangles.len().min(MAX_OVERLAY_TRIANGLES)]);
     }
 
     /// Sets the hook called before the renderer writes to the queue; see
@@ -2447,6 +2470,7 @@ impl SceneRenderer {
             draws: &self.draws,
             draw_changes: Some(self.delta.changes()),
             debug_lines: &self.lines,
+            debug_triangles: &self.triangles,
             settings: &render_settings,
             joint_matrices: &self.deform_frame.joint_matrices,
             morph_weights: &self.deform_frame.morph_weights,
@@ -2469,8 +2493,8 @@ impl SceneRenderer {
             &frame,
             width,
             height,
-            &mut |ctx, encoder, view, format| {
-                hud.encode(ctx, encoder, view, format, (width, height), ui);
+            &mut |ctx, encoder, view, format, depth| {
+                hud.encode(ctx, encoder, view, format, (width, height), ui, depth);
             },
         )
     }

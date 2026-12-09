@@ -75,9 +75,13 @@ deactivated canvas draws nothing and receives no input.
 `reference_resolution` canvas units large, `world_scale` meters per unit,
 centred on the entity's transform in its local XY plane (visible from +Z).
 `billboard: true` makes it face the camera (name plates, health bars). It is
-drawn over the 3D view in the camera's projection (no depth test), and the
-pointer hits it through the canvas plane. A world canvas that is partly
-behind the camera is not drawn.
+drawn after the 3D view in the camera's projection and, with `depth_test`
+(on by default), tested against the scene's depth: a sign behind a wall is
+hidden by the wall, and a panel half inside a crate is cut where it enters
+it. Turn `depth_test` off for markers that must stay visible through
+geometry. The pointer hits it through the canvas plane (geometry in front
+does not block clicks). A world canvas that is partly behind the camera is
+not drawn.
 
 ## Visuals
 
@@ -106,6 +110,18 @@ the built-in font), `size` (canvas units), `color`, `align` / `valign`,
 * `Ellipsis` ends the last line that fits with "…",
 * `Shrink` reduces the size (down to `min_size`) until the text fits.
 
+`direction` sets the paragraphs' reading direction (Unicode bidirectional
+algorithm): `Auto` (default) takes it from each paragraph's first strong
+character, so Hebrew and Arabic paragraphs read right to left and start at
+the rect's right edge when `align` is `Left` (`Left` means "start"; `Right`
+means "end" for them), with left-to-right words and numbers inside keeping
+their order. `LeftToRight` / `RightToLeft` force it. Characters are drawn
+in visual order, and text-field carets and selections follow the logical
+(typing) order, so arrow keys move through the text the way it is read.
+The font must contain the script's glyphs (the built-in font has none for
+Hebrew or Arabic: use e.g. Noto Sans Hebrew). Arabic letters are shaped
+with the font's own contextual forms when the font has them.
+
 `rich_text: true` enables `<color=#rrggbb>…</color>` spans (`#rgb`, `#rgba`,
 `#rrggbbaa` too, nestable). `outline_width`/`outline_color` and
 `shadow_offset`/`shadow_color` add an outline and a drop shadow.
@@ -128,6 +144,7 @@ image), and optional replacement textures for hover, pressed and disabled.
 | `ui_toggle` | Flips `is_on`; shows `graphic` only while on. Toggles with the same non-empty `group` on one canvas form a radio group. | `on_ui_value_changed(e, 1 or 0)` and `on_ui_click(e)` |
 | `ui_slider` | `value` between `min` and `max`, snapped to `step`; dragging, or the arrow keys along its `direction` while focused. It drives the anchors of its `fill` (stretched from the minimum end to the value) and `handle` (placed at the value) elements, so they move without scripts. | `on_ui_value_changed(e, value)` |
 | `ui_text_field` | Single-line text input showing `text` (or `placeholder`) in its `text_entity`'s `ui_text`. Caret, selection (Shift+arrows, drag, Ctrl+A), Backspace/Delete/Home/End with key repeat, Ctrl+C/X/V (an engine clipboard), `max_length` (characters, never splitting UTF-8), `content` filtering (integers, decimals), `password` masking. Enter submits, Escape cancels. | `on_ui_text_changed(e, text)`, `on_ui_submit(e, text)`, `on_ui_cancel(e)` |
+| `ui_dropdown` | Shows the selected option of its `options` (or `placeholder`) in its `label` element's `ui_text`. Click, Enter or Space opens a list below it (above it when there is no room) of at most `max_visible_items` rows of `item_height`; it scrolls with the wheel, and the arrow keys/gamepad move a highlight that the pointer also follows. Clicking a row, or Enter, selects it and closes the list; Escape, Tab, a click outside or moving the focus away closes it unchanged. While the list is open it owns the pointer and the navigation keys. `list_color`, `highlight_color`, `selected_color`, `text_color`, `text_size` and `corner_radius` style the list. | `on_ui_selection_changed(e, index, text)` |
 | `ui_scroll_view` | Clips its descendants and offsets its `content` element by `offset` (clamped to the content's size); mouse wheel over it, or dragging the content (a press that moves more than 8 pixels becomes a scroll instead of a click). Optional thin scroll bars. | — |
 
 Every widget also reports `on_ui_hover(e, entered)` and
@@ -208,7 +225,7 @@ stops inheritance.
 ## Editor
 
 The editor creates elements from presets — UI Canvas, World Space Canvas,
-Panel, Text, Image, Button, Toggle, Slider, Text Field, Scroll View and
+Panel, Text, Image, Button, Toggle, Slider, Text Field, Dropdown, Scroll View and
 Vertical/Horizontal/Grid Layout — each with working defaults and a canvas
 created when the scene has none (`EditorCore::create_ui`, RPC `ui.create`).
 `ui.layout` returns every element's screen rect, corners, anchors and pivot
@@ -247,8 +264,12 @@ In the GUI editor:
   size is shown while dragging and one drag is one undo step. A slider's
   fill and handle can be dragged too: their anchors follow the slider's
   value, so the drag sets their offset from there (anchor presets do not
-  apply to them). Elements placed by a layout group, inside a rotated
-  parent or on a world-space canvas seen at an angle have no handles;
+  apply to them). Inside a rotated or scaled parent and on a tilted or
+  rotated world-space canvas the handles follow the element's own axes: the
+  rect, its parent and the drag are projected through the full transform,
+  so dragging an edge resizes along that edge's direction and a move slides
+  in the parent's plane. Elements placed by a layout group, inside a parent
+  scaled to nothing, or on a canvas seen exactly edge-on have no handles;
   hovering them says why.
 * **Anchor presets.** The scene view's floating UI bar and the inspector's
   UI Rect section open a 4×4 preset grid (Shift also sets the pivot, Alt
@@ -256,8 +277,8 @@ In the GUI editor:
 * **Inspector.** Each widget component has its own title and icon. Enum
   fields are drop-downs; images and fonts use asset pickers; widget parts
   (a slider's fill and handle, a toggle's graphic, a scroll view's content,
-  navigation targets) use entity pickers; texts are edited in a multi-line
-  box.
+  navigation targets, a dropdown's label) use entity pickers; texts are
+  edited in a multi-line box, and a dropdown's options one per line.
 
 ## Rendering notes
 
@@ -272,14 +293,23 @@ these display values directly, so `#E07020` renders as `#E07020`), translucent o
 and composited over the target in linear light on the sRGB targets every
 host renders to. Everything is computed on the CPU deterministically.
 
+Depth-tested world canvases are drawn by their own pipeline inside the same
+egui pass: the canvas plane's depth is computed per fragment from three of
+its projected corners and compared with the scene's depth buffer
+(`Renderer::scene_depth`, reverse-Z), discarding fragments behind scene
+geometry. Hosts that draw the HUD without a scene depth (or at another size)
+draw these canvases untested.
+
 ## Known limitations
 
-* No dropdown widget yet (build one from a button and a toggled panel).
-* Text uses egui's shaping: no right-to-left or complex-script shaping, no
-  per-span font sizes or bold/italic markup (only color spans).
+* Text has no per-span font sizes or bold/italic markup (only color
+  spans); fonts have no fallback chain, so a text mixing scripts needs one
+  font that covers them all.
 * Rotated elements under a clipping parent are clipped to the parent's
-  bounding box; world-space canvases have no depth test and are culled
-  entirely when partly behind the camera.
+  bounding box; world-space canvases are culled entirely when partly behind
+  the camera.
+* A dropdown's list is drawn by the dropdown itself (no per-row prefab or
+  icons) on top of the whole canvas.
 * The text-field clipboard is internal to the game (hosts may sync
   `UiSystem::clipboard` with the OS clipboard); text fields show IME text
   only when committed (the in-progress composition is available to scripts

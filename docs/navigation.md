@@ -110,8 +110,9 @@ Triangle meshes and heightfields are surfaces.
 In the GUI editor, the NavMesh Surface inspector shows the bake summary
 ("Baked: N polygons in M tiles") with Bake and Clear buttons, also found
 under Edit › Navigation and in the command palette. The scene view overlays
-the baked navmesh (polygon outlines and an area-coloured fill, links drawn
-along their jump arcs, obstacles) while a navigation component is selected,
+the baked navmesh (polygon outlines and an area-coloured fill, both
+depth-tested so walls in front hide them, links drawn along their jump
+arcs, obstacles) while a navigation component is selected,
 or always with View › Navigation mesh; selecting a surface or agent shows its
 agent type's navmesh. The Bake and Clear buttons act on every agent type, and
 a second surface of an already used type says it is ignored. The overlay is rebuilt only when `nav_revision` changes or

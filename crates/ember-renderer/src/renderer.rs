@@ -1452,6 +1452,14 @@ impl Renderer {
         })
     }
 
+    /// The scene depth of the last frame recorded: single-sample `Depth32Float` (resolved
+    /// when MSAA is on), reverse Z (1 at the near plane, 0 at infinity), the frame's size.
+    /// Overlays drawn after the frame read it to hide what scene geometry covers
+    /// (depth-tested world-space UI). `None` before the first frame.
+    pub fn scene_depth(&self) -> Option<&wgpu::TextureView> {
+        self.targets.as_ref().map(|t| &t.depth_view)
+    }
+
     /// Records a [prepared](Self::prepare) frame into `target`, a view of the prepared size
     /// and the output format, and returns the commands for the caller to submit. Submit
     /// them before the next frame's uploads (see [`Self::set_queue_gate`]), then call
@@ -1591,13 +1599,14 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, RenderError> {
-        self.render_to_rgba_with_overlay(ctx, frame, width, height, &mut |_, _, _, _| {})
+        self.render_to_rgba_with_overlay(ctx, frame, width, height, &mut |_, _, _, _, _| {})
     }
 
     /// Like [`Self::render_to_rgba`], letting `overlay` encode extra passes
     /// (e.g. a 2D HUD) into the frame's color target before readback. The
-    /// overlay receives the context, the frame's encoder, the target view
-    /// and its format; it must load (not clear) the existing contents.
+    /// overlay receives the context, the frame's encoder, the target view,
+    /// its format and the frame's [scene depth](Self::scene_depth); it must load (not
+    /// clear) the existing contents.
     pub fn render_to_rgba_with_overlay(
         &mut self,
         ctx: &GpuContext,
@@ -1609,6 +1618,7 @@ impl Renderer {
             &mut wgpu::CommandEncoder,
             &wgpu::TextureView,
             wgpu::TextureFormat,
+            Option<&wgpu::TextureView>,
         ),
     ) -> Result<Vec<u8>, RenderError> {
         self.before_queue_writes();
@@ -1666,7 +1676,8 @@ impl Renderer {
             height,
         );
         self.wait_for_shaders = false;
-        overlay(ctx, &mut encoder, &readback.view, Readback::FORMAT);
+        let depth = self.scene_depth();
+        overlay(ctx, &mut encoder, &readback.view, Readback::FORMAT, depth);
         encoder.copy_texture_to_buffer(
             readback.texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {

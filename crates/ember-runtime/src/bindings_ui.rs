@@ -10,15 +10,16 @@ use ember_core::assets::normalize_path;
 use ember_core::glam::{Vec2, Vec3, Vec4};
 use ember_core::input::MouseButton;
 use ember_core::ui::{
-    UiCanvas, UiHAlign, UiImage, UiRect, UiScrollView, UiSlider, UiText, UiTextField, UiToggle,
+    MAX_DROPDOWN_OPTIONS, UiCanvas, UiDropdown, UiHAlign, UiImage, UiRect, UiScrollView, UiSlider,
+    UiText, UiTextField, UiToggle,
 };
 use ember_core::world::Uid;
 use ember_core::{EntityId, World};
 use spark::{HostRegistry, Type, Value};
 
 use crate::bindings::{
-    R, alive, boolean, color4, ent_value, entity, finite_f32, float, push_ui, string, unit, vec2,
-    vec3,
+    R, alive, boolean, color4, ent_value, entity, finite_f32, float, int, push_ui, string, unit,
+    vec2, vec3,
 };
 use crate::hud::{MAX_UI_TEXT, UiCommand, UiMesh, UiVertex};
 use crate::state::GameState;
@@ -40,6 +41,9 @@ pub const SUBMIT_HOOK: &str = "on_ui_submit";
 pub const FOCUS_HOOK: &str = "on_ui_focus";
 /// `on_ui_cancel(e: entity)`: Escape while a widget has focus.
 pub const CANCEL_HOOK: &str = "on_ui_cancel";
+/// `on_ui_selection_changed(e: entity, index: int, text: str)`: the player picked another
+/// option of a dropdown (`-1` and `""` when a script cleared it).
+pub const SELECTION_CHANGED_HOOK: &str = "on_ui_selection_changed";
 
 macro_rules! reg {
     ($e:expr) => {
@@ -136,6 +140,10 @@ pub fn register(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     reg!(r.hook(SUBMIT_HOOK, &[Type::Entity, Type::Str]));
     reg!(r.hook(FOCUS_HOOK, &[Type::Entity, Type::Bool]));
     reg!(r.hook(CANCEL_HOOK, &[Type::Entity]));
+    reg!(r.hook(
+        SELECTION_CHANGED_HOOK,
+        &[Type::Entity, Type::Int, Type::Str]
+    ));
     register_state(r)?;
     register_content(r)?;
     register_widgets(r)?;
@@ -382,6 +390,139 @@ fn set_graphic_color(world: &mut World, e: EntityId, f: impl FnOnce(Vec4) -> Vec
     })
 }
 
+/// The dropdown bindings: selection, options and the open list.
+fn register_dropdown(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    reg!(r.function(
+        "ui",
+        "get_selected",
+        &[Type::Entity],
+        Type::Int,
+        |s: &mut GameState, a: &[Value]| {
+            let e = ui_entity(s, a, 0)?;
+            let d = s
+                .world
+                .get::<UiDropdown>(e)
+                .ok_or_else(|| missing(e, "ui_dropdown"))?;
+            let valid = d.selected_text().is_some();
+            Ok(Value::Int(if valid { i64::from(d.value) } else { -1 }))
+        }
+    ));
+    reg!(r.function(
+        "ui",
+        "set_selected",
+        &[Type::Entity, Type::Int],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let e = ui_entity(s, a, 0)?;
+            let i = int(a, 1)?;
+            edit::<UiDropdown>(&mut s.world, e, "ui_dropdown", |d| {
+                if i < -1 || i >= d.options.len() as i64 {
+                    return Err(format!(
+                        "option {i} is out of range (the dropdown has {} options; -1 clears)",
+                        d.options.len()
+                    ));
+                }
+                d.value = i as i32;
+                Ok(())
+            })
+        }
+    ));
+    reg!(r.function(
+        "ui",
+        "selected_text",
+        &[Type::Entity],
+        Type::Str,
+        |s: &mut GameState, a: &[Value]| {
+            let e = ui_entity(s, a, 0)?;
+            let d = s
+                .world
+                .get::<UiDropdown>(e)
+                .ok_or_else(|| missing(e, "ui_dropdown"))?;
+            Ok(Value::str(d.selected_text().unwrap_or("")))
+        }
+    ));
+    reg!(r.function(
+        "ui",
+        "get_options",
+        &[Type::Entity],
+        Type::Array(Box::new(Type::Str)),
+        |s: &mut GameState, a: &[Value]| {
+            let e = ui_entity(s, a, 0)?;
+            let d = s
+                .world
+                .get::<UiDropdown>(e)
+                .ok_or_else(|| missing(e, "ui_dropdown"))?;
+            Ok(Value::array(
+                d.options.iter().map(|o| Value::str(o)).collect(),
+            ))
+        }
+    ));
+    reg!(r.function(
+        "ui",
+        "set_options",
+        &[Type::Entity, Type::Array(Box::new(Type::Str))],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let e = ui_entity(s, a, 0)?;
+            let list = a
+                .get(1)
+                .and_then(Value::as_array)
+                .ok_or("argument 1 must be a [str]")?;
+            let list = list
+                .try_borrow()
+                .map_err(|_| "the option array is in use".to_string())?;
+            if list.len() > MAX_DROPDOWN_OPTIONS {
+                return Err(format!(
+                    "a dropdown holds at most {MAX_DROPDOWN_OPTIONS} options, got {}",
+                    list.len()
+                ));
+            }
+            let mut options = Vec::with_capacity(list.len());
+            for (i, v) in list.iter().enumerate() {
+                let o = v
+                    .as_str()
+                    .ok_or_else(|| format!("option {i} is not a str"))?;
+                options.push(crate::ui::text::bounded(o).to_string());
+            }
+            drop(list);
+            edit::<UiDropdown>(&mut s.world, e, "ui_dropdown", |d| {
+                // The selection survives when its index still exists.
+                if d.value >= options.len() as i32 {
+                    d.value = -1;
+                }
+                d.options = options;
+                Ok(())
+            })
+        }
+    ));
+    reg!(r.function(
+        "ui",
+        "is_open",
+        &[Type::Entity],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            let e = ui_entity(s, a, 0)?;
+            if !s.world.has::<UiDropdown>(e) {
+                return Err(missing(e, "ui_dropdown"));
+            }
+            Ok(Value::Bool(s.ui_system.open_dropdown() == Some(e)))
+        }
+    ));
+    reg!(r.function(
+        "ui",
+        "set_open",
+        &[Type::Entity, Type::Bool],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let e = ui_entity(s, a, 0)?;
+            let open = boolean(a, 1)?;
+            s.ui_system.set_dropdown_open(&s.world, e, open)?;
+            unit()
+        }
+    ));
+    Ok(())
+}
+
 fn register_widgets(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     reg!(r.function(
         "ui",
@@ -452,7 +593,7 @@ fn register_widgets(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let e = ui_entity(s, a, 0)?;
             crate::ui::widget_interactable(&s.world, e)
                 .map(Value::Bool)
-                .ok_or_else(|| missing(e, "button, toggle, slider or text field"))
+                .ok_or_else(|| missing(e, "button, toggle, slider, text field or dropdown"))
         }
     ));
     reg!(r.function(
@@ -472,12 +613,15 @@ fn register_widgets(r: &mut HostRegistry<GameState>) -> Result<(), String> {
                 sl.interactable = on;
             } else if let Some(mut f) = w.get_mut::<UiTextField>(e) {
                 f.interactable = on;
+            } else if let Some(mut d) = w.get_mut::<UiDropdown>(e) {
+                d.interactable = on;
             } else {
-                return Err(missing(e, "button, toggle, slider or text field"));
+                return Err(missing(e, "button, toggle, slider, text field or dropdown"));
             }
             unit()
         }
     ));
+    register_dropdown(r)?;
     reg!(r.function(
         "ui",
         "get_scroll",
@@ -779,6 +923,11 @@ fn register_immediate(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             }
             let mut style = TextStyle::plain(&text, size, color);
             style.font = font;
+            if crate::ui::bidi::needs_bidi(&style) {
+                // Right-to-left text in its visual order (egui draws runs as given).
+                style = s.ui_system.resources.measurer.visual(&style);
+                s.ui_system.resources.measurer.finish();
+            }
             push_ui(
                 s,
                 UiCommand::TextBox(Box::new(crate::ui::draw::immediate_text(style, pos))),

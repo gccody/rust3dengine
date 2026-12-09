@@ -350,6 +350,7 @@ impl Renderer {
             camera,
             settings,
             debug_lines: &[],
+            debug_triangles: &[],
             debug_view: DebugView::Lit,
             delta_time: 0.0,
             particle_batches: &[],

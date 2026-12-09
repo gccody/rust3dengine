@@ -4,13 +4,14 @@
 use ember_core::glam::Vec2;
 use ember_core::input::{InputState, Key, MouseButton};
 use ember_core::ui::{
-    UiImage, UiNavMode, UiNavigation, UiScrollView, UiSlider, UiSliderDirection, UiText,
-    UiTextField, UiToggle,
+    UiDropdown, UiImage, UiNavMode, UiNavigation, UiScrollView, UiSlider, UiSliderDirection,
+    UiText, UiTextField, UiToggle,
 };
 use ember_core::world::Uid;
 use ember_core::{EntityId, World};
 
 use super::draw::{FieldVisual, VisualState};
+use super::dropdown::{self, OpenList};
 use super::layout::{ComputedLayout, LayoutParams, compute_layout};
 use super::nav::{NavCandidate, NavDir, neighbor, next_in_order};
 use super::{Drag, UiEvent, UiSystem, button_bit, is_widget, widget_interactable};
@@ -181,13 +182,179 @@ fn process(state: &mut GameState, layout: &ComputedLayout, events: &mut Vec<UiEv
         edit.set_text(&field.text);
     }
 
-    pointer(world, input, sys, layout, locked, events);
-    sys.keys_consumed = sys.edit.is_some();
-    if sys.edit.is_some() {
+    // A list whose dropdown disappeared or stopped being interactable closes.
+    if let Some(open) = &sys.dropdown
+        && (layout.node(open.entity).is_none()
+            || !world.has::<UiDropdown>(open.entity)
+            || !interactable(world, layout, open.entity))
+    {
+        sys.dropdown = None;
+    }
+
+    if sys.dropdown.is_some() {
+        list_pointer(world, input, sys, layout, locked, events);
+    } else {
+        pointer(world, input, sys, layout, locked, events);
+    }
+    sys.keys_consumed = sys.edit.is_some() || sys.dropdown.is_some();
+    if sys.dropdown.is_some() {
+        list_keys(world, input, sys, layout, events);
+    } else if sys.edit.is_some() {
         edit_text(world, input, sys, layout, events);
     } else {
         navigate(world, input, sys, layout, events);
     }
+}
+
+/// The pointer while a dropdown list is open: it only talks to the list. A press outside
+/// closes the list and is consumed (it neither clicks what is under it nor reaches scripts).
+fn list_pointer(
+    world: &mut World,
+    input: &InputState,
+    sys: &mut UiSystem,
+    layout: &ComputedLayout,
+    locked: bool,
+    events: &mut Vec<UiEvent>,
+) {
+    let Some(mut open) = sys.dropdown.take() else {
+        return;
+    };
+    let pos = input.mouse_position();
+    let hit = if locked || !pos.is_finite() {
+        None
+    } else {
+        dropdown::hit(world, layout, &open, pos)
+    };
+    sys.pointer_over = hit.is_some();
+    if let Some(old) = sys.hovered.take() {
+        events.push(UiEvent::Hover(old, false));
+    }
+    sys.pressed = None;
+    sys.drag = None;
+    let pressed_any = [MouseButton::Left, MouseButton::Right, MouseButton::Middle]
+        .into_iter()
+        .any(|b| input.mouse_pressed(b));
+    for b in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+        if input.mouse_pressed(b) {
+            sys.captured |= button_bit(b);
+        }
+        if input.mouse_released(b) {
+            sys.release_pending |= button_bit(b);
+        }
+    }
+    let Some(row) = hit else {
+        if pressed_any {
+            // Outside the list (the dropdown itself included): close.
+            return;
+        }
+        if input.mouse_released(MouseButton::Left) {
+            open.pressed_row = None;
+        }
+        sys.dropdown = Some(open);
+        return;
+    };
+    // The highlight follows the pointer only when it moves, so a resting pointer does not
+    // fight the arrow keys.
+    if open.last_pointer != Some(pos) {
+        open.last_pointer = Some(pos);
+        if let Some(r) = row {
+            open.highlighted = r;
+        }
+    }
+    if input.mouse_pressed(MouseButton::Left) {
+        open.pressed_row = row;
+    }
+    if input.mouse_released(MouseButton::Left) {
+        let pressed = open.pressed_row.take();
+        if let Some(r) = row
+            && pressed == Some(r)
+        {
+            dropdown::select(world, open.entity, r, events);
+            return;
+        }
+    }
+    let wheel = input.scroll();
+    if wheel.y != 0.0
+        && wheel.y.is_finite()
+        && let Some(g) = dropdown::geometry(world, layout, &open)
+    {
+        open.scroll = (g.scroll - wheel.y * g.item_height).clamp(0.0, g.max_scroll);
+        sys.scroll_consumed = true;
+    }
+    sys.dropdown = Some(open);
+}
+
+/// Keys and gamepad navigation while a dropdown list is open: up and down move the
+/// highlight, submit picks it, cancel closes the list, Tab closes it and moves on.
+fn list_keys(
+    world: &mut World,
+    input: &InputState,
+    sys: &mut UiSystem,
+    layout: &ComputedLayout,
+    events: &mut Vec<UiEvent>,
+) {
+    let n = sys.nav.read(input);
+    let mut dir = n.dir;
+    if let Some(d) = n.dir {
+        sys.repeat = Some((dir_key(d), sys.time + REPEAT_DELAY));
+    } else if let Some(h) = n.held
+        && let Some((k, next)) = sys.repeat
+        && k == dir_key(h)
+        && sys.time >= next
+    {
+        sys.repeat = Some((k, next.max(sys.time - REPEAT_INTERVAL) + REPEAT_INTERVAL));
+        dir = Some(h);
+    }
+    let Some(mut open) = sys.dropdown.take() else {
+        return;
+    };
+    let count = world.get::<UiDropdown>(open.entity).map_or(0, |d| {
+        d.options.len().min(ember_core::ui::MAX_DROPDOWN_OPTIONS)
+    });
+    if n.cancel {
+        return;
+    }
+    if n.next || n.prev {
+        let cands = candidates(world, layout, Some(open.entity));
+        let next = next_in_order(&cands, Some(open.entity), n.prev);
+        sys.change_focus(world, next, false, events);
+        return;
+    }
+    if n.submit {
+        if open.highlighted < count {
+            dropdown::select(world, open.entity, open.highlighted, events);
+        }
+        return;
+    }
+    let step: i64 = match dir {
+        Some(NavDir::Up) => -1,
+        Some(NavDir::Down) => 1,
+        _ => 0,
+    };
+    if step != 0 && count > 0 {
+        open.highlighted = (open.highlighted as i64 + step).clamp(0, count as i64 - 1) as usize;
+        if let Some(g) = dropdown::geometry(world, layout, &open) {
+            open.scroll = g.scroll_to(open.highlighted);
+        }
+    }
+    sys.dropdown = Some(open);
+}
+
+/// Opens dropdown `e`'s list, or closes it when it is open.
+fn toggle_list(world: &World, layout: &ComputedLayout, sys: &mut UiSystem, e: EntityId) {
+    if sys.dropdown.as_ref().is_some_and(|d| d.entity == e) {
+        sys.dropdown = None;
+        return;
+    }
+    let Some(dd) = world.get::<UiDropdown>(e) else {
+        return;
+    };
+    let mut open = OpenList::new(e, &dd);
+    drop(dd);
+    if let Some(g) = dropdown::geometry(world, layout, &open) {
+        open.scroll = g.scroll_to(open.highlighted);
+    }
+    sys.dropdown = Some(open);
 }
 
 fn pointer(
@@ -298,7 +465,7 @@ fn pointer(
             && hovered == Some(p)
             && interactable(world, layout, p)
         {
-            activate(world, layout, p, events);
+            activate(world, sys, layout, p, events);
         }
         sys.drag = None;
     }
@@ -338,9 +505,17 @@ fn set_scroll(world: &mut World, layout: &ComputedLayout, view: EntityId, offset
     }
 }
 
-/// Clicks a button or flips a toggle.
-fn activate(world: &mut World, layout: &ComputedLayout, e: EntityId, events: &mut Vec<UiEvent>) {
-    if world.has::<UiToggle>(e) {
+/// Clicks a button, flips a toggle or opens a dropdown.
+fn activate(
+    world: &mut World,
+    sys: &mut UiSystem,
+    layout: &ComputedLayout,
+    e: EntityId,
+    events: &mut Vec<UiEvent>,
+) {
+    if world.has::<UiDropdown>(e) {
+        toggle_list(world, layout, sys, e);
+    } else if world.has::<UiToggle>(e) {
         flip_toggle(world, layout, e, events);
         events.push(UiEvent::Click(e));
     } else if world.has::<ember_core::ui::UiButton>(e) {
@@ -444,29 +619,21 @@ fn place_caret(sys: &mut UiSystem, layout: &ComputedLayout, pos: Vec2, select: b
         return;
     };
     let x_px = (local.x - layout.nodes[i].rect.min.x) * place.px_per_unit - place.start_px;
-    // The character boundary nearest to the pointer, from measured prefix widths.
-    let shown: Vec<char> = edit.text().chars().collect();
+    // The character boundary nearest to the pointer on the (visual) line as drawn.
+    let shown: String = if sys.field_password {
+        "•".repeat(edit.text().chars().count())
+    } else {
+        edit.text().to_string()
+    };
+    let line = super::bidi::FieldLine::new(&shown, sys.field_direction);
     let font_px = sys.field_font_px;
     let font = sys.field_font.clone();
     let measurer = &mut sys.resources.measurer;
-    let mut best = (f32::INFINITY, 0usize);
-    let mut prefix = String::new();
-    for k in 0..=shown.len() {
-        if k > 0 {
-            prefix.push(if sys.field_password {
-                '•'
-            } else {
-                shown[k - 1]
-            });
-        }
-        let w = measurer.line_width(font.as_ref(), font_px, &prefix);
-        let d = (w - x_px).abs();
-        if d < best.0 {
-            best = (d, k);
-        }
-    }
+    let caret = line.caret_at(x_px, &mut |t: &str| {
+        measurer.raw_width(font.as_ref(), font_px, 1.0, t)
+    });
     measurer.finish();
-    edit.set_caret(best.1, select);
+    edit.set_caret(caret, select);
     sys.caret_epoch = sys.time;
 }
 
@@ -507,11 +674,16 @@ fn edit_text(
     {
         let backspace = repeat_key(sys, input, Key::Backspace);
         let delete = repeat_key(sys, input, Key::Delete);
-        let left = repeat_key(sys, input, Key::Left);
-        let right = repeat_key(sys, input, Key::Right);
+        let mut left = repeat_key(sys, input, Key::Left);
+        let mut right = repeat_key(sys, input, Key::Right);
+        let direction = sys.field_direction;
         let Some(edit) = sys.edit.as_mut() else {
             return;
         };
+        // In right-to-left text the arrows move the caret the way they point.
+        if super::bidi::base_is_rtl(edit.text(), direction) {
+            std::mem::swap(&mut left, &mut right);
+        }
         if !ctrl && !typed.is_empty() {
             changed |= edit.insert(&typed);
         }
@@ -673,7 +845,7 @@ fn navigate(
         return;
     }
     if n.submit && interactable(world, layout, focus) {
-        activate(world, layout, focus, events);
+        activate(world, sys, layout, focus, events);
     }
     if n.cancel {
         events.push(UiEvent::Cancel(focus));
@@ -738,11 +910,13 @@ pub fn end_frame(state: &mut GameState) {
     // Remember the focused field's text style for click-to-caret mapping.
     sys.field_font = None;
     sys.field_password = false;
+    sys.field_direction = ember_core::ui::UiTextDirection::Auto;
     if let Some(f) = sys.focus
         && let Some(field) = world.get::<UiTextField>(f)
     {
         sys.field_password = field.password;
         if let Some(t) = world.get::<UiText>(field.text_entity) {
+            sys.field_direction = t.direction;
             sys.field_font = sys.resources.fonts.get(assets.as_ref(), &t.font);
             let px = layout
                 .node(field.text_entity)
@@ -767,6 +941,7 @@ pub fn end_frame(state: &mut GameState) {
         focused: sys.focus,
         field,
         placeholders: false,
+        dropdown: sys.dropdown.clone(),
     };
     let out = super::draw::draw(world, assets.as_ref(), &mut sys.resources, &layout, &vs);
     sys.field_scroll = out.field_scroll.unwrap_or(0.0);

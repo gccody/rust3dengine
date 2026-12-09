@@ -408,7 +408,8 @@ impl Renderer {
             samples,
             !debug.is_data_view(),
         );
-        let (depth_line_vertices, line_vertices) = self.upload_lines(ctx, frame, scratch);
+        let (depth_line_vertices, line_vertices, triangle_vertices) =
+            self.upload_lines(ctx, frame, scratch);
         self.cpu_phase("prepare: uploads & effects", uploads);
 
         FramePlan {
@@ -438,6 +439,7 @@ impl Renderer {
             format,
             depth_line_vertices,
             line_vertices,
+            triangle_vertices,
         }
     }
 
@@ -1113,14 +1115,15 @@ impl Renderer {
         }
     }
 
-    /// Uploads debug lines (depth-tested first, then overlay lines). Returns
-    /// `(depth-tested vertex count, total vertex count)`.
+    /// Uploads debug lines (depth-tested first, then overlay lines) and, after them, debug
+    /// triangles. Returns `(depth-tested line vertex count, line vertex count, triangle
+    /// vertex count)`.
     fn upload_lines(
         &mut self,
         ctx: &GpuContext,
         frame: &FrameDesc<'_>,
         scratch: &mut Scratch,
-    ) -> (u32, u32) {
+    ) -> (u32, u32, u32) {
         scratch.lines.clear();
         let mut depth_tested_vertices = 0;
         for depth_tested in [true, false] {
@@ -1146,13 +1149,26 @@ impl Renderer {
                 depth_tested_vertices = scratch.lines.len() as u32;
             }
         }
+        let lines = scratch.lines.len() as u32;
+        for t in frame.debug_triangles {
+            if !(t.points.iter().all(|p| p.is_finite()) && t.color.is_finite()) {
+                continue;
+            }
+            let color = t.color.to_array();
+            for p in t.points {
+                scratch.lines.push(LineVertex {
+                    position: p.to_array(),
+                    color,
+                });
+            }
+        }
         let total = scratch.lines.len() as u32;
         if total > 0 {
             let bytes: &[u8] = bytemuck::cast_slice(&scratch.lines);
             self.line_buffer.ensure(&ctx.device, bytes.len() as u64);
             ctx.queue.write_buffer(&self.line_buffer.buffer, 0, bytes);
         }
-        (depth_tested_vertices, total)
+        (depth_tested_vertices, lines, total - lines)
     }
 
     fn upload_views(
@@ -2136,7 +2152,7 @@ impl Renderer {
         }
 
         let wireframe = plan.debug == DebugView::Wireframe;
-        if plan.line_vertices == 0 && !wireframe {
+        if plan.line_vertices == 0 && plan.triangle_vertices == 0 && !wireframe {
             return;
         }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2172,10 +2188,16 @@ impl Renderer {
                 self.draw_wire_batch(&mut pass, batch);
             }
         }
-        if plan.line_vertices == 0 {
+        if plan.line_vertices == 0 && plan.triangle_vertices == 0 {
             return;
         }
         pass.set_vertex_buffer(0, self.line_buffer.buffer.slice(..));
+        // Triangles (fills) first, so the lines outlining them stay on top.
+        if plan.triangle_vertices > 0 {
+            pass.set_pipeline(&output.triangles_depth);
+            let first = plan.line_vertices;
+            pass.draw(first..first + plan.triangle_vertices, 0..1);
+        }
         if plan.depth_line_vertices > 0 {
             pass.set_pipeline(&output.lines_depth);
             pass.draw(0..plan.depth_line_vertices, 0..1);
@@ -2344,6 +2366,8 @@ pub(super) struct FramePlan {
     clear_color: Vec3,
     depth_line_vertices: u32,
     line_vertices: u32,
+    /// Debug triangle vertices, after the line vertices in the line buffer.
+    triangle_vertices: u32,
 }
 
 /// Sanitized camera matrices for one frame.

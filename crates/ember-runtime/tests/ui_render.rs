@@ -412,3 +412,150 @@ fn srgb_colors_and_premultiplied_blending() {
     let again = render(&mut g, &w, assets.as_ref(), 200, 64);
     assert_eq!(img.pixels, again.pixels);
 }
+
+/// A world with a glowing blue wall covering the left half of the view (x < 0, z = 0) and a
+/// red world-space canvas (4 m × 2 m) centred at depth `z`.
+fn wall_and_world_canvas(z: f32, depth_test: bool) -> World {
+    use ember_runtime::core::{Material, MeshRenderer, Primitive, Transform, ui::UiRenderMode};
+    let mut world = World::new();
+    let wall = world.spawn_named("Wall");
+    world
+        .insert(
+            wall,
+            MeshRenderer::primitive(
+                Primitive::Cube,
+                Material {
+                    base_color: Vec4::new(0.0, 0.0, 0.0, 1.0),
+                    emissive: Vec3::new(0.0, 0.0, 1.0),
+                    emissive_strength: 1.0,
+                    ..Material::default()
+                },
+            ),
+        )
+        .unwrap();
+    let mut t = Transform::from_translation(Vec3::new(-3.0, 0.0, 0.0));
+    t.scale = Vec3::new(6.0, 8.0, 0.2);
+    world.insert(wall, t).unwrap();
+    let c = world.spawn_named("World Canvas");
+    world
+        .insert(
+            c,
+            UiCanvas {
+                render_mode: UiRenderMode::WorldSpace,
+                reference_resolution: Vec2::new(400.0, 200.0),
+                world_scale: 0.01,
+                depth_test,
+                ..UiCanvas::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert(c, Transform::from_translation(Vec3::new(0.0, 0.0, z)))
+        .unwrap();
+    element(
+        &mut world,
+        c,
+        UiRect::stretch(),
+        UiImage {
+            color: Vec4::new(1.0, 0.0, 0.0, 1.0),
+            ..UiImage::default()
+        },
+    );
+    world.update_global_transforms();
+    world
+}
+
+/// Renders `world`'s scene and UI together (the wall and the canvas).
+fn render_scene(g: &mut Gpu, world: &World, w: u32, h: u32) -> Image {
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, 1.0, 0.1, 50.0);
+    let assets = FsAssetSource::new(std::env::temp_dir());
+    let mut res = UiResources::default();
+    let (_, cmds) = ember_runtime::ui::preview(
+        world,
+        &assets,
+        &mut res,
+        Vec2::new(w as f32, h as f32),
+        1.0,
+        &camera,
+        false,
+    );
+    let pixels = g
+        .renderer
+        .render_to_rgba(
+            &g.ctx,
+            world,
+            &black_settings(),
+            &assets,
+            camera,
+            &[],
+            &cmds,
+            w,
+            h,
+        )
+        .unwrap();
+    Image { w, pixels }
+}
+
+#[test]
+fn world_space_canvases_hide_behind_scene_geometry() {
+    let Some(mut g) = gpu() else { return };
+    let (w, h) = (256, 128);
+    let (left, right, mid) = (w / 2 - 20, w / 2 + 20, h / 2);
+    let red = |p: [u8; 3]| p[0] > 180 && p[1] < 60 && p[2] < 60;
+    let wall = |p: [u8; 3]| p[2] > 40 && p[0] < 40;
+
+    // Behind the wall: hidden where the wall is in front, drawn where it is not.
+    let img = render_scene(&mut g, &wall_and_world_canvas(-1.0, true), w, h);
+    assert!(wall(img.rgb(left, mid)), "{:?}", img.rgb(left, mid));
+    assert!(red(img.rgb(right, mid)), "{:?}", img.rgb(right, mid));
+    // The cut follows the wall's edge (the screen centre).
+    assert!(wall(img.rgb(w / 2 - 3, mid)) && red(img.rgb(w / 2 + 3, mid)));
+
+    // In front of the wall: drawn over it.
+    let img = render_scene(&mut g, &wall_and_world_canvas(1.0, true), w, h);
+    assert!(red(img.rgb(left, mid)), "{:?}", img.rgb(left, mid));
+    assert!(red(img.rgb(right, mid)));
+
+    // Without the depth test the canvas draws over everything, as before.
+    let img = render_scene(&mut g, &wall_and_world_canvas(-1.0, false), w, h);
+    assert!(red(img.rgb(left, mid)), "{:?}", img.rgb(left, mid));
+    assert!(red(img.rgb(right, mid)));
+}
+
+#[test]
+fn hebrew_paragraphs_start_at_the_right_edge() {
+    let Some(mut g) = gpu() else { return };
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../projects/sandbox");
+    let assets = FsAssetSource::new(&dir);
+    let draw = |g: &mut Gpu, text: &str| {
+        let mut w = World::new();
+        let c = canvas(&mut w);
+        let e = w.spawn_named("text");
+        w.set_parent(e, Some(c)).unwrap();
+        w.insert(e, top_left(Vec2::new(10.0, 10.0), Vec2::new(480.0, 60.0)))
+            .unwrap();
+        w.insert(
+            e,
+            UiText {
+                text: text.into(),
+                font: "assets/fonts/NotoSansHebrew-Regular.ttf".into(),
+                size: 36.0,
+                wrap: false,
+                ..UiText::default()
+            },
+        )
+        .unwrap();
+        render(g, &w, &assets, 500, 80)
+    };
+    // "Hello world": a right-to-left paragraph starts at the right edge of its (start-aligned)
+    // rect, and its glyphs come from the Hebrew font (the built-in fonts have none, which
+    // would leave it blank or as boxes of a different width).
+    let hebrew = draw(&mut g, "שלום עולם");
+    let (h0, h1) = hebrew.lit_extent(10, 70).expect("Hebrew text drawn");
+    assert!(h1 > 440 && h1 <= 492, "ends at the right edge: {h0}..{h1}");
+    assert!(h0 > 200, "short paragraph stays on the right: {h0}..{h1}");
+    // Latin text in the same element still starts at the left.
+    let latin = draw(&mut g, "-- --");
+    let (l0, _) = latin.lit_extent(10, 70).expect("dashes drawn");
+    assert!(l0 < 60, "{l0}");
+}

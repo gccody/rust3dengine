@@ -9,10 +9,16 @@
 //! once per frame: the preview stores the layout it drew as a [`ViewLayout`], and the next
 //! frame's handles, picking and UI Rect inspector reuse it while it still matches the view
 //! (the scene view lays out again only when the preview is off and a UI element is
-//! selected, or when the camera moved a world-space canvas). Dragging a handle computes the
-//! element's new `ui_rect` with [`EditorCore::ui_rect_for_snapped`], the solver behind the
-//! `ui.set_rect` RPC method, applies it live, and records the whole drag as one undo step.
-//! Everything that can be decided without egui (handle hit testing, drag arithmetic,
+//! selected, or when the camera moved a world-space canvas).
+//!
+//! Handles live in the element's *parent space* ([`EditSpace`]): the space its `ui_rect` is
+//! stored in, before its own rotation and scale. Its corners are projected through the
+//! parent's transform and the canvas (rotated parents, tilted world-space canvases) to draw
+//! and hit-test the handles on screen, and the pointer is mapped back into that space while
+//! dragging, so a drag moves and resizes along the element's axes exactly as stored. Each
+//! drag step computes the element's new `ui_rect` with [`EditorCore::ui_rect_for_local`]
+//! (the solver behind the `ui.set_rect` RPC method), applies it live, and records the whole
+//! drag as one undo step. Everything that can be decided without egui (handle hit testing, drag arithmetic,
 //! snapping, preset matching, picking, the drag's undo step) is a plain function with unit
 //! tests.
 
@@ -118,38 +124,82 @@ pub fn handle_points(r: Rect2) -> [(Handle, Vec2); 8] {
     ]
 }
 
-/// The handle of rect `r` under point `p` (same space), within `grab` of an edge. Corners
-/// win over edges, edges over the inside; on a rect too small to grab its edges apart, the
-/// inside wins so it can still be moved.
-pub fn handle_hit(r: Rect2, p: Vec2, grab: f32) -> Option<Handle> {
-    if !(p.is_finite() && r.min.is_finite() && r.max.is_finite()) {
+/// The corners of `r` in [`Quad`] order.
+pub fn rect_quad(r: Rect2) -> Quad {
+    [
+        r.min,
+        Vec2::new(r.max.x, r.min.y),
+        r.max,
+        Vec2::new(r.min.x, r.max.y),
+    ]
+}
+
+/// A rect as seen on screen: its top-left, top-right, bottom-right and bottom-left corners
+/// (any parallelogram or perspective quad once projected).
+pub type Quad = [Vec2; 4];
+
+/// Distance from `p` to the segment `a`–`b`.
+fn segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let ab = b - a;
+    let t = if ab.length_squared() > 1e-12 {
+        ((p - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p - (a + ab * t)).length()
+}
+
+/// Is `p` inside the convex quad `q` (either winding)?
+fn quad_contains(q: &Quad, p: Vec2) -> bool {
+    let mut pos = false;
+    let mut neg = false;
+    for k in 0..4 {
+        let (a, b) = (q[k], q[(k + 1) % 4]);
+        let c = (b - a).perp_dot(p - a);
+        pos |= c > 0.0;
+        neg |= c < 0.0;
+    }
+    !(pos && neg)
+}
+
+/// The handle of the rect drawn as quad `q` (screen space) under point `p`, within `grab` of
+/// a corner or an edge. Corners win over edges, edges over the inside; on a rect too small
+/// to grab its edges apart, the inside wins so it can still be moved.
+pub fn handle_hit(q: Quad, p: Vec2, grab: f32) -> Option<Handle> {
+    if !(p.is_finite() && q.iter().all(|c| c.is_finite())) {
         return None;
     }
-    let size = r.size();
-    let tiny = size.x < grab * 3.0 || size.y < grab * 3.0;
-    if tiny && r.contains(p) {
+    let [tl, tr, br, bl] = q;
+    let short = (tr - tl)
+        .length()
+        .min((br - tr).length())
+        .min((bl - br).length())
+        .min((tl - bl).length());
+    let inside = quad_contains(&q, p);
+    if short < grab * 3.0 && inside {
         return Some(Handle::Move);
     }
-    for (h, q) in handle_points(r) {
-        if h.is_corner() && (p - q).abs().max_element() <= grab {
+    for (h, c) in [
+        (Handle::TopLeft, tl),
+        (Handle::TopRight, tr),
+        (Handle::BottomRight, br),
+        (Handle::BottomLeft, bl),
+    ] {
+        if (p - c).abs().max_element() <= grab {
             return Some(h);
         }
     }
-    let within_y = p.y >= r.min.y - grab && p.y <= r.max.y + grab;
-    let within_x = p.x >= r.min.x - grab && p.x <= r.max.x + grab;
-    if within_y && (p.x - r.min.x).abs() <= grab {
-        return Some(Handle::Left);
+    for (h, a, b) in [
+        (Handle::Left, bl, tl),
+        (Handle::Right, tr, br),
+        (Handle::Top, tl, tr),
+        (Handle::Bottom, br, bl),
+    ] {
+        if segment_distance(p, a, b) <= grab {
+            return Some(h);
+        }
     }
-    if within_y && (p.x - r.max.x).abs() <= grab {
-        return Some(Handle::Right);
-    }
-    if within_x && (p.y - r.min.y).abs() <= grab {
-        return Some(Handle::Top);
-    }
-    if within_x && (p.y - r.max.y).abs() <= grab {
-        return Some(Handle::Bottom);
-    }
-    r.contains(p).then_some(Handle::Move)
+    inside.then_some(Handle::Move)
 }
 
 /// Options of a handle drag (modifier keys).
@@ -259,27 +309,78 @@ pub fn preset_label(p: AnchorPreset) -> String {
     super::reflect::pretty(p.name())
 }
 
-/// The screen rect handles operate on for node `i`: its rect before its own rotation and
-/// scale, mapped through its ancestors and canvas. `None` when that is not an upright
-/// rectangle on screen (a rotated parent, a tilted world-space canvas), where axis handles
-/// would not match what moves.
-pub fn edit_rect(l: &ComputedLayout, i: usize) -> Option<Rect2> {
-    let n = l.nodes.get(i)?;
-    let parent = n.parent.map_or(Affine2::IDENTITY, |p| l.nodes[p].xform);
-    let map = l.canvases.get(n.canvas)?.map;
-    let mut pts = [Vec2::ZERO; 4];
-    for (k, c) in n.rect.corners().into_iter().enumerate() {
-        pts[k] = map.to_screen(parent.transform_point2(c))?;
+/// The space a UI element's rect is edited in: its parent's space (where its `ui_rect` is
+/// stored, before its own rotation and scale), mapped to the screen through the parent's
+/// transform and the canvas.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EditSpace {
+    parent: Affine2,
+    inverse: Affine2,
+    map: CanvasMap,
+}
+
+impl EditSpace {
+    /// The edit space of node `i` of `l`; `None` when its parent is scaled to nothing.
+    pub fn of(l: &ComputedLayout, i: usize) -> Option<Self> {
+        let n = l.nodes.get(i)?;
+        let parent = n.parent.map_or(Affine2::IDENTITY, |p| l.nodes[p].xform);
+        if !parent.matrix2.determinant().is_finite() || parent.matrix2.determinant().abs() <= 1e-9 {
+            return None;
+        }
+        Some(Self {
+            parent,
+            inverse: parent.inverse(),
+            map: l.canvases.get(n.canvas)?.map,
+        })
     }
-    let [tl, tr, br, bl] = pts;
-    let tol = 0.5;
-    let upright = (tl.y - tr.y).abs() < tol
-        && (bl.y - br.y).abs() < tol
-        && (tl.x - bl.x).abs() < tol
-        && (tr.x - br.x).abs() < tol
-        && tl.x <= tr.x + tol
-        && tl.y <= bl.y + tol;
-    upright.then(|| Rect2::bounding(&pts))
+
+    /// Screen pixel of a parent-space point (`None` behind a world-space canvas' camera).
+    pub fn to_screen(&self, p: Vec2) -> Option<Vec2> {
+        self.map.to_screen(self.parent.transform_point2(p))
+    }
+
+    /// Parent-space point under a screen pixel (`None` when the view ray misses the canvas).
+    pub fn to_local(&self, s: Vec2) -> Option<Vec2> {
+        self.map
+            .from_screen(s)
+            .map(|c| self.inverse.transform_point2(c))
+    }
+
+    /// The screen quad of a parent-space rect.
+    pub fn quad(&self, r: Rect2) -> Option<Quad> {
+        let [a, b, c, d] = rect_quad(r);
+        Some([
+            self.to_screen(a)?,
+            self.to_screen(b)?,
+            self.to_screen(c)?,
+            self.to_screen(d)?,
+        ])
+    }
+}
+
+/// What handles edit for one element: its rect in its [`EditSpace`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EditFrame {
+    /// The element's rect before its own rotation and scale, in its parent's space.
+    pub rect: Rect2,
+    /// Its mapping to the screen.
+    pub space: EditSpace,
+}
+
+/// The edit frame of node `i`, or `None` when its rect cannot be handled on screen: a parent
+/// scaled to nothing, a corner behind the camera, or a canvas seen edge-on (a sliver of a
+/// pixel, where no drag could be mapped back reliably).
+pub fn edit_frame(l: &ComputedLayout, i: usize) -> Option<EditFrame> {
+    let n = l.nodes.get(i)?;
+    let space = EditSpace::of(l, i)?;
+    let q = space.quad(n.rect)?;
+    // Twice the projected area, from the two triangles.
+    let area = (q[1] - q[0]).perp_dot(q[2] - q[0]) + (q[2] - q[0]).perp_dot(q[3] - q[0]);
+    let size = n.rect.size();
+    (area.abs() >= 1.0 || size.x * size.y < 1e-6).then_some(EditFrame {
+        rect: n.rect,
+        space,
+    })
 }
 
 /// Maps between the scene view (egui points) and the UI layout's screen space (the game's
@@ -338,18 +439,18 @@ impl ViewMap {
     }
 }
 
-/// An active handle drag.
+/// An active handle drag. Rects and points are in the element's [`EditSpace`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct RectDrag {
     /// The element.
     pub entity: EntityId,
     /// The dragged handle.
     pub handle: Handle,
-    /// The element's edit rect when the drag started (layout pixels).
+    /// The element's rect when the drag started.
     pub start_rect: Rect2,
-    /// Pointer position when the drag started (layout pixels).
+    /// Pointer position when the drag started.
     pub start_pointer: Vec2,
-    /// The rect as stored at the last update, on screen (drawn instead of the stale layout).
+    /// The rect as stored at the last update (drawn instead of the stale layout).
     pub current: Rect2,
     /// Did this drag open the pending undo step? Only then does it close it.
     pub owns_edit: bool,
@@ -512,18 +613,14 @@ pub fn no_handles_reason(l: &ComputedLayout, i: usize) -> &'static str {
     if n.controlled {
         return "Placed by its parent's layout: size it with a UI Layout Element";
     }
-    let rotated_parent = n.parent.is_some_and(|p| {
-        let m = l.nodes[p].xform.matrix2;
-        m.x_axis.y.abs() > 1e-4 || m.y_axis.x.abs() > 1e-4 || m.x_axis.x < 0.0 || m.y_axis.y < 0.0
-    });
     let world_canvas = l
         .canvases
         .get(n.canvas)
         .is_some_and(|c| matches!(c.map, CanvasMap::World(_)));
-    if world_canvas && !rotated_parent {
-        "On a world-space canvas seen at an angle: edit its rect in the Inspector"
+    if world_canvas {
+        "Its world-space canvas is seen edge-on: turn the view, or edit its rect in the Inspector"
     } else {
-        "Inside a rotated parent: edit its rect in the Inspector"
+        "Its parent is scaled to nothing: edit its rect in the Inspector"
     }
 }
 
@@ -589,26 +686,17 @@ pub fn viewport_tools(
     };
     let n = &l.nodes[i];
     let editable = !n.controlled;
-    let rect = editable.then(|| edit_rect(l, i)).flatten();
+    let frame = editable.then(|| edit_frame(l, i)).flatten();
+    let space = EditSpace::of(l, i);
+    let to_points = |q: Quad| -> Vec<Pos2> { q.iter().map(|p| map.to_points(*p)).collect() };
 
-    // Parent rect (dashed) and anchor markers.
-    let parent_rect = n.parent.map_or_else(
-        || {
-            l.canvases
-                .get(n.canvas)
-                .and_then(|c| full_canvas_rect(l, c))
-        },
-        |p| edit_rect(l, p),
-    );
-    if let Some(pr) = parent_rect {
-        let r = map.rect_to_points(pr);
-        let pts = [
-            r.left_top(),
-            r.right_top(),
-            r.right_bottom(),
-            r.left_bottom(),
-            r.left_top(),
-        ];
+    // Parent rect (dashed) and anchor markers, in the element's own edit space: the parent's
+    // rect there is `parent_rect` (the canvas for a root element).
+    if let Some(space) = space
+        && let Some(pq) = space.quad(n.parent_rect)
+    {
+        let mut pts = to_points(pq);
+        pts.push(pts[0]);
         painter.add(egui::Shape::dashed_line(
             &pts,
             Stroke::new(1.0, PALETTE.text_faint),
@@ -631,20 +719,23 @@ pub fn viewport_tools(
             .into_iter()
             .enumerate()
             {
-                anchor_marker(painter, map.to_points(pr.at(a)), corner);
+                if let Some(p) = space.to_screen(n.parent_rect.at(a)) {
+                    anchor_marker(painter, map.to_points(p), corner);
+                }
             }
         }
     }
 
     // Hover.
     let pointer_px = input.pointer.map(|p| map.to_px(p));
+    let quad = frame.and_then(|f| f.space.quad(f.rect));
     ui.ui_tools.hovered = None;
     if ui.ui_tools.drag.is_none()
         && !input.modifiers.alt
-        && let (Some(r), Some(p)) = (rect, pointer_px)
+        && let (Some(q), Some(p)) = (quad, pointer_px)
         && input.response.hovered()
     {
-        ui.ui_tools.hovered = handle_hit(r, p, grab);
+        ui.ui_tools.hovered = handle_hit(q, p, grab);
     }
 
     // Start a drag.
@@ -652,57 +743,58 @@ pub fn viewport_tools(
         && input.press_ok
         && input.response.drag_started_by(egui::PointerButton::Primary)
         && !input.modifiers.alt
-        && let (Some(r), Some(origin)) = (rect, input.press_origin.or(input.pointer))
+        && let (Some(f), Some(q), Some(origin)) =
+            (frame, quad, input.press_origin.or(input.pointer))
+        && let Some(h) = handle_hit(q, map.to_px(origin), grab)
+        && let Some(start) = f.space.to_local(map.to_px(origin))
     {
-        let start = map.to_px(origin);
-        if let Some(h) = handle_hit(r, start, grab) {
-            start_drag(
-                core,
-                ui,
-                RectDrag {
-                    entity: id,
-                    handle: h,
-                    start_rect: r,
-                    start_pointer: start,
-                    current: r,
-                    owns_edit: false,
-                },
-            );
-            if !ui
-                .ui_tools
-                .drag
-                .as_ref()
-                .is_some_and(|d| drag_alive(core, d))
-            {
-                // No undo step could be opened: do not edit at all.
-                ui.ui_tools.drag = None;
-            }
+        start_drag(
+            core,
+            ui,
+            RectDrag {
+                entity: id,
+                handle: h,
+                start_rect: f.rect,
+                start_pointer: start,
+                current: f.rect,
+                owns_edit: false,
+            },
+        );
+        if !ui
+            .ui_tools
+            .drag
+            .as_ref()
+            .is_some_and(|d| drag_alive(core, d))
+        {
+            // No undo step could be opened: do not edit at all.
+            ui.ui_tools.drag = None;
         }
     }
 
-    // Apply the drag while the button is held.
+    // Apply the drag while the button is held: the pointer is mapped into the element's
+    // parent space, so the rect moves and resizes along its own axes.
     let mut readout = None;
     if let Some(d) = &mut ui.ui_tools.drag {
         if input.primary_down
             && let Some(p) = pointer_px
+            && let Some(local) = space.and_then(|s| s.to_local(p))
         {
             let mods = DragMods {
                 symmetric: input.modifiers.alt,
                 keep_aspect: input.modifiers.shift,
             };
-            let target = drag_rect(d.start_rect, d.handle, p - d.start_pointer, mods);
+            let target = drag_rect(d.start_rect, d.handle, local - d.start_pointer, mods);
             let step = if input.snap { 10.0 } else { 1.0 };
             let snap = drag_snap(d.handle, mods, step);
-            match core.ui_rect_for_snapped(l, d.entity, target, Some(snap)) {
+            match core.ui_rect_for_local(l, d.entity, target, Some(snap)) {
                 Ok(new_rect) => {
                     d.current = core
-                        .ui_screen_rect_for(l, d.entity, &new_rect)
+                        .ui_local_rect_for(l, d.entity, &new_rect)
                         .unwrap_or(target);
                     if let Err(e) = core.world.insert(d.entity, new_rect) {
                         log::debug!("ui handle drag: {e}");
                     }
-                    let scale = l.canvases.get(n.canvas).map_or(1.0, |c| c.scale.max(1e-6));
-                    readout = Some((p, d.current.size() / scale));
+                    readout = Some((p, d.current.size()));
                 }
                 Err(e) => log::debug!("ui handle drag: {e}"),
             }
@@ -713,20 +805,10 @@ pub fn viewport_tools(
     }
 
     // Outline (as drawn, including rotation) and handles.
-    let outline = match &ui.ui_tools.drag {
-        Some(d) => {
-            let r = map.rect_to_points(d.current);
-            vec![
-                r.left_top(),
-                r.right_top(),
-                r.right_bottom(),
-                r.left_bottom(),
-            ]
-        }
-        None => l
-            .screen_corners(i)
-            .map(|c| c.iter().map(|p| map.to_points(*p)).collect())
-            .unwrap_or_default(),
+    let dragged = ui.ui_tools.drag.as_ref().map(|d| d.current);
+    let outline = match (dragged, space) {
+        (Some(r), Some(space)) => space.quad(r).map(to_points).unwrap_or_default(),
+        _ => l.screen_corners(i).map(to_points).unwrap_or_default(),
     };
     let color = if editable {
         PALETTE.accent
@@ -739,8 +821,8 @@ pub fn viewport_tools(
             Stroke::new(1.5, color),
         ));
     }
-    let handle_rect = ui.ui_tools.drag.as_ref().map(|d| d.current).or(rect);
-    if let Some(r) = handle_rect {
+    let handle_rect = dragged.or(frame.map(|f| f.rect));
+    if let (Some(r), Some(space)) = (handle_rect.filter(|_| frame.is_some()), space) {
         let active = ui
             .ui_tools
             .drag
@@ -748,10 +830,12 @@ pub fn viewport_tools(
             .map(|d| d.handle)
             .or(ui.ui_tools.hovered);
         for (h, q) in handle_points(r) {
-            let p = map.to_points(q);
+            let Some(p) = space.to_screen(q) else {
+                continue;
+            };
             let hot = active == Some(h);
             painter.rect(
-                Rect::from_center_size(p, egui::vec2(7.0, 7.0)),
+                Rect::from_center_size(map.to_points(p), egui::vec2(7.0, 7.0)),
                 CornerRadius::same(1),
                 if hot { PALETTE.accent } else { Color32::WHITE },
                 Stroke::new(1.0, PALETTE.accent),
@@ -759,8 +843,9 @@ pub fn viewport_tools(
             );
         }
         // Pivot.
-        if let Some(ur) = core.active_world().get::<UiRect>(id) {
-            let pivot = r.at(ur.pivot);
+        if let Some(ur) = core.active_world().get::<UiRect>(id)
+            && let Some(pivot) = space.to_screen(r.at(ur.pivot))
+        {
             painter.circle_stroke(map.to_points(pivot), 4.0, Stroke::new(1.5, PALETTE.axis_z));
         }
     } else if outline.len() == 4
@@ -797,20 +882,6 @@ pub fn viewport_tools(
         painter.ctx().set_cursor_icon(h.cursor());
     }
     ui.ui_tools.drag.is_some() || ui.ui_tools.hovered.is_some()
-}
-
-/// The whole-canvas rect on screen, for a canvas that maps upright.
-fn full_canvas_rect(
-    _l: &ComputedLayout,
-    c: &ember_runtime::ui::layout::CanvasInfo,
-) -> Option<Rect2> {
-    let a = c.map.to_screen(Vec2::ZERO)?;
-    let b = c.map.to_screen(c.size)?;
-    let tr = c.map.to_screen(Vec2::new(c.size.x, 0.0))?;
-    ((a.y - tr.y).abs() < 0.5).then(|| Rect2 {
-        min: a.min(b),
-        max: a.max(b),
-    })
 }
 
 /// A small triangle with its tip on an anchor point, pointing away from the element (the
@@ -1331,6 +1402,12 @@ pub fn component_info(
             C,
             "Single-line text input.",
         ),
+        "ui_dropdown" => (
+            "UI Dropdown",
+            icons::CARET_DOWN,
+            C,
+            "Picks one option from a list that opens on click.",
+        ),
         "ui_scroll_view" => (
             "UI Scroll View",
             icons::LIST,
@@ -1383,6 +1460,8 @@ pub fn entity_icon(world: &World, id: EntityId) -> Option<&'static str> {
         icons::SLIDERS_HORIZONTAL
     } else if world.has::<UiTextField>(id) {
         icons::PENCIL_SIMPLE
+    } else if world.has::<ember_runtime::core::ui::UiDropdown>(id) {
+        icons::CARET_DOWN
     } else if world.has::<UiScrollView>(id) {
         icons::LIST
     } else if world.has::<UiLayout>(id) {
@@ -1522,36 +1601,64 @@ mod tests {
     fn handles_are_hit_by_priority() {
         let rect = r(100.0, 100.0, 200.0, 100.0);
         assert_eq!(
-            handle_hit(rect, Vec2::new(101.0, 99.0), 6.0),
+            handle_hit(rect_quad(rect), Vec2::new(101.0, 99.0), 6.0),
             Some(Handle::TopLeft)
         );
         assert_eq!(
-            handle_hit(rect, Vec2::new(300.0, 200.0), 6.0),
+            handle_hit(rect_quad(rect), Vec2::new(300.0, 200.0), 6.0),
             Some(Handle::BottomRight)
         );
         assert_eq!(
-            handle_hit(rect, Vec2::new(200.0, 97.0), 6.0),
+            handle_hit(rect_quad(rect), Vec2::new(200.0, 97.0), 6.0),
             Some(Handle::Top)
         );
         assert_eq!(
-            handle_hit(rect, Vec2::new(304.0, 150.0), 6.0),
+            handle_hit(rect_quad(rect), Vec2::new(304.0, 150.0), 6.0),
             Some(Handle::Right)
         );
         assert_eq!(
-            handle_hit(rect, Vec2::new(150.0, 150.0), 6.0),
+            handle_hit(rect_quad(rect), Vec2::new(150.0, 150.0), 6.0),
             Some(Handle::Move)
         );
-        assert_eq!(handle_hit(rect, Vec2::new(50.0, 150.0), 6.0), None);
-        assert_eq!(handle_hit(rect, Vec2::new(f32::NAN, 150.0), 6.0), None);
+        assert_eq!(
+            handle_hit(rect_quad(rect), Vec2::new(50.0, 150.0), 6.0),
+            None
+        );
+        assert_eq!(
+            handle_hit(rect_quad(rect), Vec2::new(f32::NAN, 150.0), 6.0),
+            None
+        );
         // A tiny rect is moved, not resized.
         let tiny = r(10.0, 10.0, 8.0, 8.0);
         assert_eq!(
-            handle_hit(tiny, Vec2::new(11.0, 11.0), 6.0),
+            handle_hit(rect_quad(tiny), Vec2::new(11.0, 11.0), 6.0),
             Some(Handle::Move)
         );
         assert_eq!(
-            handle_hit(tiny, Vec2::new(5.0, 11.0), 6.0),
+            handle_hit(rect_quad(tiny), Vec2::new(5.0, 11.0), 6.0),
             Some(Handle::TopLeft)
+        );
+        // A rotated (projected) rect: the edges follow the quad, not the screen axes.
+        let c = Vec2::new(200.0, 200.0);
+        let rot = |p: Vec2| c + Vec2::from_angle(0.5).rotate(p - c);
+        let q = rect_quad(r(100.0, 150.0, 200.0, 100.0)).map(rot);
+        assert_eq!(
+            handle_hit(q, rot(Vec2::new(300.0, 200.0)), 6.0),
+            Some(Handle::Right)
+        );
+        assert_eq!(
+            handle_hit(q, rot(Vec2::new(100.0, 150.0)), 6.0),
+            Some(Handle::TopLeft)
+        );
+        assert_eq!(
+            handle_hit(q, rot(Vec2::new(200.0, 252.0)), 6.0),
+            Some(Handle::Bottom)
+        );
+        assert_eq!(handle_hit(q, c, 6.0), Some(Handle::Move));
+        // Outside the rotated quad, though inside its screen bounding box.
+        assert_eq!(
+            handle_hit(q, rot(Vec2::new(290.0, 140.0)) + Vec2::new(0.0, -20.0), 6.0),
+            None
         );
     }
 
@@ -1681,9 +1788,13 @@ mod tests {
             !is_ui_element(world, canvas),
             "canvas roots keep the 3D gizmo"
         );
-        // The edit rect of an upright element is its screen rect.
+        // The edit frame of an upright element on a screen canvas is its screen rect.
         let i = l.index_of(button).unwrap();
-        assert_eq!(edit_rect(&l, i), Some(l.screen_rect(i)));
+        let f = edit_frame(&l, i).unwrap();
+        assert_eq!(
+            Rect2::bounding(&f.space.quad(f.rect).unwrap()),
+            l.screen_rect(i)
+        );
         assert_eq!(
             preset_of(&world.get::<UiRect>(button).unwrap()),
             Some(AnchorPreset::Center)
@@ -1692,8 +1803,27 @@ mod tests {
         assert_eq!(entity_icon(world, canvas), Some(icons::SQUARES_FOUR));
     }
 
+    /// Drags handle `h` of `id` on screen from `from` to `to` (layout pixels) the way the
+    /// scene view does, applies the result and returns the new layout.
+    fn drag_on_screen(
+        core: &mut EditorCore,
+        l: &ComputedLayout,
+        id: EntityId,
+        h: Handle,
+        from: Vec2,
+        to: Vec2,
+        relayout: impl Fn(&EditorCore) -> ComputedLayout,
+    ) -> ComputedLayout {
+        let f = edit_frame(l, l.index_of(id).unwrap()).expect("handles");
+        let delta = f.space.to_local(to).unwrap() - f.space.to_local(from).unwrap();
+        let target = drag_rect(f.rect, h, delta, DragMods::default());
+        let rect = core.ui_rect_for_local(l, id, target, None).unwrap();
+        core.world.insert(id, rect).unwrap();
+        relayout(core)
+    }
+
     #[test]
-    fn rotated_parents_have_no_edit_rect() {
+    fn handles_work_inside_rotated_parents() {
         let dir = tempfile::tempdir().unwrap();
         let mut core = EditorCore::open(dir.path(), true).unwrap();
         let panel = core.create_ui(crate::core::UiPreset::Panel, None).unwrap();
@@ -1705,12 +1835,53 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let l = core.ui_layout(Vec2::new(1920.0, 1080.0), 1.0);
-        // The panel's own rotation does not matter (handles act on its unrotated rect), its
-        // child's rotated parent does.
-        assert!(edit_rect(&l, l.index_of(panel).unwrap()).is_some());
-        assert!(edit_rect(&l, l.index_of(text).unwrap()).is_none());
-        assert!(no_handles_reason(&l, l.index_of(text).unwrap()).contains("rotated parent"));
+        let screen = Vec2::new(1920.0, 1080.0);
+        let l = core.ui_layout(screen, 1.0);
+        let ti = l.index_of(text).unwrap();
+        let f = edit_frame(&l, ti).expect("handles inside a rotated parent");
+        let before = f.rect;
+        // The handles sit on the rotated rect as drawn.
+        let q = f.space.quad(f.rect).unwrap();
+        let drawn = l.screen_corners(ti).unwrap();
+        for k in 0..4 {
+            assert!((q[k] - drawn[k]).length() < 0.01, "{q:?} vs {drawn:?}");
+        }
+        let right = (q[1] + q[2]) * 0.5;
+        assert_eq!(handle_hit(q, right, 6.0), Some(Handle::Right));
+        // Dragging the right edge 50 px along the parent's (rotated) x axis widens the text by
+        // 50 units; the part of the motion across that axis does nothing.
+        let along = (q[1] - q[0]).normalize();
+        let across = along.perp();
+        let to = right + along * 50.0 + across * 30.0;
+        let l = drag_on_screen(&mut core, &l, text, Handle::Right, right, to, |c| {
+            c.ui_layout(screen, 1.0)
+        });
+        let after = edit_frame(&l, l.index_of(text).unwrap()).unwrap().rect;
+        assert!(
+            (after.size().x - before.size().x - 50.0).abs() < 0.05,
+            "{after:?}"
+        );
+        assert!((after.size().y - before.size().y).abs() < 0.05);
+        assert!(
+            (after.min - before.min).length() < 0.05,
+            "the left edge stays"
+        );
+        // A move follows the pointer exactly, in any direction.
+        let c = l.screen_rect(l.index_of(text).unwrap()).center();
+        let l = drag_on_screen(
+            &mut core,
+            &l,
+            text,
+            Handle::Move,
+            c,
+            c + Vec2::new(-40.0, 25.0),
+            |c| c.ui_layout(screen, 1.0),
+        );
+        let moved = l.screen_rect(l.index_of(text).unwrap()).center();
+        assert!(
+            (moved - (c + Vec2::new(-40.0, 25.0))).length() < 0.05,
+            "{moved}"
+        );
     }
 
     fn ui_project() -> (tempfile::TempDir, EditorCore) {
@@ -1939,7 +2110,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_handles_are_explained() {
+    fn handles_work_on_tilted_world_canvases() {
         let (_dir, mut core) = ui_project();
         let canvas = core
             .create_ui(crate::core::UiPreset::WorldCanvas, None)
@@ -1951,30 +2122,101 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let l = core.ui_layout_with(Vec2::new(1280.0, 720.0), 1.0, &core.editor_camera.desc());
+        // The panel fills the canvas: make it smaller so it can move inside it.
+        core.edit("shrink", |w, _| {
+            *w.get_mut::<UiRect>(panel).unwrap() =
+                UiRect::centered(Vec2::ZERO, Vec2::new(200.0, 100.0));
+            Ok(())
+        })
+        .unwrap();
+        let screen = Vec2::new(1280.0, 720.0);
+        let camera = core.editor_camera.desc();
+        let relayout = move |c: &EditorCore| c.ui_layout_with(screen, 1.0, &camera);
+        let l = relayout(&core);
         let i = l.index_of(panel).expect("visible");
-        assert!(edit_rect(&l, i).is_none(), "seen at an angle");
-        assert!(no_handles_reason(&l, i).contains("world-space canvas"));
+        let f = edit_frame(&l, i).expect("handles on a tilted canvas");
+        let q = f.space.quad(f.rect).unwrap();
+        // Perspective: the projected quad is not a rectangle, yet its corners are handles.
+        assert_eq!(handle_hit(q, q[2], 6.0), Some(Handle::BottomRight));
+        // Moving the panel keeps the point under the pointer under the pointer.
+        let c = f.space.to_screen(f.rect.center()).unwrap();
+        let to = c + Vec2::new(30.0, -12.0);
+        let l = drag_on_screen(&mut core, &l, panel, Handle::Move, c, to, relayout);
+        let f2 = edit_frame(&l, l.index_of(panel).unwrap()).unwrap();
+        let now = f2.space.to_screen(f2.rect.center()).unwrap();
+        assert!((now - to).length() < 0.5, "{now} vs {to}");
+        assert!(
+            (f2.rect.size() - f.rect.size()).length() < 1e-3,
+            "a move keeps the size"
+        );
+        // Dragging the bottom-right corner resizes in canvas units, along the canvas axes.
+        let corner = f2.space.quad(f2.rect).unwrap()[2];
+        let target = f2
+            .space
+            .to_screen(f2.rect.max + Vec2::new(40.0, 20.0))
+            .unwrap();
+        let l = drag_on_screen(
+            &mut core,
+            &l,
+            panel,
+            Handle::BottomRight,
+            corner,
+            target,
+            relayout,
+        );
+        let f3 = edit_frame(&l, l.index_of(panel).unwrap()).unwrap();
+        let grown = f3.rect.size() - f2.rect.size();
+        assert!((grown - Vec2::new(40.0, 20.0)).length() < 0.1, "{grown}");
+    }
+
+    #[test]
+    fn missing_handles_are_explained() {
+        let (_dir, mut core) = ui_project();
+        let canvas = core
+            .create_ui(crate::core::UiPreset::WorldCanvas, None)
+            .unwrap();
+        let panel = core.world.children(canvas)[0];
+        // Turned edge-on to a camera level with it: no handles.
+        core.edit("turn", |w, _| {
+            let mut t = w.get_mut::<ember_runtime::core::Transform>(canvas).unwrap();
+            t.translation = Vec3::new(0.0, 2.0, 0.0);
+            t.rotation = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+            Ok(())
+        })
+        .unwrap();
+        let camera = CameraDesc::look_at(
+            Vec3::new(0.0, 2.0, 6.0),
+            Vec3::new(0.0, 2.0, 0.0),
+            1.0,
+            0.1,
+            100.0,
+        );
+        let l = core.ui_layout_with(Vec2::new(1280.0, 720.0), 1.0, &camera);
+        let i = l.index_of(panel).expect("laid out edge-on");
+        assert!(edit_frame(&l, i).is_none(), "edge-on");
+        assert!(no_handles_reason(&l, i).contains("edge-on"));
+        // Inside a layout group: placed by the layout.
+        let list = core
+            .create_ui(crate::core::UiPreset::VerticalLayout, None)
+            .unwrap();
+        let button = core
+            .create_ui(crate::core::UiPreset::Button, Some(list))
+            .unwrap();
+        let l = core.ui_layout(Vec2::new(1280.0, 720.0), 1.0);
+        let i = l.index_of(button).unwrap();
+        assert!(no_handles_reason(&l, i).contains("layout"));
     }
 
     #[test]
     fn titles_and_icons_cover_every_ui_component() {
-        for name in [
-            "ui_canvas",
-            "ui_rect",
-            "ui_image",
-            "ui_text",
-            "ui_button",
-            "ui_toggle",
-            "ui_slider",
-            "ui_text_field",
-            "ui_scroll_view",
-            "ui_layout",
-            "ui_layout_element",
-            "ui_content_fit",
-            "ui_group",
-            "ui_navigation",
-        ] {
+        // Every engine component whose name starts with `ui_`.
+        let names: Vec<&str> = ember_runtime::core::ComponentKind::ALL
+            .iter()
+            .map(|k| k.name())
+            .filter(|n| n.starts_with("ui_"))
+            .collect();
+        assert!(names.len() >= 15 && names.contains(&"ui_dropdown"));
+        for name in names {
             let (title, icon, cat, desc) = component_info(name).unwrap_or_else(|| panic!("{name}"));
             assert!(!title.is_empty() && !icon.is_empty() && !desc.is_empty());
             assert_eq!(cat, "Game UI");

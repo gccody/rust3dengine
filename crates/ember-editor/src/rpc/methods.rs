@@ -462,7 +462,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "ui.create",
         params: "preset: string, parent?: int",
-        doc: "Create a UI element from a preset (canvas, world_canvas, panel, text, image, button, toggle, slider, text_field, scroll_view, vertical_layout, horizontal_layout, grid_layout). Non-canvas presets go under `parent` if it is a canvas or UI element, else under the first screen canvas (created if missing). Undoable. Returns {id}.",
+        doc: "Create a UI element from a preset (canvas, world_canvas, panel, text, image, button, toggle, slider, text_field, dropdown, scroll_view, vertical_layout, horizontal_layout, grid_layout). Non-canvas presets go under `parent` if it is a canvas or UI element, else under the first screen canvas (created if missing). Undoable. Returns {id}.",
     },
     MethodDoc {
         name: "ui.layout",

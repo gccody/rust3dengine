@@ -427,12 +427,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         );
     }
 
-    // ---- Navmesh fill (lines come from `overlay_lines` through the renderer).
+    // ---- Navmesh overlay: the renderer draws its lines and fill (depth-tested) from the
+    // cache refreshed here once per frame.
     let cam = core.editor_camera.desc();
     if super::nav_tools::overlay_visible(core, ui) {
-        // Once per frame; the renderer's overlay lines read the same cache.
         super::nav_tools::refresh(core, &mut ui.nav_tools, std::time::Instant::now());
-        super::nav_tools::paint_fill(&painter, &mut ui.nav_tools, &cam, rect);
     }
 
     // ---- Game UI laid out for this view (edit mode): handles and click picking. The

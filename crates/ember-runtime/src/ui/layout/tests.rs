@@ -845,6 +845,59 @@ fn world_space_canvases_project_and_unproject() {
 }
 
 #[test]
+fn world_space_canvases_carry_their_depth_plane() {
+    let mut w = World::new();
+    let canvas = w.spawn_named("Tilted Canvas");
+    w.insert(
+        canvas,
+        UiCanvas {
+            render_mode: UiRenderMode::WorldSpace,
+            reference_resolution: Vec2::new(200.0, 100.0),
+            world_scale: 0.01,
+            ..UiCanvas::default()
+        },
+    )
+    .unwrap();
+    let mut t = Transform::from_translation(Vec3::new(0.5, 0.2, -1.0));
+    t.rotation = Quat::from_rotation_y(0.7) * Quat::from_rotation_x(-0.3);
+    w.insert(canvas, t).unwrap();
+    element(&mut w, canvas, UiRect::stretch());
+    let l = run(&w, Vec2::new(800.0, 600.0), 1.0);
+    let info = &l.canvases[0];
+    let CanvasMap::World(map) = info.map else {
+        panic!("world canvas expected");
+    };
+    let plane = info.depth.expect("depth-tested by default");
+    // Anywhere on the canvas, the plane gives the projected point's own depth.
+    for p in [
+        Vec2::new(10.0, 10.0),
+        Vec2::new(190.0, 20.0),
+        Vec2::new(100.0, 90.0),
+    ] {
+        let world = map.plane_to_world.transform_point3(p.extend(0.0));
+        let clip = map.view_proj * world.extend(1.0);
+        let ndc_z = clip.z / clip.w;
+        let screen = map.project(p).unwrap();
+        let got = plane.depth_at(screen);
+        assert!(
+            (got - ndc_z).abs() <= ndc_z.abs() * 1e-4 + 1e-7,
+            "{p}: {got} vs {ndc_z}"
+        );
+    }
+    // Off: no plane; screen canvases never have one.
+    w.get_mut::<UiCanvas>(canvas).unwrap().depth_test = false;
+    assert!(
+        run(&w, Vec2::new(800.0, 600.0), 1.0).canvases[0]
+            .depth
+            .is_none()
+    );
+    let screen = pixel_canvas(&mut w);
+    let l = run(&w, Vec2::new(800.0, 600.0), 1.0);
+    let i = l.canvases.iter().position(|c| c.entity == screen).unwrap();
+    assert!(l.canvases[i].depth.is_none());
+}
+
+#[test]
 fn ordering_and_robustness() {
     let mut w = World::new();
     // No canvas: nothing to do.

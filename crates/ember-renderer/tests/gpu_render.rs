@@ -7,8 +7,8 @@ use common::*;
 use ember_renderer::glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use ember_renderer::wgpu;
 use ember_renderer::{
-    CameraDesc, DebugLine, DirectionalLightDesc, FrameDesc, MaterialParams, MeshData,
-    PointLightDesc, RenderError, RenderSettings, Tonemapper,
+    CameraDesc, DebugLine, DebugTriangle, DirectionalLightDesc, FrameDesc, MaterialParams,
+    MeshData, PointLightDesc, RenderError, RenderSettings, Tonemapper,
 };
 
 #[test]
@@ -536,6 +536,7 @@ fn debug_lines_are_visible_and_depth_tested() {
     let frame = FrameDesc {
         draws: &draws,
         debug_lines: &lines,
+        debug_triangles: &[],
         ..FrameDesc::new(camera, &settings)
     };
     let (w, h) = (128, 96);
@@ -561,6 +562,58 @@ fn debug_lines_are_visible_and_depth_tested() {
     assert!(
         column_has(x_mid, 1),
         "overlay line visible in front of the cube"
+    );
+}
+
+#[test]
+fn debug_triangles_are_translucent_and_depth_tested() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(1.0));
+    let mut settings = plain_settings();
+    settings.show_skybox = false;
+    settings.clear_color = Vec3::ZERO;
+    settings.ibl_intensity = 0.0;
+    let draws = [draw(cube, gray(0.5, 0.5), Mat4::IDENTITY, false)];
+    // A wide half-transparent red quad behind the cube.
+    let (a, b, c, d) = (
+        Vec3::new(-3.0, -1.5, -1.0),
+        Vec3::new(3.0, -1.5, -1.0),
+        Vec3::new(3.0, 1.5, -1.0),
+        Vec3::new(-3.0, 1.5, -1.0),
+    );
+    let color = Vec4::new(1.0, 0.0, 0.0, 0.5);
+    let triangles = [
+        DebugTriangle {
+            points: [a, b, c],
+            color,
+        },
+        DebugTriangle {
+            points: [a, c, d],
+            color,
+        },
+    ];
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO, 0.9, 0.1, 50.0);
+    let frame = FrameDesc {
+        draws: &draws,
+        debug_triangles: &triangles,
+        ..FrameDesc::new(camera, &settings)
+    };
+    let (w, h) = (128, 96);
+    let img = render(&mut renderer, &ctx, &frame, w, h);
+    img.save("debug_triangles");
+    let (x_side, y) = project(&camera, w, h, Vec3::new(-2.5, 0.0, -1.0));
+    let (x_mid, _) = project(&camera, w, h, Vec3::new(0.0, 0.0, -1.0));
+    let side = img.pixel(x_side, y);
+    assert!(
+        side[0] > 60 && side[0] < 250 && side[1] < 30,
+        "translucent fill beside the cube: {side:?}"
+    );
+    let mid = img.pixel(x_mid, y);
+    assert!(
+        (i32::from(mid[0]) - i32::from(mid[1])).abs() < 20,
+        "fill hidden behind the cube: {mid:?}"
     );
 }
 
@@ -870,6 +923,7 @@ fn render_to_custom_non_srgb_target_matches_readback() {
         sun: Some(DirectionalLightDesc::default()),
         draws: &draws,
         debug_lines: &lines,
+        debug_triangles: &[],
         ..FrameDesc::new(camera, &settings)
     };
     let (w, h) = (64u32, 48u32);

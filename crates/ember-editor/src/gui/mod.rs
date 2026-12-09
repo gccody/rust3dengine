@@ -1139,6 +1139,9 @@ impl App {
         };
         overlay.extend_from_slice(nav_tools::overlay_lines(&self.core, &self.ui));
         let gpu = self.gpu.as_mut().expect("gpu initialized");
+        // The navmesh fill is depth-tested by the renderer like its outline.
+        gpu.scene
+            .set_overlay_triangles(nav_tools::overlay_triangles(&self.core, &self.ui));
 
         // Scene into the viewport texture (only when the Scene tab is visible).
         let wanted = self.ui.viewport_pixels;

@@ -1226,6 +1226,7 @@ fn msaa_antialiases_edges() {
     let frame = FrameDesc {
         draws: &draws,
         debug_lines: &lines,
+        debug_triangles: &[],
         debug_view: DebugView::Wireframe,
         ..FrameDesc::new(camera, &settings)
     };

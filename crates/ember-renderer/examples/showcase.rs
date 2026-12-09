@@ -338,6 +338,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         draws: &draws,
         draw_changes: None,
         debug_lines: &lines,
+        debug_triangles: &[],
         settings: &settings,
         joint_matrices: &[],
         morph_weights: &[],
