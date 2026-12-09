@@ -1169,8 +1169,10 @@ fn animation_checks_update() {
 // ======================================================================
 // ---- navigation: the "Nav Lab" around x = -50 (floor split by a wall
 // from z = -8 to 4, a platform at x -44..-40 / z -8..-4 reached by the
-// "Nav Ladder" link, a carving crate and a mud area). The navmesh is baked
-// at play start (bake_at_runtime). "Nav Probe" is the agent driven here.
+// "Nav Ladder" link and left by the "Nav Jump" arc, a carving crate and a
+// mud area). Two navmeshes are baked at play start (bake_at_runtime): agent
+// type 0 ("NavMesh") and the wider agent type 1 ("NavMesh Large", walked by
+// "Nav Jumper"). "Nav Probe" is the agent driven here.
 // ======================================================================
 
 let nav_west = vec3(-54, 0, -2)
@@ -1194,6 +1196,15 @@ fn nav_checks_start() {
     check(nav.is_on_mesh(near_point) and near_point.distance(nav_west) < 6.0, "nav.random_point_near")
     check(nav.is_reachable(nav_west, vec3(-42, 1.5, -6)), "nav_link reaches the platform")
     check(not nav.is_on_mesh(vec3(-50, 0, -2)), "nav.is_on_mesh (inside the wall)")
+    check(nav.agent_types().len() == 2 and nav.agent_types()[1] == 1, "nav.agent_types")
+    check(nav.has_mesh_for(1) and not nav.has_mesh_for(5), "nav.has_mesh_for")
+    let large_path = nav.find_path_for(1, nav_west, nav_east)
+    check(large_path.len() >= 3 and not nav.last_path_partial(), "nav.find_path_for")
+    check(nav.is_reachable_for(1, nav_west, nav_east), "nav.is_reachable_for")
+    check(nav.path_length_for(1, nav_west, nav_east) > 10.0, "nav.path_length_for")
+    // The large agents' mesh keeps 0.7 m from the wall (0.4 m for the default).
+    let large_near_wall = nav.closest_point_for(1, vec3(-50, 1, -2))
+    check(math.abs(large_near_wall.x + 50.0) > math.abs(inside_wall.x + 50.0) + 0.2, "nav.closest_point_for")
     check(near(nav.area_cost(2), 3.0), "nav_mesh_surface.area_costs")
     nav.set_area_cost(2, 4.0)
     check(near(nav.area_cost(2), 4.0), "nav.set_area_cost / nav.area_cost")
@@ -1220,6 +1231,7 @@ fn nav_checks_update() {
         check(flat_distance(probe.next_nav_corner(), probe_goal) < 0.2, "next_nav_corner")
         check(not probe.is_path_partial(), "is_path_partial")
         check(not probe.is_on_nav_link(), "is_on_nav_link")
+        check(probe.nav_link_kind() == "" and probe.nav_link_progress() < 0.0, "nav_link_kind / nav_link_progress off links")
     }
     if at(100) {
         check(probe.get_int("arrivals") == 1, "on_destination_reached")
@@ -1229,6 +1241,15 @@ fn nav_checks_update() {
         check(not probe.has_path() and probe.nav_path().len() == 0, "stop_navigation")
         let walker = world.find("Nav Walker")
         check(walker.has_path() and walker.world_position.distance(vec3(-54, 1, 6)) > 1.0, "auto-moving nav agent walks")
+    }
+    if at(140) {
+        let jumper = world.find("Nav Jumper")
+        check(jumper.get_str("link_kind") == "jump", "nav_link_kind (jump link)")
+        check(jumper.get_float("link_progress") > 0.8, "nav_link_progress")
+        // Base offset 1: the ends are at 2.5 (platform) and 1.0 (floor); the arc
+        // peaks 0.5 m above the platform.
+        check(jumper.get_float("top") > 2.8, "jump arc rises above the platform")
+        check(jumper.get_int("arrivals") == 1 and jumper.world_position.distance(vec3(-42, 1, -1.5)) < 0.5, "agent type 1 walks its navmesh over the jump")
     }
 }
 

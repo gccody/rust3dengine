@@ -102,6 +102,7 @@ pub fn hint(path: &str, key: &str) -> Option<FieldHint> {
             Tagged(&[("Box", obstacle_box), ("Cylinder", obstacle_cylinder)])
         }
         ("nav_area", "volume") => OptionalVec3([1.0, 1.0, 1.0]),
+        ("nav_link", "kind") => Enum(&["Straight", "Jump"]),
         ("spot_light" | "point_light", "intensity") => {
             LightIntensity(super::light_units::LightQuantity::LuminousIntensity)
         }
@@ -160,7 +161,7 @@ pub fn entity_of(v: &Value) -> Option<ember_runtime::core::EntityId> {
 mod tests {
     use super::*;
     use ember_runtime::core::lookdev::{FogMode, TextureFilter, TextureWrap};
-    use ember_runtime::core::navigation::{NavGeometrySource, NavObstacleShape};
+    use ember_runtime::core::navigation::{NavGeometrySource, NavLinkKind, NavObstacleShape};
     use ember_runtime::core::ui::*;
     use serde::de::DeserializeOwned;
 
@@ -206,6 +207,7 @@ mod tests {
         check::<UiFit>("ui_content_fit", "vertical", 3);
         check::<UiNavMode>("ui_navigation", "mode", 3);
         check::<NavGeometrySource>("nav_mesh_surface", "geometry", 3);
+        check::<NavLinkKind>("nav_link", "kind", 2);
         check::<FogMode>("env.fog", "mode", 3);
         check::<TextureFilter>("mesh_renderer.material", "filter", 2);
         check::<TextureWrap>("mesh_renderer.material", "wrap_u", 3);

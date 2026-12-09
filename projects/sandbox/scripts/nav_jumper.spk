@@ -1,0 +1,25 @@
+// The "Nav Jumper" of the navigation lab: a large agent (agent type 1, walking
+// on the "NavMesh Large" navmesh) that leaves the platform down the "Nav Jump"
+// link along its arc. It records what it saw on the link, the way a character
+// script would pick a jump animation; api_test.spk checks the values.
+
+export var arrivals: int = 0
+export var link_kind: str = ""
+export var link_progress: float = -1.0
+export var top: float = -100.0
+
+fn on_start() {
+    self.set_destination(vec3(-42, 0, -1.5))
+}
+
+fn on_update(dt: float) {
+    if self.is_on_nav_link() {
+        link_kind = self.nav_link_kind()
+        link_progress = math.max(link_progress, self.nav_link_progress())
+        top = math.max(top, self.world_position.y)
+    }
+}
+
+fn on_destination_reached() {
+    arrivals += 1
+}

@@ -1781,7 +1781,7 @@ mod animation;
 mod export_text;
 pub use export_text::{export_summary, identifier_message};
 mod navigation;
-pub use navigation::{NavBakeReport, default_navmesh_path};
+pub use navigation::{NavBakeReport, default_navmesh_path, default_navmesh_path_for};
 mod import;
 pub use import::{
     CollisionImport, ColorSpace, IMPORT_SUFFIX, ImportOptions, ImportReport, MAX_IMPORT_FILES,

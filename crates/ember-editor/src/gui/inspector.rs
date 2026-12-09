@@ -1491,7 +1491,7 @@ fn component_body(
             let mut cmds = Vec::new();
             super::ui_tools::extra_rows(u, core, id, kind.name(), &mut cmds);
             if kind.name() == "nav_mesh_surface" {
-                super::nav_tools::surface_rows(u, core, &mut cmds);
+                super::nav_tools::surface_rows(u, core, id, &mut cmds);
             }
             actions.extend(cmds.into_iter().map(InspectorAction::Command));
         }

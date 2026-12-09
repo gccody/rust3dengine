@@ -6,7 +6,7 @@ mod common;
 use common::*;
 use ember_navigation::glam::Vec3;
 use ember_navigation::{
-    AreaVolume, InputGeometry, NavMeshBuilder, NavQuery, NavRng, Obstacle, ObstacleShape,
+    AreaVolume, InputGeometry, LinkKind, NavMeshBuilder, NavQuery, NavRng, Obstacle, ObstacleShape,
     OffMeshLink, PointKind, QueryFilter, encode, random_point, raycast,
 };
 
@@ -127,7 +127,7 @@ fn off_mesh_links_bridge_gaps_one_way_or_both() {
         bidirectional: false,
         cost: 1.0,
         area: 1,
-        teleport: false,
+        kind: LinkKind::Straight,
         user_id: 7,
     };
     mesh.set_off_mesh_links(vec![link]);
@@ -159,6 +159,70 @@ fn off_mesh_links_bridge_gaps_one_way_or_both() {
         .find_path(&mesh, a, b, Vec3::ONE, &f)
         .unwrap();
     assert!(p.partial);
+}
+
+#[test]
+fn jump_links_cost_their_arc_length() {
+    let mut g = InputGeometry::new();
+    floor(&mut g, 0.0, 0.0, 6.0, 12.0, 0.0);
+    floor(&mut g, 9.0, 0.0, 15.0, 12.0, 0.0);
+    let mut mesh = bake(g);
+    let (a, b) = (Vec3::new(3.0, 0.0, 6.0), Vec3::new(12.0, 0.0, 6.0));
+    let link = |z: f32, kind: LinkKind, user_id: u64| OffMeshLink {
+        start: Vec3::new(5.4, 0.0, z),
+        end: Vec3::new(9.6, 0.0, z),
+        radius: 0.5,
+        bidirectional: true,
+        cost: 1.0,
+        area: 1,
+        kind,
+        user_id,
+    };
+    // A high jump straight across, or a walkable bridge 4 m to the side: the arc is long
+    // enough that the detour wins.
+    mesh.set_off_mesh_links(vec![
+        link(6.0, LinkKind::Jump { height: 6.0 }, 1),
+        link(10.0, LinkKind::Straight, 2),
+    ]);
+    let p = path(&mesh, a, b).unwrap();
+    let ls = p
+        .points
+        .iter()
+        .find(|c| c.kind == PointKind::LinkStart)
+        .unwrap();
+    assert_eq!(
+        mesh.link_node(ls.node).unwrap().0.user_id,
+        2,
+        "{:?}",
+        p.points
+    );
+    assert!(
+        (p.length_on(&mesh) - p.length()).abs() < 1e-4,
+        "straight links count as lines"
+    );
+    // A low hop is shorter than the detour: taken, and its arc counts in the length.
+    mesh.set_off_mesh_links(vec![
+        link(6.0, LinkKind::Jump { height: 0.3 }, 1),
+        link(10.0, LinkKind::Straight, 2),
+    ]);
+    let p = path(&mesh, a, b).unwrap();
+    let ls = p
+        .points
+        .iter()
+        .find(|c| c.kind == PointKind::LinkStart)
+        .unwrap();
+    assert_eq!(mesh.link_node(ls.node).unwrap().0.user_id, 1);
+    let arc = mesh.link_length(ls.node).unwrap();
+    let c = mesh.link_connections()[0];
+    assert!(
+        (arc - LinkKind::Jump { height: 0.3 }.length(c.start, c.end)).abs() < 1e-5
+            && arc > c.start.distance(c.end)
+    );
+    assert!(p.length_on(&mesh) > p.length() + 0.01);
+    // Unusable jump heights drop the link.
+    mesh.set_off_mesh_links(vec![link(6.0, LinkKind::Jump { height: f32::NAN }, 1)]);
+    assert!(mesh.off_mesh_links().is_empty());
+    assert!(path(&mesh, a, b).unwrap().partial);
 }
 
 #[test]
@@ -211,6 +275,49 @@ fn obstacles_carve_and_uncarve_deterministically() {
         .rebake_region(&mut mesh, &[obstacle.aabb(), pillar.aabb()], &[], 0)
         .unwrap();
     assert_eq!(encode(&mesh), original);
+}
+
+#[test]
+fn tiles_baked_on_another_thread_install_like_a_rebake() {
+    fn shareable<T: Send + Sync>() {}
+    shareable::<NavMeshBuilder>();
+    shareable::<ember_navigation::NavMesh>();
+    let mut g = InputGeometry::new();
+    floor(&mut g, 0.0, 0.0, 20.0, 10.0, 0.0);
+    let builder = std::sync::Arc::new(NavMeshBuilder::new(config(), g, None).unwrap());
+    let (mut synced, _) = builder.bake(&[], 1).unwrap();
+    let mut deferred = synced.clone();
+    let obstacle = Obstacle {
+        center: Vec3::new(10.0, 0.5, 5.0),
+        rotation: Default::default(),
+        shape: ObstacleShape::Box {
+            half_extents: Vec3::new(1.0, 1.0, 2.0),
+        },
+    };
+    let coords = builder
+        .rebake_region(&mut synced, &[obstacle.aabb()], &[obstacle], 1)
+        .unwrap();
+    assert_eq!(builder.tiles_touching_any(&[obstacle.aabb()]), coords);
+    // Bake the same tiles on a worker while the old ones stay in use.
+    let worker = {
+        let builder = builder.clone();
+        let coords = coords.clone();
+        std::thread::spawn(move || {
+            coords
+                .iter()
+                .map(|&(x, z)| builder.bake_tile(x, z, &[obstacle]).unwrap())
+                .collect::<Vec<_>>()
+        })
+    };
+    let before = encode(&deferred);
+    let tiles = worker.join().unwrap();
+    assert_eq!(
+        encode(&deferred),
+        before,
+        "nothing changes until the install"
+    );
+    assert_eq!(deferred.set_tiles(tiles), 0);
+    assert_eq!(encode(&deferred), encode(&synced));
 }
 
 #[test]

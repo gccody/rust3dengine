@@ -1248,7 +1248,8 @@ fn on_update(dt: float) {
 ## Navigation
 
 A scene gets a navmesh from its `nav_mesh_surface` component (the lowest-id
-entity that has one): the editor bakes it into a `.navmesh` asset (`nav.bake`
+entity that has one; scenes can have one surface per `agent_type`, see
+below): the editor bakes it into a `.navmesh` asset (`nav.bake`
 over RPC) and the game loads it at start; without a baked asset it is baked
 when play starts if `bake_at_runtime` is set (the default), and the console
 says so. Static, non-sensor colliders are baked by default (see
@@ -1274,6 +1275,23 @@ Points passed to queries are snapped to the mesh within 2 m horizontally and
 | `nav.random_point_near(center: vec3, radius: float)` | `vec3` | A random point reachable from `center` within about `radius`. |
 | `nav.set_area_cost(area: int, cost: float)` / `nav.area_cost(area: int)` | / `float` | Cost multiplier of an area type (0–31) for every query and agent; agents re-plan. |
 
+The functions above query the default navmesh (the lowest agent type in the
+scene). For scenes with a navmesh per agent size (`nav_mesh_surface.agent_type`
+and `nav_agent.agent_type`), these query one type's mesh, falling back to the
+default navmesh when the type has none, as its agents do:
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `nav.agent_types()` | `[int]` | The agent types with a loaded navmesh, ascending. |
+| `nav.has_mesh_for(agent_type: int)` | `bool` | That agent type has its own navmesh. |
+| `nav.find_path_for(agent_type: int, from: vec3, to: vec3)` | `[vec3]` | `nav.find_path` on that type's navmesh (sets `nav.last_path_partial()`). |
+| `nav.is_reachable_for(agent_type: int, a: vec3, b: vec3)` | `bool` | `nav.is_reachable` on that type's navmesh. |
+| `nav.path_length_for(agent_type: int, a: vec3, b: vec3)` | `float` | `nav.path_length` on that type's navmesh. |
+| `nav.closest_point_for(agent_type: int, p: vec3)` | `vec3` | `nav.closest_point` on that type's navmesh. |
+
+Agent types are 0 or more; a negative one is an error. Path lengths count the
+distance travelled over off-mesh links, so a jump link costs its arc.
+
 Entities with a `nav_agent` component walk on the mesh. `set_destination`
 plans a path at the next fixed step and, with `auto_move` (default), the
 engine moves the entity along it, steering around other agents and
@@ -1281,7 +1299,10 @@ non-carving obstacles: through its character controller when it has one,
 its velocity when it has a dynamic rigid body, and its transform otherwise.
 It turns to face its motion at `angular_speed`. Agents re-plan when the
 destination or the mesh (carving obstacles, links) changes, and traverse
-off-mesh links (`nav_link`) in a straight line or instantly for teleporters.
+off-mesh links (`nav_link`) in a straight line, along a jump arc (`kind:
+Jump`, rising `jump_height` above the higher end) or instantly for
+teleporters. A carving obstacle's new tiles take effect one fixed step after
+it moves.
 These methods require a live entity with a `nav_agent`:
 
 | Method / property | Returns | Description |
@@ -1297,6 +1318,8 @@ These methods require a live entity with a `nav_agent`:
 | `next_nav_corner()` | `vec3` | The next point the agent walks to. |
 | `nav_warp(p: vec3)` | `bool` | Teleport onto the mesh near `p` (re-plans). `false` when no mesh is near. |
 | `is_on_nav_link()` | `bool` | The agent is traversing an off-mesh link. |
+| `nav_link_kind()` | `str` | The kind of link being traversed: `"straight"`, `"jump"` or `"teleport"` (`""` when not on a link). |
+| `nav_link_progress()` | `float` | How far along the link the agent is, 0 to 1 (-1 when not on a link); with the kind, enough to drive a jump animation. |
 | `nav_speed` | `float` | Top speed (writes `nav_agent.speed`). |
 
 ```spark

@@ -721,12 +721,36 @@ fn sandbox_navmesh_bakes_interactively_and_draws_debug_geometry() {
     let mut core = EditorCore::open(dir.path(), false).unwrap();
     core.set_audio_enabled(false);
     assert!(core.nav_debug_geometry().is_none(), "nothing baked yet");
-    let report = core.nav_bake(None).unwrap();
+    let reports = core.nav_bake(None, None).unwrap();
+    // The sandbox's two surfaces: agent types 0 and 1 ("NavMesh Large").
+    assert_eq!(reports.len(), 2, "{reports:?}");
+    let report = &reports[0];
+    assert_eq!((report.agent_type, reports[1].agent_type), (0, 1));
     assert_eq!(report.path, "navmesh/main.navmesh");
-    assert!(report.polys > 0 && report.links == 1, "{report:?}");
+    assert_eq!(reports[1].path, "navmesh/main.agent1.navmesh");
+    assert!(report.polys > 0 && report.links == 2, "{report:?}");
+    assert!(reports[1].polys > 0);
     // Interactive: well under a second even in a debug build.
     assert!(report.total_ms < 2000.0, "{report:?}");
     assert!(core.assets.exists("navmesh/main.navmesh"));
+    assert!(core.assets.exists("navmesh/main.agent1.navmesh"));
+    // Each agent type has its own mesh: the large agents' keeps farther from walls.
+    let area = |t: u32| {
+        core.with_nav_mesh_for(Some(t), |m| {
+            assert_eq!(m.agent_type(), t);
+            m.config().agent_radius
+        })
+        .unwrap()
+    };
+    assert!(area(1) > area(0));
+    // The jump link is drawn as an arc above both of its ends.
+    let jump = core.nav_debug_geometry().unwrap();
+    assert!(
+        jump.lines
+            .iter()
+            .any(|(a, _, c)| (a.x + 42.0).abs() < 0.1 && a.y > 1.6 && (c.x - 1.0).abs() < 1e-3),
+        "the jump arc rises above the platform"
+    );
     let geo = core.nav_debug_geometry().unwrap();
     assert!(!geo.lines.is_empty() && !geo.triangles.is_empty());
     // The crate (a carving obstacle) is outlined: 12 box edges in its colour.
@@ -779,14 +803,34 @@ fn sandbox_navmesh_bakes_interactively_and_draws_debug_geometry() {
         .status()
         .to_string();
     assert_eq!(status, "loaded navmesh/main.navmesh");
+    let layers: Vec<(u32, String)> = core
+        .play
+        .as_ref()
+        .unwrap()
+        .sim
+        .state
+        .navigation
+        .layers()
+        .iter()
+        .map(|l| (l.agent_type(), l.status().to_string()))
+        .collect();
+    assert_eq!(
+        layers,
+        [
+            (0, "loaded navmesh/main.navmesh".to_string()),
+            (1, "loaded navmesh/main.agent1.navmesh".to_string())
+        ]
+    );
     assert!(core.nav_debug_geometry().is_some());
+    assert!(core.nav_debug_geometry_for(Some(1)).is_some());
     core.stop_play();
     assert_eq!(core.undo().unwrap().as_deref(), Some("Bake navmesh"));
-    let (_, surface) = ember_runtime::navigation::surface_entity(&core.world).unwrap();
-    assert!(
-        surface.baked_path.is_empty(),
-        "undo restores the previous path"
-    );
+    for (_, surface) in ember_runtime::navigation::surface_entities(&core.world) {
+        assert!(
+            surface.baked_path.is_empty(),
+            "one undo restores every surface's previous path"
+        );
+    }
 }
 
 #[test]

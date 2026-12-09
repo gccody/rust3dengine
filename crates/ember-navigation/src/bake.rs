@@ -522,9 +522,26 @@ impl NavMeshBuilder {
             .collect()
     }
 
+    /// The tiles any of the `changed` boxes touch ([`NavMeshBuilder::tiles_touching`]),
+    /// in grid order without duplicates: what a change of obstacles must rebake.
+    pub fn tiles_touching_any(&self, changed: &[Aabb]) -> Vec<(u32, u32)> {
+        let mut coords: Vec<(u32, u32)> = changed
+            .iter()
+            .flat_map(|b| self.tiles_touching(b))
+            .collect();
+        coords.sort_unstable_by_key(|&(x, z)| (z, x));
+        coords.dedup();
+        coords
+    }
+
     /// Rebakes the tiles touched by `changed` (bounds of moved or removed obstacles, old
-    /// and new) with the current `obstacles`, and installs them into `mesh`. Returns the
-    /// rebaked tile coordinates.
+    /// and new) with the current `obstacles`, and installs them into `mesh` in one batch.
+    /// Returns the rebaked tile coordinates.
+    ///
+    /// This runs on the calling thread. To keep the old tiles in use while new ones bake
+    /// elsewhere, take [`NavMeshBuilder::tiles_touching_any`], bake those tiles on a
+    /// worker with [`NavMeshBuilder::bake_tile`] (the builder is `Sync`) and install the
+    /// results with [`NavMesh::set_tiles`] when they are ready.
     pub fn rebake_region(
         &self,
         mesh: &mut NavMesh,
@@ -532,23 +549,12 @@ impl NavMeshBuilder {
         obstacles: &[Obstacle],
         threads: usize,
     ) -> Result<Vec<(u32, u32)>, BakeError> {
-        let mut coords: Vec<(u32, u32)> = changed
-            .iter()
-            .flat_map(|b| self.tiles_touching(b))
-            .collect();
-        coords.sort_unstable_by_key(|&(x, z)| (z, x));
-        coords.dedup();
+        let coords = self.tiles_touching_any(changed);
         if coords.is_empty() {
             return Ok(coords);
         }
         let tiles = self.bake_tiles(&coords, obstacles, threads)?;
-        for t in tiles {
-            if t.polys.is_empty() {
-                mesh.remove_tile(t.tx, t.tz);
-            } else {
-                mesh.set_tile(t);
-            }
-        }
+        mesh.set_tiles(tiles);
         Ok(coords)
     }
 }

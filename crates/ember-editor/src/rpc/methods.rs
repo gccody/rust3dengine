@@ -676,28 +676,28 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "nav.bake",
-        params: "settings?: object",
-        doc: "Bake the scene's navmesh (from its nav_mesh_surface; `settings` overrides surface fields for this bake) into baked_path (default navmesh/<scene>.navmesh). Returns {path, polys, tiles, verts, detail_tris, input_triangles, entities, links, bytes, collect_ms, bake_ms, save_ms, total_ms, warnings}.",
+        params: "agent_type?: int, settings?: object",
+        doc: "Bake the scene's navmeshes, one per nav_mesh_surface (one per agent type), or with `agent_type` only that type's; `settings` overrides surface fields for this bake. Each goes to its baked_path (default navmesh/<scene>.navmesh for type 0, navmesh/<scene>.agent<N>.navmesh for type N). Returns the default (or requested) mesh's {agent_type, surface, path, polys, tiles, verts, detail_tris, input_triangles, entities, links, bytes, collect_ms, bake_ms, save_ms, total_ms, warnings} plus `bakes`: every report.",
     },
     MethodDoc {
         name: "nav.info",
-        params: "",
-        doc: "Navmesh status: surface, settings, baked_path, asset_exists, loaded, polys, tiles, links, bounds, stale (asset out of date with the scene), play-mode status and agent count.",
+        params: "agent_type?: int",
+        doc: "Navmesh status of the default (or `agent_type`'s) mesh: agent_type, surface, settings, baked_path, asset_exists, loaded, polys, tiles, links, bounds, stale (asset out of date with the scene), play-mode status and agent count, plus `agent_types`: a summary per agent type.",
     },
     MethodDoc {
         name: "nav.clear",
-        params: "",
-        doc: "Delete the baked navmesh asset (the surface and its settings stay). Returns {path, deleted}.",
+        params: "agent_type?: int",
+        doc: "Delete the baked navmesh assets (of every agent type, or of `agent_type`; the surfaces and their settings stay). Returns {path, deleted} of the first and `cleared`: [{agent_type, path, deleted}].",
     },
     MethodDoc {
         name: "nav.path",
-        params: "from: [x,y,z], to: [x,y,z], agent?: id",
-        doc: "Debug path query on the baked navmesh (the running game's in play mode); `agent` applies its area mask. Returns {found, partial, length, points, kinds, polygons}.",
+        params: "from: [x,y,z], to: [x,y,z], agent?: id, agent_type?: int",
+        doc: "Debug path query on the baked navmesh (the running game's in play mode); `agent` applies its area mask and agent type, `agent_type` picks the navmesh. Returns {found, agent_type, partial, length (jump links at their arc length), points, kinds, polygons}.",
     },
     MethodDoc {
         name: "nav.debug",
-        params: "max_lines?: int, max_triangles?: int",
-        doc: "Navmesh debug geometry in world space: {lines: [[ax,ay,az,bx,by,bz,r,g,b,a]], triangles: [[ax,ay,az,bx,by,bz,cx,cy,cz,r,g,b,a]], total_lines, total_triangles} (polygon edges, links, obstacles; detail triangles colored by area).",
+        params: "max_lines?: int, max_triangles?: int, agent_type?: int",
+        doc: "Navmesh debug geometry in world space (of the default or `agent_type`'s mesh): {lines: [[ax,ay,az,bx,by,bz,r,g,b,a]], triangles: [[ax,ay,az,bx,by,bz,cx,cy,cz,r,g,b,a]], total_lines, total_triangles} (polygon edges, links with jump arcs, obstacles; detail triangles colored by area).",
     },
 ];
 
@@ -785,6 +785,20 @@ pub(super) fn req_id(params: &Value, name: &str) -> Result<EntityId, RpcError> {
         .and_then(Value::as_u64)
         .map(EntityId)
         .ok_or_else(|| RpcError::invalid_params(format!("missing entity id parameter `{name}`")))
+}
+
+/// The optional `agent_type` parameter (a non-negative 32-bit int).
+fn opt_agent_type(params: &Value) -> Result<Option<u32>, RpcError> {
+    match param(params, "agent_type") {
+        None => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|t| u32::try_from(t).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                RpcError::invalid_params("`agent_type` must be an integer in 0..=4294967295")
+            }),
+    }
 }
 
 pub(super) fn opt_id(params: &Value, name: &str) -> Result<Option<EntityId>, RpcError> {
@@ -2312,17 +2326,24 @@ pub fn dispatch(
             serde_json::to_value(&all).map_err(|e| RpcError::app(e.to_string()))
         }
         "nav.bake" => {
-            let report = core.nav_bake(param(p, "settings")).map_err(from_editor)?;
-            serde_json::to_value(report).map_err(|e| RpcError::app(e.to_string()))
+            let reports = core
+                .nav_bake(opt_agent_type(p)?, param(p, "settings"))
+                .map_err(from_editor)?;
+            let all = serde_json::to_value(&reports).map_err(|e| RpcError::app(e.to_string()))?;
+            let mut first = all.get(0).cloned().unwrap_or_else(|| json!({}));
+            if let Some(o) = first.as_object_mut() {
+                o.insert("bakes".into(), all);
+            }
+            Ok(first)
         }
-        "nav.info" => core.nav_info().map_err(from_editor),
-        "nav.clear" => core.nav_clear().map_err(from_editor),
+        "nav.info" => core.nav_info(opt_agent_type(p)?).map_err(from_editor),
+        "nav.clear" => core.nav_clear(opt_agent_type(p)?).map_err(from_editor),
         "nav.path" => {
             let from = vec3_param(p, "from")?
                 .ok_or_else(|| RpcError::invalid_params("missing `from` ([x, y, z])"))?;
             let to = vec3_param(p, "to")?
                 .ok_or_else(|| RpcError::invalid_params("missing `to` ([x, y, z])"))?;
-            core.nav_path(from, to, opt_id(p, "agent")?)
+            core.nav_path(from, to, opt_id(p, "agent")?, opt_agent_type(p)?)
                 .map_err(from_editor)
         }
         "nav.debug" => {
@@ -2334,7 +2355,9 @@ pub fn dispatch(
             };
             let max_lines = limit("max_lines", 50_000);
             let max_tris = limit("max_triangles", 50_000);
-            let geo = core.nav_debug_geometry().unwrap_or_default();
+            let geo = core
+                .nav_debug_geometry_for(opt_agent_type(p)?)
+                .unwrap_or_default();
             let lines: Vec<Value> = geo
                 .lines
                 .iter()

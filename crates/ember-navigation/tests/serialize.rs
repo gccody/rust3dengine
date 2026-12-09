@@ -55,6 +55,43 @@ fn round_trip_is_lossless_and_byte_identical() {
 }
 
 #[test]
+fn agent_types_round_trip_and_version_1_files_still_load() {
+    let mut mesh = level();
+    mesh.set_agent_type(7);
+    let bytes = encode(&mesh);
+    assert_eq!(
+        u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+        ember_navigation::FORMAT_VERSION
+    );
+    let back = decode(&bytes).unwrap();
+    assert_eq!(back.agent_type(), 7);
+    assert_eq!(encode(&back), bytes);
+    // A version 1 file is the same without the agent type after the version.
+    let mut v1 = bytes[..12].to_vec();
+    v1[8..12].copy_from_slice(&1u32.to_le_bytes());
+    v1.extend_from_slice(&bytes[16..]);
+    let v1 = with_checksum(v1);
+    let old = decode(&v1).unwrap();
+    assert_eq!(old.agent_type(), 0, "version 1 meshes are agent type 0");
+    assert_eq!(old.poly_count(), mesh.poly_count());
+    assert_eq!(old.config(), mesh.config());
+    let (a, b) = (Vec3::new(1.0, 0.0, 1.0), Vec3::new(15.0, 0.0, 7.0));
+    assert_eq!(
+        path(&mesh, a, b).unwrap().points,
+        path(&old, a, b).unwrap().points
+    );
+    // Versions newer than this build, and 0, are rejected.
+    for v in [0u32, ember_navigation::FORMAT_VERSION + 1] {
+        let mut bad = bytes.clone();
+        bad[8..12].copy_from_slice(&v.to_le_bytes());
+        assert!(matches!(
+            decode(&with_checksum(bad)).unwrap_err(),
+            DecodeError::UnsupportedVersion(..)
+        ));
+    }
+}
+
+#[test]
 fn truncated_input_is_rejected_without_panicking() {
     let bytes = encode(&level());
     for len in 0..bytes.len() {
