@@ -77,13 +77,14 @@ Remaining after the r4-gameplay fixes:
 
 ## Beginner gameplay (r6 notes)
 
-* The trigger checks are exact for boxes, spheres, capsules and cylinders
-  turned any way and for every triangle of a mesh floor; what remains are
-  deliberate, silent-side limits: round floors count as an inscribed
-  32-gon, a floor must be one collider covering the whole footprint
-  (several tiles side by side are not judged), "buried" is only reported
-  inside solid boxes, and **Make it reach up** stretches box triggers only
-  (round ones would change shape).
+* The trigger checks measure every collider by its real shape and the floor
+  as all fixed colliders under a trigger together (tiles, rugs); round floors
+  are within 0.25 mm of their surface. What is left is deliberate and on the
+  silent side: a capsule or cylinder trigger leaning more than 55° from
+  vertical cannot be made to reach up (it would grow sideways; the note says
+  to stand it up or use a box), and under a kill zone spanning more than
+  16384 pieces of one triangle mesh, overlapping layers of that mesh are not
+  cut apart (the lower layer counts where they overlap).
 * The script checker's name and tag warnings are static: a name or tag
   built from strings at run time, or a node name of a model spawned by a
   computed path, gives a warning that can be ignored. On file systems that

@@ -37,12 +37,12 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "triggers.check",
         params: "",
-        doc: "Triggers of the active world that can never fire, in id order: [{id, name, kind, never_fires, fixable, message}]. Kinds: no_size (scaled flat), no_layers, buried (deep inside a solid box), under_feet (its top within a character controller's skin of the floor it lies on, or sunk into it: a character walking on the floor never touches it; fixable with triggers.reach_up), no_target (its script reacts to a tag that no entity, prefab or script has). Play mode logs the same list when it starts.",
+        doc: "Triggers of the active world that can never fire, in id order: [{id, name, kind, never_fires, fixable, message}]. Kinds: no_size (scaled flat), no_layers, buried (deep inside a solid box, ball, capsule or cylinder), under_feet (its top within a character controller's skin of the floor it lies on, or sunk into it: a character walking on the floor never touches it; fixable with triggers.reach_up), no_target (its script reacts to a tag that no entity, prefab or script has). Play mode logs the same list when it starts.",
     },
     MethodDoc {
         name: "triggers.reach_up",
         params: "id: int, height?: number (0.25)",
-        doc: "Stretch a box trigger, turned or tilted any way, along its axis closest to vertical so it reaches `height` metres above the floor it lies on at its highest (its lower face stays; the mesh is unchanged), so characters walking over it touch it. One undo step. Returns {changed} (false: it already reached that high).",
+        doc: "Stretch a trigger so it reaches `height` metres above the floor it lies on at its highest (its lower end stays; the mesh is unchanged): a box, turned or tilted any way, along its axis closest to vertical; a capsule or cylinder along its own axis (refused when it leans more than 55° from vertical); a ball becomes an upright capsule of the same radius, so characters walking over it touch it. One undo step. Returns {changed} (false: it already reached that high).",
     },
 ];
 
