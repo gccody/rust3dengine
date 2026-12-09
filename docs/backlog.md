@@ -129,11 +129,6 @@ Godot 4.3's 0.89 ms on the same flythrough (RTX 3080, 1280×720). After the
 frame-time work it runs at 0.834 ms against Godot's 0.873 ms (2026-12-05; see
 the project README). Gaps it showed:
 
-* **Sunlit floors under the roof.** Godot lights the floor of the roofed
-  rooms with direct sun (the door's shadow shows on it); Ember's ceiling tiles
-  (closed boxes) shadow it. Single-sided shadows do not change this, so the
-  cause is elsewhere (Godot's cascade fitting or bias?). It is the largest
-  remaining look difference (README, "Matching the look").
 * **Wayland presentation adds ~0.23 ms per frame** with vsync off (1.07 ms
   versus 0.834 ms through X11 in a wlroots compositor).
 

@@ -71,11 +71,19 @@ frames do not change.
 
 The remaining differences:
 
-* **Sun under the roof.** In Godot, sunlight reaches the floor of the roofed
-  rooms (the door's shadow is visible on it). The ceiling tiles are closed
-  boxes with an up-facing top, which Godot's single-sided rule still casts
-  from, so this is not culling. The cause is not found yet. These rooms are
-  the darkest part of the comparison.
+* **No sun under the roof, in either engine.** An earlier note said Godot lit
+  the floor of the roofed rooms with direct sun, because a door-shaped shadow
+  shows on it. It does not: with the sun's `light_energy` at 0, Godot's frame
+  at the store-room pose (player at (14.2, 0, 20), facing −z) is identical
+  pixel for pixel, and the shadow on the floor is the doorway's shadow from a
+  torch (hiding the `OmniLight3D`s removes it). The ceiling tiles shadow the
+  floor in both engines; under the roof at the two other poses the sun changes
+  at most 4 % of Godot's lower half (the opening by the table). What differs
+  there is the light that is left. Without torches the floor gets more
+  ambient light in Ember (sRGB (152, 120, 96) against (76, 65, 60) at the
+  middle of the floor) while the back wall matches ((40, 60, 73) against
+  (37, 50, 62)), and the torches add much less to the floor in Ember (+10 red
+  against +44, see the next point). Measured with the 2026-12-09 build.
 * **Torch falloff.** Godot's omni attenuation spreads the torch light a bit
   wider.
 * **Tonemapping.** Godot's ACES has a "white" parameter (6 here); Ember's
