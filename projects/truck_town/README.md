@@ -127,5 +127,17 @@ Porting the demo drove these engine changes (each its own pull request):
   its teardown when the game quit (still spinning 400 s later); the player
   now exits right after the last stage.
 
+* A vehicle casts its wheels together: one scene query for the box around
+  its four rays and one walk of each town mesh's tree below it, instead of
+  one of each per wheel (a ray into the town cost about 1.3 µs, mostly
+  walking the meshes' trees). Rapier's parallel contact update now gives
+  each of the pool's four workers a share of a small step's ~190 pairs
+  (it handed them out in blocks of 64).
+
 Traffic physics step over these changes: 1.07 -> 0.80 -> 0.76 -> 0.49 ms
-(worst step 3.4 -> 0.7 ms).
+(worst step 3.4 -> 0.7 ms). The last change was measured headless, without
+Godot (`cargo test --release -p ember-runtime --test truck_town -- --ignored
+--nocapture traffic_step`, which prints the stage's BENCH line and the
+profiler's breakdown; medians of three interleaved runs): the vehicle
+update 0.137 -> 0.077 ms, rapier 0.196 -> 0.176 ms, the step's median
+0.473 -> 0.41 ms.

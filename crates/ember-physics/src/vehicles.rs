@@ -67,6 +67,8 @@ pub(crate) struct VehicleState {
     written: Vec<Option<(Vec3, Quat)>>,
     /// The wheel entities' ECS handles, for writing their poses.
     handles: Vec<HandleCache>,
+    /// The buffers of this vehicle's wheel casts.
+    scratch: vehicle_model::CastScratch,
 }
 
 impl std::fmt::Debug for VehicleState {
@@ -148,7 +150,7 @@ impl Vehicles {
                     .exclude_sensors()
                     .exclude_rigid_body(state.chassis);
                 let queries = broad_phase.as_query_pipeline(dispatcher, bodies, colliders, filter);
-                vehicle_model::cast(&mut state.model, rb, &queries);
+                vehicle_model::cast(&mut state.model, rb, &queries, &mut state.scratch);
             };
             #[cfg(test)]
             let parallel = !self.sequential;
@@ -441,5 +443,6 @@ fn build(chassis: rp::RigidBodyHandle, wheels: Vec<WheelSpec>) -> VehicleState {
         driven: false,
         written: vec![None; n],
         handles: vec![HandleCache::default(); n],
+        scratch: vehicle_model::CastScratch::default(),
     }
 }

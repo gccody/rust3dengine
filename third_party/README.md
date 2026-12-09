@@ -45,6 +45,14 @@ step two to three times Jolt's:
   serialised on it. Each worker now keeps its own list; the lists are merged
   and sorted before they are applied, as before.
 
+* **Blocks of the parallel contact update fit small steps**
+  (`geometry/narrow_phase/contacts.rs`). Workers took pairs in fixed blocks
+  of 64, so a step with a few hundred pairs (Truck Town's 64 cars on the
+  town's meshes, ~190 pairs) ran on two or three of the pool's threads. A
+  block is now at most 64 and at least 8 pairs, small enough for four
+  blocks per worker; the results are unchanged (the workers' lists are
+  sorted as before). Truck Town's rapier step: 0.20 → 0.18 ms.
+
 * **Island units** (`staged_island_solver/units.rs`, new; `contact_stages` in
   `mod.rs`, used by `worker.rs` and `solve.rs`; chosen in `init.rs`). The colour
   layout runs one synchronised stage per colour, and a dense pile needs

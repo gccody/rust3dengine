@@ -63,7 +63,7 @@ use crate::texture_options::TextureOptions;
 use crate::uniforms::{
     Batch, BloomUniform, DofUniform, ExposureUniform, FogUniform, GpuDraw, LightsUniform,
     LineVertex, MAX_SHADOW_TILES, ProbesUniform, SkyUniform, SortItem, SsaoUniform, TonemapUniform,
-    UvTransformUniform, ViewUniform, sort_items, sort_key,
+    UvTransformUniform, ViewUniform,
 };
 
 /// Number of view uniform slots: main camera, one per shadow cascade and one per local
@@ -505,9 +505,8 @@ struct Scratch {
     cascade_lists: Vec<Vec<SortItem>>,
     /// The view-projections of the cascades `cascade_lists` were culled for.
     cascade_keys: Vec<Mat4>,
-    /// The casters of each cascade as a set: patched with the casters a frame removes
-    /// and adds (see [`CasterSet`]).
-    cascade_hashes: Vec<CasterSet>,
+    /// The content hash of each cascade's casters (`None`: one is volatile).
+    cascade_hashes: Vec<Option<u64>>,
     /// The view the lists of the view half of `collect_draws` (`visible`, `transparent`,
     /// `outlines`, `casters`, `drawn_meshes`) were culled for; `None` after a capture.
     view_key: Option<passes::ViewKey>,
@@ -516,20 +515,6 @@ struct Scratch {
     view_instances: usize,
     /// This frame reuses the view half of the last one (no draw changed, same view).
     view_reused: bool,
-    /// This frame patched the view half of the last one: same view, the draws in `redo`
-    /// were removed from the lists and culled again (see `remove_redone`).
-    view_patched: bool,
-    /// The casters a patched frame removed (their entries of the last frame) and added,
-    /// ascending by draw: the cascades patch their lists with them.
-    removed_casters: Vec<(SortItem, Aabb, Option<u64>)>,
-    added_casters: Vec<(SortItem, Aabb, Option<u64>)>,
-    /// One bit per draw: prepared again this frame (patched frames with transparent
-    /// draws among the redone ones).
-    redo_mask: Vec<u64>,
-    /// Merge buffer of the patched lists.
-    merge_tmp: Vec<SortItem>,
-    /// Positions removed from `visible`, `outlines` and `casters` by a patched frame.
-    positions: (Vec<usize>, Vec<usize>, Vec<usize>),
     /// Visible opaque/masked draws with an outline.
     outlines: Vec<SortItem>,
     /// Meshes drawn this frame (wireframe edge lists are built for them on demand).
@@ -558,180 +543,6 @@ struct Scratch {
     /// The draws of this frame's instance batches: `draws[start..end]`, behind the
     /// ordinary draws (empty without instances).
     instanced: (u32, u32),
-}
-
-impl Scratch {
-    /// Removes the draws of `redo` (ascending, all below the kept `prepared` length) from
-    /// the culled lists of the last frame, before they are culled again: each is found
-    /// from what it was prepared as (`prepared`, not yet overwritten) by binary search,
-    /// so the cost is the redone draws, not the lists. The removed casters go to
-    /// `removed_casters`.
-    fn remove_redone(&mut self, redo: &[u32]) {
-        let mut visible = std::mem::take(&mut self.positions.0);
-        let mut outlines = std::mem::take(&mut self.positions.1);
-        let mut casters = std::mem::take(&mut self.positions.2);
-        visible.clear();
-        outlines.clear();
-        casters.clear();
-        let mut any_transparent = false;
-        for &d in redo {
-            let Some(old) = self.prepared[d as usize] else {
-                continue;
-            };
-            if old.blend {
-                any_transparent = true;
-            } else if let Ok(at) = self
-                .visible
-                .binary_search_by_key(&sort_key(&old.sort), sort_key)
-            {
-                visible.push(at);
-                if old.outline {
-                    let hull = outline_item(old.sort);
-                    if let Ok(at) = self
-                        .outlines
-                        .binary_search_by_key(&sort_key(&hull), sort_key)
-                    {
-                        outlines.push(at);
-                    }
-                }
-            }
-            if old.caster.is_some()
-                && let Ok(at) = self.casters.binary_search_by_key(&d, |c| c.0.draw)
-            {
-                casters.push(at);
-                self.removed_casters.push(self.casters[at]);
-            }
-        }
-        if any_transparent {
-            let mask = &mut self.redo_mask;
-            mask.clear();
-            mask.resize(self.prepared.len().div_ceil(64), 0);
-            for &d in redo {
-                mask[d as usize / 64] |= 1 << (d % 64);
-            }
-            self.transparent
-                .retain(|(_, i)| mask[i.draw as usize / 64] & (1 << (i.draw % 64)) == 0);
-        }
-        visible.sort_unstable();
-        outlines.sort_unstable();
-        remove_positions(&mut self.visible, &visible);
-        remove_positions(&mut self.outlines, &outlines);
-        // Casters are found by ascending draw: their positions ascend already.
-        remove_positions(&mut self.casters, &casters);
-        self.positions = (visible, outlines, casters);
-    }
-
-    /// Sorts the entries a patched frame appended (past the `kept` lengths of `visible`,
-    /// `outlines` and `casters`) into the kept, sorted prefixes: batch order for the
-    /// view's lists, draw order for the casters (the added casters are also kept in
-    /// `added_casters` for the cascades).
-    fn merge_patch(&mut self, kept: (usize, usize, usize)) {
-        merge_sorted_tail(&mut self.visible, kept.0, &mut self.merge_tmp);
-        merge_sorted_tail(&mut self.outlines, kept.1, &mut self.merge_tmp);
-        self.added_casters.clear();
-        self.added_casters
-            .extend_from_slice(&self.casters[kept.2..]);
-        // The added casters ascend by draw, like the kept ones.
-        merge_tail_in_place(&mut self.casters, kept.2, &self.added_casters, |c| c.0.draw);
-    }
-}
-
-/// The outline hull's key of an opaque draw: only the outline pipelines' culling and
-/// winding matter.
-pub(super) fn outline_item(sort: SortItem) -> SortItem {
-    SortItem {
-        double_sided: false,
-        masked: false,
-        ..sort
-    }
-}
-
-/// Removes the entries at `positions` (ascending, distinct) from `items`, moving each
-/// run between them once.
-pub(super) fn remove_positions<T: Copy>(items: &mut Vec<T>, positions: &[usize]) {
-    let Some(&first) = positions.first() else {
-        return;
-    };
-    let mut write = first;
-    for (i, &at) in positions.iter().enumerate() {
-        let end = positions.get(i + 1).copied().unwrap_or(items.len());
-        items.copy_within(at + 1..end, write);
-        write += end - at - 1;
-    }
-    items.truncate(write);
-}
-
-/// Sorts `items[sorted..]` into batch order and merges it into the sorted prefix.
-pub(super) fn merge_sorted_tail(items: &mut [SortItem], sorted: usize, tmp: &mut Vec<SortItem>) {
-    if items.len() == sorted {
-        return;
-    }
-    sort_items(&mut items[sorted..]);
-    tmp.clear();
-    tmp.extend_from_slice(&items[sorted..]);
-    merge_tail_in_place(items, sorted, tmp, sort_key);
-}
-
-/// Merges `tail` (sorted by `key`, and equal to `items[sorted..]`) into the sorted
-/// `items[..sorted]`, in place from the back: each tail entry finds its place by binary
-/// search and the head entries after it move once per tail entry, as one block.
-fn merge_tail_in_place<T: Copy, K: Ord>(
-    items: &mut [T],
-    sorted: usize,
-    tail: &[T],
-    key: impl Fn(&T) -> K,
-) {
-    debug_assert_eq!(items.len(), sorted + tail.len());
-    let mut head = sorted;
-    let mut write = items.len();
-    for t in tail.iter().rev() {
-        let k = key(t);
-        let at = items[..head].partition_point(|x| key(x) <= k);
-        let moved = head - at;
-        items.copy_within(at..head, write - moved);
-        write -= moved + 1;
-        head = at;
-        items[write] = *t;
-    }
-}
-
-/// The casters of a shadow view as a multiset: the wrapping sum of their content hashes
-/// and how many are volatile (no hash). Order-independent, so a patched frame updates it
-/// with the casters it removed and added instead of hashing the whole list again.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct CasterSet {
-    sum: u64,
-    count: u32,
-    volatile: u32,
-}
-
-impl CasterSet {
-    /// Adds (`add`) or removes one caster with these contents.
-    pub(crate) fn apply(&mut self, contents: Option<u64>, add: bool) {
-        match (contents, add) {
-            (Some(h), true) => {
-                self.sum = self.sum.wrapping_add(h);
-                self.count = self.count.wrapping_add(1);
-            }
-            (Some(h), false) => {
-                self.sum = self.sum.wrapping_sub(h);
-                self.count = self.count.wrapping_sub(1);
-            }
-            (None, true) => self.volatile += 1,
-            (None, false) => self.volatile = self.volatile.saturating_sub(1),
-        }
-    }
-
-    /// What the casters' depth depends on, or `None` while one of them is volatile.
-    pub(crate) fn hash(&self) -> Option<u64> {
-        use std::hash::Hasher;
-        (self.volatile == 0).then(|| {
-            let mut h = FastHasher::default();
-            h.write_u64(self.sum);
-            h.write_u32(self.count);
-            h.finish()
-        })
-    }
 }
 
 /// The wgpu renderer. See the crate documentation for an overview.
@@ -857,8 +668,6 @@ pub struct Renderer {
     probe_faces_rendered: u64,
     /// Draws prepared since creation (see [`Renderer::draws_prepared`]).
     draws_prepared: u64,
-    /// Draws culled for a view since creation (see [`Renderer::draws_culled`]).
-    draws_culled: u64,
     /// Set while a reflection probe is captured: the tonemap pass writes raw radiance.
     capturing: bool,
     /// Projected decals: pipeline, screen buffer and this frame's draws.
@@ -1139,7 +948,6 @@ impl Renderer {
             probe_refresh: std::collections::BTreeMap::new(),
             probe_faces_rendered: 0,
             draws_prepared: 0,
-            draws_culled: 0,
             capturing: false,
             decals: decals::DecalPass::new(device, &pipelines.view_layout),
             gi: gi::GiState::new(device),
@@ -2697,91 +2505,6 @@ mod tests {
         let copied = renderer.render_to_rgba(&ctx, &frame, 96, 96).unwrap();
         assert!(given.iter().any(|&c| c > 40), "the arms are visible");
         assert_eq!(given, copied);
-    }
-
-    #[test]
-    fn patched_lists_match_sorted_lists() {
-        let item = |mesh: usize, draw: u32| SortItem {
-            double_sided: draw.is_multiple_of(3),
-            mirrored: false,
-            masked: draw.is_multiple_of(5),
-            deformed: false,
-            shader: 0,
-            material: draw as usize % 4,
-            mesh,
-            draw,
-            count: 1,
-        };
-        let mut all: Vec<SortItem> = (0..200).map(|d| item(d as usize % 7, d)).collect();
-        sort_items(&mut all);
-        // Remove some, append others, merge: the same as sorting the result.
-        let removed: Vec<u32> = vec![0, 3, 77, 150, 199];
-        let mut positions: Vec<usize> = removed
-            .iter()
-            .map(|&d| {
-                let old = all.iter().find(|i| i.draw == d).unwrap();
-                all.binary_search_by_key(&sort_key(old), sort_key).unwrap()
-            })
-            .collect();
-        positions.sort_unstable();
-        let mut patched = all.clone();
-        remove_positions(&mut patched, &positions);
-        let sorted = patched.len();
-        patched.extend([item(9, 3), item(0, 500), item(3, 77), item(6, 1000)]);
-        let mut tmp = Vec::new();
-        merge_sorted_tail(&mut patched, sorted, &mut tmp);
-        let mut expected: Vec<SortItem> = all
-            .iter()
-            .filter(|i| !removed.contains(&i.draw))
-            .copied()
-            .chain([item(9, 3), item(0, 500), item(3, 77), item(6, 1000)])
-            .collect();
-        sort_items(&mut expected);
-        assert_eq!(patched, expected);
-        // Edge cases: nothing to remove or add, everything removed.
-        let mut same = expected.clone();
-        remove_positions(&mut same, &[]);
-        merge_sorted_tail(&mut same, expected.len(), &mut tmp);
-        assert_eq!(same, expected);
-        let every: Vec<usize> = (0..same.len()).collect();
-        remove_positions(&mut same, &every);
-        assert!(same.is_empty());
-        same.extend([item(1, 4), item(0, 2)]);
-        merge_sorted_tail(&mut same, 0, &mut tmp);
-        let mut expected = vec![item(0, 2), item(1, 4)];
-        sort_items(&mut expected);
-        assert_eq!(same, expected);
-    }
-
-    #[test]
-    fn caster_sets_are_order_independent_and_patchable() {
-        let mut a = CasterSet::default();
-        let mut b = CasterSet::default();
-        for h in [1, 2, 3, 0xdead_beef] {
-            a.apply(Some(h), true);
-        }
-        for h in [0xdead_beef, 3, 1, 2] {
-            b.apply(Some(h), true);
-        }
-        assert_eq!(a.hash(), b.hash());
-        assert!(a.hash().is_some());
-        // Removing and adding back is the identity; a different caster is not.
-        a.apply(Some(3), false);
-        assert_ne!(a.hash(), b.hash());
-        a.apply(Some(3), true);
-        assert_eq!(a.hash(), b.hash());
-        a.apply(Some(2), false);
-        a.apply(Some(4), true);
-        assert_ne!(a.hash(), b.hash());
-        // One duplicate more is a different set.
-        let mut c = b;
-        c.apply(Some(1), true);
-        assert_ne!(c.hash(), b.hash());
-        // A volatile caster makes the set unhashable until it leaves.
-        b.apply(None, true);
-        assert_eq!(b.hash(), None);
-        b.apply(None, false);
-        assert!(b.hash().is_some());
     }
 
     #[test]

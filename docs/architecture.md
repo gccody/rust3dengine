@@ -313,12 +313,11 @@ the list). The frame tells the renderer which draws differ from
 the previous list (`FrameDesc::draw_changes`, an `ember_renderer::DrawChanges`):
 it keeps each unchanged draw's packed data, bounds, sort keys and its part of
 the GPU draw buffer, and for a still camera over an idle scene also the culled
-lists and batches; when a few draws changed under a still camera, it patches
-those lists and the sun cascades' caster lists with only the changed draws.
-20,000 resting boxes (`projects/physics_tests`, broadphase test) cost 8.8 ms
-a frame before and 0.96 ms after (now GPU-bound); a frame that spawns,
-despawns, hides or deactivates one of them costs 0.18–0.28 ms of CPU instead
-of 10.5 ms (`layout_change_cost` in
+lists and batches. 20,000 resting boxes (`projects/physics_tests`, broadphase
+test) cost 8.8 ms a frame before and 0.96 ms after (now GPU-bound); a frame
+that spawns, despawns, hides or deactivates one of them costs 1.3–1.6 ms of
+CPU instead of 10.5 ms (the renderer culls and batches the still view's
+20,000 draws again, as for a moving camera; `layout_change_cost` in
 `crates/ember-runtime/tests/render_reuse.rs`).
 
 ## Physics details
@@ -369,7 +368,13 @@ of 10.5 ms (`layout_change_cost` in
   parallel there (`vehicle_model::cast` only reads the scene; the impulses
   follow in entity order, so results are bit-identical). Truck Town's 64-car
   traffic: vehicles 0.28 → 0.13 ms, rapier 0.25 → 0.19 ms, worst step
-  2.7 → 0.7 ms.
+  2.7 → 0.7 ms. A vehicle casts its wheels together (`vehicle_model::cast_rays`):
+  one scene query for the box around its rays and, for each triangle mesh
+  below it, one walk of the mesh's tree collecting the few triangles there,
+  which every ray is then tested against with parry's own ray–triangle test
+  (rays over a finely tessellated mesh walk its tree one by one). A ray into
+  the town's meshes cost about 1 µs, mostly walking each mesh's tree; the
+  traffic's vehicle update fell from 0.13 to 0.08 ms.
 * **Patched rapier.** Ember builds rapier from `third_party/rapier3d`
   (`[patch.crates-io]` in the root `Cargo.toml`). The patches remove the
   serial parts of a pile-up step: contacts beyond the persistent graph's

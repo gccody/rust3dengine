@@ -4,17 +4,15 @@
 //! same draws prepared from scratch: after moved and recoloured draws, appended ones,
 //! draws removed in place (holes of `MeshHandle::NONE`) and draws filling those holes, a
 //! still or a moving camera, a skipped revision, and a destroyed mesh whose slot a new one
-//! took. A still view over a few changed draws patches its culled lists, batches and
-//! cascade caster lists (culling only the changed draws): opaque, masked, blended and
-//! outlined draws leaving, entering and moving between batches must render the same.
+//! took.
 
 mod common;
 
 use common::*;
 use ember_renderer::glam::{Mat4, Vec2, Vec3, Vec4};
 use ember_renderer::{
-    AlphaMode, CameraDesc, DirectionalLightDesc, DrawChanges, DrawItem, FrameDesc, MaterialParams,
-    MeshData, MeshHandle, RenderSettings, Renderer, StylizedShading,
+    CameraDesc, DirectionalLightDesc, DrawChanges, DrawItem, FrameDesc, MaterialParams, MeshData,
+    MeshHandle, RenderSettings, Renderer,
 };
 
 fn max_channel_difference(a: &Image, b: &Image) -> u8 {
@@ -294,148 +292,4 @@ fn reused_draws_render_like_fresh_ones() {
         max_channel_difference(&gone, &floor_only) <= 2,
         "draws of a destroyed mesh are skipped"
     );
-}
-
-#[test]
-fn still_views_patch_their_lists_like_fresh_frames() {
-    let Some((ctx, mut hinted)) = setup() else {
-        return;
-    };
-    let mut reference = Renderer::new(&ctx, FORMAT).expect("renderer creation");
-    let cube = hinted.create_mesh(&ctx, &MeshData::cube(0.6));
-    let sphere = hinted.create_mesh(&ctx, &MeshData::uv_sphere(0.35, 16, 12));
-    let floor = hinted.create_mesh(&ctx, &MeshData::plane(Vec2::splat(14.0), 0));
-    reference.create_mesh(&ctx, &MeshData::cube(0.6));
-    reference.create_mesh(&ctx, &MeshData::uv_sphere(0.35, 16, 12));
-    reference.create_mesh(&ctx, &MeshData::plane(Vec2::splat(14.0), 0));
-    let outlined = MaterialParams {
-        stylized: StylizedShading {
-            outline_width: 2.0,
-            outline_color: Vec3::new(0.0, 0.0, 0.0),
-            ..StylizedShading::default()
-        },
-        ..gray(0.7, 0.6)
-    };
-    let blended = MaterialParams {
-        alpha_mode: AlphaMode::Blend,
-        ..MaterialParams::color(Vec4::new(0.2, 0.4, 0.9, 0.5), 0.0, 0.4)
-    };
-    let masked = MaterialParams {
-        alpha_mode: AlphaMode::Mask(0.5),
-        ..MaterialParams::color(Vec4::new(0.9, 0.7, 0.2, 1.0), 0.0, 0.7)
-    };
-    let mut draws = vec![draw(
-        floor,
-        gray(0.5, 0.8),
-        Mat4::from_translation(Vec3::new(0.0, -0.4, 0.0)),
-        true,
-    )];
-    // 64 props of four kinds in a grid, some outside the view.
-    for i in 0..64 {
-        let (x, z) = ((i % 8) as f32 - 3.5, (i / 8) as f32 - 3.5);
-        let (mesh, material) = match i % 4 {
-            0 => (cube, gray(0.8, 0.5)),
-            1 => (sphere, outlined),
-            2 => (cube, blended),
-            _ => (sphere, masked),
-        };
-        draws.push(draw(
-            mesh,
-            material,
-            Mat4::from_translation(Vec3::new(x * 1.1, 0.0, z * 1.1)),
-            true,
-        ));
-    }
-    let still = CameraDesc::look_at(Vec3::new(1.0, 6.0, 7.0), Vec3::ZERO, 0.9, 0.1, 100.0);
-    let mut revision = 1;
-    let mut base = None;
-    let mut step = |draws: &[DrawItem], kept: u32, changed: &[u32], what: &str| {
-        let culled = hinted.draws_culled();
-        same_as_fresh(
-            &mut hinted,
-            &mut reference,
-            &ctx,
-            still,
-            draws,
-            DrawChanges {
-                revision,
-                base,
-                kept,
-                changed,
-            },
-            what,
-        );
-        base = Some(revision);
-        revision += 1;
-        hinted.draws_culled() - culled
-    };
-    let n = draws.len() as u32;
-    assert_eq!(step(&draws, 0, &[], "first frame"), u64::from(n));
-    assert_eq!(
-        step(&draws, n, &[], "idle"),
-        0,
-        "a still, idle view culls nothing"
-    );
-
-    // Each kind moves (into and out of the view, across the cascades), changes its
-    // material to another kind's (moving between batches and lists) or disappears.
-    let edits: [(&str, &[u32]); 6] = [
-        ("moved props", &[1, 2, 3, 4]),
-        ("props out of view", &[5, 6, 7, 8]),
-        ("props changing kind", &[9, 10, 11, 12]),
-        ("holes", &[13, 14, 15, 16]),
-        ("holes filled", &[13, 14, 15, 16]),
-        ("props back in view", &[5, 6, 7, 8]),
-    ];
-    for (what, changed) in edits {
-        for &i in changed {
-            let d = &mut draws[i as usize];
-            match what {
-                "moved props" => d.transform *= Mat4::from_translation(Vec3::new(0.3, 0.6, -0.2)),
-                "props out of view" => {
-                    d.transform = Mat4::from_translation(Vec3::new(0.0, 0.0, 60.0))
-                }
-                "props changing kind" => d.mesh = if d.mesh == cube { sphere } else { cube },
-                "holes" => d.mesh = MeshHandle::NONE,
-                "holes filled" => d.mesh = cube,
-                _ => d.transform = Mat4::from_translation(Vec3::new(i as f32 * 0.3, 1.2, 0.5)),
-            }
-        }
-        // Rotate the materials so the changed draws change kind.
-        if what == "props changing kind" {
-            let kinds: Vec<MaterialParams> = changed
-                .iter()
-                .map(|&i| draws[i as usize].material)
-                .collect();
-            for (k, &i) in changed.iter().enumerate() {
-                draws[i as usize].material = kinds[(k + 1) % kinds.len()];
-            }
-        }
-        let culled = step(&draws, n, changed, what);
-        assert_eq!(
-            culled,
-            changed.len() as u64,
-            "{what}: only the changed draws are culled"
-        );
-    }
-    // Appended draws of every kind join the patched lists.
-    for i in 0..4 {
-        let mut extra = draws[i + 1];
-        extra.transform = Mat4::from_translation(Vec3::new(i as f32 - 1.5, 2.0, 1.0));
-        draws.push(extra);
-    }
-    let culled = step(&draws, n, &[], "appended draws");
-    assert_eq!(culled, 4, "only the appended draws are culled");
-    // Many changed draws (past a quarter): culled in full, still the same.
-    let all: Vec<u32> = (1..draws.len() as u32).collect();
-    for d in &mut draws[1..] {
-        d.transform *= Mat4::from_translation(Vec3::new(0.0, 0.1, 0.0));
-    }
-    let n = draws.len() as u32;
-    let culled = step(&draws, n, &all, "most draws changed");
-    assert_eq!(culled, u64::from(n), "a large change culls every draw");
-    // The list loses its last draws: culled in full.
-    draws.truncate(draws.len() - 2);
-    let n = draws.len() as u32;
-    assert_eq!(step(&draws, n, &[], "shortened list"), u64::from(n));
 }

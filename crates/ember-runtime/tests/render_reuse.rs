@@ -544,9 +544,8 @@ fn layout_change_cost() {
         300.0,
     );
     let settings = settings();
-    // The CPU time of one frame's extraction, of its extraction and preparation, and of
-    // the renderer's culling (`prepare: collect draws`) and shadow caster phases, waited for
-    // on the GPU.
+    // The CPU time of one frame's extraction and of its extraction and preparation, waited
+    // for on the GPU.
     let mut frame = |world: &World| {
         let start = std::time::Instant::now();
         let extracted = renderer.extract_frame(&ctx, world, &settings, &assets, camera, &[], &[]);
@@ -559,23 +558,10 @@ fn layout_change_cost() {
         ctx.device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
-        let phase = |name: &str| {
-            renderer
-                .frame_stats()
-                .cpu
-                .iter()
-                .find(|t| t.name == name)
-                .map_or(0.0, |t| t.duration.as_secs_f64() * 1e3)
-        };
-        [
-            extract,
-            total,
-            phase("prepare: collect draws"),
-            phase("prepare: shadow batches"),
-        ]
+        (extract, total)
     };
-    let median = |v: &[[f64; 4]], part: usize| {
-        let mut v: Vec<f64> = v.iter().map(|t| t[part]).collect();
+    let median = |v: &[(f64, f64)], part: fn(&(f64, f64)) -> f64| {
+        let mut v: Vec<f64> = v.iter().map(part).collect();
         v.sort_by(f64::total_cmp);
         v[v.len() / 2]
     };
@@ -592,7 +578,7 @@ fn layout_change_cost() {
         "reactivate one",
     ];
     let rounds = 40;
-    let mut times: [Vec<[f64; 4]>; 7] = Default::default();
+    let mut times: [Vec<(f64, f64)>; 7] = Default::default();
     for round in 0..rounds {
         times[0].push(frame(&world));
         let extra = cube(&mut world, "Extra", Vec3::new(0.0, 25.0, 0.0), Vec4::ONE);
@@ -616,11 +602,9 @@ fn layout_change_cost() {
     println!("20,000 boxes, median CPU ms per frame over {rounds} rounds:");
     for (name, times) in NAMES.iter().zip(times) {
         println!(
-            "  {name}: {:.3} (extract {:.3}, cull {:.3}, shadow casters {:.3})",
-            median(&times, 1),
-            median(&times, 0),
-            median(&times, 2),
-            median(&times, 3)
+            "  {name}: {:.3} (extract {:.3})",
+            median(&times, |t| t.1),
+            median(&times, |t| t.0)
         );
     }
 }
