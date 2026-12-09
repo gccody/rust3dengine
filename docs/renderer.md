@@ -547,9 +547,10 @@ default is plain PBR and costs nothing.
   always do.
 - **Screen-space outlines.** Open meshes, masked and blended materials are outlined in
   screen space instead (`renderer/outline_flood.rs`). Before the forward pass their draws
-  are rendered once more into a seed image (`Rgba16Float`: the outline colour fogged at
-  the surface, and the width; with a depth buffer of its own, so the nearest outlined
-  surface wins). Masked materials keep their cut-outs, and blended ones seed where their
+  are rendered once more into a seed image (`Rgba32Uint`: the outline colour fogged at
+  the surface and the width as half floats, and the surface's depth as `f32` bits, since
+  OpenGL's shading language cannot load from depth textures; with a depth buffer of its
+  own, so the nearest outlined surface wins). Masked materials keep their cut-outs, and blended ones seed where their
   coverage is at least 2%. A jump flood (`Rg16Uint` ping-pong) then gives every pixel the
   nearest seed pixel. It starts at the smallest power-of-two step that reaches the
   frame's widest outline, so 3–6 fullscreen passes. Right after the hulls, a fullscreen
@@ -1724,8 +1725,14 @@ module `gpu_util::shader` or `create_custom_shader` creates is also translated w
 HLSL shader model 5.1 (DirectX 12 with FXC), MSL 2.1 (macOS 10.14 / iOS 12) and GLSL ES 3.10, with
 pipeline overrides resolved, and the test panics naming the shader and backend that fail
 (`src/shader_portability.rs`). It is always on in the renderer's unit tests and behind the
-`shader-check` feature elsewhere, which ember-runtime's dev-dependencies switch on, so the
-whole workspace's tests (games, editor, every lazily built pipeline) check their shaders.
+`shader-check` feature elsewhere, which the dev-dependencies of the renderer itself (its
+integration tests), ember-runtime and ember-editor switch on, so every test run, one crate's
+(`cargo test -p ember-renderer`) or the whole workspace's (games, editor, every lazily built
+pipeline), checks its shaders. Without a GPU the GPU tests skip, so one unit test
+(`shader_portability::without_a_gpu`) renders frames that build every pass (screen-space
+outlines, particles, trails, every custom-shader preset, MSAA, an irradiance bake) on
+wgpu's noop backend, which validates like a device but draws nothing, and fails when a
+shader file under `src/shaders/` was not part of a module it checked.
 
 **Other backends locally.** Mesa's software drivers render on any Linux machine:
 `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json WGPU_BACKEND=vulkan cargo test -p

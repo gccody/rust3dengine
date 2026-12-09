@@ -972,11 +972,25 @@ fn fs_outline(in: OutlineOut) -> @location(0) vec4<f32> {
 }
 
 // Seeds of the screen-space outlines (open, masked and blended surfaces, see
-// `renderer/outline_flood.rs`): the outline colour, fogged like the surface, and its width.
-// Masked materials keep their cut-outs; blended ones seed where they are visible at all.
-// Draws without an outline (batched with outlined ones) seed nothing.
+// Half-float bits of a non-negative value, rounded to nearest (tiny values become zero).
+// By hand: `pack2x16float` needs a shader capability not every device has.
+fn seed_half_bits(v: f32) -> u32 {
+    let b = bitcast<u32>(clamp(v, 0.0, 65504.0)) + 0x1000u;
+    let e = i32(b >> 23u) - 112;
+    if e <= 0 {
+        return 0u;
+    }
+    return (u32(e) << 10u) | ((b >> 13u) & 0x3ffu);
+}
+
+// `renderer/outline_flood.rs`): the outline colour, fogged like the surface, its width and
+// the surface's depth, packed as two half-float pairs, the depth's bits and a seed marker
+// (the composite cannot read the seed pass's depth buffer: OpenGL's shading language has no
+// loads from depth textures). Masked materials keep their cut-outs; blended ones seed where
+// they are visible at all. Draws without an outline (batched with outlined ones) seed
+// nothing.
 @fragment
-fn fs_outline_seed(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_outline_seed(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<u32> {
     let d = draws[in.draw];
     if d.outline.w <= 0.0 || !lod_fade_keeps(d.toon.w, in.clip.xy) {
         discard;
@@ -987,8 +1001,13 @@ fn fs_outline_seed(in: VertexOut, @builtin(front_facing) front: bool) -> @locati
             discard;
         }
     }
-    let c = apply_fog(d.outline.rgb, in.world_pos);
-    return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(MAX_HDR)), d.outline.w);
+    let c = clamp(apply_fog(d.outline.rgb, in.world_pos), vec3<f32>(0.0), vec3<f32>(MAX_HDR));
+    return vec4<u32>(
+        seed_half_bits(c.r) | (seed_half_bits(c.g) << 16u),
+        seed_half_bits(c.b) | (seed_half_bits(d.outline.w) << 16u),
+        bitcast<u32>(in.clip.z),
+        1u,
+    );
 }
 
 // Overdraw debug view: every fragment adds one (additive blending, no depth test). Masked
