@@ -118,7 +118,8 @@ cargo run -p ember-editor -- export --project projects/sandbox --out dist/sandbo
   through `gui::commands` so menus, shortcuts and the palette stay in sync.
 * Check GUI changes visually on a private display:
   `tools/vdesk/vdesk.py start -- target/debug/ember-editor --project <copy>`,
-  then `vdesk click/drag/key/type` and `vdesk shot`. Never drive the user's
+  then `vdesk click/drag/key/type` and `vdesk shot` (`vdesk selftest` checks
+  that clicks and keys reach a window on this machine). Never drive the user's
   own desktop.
 * GPU tests use `GpuContext::new_headless()` and must skip (return early with
   a log line) when no adapter exists.

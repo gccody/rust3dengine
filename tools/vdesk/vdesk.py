@@ -23,6 +23,13 @@ usage:
   vdesk log   [--lines N]              tail the output of the launched programs
   vdesk status
   vdesk stop
+  vdesk selftest                       check that clicks and keys reach a window
+
+`selftest` starts private desktops (with the window manager when xfwm4 is
+installed, and without one), opens a probe window that prints the events it
+receives, clicks it, presses ctrl+k and types text, and fails unless the
+window got keyboard focus and all of them arrived. It exits 0 on success, 1 on failure and 77 (skipped) without
+Xvfb.
 
 Sessions are named (default "default"); every command accepts --name or
 the VDESK_NAME environment variable. State lives in $VDESK_HOME
@@ -115,6 +122,58 @@ def launch(st, name, command):
     return p.pid
 
 
+def start_wm(st, name):
+    """Starts xfwm4 (when installed) and records it in the session state.
+
+    xfwm4 reads its settings through Xfconf, which needs a D-Bus session bus,
+    and exits without one ("Xfconf could not be initialized"). Programs on the
+    desktop get no bus (see `child_env`), so the window manager gets a private
+    one of its own (`dbus-run-session`, which starts xfconfd on it). Without a
+    running window manager nobody gives a window keyboard focus: clicks still
+    arrive, key presses do not. If it does not come up anyway, vdesk focuses
+    windows itself (`X.focus_under_pointer`)."""
+    import shutil
+    wm = shutil.which("xfwm4")
+    if not wm:
+        return
+    command = [wm, "--compositor=off", "--sm-client-disable"]
+    bus = shutil.which("dbus-run-session")
+    if bus:
+        command = [bus, "--", *command]
+    pid = launch(st, name, command)
+    # Wait until it manages the screen (or gave up).
+    for _ in range(40):
+        time.sleep(0.05)
+        if not alive(pid) or wm_running(st["display"]):
+            break
+    time.sleep(0.2)
+    if alive(pid) and wm_running(st["display"]):
+        st["wm"] = pid
+    else:
+        print("vdesk: the window manager did not start; vdesk focuses windows itself",
+              file=sys.stderr)
+        st["wm"] = None
+    save_state(name, st)
+
+
+def wm_running(display):
+    """Whether a window manager manages the screen: it owns the WM_S0 selection
+    (ICCCM), which only a running window manager holds."""
+    x = X(display)
+    try:
+        atom = x.xlib.XInternAtom(x.d, b"WM_S0", 0)
+        return x.xlib.XGetSelectionOwner(x.d, atom) != 0
+    finally:
+        x.close()
+
+
+def has_wm(st):
+    """A running window manager handles focus on this session's desktop."""
+    wm = st.get("wm")
+    # Sessions started by older versions stored `True`.
+    return isinstance(wm, int) and not isinstance(wm, bool) and alive(wm)
+
+
 def cmd_start(a):
     name = a.name
     sd = state_dir(name)
@@ -142,13 +201,7 @@ def cmd_start(a):
     # A window manager makes the desktop behave like a real one (focus,
     # decorations, maximise). xfwm4 is used when available.
     if not a.no_wm:
-        import shutil
-        wm = shutil.which("xfwm4")
-        if wm:
-            launch(st, name, [wm, "--compositor=off", "--sm-client-disable"])
-            st["wm"] = True
-            save_state(name, st)
-            time.sleep(0.8)
+        start_wm(st, name)
     if a.command:
         launch(st, name, a.command)
     print(json.dumps({"name": name, "display": f":{display}", "size": [w, h]}))
@@ -185,6 +238,7 @@ def cmd_status(a):
     st = load_state(a.name)
     st["xvfb_alive"] = alive(st["xvfb"])
     st["programs_alive"] = [p for p in st.get("programs", []) if alive(p)]
+    st["wm_alive"] = has_wm(st)
     print(json.dumps(st))
 
 
@@ -247,6 +301,10 @@ class X:
         self.xlib.XSetInputFocus.argtypes = [
             ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
         self.xlib.XRaiseWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        self.xlib.XInternAtom.restype = ctypes.c_ulong
+        self.xlib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        self.xlib.XGetSelectionOwner.restype = ctypes.c_ulong
+        self.xlib.XGetSelectionOwner.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
         self.xtst.XTestFakeMotionEvent.argtypes = [
             ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]
         self.xtst.XTestFakeButtonEvent.argtypes = [
@@ -366,7 +424,7 @@ def with_x(a, fn):
     # With a window manager running, it handles click-to-focus (and the
     # window under the pointer is its frame, not the client): never steal
     # focus ourselves.
-    x.has_wm = bool(st.get("wm"))
+    x.has_wm = has_wm(st)
     try:
         fn(x)
     finally:
@@ -484,6 +542,150 @@ def cmd_type(a):
     with_x(a, f)
 
 
+# ---------------------------------------------------------------- self test
+
+PROBE_READY = "probe: ready"
+
+
+def cmd_probe(a):
+    """A bare X11 window that prints the input it receives (`button N`,
+    `key NAME STATE`, `focus`), one line per event, for `selftest`."""
+    xlib = ctypes.cdll.LoadLibrary(ctypes.util.find_library("X11"))
+    xlib.XOpenDisplay.restype = ctypes.c_void_p
+    xlib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    xlib.XDefaultRootWindow.restype = ctypes.c_ulong
+    xlib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    xlib.XCreateSimpleWindow.restype = ctypes.c_ulong
+    xlib.XCreateSimpleWindow.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+        ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_ulong]
+    xlib.XSelectInput.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_long]
+    xlib.XStoreName.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_char_p]
+    xlib.XMapWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    xlib.XPending.argtypes = [ctypes.c_void_p]
+    xlib.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    xlib.XLookupKeysym.restype = ctypes.c_ulong
+    xlib.XLookupKeysym.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    xlib.XKeysymToString.restype = ctypes.c_char_p
+    xlib.XKeysymToString.argtypes = [ctypes.c_ulong]
+    xlib.XFlush.argtypes = [ctypes.c_void_p]
+    d = xlib.XOpenDisplay(None)
+    if not d:
+        die("probe: cannot open the display")
+    root = xlib.XDefaultRootWindow(d)
+    w = xlib.XCreateSimpleWindow(d, root, 0, 0, a.width, a.height, 0, 0, 0x336699)
+    # KeyPress | ButtonPress | StructureNotify | FocusChange
+    xlib.XSelectInput(d, w, (1 << 0) | (1 << 2) | (1 << 17) | (1 << 21))
+    xlib.XStoreName(d, w, b"vdesk probe")
+    xlib.XMapWindow(d, w)
+    xlib.XFlush(d)
+    # XEvent is a union of 24 longs. XKeyEvent/XButtonEvent (LP64): type at 0,
+    # state at 80, keycode/button at 84.
+    ev = (ctypes.c_long * 24)()
+    raw = ctypes.cast(ev, ctypes.POINTER(ctypes.c_uint8))
+
+    def u32(off):
+        return int.from_bytes(bytes(raw[off:off + 4]), "little")
+
+    def say(line):
+        print(line, flush=True)
+
+    while True:
+        if not xlib.XPending(d):
+            time.sleep(0.01)
+            continue
+        xlib.XNextEvent(d, ev)
+        kind = u32(0)
+        if kind == 19:  # MapNotify
+            say(PROBE_READY)
+        elif kind == 4:  # ButtonPress
+            say(f"button {u32(84)}")
+        elif kind == 9:  # FocusIn
+            say("focus")
+        elif kind == 2:  # KeyPress
+            name = xlib.XKeysymToString(xlib.XLookupKeysym(ev, 0)) or b"?"
+            say(f"key {name.decode()} {u32(80)}")
+
+
+def selftest_round(use_wm):
+    """One private desktop: returns a list of problems (empty when keys and
+    clicks reached the probe window)."""
+    import argparse as ap
+    name = f"selftest-{os.getpid()}-{'wm' if use_wm else 'nowm'}"
+    me = [sys.executable, os.path.abspath(__file__)]
+    w, h = 640, 480
+    subprocess.run([*me, "--name", name, "start", "--size", f"{w}x{h}",
+                    *([] if use_wm else ["--no-wm"]), "--", *me, "probe",
+                    "--width", str(w - 40), "--height", str(h - 60)],
+                   check=True, stdout=subprocess.DEVNULL)
+    log = os.path.join(state_dir(name), "programs.log")
+
+    def lines():
+        try:
+            with open(log, "rb") as f:
+                return f.read().decode(errors="replace").splitlines()
+        except FileNotFoundError:
+            return []
+
+    def drive(*args):
+        subprocess.run([*me, "--name", name, *args], check=True, stdout=subprocess.DEVNULL)
+
+    problems = []
+    try:
+        st = load_state(name)
+        if use_wm and not has_wm(st):
+            problems.append("the window manager did not start")
+        for _ in range(100):
+            if PROBE_READY in lines():
+                break
+            time.sleep(0.05)
+        else:
+            return problems + ["the probe window did not appear"]
+        drive("click", str(w // 2), str(h // 2))
+        drive("key", "ctrl+k")
+        drive("type", "Ok")
+        got = lines()
+        # Without a window manager or vdesk's own click-to-focus, the X server
+        # leaves focus at PointerRoot: a bare window still sees key presses,
+        # but winit ignores keys until its window got FocusIn (the editor
+        # bug this check guards against).
+        if "focus" not in got:
+            problems.append("the window never got keyboard focus (FocusIn)")
+        if "button 1" not in got:
+            problems.append("the click did not reach the window")
+        keys = [ln.split()[1:] for ln in got if ln.startswith("key ")]
+        # ControlMask = 4, ShiftMask = 1
+        if not any(k[0] == "k" and int(k[1]) & 4 for k in keys):
+            problems.append("ctrl+k did not reach the window")
+        typed = [k[0] for k in keys if k[0] != "Shift_L" and not int(k[1]) & 4]
+        if typed[-2:] != ["o", "k"] or not any(k[0] == "o" and int(k[1]) & 1 for k in keys):
+            problems.append(f"typing `Ok` reached the window as {typed}")
+        if problems:
+            problems.append("probe saw: " + " | ".join(got))
+        return problems
+    finally:
+        cmd_stop(ap.Namespace(name=name))
+
+
+def cmd_selftest(a):
+    import shutil
+    if not shutil.which("Xvfb"):
+        print("vdesk selftest: skipped (Xvfb is not installed)")
+        sys.exit(77)
+    rounds = [False]
+    if shutil.which("xfwm4"):
+        rounds.insert(0, True)
+    failed = False
+    for use_wm in rounds:
+        label = "with xfwm4" if use_wm else "without a window manager"
+        problems = selftest_round(use_wm)
+        print(f"vdesk selftest {label}: {'ok' if not problems else 'FAILED'}")
+        for p in problems:
+            print(f"  {p}")
+        failed |= bool(problems)
+    sys.exit(1 if failed else 0)
+
+
 def main():
     p = argparse.ArgumentParser(prog="vdesk", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -556,6 +758,14 @@ def main():
     s = sub.add_parser("type")
     s.add_argument("text")
     s.set_defaults(fn=cmd_type)
+
+    s = sub.add_parser("selftest")
+    s.set_defaults(fn=cmd_selftest)
+
+    s = sub.add_parser("probe")
+    s.add_argument("--width", type=int, default=600)
+    s.add_argument("--height", type=int, default=420)
+    s.set_defaults(fn=cmd_probe)
 
     a = p.parse_args()
     if getattr(a, "command", None) and a.command[:1] == ["--"]:
