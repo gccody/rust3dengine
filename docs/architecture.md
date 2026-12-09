@@ -546,7 +546,13 @@ only counts bake requests (`EditorCore::probe_bake_generation`) and every
 renderer that sees the count change recaptures, so the viewport and the
 screenshot renderer stay consistent without sharing GPU state. Captures run
 entirely on the GPU, one per live frame at most (screenshots take everything
-due, so they are never stale). Post-process volumes cost nothing on the GPU:
+due, so they are never stale). A probe's `ProbeUpdate` mode adds time-sliced
+refreshes (`Renderer::refresh_reflection_probe`): `OnChange` probes read the
+world's change log (see *Change tracking*) and refresh when a mesh or local
+light inside their box was edited, a directional light changed or an entity
+was despawned; `Realtime` probes refresh all the time. Each renders its
+`faces_per_frame` and all dynamic probes of a view share
+`PROBE_FACE_BUDGET` faces per live frame, in turn. Post-process volumes cost nothing on the GPU:
 before a frame, the volumes around the camera are blended over the scene
 grading on the CPU (each only in the fields it overrides) and handed to the
 renderer as the camera's grading. Stylised shading and depth of field are

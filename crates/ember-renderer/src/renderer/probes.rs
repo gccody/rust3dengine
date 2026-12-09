@@ -19,6 +19,13 @@
 //! lights chosen around the capture point (`shadow.rs`), so the shadow maps are rendered
 //! by the first face and kept by the other five.
 //!
+//! A probe can also be refreshed a few faces at a time
+//! ([`Renderer::refresh_reflection_probe`]): the faces of a cycle render into a texture kept
+//! per probe, possibly over several frames, and when the sixth face is done the cubemaps are
+//! refiltered and replace the probe's, which keeps showing its previous capture until then.
+//! That is how probes that follow their surroundings spread a capture over frames (one face
+//! per frame costs about a sixth of a capture), the scheduling is the caller's.
+//!
 //! Every probe keeps its own cubemaps, but the shader samples the (up to four) probes of a
 //! frame from two cube arrays, the probe atlas: separate cubemaps would need eight more
 //! sampled textures than the WebGPU per-stage limit leaves. A probe is copied into its atlas
@@ -83,6 +90,36 @@ pub(super) fn capture_faces_texture(
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     })
+}
+
+/// A time-sliced recapture of a probe (see [`Renderer::refresh_reflection_probe`]).
+#[derive(Debug)]
+pub(crate) struct ProbeRefresh {
+    /// The cycle's faces (kept between cycles, so a probe refreshed all the time allocates
+    /// it once).
+    faces: wgpu::Texture,
+    /// Where the cycle captures from.
+    position: Vec3,
+    /// Faces of the cycle rendered so far (0..6).
+    done: u32,
+}
+
+/// What one [`Renderer::refresh_reflection_probe`] call did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProbeRefreshStep {
+    /// Cube faces rendered by the call.
+    pub faces: u32,
+    /// Whether the call rendered the last face of a cycle and replaced the probe's
+    /// cubemaps.
+    pub completed: bool,
+}
+
+/// The cube face size of a capture asked for at `resolution`.
+fn capture_size(resolution: u32) -> u32 {
+    resolution
+        .clamp(PROBE_RESOLUTION_RANGE.0, PROBE_RESOLUTION_RANGE.1)
+        .next_power_of_two()
+        .min(PROBE_RESOLUTION_RANGE.1)
 }
 
 /// The cube arrays the shader reads probes from: slot `i` is layers `6i..6i + 6`.
@@ -238,8 +275,93 @@ impl Renderer {
         Ok(ProbeHandle { index, generation })
     }
 
+    /// Re-renders up to `faces` (1–6) cube faces of `probe` from `position`, continuing the
+    /// cycle where the last call stopped. When a call renders the sixth face of a cycle,
+    /// the faces are prefiltered and replace the probe's cubemaps (the probe keeps showing
+    /// its previous capture until then) and the next call starts a new cycle. A different
+    /// `position` or capture size restarts the cycle. `frame` is used like in
+    /// [`Self::capture_reflection_probe`]; faces of one cycle rendered by different calls
+    /// see the scene at different times.
+    ///
+    /// A face costs about a sixth of a capture (the shadow maps it needs are rendered once
+    /// per call), the filtering when a cycle completes about as much as a face at 128².
+    pub fn refresh_reflection_probe(
+        &mut self,
+        ctx: &GpuContext,
+        probe: ProbeHandle,
+        frame: &FrameDesc<'_>,
+        position: Vec3,
+        resolution: u32,
+        faces: u32,
+    ) -> Result<ProbeRefreshStep, RenderError> {
+        if !self.is_reflection_probe(probe) {
+            return Err(RenderError::InvalidInput(
+                "refresh of a reflection probe that does not exist".into(),
+            ));
+        }
+        if !position.is_finite() {
+            return Err(RenderError::InvalidInput(
+                "reflection probe position is not finite".into(),
+            ));
+        }
+        let size = capture_size(resolution);
+        self.before_queue_writes();
+        // Taken out of the map while its faces render (they borrow the renderer).
+        let mut refresh = match self.probe_refresh.remove(&probe) {
+            Some(r) if r.faces.width() == size => r,
+            _ => ProbeRefresh {
+                faces: capture_faces_texture(&ctx.device, "probe refresh faces", size),
+                position,
+                done: 0,
+            },
+        };
+        if refresh.position.distance_squared(position) > 0.0 {
+            refresh.position = position;
+            refresh.done = 0;
+        }
+        let settings = capture_settings(frame.settings);
+        let count = faces.clamp(1, 6).min(6 - refresh.done);
+        let saved = self.begin_capture();
+        for _ in 0..count {
+            let face = refresh.done as usize;
+            self.capture_face(ctx, frame, &settings, position, face, &refresh.faces);
+            refresh.done += 1;
+        }
+        self.end_capture(saved);
+        self.probe_faces_rendered += u64::from(count);
+        let completed = refresh.done == 6;
+        if completed {
+            let maps = self
+                .ibl
+                .generate_probe(&ctx.device, &ctx.queue, &refresh.faces, size);
+            if let Some(env) = self.probe_envs.get_index_mut(probe.index) {
+                *env = maps;
+            }
+            // Copied into the atlas again when next drawn.
+            for slot in &mut self.probe_atlas.slots {
+                if *slot == Some(probe) {
+                    *slot = None;
+                }
+            }
+            refresh.done = 0;
+        }
+        self.probe_refresh.insert(probe, refresh);
+        Ok(ProbeRefreshStep {
+            faces: count,
+            completed,
+        })
+    }
+
+    /// Cube faces rendered by [`Self::refresh_reflection_probe`] since the renderer was
+    /// created.
+    #[must_use]
+    pub fn probe_faces_rendered(&self) -> u64 {
+        self.probe_faces_rendered
+    }
+
     /// Frees a captured probe. Returns `false` if the handle was already invalid.
     pub fn destroy_reflection_probe(&mut self, probe: ProbeHandle) -> bool {
+        self.probe_refresh.remove(&probe);
         let removed = self
             .probe_envs
             .remove(probe.index, probe.generation)
@@ -288,10 +410,7 @@ impl Renderer {
                 "reflection probe position is not finite".into(),
             ));
         }
-        let size = resolution
-            .clamp(PROBE_RESOLUTION_RANGE.0, PROBE_RESOLUTION_RANGE.1)
-            .next_power_of_two()
-            .min(PROBE_RESOLUTION_RANGE.1);
+        let size = capture_size(resolution);
         let settings = capture_settings(frame.settings);
         let faces = capture_faces_texture(&ctx.device, "probe capture faces", size);
         // Set the regular view's targets aside; capture-sized ones are created on demand.
