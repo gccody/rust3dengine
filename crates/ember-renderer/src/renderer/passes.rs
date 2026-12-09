@@ -20,6 +20,7 @@ use std::sync::mpsc;
 use glam::{Mat3, Mat4, Vec3};
 
 use super::screen_fx::{FxCamera, FxPlan};
+use super::stats;
 use super::{
     DeformCapacity, DeformCull, Geometry, GpuDeform, GpuMesh, MAX_DRAW_JOINTS, MAX_MORPH_WEIGHT,
     PreparedDraw, Renderer, Scratch, TILE_VIEW_SLOT, ViewBuffers,
@@ -1739,20 +1740,28 @@ impl Renderer {
         plan: &FramePlan,
         scratch: &Scratch,
     ) {
+        let timer = self.gpu_timer.as_ref().filter(|_| !self.capturing);
         for (i, batches) in plan.cascade_batches.iter().enumerate() {
-            let mut pass = depth_pass(
-                encoder,
-                "shadow cascade pass",
-                &self.shadow_map.layer_views[i],
-                1.0,
-            );
-            let offset = (self.view_stride * (i as u64 + 1)) as u32;
-            pass.set_bind_group(0, &self.view_group, &[offset]);
-            self.draw_shadow_batches(&mut pass, batches, scratch);
+            let timed = timer.and_then(|t| t.detail_start(encoder, stats::DETAIL_CASCADE + i));
+            {
+                let mut pass = depth_pass(
+                    encoder,
+                    "shadow cascade pass",
+                    &self.shadow_map.layer_views[i],
+                    1.0,
+                );
+                let offset = (self.view_stride * (i as u64 + 1)) as u32;
+                pass.set_bind_group(0, &self.view_group, &[offset]);
+                self.draw_shadow_batches(&mut pass, batches, scratch);
+            }
+            if let Some(t) = timer {
+                t.detail_end(encoder, timed);
+            }
         }
         if plan.tile_batches.iter().all(Option::is_none) {
             return;
         }
+        let timed = timer.and_then(|t| t.detail_start(encoder, stats::DETAIL_LOCAL_SHADOWS));
         // One pass over the whole atlas, keeping the tiles that are still valid: each changed
         // tile is a viewport, reset to the far depth and rendered again.
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1785,6 +1794,10 @@ impl Renderer {
             let offset = (self.view_stride * (TILE_VIEW_SLOT + i as u64)) as u32;
             pass.set_bind_group(0, &self.view_group, &[offset]);
             self.draw_shadow_batches(&mut pass, batches, scratch);
+        }
+        drop(pass);
+        if let Some(t) = timer {
+            t.detail_end(encoder, timed);
         }
     }
 
@@ -2024,6 +2037,9 @@ impl Renderer {
             }
             return;
         }
+        // Draw groups are timed inside the pass where the device can.
+        let timer = self.gpu_timer.as_ref().filter(|_| !self.capturing);
+        let timed = timer.and_then(|t| t.pass_detail_start(&mut pass, stats::DETAIL_OPAQUE));
         let mut current_pipeline: Option<(u32, bool, usize)> = None;
         let mut current_material: Option<usize> = None;
         let mut bound = None;
@@ -2045,6 +2061,12 @@ impl Renderer {
             }
             self.draw_batch(&mut pass, batch, &mut bound);
         }
+        if let Some(t) = timer {
+            t.pass_detail_end(&mut pass, timed);
+        }
+        let timed = (!plan.outline_batches.is_empty())
+            .then(|| timer.and_then(|t| t.pass_detail_start(&mut pass, stats::DETAIL_OPAQUE + 1)))
+            .flatten();
         // Inverted hulls of outlined materials: back faces only, so the surface itself
         // covers the hull everywhere but at the silhouette.
         let mut current_pipeline: Option<(u32, bool, bool)> = None;
@@ -2069,6 +2091,10 @@ impl Renderer {
             }
             self.draw_batch(&mut pass, batch, &mut bound);
         }
+        if let Some(t) = timer {
+            t.pass_detail_end(&mut pass, timed);
+        }
+        let timed = timer.and_then(|t| t.pass_detail_start(&mut pass, stats::DETAIL_OPAQUE + 2));
         if plan.show_skybox
             && let Some(sky) = self.pipelines.sky(plan.samples)
         {
@@ -2081,6 +2107,12 @@ impl Renderer {
         if self.draw_fog_composite(&mut pass, &plan.fx, targets, plan.samples) {
             pass.set_bind_group(0, &self.view_group, &[0]);
         }
+        if let Some(t) = timer {
+            t.pass_detail_end(&mut pass, timed);
+        }
+        let timed = (!plan.transparent_batches.is_empty())
+            .then(|| timer.and_then(|t| t.pass_detail_start(&mut pass, stats::DETAIL_OPAQUE + 3)))
+            .flatten();
         // Alpha-blended surfaces last, back to front over the opaque scene and the sky.
         let mut current_pipeline: Option<(u32, bool, usize)> = None;
         let mut current_material: Option<usize> = None;
@@ -2102,6 +2134,9 @@ impl Renderer {
                 current_material = Some(batch.material);
             }
             self.draw_batch(&mut pass, batch, &mut bound);
+        }
+        if let Some(t) = timer {
+            t.pass_detail_end(&mut pass, timed);
         }
     }
 

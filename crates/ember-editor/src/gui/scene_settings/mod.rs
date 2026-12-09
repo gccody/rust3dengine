@@ -145,11 +145,18 @@ fn card_header(
                                 out.copy = true;
                                 m.close();
                             }
-                            if m.add_enabled(
-                                can_paste,
-                                egui::Button::new(format!("{}  Paste settings", icons::CLIPBOARD)),
-                            )
-                            .clicked()
+                            if m
+                                .add_enabled(
+                                    can_paste,
+                                    egui::Button::new(format!(
+                                        "{}  Paste settings",
+                                        icons::CLIPBOARD
+                                    )),
+                                )
+                                .on_hover_text(
+                                    "Paste settings copied from this section (here, in another scene or another editor)",
+                                )
+                                .clicked()
                             {
                                 out.paste = true;
                                 m.close();
@@ -183,13 +190,29 @@ fn card_header(
     (open, toggled, out)
 }
 
+/// The clipboard as the cards see it.
+struct Clipboard<'a> {
+    /// What this session's "Copy settings" put there last.
+    own: Option<&'a str>,
+    /// System clipboard text read for a paste, and the section it is for.
+    pasted: Option<&'a str>,
+    for_section: Option<&'a str>,
+    /// Set to ask the app for the system clipboard.
+    wanted: &'a mut Option<String>,
+}
+
+/// The requester name of a section's paste (see `UiState::clipboard_wanted`).
+fn paste_requester(s: &Section) -> String {
+    format!("scene_settings:{}", s.id)
+}
+
 /// Draws the card of one section; returns whether a setting changed.
 fn section_card(
     u: &mut Ui,
     s: &Section,
     ctx: &mut SectionCtx<'_, '_>,
     force_open: bool,
-    clipboard: Option<&str>,
+    clipboard: &mut Clipboard<'_>,
     errors: &mut Vec<String>,
 ) -> bool {
     let egui_ctx = u.ctx().clone();
@@ -204,7 +227,7 @@ fn section_card(
         modified,
         enabled,
         !s.owns.is_empty(),
-        clipboard.is_some(),
+        true,
     );
     if !force_open && open != was_open {
         set_open(&egui_ctx, s, open);
@@ -219,9 +242,21 @@ fn section_card(
         egui_ctx.copy_text(text.clone());
         egui_ctx.data_mut(|d| d.insert_temp(clipboard_id(), text));
     }
-    if menu.paste
-        && let Some(text) = clipboard
+    if menu.paste {
+        // The app reads the system clipboard after this frame.
+        *clipboard.wanted = Some(paste_requester(s));
+    }
+    if let Some(text) = clipboard
+        .pasted
+        .filter(|_| clipboard.for_section == Some(s.id))
     {
+        // Text copied in this session is used when the system clipboard
+        // has none (no clipboard service, or it was cleared).
+        let text = if text.trim().is_empty() {
+            clipboard.own.unwrap_or_default()
+        } else {
+            text
+        };
         match section::parse_clipboard(text)
             .and_then(|v| section::apply_values(s, ctx.settings, &v))
         {
@@ -384,7 +419,12 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let mut actions: Vec<PanelAction> = Vec::new();
     let bake = super::lighting_ui::bake_view(core);
     let mut errors: Vec<String> = Vec::new();
-    let clipboard: Option<String> = egui_ctx.data(|d| d.get_temp(clipboard_id()));
+    let own: Option<String> = egui_ctx.data(|d| d.get_temp(clipboard_id()));
+    // The system clipboard's text, when it was read for one of the cards.
+    let pasted = ui
+        .clipboard_text
+        .take_if(|(who, _)| who.starts_with("scene_settings:"));
+    let mut wanted = None;
     let entities: Vec<(ember_runtime::core::EntityId, String)> = Vec::new();
     let mut fields = FieldCtx {
         files: &ui.assets.files,
@@ -416,7 +456,15 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     bake: &bake,
                     section_enabled: true,
                 };
-                section_card(u, s, &mut ctx, searching, clipboard.as_deref(), &mut errors);
+                let mut clipboard = Clipboard {
+                    own: own.as_deref(),
+                    pasted: pasted.as_ref().map(|(_, t)| t.as_str()),
+                    for_section: pasted
+                        .as_ref()
+                        .and_then(|(who, _)| who.strip_prefix("scene_settings:")),
+                    wanted: &mut wanted,
+                };
+                section_card(u, s, &mut ctx, searching, &mut clipboard, &mut errors);
             }
             let other_matches = unowned.iter().any(|k| {
                 query
@@ -437,6 +485,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         });
     if let Some(edited) = other_edit {
         next.environment = edited.environment;
+    }
+    if wanted.is_some() {
+        ui.clipboard_wanted = wanted;
     }
     for e in errors {
         ui.error(e);

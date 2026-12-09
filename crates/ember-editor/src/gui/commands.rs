@@ -2437,6 +2437,35 @@ pub fn assign_material(core: &mut EditorCore, ui: &mut UiState, id: EntityId, pa
     });
 }
 
+/// A material dropped on one primitive of a model (the part under the
+/// cursor): it goes into that primitive's material slot, so the rest of the
+/// model keeps its materials. Holding Shift while dropping (`primitive`
+/// `None`), a mesh with one primitive, or a built-in shape takes it as the
+/// whole mesh's material ([`assign_material`]).
+pub fn drop_material(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    id: EntityId,
+    primitive: Option<usize>,
+    path: &str,
+) {
+    let Some(primitive) = primitive else {
+        assign_material(core, ui, id, path);
+        return;
+    };
+    let r = core.assign_material_slot(id, primitive, path);
+    let name = core.active_world().name(id);
+    ui.report(r, |slot| {
+        if *slot {
+            format!(
+                "{path} assigned to primitive {primitive} of {name} (hold Shift while dropping for the whole mesh)"
+            )
+        } else {
+            format!("{path} assigned")
+        }
+    });
+}
+
 /// Whether a dropped asset of this path applies to the object under the
 /// cursor (scripts, materials and sounds) rather than being placed at the
 /// drop point.
@@ -2593,6 +2622,47 @@ mod tests {
         ] {
             assert!(!drop_applies_to_hit(p), "{p}");
         }
+        // The scene view says where a material goes.
+        let part = super::super::viewport::drop_badge("m/Moss.material.ron", false);
+        assert!(
+            part.contains("part under the cursor") && part.contains("Shift"),
+            "{part}"
+        );
+        let whole = super::super::viewport::drop_badge("m/Moss.material.ron", true);
+        assert!(whole.contains("whole mesh"), "{whole}");
+        assert!(
+            super::super::viewport::drop_badge("m/rock.glb", true)
+                .contains("Drop to place rock.glb")
+        );
+    }
+
+    #[test]
+    fn a_dropped_material_reports_the_slot_it_filled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        core.create_material("art/red.material.ron", None, false)
+            .unwrap();
+        let cube = core
+            .edit("cube", |w, _| {
+                let id = w.spawn_named("Cube");
+                w.insert(
+                    id,
+                    MeshRenderer::primitive(Primitive::Cube, Material::default()),
+                )
+                .map_err(|e| EditorError::Invalid(e.to_string()))?;
+                Ok(id)
+            })
+            .unwrap();
+        // A built-in shape has one part: the material goes on whole.
+        drop_material(&mut core, &mut ui, cube, Some(0), "art/red.material.ron");
+        let (msg, err, _) = ui.status.clone().unwrap();
+        assert!(!err && msg == "art/red.material.ron assigned", "{msg}");
+        // A primitive the mesh does not have is reported, nothing changes.
+        let depth = core.history.undo_len();
+        drop_material(&mut core, &mut ui, cube, Some(3), "art/red.material.ron");
+        assert!(ui.status.clone().unwrap().1);
+        assert_eq!(core.history.undo_len(), depth);
     }
 
     #[test]

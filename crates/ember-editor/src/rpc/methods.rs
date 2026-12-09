@@ -91,6 +91,16 @@ pub fn frame_stats_json(stats: &ember_runtime::renderer::FrameStats) -> Value {
             .iter()
             .map(|t| json!({"name": t.name, "ms": t.ms}))
             .collect::<Vec<_>>()),
+        "gpu_details": stats.gpu_details.as_ref().map(|p| p
+            .iter()
+            .map(|t| {
+                let group = ember_runtime::renderer::GPU_DETAILS
+                    .iter()
+                    .find(|(n, _)| *n == t.name)
+                    .and_then(|(_, g)| ember_runtime::renderer::GPU_PASS_GROUPS.get(*g));
+                json!({"name": t.name, "group": group, "ms": t.ms})
+            })
+            .collect::<Vec<_>>()),
     })
 }
 
@@ -575,7 +585,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "render.stats",
         params: "",
-        doc: "Statistics of the last rendered frame (the viewport, or the last render.screenshot in headless mode): {draw_calls, triangles, gpu_ms, gpu_passes: [{name, ms}] or null without GPU timestamp support}.",
+        doc: "Statistics of the last rendered frame (the viewport, or the last render.screenshot in headless mode): {draw_calls, triangles, gpu_ms, gpu_passes: [{name, ms}] or null without GPU timestamp support, gpu_details: [{name, group, ms}] (each shadow cascade, local-light shadows and, where the GPU times inside passes, the forward pass's draw groups)}.",
     },
     MethodDoc {
         name: "profiler.start",
@@ -624,8 +634,8 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "material.assign",
-        params: "id: int, path: string",
-        doc: "Make a material asset the material of an entity's mesh renderer (one undo step): per-primitive slots are cleared and the inline tint (base colour, emissive, fading alpha mode) is reset so the object looks like the asset. Returns {path, replaced_slots}.",
+        params: "id: int, path: string, primitive?: int",
+        doc: "Make a material asset the material of an entity's mesh renderer (one undo step): per-primitive slots are cleared and the inline tint (base colour, emissive, fading alpha mode) is reset so the object looks like the asset. With `primitive`, only that primitive's material slot is set (what dropping a material on a model part in the scene view does; a single-primitive mesh takes it whole). Returns {path, replaced_slots} or {path, primitive, slot: bool}.",
     },
     MethodDoc {
         name: "material.extract_gltf",
@@ -2079,6 +2089,18 @@ pub fn dispatch(
         "material.assign" => {
             let id = req_id(p, "id")?;
             let path = req_str(p, "path")?;
+            if let Some(primitive) = p.get("primitive").filter(|v| !v.is_null()) {
+                let primitive = primitive
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| {
+                        RpcError::invalid_params("`primitive` must be a non-negative integer")
+                    })?;
+                let slot = core
+                    .assign_material_slot(id, primitive, path)
+                    .map_err(from_editor)?;
+                return Ok(json!({"path": path, "primitive": primitive, "slot": slot}));
+            }
             let replaced = core.assign_material(id, path).map_err(from_editor)?;
             Ok(json!({"path": path, "replaced_slots": replaced}))
         }

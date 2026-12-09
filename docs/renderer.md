@@ -391,7 +391,15 @@ off by default.
 outline passes (instances included; full-screen passes are not counted), and `gpu_passes`
 holds the GPU time of seven pass groups (`GPU_PASS_GROUPS`: shadows, depth prepass, ambient
 occlusion, opaque & transparent, particles, post (exposure, bloom, DoF), tone map & output).
-A pass added to `encode_passes` counts towards the group it is encoded in. `cpu` holds the
+A pass added to `encode_passes` counts towards the group it is encoded in. `gpu_details` times
+the passes inside the groups that usually dominate (`GPU_DETAILS`): every shadow cascade and
+the local-light shadow atlas (separate passes, measured wherever the groups are), and the
+forward pass's draw groups (opaque, outlines, sky & fog, transparent), which share one render
+pass and are measured only where the device writes timestamps inside passes
+(`TIMESTAMP_QUERY_INSIDE_PASSES`; not with marker passes). A frame lists the details it drew
+(no cascades without a shadowing sun); detail timestamps follow the group marks in the same
+query set and a frame resolves only the queries it wrote. Like the groups, nothing of this
+runs while timing is off. `cpu` holds the
 wall-clock time of the renderer's CPU phases (`renderer: prepare` with its sub-phases
 `prepare: collect draws`, `prepare: shadow batches` and `prepare: uploads & effects`,
 `renderer: encode`, `renderer: submit`), always measured; the runtime forwards it to the

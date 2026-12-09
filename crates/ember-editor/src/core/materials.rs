@@ -779,6 +779,63 @@ impl EditorCore {
         Ok(slots)
     }
 
+    /// Makes a material asset the material of one primitive of an
+    /// entity's model mesh (its material slot `primitive`, see
+    /// [`MeshRenderer::material_slots`]), as one undo step. The other
+    /// primitives keep their materials. A mesh with a single primitive (and
+    /// a built-in shape) takes it as its whole material
+    /// ([`EditorCore::assign_material`]). Returns whether only the slot was
+    /// set.
+    pub fn assign_material_slot(
+        &mut self,
+        id: EntityId,
+        primitive: usize,
+        path: &str,
+    ) -> EditorResult<bool> {
+        let path = lookdev::material_path(path).map_err(|e| invalid(e.to_string()))?;
+        self.read_material(&path)?;
+        let world = self.active_world();
+        let Some(mr) = world.get::<MeshRenderer>(id) else {
+            return Err(invalid(format!(
+                "{} has no mesh to put a material on",
+                if world.contains(id) {
+                    world.name(id)
+                } else {
+                    format!("entity {}", id.0)
+                }
+            )));
+        };
+        let count = match &mr.mesh {
+            MeshSource::Gltf { path: model, node } => self
+                .model_materials(model)?
+                .nodes
+                .get(*node)
+                .map_or(0, Vec::len),
+            MeshSource::Primitive(_) => 1,
+        };
+        drop(mr);
+        if primitive >= count.max(1) {
+            return Err(invalid(format!(
+                "{} has {count} primitive(s); there is no primitive {primitive}",
+                self.active_world().name(id)
+            )));
+        }
+        if count <= 1 {
+            self.assign_material(id, &path)?;
+            return Ok(false);
+        }
+        self.edit("Assign material to slot", move |w, _| {
+            if let Some(mut mr) = w.get_mut::<MeshRenderer>(id) {
+                if mr.material_slots.len() <= primitive {
+                    mr.material_slots.resize(primitive + 1, None);
+                }
+                mr.material_slots[primitive] = Some(path);
+            }
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
     /// Reads and parses a material asset.
     pub fn read_material(&self, path: &str) -> EditorResult<Material> {
         let path = lookdev::material_path(path).map_err(|e| invalid(e.to_string()))?;
@@ -1066,6 +1123,122 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    /// A project with a model whose one mesh has two primitives (two
+    /// cubes, the second 3 m along +X) with their own glTF materials.
+    fn two_part_project() -> (tempfile::TempDir, EditorCore, EntityId) {
+        use ember_runtime::renderer::MeshData;
+        use ember_runtime::renderer::glb::{GlbBuilder, GlbMaterial, GlbNode, PrimitiveAttributes};
+        let mut b = GlbBuilder::new();
+        let red = b.add_material(GlbMaterial {
+            name: "Red".into(),
+            ..GlbMaterial::default()
+        });
+        let blue = b.add_material(GlbMaterial {
+            name: "Blue".into(),
+            ..GlbMaterial::default()
+        });
+        let left = MeshData::cube(1.0);
+        let mut right = MeshData::cube(1.0);
+        for v in &mut right.vertices {
+            v.position[0] += 3.0;
+        }
+        let mesh = b.add_mesh(
+            "Pair",
+            &[
+                (&left, Some(red), PrimitiveAttributes::default()),
+                (&right, Some(blue), PrimitiveAttributes::default()),
+            ],
+        );
+        let node = b.add_node(GlbNode {
+            name: "Pair".into(),
+            mesh: Some(mesh),
+            ..GlbNode::default()
+        });
+        b.set_scene_roots(vec![node]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.new_scene("scenes/empty.scene.ron", "Empty").unwrap();
+        core.write_asset_bytes("models/pair.glb", &b.to_glb().unwrap())
+            .unwrap();
+        let root = core.import_model("models/pair.glb", None, None).unwrap();
+        let mesh = mesh_entities(&core, root)[0];
+        (dir, core, mesh)
+    }
+
+    #[test]
+    fn a_material_goes_onto_the_primitive_under_the_ray() {
+        use ember_runtime::core::glam::Vec3;
+        let (_d, mut core, mesh) = two_part_project();
+        let at = core.active_world().global_transform(mesh).translation();
+        // The triangle-exact cast knows which primitive it hit.
+        let left = core
+            .raycast_surface(at + Vec3::new(0.0, 0.0, 5.0), Vec3::NEG_Z, &[], false)
+            .unwrap();
+        assert_eq!((left.entity, left.primitive), (Some(mesh), Some(0)));
+        let right = core
+            .raycast_surface(at + Vec3::new(3.0, 0.0, 5.0), Vec3::NEG_Z, &[], false)
+            .unwrap();
+        assert_eq!((right.entity, right.primitive), (Some(mesh), Some(1)));
+        let ground = core
+            .raycast_surface(Vec3::new(50.0, 5.0, 0.0), Vec3::NEG_Y, &[], true)
+            .unwrap();
+        assert_eq!((ground.entity, ground.primitive), (None, None));
+
+        let mat = core
+            .create_material("materials/gold.material.ron", None, false)
+            .unwrap();
+        let undo = core.history.undo_len();
+        assert!(core.assign_material_slot(mesh, 1, &mat).unwrap());
+        assert_eq!(core.history.undo_len(), undo + 1, "one undo step");
+        let mr = MeshRenderer::clone(&core.active_world().get::<MeshRenderer>(mesh).unwrap());
+        assert_eq!(mr.material_slots, vec![None, Some(mat.clone())]);
+        assert_eq!(
+            mr.material_asset, None,
+            "the other primitive keeps its material"
+        );
+        // Refused: a primitive the mesh does not have, a missing material,
+        // an entity without a mesh.
+        assert!(core.assign_material_slot(mesh, 2, &mat).is_err());
+        assert!(
+            core.assign_material_slot(mesh, 0, "materials/none.material.ron")
+                .is_err()
+        );
+        let empty = core.edit("e", |w, _| Ok(w.spawn_named("Empty"))).unwrap();
+        assert!(core.assign_material_slot(empty, 0, &mat).is_err());
+        core.undo().unwrap();
+        core.undo().unwrap();
+        assert!(
+            core.active_world()
+                .get::<MeshRenderer>(mesh)
+                .unwrap()
+                .material_slots
+                .is_empty()
+        );
+        // A built-in shape has one part: it takes the material whole.
+        let cube = core
+            .edit("cube", |w, _| {
+                let cube = w.spawn_named("Cube");
+                w.insert(
+                    cube,
+                    MeshRenderer::primitive(
+                        ember_runtime::core::Primitive::Cube,
+                        Material::default(),
+                    ),
+                )
+                .map_err(|e| invalid(e.to_string()))?;
+                Ok(cube)
+            })
+            .unwrap();
+        assert!(!core.assign_material_slot(cube, 0, &mat).unwrap());
+        assert_eq!(
+            core.active_world()
+                .get::<MeshRenderer>(cube)
+                .unwrap()
+                .material_asset,
+            Some(mat)
+        );
     }
 
     fn crate_project() -> (tempfile::TempDir, EditorCore, String) {

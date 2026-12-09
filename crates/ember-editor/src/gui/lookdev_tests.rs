@@ -451,3 +451,47 @@ fn undoing_a_settings_edit_sticks_while_the_panel_is_open() {
     assert!(!h.core.settings.environment.fog.enabled, "the undo stuck");
     assert!(h.core.history.redo_label().is_some());
 }
+
+#[test]
+fn paste_settings_reads_text_copied_in_another_editor() {
+    let mut h = scene_settings();
+    // "Copy settings" in another editor: only the system clipboard has it.
+    let mut other = ember_runtime::core::scene::SceneSettings::default();
+    other.environment.bloom.intensity = 0.42;
+    let bloom = super::scene_settings::sections::SECTIONS
+        .iter()
+        .find(|s| s.id == "bloom")
+        .unwrap();
+    let text = super::scene_settings::section::clipboard_text(bloom, &other);
+    // Paste settings in the card's ⋮ menu asks the app for the clipboard.
+    super::scene_settings::set_search_text(&h.ctx, "bloom");
+    h.idle();
+    h.idle();
+    let menu = h
+        .find(super::icons::DOTS_THREE_VERTICAL)
+        .expect("the card menu");
+    h.click(menu.center());
+    h.idle();
+    let paste = h.find_containing("Paste settings").expect("Paste settings");
+    h.click(paste.center());
+    h.idle();
+    assert_eq!(
+        h.ui.clipboard_wanted.as_deref(),
+        Some("scene_settings:bloom")
+    );
+    // The app read the system clipboard; the next frame applies it.
+    h.ui.clipboard_wanted = None;
+    h.ui.clipboard_text = Some(("scene_settings:bloom".into(), text));
+    h.idle();
+    assert_eq!(h.core.settings.environment.bloom.intensity, 0.42);
+    assert!(h.ui.clipboard_text.is_none(), "used once");
+    // Anything else on the clipboard is refused with a message.
+    let before = h.core.settings.clone();
+    for junk in ["hello", "[1, 2]", &"x".repeat(100_000)] {
+        h.ui.clipboard_text = Some(("scene_settings:bloom".into(), junk.to_string()));
+        h.idle();
+        assert_eq!(h.core.settings, before, "{junk:.20} was pasted");
+        assert!(h.ui.status.as_ref().is_some_and(|(_, err, _)| *err));
+    }
+    super::scene_settings::set_search_text(&h.ctx, "");
+}
