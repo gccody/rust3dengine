@@ -31,24 +31,29 @@
 //! The geometric checks run on the edited world (no physics world exists outside play
 //! mode), on the colliders' real shapes, placed as the physics places them (see
 //! `trigger_geometry`): boxes turned any way, spheres, capsules and cylinders.
-//! A floor is made of the upward-facing parts of a fixed solid: the top faces of a box
-//! (a ramp's slope), the cap of a cylinder, or the upward triangles of a mesh collider
-//! (a triangle mesh, convex hull or heightfield: an imported level). How far a trigger
-//! reaches above a floor is the most any point of its top sticks out above the floor
-//! directly under it, found exactly per floor triangle or face, so a dip of any width
-//! under the trigger counts and an uneven floor is only blamed where even its lowest
-//! point under the trigger hides it. A floor must cover the trigger's whole footprint
-//! (a pit under a narrow bridge is reached from the side, and a floor of several
-//! separate colliders is not judged). A collider belongs to the nearest rigid body among
-//! its entity and its ancestors (as in physics), so only colliders of fixed bodies, or
-//! of none, count as floors.
+//! The floor is the upward-facing parts of every fixed solid under the trigger: the top
+//! faces of a box (a ramp's slope), a cylinder's cap, a ball's or capsule's curve, or the
+//! upward triangles of a mesh collider (a triangle mesh, convex hull or heightfield: an
+//! imported level). Several colliders make one floor (tiles of any sizes side by side,
+//! overlapping, or less than a millimetre apart), and where one lies over another (a rug
+//! on the floor) only the top one counts. How far a trigger reaches above the floor is
+//! the most any point of its top sticks out above the floor directly under it, found
+//! exactly per floor triangle or face, so a dip of any width under the trigger counts and
+//! an uneven floor is only blamed where even its lowest point under the trigger hides it.
+//! The floor must cover the trigger's whole footprint (a pit under a narrow bridge, or a
+//! gap between tiles a foot fits in, is a way in from the side). A collider belongs to the
+//! nearest rigid body among its entity and its ancestors (as in physics), so only
+//! colliders of fixed bodies, or of none, count as floors. "Buried" is reported inside any
+//! solid shape (box, ball, capsule or cylinder) by more than the contact margin.
 //!
-//! What remains approximate errs on the side of saying nothing: round floors are
-//! measured by an inscribed 32-sided outline (a trigger reaching into the outermost 0.5 %
-//! of the radius is not judged), floor parts more than `SUNK_LIMIT` above or
-//! `FLOOR_BELOW` below the trigger are cut away (they are a ceiling or a way in), and "buried"
-//! is only reported inside a solid box (a sphere or capsule solid is rarely a block a
-//! trigger hides in).
+//! What is left of approximation errs on the side of saying nothing and stays below what
+//! the checks can tell apart: round floors are measured by inscribed facets within
+//! 0.25 mm of the true surface (up to a radius of 26 m; 1 mm at 100 m), against a skin of
+//! 2 cm and a slack of 1 cm at the floor's edge. Floor parts more than `SUNK_LIMIT` above
+//! or `FLOOR_BELOW` below the trigger are cut away on purpose (they are a ceiling or a way
+//! in). Overlapping parts of the floor are cut apart only up to 16384 pieces of one
+//! triangle mesh (or 16384 fragments in all) under one trigger; beyond that, as under a kill
+//! zone spanning a whole level, a lower layer still counts where it overlaps a higher one.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -62,7 +67,9 @@ use ember_runtime::core::{
 use ember_runtime::physics::{MeshGeometry, MeshProvider, collider_geometry, convex_hull_mesh};
 use serde_json::{Value as Json, json};
 
-use super::trigger_geometry::{Kind, Piece, Shape, covers, piece_reach};
+use super::trigger_geometry::{
+    Kind, Piece, SEAM_GAP, Shape, Window, covers, piece_reach, top_parts,
+};
 use super::{EditorCore, EditorResult, find_lint, invalid};
 
 /// How high above the floor [`reach_up`] makes a trigger reach by default (m): well
@@ -96,6 +103,11 @@ const NO_SIZE: f32 = 1e-3;
 /// on (m).
 const FLOOR_BELOW: f32 = 0.05;
 
+/// A capsule or cylinder trigger can be made to reach up when its axis is at least this
+/// steep (the `y` of its unit direction): as steep as the steepest axis of a box always is
+/// (`1 / √3`), so growing it raises it more than it widens it.
+pub const STEEPEST_AXIS: f32 = 0.577;
+
 /// Most heightfield cells one footprint is measured against; a trigger covering more
 /// (a kill zone under a whole terrain) is not judged against the terrain.
 const MAX_FOOTPRINT_CELLS: usize = 1 << 16;
@@ -123,6 +135,9 @@ pub enum TriggerProblemKind {
         surface: f32,
         /// The character skin it was compared with (m).
         skin: f32,
+        /// [`reach_up`] can stretch it: a box, a ball, or a capsule or cylinder standing
+        /// at least as steeply as [`STEEPEST_AXIS`] (a lying one would grow sideways).
+        stretchable: bool,
     },
     /// Its script reacts only to entities carrying `tag`, and nothing does.
     NoTarget {
@@ -154,7 +169,13 @@ impl TriggerProblem {
 
     /// `true` when [`reach_up`] can fix it.
     pub fn fixable(&self) -> bool {
-        matches!(self.kind, TriggerProblemKind::UnderFeet { .. })
+        matches!(
+            self.kind,
+            TriggerProblemKind::UnderFeet {
+                stretchable: true,
+                ..
+            }
+        )
     }
 
     /// A sentence for the inspector and the console, naming entities from `world`.
@@ -173,7 +194,11 @@ impl TriggerProblem {
                 world.name(*under)
             ),
             TriggerProblemKind::UnderFeet {
-                floor, reach, skin, ..
+                floor,
+                reach,
+                skin,
+                stretchable,
+                ..
             } => {
                 let floor = world.name(*floor);
                 let place = if reach.abs() < 0.005 {
@@ -183,13 +208,22 @@ impl TriggerProblem {
                 } else {
                     format!("only {} cm above the top of `{floor}`", cm(*reach))
                 };
+                let fix = if *stretchable {
+                    format!(
+                        "Make it reach up: the invisible trigger then sticks out {} cm and the \
+                         mesh keeps its look.",
+                        cm(DEFAULT_REACH)
+                    )
+                } else {
+                    "Its length lies flat, so it cannot be stretched upwards: stand it up or \
+                     give it a box collider, then make it reach up."
+                        .to_string()
+                };
                 format!(
                     "This trigger never fires for a character standing on the floor: its top is \
                      {place}, and a character controller keeps {} cm above what it stands on, \
-                     so a character walking on `{floor}` never touches it. Make it reach up: the \
-                     invisible trigger then sticks out {} cm and the mesh keeps its look.",
+                     so a character walking on `{floor}` never touches it. {fix}",
                     cm(*skin),
-                    cm(DEFAULT_REACH)
                 )
             }
             TriggerProblemKind::NoTarget { tag } => format!(
@@ -257,17 +291,10 @@ fn solids(world: &World, inactive: &ember_core::IdSet) -> Vec<(EntityId, Shape)>
         .collect()
 }
 
-/// Whether `inner` lies inside the solid box `solid` by more than `margin` on every face.
+/// Whether `inner` lies inside the solid `solid` (any shape) by more than `margin`
+/// everywhere: inside the solid shrunk by the margin on every side.
 fn buried_in(solid: &Shape, inner: &Shape, margin: f32) -> bool {
-    let Kind::Box { half } = solid.kind else {
-        return false;
-    };
-    (0..3).all(|k| {
-        [1.0f32, -1.0].iter().all(|sign| {
-            let n = solid.axes[k] * *sign;
-            inner.support(n) < n.dot(solid.center) + half[k] - margin
-        })
-    })
+    solid.shrunk(margin).contains(inner)
 }
 
 /// The skin of the world's character controllers: the largest `offset` of an active one
@@ -439,6 +466,9 @@ impl MeshShape {
 struct MeshSolid {
     id: EntityId,
     shape: MeshShape,
+    /// Its upward triangles may lie over each other (a triangle mesh: a bridge over its
+    /// own ground); convex hulls and heightfields never do.
+    self_overlapping: bool,
     /// World to collider space (scaled as the physics scales it).
     to_local: Mat4,
     /// Collider to world space.
@@ -446,16 +476,15 @@ struct MeshSolid {
 }
 
 impl MeshSolid {
-    /// The upward triangles over the plan-view box `min..max` (world x and z), clipped to
-    /// the heights `lo..hi`.
-    fn pieces(&self, min: Vec3, max: Vec3, lo: f32, hi: f32, out: &mut Vec<Piece>) {
+    /// The upward triangles in `win`, clipped to its heights.
+    fn pieces(&self, win: &Window, out: &mut Vec<Piece>) {
         let mut a = Vec3::splat(f32::INFINITY);
         let mut b = Vec3::splat(f32::NEG_INFINITY);
         for i in 0..8 {
             let corner = Vec3::new(
-                if i & 1 == 0 { min.x } else { max.x },
-                if i & 2 == 0 { lo } else { hi },
-                if i & 4 == 0 { min.z } else { max.z },
+                if i & 1 == 0 { win.min.x } else { win.max.x },
+                if i & 2 == 0 { win.lo } else { win.hi },
+                if i & 4 == 0 { win.min.z } else { win.max.z },
             );
             let p = self.to_local.transform_point3(corner);
             a = a.min(p);
@@ -466,7 +495,7 @@ impl MeshSolid {
         }
         self.shape.triangles_in(a, b, |[p, q, r]| {
             let tri = [p, q, r].map(|v| self.to_world.transform_point3(v));
-            if let Some(piece) = Piece::new(tri.to_vec()).and_then(|t| t.clipped(lo, hi)) {
+            if let Some(piece) = Piece::new(tri.to_vec()).and_then(|t| t.clipped(win.lo, win.hi)) {
                 out.push(piece);
             }
         });
@@ -515,9 +544,14 @@ fn mesh_solids(
             if !to_local.is_finite() {
                 return None;
             }
+            let self_overlapping = matches!(
+                shape,
+                MeshColliderShape::TriMesh { .. } | MeshColliderShape::TriangleList { .. }
+            );
             Some(MeshSolid {
                 id,
                 shape: MeshShape::of(&shape, meshes)?,
+                self_overlapping,
                 to_local,
                 to_world,
             })
@@ -547,74 +581,91 @@ impl Surroundings {
         }
     }
 
-    /// The pieces of the floor `floor` under `shape`, clipped to the heights `lo..hi`.
-    fn floor_pieces(&self, floor: EntityId, shape: &Shape, lo: f32, hi: f32) -> Vec<Piece> {
-        let mut out = Vec::new();
-        if let Some((_, solid)) = self.solids.iter().find(|(s, _)| *s == floor) {
-            let mut all = Vec::new();
-            solid.floor_pieces(&mut all);
-            out.extend(all.iter().filter_map(|p| p.clipped(lo, hi)));
-        } else if let Some(mesh) = self.meshes.iter().find(|m| m.id == floor) {
-            let (min, max) = plan_bounds(shape);
-            mesh.pieces(min, max, lo, hi, &mut out);
+    /// The floor under `shape`: the upward parts of every static solid other than
+    /// `except` in its footprint (grown by [`SEAM_GAP`]) between the heights `lo..hi`, each
+    /// with the index of its collider in `floors`.
+    fn floor_pieces(
+        &self,
+        except: EntityId,
+        shape: &Shape,
+        lo: f32,
+        hi: f32,
+    ) -> (Vec<EntityId>, Vec<(usize, Piece)>, Vec<usize>) {
+        let win = Window::around(shape, 2.0 * SEAM_GAP, lo, hi);
+        let mut floors = Vec::new();
+        let mut pieces = Vec::new();
+        let mut self_overlapping = Vec::new();
+        let mut scratch = Vec::new();
+        let take = |id: EntityId,
+                    scratch: &mut Vec<Piece>,
+                    floors: &mut Vec<EntityId>,
+                    pieces: &mut Vec<(usize, Piece)>| {
+            if !scratch.is_empty() {
+                pieces.extend(scratch.drain(..).map(|p| (floors.len(), p)));
+                floors.push(id);
+            }
+        };
+        for (id, solid) in self.solids.iter().filter(|(id, _)| *id != except) {
+            solid.floor_pieces(&win, &mut scratch);
+            take(*id, &mut scratch, &mut floors, &mut pieces);
         }
-        out
+        for mesh in self.meshes.iter().filter(|m| m.id != except) {
+            mesh.pieces(&win, &mut scratch);
+            if mesh.self_overlapping && !scratch.is_empty() {
+                self_overlapping.push(floors.len());
+            }
+            take(mesh.id, &mut scratch, &mut floors, &mut pieces);
+        }
+        (floors, pieces, self_overlapping)
     }
 
-    /// Every floor candidate under `shape` other than `except`, in ascending id order.
-    fn floor_ids(&self, except: EntityId) -> Vec<EntityId> {
-        let mut ids: Vec<EntityId> = self
-            .solids
-            .iter()
-            .map(|(id, _)| *id)
-            .chain(self.meshes.iter().map(|m| m.id))
-            .filter(|id| *id != except)
-            .collect();
-        ids.sort();
-        ids
+    /// The top of the floor under `shape` between the heights `lo..hi` ([`top_parts`]),
+    /// with the collider of each part.
+    fn floor_top(
+        &self,
+        except: EntityId,
+        shape: &Shape,
+        lo: f32,
+        hi: f32,
+    ) -> Vec<(EntityId, Piece)> {
+        let (floors, pieces, self_overlapping) = self.floor_pieces(except, shape, lo, hi);
+        top_parts(pieces, &self_overlapping)
+            .into_iter()
+            .map(|(i, p)| (floors[i], p))
+            .collect()
     }
 }
 
-/// The plan-view bounding box of a shape (x and z; y is unused).
-fn plan_bounds(shape: &Shape) -> (Vec3, Vec3) {
-    (
-        Vec3::new(
-            -shape.support(Vec3::NEG_X),
-            0.0,
-            -shape.support(Vec3::NEG_Z),
-        ),
-        Vec3::new(shape.support(Vec3::X), 0.0, shape.support(Vec3::Z)),
-    )
-}
-
-/// How far `shape` reaches above the floor whose pieces are `pieces` (m): the most any part
-/// of its top sticks out above them. `None` when no piece lies under it.
-fn reach_over(shape: &Shape, pieces: &[Piece]) -> Option<f32> {
+/// How far `shape` reaches above the floor whose top is `top` (m): the most any part of
+/// its top sticks out above the part of the floor under it, and the collider of that part.
+/// `None` when no part lies under it.
+fn reach_over(shape: &Shape, top: &[(EntityId, Piece)]) -> Option<(EntityId, f32)> {
     let mut scratch = Vec::new();
-    pieces
-        .iter()
-        .filter_map(|p| piece_reach(shape, p, &mut scratch))
-        .reduce(f32::max)
+    top.iter()
+        .filter_map(|(id, p)| piece_reach(shape, p, &mut scratch).map(|r| (*id, r)))
+        .reduce(|a, b| if b.1 > a.1 { b } else { a })
 }
 
-/// The floor `shape` lies on (or is sunk into) and how far it reaches above it: of the
-/// floors that cover its whole footprint within the height window (a little below its
-/// bottom to [`SUNK_LIMIT`] above its top), the one it reaches least above.
+/// The floor `shape` lies on (or is sunk into) and how far it reaches above it. The floor
+/// is everything solid and static in the height window (a little below its bottom to
+/// [`SUNK_LIMIT`] above its top) under its footprint, so a floor of several tiles counts
+/// as one; together they must cover the whole footprint ([`covers`]). The collider
+/// returned is the one under the part of the trigger that reaches highest.
 fn floor_under(scene: &Surroundings, id: EntityId, shape: &Shape) -> Option<(EntityId, f32)> {
     let (lo, hi) = (shape.bottom() - FLOOR_BELOW, shape.top() + SUNK_LIMIT);
-    let mut best: Option<(EntityId, f32)> = None;
-    for floor in scene.floor_ids(id) {
-        let pieces = scene.floor_pieces(floor, shape, lo, hi);
-        if pieces.is_empty() || !covers(&pieces, shape, COVER_SLACK) {
-            continue;
-        }
-        if let Some(reach) = reach_over(shape, &pieces)
-            && best.is_none_or(|(_, r)| reach < r)
-        {
-            best = Some((floor, reach));
-        }
+    let (floors, pieces, self_overlapping) = scene.floor_pieces(id, shape, lo, hi);
+    if pieces.is_empty() {
+        return None;
     }
-    best
+    let plain: Vec<Piece> = pieces.iter().map(|(_, p)| p.clone()).collect();
+    if !covers(&plain, shape, COVER_SLACK) {
+        return None;
+    }
+    let top: Vec<(EntityId, Piece)> = top_parts(pieces, &self_overlapping)
+        .into_iter()
+        .map(|(i, p)| (floors[i], p))
+        .collect();
+    reach_over(shape, &top)
 }
 
 /// Checks the shape and place of the trigger on `id` (`None` when it is fine, not a
@@ -660,6 +711,7 @@ fn check_with(world: &World, id: EntityId, scene: &Surroundings) -> Option<Trigg
             reach,
             surface: shape.top() - reach,
             skin: scene.skin,
+            stretchable: growth(&shape).is_some(),
         },
     })
 }
@@ -703,9 +755,12 @@ pub enum ReachUpError {
     /// The entity has no trigger collider.
     #[error("{0} has no trigger collider")]
     NotATrigger(EntityId),
-    /// Only box triggers are stretched.
-    #[error("only box triggers can be made to reach up (this one is a different shape)")]
-    NotABox,
+    /// A capsule or cylinder lying too flat: growing it would lengthen it sideways.
+    #[error(
+        "this trigger's length lies flat, so it cannot be stretched upwards (stand it up or \
+         give it a box collider)"
+    )]
+    Lying,
     /// The trigger's transform is not finite, or scaled to nothing along the axis that
     /// would be stretched.
     #[error("the trigger has no usable size or placement (a scale of 0?)")]
@@ -733,12 +788,81 @@ pub fn reach_up(
     Ok(true)
 }
 
+/// How [`reached_up`] grows a trigger.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Growth {
+    /// A box, along its axis `k` (closest to world up), towards `sign`.
+    Box { k: usize, sign: f32 },
+    /// A capsule or cylinder, along its own axis, towards `sign`.
+    Axis { sign: f32 },
+    /// A ball, which becomes an upright capsule of the same radius.
+    Ball,
+}
+
+/// How `shape` grows when it is made to reach up (`None`: a capsule or cylinder lying
+/// flatter than [`STEEPEST_AXIS`]).
+fn growth(shape: &Shape) -> Option<Growth> {
+    let sign_of = |v: f32| if v >= 0.0 { 1.0 } else { -1.0 };
+    match shape.kind {
+        Kind::Box { .. } => {
+            let k = (0..3)
+                .max_by(|a, b| shape.axes[*a].y.abs().total_cmp(&shape.axes[*b].y.abs()))
+                .unwrap_or(1);
+            Some(Growth::Box {
+                k,
+                sign: sign_of(shape.axes[k].y),
+            })
+        }
+        Kind::Capsule { .. } | Kind::Cylinder { .. } => {
+            let a = shape.axes[1].y;
+            (a.abs() >= STEEPEST_AXIS).then(|| Growth::Axis { sign: sign_of(a) })
+        }
+        Kind::Sphere { .. } => Some(Growth::Ball),
+    }
+}
+
+/// `shape` grown by `d` metres as `how` says, its lower end staying where it is.
+fn grown(shape: &Shape, how: Growth, d: f32) -> Shape {
+    let mut out = *shape;
+    match (how, &mut out.kind) {
+        (Growth::Box { k, sign }, Kind::Box { half }) => {
+            half[k] += d * 0.5;
+            out.center += shape.axes[k] * (sign * d * 0.5);
+        }
+        (
+            Growth::Axis { sign },
+            Kind::Capsule { half_height, .. } | Kind::Cylinder { half_height, .. },
+        ) => {
+            *half_height += d * 0.5;
+            out.center += shape.axes[1] * (sign * d * 0.5);
+        }
+        (Growth::Ball, Kind::Sphere { radius }) => {
+            out.kind = Kind::Capsule {
+                half_height: d * 0.5,
+                radius: *radius,
+            };
+            out.axes = [Vec3::X, Vec3::Y, Vec3::Z];
+            out.center += Vec3::Y * (d * 0.5);
+        }
+        _ => {}
+    }
+    out
+}
+
 /// The collider [`reach_up`] gives `id` (`None` when it already reaches that high). The
-/// box grows along its own axis that points most nearly up, towards its upper face, so a
-/// turned or tilted trigger keeps its orientation (a slab on a ramp grows away from the
-/// ramp) and its lower face stays where it is. It grows until it sticks out `height` above
-/// the floor it lies on at its highest (or, on no floor, until it is `height` tall). `meshes`
-/// as for [`check_trigger`].
+/// trigger grows upwards and its lower end stays where it is:
+///
+/// * a box along its own axis that points most nearly up, towards its upper face, so a
+///   turned or tilted trigger keeps its orientation (a slab on a ramp grows away from the
+///   ramp) and its width;
+/// * a capsule or cylinder along its own axis (its height grows; it must stand at least
+///   [`STEEPEST_AXIS`] steeply, or it would grow sideways: [`ReachUpError::Lying`]). A
+///   capsule's rounded top moves up with it, so where the floor cut its cap it now has its
+///   full width;
+/// * a ball becomes an upright capsule of the same radius, its lower half where it was.
+///
+/// It grows until it sticks out `height` above the floor it lies on at its highest (or, on
+/// no floor, until it is `height` tall). `meshes` as for [`check_trigger`].
 pub fn reached_up(
     world: &World,
     id: EntityId,
@@ -753,95 +877,140 @@ pub fn reached_up(
         .map(|c| *c)
         .filter(|c| c.is_sensor)
         .ok_or(ReachUpError::NotATrigger(id))?;
-    let ColliderShape::Box { half_extents } = col.shape else {
-        return Err(ReachUpError::NotABox);
-    };
     let (scale, rotation, translation) = world
         .live_global_transform(id)
         .matrix()
         .to_scale_rotation_translation();
     let shape =
         Shape::from_parts(&col, scale, rotation, translation).ok_or(ReachUpError::Degenerate)?;
-    // The collider axis closest to world up, and which of its faces is the upper one.
-    let k = (0..3)
-        .max_by(|a, b| shape.axes[*a].y.abs().total_cmp(&shape.axes[*b].y.abs()))
-        .unwrap_or(1);
-    let sign = if shape.axes[k].y >= 0.0 { 1.0 } else { -1.0 };
-    let s = scale.abs()[k];
-    if !s.is_finite() || s < 1e-6 {
+    let how = growth(&shape).ok_or(ReachUpError::Lying)?;
+    let s = scale.abs();
+    // The scale the grown length is divided by, as the physics scales the collider.
+    let along = match how {
+        Growth::Box { k, .. } => s[k],
+        Growth::Axis { .. } | Growth::Ball => s.y,
+    };
+    if !along.is_finite() || along < 1e-6 || s.x.max(s.z) < 1e-6 {
         return Err(ReachUpError::Degenerate);
     }
-    // `grown(d)`: the trigger with its upper face moved `d` metres out along the axis.
-    let grown = |d: f32| {
-        let mut out = shape;
-        if let Kind::Box { half } = &mut out.kind {
-            half[k] += d * 0.5;
-        }
-        out.center += shape.axes[k] * (sign * d * 0.5);
-        out
-    };
     let scene = Surroundings::of(world, meshes);
-    let floor = match check_with(world, id, &scene) {
+    let on_floor = matches!(
+        check_with(world, id, &scene),
         Some(TriggerProblem {
-            kind: TriggerProblemKind::UnderFeet { floor, .. },
+            kind: TriggerProblemKind::UnderFeet { .. },
             ..
-        }) => Some(floor),
-        _ => None,
-    };
+        })
+    );
     let bottom = shape.bottom();
-    // How high the grown trigger reaches; the floor's pieces are gathered under the
-    // largest trigger tried, which covers every smaller one.
-    let reach_of = |d: f32, pieces: &[Piece]| match floor {
-        Some(_) => reach_over(&grown(d), pieces),
-        None => Some(grown(d).top() - bottom),
-    };
-    let pieces_for = |d: f32| match floor {
-        Some(f) => {
-            let g = grown(d);
-            scene.floor_pieces(f, &g, bottom - FLOOR_BELOW, g.top() + SUNK_LIMIT)
+    // How high the grown trigger reaches; the floor's top is gathered under the largest
+    // trigger tried, which covers every smaller one.
+    let reach_of = |d: f32, top: &[(EntityId, Piece)]| {
+        let g = grown(&shape, how, d);
+        if on_floor {
+            reach_over(&g, top).map(|(_, r)| r)
+        } else {
+            Some(g.top() - bottom)
         }
-        None => Vec::new(),
     };
-    let start = reach_of(0.0, &pieces_for(0.0)).unwrap_or(f32::NEG_INFINITY);
+    let top_for = |d: f32| {
+        if on_floor {
+            let g = grown(&shape, how, d);
+            scene.floor_top(id, &g, bottom - FLOOR_BELOW, g.top() + SUNK_LIMIT)
+        } else {
+            Vec::new()
+        }
+    };
+    let start = reach_of(0.0, &top_for(0.0)).unwrap_or(f32::NEG_INFINITY);
     if start >= height - 1e-4 {
         return Ok(None);
     }
     // Bracket, then bisect: the reach grows with the trigger.
     let mut hi = (height - start.max(-height)).max(1e-3);
-    let mut pieces = pieces_for(hi);
+    let mut top = top_for(hi);
     let mut tries = 0;
-    while reach_of(hi, &pieces).is_none_or(|r| r < height) {
+    while reach_of(hi, &top).is_none_or(|r| r < height) {
         hi *= 2.0;
         tries += 1;
         if tries > 30 || hi > 1e5 {
             return Err(ReachUpError::Degenerate);
         }
-        pieces = pieces_for(hi);
+        top = top_for(hi);
     }
     let mut lo = 0.0f32;
     for _ in 0..48 {
         let mid = 0.5 * (lo + hi);
-        if reach_of(mid, &pieces).is_some_and(|r| r >= height) {
+        if reach_of(mid, &top).is_some_and(|r| r >= height) {
             hi = mid;
         } else {
             lo = mid;
         }
     }
-    // In the collider's own (unscaled) units, as the physics scales them.
+    // In the collider's own (unscaled) units, as the physics scales them: sizes along an
+    // axis by that axis's scale, the offset by the scale in the entity's frame.
     let extra = if col.rotation.is_finite() && col.rotation.length() > 0.5 {
         col.rotation.normalize()
     } else {
         Quat::IDENTITY
     };
-    let local = hi / s;
-    let mut half = half_extents.abs();
-    half[k] += local * 0.5;
-    let mut axis = Vec3::ZERO;
-    axis[k] = sign;
-    let shift = (extra * axis) * (hi * 0.5) / scale.abs().max(Vec3::splat(1e-6));
     let mut new = col;
-    new.shape = ColliderShape::Box { half_extents: half };
-    new.offset += shift;
+    let local = hi / along;
+    let (axis, extra) = match (how, col.shape) {
+        (Growth::Box { k, sign }, ColliderShape::Box { half_extents }) => {
+            let mut half = half_extents.abs();
+            half[k] += local * 0.5;
+            new.shape = ColliderShape::Box { half_extents: half };
+            let mut axis = Vec3::ZERO;
+            axis[k] = sign;
+            (axis, extra)
+        }
+        (
+            Growth::Axis { sign },
+            ColliderShape::Capsule {
+                half_height,
+                radius,
+            },
+        ) => {
+            new.shape = ColliderShape::Capsule {
+                half_height: half_height.abs() + local * 0.5,
+                radius,
+            };
+            (Vec3::Y * sign, extra)
+        }
+        (
+            Growth::Axis { sign },
+            ColliderShape::Cylinder {
+                half_height,
+                radius,
+            },
+        ) => {
+            new.shape = ColliderShape::Cylinder {
+                half_height: half_height.abs() + local * 0.5,
+                radius,
+            };
+            (Vec3::Y * sign, extra)
+        }
+        (Growth::Ball, ColliderShape::Sphere { .. }) => {
+            let Kind::Sphere { radius } = shape.kind else {
+                return Err(ReachUpError::Degenerate);
+            };
+            // Upright in the world: the collider turns the entity's rotation back, and
+            // keeps the ball's world radius (capsules scale it by the larger horizontal
+            // scale, balls by the largest).
+            let upright = if rotation.is_finite() {
+                rotation.inverse().normalize()
+            } else {
+                Quat::IDENTITY
+            };
+            new.rotation = upright;
+            new.shape = ColliderShape::Capsule {
+                half_height: local * 0.5,
+                radius: radius / s.x.max(s.z),
+            };
+            (Vec3::Y, upright)
+        }
+        _ => return Err(ReachUpError::Degenerate),
+    };
+    new.offset += (extra * axis) * (hi * 0.5) / s.max(Vec3::splat(1e-6));
     Ok(Some(new))
 }
 
@@ -860,19 +1029,19 @@ pub fn up_in_frame_of(world: &World, id: EntityId) -> Vec3 {
 }
 
 /// The collider **Fit to mesh** gives `old` when the mesh fits in `fitted` (centred on
-/// the entity): `fitted`, except that a box trigger made to reach above its mesh keeps
+/// the entity): `fitted`, except that a trigger made to reach above its mesh keeps
 /// reaching as high (fitting it must not quietly undo [`reach_up`]). `up` is world up in
-/// the entity's frame ([`up_in_frame_of`]): the reach is kept along the collider's axis
-/// closest to it.
+/// the entity's frame ([`up_in_frame_of`]): a box keeps the reach along its axis closest to
+/// it; a capsule or cylinder (or a ball that became a capsule) along its own axis, when
+/// that is the one closest to it. The fitted shape then runs from its own lower end to
+/// the old upper end.
 pub fn fitted_keeping_reach(old: &Collider, fitted: ColliderShape, up: Vec3) -> Collider {
     let mut new = *old;
     new.shape = fitted;
     new.offset = Vec3::ZERO;
-    let (true, ColliderShape::Box { half_extents: was }, ColliderShape::Box { half_extents }) =
-        (old.is_sensor, old.shape, fitted)
-    else {
+    if !old.is_sensor {
         return new;
-    };
+    }
     let extra = if old.rotation.is_finite() && old.rotation.length() > 0.5 {
         old.rotation.normalize()
     } else {
@@ -886,19 +1055,54 @@ pub fn fitted_keeping_reach(old: &Collider, fitted: ColliderShape, up: Vec3) -> 
         .max_by(|a, b| up[*a].abs().total_cmp(&up[*b].abs()))
         .unwrap_or(1);
     let sign = if up[k] >= 0.0 { 1.0 } else { -1.0 };
-    // The old box along that axis, in the collider's frame.
+    // How far each shape reaches from its centre along axis k (round shapes only along
+    // their own axis, Y).
+    let half_along = |shape: ColliderShape| match shape {
+        ColliderShape::Box { half_extents } => Some(half_extents.abs()[k]),
+        ColliderShape::Capsule {
+            half_height,
+            radius,
+        } if k == 1 => Some(half_height.abs() + radius.abs()),
+        ColliderShape::Cylinder { half_height, .. } if k == 1 => Some(half_height.abs()),
+        ColliderShape::Sphere { radius } => Some(radius.abs()),
+        _ => None,
+    };
+    let (Some(was), Some(end)) = (half_along(old.shape), half_along(fitted)) else {
+        return new;
+    };
+    // The old shape along that axis, in the collider's frame.
     let centre = (extra.inverse() * old.offset)[k];
-    let old_end = centre + sign * was[k].abs();
-    let end = half_extents[k].abs();
+    let old_end = centre + sign * was;
     if !old_end.is_finite() || sign * old_end <= end + 1e-4 {
         return new;
     }
-    // From the fitted box's lower face to the old upper face.
-    let mut half = half_extents;
-    half[k] = (sign * old_end + end) * 0.5;
+    // From the fitted shape's lower end to the old upper end.
+    let half = (sign * old_end + end) * 0.5;
+    let shape = match (old.shape, fitted) {
+        (ColliderShape::Box { .. }, ColliderShape::Box { half_extents }) => {
+            let mut h = half_extents;
+            h[k] = half;
+            ColliderShape::Box { half_extents: h }
+        }
+        (
+            ColliderShape::Capsule { .. } | ColliderShape::Cylinder { .. },
+            ColliderShape::Cylinder { radius, .. },
+        ) => ColliderShape::Cylinder {
+            half_height: half,
+            radius,
+        },
+        (
+            ColliderShape::Capsule { .. } | ColliderShape::Cylinder { .. },
+            ColliderShape::Capsule { radius, .. } | ColliderShape::Sphere { radius },
+        ) if k == 1 => ColliderShape::Capsule {
+            half_height: (half - radius.abs()).max(0.0),
+            radius,
+        },
+        _ => return new,
+    };
     let mut axis = Vec3::ZERO;
     axis[k] = sign * (sign * old_end - end) * 0.5;
-    new.shape = ColliderShape::Box { half_extents: half };
+    new.shape = shape;
     new.offset = extra * axis;
     new
 }
@@ -1550,16 +1754,22 @@ mod tests {
             reach_up(&mut w, squashed, 1.0, None),
             Err(ReachUpError::Degenerate)
         );
-        let ball = slab(&mut w, 0.05, 0.1);
-        w.get_mut::<Collider>(ball).unwrap().shape = ColliderShape::Sphere { radius: 0.5 };
+        // A capsule lying on its side would only grow longer.
+        let log = slab(&mut w, 0.05, 0.1);
+        *w.get_mut::<Transform>(log).unwrap() = Transform {
+            translation: Vec3::new(4.0, 0.05, 0.0),
+            rotation: Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            ..Transform::default()
+        };
+        w.get_mut::<Collider>(log).unwrap().shape = ColliderShape::Capsule {
+            half_height: 1.0,
+            radius: 0.05,
+        };
+        assert_eq!(reach_up(&mut w, log, 1.0, None), Err(ReachUpError::Lying));
+        w.get_mut::<Collider>(log).unwrap().is_sensor = false;
         assert_eq!(
-            reach_up(&mut w, ball, 1.0, None),
-            Err(ReachUpError::NotABox)
-        );
-        w.get_mut::<Collider>(ball).unwrap().is_sensor = false;
-        assert_eq!(
-            reach_up(&mut w, ball, 1.0, None),
-            Err(ReachUpError::NotATrigger(ball))
+            reach_up(&mut w, log, 1.0, None),
+            Err(ReachUpError::NotATrigger(log))
         );
     }
 
@@ -1937,6 +2147,311 @@ mod tests {
         // Fitted as if it were upright, the reach would be lost.
         let upright = fitted_keeping_reach(&reached, cube, Vec3::Y);
         assert_eq!(upright.shape, cube);
+    }
+
+    /// A fixed box whose top is at `top`, spanning `x0..x1` and `z0..z1`, 2 cm thick.
+    fn tile(w: &mut World, name: &str, x0: f32, x1: f32, z0: f32, z1: f32, top: f32) -> EntityId {
+        solid(
+            w,
+            name,
+            Transform::from_translation(Vec3::new((x0 + x1) * 0.5, top - 0.01, (z0 + z1) * 0.5)),
+            ColliderShape::Box {
+                half_extents: Vec3::new((x1 - x0) * 0.5, 0.01, (z1 - z0) * 0.5),
+            },
+        )
+    }
+
+    /// A floor of tiles of different sizes (no single one under the whole trigger) is
+    /// judged as one floor; a gap between them is a way in.
+    #[test]
+    fn a_floor_of_several_tiles_is_judged_as_one() {
+        let mut w = World::new();
+        let big = tile(&mut w, "Big", -2.0, 2.0, -5.0, 5.0, 0.01);
+        tile(&mut w, "North", 2.0, 6.0, -5.0, 0.0, 0.01);
+        let south = tile(&mut w, "South", 2.0, 6.0, 0.0, 5.0, 0.01);
+        // Flush over the T-junction where the three meet (x 0.5..3.5).
+        let lava = slab(&mut w, 0.005, 0.01);
+        w.get_mut::<Transform>(lava).unwrap().translation.x = 2.0;
+        let p = check_trigger(&w, lava, None);
+        assert!(under_feet(p.clone()).abs() < 1e-4, "{p:?}");
+        assert!(p.unwrap().fixable());
+        // A 5 cm gap along the seam: walked into from below.
+        w.get_mut::<Transform>(south).unwrap().translation.x += 0.05;
+        w.get_mut::<Transform>(south).unwrap().scale.x = 1.0;
+        let north = w
+            .entities()
+            .into_iter()
+            .find(|id| w.name(*id) == "North")
+            .unwrap();
+        w.get_mut::<Transform>(north).unwrap().translation.x += 0.05;
+        assert_eq!(check_trigger(&w, lava, None), None);
+
+        // Two rugs side by side on a floor, a 1 cm slab lying on them over their seam:
+        // measured against the rugs (one alone does not cover it), not against the floor
+        // 2 cm below, above which it would reach 3 cm, out of the skin.
+        let mut w = World::new();
+        tile(&mut w, "Floor", -10.0, 10.0, -10.0, 10.0, 0.01);
+        let rug = tile(&mut w, "Rug A", 0.0, 4.0, -3.0, 3.0, 0.03);
+        tile(&mut w, "Rug B", 4.0, 8.0, -3.0, 3.0, 0.03);
+        let lava = slab(&mut w, 0.035, 0.01);
+        let p = check_trigger(&w, lava, None);
+        let reach = under_feet(p.clone());
+        assert!((reach - 0.01).abs() < 1e-4, "{reach}");
+        assert_eq!(floor_of(p), Some(rug));
+        // The part of the floor under the rugs is hidden; beside them it counts.
+        w.get_mut::<Transform>(lava).unwrap().translation.z = 4.0;
+        assert_eq!(
+            check_trigger(&w, lava, None),
+            None,
+            "half over the bare floor"
+        );
+        let _ = big;
+    }
+
+    /// A trigger lying on a large round pillar, its corners 3 mm inside the rim between
+    /// two of the 32 segments the pillar used to be measured by: it lies on the pillar.
+    #[test]
+    fn round_floors_are_measured_to_a_fraction_of_a_millimetre() {
+        let mut w = World::new();
+        let pillar = solid(
+            &mut w,
+            "Pillar",
+            Transform {
+                scale: Vec3::new(5.0, 1.0, 5.0),
+                ..Transform::default()
+            },
+            ColliderShape::Cylinder {
+                half_height: 1.0,
+                radius: 1.0,
+            },
+        );
+        // A square whose corners point half-way between the old segments.
+        let half = (5.0 - 0.003) / std::f32::consts::SQRT_2;
+        let lava = trigger(
+            &mut w,
+            Transform {
+                translation: Vec3::new(0.0, 1.005, 0.0),
+                rotation: Quat::from_rotation_y(5.625f32.to_radians()),
+                scale: Vec3::new(2.0 * half, 0.01, 2.0 * half),
+            },
+            ColliderShape::default(),
+        );
+        let p = check_trigger(&w, lava, None);
+        assert_eq!(floor_of(p.clone()), Some(pillar));
+        assert!((under_feet(p) - 0.01).abs() < 1e-4);
+        // 2 cm further out it hangs over the rim (more than the cover slack).
+        w.get_mut::<Transform>(lava).unwrap().scale *= Vec3::new(1.006, 1.0, 1.006);
+        assert_eq!(check_trigger(&w, lava, None), None);
+        // A slab on top of a big ball: measured against its curve.
+        let mut w = World::new();
+        solid(
+            &mut w,
+            "Dome",
+            Transform::default(),
+            ColliderShape::Sphere { radius: 10.0 },
+        );
+        let pad = trigger(
+            &mut w,
+            Transform {
+                translation: Vec3::new(0.0, 10.005, 0.0),
+                scale: Vec3::new(0.4, 0.01, 0.4),
+                ..Transform::default()
+            },
+            ColliderShape::default(),
+        );
+        // The pad's top is 1 cm above the dome's top; the dome falls away by r − √(r² −
+        // 0.08) = 4 mm at its corners, so the pad reaches 1.4 cm above the curve there.
+        let reach = under_feet(check_trigger(&w, pad, None));
+        let expect = 0.01 + 10.0 - (100.0f32 - 0.08).sqrt();
+        assert!((reach - expect).abs() < 5e-4, "{reach} vs {expect}");
+    }
+
+    #[test]
+    fn triggers_are_buried_inside_round_solids_too() {
+        let mut w = World::new();
+        let ball = solid(
+            &mut w,
+            "Boulder",
+            Transform::from_translation(Vec3::new(0.0, 5.0, 0.0)),
+            ColliderShape::Sphere { radius: 2.0 },
+        );
+        let log = solid(
+            &mut w,
+            "Log",
+            Transform {
+                translation: Vec3::new(10.0, 5.0, 0.0),
+                rotation: Quat::from_rotation_z(1.2) * Quat::from_rotation_x(0.4),
+                ..Transform::default()
+            },
+            ColliderShape::Capsule {
+                half_height: 2.0,
+                radius: 0.6,
+            },
+        );
+        let drum = solid(
+            &mut w,
+            "Drum",
+            Transform {
+                translation: Vec3::new(20.0, 5.0, 0.0),
+                rotation: Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+                ..Transform::default()
+            },
+            ColliderShape::Cylinder {
+                half_height: 1.0,
+                radius: 1.0,
+            },
+        );
+        let cube = |w: &mut World, at: Vec3, size: f32| {
+            trigger(
+                w,
+                Transform {
+                    translation: at,
+                    scale: Vec3::splat(size),
+                    ..Transform::default()
+                },
+                ColliderShape::default(),
+            )
+        };
+        let buried = |w: &World, id| check_trigger(w, id, None).map(|p| p.kind);
+        let in_ball = cube(&mut w, Vec3::new(0.5, 5.0, 0.0), 1.0);
+        assert_eq!(
+            buried(&w, in_ball),
+            Some(TriggerProblemKind::Buried { under: ball })
+        );
+        // Its corners poke out of the ball (still inside its bounding box).
+        let corner = cube(&mut w, Vec3::new(1.0, 5.6, 0.6), 1.0);
+        assert_eq!(buried(&w, corner), None);
+        let in_log = cube(&mut w, Vec3::new(10.0, 5.0, 0.0), 0.6);
+        assert_eq!(
+            buried(&w, in_log),
+            Some(TriggerProblemKind::Buried { under: log })
+        );
+        let in_drum = cube(&mut w, Vec3::new(20.0, 5.0, 0.3), 1.0);
+        assert_eq!(
+            buried(&w, in_drum),
+            Some(TriggerProblemKind::Buried { under: drum })
+        );
+        // Out through the drum's flat end (the drum lies along Z).
+        w.get_mut::<Transform>(in_drum).unwrap().translation.z = 0.7;
+        assert_eq!(buried(&w, in_drum), None);
+        // Within the contact margin of the surface it is still touched (it is sunk into
+        // the boulder's top instead).
+        let flush = trigger(
+            &mut w,
+            Transform::from_translation(Vec3::new(0.0, 5.0, 0.0)),
+            ColliderShape::Sphere { radius: 1.99 },
+        );
+        assert!(!matches!(
+            buried(&w, flush),
+            Some(TriggerProblemKind::Buried { .. })
+        ));
+    }
+
+    /// Upright pads, tilted capsules and balls reach up by growing their height; a lying
+    /// capsule says why it cannot.
+    #[test]
+    fn round_triggers_reach_up_along_their_axis() {
+        let mut w = World::new();
+        floor(&mut w);
+        // A cylinder pad 1 cm tall, and a capsule tilted 30° with 1 cm of its cap out.
+        let pad = trigger(
+            &mut w,
+            Transform::from_translation(Vec3::new(2.0, 0.015, 0.0)),
+            ColliderShape::Cylinder {
+                half_height: 0.005,
+                radius: 1.0,
+            },
+        );
+        let tilt = Quat::from_rotation_z(30f32.to_radians());
+        let capsule = ColliderShape::Capsule {
+            half_height: 0.5,
+            radius: 0.3,
+        };
+        let top_of = |w: &World, id| Shape::of(w, id).unwrap().top();
+        let leaning = trigger(
+            &mut w,
+            Transform {
+                translation: Vec3::new(-3.0, 0.0, 0.0),
+                rotation: tilt,
+                ..Transform::default()
+            },
+            capsule,
+        );
+        let sink = top_of(&w, leaning) - 0.02;
+        w.get_mut::<Transform>(leaning).unwrap().translation.y -= sink;
+        // A ball on a turned entity, its cap 1 cm out.
+        let ball = trigger(
+            &mut w,
+            Transform {
+                translation: Vec3::new(0.0, 0.02 - 0.4, 3.0),
+                rotation: Quat::from_rotation_x(0.7),
+                ..Transform::default()
+            },
+            ColliderShape::Sphere { radius: 0.4 },
+        );
+        for id in [pad, leaning, ball] {
+            let p = check_trigger(&w, id, None).unwrap();
+            assert!(p.fixable(), "{p:?}");
+            let before = Shape::of(&w, id).unwrap();
+            assert_eq!(reach_up(&mut w, id, DEFAULT_REACH, None), Ok(true));
+            assert_eq!(check_trigger(&w, id, None), None);
+            let after = Shape::of(&w, id).unwrap();
+            assert!(
+                (after.bottom() - before.bottom()).abs() < 1e-4,
+                "{id}: bottom moved"
+            );
+            let reach = reach_of(&w, id).unwrap();
+            assert!((reach - DEFAULT_REACH).abs() < 1e-3, "{id}: {reach}");
+            // Its width is kept.
+            let width = |s: &Shape| s.support(Vec3::X) + s.support(Vec3::NEG_X);
+            assert!((width(&after) - width(&before)).abs() < 0.2, "{id}");
+        }
+        assert!(matches!(
+            w.get::<Collider>(pad).unwrap().shape,
+            ColliderShape::Cylinder { radius: 1.0, .. }
+        ));
+        // The ball became an upright capsule of the same radius.
+        let became = Shape::of(&w, ball).unwrap();
+        assert!(matches!(became.kind, Kind::Capsule { radius, .. } if (radius - 0.4).abs() < 1e-5));
+        assert!((became.axes[1] - Vec3::Y).length() < 1e-5);
+
+        // Fit to mesh keeps the reach of the pad and of the former ball.
+        for (id, mesh) in [
+            (
+                pad,
+                ColliderShape::Cylinder {
+                    half_height: 0.005,
+                    radius: 1.0,
+                },
+            ),
+            (ball, ColliderShape::Sphere { radius: 0.4 }),
+        ] {
+            let reached = *w.get::<Collider>(id).unwrap();
+            let up = up_in_frame_of(&w, id);
+            let fitted = fitted_keeping_reach(&reached, mesh, up);
+            let top = top_of(&w, id);
+            *w.get_mut::<Collider>(id).unwrap() = fitted;
+            assert!((top_of(&w, id) - top).abs() < 1e-4, "{id}: {fitted:?}");
+            assert_eq!(check_trigger(&w, id, None), None);
+        }
+
+        // Lying on its side, a capsule cannot reach up: no button, and a reason.
+        let lying = trigger(
+            &mut w,
+            Transform {
+                translation: Vec3::new(-3.0, 0.02 - 0.3, 5.0),
+                rotation: Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+                ..Transform::default()
+            },
+            capsule,
+        );
+        let p = check_trigger(&w, lying, None).unwrap();
+        assert!(!p.fixable());
+        assert!(p.message(&w).contains("stand it up"), "{}", p.message(&w));
+        assert_eq!(
+            reach_up(&mut w, lying, DEFAULT_REACH, None),
+            Err(ReachUpError::Lying)
+        );
     }
 
     #[test]

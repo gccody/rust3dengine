@@ -3282,6 +3282,71 @@ fn agent_adds_effects_dresses_the_player_and_fixes_a_trigger_nobody_touches() {
         assert_eq!(r["changed"], true);
         assert_eq!(call(&mut c, "triggers.check", json!({})), json!([]));
         call(&mut c, "entity.delete", json!({"id": side}));
+        // A round pad over the seam of two floor tiles: the tiles are one floor, and the
+        // pad reaches up by growing its height. A capsule lying flat cannot.
+        let east = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Ground East", "components": {
+                "transform": {"translation": [12.0, 0.0, 0.0], "scale": [4.0, 1.0, 20.0]},
+                "rigid_body": {"body_type": "Fixed"},
+                "collider": {"shape": {"Box": {"half_extents": [0.5, 0.01, 0.5]}}},
+            }}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        // (A collider of another shape is set whole: patches merge into the default box.)
+        let round = |c: &mut RpcClient, name: &str, transform: Value, shape: Value| {
+            let id = call(
+                c,
+                "entity.create",
+                json!({"name": name, "components": {"transform": transform}}),
+            )["id"]
+                .as_u64()
+                .unwrap();
+            call(
+                c,
+                "component.set",
+                json!({"id": id, "component": "collider",
+                       "value": {"is_sensor": true, "shape": shape}}),
+            );
+            id
+        };
+        let pad = round(
+            &mut c,
+            "Pad",
+            json!({"translation": [10.0, 0.015, 0.0]}),
+            json!({"Cylinder": {"half_height": 0.005, "radius": 1.0}}),
+        );
+        let problems = call(&mut c, "triggers.check", json!({}));
+        assert_eq!(problems.as_array().unwrap().len(), 1, "{problems}");
+        assert_eq!(problems[0]["id"], pad);
+        assert_eq!(problems[0]["fixable"], true);
+        let r = call(&mut c, "triggers.reach_up", json!({"id": pad}));
+        assert_eq!(r["changed"], true);
+        assert_eq!(call(&mut c, "triggers.check", json!({})), json!([]));
+        let shape =
+            &call(&mut c, "entity.get", json!({"id": pad}))["collider"]["shape"]["Cylinder"];
+        assert!(shape["half_height"].as_f64().unwrap() > 0.1, "{shape}");
+        let log = round(
+            &mut c,
+            "Log",
+            json!({"translation": [10.0, -0.28, 5.0],
+                   "rotation": [0.0, 0.0, std::f32::consts::FRAC_1_SQRT_2,
+                                std::f32::consts::FRAC_1_SQRT_2]}),
+            json!({"Capsule": {"half_height": 1.0, "radius": 0.3}}),
+        );
+        let problems = call(&mut c, "triggers.check", json!({}));
+        assert_eq!(problems[0]["id"], log, "{problems}");
+        assert_eq!(problems[0]["fixable"], false);
+        let err = c
+            .call("triggers.reach_up", json!({"id": log}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+        for id in [log, pad, east] {
+            call(&mut c, "entity.delete", json!({"id": id}));
+        }
 
         // A hazard on the lava while nothing is tagged `player`: it never hurts anyone.
         call(
