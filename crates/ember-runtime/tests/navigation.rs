@@ -6,14 +6,14 @@ use std::sync::Arc;
 
 use ember_runtime::audio::Audio;
 use ember_runtime::core::assets::AssetSource;
-use ember_runtime::core::glam::{Quat, Vec3};
+use ember_runtime::core::glam::{Quat, Vec2, Vec3};
 use ember_runtime::core::pak::{PakAssetSource, PakWriter};
 use ember_runtime::core::project::SimulationSettings;
 use ember_runtime::core::scene::{SceneFile, SceneSettings};
 use ember_runtime::core::{
     BodyType, CharacterController, Collider, ColliderShape, EntityId, FieldValue, NavAgent,
-    NavLink, NavLinkKind, NavMeshSurface, NavObstacle, NavObstacleShape, RigidBody, Script,
-    Transform, World,
+    NavArea, NavAreaShape, NavLink, NavLinkKind, NavMeshSurface, NavObstacle, NavObstacleShape,
+    RigidBody, Script, Transform, World,
 };
 use ember_runtime::spark::Value;
 use ember_runtime::{LogLevel, Simulation};
@@ -1138,4 +1138,161 @@ fn carving_frame_cost() {
             times[times.len() - 1]
         );
     }
+}
+
+/// A cylinder and an L-shaped polygon no-go volume: an agent walking across the floor goes
+/// around the circle (inside its bounding square is walkable), and the polygon's notch
+/// stays walkable.
+#[test]
+fn cylinder_and_polygon_area_volumes_shape_the_navmesh() {
+    let mut w = World::new();
+    static_box(
+        &mut w,
+        "Floor",
+        Vec3::new(0.0, -0.5, 0.0),
+        Vec3::new(15.0, 0.5, 15.0),
+    );
+    let surface = w.spawn_named("NavMesh");
+    w.insert(surface, Transform::default()).unwrap();
+    w.insert(surface, NavMeshSurface::default()).unwrap();
+    let pond = w.spawn_named("Pond");
+    // Scaled ×2: radius 2 → 4.
+    w.insert(
+        pond,
+        Transform {
+            translation: Vec3::ZERO,
+            scale: Vec3::splat(2.0),
+            ..Transform::default()
+        },
+    )
+    .unwrap();
+    w.insert(
+        pond,
+        NavArea {
+            area: 0,
+            volume: Some(Vec3::new(2.0, 1.0, 0.0)),
+            shape: NavAreaShape::Cylinder,
+            ..NavArea::default()
+        },
+    )
+    .unwrap();
+    let yard = w.spawn_named("Yard");
+    w.insert(yard, Transform::from_translation(Vec3::new(6.0, 0.0, 6.0)))
+        .unwrap();
+    w.insert(
+        yard,
+        NavArea {
+            area: 0,
+            volume: Some(Vec3::new(0.0, 1.0, 0.0)),
+            shape: NavAreaShape::Polygon,
+            points: vec![
+                Vec2::new(0.0, 0.0),
+                Vec2::new(7.0, 0.0),
+                Vec2::new(7.0, 2.0),
+                Vec2::new(2.0, 2.0),
+                Vec2::new(2.0, 7.0),
+                Vec2::new(0.0, 7.0),
+            ],
+        },
+    )
+    .unwrap();
+    let a = walker(
+        &mut w,
+        "Walker",
+        Vec3::new(-10.0, 0.0, 0.5),
+        Vec3::new(10.0, 0.0, 0.5),
+    );
+    let mut s = sim(&w, &[("scripts/walker.spk", WALKER.as_bytes().to_vec())]);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+    let mesh = s.state.navigation.mesh().expect("baked");
+    let filter = s.state.navigation.filter();
+    let ext = Vec3::new(0.05, 1.0, 0.05);
+    let on = |p: Vec3| mesh.find_nearest_poly(p, ext, &filter).is_some();
+    assert!(!on(Vec3::new(2.5, 0.0, 2.5)), "inside the scaled circle");
+    assert!(
+        on(Vec3::new(3.8, 0.0, 3.8)),
+        "outside it, inside its bounding square"
+    );
+    assert!(!on(Vec3::new(10.0, 0.0, 7.0)), "the yard's arm");
+    assert!(on(Vec3::new(10.5, 0.0, 10.5)), "the yard's notch");
+    let mut closest = f32::INFINITY;
+    for _ in 0..60 * 15 {
+        s.step_frames(1, 1.0 / 60.0);
+        let p = s.state.world.global_transform(a).translation();
+        closest = closest.min(Vec2::new(p.x, p.z).length());
+    }
+    assert_eq!(s.state.script_export(a, "arrived"), Some(Value::Int(1)));
+    assert!(closest > 4.0, "walked {closest} m from the pond's centre");
+}
+
+/// An agent with `align_to_surface` tilts with a ramp it walks up and keeps its heading;
+/// one without stays upright.
+#[test]
+fn aligned_agents_tilt_with_the_slope() {
+    let mut w = World::new();
+    static_box(
+        &mut w,
+        "Floor",
+        Vec3::new(0.0, -0.5, 0.0),
+        Vec3::new(20.0, 0.5, 8.0),
+    );
+    // A 15° ramp rising towards +x between x = 0 and x ≈ 9.7.
+    let angle = 15f32.to_radians();
+    let ramp = static_box(
+        &mut w,
+        "Ramp",
+        Vec3::new(5.0 * angle.cos(), 5.0 * angle.sin() - 0.25, 0.0),
+        Vec3::new(5.0, 0.25, 6.0),
+    );
+    w.get_mut::<Transform>(ramp).unwrap().rotation = Quat::from_rotation_z(angle);
+    let surface = w.spawn_named("NavMesh");
+    w.insert(surface, Transform::default()).unwrap();
+    w.insert(surface, NavMeshSurface::default()).unwrap();
+    let top = Vec3::new(8.0, 8.0 * angle.tan(), 0.0);
+    let aligned = walker(
+        &mut w,
+        "Aligned",
+        Vec3::new(-6.0, 0.0, -2.0),
+        top - Vec3::Z * 2.0,
+    );
+    w.get_mut::<NavAgent>(aligned).unwrap().align_to_surface = true;
+    let upright = walker(
+        &mut w,
+        "Upright",
+        Vec3::new(-6.0, 0.0, 2.0),
+        top + Vec3::Z * 2.0,
+    );
+    let mut s = sim(&w, &[("scripts/walker.spk", WALKER.as_bytes().to_vec())]);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+    let mut tilt_on_ramp: f32 = 0.0;
+    for _ in 0..60 * 12 {
+        s.step_frames(1, 1.0 / 60.0);
+        let g = s.state.world.global_transform(aligned);
+        let p = g.translation();
+        let (_, rot, _) = g.0.to_scale_rotation_translation();
+        if (4.0..7.0).contains(&p.x) {
+            tilt_on_ramp = tilt_on_ramp.max((rot * Vec3::Y).angle_between(Vec3::Y));
+            // Heading uphill (+x): forward points along +x and up the slope.
+            let fwd = rot * Vec3::NEG_Z;
+            assert!(fwd.x > 0.9 && fwd.y > 0.15, "forward {fwd} at {p}");
+        }
+        let (_, up_rot, _) = s
+            .state
+            .world
+            .global_transform(upright)
+            .0
+            .to_scale_rotation_translation();
+        assert!(
+            (up_rot * Vec3::Y).angle_between(Vec3::Y) < 1e-3,
+            "the default agent stays upright"
+        );
+    }
+    for id in [aligned, upright] {
+        assert_eq!(s.state.script_export(id, "arrived"), Some(Value::Int(1)));
+    }
+    assert!(
+        (tilt_on_ramp.to_degrees() - 15.0).abs() < 3.0,
+        "tilt on the ramp {}°",
+        tilt_on_ramp.to_degrees()
+    );
 }

@@ -4,10 +4,10 @@
 mod common;
 
 use common::*;
-use ember_navigation::glam::Vec3;
+use ember_navigation::glam::{Quat, Vec2, Vec3};
 use ember_navigation::{
-    AreaVolume, InputGeometry, LinkKind, NavMeshBuilder, NavQuery, NavRng, Obstacle, ObstacleShape,
-    OffMeshLink, PointKind, QueryFilter, encode, random_point, raycast,
+    AreaShape, AreaVolume, InputGeometry, LinkKind, NavMeshBuilder, NavQuery, NavRng, Obstacle,
+    ObstacleShape, OffMeshLink, PointKind, QueryFilter, encode, random_point, raycast,
 };
 
 #[test]
@@ -64,6 +64,80 @@ fn unreachable_targets_give_partial_paths_to_the_closest_point() {
     assert!(path(&mesh, Vec3::new(-50.0, 0.0, 5.0), Vec3::new(2.0, 0.0, 5.0)).is_none());
 }
 
+/// A cylinder no-go volume cuts a round hole (paths bend around it) and an L-shaped prism
+/// paints its outline, not its bounding box.
+#[test]
+fn cylinder_and_prism_volumes_cut_and_paint_their_shape() {
+    let mut g = InputGeometry::new();
+    floor(&mut g, 0.0, 0.0, 20.0, 20.0, 0.0);
+    g.volumes.push(AreaVolume {
+        center: Vec3::new(10.0, 0.0, 10.0),
+        rotation: Quat::IDENTITY,
+        shape: AreaShape::Cylinder {
+            radius: 2.0,
+            half_height: 1.0,
+        },
+        area: 0,
+    });
+    // An L in the south-west corner: arms along x (z 1..3) and along z (x 1..3).
+    g.volumes.push(AreaVolume {
+        center: Vec3::new(1.0, 0.0, 1.0),
+        rotation: Quat::IDENTITY,
+        shape: AreaShape::Prism {
+            points: vec![
+                Vec2::new(0.0, 0.0),
+                Vec2::new(7.0, 0.0),
+                Vec2::new(7.0, 2.0),
+                Vec2::new(2.0, 2.0),
+                Vec2::new(2.0, 7.0),
+                Vec2::new(0.0, 7.0),
+            ],
+            half_height: 1.0,
+        },
+        area: 2,
+    });
+    let mesh = bake(g);
+    let filter = QueryFilter::default();
+    let area_at = |p: Vec3| {
+        let (r, q) = mesh
+            .find_nearest_poly(p, Vec3::new(0.1, 1.0, 0.1), &filter)
+            .unwrap_or_else(|| panic!("no polygon at {p}"));
+        assert!(
+            (q.x - p.x).abs() < 0.05 && (q.z - p.z).abs() < 0.05,
+            "{p} -> {q}"
+        );
+        mesh.area_of(r).unwrap()
+    };
+    assert_eq!(area_at(Vec3::new(6.0, 0.0, 2.0)), 2, "long arm");
+    assert_eq!(area_at(Vec3::new(2.0, 0.0, 6.0)), 2, "other arm");
+    assert_eq!(
+        area_at(Vec3::new(5.5, 0.0, 5.5)),
+        1,
+        "the L's notch stays default"
+    );
+    // The hole: nothing within the radius (+ the agent radius), a square's corner is free.
+    let ext = Vec3::new(0.05, 1.0, 0.05);
+    assert!(
+        mesh.find_nearest_poly(Vec3::new(10.0, 0.0, 10.0), ext, &filter)
+            .is_none()
+    );
+    assert!(
+        mesh.find_nearest_poly(Vec3::new(11.3, 0.0, 11.3), ext, &filter)
+            .is_none()
+    );
+    assert!(
+        mesh.find_nearest_poly(Vec3::new(12.0, 0.0, 12.0), ext, &filter)
+            .is_some(),
+        "outside the circle (inside its bounding square)"
+    );
+    let p = path(&mesh, Vec3::new(5.0, 0.0, 10.0), Vec3::new(15.0, 0.0, 10.0)).unwrap();
+    assert!(!p.partial && p.points.len() > 2, "{:?}", p.points);
+    for c in &p.points {
+        let d = Vec2::new(c.pos.x - 10.0, c.pos.z - 10.0).length();
+        assert!(d > 2.0, "corner {} inside the hole", c.pos);
+    }
+}
+
 #[test]
 fn area_costs_change_the_route() {
     let mut g = InputGeometry::new();
@@ -71,12 +145,12 @@ fn area_costs_change_the_route() {
     // A wall in the middle with gaps north (z > 16) and south (z < 6).
     block(&mut g, Vec3::new(9.8, 0.0, 6.0), Vec3::new(10.2, 2.0, 16.0));
     // The southern gap is muddy.
-    g.volumes.push(AreaVolume {
-        center: Vec3::new(10.0, 0.0, 3.0),
-        rotation: Default::default(),
-        half_extents: Vec3::new(3.0, 1.0, 3.0),
-        area: 2,
-    });
+    g.volumes.push(AreaVolume::new_box(
+        Vec3::new(10.0, 0.0, 3.0),
+        Default::default(),
+        Vec3::new(3.0, 1.0, 3.0),
+        2,
+    ));
     let mesh = bake(g);
     let from = Vec3::new(3.0, 0.0, 8.0);
     let to = Vec3::new(17.0, 0.0, 8.0);

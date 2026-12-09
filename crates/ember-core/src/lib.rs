@@ -104,8 +104,8 @@ pub use id::{EntityId, IdMap, IdSet};
 pub use lod::{Lod, LodChoice, LodLevel};
 pub use lookdev::SpotLight;
 pub use navigation::{
-    NavAgent, NavArea, NavGeometrySource, NavLink, NavLinkKind, NavMeshSurface, NavObstacle,
-    NavObstacleShape,
+    NavAgent, NavArea, NavAreaShape, NavGeometrySource, NavLink, NavLinkKind, NavMeshSurface,
+    NavObstacle, NavObstacleShape,
 };
 pub use par_write::WriteTargets;
 pub use particle_presets::EffectPreset;

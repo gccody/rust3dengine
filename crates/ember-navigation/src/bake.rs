@@ -341,7 +341,7 @@ impl NavMeshBuilder {
             .volumes
             .iter()
             .filter(|v| v.aabb().overlaps(&tile_box))
-            .copied()
+            .cloned()
             .collect();
         if let Some(clip) = self.clip {
             chf.clip_to(&clip);

@@ -95,7 +95,7 @@ pub fn component_info(
             "Nav Area",
             icons::DIAMOND,
             "Navigation",
-            "Marks the navmesh area (cost or no-go) of this geometry or of a box volume.",
+            "Marks the navmesh area (cost or no-go) of this geometry or of a box, cylinder or polygon volume.",
         ),
         _ => return None,
     })
