@@ -673,3 +673,46 @@ fn hebrew_paragraphs_start_at_the_right_edge() {
     let (l0, _) = latin.lit_extent(10, 70).expect("dashes drawn");
     assert!(l0 < 60, "{l0}");
 }
+
+#[test]
+fn fallback_fonts_draw_the_glyphs_the_font_lacks() {
+    let Some(mut g) = gpu() else { return };
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../projects/sandbox");
+    let assets = FsAssetSource::new(&dir);
+    let draw = |g: &mut Gpu, font: &str, fallbacks: &[&str]| {
+        let mut w = World::new();
+        let c = canvas(&mut w);
+        let e = w.spawn_named("text");
+        w.set_parent(e, Some(c)).unwrap();
+        w.insert(e, top_left(Vec2::new(10.0, 10.0), Vec2::new(480.0, 60.0)))
+            .unwrap();
+        w.insert(
+            e,
+            UiText {
+                text: "iiiiiiii".into(),
+                font: font.into(),
+                fallback_fonts: fallbacks.iter().map(|f| f.to_string()).collect(),
+                size: 36.0,
+                wrap: false,
+                ..UiText::default()
+            },
+        )
+        .unwrap();
+        render(g, &w, &assets, 500, 80)
+            .lit_extent(10, 70)
+            .expect("text drawn")
+    };
+    const HEBREW: &str = "assets/fonts/NotoSansHebrew-Regular.ttf";
+    const MONO: &str = "assets/fonts/JetBrainsMono-Regular.ttf";
+    // The Hebrew font has no Latin letters: alone, the narrow built-in "i" is drawn; with
+    // the monospace font as fallback, its wide "i" cell is.
+    let alone = draw(&mut g, HEBREW, &[]);
+    let chained = draw(&mut g, HEBREW, &[MONO]);
+    let mono = draw(&mut g, MONO, &[]);
+    let width = |(a, b): (u32, u32)| b - a;
+    assert!(width(alone) * 3 < width(mono) * 2, "{alone:?} vs {mono:?}");
+    assert!(
+        width(chained).abs_diff(width(mono)) <= 2,
+        "{chained:?} vs {mono:?}"
+    );
+}

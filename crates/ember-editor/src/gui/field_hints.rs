@@ -31,7 +31,8 @@ pub enum FieldHint {
     OptionalAsset(&'static [&'static str]),
     /// Free text that may span lines.
     Multiline,
-    /// A list of strings (a dropdown's options), edited as text with one entry per line.
+    /// A list of strings (a dropdown's options, fallback fonts), edited as text with one
+    /// entry per line.
     Lines,
     /// An optional 3-vector (`null` or `[x, y, z]`) that starts at this value when enabled.
     OptionalVec3([f32; 3]),
@@ -73,6 +74,7 @@ pub fn hint(path: &str, key: &str) -> Option<FieldHint> {
         ("ui_text", "valign") => Enum(ALIGN_V),
         ("ui_text", "overflow") => Enum(&["Overflow", "Clip", "Ellipsis", "Shrink"]),
         ("ui_text", "font") => Asset(&[".ttf", ".otf"]),
+        ("ui_text", "fallback_fonts") => Lines,
         ("ui_text", "text") => Multiline,
         ("ui_text", "direction") => Enum(&["Auto", "LeftToRight", "RightToLeft"]),
         ("ui_dropdown", "options") => Lines,
@@ -319,6 +321,7 @@ mod tests {
     #[test]
     fn option_lists_edit_as_lines() {
         assert_eq!(hint("ui_dropdown", "options"), Some(FieldHint::Lines));
+        assert_eq!(hint("ui_text", "fallback_fonts"), Some(FieldHint::Lines));
         let v = json!(["Low", "High"]);
         assert_eq!(lines_text(&v).as_deref(), Some("Low\nHigh"));
         assert_eq!(lines_text(&json!([1, 2])), None, "not strings");

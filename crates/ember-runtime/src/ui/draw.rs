@@ -442,7 +442,7 @@ impl Drawer<'_> {
         }
         let rect = node.rect;
         let box_px = rect.size() * px;
-        let font = self.res.fonts.get(self.assets, &text.font);
+        let font = self.res.fonts.for_text(self.assets, text);
         let mut driven = layout.drives.text.get(&e);
         // While an input method composes, the field shows the composition at the caret.
         let composed = driven.and_then(|d| {

@@ -304,6 +304,9 @@ pub enum UiTextOverflow {
     Shrink,
 }
 
+/// Most fallback fonts one [`UiText`] searches (later entries are ignored).
+pub const MAX_FALLBACK_FONTS: usize = 8;
+
 /// A text label.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -312,6 +315,10 @@ pub struct UiText {
     pub text: String,
     /// Project-relative `.ttf`/`.otf` font; empty uses the built-in font.
     pub font: String,
+    /// Fonts searched in order for characters `font` has no glyph for (a Japanese or emoji
+    /// font next to a Latin one), before the built-in fonts. At most [`MAX_FALLBACK_FONTS`]
+    /// are used.
+    pub fallback_fonts: Vec<String>,
     /// Font height in canvas units.
     pub size: f32,
     /// Display-space RGBA (0..1).
@@ -350,6 +357,7 @@ impl Default for UiText {
         Self {
             text: String::new(),
             font: String::new(),
+            fallback_fonts: Vec::new(),
             size: 24.0,
             color: Vec4::ONE,
             align: UiHAlign::Left,

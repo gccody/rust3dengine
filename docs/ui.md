@@ -122,6 +122,16 @@ The font must contain the script's glyphs (the built-in font has none for
 Hebrew or Arabic: use e.g. Noto Sans Hebrew). Arabic letters are shaped
 with the font's own contextual forms when the font has them.
 
+`fallback_fonts` lists fonts searched, in order, for characters `font`
+lacks, before the built-in fonts: a Latin display font with
+`["assets/fonts/NotoSansHebrew-Regular.ttf"]` draws mixed English and
+Hebrew text, each glyph from the first font that has it. With an empty
+`font` the built-in font comes first and the fallbacks only fill its gaps.
+At most 8 fallbacks per text and 64 distinct (font, fallbacks) chains per
+game are used. Every chain shares one glyph atlas with the other fonts, and
+the choice of font is fixed per character, so measured, wrapped and drawn
+text always agree.
+
 `rich_text: true` enables `<color=#rrggbb>…</color>` spans (`#rgb`, `#rgba`,
 `#rrggbbaa` too, nestable). `outline_width`/`outline_color` and
 `shadow_offset`/`shadow_color` add an outline and a drop shadow.
@@ -283,7 +293,8 @@ In the GUI editor:
   fields are drop-downs; images and fonts use asset pickers; widget parts
   (a slider's fill and handle, a toggle's graphic, a scroll view's content,
   navigation targets, a dropdown's label) use entity pickers; texts are
-  edited in a multi-line box, and a dropdown's options one per line.
+  edited in a multi-line box, and a dropdown's options and a text's
+  fallback fonts one per line.
 
 ## Rendering notes
 
@@ -308,8 +319,8 @@ draw these canvases untested.
 ## Known limitations
 
 * Text has no per-span font sizes or bold/italic markup (only color
-  spans); fonts have no fallback chain, so a text mixing scripts needs one
-  font that covers them all.
+  spans). Fallback fonts are picked per character, not per word, and
+  emoji are monochrome.
 * Rotated elements under a clipping parent are clipped to the parent's
   bounding box; world-space canvases are culled entirely when partly behind
   the camera.

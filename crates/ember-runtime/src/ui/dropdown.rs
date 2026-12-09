@@ -304,8 +304,7 @@ pub(super) fn draw(
     }
     // Row texts in the label's font.
     let label = world.get::<UiText>(dd.label).map(|t| (*t).clone());
-    let font_path = label.as_ref().map(|t| t.font.clone()).unwrap_or_default();
-    let font = res.fonts.get(assets, &font_path);
+    let font = label.as_ref().and_then(|t| res.fonts.for_text(assets, t));
     let size = if dd.text_size.is_finite() && dd.text_size > 0.0 {
         dd.text_size
     } else {

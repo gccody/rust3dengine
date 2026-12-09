@@ -952,15 +952,15 @@ pub fn compute_layout(
     }
     canvases.sort_by_key(|(o, e, _)| (*o, *e));
     // Resolve fonts first so the measurer knows every family.
-    let texts: Vec<String> = world
+    let texts: Vec<(String, Vec<String>)> = world
         .ecs()
         .query::<&UiText>()
         .iter()
-        .filter(|t| !t.font.is_empty())
-        .map(|t| t.font.clone())
+        .filter(|t| !t.font.is_empty() || !t.fallback_fonts.is_empty())
+        .map(|t| (t.font.clone(), t.fallback_fonts.clone()))
         .collect();
-    for path in texts {
-        res.fonts.get(assets, &path);
+    for (font, fallbacks) in texts {
+        res.fonts.chain(assets, &font, &fallbacks);
     }
     let fonts = res.fonts.all();
     res.measurer.set_fonts(&fonts);
@@ -1169,7 +1169,7 @@ impl Pass<'_> {
     }
 
     fn font_of(&mut self, text: &UiText) -> Option<UiFont> {
-        self.res.fonts.get(self.assets, &text.font)
+        self.res.fonts.for_text(self.assets, text)
     }
 
     /// Text extent in canvas units.
