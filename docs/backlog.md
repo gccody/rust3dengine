@@ -196,9 +196,21 @@ remains of those (player profile, ten cores):
   weights `Vec`, written, read and written again per frame). A cheaper
   slerp changes the poses' bits; slimmer slots change `ember-animation`'s
   public pose type.
-* **Scheduling the animators costs 0.6 ms**: the runtimes live in a
-  `BTreeMap` of large values, walked twice (scheduling, then the stepping
-  list).
+* **Scheduling the animators costs 0.5–0.8 ms**, bound by touching 5000
+  runtimes and their strings (2026-12-09, `crowd_simulation_profile` with
+  temporary scopes, setup 0.8 ms on a loaded machine): the ECS query and
+  sort 0.08 ms, dropping runtimes of removed animators 0.1 ms, the
+  scheduling loop 0.6 ms, then the walk that lists the stepping runtimes
+  0.11 ms. In the loop, comparing each
+  runtime's source path with its animator's (two scattered heap strings)
+  costs ~0.25 ms: comparing only the lengths took the loop to 0.28–0.36 ms.
+  Skipping the comparison needs to know the `Animator` did not change
+  (per-component change ticks; the world's change log overflows with a
+  crowd's bone edits). Two layouts measured worse or no better: boxing the
+  runtimes in the map (small tree nodes, scattered runtimes) took setup
+  from 0.48 to 1.47 ms (p50, five interleaved runs), and grouping the
+  scheduled fields at the start of the runtime (`repr(C)`) changed it by
+  5%, within the noise.
 * **Extraction: 1.1 ms of skin palettes, 0.56 ms finding and checking the
   renderables, 0.58 ms writing the draws.** The palettes take a checked
   ECS lookup and two `Mat4` products per joint (120,000; affine products
