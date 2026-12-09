@@ -79,20 +79,13 @@ fn edit_light(
     }
 }
 
-/// `(use_temperature, temperature)` of the entity's light, area lights included (they
-/// have a temperature but no shadows, so [`light_flags`] does not see them).
+/// `(use_temperature, temperature)` of the entity's light, area lights included.
 fn light_temperature(s: &GameState, id: EntityId) -> Result<(bool, f32), String> {
-    match light_flags(s, id) {
-        Ok((enabled, kelvin, _)) => Ok((enabled, kelvin)),
-        Err(e) => s
-            .world
-            .get::<AreaLight>(id)
-            .map(|l| (l.use_temperature, l.temperature))
-            .ok_or(e),
-    }
+    light_flags(s, id).map(|(enabled, kelvin, _)| (enabled, kelvin))
 }
 
-/// `(use_temperature, temperature, cast_shadows)` of the entity's light.
+/// `(use_temperature, temperature, cast_shadows)` of the entity's light (point, spot,
+/// directional or area light, in that order).
 fn light_flags(s: &GameState, id: EntityId) -> Result<(bool, f32, bool), String> {
     alive(s, id)?;
     if let Some(l) = s.world.get::<PointLight>(id) {
@@ -102,6 +95,9 @@ fn light_flags(s: &GameState, id: EntityId) -> Result<(bool, f32, bool), String>
         return Ok((l.use_temperature, l.temperature, l.cast_shadows));
     }
     if let Some(l) = s.world.get::<DirectionalLight>(id) {
+        return Ok((l.use_temperature, l.temperature, l.cast_shadows));
+    }
+    if let Some(l) = s.world.get::<AreaLight>(id) {
         return Ok((l.use_temperature, l.temperature, l.cast_shadows));
     }
     Err(format!("entity {id} has no light"))
@@ -174,13 +170,24 @@ fn register_lights(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |s: &mut GameState, a: &[Value]| Ok(Value::Bool(light_flags(s, entity(a, 0)?)?.2)),
         |s: &mut GameState, a: &[Value]| {
             let v = boolean(a, 1)?;
-            edit_light(
+            let id = entity(a, 0)?;
+            let area = match s.world.get_mut::<AreaLight>(id) {
+                Some(mut l) => {
+                    l.cast_shadows = v;
+                    true
+                }
+                None => false,
+            };
+            match edit_light(
                 s,
-                entity(a, 0)?,
+                id,
                 |l| l.cast_shadows = v,
                 |l| l.cast_shadows = v,
                 |l| l.cast_shadows = v,
-            )
+            ) {
+                Err(_) if area => unit(),
+                result => result,
+            }
         }
     ));
     reg!(r.property(

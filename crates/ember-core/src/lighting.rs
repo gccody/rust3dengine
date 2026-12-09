@@ -238,7 +238,8 @@ impl AreaLightShape {
 /// A rectangle or disc light: soft light from a surface instead of a point (windows,
 /// light panels, screens). It lies in the entity's local XY plane, centred on the entity,
 /// and emits towards the entity's −Z (both ways when `two_sided`); the entity's scale
-/// scales its size. Area lights cast no shadows.
+/// scales its size. With `cast_shadows` the light casts soft shadows whose penumbra
+/// widens with its size; they share the point and spot lights' shadow budget.
 ///
 /// `intensity` is the luminous intensity straight in front of the light, in the same
 /// units as a point light's: far away, an area light and a point light of the same
@@ -264,6 +265,8 @@ pub struct AreaLight {
     pub use_temperature: bool,
     /// Color temperature in Kelvin (1000–40000).
     pub temperature: f32,
+    /// Cast soft shadows (budgeted with the point and spot light shadows).
+    pub cast_shadows: bool,
 }
 
 impl Default for AreaLight {
@@ -278,6 +281,7 @@ impl Default for AreaLight {
             two_sided: false,
             use_temperature: false,
             temperature: DEFAULT_TEMPERATURE,
+            cast_shadows: false,
         }
     }
 }
@@ -298,6 +302,7 @@ impl AreaLight {
             two_sided: self.two_sided,
             use_temperature: self.use_temperature,
             temperature: finite_or(self.temperature, DEFAULT_TEMPERATURE).clamp(1000.0, 40000.0),
+            cast_shadows: self.cast_shadows,
         }
     }
 }
@@ -573,6 +578,9 @@ mod tests {
         assert_eq!(a.color, Vec3::ONE);
         assert_eq!(a.range, 0.0);
         assert_eq!(a.temperature, 40000.0);
+        // Scenes saved before area light shadows load without them.
+        let old: AreaLight = ron::from_str("(width: 2.0, two_sided: true)").unwrap();
+        assert!(old.two_sided && !old.cast_shadows);
         let f = VolumetricFogSettings {
             density: f32::NAN,
             anisotropy: 5.0,

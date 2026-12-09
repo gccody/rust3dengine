@@ -109,7 +109,8 @@ fn cs_inject(@builtin(global_invocation_id) id: vec3<u32>) {
                 // Far away an area light is a point of intensity radiance * area.
                 let area = ln_len * select(4.0, PI, al.right.w > 0.5);
                 let falloff = range_attenuation(dist, al.position_range.w) * emit * area;
-                light += al.radiance.rgb * (falloff * vfog_phase(dot(ray, l), g) * vfog.intensity.y);
+                let shadow = area_shadow(al, p, l, area_front(al, p), vec2<f32>(0.0), false);
+                light += al.radiance.rgb * (falloff * shadow * vfog_phase(dot(ray, l), g) * vfog.intensity.y);
             }
         }
     }

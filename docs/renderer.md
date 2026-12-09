@@ -211,7 +211,8 @@ strip parsing).
 - **Local shadow budget.** Lights with `cast_shadows` compete for the shadow atlas each frame.
   They are ranked by importance = `luminance(color × intensity) / (1 + d²)`, `d` being the
   distance from the camera to the light's influence sphere (0 inside it), ties in submission
-  order. In that order a spot light takes one tile and a point light six, until
+  order. In that order a spot light takes one tile, a point light six and a shadowed area
+  light one per emitting face (see *Area lights*), until
   `ShadowSettings::max_local_shadows` lights (default 8, at most 32) are shadowed, 64 tiles
   are used or the atlas is full; a spot light may still take a tile a point light could not.
   The rest are shaded unshadowed. The atlas is allocated the first time a shadowed light is
@@ -843,7 +844,30 @@ The module docs of `lighting.rs` explain the choices; in short:
   `intensity` is the luminous intensity straight in front of the light, like a point
   light's; `range` is measured from the nearest point of the shape, so a long strip lights
   its whole length. At most 16 area lights shade a frame (`MAX_AREA_LIGHTS`, those whose
-  reach, range plus half diagonal, comes closest to the camera). They cast no shadows.
+  reach, range plus half diagonal, comes closest to the camera).
+
+  **Area light shadows.** A light with `cast_shadows` joins the local shadow budget (ranked
+  like point and spot lights, by its colour × intensity and its reach) and takes one
+  perspective tile per emitting face, rendered from its centre along its normal: 150° wide
+  (the hemisphere in front up to 75° off the normal, where its cosine falloff has dimmed it
+  to a quarter; a wider perspective tile wastes its resolution at the rim), two tiles for a
+  two-sided light. There is no texture slot left for a separate map, so the tiles share the
+  point and spot lights' atlas, tile table (64 entries) and tile cache, and the light's
+  uniform carries its first tile (`radiance.w`, −1 unshadowed). The shader filters it with
+  percentage-closer soft shadows (PCSS): a blocker search over the part of the tile where
+  casters can hide some of the light (8 taps), a penumbra from similar triangles — radius
+  `size × (1/z_blocker − 1/z_receiver)` in the tile's units at distance 1, `size` being the
+  larger half side — and a 16-tap PCF kernel of that radius (between the local PCF radius
+  and 24 atlas texels; the five-tap early out of the point and spot lights applies). Depth
+  textures cannot be read in OpenGL's shading language (`textureLoad` from a depth texture
+  does not translate), only compared, so the blocker search bisects (4 steps of 8
+  comparisons) for the blockers' median distance: the projection's depth is affine in
+  1 / distance, like the penumbra, so each step halves the range of penumbra widths left.
+  Both sample patterns are turned per pixel by interleaved gradient noise, so wide kernels
+  show fine noise instead of 16 offset copies of the hard shadow. The volumetric fog's light
+  shafts take one comparison per froxel. Turning on the sandbox's area light's shadow (one
+  tile; *Performance* setup, `lighting_perf`) costs 0.06 ms at 1920 × 1080 (1.21 →
+  1.27 ms); unshadowed area lights only test their tile index.
 - **Volumetric fog.** A froxel grid (`quality`: 16-pixel tiles with 32 or 64 depth slices,
   or 8-pixel tiles with 128) up to `distance` from the camera. The grid has at most
   `MAX_FOG_TILES` (160 × 90) columns × rows: larger views get larger tiles, so memory and
@@ -1494,8 +1518,9 @@ of the lights uniform, so they cost nothing per draw.
   `probe_counts`, `bounces`, `resolution`, `blend_distance`, `intensity`, `priority`,
   `auto_normal_bias` / `normal_bias`, `data`: the baked `.irradiance` file) and an
   `area_light` component (`shape`: `Rectangle` or `Disc`, `width`, `height`, `color`,
-  `intensity`, `range`, `two_sided`, `use_temperature`, `temperature`; the light lies in the
-  entity's XY plane, faces −Z, and the entity's scale sizes it). `LightingCache` uploads each
+  `intensity`, `range`, `two_sided`, `use_temperature`, `temperature`, `cast_shadows`;
+  the light lies in the entity's XY plane, faces −Z, and the entity's scale sizes it).
+  `LightingCache` uploads each
   volume's file once (at most 4 MiB, reloaded when the file changes on disk, a bad file
   reported once) and gathers the active
   volumes and area lights each frame; component queries visit only entities that have them,
@@ -1752,7 +1777,10 @@ driver (580.x), in parallel.
   validation and destruction, that reflections show an object the probe fallback cannot and
   skip rough surfaces, shadowed light shafts in volumetric fog, scattering around a point
   light, area lights lighting only their front side, a small distant area light matching a
-  point light, and every feature at once with MSAA and transparency. The runtime's
+  point light, area light shadows (a hard umbra under a small light, a full umbra and a
+  penumbra under a medium one, a soft shadow without umbra under a large one, none
+  without a shadow budget), and every feature at once with MSAA and transparency
+  (a shadowed area light in volumetric fog included). The runtime's
   `tests/lighting.rs` covers the components end to end (bake through `SceneRenderer`, file
   write, reload, inactive volumes, area light entities, the scene's environment), and
   `tests/lighting_perf.rs` (ignored) measures the costs in *Performance*.
@@ -1802,7 +1830,13 @@ driver (580.x), in parallel.
   not update it, and dynamic objects receive but do not contribute bounce light. L1
   harmonics hold smooth light only; probes spaced wider than a wall is thick can leak light
   through it (add probes or move the volume's box to the walls).
-- Area lights cast no shadows, and discs are shaded as octagons of the same area.
+- Area light shadows come from one depth map at the light's centre: the penumbra is
+  estimated (PCSS), not integrated over the light, so it spreads around the edge of the
+  shadow the centre casts (inwards too, where a real light still shows past the caster),
+  contacts stay hard, and a strip much longer than its distance to a caster gets the
+  penumbra of its larger half side everywhere instead of an elongated one. Penumbrae are
+  clamped to 24 atlas texels, and points more than 75° off the light's normal are left
+  unshadowed. Discs are shaded as octagons of the same area.
 - Volumetric fog ends at `distance` and has the froxel resolution: thin shafts blur at the
   Low preset (and above 1280 × 720 at High, where the capped grid has larger tiles), and
   fast camera turns show brief ghosting from the temporal blend.

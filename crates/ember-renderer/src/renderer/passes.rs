@@ -26,7 +26,7 @@ use std::sync::mpsc;
 
 use glam::{Mat3, Mat4, Vec3};
 
-use super::screen_fx::{FxCamera, FxPlan};
+use super::screen_fx::{FxCamera, FxPlan, area_shadow_requests, area_uniform};
 use super::stats;
 use super::{
     CasterSet, DeformCapacity, DeformCull, Geometry, GpuDeform, GpuMesh, MAX_DRAW_JOINTS,
@@ -275,14 +275,24 @@ impl Renderer {
         } else {
             view.frustum
         };
+        // Area lights are chosen first: the shadowed ones compete for the local shadow
+        // atlas, and their uniform carries their first tile.
+        let (mut area, area_sources) = area_uniform(frame.area_lights, view.position, &|c, r| {
+            light_frustum.intersects_sphere(c, r)
+        });
+        let area_shadows = area_shadow_requests(frame.area_lights, &area, &area_sources);
         let local = plan_local_lights(
             frame.point_lights,
             frame.spot_lights,
+            &area_shadows,
             &light_frustum,
             view.position,
             local_config.as_ref(),
             &self.shadow_cache.previous(),
         );
+        for &(slot, first) in &local.area_tiles {
+            area.lights[slot].radiance[3] = first as f32;
+        }
         let collect_casters = sun_shadows || !local.views.is_empty();
 
         let block = self.wait_for_shaders || self.capturing;
@@ -518,7 +528,7 @@ impl Renderer {
         let dof_active = self.upload_dof(ctx, frame, &view);
         self.prepare_probes(ctx, frame, view.position, &view.frustum);
         self.prepare_gi(ctx, frame, view.position, &view.frustum);
-        self.prepare_area_lights(ctx, frame, view.position, &view.frustum);
+        self.prepare_area_lights(ctx, &area);
         let fx = self.prepare_screen_fx(
             ctx,
             frame,

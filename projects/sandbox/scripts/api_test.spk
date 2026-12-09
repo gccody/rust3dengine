@@ -1569,6 +1569,10 @@ fn lighting_checks() {
     panel.area_light_two_sided = true
     check(panel.area_light_two_sided, "area_light_two_sided set")
     panel.area_light_two_sided = false
+    check(not panel.light_shadows, "area light shadows are off by default")
+    panel.light_shadows = true
+    check(panel.light_shadows, "light_shadows on an area light")
+    panel.light_shadows = false
 
     let volume = world.find("Bounce Volume")
     check(volume.valid() and volume.has_component("irradiance_volume"), "irradiance volume in the scene")
