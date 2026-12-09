@@ -9,7 +9,7 @@
 
 use crate::builtins::Builtin;
 use crate::diagnostic::Diagnostic;
-use crate::host::{HookId, HostFn};
+use crate::host::{GenericHostFn, HookId, HostFn};
 use crate::modules::Dependency;
 use crate::span::Span;
 use crate::types::{EnumType, StructType, Type};
@@ -980,7 +980,26 @@ pub(crate) struct HostImport<C> {
     pub(crate) name: Rc<str>,
     pub(crate) argc: usize,
     pub(crate) ret: Type,
-    pub(crate) func: HostFn<C>,
+    pub(crate) func: ImportFn<C>,
+}
+
+/// The implementation of a [`HostImport`].
+pub(crate) enum ImportFn<C> {
+    /// A function with a static signature.
+    Plain(HostFn<C>),
+    /// A generic function and the type this import instantiates it at.
+    Generic(GenericHostFn<C>, Type),
+}
+
+impl<C> HostImport<C> {
+    /// Calls the host function.
+    #[inline]
+    pub(crate) fn call(&self, ctx: &mut C, args: &[Value]) -> Result<Value, String> {
+        match &self.func {
+            ImportFn::Plain(f) => f(ctx, args),
+            ImportFn::Generic(f, ty) => f(ctx, args, ty),
+        }
+    }
 }
 
 /// How a global variable is initialized.

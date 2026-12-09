@@ -661,7 +661,14 @@ except for the right operand of `and`/`or`.
   (`x y z`) and `quat` (`x y z w`).
 * `e.position` — a host property (see `abi.md`).
 * `v.length()`, `a.push(x)`, `e.apply_force(f)` — builtin or host methods.
-* `math.sin(x)`, `input.key_down("W")` — module functions.
+* `math.sin(x)`, `input.key_down("W")` — module functions. A host may
+  register a *generic* module function with one parameter of the type
+  variable `T` (shown as `T` in signature help, e.g. `save.get_value(key:
+  str, default: T) -> T`): `T` is the static type of that argument, which is
+  checked without an expected type (an empty `[]` or `{}` literal there is
+  an error; pass a typed variable), the host may reject the type at
+  compile time, and a result of type `T` has the argument's type. Each
+  distinct `T` is a separate host import (see `abi.md` §3.1.1).
 * `f(x)` — script function, builtin function or host global function.
 * `a[i]` — array element; `i` must be an `int`; out-of-range indices
   (including negative ones) are runtime errors.

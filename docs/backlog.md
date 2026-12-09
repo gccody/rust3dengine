@@ -57,12 +57,6 @@ file.
 
 Remaining after the r4-gameplay fixes:
 
-* Saves: Spark scripts store one level of arrays and str-keyed maps of
-  scalars; script `struct` values and nested containers have no typed
-  accessor (host signatures cannot name script structs; hosts and
-  `save.write` can store nested values).
-* Local players share input contexts (one player's open menu context is
-  enabled for everyone).
 * Crash reports cover panics only (with the GPU and driver): a segfault or
   abort (inside a graphics driver) leaves no report. Minidumps need a
   signal/exception handler plus an out-of-process monitor

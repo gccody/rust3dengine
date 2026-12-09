@@ -337,8 +337,9 @@ pub(crate) struct TProgram {
     /// Indices of the root script's top-level functions, in declaration
     /// order.
     pub(crate) root_functions: Vec<u32>,
-    /// Registry entry ids, indexed by module import index.
-    pub(crate) imports: Vec<u32>,
+    /// Registry entry ids (and, for generic functions, the type the call is
+    /// instantiated at), indexed by module import index.
+    pub(crate) imports: Vec<(u32, Option<Type>)>,
     /// `(hook id, function index)` for every hook the script defines.
     pub(crate) hooks: Vec<(u32, u32)>,
     /// Struct types referenced by `NewStruct`, by index.

@@ -288,6 +288,68 @@ fn a_save_key_whose_type_changed_reads_as_the_default() {
 }
 
 #[test]
+fn saved_structs_survive_new_and_changed_fields() {
+    // Version 1 saved `Hero { name, hp }` with `hp` as a str; version 2
+    // reads `Hero { name, hp: int, level }`: the name is kept, `hp` falls
+    // back to the default's value (with one warning) and the new `level`
+    // takes the default's value silently.
+    let src = r#"
+        struct Hero { name: str, hp: int = 10, level: int = 1 }
+        export var name: str = ""
+        export var hp: int = -1
+        export var level: int = -1
+        export var reads: int = 0
+        fn on_start() {
+            save.load("slot1")
+            let h = save.get_value("hero", Hero { name: "nobody", hp: 50, level: 3 })
+            let again = save.get_value("hero", Hero { name: "x" })
+            name = h.name
+            hp = h.hp
+            level = h.level
+            reads = again.hp
+        }
+    "#;
+    let backend = Arc::new(MemorySaveBackend::new());
+    let mut old = SaveData::new();
+    let hero = SaveValue::Map(
+        [
+            ("name".to_string(), SaveValue::Str("Ada".into())),
+            ("hp".to_string(), SaveValue::Str("lots".into())),
+        ]
+        .into(),
+    );
+    old.set("hero", hero).unwrap();
+    SaveBackend::write(
+        backend.as_ref(),
+        StoreKind::Saves,
+        "slot1",
+        &old.encode().unwrap(),
+    )
+    .unwrap();
+    let mut s = Simulation::new(
+        &probe_scene(),
+        pak(&[("probe.spk", src)]),
+        Audio::silent(),
+        &SimulationSettings::default(),
+    )
+    .unwrap();
+    s.set_save_backend(backend);
+    s.start();
+    s.frame(DT);
+    let id = s.state.world.find_by_name("Probe").unwrap();
+    no_errors(&s);
+    assert_eq!(export(&s, id, "name"), Value::str("Ada"));
+    assert_eq!(int(&s, id, "hp"), 50);
+    assert_eq!(int(&s, id, "level"), 3);
+    assert_eq!(int(&s, id, "reads"), 10, "the second default's value");
+    let warnings: Vec<String> = lines(&s, LogLevel::Warn)
+        .into_iter()
+        .filter(|w| w.contains("`hero` field .hp held the wrong type"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "warned once: {warnings:?}");
+}
+
+#[test]
 fn slot_metadata_and_background_commits() {
     let src = r#"
         export var frame: int = 0

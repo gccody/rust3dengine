@@ -483,6 +483,35 @@ impl Value {
         Value::Map(Rc::new(RefCell::new(map)))
     }
 
+    /// Creates a value of the script struct type `ty` (as hosts see it in
+    /// the type a generic function is instantiated at) with `fields` in
+    /// declaration order. Returns `None` unless there is one field value per
+    /// field and each [matches](Value::matches_type) its field's type.
+    #[must_use]
+    pub fn new_struct(ty: &Rc<StructType>, fields: &[Value]) -> Option<Value> {
+        let ok = fields.len() == ty.fields.len()
+            && fields
+                .iter()
+                .zip(&ty.fields)
+                .all(|(v, f)| v.matches_type(&f.ty));
+        ok.then(|| Value::Struct(StructValue::new(ty, fields)))
+    }
+
+    /// Creates variant `variant` (its index in the declaration) of the
+    /// script enum type `ty` with `payload`. Returns `None` unless the
+    /// variant exists and `payload` matches its field types.
+    #[must_use]
+    pub fn new_enum(ty: &Rc<EnumType>, variant: usize, payload: &[Value]) -> Option<Value> {
+        let def = ty.variants.get(variant)?;
+        let ok = payload.len() == def.fields.len()
+            && payload
+                .iter()
+                .zip(&def.fields)
+                .all(|(v, t)| v.matches_type(t));
+        let tag = u32::try_from(variant).ok()?;
+        ok.then(|| Value::Enum(EnumValue::new(ty, tag, payload)))
+    }
+
     /// Returns the `bool` payload.
     #[must_use]
     pub fn as_bool(&self) -> Option<bool> {

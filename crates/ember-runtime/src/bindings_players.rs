@@ -1,5 +1,6 @@
 //! Spark bindings for local multiplayer (`input.add_player`,
-//! `input.assign_device`, `input.set_joining`, `input.player_action_*`),
+//! `input.assign_device`, `input.set_joining`, `input.player_action_*`,
+//! per-player contexts with `input.set_player_context`),
 //! the input buffer (`input.buffered`, `input.consume`) and analog binding
 //! modifiers (`input.set_invert`, `input.set_sensitivity`,
 //! `input.set_response_curve`).
@@ -69,6 +70,47 @@ pub(crate) fn register(r: &mut HostRegistry<GameState>) -> Result<(), String> {
 }
 
 fn register_players(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    reg!(r.function(
+        "input",
+        "set_player_context",
+        &[Type::Int, Type::Str, Type::Bool],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let p = player(a, 0)?;
+            let enabled = boolean(a, 2)?;
+            s.actions
+                .set_player_context(p, string(a, 1)?, enabled)
+                .map_err(|e| e.to_string())?;
+            unit()
+        }
+    ));
+    reg!(r.function(
+        "input",
+        "player_context_enabled",
+        &[Type::Int, Type::Str],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            let p = player(a, 0)?;
+            Ok(Value::Bool(
+                s.actions
+                    .player_context_enabled(p, string(a, 1)?)
+                    .map_err(|e| e.to_string())?,
+            ))
+        }
+    ));
+    reg!(r.function(
+        "input",
+        "reset_player_contexts",
+        &[Type::Int],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let p = player(a, 0)?;
+            s.actions
+                .reset_player_contexts(p)
+                .map_err(|e| e.to_string())?;
+            unit()
+        }
+    ));
     reg!(r.function(
         "input",
         "add_player",

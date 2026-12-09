@@ -40,6 +40,8 @@ var mix_pos = 0.0
 // Spark language features (modules, structs, enums, maps, messages).
 enum Phase { Boot, Running(int), Done }
 enum Reading { Temp(int), Depth(str, int), Off }
+struct SaveItem { name: str, count: int = 1 }
+struct SaveGame { items: [SaveItem], phase: Phase, best: {int: float}, facing: quat }
 var phase = Phase.Boot
 var pings = 0
 var pongs = 0
@@ -1732,6 +1734,10 @@ fn gameplay_services_checks() {
     check(input.player_action_value(player, "fire") == 0.0 and input.player_action_vector(player, "move").length() == 0.0, "input.player_action_value / player_action_vector")
     check(not input.player_buffered(player, "jump", 0.2) and not input.player_consume(player, "jump"), "input.player_buffered / player_consume")
     check(not input.player_joined(player), "input.player_joined")
+    input.set_player_context(player, "menu", true)
+    check(input.player_context_enabled(player, "menu") and not input.context_enabled("menu"), "input.set_player_context / player_context_enabled")
+    input.reset_player_contexts(player)
+    check(not input.player_context_enabled(player, "menu"), "input.reset_player_contexts")
     check(input.unassign_device("keyboard") == player and input.device_player("keyboard") == -1, "input.unassign_device")
     check(input.remove_player(player) and not input.remove_player(player), "input.remove_player")
     input.set_joining(2, "pause")
@@ -1812,6 +1818,25 @@ fn gameplay_services_checks() {
     check(prefs.get_int_map("api_counts", {}).len() == 1 and prefs.remove("api_counts"), "prefs.set_int_map / get_int_map")
     prefs.set_strs("api_recent", ["x"])
     check(prefs.get_strs("api_recent", []).len() == 1 and prefs.remove("api_recent"), "prefs.set_strs / get_strs")
+    // Structs, enums and nested containers.
+    save.clear()
+    let progress = SaveGame { items: [SaveItem { name: "sword" }, SaveItem { name: "potion", count: 3 }], phase: Phase.Running(4), best: {2: 61.5}, facing: quat.from_euler(0.0, 1.0, 0.0) }
+    save.set_value("game", progress)
+    save.set_value("grid", [[1, 2], [3]])
+    check(save.type_of("game") == "map", "save.set_value stores a struct as a map")
+    check(save.commit("api_values"), "save.commit of script values")
+    save.clear()
+    check(save.load("api_values"), "save.load of script values")
+    let empty: [SaveItem] = []
+    let back = save.get_value("game", SaveGame { items: empty, phase: Phase.Boot, best: {}, facing: quat.identity() })
+    check(back.items.len() == 2 and back.items[1].count == 3 and back.items[0].count == 1, "save.get_value of a struct with an array of structs")
+    check(back.phase == Phase.Running(4) and near(back.best[2], 61.5), "save.get_value of enums and int-keyed maps")
+    check(near3(back.facing.to_euler(), progress.facing.to_euler()), "save.get_value of a quat")
+    check(save.get_value("grid", [[0]])[1][0] == 3, "save.set_value / get_value of nested arrays")
+    check(save.get_value("game", 7) == 7 and save.get_value("missing", SaveItem { name: "d" }).name == "d", "save.get_value of another type or a missing key reads the default")
+    check(save.delete("api_values"), "save.delete of script values")
+    prefs.set_value("api_item", SaveItem { name: "lamp", count: 2 })
+    check(prefs.get_value("api_item", SaveItem { name: "" }).count == 2 and prefs.remove("api_item"), "prefs.set_value / get_value")
 
     // ---- slot metadata, schema versions and background saves
     save.clear()

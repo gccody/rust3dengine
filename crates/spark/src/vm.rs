@@ -2520,7 +2520,7 @@ pub(crate) fn call_host<C>(
 ) -> Result<Value, String> {
     let start = usize::from(args);
     let result = match regs.get(start..start + imp.argc) {
-        Some(argv) => (imp.func)(ctx, argv),
+        Some(argv) => imp.call(ctx, argv),
         None => Err("internal error: argument window out of range".to_string()),
     };
     match result {
