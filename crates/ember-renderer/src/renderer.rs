@@ -2109,6 +2109,8 @@ mod tests {
                 material: MaterialParams::default(),
                 transform: Mat4::from_translation(at),
                 cast_shadows: true,
+                single_sided_shadows: false,
+                decal_layers: crate::frame::DEFAULT_DECAL_LAYERS,
                 deform: Some(crate::frame::Deform {
                     joint_offset: offset,
                     joint_count: 3,

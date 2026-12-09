@@ -43,7 +43,11 @@ Gamepads work too (triggers drive, the left stick steers).
 | `car_select/car_select.gd`, `town/town_scene.gd`, `speedometer.gd` | `scripts/town.spk` | by hand |
 
 Godot gives a `VehicleBody3D` 40 kg unless set, and every body the
-project's default damping of 0.1; the prefabs say so explicitly. Light
+project's default damping of 0.1; the prefabs say so explicitly. The demo
+puts the vehicle meshes on render layer 2 and gives the blob shadow decals
+a cull mask without it; the port does the same with decal layers (the
+vehicles' `decal_layers: 2`, the decals' `cull_mask: 253`), so a car's
+shadow never darkens the car itself. Light
 energies are converted with the factors of the Brackeys port; exposure and
 ambient light were calibrated against Godot frames of the same moment (the
 sunlit road, the grass, the sky and the shadowed walls match within a few

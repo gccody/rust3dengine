@@ -229,8 +229,8 @@ fn prepass_normal(in: VertexOut, front: bool) -> vec4<f32> {
         n = -n;
     }
     let vn = normalize((view.view * vec4<f32>(n, 0.0)).xyz);
-    // Unsigned normal target (`NORMAL_FORMAT`).
-    return vec4<f32>(vn * 0.5 + vec3<f32>(0.5), 1.0);
+    // Octahedral normal and the draw's decal layers (`normal_pack.wgsl`).
+    return pack_prepass_normal(vn, u32(draws[in.draw].emissive.w));
 }
 
 @fragment
@@ -318,8 +318,12 @@ struct Lights {
     env_params: vec4<f32>,
     // x, y: cos/sin of the environment rotation, z: debug view id.
     env_rotation: vec4<f32>,
-    // rgb: environment tint.
+    // rgb: environment (visible sky) tint, for the fog's sky colour.
     env_tint: vec4<f32>,
+    // rgb: tint x intensity of the image-based light (sky tint x IBL tint x IBL intensity).
+    ibl_tint: vec4<f32>,
+    // rgb: flat ambient radiance added to every surface (diffuse and specular).
+    ambient_light: vec4<f32>,
     // x: local light count, y: additional directional light count.
     counts: vec4<u32>,
     // x: local PCF radius (atlas texels), y: 1 / atlas size.
@@ -423,7 +427,7 @@ struct Ambient {
 };
 
 fn ambient_light(world_pos: vec3<f32>, n: vec3<f32>, r: vec3<f32>, perceptual_roughness: f32) -> Ambient {
-    let tint = lights.env_tint.rgb * lights.env_params.x;
+    let tint = lights.ibl_tint.rgb;
     var remaining = 1.0;
     var radiance = vec3<f32>(0.0);
     var irradiance = vec3<f32>(0.0);
@@ -457,7 +461,10 @@ fn ambient_light(world_pos: vec3<f32>, n: vec3<f32>, r: vec3<f32>, perceptual_ro
         irradiance += remaining * sky_irradiance;
     }
     irradiance = gi_light.rgb + (1.0 - gi_light.w) * irradiance;
-    return Ambient(radiance, irradiance);
+    // Flat ambient light: the same radiance from every direction, so it is both the
+    // irradiance (cosine-weighted average) and the radiance of every reflection.
+    let flat = lights.ambient_light.rgb;
+    return Ambient(radiance + flat, irradiance + flat);
 }
 
 // Poisson disc for shadow filtering. The first four taps are the outermost, one per

@@ -48,6 +48,10 @@ pub struct Decal {
     pub affect_color: bool,
     /// Layer order where decals overlap: higher values are drawn on top.
     pub sort: i32,
+    /// Decal layers the decal paints (bit `i` = layer `i + 1`): only meshes whose
+    /// [`crate::components::MeshRenderer::decal_layers`] share one receive it. All eight
+    /// layers by default.
+    pub cull_mask: u8,
 }
 
 impl Default for Decal {
@@ -62,6 +66,7 @@ impl Default for Decal {
             depth_fade: 0.1,
             affect_color: true,
             sort: 0,
+            cull_mask: u8::MAX,
         }
     }
 }
@@ -113,6 +118,7 @@ impl Decal {
             depth_fade: clamp_or(self.depth_fade, 0.0, 1.0, d.depth_fade),
             affect_color: self.affect_color,
             sort: self.sort,
+            cull_mask: self.cull_mask,
         }
     }
 
@@ -134,13 +140,14 @@ impl Decal {
             .clamp(-1.0, 0.99)
     }
 
-    /// Whether the decal draws anything: it paints colour with some opacity, or has a
-    /// normal map with some strength.
+    /// Whether the decal draws anything: it paints at least one layer, and paints colour
+    /// with some opacity or has a normal map with some strength.
     #[must_use]
     pub fn is_visible(&self) -> bool {
         let d = self.sanitized();
-        (d.affect_color && d.color.w > 0.0)
-            || (d.normal_texture.is_some() && d.normal_strength > 0.0)
+        d.cull_mask != 0
+            && ((d.affect_color && d.color.w > 0.0)
+                || (d.normal_texture.is_some() && d.normal_strength > 0.0))
     }
 }
 
@@ -160,6 +167,7 @@ mod tests {
             depth_fade: -1.0,
             affect_color: false,
             sort: -4,
+            cull_mask: 0b10,
         }
         .sanitized();
         assert_eq!(d.size, Vec3::new(2.0, 1.0, MAX_DECAL_SIZE));
@@ -170,6 +178,7 @@ mod tests {
         assert_eq!(d.max_angle, 80.0);
         assert_eq!(d.depth_fade, 0.0);
         assert_eq!(d.sort, -4);
+        assert_eq!(d.cull_mask, 0b10);
         let tiny = Decal {
             size: Vec3::ZERO,
             ..Decal::default()
@@ -195,6 +204,7 @@ mod tests {
     fn angle_fade_and_visibility() {
         let d = Decal::default();
         assert!((d.angle_fade_cos() - 80f32.to_radians().cos()).abs() < 1e-6);
+        assert_eq!(d.cull_mask, u8::MAX, "every layer by default");
         let flat = Decal {
             max_angle: 0.0,
             ..Decal::default()
@@ -212,6 +222,11 @@ mod tests {
             ..Decal::default()
         };
         assert!(dent.is_visible());
+        let masked_out = Decal {
+            cull_mask: 0,
+            ..Decal::default()
+        };
+        assert!(!masked_out.is_visible(), "paints no layer");
     }
 
     #[test]

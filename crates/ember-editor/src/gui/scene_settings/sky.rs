@@ -1,9 +1,13 @@
 //! Sky & Ambient Light: the environment map, its rotation and brightness,
 //! the procedural sky's colours when there is no map, the image-based
-//! (ambient) light it gives, and the background.
+//! (ambient) light it gives (strength, tint and the clamp that keeps an
+//! HDRI's sun out of it), the flat ambient light, and the background.
 
 use egui::Ui;
-use ember_runtime::core::scene::SkyGradient;
+use ember_runtime::core::scene::{
+    AUTO_IBL_MAX_RADIANCE, MAX_FLAT_AMBIENT_INTENSITY, MAX_IBL_RADIANCE, MIN_IBL_RADIANCE,
+    SkyGradient,
+};
 
 use super::super::icons;
 use super::super::prop_rows;
@@ -76,6 +80,33 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
         0.0..=16.0,
         "×",
     );
+    c |= prop_rows::color(
+        u,
+        "Ambient tint",
+        "Colour multiplied into the ambient light and reflections the environment gives, on top of the sky tint. The visible sky keeps its colour.",
+        &mut env.ibl_tint,
+        d.ibl_tint,
+    );
+    c |= sun_clamp_rows(u, &mut env.ibl_max_radiance);
+    prop_rows::subheading(u, "Flat ambient light");
+    c |= prop_rows::color(
+        u,
+        "Flat ambient colour",
+        "Colour of a constant light arriving from every direction (Bevy's ambient light), independent of the sky.",
+        &mut env.flat_ambient_color,
+        d.flat_ambient_color,
+    );
+    c |= prop_rows::log_slider_typed(
+        u,
+        "Flat ambient intensity",
+        "Brightness of the flat ambient light in light units (1 = 39,321.6 cd/m²; 0.002 is Bevy's default of 80 cd/m²). 0 = off. Lights every surface evenly, also where the sky cannot reach.",
+        &mut env.flat_ambient_intensity,
+        d.flat_ambient_intensity,
+        0.0001..=1.0,
+        0.0..=MAX_FLAT_AMBIENT_INTENSITY,
+        "",
+        5,
+    );
     c |= prop_rows::choice(
         u,
         "Background",
@@ -94,6 +125,37 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
             d.clear_color,
         );
     });
+    c
+}
+
+/// The clamp on the sky radiance counted in the ambient light
+/// (`ibl_max_radiance`): automatic, or a limit the user sets.
+fn sun_clamp_rows(u: &mut Ui, limit: &mut Option<f32>) -> bool {
+    let mut c = false;
+    let mut automatic = limit.is_none();
+    if prop_rows::toggle(
+        u,
+        "Automatic sun clamp",
+        "On: with a directional light in the scene, the brightest parts of the sky (an HDRI's sun) are clamped out of the ambient light, because the light already represents the sun. Off: choose the limit yourself.",
+        &mut automatic,
+        true,
+    ) {
+        *limit = (!automatic).then_some(AUTO_IBL_MAX_RADIANCE);
+        c = true;
+    }
+    if let Some(v) = limit {
+        c |= prop_rows::log_slider_typed(
+            u,
+            "Ambient radiance limit",
+            "Sky texels brighter than this are clamped in the ambient light and reflections (never in the visible sky). Raise it to keep an HDRI sun's warm bounce, as Godot does; the maximum does not clamp at all.",
+            v,
+            AUTO_IBL_MAX_RADIANCE,
+            1.0..=MAX_IBL_RADIANCE,
+            MIN_IBL_RADIANCE..=MAX_IBL_RADIANCE,
+            "",
+            1,
+        );
+    }
     c
 }
 
@@ -170,7 +232,7 @@ pub const SECTION: Section = Section {
     id: "sky",
     title: "Sky & Ambient Light",
     icon: icons::SUN_HORIZON,
-    keywords: "gradient procedural sky colours colors top horizon ground curve hdri environment map ibl image based lighting rotation sky intensity tint ambient background clear colour color skybox",
+    keywords: "gradient procedural sky colours colors top horizon ground curve hdri environment map ibl image based lighting rotation sky intensity tint ambient flat constant sun clamp radiance limit background clear colour color skybox",
     owns: &[
         "environment.hdri",
         "environment.hdri_rotation",
@@ -178,6 +240,10 @@ pub const SECTION: Section = Section {
         "environment.sky_intensity",
         "environment.sky_tint",
         "environment.ibl_intensity",
+        "environment.ibl_tint",
+        "environment.ibl_max_radiance",
+        "environment.flat_ambient_color",
+        "environment.flat_ambient_intensity",
         "environment.show_skybox",
         "environment.clear_color",
     ],

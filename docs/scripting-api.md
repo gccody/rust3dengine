@@ -223,6 +223,8 @@ nothing matches; check with `e.valid()`.
 | `camera_f_stop` | `float` | Depth-of-field aperture as an f-number (clamped to 0.7–64; smaller blurs more). |
 | `fov` | `float` | Vertical field of view of the entity's camera in degrees, clamped to 1..170 (e.g. widen it with speed). Errors if the entity has no camera. |
 | `cast_shadows` | `bool` | Whether the mesh casts shadows (turn it off for flat ground pieces built at run time). |
+| `double_sided_shadows` | `bool` | Whether both faces of the mesh cast shadows (default). Off: faces turned away from the light let it through, as Godot's default shadow mode does (an open roof tile lit from above). Ignored for double-sided and blended materials. |
+| `decal_layers` | `int` | Decal layers the mesh receives (bit `i` = layer `i + 1`, 0–255, default 1): a decal only paints meshes sharing a layer with its cull mask. |
 | `light_range` | `float` | Point, spot or area light range (distance at which it fades to zero). |
 | `area_light_size` | `vec2` | Width and height of an area light's surface in world units (a disc uses them as its two diameters); negative values are made positive, clamped to 0.001–100000. The entity's scale multiplies them. Errors without an `area_light`. |
 | `area_light_shape` | `str` | `"rectangle"` or `"disc"`. Unknown names are an error. |
@@ -1071,6 +1073,10 @@ any reload cost.
 | `env.bloom_intensity()` / `env.set_bloom_intensity(v: float)` | `float` | Bloom strength. |
 | `env.sky_intensity()` / `env.set_sky_intensity(v: float)` | `float` | Brightness of the visible sky relative to `ibl_intensity`. |
 | `env.sky_tint()` / `env.set_sky_tint(c: vec3)` | `vec3` | Tint of the sky and of the ambient light it casts. |
+| `env.ibl_tint()` / `env.set_ibl_tint(c: vec3)` | `vec3` | Tint of the ambient (image-based) light only; the visible sky keeps its colour (0–64). |
+| `env.ibl_max_radiance()` / `env.set_ibl_max_radiance(v: float)` | `float` | Brightest radiance of the sky that reaches the ambient light. 0 (and any value ≤ 0 when setting) means automatic: an HDRI's sun is clamped to 20 when the scene has a shadow-casting sun. Otherwise clamped to 0.001–65504 (65504 keeps the HDRI's sun, as Godot does). Rebuilds the sky's lighting, so change it on events, not every frame. |
+| `env.flat_ambient_color()` / `env.set_flat_ambient_color(c: vec3)` | `vec3` | Colour of the flat ambient light (0–64). |
+| `env.flat_ambient_intensity()` / `env.set_flat_ambient_intensity(v: float)` | `float` | Strength of a constant ambient light added to every surface (Bevy's `AmbientLight`; 0 = off, clamped to 0–64, in the radiance units of the sky: Bevy's brightness in cd/m² ÷ 39321.6). |
 | `env.hdri_rotation()` / `env.set_hdri_rotation(deg: float)` | `float` | Rotation of the environment around the vertical axis in degrees. |
 | `env.set_sky_colors(top: vec3, horizon: vec3, ground_horizon: vec3, ground: vec3)` | — | Colours (linear RGB, 0–64) of the procedural sky used when the scene has no HDRI (Godot's `ProceduralSkyMaterial`); it also lights the scene. Rebuilding the sky's lighting takes a few milliseconds, so change it on events (a mood switch), not every frame. |
 | `env.set_sky_curves(sky: float, ground: float)` | — | How fast the horizon colours give way to the top and ground colours (0.001–1; small = thin horizon band). |

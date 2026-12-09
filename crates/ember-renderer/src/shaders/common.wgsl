@@ -21,7 +21,7 @@ struct DrawData {
     // Inverse transpose of the model matrix (upper 3x3 used).
     normal_matrix: mat4x4<f32>,
     base_color: vec4<f32>,
-    // rgb: emissive * strength.
+    // rgb: emissive * strength, w: decal layer bits (written by the prepass).
     emissive: vec4<f32>,
     // metallic, roughness, normal scale, occlusion strength.
     params: vec4<f32>,

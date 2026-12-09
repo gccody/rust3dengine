@@ -56,6 +56,7 @@ pub fn describe(
         depth_fade: decal.depth_fade,
         affect_color: decal.affect_color,
         sort: decal.sort,
+        cull_mask: decal.cull_mask,
     })
 }
 
@@ -104,12 +105,14 @@ mod tests {
             size: Vec3::new(2.0, 1.0, 0.5),
             texture: Some("t.png".into()),
             sort: 3,
+            cull_mask: 0b101,
             ..Decal::default()
         };
         let global = Mat4::from_translation(Vec3::X);
         let desc = describe(&d, global, Ok(None), Ok(None)).unwrap();
         assert_eq!(desc.transform, d.box_matrix(global));
         assert_eq!(desc.sort, 3);
+        assert_eq!(desc.cull_mask, 0b101);
         assert!((desc.angle_fade - d.angle_fade_cos()).abs() < 1e-6);
         // A colour texture that failed: skipped instead of a solid box.
         assert!(describe(&d, global, Err(()), Ok(None)).is_none());

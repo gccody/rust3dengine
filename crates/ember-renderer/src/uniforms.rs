@@ -107,6 +107,7 @@ pub(crate) struct GpuDraw {
     pub model: [[f32; 4]; 4],
     pub normal_matrix: [[f32; 4]; 4],
     pub base_color: [f32; 4],
+    /// rgb: emissive × strength, w: decal layer bits (`DrawItem::decal_layers`).
     pub emissive: [f32; 4],
     pub params: [f32; 4],
     /// Alpha cutoff, alpha mode id, per-vertex facing flag (deformed draws whose joints mix
@@ -160,7 +161,8 @@ impl GpuDraw {
             model: model.to_cols_array_2d(),
             normal_matrix: Mat4::from_mat3(normal).to_cols_array_2d(),
             base_color: base.to_array(),
-            emissive: emissive.extend(0.0).to_array(),
+            // w: the decal layers, which the prepass stores next to the normal.
+            emissive: emissive.extend(f32::from(item.decal_layers)).to_array(),
             params: [
                 sanitize(m.metallic, 0.0, 1.0, 0.0),
                 sanitize(m.roughness, 0.0, 1.0, 0.5),
@@ -257,8 +259,13 @@ pub(crate) struct LightsUniform {
     pub env_params: [f32; 4],
     /// x, y: cos/sin of the environment rotation, z: debug view id, w: unused.
     pub env_rotation: [f32; 4],
-    /// rgb: environment tint.
+    /// rgb: environment (visible sky) tint, used for the fog's sky colour.
     pub env_tint: [f32; 4],
+    /// rgb: tint × intensity of the image-based light (`sky_tint × ibl_tint ×
+    /// ibl_intensity`).
+    pub ibl_tint: [f32; 4],
+    /// rgb: flat ambient radiance added everywhere (`RenderSettings::ambient_light`).
+    pub ambient_light: [f32; 4],
     /// x: local light count, y: additional directional light count.
     pub counts: [u32; 4],
     /// x: local PCF radius (atlas texels), y: 1 / atlas size.
@@ -528,12 +535,12 @@ mod tests {
         assert_eq!(size_of::<GpuLocalLight>(), 64);
         assert_eq!(size_of::<GpuDirLight>(), 32);
         assert_eq!(size_of::<GpuShadowTile>(), 96);
-        // Must match `struct Lights` in mesh.wgsl: 2 + 16 + 5 + 5 vec4s, then the arrays.
+        // Must match `struct Lights` in mesh.wgsl: 2 + 16 + 5 + 7 vec4s, then the arrays.
         assert_eq!(
             size_of::<LightsUniform>(),
             32 + 256
                 + 5 * 16
-                + 5 * 16
+                + 7 * 16
                 + MAX_DIRECTIONAL_LIGHTS * 32
                 + MAX_LOCAL_LIGHTS * 64
                 + MAX_SHADOW_TILES * 96
@@ -562,6 +569,8 @@ mod tests {
             material: MaterialParams::default(),
             transform: Mat4::from_scale(Vec3::new(2.0, 1.0, 1.0)),
             cast_shadows: true,
+            single_sided_shadows: false,
+            decal_layers: crate::frame::DEFAULT_DECAL_LAYERS,
             deform: None,
         };
         let d = GpuDraw::new(&item);
@@ -595,6 +604,8 @@ mod tests {
             material,
             transform: Mat4::IDENTITY,
             cast_shadows: false,
+            single_sided_shadows: false,
+            decal_layers: crate::frame::DEFAULT_DECAL_LAYERS,
             deform: None,
         };
         let d = GpuDraw::new(&item);
@@ -619,6 +630,8 @@ mod tests {
             material,
             transform: Mat4::IDENTITY,
             cast_shadows: false,
+            single_sided_shadows: false,
+            decal_layers: crate::frame::DEFAULT_DECAL_LAYERS,
             deform: None,
         };
         let d = GpuDraw::new(&item);
@@ -737,6 +750,8 @@ mod tests {
             },
             transform: Mat4::IDENTITY,
             cast_shadows: true,
+            single_sided_shadows: false,
+            decal_layers: crate::frame::DEFAULT_DECAL_LAYERS,
             deform: None,
         };
         assert_eq!(

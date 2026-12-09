@@ -54,22 +54,28 @@ Godot's light energies are not physical, and Ember's are (see
 `docs/renderer.md`, "Light units and exposure"). I rendered both engines from
 the same cameras and compared the average colour of walls, floor, beams and
 props. Then I set the converter's factors so the regions match: sun ×3.2, omni
-lights ×3, +1.74 EV exposure and 1.15× ambient. The plain walls, floor and
-ceiling now land within about 10/255 of Godot's. The torch-lit wall, the
-beams and the view through the doorway stay 20–40/255 darker.
+lights ×3, +1.74 EV exposure, and 0.57× ambient. The HDRI's sun stays in the
+ambient light (`ibl_max_radiance: 65504`, as in Godot; Ember clamps it to 20
+by default when a scene has a sun), and a warm ambient-only tint is applied
+(`ibl_tint: (1.25, 1.0, 0.8)`). The visible sky is untouched. Across five
+player positions the mean absolute difference from Godot's frames is 19.2/255.
+It was 23.3 when the port clamped the sun and faked the warmth with
+`sky_tint`, which also paled the sky. The plain walls and the courtyard come
+close. The torch-lit wall, the beams and the view through the doorway are
+still darker.
 
-Those remaining differences each have a cause:
+Meshes cast single-sided shadows (`double_sided_shadows: false`) wherever
+Godot's `cast_shadow` is the default "on". This is Godot's rule: faces the
+material culls cast nothing. The kit's meshes are closed, though, so the
+frames do not change.
 
-* **Ambient colour.** If a scene has a directional light, Ember clamps the
-  HDRI's own sun out of the image-based lighting so the sun is not counted
-  twice. Godot keeps it, which makes its ambient light warm. The port adds a
-  warm `sky_tint` to compensate. As a side effect, the visible sky is a little
-  paler than in Godot.
-* **Sun through the roof.** The ceiling tiles are open on top. In Godot,
-  shadow casting follows the material's back-face culling, so the roof casts
-  no sun shadow and sunlight falls on the floor beneath it. Ember's shadow
-  pass sees the roof and shades the floor, which is physically right but
-  looks darker there than the original.
+The remaining differences:
+
+* **Sun under the roof.** In Godot, sunlight reaches the floor of the roofed
+  rooms (the door's shadow is visible on it). The ceiling tiles are closed
+  boxes with an up-facing top, which Godot's single-sided rule still casts
+  from, so this is not culling. The cause is not found yet. These rooms are
+  the darkest part of the comparison.
 * **Torch falloff.** Godot's omni attenuation spreads the torch light a bit
   wider.
 * **Tonemapping.** Godot's ACES has a "white" parameter (6 here); Ember's

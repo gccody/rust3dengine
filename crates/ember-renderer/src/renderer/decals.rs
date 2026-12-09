@@ -145,7 +145,7 @@ fn decal_uniform(d: &DecalDesc, has_color: bool, has_normal: bool) -> Option<Dec
         params2: [
             finite_or(d.depth_fade, 0.0, 1.0, 0.1),
             f32::from(u8::from(d.affect_color)),
-            0.0,
+            f32::from(d.cull_mask),
             0.0,
         ],
     })
@@ -174,7 +174,11 @@ impl DecalPass {
                 sampler_entry(3, FS, wgpu::SamplerBindingType::Filtering),
             ],
         });
-        let module = gpu_util::shader(device, "decal shader", &[src::COMMON, src::DECAL]);
+        let module = gpu_util::shader(
+            device,
+            "decal shader",
+            &[src::COMMON, src::NORMAL_PACK, src::DECAL],
+        );
         let pl = gpu_util::layout(
             device,
             "decal pl",

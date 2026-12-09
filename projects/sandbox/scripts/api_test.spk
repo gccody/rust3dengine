@@ -389,6 +389,12 @@ fn on_start() {
     check(flat.cast_shadows, "cast_shadows defaults to true")
     flat.cast_shadows = false
     check(not flat.cast_shadows, "cast_shadows set")
+    check(flat.double_sided_shadows, "double_sided_shadows defaults to true")
+    flat.double_sided_shadows = false
+    check(not flat.double_sided_shadows, "double_sided_shadows set")
+    check(flat.decal_layers == 1, "decal_layers defaults to layer 1")
+    flat.decal_layers = 6
+    check(flat.decal_layers == 6, "decal_layers set")
     // world_position of a child follows a parent moved this frame
     let pivot = world.spawn("Pivot")
     flat.parent = pivot
@@ -1433,6 +1439,20 @@ fn lookdev_checks() {
     env.set_sky_tint(vec3(1.0, 0.8, 0.7))
     check(near3(env.sky_tint(), vec3(1.0, 0.8, 0.7)), "env.sky_tint")
     env.set_sky_tint(tint)
+    env.set_ibl_tint(vec3(1.0, 0.7, 0.5))
+    check(near3(env.ibl_tint(), vec3(1.0, 0.7, 0.5)), "env.ibl_tint")
+    env.set_ibl_tint(vec3(1.0, 1.0, 1.0))
+    check(near(env.ibl_max_radiance(), 0.0), "env.ibl_max_radiance is automatic by default")
+    env.set_ibl_max_radiance(200.0)
+    check(near(env.ibl_max_radiance(), 200.0), "env.set_ibl_max_radiance")
+    env.set_ibl_max_radiance(0.0)
+    check(near(env.ibl_max_radiance(), 0.0), "env.set_ibl_max_radiance(0) is automatic")
+    env.set_flat_ambient_color(vec3(0.5, 0.6, 1.0))
+    check(near3(env.flat_ambient_color(), vec3(0.5, 0.6, 1.0)), "env.flat_ambient_color")
+    env.set_flat_ambient_intensity(0.002)
+    check(near(env.flat_ambient_intensity(), 0.002), "env.flat_ambient_intensity")
+    env.set_flat_ambient_intensity(-1.0)
+    check(near(env.flat_ambient_intensity(), 0.0), "env.flat_ambient_intensity is clamped")
     env.set_sky_colors(vec3(0.0, 0.43, 0.77), vec3(0.49, 0.83, 1.0), vec3(0.49, 0.83, 1.0), vec3(0.03, 0.02, 0.02))
     check(near3(env.sky_top_color(), vec3(0.0, 0.43, 0.77)), "env.set_sky_colors")
     env.set_sky_curves(0.09, 0.02)

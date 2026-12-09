@@ -17,7 +17,8 @@ struct Decal {
     // x: normal strength, y: angle fade start (cosine), z: has colour texture,
     // w: has normal texture.
     params: vec4<f32>,
-    // x: fade over the last fraction of the depth, y: 1 when the colour layer is written.
+    // x: fade over the last fraction of the depth, y: 1 when the colour layer is written,
+    // z: cull mask (decal layer bits the decal paints).
     params2: vec4<f32>,
 };
 
@@ -83,8 +84,12 @@ fn fs_decal(in: DecalOut) -> DecalTargets {
     let axis_x = normalize(decal.box_to_world[0].xyz);
     let axis_y = normalize(decal.box_to_world[1].xyz);
     let axis_z = normalize(decal.box_to_world[2].xyz);
-    // The normal target stores `n * 0.5 + 0.5`.
-    let view_normal = textureLoad(t_normal, pixel, 0).xyz * 2.0 - vec3<f32>(1.0);
+    let packed = textureLoad(t_normal, pixel, 0);
+    // Only surfaces on one of the decal's layers receive it.
+    if (unpack_prepass_layers(packed) & u32(decal.params2.z)) == 0u {
+        discard;
+    }
+    let view_normal = unpack_prepass_normal(packed);
     let surface_n = normalize((transpose(view.view) * vec4<f32>(view_normal, 0.0)).xyz);
     // Surfaces facing the projector (+Z of the box) receive it fully; steep ones fade.
     let facing = dot(surface_n, axis_z);

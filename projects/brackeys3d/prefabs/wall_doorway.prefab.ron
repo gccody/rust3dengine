@@ -23,14 +23,14 @@
       name: "wall_doorway",
       parent: 2,
       transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
-      mesh_renderer: (mesh: Gltf(path: "assets/models/building/wall_doorway.glb", node: 1), material_asset: "assets/materials/mat_dungeon.material.ron"),
+      mesh_renderer: (mesh: Gltf(path: "assets/models/building/wall_doorway.glb", node: 1), material_asset: "assets/materials/mat_dungeon.material.ron", double_sided_shadows: false),
     ),
     (
       id: 4,
       name: "wall_doorway_door",
       parent: 3,
       transform: (translation: (-0.820099, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
-      mesh_renderer: (mesh: Gltf(path: "assets/models/building/wall_doorway.glb", node: 0), material_asset: "assets/materials/mat_dungeon.material.ron"),
+      mesh_renderer: (mesh: Gltf(path: "assets/models/building/wall_doorway.glb", node: 0), material_asset: "assets/materials/mat_dungeon.material.ron", double_sided_shadows: false),
     ),
     (
       id: 5,

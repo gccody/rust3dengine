@@ -745,6 +745,8 @@ fn compose_engine(info: &CustomShaderInfo, user: &str) -> (String, u32) {
     let (mut s, line) = join_with_last_line(&parts);
     s.push_str(src::DECAL_APPLY);
     s.push('\n');
+    s.push_str(src::NORMAL_PACK);
+    s.push('\n');
     s.push_str(src::MESH);
     (s, line)
 }

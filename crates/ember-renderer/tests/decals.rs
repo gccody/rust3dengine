@@ -240,3 +240,71 @@ fn decal_edges_are_sampled_at_pixel_centres() {
     }
     assert_eq!((inside, outside), (10, 10), "edge column misplaced");
 }
+
+#[test]
+fn cull_masks_limit_decals_to_matching_layers() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    // Two floor halves: the left one on layer 1 (the default), the right one on layers 2
+    // and 8.
+    let half = renderer.create_mesh(
+        &ctx,
+        &ember_renderer::MeshData::plane(glam::Vec2::new(10.0, 20.0), 0),
+    );
+    let left = draw(
+        half,
+        gray(0.8, 0.8),
+        Mat4::from_translation(Vec3::new(-5.0, 0.0, 0.0)),
+        false,
+    );
+    let mut right = draw(
+        half,
+        gray(0.8, 0.8),
+        Mat4::from_translation(Vec3::new(5.0, 0.0, 0.0)),
+        false,
+    );
+    right.decal_layers = 0b1000_0010;
+    let draws = [left, right];
+    let s = settings();
+    let shoot = |renderer: &mut Renderer, mask: u8| {
+        let mut red = floor_decal(Vec3::ZERO, 4.0, Vec4::new(1.0, 0.0, 0.0, 1.0));
+        red.cull_mask = mask;
+        let decals = [red];
+        let frame = FrameDesc {
+            draws: &draws,
+            sun: Some(sun()),
+            decals: &decals,
+            ..FrameDesc::new(camera(), &s)
+        };
+        render(renderer, &ctx, &frame, W, H)
+    };
+    let (l, r) = (Vec3::new(-1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
+    let all = shoot(&mut renderer, u8::MAX);
+    assert!(
+        reddish(px(&all, l)) && reddish(px(&all, r)),
+        "the default mask paints every layer"
+    );
+    let first = shoot(&mut renderer, 0b1);
+    first.save("decal_cull_mask_layer1");
+    assert!(
+        reddish(px(&first, l)),
+        "layer 1 receives it: {:?}",
+        px(&first, l)
+    );
+    assert!(
+        !reddish(px(&first, r)),
+        "layers 2 and 8 do not: {:?}",
+        px(&first, r)
+    );
+    let last = shoot(&mut renderer, 0b1000_0000);
+    assert!(
+        !reddish(px(&last, l)) && reddish(px(&last, r)),
+        "layer 8 only on the right"
+    );
+    let none = shoot(&mut renderer, 0);
+    assert!(
+        !reddish(px(&none, l)) && !reddish(px(&none, r)),
+        "an empty mask paints nothing"
+    );
+}

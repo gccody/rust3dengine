@@ -422,6 +422,10 @@ impl Material {
     }
 }
 
+/// The decal layers of a mesh renderer that does not choose them
+/// ([`MeshRenderer::decal_layers`]): layer 1.
+pub const DEFAULT_DECAL_LAYERS: u8 = 1;
+
 /// Renders a mesh with a material at the entity's global transform.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -432,6 +436,16 @@ pub struct MeshRenderer {
     pub material: Material,
     /// Whether the mesh casts shadows (sun cascades and shadowed point/spot lights).
     pub cast_shadows: bool,
+    /// Whether both faces of the mesh cast shadows (the default). Off: the faces turned
+    /// away from the light cast none unless the material is double sided, so an
+    /// open-topped mesh (a roof tile, a lampshade) lets light through its open side, like
+    /// Godot's default shadow mode. Closed meshes cast the same shadow either way, and
+    /// alpha-masked materials always cast from both faces.
+    pub double_sided_shadows: bool,
+    /// Decal layers the mesh is on (bit `i` = layer `i + 1`, eight layers): a decal paints
+    /// it only when its [`crate::decal::Decal::cull_mask`] shares a layer. Layer 1 by
+    /// default; 0 receives no decals (e.g. a car under its own blob shadow).
+    pub decal_layers: u8,
     /// Whether the mesh is drawn at all.
     pub visible: bool,
     /// Optional `.material.ron` asset. When set (and loadable) it replaces `material`,
@@ -457,6 +471,8 @@ impl Default for MeshRenderer {
             mesh: MeshSource::default(),
             material: Material::default(),
             cast_shadows: true,
+            double_sided_shadows: true,
+            decal_layers: DEFAULT_DECAL_LAYERS,
             visible: true,
             material_asset: None,
             material_slots: Vec::new(),
