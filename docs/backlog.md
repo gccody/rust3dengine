@@ -93,31 +93,46 @@ Remaining after the r4-gameplay fixes:
 
 ## Engine (from merged branches' own notes)
 
-* Rendering: reflection probes: captures use the main camera's culling and
-  LOD. A dynamic (`OnChange`/`Realtime`) probe face now
-  shares the frame's preparation and shadow lists with every other face of the
-  frame, but still culls every draw for its own view and pays for recording
-  (~0.26 ms), wgpu's validation in `finish` (~0.49 ms) and submitting
-  (~0.11 ms) on tps_demo. The draws already skip redundant pipeline,
-  material and buffer changes, so fewer commands means fewer draws or
-  render bundles. Bundles are not validated once in wgpu 30: executing one
-  still costs `finish` about 40% of the same draws issued directly
-  (`cargo test --release -p ember-renderer --test bundle_cost -- --ignored
-  --nocapture`, 2026-12-09, 1000 draws with a material switch each:
-  record + finish + submit 0.18 ms direct, 0.075 ms from a bundle,
-  building the bundle 0.14 ms; 4000 draws 0.65 / 0.24 / 0.54 ms). One
-  bundle of every static draw would lose the per-face culling (a face
-  draws only what its 90° view sees, so the bundle would hold several
-  times its draws) and save little or nothing; what would pay is a
-  bundle per face of that face's static draws, kept across frames while
-  the probe and the static draws' instance slots stay put (by the numbers
-  above a face's static-draw commands would cost about 60% less, an
-  estimated 0.4 ms of a face on tps_demo), which needs the capture's instance layout to stay stable
-  while dynamic draws change. Not built yet; a coarser culling of the 90°
-  view is the other lever. Lights and shadow tiles are chosen around the
-  capture point for all six faces on purpose (the faces share the tiles' depth;
-  per-face light culling would save GPU light loops, not CPU).
-  `OnChange` sees only edits inside the probe's box (any despawn counts).
+* Rendering: captures (reflection probe faces, irradiance bakes and dynamic
+  relights) draw the main view's extracted draws, so `Lod` components keep
+  the level, and the `cull_distance` / `cull_screen_size` culling, chosen
+  for the main camera: a probe far from the camera captures coarse levels
+  and misses objects culled for the camera, one next to it captures fine
+  ones. The renderer culls each face by its frustum but knows nothing of
+  LOD. Choosing per capture point needs a draw list per capture: either the
+  runtime extracts one per capture position (its own `LodView`, losing the
+  capture storage's draw reuse, which follows the main list's revisions), or
+  the runtime emits every level of a `Lod` entity with a capture-only flag
+  and distance range (its screen-size thresholds turned into distances at
+  90°), which the renderer's per-face culling applies while the main view
+  keeps its hysteresis and fades. Few scenes have `Lod` (none in tps_demo,
+  one rock in the sandbox), so nothing is measured to gain yet.
+  Per-face cost: a capture face costs ~0.65 ms of CPU on tps_demo
+  (culling every draw for its own view, recording ~0.26 ms, wgpu's
+  validation in `finish` ~0.49 ms, submitting ~0.11 ms), which is also
+  most of a dynamic irradiance probe (~3.9 ms per probe, six faces). The
+  draws already skip redundant pipeline, material and buffer changes, so
+  fewer commands means fewer draws or render bundles. Bundles are not
+  validated once in wgpu 30: executing one still costs `finish` about 40%
+  of the same draws issued directly (`cargo test --release -p
+  ember-renderer --test bundle_cost -- --ignored --nocapture`, 2026-12-09,
+  1000 draws with a material switch each: record + finish + submit 0.18 ms
+  direct, 0.075 ms from a bundle, building the bundle 0.14 ms; 4000 draws
+  0.65 / 0.24 / 0.54 ms). One bundle of every static draw would lose the
+  per-face culling and save little; a bundle per face of that face's static
+  draws, kept across frames while the probe and the static draws' instance
+  slots stay put, would cut those commands by about 60% (an estimated
+  0.4 ms of a face) for `Realtime` reflection probes only (a relight
+  captures each probe once, at a new position). It needs the capture's
+  instance slots of static draws to stay put while dynamic draws change
+  (today a face's instance list is rebuilt from its sorted visible list
+  whenever that changes, `merge_batches` in `renderer/passes.rs`, so a
+  moving draw entering the face shifts the static draws' slots). A coarser culling of the 90° view is
+  the other lever, and helps relights too. Lights and shadow tiles are
+  chosen around the capture point for all six faces on purpose (the faces
+  share the tiles' depth; per-face light culling would save GPU light
+  loops, not CPU). `OnChange` probes see only edits inside the probe's box
+  (any despawn counts).
 * Area light shadows (2026-12-09) are PCSS from one view per face, strips
   from up to 4 views along their length (within 0.07 of ray casting in
   `tests/lighting.rs`). Deliberate limits: penumbrae are clamped to 24
