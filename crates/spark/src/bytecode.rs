@@ -1227,6 +1227,43 @@ impl<C> Module<C> {
             .map(|f| &*f.name)
     }
 
+    /// Every string constant the module's code can produce (literals in its
+    /// functions, its imports' functions and its global initializers, also
+    /// inside constant arrays), sorted and deduplicated. Hosts use it to load
+    /// the assets a script names before the script asks for them (a prefab
+    /// spawned mid-game); strings built at run time are not listed.
+    #[must_use]
+    pub fn string_constants(&self) -> Vec<Rc<str>> {
+        fn collect(v: &Value, out: &mut BTreeSet<Rc<str>>, depth: u32) {
+            match v {
+                Value::Str(s) => {
+                    out.insert(Rc::clone(s));
+                }
+                // Constant arrays nest at most as deep as their literal; the
+                // bound only guards against a host-built cycle.
+                Value::Array(a) if depth < 16 => {
+                    if let Ok(a) = a.try_borrow() {
+                        for item in a.iter() {
+                            collect(&item, out, depth + 1);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = BTreeSet::new();
+        let consts = self.functions.iter().flat_map(|f| &f.consts);
+        let named = self.consts.iter().map(|(_, v)| v);
+        let globals = self.global_inits.iter().filter_map(|g| match g {
+            GlobalInit::Const(v) => Some(v),
+            _ => None,
+        });
+        for v in consts.chain(named).chain(globals) {
+            collect(v, &mut out, 0);
+        }
+        out.into_iter().collect()
+    }
+
     /// Modules imported (directly or indirectly) by this script, sorted by
     /// path. Recompile the script when one of them changes.
     #[must_use]

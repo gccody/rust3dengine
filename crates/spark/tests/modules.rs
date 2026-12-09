@@ -360,3 +360,41 @@ fn module_names_cannot_be_shadowed_by_variables() {
         "{d:?}"
     );
 }
+
+#[test]
+fn string_constants_list_the_literals_of_the_script_and_its_imports() {
+    let mut f = SourceMap::new().with(
+        "scripts/names.spk",
+        "const BOSS = \"prefabs/boss.prefab.ron\"\nfn crate_path() -> str { return \"prefabs/crate.prefab.ron\" }\n",
+    );
+    let m = build_ok(
+        "import \"scripts/names.spk\" as names\n\
+         var cars = [\"prefabs/van.prefab.ron\", \"prefabs/tow.prefab.ron\"]\n\
+         var title = \"Town\"\n\
+         fn pick(i: int) -> str {\n\
+             if i == 0 { return names.BOSS }\n\
+             if i == 1 { return names.crate_path() }\n\
+             return \"prefabs/\" + \"built.prefab.ron\"\n\
+         }\n",
+        &mut f,
+    );
+    let strings: Vec<String> = m.string_constants().iter().map(|s| s.to_string()).collect();
+    for expected in [
+        "Town",
+        "prefabs/van.prefab.ron",
+        "prefabs/tow.prefab.ron",
+        "prefabs/boss.prefab.ron",
+        "prefabs/crate.prefab.ron",
+        // Concatenated literals are folded into one constant.
+        "prefabs/built.prefab.ron",
+    ] {
+        assert!(
+            strings.iter().any(|s| s == expected),
+            "{expected} in {strings:?}"
+        );
+    }
+    let mut sorted = strings.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(strings, sorted, "sorted and deduplicated");
+}

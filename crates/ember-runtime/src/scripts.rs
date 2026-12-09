@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use ember_core::assets::{AssetSource, normalize_path};
-use ember_core::{EntityId, Script};
+use ember_core::{EntityId, FieldValue, Script};
 use serde::Serialize;
 use spark::{
     Delivery, HookId, HostRegistry, ImportResolver, Message, ResolvedImport, StandardHooks, Value,
@@ -512,6 +512,7 @@ impl ScriptRuntime {
             let compiled = match self.lint_in(assets.as_ref(), path, &source) {
                 (Some(m), warnings) => {
                     log_diagnostics(&mut state.log, path, &warnings);
+                    state.preload_prefabs(m.string_constants().iter().map(|s| &**s));
                     CompiledScript::new(Some(m), source, warnings)
                 }
                 (None, diags) => {
@@ -688,6 +689,11 @@ impl ScriptRuntime {
             );
             return;
         };
+        // Prefabs the entity's fields name (a spawner's `export var prefab`).
+        state.preload_prefabs(script.fields.values().filter_map(|v| match v {
+            FieldValue::Str(s) => Some(s.as_str()),
+            _ => None,
+        }));
         let mut instance = spark::Instance::new(module, id.0);
         let previous = state.current_entity.replace(id);
         let init = instance.init_globals(&mut self.vm, state);
@@ -857,6 +863,7 @@ impl ScriptRuntime {
         };
         let warnings = script_diagnostics(path, source, module.warnings());
         log_diagnostics(&mut state.log, path, &warnings);
+        state.preload_prefabs(module.string_constants().iter().map(|s| &**s));
         self.modules.insert(
             path.to_string(),
             CompiledScript::new(Some(module.clone()), source.to_string(), warnings),

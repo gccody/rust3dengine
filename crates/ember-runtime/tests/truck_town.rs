@@ -340,3 +340,60 @@ fn traffic_step_profile() {
     }
     eprintln!("{}", capture.summary_text());
 }
+
+/// What spawning each vehicle costs in the benchmark (its `spawn_ms`: the stage's
+/// `world.instantiate` and the script setting the car up, timed by the script), each
+/// from a freshly loaded scene, so every spawn but the traffic's is the prefab's first.
+/// Medians of `TRUCK_TOWN_RUNS` loads (default 15).
+///
+/// `cargo test --release -p ember-runtime --test truck_town -- --ignored --nocapture spawn_cost`
+#[test]
+#[ignore = "performance measurement; run in release"]
+fn spawn_cost() {
+    let runs: usize = std::env::var("TRUCK_TOWN_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(15);
+    let mut spawns: Vec<(String, Vec<f64>)> = Vec::new();
+    for _ in 0..runs {
+        let mut sim = start_scene("scenes/benchmark.scene.ron");
+        let bench = named(&sim, "TownScene");
+        sim.state
+            .set_script_export(bench, "ticks", Value::Int(2))
+            .unwrap();
+        sim.state
+            .set_script_export(bench, "traffic", Value::Int(1))
+            .unwrap();
+        for _ in 0..100 {
+            sim.step_frames(1, 1.0 / 120.0);
+            if sim.state.quit_requested {
+                break;
+            }
+        }
+        for e in sim.state.log.entries() {
+            let Some(line) = e.message.strip_prefix("BENCH ember ") else {
+                continue;
+            };
+            let field = |key: &str| {
+                line.split(' ')
+                    .find_map(|w| w.strip_prefix(key))
+                    .unwrap()
+                    .to_string()
+            };
+            let (stage, ms) = (field("stage="), field("spawn_ms=").parse().unwrap());
+            match spawns.iter_mut().find(|(s, _)| *s == stage) {
+                Some((_, v)) => v.push(ms),
+                None => spawns.push((stage, vec![ms])),
+            }
+        }
+    }
+    for (stage, mut v) in spawns {
+        v.sort_by(f64::total_cmp);
+        eprintln!(
+            "{stage}: spawn {:.3} ms (median of {}, min {:.3})",
+            v[v.len() / 2],
+            v.len(),
+            v[0]
+        );
+    }
+}

@@ -605,6 +605,83 @@ fn hot_reload_picks_up_changed_prefabs_and_sounds() {
     assert!(sim.poll_asset_changes().is_empty());
 }
 
+#[test]
+fn prefabs_that_scripts_name_are_loaded_before_their_first_spawn() {
+    const SPAWNER: &str = r#"
+var kinds = ["prefabs/bolt.prefab.ron", "prefabs/missing.prefab.ron"]
+export var extra: str = ""
+fn spawn(i: int) -> entity { return world.instantiate(kinds[i], vec3(0, 0, 0)) }
+"#;
+    let (dir, assets) = project(&[
+        ("prefabs/bolt.prefab.ron", PREFAB_V1),
+        (
+            "prefabs/lamp.prefab.ron",
+            r#"(version: 2, root: 1, entities: [(id: 1, name: "Lamp")])"#,
+        ),
+        ("scripts/spawner.spk", SPAWNER),
+        (
+            "scenes/a.scene.ron",
+            &scene_text(|w| {
+                let id = w.spawn_named("Spawner");
+                let mut s = Script::new("scripts/spawner.spk");
+                s.fields.insert(
+                    "extra".into(),
+                    FieldValue::Str("prefabs/lamp.prefab.ron".into()),
+                );
+                w.insert(id, s).unwrap();
+            }),
+        ),
+    ]);
+    let mut sim = start(assets, "scenes/a.scene.ron");
+    // Named by a string constant and by a field: loaded (and expanded) while the scene
+    // started, before anything spawned them. A name that does not load is no error
+    // until something spawns it.
+    let cached = sim.state.prefabs.cached_paths();
+    assert_eq!(
+        cached,
+        vec![
+            "prefabs/bolt.prefab.ron".to_string(),
+            "prefabs/lamp.prefab.ron".to_string()
+        ]
+    );
+    assert!(errors(&sim).is_empty(), "{:?}", errors(&sim));
+    let bolt = sim
+        .state
+        .instantiate_prefab("prefabs/bolt.prefab.ron", Vec3::ZERO)
+        .unwrap();
+    assert_eq!(sim.state.world.name(bolt), "Bolt");
+
+    // A changed prefab is loaded again when the change is noticed, not by the next
+    // spawn, and the next spawn uses it.
+    write(
+        dir.path(),
+        "prefabs/bolt.prefab.ron",
+        PREFAB_V1.replace("\"Bolt\"", "\"Arrow\"").as_bytes(),
+    );
+    assert_eq!(
+        sim.poll_asset_changes(),
+        vec!["prefabs/bolt.prefab.ron".to_string()]
+    );
+    assert!(
+        sim.state
+            .prefabs
+            .cached_paths()
+            .contains(&"prefabs/bolt.prefab.ron".to_string()),
+        "loaded again"
+    );
+    let arrow = sim
+        .state
+        .instantiate_prefab("prefabs/bolt.prefab.ron", Vec3::ZERO)
+        .unwrap();
+    assert_eq!(sim.state.world.name(arrow), "Arrow");
+    // Spawning the missing one still reports it.
+    assert!(
+        sim.state
+            .instantiate_prefab("prefabs/missing.prefab.ron", Vec3::ZERO)
+            .is_err()
+    );
+}
+
 /// A mono 16-bit PCM WAV of silence.
 fn wav(seconds: f32) -> Vec<u8> {
     let rate = 8000u32;

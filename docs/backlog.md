@@ -271,19 +271,3 @@ ahead on every stage except two numbers:
   parallel passes would then use the global pool. Ideas: keep the pool's
   workers spinning across back-to-back steps (rayon has no such setting), a
   cheaper cuboid–triangle manifold for boxes resting above a mesh.
-* **Spawning a trailer or tow truck** takes 0.53–0.59 ms against Godot's
-  0.36–0.42 ms. The spawn is the first `world.instantiate` of the prefab
-  (the joints and wheels are built by the next physics step, outside it):
-  reading and parsing the 12–14 KB RON file 0.27–0.32 ms (`ron` itself:
-  deserializing the `Prefab` without the unknown-field tracking costs
-  0.26 ms, parsing to a `ron::Value` 0.39 ms), expanding it 0.13–0.14 ms
-  (a scratch `World` built from the records to order the hierarchy) and
-  copying 33–37 records into the world 0.12–0.13 ms (0.05–0.06 ms once the
-  archetypes exist; `cargo test --release -p ember-core --test
-  prefab_spawn_cost -- --ignored --nocapture`). Inserting each record's
-  components at once (`hecs::EntityBuilder`) and moving instead of cloning
-  the records saved 0.01–0.02 ms of the first copy and cost as much on the
-  next ones, so it was dropped. What would cut it: a faster prefab format
-  or parser (a binary cache of parsed prefabs), expanding prefabs without
-  nested instances straight from the records, or loading the prefabs a
-  scene's scripts name ahead of their first spawn.
