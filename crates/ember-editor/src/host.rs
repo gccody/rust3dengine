@@ -314,6 +314,10 @@ pub fn run_headless(mut core: EditorCore, port: u16, auth: bool, gpu: bool) -> s
     } else {
         None
     };
+    // Files other programs change reach the script checker's names at once.
+    if let Err(e) = core.watch_disk(|| {}) {
+        log::warn!("not watching the project for changes: {e}");
+    }
     let mut last = Instant::now();
     let mut last_reload_check = Instant::now();
     let mut last_autosave = Instant::now();
@@ -357,6 +361,9 @@ pub fn run_headless(mut core: EditorCore, port: u16, auth: bool, gpu: bool) -> s
         if now.duration_since(last_reload_check) > Duration::from_millis(500) {
             last_reload_check = now;
             core.reload_changed_scripts();
+            // Nothing shows the changed paths here (the name index follows the
+            // watcher's count); dropping them keeps the set small.
+            let _ = core.take_disk_changes();
         }
         if now.duration_since(last_autosave) > crate::core::recovery::AUTOSAVE_INTERVAL {
             last_autosave = now;

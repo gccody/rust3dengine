@@ -36,13 +36,21 @@
 //! lookup, not a walk of the project.
 //!
 //! Files other programs change (a text editor, a checkout) are noticed by
-//! the GUI's disk watcher ([`NameIndex::watch`], about once a second): it
+//! the editor's disk watcher ([`super::watcher`], started by
+//! [`EditorCore::watch_disk`](super::EditorCore::watch_disk) in the GUI and
+//! in headless mode alike): it counts every change the operating system
+//! reports in the project, and a snapshot is trusted only while the count
+//! stands still, so the next check after a change (an RPC client's
+//! `script.check` too) reads the project again. The GUI also looks at the
+//! files itself ([`NameIndex::watch`], when the watcher wakes it and about
+//! once a second, which catches file systems that report nothing): it
 //! compares the stamps of the files the snapshot read and of the folders
 //! that hold project files (a new or deleted file changes its folder's
 //! time), with no walk of the project. When the names or tags it finds
 //! differ, [`NameIndex::version`] moves on and the open scripts are checked
-//! again. Without a watcher (headless mode, RPC clients) a snapshot is
-//! trusted for at most [`MAX_AGE`].
+//! again. Without a disk watcher (it could not start, or an `EditorCore`
+//! embedded without one) a snapshot is trusted for at most [`MAX_AGE`]
+//! (with one, for at most [`WATCHED_MAX_AGE`]).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,9 +70,15 @@ use ember_runtime::{ScriptDiagnostic, script_diagnostics};
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// How long a project snapshot is trusted without the editor writing a
-/// file while no watcher looks at the files ([`NameIndex::watch`]): files
-/// changed by other programs are then seen after at most this long.
+/// file while no watcher looks at the files (no disk watcher and no
+/// [`NameIndex::watch`]): files changed by other programs are then seen
+/// after at most this long.
 pub(crate) const MAX_AGE: Duration = Duration::from_secs(5);
+
+/// How long a project snapshot is trusted while the disk watcher counts no
+/// change: a backstop for file systems that report no changes (network
+/// shares), where nothing else looks at the files in headless mode.
+const WATCHED_MAX_AGE: Duration = Duration::from_secs(60);
 
 /// Most folders [`NameIndex::watch`] keeps an eye on; in a project with more,
 /// snapshots also age out after [`MAX_AGE`] as without a watcher.
@@ -142,6 +156,9 @@ struct Snapshot {
     watchable: bool,
     /// The project folder's own time, taken by the first [`NameIndex::watch`].
     root: Option<Option<SystemTime>>,
+    /// The disk watcher's change count when the snapshot was taken (`None`
+    /// without a watcher).
+    disk: Option<u64>,
 }
 
 /// Cache of the project's entity names and tags (see the module docs).
@@ -157,6 +174,8 @@ pub(crate) struct NameIndex {
     version: Cell<u64>,
     /// When [`NameIndex::watch`] last looked at the files.
     watched: Cell<Option<Instant>>,
+    /// The disk watcher's change counter ([`NameIndex::follow_disk`]).
+    disk: Option<Arc<AtomicU64>>,
 }
 
 impl Default for NameIndex {
@@ -167,6 +186,7 @@ impl Default for NameIndex {
             generation: &PROJECT_GENERATION,
             version: Cell::new(0),
             watched: Cell::new(None),
+            disk: None,
         }
     }
 }
@@ -182,16 +202,37 @@ impl NameIndex {
         }
     }
 
+    /// Trusts snapshots while the disk watcher's change counter `changes`
+    /// ([`super::watcher::ProjectWatcher::changes`]) stands still. Forgets
+    /// the current snapshot: what changed before the watcher started is not
+    /// counted.
+    pub(crate) fn follow_disk(&mut self, changes: Arc<AtomicU64>) {
+        self.disk = Some(changes);
+        *self.snapshot.get_mut() = None;
+    }
+
+    /// The disk watcher's change count (`None` without a watcher).
+    fn disk_count(&self) -> Option<u64> {
+        self.disk.as_ref().map(|c| c.load(Ordering::Acquire))
+    }
+
     /// The project's names and tags: the cached snapshot while it is fresh,
     /// otherwise a new one.
     pub(crate) fn project(&self, assets: &dyn AssetSource) -> Arc<ProjectNames> {
         let generation = self.generation.load(Ordering::Relaxed);
-        // A watcher that looked recently vouches for the files; without one
-        // the snapshot ages out.
+        let disk = self.disk_count();
+        // A disk watcher vouches for the files until it counts a change (for
+        // at most a minute: some file systems report nothing); without one, a
+        // look at the files a moment ago does, and otherwise the snapshot
+        // ages out.
         let watched = self.watched.get().is_some_and(|w| w.elapsed() < MAX_AGE);
+        let fresh = |s: &Snapshot| match disk {
+            Some(_) => s.disk == disk && s.taken.elapsed() < WATCHED_MAX_AGE,
+            None => (watched && s.watchable) || s.taken.elapsed() < MAX_AGE,
+        };
         if let Some(s) = self.snapshot.borrow().as_ref()
             && s.generation == generation
-            && ((watched && s.watchable) || s.taken.elapsed() < MAX_AGE)
+            && fresh(s)
         {
             return s.names.clone();
         }
@@ -202,6 +243,9 @@ impl NameIndex {
     /// parsed again), moving [`Self::version`] on when its names or tags
     /// differ from the last one's.
     fn take_snapshot(&self, assets: &dyn AssetSource, generation: u64) -> Arc<ProjectNames> {
+        // Counted before the files are read, so a change during the read is
+        // seen by the next check.
+        let disk = self.disk_count();
         let (names, folders) = self.read_project(assets);
         let watchable = folders.len() <= MAX_WATCHED_FOLDERS;
         let names = Arc::new(names);
@@ -216,6 +260,7 @@ impl NameIndex {
             folders,
             watchable,
             root: None,
+            disk,
         });
         names
     }
@@ -226,10 +271,11 @@ impl NameIndex {
         self.version.get()
     }
 
-    /// The disk watcher's look at the project (the GUI calls it about once a
-    /// second): when a file the snapshot read, a folder holding project
-    /// files or the project folder `root` itself changed, or the editor wrote
-    /// a file, the project is read again at once. Costs one `stat` per
+    /// A look at the project's files (the GUI calls it when the disk watcher
+    /// wakes it and about once a second): when the disk watcher counted a
+    /// change, a file the snapshot read, a folder holding project files or
+    /// the project folder `root` itself changed, or the editor wrote a file,
+    /// the project is read again at once. Costs one `stat` per
     /// file and folder, never a walk. Returns `true` when the names or tags
     /// changed ([`Self::version`] moved on).
     pub(crate) fn watch(&self, assets: &dyn AssetSource, root: &Path) -> bool {
@@ -246,6 +292,7 @@ impl NameIndex {
             };
             let root_moved = *s.root.get_or_insert(root_now) != root_now;
             s.generation != generation
+                || (s.disk.is_some() && s.disk != self.disk_count())
                 || root_moved
                 || s.folders.iter().any(|(f, t)| assets.modified(f) != *t)
                 || self
@@ -988,6 +1035,64 @@ mod tests {
         );
         assert!(!index.watch(&assets, dir.path()));
         assert_eq!(index.version(), version);
+    }
+
+    /// Headless mode and RPC clients: no look at the files, only the disk
+    /// watcher. A script another program saves is seen as soon as the system
+    /// reports it, not when the snapshot ages out, and nothing is walked
+    /// while nothing changes.
+    #[test]
+    fn the_disk_watcher_makes_other_programs_changes_count_at_once() {
+        use super::super::watcher::ProjectWatcher;
+        use std::sync::mpsc;
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "scripts/game.spk", "fn on_start() {\n}\n");
+        let assets = Counting {
+            inner: FsAssetSource::new(dir.path()),
+            lists: AtomicUsize::new(0),
+        };
+        static GENERATION: AtomicU64 = AtomicU64::new(0);
+        let mut index = NameIndex::with_generation(&GENERATION);
+        let (tx, rx) = mpsc::channel();
+        let watcher = ProjectWatcher::start(dir.path(), move || {
+            let _ = tx.send(());
+        })
+        .unwrap();
+        index.follow_disk(watcher.changes());
+        let open = World::new();
+        let src = "fn on_start() {\n    let b = world.find(\"Boss\")\n}\n";
+        let check = || find_warnings(&index, &assets, &[&open], "scripts/game.spk", src).len();
+        assert_eq!(check(), 1);
+        let walks = assets.lists.load(Ordering::Relaxed);
+        assert_eq!(check(), 1);
+        assert_eq!(
+            assets.lists.load(Ordering::Relaxed),
+            walks,
+            "nothing changed"
+        );
+        // Saved the way editors save: written aside (hidden) and moved in.
+        write(
+            dir.path(),
+            "scripts/.spawner.spk.tmp",
+            "fn on_start() {\n    world.spawn(\"Boss\")\n}\n",
+        );
+        std::fs::rename(
+            dir.path().join("scripts/.spawner.spk.tmp"),
+            dir.path().join("scripts/spawner.spk"),
+        )
+        .unwrap();
+        // Blocks until the notification arrives (no sleeps); the hidden file
+        // alone wakes nothing.
+        loop {
+            let _ = watcher.take();
+            if check() == 0 {
+                break;
+            }
+            rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        }
+        let walks = assets.lists.load(Ordering::Relaxed);
+        assert_eq!(check(), 0);
+        assert_eq!(assets.lists.load(Ordering::Relaxed), walks);
     }
 
     #[test]

@@ -3260,6 +3260,28 @@ fn agent_adds_effects_dresses_the_player_and_fixes_a_trigger_nobody_touches() {
             "undone"
         );
         call(&mut c, "triggers.reach_up", json!({"id": lava}));
+        // Turned on its side (its own Z points down): measured by its real shape, and
+        // made to reach up along the axis that points up.
+        let side = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Side Lava", "components": {
+                "transform": {"translation": [-4.0, 0.005, 0.0],
+                              "rotation": [std::f32::consts::FRAC_1_SQRT_2, 0.0, 0.0,
+                                           std::f32::consts::FRAC_1_SQRT_2],
+                              "scale": [3.0, 3.0, 0.01]},
+                "collider": {"is_sensor": true},
+            }}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let problems = call(&mut c, "triggers.check", json!({}));
+        assert_eq!(problems.as_array().unwrap().len(), 1, "{problems}");
+        assert_eq!(problems[0]["id"], side);
+        let r = call(&mut c, "triggers.reach_up", json!({"id": side}));
+        assert_eq!(r["changed"], true);
+        assert_eq!(call(&mut c, "triggers.check", json!({})), json!([]));
+        call(&mut c, "entity.delete", json!({"id": side}));
 
         // A hazard on the lava while nothing is tagged `player`: it never hurts anyone.
         call(

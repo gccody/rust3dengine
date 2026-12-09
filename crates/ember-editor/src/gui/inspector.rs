@@ -671,7 +671,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                         && let Some(mut c) = world.get_mut::<Collider>(id)
                     {
                         // A trigger made to reach up keeps its reach.
-                        *c = crate::core::trigger_check::fitted_keeping_reach(&c, shape);
+                        let up = crate::core::trigger_check::up_in_frame_of(world, id);
+                        *c = crate::core::trigger_check::fitted_keeping_reach(&c, shape, up);
                     }
                 }
                 InspectorAction::AddFittedCollider => {

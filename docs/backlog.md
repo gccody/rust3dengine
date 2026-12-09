@@ -71,17 +71,18 @@ Remaining after the r4-gameplay fixes:
 
 ## Beginner gameplay (r6 notes)
 
-* The trigger checks judge box and round colliders by their world-space
-  bounding boxes (exact for upright boxes, conservative for rotated or round
-  ones) and mesh-collider floors by a 5 × 5 grid of vertical rays over the
-  trigger's footprint (a dip narrower than the grid's spacing is missed);
-  "buried" is only reported inside an axis-aligned solid box. **Make it
-  reach up** stretches upright box triggers only.
+* The trigger checks are exact for boxes, spheres, capsules and cylinders
+  turned any way and for every triangle of a mesh floor; what remains are
+  deliberate, silent-side limits: round floors count as an inscribed
+  32-gon, a floor must be one collider covering the whole footprint
+  (several tiles side by side are not judged), "buried" is only reported
+  inside solid boxes, and **Make it reach up** stretches box triggers only
+  (round ones would change shape).
 * The script checker's name and tag warnings are static: a name or tag
   built from strings at run time, or a node name of a model spawned by a
-  computed path, gives a warning that can be ignored. Without the GUI's
-  disk watcher (headless mode, RPC clients) files changed by other programs
-  are seen after at most 5 s.
+  computed path, gives a warning that can be ignored. On file systems that
+  report no changes (network shares) a headless editor sees files other
+  programs changed after at most a minute.
 
 ## Engine (from merged branches' own notes)
 
