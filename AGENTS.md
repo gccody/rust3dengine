@@ -71,13 +71,15 @@ cargo run -p ember-editor -- export --project projects/sandbox --out dist/sandbo
   use: `ember_runtime::display::apply_env` (process-start environment setup
   so the editor/player find the desktop session without user-set variables),
   called once as the first statement of each binary's `main`;
-  `ember_runtime::console::attach_parent_console` (one Win32
-  `AttachConsole` call, Windows only, so the GUI-subsystem release player
-  can print `--version`/`--help` in a terminal);
+  `ember_runtime::console::attach_parent_console` (Win32 `AttachConsole`
+  plus the standard-handle calls that keep redirected output, Windows only,
+  so the GUI-subsystem release player can print `--version`/`--help` in a
+  terminal);
   `ember_runtime::crash::signal` (`crash/signal.rs`: installs the
   `crash-handler` signal/exception handler whose async-signal-safe callback
-  hands native crashes to the minidump monitor, plus the deliberate fault
-  behind the hidden `--ember-crash-test` flag); and the Spark
+  hands native crashes to the minidump monitor, the deliberate fault
+  behind the hidden `--ember-crash-test` flag, and the `#[unsafe(no_mangle)]`
+  `_invoke_watson` MinGW builds lack); and the Spark
   JIT tier `crates/spark/src/jit/` (`#![allow(unsafe_code)]` on that module
   tree only: calling Cranelift-generated code and rebuilding references in
   its helpers; safety argument in `docs/spark/jit.md`). Test-only: the

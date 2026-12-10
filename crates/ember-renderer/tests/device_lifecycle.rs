@@ -8,7 +8,11 @@
 //! segfaulted within a few runs of several copies of this binary in parallel.
 //!
 //! Every test here deliberately creates its own devices (unlike the other GPU test binaries,
-//! which share one). Skips without a GPU adapter.
+//! which share one). Skips without a GPU adapter, and on WARP (Windows' software
+//! rasterizer): D3D12 hands every device on one adapter the same `ID3D12Device`, and WARP
+//! crashes in its own worker threads (an access violation inside `d3d10warp.dll`, on
+//! Windows 11 24H2) when wgpu devices render from several threads at once, every run of
+//! this binary. A single device, as the player and editor use, renders on WARP fine.
 
 mod common;
 
@@ -21,6 +25,28 @@ use ember_renderer::{CameraDesc, FrameDesc, GpuContext, MeshData, Renderer};
 /// Threads creating devices at once, and contexts each of them creates and drops in turn.
 const THREADS: usize = 6;
 const ROUNDS: usize = 3;
+
+/// A context to test with, or `None` (with the reason printed) on a machine without a
+/// GPU adapter or with only WARP (see the module docs).
+fn probe() -> Option<GpuContext> {
+    match GpuContext::new_headless() {
+        Ok(ctx) => {
+            let info = ctx.adapter.get_info();
+            if info.backend == wgpu::Backend::Dx12 && info.device_type == wgpu::DeviceType::Cpu {
+                eprintln!(
+                    "skipping: '{}' (WARP) crashes when devices render from several threads",
+                    info.name
+                );
+                return None;
+            }
+            Some(ctx)
+        }
+        Err(e) => {
+            eprintln!("skipping GPU test: {e}");
+            None
+        }
+    }
+}
 
 /// Creates a device, renders one frame with it and drops everything (renderer first, then
 /// the last context clone, which tears the device down).
@@ -49,13 +75,10 @@ fn render_once(ctx: GpuContext) {
 #[test]
 fn devices_are_created_and_destroyed_from_many_threads() {
     // Probe once so a machine without a GPU skips instead of failing in every thread.
-    match GpuContext::new_headless() {
-        Ok(ctx) => drop(ctx),
-        Err(e) => {
-            eprintln!("skipping GPU test: {e}");
-            return;
-        }
-    }
+    let Some(ctx) = probe() else {
+        return;
+    };
+    drop(ctx);
     let start = Barrier::new(THREADS);
     std::thread::scope(|scope| {
         for _ in 0..THREADS {
@@ -71,16 +94,11 @@ fn devices_are_created_and_destroyed_from_many_threads() {
 
 #[test]
 fn contexts_alive_at_once_stay_usable() {
-    let contexts: Vec<GpuContext> = match (0..4)
-        .map(|_| GpuContext::new_headless())
-        .collect::<Result<_, _>>()
-    {
-        Ok(contexts) => contexts,
-        Err(e) => {
-            eprintln!("skipping GPU test: {e}");
-            return;
-        }
+    let Some(first) = probe() else {
+        return;
     };
+    let mut contexts = vec![first];
+    contexts.extend((1..4).map(|_| GpuContext::new_headless().expect("device")));
     // Drop them from as many threads at once while new ones are being created.
     std::thread::scope(|scope| {
         for ctx in contexts {

@@ -168,18 +168,15 @@ fn is_executable(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
+    // Elsewhere every file can be run (Windows picks programs by suffix).
+    #[cfg(not(unix))]
+    let runnable = true;
     #[cfg(unix)]
-    {
+    let runnable = {
         use std::os::unix::fs::PermissionsExt;
         meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    };
+    meta.is_file() && runnable
 }
 
 /// Where `program` is in the folders `dirs` (the first match).

@@ -285,8 +285,10 @@ hooks and resume without a second `on_start`.
   `unsafe` there) hands it the crash; the editor does the same in
   `<config dir>/crashes`. Open dumps with `minidump-stackwalk`
   (rust-minidump), Breakpad/Crashpad tools, WinDbg or Visual Studio;
-  symbols come from the shipped binary's symbol table (`dump_syms`). Tested
-  on Linux and macOS; Windows compiles but is untested;
+  symbols come from the shipped binary's symbol table (`dump_syms`), or on
+  Windows from the build's PDB (`minidump-stackwalk --use-local-debuginfo`).
+  Tested on Linux, macOS and Windows (where `abort` is a fail-fast that no
+  handler sees, so aborts leave no minidump);
   `surface_recovery::SurfaceRecovery` escalates on wall-clock time with
   exponential backoff from reconfiguring a lost swapchain to recreating the
   surface and the GPU device (retried while the window stays open) and gives

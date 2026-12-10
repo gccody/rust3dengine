@@ -651,8 +651,12 @@ fn bakes_save_surfaces_that_dynamic_volumes_relight_from_at_once() {
         .zip(&surfaces.words)
         .filter(|(a, b)| a != b)
         .count();
+    // WARP (Windows' software rasterizer) breaks more of those ties the other way:
+    // 630 of 221184 in a Windows 11 VM, against under 0.1% on GPUs.
+    let software = ctx.adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+    let allowed_per_mille = if software { 5 } else { 1 };
     assert!(
-        differing * 1000 < surfaces.words.len(),
+        differing * 1000 < surfaces.words.len() * allowed_per_mille,
         "{differing} of {} words differ",
         surfaces.words.len()
     );
@@ -1147,7 +1151,8 @@ fn bakes_reusing_draws_match_bakes_preparing_every_face() {
         .expect("bake starts");
     let mut reference = None;
     for _ in 0..10_000 {
-        let capture = (fresh.irradiance_bake_faces_done().expect("bake runs") / 6) as usize;
+        let before = fresh.irradiance_bake_faces_done().expect("bake runs");
+        let capture = (before / 6) as usize;
         let scene = capture_scene.get(capture).copied().unwrap_or(0);
         let frame = frame_of(scene);
         let status = if capture < captures {
@@ -1158,9 +1163,20 @@ fn bakes_reusing_draws_match_bakes_preparing_every_face() {
             let batch = surface_batches.get(&capture).copied().unwrap_or(1);
             fresh.step_irradiance_bake(&ctx, &frame, batch)
         };
-        if let BakeStatus::Finished(data) = status.expect("bake step") {
-            reference = Some(data);
-            break;
+        match status.expect("bake step") {
+            BakeStatus::Finished(data) => {
+                reference = Some(data);
+                break;
+            }
+            // A step that made no progress waits for a readback: a frame passes
+            // (software rasterizers such as WARP take far longer than these
+            // back-to-back steps to finish the work it reads back).
+            _ if fresh.irradiance_bake_faces_done() == Some(before) => {
+                ctx.device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .unwrap();
+            }
+            _ => {}
         }
     }
     let reference = reference.expect("the reference bake finishes");
