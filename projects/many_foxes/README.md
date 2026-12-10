@@ -109,6 +109,7 @@ is marked.
 | [#70](https://github.com/gccody/rust3dengine/pull/70) | Pose evaluation scratch shared per work item instead of kept by each character | 1.61 / 10.2 (5000) | 1.46 / 9.27 (5000) |
 | [#70](https://github.com/gccody/rust3dengine/pull/70) | Crowds keep their list of bones to write while it stays the same | 1.46 / 9.27 (5000) | 1.43 / 8.90 (5000) |
 | [#126](https://github.com/gccody/rust3dengine/pull/126) | 48-byte pose slots; the transform pass checks ids and parent links only after a hierarchy edit and keeps its results packed; animators compared with their runtimes only after an animator edit; bone lists rebuilt only when the animated nodes change; no per-bone change log for a crowd | sim 0.57 / 6.38 (5000) | sim 0.46 / 4.61 (5000) |
+| next | Extraction keeps the draw list while a crowd's bones move: the world's content log (edits of everything but transforms) says which entities to extract again, every other draw only takes its new matrix, and skinned draws keep their palette slices | extract 0.44 / 2.45 (5000) | extract 0.18 / 1.26 (5000) |
 
 Joint palettes were then cut to 48 bytes a joint (3×4 rows, the bottom row
 of a palette matrix is always the same; [#125](https://github.com/gccody/rust3dengine/pull/125)): the render thread's
@@ -117,7 +118,7 @@ medians of three interleaved runs; the upload is bound by the bus, so
 copying on more threads did not help).
 
 Together they took the 1000-fox frame from 7.33 ms to 1.43 ms (5.1 times
-faster) and the 5000-fox frame from 31.3 ms to 8.9 ms (3.5 times). The last
+faster) and the 5000-fox frame from 31.3 ms to 8.9 ms (3.5 times). The #126
 row is the headless simulation's p50 (`crowd_simulation_profile`, 15
 interleaved runs each on a loaded machine, 2026-12-09), not the player's
 frame; the GPU benchmark was not run again for it. Within it, at 5000 foxes:
@@ -127,8 +128,22 @@ not read again while the animated nodes stay the same), pose writes 1.49 to
 change log), the transform pass 2.23 to 1.74 ms (ids and parent links read
 only after a hierarchy edit, results kept as 48-byte columns), scheduling
 0.64 to 0.48 ms (source paths compared only after an animator edit) and the
-sequential events and root-motion pass 0.14 to 0.01 ms. Still
-open, in `docs/backlog.md`: the memory-bound pose writes, transform pass and
-skin palettes and the rest of sampling and extraction. The script fits the
-shadow distance to the crowd as Bevy does (`env.set_shadow_distance(2.8 *
-radius)`) and sorts its frame times with `sort()`.
+sequential events and root-motion pass 0.14 to 0.01 ms.
+
+The last row is the headless `crowd_render_profile`'s extraction (medians
+of three interleaved runs on a loaded machine, 2026-12-09; its frame, which
+runs extraction, simulation and rendering one after the other, went from
+3.19 to 2.73 ms with 1000 foxes and from 12.34 to 11.27 ms with 5000).
+Extraction no longer finds and checks every renderable and writes every
+draw (0.14 + 0.12 ms with 1000 foxes, 0.61 + 0.69 ms with 5000; the kept
+draws now take 0.04 and 0.26 ms) and no longer reserves each skin's palette
+slice one after the other; the palettes themselves take 0.13 and 0.98 ms
+(were 0.15 and 1.07). The render thread's draw collection rose by 0.04 and
+0.11 ms (see `docs/backlog.md`). The GPU benchmark was not run again for
+it.
+
+Still open, in `docs/backlog.md`: the memory-bound pose writes, transform
+pass and skin palettes, the rest of sampling, and the render thread's draw
+collection. The script fits the shadow distance to the crowd as Bevy does
+(`env.set_shadow_distance(2.8 * radius)`) and sorts its frame times with
+`sort()`.

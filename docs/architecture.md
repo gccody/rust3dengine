@@ -227,6 +227,16 @@ moved. Logging is pessimistic (a `get_mut` that
 changes nothing still counts), so readers still compare, but only the
 logged entities.
 
+A second, smaller log holds only the *content* edits: spawns, despawns,
+parent changes and edits of every component except the transforms
+(`Transform`, `GlobalTransform`, `InterpolatedPose`) and the local ones
+(`World::is_content_component`). `World::content_changes_since(cursor, max)`
+returns those entities, and among them the ones whose edit reaches their
+descendants (parent links, `Inactive`, `World::mark_changed`, records). A
+crowd's bones turn every cursor of the main log stale but log nothing here,
+so a reader that re-reads every transform anyway learns which entities
+changed anything else: the renderer's kept draw list (below).
+
 ## Activation
 
 The `Inactive` component switches an entity and its subtree off. Systems
@@ -333,7 +343,21 @@ than half the world's entities (counted against the whole world: an animated
 skeleton's bones are edits too, and the TPS demo's few hundred a frame made
 every one of its frames a full extraction until 2026-12-09), or holes making
 up more than a quarter of the list extract everything as before (which packs
-the list). The frame tells the renderer which draws differ from
+the list). When the change log cannot tell (a crowd's bones turned it stale,
+or a moved root edits more than half the world), the list is still kept if
+the content log can: the entities it lists (with the subtrees of those whose
+edit reaches them) and the volatile ones are extracted again, and every other
+kept entity only takes its new world matrix, read through the ECS handle kept
+with it, with no draw cache lookup or `MeshRenderer` comparison (5000 foxes:
+1.30 ms of finding, checking and copying the draws down to 0.26 ms; a
+frame that moves all of 20,000 boxes extracts in 0.82 ms instead of
+4.05 ms). Deformed draws keep their palette and weight reservations too: their slices stay where
+they were, each skin only takes its mesh's new matrix and the kept morph
+weights are read again in place, so the serial reservation (~60 ns an entity)
+is gone; entities extracted again reserve behind the kept slices and release
+theirs, and once released slices make up a quarter of them, or a volatile
+entity (a skinned level of detail) reserves, the next extraction makes them
+all again in order. The frame tells the renderer which draws differ from
 the previous list (`FrameDesc::draw_changes`, an `ember_renderer::DrawChanges`):
 it keeps each unchanged draw's packed data, bounds, sort keys and its part of
 the GPU draw buffer, and for a still camera over an idle scene also the culled
@@ -503,8 +527,12 @@ against the joint's id, looked up again when stale). Skinned meshes' resolved dr
 cached like static ones (only the palette slice is reserved again each
 frame, in a buffer that keeps its length so reserving writes nothing), and
 large scenes validate the draw cache on the thread pool. When every drawn
-entity hits the cache (a crowd that only moved), the draws are copied from
-it on the thread pool once their places are reserved. The per-frame animation update
+entity hits the cache in a full extraction, the draws are copied from it on
+the thread pool once their places are reserved; a crowd that only moved
+keeps its draws and reservations instead (see the kept draw list above).
+Reading the joints from the transform pass's packed depth-first array
+instead of the ECS was measured and dropped: 2.6% faster with 5000 foxes,
+13% slower with 1000. The per-frame animation update
 allocates at most three times once warmed up, whatever the crowd size (each
 animator keeps its pose buffer, prepared event markers, bindings and their
 handles; the view that reads the animators, then the pose writer or, for a

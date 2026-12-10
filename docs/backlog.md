@@ -258,9 +258,11 @@ skinning throughput with Bevy 0.20.1 (see the project README). The fixed
 problems are listed there.
 
 Ember is faster at both sizes (1.43 against 3.26 ms with 1000 foxes,
-8.90 against 11.54 ms with 5000). Its 5000-fox frame is extraction (2.3 ms)
-plus the simulation (6.0 ms), which hides the render thread (4.7 ms); what
-remains of those (player profile, ten cores):
+8.90 against 11.54 ms with 5000). Its 5000-fox frame was extraction (2.3 ms)
+plus the simulation (6.0 ms), which hides the render thread (4.7 ms), when
+the GPU benchmark last ran (player profile, ten cores); extraction has
+since dropped to ~1.3 ms and the simulation to ~4.6 ms (headless profiles).
+What remains of those:
 
 * **The crowd simulation is bound by memory traffic** (2026-12-09,
   `crowd_simulation_profile`, 5000 foxes, p50 on a loaded machine: 4.61 ms
@@ -283,19 +285,25 @@ remains of those (player profile, ten cores):
   quantised tracks (the clip is shared by every fox and stays in cache),
   dropping the id check of the pose writes' slot table while no raw ECS
   access happened (16 of ~170 bytes read per bone).
-* **Extraction: 1.1 ms of skin palettes, 0.56 ms finding and checking the
-  renderables, 0.58 ms writing the draws.** The palettes take a checked
-  ECS lookup and two `Mat4` products per joint (120,000; affine products
-  would halve the arithmetic). The cache check is a hash lookup and a full
-  `MeshRenderer` comparison per entity (per-component change ticks would
-  skip it). The palettes are bound by reading the joints' scattered
-  `GlobalTransform`s, not by the arithmetic or the writes: computing them
-  with affine (3×4) products measured the same (1.21–1.37 against
-  1.29–1.33 ms, three interleaved runs each), and so did writing 48 instead
-  of 64 bytes a joint (1.16 ms both, 2026-12-09). The draws are copied on the thread pool when every entity hits
-  the cache, but reserving each palette slice stays serial (~60 ns an
-  entity), and a crowd standing in place still extracts in full: its bone
-  edits outnumber the change log's limit.
+* **Extraction: 0.98 ms of skin palettes, 0.26 ms of kept draws** (5000
+  foxes, `crowd_render_profile`, medians of three interleaved runs on a
+  loaded machine, 2026-12-09; it was 2.45 ms in all before the kept draw
+  list followed the content log). The palettes are bound by memory traffic,
+  not by the arithmetic or the writes: affine (3×4) products measured the
+  same (1.21–1.37 against 1.29–1.33 ms), and so did writing 48 instead of
+  64 bytes a joint (1.16 ms both). Reading the joints from the transform
+  pass's packed depth-first array (`GlobalPass::worlds`, a slot cached per
+  joint and checked against its id) instead of the ECS was measured and
+  dropped: 0.921 against 0.946 ms with 5000 foxes, 0.113 against 0.098 ms
+  with 1000 (five interleaved runs each). The kept draws are a serial pass
+  over the 5000 moved entities (~50 ns each: each one's 480-byte draw and
+  its skin job are cache misses); reading their matrices on the thread pool
+  first measured the same (0.283 against 0.284 ms). Writing the draws in
+  parallel needs the list split at entity boundaries (holes are refilled
+  out of order). The renderer's draw collection rose 0.11 ms with it (1.13
+  → 1.24 ms): a kept list whose every draw moved goes through its reuse
+  path, merging 5000 changed with 5000 volatile indices; reporting such a
+  frame as a new list measured within the noise, so it was not kept.
 * **The render thread follows at ~4.5 ms**: once the simulation drops below
   it, it bounds the frame. Without the simulation beside it
   (`crowd_render_profile` in `crates/ember-runtime/tests/many_foxes.rs`,

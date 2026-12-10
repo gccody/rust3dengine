@@ -42,6 +42,17 @@
 //! Over-reporting is allowed (a `get_mut` that changes nothing is still
 //! logged); missing a change is not. Systems therefore still compare what
 //! they read against what they mirrored, but only for the logged entities.
+//!
+//! A second, smaller log lists only the *content* edits: those of every
+//! component except the transforms ([`Transform`](crate::Transform),
+//! [`GlobalTransform`](crate::GlobalTransform),
+//! [`InterpolatedPose`](crate::InterpolatedPose)) and the local components,
+//! plus spawns, despawns and parent changes
+//! ([`World::content_changes_since`](crate::World::content_changes_since)).
+//! A crowd's bone writes turn every cursor of the main log stale, but leave
+//! this one alone: a system that re-reads every entity's transform anyway
+//! (the renderer's draw list) learns from it which entities changed
+//! anything else, and keeps what it derived from the others.
 
 use crate::EntityId;
 
@@ -70,6 +81,29 @@ pub enum Changes {
     /// follow it (see [`World::with_subtrees`](crate::World::with_subtrees)).
     Entities(Vec<EntityId>),
 }
+
+/// What changed besides transforms after a [`ContentCursor`] (see
+/// [`World::content_changes_since`](crate::World::content_changes_since)).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContentChanges {
+    /// The entities spawned, despawned, re-parented or with a content
+    /// component added, edited or removed (ascending, without duplicates;
+    /// may hold despawned entities and edits that changed nothing).
+    pub edited: Vec<EntityId>,
+    /// The entities of `edited` whose edit may also change their
+    /// descendants: their parent link, activation
+    /// ([`Inactive`](crate::Inactive)) or an edit the world cannot name
+    /// ([`World::mark_changed`](crate::World::mark_changed), records).
+    /// Ascending; their descendants are not listed.
+    pub reaching: Vec<EntityId>,
+}
+
+/// A reader's position in a world's content log (see the module docs and
+/// [`World::content_changes_since`](crate::World::content_changes_since)).
+/// Kept apart from [`ChangeCursor`] so the two logs' positions cannot be
+/// mixed up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContentCursor(pub(crate) ChangeCursor);
 
 /// The log itself, owned by the world.
 #[derive(Debug, Default)]
@@ -115,18 +149,18 @@ impl ChangeLog {
         self.local.push(local);
     }
 
-    /// Logs edits (not local) of every id of `ids`, as [`ChangeLog::push`]
-    /// on each would, but with bulk copies (a crowd's pose writes log
-    /// 100,000 bones a frame). Repeats inside `ids` stay logged: an
-    /// over-count.
-    pub(crate) fn push_all(&mut self, ids: &[EntityId], limit: usize) {
+    /// Logs edits (`local` or not) of every id of `ids`, as
+    /// [`ChangeLog::push`] on each would, but with bulk copies (a crowd's
+    /// pose writes log 100,000 bones a frame). Repeats inside `ids` stay
+    /// logged: an over-count.
+    pub(crate) fn push_all(&mut self, ids: &[EntityId], local: bool, limit: usize) {
         let mut rest = ids;
         if let Some((first, tail)) = rest.split_first()
             && self.head() > self.sealed
             && self.entries.last() == Some(first)
         {
             if let Some(last) = self.local.last_mut() {
-                *last = false;
+                *last &= local;
             }
             rest = tail;
         }
@@ -142,7 +176,7 @@ impl ChangeLog {
             }
             let (now, later) = rest.split_at((limit - self.entries.len()).min(rest.len()));
             self.entries.extend_from_slice(now);
-            self.local.resize(self.entries.len(), false);
+            self.local.resize(self.entries.len(), local);
             rest = later;
         }
     }
@@ -267,11 +301,11 @@ mod tests {
             for &id in batch {
                 one.push(id, false, 10);
             }
-            bulk.push_all(batch, 10);
+            bulk.push_all(batch, false, 10);
             assert_eq!((one.base, &one.entries), (bulk.base, &bulk.entries));
             assert_eq!(one.local, bulk.local);
         }
-        bulk.push_all(&[e(33), e(34)], 10);
+        bulk.push_all(&[e(33), e(34)], false, 10);
         one.push(e(33), false, 10);
         one.push(e(34), false, 10);
         assert_eq!((one.base, &one.entries), (bulk.base, &bulk.entries));
@@ -421,7 +455,7 @@ mod tests {
         // A bulk write repeating the last (local) entry turns it into a move.
         let cursor = log.seal();
         log.push(e(5), true, 100);
-        log.push_all(&[e(5), e(6)], 100);
+        log.push_all(&[e(5), e(6)], false, 100);
         assert_eq!(
             log.since_skipping(cursor, &[], usize::MAX, true),
             Some(vec![e(5), e(6)])
