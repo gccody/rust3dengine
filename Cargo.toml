@@ -209,3 +209,6 @@ rapier3d = { path = "third_party/rapier3d" }
 parry3d = { path = "third_party/parry3d" }
 # wgpu-hal: OpenGL fixes (sampled MSAA textures, cube and array copies).
 wgpu-hal = { path = "third_party/wgpu-hal" }
+# minidump-writer: macOS minidumps name the main executable (string reads
+# that stop at unreadable pages).
+minidump-writer = { path = "third_party/minidump-writer" }

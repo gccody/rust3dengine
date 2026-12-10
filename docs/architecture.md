@@ -286,7 +286,7 @@ hooks and resume without a second `on_start`.
   `<config dir>/crashes`. Open dumps with `minidump-stackwalk`
   (rust-minidump), Breakpad/Crashpad tools, WinDbg or Visual Studio;
   symbols come from the shipped binary's symbol table (`dump_syms`). Tested
-  on Linux; Windows and macOS compile but are untested;
+  on Linux and macOS; Windows compiles but is untested;
   `surface_recovery::SurfaceRecovery` escalates on wall-clock time with
   exponential backoff from reconfiguring a lost swapchain to recreating the
   surface and the GPU device (retried while the window stays open) and gives

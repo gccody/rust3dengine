@@ -7,9 +7,10 @@
 //! directory (`EMBER_DATA_DIR`, a temporary directory). `Command::output`
 //! returns only once every holder of the player's stderr pipe closed it,
 //! the monitor included, so a returning test also proves that the monitor
-//! exits after the game. Linux only: the handler is untested on Windows and
-//! macOS (see the module docs).
-#![cfg(target_os = "linux")]
+//! exits after the game. Linux and macOS (Windows is untested, see the
+//! module docs); the minidumps' exception codes and the report's crash
+//! names differ between them: signals on Linux, Mach exceptions on macOS.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,33 @@ use ember_runtime::core::project::create_project;
 
 const SIGABRT: i32 = 6;
 const SIGSEGV: i32 = 11;
+
+/// The minidump's exception code of the segmentation fault: the signal on
+/// Linux, `EXC_BAD_ACCESS` on macOS.
+const SEGV_CODE: u32 = if cfg!(target_os = "macos") { 1 } else { 11 };
+/// The minidump's exception code of an abort: the signal on Linux,
+/// `EXC_SOFTWARE` (with `EXC_SOFT_SIGNAL`, `crash-handler`'s SIGABRT hook) on
+/// macOS.
+const ABORT_CODE: u32 = if cfg!(target_os = "macos") { 5 } else { 6 };
+/// How the report names the segmentation fault.
+const SEGV_TEXT: &str = if cfg!(target_os = "macos") {
+    "Native crash: EXC_BAD_ACCESS (invalid memory access) at address 0x10"
+} else {
+    "Native crash: SIGSEGV (invalid memory access) at address 0x10"
+};
+/// How the report names an abort.
+const ABORT_TEXT: &str = if cfg!(target_os = "macos") {
+    "Native crash: EXC_SOFTWARE / SIGABRT (abort)"
+} else {
+    "Native crash: SIGABRT (abort)"
+};
+/// The crashing main thread's name: the process name on Linux, the
+/// thread's own name (Rust names it `main`) on macOS.
+const MAIN_THREAD: &str = if cfg!(target_os = "macos") {
+    "main"
+} else {
+    "ember-player"
+};
 
 /// A project and a data directory; returns (project dir, crash dir).
 fn setup(root: &Path) -> (PathBuf, PathBuf) {
@@ -67,7 +95,22 @@ struct Dump {
     exception_address: u64,
     crashing_thread: u32,
     threads: u32,
-    modules: u32,
+    /// File names of the loaded modules (the module list's
+    /// `MINIDUMP_MODULE.ModuleNameRva` strings).
+    modules: Vec<String>,
+}
+
+/// The `MINIDUMP_STRING` at `at`: a byte length, then UTF-16LE.
+fn minidump_string(bytes: &[u8], at: usize) -> String {
+    let len = u32_at(bytes, at) as usize;
+    assert!(at + 4 + len <= bytes.len(), "string in bounds");
+    let units: Vec<u16> = bytes[at + 4..at + 4 + len]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect();
+    String::from_utf16_lossy(&units)
 }
 
 /// Parses the parts of the minidump format (`MINIDUMP_HEADER`, the stream
@@ -109,7 +152,13 @@ fn parse_minidump(bytes: &[u8]) -> Dump {
         exception_code: u32_at(bytes, exception + 8),
         exception_address: u64_at(bytes, exception + 24),
         threads: u32_at(bytes, threads),
-        modules: u32_at(bytes, modules),
+        modules: (0..u32_at(bytes, modules) as usize)
+            .map(|i| {
+                // MINIDUMP_MODULE: 108 bytes, the name's RVA at 20.
+                let module = modules + 4 + i * 108;
+                minidump_string(bytes, u32_at(bytes, module + 20) as usize)
+            })
+            .collect(),
     }
 }
 
@@ -154,8 +203,15 @@ fn crash(kind: &str, signal: i32) -> (Dump, String, Output) {
         .collect();
     assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
     assert!(
-        dump.threads >= 1 && dump.modules >= 1,
+        dump.threads >= 1 && !dump.modules.is_empty(),
         "threads and modules recorded: {dump:?}"
+    );
+    // The game's own executable is named, so its frames can be symbolicated
+    // (macOS dumps once left it nameless, see third_party/README.md).
+    assert!(
+        dump.modules.iter().any(|m| m.ends_with("/ember-player")),
+        "the player is among the modules: {:?}",
+        dump.modules
     );
     (dump, report, out)
 }
@@ -163,18 +219,15 @@ fn crash(kind: &str, signal: i32) -> (Dump, String, Output) {
 #[test]
 fn segfault_leaves_a_minidump_and_report() {
     let (dump, report, _) = crash("segv", SIGSEGV);
-    assert_eq!(dump.exception_code, SIGSEGV as u32, "{dump:?}");
+    assert_eq!(dump.exception_code, SEGV_CODE, "{dump:?}");
     assert_eq!(dump.exception_address, 16, "the faulting address: {dump:?}");
-    assert!(
-        report.contains("Native crash: SIGSEGV (invalid memory access) at address 0x10"),
-        "{report}"
-    );
+    assert!(report.contains(SEGV_TEXT), "{report}");
     assert!(
         report.contains(&format!("(thread id {})", dump.crashing_thread)),
         "report names the crashing thread of the dump:\n{report}"
     );
     assert!(
-        report.contains("Thread:         ember-player (thread id"),
+        report.contains(&format!("Thread:         {MAIN_THREAD} (thread id")),
         "the main thread, by its OS name:\n{report}"
     );
 }
@@ -182,15 +235,15 @@ fn segfault_leaves_a_minidump_and_report() {
 #[test]
 fn abort_leaves_a_minidump_and_report() {
     let (dump, report, _) = crash("abort", SIGABRT);
-    assert_eq!(dump.exception_code, SIGABRT as u32, "{dump:?}");
-    assert!(report.contains("Native crash: SIGABRT (abort)"), "{report}");
+    assert_eq!(dump.exception_code, ABORT_CODE, "{dump:?}");
+    assert!(report.contains(ABORT_TEXT), "{report}");
     assert!(!report.contains("After a panic"), "{report}");
 }
 
 #[test]
 fn panic_then_abort_names_the_panic_report() {
     let (dump, report, out) = crash("panic-abort", SIGABRT);
-    assert_eq!(dump.exception_code, SIGABRT as u32, "{dump:?}");
+    assert_eq!(dump.exception_code, ABORT_CODE, "{dump:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("crash test panic"), "{stderr}");
     let panic_report = report

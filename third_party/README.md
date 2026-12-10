@@ -442,3 +442,24 @@ marked with an `Ember:` comment. Check after an update whether upstream has
 fixed these (then drop the patch) by running the renderer's tests on
 llvmpipe: `__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
 WGPU_BACKEND=gl cargo test -p ember-renderer`.
+
+## minidump-writer 0.13.0 (MIT, `minidump-writer/LICENSE`)
+
+The crash monitor (`ember_runtime::crash::monitor`, through `minidumper`)
+writes minidumps with this crate. One macOS fix, in
+`src/mac/task_dumper.rs`; Linux and Windows are untouched. The
+crate's examples, changelog and repository files are dropped.
+
+* **String reads stop at unreadable pages** (`TaskDumper::read_string`).
+  A string was read with one `mach_vm_read` sized to the end of its VM
+  region (at most 8 KiB). That call fails as a whole if any page in the
+  range cannot be read. dyld keeps the main executable's path near the top
+  of the main thread's stack, a few hundred bytes below a 16 KiB page that
+  another task cannot read (seen on macOS 27.2 on an Apple M1). So the
+  read failed, and the main module of every Ember minidump had no file
+  name and the debug file `<Unknown>`, which left its frames impossible to
+  symbolicate. The string is now read to the end of its page first, then
+  one page at a time until its terminator. An unreadable later page ends
+  an unterminated string, and an unreadable first page is still an error.
+  `crates/ember-runtime/tests/crash_minidump.rs` checks on macOS (and
+  Linux) that the player's dumps name `ember-player` among their modules.

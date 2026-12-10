@@ -39,12 +39,15 @@
 //! text reports they are not scrubbed of user paths; players attach them to
 //! bug reports deliberately.
 //!
-//! Platforms: Linux is tested (`tests/crash_minidump.rs` crashes a real
-//! player with a segmentation fault, an abort and a panic followed by an
-//! abort). Windows and macOS compile and use the same crates (exception
-//! filter / exception ports), but are untested; on Windows,
+//! Platforms: Linux and macOS are tested (`tests/crash_minidump.rs` crashes
+//! a real player with a segmentation fault, an abort and a panic followed by
+//! an abort). On macOS the crash is a Mach exception (`EXC_BAD_ACCESS`; an
+//! abort arrives as `EXC_SOFTWARE` with the signal), the crashing thread is
+//! named the way the minidump names it, and the system's crash reporter
+//! still writes its own `.ips` report after the monitor's. Windows compiles
+//! and uses the same crates (an exception filter) but is untested; there
 //! `std::process::abort` uses `__fastfail`, which bypasses every handler, so
-//! only access violations and similar exceptions produce minidumps there.
+//! only access violations and similar exceptions produce minidumps.
 //! If the monitor cannot start, the game runs as before (panic reports
 //! only) and logs a warning.
 
@@ -462,12 +465,28 @@ impl CrashSignal {
             Some(name) => format!("{name} ({what})"),
             None => format!("{what} {:#x}", self.code),
         };
+        // macOS raises no exception for an abort: `crash-handler` catches
+        // SIGABRT and reports it as EXC_SOFTWARE with the code
+        // EXC_SOFT_SIGNAL and the signal number as the subcode (which the
+        // crash message carries in `address`).
+        if cfg!(target_os = "macos") && self.code == EXC_SOFTWARE && self.subcode == EXC_SOFT_SIGNAL
+        {
+            out = match self.address {
+                6 => "EXC_SOFTWARE / SIGABRT (abort)".to_string(),
+                signal => format!("EXC_SOFTWARE / signal {signal}"),
+            };
+        }
         if fault_has_address(self.code) {
             out.push_str(&format!(" at address {:#x}", self.address));
         }
         out
     }
 }
+
+/// macOS' `EXC_SOFTWARE` exception type.
+const EXC_SOFTWARE: u32 = 5;
+/// macOS' `EXC_SOFT_SIGNAL` code of `EXC_SOFTWARE`: a Unix signal.
+const EXC_SOFT_SIGNAL: i32 = 0x10003;
 
 /// The name and a plain description of a signal (Unix) or exception code
 /// (Windows) or exception type (macOS).
@@ -540,27 +559,84 @@ fn fault_has_address(code: u32) -> bool {
     }
 }
 
+/// `(rva, size)` of the first stream of type `kind` in a minidump, checked
+/// to lie inside `bytes`; `None` for anything malformed.
+fn stream_location(bytes: &[u8], kind: u32) -> Option<(usize, usize)> {
+    if bytes.get(0..4)? != b"MDMP" {
+        return None;
+    }
+    let streams = u32_le(bytes, 8)? as usize;
+    let directory = u32_le(bytes, 12)? as usize;
+    let entry = (0..streams.min(4096))
+        .map(|i| directory + i * 12)
+        .find(|&entry| u32_le(bytes, entry) == Some(kind))?;
+    let size = u32_le(bytes, entry + 4)? as usize;
+    let rva = u32_le(bytes, entry + 8)? as usize;
+    (rva.checked_add(size)? <= bytes.len()).then_some((rva, size))
+}
+
+/// The little-endian `u32` at `at`, if `bytes` holds it.
+fn u32_le(bytes: &[u8], at: usize) -> Option<u32> {
+    let b = bytes.get(at..at.checked_add(4)?)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// The exception stream's type in the minidump stream directory.
+const EXCEPTION_STREAM: u32 = 6;
+/// The thread names stream's type (`MINIDUMP_THREAD_NAME_LIST`).
+const THREAD_NAMES_STREAM: u32 = 24;
+
 /// Byte offset of the exception address (`MINIDUMP_EXCEPTION_STREAM.
 /// ExceptionRecord.ExceptionAddress`) in a minidump, if it has an exception
 /// stream. Every offset is checked: `None` for anything malformed.
 fn exception_address_offset(bytes: &[u8]) -> Option<usize> {
-    const EXCEPTION_STREAM: u32 = 6;
-    let u32_at = |at: usize| -> Option<u32> {
-        let b = bytes.get(at..at.checked_add(4)?)?;
-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    };
-    if bytes.get(0..4)? != b"MDMP" {
-        return None;
-    }
-    let streams = u32_at(8)? as usize;
-    let directory = u32_at(12)? as usize;
-    let rva = (0..streams.min(4096))
-        .map(|i| directory + i * 12)
-        .find(|&entry| u32_at(entry) == Some(EXCEPTION_STREAM))
-        .and_then(|entry| u32_at(entry + 8))? as usize;
+    let (rva, size) = stream_location(bytes, EXCEPTION_STREAM)?;
     // thread id (4), alignment (4), code (4), flags (4), record (8), address.
     let at = rva.checked_add(24)?;
-    (at.checked_add(8)? <= bytes.len()).then_some(at)
+    (at + 8 <= rva + size).then_some(at)
+}
+
+/// The crashing thread's id as the minidump records it (the exception
+/// stream's `ThreadId`, what `minidump-stackwalk` prints as its `tid`). On
+/// macOS it is the thread's port name in the monitor, which only the dump
+/// gives: the crashed game knows the thread under another name.
+fn dump_crashing_thread(bytes: &[u8]) -> Option<u32> {
+    let (rva, size) = stream_location(bytes, EXCEPTION_STREAM)?;
+    if size < 4 {
+        return None;
+    }
+    u32_le(bytes, rva)
+}
+
+/// The name the minidump's thread names stream gives `thread` (at most 64
+/// characters; `None` when there is none or it is empty). Linux minidumps
+/// have no such stream; the monitor reads `/proc` there instead.
+fn dump_thread_name(bytes: &[u8], thread: u32) -> Option<String> {
+    let (rva, size) = stream_location(bytes, THREAD_NAMES_STREAM)?;
+    // A count, then `MINIDUMP_THREAD_NAME`s: thread id (4), RVA64 of the
+    // name (8), packed.
+    let count = u32_le(bytes, rva)? as usize;
+    let entry = (0..count.min(size.saturating_sub(4) / 12))
+        .map(|i| rva + 4 + i * 12)
+        .find(|&e| u32_le(bytes, e) == Some(thread))?;
+    let name_rva =
+        u64::from(u32_le(bytes, entry + 4)?) | (u64::from(u32_le(bytes, entry + 8)?) << 32);
+    let name_at = usize::try_from(name_rva).ok()?;
+    // A `MINIDUMP_STRING`: its length in bytes, then UTF-16LE code units.
+    let len = (u32_le(bytes, name_at)? as usize).min(1024);
+    let units = bytes.get(name_at + 4..(name_at + 4).checked_add(len & !1)?)?;
+    let utf16: Vec<u16> = units
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect();
+    let name: String = String::from_utf16_lossy(&utf16)
+        .trim_end_matches('\0')
+        .chars()
+        .take(64)
+        .collect();
+    (!name.is_empty()).then_some(name)
 }
 
 /// Writes the fault address into the minidump's exception record where the
@@ -611,6 +687,27 @@ struct MonitorState {
     /// The minidump being written: (unix time, temporary path, final path).
     dump: Option<(u64, PathBuf, PathBuf)>,
     reported: bool,
+}
+
+impl MonitorState {
+    /// Names the crashing thread the way the written minidump does: its id
+    /// there, and its name from the dump where `/proc` gave none (macOS,
+    /// Windows).
+    fn name_thread_from_dump(&mut self, dump: &[u8]) {
+        let Some(crash) = self.crash.as_mut() else {
+            return;
+        };
+        let Some(thread) = dump_crashing_thread(dump) else {
+            return;
+        };
+        if thread != crash.thread {
+            crash.thread = thread;
+            self.thread_name = None;
+        }
+        if self.thread_name.is_none() {
+            self.thread_name = dump_thread_name(dump, thread);
+        }
+    }
 }
 
 /// How writing the minidump went.
@@ -733,8 +830,11 @@ impl ServerHandler for MonitorHandler {
         let time = pending.as_ref().map_or_else(super::unix_now, |p| p.0);
         let outcome = match (result, pending) {
             (Ok(binary), Some((time, part, path))) => {
-                let crash = state.crash;
                 let contents = binary.contents.as_deref();
+                if let Some(bytes) = contents {
+                    state.name_thread_from_dump(bytes);
+                }
+                let crash = state.crash;
                 match self.finish_dump(binary.file, contents, crash.as_ref(), &part, &path) {
                     Ok(()) => DumpOutcome::Written(self.dump_name(time)),
                     Err(e) => {
@@ -915,6 +1015,31 @@ mod tests {
             let abort = CrashSignal { code: 6, ..c };
             assert_eq!(abort.describe(), "SIGABRT (abort)");
         }
+        if cfg!(target_os = "macos") {
+            let segv = CrashSignal { code: 1, ..c };
+            assert_eq!(
+                segv.describe(),
+                "EXC_BAD_ACCESS (invalid memory access) at address 0x10"
+            );
+            // What `crash-handler` reports for SIGABRT.
+            let abort = CrashSignal {
+                code: EXC_SOFTWARE,
+                subcode: EXC_SOFT_SIGNAL,
+                thread: 0,
+                address: 6,
+            };
+            assert_eq!(abort.describe(), "EXC_SOFTWARE / SIGABRT (abort)");
+            let other = CrashSignal {
+                address: 9,
+                ..abort
+            };
+            assert_eq!(other.describe(), "EXC_SOFTWARE / signal 9");
+            let software = CrashSignal {
+                subcode: 1,
+                ..abort
+            };
+            assert_eq!(software.describe(), "EXC_SOFTWARE (software exception)");
+        }
     }
 
     #[test]
@@ -1036,6 +1161,76 @@ mod tests {
         );
         let abort = CrashSignal { code: 6, ..segv };
         assert_eq!(write(&dump, &abort), 0, "no address for an abort");
+    }
+
+    /// [`fake_minidump`] with a crashing thread and a thread names stream
+    /// naming `names` (thread id, name).
+    fn fake_minidump_with_threads(crashing: u32, names: &[(u32, &str)]) -> Vec<u8> {
+        let mut b = fake_minidump(0x10);
+        b[56..60].copy_from_slice(&crashing.to_le_bytes());
+        // Entry 0 becomes the thread names stream, appended at the end.
+        let list = b.len();
+        let size = 4 + 12 * names.len();
+        b[32..36].copy_from_slice(&24u32.to_le_bytes());
+        b[36..40].copy_from_slice(&(size as u32).to_le_bytes());
+        b[40..44].copy_from_slice(&(list as u32).to_le_bytes());
+        b.extend_from_slice(&(names.len() as u32).to_le_bytes());
+        b.resize(list + size, 0);
+        for (i, (id, name)) in names.iter().enumerate() {
+            let string = b.len() as u64;
+            let units: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            b.extend_from_slice(&(units.len() as u32).to_le_bytes());
+            b.extend_from_slice(&units);
+            b.extend_from_slice(&[0, 0]);
+            let e = list + 4 + i * 12;
+            b[e..e + 4].copy_from_slice(&id.to_le_bytes());
+            b[e + 4..e + 12].copy_from_slice(&string.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn reads_the_crashing_thread_from_the_minidump() {
+        let dump = fake_minidump_with_threads(6659, &[(5, "worker"), (6659, "main")]);
+        assert_eq!(dump_crashing_thread(&dump), Some(6659));
+        assert_eq!(dump_thread_name(&dump, 6659).as_deref(), Some("main"));
+        assert_eq!(dump_thread_name(&dump, 5).as_deref(), Some("worker"));
+        assert_eq!(dump_thread_name(&dump, 7), None, "unknown thread");
+        let unnamed = fake_minidump_with_threads(3, &[(3, "")]);
+        assert_eq!(dump_thread_name(&unnamed, 3), None, "empty name");
+        assert_eq!(dump_thread_name(&fake_minidump(0), 0), None, "no stream");
+        assert_eq!(dump_crashing_thread(b"MDMP"), None, "truncated");
+        // A name pointing outside the dump, or a count larger than the stream.
+        let mut bad = dump.clone();
+        let entry = fake_minidump(0).len() + 4 + 12;
+        bad[entry + 4..entry + 12].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(dump_thread_name(&bad, 6659), None);
+        let mut bad = dump.clone();
+        let list = fake_minidump(0).len();
+        bad[list..list + 4].copy_from_slice(&1000u32.to_le_bytes());
+        assert_eq!(dump_thread_name(&bad, 6659).as_deref(), Some("main"));
+        let long = "x".repeat(300);
+        let dump = fake_minidump_with_threads(1, &[(1, &long)]);
+        assert_eq!(dump_thread_name(&dump, 1).map(|n| n.len()), Some(64));
+
+        // The report names the thread the way the dump does.
+        let dir = tempfile::tempdir().unwrap();
+        let handler = MonitorHandler::new(args(dir.path()));
+        handler.on_message(MSG_CRASH, crash_bytes(11, 1, 0, 0x10));
+        let (mut file, part) = handler.create_minidump_file().unwrap();
+        let dump = fake_minidump_with_threads(6659, &[(6659, "main")]);
+        file.write_all(&dump).unwrap();
+        handler.on_minidump_created(Ok(MinidumpBinary {
+            file,
+            path: part,
+            contents: Some(dump),
+        }));
+        let text =
+            std::fs::read_to_string(&reports(&dir.path().join("crashes"), "txt")[0]).unwrap();
+        assert!(
+            text.contains("Thread:         main (thread id 6659)"),
+            "{text}"
+        );
     }
 
     #[test]
