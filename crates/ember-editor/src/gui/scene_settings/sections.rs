@@ -66,7 +66,11 @@ mod tests {
             ),
             (
                 &baked_lighting::SECTION,
-                json!({"environment.dynamic_gi": {"probes_per_frame": 65}}),
+                json!({"environment.dynamic_gi": {"probes_per_frame": 70_000}}),
+            ),
+            (
+                &baked_lighting::SECTION,
+                json!({"environment.dynamic_gi": {"captures_per_frame": 65}}),
             ),
             (
                 &baked_lighting::SECTION,

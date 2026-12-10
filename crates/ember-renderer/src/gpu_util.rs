@@ -66,6 +66,8 @@ pub(crate) mod src {
     pub const VFOG_INTEGRATE: &str = include_str!("shaders/vfog_integrate.wgsl");
     pub const SH_PROJECT: &str = include_str!("shaders/sh_project.wgsl");
     pub const GI_BLEND: &str = include_str!("shaders/gi_blend.wgsl");
+    pub const GI_RESHADE: &str = include_str!("shaders/gi_reshade.wgsl");
+    pub const GI_STORE: &str = include_str!("shaders/gi_store.wgsl");
 
     /// The sources the forward shader is built on: view bindings, irradiance volumes,
     /// screen effects and area lights. The PBR shader itself is composed after them with

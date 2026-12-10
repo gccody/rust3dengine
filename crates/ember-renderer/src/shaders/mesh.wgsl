@@ -953,6 +953,39 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     return vec4<f32>(c.rgb, 1.0);
 }
 
+// Surface captures of dynamic irradiance volumes (`renderer/gi_relight.rs`): instead of
+// its shading, the material at the fragment, packed for relighting (see gi.wgsl). Opaque
+// and masked draws only, with every face like an irradiance bake's capture (back faces of
+// one-sided surfaces are flagged, not shaded).
+struct SurfaceOut {
+    @location(0) words: vec4<u32>,
+    @location(1) extra: u32,
+};
+
+@fragment
+fn fs_surface(in: VertexOut, @builtin(front_facing) front: bool) -> SurfaceOut {
+    let d = draws[in.draw];
+    if !lod_fade_keeps(d.toon.w, in.clip.xy) {
+        discard;
+    }
+    let is_front = facing(in, front);
+    let s = surface_at(in, is_front);
+    if d.alpha.y > 0.5 && s.alpha < d.alpha.x {
+        discard;
+    }
+    let back = !is_front && d.alpha.w < 0.5;
+    var out: SurfaceOut;
+    out.words = vec4<u32>(
+        bitcast<u32>(max(distance(in.world_pos, view.camera_pos.xyz), 1e-6)),
+        pack2x16snorm(gi_oct_encode(s.normal)),
+        pack4x8unorm(vec4<f32>(srgb_encode(s.base_color), s.roughness)),
+        gi_pack_rgb9e5(s.emissive),
+    );
+    out.extra = pack4x8unorm(vec4<f32>(s.metallic, s.occlusion, 0.0, 0.0))
+        | (select(0u, GI_SURFACE_BACK, back) << 16u);
+    return out;
+}
+
 // Alpha-blended materials: premultiplied output, blended with One / OneMinusSrcAlpha. SSAO
 // is skipped because the AO target describes the opaque surface behind the fragment, and
 // the volumetric fog is applied here (the opaque scene gets it from the composite pass).

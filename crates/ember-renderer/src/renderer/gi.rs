@@ -88,6 +88,12 @@ pub(super) struct GiState {
         std::collections::BTreeMap<IrradianceVolumeHandle, super::gi_relight::Relight>,
     /// The blend pipeline of dynamic volumes (created by the first relight).
     pub(super) blender: Option<super::gi_relight::Blender>,
+    /// The relight and surface-store pipelines of dynamic volumes (created by the first
+    /// relight).
+    pub(super) reshader: Option<super::gi_relight::Reshader>,
+    /// While a dynamic volume captures a probe face's surfaces: the face's two targets
+    /// (frames encoded meanwhile render only `fs_surface`, see `passes.rs`).
+    pub(super) surface_targets: Option<[wgpu::TextureView; 2]>,
 }
 
 impl GiState {
@@ -112,6 +118,8 @@ impl GiState {
             capture: None,
             relights: std::collections::BTreeMap::new(),
             blender: None,
+            reshader: None,
+            surface_targets: None,
         }
     }
 
