@@ -43,21 +43,129 @@ pub fn bounding_sphere(bounds: &Aabb, transform: &Mat4) -> (Vec3, f32) {
 #[must_use]
 pub fn screen_size(camera: &CameraDesc, centre: Vec3, radius: f32) -> (f32, f32) {
     let distance = centre.distance(camera.position);
-    if !radius.is_finite() || !distance.is_finite() || radius <= 0.0 {
-        return (0.0, if distance.is_finite() { distance } else { 0.0 });
+    if !distance.is_finite() {
+        return (0.0, 0.0);
+    }
+    (size_at(camera, distance, radius), distance)
+}
+
+/// The screen size [`screen_size`] measures for a sphere of `radius` whose centre is
+/// `distance` (finite) from `camera`.
+fn size_at(camera: &CameraDesc, distance: f32, radius: f32) -> f32 {
+    if !radius.is_finite() || radius <= 0.0 {
+        return 0.0;
     }
     if let Some(h) = camera.ortho_half_extent() {
-        return (radius / h, distance);
+        return radius / h;
     }
     if distance <= radius {
-        return (f32::INFINITY, distance);
+        return f32::INFINITY;
     }
+    radius / (distance * half_fov_tan(camera))
+}
+
+/// `tan(fov / 2)` of a perspective camera, its field of view sanitized.
+fn half_fov_tan(camera: &CameraDesc) -> f32 {
     let fov = if camera.fov_y_radians.is_finite() {
         camera.fov_y_radians.clamp(0.01, 3.1)
     } else {
         std::f32::consts::FRAC_PI_3
     };
-    (radius / (distance * (fov * 0.5).tan()), distance)
+    (fov * 0.5).tan()
+}
+
+/// How far (metres) `camera` may move from its position before [`Lod::select`] could pick
+/// anything but `choice` for a sphere at `centre` of `radius`, when `choice` was picked
+/// last (the hysteresis memory), the camera keeps its projection and the sphere stays.
+/// 0 when it cannot tell.
+///
+/// The level depends on the camera only through its projection and the sphere's distance,
+/// and the size falls as the distance grows, so `choice` stands over an interval of
+/// distances ([`Lod::kept_sizes`] turned into distances, then distance culling). Both ends
+/// are checked with `select` itself, a little inside: `select` is monotonic in the
+/// distance, so every distance between them picks `choice`, and a camera that moved less
+/// than the slack cannot have left the interval (its distance changed by at most as much).
+/// So the render bridge can skip choosing again: it is exact, not a heuristic.
+#[must_use]
+pub fn choice_slack(
+    lod: &Lod,
+    choice: LodChoice,
+    camera: &CameraDesc,
+    centre: Vec3,
+    radius: f32,
+) -> f32 {
+    let distance = centre.distance(camera.position);
+    if !distance.is_finite() {
+        return 0.0;
+    }
+    let (from, below) = lod.kept_sizes(choice);
+    // The distances whose size is in `[from, below)`: beyond `near`, up to `far`.
+    let (mut near, mut far) =
+        if radius.is_finite() && radius > 0.0 && camera.ortho_half_extent().is_none() {
+            let k = half_fov_tan(camera);
+            // size < below beyond r / (k · below) (and outside the sphere, which is infinite).
+            let near = if below == f32::INFINITY {
+                f32::NEG_INFINITY
+            } else if below > 0.0 {
+                radius.max(radius / (k * below))
+            } else {
+                f32::INFINITY
+            };
+            // size >= from up to r / (k · from).
+            let far = if from > 0.0 {
+                radius / (k * from)
+            } else {
+                f32::INFINITY
+            };
+            (near, far)
+        } else {
+            // The size does not depend on the distance.
+            let size = size_at(camera, distance, radius);
+            if size >= from && size < below {
+                (f32::NEG_INFINITY, f32::INFINITY)
+            } else {
+                (f32::INFINITY, f32::NEG_INFINITY)
+            }
+        };
+    if lod.force_level.is_none() && lod.cull_distance.is_finite() && lod.cull_distance > 0.0 {
+        if choice == LodChoice::Culled {
+            // Culled by distance beyond the limit over the hysteresis, whatever the size.
+            near = near.min(lod.cull_distance / (1.0 + lod.hysteresis_clamped()));
+            far = f32::INFINITY;
+        } else {
+            far = far.min(lod.cull_distance);
+        }
+    }
+    // A little inside, then checked. (No lower limit: the distance cannot fall below 0.)
+    let open_near = near <= 0.0;
+    let near = if near.is_finite() {
+        near * (1.0 + 1e-4) + 1e-5
+    } else {
+        near.max(0.0)
+    };
+    let far = if far.is_finite() {
+        far * (1.0 - 1e-4) - 1e-5
+    } else {
+        far
+    };
+    if !(near <= distance && distance <= far) {
+        return 0.0;
+    }
+    let picks = |d: f32| {
+        let d = d.min(f32::MAX);
+        lod.select(size_at(camera, d, radius), d, Some(choice)) == choice
+    };
+    if !picks(near) || !picks(far) {
+        return 0.0;
+    }
+    // Room for the rounding of the distances measured later.
+    let room = if open_near {
+        f32::INFINITY
+    } else {
+        distance - near
+    };
+    let slack = room.min(far - distance) - 1e-4 * distance - 1e-5;
+    if slack.is_nan() { 0.0 } else { slack.max(0.0) }
 }
 
 /// A level-of-detail switch being cross-faded in the live view.
@@ -313,6 +421,101 @@ mod tests {
         assert_eq!(screen_size(&cam, Vec3::splat(f32::NAN), 1.0), (0.0, 0.0));
         let ortho = CameraDesc::orthographic(Vec3::ZERO, Vec3::NEG_Z, 5.0, 0.1, 100.0);
         assert_eq!(screen_size(&ortho, Vec3::new(0.0, 0.0, -50.0), 1.0).0, 0.2);
+    }
+
+    #[test]
+    fn a_camera_within_the_slack_keeps_the_choice() {
+        let level = |s: f32| LodLevel {
+            mesh: MeshSource::default(),
+            screen_size: s,
+        };
+        let cases = [
+            Lod {
+                levels: vec![level(0.5), level(0.25)],
+                ..Lod::default()
+            },
+            Lod {
+                levels: vec![level(0.5), level(0.1)],
+                cull_screen_size: 0.02,
+                hysteresis: 0.3,
+                ..Lod::default()
+            },
+            Lod {
+                levels: vec![level(0.4)],
+                cull_distance: 25.0,
+                ..Lod::default()
+            },
+            Lod {
+                levels: vec![level(0.4)],
+                force_level: Some(1),
+                ..Lod::default()
+            },
+        ];
+        let cameras = [
+            |eye: Vec3| CameraDesc::look_at(eye, Vec3::ZERO, 1.0, 0.1, 1000.0),
+            |eye: Vec3| CameraDesc::look_at(eye, Vec3::ZERO, 0.3, 0.1, 1000.0),
+            |eye: Vec3| CameraDesc::orthographic(eye, Vec3::ZERO, 4.0, 0.1, 1000.0),
+        ];
+        // A deterministic walk: positions, then moves within the slack in all directions.
+        let mut seed = 0x2545_f491_u32;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as f32 / u32::MAX as f32
+        };
+        let (mut kept, mut moves) = (0, 0);
+        for lod in &cases {
+            for camera in cameras {
+                for radius in [0.3f32, 1.0, 4.0] {
+                    let centre = Vec3::new(1.0, -2.0, 0.5);
+                    let mut previous = None;
+                    for step in 0..400 {
+                        let distance = 0.1 + step as f32 * 0.2;
+                        let dir = Vec3::new(random() - 0.5, random() - 0.5, random() - 0.5)
+                            .normalize_or(Vec3::Z);
+                        let cam = camera(centre + dir * distance);
+                        let (size, d) = screen_size(&cam, centre, radius);
+                        let choice = lod.select(size, d, previous);
+                        previous = Some(choice);
+                        let slack = choice_slack(lod, choice, &cam, centre, radius);
+                        assert!(slack >= 0.0);
+                        kept += usize::from(slack > 0.0);
+                        for _ in 0..8 {
+                            let towards = Vec3::new(random() - 0.5, random() - 0.5, random() - 0.5)
+                                .normalize_or(Vec3::X);
+                            let moved = camera(cam.position + towards * slack.min(1e3) * random());
+                            let (size, d) = screen_size(&moved, centre, radius);
+                            assert_eq!(
+                                lod.select(size, d, Some(choice)),
+                                choice,
+                                "{lod:?} r {radius} at {distance}: slack {slack}"
+                            );
+                            moves += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // Most positions are well inside a level's distances.
+        assert!(kept * 10 > moves / 8 * 9, "{kept} of {}", moves / 8);
+        // Garbage gives no slack rather than a wrong one.
+        let lod = &cases[0];
+        let cam = cameras[0](Vec3::new(0.0, 0.0, 10.0));
+        assert_eq!(
+            choice_slack(lod, LodChoice::Level(0), &cam, Vec3::splat(f32::NAN), 1.0),
+            0.0
+        );
+        // A choice that the camera would not keep has none.
+        assert_eq!(
+            choice_slack(lod, LodChoice::Level(0), &cam, Vec3::ZERO, 0.01),
+            0.0
+        );
+        // A forced level stands wherever the camera goes.
+        assert_eq!(
+            choice_slack(&cases[3], LodChoice::Level(1), &cam, Vec3::ZERO, 1.0),
+            f32::INFINITY
+        );
     }
 
     #[test]

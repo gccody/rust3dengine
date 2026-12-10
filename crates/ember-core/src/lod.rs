@@ -255,6 +255,42 @@ impl Lod {
         }
         if near >= far { NEVER } else { (near, far) }
     }
+
+    /// The screen sizes `[from, below)` at which [`Self::select`] picks `choice` again when
+    /// it was the previous frame's (distance culling aside: a level also needs the
+    /// distance within `cull_distance`, and `Culled` stays culled beyond `cull_distance`
+    /// over one plus the hysteresis at any size). Sizes as `select` sanitizes them (never
+    /// negative or NaN). A forced level is picked at every size, anything else at none.
+    ///
+    /// The render bridge uses it to tell how far a camera may move before an object's
+    /// level of detail could change, and skips choosing it again until then.
+    #[must_use]
+    pub fn kept_sizes(&self, choice: LodChoice) -> (f32, f32) {
+        let levels = self.level_count();
+        if let Some(forced) = self.force_level {
+            return if choice == LodChoice::Level((forced as usize).min(levels)) {
+                (f32::NEG_INFINITY, f32::INFINITY)
+            } else {
+                (f32::INFINITY, f32::INFINITY)
+            };
+        }
+        let rank = choice.rank(levels);
+        let h = 1.0 + self.hysteresis_clamped();
+        // `select` counts the thresholds the size is below; those leading to a finer level
+        // than `choice` need the size to exceed them by the hysteresis. They never
+        // increase, so `rank` is chosen exactly between these two.
+        let from = if rank <= levels {
+            self.threshold(rank)
+        } else {
+            f32::NEG_INFINITY
+        };
+        let below = if rank > 0 {
+            self.threshold(rank - 1) * h
+        } else {
+            f32::INFINITY
+        };
+        (from, below)
+    }
 }
 
 /// Suffix rule for level-of-detail meshes in imported models: a node named `<base>_LOD<n>`
@@ -297,6 +333,40 @@ mod tests {
                 .collect(),
             cull_screen_size: cull,
             ..Lod::default()
+        }
+    }
+
+    #[test]
+    fn kept_sizes_are_where_the_selection_stands() {
+        let cases = [
+            lod(&[0.5, 0.25], 0.0),
+            lod(&[0.5, 0.25], 0.05),
+            lod(&[0.4, 0.4, 0.1], 0.02),
+            Lod {
+                hysteresis: 0.5,
+                ..lod(&[2.0, 0.5], 0.01)
+            },
+            Lod {
+                force_level: Some(1),
+                ..lod(&[0.5, 0.25], 0.05)
+            },
+        ];
+        for l in &cases {
+            for choice in (0..=l.level_count())
+                .map(LodChoice::Level)
+                .chain([LodChoice::Culled])
+            {
+                let (from, below) = l.kept_sizes(choice);
+                for step in 0..3000 {
+                    let size = step as f32 * 0.001;
+                    let kept = l.select(size, 1.0, Some(choice)) == choice;
+                    assert_eq!(
+                        kept,
+                        size >= from && size < below,
+                        "{l:?} {choice:?} at {size}: [{from}, {below})"
+                    );
+                }
+            }
         }
     }
 

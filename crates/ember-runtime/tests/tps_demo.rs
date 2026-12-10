@@ -301,3 +301,66 @@ fn level_meshes_use_their_generated_levels_of_detail() {
     }
     assert!(count > 400, "{count} meshes with levels of detail");
 }
+
+/// How far the simplifier gets on the level's heavy meshes (the import settings' two
+/// levels at half the triangles each): triangles of the meshes of at least 1,000
+/// triangles at each level, and how many stall above the target. Run with `cargo test
+/// --release -p ember-runtime --test tps_demo -- --ignored --nocapture lod_triangle_report`.
+#[test]
+#[ignore = "report"]
+#[allow(clippy::print_stdout)]
+fn lod_triangle_report() {
+    use ember_runtime::renderer::gltf_import::{ParseOptions, parse_gltf_with_options};
+    use ember_runtime::renderer::mesh_process::{optimize, simplify_chain};
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../projects/tps_demo");
+    let mut totals = [0usize; 3];
+    let mut stalled = [0usize; 2];
+    let mut meshes = 0;
+    for model in ["core", "structure", "props"] {
+        let bytes = std::fs::read(dir.join(format!("assets/models/{model}.glb"))).unwrap();
+        let scene = parse_gltf_with_options(
+            &bytes,
+            &|_| None,
+            ParseOptions {
+                decode_textures: false,
+                ..ParseOptions::default()
+            },
+        )
+        .unwrap();
+        for prims in &scene.meshes {
+            let tris: usize = prims.iter().map(|p| p.mesh.triangle_count()).sum();
+            if tris < 1000 {
+                continue;
+            }
+            meshes += 1;
+            totals[0] += tris;
+            let mut levels = [0usize; 2];
+            for p in prims {
+                let mut mesh = p.mesh.clone();
+                optimize(&mut mesh);
+                let chain = simplify_chain(&mesh, 2, 0.5, &|_| {});
+                for (k, level) in chain.iter().enumerate() {
+                    levels[k] += level.triangle_count();
+                }
+            }
+            totals[1] += levels[0];
+            totals[2] += levels[1];
+            if levels[0] * 10 > tris * 6 {
+                stalled[0] += 1;
+            }
+            if levels[1] * 10 > tris * 3 {
+                stalled[1] += 1;
+            }
+        }
+    }
+    println!(
+        "{meshes} meshes of >= 1000 triangles: LOD0 {} LOD1 {} ({:.0}%) LOD2 {} ({:.0}%); above 60% at LOD1: {}, above 30% at LOD2: {}",
+        totals[0],
+        totals[1],
+        100.0 * totals[1] as f64 / totals[0] as f64,
+        totals[2],
+        100.0 * totals[2] as f64 / totals[0] as f64,
+        stalled[0],
+        stalled[1]
+    );
+}

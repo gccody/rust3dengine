@@ -445,6 +445,67 @@ struct PreparedDraw {
     lod: crate::frame::DrawLod,
 }
 
+/// What culling reads of a [`PreparedDraw`], packed densely next to it
+/// (`Scratch::cull`): a view tests every draw, and most fail (a capture face sees a
+/// quarter of a level, and skips the levels of detail chosen for other distances), so the
+/// test runs over 48-byte entries and touches a prepared draw only when it is drawn.
+#[derive(Clone, Copy, Debug)]
+struct CullEntry {
+    /// [`PreparedDraw::world`].
+    world: Aabb,
+    /// [`crate::DrawLod::center`] of [`PreparedDraw::lod`].
+    center: Vec3,
+    /// [`crate::DrawLod::near`] and [`crate::DrawLod::far`].
+    near: f32,
+    far: f32,
+    /// [`CullEntry::PRESENT`], [`CullEntry::DEFORMED`].
+    flags: u32,
+}
+
+impl CullEntry {
+    /// The draw was prepared (`Scratch::prepared` holds it).
+    const PRESENT: u32 = 1;
+    /// [`SortItem::deformed`].
+    const DEFORMED: u32 = 2;
+    /// A draw that was skipped (`None` in `Scratch::prepared`).
+    const ABSENT: Self = Self {
+        world: Aabb {
+            min: Vec3::ZERO,
+            max: Vec3::ZERO,
+        },
+        center: Vec3::ZERO,
+        near: 0.0,
+        far: f32::INFINITY,
+        flags: 0,
+    };
+
+    /// The entry of `prepared`.
+    fn of(prepared: Option<&PreparedDraw>) -> Self {
+        let Some(p) = prepared else {
+            return Self::ABSENT;
+        };
+        Self {
+            world: p.world,
+            center: p.lod.center,
+            near: p.lod.near,
+            far: p.lod.far,
+            flags: Self::PRESENT | if p.sort.deformed { Self::DEFORMED } else { 0 },
+        }
+    }
+
+    /// [`crate::DrawLod::captured_within`] of the prepared draw.
+    #[inline]
+    fn captured_within(&self, lo: Vec3, hi: Vec3) -> bool {
+        crate::frame::DrawLod {
+            main: true,
+            center: self.center,
+            near: self.near,
+            far: self.far,
+        }
+        .captured_within(lo, hi)
+    }
+}
+
 /// Which [`ViewStorage`] a capture renders with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CaptureKind {
@@ -528,6 +589,16 @@ struct Scratch {
     draws: Vec<GpuDraw>,
     /// What each draw resolved to, by draw index (`None`: skipped, e.g. a missing mesh).
     prepared: Vec<Option<PreparedDraw>>,
+    /// What culling reads of each of `prepared`, by draw index (see [`CullEntry`]).
+    cull: Vec<CullEntry>,
+    /// The prepared draws a capture at the points `capture_draws_for` (a probe's
+    /// position, or the box around a surface capture batch's probes) draws by their
+    /// level-of-detail range, ascending: its faces cull only these (see `collect_draws`).
+    /// Listed again whenever a draw is prepared.
+    capture_draws: Vec<u32>,
+    capture_draws_for: Option<(Vec3, Vec3)>,
+    /// Whether any prepared draw is deformed, when `capture_draws` were listed.
+    capture_any_deformed: bool,
     /// The draw list `draws`, `prepared`, the material tables and the GPU draw buffer
     /// hold (see [`crate::DrawChanges::revision`]; `None`: an unnamed one).
     prepared_revision: Option<u64>,
@@ -612,6 +683,10 @@ struct Scratch {
     /// level whose consecutive draws change material (a fast hasher: the key is ~180
     /// bytes of handles and bit patterns, nothing an attacker controls).
     material_lookup: HashMap<MaterialKey, usize, BuildHasherDefault<FastHasher>>,
+    /// The `Renderer::material_epoch` at which the first `n` of `material_keys` were
+    /// known to have bind groups, as `(epoch, n)` (`None`: none known; reset with the
+    /// keys).
+    materials_checked: Option<(u64, usize)>,
     /// Culling data of each draw of the frame, in draw order (`None` for rigid draws and
     /// for deformed ones whose palette is invalid).
     deform_cull: Vec<Option<DeformCull>>,
@@ -630,6 +705,46 @@ struct Scratch {
 }
 
 impl Scratch {
+    /// Lists the prepared draws a capture at the points `eyes` draws by their
+    /// level-of-detail range into `capture_draws` (see there).
+    fn list_capture_draws(&mut self, eyes: (Vec3, Vec3)) {
+        self.capture_draws.clear();
+        let mut deformed = false;
+        for (slot, cull) in self.cull.iter().enumerate() {
+            if cull.flags & CullEntry::PRESENT == 0 {
+                continue;
+            }
+            deformed |= cull.flags & CullEntry::DEFORMED != 0;
+            if cull.captured_within(eyes.0, eyes.1) {
+                self.capture_draws.push(slot as u32);
+            }
+        }
+        self.capture_any_deformed = deformed;
+        self.capture_draws_for = Some(eyes);
+    }
+
+    /// Adds prepared draw `slot`, which is in view, to this frame's lists: the visible
+    /// or (blended) transparent draws, their outlines and the wireframe's meshes.
+    fn push_drawn(&mut self, slot: usize, eye: Vec3, wireframe: bool, data_view: bool) {
+        let Some(prepared) = &self.prepared[slot] else {
+            return;
+        };
+        let sort = prepared.sort;
+        if wireframe {
+            self.drawn_meshes.push(sort.mesh);
+        }
+        if prepared.blend {
+            let distance = (prepared.world.center() - eye).length_squared();
+            self.transparent.push((distance, sort));
+        } else {
+            self.visible.push(sort);
+            // Outlines are not drawn in the data debug views.
+            if prepared.outline && !data_view {
+                self.outlines.push(outline_item(sort));
+            }
+        }
+    }
+
     /// Removes the draws of `redo` (ascending, all below the kept `prepared` length) from
     /// the culled lists of the last frame, before they are culled again: each is found
     /// from what it was prepared as (`prepared`, not yet overwritten) by binary search,
@@ -923,6 +1038,8 @@ pub struct Renderer {
     flat_normal: GpuTexture,
     black_view: wgpu::TextureView,
     material_groups: HashMap<MaterialKey, wgpu::BindGroup>,
+    /// Bumped whenever groups leave `material_groups` (see `ensure_material_groups`).
+    material_epoch: u64,
     /// Group 3 for meshes that are skinned but not morphed.
     empty_deform_group: wgpu::BindGroup,
     warned_bad_deform: bool,
@@ -1241,6 +1358,7 @@ impl Renderer {
             flat_normal,
             black_view,
             material_groups: HashMap::new(),
+            material_epoch: 0,
             empty_deform_group,
             warned_bad_deform: false,
             warned_instances: false,
@@ -1719,6 +1837,7 @@ impl Renderer {
             self.resource_epoch += 1;
             self.material_groups
                 .retain(|key, _| !key.uses_texture(texture));
+            self.material_epoch += 1;
             self.particles.forget_texture(texture);
         }
         removed
@@ -2726,22 +2845,35 @@ impl Renderer {
     /// over when the frame's new groups would take it past [`MAX_MATERIAL_GROUPS`]
     /// (groups are recreated on demand), before any is created, so every group of the
     /// frame exists when it is encoded.
+    ///
+    /// `checked` is the scratch's record of the keys that already have groups (see
+    /// `Scratch::materials_checked`): only the keys added since are looked up, so a frame
+    /// that adds no material hashes none (a key is ~180 bytes; a level's 50 keys cost a
+    /// capture face 15 µs).
     fn ensure_material_groups(
         &mut self,
         device: &wgpu::Device,
         keys: &[MaterialKey],
         uvs: &[UvTransformUniform],
+        checked: &mut Option<(u64, usize)>,
     ) {
-        let missing = keys
+        let mut from = match *checked {
+            Some((epoch, count)) if epoch == self.material_epoch && count <= keys.len() => count,
+            _ => 0,
+        };
+        let missing = keys[from..]
             .iter()
             .filter(|k| !self.material_groups.contains_key(*k))
             .count();
         if missing > 0 && self.material_groups.len() + missing > MAX_MATERIAL_GROUPS {
             self.material_groups.clear();
+            self.material_epoch += 1;
+            from = 0;
         }
-        for (key, uv) in keys.iter().zip(uvs) {
+        for (key, uv) in keys.iter().zip(uvs).skip(from) {
             self.ensure_material_group(device, *key, uv);
         }
+        *checked = Some((self.material_epoch, keys.len()));
     }
 
     fn ensure_material_group(

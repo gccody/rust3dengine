@@ -93,23 +93,21 @@ Remaining after the r4-gameplay fixes:
 
 ## Engine (from merged branches' own notes)
 
-* Rendering: captures choose levels of detail from their own position
-  (2026-12-09; `DrawItem::lod`, see `docs/renderer.md`, *Levels of detail in
-  captures*). Left: (1) the levels of deforming (skinned, morphed) and
-  custom-shaded `Lod` objects are not sent to captures, which draw the
-  camera's level of them; (2) every level is a draw each capture face walks
-  (tps_demo: 6,682 draws instead of 2,996), so a capture face costs about
-  0.05 ms more CPU and the 6 x 3 x 6 bake 15-18% more time (290 → 333-343
-  ms); a per-capture list of the draws in range would avoid it; (3) the fast extraction path
-  spends ~0.25 µs per `Lod` entity a frame choosing the camera's level (two
-  hash lookups: the draw cache and the hysteresis memory), +0.13 ms for
-  tps_demo's 516 under load; a dense per-entity
-  LOD table next to the retained entities would cut it; (4) the
-  simplifier stalls near 40% of the triangles on tps_demo's hard-edged
-  meshes (2.8 vertices per triangle: seams only collapse along themselves),
-  so its models generate two levels.
-  Per-face cost: a capture face costs ~0.65 ms of CPU on tps_demo
-  (culling every draw for its own view, recording ~0.26 ms, wgpu's
+* Rendering: the mesh simplifier stops near 40% of the triangles on
+  tps_demo's hard-edged meshes (2.8 vertices per triangle), so its models
+  generate two levels. Measured 2026-12-10 (`tps_demo::lod_triangle_report`,
+  519 meshes over 1,000 triangles, 2.02 M triangles; LOD1/LOD2 at
+  `lod_reduction` 0.5): as shipped 51% / 35% (282 meshes stop above 30%).
+  Borders are not the limit, UV seams are: welding normal-only seams at
+  10/30/45/60° reaches 35/35/34/32%, and ignoring every seam (UVs too) 50% /
+  26%. Rendered at 1280x720, both the 60° weld and the seam-blind version
+  visibly change the far truss (chord silhouettes and shading), so the
+  simplifier is unchanged. A sloppy (vertex-clustering) simplifier would
+  damage far levels at least as much; what is left is attribute-aware
+  collapse that lets UV seams move with bounded texture stretch.
+* Rendering, per-face cost: a capture face costs ~0.65 ms of CPU on tps_demo
+  (culling the draws in range of its capture point for its own view,
+  recording ~0.26 ms, wgpu's
   validation in `finish` ~0.49 ms, submitting ~0.11 ms). Dynamic
   irradiance volumes' surface captures no longer pay it per face (64
   probes per pass, ~0.2 ms of CPU per probe); their GPU vertex work

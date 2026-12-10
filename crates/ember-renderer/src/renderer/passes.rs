@@ -30,7 +30,7 @@ use super::screen_fx::{FxCamera, FxPlan, area_shadow_requests, area_uniform};
 use super::stats;
 use super::{
     CasterSet, DeformCapacity, DeformCull, Geometry, GpuDeform, GpuMesh, MAX_DRAW_JOINTS,
-    MAX_MORPH_WEIGHT, PreparedDraw, Renderer, Scratch, TILE_VIEW_SLOT, ViewBuffers, outline_item,
+    MAX_MORPH_WEIGHT, PreparedDraw, Renderer, Scratch, TILE_VIEW_SLOT, ViewBuffers,
 };
 use crate::color::white_balance_matrix;
 use crate::context::GpuContext;
@@ -747,8 +747,13 @@ impl Renderer {
         // palettes, so a crowd's (120,000 joint boxes for 5000 skinned characters) are
         // computed at once on the thread pool; the loop below then only fills the buffers.
         let meshes = &self.meshes;
+        let capturing = self.capturing;
         let cull = |&index: &u32| {
             let item = &frame.draws[index as usize];
+            // Levels of detail only captures draw are skipped by `prepare_draw`.
+            if !item.lod.main && !capturing {
+                return None;
+            }
             let mesh = meshes.get(item.mesh.index, item.mesh.generation)?;
             Self::deform_cull(frame, item, mesh.deform.as_ref()?, mesh.aabb?)
         };
@@ -864,11 +869,37 @@ impl Renderer {
             frame.draws.len()
         };
         self.draws_culled += culled_draws as u64;
-        for step in 0..culled_draws {
-            let slot = if patching { redo[step] as usize } else { step };
-            let redone = redo.get(due).is_some_and(|&index| index as usize == slot);
-            match redo.get(due) {
-                Some(&index) if index as usize == slot => {
+        // Captures cull every draw for each face, and the six faces of a probe (or the
+        // faces of a surface capture batch) share their capture point: the draws whose
+        // level-of-detail range holds it are listed once (`capture_draws`), and the other
+        // faces test only those. A face that prepares draws, or collects the casters of
+        // every draw, visits them all and lists them again.
+        let all_casters = collect_casters && !patch_casters;
+        let listing = capture && !patching && !scratch.view_reused;
+        if listing && redo.is_empty() && !all_casters {
+            if scratch.capture_draws_for != Some(eyes) {
+                scratch.list_capture_draws(eyes);
+            }
+            scratch.any_deformed = scratch.capture_any_deformed;
+            let listed = std::mem::take(&mut scratch.capture_draws);
+            for &slot in &listed {
+                if frustum.intersects_aabb(&scratch.cull[slot as usize].world) {
+                    scratch.push_drawn(slot as usize, view.position, wireframe, data_view);
+                }
+            }
+            scratch.capture_draws = listed;
+        } else {
+            if listing {
+                scratch.capture_draws.clear();
+                scratch.capture_draws_for = Some(eyes);
+            } else {
+                scratch.capture_draws_for = None;
+            }
+            for step in 0..culled_draws {
+                let slot = if patching { redo[step] as usize } else { step };
+                let redone = redo.get(due).is_some_and(|&index| index as usize == slot);
+                if redone {
+                    let index = redo[due];
                     let culled = deform_cull[due];
                     due += 1;
                     let item = &frame.draws[index as usize];
@@ -888,40 +919,35 @@ impl Renderer {
                         &mut last_material,
                         &mut bad_deform,
                     );
-                    scratch.prepared[index as usize] = prepared;
+                    scratch.cull[slot] = super::CullEntry::of(prepared.as_ref());
+                    scratch.prepared[slot] = prepared;
                 }
-                _ => {}
-            }
-            // Read in place: most draws of a capture face are culled, and the prepared
-            // draws are large.
-            let Some(prepared) = &scratch.prepared[slot] else {
-                continue;
-            };
-            let sort = prepared.sort;
-            scratch.any_deformed |= sort.deformed;
-            let captured = !capture || prepared.lod.captured_within(eyes.0, eyes.1);
-            if captured && frustum.intersects_aabb(&prepared.world) {
-                if wireframe {
-                    scratch.drawn_meshes.push(sort.mesh);
+                // Culled on the dense entries: most draws of a capture face are culled (a
+                // quarter of the level is in view, and the levels of detail chosen for
+                // other distances are left out), and the prepared draws are large.
+                let cull = &scratch.cull[slot];
+                if cull.flags & super::CullEntry::PRESENT == 0 {
+                    continue;
                 }
-                if prepared.blend {
-                    let distance = (prepared.world.center() - view.position).length_squared();
-                    scratch.transparent.push((distance, sort));
-                } else {
-                    scratch.visible.push(sort);
-                    // Outlines are not drawn in the data debug views.
-                    if prepared.outline && !data_view {
-                        scratch.outlines.push(outline_item(sort));
-                    }
+                scratch.any_deformed |= cull.flags & super::CullEntry::DEFORMED != 0;
+                let captured = !capture || cull.captured_within(eyes.0, eyes.1);
+                if listing && captured {
+                    scratch.capture_draws.push(slot as u32);
+                }
+                let drawn = captured && frustum.intersects_aabb(&cull.world);
+                if drawn {
+                    scratch.push_drawn(slot, view.position, wireframe, data_view);
+                }
+                // Patched casters keep the unchanged draws' entries.
+                if collect_casters
+                    && (redone || !patch_casters)
+                    && let Some(prepared) = &scratch.prepared[slot]
+                    && let Some((caster, contents)) = prepared.caster
+                {
+                    scratch.casters.push((caster, prepared.world, contents));
                 }
             }
-            // Patched casters keep the unchanged draws' entries.
-            if collect_casters
-                && (redone || !patch_casters)
-                && let Some((caster, contents)) = prepared.caster
-            {
-                scratch.casters.push((caster, prepared.world, contents));
-            }
+            scratch.capture_any_deformed = scratch.any_deformed;
         }
         debug_assert!(
             scratch.view_reused || due == redo.len(),
@@ -974,7 +1000,12 @@ impl Renderer {
                 "draws with out-of-range or non-finite joint matrices (or beyond the per-frame deformation capacity) were rendered undeformed"
             );
         }
-        self.ensure_material_groups(device, &scratch.material_keys, &scratch.material_uvs);
+        self.ensure_material_groups(
+            device,
+            &scratch.material_keys,
+            &scratch.material_uvs,
+            &mut scratch.materials_checked,
+        );
         if scratch.view_reused {
             scratch.instances.truncate(scratch.view_instances);
             return scratch.view_batches.clone();
@@ -1061,6 +1092,7 @@ impl Renderer {
             }
             None => {
                 scratch.material_keys.clear();
+                scratch.materials_checked = None;
                 scratch.material_uvs.clear();
                 scratch.material_lookup.clear();
                 scratch.redo.extend(0..n as u32);
@@ -1069,7 +1101,12 @@ impl Renderer {
         let reusing = kept.is_some();
         scratch.reused = kept.is_some_and(|kept| kept > 0);
         // Every entry past the kept ones is prepared (written) again.
+        if scratch.prepared.len() != n {
+            // The capture's list names draws by index (a frame that prepares none keeps it).
+            scratch.capture_draws_for = None;
+        }
         scratch.prepared.resize(n, None);
+        scratch.cull.resize(n, super::CullEntry::ABSENT);
         scratch.draws.resize(n, bytemuck::Zeroable::zeroed());
         scratch.prepared_revision = frame.draw_changes.map(|c| c.revision);
         scratch.prepared_context = context;
