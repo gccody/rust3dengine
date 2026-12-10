@@ -60,29 +60,35 @@ Results (2026-12-07): i9-10900KF (10 cores, 20 threads), RTX 3080 (driver
 of warm-up. Bevy 0.20.1 built with its `stress-test` profile; Ember's
 release player. Each figure is the median of three runs; frame times in
 milliseconds, the better figure in bold. Ember's figures were measured again
-on 2026-12-08 (same machine and method) after #70; Bevy's are from the first
-run.
+on 2026-12-10 (same machine and method, median of three runs on an otherwise
+idle machine, main at 43b7bf5, with every change in the table below); Bevy's
+are from the first run, since Bevy was not run again.
 
 | Foxes | entities (Ember) | frame avg Bevy | Ember | p50 Bevy | Ember | p95 Bevy | Ember | p99 Bevy | Ember | fps Bevy | Ember |
 |--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| 1000 | 28,000 | 3.26 | **1.43** | 3.26 | **1.39** | 3.66 | **1.70** | 3.90 | **1.98** | 307 | **698** |
-| 5000 | 140,000 | 11.54 | **8.90** | 11.41 | **8.79** | 15.08 | **10.02** | 16.65 | **10.85** | 87 | **112** |
+| 1000 | 28,000 | 3.26 | **1.28** | 3.26 | **1.28** | 3.66 | **1.38** | 3.90 | **2.20** | 307 | **781** |
+| 5000 | 140,000 | 11.54 | **6.44** | 11.41 | **6.45** | 15.08 | **7.19** | 16.65 | **7.91** | 87 | **155** |
 
-Ember is faster at both sizes: 2.3 times Bevy's frame rate with 1000 foxes,
-1.3 times with 5000, where its worst frames are also 34–35% shorter (p95,
-p99). Both engines pipeline: the main thread extracts what the renderer
-needs, then simulates frame N+1 while a render thread prepares and submits
-frame N, so a frame costs extraction plus the larger of the two. With 5000
-foxes Ember spends ~2.3 ms extracting (1.1 ms of it filling 120,000 joint
-matrices on the thread pool), ~6.0 ms simulating (0.6 ms scheduling the
-animators, 1.4 ms sampling their clips and 1.5 ms writing 100,000 bone
-transforms, all but the scheduling on the thread pool, and 2.0 ms of
-transform propagation) and ~4.7 ms preparing and submitting on the render
-thread, which the simulation hides. `cargo test --release -p ember-runtime
---test many_foxes -- --ignored --nocapture crowd_simulation` prints the
-simulation's share of that profile without a GPU (`FOXES` sets the count),
-and `... crowd_render` the extraction's and the render thread's on a
-headless GPU, without the simulation running beside them.
+Ember is faster at both sizes: 2.5 times Bevy's frame rate with 1000 foxes,
+1.8 times with 5000, where its worst frames are also 52% shorter (p95, p99).
+On 2026-12-08 it was 2.3 and 1.3 times (1.43 and 8.90 ms); the extraction
+and crowd-simulation work since then (the last rows of the table below) took
+10% and 28% off the frame. Both engines pipeline: the main thread extracts
+what the renderer needs, then simulates frame N+1 while a render thread
+prepares and submits frame N, so a frame costs extraction plus the larger of
+the two. With 5000 foxes Ember spent (player profile, 2026-12-08) ~2.3 ms
+extracting (1.1 ms of it filling 120,000 joint matrices on the thread pool),
+~6.0 ms simulating (0.6 ms scheduling the animators, 1.4 ms sampling their
+clips and 1.5 ms writing 100,000 bone transforms, all but the scheduling on
+the thread pool, and 2.0 ms of transform propagation) and ~4.7 ms preparing
+and submitting on the render thread, which the simulation hid. Extraction
+has since dropped to ~1.3 ms and the simulation to ~4.6 ms (headless
+profiles, below), so the frame is now close to extraction plus the render
+thread. `cargo test --release -p ember-runtime --test many_foxes --
+--ignored --nocapture crowd_simulation` prints the simulation's share of
+that profile without a GPU (`FOXES` sets the count), and `... crowd_render`
+the extraction's and the render thread's on a headless GPU, without the
+simulation running beside them.
 
 The port found these bottlenecks; the table lists the pull request that
 fixed each. Frame times are the average with 1000 foxes, except where 5000
@@ -117,18 +123,18 @@ uploads of 5000 foxes took 1.40 ms and take 1.13 ms (`crowd_render`,
 medians of three interleaved runs; the upload is bound by the bus, so
 copying on more threads did not help).
 
-Together they took the 1000-fox frame from 7.33 ms to 1.43 ms (5.1 times
-faster) and the 5000-fox frame from 31.3 ms to 8.9 ms (3.5 times). The #126
-row is the headless simulation's p50 (`crowd_simulation_profile`, 15
-interleaved runs each on a loaded machine, 2026-12-09), not the player's
-frame; the GPU benchmark was not run again for it. Within it, at 5000 foxes:
-sampling 1.34 to 0.95 ms (slots of 48 bytes instead of 96, the bone lists
-not read again while the animated nodes stay the same), pose writes 1.49 to
-1.06 ms (the slots, and 100,000 ids a frame no longer copied into the
-change log), the transform pass 2.23 to 1.74 ms (ids and parent links read
-only after a hierarchy edit, results kept as 48-byte columns), scheduling
-0.64 to 0.48 ms (source paths compared only after an animator edit) and the
-sequential events and root-motion pass 0.14 to 0.01 ms.
+Together they took the 1000-fox frame from 7.33 ms to 1.28 ms (5.7 times
+faster) and the 5000-fox frame from 31.3 ms to 6.44 ms (4.9 times; player
+benchmark, 2026-12-10). The #126 row is the headless simulation's p50
+(`crowd_simulation_profile`, 15 interleaved runs each on a loaded machine,
+2026-12-09), not the player's frame. Within it, at 5000 foxes: sampling 1.34
+to 0.95 ms (slots of 48 bytes instead of 96, the bone lists not read again
+while the animated nodes stay the same), pose writes 1.49 to 1.06 ms (the
+slots, and 100,000 ids a frame no longer copied into the change log), the
+transform pass 2.23 to 1.74 ms (ids and parent links read only after a
+hierarchy edit, results kept as 48-byte columns), scheduling 0.64 to 0.48 ms
+(source paths compared only after an animator edit) and the sequential
+events and root-motion pass 0.14 to 0.01 ms.
 
 The last row is the headless `crowd_render_profile`'s extraction (medians
 of three interleaved runs on a loaded machine, 2026-12-09; its frame, which
@@ -139,8 +145,9 @@ draw (0.14 + 0.12 ms with 1000 foxes, 0.61 + 0.69 ms with 5000; the kept
 draws now take 0.04 and 0.26 ms) and no longer reserves each skin's palette
 slice one after the other; the palettes themselves take 0.13 and 0.98 ms
 (were 0.15 and 1.07). The render thread's draw collection rose by 0.04 and
-0.11 ms (see `docs/backlog.md`). The GPU benchmark was not run again for
-it.
+0.11 ms (see `docs/backlog.md`). The player benchmark with #125, #126 and
+this change is the table at the top (1.43 → 1.28 ms with 1000 foxes,
+8.90 → 6.44 ms with 5000).
 
 Still open, in `docs/backlog.md`: the memory-bound pose writes, transform
 pass and skin palettes, the rest of sampling, and the render thread's draw

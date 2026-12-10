@@ -242,9 +242,11 @@ impl NarrowPhase {
             #[cfg(feature = "unsync-callbacks")]
             let worker_hooks = &();
 
-            // Blocks of up to 64 pairs, but at least four per worker: a small
-            // step (a few hundred pairs) would otherwise hand all of its pairs
-            // to two or three workers.
+            // Up to one block's worth of pairs stays on this thread: waking the
+            // pool costs more than a few dozen pairs (a single vehicle on a
+            // town). Above that, blocks of up to 64 pairs, but at least four
+            // per worker: a small step (a few hundred pairs) would otherwise
+            // hand all of its pairs to two or three workers.
             const BLOCK: usize = 64;
             const MIN_BLOCK: usize = 8;
             let block = update_candidates
@@ -253,7 +255,7 @@ impl NarrowPhase {
                 .clamp(MIN_BLOCK, BLOCK);
             #[allow(unused_mut)]
             let (mut dirty, mut force_full_rebuild, transitions) = if update_candidates.len()
-                > block
+                > BLOCK
             {
                 let cursor = core::sync::atomic::AtomicUsize::new(0);
                 let candidates = &update_candidates[..];

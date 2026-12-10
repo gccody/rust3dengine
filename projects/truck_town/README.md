@@ -90,31 +90,38 @@ off, at 1152x648.
 ### Results
 
 Three runs each on an RTX 3080 and an i9-10900KF (10 cores, 20 threads; Linux,
-Godot 4.7.2 with Jolt), averaged. Times in milliseconds; "step" is the
+Godot 4.7.2 with Jolt). Times in milliseconds; "step" is the
 physics step per 120 Hz tick, "frame" the whole frame with vsync off.
+Ember's rows were measured again on 2026-12-10 (medians of three runs on an
+otherwise idle machine, main at 43b7bf5 plus the small-step fix below);
+Godot's are the averages of its first run (2026-12-08), since Godot was not
+run again.
 
 | Stage | Engine | Step avg | Step p50 | Step max | Scripts | Frame avg | Frame p99 | Spawn | Distance |
 |-------|--------|---------:|---------:|---------:|--------:|----------:|----------:|------:|---------:|
 | van | Godot | 0.157 | 0.147 | 30.6 | 0.021 | 0.769 | 1.27 | 5.92 | 184.8 m |
-| van | Ember | **0.065** | **0.061** | **0.21** | **0.014** | **0.456** | **0.69** | **0.14**\* | 187.3 m |
+| van | Ember | **0.063** | **0.057** | **0.13** | **0.013** | **0.472** | **0.67** | **0.11** | 187.3 m |
 | trailer | Godot | 0.154 | 0.151 | 6.54 | 0.021 | 0.774 | 1.29 | 0.36 | 144.4 m |
-| trailer | Ember | **0.093** | **0.090** | **0.22** | **0.014** | **0.464** | **0.71** | **0.15**\* | 143.5 m |
+| trailer | Ember | **0.086** | **0.083** | **0.20** | **0.014** | **0.479** | **0.68** | **0.13** | 143.5 m |
 | tow | Godot | 0.158 | 0.154 | 6.45 | 0.021 | 0.772 | 1.30 | 0.42 | 167.0 m |
-| tow | Ember | **0.118** | **0.114** | **1.34** | **0.014** | **0.463** | **0.71** | **0.19**\* | 172.6 m |
+| tow | Ember | **0.113** | **0.108** | **0.25** | **0.014** | **0.475** | **0.68** | **0.14** | 172.6 m |
 | traffic (64 vans) | Godot | 0.499 | **0.372** | 19.4 | 0.325 | 11.96 | 16.45 | 10.38 | 163.3 m |
-| traffic (64 vans) | Ember | **0.494** | 0.490 | **0.72** | **0.200** | **1.19** | **1.70** | **2.12** | 155.3 m |
+| traffic (64 vans) | Ember | **0.451** | 0.449 | **0.81** | **0.169** | **1.01** | **1.54** | **2.31** | 151.7 m |
 
 The cars drive the same distances in both engines (the vehicle model is
-Godot's, see `docs/scripting-api.md`). Ember renders 10x faster in the
+Godot's, see `docs/scripting-api.md`). Ember renders 12x faster in the
 traffic stage (64 vans with exhaust particles, headlights off) and is ahead
 on everything else except Godot's median traffic step.
 
-\* Spawns re-measured after the prefabs a scene's scripts name were loaded
-with the scene (2026-12-09, Ember only, medians of three interleaved runs on
-a loaded machine): van 0.46 -> 0.14 ms, trailer 0.62 -> 0.15 ms, tow
-0.73 -> 0.19 ms. A first spawn used to read, parse and expand the 12-14 KB
-prefab; now it only copies the cached records into the world. Godot's first
-spawn includes loading its scenes.
+Against Ember's first run (2026-12-08): the traffic step fell from 0.494 to
+0.451 ms (median 0.490 -> 0.449) and its frame from 1.19 to 1.01 ms; the
+trailer's and tow truck's steps from 0.093 and 0.118 to 0.086 and 0.113 ms;
+the frame of the single-vehicle stages rose from ~0.46 to ~0.47-0.48 ms.
+Spawns fell after the prefabs a scene's scripts name were loaded with the
+scene (van 0.46 -> 0.11 ms, trailer 0.62 -> 0.13 ms, tow 0.73 -> 0.14 ms):
+a first spawn used to read, parse and expand the 12-14 KB prefab; now it
+only copies the cached records into the world. Godot's first spawn
+includes loading its scenes.
 
 Porting the demo drove these engine changes (each its own pull request):
 
@@ -147,3 +154,11 @@ Godot (`cargo test --release -p ember-runtime --test truck_town -- --ignored
 profiler's breakdown; medians of three interleaved runs): the vehicle
 update 0.137 -> 0.077 ms, rapier 0.196 -> 0.176 ms, the step's median
 0.473 -> 0.41 ms.
+
+That change also sent steps with 9 to 64 contact pairs to rapier's thread
+pool (a single vehicle on the town), where they had run on the calling
+thread; waking the pool cost more than the pairs. The clean benchmark of
+2026-12-10 found the trailer's step 0.089 -> ~0.10 ms (median) since #109;
+such steps stay on the calling thread again (`third_party/README.md`):
+trailer 0.097 -> 0.083 ms, tow 0.119 -> 0.108 ms median, traffic unchanged
+(three interleaved runs each).
