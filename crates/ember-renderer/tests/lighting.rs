@@ -9,6 +9,7 @@ mod common;
 
 use common::*;
 use ember_renderer::glam::{Mat4, Quat, Vec2, Vec3, Vec4};
+use ember_renderer::wgpu;
 use ember_renderer::{
     AreaLightDesc, AreaLightShape, BakeStatus, CameraDesc, DirectionalLightDesc, DrawChanges,
     DrawItem, DrawLod, FrameDesc, GpuContext, IrradianceBakeSettings, IrradianceRelightRequest,
@@ -606,6 +607,12 @@ fn bakes_save_surfaces_that_dynamic_volumes_relight_from_at_once() {
             BakeStatus::Running(p) => {
                 assert!(p.done >= last && p.total == 144, "{p:?}");
                 last = p.done;
+                // A frame passes between steps: the GPU finishes the step's work, so a
+                // readback the bake started is ready at the next step (on an M1 the
+                // readbacks outlasted 200 back-to-back steps).
+                ctx.device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .unwrap();
             }
             BakeStatus::Finished(data) => {
                 baked = Some(data);
