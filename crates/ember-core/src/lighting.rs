@@ -39,6 +39,12 @@ pub const BAKE_RESOLUTION_RANGE: (u32, u32) = (8, 64);
 pub const MAX_BAKE_BOUNCES: u32 = 4;
 /// Largest `.irradiance` file read (the largest volume is about 3.4 MB).
 pub const MAX_IRRADIANCE_FILE_BYTES: u64 = 4 << 20;
+/// File suffix of a bake's saved surface captures, next to its `.irradiance` file (see
+/// [`irradiance_surfaces_path`]).
+pub const IRRADIANCE_SURFACES_EXTENSION: &str = ".surfaces";
+/// Largest `.surfaces` file read (a surface cache this large would not fit one GPU
+/// storage binding anyway).
+pub const MAX_IRRADIANCE_SURFACES_FILE_BYTES: u64 = 1 << 30;
 /// Largest extent of a volume box or an area light (world units).
 pub const MAX_LIGHT_SIZE: f32 = 100_000.0;
 /// Largest light intensity accepted.
@@ -316,6 +322,18 @@ pub fn default_irradiance_path(scene_path: Option<&str>, entity: u64) -> String 
         })
         .unwrap_or_else(|| "lighting/untitled".to_string());
     format!("{stem}.{entity}{IRRADIANCE_EXTENSION}")
+}
+
+/// Where a bake for a dynamic volume saves the probes' surface captures: next to its
+/// irradiance file, with [`IRRADIANCE_SURFACES_EXTENSION`] instead of
+/// [`IRRADIANCE_EXTENSION`] (`scenes/level.7.irradiance` → `scenes/level.7.surfaces`).
+/// Dynamic volumes load them to relight at once instead of capturing every probe first.
+#[must_use]
+pub fn irradiance_surfaces_path(irradiance_path: &str) -> String {
+    let stem = irradiance_path
+        .strip_suffix(IRRADIANCE_EXTENSION)
+        .unwrap_or(irradiance_path);
+    format!("{stem}{IRRADIANCE_SURFACES_EXTENSION}")
 }
 
 /// Shape of an [`AreaLight`].
@@ -724,6 +742,11 @@ mod tests {
             default_irradiance_path(Some(""), 3),
             "lighting/untitled.3.irradiance"
         );
+        assert_eq!(
+            irradiance_surfaces_path("scenes/level.7.irradiance"),
+            "scenes/level.7.surfaces"
+        );
+        assert_eq!(irradiance_surfaces_path("baked/odd"), "baked/odd.surfaces");
     }
 
     #[test]

@@ -330,7 +330,9 @@ fn tps_demo_dynamic_gi_cost() {
     use ember_runtime::core::PointLight;
     use ember_runtime::core::lighting::{
         GiUpdate, IrradianceVolume, MAX_RELIGHT_PROBES_PER_FRAME, MAX_SURFACE_CAPTURES_PER_FRAME,
+        irradiance_surfaces_path,
     };
+    use ember_runtime::render_lighting::load_volume;
     let Ok(ctx) = GpuContext::new_headless() else {
         println!("no GPU adapter");
         return;
@@ -395,8 +397,13 @@ fn tps_demo_dynamic_gi_cost() {
         "  surface captures at {MAX_SURFACE_CAPTURES_PER_FRAME} per frame: {frames} frames, {:.0} ms",
         started.elapsed().as_secs_f64() * 1e3
     );
-    for captures in [0, 1] {
-        for probes in [0, 1, 4, 16, 256, 1024, 4096] {
+    println!(
+        "  irradiance volume GPU memory: {:.1} MB",
+        renderer.irradiance_volume_memory() as f64 / 1e6
+    );
+    let all = [0, 1, 4, 16, 256, 1024, 4096];
+    for (captures, probe_counts) in [(0, &all[..]), (1, &all[..]), (4, &[0][..]), (16, &[0][..])] {
+        for &probes in probe_counts {
             let mut s = scene.settings.clone();
             s.environment.dynamic_gi.probes_per_frame = probes;
             s.environment.dynamic_gi.captures_per_frame = captures;
@@ -406,7 +413,7 @@ fn tps_demo_dynamic_gi_cost() {
             let (cpu, wall): (Vec<_>, Vec<_>) =
                 (0..60).map(|_| frame(&mut renderer, &world, &s)).unzip();
             println!(
-                "  {probes:>4} probes, {captures} surface capture per frame: CPU {:.2} ms, frame {:.2} ms",
+                "  {probes:>4} probes, {captures:>2} surface captures per frame: CPU {:.2} ms, frame {:.2} ms",
                 median(cpu),
                 median(wall)
             );
@@ -445,5 +452,116 @@ fn tps_demo_dynamic_gi_cost() {
             started.elapsed().as_secs_f64() * 1e3,
             cpu.as_secs_f64() * 1e3
         );
+    }
+    // The surfaces saved with a bake: a fresh renderer loads them with the volume instead
+    // of capturing every probe (the level's assets are loaded first, by static frames).
+    let mut surfaces = renderer
+        .read_dynamic_irradiance_surfaces(&ctx, volume)
+        .expect("every probe is captured");
+    let data_path = world
+        .get::<IrradianceVolume>(volume)
+        .and_then(|v| v.data.clone())
+        .expect("the level's volume is baked");
+    surfaces.irradiance_hash = load_volume(&assets, &data_path).unwrap().fingerprint();
+    let bytes = surfaces.to_bytes();
+    let with_surfaces = WithFile {
+        inner: &assets,
+        path: irradiance_surfaces_path(&data_path),
+        bytes: bytes.clone(),
+    };
+    let mut fresh = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    world.get_mut::<IrradianceVolume>(volume).unwrap().update = GiUpdate::Static;
+    let s = scene.settings.clone();
+    for _ in 0..3 {
+        fresh.render(
+            &ctx,
+            &world,
+            &s,
+            &with_surfaces,
+            camera,
+            &[],
+            &[],
+            &[],
+            &view,
+            w,
+            h,
+        );
+    }
+    world.get_mut::<IrradianceVolume>(volume).unwrap().update = GiUpdate::OnLightChange;
+    let started = Instant::now();
+    fresh.render(
+        &ctx,
+        &world,
+        &s,
+        &with_surfaces,
+        camera,
+        &[],
+        &[],
+        &[],
+        &view,
+        w,
+        h,
+    );
+    ctx.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    assert!(
+        fresh.irradiance_relight_warm(volume),
+        "{:?}",
+        fresh.take_errors()
+    );
+    println!(
+        "  saved surfaces ({:.1} MB, {} probes at {}²): ready on the first frame, {:.0} ms",
+        bytes.len() as f64 / 1e6,
+        surfaces.probes.len(),
+        surfaces.size,
+        started.elapsed().as_secs_f64() * 1e3
+    );
+}
+
+/// An asset source with one more file than `inner` (in memory).
+#[derive(Debug)]
+struct WithFile<'a> {
+    inner: &'a FsAssetSource,
+    path: String,
+    bytes: Vec<u8>,
+}
+
+impl ember_runtime::core::assets::AssetSource for WithFile<'_> {
+    fn read(&self, path: &str) -> Result<Vec<u8>, ember_runtime::core::assets::AssetError> {
+        if path == self.path {
+            Ok(self.bytes.clone())
+        } else {
+            self.inner.read(path)
+        }
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        path == self.path || self.inner.exists(path)
+    }
+
+    fn list(&self) -> Vec<String> {
+        let mut all = self.inner.list();
+        all.push(self.path.clone());
+        all.sort();
+        all
+    }
+
+    fn modified(&self, path: &str) -> Option<std::time::SystemTime> {
+        self.inner.modified(path)
+    }
+
+    fn file_path(&self, path: &str) -> Option<std::path::PathBuf> {
+        (path != self.path)
+            .then(|| self.inner.file_path(path))
+            .flatten()
+    }
+
+    fn size(&self, path: &str) -> Option<u64> {
+        if path == self.path {
+            Some(self.bytes.len() as u64)
+        } else {
+            self.inner.size(path)
+        }
     }
 }

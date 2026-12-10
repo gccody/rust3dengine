@@ -15,8 +15,6 @@
 struct ReshadeParams {
     // x: face size, y: first job of this dispatch.
     size: vec4<u32>,
-    // xyz: centre of the relight's shadow set (its omnidirectional sun cascades).
-    center: vec4<f32>,
     // x: sky intensity (IBL intensity x sky intensity), y: 1 when the sky shows (else the
     // clear colour does).
     sky: vec4<f32>,
@@ -46,32 +44,55 @@ struct RelightJob {
 const RS_THREADS: u32 = 64u;
 var<workgroup> rs_partial: array<vec4<f32>, 320>;
 
-// The sun's shadow at a point: `sun_shadow` with the cascades picked by the distance from
-// the shadow set's centre (the relight's cascades are spheres around it).
-fn rs_sun_shadow(world_pos: vec3<f32>, geo_normal: vec3<f32>, n_dot_l: f32) -> f32 {
-    let dist = distance(world_pos, rs.center.xyz);
-    if lights.sun_color.w < 0.5 || dist >= lights.shadow_fade.y {
+// Whether `world_pos` lies inside sun cascade `c` with room for the lookup's normal offset
+// and filter.
+fn rs_in_cascade(world_pos: vec3<f32>, c: u32) -> bool {
+    let clip = lights.cascade_view_proj[c] * vec4<f32>(world_pos, 1.0);
+    let ndc = clip.xyz / clip.w;
+    let texels = lights.shadow_params.y + 3.0 * lights.shadow_params.x + 2.0;
+    let edge = 1.0 - 2.0 * texels * lights.shadow_params.w;
+    return all(abs(ndc.xy) <= vec2<f32>(edge)) && ndc.z >= 0.0 && ndc.z <= 1.0;
+}
+
+// The first sun cascade from `c` on that holds `world_pos` (the last one otherwise).
+fn rs_covering(world_pos: vec3<f32>, c: u32, count: u32) -> u32 {
+    var k = c;
+    while k + 1u < count && !rs_in_cascade(world_pos, k) {
+        k += 1u;
+    }
+    return k;
+}
+
+// The sun's shadow at a point `probe_distance` from the probe that sees it: `sun_shadow` of
+// a capture at the probe. The relight's cascades are a bake's (same splits, sizes and
+// texel grid) centred on the box instead of the probe, so the cascade a bake of this probe
+// picks by the distance reads the same depth texels wherever it holds the point; where it
+// does not (the box is larger than the cascade), the next one that does.
+fn rs_sun_shadow(world_pos: vec3<f32>, geo_normal: vec3<f32>, n_dot_l: f32, probe_distance: f32) -> f32 {
+    if lights.sun_color.w < 0.5 || probe_distance >= lights.shadow_fade.y {
         return 1.0;
     }
     let count = u32(lights.shadow_params.z);
     var cascade = count - 1u;
     for (var i = 0u; i < count; i++) {
-        if dist < lights.cascade_splits[i] {
+        if probe_distance < lights.cascade_splits[i] {
             cascade = i;
             break;
         }
     }
-    var s = shadow_cascade(world_pos, geo_normal, n_dot_l, cascade);
-    if cascade + 1u < count {
+    let c = rs_covering(world_pos, cascade, count);
+    var s = shadow_cascade(world_pos, geo_normal, n_dot_l, c);
+    if c == cascade && cascade + 1u < count {
         let split_end = lights.cascade_splits[cascade];
         let split_start = select(0.0, lights.cascade_splits[max(cascade, 1u) - 1u], cascade > 0u);
         let band = (split_end - split_start) * 0.1;
-        let t = clamp((dist - (split_end - band)) / band, 0.0, 1.0);
+        let t = clamp((probe_distance - (split_end - band)) / band, 0.0, 1.0);
         if t > 0.0 {
-            s = mix(s, shadow_cascade(world_pos, geo_normal, n_dot_l, cascade + 1u), t);
+            let next = rs_covering(world_pos, cascade + 1u, count);
+            s = mix(s, shadow_cascade(world_pos, geo_normal, n_dot_l, next), t);
         }
     }
-    let fade = clamp((dist - lights.shadow_fade.x) / max(lights.shadow_fade.y - lights.shadow_fade.x, 1e-3), 0.0, 1.0);
+    let fade = clamp((probe_distance - lights.shadow_fade.x) / max(lights.shadow_fade.y - lights.shadow_fade.x, 1e-3), 0.0, 1.0);
     return mix(s, 1.0, fade);
 }
 
@@ -123,14 +144,14 @@ fn rs_sky_color(dir: vec3<f32>, eye: vec3<f32>) -> vec3<f32> {
 
 // Radiance leaving a cached surface towards the probe at `eye` (`shade` of a capture).
 fn rs_shade(world_pos: vec3<f32>, eye: vec3<f32>, base: u32, pixel: vec2<f32>) -> vec3<f32> {
-    let n = gi_oct_decode(unpack2x16snorm(rs_surfaces[base + 1u]));
-    let albedo = unpack4x8unorm(rs_surfaces[base + 2u]);
-    let emissive = gi_unpack_rgb9e5(rs_surfaces[base + 3u]);
-    let extra = unpack4x8unorm(rs_surfaces[base + 4u]);
+    let n = gi_surface_normal(rs_surfaces[base]);
+    let albedo = unpack4x8unorm(rs_surfaces[base + 1u]);
+    let w2 = rs_surfaces[base + 2u];
+    let emissive = gi_unpack_rgb6e5(w2);
     let base_color = srgb_decode(albedo.rgb);
     let perceptual_roughness = clamp(albedo.a, 0.045, 1.0);
-    let metallic = extra.x;
-    let ao = extra.y;
+    let metallic = f32((w2 >> 23u) & 15u) / 15.0;
+    let ao = f32(w2 >> 27u) / 31.0;
     let a = perceptual_roughness * perceptual_roughness;
     let v = normalize(eye - world_pos);
     let n_dot_v = max(dot(n, v), 1e-4);
@@ -142,7 +163,7 @@ fn rs_shade(world_pos: vec3<f32>, eye: vec3<f32>, base: u32, pixel: vec2<f32>) -
         let l = lights.sun_direction.xyz;
         let n_dot_l = dot(n, l);
         if n_dot_l > 0.0 {
-            let shadow = rs_sun_shadow(world_pos, n, clamp(n_dot_l, 0.0, 1.0));
+            let shadow = rs_sun_shadow(world_pos, n, clamp(n_dot_l, 0.0, 1.0), distance(world_pos, eye));
             direct += brdf(n, v, l, diffuse_color, f0, a) * lights.sun_color.rgb * shadow;
         }
     }
@@ -220,14 +241,14 @@ fn cs_reshade(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_in
         let base = (first + i) * GI_SURFACE_WORDS;
         var l = vec3<f32>(0.0);
         var is_back = false;
-        if base + 4u < arrayLength(&rs_surfaces) {
-            let dist = bitcast<f32>(rs_surfaces[base]);
-            if !(dist > 0.0) {
+        if base + 2u < arrayLength(&rs_surfaces) {
+            let hit = gi_surface_distance(rs_surfaces[base]);
+            if hit.x <= 0.0 {
                 l = rs_sky_color(d, eye);
-            } else if ((rs_surfaces[base + 4u] >> 16u) & GI_SURFACE_BACK) != 0u {
+            } else if hit.y > 0.5 {
                 is_back = true;
             } else {
-                l = rs_shade(eye + d * dist, eye, base, vec2<f32>(f32(x + face * size), f32(y)));
+                l = rs_shade(eye + d * hit.x, eye, base, vec2<f32>(f32(x + face * size), f32(y)));
             }
         }
         s0 += l * dw;

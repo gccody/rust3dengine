@@ -106,12 +106,14 @@ Remaining after the r4-gameplay fixes:
   and distance range (its screen-size thresholds turned into distances at
   90°), which the renderer's per-face culling applies while the main view
   keeps its hysteresis and fades. Few scenes have `Lod` (none in tps_demo,
-  one rock in the sandbox), so nothing is measured to gain yet.
+  one rock in the sandbox), so nothing is measured to gain yet (still the
+  case on 2026-12-09).
   Per-face cost: a capture face costs ~0.65 ms of CPU on tps_demo
   (culling every draw for its own view, recording ~0.26 ms, wgpu's
-  validation in `finish` ~0.49 ms, submitting ~0.11 ms), which is also
-  most of a dynamic irradiance volume's surface capture (~1.5 ms per
-  probe, six faces without lights or shadows). The
+  validation in `finish` ~0.49 ms, submitting ~0.11 ms). Dynamic
+  irradiance volumes' surface captures no longer pay it per face (64
+  probes per pass, ~0.2 ms of CPU per probe), but their GPU vertex work,
+  ~0.7 ms per probe, would gain from capture LOD as well. The
   draws already skip redundant pipeline, material and buffer changes, so
   fewer commands means fewer draws or render bundles. Bundles are not
   validated once in wgpu 30: executing one still costs `finish` about 40%
@@ -134,22 +136,19 @@ Remaining after the r4-gameplay fixes:
   share the tiles' depth; per-face light culling would save GPU light
   loops, not CPU). `OnChange` probes see only edits inside the probe's box
   (any despawn counts).
-* Dynamic irradiance volumes (2026-12-09) relight from per-probe surface
-  caches (`renderer/gi_relight.rs`): a relight is ~0.5 ms of CPU per frame
-  plus ~0.3 µs of GPU per probe on tps_demo, but the caches are still
-  captured at run time, ~1.5 ms of CPU per probe. Left: (1) store the
-  caches with the bake (a `.irradiance` sidecar of ~30 KiB per probe at
-  16², 108 MB for tps_demo; or 8², 27 MB) so `OnLightChange` volumes are
-  warm at load instead of after a minute at the default one capture per
-  frame; (2) capture several probes per render pass (multi-view or one
-  atlas viewport per face, culling once per probe instead of per face) to
-  cut the per-probe CPU of warm-ups and of `Realtime` refreshes (one probe
-  per frame costs ~2 ms there); (3) pack a texel in four words instead of
-  five (distance as f16 relative to the probe spacing), 20% less memory;
-  (4) sun shadows come from cascades around the box's centre, so probes
-  far from it see coarser shadow edges than a bake (6% on one probe of the
-  test room): per-probe cascade selection by the texel's distance to its
-  probe would need one cascade set per probe group.
+* Dynamic irradiance volumes: surface captures are batched (64 probes per
+  render pass), packed in three words per texel and saved with the bake
+  (`.surfaces`), and sun shadows use the bake's cascades. Left: (1) a
+  surface capture is now GPU vertex work, ~0.7 ms per probe on tps_demo
+  (overdraw outside a tile measured as nothing), so `Realtime` refreshes
+  still cost ~2 ms of frame per probe; only drawing less helps (capture
+  LOD and culling, the item above, or a shorter capture distance than the
+  camera's far plane); (2) where a probe's own sun cascade does not reach
+  a texel from the box's centre a coarser one stands in (2.8% on one probe
+  of the test room); a volume much larger than the shadow distance would
+  need cascade sets per probe cluster to match the bake everywhere; (3)
+  the `.surfaces` file is uncompressed (65 MB for tps_demo, 18 KiB per
+  probe at 16²).
 * Area light shadows (2026-12-09) are PCSS from one view per face, strips
   from up to 4 views along their length (within 0.07 of ray casting in
   `tests/lighting.rs`). Deliberate limits: penumbrae are clamped to 24

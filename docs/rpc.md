@@ -189,7 +189,8 @@ Area lights (`area_light`: rectangle or disc panels) and irradiance volumes
 too. A volume does nothing until it is baked: `lighting.bake` queues the bake,
 `lighting.bake_status` reports its progress (the editor's renderer captures a few
 probes per frame, so poll it), and the result lands in an `.irradiance` file next to
-the scene that the volume's `data` then points to. Volumetric fog and screen-space
+the scene that the volume's `data` then points to (a dynamic volume's bake also saves
+what its probes see in a `.surfaces` file beside it, so the game relights it at once). Volumetric fog and screen-space
 reflections are scene settings (`environment.volumetric_fog`, `environment.ssr`),
 also reachable with `lighting.environment` / `lighting.set_environment`:
 

@@ -249,6 +249,15 @@ impl IrradianceVolumeData {
         out
     }
 
+    /// A 64-bit FNV-1a hash of [`Self::to_bytes`]: what saved surface captures
+    /// ([`IrradianceSurfaceData::irradiance_hash`]) record of the bake they belong to, so a
+    /// volume file replaced without them (an undone bake, a bake without surfaces) is not
+    /// relit from another bake's captures.
+    #[must_use]
+    pub fn fingerprint(&self) -> u64 {
+        fnv1a(&self.to_bytes())
+    }
+
     /// Parses [`Self::to_bytes`] output. Wrong signatures, versions, counts, lengths and
     /// non-finite values are errors.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, RenderError> {
@@ -293,6 +302,190 @@ impl IrradianceVolumeData {
             })
             .collect();
         let data = Self { counts, probes };
+        data.validate()?;
+        Ok(data)
+    }
+}
+
+/// 64-bit FNV-1a hash.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// File signature of serialized surface captures ([`IrradianceSurfaceData::to_bytes`]).
+const SURFACES_MAGIC: &[u8; 8] = b"EMBRSRF1";
+/// Format version of serialized surface captures (and of the texel layout they hold).
+const SURFACES_VERSION: u32 = 1;
+/// Header size: magic, version, counts, face size, probe count, volume hash, transform.
+const SURFACES_HEADER: usize = 8 + 4 + 12 + 4 + 4 + 8 + 64;
+/// Words per texel of a surface capture.
+pub(crate) const SURFACE_TEXEL_WORDS: usize = 3;
+/// Smallest cube face size of a dynamic volume's surface cache.
+pub(crate) const MIN_SURFACE_RESOLUTION: u32 = 4;
+/// Largest serialized surface captures read (a cache this large would not fit one GPU
+/// storage binding anyway).
+pub const MAX_SURFACE_FILE_BYTES: u64 = 1 << 30;
+
+/// The surface captures of a dynamic irradiance volume's probes (what each probe's six
+/// cube faces show, packed as `docs/renderer.md` (*Dynamic volumes*) describes), saved
+/// with its bake so the volume can relight as soon as it loads instead of capturing every
+/// probe first ([`crate::Renderer::upload_irradiance_surfaces`]). A bake with
+/// [`IrradianceBakeSettings::surfaces`] produces them
+/// ([`crate::Renderer::take_irradiance_bake_surfaces`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct IrradianceSurfaceData {
+    /// Probes along x, y and z of the volume.
+    pub counts: [u32; 3],
+    /// The volume's box when the surfaces were captured (unit box to world).
+    pub transform: Mat4,
+    /// Cube face size of each capture (a power of two, 4..=[`MAX_SURFACE_RESOLUTION`]).
+    pub size: u32,
+    /// [`IrradianceVolumeData::fingerprint`] of the bake the surfaces were captured with.
+    pub irradiance_hash: u64,
+    /// The captured probes' indices, strictly ascending (the probes outside geometry).
+    pub probes: Vec<u32>,
+    /// Per probe of `probes`, `6 × size²` texels of three words, face by face, row by row.
+    /// Every word pattern is valid texel data.
+    pub words: Vec<u32>,
+}
+
+impl IrradianceSurfaceData {
+    /// Words one probe's captures take.
+    #[must_use]
+    pub fn words_per_probe(size: u32) -> usize {
+        6 * (size as usize) * (size as usize) * SURFACE_TEXEL_WORDS
+    }
+
+    /// Checks the counts, the face size, the transform (finite, invertible), the probe
+    /// indices (strictly ascending, inside the grid) and the word count.
+    pub fn validate(&self) -> Result<(), RenderError> {
+        let invalid = |what: String| RenderError::InvalidInput(format!("surface captures: {what}"));
+        let total = validate_counts(self.counts)?;
+        let size = self.size;
+        if !size.is_power_of_two()
+            || !(MIN_SURFACE_RESOLUTION..=MAX_SURFACE_RESOLUTION).contains(&size)
+        {
+            return Err(invalid(format!(
+                "face size {size} is not a power of two within {MIN_SURFACE_RESOLUTION}..={MAX_SURFACE_RESOLUTION}"
+            )));
+        }
+        let t = self.transform;
+        if !t.is_finite() || !t.determinant().is_finite() || t.determinant().abs() < 1e-12 {
+            return Err(invalid(
+                "the box transform is not finite and invertible".into(),
+            ));
+        }
+        if self.probes.len() > total
+            || self.probes.windows(2).any(|w| w[0] >= w[1])
+            || self.probes.last().is_some_and(|&i| i as usize >= total)
+        {
+            return Err(invalid(format!(
+                "probe indices must be strictly ascending and below {total}"
+            )));
+        }
+        let expected = self.probes.len() * Self::words_per_probe(size);
+        if self.words.len() != expected {
+            return Err(invalid(format!(
+                "{} words for {} probes, expected {expected}",
+                self.words.len(),
+                self.probes.len()
+            )));
+        }
+        Ok(())
+    }
+
+    /// The words of probe `index`, if it was captured.
+    #[must_use]
+    pub fn probe_words(&self, index: u32) -> Option<&[u32]> {
+        let k = self.probes.binary_search(&index).ok()?;
+        let n = Self::words_per_probe(self.size);
+        self.words.get(k * n..(k + 1) * n)
+    }
+
+    /// Serializes the captures: an 8-byte signature, the format version, the counts, the
+    /// face size, the probe count (little-endian `u32`), the volume hash (`u64`), the
+    /// transform (16 `f32`, column by column), the probe indices and the words.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out =
+            Vec::with_capacity(SURFACES_HEADER + 4 * (self.probes.len() + self.words.len()));
+        out.extend_from_slice(SURFACES_MAGIC);
+        out.extend_from_slice(&SURFACES_VERSION.to_le_bytes());
+        for c in self.counts {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+        out.extend_from_slice(&self.size.to_le_bytes());
+        out.extend_from_slice(&(self.probes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.irradiance_hash.to_le_bytes());
+        for v in self.transform.to_cols_array() {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for w in self.probes.iter().chain(&self.words) {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    /// Parses [`Self::to_bytes`] output (at most [`MAX_SURFACE_FILE_BYTES`]). Wrong
+    /// signatures, versions, sizes, lengths and anything [`Self::validate`] rejects are
+    /// errors.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, RenderError> {
+        let invalid = |what: &str| RenderError::InvalidInput(format!("surface captures: {what}"));
+        if bytes.len() < SURFACES_HEADER || &bytes[..8] != SURFACES_MAGIC {
+            return Err(invalid("not a surface captures file"));
+        }
+        if bytes.len() as u64 > MAX_SURFACE_FILE_BYTES {
+            return Err(invalid(&format!(
+                "{} bytes (the limit is {MAX_SURFACE_FILE_BYTES})",
+                bytes.len()
+            )));
+        }
+        let word = |at: usize| {
+            u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        };
+        let version = word(8);
+        if version != SURFACES_VERSION {
+            return Err(invalid(&format!(
+                "unsupported format version {version} (expected {SURFACES_VERSION})"
+            )));
+        }
+        let counts = [word(12), word(16), word(20)];
+        let size = word(24);
+        let probes = word(28) as usize;
+        let irradiance_hash = u64::from(word(32)) | (u64::from(word(36)) << 32);
+        let transform =
+            Mat4::from_cols_array(&std::array::from_fn(|i| f32::from_bits(word(40 + 4 * i))));
+        // Checked before anything is allocated from the header's numbers.
+        let total = validate_counts(counts)?;
+        if probes > total || !(MIN_SURFACE_RESOLUTION..=MAX_SURFACE_RESOLUTION).contains(&size) {
+            return Err(invalid("probe count or face size out of range"));
+        }
+        let words = probes * Self::words_per_probe(size);
+        let expected = SURFACES_HEADER + 4 * (probes + words);
+        if bytes.len() != expected {
+            return Err(invalid(&format!(
+                "{} bytes for {probes} probes at {size}², expected {expected}",
+                bytes.len()
+            )));
+        }
+        let read = |first: usize, n: usize| -> Vec<u32> {
+            bytes[first..first + 4 * n]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| u32::from_le_bytes(*b))
+                .collect()
+        };
+        let data = Self {
+            counts,
+            transform,
+            size,
+            irradiance_hash,
+            probes: read(SURFACES_HEADER, probes),
+            words: read(SURFACES_HEADER + 4 * probes, words),
+        };
         data.validate()?;
         Ok(data)
     }
@@ -420,6 +613,11 @@ pub struct IrradianceBakeSettings {
     pub bounces: u32,
     /// Cube face size of each probe capture (clamped to [`BAKE_RESOLUTION_RANGE`]).
     pub resolution: u32,
+    /// Also capture the surfaces of every probe outside geometry for dynamic relights,
+    /// once the bounces are done (one more batched capture per probe; see
+    /// [`crate::Renderer::take_irradiance_bake_surfaces`]). Their face size is what a
+    /// relight at `resolution` uses.
+    pub surfaces: bool,
 }
 
 impl Default for IrradianceBakeSettings {
@@ -429,6 +627,7 @@ impl Default for IrradianceBakeSettings {
             counts: [4, 2, 4],
             bounces: 2,
             resolution: 32,
+            surfaces: false,
         }
     }
 }
@@ -776,6 +975,93 @@ impl Default for ScreenSpaceReflectionSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_surfaces() -> IrradianceSurfaceData {
+        let n = IrradianceSurfaceData::words_per_probe(4);
+        IrradianceSurfaceData {
+            counts: [2, 3, 4],
+            transform: Mat4::from_scale_rotation_translation(
+                Vec3::new(4.0, 2.0, 3.0),
+                glam::Quat::from_rotation_y(0.3),
+                Vec3::new(1.0, -2.0, 5.0),
+            ),
+            size: 4,
+            irradiance_hash: 0xfeed_beef_0123_4567,
+            probes: vec![0, 5, 23],
+            words: (0..3 * n as u32)
+                .map(|i| i.wrapping_mul(2_654_435_761))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn surface_files_round_trip_and_reject_what_does_not_fit() {
+        let data = sample_surfaces();
+        let bytes = data.to_bytes();
+        assert_eq!(IrradianceSurfaceData::from_bytes(&bytes).unwrap(), data);
+        assert_eq!(data.probe_words(5), Some(&data.words[288..576]));
+        assert_eq!(data.probe_words(6), None);
+        // Truncated, padded, foreign or from another version.
+        assert!(IrradianceSurfaceData::from_bytes(&bytes[..bytes.len() - 4]).is_err());
+        let mut longer = bytes.clone();
+        longer.extend_from_slice(&[0; 4]);
+        assert!(IrradianceSurfaceData::from_bytes(&longer).is_err());
+        assert!(IrradianceSurfaceData::from_bytes(&sample_volume().to_bytes()).is_err());
+        let mut v2 = bytes.clone();
+        v2[8] = 2;
+        assert!(IrradianceSurfaceData::from_bytes(&v2).is_err());
+        // A header claiming a huge grid or face size is refused before allocating.
+        let mut huge = bytes.clone();
+        huge[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(IrradianceSurfaceData::from_bytes(&huge).is_err());
+        let mut many = bytes.clone();
+        many[28..32].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(IrradianceSurfaceData::from_bytes(&many).is_err());
+        // Bad contents.
+        let broken = [
+            IrradianceSurfaceData {
+                size: 12,
+                ..sample_surfaces()
+            },
+            IrradianceSurfaceData {
+                probes: vec![0, 5, 5],
+                ..sample_surfaces()
+            },
+            IrradianceSurfaceData {
+                probes: vec![0, 5, 24],
+                ..sample_surfaces()
+            },
+            IrradianceSurfaceData {
+                transform: Mat4::from_scale(Vec3::new(1.0, 0.0, 1.0)),
+                ..sample_surfaces()
+            },
+            IrradianceSurfaceData {
+                transform: Mat4::from_translation(Vec3::NAN),
+                ..sample_surfaces()
+            },
+            IrradianceSurfaceData {
+                counts: [0, 3, 4],
+                ..sample_surfaces()
+            },
+            IrradianceSurfaceData {
+                words: vec![0; 5],
+                ..sample_surfaces()
+            },
+        ];
+        for b in &broken {
+            assert!(b.validate().is_err(), "{:?}", (b.size, &b.probes, b.counts));
+            assert!(IrradianceSurfaceData::from_bytes(&b.to_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn fingerprints_tell_bakes_apart() {
+        let a = sample_volume();
+        let mut b = a.clone();
+        assert_eq!(a.fingerprint(), b.fingerprint());
+        b.probes[3].validity = 0.5;
+        assert_ne!(a.fingerprint(), b.fingerprint());
+    }
 
     fn sample_volume() -> IrradianceVolumeData {
         let mut data = IrradianceVolumeData::new([2, 3, 4]).unwrap();

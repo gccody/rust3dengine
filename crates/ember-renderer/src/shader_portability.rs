@@ -346,6 +346,7 @@ mod without_a_gpu {
             counts: [2, 1, 1],
             bounces: 1,
             resolution: 8,
+            surfaces: false,
         };
         renderer
             .start_irradiance_bake(&ctx, &bake, &settings)

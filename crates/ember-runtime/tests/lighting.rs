@@ -10,7 +10,9 @@ use std::sync::{Arc, OnceLock};
 use ember_runtime::audio::Audio;
 use ember_runtime::core::assets::{AssetSource, FsAssetSource};
 use ember_runtime::core::glam::{Quat, Vec3, Vec4};
-use ember_runtime::core::lighting::{AreaLight, GiUpdate, IrradianceVolume};
+use ember_runtime::core::lighting::{
+    AreaLight, GiUpdate, IrradianceVolume, irradiance_surfaces_path,
+};
 use ember_runtime::core::lookdev::SpotLight;
 use ember_runtime::core::pak::{PakAssetSource, PakWriter};
 use ember_runtime::core::project::SimulationSettings;
@@ -389,6 +391,85 @@ fn bakes_need_an_active_volume_and_can_be_cancelled() {
             .unwrap(),
         BakeStatus::Idle
     );
+}
+
+#[test]
+fn baked_dynamic_volumes_load_the_surfaces_their_bake_saved() {
+    let Some(ctx) = gpu() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("scenes")).unwrap();
+    let assets = FsAssetSource::new(dir.path());
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    let mut settings = settings();
+    // One capture a frame: 27 frames before the volume could relight on its own.
+    settings.environment.dynamic_gi.captures_per_frame = 1;
+    let (mut world, volume) = glowing_room();
+    world.get_mut::<IrradianceVolume>(volume).unwrap().update = GiUpdate::OnLightChange;
+
+    // A dynamic volume's bake captures the surfaces after its bounce: one more pass.
+    let progress = renderer
+        .start_irradiance_bake(&ctx, &world, &settings, volume)
+        .unwrap();
+    assert_eq!(progress.total, 54);
+    let data = bake(&mut renderer, &ctx, &world, &settings, &assets);
+    let surfaces = renderer.take_irradiance_bake_surfaces().expect("surfaces");
+    assert_eq!(surfaces.irradiance_hash, data.fingerprint());
+    assert_eq!(surfaces.probes.len(), 27);
+
+    let path = "scenes/room.1.irradiance";
+    let sidecar = irradiance_surfaces_path(path);
+    std::fs::write(dir.path().join(path), data.to_bytes()).unwrap();
+    world.get_mut::<IrradianceVolume>(volume).unwrap().data = Some(path.into());
+    let frame = |renderer: &mut SceneRenderer, world: &World| {
+        renderer.extract_frame(&ctx, world, &settings, &assets, ceiling_camera(), &[], &[]);
+    };
+    // Without them, its probes are captured one a frame.
+    frame(&mut renderer, &world);
+    assert!(!renderer.irradiance_relight_warm(volume));
+    // Saved next to the volume file (noticed like a re-bake), they are ready at once.
+    std::fs::write(dir.path().join(&sidecar), surfaces.to_bytes()).unwrap();
+    assert_eq!(
+        renderer.reload_changed_assets(&assets),
+        vec![path.to_string()]
+    );
+    frame(&mut renderer, &world);
+    assert!(renderer.irradiance_relight_warm(volume));
+    assert!(renderer.take_errors().is_empty());
+
+    // Another bake's volume file: they no longer belong to it (an undone re-bake).
+    let mut other = data.clone();
+    other.probes[0].coefficients[0] += Vec3::splat(0.5);
+    std::fs::write(dir.path().join(path), other.to_bytes()).unwrap();
+    renderer.reload_changed_assets(&assets);
+    frame(&mut renderer, &world);
+    assert!(!renderer.irradiance_relight_warm(volume));
+    assert!(renderer.take_errors().is_empty(), "stale, not broken");
+    // A moved volume captures again too.
+    std::fs::write(dir.path().join(path), data.to_bytes()).unwrap();
+    renderer.reload_changed_assets(&assets);
+    world
+        .insert(
+            volume,
+            Transform::from_translation(Vec3::new(0.0, 0.5, 0.0)),
+        )
+        .unwrap();
+    world.update_global_transforms();
+    frame(&mut renderer, &world);
+    assert!(!renderer.irradiance_relight_warm(volume));
+    assert!(renderer.take_errors().is_empty());
+    // A broken file is reported once.
+    world.insert(volume, Transform::default()).unwrap();
+    world.update_global_transforms();
+    std::fs::write(dir.path().join(&sidecar), b"EMBRSRF1 junk").unwrap();
+    renderer.reload_changed_assets(&assets);
+    frame(&mut renderer, &world);
+    frame(&mut renderer, &world);
+    assert!(!renderer.irradiance_relight_warm(volume));
+    let errors = renderer.take_errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains(".surfaces"), "{errors:?}");
 }
 
 /// A grey floor seen from above, no other light.

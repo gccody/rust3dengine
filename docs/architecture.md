@@ -700,7 +700,11 @@ always written to the volume's own file next to the scene
 (`<scene>.<entity>.irradiance`), never to the `data` path it carries (a
 duplicate, prefab instance or "Save As" copy carries its original's), and
 the write is one undo step with the file's previous bytes, so undoing a
-re-bake restores the previous light.
+re-bake restores the previous light. A dynamic volume's bake also writes what
+every probe sees (`<scene>.<entity>.surfaces`, tens of megabytes) so the game
+relights it at once instead of capturing every probe first; that file stays
+out of the undo history and records the fingerprint of the `.irradiance` file
+it belongs to, so the runtime ignores it after an undo.
 
 ## Navigation
 

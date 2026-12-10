@@ -19,6 +19,14 @@
 //! bake back (written only while the file still holds this bake, like every file the
 //! history restores).
 //!
+//! **Surfaces.** A bake of a dynamic volume also brings back what every probe sees (its
+//! surface captures, tens of megabytes on a large level), saved next to the volume file
+//! ([`lighting::irradiance_surfaces_path`]) so the volume relights as soon as the game
+//! loads it. That file stays out of the undo history (too large to keep copies of): it
+//! records the fingerprint of the volume file it belongs to, so after an undo the game
+//! sees it belongs to another bake and captures the probes itself. A bake without
+//! surfaces (a static volume) deletes the file of an earlier one.
+//!
 //! **When a bake stops.** Bakes capture the edit-mode world: they are refused while
 //! playing and cancelled when play starts (the game runs on a copy of the scene that
 //! must not receive the result). Loading another scene cancels a bake (its entity ids
@@ -34,7 +42,7 @@ use ember_runtime::core::lighting::{
     VolumetricFogSettings,
 };
 use ember_runtime::core::{EntityId, World};
-use ember_runtime::renderer::{BakeProgress, IrradianceVolumeData};
+use ember_runtime::renderer::{BakeProgress, IrradianceSurfaceData, IrradianceVolumeData};
 use serde::Serialize;
 
 use super::{EditorCore, EditorResult, invalid};
@@ -287,12 +295,14 @@ impl EditorCore {
         self.queue_next_bake();
     }
 
-    /// Saves the probes baked for `entity` (see the module docs) and moves on to the next
-    /// queued volume. Returns the file written.
+    /// Saves the probes baked for `entity` and, for a dynamic volume, its probes' surface
+    /// captures (see the module docs), and moves on to the next queued volume. Returns the
+    /// volume file written.
     pub fn complete_irradiance_bake(
         &mut self,
         entity: EntityId,
         data: &IrradianceVolumeData,
+        surfaces: Option<&IrradianceSurfaceData>,
     ) -> EditorResult<String> {
         if self.light_bake.queue.front() != Some(&entity) {
             return Err(invalid(format!("no bake of entity {entity} is running")));
@@ -302,6 +312,9 @@ impl EditorCore {
         } else {
             self.save_irradiance(entity, data)
         };
+        if let Ok(path) = &result {
+            self.save_surfaces(path, surfaces);
+        }
         self.light_bake.queue.pop_front();
         self.light_bake.started = None;
         match &result {
@@ -380,6 +393,32 @@ impl EditorCore {
         Ok(path)
     }
 
+    /// Writes a bake's surface captures next to its volume file at `path`, or deletes an
+    /// earlier bake's without them. Failing costs only load time (the game captures the
+    /// probes itself), so it is logged, not an error of the bake.
+    fn save_surfaces(&mut self, path: &str, surfaces: Option<&IrradianceSurfaceData>) {
+        let file = lighting::irradiance_surfaces_path(path);
+        let written = match surfaces {
+            Some(s) => super::write_project_file(&self.assets, &file, &s.to_bytes()),
+            None => super::remove_project_file(&self.assets, &file),
+        };
+        match written {
+            Ok(()) if surfaces.is_some() => {
+                self.log.info(
+                    "lighting",
+                    format!("saved the probes' surface captures to {file}"),
+                );
+            }
+            Ok(()) => {}
+            Err(e) => {
+                self.log.warn(
+                    "lighting",
+                    format!("{file}: {e} (dynamic volumes capture their probes when loaded)"),
+                );
+            }
+        }
+    }
+
     /// The scene's volumetric fog and screen-space reflections.
     pub fn lighting_environment(&self) -> (VolumetricFogSettings, ScreenSpaceReflectionSettings) {
         let settings = match &self.play {
@@ -444,7 +483,7 @@ pub fn active_volumes(world: &World) -> Vec<EntityId> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ember_runtime::core::glam::Vec3;
+    use ember_runtime::core::glam::{Mat4, Vec3};
 
     fn core_with_volumes() -> (tempfile::TempDir, EditorCore, EntityId, EntityId) {
         let dir = tempfile::tempdir().unwrap();
@@ -479,7 +518,7 @@ mod tests {
         assert_eq!(core.irradiance_bake_state().fraction(), Some(0.5));
 
         let data = IrradianceVolumeData::uniform([2, 1, 2], Vec3::ONE).unwrap();
-        let path = core.complete_irradiance_bake(a, &data).unwrap();
+        let path = core.complete_irradiance_bake(a, &data, None).unwrap();
         let scene = core.scene_path.clone();
         assert_eq!(path, lighting::default_irradiance_path(Some(&scene), a.0));
         let bytes = std::fs::read(dir.path().join(&path)).unwrap();
@@ -524,6 +563,36 @@ mod tests {
         assert_eq!(read_volume(&dir, &path), brighter);
     }
 
+    #[test]
+    fn dynamic_bakes_save_their_surfaces_next_to_the_volume_file() {
+        let (dir, mut core, a, _) = core_with_volumes();
+        let data = IrradianceVolumeData::uniform([2, 1, 2], Vec3::ONE).unwrap();
+        let surfaces = IrradianceSurfaceData {
+            counts: [2, 1, 2],
+            transform: Mat4::IDENTITY,
+            size: 4,
+            irradiance_hash: data.fingerprint(),
+            probes: vec![0, 3],
+            words: vec![7; 2 * IrradianceSurfaceData::words_per_probe(4)],
+        };
+        core.bake_irradiance_volumes(Some(a)).unwrap();
+        assert_eq!(core.bake_step(None), BakeStep::Start(a));
+        let path = core
+            .complete_irradiance_bake(a, &data, Some(&surfaces))
+            .unwrap();
+        let file = dir.path().join(lighting::irradiance_surfaces_path(&path));
+        let saved = IrradianceSurfaceData::from_bytes(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved, surfaces);
+        // Outside the history: undo restores the volume file only (the game then sees
+        // that the surfaces belong to another bake).
+        core.undo().unwrap();
+        assert!(file.exists());
+        core.redo().unwrap();
+        // A bake without surfaces drops the earlier bake's.
+        bake(&mut core, a, &data).unwrap();
+        assert!(!file.exists());
+    }
+
     /// Queues and completes a bake of `id` with `data`.
     fn bake(
         core: &mut EditorCore,
@@ -532,7 +601,7 @@ mod tests {
     ) -> EditorResult<String> {
         core.bake_irradiance_volumes(Some(id))?;
         assert_eq!(core.bake_step(None), BakeStep::Start(id));
-        core.complete_irradiance_bake(id, data)
+        core.complete_irradiance_bake(id, data, None)
     }
 
     fn volume_data(core: &EditorCore, id: EntityId) -> Option<String> {
@@ -620,7 +689,7 @@ mod tests {
         assert_eq!(core.bake_step(Some(a)), BakeStep::Cancel);
         assert_eq!(core.bake_step(None), BakeStep::Idle);
         let data = IrradianceVolumeData::uniform([1, 1, 1], Vec3::ONE).unwrap();
-        assert!(core.complete_irradiance_bake(a, &data).is_err());
+        assert!(core.complete_irradiance_bake(a, &data, None).is_err());
         assert!(
             core.bake_irradiance_volumes(None).is_err(),
             "refused while playing"
@@ -702,7 +771,7 @@ mod tests {
         );
         let data = IrradianceVolumeData::uniform([1, 1, 1], Vec3::ONE).unwrap();
         assert!(
-            core.complete_irradiance_bake(a, &data).is_err(),
+            core.complete_irradiance_bake(a, &data, None).is_err(),
             "stale result"
         );
 

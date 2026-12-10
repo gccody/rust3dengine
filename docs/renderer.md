@@ -67,6 +67,7 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
 | `create_irradiance_volume(ctx, &IrradianceVolumeData)` / `destroy_irradiance_volume` / `is_irradiance_volume` / `irradiance_volume_counts` / `irradiance_volume_count` / `irradiance_volume_memory` | Upload a baked probe grid → `IrradianceVolumeHandle` (see *Indirect, area and volumetric lighting*) |
 | `start_irradiance_bake(..)` / `step_irradiance_bake(ctx, frame, max_probes)` / `step_irradiance_bake_faces(ctx, frame, max_faces)` / `irradiance_bake_progress` / `irradiance_bake_faces_done` / `is_baking_irradiance` / `cancel_irradiance_bake` | Bake a volume over many calls without waiting on the GPU; `BakeStatus::Finished` carries the `IrradianceVolumeData` (`to_bytes` / `from_bytes`: the `.irradiance` file format) |
 | `relight_irradiance_volumes(ctx, frame, &[IrradianceRelightRequest], delta_time, blend_time)` / `irradiance_volume_settling` / `read_irradiance_volume` | Dynamic GI: capture each probe's surfaces once, then relight uploaded volumes from them on the GPU and blend the result in (see *Indirect, area and volumetric lighting*, *Dynamic volumes*); read a volume back (tools, tests) |
+| `take_irradiance_bake_surfaces` / `upload_irradiance_surfaces(ctx, &request, &IrradianceSurfaceData)` / `read_irradiance_surfaces` | The surface captures a bake with `IrradianceBakeSettings::surfaces` saved (`to_bytes` / `from_bytes`: the `.surfaces` file format); fill a dynamic volume's cache from them so it relights at once (`Ok(false)` when they no longer fit it); read a cache back (tools, tests) |
 | `FrameDesc::{irradiance_volumes, area_lights}` | `IrradianceVolumeDesc` volumes (box transform, handle, blend distance, intensity, priority, normal bias) and `AreaLightDesc` rectangles and discs of this frame |
 | `RenderSettings::{volumetric_fog, ssr}` | `VolumetricFogSettings` and `ScreenSpaceReflectionSettings`, both off by default; `screen_effects_memory()` reports what they allocated |
 
@@ -443,11 +444,20 @@ the number of probes, plus about 0.3 µs of GPU time per probe (a whole pass of 
 probes adds 1 ms). A whole relight after a lamp changed (`OnLightChange`, 7,054 probe
 relights) took 6.5 ms over 2 frames at the largest budget and 18 ms over 7 frames at the
 default; with the bake's captures it took 18.7 s over 111 frames at 64 probes per frame.
-What still costs is the surface capture: about 1.5 ms of CPU per probe (six renders of the
-scene without lights or shadows), once per probe before the first relight (8.5 s at 64 per
-frame for this level, a minute at the default 1 per frame), and, for `Realtime` volumes,
-one probe per frame again all the time (the right column) so that moving geometry shows
-up. The cache takes 30 KiB per probe at 16² (108 MB here).
+What still costs is the surface capture: six renders of the scene per probe without lights
+or shadows, once per probe before the first relight and, for `Realtime` volumes, one
+probe per frame again all the time (the right column) so that moving geometry shows up.
+Probes are captured in batches of up to 64 in one render pass (see *Dynamic volumes*),
+which cut the CPU cost from about 2.1 ms per probe to about 0.2 ms (16 captures a frame:
+4.0 ms of CPU against 0.6 ms without). What is left is GPU vertex work, about 0.7 ms per
+probe here (each face draws the geometry it sees; clamping triangles to their tile, which
+removes all overdraw outside it, saved nothing), so 16 captures make a 14.3 ms frame and
+one a frame still adds about 2 ms. Capturing every probe at 64 per frame took 5.1 s over
+56 frames (8.1 s before batching; a minute at the default 1 per frame). A bake for a
+dynamic volume saves the captures instead (a 65 MB `.surfaces` file here), and a volume
+that loads them relights from its first frame (about 0.1 s to read, check and upload the
+file). The cache takes 18 KiB per probe at 16² (65 MB here, was 30 KiB and 108 MB);
+irradiance volumes hold 71 MB in all.
 
 ### Frame statistics
 
@@ -855,12 +865,20 @@ The module docs of `lighting.rs` explain the choices; in short:
   afford that for thousands of probes. But what a probe sees changes only when geometry
   moves; when lights change, only how it is lit does. So each probe first captures a
   *surface cache*: its six faces rendered once by `fs_surface` (the bake's captures, both
-  faces drawn, without lights or shadows) into five words per texel (distance to the
-  surface, octahedral normal, sRGB base colour and roughness, emissive light as rgb9e5,
-  metallic, occlusion and a flag for the back of a one-sided surface; distance 0 is sky),
-  copied by `cs_store` into one storage buffer slot per probe. A relight then shades the
-  cache again: one frame planned around the box's centre (its sun cascades spheres around
-  the centre grown by the box's radius, its local lights the ones reaching the box, shadow
+  faces drawn, without lights or shadows) into three words per texel: the distance to the
+  surface as f16 (its sign bit flags the back of a one-sided surface; 0 is sky) and an
+  8+8-bit octahedral normal; sRGB base colour and roughness, 8 bits each; emissive light
+  as rgb6e5 (6-bit mantissas, shared exponent) with 4-bit metallic and 5-bit occlusion.
+  Everything is rounded with interleaved-gradient dither, so the averages the harmonics
+  take stay unbiased (the relight tests' errors did not grow from five words to three).
+  Probes are captured in batches (`renderer/gi_surface.rs`): up to 64 probes' faces are
+  the tiles of one atlas, drawn in one render pass from one frame plan whose draws are
+  culled once by the box around every probe's reach, then per draw and face by the face's
+  frustum. Each draw is one instanced call over its (draw, tile) pairs, `vs_surface` maps
+  each instance into its tile (the fragment shader drops what spills over), and
+  `cs_store` copies the atlas into one storage buffer slot per probe. A relight then
+  shades the cache again: one frame planned around the box's centre (its sun cascades the
+  bake's, see below, the last grown by the box's radius, its local lights the ones reaching the box, shadow
   caches kept between calls while lights and casters stay put) records only its shadow
   passes, and one compute dispatch (`gi_reshade.wgsl`, a workgroup per probe) evaluates
   every texel with the forward shader's own light functions (sun, directional, point,
@@ -871,11 +889,15 @@ The module docs of `lighting.rs` explain the choices; in short:
   every probe again in turn) and `probes` (relit per call, nothing until every probe is
   captured). Passes go through two buffers in turn over `bounces`: the first sees the
   volume black, each later one the pass before. A relight of an unchanged scene therefore
-  reproduces the bake: within 0.2% per probe without shadows; with them, sun shadows come
-  from cascades around the box's centre instead of each probe's own, so a probe near a
-  corner sees shadow edges through coarser texels (`tests/lighting.rs`: up to 6% on one
-  probe of a sunlit room, under 1% on average; with local, area and sky light, fog and an
-  emissive block 2.1% on the worst probe and 0.13% on average), and a light switched off
+  reproduces the bake: within 0.2% per probe without shadows. With them, sun shadows use
+  the bake's cascade splits around the box's centre: omnidirectional cascades of one
+  split have the same texel size and snap to the same world grid wherever they are
+  centred, so a texel picks the cascade the bake picked (by its distance to its own
+  probe) and samples the bake's texels; where that cascade does not reach the texel from
+  the box's centre, the first one that does stands in (`tests/lighting.rs`: 2.8% on the
+  worst probe of a sunlit room and 0.2% on average, against 6% and 0.7% with cascades
+  fitted around the centre; with local, area and sky light, fog and an emissive block
+  2.1% and 0.15%), and a light switched off
   leaves nothing behind. When the last pass ends its light becomes the volume's result,
   and every call moves what frames show towards it by `1 − e^(−dt / blend_time)`, snapping
   exactly once six time constants passed, so the new light fades in instead of popping;
@@ -885,11 +907,20 @@ The module docs of `lighting.rs` explain the choices; in short:
   probes the uploaded bake marks as inside geometry (they are never captured). The cache's
   face size is the request's `resolution` up to `MAX_SURFACE_RESOLUTION` (16), halved
   until the cache fits one storage buffer binding (down to 4²); changing it, the set of
-  probes or the box's transform captures every probe again. A dynamic volume keeps three probe buffers (64 bytes
-  per probe each), its cache (`6 × size² × 20` bytes per probe: 30 KiB at 16², 7.5 KiB at
-  8²) and a few small buffers (`irradiance_volume_memory` includes them). Cost: a relight
-  is one frame's shadow passes plus about 0.3 µs of GPU time per probe; a surface capture
-  six renders of the scene (about 1.5 ms of CPU on the TPS demo; see *Performance*).
+  probes or the box's transform captures every probe again. A bake with
+  `IrradianceBakeSettings::surfaces` captures the cache of every probe outside geometry
+  the same way after its bounces and reads it back (`take_irradiance_bake_surfaces`: an
+  `IrradianceSurfaceData`, saved as a versioned file of the counts, the box, the face
+  size, the fingerprint of the bake's probes and the texels, validated and bounded to
+  1 GiB on load); `upload_irradiance_surfaces` fills a volume's cache from it so its
+  relights start at once, or returns `Ok(false)` and leaves the probes to be captured
+  when the grid, the box or the face size no longer match. A dynamic volume keeps three
+  probe buffers (64 bytes per probe each), its cache (`6 × size² × 12` bytes per probe:
+  18 KiB at 16², 4.5 KiB at 8²) and a few small buffers, and the renderer one capture
+  atlas (`irradiance_volume_memory` includes them). Cost: a relight is one frame's shadow
+  passes plus about 0.3 µs of GPU time per probe; a surface capture six renders of the
+  scene (on the TPS demo about 0.2 ms of CPU in a batch and 0.7 ms of GPU per probe; see
+  *Performance*).
 - **Area lights.** Rectangles and discs (`AreaLightShape`), one- or two-sided, with a
   range. Both terms integrate the polygon (a disc is an octagon of the same area) edge by
   edge. Diffuse light is its exact form factor. Specular light uses linearly transformed
@@ -1647,7 +1678,16 @@ of the lights uniform, so they cost nothing per draw.
   lights, the point, spot and area lights whose range reaches the box (position, colour,
   intensity, range, shadows), or the sky and ambient settings: a script dimming a lamp
   counts. Moving geometry does not (use `Realtime`). Screenshots (`render_to_rgba`) do not
-  relight. The volume's bounces and capture size come from its component.
+  relight. The volume's bounces and capture size come from its component. The editor's
+  bake of a dynamic volume also saves its probes' surface captures next to the volume file
+  (`scenes/level.7.surfaces` for `scenes/level.7.irradiance`,
+  `ember_core::lighting::irradiance_surfaces_path`; outside the undo history, deleted by a
+  bake without them; exports pack it like any project file). A baked dynamic volume loads
+  it when first shown and is warm at once, if the file belongs to the same bake (it
+  records the fingerprint of the `.irradiance` file, so one left over from an undone bake
+  is ignored) and still fits (box, grid and capture size); a broken one is reported once,
+  and either way the probes are then captured as usual. The file reloads with the volume
+  file when it changes on disk.
   `SceneRenderer::start_irradiance_bake` / `step_irradiance_bake_within(budget)` bake one
   volume entity over frames: the number of cube faces per step follows from the measured
   cost of the previous ones (at least one face). The
@@ -1969,8 +2009,10 @@ driver (580.x), in parallel.
   light only into `Realtime` volumes, as they stood when their probes last captured them
   (a level-sized volume takes thousands of frames to capture every probe again at one per
   frame; particles never show), and a volume relights nothing until every probe captured
-  its surfaces once. Sun shadows in relights come from cascades around the box's centre,
-  coarser than a bake's for probes far from it.
+  its surfaces once (or loaded them from its bake). Sun shadows in relights use the bake's
+  cascades from the box's centre: where a probe's own cascade does not reach a texel from
+  there, a coarser one stands in (2.8% on the worst probe of the test room; more on a
+  volume much larger than the shadow distance).
   L1
   harmonics hold smooth light only; probes spaced wider than a wall is thick can leak light
   through it (add probes or move the volume's box to the walls).

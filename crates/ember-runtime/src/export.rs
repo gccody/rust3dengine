@@ -637,6 +637,9 @@ mod tests {
     fn packable_filter() {
         assert!(is_packable("scripts/a.spk"));
         assert!(is_packable("ember.project.ron"));
+        // Baked lighting ships with the game: probes and their surface captures.
+        assert!(is_packable("scenes/level.7.irradiance"));
+        assert!(is_packable("scenes/level.7.surfaces"));
         assert!(!is_packable("target/debug/x"));
         assert!(!is_packable(".git/HEAD"));
         assert!(!is_packable("assets/.cache/x"));

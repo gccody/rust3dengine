@@ -872,6 +872,12 @@ fn sanitize_surface(s: Surface, fallback: Surface) -> Surface {
 // The material at a fragment: factors times textures, normal mapping, then the material's
 // custom `surface` function (custom shaders only).
 fn surface_at(in: VertexOut, front: bool) -> Surface {
+    return surface_seen_from(in, front, view_dir_to_camera(in.world_pos));
+}
+
+// `surface_at` seen from the direction `view_dir` (unit, towards the viewer): what a custom
+// `surface` function is told (surface captures see each probe's own).
+fn surface_seen_from(in: VertexOut, front: bool, view_dir: vec3<f32>) -> Surface {
     let d = draws[in.draw];
     let base_tex = textureSample(t_base_color, s_material, material_uv(0u, in.uv));
     let mr_tex = textureSample(t_metallic_roughness, s_metallic_roughness, material_uv(1u, in.uv));
@@ -900,7 +906,7 @@ fn surface_at(in: VertexOut, front: bool) -> Surface {
             in.world_pos,
             frame.normal,
             vec4<f32>(frame.tangent, in.tangent.w),
-            view_dir_to_camera(in.world_pos),
+            view_dir,
             in.uv,
             in.color,
             d.base_color,
@@ -953,37 +959,94 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     return vec4<f32>(c.rgb, 1.0);
 }
 
-// Surface captures of dynamic irradiance volumes (`renderer/gi_relight.rs`): instead of
+// Surface captures of dynamic irradiance volumes (`renderer/gi_surface.rs`): instead of
 // its shading, the material at the fragment, packed for relighting (see gi.wgsl). Opaque
 // and masked draws only, with every face like an irradiance bake's capture (back faces of
-// one-sided surfaces are flagged, not shaded).
-struct SurfaceOut {
-    @location(0) words: vec4<u32>,
-    @location(1) extra: u32,
+// one-sided surfaces are flagged, not shaded). The cube faces of many probes render in one
+// pass into the tiles of an atlas (a probe per row, a face per column): each instance of a
+// draw is one (draw, tile) pair that the CPU found in that face's frustum, its vertices
+// projected with the face's camera and moved into the tile, and fragments outside the tile
+// (of triangles reaching past the face's edge) are dropped.
+struct SurfaceTile {
+    view_proj: mat4x4<f32>,
+    // xyz: the probe's position.
+    eye: vec4<f32>,
+    // Clip-space move into the tile: x' = x * scale.x + w * offset.x (likewise y).
+    remap: vec4<f32>,
+    // The tile's pixels: [min.xy, max.xy).
+    rect: vec4<f32>,
 };
 
+@group(2) @binding(30) var<storage, read> surface_tiles: array<SurfaceTile>;
+// Per instance: the draw and the tile.
+@group(2) @binding(31) var<storage, read> surface_instances: array<vec2<u32>>;
+
+struct SurfaceVertexOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) tangent: vec4<f32>,
+    @location(4) @interpolate(flat) draw: u32,
+    @location(5) color: vec4<f32>,
+    @location(6) mirror: f32,
+    @location(7) @interpolate(flat) tile: u32,
+};
+
+fn surface_vertex(out: VertexOut, tile: u32) -> SurfaceVertexOut {
+    let t = surface_tiles[tile];
+    let c = t.view_proj * vec4<f32>(out.world_pos, 1.0);
+    var s: SurfaceVertexOut;
+    s.clip = vec4<f32>(c.xy * t.remap.xy + c.w * t.remap.zw, c.z, c.w);
+    s.world_pos = out.world_pos;
+    s.normal = out.normal;
+    s.uv = out.uv;
+    s.tangent = out.tangent;
+    s.draw = out.draw;
+    s.color = out.color;
+    s.mirror = out.mirror;
+    s.tile = tile;
+    return s;
+}
+
+@vertex
+fn vs_surface(in: VertexIn) -> SurfaceVertexOut {
+    let pair = surface_instances[in.instance];
+    let out = finish_vertex(pair.x, in.position, in.normal, in.uv, in.tangent, in.color, 1.0);
+    return surface_vertex(out, pair.y);
+}
+
+@vertex
+fn vs_surface_deformed(in: DeformedIn) -> SurfaceVertexOut {
+    let pair = surface_instances[in.instance];
+    let v = deform_vertex(in, draws[pair.x]);
+    let out = finish_vertex(pair.x, v.position, v.normal, in.uv, vec4<f32>(v.tangent, in.tangent.w), in.color, v.mirror);
+    return surface_vertex(out, pair.y);
+}
+
 @fragment
-fn fs_surface(in: VertexOut, @builtin(front_facing) front: bool) -> SurfaceOut {
+fn fs_surface(s: SurfaceVertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<u32> {
+    let t = surface_tiles[s.tile];
+    if any(s.clip.xy < t.rect.xy) || any(s.clip.xy >= t.rect.zw) {
+        discard;
+    }
+    let in = VertexOut(s.clip, s.world_pos, s.normal, s.uv, s.tangent, s.draw, s.color, s.mirror);
     let d = draws[in.draw];
     if !lod_fade_keeps(d.toon.w, in.clip.xy) {
         discard;
     }
     let is_front = facing(in, front);
-    let s = surface_at(in, is_front);
-    if d.alpha.y > 0.5 && s.alpha < d.alpha.x {
+    let to_eye = t.eye.xyz - in.world_pos;
+    let m = surface_seen_from(in, is_front, normalize(to_eye + vec3<f32>(0.0, 0.0, 1e-12)));
+    if d.alpha.y > 0.5 && m.alpha < d.alpha.x {
         discard;
     }
     let back = !is_front && d.alpha.w < 0.5;
-    var out: SurfaceOut;
-    out.words = vec4<u32>(
-        bitcast<u32>(max(distance(in.world_pos, view.camera_pos.xyz), 1e-6)),
-        pack2x16snorm(gi_oct_encode(s.normal)),
-        pack4x8unorm(vec4<f32>(srgb_encode(s.base_color), s.roughness)),
-        gi_pack_rgb9e5(s.emissive),
-    );
-    out.extra = pack4x8unorm(vec4<f32>(s.metallic, s.occlusion, 0.0, 0.0))
-        | (select(0u, GI_SURFACE_BACK, back) << 16u);
-    return out;
+    // Interleaved gradient noise over the tile's texels: neighbours round differently.
+    let p = floor(in.clip.xy - t.rect.xy);
+    let dither = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+    let w = gi_pack_surface(length(to_eye), back, m.normal, m.base_color, m.roughness, m.metallic, m.occlusion, m.emissive, dither);
+    return vec4<u32>(w, 0u);
 }
 
 // Alpha-blended materials: premultiplied output, blended with One / OneMinusSrcAlpha. SSAO

@@ -113,19 +113,93 @@ fn gi_irradiance(world_pos: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Surface captures of dynamic volumes (`renderer/gi_relight.rs`): each probe's six faces are
-// captured once as the materials they show (`fs_surface`), five words a texel, and relit from
+// Surface captures of dynamic volumes (`renderer/gi_surface.rs`): each probe's six faces are
+// captured once as the materials they show (`fs_surface`), three words a texel, and relit from
 // that as often as the lights change (`gi_reshade.wgsl`).
 //
-//   0: distance from the probe (f32 bits; 0 where the sky shows)
-//   1: world shading normal, octahedral, two snorm16
-//   2: base colour (sRGB-encoded unorm8 x 3) and perceptual roughness (unorm8)
-//   3: emissive light (rgb9e5)
-//   4: metallic (unorm8), occlusion (unorm8 << 8), flags << 16 (GI_SURFACE_BACK)
+//   0: distance from the probe as a half float (bits 0..15; its sign bit flags the back of a
+//      one-sided surface, like the bake's alpha 0: inside geometry; 0 where the sky shows),
+//      world shading normal, octahedral, two unorm8 (bits 16..31)
+//   1: base colour (sRGB-encoded unorm8 x 3) and perceptual roughness (unorm8)
+//   2: emissive light (6-bit mantissas and a shared 5-bit exponent, bits 0..22), metallic
+//      (4 bits from 23), occlusion (5 bits from 27)
+//
+// The coarse channels are rounded with a per-texel dither, so the error averages out over
+// the thousands of texels a probe's harmonics sum (see `docs/renderer.md`, *Dynamic volumes*).
 
-// The texel shows the back of a one-sided surface (like the bake's alpha 0: inside geometry).
-const GI_SURFACE_BACK: u32 = 1u;
-const GI_SURFACE_WORDS: u32 = 5u;
+const GI_SURFACE_WORDS: u32 = 3u;
+// The sign bit of word 0's half float.
+const GI_SURFACE_BACK: u32 = 0x8000u;
+// Largest half float below infinity: farther surfaces are stored at this distance.
+const GI_SURFACE_MAX_DISTANCE: f32 = 65504.0;
+
+// Packs a captured texel (`dither` in [0, 1) decorrelates the rounding of neighbours).
+// Half-float bits of a positive value, rounded to nearest, clamped to the normal range
+// (never 0, which reads as sky). By hand, like `seed_half_bits`: `pack2x16float` needs a
+// shader capability not every device has.
+fn gi_half_bits(v: f32) -> u32 {
+    let b = bitcast<u32>(clamp(v, 6.1035156e-5, GI_SURFACE_MAX_DISTANCE)) + 0x1000u;
+    let e = max(i32(b >> 23u) - 112, 1);
+    return (u32(e) << 10u) | ((b >> 13u) & 0x3ffu);
+}
+
+// The value of half-float bits `h` (sign and infinities aside: callers check them).
+fn gi_half_value(h: u32) -> f32 {
+    let e = (h >> 10u) & 31u;
+    let m = h & 0x3ffu;
+    if e == 0u {
+        return f32(m) * exp2(-24.0);
+    }
+    return bitcast<f32>(((e + 112u) << 23u) | (m << 13u));
+}
+
+fn gi_pack_surface(distance: f32, back: bool, n: vec3<f32>, base_color: vec3<f32>, roughness: f32, metallic: f32, occlusion: f32, emissive: vec3<f32>, dither: f32) -> vec3<u32> {
+    let half = gi_half_bits(distance);
+    let oct = pack4x8unorm(vec4<f32>(gi_oct_encode(n) * 0.5 + 0.5, 0.0, 0.0)) & 0xffffu;
+    let w0 = half | select(0u, GI_SURFACE_BACK, back) | (oct << 16u);
+    let w1 = pack4x8unorm(vec4<f32>(srgb_encode(clamp(base_color, vec3<f32>(0.0), vec3<f32>(1.0))), roughness));
+    let m = u32(clamp(floor(clamp(metallic, 0.0, 1.0) * 15.0 + dither), 0.0, 15.0));
+    let o = u32(clamp(floor(clamp(occlusion, 0.0, 1.0) * 31.0 + dither), 0.0, 31.0));
+    let w2 = gi_pack_rgb6e5(emissive, dither) | (m << 23u) | (o << 27u);
+    return vec3<u32>(w0, w1, w2);
+}
+
+// The distance word of a texel: x = distance (0 for the sky), y = 1 on the back of a
+// one-sided surface. Distances that are not finite read as sky.
+fn gi_surface_distance(w0: u32) -> vec2<f32> {
+    let half = w0 & 0x7fffu;
+    if half == 0u || (half & 0x7c00u) == 0x7c00u {
+        return vec2<f32>(0.0);
+    }
+    return vec2<f32>(gi_half_value(half), select(0.0, 1.0, (w0 & GI_SURFACE_BACK) != 0u));
+}
+
+fn gi_surface_normal(w0: u32) -> vec3<f32> {
+    return gi_oct_decode(unpack4x8unorm(w0 >> 16u).xy * 2.0 - 1.0);
+}
+
+// Shared-exponent packing of a non-negative colour with 6-bit mantissas and a 5-bit
+// exponent (23 bits: up to 64512, down to about 5e-7), rounded with `dither`.
+fn gi_pack_rgb6e5(c: vec3<f32>, dither: f32) -> u32 {
+    let m = clamp(c, vec3<f32>(0.0), vec3<f32>(64512.0));
+    let top = max(m.x, max(m.y, m.z));
+    if !(top > 4.8e-7) {
+        return 0u;
+    }
+    var e = clamp(i32(floor(log2(top))) + 16, 0, 31);
+    var scale = exp2(f32(e - 21));
+    if top / scale >= 63.0 && e < 31 {
+        e += 1;
+        scale *= 2.0;
+    }
+    let q = min(vec3<u32>(floor(m / scale + vec3<f32>(dither))), vec3<u32>(63u));
+    return q.x | (q.y << 6u) | (q.z << 12u) | (u32(e) << 18u);
+}
+
+fn gi_unpack_rgb6e5(v: u32) -> vec3<f32> {
+    let scale = exp2(f32((v >> 18u) & 31u) - 21.0);
+    return vec3<f32>(f32(v & 63u), f32((v >> 6u) & 63u), f32((v >> 12u) & 63u)) * scale;
+}
 
 // Octahedral encoding of a unit vector into [-1, 1]^2 and back (`oct_wrap`: normal_pack.wgsl).
 fn gi_oct_encode(n: vec3<f32>) -> vec2<f32> {
@@ -142,24 +216,4 @@ fn gi_oct_decode(e: vec2<f32>) -> vec3<f32> {
         n = vec3<f32>(oct_wrap(e), n.z);
     }
     return normalize(n);
-}
-
-// Shared-exponent packing of a non-negative colour (nine bits of mantissa per channel, five
-// of exponent: up to 65408, like the format of the same name).
-fn gi_pack_rgb9e5(c: vec3<f32>) -> u32 {
-    let m = clamp(c, vec3<f32>(0.0), vec3<f32>(65408.0));
-    let top = max(m.x, max(m.y, m.z));
-    var e = clamp(i32(floor(log2(max(top, 1e-30)))), -16, 15) + 16;
-    var scale = exp2(f32(e - 24));
-    if floor(top / scale + 0.5) >= 512.0 {
-        e += 1;
-        scale *= 2.0;
-    }
-    let q = min(vec3<u32>(floor(m / scale + vec3<f32>(0.5))), vec3<u32>(511u));
-    return q.x | (q.y << 9u) | (q.z << 18u) | (u32(clamp(e, 0, 31)) << 27u);
-}
-
-fn gi_unpack_rgb9e5(v: u32) -> vec3<f32> {
-    let scale = exp2(f32(v >> 27u) - 24.0);
-    return vec3<f32>(f32(v & 511u), f32((v >> 9u) & 511u), f32((v >> 18u) & 511u)) * scale;
 }
