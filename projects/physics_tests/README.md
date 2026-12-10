@@ -175,6 +175,7 @@ benchmark):
 | First step of 500 cylinders spawned into a 0.2 m cube (`first_steps_of_a_pile_up`, loaded machine¹) | 1356 ms | 498 ms | same; the pile's contact update fell from 750–980 ms to 46–76 ms |
 | Step with 20,000 sleeping boxes (headless¹) | 0.016 ms | 0.010 ms | a step with no awake body runs on the calling thread instead of waking the 4-thread pool |
 | First + second step of 500 cylinders / boxes / spheres spawned into a 0.2 m cube (`first_steps_of_a_pile_up`, quiet machine²) | 215 + 167 / 225 + 170 / 184 + 161 ms | 183 + 101 / 192 + 100 / 160 + 93 ms | rapier patches: a large batch of removed pairs finds its edges in a map instead of adjacency walks, rebuilds the solver graph when most pairs go and frees the pairs on the thread pool; the broad phase rebuilds the adjacency lists a large batch of stale pairs touched (27–64 → 9 ms); begin-touch sorts and the zero fill of the grown constraint buffers (30 → 3.5 ms) run on the thread pool |
+| First step of 500 cylinders / boxes / spheres spawned into a 0.2 m cube (`first_steps_of_a_pile_up`, load ~5³) | 177 / 182 / 159 ms | 162 / 164 / 149 ms | rapier patch: SIMD contact constraints of 1,632 + 608 bytes instead of 2,448 + 720, and the relax pass runs the next substep's contact update (the cylinders' solver 99 → 78 ms), bit-identical results |
 
 ¹ 2026-12-09, `cargo test --release -p ember-runtime --test physics_tests
 -- --ignored benchmark_stages` and `-p ember-physics --test pileups --
@@ -190,3 +191,10 @@ runs at a load of about 3. The later steps are unchanged. `benchmark_stages`
 (seven interleaved runs at a load of 8–20) showed no change in the stages
 beyond its noise: their worst step is one sample that varies by ±40% from
 run to run.
+
+³ 2026-12-09, `first_steps_of_a_pile_up` (`PILEUP_SHAPE` for the boxes and
+spheres), before and after interleaved, medians of 24 (cylinders) and 12
+runs at a load of about 5. The second and third steps are unchanged.
+`benchmark_stages` (eleven interleaved runs at a load of 4–9) showed the
+pile-ups' worst steps 3–15% lower and no change in the other figures
+beyond their noise.
