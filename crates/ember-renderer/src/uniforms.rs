@@ -606,6 +606,7 @@ mod tests {
             decal_layers: crate::frame::DEFAULT_DECAL_LAYERS,
             deform: None,
             fade: 0.0,
+            lod: crate::frame::DrawLod::ALL,
         };
         let d = GpuDraw::new(&item);
         let n = Mat4::from_cols_array_2d(&d.normal_matrix);
@@ -642,6 +643,7 @@ mod tests {
             decal_layers: crate::frame::DEFAULT_DECAL_LAYERS,
             deform: None,
             fade: 0.0,
+            lod: crate::frame::DrawLod::ALL,
         };
         let d = GpuDraw::new(&item);
         assert_eq!(d.params[0], 0.0);
@@ -669,6 +671,7 @@ mod tests {
             decal_layers: crate::frame::DEFAULT_DECAL_LAYERS,
             deform: None,
             fade: 0.0,
+            lod: crate::frame::DrawLod::ALL,
         };
         let d = GpuDraw::new(&item);
         assert_eq!(d.base_color, [1.0, 1.0, 0.0, 1.0]);
@@ -795,6 +798,7 @@ mod tests {
             decal_layers: crate::frame::DEFAULT_DECAL_LAYERS,
             deform: None,
             fade: 0.0,
+            lod: crate::frame::DrawLod::ALL,
         };
         assert_eq!(
             GpuDraw::new(&item(AlphaMode::Opaque)).alpha[..2],
@@ -865,6 +869,7 @@ mod tests {
             decal_layers: 1,
             deform: None,
             fade,
+            lod: crate::frame::DrawLod::ALL,
         };
         assert_eq!(GpuDraw::new(&item(0.0)).toon[3], 0.0);
         assert_eq!(GpuDraw::new(&item(0.5)).toon[3], 0.5);

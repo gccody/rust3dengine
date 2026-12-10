@@ -258,6 +258,7 @@ mod without_a_gpu {
             decal_layers: DEFAULT_DECAL_LAYERS,
             deform: None,
             fade: 0.0,
+            lod: crate::frame::DrawLod::ALL,
         }
     }
 

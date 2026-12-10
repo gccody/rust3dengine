@@ -18,6 +18,10 @@
 //! long both levels draw, the new one dithered in and the old one dithered out over
 //! complementary pixels (a screen-door fade, so both stay opaque and depth-correct, with no
 //! transparency sorting). Screenshots and other offscreen captures switch instantly.
+//!
+//! Reflection probes and irradiance captures look at the scene from elsewhere than the
+//! camera, so they choose their own levels: [`Lod::capture_range`] turns the thresholds
+//! into the distances from a 90° cube face at which each level is drawn.
 
 use serde::{Deserialize, Serialize};
 
@@ -210,6 +214,49 @@ impl Lod {
     }
 }
 
+impl Lod {
+    /// The distances from a 90° view (a reflection probe's or irradiance capture's cube
+    /// face) at which [`Self::select`] picks `level` (0 is the mesh renderer's own mesh) for
+    /// an object whose bounding sphere has radius `radius`, without hysteresis: `[near,
+    /// far)` in metres from the sphere's centre. Such a view sees the sphere at screen size
+    /// `radius / distance` (infinite inside it). The ranges of consecutive levels meet, and
+    /// `cull_distance` and `cull_screen_size` end the last; a level that is never picked
+    /// (beyond the level count, or not the forced one) gets an empty range at infinity. A
+    /// radius that is not finite or not positive counts as 0 (the coarsest level, like
+    /// [`Self::select`] measuring a size of 0).
+    #[must_use]
+    pub fn capture_range(&self, level: usize, radius: f32) -> (f32, f32) {
+        const NEVER: (f32, f32) = (f32::INFINITY, f32::INFINITY);
+        let levels = self.level_count();
+        if let Some(forced) = self.force_level {
+            return if (forced as usize).min(levels) == level {
+                (0.0, f32::INFINITY)
+            } else {
+                NEVER
+            };
+        }
+        if level > levels {
+            return NEVER;
+        }
+        let r = if radius.is_finite() && radius > 0.0 {
+            radius
+        } else {
+            0.0
+        };
+        // Where the size crosses threshold `b`: below it beyond this distance.
+        let boundary = |b: usize| {
+            let t = self.threshold(b);
+            if t > 0.0 { r.max(r / t) } else { f32::INFINITY }
+        };
+        let near = if level == 0 { 0.0 } else { boundary(level - 1) };
+        let mut far = boundary(level);
+        if self.cull_distance.is_finite() && self.cull_distance > 0.0 {
+            far = far.min(self.cull_distance);
+        }
+        if near >= far { NEVER } else { (near, far) }
+    }
+}
+
 /// Suffix rule for level-of-detail meshes in imported models: a node named `<base>_LOD<n>`
 /// (case-insensitive `lod`, `n` decimal) is level `n` of `<base>`. Returns `(base, n)`.
 #[must_use]
@@ -251,6 +298,51 @@ mod tests {
             cull_screen_size: cull,
             ..Lod::default()
         }
+    }
+
+    #[test]
+    fn capture_ranges_agree_with_the_selection_at_90_degrees() {
+        // A 90° view sees a sphere of radius r at distance d at size r / d.
+        let size = |r: f32, d: f32| if d <= r { f32::INFINITY } else { r / d };
+        let cases = [
+            lod(&[0.5, 0.25], 0.0),
+            lod(&[0.5, 0.25], 0.05),
+            lod(&[0.4, 0.4, 0.1], 0.02),
+            // Thresholds above 1 (inside the sphere is still the finest level).
+            lod(&[2.0, 0.5], 0.0),
+            Lod {
+                cull_distance: 30.0,
+                ..lod(&[0.5, 0.25], 0.01)
+            },
+        ];
+        for l in &cases {
+            for r in [0.5f32, 2.0, 7.3] {
+                for step in 0..2000 {
+                    let d = 0.0137 + step as f32 * 0.05173;
+                    let chosen = l.select(size(r, d), d, None);
+                    for level in 0..=l.level_count() + 1 {
+                        let (near, far) = l.capture_range(level, r);
+                        let inside = d >= near && d < far;
+                        assert_eq!(
+                            inside,
+                            chosen == LodChoice::Level(level),
+                            "{l:?} r {r} d {d} level {level}: {near}..{far}, chose {chosen:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // A forced level covers every distance; the others none.
+        let forced = Lod {
+            force_level: Some(1),
+            ..lod(&[0.5, 0.25], 0.05)
+        };
+        assert_eq!(forced.capture_range(1, 1.0), (0.0, f32::INFINITY));
+        assert_eq!(forced.capture_range(0, 1.0).0, f32::INFINITY);
+        // Bad radii count as 0: the coarsest level everywhere.
+        let l = lod(&[0.5, 0.25], 0.0);
+        assert_eq!(l.capture_range(2, f32::NAN), (0.0, f32::INFINITY));
+        assert_eq!(l.capture_range(0, -1.0).0, f32::INFINITY);
     }
 
     #[test]

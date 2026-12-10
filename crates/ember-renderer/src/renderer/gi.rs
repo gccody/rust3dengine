@@ -100,6 +100,9 @@ pub(super) struct GiState {
     /// While surfaces are captured (see `gi_surface`): the box around the batch's probes,
     /// which the frame plan culls by instead of the view's frustum.
     pub(super) surface_cull: Option<Frustum>,
+    /// The box around the probes of that batch: draws whose level-of-detail range
+    /// ([`crate::DrawLod`]) reaches none of its points are left out of the plan.
+    pub(super) surface_eyes: Option<(Vec3, Vec3)>,
     /// While a relight plans its lights: the radius of the volume's box, which its last sun
     /// cascade reaches further (see `shadow::CascadeParams::omni_reach`); else 0.
     pub(super) shadow_reach: f32,
@@ -133,6 +136,7 @@ impl GiState {
             blender: None,
             reshader: None,
             surface_cull: None,
+            surface_eyes: None,
             shadow_reach: 0.0,
             capturer: None,
             bake_surfaces: None,

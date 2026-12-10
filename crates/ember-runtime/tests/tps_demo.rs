@@ -255,3 +255,49 @@ fn robots_turn_aim_and_shoot_the_player() {
     );
     assert!(front.dot(to_player) < 0.9);
 }
+
+/// The level's larger meshes draw through the levels of detail their models' import
+/// settings generate (`tools/make_scene.py` computes the node indices): level `k` of a
+/// mesh is its node's generated `<name>_LOD<k>` sibling in the engine's own layout.
+#[test]
+fn level_meshes_use_their_generated_levels_of_detail() {
+    use ember_runtime::asset_import::{ModelDetail, parse_model};
+    use ember_runtime::core::scene::SceneFile;
+    use ember_runtime::core::{Lod, MeshSource};
+    use std::collections::BTreeMap;
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../projects/tps_demo");
+    let assets = FsAssetSource::new(&dir);
+    let text = std::fs::read_to_string(dir.join("scenes/level.scene.ron")).unwrap();
+    let world = SceneFile::from_ron(&text).unwrap().to_world().unwrap();
+    let mut layouts = BTreeMap::new();
+    let mut count = 0;
+    for e in world.entities() {
+        let Some(lod) = world.get::<Lod>(e) else {
+            continue;
+        };
+        let renderer = world.get::<MeshRenderer>(e).unwrap();
+        let MeshSource::Gltf { path, node } = &renderer.mesh else {
+            panic!("{e}: not a model mesh");
+        };
+        let layout = layouts.entry(path.clone()).or_insert_with(|| {
+            parse_model(&assets, path, ModelDetail::Layout)
+                .unwrap()
+                .scene
+                .nodes
+        });
+        let lod0 = &layout[*node];
+        assert_eq!(lod.levels.len(), 2, "{e}");
+        for (k, level) in lod.levels.iter().enumerate() {
+            let MeshSource::Gltf { path: p, node: n } = &level.mesh else {
+                panic!("{e}: level {k} is not a model mesh");
+            };
+            assert_eq!(p, path);
+            let generated = &layout[*n];
+            assert_eq!(generated.name, format!("{}_LOD{}", lod0.name, k + 1), "{e}");
+            assert_eq!(generated.parent, lod0.parent, "{e}");
+            assert!(generated.mesh.is_some(), "{e}");
+        }
+        count += 1;
+    }
+    assert!(count > 400, "{count} meshes with levels of detail");
+}

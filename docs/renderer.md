@@ -453,7 +453,10 @@ which cut the CPU cost from about 2.1 ms per probe to about 0.2 ms (16 captures 
 probe here (each face draws the geometry it sees; clamping triangles to their tile, which
 removes all overdraw outside it, saved nothing), so 16 captures make a 14.3 ms frame and
 one a frame still adds about 2 ms. Capturing every probe at 64 per frame took 5.1 s over
-56 frames (8.1 s before batching; a minute at the default 1 per frame). A bake for a
+56 frames (8.1 s before batching; a minute at the default 1 per frame). Since the level's
+heavy models have generated levels of detail and captures choose levels from each probe's
+position (see *Levels of detail in captures*), the vertex work is about 0.43 ms per probe:
+16 captures make an 8.6 ms frame, and capturing every probe takes 3.5 s. A bake for a
 dynamic volume saves the captures instead (a 65 MB `.surfaces` file here), and a volume
 that loads them relights from its first frame (about 0.1 s to read, check and upload the
 file). The cache takes 18 KiB per probe at 16² (65 MB here, was 30 KiB and 108 MB);
@@ -764,9 +767,12 @@ image-based lighting inside a box.
   on the GPU (no read-back, nothing is waited for), and only the two filtered cubes are kept
   (about 1.1 MB per probe at any resolution); the capture faces and source cube are
   dropped. Captures see the sky but not other probes (one bounce), and include the dynamic
-  objects present at that moment. They use the draws of `frame` as given, so the culling and LOD choices of the
-  view the frame was built for (the runtime passes the main camera's) also apply to the
-  capture: objects culled or simplified for that camera are missing or coarse in the probe.
+  objects present at that moment. Each face culls the draws by its own frustum and picks
+  levels of detail from the capture point: draws whose `DrawItem::lod` is not
+  `DrawLod::ALL` are drawn when their capture range holds the capture position, so a probe
+  next to an object sees its fine level and one across the level its coarse one, and an
+  object the camera culls by size or distance still shows (see *Levels of detail in
+  captures*). Shadows use the camera's levels (the `main` draws).
   The runtime captures on load, when a probe moves or changes resolution and on a bake, at
   most one probe per live frame.
 - **Refresh.** `refresh_reflection_probe(ctx, probe, frame, position, resolution, faces)`
@@ -825,6 +831,58 @@ image-based lighting inside a box.
   line up with the walls instead of sliding with the viewer. Without it the captured
   surroundings are treated as infinitely far away (right for open areas). Diffuse light
   uses the irradiance cube unprojected.
+
+### Levels of detail in captures
+
+The host picks an object's level of detail for the camera it renders, but a reflection
+probe face, a bake face or a dynamic volume's surface capture sees the scene from
+elsewhere: with the camera's levels, a probe far from the camera would capture coarse
+meshes, one next to an object fine ones, and objects the camera culls by size or distance
+would be missing. So each draw says which views draw it (`DrawItem::lod`, a `DrawLod`):
+
+- `DrawLod::ALL` (ordinary draws): every view.
+- `main`: the level the host chose for its camera. The frame's own view draws only `main`
+  draws, and only they cast shadows, in captures too (a capture's shadow maps are shared
+  by its six faces, or its batch of probes, and match the camera's).
+- `center`, `near`, `far`: a capture draws the draw when its capture point is at least
+  `near` and less than `far` metres from `center`, `main` or not. Captures draw levels
+  whole (no cross-fade dithering). A surface capture batch culls by the distances to the
+  box around its probes, then pairs each draw with only the probes in range.
+
+`SceneRenderer` emits every level of a `Lod` entity whose levels are all rigid (no skin or
+morph targets), loaded and drawn without custom shaders, with ranges from the
+screen-size thresholds as a 90° cube face sees them: a sphere of radius `r` at distance
+`d` covers `r / d` of the face, so level `i` is drawn from `max(r, r / t(i-1))` to
+`max(r, r / t(i))`, capped by `cull_distance` (`Lod::capture_range`). Captures switch
+without hysteresis, and a forced level is drawn at every distance. The levels are cached
+with the entity's draws (`DrawKind::Lod`): a frame chooses the camera's level again and
+rewrites the entity's draws only when the choice changed, a cross-fade is under way or the
+entity moved. Deforming and custom-shaded `Lod` objects keep sending only the camera's
+level (`DrawLod::ALL`).
+
+Irradiance accuracy: a bake of `projects/tps_demo` (6 × 3 × 6 probes, one bounce, 16²) with
+its generated levels matches a bake with LOD 0 everywhere within 1.1 % (RMS of the probes'
+L0 coefficients). Counting distances four times longer for irradiance captures (coarser
+levels for their small faces) moved the result by 10 % and saved no measurable time (16²
+faces are CPU-bound), so every capture uses the same distances.
+
+Cost, on `projects/tps_demo` before and after it got generated levels of detail for its
+three heavy models (516 entities; 2,996 draws → 6,682) and captures chose their own
+(`lighting_perf`, 1280×720, RTX 3080, two interleaved runs each, 2026-12-09):
+
+| | Before | With capture LOD |
+|---|---|---|
+| Dynamic GI, first capture of every probe (64 per frame) | 4.85 s | 3.50 s |
+| Frame with 1 / 4 / 16 surface captures | 2.92 / 5.08 / 13.6 ms | 2.85 / 4.2-4.5 / 8.6 ms |
+| Whole relight after a lamp changed, largest budget | 6.4-6.6 ms | 7.8-7.9 ms |
+| Bake, 6 × 3 × 6 probes, 16² | 290 ms | 333-343 ms |
+| Reflection probe face (`Realtime`, CPU) | 0.70-0.73 ms | 0.75-0.79 ms |
+
+Surface captures are GPU vertex work, which the coarser levels cut from 0.75 to 0.43 ms
+per probe (16 captures). Bakes and probe faces are CPU work, and each face walks every
+level's draw: planning a bake face took 0.16 → 0.23 ms (0.28 ms before culling read the
+prepared draws in place); recording, `finish` and submission did not change. Frames that
+prepare every draw again (a relight after a lamp changed) prepare the coarser levels too.
 
 ### Indirect, area and volumetric lighting
 
@@ -1605,7 +1663,9 @@ of the lights uniform, so they cost nothing per draw.
   mid-fade reverses from where it was. Fades advance by the time between live frames
   (capped at 0.1 s) or a fixed step (`SceneRenderer::set_lod_fade_step`);
   `SceneRenderer::lod_fade(id)` reports one in progress. Screenshots, offscreen captures and
-  editor previews switch instantly. Shadows use the chosen mesh too. A
+  editor previews switch instantly. Shadows use the chosen mesh too. Reflection probe
+  faces, irradiance bakes and dynamic volumes' surface captures choose levels from their
+  capture point instead (rigid levels; see *Levels of detail in captures*). A
   coarser glTF level is skinned only when it uses the same skin as LOD 0. Model import groups
   sibling nodes named `<name>_LOD0`, `<name>_LOD1`, ... (case-insensitive; a plain `<name>`
   sibling counts as LOD 0) into one entity with a `lod` component (thresholds 0.5, 0.25, ...);
@@ -1633,7 +1693,8 @@ of the lights uniform, so they cost nothing per draw.
   frame (`render`) runs at most one capture (`MAX_CAPTURES_PER_FRAME`), so a bake or a level
   with many probes spreads over frames instead of stalling one; screenshots
   (`render_to_rgba`) capture everything due at once and are never throttled, so they never
-  show a stale probe. Captures use the culling and LOD of the camera being rendered. Probes
+  show a stale probe. Captures choose levels of detail from the probe's position (see
+  *Levels of detail in captures*). Probes
   should not move during play: a moving probe recaptures every 0.3 s and its lighting jumps.
   The scene's `environment.reflection_probes` sets the budgets: `max_per_frame` probes
   shaded per frame (1–8, default 4; `RenderSettings::max_reflection_probes`) and
@@ -2031,9 +2092,9 @@ driver (580.x), in parallel.
 - Reflection probes are static captures unless their update mode is `OnChange` or
   `Realtime`; `OnChange` only sees changes inside the probe's box (any despawn counts), and
   every dynamic face costs a render of the scene from the probe (about 1.8 ms of CPU on
-  `projects/tps_demo`, with its draws and shadows kept between faces). At most 4 probes shade a frame, a
-  capture sees other probes' areas lit by the sky, and captures use the culling and LOD of
-  the camera being rendered.
+  `projects/tps_demo`, with its draws and shadows kept between faces). At most 4 probes shade a frame, and a
+  capture sees other probes' areas lit by the sky. Captures choose levels of detail from
+  their own position, but cast shadows with the camera's levels.
 - Post-process volumes blend only their overridden fields, but the scene's LUT texture is
   shared: only its strength blends.
 - Outlines of closed opaque meshes are inverted hulls: corners of meshes with split normals
@@ -2043,8 +2104,11 @@ driver (580.x), in parallel.
   same width).
 - Gathered depth-of-field blur shows slight noise at the edges of large
   out-of-focus highlights (the per-pixel sample rotation trades banding for noise).
-- LOD switches instantly (with hysteresis) rather than cross-fading, and selection is per
-  view: the shadow cascades use the camera's choice.
+- LOD selection is per view: the shadow cascades use the camera's choice, also in
+  captures. The levels of a deforming (skinned or morphed) or custom-shaded object are not
+  sent to captures: they draw the camera's level. Every level of an object with levels is
+  a draw that each capture face walks, so faces cost more CPU (see *Levels of detail in
+  captures*).
 - When more than 64 point (or spot) lights are visible, the 64 nearest are kept. Local shadow
   tiles all have the same size (no per-light resolution by distance), and shadow budget changes
   between frames can pop a light's shadow on or off when importances cross.

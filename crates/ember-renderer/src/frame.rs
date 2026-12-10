@@ -862,8 +862,89 @@ pub struct DrawItem {
     /// draws only the pixels whose screen-space dither value is below `t`, and `-t` the
     /// others, so a level fading in at `t` and one fading out at `-t` cover every pixel
     /// exactly once. Fading draws render as alpha-tested (depth prepass and shadows
-    /// included). Non-finite values and values beyond ±1 draw the whole surface.
+    /// included). Non-finite values and values beyond ±1 draw the whole surface. Captures
+    /// (reflection probes, irradiance bakes and surface captures) draw every surface
+    /// whole: they pick their own level (see [`Self::lod`]).
     pub fade: f32,
+    /// Which views draw it: [`DrawLod::ALL`] for ordinary draws; the levels of an object
+    /// with levels of detail tell captures at which distances they are drawn.
+    pub lod: DrawLod,
+}
+
+/// Which views draw a [`DrawItem`] (see [`DrawItem::lod`]).
+///
+/// The host chooses an object's level of detail for the camera it renders, but reflection
+/// probe faces and irradiance captures see the scene from elsewhere: a probe far from the
+/// camera would capture coarse levels, one next to an object fine ones, and objects culled
+/// for the camera would be missing. So the host emits every level of such an object, marks
+/// the one its camera chose as [`Self::main`] and gives each the range of distances from a
+/// capture point at which it is drawn (its screen-size thresholds as seen by a 90° cube
+/// face). The view the frame is rendered for draws only `main` draws, and only those cast
+/// shadows (in captures too, whose shadow maps are shared by all their faces); captures
+/// draw the draws whose range holds their capture point, `main` or not.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawLod {
+    /// Drawn by the frame's own view and casts shadows. `false`: only captures draw it.
+    pub main: bool,
+    /// World-space point captures measure their distance to (the centre of the object's
+    /// bounding sphere).
+    pub center: Vec3,
+    /// Captures closer than this to [`Self::center`] do not draw it (metres).
+    pub near: f32,
+    /// Captures this far or farther from [`Self::center`] do not draw it (metres;
+    /// infinite: no limit).
+    pub far: f32,
+}
+
+impl DrawLod {
+    /// Drawn by every view (ordinary draws).
+    pub const ALL: Self = Self {
+        main: true,
+        center: Vec3::ZERO,
+        near: 0.0,
+        far: f32::INFINITY,
+    };
+
+    /// Whether a capture at `eye` draws it. Non-finite positions or bounds draw it, so bad
+    /// input never loses geometry.
+    #[must_use]
+    pub fn captured_from(&self, eye: Vec3) -> bool {
+        if self.near <= 0.0 && self.far == f32::INFINITY {
+            return true;
+        }
+        let d = self.center.distance(eye);
+        if !d.is_finite() || self.near.is_nan() || self.far.is_nan() {
+            return true;
+        }
+        d >= self.near && d < self.far
+    }
+
+    /// Whether a capture at some point of the box `lo..=hi` may draw it (see
+    /// [`Self::captured_from`]; conservative: the distances to the box's nearest and
+    /// farthest points). A box of one point is [`Self::captured_from`] that point.
+    #[must_use]
+    pub fn captured_within(&self, lo: Vec3, hi: Vec3) -> bool {
+        if self.near <= 0.0 && self.far == f32::INFINITY {
+            return true;
+        }
+        if lo == hi {
+            return self.captured_from(lo);
+        }
+        let nearest = self.center.clamp(lo, hi).distance(self.center);
+        let corner = Vec3::select((self.center - lo).cmpgt(hi - self.center), lo, hi);
+        let farthest = corner.distance(self.center);
+        if !nearest.is_finite() || !farthest.is_finite() || self.near.is_nan() || self.far.is_nan()
+        {
+            return true;
+        }
+        self.near <= farthest && nearest < self.far
+    }
+}
+
+impl Default for DrawLod {
+    fn default() -> Self {
+        Self::ALL
+    }
 }
 
 /// The [`DrawItem::fade`] a draw is rendered with: `0` (no dithering) unless `fade` is
@@ -1146,6 +1227,70 @@ impl<'a> FrameDesc<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draw_lod_ranges_hold_the_capture_points_between_near_and_far() {
+        let lod = DrawLod {
+            main: false,
+            center: Vec3::new(1.0, 0.0, 0.0),
+            near: 2.0,
+            far: 5.0,
+        };
+        assert!(!lod.captured_from(Vec3::new(2.0, 0.0, 0.0)), "too close");
+        assert!(lod.captured_from(Vec3::new(3.0, 0.0, 0.0)), "at near");
+        assert!(lod.captured_from(Vec3::new(1.0, 4.0, 0.0)));
+        assert!(!lod.captured_from(Vec3::new(6.0, 0.0, 0.0)), "at far");
+        // Bad input draws it rather than losing geometry.
+        assert!(lod.captured_from(Vec3::splat(f32::NAN)));
+        assert!(
+            DrawLod {
+                near: f32::NAN,
+                ..lod
+            }
+            .captured_from(Vec3::ZERO)
+        );
+        // Ordinary draws are captured from anywhere.
+        assert!(DrawLod::ALL.captured_from(Vec3::splat(1e30)));
+        assert!(DrawLod::default().captured_within(Vec3::ZERO, Vec3::ONE));
+        // Never captured.
+        let never = DrawLod {
+            near: f32::INFINITY,
+            far: f32::INFINITY,
+            ..lod
+        };
+        assert!(!never.captured_from(lod.center));
+    }
+
+    #[test]
+    fn draw_lod_boxes_test_their_nearest_and_farthest_points() {
+        let lod = DrawLod {
+            main: false,
+            center: Vec3::ZERO,
+            near: 2.0,
+            far: 5.0,
+        };
+        // A point box is a point.
+        let p = Vec3::new(3.0, 0.0, 0.0);
+        assert_eq!(lod.captured_within(p, p), lod.captured_from(p));
+        // Wholly inside the near distance, wholly beyond the far one, then straddling.
+        assert!(!lod.captured_within(Vec3::splat(-1.0), Vec3::splat(1.0)));
+        assert!(!lod.captured_within(Vec3::splat(6.0), Vec3::splat(8.0)));
+        assert!(lod.captured_within(Vec3::splat(-1.0), Vec3::new(4.0, 1.0, 1.0)));
+        assert!(lod.captured_within(Vec3::new(1.0, -1.0, -1.0), Vec3::new(9.0, 1.0, 1.0)));
+        // Any point of a box that is captured makes the box captured.
+        let (lo, hi) = (Vec3::new(-3.0, 0.5, -2.0), Vec3::new(1.5, 4.0, 2.5));
+        for i in 0..1000 {
+            let t = Vec3::new(
+                (i % 10) as f32 / 9.0,
+                (i / 10 % 10) as f32 / 9.0,
+                (i / 100) as f32 / 9.0,
+            );
+            let eye = lo + (hi - lo) * t;
+            if lod.captured_from(eye) {
+                assert!(lod.captured_within(lo, hi), "{eye}");
+            }
+        }
+    }
 
     #[test]
     fn joint_matrices_keep_the_affine_part() {

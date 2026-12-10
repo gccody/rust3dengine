@@ -440,6 +440,9 @@ struct PreparedDraw {
     /// The draw's key in the shadow passes and what its depth depends on (see
     /// `shadow_cache`); `None` when it casts no shadow.
     caster: Option<(SortItem, Option<u64>)>,
+    /// The capture distances it is drawn at ([`crate::DrawLod`]; `main` is applied when
+    /// it is prepared).
+    lod: crate::frame::DrawLod,
 }
 
 /// Which [`ViewStorage`] a capture renders with.
@@ -2909,6 +2912,7 @@ mod tests {
                     ..Default::default()
                 }),
                 fade: 0.0,
+                lod: crate::frame::DrawLod::ALL,
             });
         }
         let settings = crate::RenderSettings::default();

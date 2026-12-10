@@ -365,8 +365,10 @@ impl Renderer {
             ..*frame
         };
         self.gi.surface_cull = Some(box_frustum(lo - Vec3::splat(far), hi + Vec3::splat(far)));
+        self.gi.surface_eyes = Some((lo, hi));
         let plan = self.plan_frame(ctx, &face_frame, HDR_FORMAT, size, size);
         self.gi.surface_cull = None;
+        self.gi.surface_eyes = None;
         // Nothing of the plan but its draws is recorded (it planned no shadows).
         self.unrecorded_plan = false;
 
@@ -387,15 +389,17 @@ impl Renderer {
                 let instances = &self.scratch.instances
                     [batch.first as usize..(batch.first + batch.count) as usize];
                 for &draw in instances {
-                    let bounds = self
+                    let prepared = self
                         .scratch
                         .prepared
                         .get(draw as usize)
-                        .copied()
-                        .flatten()
-                        .map(|p| p.world);
+                        .and_then(Option::as_ref);
                     for (row, eye) in eyes[..count].iter().enumerate() {
-                        let mask = bounds.map_or(0x3f, |b| face_mask(&b, *eye, far));
+                        // Each probe draws the levels of detail chosen for its position.
+                        if prepared.is_some_and(|p| !p.lod.captured_from(*eye)) {
+                            continue;
+                        }
+                        let mask = prepared.map_or(0x3f, |p| face_mask(&p.world, *eye, far));
                         for face in 0..6u32 {
                             if mask & (1 << face) != 0 {
                                 capturer.pair_list.push([draw, row as u32 * 6 + face]);

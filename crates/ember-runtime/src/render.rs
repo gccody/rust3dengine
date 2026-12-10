@@ -67,10 +67,10 @@ use ember_renderer::color::kelvin_to_linear_rgb;
 use ember_renderer::texture_options::BlockCompression;
 use ember_renderer::{
     Aabb, BakeProgress, BakeStatus, CameraDesc, ColorLut, DebugLine as RDebugLine, DebugView,
-    Deform, DirectionalLightDesc, DrawItem, EnvironmentOptions, FilteredEnvironment, FrameDesc,
-    GpuContext, ImportedModel, JointMatrix, LutInput, MaterialParams, MeshData, MeshHandle,
-    PointLightDesc, RenderError, RenderSettings, Renderer, SamplerOptions, SpotLightDesc,
-    TextureHandle, Tonemapper, UvTransform,
+    Deform, DirectionalLightDesc, DrawItem, DrawLod, EnvironmentOptions, FilteredEnvironment,
+    FrameDesc, GpuContext, ImportedModel, JointMatrix, LutInput, MaterialParams, MeshData,
+    MeshHandle, PointLightDesc, RenderError, RenderSettings, Renderer, SamplerOptions,
+    SpotLightDesc, TextureHandle, Tonemapper, UvTransform,
 };
 
 mod model_loads;
@@ -939,6 +939,7 @@ fn hole() -> DrawItem {
         decal_layers: 0,
         deform: None,
         fade: 0.0,
+        lod: DrawLod::ALL,
     }
 }
 
@@ -1031,8 +1032,13 @@ enum DrawKind {
     /// Cached deformed draws: their world matrix and deformation (reserved every frame)
     /// follow the entity.
     Deformed,
-    /// Resolved again every frame: levels of detail (they follow the camera) and custom
-    /// shaders (never cached).
+    /// Cached draws of every level of detail of a rigid entity with a [`Lod`] (see
+    /// [`CachedLod`]): every frame the camera's choice of level (and cross-fade) is made
+    /// again and marks its draws as the main view's, and the capture ranges follow the
+    /// entity.
+    Lod,
+    /// Resolved again every frame: levels of detail of deformed meshes (they follow the
+    /// camera) and custom shaders (never cached).
     Volatile,
 }
 
@@ -1181,6 +1187,126 @@ struct CachedDraws {
     /// while the cache is checked on the thread pool).
     last_used: AtomicU64,
     items: Vec<DrawItem>,
+    /// For an entity with a [`Lod`]: which levels the items draw ([`DrawKind::Lod`]).
+    lod: Option<CachedLod>,
+}
+
+impl CachedDraws {
+    /// Whether these draws were made for an entity with this mesh renderer and level of
+    /// detail (and still hold: same asset epoch).
+    fn made_for(&self, epoch: u64, mr: &MeshRenderer, lod: Option<&Lod>) -> bool {
+        self.epoch == epoch
+            && self.mesh_renderer == *mr
+            && self.lod.as_ref().map(|l| &l.component) == lod
+    }
+}
+
+/// The levels of detail of cached draws ([`DrawKind::Lod`]).
+///
+/// Captures (reflection probe faces, irradiance bakes and surface captures) see the scene
+/// from elsewhere than the camera, so a rigid entity with a [`Lod`] draws *every* level: the
+/// camera's choice as the main view's draws, the others for captures only, each with the
+/// distances from a capture point at which it is drawn ([`ember_renderer::DrawLod`], from
+/// [`Lod::capture_range`]). The draws of all levels are resolved once and cached; a frame
+/// only chooses the camera's level again and rewrites the views, fades and capture ranges of
+/// the draws, so a level full of such entities costs about what rigid draws cost.
+#[derive(Debug)]
+struct CachedLod {
+    /// The component the draws were made for.
+    component: Lod,
+    /// LOD 0's mesh-space bounds (the entity is measured with them).
+    bounds: Aabb,
+    /// The draws of each distinct mesh, finest first (levels whose mesh is missing draw
+    /// the next finer one, so a span can cover several levels).
+    spans: Vec<LodSpan>,
+}
+
+/// Draws of [`CachedLod`] that draw the same mesh for levels `finest..=coarsest`: items
+/// `first..first + count` of the cached draws.
+#[derive(Clone, Copy, Debug)]
+struct LodSpan {
+    finest: usize,
+    coarsest: usize,
+    first: u32,
+    count: u32,
+}
+
+impl CachedLod {
+    /// The span drawing `choice` (`None`: culled).
+    fn span_of(&self, choice: LodChoice) -> Option<usize> {
+        let LodChoice::Level(level) = choice else {
+            return None;
+        };
+        // A level past the last span (its node is gone) draws the coarsest that exists.
+        self.spans
+            .iter()
+            .position(|s| s.finest <= level && level <= s.coarsest)
+            .or_else(|| self.spans.len().checked_sub(1))
+    }
+
+    /// The draws of all levels, for this frame: `transform` places them, the camera's
+    /// `choice` (and the level `fade` fades out from) are the main view's, the others are
+    /// drawn by captures only, each within its distances from a capture point. Indices of
+    /// draws that change (offset by `base`) are pushed to `changed`.
+    fn place(
+        &self,
+        draws: &mut [DrawItem],
+        transform: Mat4,
+        (choice, fade): (LodChoice, Option<crate::lod::LodFade>),
+        base: usize,
+        mut changed: Option<&mut Vec<u32>>,
+    ) {
+        let (center, radius) = crate::lod::bounding_sphere(&self.bounds, &transform);
+        let new = self.span_of(choice);
+        let old = fade.and_then(|f| self.span_of(f.from));
+        // A fade between two levels that draw the same mesh is no fade.
+        let (fade_in, fade_out) = fade
+            .filter(|_| new != old)
+            .map_or((0.0, 0.0), |f| f.fades());
+        for (s, span) in self.spans.iter().enumerate() {
+            // Consecutive levels' ranges meet: the span's is their union.
+            let (mut near, mut far) = (f32::INFINITY, f32::NEG_INFINITY);
+            for level in span.finest..=span.coarsest {
+                let (n, f) = self.component.capture_range(level, radius);
+                if n < f {
+                    near = near.min(n);
+                    far = far.max(f);
+                }
+            }
+            if near >= far {
+                (near, far) = (f32::INFINITY, f32::INFINITY);
+            }
+            let lod = DrawLod {
+                main: Some(s) == new || (Some(s) == old && fade_out != 0.0),
+                center,
+                near,
+                far,
+            };
+            let fade = if Some(s) == new {
+                fade_in
+            } else if Some(s) == old {
+                fade_out
+            } else {
+                0.0
+            };
+            let range = span.first as usize..(span.first + span.count) as usize;
+            for (k, draw) in draws[range.clone()].iter_mut().enumerate() {
+                if draw.transform != transform || draw.lod != lod || draw.fade != fade {
+                    draw.transform = transform;
+                    draw.lod = lod;
+                    draw.fade = fade;
+                    if let Some(changed) = changed.as_deref_mut() {
+                        changed.push((base + range.start + k) as u32);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Number of draws (of all levels).
+    fn draw_count(&self) -> u32 {
+        self.spans.iter().map(|s| s.count).sum()
+    }
 }
 
 /// From this many draws a frame of cached draws is copied on rayon's thread pool (see
@@ -1229,8 +1355,74 @@ pub const SHADER_TIME_WRAP: f32 = 4096.0;
 /// cross-fade, and this frame's.
 #[derive(Debug, Default)]
 struct LodMemory {
-    choices: HashMap<EntityId, (LodChoice, Option<crate::lod::LodFade>)>,
-    next: HashMap<EntityId, (LodChoice, Option<crate::lod::LodFade>)>,
+    choices: IdMap<(LodChoice, Option<crate::lod::LodFade>)>,
+    next: IdMap<(LodChoice, Option<crate::lod::LodFade>)>,
+}
+
+/// What choosing a level of detail needs besides the hysteresis memory (borrowed from the
+/// [`SceneRenderer`] next to its draw cache, see [`LodSelector::select`]).
+#[derive(Clone, Copy, Debug)]
+struct LodSelector<'a> {
+    /// The view extracted.
+    view: LodView,
+    /// Levels the editor previews (see [`SceneRenderer::set_lod_overrides`]).
+    overrides: &'a BTreeMap<EntityId, u32>,
+    /// Time the live view's cross-fades advance by.
+    dt: f32,
+}
+
+impl LodSelector<'_> {
+    /// What a [`Lod`] draws this frame for `camera`, with hysteresis against the previous
+    /// frame's choice of the same view (an editor preview override wins), and the live
+    /// view's cross-fade from an earlier choice. `bounds` (LOD 0's, mesh space, under
+    /// `transform`) measure the entity; without them (not loaded yet) it keeps full detail.
+    fn select(
+        &self,
+        memories: &mut [LodMemory; 2],
+        camera: &CameraDesc,
+        id: EntityId,
+        lod: &Lod,
+        bounds: Option<Aabb>,
+        transform: &Mat4,
+    ) -> (LodChoice, Option<crate::lod::LodFade>) {
+        self.select_again(memories, camera, id, lod, bounds, transform)
+            .0
+    }
+
+    /// [`Self::select`], and whether the choice is the previous frame's with no fade in
+    /// progress (the draws placed for that frame still hold, unless the entity moved).
+    fn select_again(
+        &self,
+        memories: &mut [LodMemory; 2],
+        camera: &CameraDesc,
+        id: EntityId,
+        lod: &Lod,
+        bounds: Option<Aabb>,
+        transform: &Mat4,
+    ) -> ((LodChoice, Option<crate::lod::LodFade>), bool) {
+        let memory = &mut memories[self.view as usize];
+        let previous = memory.choices.get(&id).copied();
+        let overridden = self.overrides.get(&id).copied();
+        let choice = if let Some(level) = overridden {
+            LodChoice::Level((level as usize).min(lod.level_count()))
+        } else {
+            let (size, distance) = match bounds {
+                Some(bounds) => {
+                    let (centre, radius) = crate::lod::bounding_sphere(&bounds, transform);
+                    crate::lod::screen_size(camera, centre, radius)
+                }
+                None => (f32::INFINITY, 0.0),
+            };
+            lod.select(size, distance, previous.map(|(c, _)| c))
+        };
+        // Editor previews and offscreen captures switch instantly.
+        let fade = (self.view == LodView::Live && overridden.is_none())
+            .then(|| crate::lod::advance_fade(previous, choice, lod.fade_time_clamped(), self.dt))
+            .flatten();
+        memory.next.insert(id, (choice, fade));
+        let same = fade.is_none() && previous == Some((choice, None));
+        ((choice, fade), same)
+    }
 }
 
 /// Which hysteresis memory an extraction uses (see `SceneRenderer::lod_views`).
@@ -2317,9 +2509,7 @@ impl SceneRenderer {
         // marked as used. (Frames that keep their draws skip this: see `redo_entities`.)
         let (cache, epoch, now) = (&self.draw_cache, self.draw_epoch, self.extract_count);
         let valid = |&(id, mr, _, lod, ..): &Renderable<'_>| {
-            let cached = cache
-                .get(&id)
-                .filter(|c| lod.is_none() && c.epoch == epoch && c.mesh_renderer == *mr)?;
+            let cached = cache.get(&id).filter(|c| c.made_for(epoch, mr, lod))?;
             cached.last_used.store(now, Ordering::Relaxed);
             Some(cached)
         };
@@ -2350,8 +2540,13 @@ impl SceneRenderer {
             // The fill each draw comes from.
             let mut owners: Vec<u32> = Vec::with_capacity(renderables.len());
             let mut total = 0usize;
+            // Entities with levels of detail choose them once the draws are copied.
+            let mut lods: Vec<(usize, &CachedLod, Mat4, EntityId)> = Vec::new();
             for (&(id, _, transform, _, skinned, handle), cached) in renderables.iter().zip(&hits) {
                 let Some(cached) = *cached else { continue };
+                if let Some(lod) = &cached.lod {
+                    lods.push((total, lod, transform, id));
+                }
                 let mark = self.deform_frame.mark();
                 let deform = cached.deform.as_ref().and_then(|(model, node)| {
                     self.deform_frame
@@ -2362,6 +2557,9 @@ impl SceneRenderer {
                 let kind = if cached.deform.is_some() {
                     volatile.push(id);
                     DrawKind::Deformed
+                } else if cached.lod.is_some() {
+                    volatile.push(id);
+                    DrawKind::Lod
                 } else {
                     DrawKind::Rigid
                 };
@@ -2383,6 +2581,29 @@ impl SceneRenderer {
                 total += count;
             }
             fill_draws(&mut self.draws, &fills, &owners);
+            let selector = LodSelector {
+                view: self.lod_view,
+                overrides: &self.lod_overrides,
+                dt: self.lod_dt,
+            };
+            for (first, lod, transform, id) in lods {
+                let chosen = selector.select(
+                    &mut self.lod_views,
+                    camera,
+                    id,
+                    &lod.component,
+                    Some(lod.bounds),
+                    &transform,
+                );
+                let count = lod.draw_count() as usize;
+                lod.place(
+                    &mut self.draws[first..first + count],
+                    transform,
+                    chosen,
+                    0,
+                    None,
+                );
+            }
         } else {
             let mut cached = std::mem::take(&mut self.cache_hits);
             cached.clear();
@@ -2567,6 +2788,52 @@ impl SceneRenderer {
                 } else {
                     global.map_or(Mat4::IDENTITY, GlobalTransform::matrix)
                 };
+                if e.kind == DrawKind::Lod {
+                    // The camera's level is chosen again, the views and capture ranges of
+                    // every level follow.
+                    let lod = self
+                        .draw_cache
+                        .get(&e.id)
+                        .filter(|c| c.epoch == self.draw_epoch)
+                        .and_then(|c| c.lod.as_ref())
+                        .filter(|l| l.draw_count() == e.count);
+                    let Some(lod) = lod else {
+                        demoted.push(e.id);
+                        continue;
+                    };
+                    let selector = LodSelector {
+                        view: self.lod_view,
+                        overrides: &self.lod_overrides,
+                        dt: self.lod_dt,
+                    };
+                    let (chosen, same) = selector.select_again(
+                        &mut self.lod_views,
+                        camera,
+                        e.id,
+                        &lod.component,
+                        Some(lod.bounds),
+                        &transform,
+                    );
+                    let first = e.first as usize;
+                    // The draws are last frame's for this view: a still entity whose
+                    // choice stands keeps them.
+                    if same
+                        && self
+                            .draws
+                            .get(first)
+                            .is_some_and(|d| d.transform == transform)
+                    {
+                        continue;
+                    }
+                    lod.place(
+                        &mut self.draws[first..first + e.count as usize],
+                        transform,
+                        chosen,
+                        first,
+                        Some(&mut self.delta.changed),
+                    );
+                    continue;
+                }
                 // `None`: the draws keep their deformation.
                 let mut deform = None;
                 if e.kind == DrawKind::Deformed {
@@ -2668,11 +2935,10 @@ impl SceneRenderer {
             } else {
                 global.map_or(Mat4::IDENTITY, GlobalTransform::matrix)
             };
-            let hit = lod.is_none()
-                && self
-                    .draw_cache
-                    .get(&id)
-                    .is_some_and(|c| c.epoch == self.draw_epoch && c.mesh_renderer == *mr);
+            let hit = self
+                .draw_cache
+                .get(&id)
+                .is_some_and(|c| c.made_for(self.draw_epoch, mr, lod));
             let first = self.draws.len();
             let mark = self.deform_frame.mark();
             let kind = self.extract_renderable(
@@ -2803,6 +3069,25 @@ impl SceneRenderer {
             && cached.epoch == self.draw_epoch
         {
             *cached.last_used.get_mut() = self.extract_count;
+            if let Some(lod) = &cached.lod {
+                let first = self.draws.len();
+                self.draws.extend_from_slice(&cached.items);
+                let selector = LodSelector {
+                    view: self.lod_view,
+                    overrides: &self.lod_overrides,
+                    dt: self.lod_dt,
+                };
+                let chosen = selector.select(
+                    &mut self.lod_views,
+                    camera,
+                    id,
+                    &lod.component,
+                    Some(lod.bounds),
+                    &transform,
+                );
+                lod.place(&mut self.draws[first..], transform, chosen, 0, None);
+                return DrawKind::Lod;
+            }
             let deform = cached.deform.as_ref().and_then(|(model, node)| {
                 self.deform_frame
                     .reserve(world, id, skinned, model, *node, transform)
@@ -2829,8 +3114,12 @@ impl SceneRenderer {
         world: &World,
         assets: &dyn AssetSource,
         camera: &CameraDesc,
-        (id, mr, transform, lod, ..): Renderable<'_>,
+        renderable: Renderable<'_>,
     ) -> DrawKind {
+        if let Some(kind) = self.resolve_lod_levels(ctx, world, assets, camera, renderable) {
+            return kind;
+        }
+        let (id, mr, transform, lod, ..) = renderable;
         let cacheable = lod.is_none();
         let first = self.draws.len();
         let (mesh, fading) = match &lod {
@@ -2882,6 +3171,7 @@ impl SceneRenderer {
                     epoch: self.draw_epoch,
                     last_used: AtomicU64::new(self.extract_count),
                     items: items.to_vec(),
+                    lod: None,
                 },
             );
             kind
@@ -2889,6 +3179,99 @@ impl SceneRenderer {
             self.draw_cache.remove(&id);
             DrawKind::Volatile
         }
+    }
+
+    /// [`Self::resolve_renderable`] for a renderable with a [`Lod`] whose levels are all
+    /// rigid and loaded: appends the draws of every level (see [`CachedLod`]), placed for
+    /// this frame, and caches them unless a custom shader draws them. `None` (nothing
+    /// appended) for other renderables: deformed levels draw only the camera's choice (a
+    /// skin per level would cost a palette each), for captures too.
+    fn resolve_lod_levels(
+        &mut self,
+        ctx: &GpuContext,
+        world: &World,
+        assets: &dyn AssetSource,
+        camera: &CameraDesc,
+        (id, mr, transform, lod, ..): Renderable<'_>,
+    ) -> Option<DrawKind> {
+        let lod = lod?;
+        let levels = lod.level_count();
+        for level in 0..=levels {
+            let rigid = match lod.mesh(level, &mr.mesh)? {
+                MeshSource::Primitive(_) => true,
+                MeshSource::Gltf { path, node } => {
+                    let model = self.model(ctx, assets, path)?;
+                    model
+                        .nodes
+                        .get(*node)
+                        .is_none_or(|n| n.skin.is_none() && n.weights.is_empty())
+                }
+            };
+            if !rigid {
+                return None;
+            }
+        }
+        let bounds = self.mesh_bounds(ctx, assets, &mr.mesh)?;
+        let first = self.draws.len();
+        let mut spans: Vec<LodSpan> = Vec::new();
+        let mut last: Option<&MeshSource> = None;
+        for level in 0..=levels {
+            let Some(mesh) = self.lod_mesh(ctx, assets, lod, &mr.mesh, LodChoice::Level(level))
+            else {
+                continue;
+            };
+            if let Some(span) = spans.last_mut()
+                && last == Some(mesh)
+            {
+                span.coarsest = level;
+                continue;
+            }
+            let start = self.draws.len();
+            self.push_mesh(ctx, world, assets, id, mr, mesh, transform, 0.0);
+            spans.push(LodSpan {
+                finest: level,
+                coarsest: level,
+                first: (start - first) as u32,
+                count: (self.draws.len() - start) as u32,
+            });
+            last = Some(mesh);
+        }
+        let cached = CachedLod {
+            component: lod.clone(),
+            bounds,
+            spans,
+        };
+        let selector = LodSelector {
+            view: self.lod_view,
+            overrides: &self.lod_overrides,
+            dt: self.lod_dt,
+        };
+        let chosen = selector.select(
+            &mut self.lod_views,
+            camera,
+            id,
+            lod,
+            Some(bounds),
+            &transform,
+        );
+        cached.place(&mut self.draws[first..], transform, chosen, 0, None);
+        let items = &self.draws[first..];
+        if items.iter().any(|d| d.material.custom.is_some()) {
+            self.draw_cache.remove(&id);
+            return Some(DrawKind::Volatile);
+        }
+        self.draw_cache.insert(
+            id,
+            CachedDraws {
+                mesh_renderer: mr.clone(),
+                deform: None,
+                epoch: self.draw_epoch,
+                last_used: AtomicU64::new(self.extract_count),
+                items: items.to_vec(),
+                lod: Some(cached),
+            },
+        );
+        Some(DrawKind::Lod)
     }
 
     /// Appends the draws of `mesh` (the mesh renderer's own mesh or one of its LOD levels)
@@ -2923,6 +3306,7 @@ impl SceneRenderer {
                     decal_layers: mr.decal_layers,
                     deform: None,
                     fade,
+                    lod: DrawLod::ALL,
                 });
             }
             MeshSource::Gltf { path, node } => {
@@ -2981,6 +3365,7 @@ impl SceneRenderer {
                         decal_layers: mr.decal_layers,
                         deform,
                         fade,
+                        lod: DrawLod::ALL,
                     });
                 }
             }
@@ -3038,29 +3423,17 @@ impl SceneRenderer {
         lod0: &MeshSource,
         transform: &Mat4,
     ) -> (LodChoice, Option<crate::lod::LodFade>) {
-        let memory = self.lod_view as usize;
-        let previous = self.lod_views[memory].choices.get(&id).copied();
-        let overridden = self.lod_overrides.get(&id).copied();
-        let choice = if let Some(level) = overridden {
-            LodChoice::Level((level as usize).min(lod.level_count()))
+        let bounds = if self.lod_overrides.contains_key(&id) {
+            None
         } else {
-            let (size, distance) = match self.mesh_bounds(ctx, assets, lod0) {
-                Some(bounds) => {
-                    let (centre, radius) = crate::lod::bounding_sphere(&bounds, transform);
-                    crate::lod::screen_size(camera, centre, radius)
-                }
-                None => (f32::INFINITY, 0.0),
-            };
-            lod.select(size, distance, previous.map(|(c, _)| c))
+            self.mesh_bounds(ctx, assets, lod0)
         };
-        // Editor previews and offscreen captures switch instantly.
-        let fade = (self.lod_view == LodView::Live && overridden.is_none())
-            .then(|| {
-                crate::lod::advance_fade(previous, choice, lod.fade_time_clamped(), self.lod_dt)
-            })
-            .flatten();
-        self.lod_views[memory].next.insert(id, (choice, fade));
-        (choice, fade)
+        let selector = LodSelector {
+            view: self.lod_view,
+            overrides: &self.lod_overrides,
+            dt: self.lod_dt,
+        };
+        selector.select(&mut self.lod_views, camera, id, lod, bounds, transform)
     }
 
     /// The level-of-detail cross-fade `id` drew in the last live frame, if it was fading.
@@ -3684,8 +4057,8 @@ impl SceneRenderer {
         let Some(id) = self.baker.entity() else {
             return Ok(BakeStatus::Idle);
         };
-        // The probes see what a camera at the volume would: its level-of-detail choices,
-        // and everything up to the game camera's far plane.
+        // The probes see everything up to the game camera's far plane, each choosing levels
+        // of detail from its own position (the camera's choice casts the shadows).
         let center = crate::render_lighting::volume_entity(world, id)
             .map_or(Vec3::ZERO, |v| v.world.w_axis.truncate());
         let far = game_camera(world).far.max(100.0);

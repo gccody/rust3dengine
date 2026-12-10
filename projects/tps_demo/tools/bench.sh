@@ -11,7 +11,9 @@
 # Both engines load the level with the demo's default settings (VoxelGI,
 # SSAO, bloom, volumetric fog, shadows; 1280x720 windowed, vsync off), spawn
 # the player and the robots, and fly a camera through the same six views,
-# one step per frame, timing 1800 frames after 180 warm-up frames.
+# one step per frame, timing 1800 frames after 180 warm-up frames. Each
+# engine imports first (Godot's --import, an untimed Ember run that fills
+# its geometry cache).
 #
 # The demo is large (its import cache takes minutes to build), so the Godot
 # copy lives in $BENCH_DIR (default ~/.cache/ember-ports/tps-bench-run) and is
@@ -56,6 +58,10 @@ cp -r "$PROJECT" "$TMP/ember"
 rm -rf "$TMP/ember/.ember"
 sed -i 's|startup_scene: "scenes/level.scene.ron"|startup_scene: "scenes/benchmark.scene.ron"|; s|vsync: true|vsync: false|' \
     "$TMP/ember/ember.project.ron"
+# One untimed run builds the geometry cache (.ember/cache: the generated
+# levels of detail of core, structure and props), as Godot's --import does;
+# otherwise the timed run would simplify the meshes in the background.
+compositor env -u WAYLAND_DISPLAY "$PLAYER" --project "$TMP/ember" > "$TMP/ember-import.log" 2>&1
 
 i=1
 while [ "$i" -le "$RUNS" ]; do

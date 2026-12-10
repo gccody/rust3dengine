@@ -20,6 +20,10 @@ script then writes into projects/tps_demo/:
 * assets/textures/            every texture once (the pieces share many),
                               at most 1024x1024: JPEG, or PNG where a
                               blended or alpha-tested material needs alpha;
+* assets/models/<piece>.glb.import.ron
+                              import settings of the level pieces that
+                              generate levels of detail (Godot's importer
+                              does by default, see LOD_MODELS);
 * tools/data/*.json           what glTF cannot carry and the scene generator
                               needs: colliders, lights, spawn points,
                               reflection probes, particle emitters, the
@@ -48,6 +52,18 @@ PROJECT = os.path.dirname(HERE)
 ASSETS = os.path.join(PROJECT, "assets")
 DATA = os.path.join(HERE, "data")
 MAX_TEXTURE = 1024
+
+# Level pieces whose meshes get generated levels of detail, as Godot's
+# importer gives every mesh (`meshes/generate_lods`, on by default), and are
+# reordered for the GPU's vertex cache (Godot's importer does that too).
+# tools/make_scene.py reads the settings files back and gives the level's
+# larger meshes a `lod` component that uses them. Two levels: the meshes are
+# hard-edged (2.8 vertices per triangle), and the simplifier, which keeps
+# normal seams, stops at about 40% of the triangles (LOD 1 keeps 52%, LOD 2
+# 39%, a third and fourth level would be LOD 2 again). The light fixtures
+# are a few dozen triangles each.
+LOD_MODELS = ["core", "structure", "props"]
+LOD_SETTINGS = "(optimize: true, lod_count: 2, lod_reduction: 0.5)\n"
 
 MODELS = [
     "core",
@@ -377,6 +393,19 @@ def convert_model(raw, name, textures, materials):
         else:
             doc.pop(key, None)
     write_glb(os.path.join(ASSETS, "models", name + ".glb"), doc, blob)
+    write_import_settings(name)
+
+
+def write_import_settings(name):
+    """The model's import settings: generated levels of detail for LOD_MODELS
+    (no file, the defaults, for the others)."""
+    path = os.path.join(ASSETS, "models", name + ".glb.import.ron")
+    if name in LOD_MODELS:
+        with open(path, "w") as f:
+            f.write(LOD_SETTINGS)
+        print(f"wrote {os.path.relpath(path)}")
+    elif os.path.exists(path):
+        os.remove(path)
 
 
 # ---------------------------------------------------------------------------

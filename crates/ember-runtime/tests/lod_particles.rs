@@ -274,6 +274,62 @@ fn level_hysteresis_is_remembered_per_view() {
     assert_eq!(live(&mut renderer, 11.9), Some(LodChoice::Level(2)));
 }
 
+/// Captures choose levels of detail from where they capture, not from the camera: an
+/// irradiance bake whose camera (at the volume's centre, inside the rock) draws the red
+/// LOD 0 sees the blue LOD 2 from its probes about eight metres away.
+#[test]
+fn captures_choose_levels_from_their_own_position() {
+    use ember_runtime::core::lighting::IrradianceVolume;
+    use ember_runtime::renderer::BakeStatus;
+    let Some(ctx) = gpu() else { return };
+    let assets = assets();
+    let (mut world, rock) = rock_world(assets.as_ref());
+    let volume = world.spawn_named("Volume");
+    world
+        .insert(
+            volume,
+            IrradianceVolume {
+                size: Vec3::new(24.0, 4.0, 24.0),
+                probe_counts: [2, 2, 2],
+                bounces: 1,
+                resolution: 16,
+                ..IrradianceVolume::default()
+            },
+        )
+        .unwrap();
+    world.update_global_transforms();
+    let settings = dark_settings();
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    renderer
+        .start_irradiance_bake(&ctx, &world, &settings, volume)
+        .unwrap();
+    let data = loop {
+        match renderer
+            .step_irradiance_bake(&ctx, &world, &settings, assets.as_ref(), 8)
+            .unwrap()
+        {
+            BakeStatus::Finished(data) => break data,
+            BakeStatus::Running(_) => {}
+            BakeStatus::Idle => panic!("the bake stopped"),
+        }
+    };
+    assert_eq!(renderer.lod_choice(rock), Some(LodChoice::Level(0)));
+    // The sun's light off the blue level (0.3, 0.45, 0.9), not the red one
+    // (0.85, 0.3, 0.25), where a probe sees the lit side.
+    let mut lit = 0;
+    for probe in &data.probes {
+        let light = probe.coefficients[0];
+        if light.z > 0.0 {
+            lit += 1;
+            assert!(
+                light.z > 1.5 * light.x && light.z > 1.2 * light.y,
+                "the probes see the blue level: {light}"
+            );
+        }
+    }
+    assert!(lit >= 2, "{lit} probes see the rock");
+}
+
 /// Renders a live frame (the view that cross-fades) of `world` and reads it back.
 #[allow(clippy::too_many_arguments)]
 fn live_pixels(

@@ -43,6 +43,7 @@ every node. `tools/make_assets.py` turns those into Ember assets.
 | Godot | Ember | How |
 |-------|-------|-----|
 | `level/level.tscn` and its pieces (core, structure, props, light fixtures) | `assets/models/{core,structure,props,lights}.glb`; the collision trimeshes are in `collision.glb` | `tools/make_assets.py` |
+| The mesh LODs Godot's importer generates | Import settings `assets/models/{core,structure,props}.glb.import.ron` (`lod_count: 2`, vertex-cache optimisation) and a `lod` on every mesh entity of at least 1,000 triangles (screen sizes 0.5 and 0.25, no cross-fade, like Godot's mesh LOD) | `tools/make_assets.py`, `tools/make_scene.py` |
 | VoxelGI, ReflectionProbes, WorldEnvironment (SSAO, bloom, fog, ACES) | A baked irradiance volume (`scenes/level.irradiance`), reflection probes and the scene environment | `tools/make_scene.py` |
 | The plasma and light-shaft `ShaderMaterial`s | `shaders/plasma.wgsl` and `light_shaft.wgsl` (Ember surface shaders) | by hand |
 | `player/player.tscn`, `player.gd`, `player_input.gd`: CharacterBody3D, AnimationTree (walk and strafe blend spaces, aim layers), SpringArm3D camera, shake | `prefabs/player.prefab.ron` and `scripts/player.spk`: kinematic character, root motion through 1D/2D blend spaces, additive aim layers, the spring arm and its "shoot"/"far" offsets | by hand |
@@ -96,7 +97,9 @@ projects/tps_demo/tools/bench.sh path/to/Godot_v4.7.2-stable_linux.x86_64 /tmp/t
 ```
 
 The runs use the GPU in a private headless compositor (cage), with vsync
-off, at 1280x720.
+off, at 1280x720. Each engine imports first: Godot with `--import`, Ember
+with one untimed run that fills its geometry cache (the generated levels
+of detail).
 
 ### Results
 
@@ -106,11 +109,11 @@ Forward+), averaged. Frame times in milliseconds, vsync off.
 | Engine | Avg | p50 | p95 | p99 | Max | FPS |
 |--------|----:|----:|----:|----:|----:|----:|
 | Godot | 2.385 | 2.340 | 3.060 | 3.643 | 4.648 | 419 |
-| Ember | **1.570** | **1.528** | **2.115** | **2.400** | **3.348** | **637** |
+| Ember | **1.261** | **1.143** | **1.898** | **2.078** | **2.923** | **793** |
 
-Ember renders the level with 34% less frame time (52% more frames per
-second) and steadier frames (four runs; Godot's numbers are from the same
-machine earlier). When the port landed, Ember trailed at 2.747 ms
+Ember renders the level with 47% less frame time (89% more frames per
+second) and steadier frames (four runs, 2026-12-09; Godot's numbers are
+from the same machine earlier). When the port landed, Ember trailed at 2.747 ms
 average against Godot's 2.459. The level has 1,150 unique meshes and about
 3,400 draw calls a frame, and the draw path was CPU-bound on the render and
 submit threads (the GPU needs about 1.3 ms).
@@ -138,3 +141,11 @@ Porting the demo drove these engine changes (each its own pull request):
   prepared draws and shadow maps between faces: with the level's first probe
   set to `Realtime`, 5.6-6.3 -> 3.3-4.1 ms; with all three, 11.4-12.2 ->
   7.4-8.1 ms.
+* Generated levels of detail for the level's three heavy models, as
+  Godot's importer makes them, and captures that choose levels from their
+  own position (reflection probe faces, irradiance bakes, dynamic GI
+  surface captures): triangles a frame 2.88 M -> 1.80 M, GPU time
+  1.50 -> 1.06 ms, frame 1.61 -> 1.26 ms (same player, interleaved runs);
+  a dynamic GI surface capture 0.75 -> 0.43 ms per probe. The simplifier
+  stops near 40% of the triangles on these hard-edged meshes, so they get
+  two levels.
