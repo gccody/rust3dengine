@@ -7,23 +7,64 @@
 //! directory (`EMBER_DATA_DIR`, a temporary directory). `Command::output`
 //! returns only once every holder of the player's stderr pipe closed it,
 //! the monitor included, so a returning test also proves that the monitor
-//! exits after the game. Linux and macOS (Windows is untested, see the
-//! module docs); the minidumps' exception codes and the report's crash
-//! names differ between them: signals on Linux, Mach exceptions on macOS.
-#![cfg(any(target_os = "linux", target_os = "macos"))]
+//! exits after the game. Linux, macOS and Windows; the minidumps' exception
+//! codes and the report's crash names differ between them: signals on
+//! Linux, Mach exceptions on macOS, structured exceptions on Windows. On
+//! Windows `abort` is a fail-fast (`__fastfail`), which ends the process
+//! without running any handler, so an abort leaves no minidump there by
+//! design (the tests check exactly that).
+#![cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 
 use ember_runtime::core::project::create_project;
 
-const SIGABRT: i32 = 6;
-const SIGSEGV: i32 = 11;
+/// How a crash ends the player: the signal on Unix, the exception code as
+/// the exit code on Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Death {
+    Signal(i32),
+    Code(u32),
+}
+
+fn death(status: ExitStatus) -> Option<Death> {
+    #[cfg(unix)]
+    {
+        status.signal().map(Death::Signal)
+    }
+    #[cfg(windows)]
+    {
+        status.code().map(|c| Death::Code(c as u32))
+    }
+}
+
+/// The segmentation fault: SIGSEGV, or `EXCEPTION_ACCESS_VIOLATION`.
+const SEGV_DEATH: Death = if cfg!(windows) {
+    Death::Code(0xC000_0005)
+} else {
+    Death::Signal(11)
+};
+/// An abort: SIGABRT, or the fail-fast's `STATUS_STACK_BUFFER_OVERRUN`.
+const ABORT_DEATH: Death = if cfg!(windows) {
+    Death::Code(0xC000_0409)
+} else {
+    Death::Signal(6)
+};
+/// Whether an abort leaves a minidump (not on Windows: see the module docs).
+const ABORT_DUMPS: bool = !cfg!(windows);
 
 /// The minidump's exception code of the segmentation fault: the signal on
-/// Linux, `EXC_BAD_ACCESS` on macOS.
-const SEGV_CODE: u32 = if cfg!(target_os = "macos") { 1 } else { 11 };
+/// Linux, `EXC_BAD_ACCESS` on macOS, the exception code on Windows.
+const SEGV_CODE: u32 = if cfg!(target_os = "macos") {
+    1
+} else if cfg!(windows) {
+    0xC000_0005
+} else {
+    11
+};
 /// The minidump's exception code of an abort: the signal on Linux,
 /// `EXC_SOFTWARE` (with `EXC_SOFT_SIGNAL`, `crash-handler`'s SIGABRT hook) on
 /// macOS.
@@ -31,6 +72,8 @@ const ABORT_CODE: u32 = if cfg!(target_os = "macos") { 5 } else { 6 };
 /// How the report names the segmentation fault.
 const SEGV_TEXT: &str = if cfg!(target_os = "macos") {
     "Native crash: EXC_BAD_ACCESS (invalid memory access) at address 0x10"
+} else if cfg!(windows) {
+    "Native crash: EXCEPTION_ACCESS_VIOLATION (invalid memory access) at address 0x10"
 } else {
     "Native crash: SIGSEGV (invalid memory access) at address 0x10"
 };
@@ -41,11 +84,18 @@ const ABORT_TEXT: &str = if cfg!(target_os = "macos") {
     "Native crash: SIGABRT (abort)"
 };
 /// The crashing main thread's name: the process name on Linux, the
-/// thread's own name (Rust names it `main`) on macOS.
-const MAIN_THREAD: &str = if cfg!(target_os = "macos") {
-    "main"
-} else {
+/// thread's own name (Rust names it `main`) on macOS and Windows (from the
+/// minidump's thread names there).
+const MAIN_THREAD: &str = if cfg!(target_os = "linux") {
     "ember-player"
+} else {
+    "main"
+};
+/// The end of the player's module path in the dump's module list.
+const PLAYER_MODULE: &str = if cfg!(windows) {
+    "\\ember-player.exe"
+} else {
+    "/ember-player"
 };
 
 /// A project and a data directory; returns (project dir, crash dir).
@@ -93,6 +143,9 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
 struct Dump {
     exception_code: u32,
     exception_address: u64,
+    /// `ExceptionInformation[1]` when the record has two or more
+    /// parameters: the data address of a Windows access violation.
+    fault_parameter: Option<u64>,
     crashing_thread: u32,
     threads: u32,
     /// File names of the loaded modules (the module list's
@@ -151,6 +204,8 @@ fn parse_minidump(bytes: &[u8]) -> Dump {
         crashing_thread: u32_at(bytes, exception),
         exception_code: u32_at(bytes, exception + 8),
         exception_address: u64_at(bytes, exception + 24),
+        fault_parameter: (u32_at(bytes, exception + 32) >= 2)
+            .then(|| u64_at(bytes, exception + 48)),
         threads: u32_at(bytes, threads),
         modules: (0..u32_at(bytes, modules) as usize)
             .map(|i| {
@@ -162,15 +217,16 @@ fn parse_minidump(bytes: &[u8]) -> Dump {
     }
 }
 
-/// Runs a crash test and returns (dump, report text, player output).
-fn crash(kind: &str, signal: i32) -> (Dump, String, Output) {
+/// Runs a crash test that ends the player with `expected` and returns the
+/// crash folder and the player's output.
+fn crash_run(kind: &str, expected: Death) -> (tempfile::TempDir, PathBuf, Output) {
     let root = tempfile::tempdir().unwrap();
     let (project, crashes) = setup(root.path());
     let out = run_player(root.path(), &project, &["--ember-crash-test", kind]);
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     assert_eq!(
-        out.status.signal(),
-        Some(signal),
+        death(out.status),
+        Some(expected),
         "the player dies of the crash ({:?})\n{stderr}",
         out.status
     );
@@ -178,6 +234,26 @@ fn crash(kind: &str, signal: i32) -> (Dump, String, Output) {
         stderr.contains("crash monitor started"),
         "monitor started:\n{stderr}"
     );
+    (root, crashes, out)
+}
+
+/// Checks that the monitor cleaned up: no temporaries.
+fn assert_no_leftovers(crashes: &Path) {
+    let leftovers: Vec<_> = std::fs::read_dir(crashes)
+        .map(|r| {
+            r.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with('.'))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+}
+
+/// Runs a crash test and returns (dump, report text, player output).
+fn crash(kind: &str, expected: Death) -> (Dump, String, Output) {
+    let (_root, crashes, out) = crash_run(kind, expected);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     let dumps = files(&crashes, "dmp");
     assert_eq!(dumps.len(), 1, "one minidump in {crashes:?}\n{stderr}");
     let dump = parse_minidump(&std::fs::read(&dumps[0]).unwrap());
@@ -195,13 +271,7 @@ fn crash(kind: &str, signal: i32) -> (Dump, String, Output) {
         assert!(report.contains(needle), "missing {needle:?} in\n{report}");
     }
     // The monitor cleaned up: no temporaries, no socket directory needed.
-    let leftovers: Vec<_> = std::fs::read_dir(&crashes)
-        .unwrap()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.starts_with('.'))
-        .collect();
-    assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+    assert_no_leftovers(&crashes);
     assert!(
         dump.threads >= 1 && !dump.modules.is_empty(),
         "threads and modules recorded: {dump:?}"
@@ -209,7 +279,7 @@ fn crash(kind: &str, signal: i32) -> (Dump, String, Output) {
     // The game's own executable is named, so its frames can be symbolicated
     // (macOS dumps once left it nameless, see third_party/README.md).
     assert!(
-        dump.modules.iter().any(|m| m.ends_with("/ember-player")),
+        dump.modules.iter().any(|m| m.ends_with(PLAYER_MODULE)),
         "the player is among the modules: {:?}",
         dump.modules
     );
@@ -218,12 +288,27 @@ fn crash(kind: &str, signal: i32) -> (Dump, String, Output) {
 
 #[test]
 fn segfault_leaves_a_minidump_and_report() {
-    let (dump, report, _) = crash("segv", SIGSEGV);
+    let (dump, report, _) = crash("segv", SEGV_DEATH);
     assert_eq!(dump.exception_code, SEGV_CODE, "{dump:?}");
-    assert_eq!(dump.exception_address, 16, "the faulting address: {dump:?}");
+    if cfg!(windows) {
+        // Windows records the faulting instruction as the exception
+        // address and the data address (and write = 1) as parameters.
+        assert_ne!(dump.exception_address, 0, "{dump:?}");
+        assert_eq!(
+            dump.fault_parameter,
+            Some(16),
+            "the faulting address: {dump:?}"
+        );
+    } else {
+        assert_eq!(dump.exception_address, 16, "the faulting address: {dump:?}");
+    }
     assert!(report.contains(SEGV_TEXT), "{report}");
     assert!(
-        report.contains(&format!("(thread id {})", dump.crashing_thread)),
+        report.contains(&format!("(thread id {})", dump.crashing_thread))
+            || report.contains(&format!(
+                "Thread:         thread id {}",
+                dump.crashing_thread
+            )),
         "report names the crashing thread of the dump:\n{report}"
     );
     assert!(
@@ -234,7 +319,16 @@ fn segfault_leaves_a_minidump_and_report() {
 
 #[test]
 fn abort_leaves_a_minidump_and_report() {
-    let (dump, report, _) = crash("abort", SIGABRT);
+    if !ABORT_DUMPS {
+        // The fail-fast ends the player before any handler runs: no dump,
+        // and the monitor (which never heard of a crash) writes nothing.
+        let (_root, crashes, _) = crash_run("abort", ABORT_DEATH);
+        assert!(files(&crashes, "dmp").is_empty());
+        assert!(files(&crashes, "txt").is_empty());
+        assert_no_leftovers(&crashes);
+        return;
+    }
+    let (dump, report, _) = crash("abort", ABORT_DEATH);
     assert_eq!(dump.exception_code, ABORT_CODE, "{dump:?}");
     assert!(report.contains(ABORT_TEXT), "{report}");
     assert!(!report.contains("After a panic"), "{report}");
@@ -242,7 +336,20 @@ fn abort_leaves_a_minidump_and_report() {
 
 #[test]
 fn panic_then_abort_names_the_panic_report() {
-    let (dump, report, out) = crash("panic-abort", SIGABRT);
+    if !ABORT_DUMPS {
+        // Only the panic's own report: the abort after it is a fail-fast.
+        let (_root, crashes, out) = crash_run("panic-abort", ABORT_DEATH);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("crash test panic"), "{stderr}");
+        assert!(files(&crashes, "dmp").is_empty());
+        let reports = files(&crashes, "txt");
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        let report = std::fs::read_to_string(&reports[0]).unwrap();
+        assert!(report.contains("crash test panic"), "{report}");
+        assert!(!report.contains("Native crash"), "{report}");
+        return;
+    }
+    let (dump, report, out) = crash("panic-abort", ABORT_DEATH);
     assert_eq!(dump.exception_code, ABORT_CODE, "{dump:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("crash test panic"), "{stderr}");

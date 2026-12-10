@@ -46,7 +46,10 @@
 //! once a second, which catches file systems that report nothing): it
 //! compares the stamps of the files the snapshot read and of the folders
 //! that hold project files (a new or deleted file changes its folder's
-//! time), with no walk of the project. When the names or tags it finds
+//! time), with no walk of the project. Times are coarse (a change in the
+//! same clock tick as the read keeps the time the snapshot recorded), so a
+//! snapshot or file whose times are within [`RACY_WINDOW`] of its read is
+//! read again at the next look. When the names or tags it finds
 //! differ, [`NameIndex::version`] moves on and the open scripts are checked
 //! again. Without a disk watcher (it could not start, or an `EditorCore`
 //! embedded without one) a snapshot is trusted for at most [`MAX_AGE`]
@@ -83,6 +86,29 @@ const WATCHED_MAX_AGE: Duration = Duration::from_secs(60);
 /// Most folders [`NameIndex::watch`] keeps an eye on; in a project with more,
 /// snapshots also age out after [`MAX_AGE`] as without a watcher.
 const MAX_WATCHED_FOLDERS: usize = 4096;
+
+/// How close to the moment a snapshot was read a file or folder time must
+/// be for [`NameIndex::watch`] not to trust it. File systems keep times
+/// coarsely (NTFS takes them from a clock that ticks every 15.6 ms, FAT
+/// every 2 s), so a change made in the same tick as the snapshot's read
+/// leaves the time as the snapshot recorded it. Such a "racy" snapshot is
+/// read again at each look until one is read clearly after its newest time
+/// (the same rule as git's racy-clean index entries): at most a few extra
+/// reads after a change, never a missed change.
+const RACY_WINDOW: Duration = Duration::from_secs(2);
+
+/// Whether a file system time `stamp` is too close to `read_at` to tell a
+/// later change apart (see [`RACY_WINDOW`]). Times far in the future (a
+/// wrong clock) are not racy, so they cannot make every look a read.
+fn racy(stamp: SystemTime, read_at: SystemTime) -> bool {
+    let after_start = read_at
+        .checked_sub(RACY_WINDOW)
+        .is_none_or(|start| stamp >= start);
+    let before_end = read_at
+        .checked_add(RACY_WINDOW)
+        .is_none_or(|end| stamp <= end);
+    after_start && before_end
+}
 
 /// Bumped whenever the editor writes or deletes a project file.
 static PROJECT_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -140,6 +166,9 @@ struct FileFacts {
 struct Stamped {
     size: Option<u64>,
     modified: Option<SystemTime>,
+    /// The time was too close to the read to vouch for the facts
+    /// ([`RACY_WINDOW`]): the file is parsed again next time.
+    racy: bool,
     facts: Arc<FileFacts>,
 }
 
@@ -154,6 +183,9 @@ struct Snapshot {
     folders: BTreeMap<String, Option<SystemTime>>,
     /// `false` when the project has more folders than are watched.
     watchable: bool,
+    /// A file or folder time was too close to the read to be trusted
+    /// ([`RACY_WINDOW`]): the next [`NameIndex::watch`] reads again.
+    racy: bool,
     /// The project folder's own time, taken by the first [`NameIndex::watch`].
     root: Option<Option<SystemTime>>,
     /// The disk watcher's change count when the snapshot was taken (`None`
@@ -246,8 +278,11 @@ impl NameIndex {
         // Counted before the files are read, so a change during the read is
         // seen by the next check.
         let disk = self.disk_count();
+        let read_at = SystemTime::now();
         let (names, folders) = self.read_project(assets);
         let watchable = folders.len() <= MAX_WATCHED_FOLDERS;
+        let racy = folders.values().flatten().any(|&t| racy(t, read_at))
+            || self.files.borrow().values().any(|f| f.racy);
         let names = Arc::new(names);
         let mut snapshot = self.snapshot.borrow_mut();
         if snapshot.as_ref().is_none_or(|s| *s.names != *names) {
@@ -259,6 +294,7 @@ impl NameIndex {
             names: names.clone(),
             folders,
             watchable,
+            racy,
             root: None,
             disk,
         });
@@ -290,8 +326,13 @@ impl NameIndex {
                 // Nothing read yet: the first check reads the project.
                 return false;
             };
+            if s.root.is_none() && root_now.is_some_and(|t| racy(t, SystemTime::now())) {
+                // The folder's time cannot vouch for this look either.
+                s.racy = true;
+            }
             let root_moved = *s.root.get_or_insert(root_now) != root_now;
             s.generation != generation
+                || s.racy
                 || (s.disk.is_some() && s.disk != self.disk_count())
                 || root_moved
                 || s.folders.iter().any(|(f, t)| assets.modified(f) != *t)
@@ -308,6 +349,9 @@ impl NameIndex {
         self.take_snapshot(assets, generation);
         if let Some(s) = self.snapshot.borrow_mut().as_mut() {
             s.root = Some(root_now);
+            if root_now.is_some_and(|t| racy(t, SystemTime::now())) {
+                s.racy = true;
+            }
         }
         self.version.get() != before
     }
@@ -381,15 +425,18 @@ impl NameIndex {
         if let Some(c) = self.files.borrow().get(path)
             && c.size == size
             && c.modified == modified
+            && !c.racy
         {
             return c.facts.clone();
         }
+        let read_at = SystemTime::now();
         let facts = Arc::new(read_facts(assets, path, size));
         self.files.borrow_mut().insert(
             path.to_string(),
             Stamped {
                 size,
                 modified,
+                racy: modified.is_some_and(|t| racy(t, read_at)),
                 facts: facts.clone(),
             },
         );
@@ -975,10 +1022,97 @@ mod tests {
         }
     }
 
+    /// Opens a file or folder so its times can be set (Windows opens
+    /// folders only with backup semantics, and needs the right to write
+    /// attributes).
+    fn open_for_times(path: &Path) -> std::fs::File {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            std::fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+                .unwrap()
+        }
+        #[cfg(not(windows))]
+        std::fs::File::open(path).unwrap()
+    }
+
+    /// Sets the modification time of each path (files before the folders
+    /// holding them).
+    fn set_times(paths: &[PathBuf], time: SystemTime) {
+        for p in paths {
+            open_for_times(p).set_modified(time).unwrap();
+        }
+    }
+
+    #[test]
+    fn times_close_to_a_read_are_racy() {
+        let read = SystemTime::now();
+        let ms = Duration::from_millis;
+        assert!(racy(read, read));
+        assert!(racy(read - ms(15), read), "same NTFS tick");
+        assert!(racy(read - RACY_WINDOW, read));
+        assert!(!racy(read - RACY_WINDOW - ms(1), read));
+        assert!(racy(read + ms(500), read), "a little ahead");
+        assert!(
+            !racy(read + Duration::from_secs(3600), read),
+            "a wrong clock"
+        );
+        assert!(racy(SystemTime::UNIX_EPOCH, SystemTime::UNIX_EPOCH));
+    }
+
+    #[test]
+    fn a_change_within_the_time_resolution_is_seen() {
+        // File systems keep coarse times: two writes in one clock tick (15.6
+        // ms on NTFS) leave the same time behind. Simulated by a change of
+        // the same size whose times are written back afterwards.
+        let dir = tempfile::tempdir().unwrap();
+        let spawner = |name: &str| format!("fn on_start() {{\n    world.spawn(\"{name}\")\n}}\n");
+        write(dir.path(), "scripts/game.spk", "fn on_start() {\n}\n");
+        write(dir.path(), "scripts/spawner.spk", &spawner("Bxss"));
+        let stamped = [
+            dir.path().join("scripts/game.spk"),
+            dir.path().join("scripts/spawner.spk"),
+            dir.path().join("scripts"),
+            dir.path().to_path_buf(),
+        ];
+        let tick = SystemTime::now() - Duration::from_millis(100);
+        set_times(&stamped, tick);
+        let assets = FsAssetSource::new(dir.path());
+        static GENERATION: AtomicU64 = AtomicU64::new(0);
+        let index = NameIndex::with_generation(&GENERATION);
+        let open = World::new();
+        let src = "fn on_start() {\n    let b = world.find(\"Boss\")\n}\n";
+        let check = || find_warnings(&index, &assets, &[&open], "scripts/game.spk", src).len();
+        assert_eq!(check(), 1);
+        // Same size, same times, a new name.
+        write(dir.path(), "scripts/spawner.spk", &spawner("Boss"));
+        set_times(&stamped, tick);
+        assert!(
+            index.watch(&assets, dir.path()),
+            "the racy snapshot is read again"
+        );
+        assert_eq!(check(), 0);
+    }
+
     #[test]
     fn the_watcher_sees_files_other_programs_change_without_walking() {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "scripts/game.spk", "fn on_start() {\n}\n");
+        // Times well before the snapshot, which they can vouch for (see
+        // `a_change_within_the_time_resolution_is_seen` for times close to it).
+        set_times(
+            &[
+                dir.path().join("scripts/game.spk"),
+                dir.path().join("scripts"),
+                dir.path().to_path_buf(),
+            ],
+            SystemTime::now() - Duration::from_secs(60),
+        );
         let assets = Counting {
             inner: FsAssetSource::new(dir.path()),
             lists: AtomicUsize::new(0),

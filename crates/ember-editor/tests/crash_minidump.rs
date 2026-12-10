@@ -1,28 +1,61 @@
 //! Native crashes of the editor leave a minidump and a report in its
 //! configuration directory (`ember_runtime::crash::monitor`; the player's
 //! cases are covered by `ember-runtime/tests/crash_minidump.rs`). Linux
-//! only: the crash handler is untested on Windows and macOS.
-#![cfg(target_os = "linux")]
+//! and Windows (macOS shares the player's handler, tested there).
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::process::{Command, ExitStatus, Stdio};
+
+/// The configuration directory the editor uses under `root` (set through
+/// the environment variable that names it on this system).
+const CONFIG_VAR: &str = if cfg!(windows) {
+    "APPDATA"
+} else {
+    "XDG_CONFIG_HOME"
+};
+/// `<CONFIG_VAR>/...` holding the editor's crash files.
+const CRASHES: &str = if cfg!(windows) {
+    "config/Ember/crashes"
+} else {
+    "config/ember/crashes"
+};
+
+/// Whether the editor died of an invalid memory access: SIGSEGV, or
+/// `EXCEPTION_ACCESS_VIOLATION` as the exit code on Windows.
+fn died_of_segfault(status: ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        status.signal() == Some(11)
+    }
+    #[cfg(windows)]
+    {
+        status.code() == Some(0xC000_0005_u32 as i32)
+    }
+}
+
+fn editor(root: &Path, crash: &str) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_ember-editor"))
+        .arg("--project")
+        .arg(root.join("game"))
+        .args(["--new", "--template", "empty", "--headless"])
+        .args(["--ember-crash-test", crash])
+        .env(CONFIG_VAR, root.join("config"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
 
 #[test]
 fn editor_segfault_leaves_a_minidump_and_report() {
     let root = tempfile::tempdir().unwrap();
     // `output` returns once the monitor, which shares stderr, exited too.
-    let out = Command::new(env!("CARGO_BIN_EXE_ember-editor"))
-        .arg("--project")
-        .arg(root.path().join("game"))
-        .args(["--new", "--template", "empty", "--headless"])
-        .args(["--ember-crash-test", "segv"])
-        .env("XDG_CONFIG_HOME", root.path().join("config"))
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let out = editor(root.path(), "segv");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.signal(), Some(11), "{:?}\n{stderr}", out.status);
-    let crashes = root.path().join("config/ember/crashes");
+    assert!(died_of_segfault(out.status), "{:?}\n{stderr}", out.status);
+    let crashes = root.path().join(CRASHES);
     let mut names: Vec<String> = std::fs::read_dir(&crashes)
         .unwrap_or_else(|e| panic!("no {crashes:?}: {e}\n{stderr}"))
         .flatten()
@@ -40,7 +73,11 @@ fn editor_segfault_leaves_a_minidump_and_report() {
     let text = std::fs::read_to_string(crashes.join(report)).unwrap();
     for needle in [
         "Ember Editor crashed",
-        "Native crash: SIGSEGV (invalid memory access) at address 0x10",
+        if cfg!(windows) {
+            "Native crash: EXCEPTION_ACCESS_VIOLATION (invalid memory access) at address 0x10"
+        } else {
+            "Native crash: SIGSEGV (invalid memory access) at address 0x10"
+        },
         &format!("Minidump:       {dump}"),
     ] {
         assert!(text.contains(needle), "missing {needle:?} in\n{text}");
@@ -50,20 +87,9 @@ fn editor_segfault_leaves_a_minidump_and_report() {
 #[test]
 fn unknown_crash_test_kind_is_an_error() {
     let root = tempfile::tempdir().unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_ember-editor"))
-        .arg("--project")
-        .arg(root.path().join("game"))
-        .args(["--new", "--template", "empty", "--headless"])
-        .args(["--ember-crash-test", "nope"])
-        .env("XDG_CONFIG_HOME", root.path().join("config"))
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let out = editor(root.path(), "nope");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("segv, abort or panic-abort"), "{stderr}");
-    assert!(
-        !root.path().join("config/ember/crashes").exists(),
-        "nothing written"
-    );
+    assert!(!root.path().join(CRASHES).exists(), "nothing written");
 }

@@ -51,12 +51,32 @@ pub(super) fn attach(
     // the system calls listed in the module docs (no allocation, locks,
     // formatting or panics), which is async-signal-safe.
     let event = unsafe { crash_handler::make_crash_event(move |cx| on_crash(client, cx)) };
+    // Keep the MinGW stand-in for `_invoke_watson` (below) in the link: a
+    // linker scans this crate's archive before `crash-handler`'s, so the
+    // object defining it must already be pulled in by a real reference.
+    #[cfg(all(windows, target_env = "gnu"))]
+    std::hint::black_box(_invoke_watson as extern "C" fn() -> !);
     let handler = CrashHandler::attach(event)?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     handler.set_ptracer(Some(monitor_pid));
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let _ = monitor_pid;
     Ok(handler)
+}
+
+/// The CRT's last-resort exit for invalid parameters, which
+/// `crash-handler`'s invalid-parameter handler calls when no earlier
+/// handler exists. The Universal CRT of MSVC builds exports it; MinGW-w64's
+/// `msvcrt` import library does not, so without this definition every
+/// `x86_64-pc-windows-gnu` program that links `crash-handler` (the player,
+/// the editor, `ember-ctl`) fails to link with "undefined reference to
+/// `_invoke_watson`". Like the CRT's own it ends the process at once with
+/// a fail-fast (`std::process::abort` is `__fastfail` on Windows), which no
+/// handler intercepts.
+#[cfg(all(windows, target_env = "gnu"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn _invoke_watson() -> ! {
+    std::process::abort()
 }
 
 /// The crash callback (see the module docs for what it may do).

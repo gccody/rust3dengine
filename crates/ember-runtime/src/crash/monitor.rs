@@ -39,15 +39,19 @@
 //! text reports they are not scrubbed of user paths; players attach them to
 //! bug reports deliberately.
 //!
-//! Platforms: Linux and macOS are tested (`tests/crash_minidump.rs` crashes
-//! a real player with a segmentation fault, an abort and a panic followed by
-//! an abort). On macOS the crash is a Mach exception (`EXC_BAD_ACCESS`; an
-//! abort arrives as `EXC_SOFTWARE` with the signal), the crashing thread is
-//! named the way the minidump names it, and the system's crash reporter
-//! still writes its own `.ips` report after the monitor's. Windows compiles
-//! and uses the same crates (an exception filter) but is untested; there
-//! `std::process::abort` uses `__fastfail`, which bypasses every handler, so
-//! only access violations and similar exceptions produce minidumps.
+//! Platforms: Linux, macOS and Windows are tested (`tests/crash_minidump.rs`
+//! crashes a real player with a segmentation fault, an abort and a panic
+//! followed by an abort). On macOS the crash is a Mach exception
+//! (`EXC_BAD_ACCESS`; an abort arrives as `EXC_SOFTWARE` with the signal),
+//! the crashing thread is named the way the minidump names it, and the
+//! system's crash reporter still writes its own `.ips` report after the
+//! monitor's. On Windows the crash is a structured exception caught by an
+//! exception filter; `MiniDumpWriteDump` writes straight into the file
+//! (the monitor reads it back for the thread name and the faulting data
+//! address, which Windows keeps in the exception's parameters), and
+//! `std::process::abort` uses `__fastfail`, which bypasses every handler,
+//! so only access violations and similar exceptions produce minidumps
+//! (an abort, also after a panic, leaves the panic report only).
 //! If the monitor cannot start, the game runs as before (panic reports
 //! only) and logs a warning.
 
@@ -548,10 +552,15 @@ fn crash_name(code: u32) -> (Option<&'static str>, &'static str) {
         .map_or((None, "crash code"), |(_, name, what)| (Some(*name), *what))
 }
 
+/// Windows' `EXCEPTION_ACCESS_VIOLATION`.
+const WINDOWS_ACCESS_VIOLATION: u32 = 0xC000_0005;
+/// Windows' `EXCEPTION_IN_PAGE_ERROR`.
+const WINDOWS_IN_PAGE_ERROR: u32 = 0xC000_0006;
+
 /// Whether the crash's address is meaningful (memory access faults).
 fn fault_has_address(code: u32) -> bool {
     if cfg!(target_os = "windows") {
-        false
+        matches!(code, WINDOWS_ACCESS_VIOLATION | WINDOWS_IN_PAGE_ERROR)
     } else if cfg!(target_os = "macos") {
         code == 1
     } else {
@@ -594,6 +603,30 @@ fn exception_address_offset(bytes: &[u8]) -> Option<usize> {
     // thread id (4), alignment (4), code (4), flags (4), record (8), address.
     let at = rva.checked_add(24)?;
     (at + 8 <= rva + size).then_some(at)
+}
+
+/// The data address a Windows access violation or in-page error faulted
+/// on: the exception record's `ExceptionInformation[1]` (`[0]` says read,
+/// write or execute). Windows minidumps keep the faulting *instruction* in
+/// `ExceptionAddress`, and the exception filter's message carries no
+/// address, so the report takes it from here. `None` for other exceptions
+/// and anything malformed.
+fn dump_fault_address(bytes: &[u8]) -> Option<u64> {
+    let (rva, size) = stream_location(bytes, EXCEPTION_STREAM)?;
+    // thread id (4), alignment (4), then MINIDUMP_EXCEPTION: code (4),
+    // flags (4), record (8), address (8), parameter count (4), alignment
+    // (4), 15 parameters (8 each).
+    let code = u32_le(bytes, rva.checked_add(8)?)?;
+    if !matches!(code, WINDOWS_ACCESS_VIOLATION | WINDOWS_IN_PAGE_ERROR) {
+        return None;
+    }
+    let parameters = u32_le(bytes, rva + 32)?;
+    let at = rva + 48;
+    if parameters < 2 || at + 8 > rva + size {
+        return None;
+    }
+    let b = bytes.get(at..at + 8)?;
+    Some(u64::from_le_bytes(b.try_into().ok()?))
 }
 
 /// The crashing thread's id as the minidump records it (the exception
@@ -663,6 +696,21 @@ fn fix_exception_address(file: &mut File, bytes: &[u8], crash: &CrashSignal) -> 
     Ok(())
 }
 
+/// Largest minidump [`read_dump`] reads back (the monitor's dumps are a
+/// few hundred KB to a few MB).
+const MAX_DUMP_READ: u64 = 64 << 20;
+
+/// The bytes of a minidump just written to `path`, when the writer did not
+/// return them (Windows); `None` if it cannot be read or is implausibly
+/// large.
+fn read_dump(path: &Path) -> Option<Vec<u8>> {
+    let len = std::fs::metadata(path).ok()?.len();
+    if len > MAX_DUMP_READ {
+        return None;
+    }
+    std::fs::read(path).ok()
+}
+
 /// The crashing thread's name, read while the crashed process waits.
 fn thread_name(pid: u32, thread: u32) -> Option<String> {
     if !cfg!(any(target_os = "linux", target_os = "android")) {
@@ -690,13 +738,20 @@ struct MonitorState {
 }
 
 impl MonitorState {
-    /// Names the crashing thread the way the written minidump does: its id
-    /// there, and its name from the dump where `/proc` gave none (macOS,
-    /// Windows).
-    fn name_thread_from_dump(&mut self, dump: &[u8]) {
+    /// Completes the crash from the written minidump: names the crashing
+    /// thread the way the dump does (its id there, and its name from the
+    /// dump where `/proc` gave none: macOS, Windows), and on Windows takes
+    /// the faulting data address from it ([`dump_fault_address`]).
+    fn complete_from_dump(&mut self, dump: &[u8]) {
         let Some(crash) = self.crash.as_mut() else {
             return;
         };
+        if cfg!(target_os = "windows")
+            && crash.address == 0
+            && let Some(address) = dump_fault_address(dump)
+        {
+            crash.address = address;
+        }
         let Some(thread) = dump_crashing_thread(dump) else {
             return;
         };
@@ -830,9 +885,15 @@ impl ServerHandler for MonitorHandler {
         let time = pending.as_ref().map_or_else(super::unix_now, |p| p.0);
         let outcome = match (result, pending) {
             (Ok(binary), Some((time, part, path))) => {
-                let contents = binary.contents.as_deref();
+                // Windows' `MiniDumpWriteDump` writes straight into the
+                // file and hands back no bytes: read them back from there.
+                let read_back = match binary.contents {
+                    Some(_) => None,
+                    None => read_dump(&part),
+                };
+                let contents = binary.contents.as_deref().or(read_back.as_deref());
                 if let Some(bytes) = contents {
-                    state.name_thread_from_dump(bytes);
+                    state.complete_from_dump(bytes);
                 }
                 let crash = state.crash;
                 match self.finish_dump(binary.file, contents, crash.as_ref(), &part, &path) {
@@ -1231,6 +1292,84 @@ mod tests {
             text.contains("Thread:         main (thread id 6659)"),
             "{text}"
         );
+
+        // A writer that returns no bytes (Windows' `MiniDumpWriteDump`
+        // writes straight into the file): the dump is read back from there.
+        let dir = tempfile::tempdir().unwrap();
+        let handler = MonitorHandler::new(args(dir.path()));
+        handler.on_message(MSG_CRASH, crash_bytes(11, 1, 0, 0x10));
+        let (mut file, part) = handler.create_minidump_file().unwrap();
+        file.write_all(&fake_minidump_with_threads(7720, &[(7720, "main")]))
+            .unwrap();
+        handler.on_minidump_created(Ok(MinidumpBinary {
+            file,
+            path: part,
+            contents: None,
+        }));
+        let text =
+            std::fs::read_to_string(&reports(&dir.path().join("crashes"), "txt")[0]).unwrap();
+        assert!(
+            text.contains("Thread:         main (thread id 7720)"),
+            "{text}"
+        );
+    }
+
+    /// [`fake_minidump`] whose exception record is a Windows exception
+    /// `code` with `parameters` (`ExceptionInformation`).
+    fn fake_windows_minidump(code: u32, parameters: &[u64]) -> Vec<u8> {
+        let mut b = fake_minidump(0x7ff6_1234_5678);
+        b[56 + 8..56 + 12].copy_from_slice(&code.to_le_bytes());
+        let count = u32::try_from(parameters.len()).unwrap();
+        b[56 + 32..56 + 36].copy_from_slice(&count.to_le_bytes());
+        for (i, p) in parameters.iter().enumerate() {
+            b[56 + 40 + i * 8..56 + 48 + i * 8].copy_from_slice(&p.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn reads_the_windows_fault_address_from_the_minidump() {
+        // A write (1) to 0x10: the address is the second parameter, not
+        // the faulting instruction in `ExceptionAddress`.
+        let dump = fake_windows_minidump(WINDOWS_ACCESS_VIOLATION, &[1, 0x10]);
+        assert_eq!(dump_fault_address(&dump), Some(0x10));
+        let dump = fake_windows_minidump(WINDOWS_IN_PAGE_ERROR, &[0, 0xdead_0000, 0xC000_009C]);
+        assert_eq!(dump_fault_address(&dump), Some(0xdead_0000));
+        // Other exceptions, missing parameters and malformed dumps: none.
+        let breakpoint = fake_windows_minidump(0x8000_0003, &[1, 0x10]);
+        assert_eq!(dump_fault_address(&breakpoint), None);
+        let short = fake_windows_minidump(WINDOWS_ACCESS_VIOLATION, &[1]);
+        assert_eq!(dump_fault_address(&short), None);
+        let full = fake_windows_minidump(WINDOWS_ACCESS_VIOLATION, &[1, 0x10]);
+        assert_eq!(dump_fault_address(&full[..56 + 50]), None, "cut off");
+        assert_eq!(dump_fault_address(&fake_minidump(0)), None, "code 0");
+        assert_eq!(dump_fault_address(b"MDMP"), None);
+
+        // On Windows the report names the address of the access.
+        let dir = tempfile::tempdir().unwrap();
+        let handler = MonitorHandler::new(args(dir.path()));
+        handler.on_message(MSG_CRASH, crash_bytes(WINDOWS_ACCESS_VIOLATION, 0, 8408, 0));
+        let (mut file, part) = handler.create_minidump_file().unwrap();
+        let dump = fake_windows_minidump(WINDOWS_ACCESS_VIOLATION, &[1, 0x10]);
+        file.write_all(&dump).unwrap();
+        handler.on_minidump_created(Ok(MinidumpBinary {
+            file,
+            path: part,
+            contents: Some(dump),
+        }));
+        let text =
+            std::fs::read_to_string(&reports(&dir.path().join("crashes"), "txt")[0]).unwrap();
+        if cfg!(target_os = "windows") {
+            assert!(
+                text.contains(
+                    "Native crash: EXCEPTION_ACCESS_VIOLATION (invalid memory access) at address 0x10"
+                ),
+                "{text}"
+            );
+        } else {
+            // Elsewhere the code is not a crash code and has no address.
+            assert!(!text.contains("at address"), "{text}");
+        }
     }
 
     #[test]
