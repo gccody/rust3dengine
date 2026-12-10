@@ -364,4 +364,64 @@ fn box_piles_match_on_every_thread_count() {
     let one = run(1);
     assert_eq!(one, run(2), "2 threads");
     assert_eq!(one, run(4), "4 threads");
+    assert_eq!(one, run(20), "20 threads");
+}
+
+/// Ember: a pile dense enough for the block layout (150 boxes spawned into one spot, each
+/// touching all others: 149 colors), next to piles too small to split, solves to the same bits
+/// on 1, 3, 4 and 20 threads, and the layout is used whatever the thread count.
+#[test]
+#[cfg(all(feature = "dim3", feature = "parallel"))]
+fn dense_piles_use_blocks_on_every_thread_count() {
+    use crate::alloc_prelude::*;
+    use crate::pipeline::PhysicsWorld;
+
+    fn run(num_threads: usize) -> Vec<u32> {
+        let mut world = PhysicsWorld::new();
+        world.configure_thread_pool(num_threads).unwrap();
+        world.integration_parameters.num_position_iterations = 2;
+        world.integration_parameters.position_correction_factor = 0.5;
+        world.insert(
+            RigidBodyBuilder::fixed().translation(Vector::new(0.0, -0.5, 0.0)),
+            ColliderBuilder::cuboid(50.0, 0.5, 50.0),
+        );
+        let mut seed = 11u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / 16_777_216.0
+        };
+        for (pile, bodies) in [150, 6, 9, 5].into_iter().enumerate() {
+            for _ in 0..bodies {
+                let at = Vector::new(
+                    pile as f32 * 18.0 + rnd() * 0.2,
+                    5.0 + rnd() * 0.2,
+                    rnd() * 0.2,
+                );
+                world.insert(
+                    RigidBodyBuilder::dynamic().translation(at),
+                    ColliderBuilder::cuboid(0.5, 0.5, 0.5),
+                );
+            }
+        }
+        world.step();
+        assert!(
+            world.physics_pipeline.staged_solver.used_block_layout(),
+            "the first step of the pile should use blocks on {num_threads} threads"
+        );
+        for _ in 0..3 {
+            world.step();
+        }
+        let mut bits = Vec::new();
+        for (_, body) in world.bodies.iter() {
+            let (t, r) = (body.translation(), body.rotation());
+            assert!(t.is_finite(), "non-finite pose");
+            bits.extend([t.x, t.y, t.z, r.x, r.y, r.z, r.w].map(f32::to_bits));
+        }
+        bits
+    }
+
+    let one = run(1);
+    assert_eq!(one, run(3), "3 threads");
+    assert_eq!(one, run(4), "4 threads");
+    assert_eq!(one, run(20), "20 threads");
 }

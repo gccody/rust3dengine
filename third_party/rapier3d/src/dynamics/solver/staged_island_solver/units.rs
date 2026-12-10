@@ -30,7 +30,7 @@ use super::ChunkSegment;
 /// stage synchronization is cheap.
 const MIN_COLOR_STAGES: usize = 8;
 /// The estimated cost of one stage synchronization, in solved chunks.
-const STAGE_COST_CHUNKS: usize = 32;
+pub(super) const STAGE_COST_CHUNKS: usize = 32;
 /// Islands are packed into units of at least this many refs (tiny islands would otherwise
 /// fill their SIMD lanes alone).
 const MIN_UNIT_REFS: usize = 64;
@@ -45,6 +45,9 @@ pub(super) struct UnitLayout {
     /// The chunk-id range of each unit, in claim order (largest first). Empty when the step
     /// uses the color layout.
     pub(super) units: Vec<Range<usize>>,
+    /// The unit layout's single stage (all of `units`), in the shape of the block layout's
+    /// stages (see `blocks`).
+    pub(super) stages: Vec<Range<usize>>,
     /// The refs in unit-major order; the unit layout's segments point into it.
     refs: Vec<ContactRef>,
     /// The run (color layout segment) of each entry of `refs`.
@@ -88,6 +91,7 @@ impl UnitLayout {
         num_workers: usize,
     ) -> Option<usize> {
         self.units.clear();
+        self.stages.clear();
         if num_workers < 2 || color_ranges.len() < MIN_COLOR_STAGES {
             return None;
         }
@@ -274,6 +278,7 @@ impl UnitLayout {
             }
             self.units.push(first..next_chunk);
         }
+        self.stages.push(0..self.units.len());
         Some(next_chunk)
     }
 }
