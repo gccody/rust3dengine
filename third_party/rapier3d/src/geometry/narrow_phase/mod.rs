@@ -390,6 +390,10 @@ pub struct NarrowPhase {
     /// O(1) membership reconciliation. Edge-index shifts (pair/collider removal) are covered
     /// by the full rebuild those removals already force via `solver_graph_valid`.
     force_event_pos: Vec<u32>,
+    /// Workspace (Ember): each of [`Self::force_event_pairs`]' threshold and total force,
+    /// gathered on the thread pool before the serial event pass.
+    #[cfg_attr(feature = "serde-serialize", serde(skip))]
+    force_event_scratch: Vec<(crate::math::Real, crate::math::Real)>,
     /// Workspace: edges flagged for force-event membership reconciliation because a collider
     /// was user-modified this step (an `ActiveEvents`/threshold flip has no change flag
     /// and need not trigger a contact update, so it would otherwise go unnoticed mid-epoch).
@@ -452,6 +456,7 @@ impl NarrowPhase {
             solver_graph_dirty: Vec::new(),
             force_event_pairs: Vec::new(),
             force_event_pos: Vec::new(),
+            force_event_scratch: Vec::new(),
             force_event_flagged: Vec::new(),
             force_list_valid: false,
             solver_color_todo: Vec::new(),

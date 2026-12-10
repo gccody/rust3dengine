@@ -57,6 +57,17 @@ step two to three times Jolt's:
   together on the thread pool. `tests/pile_up_batches.rs` checks that only the
   overlapping pairs are left, findable from both colliders, on 1, 3 and 8
   threads alike. Removing the 109,000 pairs: 160–230 → 95–105 ms.
+* **Contact-force events read on the thread pool** (`geometry/narrow_phase/{solver_graph,mod}.rs`).
+  Every collider `ember-physics` creates asks for contact-force events (threshold 0: it
+  reports impacts when a pair's force first appears), so after each solve every touching
+  pair's colliders and manifold points were read on one thread to compare its total force
+  with its threshold, a few cache misses a pair. A settled pile has thousands of touching
+  pairs: 8,800 in `projects/physics_tests`' sixteen piles of boxes, where the pass cost
+  ~0.3 ms of a ~3 ms step. Lists of 1,024 pairs or more now gather the thresholds and
+  forces on the pool; the events and status updates stay serial, in list order, so the
+  events and results are unchanged (`pile_up_profile` with `PILEUP_EVENTS=1`, which
+  collects events like `ember-physics`: same poses, step 3.62 → 3.43 ms, solver 1.78 →
+  1.59 ms, medians of five interleaved runs on a loaded machine).
 * **Large batches of stale broad-phase pairs** (`geometry/broad_phase_bvh/{update,mod}.rs`).
   Each stale pair was removed from both colliders' adjacency lists by a linear
   search (O(degree)), 27–64 ms for the 109,000 pairs of a pile coming apart.

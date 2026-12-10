@@ -250,11 +250,24 @@ project README). The fixed problems are listed there; still open:
     time a step), against none for boxes and capsules. Rim against rim has no
     closed form; an iterative exact contact would have to beat EPA's
     convergence on the round side.
-* **Pile-ups stay compact once separated, so their median step is
-  0.1–1.9 ms above what it was** (position iterations remove overlap
-  without the velocity that used to scatter the bodies; the averages fell
-  20–43%). Jolt's medians are lower for the sphere and box islands (4.1
-  and 4.8 ms against 5.0 and 5.6 ms) and the sphere and capsule piles.
+* **Pile-ups stay compact once separated, so their median step is 0.1–1.9 ms
+  above what it was** (position iterations remove overlap without the
+  velocity that used to scatter the bodies; the averages fell 20–43%). Jolt's
+  medians are lower for the sphere and box islands (4.1 and 4.8 ms against
+  5.0 and 5.6 ms) and the sphere and capsule piles. A settled islands step
+  (`pile_up_profile` with `PILEUP_PILES=16 PILEUP_BODIES=200 PILEUP_SKIP=60
+  PILEUP_EVENTS=1`, 2026-12-09, loaded machine; `islands_step_profile` in
+  `crates/ember-runtime/tests/physics_tests.rs` gives the engine's side) takes
+  for the boxes ~3.4 ms in rapier: collision detection ~1.3 (broad phase 0.5,
+  narrow phase 0.7, 8,800 touching pairs), the solve ~1.6 (velocity
+  resolution ~1.3) and the update ~0.2; the engine adds the write-back
+  (~0.5 ms for 3,200 bodies, 0.4 of it the bodies' components). The contact-force
+  events every Ember collider asks for cost ~0.3 ms of it until they were
+  read on the thread pool (`third_party/README.md`; stage medians of the
+  islands 3–7% lower, the spheres' within the noise). Spheres take ~2.3 ms
+  (6,100 pairs). Ideas not tried: a resting-contact shortcut in the narrow
+  phase (most pairs barely move), fewer solver stages for small settled
+  islands.
 
 ## Bevy comparison (`projects/many_foxes`, 2026-12-07)
 
