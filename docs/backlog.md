@@ -166,8 +166,8 @@ Remaining after the r4-gameplay fixes:
 
 The port of Brackeys' Godot tutorial first ran at 1.36 ms per frame against
 Godot 4.3's 0.89 ms on the same flythrough (RTX 3080, 1280×720). After the
-frame-time work it runs at 0.834 ms against Godot's 0.873 ms (2026-12-05; see
-the project README). Gaps it showed:
+frame-time work it runs at 0.829 ms against Godot's 0.873 ms (Ember measured
+again 2026-12-10, Godot on 2026-12-05; see the project README). Gaps it showed:
 
 * **Wayland presentation without explicit sync serializes CPU and GPU**
   with vsync off: 1.044 ms per frame against 0.830 ms through Xwayland in
@@ -203,10 +203,12 @@ the project README). Gaps it showed:
 The port of Godot's 3D physics tests compares rapier with Jolt (see the
 project README). The fixed problems are listed there; still open:
 
-* **The first steps of a pile-up are still slower than Jolt's for the
-  sixteen piles** (298–1364 ms against 126–330 ms on 2026-12-07; the GPU
-  comparison has not been rerun since). Measured on 500 cylinders spawned
-  into a 0.2 m cube (`first_steps_of_a_pile_up`, 2026-12-10, load 2–5) the
+* **The first steps of a pile-up are still slower than Jolt's for three of
+  the five shapes of the sixteen piles** (worst step: capsules 274, convex
+  415, spheres 262 ms against Jolt's 165, 317, 126 ms; boxes level at 353
+  against 350, cylinders faster at 290 against 330; Ember's GPU benchmark of
+  2026-12-10 against Jolt's of 2026-12-07; Ember was at 298–1364 ms then).
+  Measured on 500 cylinders spawned into a 0.2 m cube (`first_steps_of_a_pile_up`, 2026-12-10, load 2–5) the
   first two steps take ~115 and ~60 ms. What is left of the first step on
   20 threads (`pile_up_profile` in `third_party/rapier3d/tests`): the solve
   (~43 ms: assembly 10, velocity resolution 32) and the narrow phase
@@ -263,7 +265,8 @@ project README). The fixed problems are listed there; still open:
   above what it was** (position iterations remove overlap without the
   velocity that used to scatter the bodies; the averages fell 20–43%). Jolt's
   medians are lower for the sphere and box islands (4.1 and 4.8 ms against
-  5.0 and 5.6 ms) and the sphere and capsule piles. A settled islands step
+  4.9 and 5.3 ms, 2026-12-10) and the sphere and capsule piles (0.67 and
+  1.14 ms against 1.01 and 1.28). A settled islands step
   (`pile_up_profile` with `PILEUP_PILES=16 PILEUP_BODIES=200 PILEUP_SKIP=60
   PILEUP_EVENTS=1`, 2026-12-09, loaded machine; `islands_step_profile` in
   `crates/ember-runtime/tests/physics_tests.rs` gives the engine's side) takes
@@ -277,6 +280,15 @@ project README). The fixed problems are listed there; still open:
   (6,100 pairs). Ideas not tried: a resting-contact shortcut in the narrow
   phase (most pairs barely move), fewer solver stages for small settled
   islands.
+* **Spawning the 20,000 boxes of the broadphase test got ~8% slower over
+  2026-12-08/10** (script time of `broadphase/add`: 79 ms at e5dea4f, 85 ms
+  at 43b7bf5, medians of three interleaved player runs of that test alone;
+  the README's 69.3 ms of 2026-12-09 did not reproduce on either build).
+  Not bisected: single runs at intermediate merges spread 83–87 ms, so the
+  ~6 ms step is within one run's noise (0.3 µs a spawned entity; a
+  suspect is bookkeeping added per edit since, such as the world's content
+  log). A headless `benchmark_stages` run with `PHYSICS_TESTS_TICKS` small,
+  repeated per merge, would pin it down.
 
 ## Bevy comparison (`projects/many_foxes`, 2026-12-07)
 
@@ -284,12 +296,13 @@ The port of Bevy's `many_foxes` stress test compares skeletal animation and
 skinning throughput with Bevy 0.20.1 (see the project README). The fixed
 problems are listed there.
 
-Ember is faster at both sizes (1.43 against 3.26 ms with 1000 foxes,
-8.90 against 11.54 ms with 5000). Its 5000-fox frame was extraction (2.3 ms)
-plus the simulation (6.0 ms), which hides the render thread (4.7 ms), when
-the GPU benchmark last ran (player profile, ten cores); extraction has
-since dropped to ~1.3 ms and the simulation to ~4.6 ms (headless profiles).
-What remains of those:
+Ember is faster at both sizes (1.28 against 3.26 ms with 1000 foxes,
+6.44 against 11.54 ms with 5000; Ember measured again 2026-12-10, Bevy on
+2026-12-07). Its 5000-fox frame was extraction (2.3 ms) plus the simulation
+(6.0 ms), which hid the render thread (4.7 ms), on 2026-12-08 (player
+profile, ten cores, 8.90 ms a frame); extraction has since dropped to
+~1.3 ms and the simulation to ~4.6 ms (headless profiles), and the frame
+to 6.44 ms. What remains of those:
 
 * **The crowd simulation is bound by memory traffic** (2026-12-09,
   `crowd_simulation_profile`, 5000 foxes, p50 on a loaded machine: 4.61 ms
@@ -356,14 +369,15 @@ What remains of those:
 
 The port of Godot's Truck Town demo compares raycast vehicles, joints and
 rendering with Godot 4.7.2 and Jolt (see the project README). Ember is
-ahead on every stage except two numbers:
+ahead on every stage except one number:
 
-* **Godot's median traffic step is lower** (0.37 against 0.49 ms in the
-  GPU benchmark; the averages are level at 0.50 and 0.49 because Godot's
+* **Godot's median traffic step is lower** (0.37 against 0.45 ms in the
+  GPU benchmark, Ember's measured again on 2026-12-10 and Godot's from
+  2026-12-08; Ember's average is lower, 0.45 against 0.50, because Godot's
   steps spike). Batched wheel casts and smaller narrow-phase blocks took
   Ember's headless step from 0.47 to 0.41 ms (`traffic_step` in
   `crates/ember-runtime/tests/truck_town.rs`, which prints the profiler's
-  breakdown; the GPU benchmark was not run again: no Godot on the machine).
+  breakdown) and its GPU benchmark median from 0.49 to 0.45 ms.
   What is left: rapier 0.15 ms (narrow phase ~0.09 ms: each car's box
   against the town's meshes, ~2.2 triangles and 0.5 contact points per
   car–mesh pair, ~0.8 µs a pair since the cheaper box–triangle tests of

@@ -105,14 +105,17 @@ projects/brackeys3d/tools/bench.sh path/to/Godot_v4.3-stable_linux.x86_64 /tmp/b
 
 Results (2026-12-05): RTX 3080, Linux, 1280×720, vsync off, presenting through
 Xwayland. Godot 4.3-stable Forward+ with Jolt; Ember release player. Each
-figure is the median of three runs.
+figure is the median of three runs. Ember's frame times were measured again
+on 2026-12-10 (same machine and method, median of five runs on an otherwise
+idle machine, main at 43b7bf5); Godot's are from the first run, since Godot
+was not run again.
 
 | | Godot 4.3 | Ember |
 |--|--:|--:|
-| average frame | 0.873 ms (1145 fps) | **0.834 ms** (1199 fps) |
-| p50 / p95 / p99 | 0.86 / 1.13 / 1.32 ms | **0.84 / 1.08 / 1.30 ms** |
+| average frame | 0.873 ms (1145 fps) | **0.829 ms** (1206 fps) |
+| p50 / p95 / p99 | 0.86 / 1.13 / 1.32 ms | **0.84 / 1.03 / 1.16 ms** |
 | max | 2.2 ms | 2.4 ms |
-| same, torch shadows off | 0.772 ms | **0.748 ms** |
+| same, torch shadows off | 0.772 ms | **0.732 ms** |
 | launch to 121st frame | 1.04 s | **0.98 s** |
 | peak memory (RSS) | 403 MB | **263 MB** |
 | shipped game | not measured (needs Godot's export templates) | 39 MB (34.5 MB player + 6 MB `.pak`) |

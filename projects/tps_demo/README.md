@@ -104,17 +104,20 @@ of detail).
 ### Results
 
 Three runs each on an RTX 3080 and an i9-10900KF (Linux, Godot 4.7.2,
-Forward+), averaged. Frame times in milliseconds, vsync off.
+Forward+), averaged. Frame times in milliseconds, vsync off. Ember's row was
+measured again on 2026-12-10 (median of five runs on an otherwise idle
+machine, main at 43b7bf5); Godot's is from its earlier run, since Godot was
+not run again.
 
 | Engine | Avg | p50 | p95 | p99 | Max | FPS |
 |--------|----:|----:|----:|----:|----:|----:|
 | Godot | 2.385 | 2.340 | 3.060 | 3.643 | 4.648 | 419 |
-| Ember | **1.261** | **1.143** | **1.898** | **2.078** | **2.923** | **793** |
+| Ember | **1.227** | **1.140** | **1.780** | **2.000** | **2.913** | **815** |
 
-Ember renders the level with 47% less frame time (89% more frames per
-second) and steadier frames (four runs, 2026-12-09; Godot's numbers are
-from the same machine earlier). When the port landed, Ember trailed at 2.747 ms
-average against Godot's 2.459. The level has 1,150 unique meshes and about
+Ember renders the level with 49% less frame time (95% more frames per
+second) and steadier frames (it was 1.261 ms in four runs on 2026-12-09).
+When the port landed, Ember trailed at 2.747 ms average against Godot's
+2.459. The level has 1,150 unique meshes and about
 3,400 draw calls a frame, and the draw path was CPU-bound on the render and
 submit threads (the GPU needs about 1.3 ms).
 
