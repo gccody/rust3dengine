@@ -345,6 +345,10 @@ name = "pile_up_batches"
 path = "tests/pile_up_batches.rs"
 
 [[test]]
+name = "pile_up_profile"
+path = "tests/pile_up_profile.rs"
+
+[[test]]
 name = "pipeline_counters"
 path = "tests/pipeline_counters.rs"
 

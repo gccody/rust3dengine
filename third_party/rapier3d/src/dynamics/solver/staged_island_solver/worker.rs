@@ -324,9 +324,22 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
         let group_chunks_len = group.chunks.len();
         let all_updates = 0..group_chunks_len + num_joint_chunks + joint_builders.len();
 
+        // Ember: the last relax pass of a substep also runs the next substep's twist-friction
+        // contact updates (see `ContactWithTwistFrictionBuilder::relax_then_update`), so the
+        // warm-start stages after the first substep only warm-start. Only where the updates
+        // are fused into the warm-start stages (warm-starting on).
+        #[cfg(feature = "dim3")]
+        let relax_updates = ctx.use_twist
+            && params.warmstart_coefficient != 0.0
+            && params.num_internal_stabilization_iterations > 0;
+        #[cfg(not(feature = "dim3"))]
+        let relax_updates = false;
+
         for substep_id in 0..num_substeps {
             let is_last_substep = substep_id == num_substeps - 1;
             let solved_dt = substep_id as Real * params.dt;
+            // Whether the previous substep's relax pass already updated the contacts.
+            let contacts_updated = relax_updates && substep_id > 0;
 
             /*
              * Stage: apply velocity increments (parallel over claimed body slots).
@@ -575,19 +588,21 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                     if ctx.use_twist {
                         let builder = unsafe { &*ctx.twist_builders.add(chunk_id) };
                         let constraint = unsafe { &mut *ctx.twist_constraints.add(chunk_id) };
-                        let depth = bias_depth(
-                            [constraint.solver_vel1, constraint.solver_vel2],
-                            &constraint.im1,
-                            &constraint.im2,
-                        );
-                        builder.update(
-                            params,
-                            solved_dt,
-                            solver_bodies,
-                            multibodies,
-                            constraint,
-                            depth,
-                        );
+                        if !contacts_updated {
+                            let depth = bias_depth(
+                                [constraint.solver_vel1, constraint.solver_vel2],
+                                &constraint.im1,
+                                &constraint.im2,
+                            );
+                            builder.update(
+                                params,
+                                solved_dt,
+                                solver_bodies,
+                                multibodies,
+                                constraint,
+                                depth,
+                            );
+                        }
                         constraint.warmstart(solver_bodies);
                     }
                     if !ctx.use_twist {
@@ -620,19 +635,21 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                         if ctx.use_twist {
                             let builder = unsafe { &*ctx.twist_builders.add(chunk_id) };
                             let constraint = unsafe { &mut *ctx.twist_constraints.add(chunk_id) };
-                            let depth = bias_depth(
-                                [constraint.solver_vel1, constraint.solver_vel2],
-                                &constraint.im1,
-                                &constraint.im2,
-                            );
-                            builder.update(
-                                params,
-                                solved_dt,
-                                solver_bodies,
-                                multibodies,
-                                constraint,
-                                depth,
-                            );
+                            if !contacts_updated {
+                                let depth = bias_depth(
+                                    [constraint.solver_vel1, constraint.solver_vel2],
+                                    &constraint.im1,
+                                    &constraint.im2,
+                                );
+                                builder.update(
+                                    params,
+                                    solved_dt,
+                                    solver_bodies,
+                                    multibodies,
+                                    constraint,
+                                    depth,
+                                );
+                            }
                             constraint.warmstart(solver_bodies);
                         }
                         if !ctx.use_twist {
@@ -698,6 +715,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                         soft_warmstart,
                         params,
                         solved_dt,
+                        false,
                     )
                 };
             }
@@ -777,6 +795,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
              * Stages: solve without bias.
              */
             for stab_iter in 0..params.num_internal_stabilization_iterations {
+                let last_pass = stab_iter + 1 == params.num_internal_stabilization_iterations;
                 stage = unsafe {
                     solve_pass(
                         ctx,
@@ -789,6 +808,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                         None,
                         params,
                         solved_dt + params.dt,
+                        relax_updates && last_pass && !is_last_substep,
                     )
                 };
             }

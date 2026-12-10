@@ -8,7 +8,7 @@ use super::{
 #[cfg(feature = "block-solver")]
 use crate::dynamics::solver::contact_constraint::BLOCK_SOLVER_MIN_CONDITION;
 use crate::dynamics::solver::manifold_store::ManifoldStore;
-use crate::dynamics::solver::solver_body::SolverBodies;
+use crate::dynamics::solver::solver_body::{SolverBodies, SolverTransform};
 use crate::dynamics::solver::solver_contact_graph::ContactRef;
 use crate::dynamics::{IntegrationParameters, MultibodyJointSet, RigidBodySet};
 use crate::geometry::{ContactManifold, SimdSolverContact};
@@ -48,13 +48,11 @@ pub(crate) struct ContactWithTwistFrictionBuilder<N: ScalarType> {
     infos: [TwistContactPointInfos<N>; MAX_MANIFOLD_POINTS],
     local_friction_center1: N::Vector,
     local_friction_center2: N::Vector,
-    tangent_vel: N::Vector,
-    /// The contact normal in the first body's (com-centered) local frame, so
-    /// `update` can re-derive the world normal without touching the manifold.
-    local_n1: N::Vector,
-    /// The pair's restitution coefficient (needed by `update` to recompute the
-    /// restitution rhs seed).
-    restitution: N,
+    // Ember: upstream also kept the contact normal in the first body's frame, the
+    // restitution coefficient and a tangent velocity here. Nothing read the first two, and
+    // `generate` never wrote the tangent velocity (always zero: the zero-filled buffer), so
+    // they are gone; the substep updates move no contact point along the tangent velocity, as
+    // before.
 }
 
 impl ContactWithTwistFrictionBuilder<SimdReal> {
@@ -154,8 +152,6 @@ impl ContactWithTwistFrictionBuilder<SimdReal> {
         out_constraint.im2 = poses2.im;
         out_constraint.ii1 = poses1.ii;
         out_constraint.ii2 = poses2.ii;
-        out_builder.local_n1 = poses1.rotation.inverse() * force_dir1;
-        out_builder.restitution = restitution;
         out_constraint.solver_vel1 = ids1;
         out_constraint.solver_vel2 = ids2;
         out_constraint.manifold_id = manifold_id;
@@ -281,8 +277,6 @@ impl ContactWithTwistFrictionBuilder<SimdReal> {
 
                 out_constraint.normal_part[k].torque_dir1 = torque_dir1;
                 out_constraint.normal_part[k].torque_dir2 = torque_dir2;
-                out_constraint.normal_part[k].ii_torque_dir1 = ii_torque_dir1;
-                out_constraint.normal_part[k].ii_torque_dir2 = ii_torque_dir2;
                 // Inactive slots: zero warm-start impulse and effective mass ⇒
                 // the scalar normal solve is an exact no-op.
                 out_constraint.normal_part[k].impulse =
@@ -335,16 +329,12 @@ impl ContactWithTwistFrictionBuilder<SimdReal> {
 
             let ii_twist_dir1 = poses1.ii.transform_vector(force_dir1);
             let ii_twist_dir2 = poses2.ii.transform_vector(-force_dir1);
-            out_constraint.twist_part.rhs = SimdReal::zero();
             out_constraint.twist_part.r =
                 utils::simd_inv(ii_twist_dir1.gdot(force_dir1) + ii_twist_dir2.gdot(-force_dir1));
             out_constraint.twist_dists = twist_dists;
         }
 
         // Tangent part.
-        out_constraint.tangent_part.dp1 = dp1;
-        out_constraint.tangent_part.dp2 = dp2;
-
         let mut torque_dirs1 = [Default::default(); 2];
         let mut torque_dirs2 = [Default::default(); 2];
         let mut ii_torque_dirs1 = [Default::default(); 2];
@@ -378,8 +368,6 @@ impl ContactWithTwistFrictionBuilder<SimdReal> {
 
         out_constraint.tangent_part.torque_dir1 = torque_dirs1;
         out_constraint.tangent_part.torque_dir2 = torque_dirs2;
-        out_constraint.tangent_part.ii_torque_dir1 = ii_torque_dirs1;
-        out_constraint.tangent_part.ii_torque_dir2 = ii_torque_dirs2;
 
         out_constraint.tangent_part.r[2] = SimdReal::splat(2.0)
             * (ii_torque_dirs1[0].gdot(torque_dirs1[1]) + ii_torque_dirs2[0].gdot(torque_dirs2[1]));
@@ -449,8 +437,8 @@ impl ContactWithTwistFrictionBuilder<SimdReal> {
                 r: part.r,
                 torque_dir1: part.torque_dir1,
                 torque_dir2: part.torque_dir2,
-                ii_torque_dir1: part.ii_torque_dir1,
-                ii_torque_dir2: part.ii_torque_dir2,
+                ii_torque_dir1: constraint.ii1.transform_vector(part.torque_dir1),
+                ii_torque_dir2: constraint.ii2.transform_vector(part.torque_dir2),
             });
         correction.solve(
             constraint.dir1,
@@ -472,6 +460,43 @@ impl ContactWithTwistFrictionBuilder<SimdReal> {
         // `position_correction::bias_depth`; `-Real::MAX`: unlimited).
         bias_depth: SimdReal,
     ) {
+        let _ = solved_dt;
+        // Only the transform part of the poses is needed here: this gather does
+        // half the transposition work of a full pose gather.
+        let poses1 = bodies.gather_transforms(constraint.solver_vel1);
+        let poses2 = bodies.gather_transforms(constraint.solver_vel2);
+        let dists = self.separations(&poses1, &poses2, constraint);
+        self.update_from(params, &poses1, &poses2, &dists, constraint, bias_depth);
+    }
+
+    /// Each active point's current separation, from the solver poses.
+    #[inline]
+    fn separations(
+        &self,
+        poses1: &SolverTransform<SimdReal>,
+        poses2: &SolverTransform<SimdReal>,
+        constraint: &ContactWithTwistFriction<SimdReal>,
+    ) -> [SimdReal; MAX_MANIFOLD_POINTS] {
+        let mut dists = [SimdReal::zero(); MAX_MANIFOLD_POINTS];
+        let num = constraint.num_contacts as usize;
+        for (info, dist) in self.infos[..num].iter().zip(&mut dists) {
+            let p1 = poses1.transform_point(info.local_p1);
+            let p2 = poses2.transform_point(info.local_p2);
+            *dist = info.dist + (p1 - p2).gdot(constraint.dir1);
+        }
+        dists
+    }
+
+    /// [`Self::update`] from the poses and separations it gathered.
+    fn update_from(
+        &self,
+        params: &IntegrationParameters,
+        poses1: &SolverTransform<SimdReal>,
+        poses2: &SolverTransform<SimdReal>,
+        dists: &[SimdReal; MAX_MANIFOLD_POINTS],
+        constraint: &mut ContactWithTwistFriction<SimdReal>,
+        bias_depth: SimdReal,
+    ) {
         // Contacts touching a fixed body (world-attached side ⇒ solver-vel id `u32::MAX`)
         // use a stiffer "static" softness. Blend per lane with a 0/1 mask.
         let lane_static = |ii: usize| -> Real {
@@ -491,11 +516,6 @@ impl ContactWithTwistFrictionBuilder<SimdReal> {
         let max_corrective_velocity = SimdReal::splat(params.max_corrective_velocity());
         let warmstart_coeff = SimdReal::splat(params.warmstart_coefficient);
 
-        // Only the transform part of the poses is needed here: this gather does
-        // half the transposition work of a full pose gather.
-        let poses1 = bodies.gather_transforms(constraint.solver_vel1);
-        let poses2 = bodies.gather_transforms(constraint.solver_vel2);
-        let all_infos = &self.infos[..constraint.num_contacts as usize];
         let normal_parts = &mut constraint.normal_part[..constraint.num_contacts as usize];
         let tangent_part = &mut constraint.tangent_part;
         let twist_part = &mut constraint.twist_part;
@@ -508,45 +528,30 @@ impl ContactWithTwistFrictionBuilder<SimdReal> {
             constraint.dir1.gcross(constraint.tangent1),
         ];
 
-        let solved_dt = SimdReal::splat(solved_dt);
-        let tangent_delta = self.tangent_vel * solved_dt;
-
-        for (info, normal_part) in all_infos.iter().zip(normal_parts.iter_mut()) {
-            // NOTE: the tangent velocity is equivalent to an additional movement of the first body’s surface.
-            let p1 = poses1.transform_point(info.local_p1) + tangent_delta;
-            let p2 = poses2.transform_point(info.local_p2);
-            let dist = info.dist + (p1 - p2).gdot(constraint.dir1);
-
-            // Normal part.
-            {
-                // NOTE: `info.restitution_seed` is deliberately NOT part of the substep
-                // rhs (the speculative slack would truncate the bounce there):
-                // `Self::apply_restitution` applies it once, after all substeps.
-                let rhs_wo_bias = dist.simd_max(SimdReal::zero()) * inv_dt;
-                // No slop deadzone on the bias:
-                // `allowed_linear_error` is geometric slop, not a solver deadzone.
-                // A deadzone makes large piles settle deep, wedge, and creep.
-                let rhs_bias = (dist.simd_max(bias_depth) * erp_inv_dt)
-                    .simd_clamp(-max_corrective_velocity, SimdReal::zero());
-                let new_rhs = rhs_wo_bias + rhs_bias;
-
-                normal_part.rhs_wo_bias = rhs_wo_bias;
-                normal_part.rhs = new_rhs;
-                // Separated (speculative) points are solved rigidly: the
-                // touchdown is perfectly inelastic, which is what damps stack
-                // rocking. Only penetrating points get the soft treatment.
-                normal_part.cfm_factor =
-                    cfm_factor.select(dist.simd_le(SimdReal::zero()), SimdReal::splat(1.0));
-                // Bank the previous substep's impulse before the warm-start scaling (see the
-                // coulomb-friction `update`).
-                normal_part.impulse_accumulator += normal_part.impulse;
-                normal_part.impulse *= warmstart_coeff;
-            }
+        for (&dist, normal_part) in dists.iter().zip(normal_parts.iter_mut()) {
+            // NOTE: `info.restitution_seed` is deliberately NOT part of the substep
+            // rhs (the speculative slack would truncate the bounce there):
+            // `Self::apply_restitution` applies it once, after all substeps.
+            let rhs_wo_bias = dist.simd_max(SimdReal::zero()) * inv_dt;
+            // No slop deadzone on the bias:
+            // `allowed_linear_error` is geometric slop, not a solver deadzone.
+            // A deadzone makes large piles settle deep, wedge, and creep.
+            let rhs_bias = (dist.simd_max(bias_depth) * erp_inv_dt)
+                .simd_clamp(-max_corrective_velocity, SimdReal::zero());
+            // Separated (speculative) points are solved rigidly: the touchdown is perfectly
+            // inelastic, which is what damps stack rocking. Only penetrating points get the
+            // soft treatment (`ContactConstraintNormalPartSlim::cfm_factor`, from the rhs's
+            // sign).
+            normal_part.rhs = rhs_wo_bias + rhs_bias;
+            // Bank the previous substep's impulse before the warm-start scaling (see the
+            // coulomb-friction `update`).
+            normal_part.impulse_accumulator += normal_part.impulse;
+            normal_part.impulse *= warmstart_coeff;
         }
 
         // tangent parts.
         {
-            let p1 = poses1.transform_point(self.local_friction_center1) + tangent_delta;
+            let p1 = poses1.transform_point(self.local_friction_center1);
             let p2 = poses2.transform_point(self.local_friction_center2);
 
             for j in 0..DIM - 1 {
@@ -574,24 +579,50 @@ impl ContactWithTwistFrictionBuilder<SimdReal> {
         bodies: &SolverBodies,
         constraint: &mut ContactWithTwistFriction<SimdReal>,
     ) {
-        let inv_dt = SimdReal::splat(params.inv_dt());
+        let _ = solved_dt;
         let poses1 = bodies.gather_transforms(constraint.solver_vel1);
         let poses2 = bodies.gather_transforms(constraint.solver_vel2);
-        let all_infos = &self.infos[..constraint.num_contacts as usize];
+        let dists = self.separations(&poses1, &poses2, constraint);
+        Self::set_rhs_wo_bias(params, &dists, constraint);
+    }
+
+    fn set_rhs_wo_bias(
+        params: &IntegrationParameters,
+        dists: &[SimdReal; MAX_MANIFOLD_POINTS],
+        constraint: &mut ContactWithTwistFriction<SimdReal>,
+    ) {
+        let inv_dt = SimdReal::splat(params.inv_dt());
         let normal_parts = &mut constraint.normal_part[..constraint.num_contacts as usize];
-        let tangent_delta = self.tangent_vel * SimdReal::splat(solved_dt);
-
-        for (info, normal_part) in all_infos.iter().zip(normal_parts.iter_mut()) {
-            let p1 = poses1.transform_point(info.local_p1) + tangent_delta;
-            let p2 = poses2.transform_point(info.local_p2);
-            let dist = info.dist + (p1 - p2).gdot(constraint.dir1);
+        for (&dist, normal_part) in dists.iter().zip(normal_parts.iter_mut()) {
             // See `update`: the restitution seed is applied by `apply_restitution`, not here.
+            // With the constraint's `cfm_factor` at one, every point is solved rigidly.
             normal_part.rhs = dist.simd_max(SimdReal::zero()) * inv_dt;
-            normal_part.cfm_factor = SimdReal::splat(1.0);
         }
-
         constraint.cfm_factor = SimdReal::splat(1.0);
         constraint.tangent_part.rhs = constraint.tangent_part.rhs_wo_bias;
+    }
+
+    /// Ember: the last relax-pass solve of a substep followed by the next substep's
+    /// [`Self::update`], from one gather of the poses. Nothing moves the bodies between the
+    /// relax pass and the next substep's update, so both read the same separations, and the
+    /// update reads only this chunk's own impulses, which no other chunk writes: the results
+    /// are the bits of the separate passes, with one sweep over the builders and one gather of
+    /// the poses a substep instead of two.
+    #[allow(clippy::too_many_arguments)]
+    pub fn relax_then_update(
+        &self,
+        params: &IntegrationParameters,
+        bodies: &mut SolverBodies,
+        constraint: &mut ContactWithTwistFriction<SimdReal>,
+        solve_friction: bool,
+        bias_depth: SimdReal,
+    ) {
+        let poses1 = bodies.gather_transforms(constraint.solver_vel1);
+        let poses2 = bodies.gather_transforms(constraint.solver_vel2);
+        let dists = self.separations(&poses1, &poses2, constraint);
+        Self::set_rhs_wo_bias(params, &dists, constraint);
+        constraint.solve(bodies, true, solve_friction);
+        self.update_from(params, &poses1, &poses2, &dists, constraint, bias_depth);
     }
 
     /// Does any active point of this chunk hold a restitution seed (an approaching bouncy
@@ -628,6 +659,8 @@ impl ContactWithTwistFrictionBuilder<SimdReal> {
                 &constraint.dir1,
                 &constraint.im1,
                 &constraint.im2,
+                &constraint.ii1,
+                &constraint.ii2,
                 &mut solver_vel1,
                 &mut solver_vel2,
             );
@@ -685,6 +718,8 @@ impl ContactWithTwistFriction<SimdReal> {
                 &self.dir1,
                 &self.im1,
                 &self.im2,
+                &self.ii1,
+                &self.ii2,
                 &mut solver_vel1,
                 &mut solver_vel2,
             );
@@ -699,6 +734,8 @@ impl ContactWithTwistFriction<SimdReal> {
             tangents1,
             &self.im1,
             &self.im2,
+            &self.ii1,
+            &self.ii2,
             &mut solver_vel1,
             &mut solver_vel2,
         );
@@ -745,6 +782,9 @@ impl ContactWithTwistFriction<SimdReal> {
                         &self.dir1,
                         &self.im1,
                         &self.im2,
+                        &self.ii1,
+                        &self.ii2,
+                        self.cfm_factor,
                         &mut solver_vel1,
                         &mut solver_vel2,
                     );
@@ -755,6 +795,9 @@ impl ContactWithTwistFriction<SimdReal> {
                         &self.dir1,
                         &self.im1,
                         &self.im2,
+                        &self.ii1,
+                        &self.ii2,
+                        self.cfm_factor,
                         &mut solver_vel1,
                         &mut solver_vel2,
                     );
@@ -766,6 +809,9 @@ impl ContactWithTwistFriction<SimdReal> {
                     &self.dir1,
                     &self.im1,
                     &self.im2,
+                    &self.ii1,
+                    &self.ii2,
+                    self.cfm_factor,
                     &mut solver_vel1,
                     &mut solver_vel2,
                 );
@@ -811,6 +857,8 @@ impl ContactWithTwistFriction<SimdReal> {
                 tangents1,
                 &self.im1,
                 &self.im2,
+                &self.ii1,
+                &self.ii2,
                 tangent_limit,
                 &mut solver_vel1,
                 &mut solver_vel2,
@@ -989,18 +1037,16 @@ mod test {
                     uni.tangent_part.impulse[j].extract(ii)
                 );
             }
-            assert_eq!(
-                cm.tangent_part.dp1.x.extract(ii),
-                uni.tangent_part.dp1.x.extract(ii)
-            );
-            assert_eq!(
-                cm.tangent_part.dp1.y.extract(ii),
-                uni.tangent_part.dp1.y.extract(ii)
-            );
-            assert_eq!(
-                cm.tangent_part.dp1.z.extract(ii),
-                uni.tangent_part.dp1.z.extract(ii)
-            );
+            // The friction center's lever arm, through the tangent jacobians.
+            for j in 0..2 {
+                let (m, u) = (
+                    cm.tangent_part.torque_dir1[j],
+                    uni.tangent_part.torque_dir1[j],
+                );
+                assert_eq!(m.x.extract(ii), u.x.extract(ii));
+                assert_eq!(m.y.extract(ii), u.y.extract(ii));
+                assert_eq!(m.z.extract(ii), u.z.extract(ii));
+            }
 
             if count < 2 {
                 // Single-point lanes: no twist lever arm, no twist warm-start.
@@ -1018,5 +1064,133 @@ mod test {
                 }
             }
         }
+    }
+
+    /// Ember: four lanes of manifolds between pairs of distinct moving bodies, with `n`
+    /// penetrating or separated points each, and the bodies they act on.
+    fn moving_chunk(n: usize) -> (SolverBodies, [ContactManifold; SIMD_WIDTH]) {
+        use crate::dynamics::solver::solver_body::{SolverPose, SolverVel};
+        let mut bodies = SolverBodies::default();
+        for i in 0..2 * SIMD_WIDTH {
+            let f = i as Real + 1.0;
+            bodies.flags.push(0);
+            let mut vel = SolverVel::<Real>::default();
+            // The pairs of lanes 0 and 1 move into each other, those of lanes 2 and 3 apart.
+            let approach = if (i % 2 == 0) == (i / 2 < 2) {
+                -1.0
+            } else {
+                1.0
+            };
+            vel.linear = Vector::new(0.1 * f, approach, 0.05 * f);
+            vel.angular = Vector::new(-0.02 * f, 0.1, 0.03);
+            bodies.vels.push(vel);
+            bodies.poses.push(SolverPose {
+                rotation: crate::math::Rotation::from_scaled_axis(Vector::new(0.1 * f, -0.2, 0.3)),
+                translation: Vector::new(0.01 * f, 1.0 + 0.02 * f, -0.01 * f),
+                ii: parry::utils::SdpMatrix3::new(f, 0.1, 0.2, 2.0 * f, 0.3, 3.0 * f),
+                im: Vector::splat(1.0 / f),
+            });
+        }
+        let manifolds = core::array::from_fn(|lane| {
+            let mut m = test_manifold(n, lane as Real);
+            m.data.solver_body_ids = [2 * lane as u32, 2 * lane as u32 + 1];
+            for (k, contact) in m.data.solver_contacts.iter_mut().enumerate() {
+                // Alternately penetrating and separated points.
+                contact.anchor2.y += if k % 2 == 0 { 0.01 } else { -0.03 };
+            }
+            m
+        });
+        (bodies, manifolds)
+    }
+
+    fn vel_bits(bodies: &SolverBodies) -> std::vec::Vec<u32> {
+        bodies
+            .vels
+            .iter()
+            .flat_map(|v| {
+                [
+                    v.linear.x,
+                    v.linear.y,
+                    v.linear.z,
+                    v.angular.x,
+                    v.angular.y,
+                    v.angular.z,
+                ]
+            })
+            .map(Real::to_bits)
+            .collect()
+    }
+
+    /// Ember: `relax_then_update` gives exactly the bits of the relax-pass solve followed by a
+    /// separate `update` (the solver's order without the fusion).
+    #[test]
+    fn relax_then_update_matches_the_separate_passes() {
+        let params = IntegrationParameters::default();
+        let multibodies = MultibodyJointSet::new();
+        for n in [1, 3, MAX_MANIFOLD_POINTS] {
+            let (mut bodies, manifolds) = moving_chunk(n);
+            let refs: [&ContactManifold; SIMD_WIDTH] = core::array::from_fn(|ii| &manifolds[ii]);
+            let ids: [ContactRef; SIMD_WIDTH] = core::array::from_fn(|ii| ContactRef {
+                edge: ii as u32,
+                manifold: 0,
+            });
+            let mut builder: ContactWithTwistFrictionBuilder<SimdReal> =
+                unsafe { core::mem::zeroed() };
+            let mut constraint: ContactWithTwistFriction<SimdReal> = unsafe { core::mem::zeroed() };
+            ContactWithTwistFrictionBuilder::generate(
+                ids,
+                refs,
+                &RigidBodySet::new(),
+                &bodies,
+                &mut builder,
+                &mut constraint,
+            );
+            // A substep's biased half, so the impulses are not the warm-start ones.
+            let depth = SimdReal::splat(-0.02);
+            builder.update(&params, 0.0, &bodies, &multibodies, &mut constraint, depth);
+            constraint.warmstart(&mut bodies);
+            constraint.solve(&mut bodies, true, true);
+            for pose in &mut bodies.poses {
+                pose.translation.y -= 0.004;
+            }
+
+            let (mut bodies_a, mut a) = (SolverBodies::default(), constraint);
+            bodies_a.vels = bodies.vels.clone();
+            bodies_a.poses = bodies.poses.clone();
+            bodies_a.flags = bodies.flags.clone();
+            builder.update_rhs_wo_bias(&params, params.dt, &bodies_a, &mut a);
+            a.solve(&mut bodies_a, true, true);
+            builder.update(&params, params.dt, &bodies_a, &multibodies, &mut a, depth);
+
+            let mut b = constraint;
+            let before = vel_bits(&bodies);
+            builder.relax_then_update(&params, &mut bodies, &mut b, true, depth);
+            // Not vacuous: the relax solve pushed the bodies, the points bear loads.
+            assert_ne!(before, vel_bits(&bodies));
+            let loaded = b.normal_part[..n].iter().any(|part| {
+                part.impulse_accumulator
+                    .simd_gt(SimdReal::splat(1.0e-3))
+                    .any()
+            });
+            assert!(loaded, "{n} points");
+
+            assert_eq!(std::format!("{a:?}"), std::format!("{b:?}"), "{n} points");
+            assert_eq!(vel_bits(&bodies_a), vel_bits(&bodies), "{n} points");
+        }
+    }
+
+    /// Ember: the solver streams these from memory many times a step (see
+    /// `ContactConstraintNormalPartSlim`): keep them from growing back.
+    #[test]
+    fn twist_constraints_stay_compact() {
+        if SIMD_WIDTH != 4 {
+            return;
+        }
+        let constraint = core::mem::size_of::<ContactWithTwistFriction<SimdReal>>();
+        let builder = core::mem::size_of::<ContactWithTwistFrictionBuilder<SimdReal>>();
+        #[cfg(not(feature = "block-solver"))]
+        assert_eq!((constraint, builder), (1632, 608));
+        #[cfg(feature = "block-solver")]
+        assert_eq!((constraint, builder), (1760, 608));
     }
 }

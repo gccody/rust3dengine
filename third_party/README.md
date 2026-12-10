@@ -18,6 +18,11 @@ rm third_party/rapier3d/Cargo.lock
 # parry3d the same way, without --features parallel
 ```
 
+Built alone, rapier links the crates.io parry3d and its own release profile. To measure it
+as Ember builds it (e.g. `tests/pile_up_profile.rs`), add
+`--release --config 'patch.crates-io.parry3d.path="third_party/parry3d"' --config
+'profile.release.lto="thin"' --config 'profile.release.codegen-units=1'`.
+
 ## rapier3d 0.36.1 (Apache-2.0, `rapier3d/LICENSE`)
 
 Pile-ups: hundreds of bodies dropped onto each other at once
@@ -85,6 +90,32 @@ step two to three times Jolt's:
   nothing to ~100 MB, and zero-filling them (page faults included) took
   ~30 ms on one thread; from 4 MB, the fill runs in 256 KB blocks on the
   pool: ~3.5 ms.
+
+* **Contact constraints that stream fewer bytes**
+  (`dynamics/solver/contact_constraint/{contact_constraint_element,contact_with_twist_friction}.rs`,
+  `staged_island_solver/{solve,worker}.rs`). In a pile-up the twist-friction contact
+  constraints (the default friction model) are far larger than the caches (500 cylinders
+  spawned into one spot: 31,403 SIMD chunks, ~100 MB) and the solver sweeps them about
+  sixteen times a step, so the solve is bound by memory bandwidth from four threads on. A
+  chunk's constraint is now 1,632 bytes instead of 2,448 and its builder 608 instead of 720:
+  the inertia-weighted angular Jacobians are recomputed from the inverse inertias the
+  constraint already holds, a point's softness follows from the sign of its rhs, and fields
+  nothing read are gone (the points' unbiased rhs, the friction lever arms, the twist rhs,
+  always zero, and the builder's normal, restitution and tangent velocity, which upstream
+  never wrote: the substep updates added a zero). The last relax pass of a substep also runs
+  the next substep's contact update from the poses and separations it just gathered (nothing
+  moves the bodies in between), so the warm-start stages after the first substep no longer
+  sweep the builders. The results are bit-identical: `relax_then_update_matches_the_separate_passes`
+  compares the fused kernel with the separate passes, `twist_constraints_stay_compact` pins
+  the sizes, and `tests/pile_up_profile.rs` (the stage counters of a pile's first steps,
+  with the `profiler` feature) hashes the poses, which match the unpatched solver's. First
+  step of the 500 cylinders (median of 24, load ~5): solver 99 → 78 ms (velocity resolution
+  83 → 64 ms; on one thread 233 → 175 ms); `first_steps_of_a_pile_up` 177 → 162 ms
+  (boxes 182 → 164, spheres 159 → 149). Not kept: gathering the mass properties from the
+  solver bodies instead of storing them (another 288 bytes) took 9% more off the pile's
+  solve on 20 threads, nothing on 1 or 4, and cost Truck Town's rapier step 4%
+  (0.156 → 0.162 ms); storing the friction lever arms instead of their Jacobians
+  (96 bytes) measured as noise.
 
 * **Island units** (`staged_island_solver/units.rs`, new; `contact_stages` in
   `mod.rs`, used by `worker.rs` and `solve.rs`; chosen in `init.rs`). The colour

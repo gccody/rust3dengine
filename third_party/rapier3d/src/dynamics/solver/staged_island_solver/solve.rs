@@ -3,8 +3,12 @@
 //! soft-body colors/shape constraints/serial constraints, contact colors, then the worker-0 contact
 //! overflow (all completion-gated stages).
 
+use core::sync::atomic::Ordering;
+
 use crate::dynamics::IntegrationParameters;
 use crate::dynamics::solver::JointConstraintsSet;
+#[cfg(feature = "dim3")]
+use crate::dynamics::solver::contact_constraint::position_correction;
 use crate::math::Real;
 
 use super::{SharedCtx, contact_stages, stage_batch};
@@ -12,6 +16,10 @@ use super::{SharedCtx, contact_stages, stage_batch};
 /// One solve pass: joints (colored, then overflow + generic on worker 0), soft-body rows, then
 /// contact colors (parallel); returns the updated stage ordinal. `soft_update` updates the soft
 /// constraints from the poses first; `soft_warmstart` is `Some(coefficient)` to warm-start them.
+/// `then_update` (relax passes of twist-friction contacts only) runs the next substep's contact
+/// updates right after each chunk's solve (see
+/// `ContactWithTwistFrictionBuilder::relax_then_update`).
+#[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn solve_pass(
     ctx: &SharedCtx,
     group_index: usize,
@@ -23,7 +31,9 @@ pub(super) unsafe fn solve_pass(
     soft_warmstart: Option<Real>,
     params: &IntegrationParameters,
     solved_dt: Real,
+    then_update: bool,
 ) -> usize {
+    debug_assert!(!then_update || (wo_bias && ctx.use_twist));
     let group = &ctx.groups[group_index];
     let sync = ctx.sync;
     // Soft-body work of this group: the set is shared and immutable in shape during the solve, so
@@ -146,6 +156,18 @@ pub(super) unsafe fn solve_pass(
                 // from the current poses (reusing pre-integration separations
                 // destabilizes stack rocking).
                 let builder = unsafe { &*ctx.twist_builders.add(chunk_id) };
+                if then_update {
+                    let depth = position_correction::bias_depth(
+                        unsafe { &*ctx.any_deep }.load(Ordering::Relaxed),
+                        ctx.base_params,
+                        ctx.anchored,
+                        [c.solver_vel1, c.solver_vel2],
+                        &c.im1,
+                        &c.im2,
+                    );
+                    builder.relax_then_update(params, solver_bodies, c, solve_friction, depth);
+                    return;
+                }
                 builder.update_rhs_wo_bias(params, solved_dt, solver_bodies, c);
             }
             c.solve(solver_bodies, true, solve_friction);
