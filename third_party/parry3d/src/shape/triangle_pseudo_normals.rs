@@ -1,3 +1,4 @@
+// Modified for Ember: see third_party/README.md.
 use crate::math::Vector;
 
 #[cfg(feature = "alloc")]
@@ -16,6 +17,12 @@ use crate::{math::Vector3, query::details::NormalConstraints};
 //       still pointing outward (instead of inward or being empty).
 /// The pseudo-normals of a triangle providing approximations of its feature’s normal cones.
 #[derive(Clone, Debug)]
+// Modified for Ember: serializable, as the trimesh–shape contact workspace that caches them is.
+#[cfg_attr(feature = "serde-serialize", derive(Serialize, Deserialize))]
+#[cfg_attr(
+    feature = "rkyv",
+    derive(rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)
+)]
 pub struct TrianglePseudoNormals {
     /// The triangle’s face normal.
     pub face: Vector,

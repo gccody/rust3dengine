@@ -71,8 +71,13 @@ pub fn contact_manifold_cuboid_triangle<'a, ManifoldData, ContactData>(
      * Vector-Face cases.
      *
      */
+    // Modified for Ember: the triangle-specific test, bit-identical to the
+    // support-map one but with one rotation per cuboid axis instead of two.
+    #[cfg(feature = "dim2")]
     let sep1 =
         sat::cuboid_support_map_find_local_separating_normal_oneway(cuboid1, triangle2, pos12);
+    #[cfg(feature = "dim3")]
+    let sep1 = sat::cuboid_triangle_find_local_separating_normal_oneway(cuboid1, triangle2, pos12);
     if sep1.0 > prediction {
         manifold.clear();
         return;
@@ -145,8 +150,7 @@ pub fn contact_manifold_cuboid_triangle<'a, ManifoldData, ContactData>(
     // TODO: find a more efficient way of doing this.
     // Modified for Ember: a copy on the stack (manifolds hold up to four
     // points) instead of a heap clone per pair and step.
-    let old_manifold_points =
-        smallvec::SmallVec::<[_; 4]>::from_slice(&manifold.points);
+    let old_manifold_points = smallvec::SmallVec::<[_; 4]>::from_slice(&manifold.points);
     manifold.clear();
 
     PolygonalFeature::contacts(

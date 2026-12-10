@@ -342,10 +342,13 @@ ahead on every stage except two numbers:
   Ember's headless step from 0.47 to 0.41 ms (`traffic_step` in
   `crates/ember-runtime/tests/truck_town.rs`, which prints the profiler's
   breakdown; the GPU benchmark was not run again: no Godot on the machine).
-  What is left: rapier 0.18 ms (narrow phase ~0.09 ms: each car's box
+  What is left: rapier 0.15 ms (narrow phase ~0.09 ms: each car's box
   against the town's meshes, ~2.2 triangles and 0.5 contact points per
-  car–mesh pair, ~0.9 µs a pair; solver ~0.06 ms with its stage barriers
-  on four threads), the write-back 0.08 ms (bodies 0.03, wheels 0.02,
+  car–mesh pair, ~0.8 µs a pair since the cheaper box–triangle tests of
+  `third_party/README.md`, which took 15% off a pair but rapier's step only
+  from 0.154 to 0.151 ms; 70% of the triangles stop at the box's face axes,
+  16% at the triangle's normal, 8% at the edge axes, 5% are clipped; solver
+  ~0.06 ms with its stage barriers on four threads), the write-back 0.08 ms (bodies 0.03, wheels 0.02,
   transforms 0.02; writing the bodies' components in place instead of
   inserting them measured the same), the vehicle update 0.08 ms (casts
   ~0.05, the impulses 0.02), the sync 0.04 ms, and handing the step to the
@@ -354,10 +357,9 @@ ahead on every stage except two numbers:
   is slower, not faster (2026-12-09, `traffic_step`, two runs each, p50 of
   `physics: step`: 4 threads 0.28 ms, 3 and 2 threads 0.33 ms, 1 thread
   0.41 ms), and the calling thread cannot run the step itself: rapier's
-  parallel passes would then use the global pool. Ideas: keep the pool's
-  workers spinning across back-to-back steps (rayon has no such setting), a
-  cheaper cuboid–triangle manifold for boxes resting above a mesh. Measured
-  again on 2026-12-09: sync 0.042 ms (bodies 0.015, vehicles 0.016),
+  parallel passes would then use the global pool. Idea: keep the pool's
+  workers spinning across back-to-back steps (rayon has no such setting).
+  Measured again on 2026-12-09: sync 0.042 ms (bodies 0.015, vehicles 0.016),
   write-back 0.086 ms (bodies 0.030, wheels 0.019, transforms 0.027), the
   same. (The ~1.5 ms `sim: frame end` of `traffic_step` is the silent mock
   audio backend mixing a block of the cars' engine voices each frame, ~1 ms;

@@ -302,7 +302,8 @@ fn the_benchmark_plays_every_stage_and_quits() {
 
 /// The traffic stage's physics step, headless, with the profiler's
 /// breakdown (sync, wheel casts, rapier, write-back): one frame per 120 Hz
-/// tick. `TRUCK_TOWN_TICKS` sets the length (default 3600).
+/// tick. `TRUCK_TOWN_TICKS` sets the length (default 3600). Ends with the
+/// run's `pose_hash`, to check that a change keeps the simulation bit for bit.
 ///
 /// `cargo test --release -p ember-runtime --test truck_town -- --ignored --nocapture traffic_step`
 #[test]
@@ -339,6 +340,28 @@ fn traffic_step_profile() {
         }
     }
     eprintln!("{}", capture.summary_text());
+    eprintln!("pose_hash={:016x}", pose_hash(&sim));
+}
+
+/// An FNV-1a hash of every entity's transform bits, in ascending id order:
+/// equal across builds when a change keeps the simulation bit for bit.
+fn pose_hash(sim: &Simulation) -> u64 {
+    let world = &sim.state.world;
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for id in world.entities() {
+        let Some(t) = world.get::<ember_runtime::core::Transform>(id) else {
+            continue;
+        };
+        for v in t
+            .translation
+            .to_array()
+            .into_iter()
+            .chain(t.rotation.to_array())
+        {
+            hash = (hash ^ u64::from(v.to_bits())).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
 }
 
 /// What spawning each vehicle costs in the benchmark (its `spawn_ms`: the stage's
