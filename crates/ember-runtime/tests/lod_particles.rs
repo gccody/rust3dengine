@@ -274,16 +274,150 @@ fn level_hysteresis_is_remembered_per_view() {
     assert_eq!(live(&mut renderer, 11.9), Some(LodChoice::Level(2)));
 }
 
+/// Frames that keep their draws skip choosing the levels of rocks the camera cannot have
+/// changed (it stayed within their slack): along a walk back and forth with steps of every
+/// size, a change of field of view, an editor override and a moved rock, every rock draws
+/// what choosing every frame (`Lod::select` with the last frame's choice) would.
+#[test]
+fn kept_levels_match_choosing_every_frame() {
+    use ember_runtime::lod::{bounding_sphere, screen_size};
+    let Some(ctx) = gpu() else { return };
+    let assets = assets();
+    let (mut world, rock) = rock_world(assets.as_ref());
+    let mr = MeshRenderer::clone(&world.get::<MeshRenderer>(rock).unwrap());
+    let lod = Lod::clone(&world.get::<Lod>(rock).unwrap());
+    let mut rocks = vec![rock];
+    for i in 1..12 {
+        let e = world.spawn_named("Rock");
+        world
+            .insert(
+                e,
+                Transform {
+                    translation: Vec3::new(i as f32 * 1.7 - 9.0, 0.0, -(i as f32) * 2.3),
+                    ..Transform::default()
+                },
+            )
+            .unwrap();
+        world.insert(e, mr.clone()).unwrap();
+        world.insert(e, lod.clone()).unwrap();
+        rocks.push(e);
+    }
+    world.update_global_transforms();
+    let settings = dark_settings();
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut renderer = SceneRenderer::new(&ctx, format).unwrap();
+    let (w, h) = (32u32, 32u32);
+    let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("live view"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    // The camera walks away and back, in steps from 1 cm to 4 m.
+    let mut path = Vec::new();
+    let mut z = 2.0f32;
+    for step in 0..240 {
+        let size = [0.01, 0.05, 0.3, 1.0, 4.0][step / 12 % 5];
+        z += if step < 120 { size } else { -size };
+        path.push(z.max(0.5));
+    }
+    let mut previous: Vec<Option<LodChoice>> = vec![None; rocks.len()];
+    let mut seen = std::collections::HashSet::new();
+    for (frame, &z) in path.iter().enumerate() {
+        // The field of view narrows for a while, and one rock is previewed at level 1.
+        let fov = if (100..130).contains(&frame) {
+            0.3
+        } else {
+            0.8
+        };
+        let mut overrides = std::collections::BTreeMap::new();
+        if (150..170).contains(&frame) {
+            overrides.insert(rocks[3], 1u32);
+        }
+        renderer.set_lod_overrides(&overrides);
+        if frame == 60 {
+            world.get_mut::<Transform>(rocks[5]).unwrap().translation.z += 6.0;
+            world.update_global_transforms();
+        }
+        let camera = CameraDesc::look_at(
+            Vec3::new(0.3, 1.0, z),
+            Vec3::new(0.0, 0.5, -10.0),
+            fov,
+            0.1,
+            500.0,
+        );
+        renderer.render(
+            &ctx,
+            &world,
+            &settings,
+            assets.as_ref(),
+            camera,
+            &[],
+            &[],
+            &[],
+            &view,
+            w,
+            h,
+        );
+        for (k, &id) in rocks.iter().enumerate() {
+            let expected = match overrides.get(&id) {
+                Some(&level) => LodChoice::Level(level as usize),
+                None => {
+                    let bounds = renderer
+                        .local_bounds(&ctx, assets.as_ref(), &world, id)
+                        .unwrap();
+                    let transform = world.global_transform(id).matrix();
+                    let (centre, radius) = bounding_sphere(&bounds, &transform);
+                    let (size, distance) = screen_size(&camera, centre, radius);
+                    lod.select(size, distance, previous[k])
+                }
+            };
+            assert_eq!(
+                renderer.lod_choice(id),
+                Some(expected),
+                "frame {frame} (camera at {z}), rock {k}"
+            );
+            previous[k] = Some(expected);
+            seen.insert(expected);
+        }
+    }
+    assert!(seen.len() >= 3, "the walk crosses levels: {seen:?}");
+}
+
 /// Captures choose levels of detail from where they capture, not from the camera: an
 /// irradiance bake whose camera (at the volume's centre, inside the rock) draws the red
 /// LOD 0 sees the blue LOD 2 from its probes about eight metres away.
 #[test]
 fn captures_choose_levels_from_their_own_position() {
+    // Plain, and drawn by a custom shader (whose draws are resolved every frame).
+    for shader in [None, Some("builtin:wind")] {
+        captured_levels(shader);
+    }
+}
+
+fn captured_levels(shader: Option<&str>) {
     use ember_runtime::core::lighting::IrradianceVolume;
     use ember_runtime::renderer::BakeStatus;
     let Some(ctx) = gpu() else { return };
     let assets = assets();
     let (mut world, rock) = rock_world(assets.as_ref());
+    if let Some(shader) = shader {
+        let mut mr = world.get_mut::<MeshRenderer>(rock).unwrap();
+        mr.material.shader = Some(shader.into());
+        // Still: the wind sways nothing.
+        mr.material
+            .shader_params
+            .insert("strength".into(), Vec4::ZERO);
+    }
     let volume = world.spawn_named("Volume");
     world
         .insert(
@@ -323,7 +457,7 @@ fn captures_choose_levels_from_their_own_position() {
             lit += 1;
             assert!(
                 light.z > 1.5 * light.x && light.z > 1.2 * light.y,
-                "the probes see the blue level: {light}"
+                "the probes see the blue level ({shader:?}): {light}"
             );
         }
     }
@@ -970,6 +1104,100 @@ fn mesh_particle_cpu_cost() {
         eprintln!(
             "{count} mesh particles: {ms:.2} ms (empty {base:.2} ms) -> {:.3} ms per thousand",
             (ms - base) / f64::from(count) * 1000.0
+        );
+    }
+}
+
+/// CPU cost of choosing the camera's level of detail: extraction of a field of 4096 LOD
+/// rocks with a camera that moves every frame, against the same field without `Lod`
+/// components (whose draws are only kept); extraction only, the frames are rendered too.
+/// Prints the cost per `Lod` entity. Run with
+/// `cargo test --release -p ember-runtime --test lod_particles -- --ignored --nocapture lod_choice_cpu_cost`.
+#[test]
+#[ignore = "performance measurement"]
+fn lod_choice_cpu_cost() {
+    let Some(ctx) = gpu() else { return };
+    let assets = assets();
+    let settings = dark_settings();
+    const SIDE: i32 = 64;
+    let field = |with_lod: bool| {
+        let (mut world, rock) = rock_world(assets.as_ref());
+        let mr = MeshRenderer::clone(&world.get::<MeshRenderer>(rock).unwrap());
+        let lod = Lod::clone(&world.get::<Lod>(rock).unwrap());
+        world.despawn(rock).unwrap();
+        for x in 0..SIDE {
+            for z in 0..SIDE {
+                let e = world.spawn_named("Rock");
+                world
+                    .insert(
+                        e,
+                        Transform {
+                            translation: Vec3::new(x as f32 * 3.0, 0.0, -z as f32 * 3.0),
+                            ..Transform::default()
+                        },
+                    )
+                    .unwrap();
+                world.insert(e, mr.clone()).unwrap();
+                if with_lod {
+                    world.insert(e, lod.clone()).unwrap();
+                }
+            }
+        }
+        world.update_global_transforms();
+        world
+    };
+    let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("perf target"),
+        size: wgpu::Extent3d {
+            width: 320,
+            height: 180,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let measure = |world: &World, moving: bool| {
+        let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+        let mut times = Vec::new();
+        for frame in 0..130 {
+            let t = if moving { frame as f32 * 0.02 } else { 0.0 };
+            let camera = CameraDesc::look_at(
+                Vec3::new(90.0 + t, 6.0, 20.0 - t),
+                Vec3::new(96.0, 0.0, -96.0),
+                0.8,
+                0.1,
+                500.0,
+            );
+            let start = std::time::Instant::now();
+            let extracted =
+                renderer.extract_frame(&ctx, world, &settings, assets.as_ref(), camera, &[], &[]);
+            let cpu = start.elapsed().as_secs_f64();
+            let prepared = renderer.prepare_extracted(&ctx, &extracted, 320, 180);
+            let encoder = renderer.record(&ctx, prepared, &[], &view);
+            ctx.queue.submit([encoder.finish()]);
+            let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
+            if frame >= 30 {
+                times.push(cpu);
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        times[times.len() / 2] * 1000.0
+    };
+    let count = f64::from(SIDE * SIDE);
+    let plain = field(false);
+    let lods = field(true);
+    for moving in [false, true] {
+        let base = measure(&plain, moving);
+        let ms = measure(&lods, moving);
+        eprintln!(
+            "{} camera: {count} LOD rocks {ms:.3} ms, without Lod {base:.3} ms -> {:.3} µs per Lod entity",
+            if moving { "moving" } else { "still" },
+            (ms - base) / count * 1000.0
         );
     }
 }

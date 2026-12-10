@@ -147,5 +147,14 @@ Porting the demo drove these engine changes (each its own pull request):
   surface captures): triangles a frame 2.88 M -> 1.80 M, GPU time
   1.50 -> 1.06 ms, frame 1.61 -> 1.26 ms (same player, interleaved runs);
   a dynamic GI surface capture 0.75 -> 0.43 ms per probe. The simplifier
-  stops near 40% of the triangles on these hard-edged meshes, so they get
-  two levels.
+  stops near 40% of the triangles on these hard-edged meshes (their UV
+  seams), so they get two levels.
+* Capture faces list the draws in range of their capture point once per
+  probe, and bakes reuse prepared draws across probes: the 6 x 3 x 6
+  irradiance bake 326-340 -> 288-296 ms (291-306 before the levels of
+  detail), a reflection probe face's draw loop 41-53 us (63-67 before the
+  levels). The camera's level choice is kept while the camera stays within
+  the distance band where it stands: 0.11-0.22 -> 0.01 us per `Lod`
+  entity. Skinned and morphed `Lod` objects send every level to captures
+  too, sharing one joint palette. The benchmark frame is unchanged (1.238
+  -> 1.231 ms average, three interleaved runs).

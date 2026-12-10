@@ -571,9 +571,29 @@ struct DeformFrame {
     keeping: bool,
     /// Kept entities whose reservations were released since they were last all made.
     released: usize,
+    /// While the levels of detail of one entity are reserved (see [`Self::share_skin`]):
+    /// the entity, and the skin and palette slice its first skinned level reserved.
+    sharing: Option<(EntityId, Option<SharedSkin>)>,
+}
+
+/// A skin's palette reserved for one level of detail and shared by its other levels
+/// (see [`DeformFrame::share_skin`]).
+#[derive(Debug)]
+struct SharedSkin {
+    model: Arc<ImportedModel>,
+    skin: usize,
+    joint_offset: u32,
+    joint_count: u32,
 }
 
 impl DeformFrame {
+    /// Makes the following reservations of `id` (`Some`) share one palette per skin: the
+    /// levels of detail of a skinned entity bind the same skin, so one palette serves them
+    /// all (captures draw other levels than the camera, see [`CachedLod`]). `None` ends it.
+    fn share_skin(&mut self, id: Option<EntityId>) {
+        self.sharing = id.map(|id| (id, None));
+    }
+
     /// Forgets the reservations of the frame (keeping the buffers' capacity).
     fn reset(&mut self) {
         self.joint_len = 0;
@@ -673,7 +693,19 @@ impl DeformFrame {
             weight_offset: self.morph_weights.len() as u32,
             ..Deform::default()
         };
-        if let Some(skin_index) = n.skin.filter(|&s| s < model.skins.len())
+        let shared = match &self.sharing {
+            Some((entity, Some(s)))
+                if *entity == id && Arc::ptr_eq(&s.model, model) && n.skin == Some(s.skin) =>
+            {
+                Some((s.joint_offset, s.joint_count))
+            }
+            _ => None,
+        };
+        if let Some((offset, count)) = shared.filter(|_| skinned) {
+            // Another level of the same entity reserved this skin's palette.
+            deform.joint_offset = offset;
+            deform.joint_count = count;
+        } else if let Some(skin_index) = n.skin.filter(|&s| s < model.skins.len())
             && skinned
         {
             // The palette is computed after the extraction loop, many skins at once (see
@@ -698,6 +730,16 @@ impl DeformFrame {
                     .resize(self.joint_len, JointMatrix::IDENTITY);
             }
             deform.joint_count = count as u32;
+            if let Some((entity, slot @ None)) = &mut self.sharing
+                && *entity == id
+            {
+                *slot = Some(SharedSkin {
+                    model: Arc::clone(model),
+                    skin: skin_index,
+                    joint_offset: deform.joint_offset,
+                    joint_count: deform.joint_count,
+                });
+            }
         }
         if !n.weights.is_empty() {
             // One weight per morph target of the mesh: extra component values are ignored
@@ -893,6 +935,14 @@ struct RetainedDraws {
     /// Storage `entities` is merged into when entities start being drawn (kept for its
     /// capacity).
     spare: Vec<RetainedEntity>,
+    /// The level-of-detail state of the [`DrawKind::Lod`] entities (see
+    /// [`RetainedEntity::lod`]) and the free entries.
+    lods: Vec<RetainedLod>,
+    free_lods: Vec<u32>,
+    /// What every [`RetainedLod`] was made under: the camera's projection
+    /// ([`lod_camera_key`]) and [`SceneRenderer::lod_overrides_gen`]. A change makes them
+    /// all again.
+    lod_camera: Option<([u32; 2], u64)>,
 }
 
 impl RetainedDraws {
@@ -919,6 +969,14 @@ impl RetainedDraws {
         }
         self.hole_draws -= count as usize;
         Some(first)
+    }
+
+    /// Frees the [`RetainedLod`] of `entity` (an entity extracted again or removed).
+    fn forget_lod(&mut self, entity: &mut RetainedEntity) {
+        if entity.lod != NO_LOD {
+            self.free_lods.push(entity.lod);
+            entity.lod = NO_LOD;
+        }
     }
 
     /// Whether holes make up enough of the list that a full extraction should pack it.
@@ -1021,6 +1079,41 @@ struct RetainedEntity {
     kind: DrawKind,
     /// Its skin's [`SkinJob`] in the frame's deformation ([`NO_SKIN_JOB`]: none).
     skin_job: u32,
+    /// [`DrawKind::Lod`]: its entry in [`RetainedDraws::lods`] ([`NO_LOD`]: none yet).
+    lod: u32,
+}
+
+/// [`RetainedEntity::lod`] of an entity whose level of detail has no [`RetainedLod`].
+const NO_LOD: u32 = u32::MAX;
+
+/// How the camera's level of detail of a retained [`DrawKind::Lod`] entity was last
+/// chosen, so that frames can skip choosing it again.
+///
+/// The choice depends on the camera through its projection and its distance to the
+/// entity's bounding sphere only, and stands while that distance stays within the
+/// interval where [`Lod::select`] keeps it ([`crate::lod::choice_slack`]). So while the
+/// entity stays put, no cross-fade runs and the camera keeps its projection and stays
+/// within `slack` of `eye`, the choice, its draws and the hysteresis memory hold: a level
+/// full of such entities costs a distance test each per frame, not a selection with its
+/// cache and memory lookups (0.10 µs per entity, more under load).
+#[derive(Clone, Copy, Debug)]
+struct RetainedLod {
+    /// The entity's world transform the choice was made with.
+    transform: Mat4,
+    /// The camera position it was made from.
+    eye: Vec3,
+    /// How far the camera may move from `eye` before it must be made again (0: every
+    /// frame, e.g. while cross-fading or overridden by the editor).
+    slack: f32,
+}
+
+impl RetainedLod {
+    /// Whether the choice stands for a camera at `eye` (same projection, overrides and
+    /// entity transform: see [`RetainedDraws::lod_camera`]).
+    #[inline]
+    fn stands(&self, eye: Vec3) -> bool {
+        eye.distance_squared(self.eye) < self.slack * self.slack
+    }
 }
 
 /// How an entity's draws are made again by the next extraction (see [`RetainedDraws`]).
@@ -1128,6 +1221,12 @@ pub struct SceneRenderer {
     /// Editor previews: entities that always draw one level (see
     /// [`Self::set_lod_overrides`]).
     lod_overrides: BTreeMap<EntityId, u32>,
+    /// Bumped whenever `lod_overrides` change (retained choices made under others are
+    /// made again, see [`RetainedLod`]).
+    lod_overrides_gen: u64,
+    /// The entities an incremental extraction extracted again the slow way: their
+    /// hysteresis memory is replaced by this frame's (see [`LodMemory`]).
+    lod_redone: Vec<EntityId>,
     /// Fixed time step of level-of-detail cross-fades (see [`Self::set_lod_fade_step`]);
     /// `None` uses the time between live frames.
     lod_fade_step: Option<f32>,
@@ -1352,7 +1451,9 @@ fn fill_draws(draws: &mut Vec<DrawItem>, fills: &[CachedFill<'_>], owners: &[u32
 pub const SHADER_TIME_WRAP: f32 = 4096.0;
 
 /// Level of detail drawn per entity by a view's last frame (hysteresis) with its
-/// cross-fade, and this frame's.
+/// cross-fade, and this frame's: a full extraction chooses every entity's level into
+/// `next`, which then replaces `choices`; an incremental one chooses only those whose
+/// choice could have changed (see [`RetainedLod`]) and merges them into `choices`.
 #[derive(Debug, Default)]
 struct LodMemory {
     choices: IdMap<(LodChoice, Option<crate::lod::LodFade>)>,
@@ -1425,6 +1526,15 @@ impl LodSelector<'_> {
     }
 }
 
+/// What the levels of detail chosen for a camera depend on besides its position: its
+/// field of view or orthographic extent (see [`crate::lod::screen_size`]).
+fn lod_camera_key(camera: &CameraDesc) -> [u32; 2] {
+    [
+        camera.fov_y_radians.to_bits(),
+        camera.ortho_half_extent().map_or(u32::MAX, f32::to_bits),
+    ]
+}
+
 /// Which hysteresis memory an extraction uses (see `SceneRenderer::lod_views`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LodView {
@@ -1490,6 +1600,8 @@ impl SceneRenderer {
             lod_views: Default::default(),
             lod_view: LodView::Live,
             lod_overrides: BTreeMap::new(),
+            lod_overrides_gen: 0,
+            lod_redone: Vec::new(),
             lod_fade_step: None,
             lod_clock: None,
             lod_dt: 0.0,
@@ -1610,6 +1722,7 @@ impl SceneRenderer {
     pub fn set_lod_overrides(&mut self, overrides: &BTreeMap<EntityId, u32>) {
         if self.lod_overrides != *overrides {
             self.lod_overrides.clone_from(overrides);
+            self.lod_overrides_gen += 1;
         }
     }
 
@@ -2355,7 +2468,19 @@ impl SceneRenderer {
             .truncate(self.deform_frame.joint_len);
         self.deform_frame.pose(world);
         let memory = &mut self.lod_views[view as usize];
-        std::mem::swap(&mut memory.choices, &mut memory.next);
+        if redo == Redo::Done {
+            // Kept entities did not choose again unless their choice could change (see
+            // `RetainedLod`): their memory stands, and the entities extracted again take
+            // this frame's (or none, when they no longer have a level of detail).
+            for id in &self.lod_redone {
+                if !memory.next.contains_key(id) {
+                    memory.choices.remove(id);
+                }
+            }
+            memory.choices.extend(memory.next.drain());
+        } else {
+            std::mem::swap(&mut memory.choices, &mut memory.next);
+        }
         drop(meshes);
 
         let lights = ember_core::profiler::scope("extract: lights & effects");
@@ -2570,6 +2695,7 @@ impl SceneRenderer {
                     handle,
                     kind,
                     skin_job,
+                    lod: NO_LOD,
                 });
                 owners.extend(std::iter::repeat_n(fills.len() as u32, count));
                 fills.push(CachedFill {
@@ -2627,6 +2753,7 @@ impl SceneRenderer {
                     handle,
                     kind,
                     skin_job,
+                    lod: NO_LOD,
                 });
             }
             self.cache_hits = cached;
@@ -2655,6 +2782,9 @@ impl SceneRenderer {
             holes: BTreeMap::new(),
             hole_draws: 0,
             spare,
+            lods: Vec::new(),
+            free_lods: Vec::new(),
+            lod_camera: None,
         });
     }
 
@@ -2769,12 +2899,30 @@ impl SceneRenderer {
         // The fast way. Entities whose handle or cached draws turn out not to be what was
         // kept (which the logs should rule out) go the slow way.
         let mut demoted: Vec<EntityId> = Vec::new();
+        // The camera's levels of detail chosen in earlier frames stand while the camera
+        // keeps its projection and stays within their slack (see `RetainedLod`); a new
+        // projection or editor override makes them all again.
+        let lod_camera = (lod_camera_key(camera), self.lod_overrides_gen);
+        let lods_stand = retained.lod_camera == Some(lod_camera) && self.lod_overrides.is_empty();
+        retained.lod_camera = Some(lod_camera);
         {
             let globals = world
                 .ecs()
                 .view::<(&Uid, Option<&GlobalTransform>, hecs::Satisfies<&Skin>)>();
             for &i in &fast {
                 let e = retained.entities[i as usize];
+                // Not edited, so not moved (the change log names whatever moved, as for
+                // the rigid entities this loop does not visit).
+                if e.kind == DrawKind::Lod
+                    && lods_stand
+                    && !every_matrix
+                    && retained
+                        .lods
+                        .get(e.lod as usize)
+                        .is_some_and(|l| l.stands(camera.position))
+                {
+                    continue;
+                }
                 let Some((uid, global, skinned)) = globals.get(e.handle) else {
                     demoted.push(e.id);
                     continue;
@@ -2789,6 +2937,13 @@ impl SceneRenderer {
                     global.map_or(Mat4::IDENTITY, GlobalTransform::matrix)
                 };
                 if e.kind == DrawKind::Lod {
+                    let state = retained.lods.get(e.lod as usize);
+                    if lods_stand
+                        && state
+                            .is_some_and(|l| l.transform == transform && l.stands(camera.position))
+                    {
+                        continue;
+                    }
                     // The camera's level is chosen again, the views and capture ranges of
                     // every level follow.
                     let lod = self
@@ -2814,6 +2969,35 @@ impl SceneRenderer {
                         Some(lod.bounds),
                         &transform,
                     );
+                    // How far the camera may go before it must be chosen again (not while
+                    // a cross-fade runs or the editor overrides it).
+                    let slack = if chosen.1.is_none() && !self.lod_overrides.contains_key(&e.id) {
+                        let (centre, radius) = crate::lod::bounding_sphere(&lod.bounds, &transform);
+                        crate::lod::choice_slack(&lod.component, chosen.0, camera, centre, radius)
+                    } else {
+                        0.0
+                    };
+                    let state = RetainedLod {
+                        transform,
+                        eye: camera.position,
+                        slack,
+                    };
+                    match retained.lods.get_mut(e.lod as usize) {
+                        Some(kept) => *kept = state,
+                        None => {
+                            let slot = match retained.free_lods.pop() {
+                                Some(slot) => {
+                                    retained.lods[slot as usize] = state;
+                                    slot
+                                }
+                                None => {
+                                    retained.lods.push(state);
+                                    (retained.lods.len() - 1) as u32
+                                }
+                            };
+                            retained.entities[i as usize].lod = slot;
+                        }
+                    }
                     let first = e.first as usize;
                     // The draws are last frame's for this view: a still entity whose
                     // choice stands keeps them.
@@ -2897,13 +3081,19 @@ impl SceneRenderer {
         // stopped being drawn or changed whether it is volatile.
         let mut added: Vec<RetainedEntity> = Vec::new();
         let (mut removed, mut volatile_changed) = (false, false);
+        self.lod_redone.clear();
+        self.lod_redone.extend_from_slice(&slow);
         for id in slow {
             let index = retained.entities.binary_search_by_key(&id, |e| e.id).ok();
-            if let Some(i) = index
-                && retained.entities[i].kind == DrawKind::Deformed
-            {
-                // Its kept deformation is no longer its draws'.
-                self.deform_frame.release(retained.entities[i].skin_job);
+            if let Some(i) = index {
+                if retained.entities[i].kind == DrawKind::Deformed {
+                    // Its kept deformation is no longer its draws'.
+                    self.deform_frame.release(retained.entities[i].skin_job);
+                }
+                // Its level of detail is chosen again below.
+                let mut entry = retained.entities[i];
+                retained.forget_lod(&mut entry);
+                retained.entities[i] = entry;
             }
             let handle = world.handle(id);
             let drawn = handle
@@ -3002,6 +3192,7 @@ impl SceneRenderer {
                         handle,
                         kind,
                         skin_job,
+                        lod: NO_LOD,
                     };
                     match slot {
                         Some((i, old)) => {
@@ -3182,10 +3373,12 @@ impl SceneRenderer {
     }
 
     /// [`Self::resolve_renderable`] for a renderable with a [`Lod`] whose levels are all
-    /// rigid and loaded: appends the draws of every level (see [`CachedLod`]), placed for
-    /// this frame, and caches them unless a custom shader draws them. `None` (nothing
-    /// appended) for other renderables: deformed levels draw only the camera's choice (a
-    /// skin per level would cost a palette each), for captures too.
+    /// loaded: appends the draws of every level (see [`CachedLod`]), placed for this frame,
+    /// and caches them unless they deform (skin or morph targets: their deformation is
+    /// this frame's) or a custom shader draws them, which are resolved again every frame.
+    /// The levels of a skinned entity share one palette (they bind the same skin), so a
+    /// skinned object costs its extra levels' draws, not a skin each. `None` (nothing
+    /// appended) for other renderables.
     fn resolve_lod_levels(
         &mut self,
         ctx: &GpuContext,
@@ -3196,22 +3389,18 @@ impl SceneRenderer {
     ) -> Option<DrawKind> {
         let lod = lod?;
         let levels = lod.level_count();
+        let mut deforming = false;
         for level in 0..=levels {
-            let rigid = match lod.mesh(level, &mr.mesh)? {
-                MeshSource::Primitive(_) => true,
-                MeshSource::Gltf { path, node } => {
-                    let model = self.model(ctx, assets, path)?;
-                    model
-                        .nodes
-                        .get(*node)
-                        .is_none_or(|n| n.skin.is_none() && n.weights.is_empty())
-                }
-            };
-            if !rigid {
-                return None;
+            if let MeshSource::Gltf { path, node } = lod.mesh(level, &mr.mesh)? {
+                let model = self.model(ctx, assets, path)?;
+                deforming |= model
+                    .nodes
+                    .get(*node)
+                    .is_some_and(|n| n.skin.is_some() || !n.weights.is_empty());
             }
         }
         let bounds = self.mesh_bounds(ctx, assets, &mr.mesh)?;
+        self.deform_frame.share_skin(Some(id));
         let first = self.draws.len();
         let mut spans: Vec<LodSpan> = Vec::new();
         let mut last: Option<&MeshSource> = None;
@@ -3236,6 +3425,7 @@ impl SceneRenderer {
             });
             last = Some(mesh);
         }
+        self.deform_frame.share_skin(None);
         let cached = CachedLod {
             component: lod.clone(),
             bounds,
@@ -3256,7 +3446,7 @@ impl SceneRenderer {
         );
         cached.place(&mut self.draws[first..], transform, chosen, 0, None);
         let items = &self.draws[first..];
-        if items.iter().any(|d| d.material.custom.is_some()) {
+        if deforming || items.iter().any(|d| d.material.custom.is_some()) {
             self.draw_cache.remove(&id);
             return Some(DrawKind::Volatile);
         }
@@ -4083,6 +4273,10 @@ impl SceneRenderer {
             morph_weights: &self.deform_frame.morph_weights,
             reflection_probes: self.probes.descs(),
             area_lights: self.lighting.area_lights(),
+            // The capture storage prepared the last step's draws: a step over the same
+            // world prepares only what changed (every level of detail is a draw, so
+            // preparing them all again each step cost more than its faces' culling).
+            draw_changes: Some(self.delta.changes()),
             ..FrameDesc::new(camera, &render_settings)
         };
         let before = self.renderer.irradiance_bake_faces_done().unwrap_or(0);
@@ -4767,6 +4961,140 @@ mod tests {
         let mut bad = vec![JointMatrix::default(); 1];
         joint_palette_into(&mesh, &binds, |_| Some(Mat4::NAN), &mut bad);
         assert_eq!(bad, vec![JointMatrix::IDENTITY]);
+    }
+
+    #[test]
+    fn deform_reservations_share_a_skin_between_levels_of_detail() {
+        use ember_renderer::gltf_import::GltfSkin;
+        let node = |skin: Option<usize>, weights: Vec<f32>| ember_renderer::ImportedNode {
+            name: String::new(),
+            parent: None,
+            translation: Vec3::ZERO,
+            rotation: glam::Quat::IDENTITY,
+            scale: Vec3::ONE,
+            primitives: Vec::new(),
+            primitive_materials: Vec::new(),
+            skin,
+            weights,
+            visible: true,
+        };
+        let skin = GltfSkin {
+            joints: vec![0, 1, 2],
+            inverse_bind_matrices: vec![Mat4::IDENTITY; 3],
+            name: String::new(),
+            skeleton: None,
+        };
+        let model = Arc::new(ImportedModel {
+            // LOD 0 and LOD 1 bind skin 0 (LOD 1 also morphs), a third node skin 1.
+            nodes: vec![
+                node(Some(0), Vec::new()),
+                node(Some(0), vec![0.5, 0.25]),
+                node(Some(1), Vec::new()),
+            ],
+            skins: vec![skin.clone(), skin],
+            ..ImportedModel::default()
+        });
+        let mut world = World::new();
+        let id = world.spawn_named("character");
+        let other = world.spawn_named("other");
+        let mut frame = DeformFrame::default();
+        frame.reset();
+        frame.share_skin(Some(id));
+        let lod0 = frame
+            .reserve(&world, id, true, &model, 0, Mat4::IDENTITY)
+            .unwrap();
+        let lod1 = frame
+            .reserve(&world, id, true, &model, 1, Mat4::IDENTITY)
+            .unwrap();
+        // Another skin and another entity get palettes of their own.
+        let skin1 = frame
+            .reserve(&world, id, true, &model, 2, Mat4::IDENTITY)
+            .unwrap();
+        let elsewhere = frame
+            .reserve(&world, other, true, &model, 0, Mat4::IDENTITY)
+            .unwrap();
+        frame.share_skin(None);
+        let after = frame
+            .reserve(&world, id, true, &model, 0, Mat4::IDENTITY)
+            .unwrap();
+        assert_eq!(
+            (lod1.joint_offset, lod1.joint_count),
+            (lod0.joint_offset, lod0.joint_count)
+        );
+        assert_eq!((lod1.weight_count, lod0.weight_count), (2, 0));
+        assert_ne!(skin1.joint_offset, lod0.joint_offset);
+        assert_ne!(elsewhere.joint_offset, lod0.joint_offset);
+        assert_ne!(after.joint_offset, lod0.joint_offset, "sharing ended");
+        assert_eq!(frame.skin_jobs.len(), 4);
+        assert_eq!(frame.joint_len, 12);
+    }
+
+    /// A skinned entity with a level of detail sends every level, its capture ranges and
+    /// one palette, like a rigid one (captures choose their own levels); the main view
+    /// draws the camera's choice.
+    #[test]
+    fn skinned_levels_of_detail_reach_captures() {
+        use ember_core::import_settings::{ModelImportSettings, settings_text};
+        use ember_core::pak::{PakAssetSource, PakWriter};
+        let Ok(ctx) = GpuContext::new_headless() else {
+            eprintln!("skipping GPU test: no adapter");
+            return;
+        };
+        let mut pak = PakWriter::new();
+        pak.add(
+            "arm.glb",
+            ember_renderer::samples::rigged_arm_glb().unwrap(),
+        )
+        .unwrap();
+        let import = ModelImportSettings {
+            lod_count: 1,
+            ..ModelImportSettings::default()
+        };
+        pak.add(
+            "arm.glb.import.ron",
+            settings_text("test", &import).unwrap().into_bytes(),
+        )
+        .unwrap();
+        let assets = PakAssetSource::from_bytes(pak.to_bytes()).unwrap();
+        let layout = load_model_nodes(&assets, "arm.glb").unwrap();
+        let mut world = World::new();
+        instantiate_model(&mut world, &layout, "arm.glb", "Arm");
+        world.update_global_transforms();
+        let id = world
+            .entities()
+            .into_iter()
+            .find(|&e| world.get::<Lod>(e).is_some())
+            .expect("the generated level makes a LOD group");
+        assert!(world.has::<Skin>(id));
+        let mut renderer =
+            SceneRenderer::new(&ctx, ember_renderer::wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+        let camera = CameraDesc::look_at(Vec3::new(0.0, 1.0, 4.0), Vec3::Y, 0.8, 0.1, 100.0);
+        let settings = SceneSettings::default();
+        for _ in 0..2 {
+            renderer.extract(
+                &ctx,
+                &world,
+                &settings,
+                &assets,
+                &camera,
+                &[],
+                LodView::Offscreen,
+            );
+            let draws: Vec<&DrawItem> = renderer
+                .draws
+                .iter()
+                .filter(|d| d.deform.is_some())
+                .collect();
+            assert_eq!(draws.len(), 2, "both levels are sent");
+            assert_eq!(draws.iter().filter(|d| d.lod.main).count(), 1);
+            assert!(draws[0].lod.main, "the camera is close: LOD 0");
+            assert_eq!(draws[0].lod.near, 0.0);
+            assert_eq!(draws[0].lod.far, draws[1].lod.near, "the ranges meet");
+            assert_eq!(draws[1].lod.far, f32::INFINITY);
+            let joints = |d: &DrawItem| d.deform.map(|d| (d.joint_offset, d.joint_count));
+            assert_eq!(joints(draws[0]), joints(draws[1]), "one palette");
+            assert_eq!(renderer.deform_frame.skin_jobs.len(), 1);
+        }
     }
 
     #[test]

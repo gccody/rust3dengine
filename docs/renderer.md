@@ -849,16 +849,40 @@ would be missing. So each draw says which views draw it (`DrawItem::lod`, a `Dra
   whole (no cross-fade dithering). A surface capture batch culls by the distances to the
   box around its probes, then pairs each draw with only the probes in range.
 
-`SceneRenderer` emits every level of a `Lod` entity whose levels are all rigid (no skin or
-morph targets), loaded and drawn without custom shaders, with ranges from the
-screen-size thresholds as a 90° cube face sees them: a sphere of radius `r` at distance
-`d` covers `r / d` of the face, so level `i` is drawn from `max(r, r / t(i-1))` to
+`SceneRenderer` emits every level of a `Lod` entity whose levels are loaded, with ranges
+from the screen-size thresholds as a 90° cube face sees them: a sphere of radius `r` at
+distance `d` covers `r / d` of the face, so level `i` is drawn from `max(r, r / t(i-1))` to
 `max(r, r / t(i))`, capped by `cull_distance` (`Lod::capture_range`). Captures switch
-without hysteresis, and a forced level is drawn at every distance. The levels are cached
+without hysteresis, and a forced level is drawn at every distance. Rigid levels are cached
 with the entity's draws (`DrawKind::Lod`): a frame chooses the camera's level again and
 rewrites the entity's draws only when the choice changed, a cross-fade is under way or the
-entity moved. Deforming and custom-shaded `Lod` objects keep sending only the camera's
-level (`DrawLod::ALL`).
+entity moved. Deforming (skinned, morphed) and custom-shaded levels are resolved again every
+frame, like any such draw; the levels of a skinned object bind one joint palette (they
+share its skin), so its extra levels cost draws, not skinning, and the renderer deforms
+only the camera's level unless a capture renders that frame.
+
+Choosing the camera's level costs a distance test per `Lod` entity on most frames. The
+choice depends on the camera only through its projection and its distance to the entity's
+bounding sphere, and stands over an interval of distances (the hysteresis band,
+`Lod::kept_sizes`, plus distance culling). `lod::choice_slack` turns that interval into how
+far the camera may move before the choice could change, checking both ends with
+`Lod::select` itself (it is monotonic in the distance, so this is exact, not a threshold).
+The retained draws keep the camera position and slack per `Lod` entity and skip the
+selection, its cache lookups and the hysteresis memory while the entity stays put, the
+camera keeps its projection and stays within the slack, no cross-fade runs and no level is
+overridden (`lod_choice_cpu_cost` in `tests/lod_particles.rs`: 4096 rocks, 0.43 → 0.04 ms
+a frame, still or moving; `kept_levels_match_choosing_every_frame` checks that the kept
+choices match choosing every frame along a walk with zooms, overrides and a moved object).
+
+A capture face draws only the levels whose range holds its capture point, and the faces of
+a probe (or of a bake's probe) share that point: the first face that culls the draws keeps
+a list of the ones in range (`Scratch::capture_draws`, over a dense array of their boxes
+and ranges, `Scratch::cull`), and the other faces frustum-test only those, so a face visits
+about as many draws as before the levels were added. A face that prepares draws, or
+collects the shadow casters of every draw, walks them all and lists them again. Bakes pass
+the frame's draw changes, so their capture sessions reuse prepared draws across probes and
+frames like the reflection probes, and a session checks the material bind groups of only
+the materials added since its last face.
 
 Irradiance accuracy: a bake of `projects/tps_demo` (6 × 3 × 6 probes, one bounce, 16²) with
 its generated levels matches a bake with LOD 0 everywhere within 1.1 % (RMS of the probes'
@@ -868,21 +892,29 @@ faces are CPU-bound), so every capture uses the same distances.
 
 Cost, on `projects/tps_demo` before and after it got generated levels of detail for its
 three heavy models (516 entities; 2,996 draws → 6,682) and captures chose their own
-(`lighting_perf`, 1280×720, RTX 3080, two interleaved runs each, 2026-12-09):
+(`lighting_perf`, 1280×720, RTX 3080, interleaved runs, 2026-12-09/10). The bake and probe
+face rows have three columns: before the levels, when they landed (every face walked every
+level's draw), and with the per-capture-point lists:
 
-| | Before | With capture LOD |
-|---|---|---|
-| Dynamic GI, first capture of every probe (64 per frame) | 4.85 s | 3.50 s |
-| Frame with 1 / 4 / 16 surface captures | 2.92 / 5.08 / 13.6 ms | 2.85 / 4.2-4.5 / 8.6 ms |
-| Whole relight after a lamp changed, largest budget | 6.4-6.6 ms | 7.8-7.9 ms |
-| Bake, 6 × 3 × 6 probes, 16² | 290 ms | 333-343 ms |
-| Reflection probe face (`Realtime`, CPU) | 0.70-0.73 ms | 0.75-0.79 ms |
+| | Before | With capture LOD | With draw lists |
+|---|---|---|---|
+| Dynamic GI, first capture of every probe (64 per frame) | 4.85 s | 3.50 s | |
+| Frame with 1 / 4 / 16 surface captures | 2.92 / 5.08 / 13.6 ms | 2.85 / 4.2-4.5 / 8.6 ms | |
+| Whole relight after a lamp changed, largest budget | 6.4-6.6 ms | 7.8-7.9 ms | |
+| Bake, 6 × 3 × 6 probes, 16² (best of 3) | 291-306 ms | 326-340 ms | 288-296 ms |
+| Reflection probe face (`Realtime`, CPU) | 0.70-0.73 ms | 0.75-0.79 ms | 0.70-0.77 ms |
+| Planning a reflection probe face | 197-226 µs | | 162-203 µs |
 
 Surface captures are GPU vertex work, which the coarser levels cut from 0.75 to 0.43 ms
-per probe (16 captures). Bakes and probe faces are CPU work, and each face walks every
-level's draw: planning a bake face took 0.16 → 0.23 ms (0.28 ms before culling read the
-prepared draws in place); recording, `finish` and submission did not change. Frames that
-prepare every draw again (a relight after a lamp changed) prepare the coarser levels too.
+per probe (16 captures). Bakes and probe faces are CPU work. When the levels landed each
+face walked every level's draw (planning a bake face 0.16 → 0.23 ms). With the lists, the
+bake's draw loop takes 19 ms of its 648 faces (44 before the lists, 40 before the levels),
+collecting the draws 50 ms (69-71 before the levels) and it prepares 1,000-9,000 draws
+instead of 53,456; a probe face's draw loop takes 41-53 µs (63-67 before the levels).
+Recording, wgpu's `finish` (about 0.24 ms) and submission did not change and are most of a
+face. Measured on a loaded machine, the probe-face totals overlap before and after. Frames
+that prepare every draw again (a relight after a lamp changed) prepare the coarser levels
+too.
 
 ### Indirect, area and volumetric lighting
 
@@ -1665,7 +1697,7 @@ of the lights uniform, so they cost nothing per draw.
   `SceneRenderer::lod_fade(id)` reports one in progress. Screenshots, offscreen captures and
   editor previews switch instantly. Shadows use the chosen mesh too. Reflection probe
   faces, irradiance bakes and dynamic volumes' surface captures choose levels from their
-  capture point instead (rigid levels; see *Levels of detail in captures*). A
+  capture point instead (see *Levels of detail in captures*). A
   coarser glTF level is skinned only when it uses the same skin as LOD 0. Model import groups
   sibling nodes named `<name>_LOD0`, `<name>_LOD1`, ... (case-insensitive; a plain `<name>`
   sibling counts as LOD 0) into one entity with a `lod` component (thresholds 0.5, 0.25, ...);
