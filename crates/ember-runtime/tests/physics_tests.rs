@@ -248,3 +248,48 @@ fn benchmark_stages() {
         }
     }
 }
+
+/// Where a contact-islands step goes once the piles have settled: the box
+/// stage (16 piles of 200 boxes) from its 60th tick to its 300th, with the
+/// profiler's breakdown (sync, rapier, write-back, events). `PHYSICS_TESTS_SHAPE`
+/// picks another shape's stage by its position (0 box, 1 capsule, 2 cylinder,
+/// 3 convex, 4 sphere).
+///
+/// `cargo test --release -p ember-runtime --test physics_tests -- --ignored --nocapture islands_step`
+#[test]
+#[ignore = "performance measurement; run in release"]
+fn islands_step_profile() {
+    let mut sim = start_scene("scenes/benchmark.scene.ron");
+    let tests = named(&sim, "Tests");
+    sim.state
+        .set_script_export(tests, "test", Value::Int(2))
+        .unwrap();
+    let shape: usize = std::env::var("PHYSICS_TESTS_SHAPE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    // Wait for that shape's piles to spawn (the stages spawn and clear 3200
+    // bodies in turn), then let them settle for a second.
+    let mut spawned = 0;
+    let mut was_empty = true;
+    while spawned <= shape {
+        sim.step_frames(1, DT);
+        let empty = sim.state.world.len() < 1000;
+        if was_empty && !empty {
+            spawned += 1;
+        }
+        was_empty = empty;
+        assert!(!sim.state.quit_requested, "the stage never came");
+    }
+    for _ in 0..60 {
+        sim.step_frames(1, DT);
+    }
+    ember_runtime::core::profiler::start(240);
+    for _ in 0..240 {
+        sim.step_frames(1, DT);
+        ember_runtime::core::profiler::end_frame();
+    }
+    let capture = ember_runtime::core::profiler::stop().unwrap();
+    assert!(sim.state.world.len() > 3000, "the piles were cleared early");
+    eprintln!("{}", capture.summary_text());
+}

@@ -21,6 +21,8 @@
 //! steady state of `projects/physics_tests`' contact islands (16 piles of 200 bodies) is
 //! `PILEUP_PILES=16 PILEUP_BODIES=200 PILEUP_SKIP=60 PILEUP_STEPS=240`. With more than five
 //! steps, each run prints the median of every counter instead of each step.
+//! `PILEUP_EVENTS=1` enables collision and contact-force events on every collider and collects
+//! them like `ember-physics` does (`PILEUP_EVENTS=2`: enabled but not collected).
 //! Each run ends with a hash of the bodies' poses, to compare the results of two builds.
 
 use rapier3d::prelude::*;
@@ -61,6 +63,12 @@ fn pile() -> PhysicsWorld {
             "sphere" => ColliderBuilder::ball(0.5),
             _ => ColliderBuilder::cylinder(1.0, 0.5),
         };
+        let collider = if std::env::var("PILEUP_EVENTS").is_ok() {
+            collider
+                .active_events(ActiveEvents::COLLISION_EVENTS | ActiveEvents::CONTACT_FORCE_EVENTS)
+        } else {
+            collider
+        };
         world.insert(
             RigidBodyBuilder::dynamic().translation(at),
             collider.friction(1.0).mass(1.0),
@@ -77,13 +85,18 @@ fn first_steps_profile() {
     let skip = env_or("PILEUP_SKIP", 0);
     for run in 0..runs {
         let mut world = pile();
+        let events = Events::default();
         for _ in 0..skip {
-            world.step();
+            world.step_with_events(&(), &events);
         }
         let mut rows = Vec::new();
         for step in 0..steps {
             let t = std::time::Instant::now();
-            world.step();
+            if std::env::var("PILEUP_EVENTS").is_ok_and(|v| v == "2") {
+                world.step();
+            } else {
+                world.step_with_events(&(), &events);
+            }
             let ms = t.elapsed().as_secs_f64() * 1000.0;
             let c = &world.physics_pipeline.counters;
             let row = [
@@ -137,4 +150,41 @@ fn pose_hash(world: &PhysicsWorld) -> u64 {
         }
     }
     hash
+}
+
+/// Collects events the way `ember-physics` does: every collision event, and an impact only
+/// for a pair whose contact force just crossed its threshold.
+#[derive(Default)]
+struct Events {
+    collisions: std::sync::Mutex<Vec<CollisionEvent>>,
+    impacts: std::sync::Mutex<Vec<(ColliderHandle, ColliderHandle, Real)>>,
+}
+
+impl EventHandler for Events {
+    fn handle_collision_event(
+        &self,
+        _: &RigidBodySet,
+        _: &ColliderSet,
+        event: CollisionEvent,
+        _: Option<&ContactPair>,
+    ) {
+        self.collisions.lock().unwrap().push(event);
+    }
+
+    fn handle_contact_force_event(
+        &self,
+        dt: Real,
+        _: &RigidBodySet,
+        _: &ColliderSet,
+        pair: &ContactPair,
+        total_force_magnitude: Real,
+    ) {
+        let event = ContactForceEvent::from_contact_pair(dt, pair, total_force_magnitude);
+        if event.started {
+            let mut impacts = self.impacts.lock().unwrap();
+            impacts.push((pair.collider1, pair.collider2, total_force_magnitude));
+        }
+    }
+
+    fn handle_soft_body_tear_event(&self, _: &SoftBodySet, _: &SoftBodyTearEvent) {}
 }

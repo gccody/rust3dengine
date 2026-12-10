@@ -17,6 +17,10 @@ use crate::math::Real;
 #[cfg(feature = "alloc")]
 use crate::pipeline::EventHandler;
 
+/// Ember: force-event lists at least this long gather their pairs' forces on the pool.
+#[cfg(all(feature = "alloc", feature = "parallel"))]
+const PARALLEL_FORCE_EVENT_PAIRS: usize = 1024;
+
 impl NarrowPhase {
     /// Count-clears the solver hints of a just-asleep body's pairs so they stop
     /// reaching the solver (whole-island sleep: every touching partner sleeps too,
@@ -467,20 +471,47 @@ impl NarrowPhase {
         events: &dyn EventHandler,
     ) {
         let inv_dt = crate::utils::inv(dt);
-        for i in 0..self.force_event_pairs.len() {
-            let edge = self.force_event_pairs[i] as usize;
-            let pair = &mut self.contact_graph.graph.edges[edge].weight;
+        // Ember: each pair's threshold and total force read its colliders and every manifold
+        // point, a few cache misses a pair; a settled pile has thousands of touching pairs, so
+        // these pure reads run on the pool and only the events and status updates stay serial
+        // (in list order, as before).
+        let threshold = |pair: &crate::geometry::ContactPair| {
             let threshold = |h| {
                 colliders
                     .get(h)
                     .map(|co: &Collider| co.effective_contact_force_event_threshold())
                     .unwrap_or(Real::MAX)
             };
-            let threshold = threshold(pair.collider1).min(threshold(pair.collider2));
+            threshold(pair.collider1).min(threshold(pair.collider2))
+        };
+        let measure = |edge: &u32| {
+            let pair = &self.contact_graph.graph.edges[*edge as usize].weight;
+            let threshold = threshold(pair);
+            let magnitude = if threshold < Real::MAX {
+                pair.total_impulse_magnitude() * inv_dt
+            } else {
+                0.0
+            };
+            (threshold, magnitude)
+        };
+        let mut scratch = core::mem::take(&mut self.force_event_scratch);
+        scratch.clear();
+        #[cfg(feature = "parallel")]
+        if self.force_event_pairs.len() >= PARALLEL_FORCE_EVENT_PAIRS {
+            use rayon::prelude::*;
+            self.force_event_pairs
+                .par_iter()
+                .map(measure)
+                .collect_into_vec(&mut scratch);
+        }
+        if scratch.is_empty() {
+            scratch.extend(self.force_event_pairs.iter().map(measure));
+        }
+        for (i, &(threshold, total_magnitude)) in scratch.iter().enumerate() {
+            let edge = self.force_event_pairs[i] as usize;
+            let pair = &mut self.contact_graph.graph.edges[edge].weight;
 
             if threshold < Real::MAX {
-                let total_magnitude = pair.total_impulse_magnitude() * inv_dt;
-
                 // NOTE: the strict inequality is important here, so we don’t
                 //       trigger an event if the force is 0.0 and the threshold is 0.0.
                 if total_magnitude > threshold {
@@ -495,6 +526,7 @@ impl NarrowPhase {
                 }
             }
         }
+        self.force_event_scratch = scratch;
     }
 
     /// Raw parts of the solver-facing `ManifoldStore` view: the contact graph's edge-array
