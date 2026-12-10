@@ -13,7 +13,8 @@
 //!   the box, so a room lit through a window is brightened by the light bouncing off its
 //!   floor, and a closed room stays dark. With [`GiUpdate`] other than `Static` the probes
 //!   are lit again while the game runs (dynamic GI): a few per frame
-//!   ([`DynamicGiSettings::probes_per_frame`]), blended in over
+//!   ([`DynamicGiSettings::probes_per_frame`], shading surfaces each probe captured
+//!   once), blended in over
 //!   [`DynamicGiSettings::blend_time`], when a light changes or all the time.
 //! * An [`AreaLight`] entity is a rectangle or disc emitting light from its front face
 //!   (the entity's −Z, like spot lights): window light, panels, screens.
@@ -42,8 +43,10 @@ pub const MAX_IRRADIANCE_FILE_BYTES: u64 = 4 << 20;
 pub const MAX_LIGHT_SIZE: f32 = 100_000.0;
 /// Largest light intensity accepted.
 pub const MAX_LIGHT_INTENSITY: f32 = 1.0e7;
-/// Largest [`DynamicGiSettings::probes_per_frame`].
-pub const MAX_RELIGHT_PROBES_PER_FRAME: u32 = 64;
+/// Largest [`DynamicGiSettings::probes_per_frame`] (a whole volume of the largest size).
+pub const MAX_RELIGHT_PROBES_PER_FRAME: u32 = MAX_VOLUME_PROBES;
+/// Largest [`DynamicGiSettings::captures_per_frame`].
+pub const MAX_SURFACE_CAPTURES_PER_FRAME: u32 = 64;
 /// Largest [`DynamicGiSettings::blend_time`] (seconds).
 pub const MAX_GI_BLEND_TIME: f32 = 60.0;
 
@@ -57,12 +60,15 @@ fn finite_vec(v: Vec3, fallback: Vec3) -> Vec3 {
 
 /// Whether an irradiance volume's probes are lit again after the bake (dynamic GI).
 ///
-/// The dynamic modes bake the volume again while the game runs, spread over frames: the
-/// probes are rendered exactly as the bake renders them (six small views each, sharing
-/// one set of shadow maps, over [`IrradianceVolume::bounces`] passes) in a fixed order, a
-/// few per frame, and when the last pass ends the new light is blended into what the
-/// volume shows, so it changes without popping. They start from the baked data (probes
-/// the bake found inside geometry are skipped), or from black for an unbaked volume.
+/// The dynamic modes bake the volume again while the game runs, spread over frames. Each
+/// probe first captures what its six faces see (the surfaces' distance, normal and
+/// material, once per probe: [`DynamicGiSettings::captures_per_frame`]); relights then
+/// shade those surfaces again with the current lights and shadows, on the GPU, over
+/// [`IrradianceVolume::bounces`] passes in a fixed order
+/// ([`DynamicGiSettings::probes_per_frame`]), and when the last pass ends the new light
+/// is blended into what the volume shows, so it changes without popping. They start from
+/// the baked data (probes the bake found inside geometry are skipped), or from black for
+/// an unbaked volume.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GiUpdate {
     /// The baked probes only: free at run time.
@@ -75,7 +81,8 @@ pub enum GiUpdate {
     /// changes every frame never lets it finish: use `Realtime` for those). Moving
     /// geometry is not a light change (use `Realtime`).
     OnLightChange,
-    /// The volume is baked again all the time, one relight after another.
+    /// The volume is baked again all the time, one relight after another, and its probes
+    /// keep capturing their surfaces again in turn, so geometry that moves shows up too.
     Realtime,
 }
 
@@ -115,10 +122,15 @@ impl GiUpdate {
 #[serde(default)]
 pub struct DynamicGiSettings {
     /// Probes lit again per frame by all dynamic volumes together, served in turn
-    /// (`0..=`[`MAX_RELIGHT_PROBES_PER_FRAME`]; 0 pauses them). A probe costs about six
-    /// renders of the scene at the volume's bake resolution: on a large level a few
-    /// milliseconds of CPU each (see `docs/renderer.md`).
+    /// (`0..=`[`MAX_RELIGHT_PROBES_PER_FRAME`]; 0 pauses relights). A relit probe costs a
+    /// few microseconds of GPU time (shading its captured surfaces); each volume that
+    /// relights in a frame adds its shadow maps (see `docs/renderer.md`).
     pub probes_per_frame: u32,
+    /// Probes whose surfaces are captured per frame by all dynamic volumes together
+    /// (`0..=`[`MAX_SURFACE_CAPTURES_PER_FRAME`]; 0 pauses captures): every probe once
+    /// before its volume's first relight, then, for `Realtime` volumes, every probe again
+    /// in turn. A capture renders the scene six times (about what a bake's probe costs).
+    pub captures_per_frame: u32,
     /// Seconds over which a relit volume's new light replaces its old one (the time
     /// constant of an exponential blend, `0..=`[`MAX_GI_BLEND_TIME`]; 0 switches at once).
     pub blend_time: f32,
@@ -127,7 +139,8 @@ pub struct DynamicGiSettings {
 impl Default for DynamicGiSettings {
     fn default() -> Self {
         Self {
-            probes_per_frame: 1,
+            probes_per_frame: 1024,
+            captures_per_frame: 1,
             blend_time: 0.5,
         }
     }
@@ -138,6 +151,12 @@ impl DynamicGiSettings {
     #[must_use]
     pub fn probes_per_frame_clamped(&self) -> u32 {
         self.probes_per_frame.min(MAX_RELIGHT_PROBES_PER_FRAME)
+    }
+
+    /// [`Self::captures_per_frame`] clamped to `0..=`[`MAX_SURFACE_CAPTURES_PER_FRAME`].
+    #[must_use]
+    pub fn captures_per_frame_clamped(&self) -> u32 {
+        self.captures_per_frame.min(MAX_SURFACE_CAPTURES_PER_FRAME)
     }
 
     /// [`Self::blend_time`], finite and within `0..=`[`MAX_GI_BLEND_TIME`].
@@ -603,23 +622,31 @@ mod tests {
         assert_eq!(v.update, GiUpdate::Realtime);
         assert_eq!(IrradianceVolume::default().update, GiUpdate::Static);
         let g: DynamicGiSettings = ron::from_str("(blend_time: 2.0)").unwrap();
-        assert_eq!(g.probes_per_frame, 1);
+        assert_eq!(g.probes_per_frame, 1024);
+        assert_eq!(g.captures_per_frame, 1);
         assert_eq!(g.blend_time, 2.0);
     }
 
     #[test]
     fn dynamic_gi_settings_are_clamped() {
         let g = DynamicGiSettings {
-            probes_per_frame: 1000,
+            probes_per_frame: 100_000,
+            captures_per_frame: 1000,
             blend_time: f32::NAN,
         };
         assert_eq!(g.probes_per_frame_clamped(), MAX_RELIGHT_PROBES_PER_FRAME);
+        assert_eq!(
+            g.captures_per_frame_clamped(),
+            MAX_SURFACE_CAPTURES_PER_FRAME
+        );
         assert_eq!(g.blend_time_clamped(), 0.5);
         let g = DynamicGiSettings {
             probes_per_frame: 0,
+            captures_per_frame: 0,
             blend_time: -3.0,
         };
         assert_eq!(g.probes_per_frame_clamped(), 0);
+        assert_eq!(g.captures_per_frame_clamped(), 0);
         assert_eq!(g.blend_time_clamped(), 0.0);
         assert_eq!(
             DynamicGiSettings {

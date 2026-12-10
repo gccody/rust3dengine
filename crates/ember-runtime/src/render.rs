@@ -3168,6 +3168,13 @@ impl SceneRenderer {
         self.lighting.relight_due(id)
     }
 
+    /// Whether dynamic irradiance volume entity `id` captured the surfaces of every probe,
+    /// so its relights run (see
+    /// [`ember_core::lighting::DynamicGiSettings::captures_per_frame`]).
+    pub fn irradiance_relight_warm(&self, id: EntityId) -> bool {
+        self.lighting.relight_warm(id)
+    }
+
     /// Reads the probes dynamic irradiance volume entity `id` shows back from the GPU,
     /// waiting for it (tools and tests; `None` when it has no upload or the read failed).
     pub fn read_dynamic_irradiance_volume(

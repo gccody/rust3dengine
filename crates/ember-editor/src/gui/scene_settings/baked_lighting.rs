@@ -12,6 +12,7 @@ use egui::{RichText, Ui};
 use ember_runtime::core::World;
 use ember_runtime::core::lighting::{
     GiUpdate, IrradianceVolume, MAX_GI_BLEND_TIME, MAX_RELIGHT_PROBES_PER_FRAME,
+    MAX_SURFACE_CAPTURES_PER_FRAME,
 };
 
 use super::super::icons;
@@ -88,10 +89,18 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
     let mut c = prop_rows::drag_u32(
         u,
         "Probes per frame",
-        "Probes the dynamic volumes light again per frame, together, served in turn. Each is about six small renders of the scene (a bake's probe); a relight of a volume takes its usable probes times its bounces divided by this many frames. 0 pauses them.",
+        "Probes the dynamic volumes light again per frame, together, served in turn. Each costs a few microseconds of GPU time (its captured surfaces are shaded again); a relight of a volume takes its usable probes times its bounces divided by this many frames. 0 pauses them.",
         &mut s.probes_per_frame,
         d.probes_per_frame,
         0..=MAX_RELIGHT_PROBES_PER_FRAME,
+    );
+    c |= prop_rows::drag_u32(
+        u,
+        "Surface captures per frame",
+        "Probes per frame that capture what they see (six small renders of the scene each, about a bake's probe), together. Every probe captures once before its volume's first relight; Realtime volumes keep capturing them again in turn, so moving geometry shows up. 0 pauses captures.",
+        &mut s.captures_per_frame,
+        d.captures_per_frame,
+        0..=MAX_SURFACE_CAPTURES_PER_FRAME,
     );
     c |= prop_rows::drag(
         u,

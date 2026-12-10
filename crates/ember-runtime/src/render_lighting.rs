@@ -389,6 +389,9 @@ struct DynamicVolume {
     restart: bool,
     /// What the last relight started from (`None` until first seen).
     lights: Option<LightKey>,
+    /// Every probe's surfaces are captured: relights can run (the renderer's last step
+    /// said so; captures start when the volume is first shown).
+    warm: bool,
     /// A relight error was reported (once per upload).
     failed: bool,
 }
@@ -454,6 +457,13 @@ impl LightingCache {
     #[must_use]
     pub fn relight_due(&self, id: EntityId) -> bool {
         self.dynamic.get(&id).is_some_and(|v| v.due)
+    }
+
+    /// Whether dynamic volume entity `id` captured the surfaces of every probe, so its
+    /// relights run (see [`DynamicGiSettings::captures_per_frame`]).
+    #[must_use]
+    pub fn relight_warm(&self, id: EntityId) -> bool {
+        self.dynamic.get(&id).is_some_and(|v| v.warm)
     }
 
     /// Load errors since the last call (each failed file is reported once).
@@ -744,6 +754,7 @@ impl LightingCache {
                 due: false,
                 restart: false,
                 lights: None,
+                warm: false,
                 failed: false,
             },
         );
@@ -771,8 +782,9 @@ impl LightingCache {
             .last_relight
             .map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.25));
         self.last_relight = Some(now);
-        // Who wants probes this frame.
+        // Who wants probes or surface captures this frame.
         let mut wanting: Vec<EntityId> = Vec::new();
+        let mut capturing: Vec<EntityId> = Vec::new();
         for (id, v) in &mut self.dynamic {
             let (Some(_), Some((transform, update, _, _))) = (v.handle, v.shown) else {
                 continue;
@@ -794,44 +806,47 @@ impl LightingCache {
                     }
                 }
             }
+            // Surfaces are captured ahead of the first relight (an `OnLightChange` volume
+            // is warm when its lights change), and refreshed all the time in `Realtime`.
+            if !v.warm || update == GiUpdate::Realtime {
+                capturing.push(*id);
+            }
             if v.due {
                 wanting.push(*id);
             }
         }
+        let start = self.rotation;
+        if !wanting.is_empty() || !capturing.is_empty() {
+            self.rotation = self.rotation.wrapping_add(1);
+        }
+        let probes = share_budget(&wanting, settings.probes_per_frame_clamped(), start);
+        let captures = share_budget(&capturing, settings.captures_per_frame_clamped(), start);
         let mut requests = Vec::new();
         let mut owners = Vec::new();
-        let mut left = settings.probes_per_frame_clamped();
-        if !wanting.is_empty() && left > 0 {
-            let start = self.rotation % wanting.len();
-            self.rotation = self.rotation.wrapping_add(1);
-            let n = wanting.len() as u32;
-            for k in 0..n {
-                // An even share, the rounding going to the first served (rotating).
-                let share = left.div_ceil(n - k);
-                if share == 0 {
-                    break;
-                }
-                left -= share;
-                let id = wanting[(start + k as usize) % wanting.len()];
-                let Some(v) = self.dynamic.get(&id) else {
-                    continue;
-                };
-                let (Some(handle), Some((transform, _, resolution, bounces))) = (v.handle, v.shown)
-                else {
-                    continue;
-                };
-                // The renderer caps it at the end of a pass (`step.probes`).
-                requests.push(IrradianceRelightRequest {
-                    volume: handle,
-                    transform,
-                    probes: share,
-                    resolution,
-                    bounces,
-                    restart: v.restart,
-                    skip_buried: v.baked(),
-                });
-                owners.push(id);
+        for (id, v) in &self.dynamic {
+            let probes = probes.get(id).copied().unwrap_or(0);
+            let captures = captures.get(id).copied().unwrap_or(0);
+            if probes == 0 && captures == 0 {
+                continue;
             }
+            let (Some(handle), Some((transform, update, resolution, bounces))) =
+                (v.handle, v.shown)
+            else {
+                continue;
+            };
+            // The renderer caps it at the end of a pass (`step.probes`).
+            requests.push(IrradianceRelightRequest {
+                volume: handle,
+                transform,
+                probes,
+                captures,
+                refresh: update == GiUpdate::Realtime,
+                resolution,
+                bounces,
+                restart: v.restart,
+                skip_buried: v.baked(),
+            });
+            owners.push(*id);
         }
         let settling = self.dynamic.values().any(|v| {
             v.handle
@@ -854,6 +869,7 @@ impl LightingCache {
             match result {
                 Ok(step) => {
                     v.restart = false;
+                    v.warm = step.captured >= step.pass;
                     if step.finished && v.shown.is_some_and(|s| s.1 == GiUpdate::OnLightChange) {
                         v.due = false;
                     }
@@ -870,6 +886,24 @@ impl LightingCache {
             }
         }
     }
+}
+
+/// Splits `budget` evenly between `ids`, the rounding going to the first served (`start`
+/// rotates who that is, so every volume gets it in turn). Volumes left without a share
+/// are missing from the result.
+fn share_budget(ids: &[EntityId], budget: u32, start: usize) -> BTreeMap<EntityId, u32> {
+    let mut shares = BTreeMap::new();
+    let n = ids.len() as u32;
+    let mut left = budget;
+    for k in 0..n {
+        let share = left.div_ceil(n - k);
+        if share == 0 {
+            break;
+        }
+        left -= share;
+        shares.insert(ids[(start + k as usize) % ids.len()], share);
+    }
+    shares
 }
 
 /// Probe counts of an uploaded volume.

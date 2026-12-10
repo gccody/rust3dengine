@@ -433,8 +433,18 @@ impl Default for IrradianceBakeSettings {
     }
 }
 
-/// Largest number of probes one [`IrradianceRelightRequest`] lights per call.
-pub const MAX_RELIGHT_PROBES: u32 = 256;
+/// Largest number of probes one [`IrradianceRelightRequest`] lights per call (a pass of the
+/// largest volume).
+pub const MAX_RELIGHT_PROBES: u32 = MAX_VOLUME_PROBES;
+
+/// Largest number of probes whose surfaces one [`IrradianceRelightRequest`] captures per
+/// call.
+pub const MAX_SURFACE_CAPTURES: u32 = 64;
+
+/// Largest cube face size of a dynamic volume's surface cache (see
+/// [`crate::Renderer::relight_irradiance_volumes`]): a request's `resolution` above it
+/// captures surfaces at this size.
+pub const MAX_SURFACE_RESOLUTION: u32 = 16;
 
 /// Lights some probes of an uploaded irradiance volume again (dynamic GI, see
 /// [`crate::Renderer::relight_irradiance_volumes`]).
@@ -442,13 +452,25 @@ pub const MAX_RELIGHT_PROBES: u32 = 256;
 pub struct IrradianceRelightRequest {
     /// The volume (its probe counts come from its upload).
     pub volume: IrradianceVolumeHandle,
-    /// Maps the unit box `[-1, 1]³` to the world: where the probes are captured from.
+    /// Maps the unit box `[-1, 1]³` to the world: where the probes are captured from
+    /// (changing it captures every probe's surfaces again).
     pub transform: Mat4,
     /// Probes to light again by this call (`0..=`[`MAX_RELIGHT_PROBES`], at most one pass;
     /// a call stops early when the last pass ends), continuing the volume's fixed order
-    /// where the last call stopped.
+    /// where the last call stopped. Nothing is lit until every probe's surfaces are
+    /// captured (see `captures`).
     pub probes: u32,
-    /// Cube face size of each capture (clamped to [`BAKE_RESOLUTION_RANGE`]).
+    /// Probes whose surfaces (what their six faces show, see
+    /// [`crate::Renderer::relight_irradiance_volumes`]) this call captures
+    /// (`0..=`[`MAX_SURFACE_CAPTURES`]): the probes not captured yet, in the volume's
+    /// order, then, with `refresh`, every probe again in turn.
+    pub captures: u32,
+    /// Keep capturing surfaces once every probe's are (at `captures` per call), so
+    /// geometry that moved shows up in later relights; without it a volume's surfaces are
+    /// captured once.
+    pub refresh: bool,
+    /// Cube face size of the surface captures (clamped to [`BAKE_RESOLUTION_RANGE`], then
+    /// to [`MAX_SURFACE_RESOLUTION`]; changing it captures every probe again).
     pub resolution: u32,
     /// Passes over the probes before their light is shown, like a bake's bounces (clamped
     /// to `1..=`[`MAX_BAKE_BOUNCES`]; changing it starts over).
@@ -470,6 +492,11 @@ pub struct IrradianceRelightStep {
     pub pass: u32,
     /// The last pass of the bounces ended: the volume now blends towards its new light.
     pub finished: bool,
+    /// Probes whose surfaces the call captured.
+    pub captures: u32,
+    /// Probes of a pass whose surfaces are captured: relights start once it reaches
+    /// `pass`.
+    pub captured: u32,
 }
 
 /// Progress of an irradiance bake.

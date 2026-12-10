@@ -15,6 +15,7 @@ pub use decals::MAX_DECALS;
 pub(crate) use outline_flood::SEED_FORMAT as OUTLINE_SEED_FORMAT;
 mod gi;
 mod gi_relight;
+pub(crate) use gi_relight::SURFACE_FORMATS;
 mod instances;
 mod outline_flood;
 pub use instances::MAX_FRAME_MESH_INSTANCES;

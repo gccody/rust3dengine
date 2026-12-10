@@ -643,10 +643,13 @@ own uploads (`LightingCache`), like reflection probe captures.
 
 A volume whose `update` is `OnLightChange` or `Realtime` (dynamic GI) gets an
 upload of its own, never shared, because the renderer rewrites its probes:
-`LightingCache::relight` hands `Renderer::relight_irradiance_volumes` a few
-probes per frame (the scene's `environment.dynamic_gi` budget), and the
-renderer runs the bake's own captures over frames and blends the finished
-result in. The trigger lives in the runtime, which sees the extracted lights:
+`LightingCache::relight` hands `Renderer::relight_irradiance_volumes` a budget
+of surface captures and probes per frame (the scene's `environment.dynamic_gi`),
+and the renderer captures what each probe sees once (a bake's capture, stored
+as materials instead of light), then relights every probe from those surfaces
+in one compute dispatch per frame and blends the finished result in. Lights
+change far more often than geometry, and shading a cached texel costs
+nanoseconds where rendering a probe's six views costs milliseconds of CPU. The trigger lives in the runtime, which sees the extracted lights:
 it compares each frame's lights that reach the box, and the sky, with what
 the running relight started from. The renderer only knows requests, so a
 tool can drive relights its own way.

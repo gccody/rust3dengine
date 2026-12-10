@@ -1,6 +1,6 @@
 //! GPU layouts of the indirect, area and volumetric lighting data (see [`crate::lighting`]).
 //! Each struct mirrors a WGSL struct in `gi.wgsl`, `area.wgsl`, `fx_common.wgsl`,
-//! `vfog.wgsl` or `sh_project.wgsl`; the layout test pins their sizes.
+//! `vfog.wgsl`, `sh_project.wgsl` or `gi_reshade.wgsl`; the layout test pins their sizes.
 
 use bytemuck::{Pod, Zeroable};
 
@@ -108,6 +108,37 @@ pub(crate) struct ShProjectUniform {
     pub up: [[f32; 4]; 6],
 }
 
+/// One relight dispatch of dynamic irradiance volumes (`ReshadeParams` in
+/// `gi_reshade.wgsl`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub(crate) struct ReshadeUniform {
+    /// x: surface face size, y: first job of the dispatch.
+    pub size: [u32; 4],
+    /// xyz: centre of the relight's shadow set.
+    pub center: [f32; 4],
+    /// x: sky intensity, y: 1 when the sky shows.
+    pub sky: [f32; 4],
+    /// rgb: sky tint.
+    pub sky_tint: [f32; 4],
+    /// rgb: clear colour.
+    pub clear: [f32; 4],
+    /// Forward vector of each cube face's capture camera.
+    pub forward: [[f32; 4]; 6],
+    /// Up vector of each cube face's capture camera.
+    pub up: [[f32; 4]; 6],
+}
+
+/// One probe of a relight dispatch (`RelightJob` in `gi_reshade.wgsl`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub(crate) struct RelightJob {
+    /// x: probe index, y: surface cache slot.
+    pub ids: [u32; 4],
+    /// xyz: world position of the probe.
+    pub position: [f32; 4],
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,5 +152,7 @@ mod tests {
         assert_eq!(size_of::<ScreenFxUniform>(), 128 + 4 * 16);
         assert_eq!(size_of::<VfogUniform>(), 256 + 5 * 16);
         assert_eq!(size_of::<ShProjectUniform>(), 16 + 12 * 16);
+        assert_eq!(size_of::<ReshadeUniform>(), 5 * 16 + 12 * 16);
+        assert_eq!(size_of::<RelightJob>(), 32);
     }
 }

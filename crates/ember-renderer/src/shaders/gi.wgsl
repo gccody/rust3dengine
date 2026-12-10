@@ -111,3 +111,55 @@ fn gi_irradiance(world_pos: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
     }
     return vec4<f32>(light, 1.0 - remaining);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Surface captures of dynamic volumes (`renderer/gi_relight.rs`): each probe's six faces are
+// captured once as the materials they show (`fs_surface`), five words a texel, and relit from
+// that as often as the lights change (`gi_reshade.wgsl`).
+//
+//   0: distance from the probe (f32 bits; 0 where the sky shows)
+//   1: world shading normal, octahedral, two snorm16
+//   2: base colour (sRGB-encoded unorm8 x 3) and perceptual roughness (unorm8)
+//   3: emissive light (rgb9e5)
+//   4: metallic (unorm8), occlusion (unorm8 << 8), flags << 16 (GI_SURFACE_BACK)
+
+// The texel shows the back of a one-sided surface (like the bake's alpha 0: inside geometry).
+const GI_SURFACE_BACK: u32 = 1u;
+const GI_SURFACE_WORDS: u32 = 5u;
+
+// Octahedral encoding of a unit vector into [-1, 1]^2 and back (`oct_wrap`: normal_pack.wgsl).
+fn gi_oct_encode(n: vec3<f32>) -> vec2<f32> {
+    let m = n / max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
+    if m.z < 0.0 {
+        return oct_wrap(m.xy);
+    }
+    return m.xy;
+}
+
+fn gi_oct_decode(e: vec2<f32>) -> vec3<f32> {
+    var n = vec3<f32>(e, 1.0 - abs(e.x) - abs(e.y));
+    if n.z < 0.0 {
+        n = vec3<f32>(oct_wrap(e), n.z);
+    }
+    return normalize(n);
+}
+
+// Shared-exponent packing of a non-negative colour (nine bits of mantissa per channel, five
+// of exponent: up to 65408, like the format of the same name).
+fn gi_pack_rgb9e5(c: vec3<f32>) -> u32 {
+    let m = clamp(c, vec3<f32>(0.0), vec3<f32>(65408.0));
+    let top = max(m.x, max(m.y, m.z));
+    var e = clamp(i32(floor(log2(max(top, 1e-30)))), -16, 15) + 16;
+    var scale = exp2(f32(e - 24));
+    if floor(top / scale + 0.5) >= 512.0 {
+        e += 1;
+        scale *= 2.0;
+    }
+    let q = min(vec3<u32>(floor(m / scale + vec3<f32>(0.5))), vec3<u32>(511u));
+    return q.x | (q.y << 9u) | (q.z << 18u) | (u32(clamp(e, 0, 31)) << 27u);
+}
+
+fn gi_unpack_rgb9e5(v: u32) -> vec3<f32> {
+    let scale = exp2(f32(v >> 27u) - 24.0);
+    return vec3<f32>(f32(v & 511u), f32((v >> 9u) & 511u), f32((v >> 18u) & 511u)) * scale;
+}

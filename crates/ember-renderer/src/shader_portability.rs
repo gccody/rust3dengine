@@ -360,7 +360,9 @@ mod without_a_gpu {
         let relight = crate::IrradianceRelightRequest {
             volume,
             transform: bake.transform,
-            probes: 1,
+            probes: 2,
+            captures: 2,
+            refresh: false,
             resolution: 8,
             bounces: 1,
             restart: false,

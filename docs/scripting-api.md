@@ -1222,7 +1222,8 @@ any reload cost.
 | `env.ssr_quality()` / `env.set_ssr_quality(q: str)` | `str` | `"low"`, `"medium"` or `"high"`: ray-march steps per reflection (16, 32, 64). Unknown names are an error. |
 | `env.reflection_probes_per_frame()` / `env.set_reflection_probes_per_frame(n: int)` | `int` | Reflection probes shaded per frame (1–8, default 4): the most relevant visible ones. Fewer is cheaper; more lets nearby probes blend. |
 | `env.probe_face_budget()` / `env.set_probe_face_budget(n: int)` | `int` | Cube faces the `OnChange` and `Realtime` reflection probes render per frame together (0–24, default 6 = one capture); 0 pauses their refreshes. |
-| `env.gi_probes_per_frame()` / `env.set_gi_probes_per_frame(n: int)` | `int` | Probes the dynamic irradiance volumes light again per frame together (0–64, default 1; each is about six small renders of the scene); 0 pauses their relights. |
+| `env.gi_probes_per_frame()` / `env.set_gi_probes_per_frame(n: int)` | `int` | Probes the dynamic irradiance volumes light again per frame together (0–65536, default 1024; each costs a few microseconds of GPU time); 0 pauses their relights. |
+| `env.gi_captures_per_frame()` / `env.set_gi_captures_per_frame(n: int)` | `int` | Probes per frame that capture the surfaces they see, together (0–64, default 1; each is six small renders of the scene): every probe once before its volume's first relight, then again in turn for `Realtime` volumes; 0 pauses captures. |
 | `env.gi_blend_time()` / `env.set_gi_blend_time(s: float)` | `float` | Seconds over which a finished relight's light replaces the old one (0–60, default 0.5; 0 switches at once). |
 
 Values must be finite and are clamped to the documented ranges (negative

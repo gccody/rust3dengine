@@ -414,6 +414,7 @@ fn dynamic_volume_entities_relight_when_their_lights_change() {
     let mut settings = settings();
     settings.environment.ibl_intensity = 0.0;
     settings.environment.dynamic_gi.probes_per_frame = 3;
+    settings.environment.dynamic_gi.captures_per_frame = 4;
     settings.environment.dynamic_gi.blend_time = 0.0;
     // A closed white room lit by a lamp, an unbaked dynamic volume filling it, and a lamp
     // far away whose light cannot reach it.
@@ -470,18 +471,23 @@ fn dynamic_volume_entities_relight_when_their_lights_change() {
         renderer.extract_frame(&ctx, world, settings, &assets, ceiling_camera(), &[], &[]);
     };
 
-    // Unbaked, it is black: lit as soon as it is seen, three probes a frame (eight probes,
-    // one bounce: three frames).
+    // Unbaked, it is black: lit as soon as it is seen, once its eight probes captured
+    // their surfaces (four a frame: two frames), three probes a frame (one bounce: three
+    // frames, the first with the second capture).
     frame(&mut renderer, &world, &settings);
     assert_eq!(renderer.dynamic_irradiance_volume_count(), 1);
     assert_eq!(renderer.irradiance_volume_count(), 0, "not a shared file");
     assert!(renderer.irradiance_relight_due(volume));
+    assert!(!renderer.irradiance_relight_warm(volume));
     assert_eq!(
         dynamic_light(&renderer, &ctx, volume),
         0.0,
         "shown when done"
     );
     frame(&mut renderer, &world, &settings);
+    assert!(renderer.irradiance_relight_warm(volume));
+    frame(&mut renderer, &world, &settings);
+    assert!(renderer.irradiance_relight_due(volume));
     frame(&mut renderer, &world, &settings);
     assert!(!renderer.irradiance_relight_due(volume));
     let lit = dynamic_light(&renderer, &ctx, volume);

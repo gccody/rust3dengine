@@ -29,6 +29,8 @@ use crate::uniforms::LineVertex;
 struct MeshFragment<'a> {
     entry: &'a str,
     format: Option<wgpu::TextureFormat>,
+    /// A second color target (unblended), for multi-target outputs.
+    second: Option<wgpu::TextureFormat>,
     blend: Option<wgpu::BlendState>,
     constants: &'a [(&'a str, f64)],
 }
@@ -276,6 +278,9 @@ pub(crate) struct Pipelines {
     forward: HashMap<(bool, u32), ForwardPipelines>,
     overdraw: HashMap<(bool, u32), [wgpu::RenderPipeline; 4]>,
     wire: HashMap<(wgpu::TextureFormat, bool), wgpu::RenderPipeline>,
+    /// Surface captures of dynamic irradiance volumes by (batch shader, deformed), indexed
+    /// by `mirrored` (built on first use, see [`Self::ensure_surface`]).
+    surface: HashMap<(u32, bool), [wgpu::RenderPipeline; 2]>,
     sky_module: wgpu::ShaderModule,
     sky_pl: wgpu::PipelineLayout,
     sky: HashMap<u32, wgpu::RenderPipeline>,
@@ -466,7 +471,7 @@ impl Pipelines {
             (true, VertexStage::Wire) => "vs_wire_deformed",
             (true, VertexStage::Outline) => "vs_outline_deformed",
         };
-        let targets: Vec<Option<wgpu::ColorTargetState>> = d
+        let mut targets: Vec<Option<wgpu::ColorTargetState>> = d
             .fragment
             .and_then(|f| f.format)
             .map(|format| {
@@ -477,6 +482,13 @@ impl Pipelines {
                 })]
             })
             .unwrap_or_default();
+        if let Some(format) = d.fragment.and_then(|f| f.second) {
+            targets.push(Some(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            }));
+        }
         let (cull, front_face) = d.raster;
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(d.label),
@@ -1024,6 +1036,7 @@ impl Pipelines {
             forward: HashMap::new(),
             overdraw: HashMap::new(),
             wire: HashMap::new(),
+            surface: HashMap::new(),
             sky_module,
             sky_pl,
             sky: HashMap::new(),
@@ -1126,6 +1139,7 @@ impl Pipelines {
     /// by [`Self::ensure_custom`]).
     /// `textured`: its material groups have the textured layout.
     pub(crate) fn add_custom(&mut self, key: u32, module: wgpu::ShaderModule, textured: bool) {
+        self.surface.retain(|&(shader, _), _| shader != key);
         self.custom.insert(
             key,
             CustomPipelines {
@@ -1142,6 +1156,7 @@ impl Pipelines {
     /// Drops a custom shader's module and pipelines.
     pub(crate) fn remove_custom(&mut self, key: u32) {
         self.custom.remove(&key);
+        self.surface.retain(|&(shader, _), _| shader != key);
     }
 
     /// What building a custom shader's missing pipelines for a flavour and sample count
@@ -1258,6 +1273,7 @@ impl Pipelines {
                     format: None,
                     blend: None,
                     constants: &[],
+                    second: None,
                 }),
                 depth: shadow_depth,
                 raster: (None, wgpu::FrontFace::Ccw),
@@ -1302,6 +1318,7 @@ impl Pipelines {
                             format: Some(format),
                             blend,
                             constants: &[],
+                            second: None,
                         }),
                         depth: depth.clone(),
                         raster,
@@ -1363,6 +1380,7 @@ impl Pipelines {
                             format: Some(crate::renderer::OUTLINE_SEED_FORMAT),
                             blend: None,
                             constants: &[],
+                            second: None,
                         }),
                         depth: reversed_write.clone(),
                         raster,
@@ -1387,6 +1405,7 @@ impl Pipelines {
                             format: Some(HDR_FORMAT),
                             blend: None,
                             constants: &[],
+                            second: None,
                         }),
                         depth: reversed_write.clone(),
                         raster: (Some(wgpu::Face::Front), front_face),
@@ -1398,6 +1417,67 @@ impl Pipelines {
                 )
             }),
         }
+    }
+
+    /// Makes sure the surface-capture pipelines of a batch's shader exist (custom shaders
+    /// with their own module, so their `surface` and `vertex` hooks apply; the built-in
+    /// ones for shaders not registered). Rendered with both faces (irradiance captures),
+    /// so only the two windings exist.
+    pub(crate) fn ensure_surface(&mut self, device: &wgpu::Device, shader: u32, deformed: bool) {
+        let custom = self.custom.get(&shader);
+        let key = (if custom.is_some() { shader } else { 0 }, deformed);
+        if self.surface.contains_key(&key) {
+            return;
+        }
+        let (module, layout) = match custom {
+            Some(set) => (
+                &set.module,
+                &self.custom_layouts(set.textured, deformed).masked,
+            ),
+            None => (
+                &self.mesh_module,
+                &self.mesh_layouts[usize::from(deformed)].masked,
+            ),
+        };
+        let pipelines = [wgpu::FrontFace::Ccw, wgpu::FrontFace::Cw].map(|front_face| {
+            Self::mesh_pipeline(
+                device,
+                &MeshPipelineDesc {
+                    label: "surface capture pipeline",
+                    module,
+                    layout,
+                    fragment: Some(MeshFragment {
+                        entry: "fs_surface",
+                        format: Some(crate::renderer::SURFACE_FORMATS[0]),
+                        second: Some(crate::renderer::SURFACE_FORMATS[1]),
+                        blend: None,
+                        constants: &[],
+                    }),
+                    depth: depth_state(true, wgpu::CompareFunction::Greater),
+                    raster: (None, front_face),
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    deformed,
+                    vertex: VertexStage::Main,
+                    samples: 1,
+                },
+            )
+        });
+        self.surface.insert(key, pipelines);
+    }
+
+    /// The surface-capture pipelines of a batch's shader (see [`Self::ensure_surface`]),
+    /// indexed by `mirrored`.
+    pub(crate) fn surface_for(
+        &self,
+        shader: u32,
+        deformed: bool,
+    ) -> Option<&[wgpu::RenderPipeline; 2]> {
+        let key = if self.custom.contains_key(&shader) {
+            shader
+        } else {
+            0
+        };
+        self.surface.get(&(key, deformed))
     }
 
     /// Shadow pipelines of a flavour (created by [`Self::ensure_mesh`]).
@@ -1478,6 +1558,7 @@ impl Pipelines {
                         format: Some(HDR_FORMAT),
                         blend: Some(ADDITIVE),
                         constants: &[],
+                        second: None,
                     }),
                     depth: depth.clone(),
                     raster,
@@ -1548,6 +1629,7 @@ impl Pipelines {
                     format: Some(format),
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     constants: &constants,
+                    second: None,
                 }),
                 depth,
                 raster: (None, wgpu::FrontFace::Ccw),

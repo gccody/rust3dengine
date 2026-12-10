@@ -14,7 +14,7 @@ use ember_core::EntityId;
 use ember_core::glam::{Vec2, Vec3};
 use ember_core::lighting::{
     AreaLight, AreaLightShape, GiUpdate, IrradianceVolume, LightingQuality, MAX_GI_BLEND_TIME,
-    MAX_LIGHT_SIZE, MAX_RELIGHT_PROBES_PER_FRAME,
+    MAX_LIGHT_SIZE, MAX_RELIGHT_PROBES_PER_FRAME, MAX_SURFACE_CAPTURES_PER_FRAME,
 };
 use ember_core::render_features::{MAX_FRAME_PROBES, MAX_PROBE_FACE_BUDGET};
 use spark::{HostRegistry, Type, Value};
@@ -297,6 +297,17 @@ fn register_environment(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |e, a| {
             let n = crate::bindings::int(a, 0)?.clamp(0, i64::from(MAX_RELIGHT_PROBES_PER_FRAME));
             e.dynamic_gi.probes_per_frame = n as u32;
+        }
+    );
+    env_pair!(
+        r,
+        "gi_captures_per_frame",
+        "set_gi_captures_per_frame",
+        Type::Int,
+        |e| Value::Int(i64::from(e.dynamic_gi.captures_per_frame_clamped())),
+        |e, a| {
+            let n = crate::bindings::int(a, 0)?.clamp(0, i64::from(MAX_SURFACE_CAPTURES_PER_FRAME));
+            e.dynamic_gi.captures_per_frame = n as u32;
         }
     );
     env_pair!(

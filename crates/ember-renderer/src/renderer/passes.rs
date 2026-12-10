@@ -321,6 +321,12 @@ impl Renderer {
         if scratch.any_deformed {
             self.pipelines.ensure_mesh(device, true, samples);
         }
+        if self.gi.surface_targets.is_some() {
+            for batch in &main_batches {
+                self.pipelines
+                    .ensure_surface(device, batch.shader, batch.deformed);
+            }
+        }
         match debug {
             DebugView::Overdraw => {
                 self.pipelines.ensure_overdraw(device, false, samples);
@@ -429,6 +435,9 @@ impl Renderer {
         let atlas_size = match (&local_config, local.views.is_empty()) {
             (Some(cfg), false) => cfg.atlas,
             (Some(_), true) => self.shadow_atlas.size,
+            // Surface captures render no shadows but keep the relight's atlas and its
+            // tiles (`gi_relight.rs`).
+            (None, _) if self.gi.surface_targets.is_some() => self.shadow_atlas.size,
             (None, _) => 1,
         };
         self.ensure_shadow_atlas(device, atlas_size);
@@ -1828,6 +1837,11 @@ impl Renderer {
         target: &wgpu::TextureView,
     ) {
         let targets = self.targets.as_ref().expect("targets created");
+        if let Some(views) = &self.gi.surface_targets {
+            // A dynamic irradiance volume's surface capture: the materials, nothing else.
+            self.encode_surface(encoder, plan, scratch, targets, views);
+            return;
+        }
         // GPU timing marks the end of each group of `stats::GPU_PASS_GROUPS`.
         let mark = |encoder: &mut wgpu::CommandEncoder, group: usize| {
             if let (false, Some(t)) = (self.capturing, &self.gpu_timer) {
@@ -2073,6 +2087,74 @@ impl Renderer {
         drop(pass);
         if let Some(t) = timer {
             t.detail_end(encoder, timed);
+        }
+    }
+
+    /// Records only the shadow passes of a planned frame: the lights and shadow maps a
+    /// dynamic irradiance volume's relight shades its cached surfaces with
+    /// (`gi_relight.rs`). The plan's other passes are dropped.
+    pub(super) fn record_shadows(&mut self, encoder: &mut wgpu::CommandEncoder, plan: &FramePlan) {
+        self.unrecorded_plan = false;
+        let scratch = std::mem::take(&mut self.scratch);
+        self.encode_shadows(encoder, plan, &scratch);
+        self.scratch = scratch;
+    }
+
+    /// The surface capture of a dynamic irradiance volume's probe face (see
+    /// `gi_relight.rs`): the opaque and masked draws with `fs_surface` into the two
+    /// surface targets, depth tested; the sky stays cleared (zero).
+    fn encode_surface(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        plan: &FramePlan,
+        scratch: &Scratch,
+        targets: &Targets,
+        views: &[wgpu::TextureView; 2],
+    ) {
+        let color = |view| {
+            Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("surface capture pass"),
+            color_attachments: &[color(&views[0]), color(&views[1])],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &targets.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_bind_group(0, &self.view_group, &[0]);
+        let mut current: Option<(u32, bool, bool)> = None;
+        let mut current_material: Option<usize> = None;
+        let mut bound = None;
+        for batch in &plan.main_batches {
+            let Some(set) = self.pipelines.surface_for(batch.shader, batch.deformed) else {
+                continue;
+            };
+            let state = (batch.shader, batch.deformed, batch.mirrored);
+            if current != Some(state) {
+                pass.set_pipeline(&set[usize::from(batch.mirrored)]);
+                current = Some(state);
+            }
+            if current_material != Some(batch.material) {
+                pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
+                current_material = Some(batch.material);
+            }
+            self.draw_batch(&mut pass, batch, &mut bound);
         }
     }
 
@@ -3036,7 +3118,7 @@ pub(super) fn finite_or(v: f32, fallback: f32) -> f32 {
 
 /// A color with non-finite components replaced by the fallback's and clamped to
 /// `0..=max`.
-fn sanitized_color(c: Vec3, fallback: Vec3, max: f32) -> Vec3 {
+pub(super) fn sanitized_color(c: Vec3, fallback: Vec3, max: f32) -> Vec3 {
     Vec3::new(
         finite_or(c.x, fallback.x),
         finite_or(c.y, fallback.y),

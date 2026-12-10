@@ -318,3 +318,132 @@ fn tps_demo_bake_cost() {
         best.as_secs_f64() * 1e3 / 108.0
     );
 }
+
+/// Dynamic GI on the TPS demo's level (`projects/tps_demo`): its 24 x 10 x 24 volume
+/// switched to `Realtime`; the time its surface captures take, frame times at 1280 x 720
+/// with 0 (static) to all probes relit per frame (with no surface refresh, then with the
+/// default one per frame), then the time of a whole relight (`OnLightChange` after a lamp
+/// changed). The numbers in `docs/renderer.md` ("Performance") come from here.
+#[test]
+#[ignore = "performance measurement"]
+fn tps_demo_dynamic_gi_cost() {
+    use ember_runtime::core::PointLight;
+    use ember_runtime::core::lighting::{
+        GiUpdate, IrradianceVolume, MAX_RELIGHT_PROBES_PER_FRAME, MAX_SURFACE_CAPTURES_PER_FRAME,
+    };
+    let Ok(ctx) = GpuContext::new_headless() else {
+        println!("no GPU adapter");
+        return;
+    };
+    let (w, h) = (1280, 720);
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/tps_demo");
+    let text = std::fs::read_to_string(dir.join("scenes/level.scene.ron")).unwrap();
+    let scene = SceneFile::from_ron(&text).unwrap();
+    let mut world = scene.to_world().unwrap();
+    world.update_global_transforms();
+    let assets = FsAssetSource::new(&dir);
+    let volume = world
+        .entities()
+        .into_iter()
+        .find(|&e| world.get::<IrradianceVolume>(e).is_some())
+        .expect("the level has an irradiance volume");
+    world.get_mut::<IrradianceVolume>(volume).unwrap().update = GiUpdate::Realtime;
+    let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("perf target"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    let camera = game_camera(&world);
+    // One frame: CPU time of the render call, and the wall time once the GPU is done.
+    let frame =
+        |renderer: &mut SceneRenderer, world: &ember_runtime::core::World, s: &SceneSettings| {
+            let t = Instant::now();
+            renderer.render(&ctx, world, s, &assets, camera, &[], &[], &[], &view, w, h);
+            let cpu = t.elapsed();
+            ctx.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+            (cpu, t.elapsed())
+        };
+    let median = |mut v: Vec<Duration>| {
+        v.sort();
+        v[v.len() / 2].as_secs_f64() * 1e3
+    };
+    println!("tps_demo at {w}x{h}, volume Realtime (median of 60 frames, waited for):");
+    // Warm-up: every usable probe captures its surfaces.
+    let mut s = scene.settings.clone();
+    s.environment.dynamic_gi.probes_per_frame = 0;
+    s.environment.dynamic_gi.captures_per_frame = MAX_SURFACE_CAPTURES_PER_FRAME;
+    let started = Instant::now();
+    let mut frames = 0;
+    while !renderer.irradiance_relight_warm(volume) && frames < 100_000 {
+        frame(&mut renderer, &world, &s);
+        frames += 1;
+    }
+    println!(
+        "  surface captures at {MAX_SURFACE_CAPTURES_PER_FRAME} per frame: {frames} frames, {:.0} ms",
+        started.elapsed().as_secs_f64() * 1e3
+    );
+    for captures in [0, 1] {
+        for probes in [0, 1, 4, 16, 256, 1024, 4096] {
+            let mut s = scene.settings.clone();
+            s.environment.dynamic_gi.probes_per_frame = probes;
+            s.environment.dynamic_gi.captures_per_frame = captures;
+            for _ in 0..20 {
+                frame(&mut renderer, &world, &s);
+            }
+            let (cpu, wall): (Vec<_>, Vec<_>) =
+                (0..60).map(|_| frame(&mut renderer, &world, &s)).unzip();
+            println!(
+                "  {probes:>4} probes, {captures} surface capture per frame: CPU {:.2} ms, frame {:.2} ms",
+                median(cpu),
+                median(wall)
+            );
+        }
+    }
+    // A whole relight: a lamp dims, the volume relights every usable probe over its
+    // bounces, at the default budget and at the largest.
+    world.get_mut::<IrradianceVolume>(volume).unwrap().update = GiUpdate::OnLightChange;
+    let lamp = world
+        .entities()
+        .into_iter()
+        .find(|&e| world.get::<PointLight>(e).is_some())
+        .expect("the level has point lights");
+    for probes in [
+        scene.settings.environment.dynamic_gi.probes_per_frame,
+        MAX_RELIGHT_PROBES_PER_FRAME,
+    ] {
+        let mut s = scene.settings.clone();
+        s.environment.dynamic_gi.probes_per_frame = probes;
+        for _ in 0..3 {
+            frame(&mut renderer, &world, &s);
+        }
+        world.get_mut::<PointLight>(lamp).unwrap().intensity *= 0.5;
+        let started = Instant::now();
+        let mut frames = 0;
+        let mut cpu = Duration::ZERO;
+        loop {
+            cpu += frame(&mut renderer, &world, &s).0;
+            frames += 1;
+            if !renderer.irradiance_relight_due(volume) || frames > 100_000 {
+                break;
+            }
+        }
+        println!(
+            "  whole relight at {probes} probes per frame: {frames} frames, {:.1} ms ({:.1} ms of render calls)",
+            started.elapsed().as_secs_f64() * 1e3,
+            cpu.as_secs_f64() * 1e3
+        );
+    }
+}
