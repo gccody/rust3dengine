@@ -1,6 +1,8 @@
 //! GPU tests for the round-6 lighting features: baked irradiance volumes (bounce light,
 //! no sky leaking into closed rooms, probe validity), screen-space reflections, volumetric
 //! fog light shafts and area lights. Dynamic volumes relight and blend their probes. Each asserts that the effect shows in the pixels.
+//! Bakes that reuse prepared draws across probes and frames and cull capture faces by
+//! level-of-detail range match bakes that prepare every face from scratch.
 //! Skip without an adapter.
 
 mod common;
@@ -8,10 +10,11 @@ mod common;
 use common::*;
 use ember_renderer::glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use ember_renderer::{
-    AreaLightDesc, AreaLightShape, BakeStatus, CameraDesc, DirectionalLightDesc, DrawItem, DrawLod,
-    FrameDesc, GpuContext, IrradianceBakeSettings, IrradianceRelightRequest, IrradianceRelightStep,
-    IrradianceSurfaceData, IrradianceVolumeData, IrradianceVolumeDesc, MaterialParams, MeshData,
-    MeshHandle, PointLightDesc, RenderSettings, Renderer, SpotLightDesc, Tonemapper,
+    AreaLightDesc, AreaLightShape, BakeStatus, CameraDesc, DirectionalLightDesc, DrawChanges,
+    DrawItem, DrawLod, FrameDesc, GpuContext, IrradianceBakeSettings, IrradianceRelightRequest,
+    IrradianceRelightStep, IrradianceSurfaceData, IrradianceVolumeData, IrradianceVolumeDesc,
+    MaterialParams, MeshData, MeshHandle, PointLightDesc, RenderSettings, Renderer, SpotLightDesc,
+    Tonemapper,
 };
 
 const SIZE: u32 = 128;
@@ -924,6 +927,294 @@ fn captures_pick_levels_of_detail_from_their_own_position() {
     relight(&ctx, &mut renderer, &frame, volume);
     let relit = renderer.read_irradiance_volume(&ctx, volume).unwrap();
     check(&relit, "relight");
+}
+
+/// One of the two scenes [`bakes_reusing_draws_match_bakes_preparing_every_face`] switches
+/// between: the closed room with glowing blocks drawn as two levels of detail each (green
+/// or white for captures near the block, blue or orange for those farther away), one only
+/// the frame's view draws, and a pair that moves. Scene 1 puts the pair (draws
+/// [`REUSE_MOVING`]) at the other end of the room, scene 2 also appends a cyan block.
+fn reuse_scene(cube: MeshHandle, scene: usize) -> Vec<DrawItem> {
+    let glow = |center: Vec3, color: Vec3, lod: DrawLod| DrawItem {
+        lod,
+        ..slab(
+            cube,
+            center,
+            Vec3::splat(0.6),
+            MaterialParams {
+                emissive: color,
+                emissive_strength: 4.0,
+                ..gray(0.0, 0.8)
+            },
+        )
+    };
+    let levels = |items: &mut Vec<DrawItem>, center: Vec3, split: f32, colors: [Vec3; 2]| {
+        let range = |near, far| DrawLod {
+            main: false,
+            center,
+            near,
+            far,
+        };
+        items.push(glow(center, colors[0], range(0.0, split)));
+        items.push(glow(center, colors[1], range(split, f32::INFINITY)));
+    };
+    let mut items = room(cube, false);
+    let main_only = DrawLod {
+        main: true,
+        center: Vec3::ZERO,
+        near: f32::INFINITY,
+        far: f32::INFINITY,
+    };
+    items.push(glow(Vec3::new(0.0, 2.0, 0.0), Vec3::X, main_only));
+    levels(
+        &mut items,
+        Vec3::new(-2.0, 1.5, -1.5),
+        3.0,
+        [Vec3::Y, Vec3::Z],
+    );
+    levels(
+        &mut items,
+        Vec3::new(2.0, 3.0, 1.5),
+        4.0,
+        [Vec3::ONE, Vec3::new(1.0, 0.5, 0.0)],
+    );
+    assert_eq!(items.len(), REUSE_MOVING[0] as usize);
+    let moving = if scene > 0 {
+        Vec3::new(1.5, 1.0, -2.0)
+    } else {
+        Vec3::new(-1.5, 3.0, 2.0)
+    };
+    levels(
+        &mut items,
+        moving,
+        3.5,
+        [Vec3::new(1.0, 1.0, 0.0), Vec3::new(0.5, 0.0, 1.0)],
+    );
+    if scene == 2 {
+        items.push(glow(
+            Vec3::new(0.0, 0.5, -3.5),
+            Vec3::new(0.0, 1.0, 1.0),
+            DrawLod::ALL,
+        ));
+    }
+    items
+}
+
+/// The draws of [`reuse_scene`] that move.
+const REUSE_MOVING: [u32; 2] = [11, 12];
+
+/// Irradiance bakes reuse prepared draws across probes, steps and frames (through the
+/// frames' [`DrawChanges`]), and each capture face culls only the draws whose level of
+/// detail its probe draws, listed once per capture point. None of that may change what a
+/// probe sees: a bake stepped a few probes at a time over frames that move draws, add and
+/// remove one and render the view in between matches, probe for probe and surface for
+/// surface, a bake on a fresh renderer without draw changes that captures one face per
+/// step (so every face prepares and culls every draw from scratch) and the surfaces in
+/// the same batches, over the same scene for each capture.
+#[test]
+fn bakes_reusing_draws_match_bakes_preparing_every_face() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(1.0));
+    let scenes = [0, 1, 2].map(|scene| reuse_scene(cube, scene));
+    let mut settings = dark_settings();
+    settings.shadows.local_shadows = true;
+    let lamp = [PointLightDesc {
+        position: Vec3::new(0.5, 3.4, 0.5),
+        color: Vec3::ONE,
+        intensity: 20.0,
+        range: 12.0,
+        cast_shadows: true,
+    }];
+    let frame_of = |scene: usize, draw_changes: Option<DrawChanges<'static>>| FrameDesc {
+        draws: &scenes[scene],
+        point_lights: &lamp,
+        draw_changes,
+        ..FrameDesc::new(room_camera(), &settings)
+    };
+    let bake_settings = IrradianceBakeSettings {
+        transform: interior(),
+        counts: [3, 2, 3],
+        bounces: 2,
+        resolution: 16,
+        surfaces: true,
+    };
+    // Steps of a few probes; the scene changes between some of them (moving the pair,
+    // adding the block, moving the pair back and removing the block: a still scene keeps
+    // its draw list's revision, as the runtime does).
+    let sizes = [1, 2, 1, 3, 2, 1, 1, 4];
+    let switches = [false, true, false, true, true, false, false, true, false];
+
+    // The bake under test: one step per frame, draw changes relative to the last frame.
+    // Records the scene of each probe capture (every bounce's, then the surfaces'), by
+    // the faces done before and after each step.
+    renderer
+        .start_irradiance_bake(&ctx, &bake_settings, &settings)
+        .expect("bake starts");
+    let [x, y, z] = bake_settings.counts;
+    let captures = (x * y * z * bake_settings.bounces) as usize;
+    let mut capture_scene = Vec::new();
+    // The surface captures of each step, by the index of their first in `capture_scene`.
+    let mut surface_batches = std::collections::BTreeMap::new();
+    let mut revision = 1;
+    let mut scene = 0;
+    let mut reused = None;
+    for step in 0..1000 {
+        let switched = step > 0 && switches[step % switches.len()];
+        let changes = if step == 0 {
+            DrawChanges {
+                revision,
+                base: None,
+                kept: 0,
+                changed: &[],
+            }
+        } else if switched {
+            let last = scene;
+            scene = (scene + 1) % scenes.len();
+            revision += 1;
+            DrawChanges {
+                revision,
+                base: Some(revision - 1),
+                // The draws all scenes share; the moving pair moved, or not.
+                kept: scenes[0].len() as u32,
+                changed: if last.min(scene) == 0 {
+                    &REUSE_MOVING
+                } else {
+                    &[]
+                },
+            }
+        } else {
+            DrawChanges {
+                revision,
+                base: Some(revision),
+                kept: scenes[scene].len() as u32,
+                changed: &[],
+            }
+        };
+        let frame = frame_of(scene, Some(changes));
+        if step % 3 == 1 {
+            // The frame's own view prepares and culls in storage of its own.
+            render(&mut renderer, &ctx, &frame, 32, 32);
+        }
+        let before = renderer.irradiance_bake_faces_done().expect("bake runs");
+        let status = renderer
+            .step_irradiance_bake(&ctx, &frame, sizes[step % sizes.len()])
+            .expect("bake step");
+        // The step that captures the last surfaces can finish the bake.
+        let after = match status {
+            BakeStatus::Finished(data) => {
+                let surfaces = renderer
+                    .take_irradiance_bake_surfaces()
+                    .expect("the bake captured surfaces");
+                let after = (captures + surfaces.probes.len()) as u64 * 6;
+                reused = Some((data, surfaces));
+                after
+            }
+            _ => renderer.irradiance_bake_faces_done().expect("bake runs"),
+        };
+        assert_eq!((before % 6, after % 6), (0, 0), "whole probes per step");
+        let probes = ((after - before) / 6) as usize;
+        if probes > 0 && capture_scene.len() >= captures {
+            surface_batches.insert(capture_scene.len(), probes as u32);
+        }
+        capture_scene.extend(std::iter::repeat_n(scene, probes));
+        if reused.is_some() {
+            break;
+        }
+    }
+    let (reused, reused_surfaces) = reused.expect("the bake finishes");
+    let prepared = renderer.draws_prepared();
+
+    // The reference: a fresh renderer, one face per step, no draw changes.
+    let mut fresh = Renderer::new(&ctx, FORMAT).expect("renderer creation");
+    let cube = fresh.create_mesh(&ctx, &MeshData::cube(1.0));
+    let scenes = [0, 1, 2].map(|scene| reuse_scene(cube, scene));
+    let frame_of = |scene: usize| FrameDesc {
+        draws: &scenes[scene],
+        point_lights: &lamp,
+        ..FrameDesc::new(room_camera(), &settings)
+    };
+    fresh
+        .start_irradiance_bake(&ctx, &bake_settings, &settings)
+        .expect("bake starts");
+    let mut reference = None;
+    for _ in 0..10_000 {
+        let capture = (fresh.irradiance_bake_faces_done().expect("bake runs") / 6) as usize;
+        let scene = capture_scene.get(capture).copied().unwrap_or(0);
+        let frame = frame_of(scene);
+        let status = if capture < captures {
+            fresh.step_irradiance_bake_faces(&ctx, &frame, 1)
+        } else {
+            // Surface captures in the same batches: a probe's tile in the batch's atlas
+            // moves its depth by a rounding step here and there.
+            let batch = surface_batches.get(&capture).copied().unwrap_or(1);
+            fresh.step_irradiance_bake(&ctx, &frame, batch)
+        };
+        if let BakeStatus::Finished(data) = status.expect("bake step") {
+            reference = Some(data);
+            break;
+        }
+    }
+    let reference = reference.expect("the reference bake finishes");
+    let reference_surfaces = fresh
+        .take_irradiance_bake_surfaces()
+        .expect("the reference captured surfaces");
+    assert!(
+        (0..scenes.len()).all(|scene| capture_scene.contains(&scene)),
+        "every scene captured: {capture_scene:?}"
+    );
+    // Surface captures batch the probes of a step (culled by the box around them, each
+    // drawing the levels of detail of its own position).
+    assert_eq!(reused_surfaces.probes, reference_surfaces.probes);
+    assert!(!reused_surfaces.probes.is_empty());
+    let texels = reused_surfaces.words.len();
+    assert_eq!(texels, reference_surfaces.words.len());
+    let differing = reused_surfaces
+        .words
+        .iter()
+        .zip(&reference_surfaces.words)
+        .filter(|(a, b)| a != b)
+        .count();
+    eprintln!("surface words differing: {differing} of {texels}");
+    assert_eq!(differing, 0, "surface captures differ");
+
+    let scale = reference
+        .probes
+        .iter()
+        .flat_map(|p| p.coefficients)
+        .map(|c| c.abs().max_element())
+        .fold(0.0f32, f32::max);
+    assert!(scale > 0.0, "the probes see the glowing blocks");
+    let mut worst = (0.0f32, 0);
+    for (index, (got, want)) in reused.probes.iter().zip(&reference.probes).enumerate() {
+        for (a, b) in got.coefficients.iter().zip(&want.coefficients) {
+            let error = (*a - *b).abs().max_element() / scale;
+            if error > worst.0 {
+                worst = (error, index);
+            }
+        }
+        assert!(
+            (got.validity - want.validity).abs() < 1e-3,
+            "probe {index}: validity {} vs {}",
+            got.validity,
+            want.validity
+        );
+    }
+    let (error, index) = worst;
+    eprintln!("worst probe error {error} (probe {index})");
+    assert!(
+        error < 1e-4,
+        "probe {index} differs by {error} of the brightest coefficient: {:?} vs {:?}",
+        reused.probes[index],
+        reference.probes[index]
+    );
+    // Reuse did happen: the bake under test prepared a fraction of the draws.
+    let faces_prepared = fresh.draws_prepared();
+    assert!(
+        prepared * 10 < faces_prepared,
+        "prepared {prepared}, every face {faces_prepared}"
+    );
 }
 
 #[test]
