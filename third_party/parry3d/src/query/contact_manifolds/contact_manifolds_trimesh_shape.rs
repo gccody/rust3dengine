@@ -1,3 +1,4 @@
+// Modified for Ember: see third_party/README.md.
 use alloc::{boxed::Box, vec::Vec};
 
 use crate::bounding_volume::{Aabb, BoundingVolume};
@@ -11,7 +12,7 @@ use crate::query::contact_manifolds::{
 use crate::query::details::NormalConstraints;
 use crate::query::query_dispatcher::PersistentQueryDispatcher;
 use crate::query::ContactManifold;
-use crate::shape::{CompositeShape, Shape, TriMesh, TriMeshFlags};
+use crate::shape::{CompositeShape, Shape, TriMesh, TriMeshFlags, TrianglePseudoNormals};
 
 #[cfg_attr(feature = "serde-serialize", derive(Serialize, Deserialize))]
 #[cfg_attr(
@@ -23,6 +24,11 @@ pub struct TriMeshShapeContactManifoldsWorkspace {
     interferences: Vec<u32>,
     local_aabb2: Aabb,
     old_interferences: Vec<u32>,
+    /// Modified for Ember: `TriMesh::triangle_normal_constraints` of each of
+    /// `interferences`, computed when they are (normalizing the pseudo-normals of
+    /// every nearby triangle again each step was a sizable part of a resting
+    /// box's narrow phase). Like the interferences it assumes a rigid mesh.
+    normal_constraints: Vec<Option<TrianglePseudoNormals>>,
 }
 
 impl Default for TriMeshShapeContactManifoldsWorkspace {
@@ -37,6 +43,7 @@ impl TriMeshShapeContactManifoldsWorkspace {
             interferences: Vec::new(),
             local_aabb2: Aabb::new_invalid(),
             old_interferences: Vec::new(),
+            normal_constraints: Vec::new(),
         }
     }
 }
@@ -161,12 +168,27 @@ pub fn contact_manifolds_trimesh_shape<ManifoldData, ContactData>(
         workspace.local_aabb2 = local_aabb2;
     }
 
+    if !same_local_aabb2 || workspace.normal_constraints.len() != workspace.interferences.len() {
+        let num_triangles = trimesh1.num_triangles() as u32;
+        workspace.normal_constraints.clear();
+        workspace
+            .normal_constraints
+            .extend(workspace.interferences.iter().map(|triangle_id| {
+                // Out-of-range ids (SIMD padding) are skipped below.
+                (*triangle_id < num_triangles)
+                    .then(|| trimesh1.triangle_normal_constraints(*triangle_id))
+                    .flatten()
+            }));
+    }
+
     /*
      * Dispatch to the specific solver by keeping the previous manifold if we already had one.
      */
     let new_interferences = &workspace.interferences;
     let mut old_inter_it = workspace.old_interferences.drain(..).peekable();
     let mut old_manifolds_it = old_manifolds.drain(..);
+    // Modified for Ember: inverted once per pair instead of once per triangle.
+    let inv_pos12 = flipped.then(|| pos12.inverse());
 
     // TODO: don't redispatch at each frame (we should probably do the same as
     // the heightfield).
@@ -206,14 +228,13 @@ pub fn contact_manifolds_trimesh_shape<ManifoldData, ContactData>(
 
         let manifold = &mut manifolds[i];
         let triangle1 = trimesh1.triangle(*triangle_id);
-        let triangle_normals1 = trimesh1.triangle_normal_constraints(*triangle_id);
-        let normal_constraints1 = triangle_normals1
+        let normal_constraints1 = workspace.normal_constraints[i]
             .as_ref()
             .map(|proj| proj as &dyn NormalConstraints);
 
-        if flipped {
+        if let Some(inv_pos12) = &inv_pos12 {
             let _ = dispatcher.contact_manifold_convex_convex(
-                &pos12.inverse(),
+                inv_pos12,
                 shape2,
                 &triangle1,
                 None,

@@ -227,8 +227,33 @@ rapier's collision detection. Its tests run the same way as rapier's
   points (at most four) are copied onto the stack instead of cloning the
   vector, and the mesh leaves near a shape are collected into a 16-entry
   `SmallVec`.
+* **Cheaper box–mesh pairs** (`query/sat/sat_cuboid_triangle.rs`,
+  `query/contact_manifolds/contact_manifolds_{cuboid_triangle,trimesh_shape}.rs`,
+  serde/rkyv derives on `shape/triangle_pseudo_normals.rs`). A box resting
+  above a mesh (each Truck Town car's chassis over the town) tests every
+  triangle near it, and most stop at the box's face axes. That test took the
+  triangle's support point along each of the six directions separately (two
+  rotations and three dot products each); it now transforms the three
+  vertices and the three axes once and picks the same vertex from one set of
+  dot products per axis (negation is exact, so the result is the same bits;
+  a unit test compares the two on 20,000 poses, ties included). The
+  trimesh–shape workspace keeps each nearby triangle's internal-edge normal
+  constraints (a face normal and three pseudo-normals, four square roots)
+  while the set of nearby triangles is unchanged instead of normalizing them
+  again each step, and a flipped pair's pose is inverted once a pair instead
+  of once a triangle. `crates/ember-physics/tests/box_on_mesh.rs` checks that
+  a reused workspace gives exactly a fresh one's manifolds and measures the
+  pair: 1,440 → 1,220 ns a box–mesh pair (`box_on_mesh_narrow_phase`, 64
+  boxes over a 40×40 grid, medians of five interleaved runs). In Truck Town,
+  whose narrow phase is a small part of the step, rapier's step went from
+  0.154 to 0.151 ms (`traffic_step` p50, 15 interleaved runs, near the
+  noise). Calling the cuboid–triangle manifold directly instead of
+  through the dispatcher (which inverts a pose and matches the shape types for
+  every triangle) saved another ~1% there and was not kept: it would bypass a
+  user's dispatcher.
 
-The results are unchanged except for parallel cylinders and certified
+The results are unchanged (the box–mesh changes bit for bit:
+`traffic_step`'s pose hash is the same) except for parallel cylinders and certified
 overlaps, whose contacts now come from the exact computation. 500 cylinders spawned into a 0.2 m cube
 (`first_steps_of_a_pile_up` in `crates/ember-physics/tests/pileups.rs`, on a
 loaded machine): the first step's contact update fell from 750–980 ms to
