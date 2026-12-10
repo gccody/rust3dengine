@@ -811,6 +811,16 @@ impl NarrowPhase {
                 RETIRED_PAIRS_MAX - self.retired_pairs.len().min(RETIRED_PAIRS_MAX),
             ));
         }
+        // Ember: a pile-up registers ~125,000 pairs at once. Growing the edge
+        // vector by doubling copied it several times and faulted its pages in
+        // on this thread (~36 MB of 288-byte edges); reserve once, with the
+        // pages faulted in on the thread pool, and size the side vectors too.
+        if num_adds >= LARGE_PAIR_BATCH {
+            crate::utils::reserve_prefaulted(&mut self.contact_graph.graph.edges, num_adds);
+            batch.edges.reserve(num_adds);
+            self.pair_solver_hints.reserve(num_adds);
+            self.force_event_pos.reserve(num_adds);
+        }
         for event in looped_events {
             match event {
                 BroadPhasePairEvent::AddPair(pair) => {

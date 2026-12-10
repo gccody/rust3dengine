@@ -334,62 +334,11 @@ impl StagedIslandSolver {
             // Single group (the common case): the historical zero-copy layout,
             // slicing the persistent buckets directly.
             //
-            // The overflow color (uncolorable pairs / 2nd+ manifolds of a pair, which CAN share
-            // bodies) is colored first into extra body-disjoint colors: the big ones become
-            // parallel stages after the persistent colors, the small ones join the serial tail.
-            // Its refs land in `overflow_chunk_refs`, which must stop growing before any segment
-            // points into it.
-            self.overflow_runs.clear();
-            for (color, refs) in graph.buckets() {
-                if (color as usize) == NUM_COLORS - 1 {
-                    self.overflow_workspace.clear();
-                    self.overflow_workspace.extend_from_slice(refs);
-                    set.interaction_groups.color_manifold_refs(
-                        island_bodies.len(),
-                        store,
-                        &self.overflow_workspace,
-                        &mut self.overflow_chunk_refs,
-                        &mut self.overflow_runs,
-                    );
-                }
-            }
-            for (color, refs) in graph.buckets() {
-                if (color as usize) < NUM_COLORS - 1
-                    && refs.len().div_ceil(SIMD_WIDTH) >= min_color_chunks
-                {
-                    let range_start = next_chunk;
-                    push_segment(&mut self.chunk_segments, &mut next_chunk, refs);
-                    self.color_ranges.push((color, range_start..next_chunk));
-                }
-            }
-            for &(start, len) in &self.overflow_runs {
-                if (len as usize).div_ceil(SIMD_WIDTH) >= min_color_chunks {
-                    let range_start = next_chunk;
-                    let refs = &self.overflow_chunk_refs[start as usize..(start + len) as usize];
-                    push_segment(&mut self.chunk_segments, &mut next_chunk, refs);
-                    self.color_ranges
-                        .push(((NUM_COLORS - 1) as u8, range_start..next_chunk));
-                }
-            }
-
-            // The serial tail: colors too small to parallelize (body-disjoint, so they slice
-            // straight into lane-disjoint chunks).
-            let overflow_start = next_chunk;
-            for (color, refs) in graph.buckets() {
-                if (color as usize) < NUM_COLORS - 1
-                    && refs.len().div_ceil(SIMD_WIDTH) < min_color_chunks
-                {
-                    push_segment(&mut self.chunk_segments, &mut next_chunk, refs);
-                }
-            }
-            for &(start, len) in &self.overflow_runs {
-                if (len as usize).div_ceil(SIMD_WIDTH) < min_color_chunks {
-                    let refs = &self.overflow_chunk_refs[start as usize..(start + len) as usize];
-                    push_segment(&mut self.chunk_segments, &mut next_chunk, refs);
-                }
-            }
-            // Many independent islands (and nothing that couples them: joints, soft bodies,
-            // multibodies): solve whole islands per worker if that is cheaper (see `units`).
+            // With nothing that couples islands (joints, soft bodies, multibodies), dense
+            // islands may use the block layout (see `blocks`) and many independent islands the
+            // unit layout (see `units`). Blocks are decided first, from the contacts alone:
+            // they change the results, so whether they are used must not depend on the worker
+            // count, while units and colors solve the same.
             let g = &self.groups[0];
             let couples_islands = !g.joint_colors.is_empty()
                 || !g.joint_chunks.is_empty()
@@ -402,18 +351,87 @@ impl StagedIslandSolver {
             #[cfg(feature = "fem")]
             let couples_islands = couples_islands || self.soft_fem.num_active() > 0;
             self.unit_layout.units.clear();
-            if !couples_islands {
-                if let Some(num_chunks) = self.unit_layout.lay_out(
-                    &mut self.chunk_segments,
-                    &self.color_ranges,
-                    overflow_start..next_chunk,
-                    store,
-                    num_workers,
-                ) {
-                    next_chunk = num_chunks;
-                    self.color_ranges.clear();
+            self.block_layout.units.clear();
+            let blocks = if couples_islands {
+                None
+            } else {
+                self.block_layout
+                    .lay_out(&mut self.chunk_segments, graph, store, min_color_chunks)
+            };
+            let overflow_start = if let Some(num_chunks) = blocks {
+                next_chunk = num_chunks;
+                next_chunk
+            } else {
+                // The overflow color (uncolorable pairs / 2nd+ manifolds of a pair, which CAN share
+                // bodies) is colored first into extra body-disjoint colors: the big ones become
+                // parallel stages after the persistent colors, the small ones join the serial tail.
+                // Its refs land in `overflow_chunk_refs`, which must stop growing before any segment
+                // points into it.
+                self.overflow_runs.clear();
+                for (color, refs) in graph.buckets() {
+                    if (color as usize) == NUM_COLORS - 1 {
+                        self.overflow_workspace.clear();
+                        self.overflow_workspace.extend_from_slice(refs);
+                        set.interaction_groups.color_manifold_refs(
+                            island_bodies.len(),
+                            store,
+                            &self.overflow_workspace,
+                            &mut self.overflow_chunk_refs,
+                            &mut self.overflow_runs,
+                        );
+                    }
                 }
-            }
+                for (color, refs) in graph.buckets() {
+                    if (color as usize) < NUM_COLORS - 1
+                        && refs.len().div_ceil(SIMD_WIDTH) >= min_color_chunks
+                    {
+                        let range_start = next_chunk;
+                        push_segment(&mut self.chunk_segments, &mut next_chunk, refs);
+                        self.color_ranges.push((color, range_start..next_chunk));
+                    }
+                }
+                for &(start, len) in &self.overflow_runs {
+                    if (len as usize).div_ceil(SIMD_WIDTH) >= min_color_chunks {
+                        let range_start = next_chunk;
+                        let refs =
+                            &self.overflow_chunk_refs[start as usize..(start + len) as usize];
+                        push_segment(&mut self.chunk_segments, &mut next_chunk, refs);
+                        self.color_ranges
+                            .push(((NUM_COLORS - 1) as u8, range_start..next_chunk));
+                    }
+                }
+
+                // The serial tail: colors too small to parallelize (body-disjoint, so they slice
+                // straight into lane-disjoint chunks).
+                let overflow_start = next_chunk;
+                for (color, refs) in graph.buckets() {
+                    if (color as usize) < NUM_COLORS - 1
+                        && refs.len().div_ceil(SIMD_WIDTH) < min_color_chunks
+                    {
+                        push_segment(&mut self.chunk_segments, &mut next_chunk, refs);
+                    }
+                }
+                for &(start, len) in &self.overflow_runs {
+                    if (len as usize).div_ceil(SIMD_WIDTH) < min_color_chunks {
+                        let refs =
+                            &self.overflow_chunk_refs[start as usize..(start + len) as usize];
+                        push_segment(&mut self.chunk_segments, &mut next_chunk, refs);
+                    }
+                }
+                if !couples_islands {
+                    if let Some(num_chunks) = self.unit_layout.lay_out(
+                        &mut self.chunk_segments,
+                        &self.color_ranges,
+                        overflow_start..next_chunk,
+                        store,
+                        num_workers,
+                    ) {
+                        next_chunk = num_chunks;
+                        self.color_ranges.clear();
+                    }
+                }
+                overflow_start
+            };
             let g = &mut self.groups[0];
             g.chunks = 0..next_chunk;
             g.colors = 0..self.color_ranges.len();
@@ -424,6 +442,7 @@ impl StagedIslandSolver {
             };
         } else {
             self.unit_layout.units.clear();
+            self.block_layout.units.clear();
             // Multi-group: classify every bucket ref by group (a per-ref pass, only on this
             // gated path), then emit the layout group-major so each group's chunks are
             // contiguous in global chunk-id space. Reserve exact upper bounds up front:
@@ -696,7 +715,16 @@ impl StagedIslandSolver {
             any_bouncy: &self.any_bouncy as *const _,
             any_deep: &self.any_deep as *const _,
             anchored: &self.anchored,
-            units: &self.unit_layout.units,
+            units: if self.block_layout.units.is_empty() {
+                &self.unit_layout.units
+            } else {
+                &self.block_layout.units
+            },
+            unit_stages: if self.block_layout.units.is_empty() {
+                &self.unit_layout.stages
+            } else {
+                &self.block_layout.stages
+            },
         };
 
         let ctx_ref = &ctx;

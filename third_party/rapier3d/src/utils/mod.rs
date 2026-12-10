@@ -1,3 +1,4 @@
+// Modified for Ember: see third_party/README.md.
 //! Miscellaneous utilities.
 
 #[cfg(not(target_arch = "spirv"))]
@@ -201,6 +202,32 @@ impl<T> SyncPtr<T> {
     pub(crate) fn add(&self, i: usize) -> *mut T {
         unsafe { self.0.add(i) }
     }
+}
+
+/// Ember: reserves room for `additional` more elements in `vec` and, when that is a large
+/// fresh allocation, touches it on the thread pool: a pile-up registers ~125,000 contact pairs
+/// (288 bytes each) in one step, and the page faults of the edges vec cost more than the pairs.
+pub(crate) fn reserve_prefaulted<T: Send>(vec: &mut alloc::vec::Vec<T>, additional: usize) {
+    let capacity = vec.capacity();
+    vec.reserve(additional);
+    #[cfg(feature = "parallel")]
+    {
+        const BLOCK_BYTES: usize = 1 << 18;
+        let spare = vec.spare_capacity_mut();
+        let bytes = core::mem::size_of_val(spare);
+        if vec.capacity() != capacity
+            && bytes >= 16 * BLOCK_BYTES
+            && rayon::current_num_threads() > 1
+        {
+            use rayon::prelude::*;
+            let per_block = (BLOCK_BYTES / core::mem::size_of::<T>().max(1)).max(1);
+            vec.spare_capacity_mut()
+                .par_chunks_mut(per_block)
+                .for_each(|block| block.fill_with(core::mem::MaybeUninit::zeroed));
+        }
+    }
+    #[cfg(not(feature = "parallel"))]
+    let _ = capacity;
 }
 
 /// Calculate the difference with smallest absolute value between the two given values.

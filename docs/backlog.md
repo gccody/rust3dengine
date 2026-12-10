@@ -206,47 +206,52 @@ project README). The fixed problems are listed there; still open:
 * **The first steps of a pile-up are still slower than Jolt's for the
   sixteen piles** (298–1364 ms against 126–330 ms on 2026-12-07; the GPU
   comparison has not been rerun since). Measured on 500 cylinders spawned
-  into a 0.2 m cube (`first_steps_of_a_pile_up`, 2026-12-10, load ~5) the
-  first two steps take ~166 and ~68 ms. What is left of the first step:
-  the solve (~55 ms on 20 threads: assembly 12, velocity resolution 43;
-  `pile_up_profile` in `third_party/rapier3d/tests`), the contact update
-  (~45 ms) and applying the begin-touch transitions (~18 ms; both
-  2026-12-09). Of the second: the narrow phase (~31 ms), mostly removing the
-  ~109,000 separated pairs in bulk (~24 ms: moving the ~16,000 remaining
-  edges and freeing the others on the thread pool ~15, finding the edges
-  ~4, the in-order loop of island unlinks, wake-ups, colour masks and stop
-  events ~5, ~12 with collision events, which are a lock, a push and a
-  cache miss each). The loop is serial because islands and events must
-  follow the event order.
-  - *The solve.* Its 31,403 SIMD contact chunks (553 colours, 1,179 serial
-    overflow chunks) hold 2,240 bytes each in five arrays split by access
-    pattern (see `third_party/README.md`): the biased solves read 1,056 of
-    them and write 224, the relax passes read 1,440; a step reads ~24 KB a
-    chunk (~31 KB as one struct). The velocity resolution takes 109, 50 and
-    43 ms on 1, 4 and 20 threads (2026-12-10, load ~5–8; 143, 59 and 47
-    before the split). From four threads on it is bound by memory
-    bandwidth, and from about ten by its ~7,700 stages a step (14 passes
-    of 553 colours of ~57 chunks, ~15 µs of work each): fewer, larger
-    stages are what is left for many threads. Gathering the bodies' mass
-    properties instead of storing them cost small steps more than it
-    saved here. Capping the solver's workers at 10 (83 → 72 ms) or at the
-    claims of a typical colour (7 workers, 83 → 78 ms) was not kept: it
-    depends on this machine's two hardware threads per core and shrinks
-    under load. Not tried, each estimated at 2% of the traffic or less, or
+  into a 0.2 m cube (`first_steps_of_a_pile_up`, 2026-12-10, load 2–5) the
+  first two steps take ~115 and ~60 ms. What is left of the first step on
+  20 threads (`pile_up_profile` in `third_party/rapier3d/tests`): the solve
+  (~43 ms: assembly 10, velocity resolution 32) and the narrow phase
+  (~31 ms: the parallel contact update ~11, registering the ~125,000 new
+  pairs ~8.5, applying the begin-touch transitions ~14). Of the second: the
+  narrow phase (~30 ms), mostly removing the ~109,000 separated pairs in
+  bulk (~24 ms: moving the ~16,000 remaining edges and freeing the others on
+  the thread pool ~15, finding the edges ~4, the in-order loop of island
+  unlinks, wake-ups, colour masks and stop events ~5, ~12 with collision
+  events, which are a lock, a push and a cache miss each). The loop is
+  serial because islands and events must follow the event order.
+  - *The solve.* Dense islands are solved in blocks of body groups, 61
+    stages a pass instead of 553 colours and a serial tail (see
+    `third_party/README.md`); the velocity resolution takes 108, 39 and
+    32 ms on 1, 4 and 20 threads (2026-12-10; 106, 47 and 43 with colours).
+    It is bound by memory bandwidth again (~31 GB/s): 31,237 SIMD chunks of
+    2,240 bytes in five arrays split by access pattern, ~24 KB read a chunk
+    a step. On one thread the block layout adds ~7 ms of assembly (22 →
+    30 ms), and the cylinders' second step, which also uses blocks, solves
+    in 12.9 ms there against 8.2 with colours (44 against 46 ms a step on
+    20 threads). Settled piles never use blocks but pay ~0.04 ms a step for
+    the checks (fetching each contact's bodies to find one in 16 contacts or
+    more). Not tried, each estimated at 2% of the traffic or less, or
     changing the results: half-precision twist distances, variable-length
     point slots (the pile's chunks are all full), merging the warm start
     into the first solve (changes the Gauss–Seidel order), moving the
     restitution seeds and manifold ids further out, and deriving the
-    second body's angular Jacobian from the first's.
-  - *Begin-touch transitions.* Of the ~18 ms (2026-12-09, 15 interleaved
-    runs) the sort takes ~1 ms, the serial loop ~11 ms and the deferred
-    colouring ~6 ms. Gathering each transition's read-only inputs on the
-    thread pool, skipping wake-ups that are no-ops, linking islands through
-    redirects instead of reading each body's island, and writing the colours
-    in edge order took the phase only from 18.3 to 17.0 ms, so it was not
-    kept. With island links, wake-ups and colouring all skipped the loop still
-    takes ~5 ms: a collision event per transition (a lock and a push) and the
-    write of each pair's event state, a cache miss each; the links cost ~4 ms.
+    second body's angular Jacobian from the first's. Gathering the bodies'
+    mass properties instead of storing them cost small steps more than it
+    saved here.
+  - *The contact update.* The parallel update of the new pairs takes ~11 ms
+    on 20 threads and ~51 on one (2026-12-10); transparent huge pages for
+    its buffers made no difference. Registering the pairs (serial, in event
+    order) fell from ~20 to ~8.5 ms once the contact graph's edges are
+    reserved once and faulted in on the thread pool.
+  - *Begin-touch transitions.* ~14 ms (2026-12-10, 20 threads): the sort
+    ~1 ms, the serial loop 8.5–10 and the deferred colouring ~3.5 (~6
+    before it picked the colours from the bodies' masks alone and wrote
+    them in edge order). Gathering each transition's read-only inputs on the
+    thread pool, skipping wake-ups that are no-ops and linking islands
+    through redirects instead of reading each body's island took the phase
+    only from 18.3 to 17.0 ms (2026-12-09), so it was not kept. With island
+    links, wake-ups and colouring all skipped the loop still takes ~5 ms: a
+    collision event per transition (a lock and a push) and the write of each
+    pair's event state, a cache miss each; the links cost ~4 ms.
   - *Round pairs.* Overlaps through a cuboid's or cylinder's flat face and
     crossing cylinder sides are exact now (see `third_party/README.md`).
     Rims against sides, edges and deep tangles still use EPA: 2,105 calls a

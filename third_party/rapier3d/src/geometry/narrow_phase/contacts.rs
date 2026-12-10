@@ -9,14 +9,15 @@ use super::pair_update::{
 };
 use super::soft_contacts::SoftDetectionCtx;
 use super::{
-    NarrowPhase, assign_pair_solver_color, clear_pair_solver_color, collect_pairs_to_update,
-    pack_color_body_info, strong_wake_sleeping_side, unpack_color_body_info,
+    NarrowPhase, clear_pair_solver_color, collect_pairs_to_update, pack_color_body_info,
+    strong_wake_sleeping_side, unpack_color_body_info,
 };
 use crate::alloc_prelude::*;
 use crate::dynamics::{
     ImpulseJointSet, IntegrationParameters, IslandManager, MultibodyJointSet, RigidBodySet,
     SoftBodySet,
 };
+use crate::geometry::contact_pair::SOLVER_COLOR_UNCOLORED;
 use crate::geometry::{ColliderHandle, ColliderSet, ContactPair};
 use crate::math::Real;
 #[cfg(all(feature = "parallel", feature = "unsync-callbacks"))]
@@ -358,8 +359,14 @@ impl NarrowPhase {
         let mut color_todo = core::mem::take(&mut self.solver_color_todo);
         color_todo.clear();
         for &(edge_id, parent1, parent2, any_active_contact) in transitions.iter() {
+            // Whether a begin-touch pair takes a color (see `apply_deferred_solver_coloring`).
+            let color_state;
             {
                 let pair = &mut self.contact_graph.graph.edges[edge_id as usize].weight;
+                color_state = match pair.rigid() {
+                    Some(rigid) if rigid.solver_color == SOLVER_COLOR_UNCOLORED => 0,
+                    _ => NO_COLOR,
+                };
                 let co1 = &colliders[pair.collider1];
                 let co2 = &colliders[pair.collider2];
                 let active_events = co1.flags.active_events | co2.flags.active_events;
@@ -389,11 +396,12 @@ impl NarrowPhase {
                         (h.into_raw_parts().0, rb.is_fixed())
                     })
                 };
-                color_todo.push((
+                color_todo.push([
                     edge_id,
                     pack_color_body_info(body_info(parent1)),
                     pack_color_body_info(body_info(parent2)),
-                ));
+                    color_state,
+                ]);
             }
 
             islands.interaction_changed(bodies, parent1, parent2, any_active_contact);
@@ -411,26 +419,127 @@ impl NarrowPhase {
         self.solver_color_todo = color_todo;
     }
 
-    /// Greedily colors `color_todo` entries (`(edge id, packed body infos)`, see
-    /// [`pack_color_body_info`]) after sorting into canonical `(min, max body id)` order,
-    /// making the coloring discovery-order independent (first-fit packs ≈ Δ colors, not ≈ 2Δ).
-    fn apply_deferred_solver_coloring(&mut self, color_todo: &mut [(u32, u32, u32)]) {
-        let color_id = |i: u32| if i == u32::MAX { u32::MAX } else { i >> 1 };
-        // The keys are distinct (they end with the edge id).
-        par_sort_unstable_by_key(color_todo, |&(edge, i1, i2)| {
-            let (a, b) = (color_id(i1), color_id(i2));
-            (((a.min(b) as u64) << 32) | a.max(b) as u64, edge)
-        });
-        let edges = &mut self.contact_graph.graph.edges;
+    /// Greedily colors `color_todo` entries (`[edge id, packed body infos, color]`, see
+    /// [`pack_color_body_info`]; the color is [`NO_COLOR`] for a pair that takes none) after
+    /// sorting into canonical `(min, max body id)` order, making the coloring discovery-order
+    /// independent (first-fit packs ≈ Δ colors, not ≈ 2Δ).
+    ///
+    /// Ember: the pairs are read and written in edge order, apart from the coloring itself,
+    /// which only needs the bodies' color masks: a pile-up colors ~125,000 new pairs in one
+    /// step, and reading and writing each pair in body order cost a cache miss each. The
+    /// transitions loop notes which pairs take a color (it reads each pair anyway), the
+    /// colors are picked in body order (sorted by counting), then written in edge order on
+    /// the thread pool. The colors are the same as when each pair is colored in place.
+    fn apply_deferred_solver_coloring(&mut self, color_todo: &mut [[u32; 4]]) {
+        // The coloring order: by `(min, max body id, edge id)`, as positions in `color_todo`.
+        let mut order = core::mem::take(&mut self.solver_color_order);
+        body_pair_order(color_todo, &mut order, &mut self.solver_color_counts);
         let masks = &mut self.body_solver_color_masks;
-        for &(edge, i1, i2) in color_todo.iter() {
-            assign_pair_solver_color(
-                masks,
-                &mut edges[edge as usize].weight,
-                unpack_color_body_info(i1),
-                unpack_color_body_info(i2),
-            );
+        for &at in &order {
+            let entry = &mut color_todo[at as usize];
+            if entry[3] != NO_COLOR {
+                let (color, [a, b]) = super::pick_pair_solver_color(
+                    masks,
+                    unpack_color_body_info(entry[1]),
+                    unpack_color_body_info(entry[2]),
+                );
+                // The body infos are spent: the entry keeps the bodies holding the color.
+                *entry = [entry[0], a, b, color as u32];
+            }
         }
+        self.solver_color_order = order;
+
+        // Each pair takes its color, in edge order.
+        let edges = &mut self.contact_graph.graph.edges;
+        let write = |pair: &mut ContactPair, &[_, a, b, color]: &[u32; 4]| {
+            if color != NO_COLOR {
+                if let Some(pair) = pair.rigid_mut() {
+                    pair.solver_color = color as u8;
+                    pair.solver_color_bodies = [a, b];
+                }
+            }
+        };
+        #[cfg(feature = "parallel")]
+        if color_todo.len() >= 4096 {
+            use rayon::prelude::*;
+            // Runs of entries with the slice of edges from their first edge on (the entries
+            // are in edge order and their edges distinct, so the slices are disjoint).
+            let mut jobs = Vec::with_capacity(color_todo.len().div_ceil(1024));
+            let (mut rest, mut base) = (&mut edges[..], 0usize);
+            for run in color_todo.chunks(1024) {
+                let first = run[0][0] as usize;
+                let (_, from_first) = core::mem::take(&mut rest).split_at_mut(first - base);
+                let len = run[run.len() - 1][0] as usize + 1 - first;
+                let (slice, after) = from_first.split_at_mut(len);
+                jobs.push((run, slice, first));
+                rest = after;
+                base = first + len;
+            }
+            jobs.into_par_iter().for_each(|(run, slice, first)| {
+                for entry in run {
+                    write(&mut slice[entry[0] as usize - first].weight, entry);
+                }
+            });
+            return;
+        }
+        for entry in color_todo.iter() {
+            write(&mut edges[entry[0] as usize].weight, entry);
+        }
+    }
+}
+
+/// Ember: the color of a `NarrowPhase::solver_color_todo` entry whose pair takes none (a
+/// soft pair, or one already colored).
+const NO_COLOR: u32 = u32::MAX;
+
+/// Ember: fills `order` with the positions of `todo`'s entries (`[edge id, packed body
+/// infos, _]`, in edge order) sorted by `(min, max body id, edge id)` (no body sorts last).
+/// Many entries (a pile-up's ~125,000 begin-touch pairs) are sorted by counting, twice
+/// (stable, so the edge order stays within a body pair); few are sorted by comparison.
+/// `counts` is a workspace.
+fn body_pair_order(todo: &[[u32; 4]], order: &mut Vec<u32>, counts: &mut Vec<u32>) {
+    let id = |i: u32| if i == u32::MAX { u32::MAX } else { i >> 1 };
+    let pair = |e: &[u32; 4]| {
+        let (a, b) = (id(e[1]), id(e[2]));
+        (a.min(b), a.max(b))
+    };
+    order.clear();
+    order.extend(0..todo.len() as u32);
+    let num_ids = todo
+        .iter()
+        .flat_map(|e| [id(e[1]), id(e[2])])
+        .filter(|&i| i != u32::MAX)
+        .max()
+        .map_or(0, |i| i as usize + 1);
+    if todo.len() < 4096 || num_ids > todo.len() {
+        par_sort_unstable_by_key(order, |&at| {
+            let e = &todo[at as usize];
+            (pair(e), e[0])
+        });
+        return;
+    }
+    // Bucket `num_ids` holds "no body".
+    let bucket = |i: u32| (i as usize).min(num_ids);
+    let mut scratch = Vec::with_capacity(todo.len());
+    for digit in [1, 0] {
+        counts.clear();
+        counts.resize(num_ids + 2, 0);
+        for &at in order.iter() {
+            let (lo, hi) = pair(&todo[at as usize]);
+            counts[bucket(if digit == 0 { lo } else { hi }) + 1] += 1;
+        }
+        for i in 0..=num_ids {
+            counts[i + 1] += counts[i];
+        }
+        scratch.clear();
+        scratch.resize(todo.len(), 0);
+        for &at in order.iter() {
+            let (lo, hi) = pair(&todo[at as usize]);
+            let slot = &mut counts[bucket(if digit == 0 { lo } else { hi })];
+            scratch[*slot as usize] = at;
+            *slot += 1;
+        }
+        core::mem::swap(order, &mut scratch);
     }
 }
 

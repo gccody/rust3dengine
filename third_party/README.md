@@ -198,6 +198,69 @@ their worst step from 614–1131 ms to 117–542 ms; the islands stages' average
 step from 15.0–22.9 ms to 10.7–19.2 ms and their worst step from 597–1680 ms
 to 297–1412 ms.
 
+* **Block layout for dense islands** (`staged_island_solver/blocks.rs`, new; chosen in
+  `init.rs`, run through `contact_stages` in `mod.rs`). 500 cylinders spawned into one
+  spot touch all 499 others (124,750 pairs), so the colour layout needs at least 499
+  colours (553 here, plus 1,179 serial overflow chunks): ~7,700 synchronised stages a
+  step, which limited the solve from about ten threads. The block layout cuts each
+  island's bodies into `G` groups (odd, about eight bodies each, at most 63) and its
+  contacts into one block per pair of groups. A pass runs the blocks as a round-robin
+  tournament of `G` rounds, each round one stage whose blocks share no body, one worker
+  per block: 61 stages a pass instead of 553 colours and the tail. Inside a block the
+  contacts are ordered like a round-robin of its bodies, coloured greedily and streamed
+  into SIMD chunks through a window of four open chunks (31,237 chunks against the colour
+  layout's 31,403). This changes the Gauss–Seidel order, so the layout and the decision to
+  use it depend only on the step's contacts, never on the worker count: a cost estimate
+  at `LAYOUT_REF_WORKERS` against the colour layout and whole islands per worker, with
+  early exits for steps with fewer than 32 colours, no body in 16 contacts or more, or a
+  cheaper estimate before packing (settled piles, whose persistent colours fragment, stop
+  at the degree check). Steps without blocks solve exactly as before.
+  `box_piles_match_on_every_thread_count` now also checks 20 threads, and
+  `dense_piles_use_blocks_on_every_thread_count` checks that a step with piles of 150, 9,
+  6 and 5 boxes uses blocks and comes out bit-identical on 1, 3, 4 and 20 threads; the
+  unit tests in `blocks.rs` check that complete blocks pack into the fewest chunks and
+  that every contact is packed once into body-disjoint lanes. The poses of a pile-up's
+  first steps change (`pile_up_profile`'s hash is the same on 1, 4 and 20 threads).
+* **Large pair batches reserve once** (`geometry/narrow_phase/pair_management.rs`,
+  `utils/mod.rs`). Registering a pile-up's ~125,000 new pairs grew the contact graph's
+  edge vector (288 bytes an edge) by doubling, copying it and faulting its pages in on one
+  thread. A batch of at least `LARGE_PAIR_BATCH` pairs now reserves the edges and the
+  side vectors once, and `reserve_prefaulted` touches a fresh reservation of 4 MB or more
+  on the thread pool in 256 KB blocks (safe code: it zeroes the spare capacity): pair
+  registration ~20 → ~8.5 ms (first step of the 500 cylinders, 20 threads).
+* **Deferred solver colouring in edge order** (`geometry/narrow_phase/{contacts,mod}.rs`).
+  The begin-touch colouring read and wrote each pair in body order, a cache miss each.
+  The transitions loop now notes which pairs take a colour (it reads each pair anyway),
+  the colours are picked from the bodies' colour masks alone in the same `(min, max body,
+  edge)` order (two counting passes instead of a sort from 4096 pairs), and written back
+  in edge order on the thread pool: ~4.4 → ~3.5 ms for a pile-up's ~125,000 pairs (20
+  threads). The colours are the same as before.
+
+Measured together (`pile_up_profile`, 500 bodies spawned into a 0.2 m cube, before and
+after interleaved, medians of 12 runs at a load of 2–5, 2026-12-10), the first step:
+
+| | 1 thread | 4 threads | 20 threads |
+|---|--:|--:|--:|
+| Cylinders | 252.5 → 248.6 ms | 139.7 → 116.2 ms | 119.0 → 95.3 ms |
+| — solver | 128.1 → 137.5 | 61.3 → 52.6 | 54.1 → 43.0 |
+| — velocity resolution | 106.1 → 107.8 | 47.5 → 38.7 | 42.7 → 32.2 |
+| — narrow phase | 92.6 → 80.2 | 53.8 → 40.8 | 44.6 → 31.4 |
+| Boxes | 298.3 → 300.0 | 149.3 → 132.0 | 127.0 → 96.9 |
+| Spheres | 208.5 → 209.9 | 128.1 → 102.3 | 114.8 → 83.8 |
+
+On one thread the layout costs ~7 ms of assembly (22.4 → 29.7 ms) that the narrow phase
+wins back. On 20 threads the velocity resolution is bound by memory bandwidth again
+(~31 GB/s). The cylinders' second step also uses blocks: 46.3 → 44.3 ms on 20 threads,
+181.2 → 173.4 on one (its solve 8.2 → 12.9 ms there); the third
+step 17.2 → 14.6 ms on 20 threads. Sixteen settled piles of 200 boxes or spheres
+(`PILEUP_PILES=16 PILEUP_BODIES=200 PILEUP_SKIP=60 PILEUP_STEPS=240`) never use blocks and
+pay ~0.03–0.04 ms a step for the checks (the fetch of each contact's bodies for the degree
+check; a parallel fetch from 2,048 contacts measured as noise). Truck Town's rapier step is
+unchanged (0.143 → 0.140 ms, medians of eight interleaved runs, the same pose hash). Not
+kept: prefetching the manifolds in the layout's fetch (slower: 2.5 → 4.2 ms on one thread
+for the overflow); transparent huge pages for the contact update's buffers made no
+difference.
+
 **Position iterations** (`dynamics/solver/contact_constraint/position_correction.rs`,
 new; `IntegrationParameters::num_position_iterations` and its
 `position_correction_factor`, `normalized_position_correction_slop` and
@@ -209,7 +272,7 @@ spot kept its ~300,000 overlapping contacts for a dozen steps, and the bias
 velocity threw the bodies out once they were apart. Like Jolt, the solver now
 ends a step with position iterations: each contact point deeper than the slop
 (2 cm) moves its bodies apart along the normal through the constraint's
-Jacobian and inverse masses, in the solver's colour or island-unit order, so
+Jacobian and inverse masses, in the solver's colour, island-unit or block order, so
 the result is deterministic and the same on any number of threads. Only the
 SIMD lanes that push move: renormalizing every lane's rotation whenever one
 lane of its chunk pushed made a body's pose depend on its chunk mates, which

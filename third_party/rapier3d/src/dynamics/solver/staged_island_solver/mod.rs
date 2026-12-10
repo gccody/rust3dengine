@@ -4,6 +4,7 @@
 //! batches between spin-barrier stages; joints/multibody solve in worker-0-exclusive stages.
 //! Deterministic: results depend only on the coloring, not on batch distribution.
 
+mod blocks;
 mod helpers;
 mod init;
 mod joints;
@@ -239,17 +240,21 @@ struct SharedCtx<'a> {
     /// `position_correction`): set during constraint generation, read after it. Empty when
     /// the pass is off.
     anchored: &'a [AtomicBool],
-    /// The island units' chunk ranges when the step uses the unit layout (see `units`):
-    /// the contact stages then claim whole units instead of running color by color.
+    /// The units' chunk ranges when the step uses the unit layout (whole islands, see `units`)
+    /// or the block layout (see `blocks`): the contact stages then claim whole units instead of
+    /// running color by color.
     units: &'a [Range<usize>],
+    /// The range of `units` of each contact stage of a pass, in execution order (one stage
+    /// with the unit layout, one per round with the block layout).
+    unit_stages: &'a [Range<usize>],
 }
 
 unsafe impl Sync for SharedCtx<'_> {}
 
 /// Runs `f` on every chunk of `group`'s parallel contact stages and returns the next stage
 /// ordinal: one stage per color (parallel within a color: its constraints touch pairwise-disjoint
-/// bodies), or, with the unit layout, one stage in which each worker solves whole units, color by
-/// color (units share no body).
+/// bodies), or, with the unit or block layout, one stage per entry of `unit_stages` in which each
+/// worker solves whole units chunk by chunk (the units of a stage share no body).
 ///
 /// # Safety
 /// `f` must only touch the solver bodies of the chunk it is given (see `SharedCtx`).
@@ -262,18 +267,20 @@ unsafe fn contact_stages(
 ) -> usize {
     let sync = ctx.sync;
     if !ctx.units.is_empty() {
-        let all_units = 0..ctx.units.len();
-        let mut done = 0;
-        while let Some(claimed) = sync.claim(stage, &all_units, 1, worker_id) {
-            done += claimed.len();
-            for unit in claimed {
-                for chunk_id in ctx.units[unit].clone() {
-                    f(chunk_id);
+        for units in ctx.unit_stages {
+            let mut done = 0;
+            while let Some(claimed) = sync.claim(stage, units, 1, worker_id) {
+                done += claimed.len();
+                for unit in claimed {
+                    for chunk_id in ctx.units[unit].clone() {
+                        f(chunk_id);
+                    }
                 }
             }
+            sync.complete(stage, done, units.len());
+            stage = sync.sync(stage, units.len());
         }
-        sync.complete(stage, done, all_units.end);
-        return sync.sync(stage, all_units.end);
+        return stage;
     }
     for (_, color) in &ctx.color_ranges[group.colors.clone()] {
         let mut done = 0;
@@ -348,6 +355,8 @@ pub(crate) struct StagedIslandSolver {
     overflow_runs: Vec<(u32, u32)>,
     /// The island-unit layout, used instead of the color layout when it is cheaper.
     unit_layout: units::UnitLayout,
+    /// The block layout, used for dense islands instead of the other two when it is cheaper.
+    block_layout: blocks::BlockLayout,
     /// Constraint-row range of each scalar joint builder in
     /// `joint_constraints.velocity_constraints` (a joint yields several rows which
     /// must be solved by a same worker since they touch the same bodies).
@@ -386,6 +395,12 @@ pub(crate) struct StagedIslandSolver {
 }
 
 impl StagedIslandSolver {
+    /// Whether the last solve laid its contacts out in blocks (see `blocks`).
+    #[cfg(test)]
+    pub(crate) fn used_block_layout(&self) -> bool {
+        !self.block_layout.units.is_empty()
+    }
+
     pub fn new() -> Self {
         Self {
             contact_constraints: ContactConstraintsSet::new(),
@@ -402,6 +417,7 @@ impl StagedIslandSolver {
             overflow_workspace: Vec::new(),
             overflow_runs: Vec::new(),
             unit_layout: units::UnitLayout::default(),
+            block_layout: blocks::BlockLayout::default(),
             joint_colors: ParallelInteractionGroups::new(),
             joint_color_ranges: Vec::new(),
             joint_chunk_lanes: Vec::new(),

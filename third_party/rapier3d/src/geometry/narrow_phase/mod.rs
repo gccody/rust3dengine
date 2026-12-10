@@ -95,9 +95,7 @@ fn assign_pair_solver_color(
     body1: Option<(u32, bool)>, // (arena index, is_fixed)
     body2: Option<(u32, bool)>,
 ) {
-    use crate::geometry::contact_pair::{
-        SOLVER_COLOR_OVERFLOW, SOLVER_COLOR_UNCOLORED, SOLVER_DYNAMIC_COLOR_COUNT,
-    };
+    use crate::geometry::contact_pair::SOLVER_COLOR_UNCOLORED;
 
     // A pair of two soft surfaces never reaches the rigid solver: no color.
     let Some(pair) = pair.rigid_mut() else {
@@ -106,6 +104,19 @@ fn assign_pair_solver_color(
     if pair.solver_color != SOLVER_COLOR_UNCOLORED {
         return;
     }
+    (pair.solver_color, pair.solver_color_bodies) = pick_pair_solver_color(masks, body1, body2);
+}
+
+/// Ember: the color [`assign_pair_solver_color`] gives an uncolored rigid pair between
+/// `body1` and `body2`, and the bodies holding it (marked in `masks`), without touching the
+/// pair: the deferred coloring of a pile-up's ~125,000 new pairs picks every color first and
+/// writes them to the pairs in edge order afterwards.
+fn pick_pair_solver_color(
+    masks: &mut Vec<u128>,
+    body1: Option<(u32, bool)>, // (arena index, is_fixed)
+    body2: Option<(u32, bool)>,
+) -> (u8, [u32; 2]) {
+    use crate::geometry::contact_pair::{SOLVER_COLOR_OVERFLOW, SOLVER_DYNAMIC_COLOR_COUNT};
 
     let conflicting1 = body1.filter(|(_, fixed)| !fixed).map(|(id, _)| id);
     let conflicting2 = body2.filter(|(_, fixed)| !fixed).map(|(id, _)| id);
@@ -136,17 +147,13 @@ fn assign_pair_solver_color(
         }
         (None, None) => {
             // No conflicting body: this pair never reaches the parallel solver.
-            pair.solver_color = SOLVER_COLOR_OVERFLOW;
-            pair.solver_color_bodies = [u32::MAX; 2];
-            return;
+            return (SOLVER_COLOR_OVERFLOW, [u32::MAX; 2]);
         }
     };
 
     if color >= 128 {
         // The color space of at least one body is saturated.
-        pair.solver_color = SOLVER_COLOR_OVERFLOW;
-        pair.solver_color_bodies = [u32::MAX; 2];
-        return;
+        return (SOLVER_COLOR_OVERFLOW, [u32::MAX; 2]);
     }
 
     for id in bodies {
@@ -154,9 +161,7 @@ fn assign_pair_solver_color(
             masks[id as usize] |= 1 << color;
         }
     }
-
-    pair.solver_color = color as u8;
-    pair.solver_color_bodies = bodies;
+    (color as u8, bodies)
 }
 
 /// Releases the solver graph color held by a contact pair (no-op if it holds none).
@@ -404,9 +409,16 @@ pub struct NarrowPhase {
     force_list_valid: bool,
     /// Workspace: begin-touch pairs deferred for greedy coloring in canonical
     /// `(min, max body id)` order (discovery-order independent: ≈ Δ colors instead of ≈ 2Δ).
-    /// Entries are `(edge id, packed body infos)`, see [`pack_color_body_info`].
+    /// Entries are `[edge id, packed body info 1, packed body info 2, color]`, see
+    /// [`pack_color_body_info`] (the color is filled by the pass).
     #[cfg_attr(feature = "serde-serialize", serde(skip))]
-    solver_color_todo: Vec<(u32, u32, u32)>,
+    solver_color_todo: Vec<[u32; 4]>,
+    /// Workspace: the coloring order of `solver_color_todo` (positions in it).
+    #[cfg_attr(feature = "serde-serialize", serde(skip))]
+    solver_color_order: Vec<u32>,
+    /// Workspace: the counting sort of `solver_color_order`.
+    #[cfg_attr(feature = "serde-serialize", serde(skip))]
+    solver_color_counts: Vec<u32>,
     /// The self contact detection of the soft collision meshes (by collider), rebuilt by
     /// every update for the awake bodies (see `soft_contacts`).
     #[cfg_attr(feature = "serde-serialize", serde(skip))]
@@ -465,6 +477,8 @@ impl NarrowPhase {
             force_event_flagged: Vec::new(),
             force_list_valid: false,
             solver_color_todo: Vec::new(),
+            solver_color_order: Vec::new(),
+            solver_color_counts: Vec::new(),
             soft_self: Default::default(),
             #[cfg(test)]
             one_by_one_removals: false,

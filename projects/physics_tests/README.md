@@ -177,6 +177,8 @@ benchmark):
 | First + second step of 500 cylinders / boxes / spheres spawned into a 0.2 m cube (`first_steps_of_a_pile_up`, quiet machine²) | 215 + 167 / 225 + 170 / 184 + 161 ms | 183 + 101 / 192 + 100 / 160 + 93 ms | rapier patches: a large batch of removed pairs finds its edges in a map instead of adjacency walks, rebuilds the solver graph when most pairs go and frees the pairs on the thread pool; the broad phase rebuilds the adjacency lists a large batch of stale pairs touched (27–64 → 9 ms); begin-touch sorts and the zero fill of the grown constraint buffers (30 → 3.5 ms) run on the thread pool |
 | First step of 500 cylinders / boxes / spheres spawned into a 0.2 m cube (`first_steps_of_a_pile_up`, load ~5³) | 177 / 182 / 159 ms | 162 / 164 / 149 ms | rapier patch: SIMD contact constraints of 1,632 + 608 bytes instead of 2,448 + 720, and the relax pass runs the next substep's contact update (the cylinders' solver 99 → 78 ms), bit-identical results |
 | Second step of 500 cylinders / boxes spawned into a 0.2 m cube (`first_steps_of_a_pile_up`, load ~5⁴) | 104 / 98 ms | 68 / 63 ms | rapier patches: the ~109,000 pairs that separate are removed in bulk (one pass over the contact graph instead of a swap-remove each; 75 → 24 ms), and the contact constraints are split by how the solver's passes use them (velocity resolution of the cylinders' first step 143 → 109 ms on one thread, 59 → 50 on four, 47 → 43 on twenty; the first step itself is unchanged within its noise); bit-identical results |
+| First step of 500 cylinders / boxes spawned into a 0.2 m cube (`first_steps_of_a_pile_up`, quiet machine⁵) | 144 / 148 ms | 115 / 117 ms | rapier patches: a dense island is solved in blocks of body groups, 61 synchronised stages a pass instead of 553 colours (velocity resolution of the cylinders' first step 43 → 32 ms on twenty threads, 47 → 39 on four; `pile_up_profile`); a large batch of new pairs reserves the contact graph once, its pages faulted in on the thread pool (~20 → 8.5 ms); the begin-touch colouring writes the pairs in edge order |
+| Worst step of the contacts stages (`benchmark_stages`⁵) | 112–173 ms | 92–150 ms | same |
 
 ¹ 2026-12-09, `cargo test --release -p ember-runtime --test physics_tests
 -- --ignored benchmark_stages` and `-p ember-physics --test pileups --
@@ -205,3 +207,13 @@ boxes), before and after interleaved, medians of 18 (cylinders) and 12
 runs at a load of about 5; the first and third steps are unchanged. The
 solver figures are `pile_up_profile` in `third_party/rapier3d/tests`,
 medians of 12 interleaved runs per thread count at a load of 5–8.
+
+⁵ 2026-12-10, `first_steps_of_a_pile_up` (`PILEUP_SHAPE=box` for the
+boxes), before and after interleaved, medians of 12 runs at a load of 2–5:
+the second step is unchanged (62 → 60 / 58 → 59 ms), the third 19 → 14 /
+10 → 9 ms. `benchmark_stages`, two sets of seven interleaved runs at a load
+of 2–8: the contacts stages' worst steps 13–22% and their averages 3–7%
+lower, medians unchanged; the islands stages' averages 1–2% higher and
+medians 2% lower to 3% higher (the block layout's checks cost settled
+piles ~0.04 ms a step), worst steps 1–4% lower; the broadphase stages
+unchanged. Truck Town's `traffic_step` is unchanged.
