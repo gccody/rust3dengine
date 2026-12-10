@@ -311,3 +311,57 @@ fn substep_groups_partition() {
     world.step();
     assert!(world.islands.solve_groups.is_empty());
 }
+
+/// Ember: piles of boxes in separate islands give the same bits on 1, 2 and 4 threads with
+/// the position pass on. Box contacts have one to four points, so a SIMD chunk mixes lanes of
+/// different point counts, and the step lays its chunks out in colors or in island units
+/// depending on the thread count. The position pass used to renormalize the rotation of every
+/// lane of a chunk whenever one of them pushed, so a body's pose depended on its chunk mates.
+#[test]
+#[cfg(all(feature = "dim3", feature = "parallel"))]
+fn box_piles_match_on_every_thread_count() {
+    use crate::alloc_prelude::*;
+    use crate::pipeline::PhysicsWorld;
+
+    fn run(num_threads: usize) -> Vec<u32> {
+        let mut world = PhysicsWorld::new();
+        world.configure_thread_pool(num_threads).unwrap();
+        world.integration_parameters.num_position_iterations = 2;
+        world.integration_parameters.position_correction_factor = 0.5;
+        world.insert(
+            RigidBodyBuilder::fixed().translation(Vector::new(0.0, -0.5, 0.0)),
+            ColliderBuilder::cuboid(50.0, 0.5, 50.0),
+        );
+        let mut seed = 7u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / 16_777_216.0
+        };
+        for pile in 0..16 {
+            for _ in 0..60 {
+                let at = Vector::new(
+                    (pile % 4) as f32 * 18.0 + rnd() * 0.2,
+                    3.0 + rnd() * 0.2,
+                    (pile / 4) as f32 * 18.0 + rnd() * 0.2,
+                );
+                world.insert(
+                    RigidBodyBuilder::dynamic().translation(at),
+                    ColliderBuilder::cuboid(0.5, 0.5, 0.5),
+                );
+            }
+        }
+        for _ in 0..3 {
+            world.step();
+        }
+        let mut bits = Vec::new();
+        for (_, body) in world.bodies.iter() {
+            let (t, r) = (body.translation(), body.rotation());
+            bits.extend([t.x, t.y, t.z, r.x, r.y, r.z, r.w].map(f32::to_bits));
+        }
+        bits
+    }
+
+    let one = run(1);
+    assert_eq!(one, run(2), "2 threads");
+    assert_eq!(one, run(4), "4 threads");
+}

@@ -179,15 +179,22 @@ impl<'a> PositionCorrection<'a> {
             let dist = point.dist + (p1 - p2).gdot(dir1);
             let depth = (-(dist + self.slop)).simd_clamp(zero, self.max_correction);
             let impulse = inv_k * depth * self.factor;
-            let pushes = impulse.simd_gt(zero).bitmask();
+            let push = impulse.simd_gt(zero);
+            let pushes = push.bitmask();
             if pushes == 0 {
                 continue;
             }
             moved |= pushes;
-            pose1.translation += lin1 * impulse;
-            pose2.translation -= lin2 * impulse;
-            pose1.rotation = rotate(pose1.rotation, ang1 * impulse);
-            pose2.rotation = rotate(pose2.rotation, ang2 * impulse);
+            // Only the lanes that push change: renormalizing a lane's rotation for a zero
+            // impulse is not an exact no-op, and whether another lane of the chunk pushes
+            // depends on how the contacts were packed into chunks (the color and island-unit
+            // layouts pack them differently, and the step picks its layout by thread count).
+            pose1.translation =
+                (pose1.translation + lin1 * impulse).select(push, pose1.translation);
+            pose2.translation =
+                (pose2.translation - lin2 * impulse).select(push, pose2.translation);
+            pose1.rotation = rotate(pose1.rotation, ang1 * impulse).select(push, pose1.rotation);
+            pose2.rotation = rotate(pose2.rotation, ang2 * impulse).select(push, pose2.rotation);
         }
         if moved != 0 {
             scatter(bodies, ids1, moved & moving1, &pose1);
