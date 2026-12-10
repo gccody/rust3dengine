@@ -115,8 +115,6 @@ pub(crate) struct ShProjectUniform {
 pub(crate) struct ReshadeUniform {
     /// x: surface face size, y: first job of the dispatch.
     pub size: [u32; 4],
-    /// xyz: centre of the relight's shadow set.
-    pub center: [f32; 4],
     /// x: sky intensity, y: 1 when the sky shows.
     pub sky: [f32; 4],
     /// rgb: sky tint.
@@ -152,7 +150,7 @@ mod tests {
         assert_eq!(size_of::<ScreenFxUniform>(), 128 + 4 * 16);
         assert_eq!(size_of::<VfogUniform>(), 256 + 5 * 16);
         assert_eq!(size_of::<ShProjectUniform>(), 16 + 12 * 16);
-        assert_eq!(size_of::<ReshadeUniform>(), 5 * 16 + 12 * 16);
+        assert_eq!(size_of::<ReshadeUniform>(), 4 * 16 + 12 * 16);
         assert_eq!(size_of::<RelightJob>(), 32);
     }
 }

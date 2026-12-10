@@ -321,7 +321,7 @@ impl Renderer {
         if scratch.any_deformed {
             self.pipelines.ensure_mesh(device, true, samples);
         }
-        if self.gi.surface_targets.is_some() {
+        if self.gi.surface_cull.is_some() {
             for batch in &main_batches {
                 self.pipelines
                     .ensure_surface(device, batch.shader, batch.deformed);
@@ -384,6 +384,7 @@ impl Renderer {
                 caster_min_depth,
                 ortho_half_height: view.ortho_half_height,
                 omni: self.capturing,
+                omni_reach: self.gi.shadow_reach,
             });
             // Each cascade's casters in batch order and their content hash: kept while the
             // casters and the cascade do not change, patched with the casters that changed
@@ -437,7 +438,7 @@ impl Renderer {
             (Some(_), true) => self.shadow_atlas.size,
             // Surface captures render no shadows but keep the relight's atlas and its
             // tiles (`gi_relight.rs`).
-            (None, _) if self.gi.surface_targets.is_some() => self.shadow_atlas.size,
+            (None, _) if self.gi.surface_cull.is_some() => self.shadow_atlas.size,
             (None, _) => 1,
         };
         self.ensure_shadow_atlas(device, atlas_size);
@@ -839,6 +840,10 @@ impl Renderer {
         let mut bad_deform = false;
         let mut last_material = None;
         let data_view = frame.debug_view.is_data_view();
+        // A surface capture of a dynamic irradiance volume renders the faces of many
+        // probes at once: it culls by the box around all of them (each face by its own
+        // frustum later, see `gi_surface.rs`).
+        let frustum = self.gi.surface_cull.unwrap_or(view.frustum);
         // The next due draw, as a position in `redo` (ascending draw indices).
         let mut due = 0;
         // One pass: each draw is prepared (when it is due) and culled for the view. A
@@ -885,7 +890,7 @@ impl Renderer {
             };
             let sort = prepared.sort;
             scratch.any_deformed |= sort.deformed;
-            if view.frustum.intersects_aabb(&prepared.world) {
+            if frustum.intersects_aabb(&prepared.world) {
                 if wireframe {
                     scratch.drawn_meshes.push(sort.mesh);
                 }
@@ -945,7 +950,7 @@ impl Renderer {
             self.collect_instances(
                 frame,
                 &super::instances::InstanceView {
-                    frustum: &view.frustum,
+                    frustum: &frustum,
                     position: view.position,
                     collect_casters,
                     samples,
@@ -1346,7 +1351,7 @@ impl Renderer {
         ])
     }
 
-    fn material_group(&self, scratch: &Scratch, material: usize) -> &wgpu::BindGroup {
+    pub(super) fn material_group(&self, scratch: &Scratch, material: usize) -> &wgpu::BindGroup {
         self.material_groups
             .get(&scratch.material_keys[material])
             .expect("material bind groups are created before encoding")
@@ -1837,11 +1842,6 @@ impl Renderer {
         target: &wgpu::TextureView,
     ) {
         let targets = self.targets.as_ref().expect("targets created");
-        if let Some(views) = &self.gi.surface_targets {
-            // A dynamic irradiance volume's surface capture: the materials, nothing else.
-            self.encode_surface(encoder, plan, scratch, targets, views);
-            return;
-        }
         // GPU timing marks the end of each group of `stats::GPU_PASS_GROUPS`.
         let mark = |encoder: &mut wgpu::CommandEncoder, group: usize| {
             if let (false, Some(t)) = (self.capturing, &self.gpu_timer) {
@@ -2098,64 +2098,6 @@ impl Renderer {
         let scratch = std::mem::take(&mut self.scratch);
         self.encode_shadows(encoder, plan, &scratch);
         self.scratch = scratch;
-    }
-
-    /// The surface capture of a dynamic irradiance volume's probe face (see
-    /// `gi_relight.rs`): the opaque and masked draws with `fs_surface` into the two
-    /// surface targets, depth tested; the sky stays cleared (zero).
-    fn encode_surface(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        plan: &FramePlan,
-        scratch: &Scratch,
-        targets: &Targets,
-        views: &[wgpu::TextureView; 2],
-    ) {
-        let color = |view| {
-            Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })
-        };
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("surface capture pass"),
-            color_attachments: &[color(&views[0]), color(&views[1])],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &targets.depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(0.0),
-                    store: wgpu::StoreOp::Discard,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_bind_group(0, &self.view_group, &[0]);
-        let mut current: Option<(u32, bool, bool)> = None;
-        let mut current_material: Option<usize> = None;
-        let mut bound = None;
-        for batch in &plan.main_batches {
-            let Some(set) = self.pipelines.surface_for(batch.shader, batch.deformed) else {
-                continue;
-            };
-            let state = (batch.shader, batch.deformed, batch.mirrored);
-            if current != Some(state) {
-                pass.set_pipeline(&set[usize::from(batch.mirrored)]);
-                current = Some(state);
-            }
-            if current_material != Some(batch.material) {
-                pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
-                current_material = Some(batch.material);
-            }
-            self.draw_batch(&mut pass, batch, &mut bound);
-        }
     }
 
     fn encode_prepass(
@@ -2858,6 +2800,18 @@ impl Renderer {
         batch: &Batch,
         bound: &mut Option<Bound>,
     ) {
+        self.draw_batch_instances(pass, batch, batch.first..batch.first + batch.count, bound);
+    }
+
+    /// [`Self::draw_batch`] with other instances than the batch's own (a surface capture's
+    /// (draw, tile) pairs, see `gi_surface.rs`).
+    pub(super) fn draw_batch_instances(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        batch: &Batch,
+        instances: std::ops::Range<u32>,
+        bound: &mut Option<Bound>,
+    ) {
         let Some(mesh) = self.meshes.get_index(batch.mesh as u32) else {
             return;
         };
@@ -2875,10 +2829,11 @@ impl Renderer {
         pass.draw_indexed(
             first_index..first_index + mesh.index_count,
             base_vertex,
-            batch.first..batch.first + batch.count,
+            instances.clone(),
         );
         if !self.capturing {
-            self.draw_counter.add(mesh.index_count, batch.count);
+            self.draw_counter
+                .add(mesh.index_count, instances.len() as u32);
         }
     }
 
@@ -2941,7 +2896,7 @@ pub(super) struct FramePlan {
     format: wgpu::TextureFormat,
     samples: u32,
     debug: DebugView,
-    main_batches: Vec<Batch>,
+    pub(super) main_batches: Vec<Batch>,
     /// Alpha-blended draws, back to front.
     transparent_batches: Vec<Batch>,
     /// Inverted hulls of outlined opaque/masked draws.
@@ -3046,7 +3001,15 @@ fn depth_pass<'e>(
 /// selection of a capture, shared by its six faces.
 fn omni_frustum(center: Vec3, radius: f32) -> Frustum {
     let r = finite_or(radius, 1.0).clamp(1e-3, 1e7);
-    let proj = glam::camera::rh::proj::directx::orthographic(-r, r, -r, r, -r, r);
+    box_frustum(center - Vec3::splat(r), center + Vec3::splat(r))
+}
+
+/// The frustum of the axis-aligned box `lo..hi` (finite, `lo <= hi`): culls what lies
+/// outside it.
+pub(super) fn box_frustum(lo: Vec3, hi: Vec3) -> Frustum {
+    let center = (lo + hi) * 0.5;
+    let h = ((hi - lo) * 0.5).max(Vec3::splat(1e-3));
+    let proj = glam::camera::rh::proj::directx::orthographic(-h.x, h.x, -h.y, h.y, -h.z, h.z);
     Frustum::from_view_proj(&(proj * Mat4::from_translation(-center)))
 }
 

@@ -3579,6 +3579,27 @@ impl SceneRenderer {
         self.renderer.read_irradiance_volume(ctx, handle).ok()
     }
 
+    /// Reads the surface cache of dynamic irradiance volume entity `id` back from the GPU,
+    /// waiting for it (tools and tests; `None` until every probe is captured, or when the
+    /// read failed). Its `irradiance_hash` is 0.
+    pub fn read_dynamic_irradiance_surfaces(
+        &self,
+        ctx: &GpuContext,
+        id: EntityId,
+    ) -> Option<ember_renderer::IrradianceSurfaceData> {
+        let handle = self.lighting.dynamic_volume(id)?;
+        self.renderer
+            .read_irradiance_surfaces(ctx, handle)
+            .ok()
+            .flatten()
+    }
+
+    /// GPU memory held for irradiance volumes in bytes (probes, and what dynamic volumes
+    /// keep for their relights: see `ember_renderer::Renderer::irradiance_volume_memory`).
+    pub fn irradiance_volume_memory(&self) -> u64 {
+        self.renderer.irradiance_volume_memory()
+    }
+
     /// Starts baking irradiance volume entity `id` of `world` (replacing a running bake);
     /// [`Self::step_irradiance_bake`] advances it.
     pub fn start_irradiance_bake(
@@ -3596,6 +3617,17 @@ impl SceneRenderer {
     /// The volume entity whose bake is running.
     pub fn irradiance_bake_entity(&self) -> Option<EntityId> {
         self.baker.entity()
+    }
+
+    /// The surface captures of the bake that last finished, for a dynamic volume (taken:
+    /// a second call returns `None`). Save them at
+    /// [`ember_core::lighting::irradiance_surfaces_path`] of the volume file
+    /// ([`ember_renderer::IrradianceSurfaceData::to_bytes`]): the volume then relights as
+    /// soon as it loads.
+    pub fn take_irradiance_bake_surfaces(
+        &mut self,
+    ) -> Option<ember_renderer::IrradianceSurfaceData> {
+        self.renderer.take_irradiance_bake_surfaces()
     }
 
     /// Abandons the running bake. Returns the entity it was baking.

@@ -10,8 +10,8 @@ use ember_renderer::glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use ember_renderer::{
     AreaLightDesc, AreaLightShape, BakeStatus, CameraDesc, DirectionalLightDesc, DrawItem,
     FrameDesc, GpuContext, IrradianceBakeSettings, IrradianceRelightRequest, IrradianceRelightStep,
-    IrradianceVolumeData, IrradianceVolumeDesc, MaterialParams, MeshData, MeshHandle,
-    PointLightDesc, RenderSettings, Renderer, SpotLightDesc, Tonemapper,
+    IrradianceSurfaceData, IrradianceVolumeData, IrradianceVolumeDesc, MaterialParams, MeshData,
+    MeshHandle, PointLightDesc, RenderSettings, Renderer, SpotLightDesc, Tonemapper,
 };
 
 const SIZE: u32 = 128;
@@ -151,6 +151,7 @@ fn bake(
         counts,
         bounces: 2,
         resolution: 16,
+        surfaces: false,
     };
     renderer
         .start_irradiance_bake(ctx, &settings, frame.settings)
@@ -361,6 +362,7 @@ fn bake_steps_report_progress_and_can_be_cancelled() {
         counts: [2, 2, 2],
         bounces: 2,
         resolution: 8,
+        surfaces: false,
     };
     let start = renderer
         .start_irradiance_bake(&ctx, &bake_settings, &settings)
@@ -534,21 +536,18 @@ fn dynamic_volumes_follow_light_changes() {
     assert!(unlit < 2.0, "no light left on the wall: {unlit}");
 
     // It comes back: a relight is the bake again, spread over calls. The surfaces are
-    // shaded as the bake shades them (0.2% apart without shadows), but sun shadows come
-    // from one set of cascades around the box's centre instead of each probe's own, so a
-    // probe near a corner sees the window's shadow edges through coarser texels: up to 6%
-    // apart on single probes here, under 1% on average.
+    // shaded as the bake shades them, and sun shadows come from the bake's own cascades
+    // (same splits, same texel grid) picked by each texel's distance to its probe. What is
+    // left is where the bake's cascade for a texel lies outside the box-wide set and a
+    // coarser one stands in. Measured on an RTX 3080: 2.8% on the worst probe (was 6%
+    // with cascades fitted around the box's centre), 0.2% on average (was 0.7%).
     relight(&ctx, &mut renderer, &lit, volume);
     let back = renderer.read_irradiance_volume(&ctx, volume).unwrap();
-    let mut total_error = 0.0;
-    for (i, (a, b)) in back.probes.iter().zip(&baked.probes).enumerate() {
-        let (a, b) = (a.coefficients[0], b.coefficients[0]);
-        let error = (a - b).length() / (b.length() + 1e-4);
-        assert!(error <= 0.08, "probe {i}: relit {a} vs baked {b}");
-        total_error += error;
-    }
-    let mean_error = total_error / back.probes.len() as f32;
-    assert!(mean_error < 0.01, "mean error {mean_error}");
+    let (max_error, mean_error) = relight_error(&back, &baked);
+    assert!(
+        max_error < 0.04 && mean_error < 0.004,
+        "max {max_error}, mean {mean_error}"
+    );
     let relit = wall(&mut renderer, &lit);
     render(
         &mut renderer,
@@ -566,6 +565,182 @@ fn dynamic_volumes_follow_light_changes() {
         "relit wall {relit} vs baked {bounced}"
     );
     assert!(!renderer.irradiance_volume_settling(volume));
+}
+
+#[test]
+fn bakes_save_surfaces_that_dynamic_volumes_relight_from_at_once() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(1.0));
+    let items = room(cube, true);
+    let settings = dark_settings();
+    let lit = FrameDesc {
+        draws: &items,
+        sun: Some(DirectionalLightDesc {
+            direction: Vec3::new(0.05, -1.0, 0.1),
+            color: Vec3::ONE,
+            intensity: 6.0,
+            cast_shadows: true,
+        }),
+        ..FrameDesc::new(room_camera(), &settings)
+    };
+    // Two bounces of 48 probes, then their surfaces: one more pass of progress.
+    let bake_settings = IrradianceBakeSettings {
+        transform: interior(),
+        counts: [4, 3, 4],
+        bounces: 2,
+        resolution: 16,
+        surfaces: true,
+    };
+    renderer
+        .start_irradiance_bake(&ctx, &bake_settings, &settings)
+        .unwrap();
+    let mut last = 0;
+    let mut baked = None;
+    for _ in 0..200 {
+        match renderer.step_irradiance_bake(&ctx, &lit, 8).unwrap() {
+            BakeStatus::Running(p) => {
+                assert!(p.done >= last && p.total == 144, "{p:?}");
+                last = p.done;
+            }
+            BakeStatus::Finished(data) => {
+                baked = Some(data);
+                break;
+            }
+            BakeStatus::Idle => panic!("the bake stopped"),
+        }
+    }
+    let baked = baked.expect("the bake finishes");
+    assert!(
+        last > 96,
+        "the surfaces were captured after the bounces: {last}"
+    );
+    let surfaces = renderer.take_irradiance_bake_surfaces().expect("surfaces");
+    assert!(renderer.take_irradiance_bake_surfaces().is_none(), "taken");
+    assert_eq!(surfaces.irradiance_hash, baked.fingerprint());
+    assert_eq!((surfaces.size, surfaces.probes.len()), (16, 48));
+    assert_eq!(surfaces.transform, interior());
+    assert_eq!(
+        IrradianceSurfaceData::from_bytes(&surfaces.to_bytes()).unwrap(),
+        surfaces
+    );
+
+    // They are the texels a relight captures for itself (but for a few where coplanar
+    // faces tie: batches of other probes draw in another order; 96 of 221184 here).
+    let own = renderer.create_irradiance_volume(&ctx, &baked).unwrap();
+    relight(&ctx, &mut renderer, &lit, own);
+    let captured = renderer
+        .read_irradiance_surfaces(&ctx, own)
+        .unwrap()
+        .expect("every probe is captured");
+    assert_eq!(captured.probes, surfaces.probes);
+    let differing = captured
+        .words
+        .iter()
+        .zip(&surfaces.words)
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(
+        differing * 1000 < surfaces.words.len(),
+        "{differing} of {} words differ",
+        surfaces.words.len()
+    );
+
+    // A volume handed them relights on its first call, as well as one that captured.
+    let volume = renderer.create_irradiance_volume(&ctx, &baked).unwrap();
+    let request = IrradianceRelightRequest {
+        volume,
+        transform: interior(),
+        probes: 48,
+        captures: 0,
+        refresh: false,
+        resolution: 16,
+        bounces: 2,
+        restart: false,
+        skip_buried: true,
+    };
+    assert!(
+        renderer
+            .upload_irradiance_surfaces(&ctx, &request, &surfaces)
+            .unwrap()
+    );
+    let mut finished = false;
+    for _ in 0..2 {
+        let step = renderer
+            .relight_irradiance_volumes(&ctx, &lit, &[request], 0.016, 0.0)
+            .remove(0)
+            .unwrap();
+        assert_eq!((step.captures, step.captured, step.probes), (0, 48, 48));
+        finished = step.finished;
+    }
+    assert!(finished, "two passes, two calls");
+    let relit = renderer.read_irradiance_volume(&ctx, volume).unwrap();
+    let (max, mean) = relight_error(&relit, &baked);
+    assert!(max < 0.04 && mean < 0.004, "max {max}, mean {mean}");
+
+    // Captures that no longer fit are left alone: the probes are captured again.
+    let fresh = renderer.create_irradiance_volume(&ctx, &baked).unwrap();
+    let moved = IrradianceRelightRequest {
+        volume: fresh,
+        transform: Mat4::from_translation(Vec3::X) * interior(),
+        ..request
+    };
+    assert!(
+        !renderer
+            .upload_irradiance_surfaces(&ctx, &moved, &surfaces)
+            .unwrap()
+    );
+    let smaller = IrradianceRelightRequest {
+        volume: fresh,
+        resolution: 8,
+        ..request
+    };
+    assert!(
+        !renderer
+            .upload_irradiance_surfaces(&ctx, &smaller, &surfaces)
+            .unwrap()
+    );
+    let other_grid = renderer
+        .create_irradiance_volume(&ctx, &IrradianceVolumeData::new([2, 2, 2]).unwrap())
+        .unwrap();
+    let other = IrradianceRelightRequest {
+        volume: other_grid,
+        ..request
+    };
+    assert!(
+        !renderer
+            .upload_irradiance_surfaces(&ctx, &other, &surfaces)
+            .unwrap()
+    );
+    let step = renderer
+        .relight_irradiance_volumes(
+            &ctx,
+            &lit,
+            &[IrradianceRelightRequest {
+                captures: 0,
+                ..smaller
+            }],
+            0.016,
+            0.0,
+        )
+        .remove(0)
+        .unwrap();
+    assert_eq!(
+        (step.captured, step.probes),
+        (0, 0),
+        "nothing to relight from"
+    );
+    // Broken data is an error, not a mismatch.
+    let broken = IrradianceSurfaceData {
+        words: Vec::new(),
+        ..surfaces.clone()
+    };
+    assert!(
+        renderer
+            .upload_irradiance_surfaces(&ctx, &request, &broken)
+            .is_err()
+    );
 }
 
 /// Largest and mean relative error of the relit probes' constant terms against a bake.
@@ -652,7 +827,8 @@ fn relights_match_bakes_of_local_lights_sky_fog_and_emissive_surfaces() {
     relight(&ctx, &mut renderer, &frame, volume);
     let relit = renderer.read_irradiance_volume(&ctx, volume).unwrap();
     let (max, mean) = relight_error(&relit, &baked);
-    // Measured on an RTX 3080: 2.1% on the worst probe, 0.13% on average.
+    // Measured on an RTX 3080 with three-word texels: 2.1% on the worst probe, 0.15% on
+    // average.
     assert!(max < 0.03 && mean < 0.005, "max {max}, mean {mean}");
 }
 

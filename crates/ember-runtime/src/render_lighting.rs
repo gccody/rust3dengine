@@ -15,7 +15,11 @@
 //! (`ember_renderer::Renderer::relight_irradiance_volumes`, which also blends the new
 //! light in once a relight ends): `Realtime` volumes always, `OnLightChange` volumes from
 //! when the lights that reach their box or the sky changed until a relight that started
-//! after the last change ends (an unbaked one also once when first seen). Changes are found by comparing what
+//! after the last change ends (an unbaked one also once when first seen). A relight first
+//! needs every probe's surfaces captured (a minute of the capture budget on a large level);
+//! a baked volume loads them instead from the `.surfaces` file its bake saved next to the
+//! `.irradiance` file, when that file belongs to the same bake (it records the volume
+//! file's fingerprint) and the box, grid and capture size still match. Changes are found by comparing what
 //! the frame extracted (each light's position, colour, intensity, range, shadows) with
 //! what the last passes started from, so a script dimming a lamp counts like an edit in the
 //! editor. The scene's probe budget is shared in turn between the volumes that want it,
@@ -40,13 +44,14 @@ use ember_core::glam::{Mat4, Vec3};
 use ember_core::lighting::{
     self as core_lighting, AreaLight, AreaLightShape, DynamicGiSettings, GiUpdate,
     IrradianceVolume, LightingQuality, MAX_IRRADIANCE_FILE_BYTES,
+    MAX_IRRADIANCE_SURFACES_FILE_BYTES,
 };
 use ember_core::scene::{EnvironmentSettings, SkyGradient};
 use ember_core::{EntityId, GlobalTransform, World, world::Uid};
 use ember_renderer::{
     AreaLightDesc, BakeProgress, DirectionalLightDesc, FrameDesc, GpuContext,
-    IrradianceBakeSettings, IrradianceRelightRequest, IrradianceVolumeData, IrradianceVolumeDesc,
-    IrradianceVolumeHandle, PointLightDesc, Renderer, SpotLightDesc,
+    IrradianceBakeSettings, IrradianceRelightRequest, IrradianceSurfaceData, IrradianceVolumeData,
+    IrradianceVolumeDesc, IrradianceVolumeHandle, PointLightDesc, Renderer, SpotLightDesc,
 };
 
 /// The renderer's quality preset for a scene's.
@@ -173,6 +178,8 @@ impl VolumeEntity {
             counts: self.volume.probe_counts_clamped(),
             bounces: self.volume.bounces_clamped(),
             resolution: self.volume.resolution_clamped(),
+            // Dynamic volumes relight from them as soon as they load.
+            surfaces: self.volume.update != GiUpdate::Static,
         }
     }
 }
@@ -254,6 +261,24 @@ pub fn load_volume(assets: &dyn AssetSource, path: &str) -> Result<IrradianceVol
     }
     let bytes = assets.read(&path).map_err(|e| format!("{path}: {e}"))?;
     IrradianceVolumeData::from_bytes(&bytes).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Reads and validates a `.surfaces` file (a bake's surface captures, see
+/// [`core_lighting::irradiance_surfaces_path`]).
+pub fn load_surfaces(
+    assets: &dyn AssetSource,
+    path: &str,
+) -> Result<IrradianceSurfaceData, String> {
+    let path = normalize_path(path).map_err(|e| format!("{path}: {e}"))?;
+    if let Some(size) = assets.size(&path)
+        && size > MAX_IRRADIANCE_SURFACES_FILE_BYTES
+    {
+        return Err(format!(
+            "{path}: the file is {size} bytes (the limit is {MAX_IRRADIANCE_SURFACES_FILE_BYTES})"
+        ));
+    }
+    let bytes = assets.read(&path).map_err(|e| format!("{path}: {e}"))?;
+    IrradianceSurfaceData::from_bytes(&bytes).map_err(|e| format!("{path}: {e}"))
 }
 
 /// An uploaded (or failed) volume file.
@@ -390,16 +415,82 @@ struct DynamicVolume {
     /// What the last relight started from (`None` until first seen).
     lights: Option<LightKey>,
     /// Every probe's surfaces are captured: relights can run (the renderer's last step
-    /// said so; captures start when the volume is first shown).
+    /// said so, or saved surfaces were loaded; captures start when the volume is first
+    /// shown).
     warm: bool,
     /// A relight error was reported (once per upload).
     failed: bool,
+    /// The volume file's [`IrradianceVolumeData::fingerprint`] (baked volumes).
+    fingerprint: Option<u64>,
+    /// The saved surfaces were looked for (once per upload, when first shown), and the
+    /// modification time of their file then (`None`: none, or not tracked).
+    surfaces_checked: Option<Option<SystemTime>>,
 }
 
 impl DynamicVolume {
     /// Whether it lights probes from a bake (skipping the ones inside geometry).
     fn baked(&self) -> bool {
         matches!(self.source, DynamicSource::File(..))
+    }
+
+    /// Once per upload, when first shown: fills the renderer's surface cache from the
+    /// `.surfaces` file next to the volume file, if there is one of the same bake that
+    /// fits the volume as it is (else its probes are captured as usual). Returns an error
+    /// to report for a file that cannot be read.
+    fn restore_surfaces(
+        &mut self,
+        ctx: &GpuContext,
+        renderer: &mut Renderer,
+        assets: &dyn AssetSource,
+    ) -> Option<String> {
+        if self.surfaces_checked.is_some() {
+            return None;
+        }
+        let (
+            DynamicSource::File(path, _),
+            Some(handle),
+            Some((transform, update, resolution, bounces)),
+        ) = (&self.source, self.handle, self.shown)
+        else {
+            return None;
+        };
+        let file = core_lighting::irradiance_surfaces_path(path);
+        self.surfaces_checked = Some(assets.modified(&file));
+        if !assets.exists(&file) {
+            return None;
+        }
+        let data = match load_surfaces(assets, &file) {
+            Ok(d) => d,
+            Err(e) => return Some(e),
+        };
+        if Some(data.irradiance_hash) != self.fingerprint {
+            log::info!("{file}: from another bake than {path}; its probes are captured again");
+            return None;
+        }
+        let request = IrradianceRelightRequest {
+            volume: handle,
+            transform,
+            probes: 0,
+            captures: 0,
+            refresh: update == GiUpdate::Realtime,
+            resolution,
+            bounces,
+            restart: false,
+            skip_buried: true,
+        };
+        match renderer.upload_irradiance_surfaces(ctx, &request, &data) {
+            Ok(true) => {
+                self.warm = true;
+                None
+            }
+            Ok(false) => {
+                log::info!(
+                    "{file}: does not fit the volume as it is now (moved, or another capture size); its probes are captured again"
+                );
+                None
+            }
+            Err(e) => Some(format!("{file}: {e}")),
+        }
     }
 }
 
@@ -510,7 +601,12 @@ impl LightingCache {
             .dynamic
             .iter()
             .filter(|(_, v)| match &v.source {
-                DynamicSource::File(path, modified) => assets.modified(path) != *modified,
+                DynamicSource::File(path, modified) => {
+                    assets.modified(path) != *modified
+                        || v.surfaces_checked.is_some_and(|m| {
+                            assets.modified(&core_lighting::irradiance_surfaces_path(path)) != m
+                        })
+                }
                 DynamicSource::Unbaked(_) => false,
             })
             .map(|(id, _)| *id)
@@ -581,6 +677,10 @@ impl LightingCache {
                     entity.volume.resolution_clamped(),
                     entity.volume.bounces_clamped(),
                 ));
+                if let Some(e) = dynamic.restore_surfaces(ctx, renderer, assets) {
+                    self.errors
+                        .push(format!("dynamic irradiance volume {}: {e}", entity.id));
+                }
             }
             self.descs.push(IrradianceVolumeDesc {
                 volume: handle,
@@ -733,7 +833,12 @@ impl LightingCache {
                 IrradianceVolumeData::new(counts).map_err(|e| e.to_string()),
             ),
         };
+        let baked = matches!(source, DynamicSource::File(..));
+        let mut fingerprint = None;
         let handle = match data.and_then(|d| {
+            if baked {
+                fingerprint = Some(d.fingerprint());
+            }
             renderer
                 .create_irradiance_volume(ctx, &d)
                 .map_err(|e| e.to_string())
@@ -756,6 +861,8 @@ impl LightingCache {
                 lights: None,
                 warm: false,
                 failed: false,
+                fingerprint,
+                surfaces_checked: None,
             },
         );
         handle
@@ -1080,6 +1187,10 @@ mod tests {
         // The largest volume file fits the read limit.
         let largest = IrradianceVolumeData::new([64, 32, 32]).unwrap().to_bytes();
         assert!(largest.len() as u64 <= MAX_IRRADIANCE_FILE_BYTES);
+        assert_eq!(
+            MAX_IRRADIANCE_SURFACES_FILE_BYTES,
+            r::MAX_SURFACE_FILE_BYTES
+        );
     }
 
     #[test]
@@ -1126,5 +1237,26 @@ mod tests {
         );
         assert!(load_volume(&assets, "../x.irradiance").is_err());
         assert!(load_volume(&assets, "missing.irradiance").is_err());
+    }
+
+    #[test]
+    fn surface_files_are_validated() {
+        let dir = tempfile::tempdir().unwrap();
+        let assets = ember_core::assets::FsAssetSource::new(dir.path());
+        let data = IrradianceSurfaceData {
+            counts: [2, 1, 1],
+            transform: Mat4::from_scale(Vec3::splat(2.0)),
+            size: 4,
+            irradiance_hash: 0x1234_5678_9abc_def0,
+            probes: vec![1],
+            words: (0..IrradianceSurfaceData::words_per_probe(4) as u32).collect(),
+        };
+        let bytes = data.to_bytes();
+        std::fs::write(dir.path().join("a.surfaces"), &bytes).unwrap();
+        std::fs::write(dir.path().join("b.surfaces"), &bytes[..bytes.len() - 4]).unwrap();
+        assert_eq!(load_surfaces(&assets, "a.surfaces").unwrap(), data);
+        assert!(load_surfaces(&assets, "b.surfaces").is_err());
+        assert!(load_surfaces(&assets, "../a.surfaces").is_err());
+        assert!(load_surfaces(&assets, "missing.surfaces").is_err());
     }
 }

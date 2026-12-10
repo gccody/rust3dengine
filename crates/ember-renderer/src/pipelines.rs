@@ -29,8 +29,6 @@ use crate::uniforms::LineVertex;
 struct MeshFragment<'a> {
     entry: &'a str,
     format: Option<wgpu::TextureFormat>,
-    /// A second color target (unblended), for multi-target outputs.
-    second: Option<wgpu::TextureFormat>,
     blend: Option<wgpu::BlendState>,
     constants: &'a [(&'a str, f64)],
 }
@@ -235,6 +233,9 @@ struct MeshLayoutSet {
     depth_only: wgpu::PipelineLayout,
     masked: wgpu::PipelineLayout,
     main: wgpu::PipelineLayout,
+    /// Surface captures of dynamic irradiance volumes: the capture's tiles and instances
+    /// as group 2.
+    surface: wgpu::PipelineLayout,
 }
 
 #[derive(Debug)]
@@ -244,6 +245,8 @@ pub(crate) struct Pipelines {
     pub lighting_layout: wgpu::BindGroupLayout,
     /// Group 3 of deformed pipelines: the mesh's morph-target deltas.
     pub deform_layout: wgpu::BindGroupLayout,
+    /// Group 2 of surface capture pipelines (see `renderer/gi_surface.rs`).
+    pub surface_layout: wgpu::BindGroupLayout,
     pub sky_layout: wgpu::BindGroupLayout,
     /// SSAO input packing: parameters, full-resolution depth and normals.
     pub ssao_layout: wgpu::BindGroupLayout,
@@ -439,6 +442,9 @@ enum VertexStage {
     Wire,
     /// Position extruded along the screen-space normal (inverted-hull outlines).
     Outline,
+    /// Projected into a tile of a surface capture atlas (`vs_surface`, see
+    /// `renderer/gi_surface.rs`).
+    Surface,
 }
 
 impl Pipelines {
@@ -466,12 +472,14 @@ impl Pipelines {
             (false, VertexStage::Shadow) => "vs_shadow",
             (false, VertexStage::Wire) => "vs_wire",
             (false, VertexStage::Outline) => "vs_outline",
+            (false, VertexStage::Surface) => "vs_surface",
             (true, VertexStage::Main) => "vs_main_deformed",
             (true, VertexStage::Shadow) => "vs_shadow_deformed",
             (true, VertexStage::Wire) => "vs_wire_deformed",
             (true, VertexStage::Outline) => "vs_outline_deformed",
+            (true, VertexStage::Surface) => "vs_surface_deformed",
         };
-        let mut targets: Vec<Option<wgpu::ColorTargetState>> = d
+        let targets: Vec<Option<wgpu::ColorTargetState>> = d
             .fragment
             .and_then(|f| f.format)
             .map(|format| {
@@ -482,13 +490,6 @@ impl Pipelines {
                 })]
             })
             .unwrap_or_default();
-        if let Some(format) = d.fragment.and_then(|f| f.second) {
-            targets.push(Some(wgpu::ColorTargetState {
-                format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            }));
-        }
         let (cull, front_face) = d.raster;
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(d.label),
@@ -587,10 +588,10 @@ impl Pipelines {
 
     fn mesh_layout_set(
         device: &wgpu::Device,
-        layouts: [&wgpu::BindGroupLayout; 4],
+        layouts: [&wgpu::BindGroupLayout; 5],
         deformed: bool,
     ) -> MeshLayoutSet {
-        let [view, material, lighting, deform] = layouts;
+        let [view, material, lighting, deform, surface] = layouts;
         // Deformed pipelines add the morph-delta group at index 3 (unused groups stay empty).
         let make = |label: &str, groups: [Option<&wgpu::BindGroupLayout>; 3]| {
             let mut list: Vec<Option<&wgpu::BindGroupLayout>> = groups.to_vec();
@@ -610,6 +611,10 @@ impl Pipelines {
             depth_only: make("depth-only pl", [Some(view), None, None]),
             masked: make("masked depth pl", [Some(view), Some(material), None]),
             main: make("main pl", [Some(view), Some(material), Some(lighting)]),
+            surface: make(
+                "surface capture pl",
+                [Some(view), Some(material), Some(surface)],
+            ),
         }
     }
 
@@ -820,11 +825,21 @@ impl Pipelines {
             "mesh",
             &[&crate::custom_shader::builtin_mesh_source()],
         );
+        // Group 2 of surface capture pipelines: the atlas tiles and the (draw, tile) pairs
+        // (`surface_tiles`, `surface_instances` in mesh.wgsl).
+        let surface_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("surface capture layout"),
+            entries: &[
+                storage_entry(30, VS_FS),
+                storage_entry(31, wgpu::ShaderStages::VERTEX),
+            ],
+        });
         let group_layouts = [
             &view_layout,
             &material_layout,
             &lighting_layout,
             &deform_layout,
+            &surface_layout,
         ];
         let mesh_layouts = [
             Self::mesh_layout_set(device, group_layouts, false),
@@ -832,7 +847,13 @@ impl Pipelines {
         ];
         let textured_material_layout = Self::textured_material_layout(device);
         let textured_layouts = textured_material_layout.as_ref().map(|material| {
-            let groups = [&view_layout, material, &lighting_layout, &deform_layout];
+            let groups = [
+                &view_layout,
+                material,
+                &lighting_layout,
+                &deform_layout,
+                &surface_layout,
+            ];
             [
                 Self::mesh_layout_set(device, groups, false),
                 Self::mesh_layout_set(device, groups, true),
@@ -1014,6 +1035,7 @@ impl Pipelines {
             view_layout,
             material_layout,
             lighting_layout,
+            surface_layout,
             deform_layout,
             sky_layout,
             ssao_layout,
@@ -1273,7 +1295,6 @@ impl Pipelines {
                     format: None,
                     blend: None,
                     constants: &[],
-                    second: None,
                 }),
                 depth: shadow_depth,
                 raster: (None, wgpu::FrontFace::Ccw),
@@ -1318,7 +1339,6 @@ impl Pipelines {
                             format: Some(format),
                             blend,
                             constants: &[],
-                            second: None,
                         }),
                         depth: depth.clone(),
                         raster,
@@ -1380,7 +1400,6 @@ impl Pipelines {
                             format: Some(crate::renderer::OUTLINE_SEED_FORMAT),
                             blend: None,
                             constants: &[],
-                            second: None,
                         }),
                         depth: reversed_write.clone(),
                         raster,
@@ -1405,7 +1424,6 @@ impl Pipelines {
                             format: Some(HDR_FORMAT),
                             blend: None,
                             constants: &[],
-                            second: None,
                         }),
                         depth: reversed_write.clone(),
                         raster: (Some(wgpu::Face::Front), front_face),
@@ -1432,11 +1450,11 @@ impl Pipelines {
         let (module, layout) = match custom {
             Some(set) => (
                 &set.module,
-                &self.custom_layouts(set.textured, deformed).masked,
+                &self.custom_layouts(set.textured, deformed).surface,
             ),
             None => (
                 &self.mesh_module,
-                &self.mesh_layouts[usize::from(deformed)].masked,
+                &self.mesh_layouts[usize::from(deformed)].surface,
             ),
         };
         let pipelines = [wgpu::FrontFace::Ccw, wgpu::FrontFace::Cw].map(|front_face| {
@@ -1448,8 +1466,7 @@ impl Pipelines {
                     layout,
                     fragment: Some(MeshFragment {
                         entry: "fs_surface",
-                        format: Some(crate::renderer::SURFACE_FORMATS[0]),
-                        second: Some(crate::renderer::SURFACE_FORMATS[1]),
+                        format: Some(crate::renderer::SURFACE_ATLAS_FORMAT),
                         blend: None,
                         constants: &[],
                     }),
@@ -1457,7 +1474,7 @@ impl Pipelines {
                     raster: (None, front_face),
                     topology: wgpu::PrimitiveTopology::TriangleList,
                     deformed,
-                    vertex: VertexStage::Main,
+                    vertex: VertexStage::Surface,
                     samples: 1,
                 },
             )
@@ -1558,7 +1575,6 @@ impl Pipelines {
                         format: Some(HDR_FORMAT),
                         blend: Some(ADDITIVE),
                         constants: &[],
-                        second: None,
                     }),
                     depth: depth.clone(),
                     raster,
@@ -1629,7 +1645,6 @@ impl Pipelines {
                     format: Some(format),
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     constants: &constants,
-                    second: None,
                 }),
                 depth,
                 raster: (None, wgpu::FrontFace::Ccw),

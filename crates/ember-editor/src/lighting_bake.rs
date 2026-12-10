@@ -62,8 +62,9 @@ pub fn drive(
     match status {
         Ok(BakeStatus::Running(progress)) => core.report_irradiance_bake(id, progress),
         Ok(BakeStatus::Finished(data)) => {
+            let surfaces = renderer.take_irradiance_bake_surfaces();
             // Errors are recorded in the bake status and the log.
-            let _ = core.complete_irradiance_bake(id, &data);
+            let _ = core.complete_irradiance_bake(id, &data, surfaces.as_ref());
         }
         Ok(BakeStatus::Idle) => core.fail_irradiance_bake(id, "the bake stopped".into()),
         Err(e) => core.fail_irradiance_bake(id, e),

@@ -47,11 +47,9 @@ use glam::Vec3;
 use super::Renderer;
 use super::passes::finite_or;
 use crate::context::GpuContext;
-use crate::effects::{
-    MAX_FRAME_PROBES, PROBE_RESOLUTION_RANGE, ProbeHandle, cube_face_basis, select_probes,
-};
+use crate::effects::{MAX_FRAME_PROBES, PROBE_RESOLUTION_RANGE, ProbeHandle, select_probes};
 use crate::error::RenderError;
-use crate::frame::{CameraDesc, DebugView, FrameDesc};
+use crate::frame::{DebugView, FrameDesc};
 use crate::gpu_util::HDR_FORMAT;
 use crate::ibl::{
     IRRADIANCE_SIZE, PROBE_PREFILTER_MIPS, PROBE_PREFILTER_SIZE, ProbeMaps, cube_bytes,
@@ -61,7 +59,7 @@ use crate::settings::RenderSettings;
 use crate::uniforms::{GpuProbe, MAX_HALF, ProbesUniform};
 
 /// Near plane of the capture cameras.
-const CAPTURE_NEAR: f32 = 0.05;
+pub(super) const CAPTURE_NEAR: f32 = 0.05;
 
 /// Largest edge of a capture's sun shadow cascades (probe faces are at most 512² and cover
 /// 90°, so the main view's 2048² cascades would only cost memory).
@@ -645,18 +643,7 @@ impl Renderer {
     ) {
         let size = faces.width();
         let (_, far, _) = frame.camera.sanitized();
-        let (forward, up) = cube_face_basis(face);
-        let camera = CameraDesc {
-            view: glam::camera::rh::view::look_at_mat4(position, position + forward, up),
-            position,
-            fov_y_radians: std::f32::consts::FRAC_PI_2,
-            near: CAPTURE_NEAR,
-            far: far.max(CAPTURE_NEAR * 2.0),
-            ortho_half_height: None,
-            exposure_compensation: 0.0,
-            grading: None,
-            depth_of_field: None,
-        };
+        let camera = super::gi_surface::capture_camera(position, face, far);
         let face_frame = FrameDesc {
             camera,
             settings,

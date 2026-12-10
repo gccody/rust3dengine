@@ -16,12 +16,19 @@
 //! projection turns into each probe's validity. Nothing is waited for: the bake advances a
 //! few probes per [`Renderer::step_irradiance_bake`] call (the editor calls it once per
 //! frame), and the result is mapped asynchronously at the end.
+//!
+//! A bake for a dynamic volume ([`IrradianceBakeSettings::surfaces`]) then captures the
+//! surface cache of every probe outside geometry, as a relight would (batched, see
+//! `gi_surface`), and reads it back too: saved next to the volume file, it lets the volume
+//! relight as soon as it loads instead of capturing every probe again first.
 
 use std::sync::{Arc, OnceLock};
 
 use bytemuck::Zeroable;
 use glam::{Mat4, Vec3};
 
+use super::gi_relight::{SurfaceCache, surface_size};
+use super::gi_surface::SurfaceTarget;
 use super::probes::{capture_faces_texture, capture_settings};
 use super::{GrowBuffer, Renderer};
 use crate::context::GpuContext;
@@ -30,9 +37,9 @@ use crate::error::RenderError;
 use crate::frame::FrameDesc;
 use crate::gpu_util::{self, src, texture_entry, uniform_entry};
 use crate::lighting::{
-    BAKE_RESOLUTION_RANGE, BakeProgress, BakeStatus, IrradianceBakeSettings, IrradianceVolumeData,
-    IrradianceVolumeDesc, IrradianceVolumeHandle, MAX_BAKE_BOUNCES, MAX_FRAME_VOLUMES, ProbeSh,
-    box_half_extents, select_volumes,
+    BAKE_RESOLUTION_RANGE, BakeProgress, BakeStatus, IrradianceBakeSettings, IrradianceSurfaceData,
+    IrradianceVolumeData, IrradianceVolumeDesc, IrradianceVolumeHandle, MAX_BAKE_BOUNCES,
+    MAX_FRAME_VOLUMES, ProbeSh, box_half_extents, select_volumes,
 };
 use crate::lighting_uniforms::{GiUniform, GpuGiVolume, ShProjectUniform};
 use crate::math::Frustum;
@@ -88,12 +95,18 @@ pub(super) struct GiState {
         std::collections::BTreeMap<IrradianceVolumeHandle, super::gi_relight::Relight>,
     /// The blend pipeline of dynamic volumes (created by the first relight).
     pub(super) blender: Option<super::gi_relight::Blender>,
-    /// The relight and surface-store pipelines of dynamic volumes (created by the first
-    /// relight).
+    /// The relight pipeline of dynamic volumes (created by the first relight).
     pub(super) reshader: Option<super::gi_relight::Reshader>,
-    /// While a dynamic volume captures a probe face's surfaces: the face's two targets
-    /// (frames encoded meanwhile render only `fs_surface`, see `passes.rs`).
-    pub(super) surface_targets: Option<[wgpu::TextureView; 2]>,
+    /// While surfaces are captured (see `gi_surface`): the box around the batch's probes,
+    /// which the frame plan culls by instead of the view's frustum.
+    pub(super) surface_cull: Option<Frustum>,
+    /// While a relight plans its lights: the radius of the volume's box, which its last sun
+    /// cascade reaches further (see `shadow::CascadeParams::omni_reach`); else 0.
+    pub(super) shadow_reach: f32,
+    /// The surface capture atlas and its buffers (created by the first capture).
+    pub(super) capturer: Option<super::gi_surface::SurfaceCapturer>,
+    /// The surface captures of the last finished bake, until taken.
+    bake_surfaces: Option<IrradianceSurfaceData>,
 }
 
 impl GiState {
@@ -119,7 +132,10 @@ impl GiState {
             relights: std::collections::BTreeMap::new(),
             blender: None,
             reshader: None,
-            surface_targets: None,
+            surface_cull: None,
+            shadow_reach: 0.0,
+            capturer: None,
+            bake_surfaces: None,
         }
     }
 
@@ -192,6 +208,26 @@ struct BakeJob {
     volume: GpuGiVolume,
     settings: crate::settings::RenderSettings,
     readback: Option<PendingReadback>,
+    /// The box and capture size (for the surfaces).
+    transform: Mat4,
+    resolution: u32,
+    /// Capture the surfaces once the probes are read back.
+    surfaces: bool,
+    /// The surface capture, once the probes are read back (with `surfaces`).
+    surface_phase: Option<SurfacePhase>,
+}
+
+/// The surface capture at the end of a bake (see the module docs).
+#[derive(Debug)]
+struct SurfacePhase {
+    /// The bake's result, returned once the surfaces are read back.
+    data: IrradianceVolumeData,
+    /// The probes outside geometry, ascending: slot `k` of the cache holds `probes[k]`.
+    probes: Vec<u32>,
+    cache: SurfaceCache,
+    /// Next entry of `probes` to capture.
+    next: usize,
+    readback: Option<PendingReadback>,
 }
 
 #[derive(Debug)]
@@ -201,21 +237,80 @@ struct PendingReadback {
     done: Arc<OnceLock<Result<(), wgpu::BufferAsyncError>>>,
 }
 
-impl BakeJob {
-    fn total(&self) -> u32 {
-        self.positions.len() as u32 * self.bounces
+impl PendingReadback {
+    /// Copies `source` into a staging buffer and starts mapping it.
+    fn start(ctx: &GpuContext, source: &wgpu::Buffer, label: &str) -> Self {
+        let staging = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: source.size(),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+        encoder.copy_buffer_to_buffer(source, 0, &staging, 0, source.size());
+        ctx.queue.submit([encoder.finish()]);
+        let done = Arc::new(OnceLock::new());
+        let signal = Arc::clone(&done);
+        staging.map_async(wgpu::MapMode::Read, .., move |r| {
+            // Called once per mapping: the cell is always empty here.
+            let _ = signal.set(r);
+        });
+        Self { staging, done }
     }
 
-    /// Cube faces captured so far (six per probe and bounce).
+    /// The mapped words once the mapping finished (`None` before), unmapped after.
+    fn words(&self, what: &str) -> Result<Option<Vec<[u8; 4]>>, RenderError> {
+        match self.done.get() {
+            Some(Ok(())) => {
+                let words = {
+                    let view = self
+                        .staging
+                        .get_mapped_range(..)
+                        .map_err(|e| RenderError::Readback(e.to_string()))?;
+                    // The mapped range is not guaranteed to be 4-byte aligned in memory.
+                    view.as_chunks::<4>().0.to_vec()
+                };
+                self.staging.unmap();
+                Ok(Some(words))
+            }
+            Some(Err(e)) => Err(RenderError::Readback(format!(
+                "reading the {what} back failed: {e}"
+            ))),
+            None => Ok(None),
+        }
+    }
+}
+
+impl BakeJob {
+    /// Probe captures of the whole bake (the surfaces count as one more pass).
+    fn total(&self) -> u32 {
+        self.positions.len() as u32 * (self.bounces + u32::from(self.surfaces))
+    }
+
+    /// Cube faces captured so far (six per probe and bounce, and per probe's surfaces).
     fn faces_done(&self) -> u64 {
         let per_bounce = self.positions.len() as u64;
+        if let Some(phase) = &self.surface_phase {
+            return (u64::from(self.bounces) * per_bounce + phase.next as u64) * 6;
+        }
         (u64::from(self.bounce) * per_bounce + u64::from(self.next)) * 6 + u64::from(self.face)
     }
 
     fn progress(&self) -> BakeProgress {
         let per_bounce = self.positions.len() as u32;
+        let done = match &self.surface_phase {
+            // Buried probes have no surfaces to capture: they count as done.
+            Some(phase) => {
+                self.bounces * per_bounce
+                    + (per_bounce - phase.probes.len() as u32)
+                    + phase.next as u32
+            }
+            None => self.bounce * per_bounce + self.next,
+        };
         BakeProgress {
-            done: (self.bounce * per_bounce + self.next).min(self.total()),
+            done: done.min(self.total()),
             total: self.total(),
         }
     }
@@ -386,6 +481,11 @@ impl Renderer {
                 .values()
                 .map(super::gi_relight::Relight::gpu_bytes)
                 .sum::<u64>()
+            + self
+                .gi
+                .capturer
+                .as_ref()
+                .map_or(0, super::gi_surface::SurfaceCapturer::gpu_bytes)
     }
 
     /// Starts baking an irradiance volume (replacing a bake in progress). The scene comes
@@ -483,9 +583,14 @@ impl Renderer {
             volume,
             settings: capture,
             readback: None,
+            transform: settings.transform,
+            resolution,
+            surfaces: settings.surfaces,
+            surface_phase: None,
         };
         let progress = job.progress();
         self.gi.bake = Some(job);
+        self.gi.bake_surfaces = None;
         Ok(progress)
     }
 
@@ -510,7 +615,15 @@ impl Renderer {
 
     /// Abandons the running bake. Returns `false` if none was running.
     pub fn cancel_irradiance_bake(&mut self) -> bool {
+        self.gi.bake_surfaces = None;
         self.gi.bake.take().is_some()
+    }
+
+    /// The surface captures of the last bake that finished with
+    /// [`IrradianceBakeSettings::surfaces`] (taken: a second call returns `None`). Save
+    /// them next to the volume and hand them to [`Self::upload_irradiance_surfaces`].
+    pub fn take_irradiance_bake_surfaces(&mut self) -> Option<IrradianceSurfaceData> {
+        self.gi.bake_surfaces.take()
     }
 
     /// Advances the running bake by up to `max_probes` probe captures (six small frames
@@ -574,6 +687,9 @@ impl Renderer {
         let Some(job) = self.gi.bake.take() else {
             return Ok(BakeStatus::Idle);
         };
+        if job.surface_phase.is_some() {
+            return self.advance_bake_surfaces(ctx, frame, job, max_faces, wait);
+        }
         if job.readback.is_some() {
             return self.poll_bake(ctx, job, wait);
         }
@@ -612,34 +728,108 @@ impl Renderer {
         }
         // Every bounce is captured: read the last one back.
         let result = &job.buffers[(job.bounces % 2) as usize];
-        let staging = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("irradiance bake readback"),
-            size: result.size(),
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut encoder = ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("irradiance bake readback"),
-            });
-        encoder.copy_buffer_to_buffer(result, 0, &staging, 0, result.size());
-        ctx.queue.submit([encoder.finish()]);
-        let done = Arc::new(OnceLock::new());
-        let signal = Arc::clone(&done);
-        staging.map_async(wgpu::MapMode::Read, .., move |r| {
-            // Called once per mapping: the cell is always empty here.
-            let _ = signal.set(r);
-        });
-        job.readback = Some(PendingReadback { staging, done });
+        job.readback = Some(PendingReadback::start(
+            ctx,
+            result,
+            "irradiance bake readback",
+        ));
         self.poll_bake(ctx, job, wait)
+    }
+
+    /// The bake's surface phase: captures the next probes' surfaces within `max_faces`
+    /// (six per probe, at least one probe), then reads the cache back.
+    fn advance_bake_surfaces(
+        &mut self,
+        ctx: &GpuContext,
+        frame: &FrameDesc<'_>,
+        mut job: BakeJob,
+        max_faces: u32,
+        wait: bool,
+    ) -> Result<BakeStatus, RenderError> {
+        let Some(mut phase) = job.surface_phase.take() else {
+            return Ok(BakeStatus::Idle);
+        };
+        if phase.readback.is_none() {
+            let left = phase.probes.len() - phase.next;
+            let count = ((max_faces / 6).max(1) as usize).min(left);
+            if count > 0 {
+                let eyes: Vec<Vec3> = phase.probes[phase.next..phase.next + count]
+                    .iter()
+                    .map(|&i| job.positions[i as usize])
+                    .collect();
+                // Surfaces only, captured like the bake's faces: the volume stays bound
+                // (as black as the first bounce saw it), nothing is lit.
+                let mut settings = job.settings.clone();
+                settings.shadows.enabled = false;
+                settings.shadows.local_shadows = false;
+                let saved = self.begin_capture(ctx, super::CaptureKind::Irradiance);
+                self.gi.capture = Some((job.buffers[0].clone(), job.volume));
+                self.lighting_group = None;
+                let target = SurfaceTarget {
+                    cache: &phase.cache.buffer,
+                    first_slot: phase.next as u32,
+                    slots: phase.probes.len() as u32,
+                    size: phase.cache.size,
+                };
+                self.capture_surfaces_of(ctx, frame, &settings, &eyes, target);
+                self.gi.capture = None;
+                self.lighting_group = None;
+                self.end_capture(saved);
+                phase.next += count;
+            }
+            if phase.next < phase.probes.len() {
+                job.surface_phase = Some(phase);
+                let progress = job.progress();
+                self.gi.bake = Some(job);
+                return Ok(BakeStatus::Running(progress));
+            }
+            phase.readback = Some(PendingReadback::start(
+                ctx,
+                &phase.cache.buffer,
+                "irradiance surfaces readback",
+            ));
+        }
+        let poll = if wait {
+            wgpu::PollType::wait_indefinitely()
+        } else {
+            wgpu::PollType::Poll
+        };
+        if let Err(e) = ctx.device.poll(poll) {
+            log::warn!("irradiance bake: polling the device failed: {e}");
+        }
+        let words = match &phase.readback {
+            Some(readback) => readback.words("irradiance bake's surfaces")?,
+            None => None,
+        };
+        let Some(words) = words else {
+            job.surface_phase = Some(phase);
+            let progress = job.progress();
+            self.gi.bake = Some(job);
+            return Ok(BakeStatus::Running(progress));
+        };
+        let n = phase.probes.len() * IrradianceSurfaceData::words_per_probe(phase.cache.size);
+        let surfaces = IrradianceSurfaceData {
+            counts: job.counts,
+            transform: job.transform,
+            size: phase.cache.size,
+            irradiance_hash: phase.data.fingerprint(),
+            words: words
+                .iter()
+                .take(n)
+                .map(|b| u32::from_le_bytes(*b))
+                .collect(),
+            probes: phase.probes,
+        };
+        surfaces.validate()?;
+        self.gi.bake_surfaces = Some(surfaces);
+        Ok(BakeStatus::Finished(phase.data))
     }
 
     /// Checks (or with `wait`, waits for) the bake's readback.
     fn poll_bake(
         &mut self,
         ctx: &GpuContext,
-        job: BakeJob,
+        mut job: BakeJob,
         wait: bool,
     ) -> Result<BakeStatus, RenderError> {
         let poll = if wait {
@@ -654,33 +844,40 @@ impl Renderer {
             self.gi.bake = Some(job);
             return Ok(BakeStatus::Running(BakeProgress::default()));
         };
-        match readback.done.get() {
-            Some(Ok(())) => {
-                let words: Vec<f32> = {
-                    let view = readback
-                        .staging
-                        .get_mapped_range(..)
-                        .map_err(|e| RenderError::Readback(e.to_string()))?;
-                    // The mapped range is not guaranteed to be 4-byte aligned in memory.
-                    let (chunks, _) = view.as_chunks::<4>();
-                    chunks.iter().map(|b| f32::from_le_bytes(*b)).collect()
-                };
-                readback.staging.unmap();
-                let probes = probes_from_words(&words, job.positions.len());
-                Ok(BakeStatus::Finished(IrradianceVolumeData {
-                    counts: job.counts,
-                    probes,
-                }))
-            }
-            Some(Err(e)) => Err(RenderError::Readback(format!(
-                "reading the irradiance bake back failed: {e}"
-            ))),
-            None => {
-                let progress = job.progress();
-                self.gi.bake = Some(job);
-                Ok(BakeStatus::Running(progress))
-            }
+        let Some(words) = readback.words("irradiance bake")? else {
+            let progress = job.progress();
+            self.gi.bake = Some(job);
+            return Ok(BakeStatus::Running(progress));
+        };
+        let words: Vec<f32> = words.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        let data = IrradianceVolumeData {
+            counts: job.counts,
+            probes: probes_from_words(&words, job.positions.len()),
+        };
+        if !job.surfaces {
+            return Ok(BakeStatus::Finished(data));
         }
+        // The surfaces of the probes outside geometry (the ones a relight lights) come next.
+        let probes: Vec<u32> = (0..data.probes.len() as u32)
+            .filter(|&i| data.probes[i as usize].validity > 0.0)
+            .collect();
+        let limit = ctx
+            .device
+            .limits()
+            .max_storage_buffer_binding_size
+            .min(ctx.device.limits().max_buffer_size);
+        let size = surface_size(job.resolution, probes.len(), limit);
+        job.readback = None;
+        job.surface_phase = Some(SurfacePhase {
+            data,
+            cache: SurfaceCache::new(&ctx.device, probes.len(), size),
+            probes,
+            next: 0,
+            readback: None,
+        });
+        let progress = job.progress();
+        self.gi.bake = Some(job);
+        Ok(BakeStatus::Running(progress))
     }
 
     /// Projects the captured faces of probe `job.next` onto spherical harmonics, into the

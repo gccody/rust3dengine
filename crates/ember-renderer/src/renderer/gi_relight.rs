@@ -7,22 +7,27 @@
 //! when geometry moves; when lights change, only how it is lit does. So a dynamic volume
 //! captures each probe's six faces once as a *surface cache* (`fs_surface`: per texel the
 //! distance to the surface, its normal, base colour, roughness, metallic, occlusion and
-//! emissive light, five words; zero where the sky shows; back faces of one-sided surfaces
-//! flagged as the bake flags them), and a relight only shades that cache again: one compute
+//! emissive light, packed in three words; zero where the sky shows; back faces of one-sided
+//! surfaces flagged as the bake flags them; batches of probes in one pass, see
+//! `gi_surface`), and a relight only shades that cache again: one compute
 //! dispatch per call (`gi_reshade.wgsl`, a workgroup per probe) evaluates every texel the
 //! way the forward shader shades a capture's pixel and projects the result onto L1
 //! spherical harmonics, as the bake does. The lights and shadow maps come from one frame
-//! planned per call around the volume's centre (its sun cascades are spheres around the
-//! centre, grown by the box's radius; its local lights those reaching the box), whose
+//! planned per call around the volume's centre (its sun cascades are the bake's, with the
+//! same splits and so the same texel grid, the last grown by the box's radius, and each
+//! texel picks the cascade the bake picked for it; its local lights those reaching the
+//! box), whose
 //! shadow passes alone are recorded: lights do not move during a relight (the host
 //! restarts it when they do), and the shadow caches keep the depth of unchanged lights and
 //! casters between calls. A probe then costs microseconds instead of milliseconds.
 //!
-//! Capturing the surfaces costs what a probe of the bake costs (six renders of the scene,
-//! without lights or shadows), so it is budgeted on its own (`captures` per call): a volume
-//! captures its probes once in relight order before its first relight, and with `refresh`
-//! keeps capturing them again in turn so that geometry that moved shows up. Until every
-//! probe is captured nothing is relit and the volume shows its upload.
+//! Capturing the surfaces costs six renders of the scene per probe, without lights or
+//! shadows, so it is budgeted on its own (`captures` per call): a volume captures its
+//! probes once in relight order before its first relight, and with `refresh` keeps
+//! capturing them again in turn so that geometry that moved shows up. Until every probe is
+//! captured nothing is relit and the volume shows its upload. A bake can capture them
+//! instead (`IrradianceBakeSettings::surfaces`), and
+//! [`Renderer::upload_irradiance_surfaces`] fills the cache from its saved captures.
 //!
 //! Relights run the bake's bounces: the first pass sees a black volume, each later one the
 //! light of the pass before (two buffers in turn, like the bake's). So a relit volume
@@ -40,45 +45,31 @@
 //! of the grid.
 //!
 //! Nothing here runs for static volumes. A dynamic volume keeps three probe buffers (64
-//! bytes per probe each) and its surface cache (`6 × size² × 20` bytes per probe: 7.5 KiB
-//! at 8², 30 KiB at 16²), plus a few small buffers and textures.
+//! bytes per probe each) and its surface cache (`6 × size² × 12` bytes per probe: 4.5 KiB
+//! at 8², 18 KiB at 16²), plus a few small buffers and textures.
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 
 use super::Renderer;
 use super::gi::{PROBE_BYTES, bake_normal_bias, gpu_volume, probes_from_words};
+use super::gi_surface::{SURFACE_WORDS, SurfaceTarget};
 use super::passes::{finite_or, sanitized_color};
-use super::probes::capture_settings;
+use super::probes::{CAPTURE_NEAR, capture_settings};
 use crate::context::GpuContext;
 use crate::effects::cube_face_basis;
 use crate::error::RenderError;
 use crate::frame::{CameraDesc, FrameDesc};
 use crate::gpu_util::{self, HDR_FORMAT, src, texture_entry, uniform_entry};
 use crate::lighting::{
-    BAKE_RESOLUTION_RANGE, IrradianceRelightRequest, IrradianceRelightStep, IrradianceVolumeData,
-    IrradianceVolumeHandle, MAX_BAKE_BOUNCES, MAX_RELIGHT_PROBES, MAX_SURFACE_CAPTURES,
-    MAX_SURFACE_RESOLUTION,
+    BAKE_RESOLUTION_RANGE, IrradianceRelightRequest, IrradianceRelightStep, IrradianceSurfaceData,
+    IrradianceVolumeData, IrradianceVolumeHandle, MAX_BAKE_BOUNCES, MAX_RELIGHT_PROBES,
+    MAX_SURFACE_CAPTURES, MAX_SURFACE_RESOLUTION, MIN_SURFACE_RESOLUTION,
 };
 use crate::lighting_uniforms::{GpuGiVolume, RelightJob, ReshadeUniform};
 use crate::pipelines::storage_rw_entry;
 use crate::settings::RenderSettings;
 use crate::uniforms::{MAX_HALF, clamp_radiance};
-
-/// Formats of a surface capture's two targets (`fs_surface`): four words, then the fifth.
-pub(crate) const SURFACE_FORMATS: [wgpu::TextureFormat; 2] = [
-    wgpu::TextureFormat::Rgba32Uint,
-    wgpu::TextureFormat::R32Uint,
-];
-/// Words per texel of a surface cache (`GI_SURFACE_WORDS` in gi.wgsl).
-const SURFACE_WORDS: u64 = 5;
-/// Smallest face size a surface cache shrinks to when the largest would not fit the
-/// device's storage buffer binding limit.
-const MIN_SURFACE_RESOLUTION: u32 = 4;
-/// Workgroup size of `cs_store` (one texel per invocation).
-const STORE_THREADS: u32 = 64;
-/// Near plane of the relight's lighting view (a probe capture's).
-const LIGHTING_NEAR: f32 = 0.05;
 
 /// Time constants after a result at which the shown probes are snapped to it (what is
 /// left of the difference then: e⁻⁶ ≈ 0.25 %).
@@ -125,11 +116,9 @@ impl Blender {
     }
 }
 
-/// The relight and surface-store pipelines (created by the first relight).
+/// The relight pipeline (created by the first relight).
 #[derive(Debug)]
 pub(super) struct Reshader {
-    store_layout: wgpu::BindGroupLayout,
-    store: wgpu::ComputePipeline,
     reshade_layout: wgpu::BindGroupLayout,
     reshade: wgpu::ComputePipeline,
     /// Group 0 of `cs_reshade` (the mesh module's view group, unused).
@@ -139,31 +128,6 @@ pub(super) struct Reshader {
 impl Reshader {
     fn new(device: &wgpu::Device, lighting_layout: &wgpu::BindGroupLayout) -> Self {
         const CS: wgpu::ShaderStages = wgpu::ShaderStages::COMPUTE;
-        let uint_array = |binding| {
-            texture_entry(
-                binding,
-                CS,
-                wgpu::TextureSampleType::Uint,
-                wgpu::TextureViewDimension::D2Array,
-            )
-        };
-        let store_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("surface store layout"),
-            entries: &[
-                uniform_entry(0, CS, false),
-                uint_array(1),
-                uint_array(2),
-                storage_rw_entry(3, CS),
-            ],
-        });
-        let store_module = gpu_util::shader(device, "surface store", &[src::GI_STORE]);
-        let store = gpu_util::compute_pipeline(
-            device,
-            "surface store pipeline",
-            &gpu_util::layout(device, "surface store pl", &[&store_layout]),
-            &store_module,
-            "cs_store",
-        );
         let reshade_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relight layout"),
             entries: &[
@@ -202,8 +166,6 @@ impl Reshader {
             "cs_reshade",
         );
         Self {
-            store_layout,
-            store,
             reshade_layout,
             reshade,
             empty_group,
@@ -214,114 +176,39 @@ impl Reshader {
 /// A dynamic volume's surface cache: what each probe of a pass sees, captured once (see the
 /// module docs).
 #[derive(Debug)]
-struct SurfaceCache {
-    /// Five words per texel, `6 × size²` texels per slot; slot `k` holds the probe at
+pub(super) struct SurfaceCache {
+    /// Three words per texel, `6 × size²` texels per slot; slot `k` holds the probe at
     /// entry `k` of the relight order.
-    buffer: wgpu::Buffer,
+    pub(super) buffer: wgpu::Buffer,
     /// Cube face size.
-    size: u32,
-    /// The two targets of a probe's six faces (`SURFACE_FORMATS`), six layers each.
-    targets: [wgpu::Texture; 2],
-    store_params: wgpu::Buffer,
-    store_group: wgpu::BindGroup,
+    pub(super) size: u32,
     /// Slots captured so far, in order: the cache is complete when it reaches the pass.
-    captured: usize,
+    pub(super) captured: usize,
     /// Next slot to capture (wraps around once complete, for refreshes).
     cursor: usize,
 }
 
 impl SurfaceCache {
-    fn new(device: &wgpu::Device, reshader: &Reshader, slots: usize, size: u32) -> Self {
-        let bytes = slots.max(1) as u64 * surface_slot_bytes(size);
+    pub(super) fn new(device: &wgpu::Device, slots: usize, size: u32) -> Self {
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("irradiance surface cache"),
-            size: bytes,
-            usage: wgpu::BufferUsages::STORAGE,
+            size: slots.max(1) as u64 * surface_slot_bytes(size),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
-        let targets = SURFACE_FORMATS.map(|format| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("irradiance surface faces"),
-                size: wgpu::Extent3d {
-                    width: size,
-                    height: size,
-                    // Six faces, read as a 2D array (see `gpu_util::array_layers`).
-                    depth_or_array_layers: gpu_util::array_layers(6, true),
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-        });
-        let store_params = super::uniform_buffer(device, "surface store params", 16);
-        let array_view = |t: &wgpu::Texture| {
-            t.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("irradiance surface faces"),
-                dimension: Some(wgpu::TextureViewDimension::D2Array),
-                ..Default::default()
-            })
-        };
-        let (words, extra) = (array_view(&targets[0]), array_view(&targets[1]));
-        let store_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("surface store group"),
-            layout: &reshader.store_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: store_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&words),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&extra),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: buffer.as_entire_binding(),
-                },
-            ],
         });
         Self {
             buffer,
             size,
-            targets,
-            store_params,
-            store_group,
             captured: 0,
             cursor: 0,
         }
     }
-
-    /// GPU memory in bytes.
-    fn gpu_bytes(&self) -> u64 {
-        let size = u64::from(self.size);
-        // Six faces of 16 + 4 bytes a texel.
-        self.buffer.size() + size * size * 6 * 20
-    }
-
-    /// Views of face `face` of the two targets, for `fs_surface` to render into.
-    fn face_views(&self, face: u32) -> [wgpu::TextureView; 2] {
-        [0, 1].map(|i| {
-            self.targets[i].create_view(&wgpu::TextureViewDescriptor {
-                label: Some("irradiance surface face"),
-                dimension: Some(wgpu::TextureViewDimension::D2),
-                base_array_layer: face,
-                array_layer_count: Some(1),
-                ..Default::default()
-            })
-        })
-    }
 }
 
 /// Bytes of one probe's surfaces at face size `size`.
-fn surface_slot_bytes(size: u32) -> u64 {
+pub(super) fn surface_slot_bytes(size: u32) -> u64 {
     6 * u64::from(size) * u64::from(size) * SURFACE_WORDS * 4
 }
 
@@ -329,7 +216,7 @@ fn surface_slot_bytes(size: u32) -> u64 {
 /// to the bake's range and to [`MAX_SURFACE_RESOLUTION`], then halved until the cache fits
 /// in one storage buffer binding of at most `limit` bytes (down to
 /// [`MIN_SURFACE_RESOLUTION`]).
-fn surface_size(resolution: u32, slots: usize, limit: u64) -> u32 {
+pub(super) fn surface_size(resolution: u32, slots: usize, limit: u64) -> u32 {
     let mut size = resolution
         .clamp(BAKE_RESOLUTION_RANGE.0, BAKE_RESOLUTION_RANGE.1)
         .min(MAX_SURFACE_RESOLUTION);
@@ -376,7 +263,7 @@ impl Relight {
     /// GPU memory the relight keeps, in bytes.
     pub(super) fn gpu_bytes(&self) -> u64 {
         // Three probe buffers, the surfaces and the job list.
-        self.result.size() * 3 + self.surfaces.gpu_bytes() + self.jobs.size()
+        self.result.size() * 3 + self.surfaces.buffer.size() + self.jobs.size()
     }
 
     /// Drops the passes done so far: the next probe starts the first pass (black volume).
@@ -598,8 +485,7 @@ impl Renderer {
             .max_storage_buffer_binding_size
             .min(device.limits().max_buffer_size);
         let lighting_layout = &self.pipelines.lighting_layout;
-        let reshader = self
-            .gi
+        self.gi
             .reshader
             .get_or_insert_with(|| Reshader::new(device, lighting_layout));
         let blender = self.gi.blender.get_or_insert_with(|| Blender::new(device));
@@ -619,7 +505,7 @@ impl Renderer {
             let size = surface_size(request.resolution, relight.order.len(), limit);
             if recapture || relight.surfaces.size != size {
                 // The slots follow the order: every probe is captured again.
-                relight.surfaces = SurfaceCache::new(device, reshader, relight.order.len(), size);
+                relight.surfaces = SurfaceCache::new(device, relight.order.len(), size);
             } else if relight.transform != request.transform {
                 // The probes moved: what they saw is no longer where they are.
                 relight.surfaces.captured = 0;
@@ -653,7 +539,7 @@ impl Renderer {
         encoder.copy_buffer_to_buffer(&volume.buffer, 0, &result, 0, volume.buffer.size());
         let order = order();
         let size = surface_size(request.resolution, order.len(), limit);
-        let surfaces = SurfaceCache::new(device, reshader, order.len(), size);
+        let surfaces = SurfaceCache::new(device, order.len(), size);
         let blend_params = super::uniform_buffer(
             device,
             "relight blend params",
@@ -755,7 +641,6 @@ impl Renderer {
             captured: relight.surfaces.captured.min(relight.order.len()) as u32,
         };
         self.gi.capture = None;
-        self.gi.surface_targets = None;
         self.lighting_group = None;
         self.gi.relights.insert(handle, relight);
         step
@@ -783,13 +668,9 @@ impl Renderer {
         } else {
             wanted.min(slots - relight.surfaces.captured)
         };
-        let Some(reshader) = &self.gi.reshader else {
-            return 0;
-        };
         if count == 0 {
             return 0;
         }
-        let store = reshader.store.clone();
         // Surfaces only: no lights or shadows to prepare for them.
         let mut surface_settings = settings.clone();
         surface_settings.shadows.enabled = false;
@@ -800,50 +681,28 @@ impl Renderer {
         self.lighting_group = None;
         let [nx, ny, nz, _] = volume.counts_offset.map(|n| n.max(1));
         let counts = [nx, ny, nz];
-        let size = relight.surfaces.size;
-        for _ in 0..count {
-            let slot = relight.surfaces.cursor;
-            let i = relight.order[slot];
-            let local =
-                IrradianceVolumeData::probe_position(counts, i % nx, (i / nx) % ny, i / (nx * ny));
-            let position = request.transform.transform_point3(local);
-            for face in 0..6 {
-                self.gi.surface_targets = Some(relight.surfaces.face_views(face));
-                self.capture_face(
-                    ctx,
-                    frame,
-                    &surface_settings,
-                    position,
-                    face as usize,
-                    &relight.surfaces.targets[0],
+        let first = relight.surfaces.cursor;
+        let eyes: Vec<Vec3> = (0..count)
+            .map(|k| {
+                let i = relight.order[(first + k) % slots];
+                let local = IrradianceVolumeData::probe_position(
+                    counts,
+                    i % nx,
+                    (i / nx) % ny,
+                    i / (nx * ny),
                 );
-            }
-            self.gi.surface_targets = None;
-            ctx.queue.write_buffer(
-                &relight.surfaces.store_params,
-                0,
-                bytemuck::cast_slice(&[slot as u32, size, 0, 0]),
-            );
-            let mut encoder = ctx
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("surface store"),
-                });
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("surface store"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&store);
-                pass.set_bind_group(0, &relight.surfaces.store_group, &[]);
-                pass.dispatch_workgroups((6 * size * size).div_ceil(STORE_THREADS), 1, 1);
-            }
-            // Submitted now: the next probe renders into the same targets.
-            ctx.queue.submit([encoder.finish()]);
-            relight.surfaces.cursor = (slot + 1) % slots;
-            relight.surfaces.captured = relight.surfaces.captured.max(slot + 1);
-        }
-        self.probe_faces_rendered += 6 * count as u64;
+                request.transform.transform_point3(local)
+            })
+            .collect();
+        let target = SurfaceTarget {
+            cache: &relight.surfaces.buffer,
+            first_slot: first as u32,
+            slots: slots as u32,
+            size: relight.surfaces.size,
+        };
+        self.capture_surfaces_of(ctx, frame, &surface_settings, &eyes, target);
+        relight.surfaces.cursor = (first + count) % slots;
+        relight.surfaces.captured = relight.surfaces.captured.max(first + count).min(slots);
         count as u32
     }
 
@@ -870,19 +729,23 @@ impl Renderer {
         let transform = request.transform;
         let center = transform.transform_point3(Vec3::ZERO);
         let radius = box_radius(transform);
-        // The lights and shadows of the whole box: one frame planned from its centre, its
-        // sun cascades grown by the box's radius (every probe's view is covered as far as
-        // its own captures would shadow it), its shadow passes recorded alone.
+        // The lights and shadows of the whole box: one frame planned from its centre (its
+        // local lights the ones reaching the box), its shadow passes recorded alone. Its
+        // sun cascades are a bake's (the same splits, sizes and texel grid) around the
+        // centre, the last one reaching the box's radius further, so the relight can pick
+        // per texel the cascade a bake of its probe picks (see `rs_sun_shadow`).
         let (_, far, _) = frame.camera.sanitized();
+        let far = far.max(CAPTURE_NEAR * 2.0);
         let mut light_settings = settings.clone();
-        light_settings.shadows.max_distance =
-            finite_or(settings.shadows.max_distance, 100.0).max(0.0) + radius;
+        light_settings.shadows.max_distance = finite_or(settings.shadows.max_distance, 100.0)
+            .max(0.0)
+            .min(far);
         let camera = CameraDesc {
             view: glam::camera::rh::view::look_at_mat4(center, center + Vec3::NEG_Z, Vec3::Y),
             position: center,
             fov_y_radians: std::f32::consts::FRAC_PI_2,
-            near: LIGHTING_NEAR,
-            far: far.max(LIGHTING_NEAR * 2.0) + radius,
+            near: CAPTURE_NEAR,
+            far: far + radius,
             ortho_half_height: None,
             exposure_compensation: 0.0,
             grading: None,
@@ -907,7 +770,9 @@ impl Renderer {
         // rendered none: nothing to trust).
         self.shadow_session = None;
         let size = relight.surfaces.size;
+        self.gi.shadow_reach = radius;
         let plan = self.plan_frame(ctx, &lighting_frame, HDR_FORMAT, size, size);
+        self.gi.shadow_reach = 0.0;
         let mut encoder = ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -920,7 +785,6 @@ impl Renderer {
         let counts = [nx, ny, nz];
         let mut uniform = ReshadeUniform {
             size: [size, 0, 0, 0],
-            center: center.extend(0.0).to_array(),
             ..sky_uniform(settings)
         };
         for face in 0..6 {
@@ -1135,46 +999,181 @@ impl Renderer {
                 "read of an irradiance volume that does not exist".into(),
             ));
         };
-        let size = v.buffer.size();
-        let staging = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("irradiance volume readback"),
-            size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut encoder = ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("irradiance volume readback"),
-            });
-        encoder.copy_buffer_to_buffer(&v.buffer, 0, &staging, 0, size);
-        ctx.queue.submit([encoder.finish()]);
-        let (tx, rx) = std::sync::mpsc::channel();
-        staging.map_async(wgpu::MapMode::Read, .., move |r| {
-            // The receiver waits below; a send error only means it gave up.
-            let _ = tx.send(r);
-        });
-        ctx.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| RenderError::Readback(e.to_string()))?;
-        rx.recv()
-            .map_err(|e| RenderError::Readback(e.to_string()))?
-            .map_err(|e| RenderError::Readback(e.to_string()))?;
-        let words: Vec<f32> = {
-            let view = staging
-                .get_mapped_range(..)
-                .map_err(|e| RenderError::Readback(e.to_string()))?;
-            // The mapped range is not guaranteed to be 4-byte aligned in memory.
-            let (chunks, _) = view.as_chunks::<4>();
-            chunks.iter().map(|b| f32::from_le_bytes(*b)).collect()
-        };
-        staging.unmap();
-        let count = (size / PROBE_BYTES) as usize;
+        let words: Vec<f32> = read_buffer(ctx, &v.buffer, "irradiance volume readback")?
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        let count = (v.buffer.size() / PROBE_BYTES) as usize;
         Ok(IrradianceVolumeData {
             counts: v.counts,
             probes: probes_from_words(&words, count),
         })
     }
+
+    /// Fills the surface cache of dynamic volume `request.volume` from saved captures (a
+    /// bake's, see [`Self::take_irradiance_bake_surfaces`]), so its relights start at once
+    /// instead of after every probe is captured. `request` is what the volume's relights
+    /// will ask for: its box, `resolution`, `bounces` and `skip_buried` make the relight
+    /// state as [`Self::relight_irradiance_volumes`] would (its budgets are ignored).
+    ///
+    /// Returns `Ok(false)` and leaves the probes to be captured when the captures do not
+    /// fit the volume as it is now: another probe grid, a box moved since (beyond float
+    /// noise), another face size (another `resolution`, or a device whose storage limit
+    /// shrinks the cache), or a probe of the relight's pass missing.
+    pub fn upload_irradiance_surfaces(
+        &mut self,
+        ctx: &GpuContext,
+        request: &IrradianceRelightRequest,
+        data: &IrradianceSurfaceData,
+    ) -> Result<bool, RenderError> {
+        data.validate()?;
+        let handle = request.volume;
+        let Some(counts) = self
+            .gi
+            .volumes
+            .get(handle.index, handle.generation)
+            .map(|v| v.counts)
+        else {
+            return Err(RenderError::InvalidInput(
+                "surface upload to an irradiance volume that does not exist".into(),
+            ));
+        };
+        if counts != data.counts || !same_box(request.transform, data.transform) {
+            return Ok(false);
+        }
+        self.before_queue_writes();
+        let mut encoder = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("irradiance surfaces upload"),
+            });
+        self.prepare_relight(ctx, request, &mut encoder)?;
+        ctx.queue.submit([encoder.finish()]);
+        let Some(relight) = self.gi.relights.get_mut(&handle) else {
+            return Ok(false);
+        };
+        if relight.surfaces.size != data.size {
+            return Ok(false);
+        }
+        let Some(slots) = relight
+            .order
+            .iter()
+            .map(|&i| data.probe_words(i))
+            .collect::<Option<Vec<&[u32]>>>()
+        else {
+            return Ok(false);
+        };
+        let slot_bytes = surface_slot_bytes(data.size);
+        for (k, words) in slots.iter().enumerate() {
+            ctx.queue.write_buffer(
+                &relight.surfaces.buffer,
+                k as u64 * slot_bytes,
+                bytemuck::cast_slice(words),
+            );
+        }
+        relight.surfaces.captured = relight.order.len();
+        relight.surfaces.cursor = 0;
+        Ok(true)
+    }
+
+    /// Reads dynamic volume `volume`'s surface cache back, waiting for it (for tools and
+    /// tests: this stalls). `None` until every probe of its pass is captured. The result's
+    /// `irradiance_hash` is 0: the renderer does not know which file the volume came from.
+    pub fn read_irradiance_surfaces(
+        &self,
+        ctx: &GpuContext,
+        volume: IrradianceVolumeHandle,
+    ) -> Result<Option<IrradianceSurfaceData>, RenderError> {
+        let (Some(v), Some(relight)) = (
+            self.gi.volumes.get(volume.index, volume.generation),
+            self.gi.relights.get(&volume),
+        ) else {
+            return Ok(None);
+        };
+        if !relight.ready() {
+            return Ok(None);
+        }
+        let bytes = read_buffer(
+            ctx,
+            &relight.surfaces.buffer,
+            "irradiance surfaces readback",
+        )?;
+        let size = relight.surfaces.size;
+        let n = IrradianceSurfaceData::words_per_probe(size);
+        // Slot order to ascending probe order.
+        let mut slots: Vec<(u32, usize)> = relight
+            .order
+            .iter()
+            .enumerate()
+            .map(|(k, &i)| (i, k))
+            .collect();
+        slots.sort_unstable();
+        let mut words = Vec::with_capacity(slots.len() * n);
+        for &(_, k) in &slots {
+            let slot = bytes.get(k * n..(k + 1) * n).ok_or_else(|| {
+                RenderError::Readback("the surface cache is smaller than its probes".into())
+            })?;
+            words.extend(slot.iter().map(|b| u32::from_le_bytes(*b)));
+        }
+        Ok(Some(IrradianceSurfaceData {
+            counts: v.counts,
+            transform: relight.transform,
+            size,
+            irradiance_hash: 0,
+            probes: slots.into_iter().map(|(i, _)| i).collect(),
+            words,
+        }))
+    }
+}
+
+/// Whether two box transforms place the probes at the same points, up to float noise
+/// (a scene saved and loaded again, or a world matrix composed again).
+fn same_box(a: Mat4, b: Mat4) -> bool {
+    let scale = b.to_cols_array().iter().fold(1.0f32, |m, v| m.max(v.abs()));
+    a.to_cols_array()
+        .iter()
+        .zip(b.to_cols_array())
+        .all(|(x, y)| (x - y).abs() <= 1e-4 * scale)
+}
+
+/// Copies `buffer` to the CPU, waiting for the GPU (tools and tests only), as 4-byte words.
+fn read_buffer(
+    ctx: &GpuContext,
+    buffer: &wgpu::Buffer,
+    label: &str,
+) -> Result<Vec<[u8; 4]>, RenderError> {
+    let size = buffer.size();
+    let staging = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+    encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, size);
+    ctx.queue.submit([encoder.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    staging.map_async(wgpu::MapMode::Read, .., move |r| {
+        // The receiver waits below; a send error only means it gave up.
+        let _ = tx.send(r);
+    });
+    ctx.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|e| RenderError::Readback(e.to_string()))?;
+    rx.recv()
+        .map_err(|e| RenderError::Readback(e.to_string()))?
+        .map_err(|e| RenderError::Readback(e.to_string()))?;
+    let words = {
+        let view = staging
+            .get_mapped_range(..)
+            .map_err(|e| RenderError::Readback(e.to_string()))?;
+        // The mapped range is not guaranteed to be 4-byte aligned in memory.
+        view.as_chunks::<4>().0.to_vec()
+    };
+    staging.unmap();
+    Ok(words)
 }
 
 #[cfg(test)]
@@ -1204,12 +1203,12 @@ mod tests {
     #[test]
     fn surface_caches_shrink_to_fit_one_binding() {
         let slot = |size| surface_slot_bytes(size);
-        assert_eq!(slot(16), 6 * 16 * 16 * 20);
+        assert_eq!(slot(16), 6 * 16 * 16 * 12);
         // The request's size, within the bake's range and the cache's cap.
         assert_eq!(surface_size(16, 100, u64::MAX), 16);
         assert_eq!(surface_size(64, 100, u64::MAX), MAX_SURFACE_RESOLUTION);
         assert_eq!(surface_size(1, 100, u64::MAX), BAKE_RESOLUTION_RANGE.0);
-        // Halved until it fits (the TPS demo's 3527 probes at 16² need 108 MB).
+        // Halved until it fits (the TPS demo's 3527 probes at 16² need 65 MB).
         assert_eq!(surface_size(16, 3527, 3527 * slot(16)), 16);
         assert_eq!(surface_size(16, 3527, 3527 * slot(16) - 1), 8);
         assert_eq!(surface_size(16, 3527, 3527 * slot(8) - 1), 4);

@@ -69,6 +69,11 @@ pub struct CascadeParams {
     /// `split_far` around the eye, whatever the view direction (`fov_y`, `aspect` and
     /// `ortho_half_height` are then ignored). See the module docs.
     pub omni: bool,
+    /// Omnidirectional cascades only: how much further the last cascade reaches (an
+    /// irradiance relight's, whose cascades are centred on the volume's box: its finer
+    /// cascades are picked per probe like a bake's, and the last covers every probe's
+    /// shadow distance). Non-finite or negative values count as 0.
+    pub omni_reach: f32,
 }
 
 /// Practical split scheme: blend of logarithmic and uniform distributions.
@@ -135,13 +140,20 @@ pub fn compute_cascades(p: &CascadeParams) -> Vec<Cascade> {
         p.near.max(1e-4)
     };
     let eye = inv_view.transform_point3(Vec3::ZERO);
-    for &split_far in &splits {
+    let last = splits.len().saturating_sub(1);
+    let reach = if p.omni_reach.is_finite() {
+        p.omni_reach.clamp(0.0, 1e7)
+    } else {
+        0.0
+    };
+    for (i, &split_far) in splits.iter().enumerate() {
         if p.omni {
             // A world grid of a quarter radius; the grown sphere covers the eye's sphere
             // from anywhere in the grid cell (half a cell diagonal away at most).
             let step = (split_far * 0.25).max(1e-3);
             let center = ((eye / step).floor() + 0.5) * step;
-            let radius = split_far + step * 3f32.sqrt() * 0.5;
+            let extra = if i == last { reach } else { 0.0 };
+            let radius = split_far + step * 3f32.sqrt() * 0.5 + extra;
             cascades.push(fit_cascade(
                 p, light_view, center, radius, split_far, resolution,
             ));
@@ -229,6 +241,7 @@ mod tests {
             caster_min_depth: None,
             ortho_half_height: None,
             omni: false,
+            omni_reach: 0.0,
         }
     }
 
@@ -505,6 +518,7 @@ mod tests {
             aspect: 1.0,
             near: 0.05,
             omni: true,
+            omni_reach: 0.0,
             ..params(view)
         }
     }
@@ -545,5 +559,57 @@ mod tests {
         assert_ne!(a[0], b[0], "the smallest one follows the eye");
         // The snap grows the cascade by less than a quarter.
         assert!(a[3].texel_world_size < 1.25 * 2.0 * a[3].split_far / 2048.0 * 1.01);
+    }
+
+    #[test]
+    fn omni_reach_grows_only_the_last_cascade() {
+        let view = face_views(Vec3::new(1.0, 2.0, 3.0))[0];
+        let plain = compute_cascades(&omni(view));
+        let grown = compute_cascades(&CascadeParams {
+            omni_reach: 7.5,
+            ..omni(view)
+        });
+        let last = plain.len() - 1;
+        assert_eq!(plain[..last], grown[..last], "finer cascades are untouched");
+        assert!(grown[last].texel_world_size > plain[last].texel_world_size);
+        // The grown cascade holds the split's sphere grown by the reach.
+        let eye = Vec3::new(1.0, 2.0, 3.0);
+        let far = grown[last].split_far + 7.5;
+        for dir in [
+            Vec3::X,
+            Vec3::NEG_Y,
+            Vec3::Z,
+            Vec3::new(-1.0, 1.0, -1.0).normalize(),
+        ] {
+            let clip = grown[last].view_proj.project_point3(eye + dir * far);
+            assert!(clip.x.abs() < 1.0 && clip.y.abs() < 1.0, "{clip}");
+            assert!((0.0..=1.0).contains(&clip.z), "{clip}");
+        }
+        for bad in [f32::NAN, f32::INFINITY, -3.0] {
+            let c = compute_cascades(&CascadeParams {
+                omni_reach: bad,
+                ..omni(view)
+            });
+            assert_eq!(c, plain, "{bad} counts as no reach");
+        }
+    }
+
+    #[test]
+    fn omni_cascades_of_one_split_share_a_texel_grid() {
+        // A relight's cascades are centred on the volume's box, a bake's on each probe:
+        // with the same split they have the same texel size and their texels line up, so
+        // the relight samples shadows through the bake's own texels.
+        let a = compute_cascades(&omni(face_views(Vec3::new(0.3, 1.1, -0.4))[0]));
+        let b = compute_cascades(&omni(face_views(Vec3::new(4.9, 2.6, 3.7))[0]));
+        let resolution = params(Mat4::IDENTITY).resolution as f32;
+        for (a, b) in a.iter().zip(&b) {
+            assert_eq!(a.texel_world_size, b.texel_world_size);
+            for p in [Vec3::new(2.0, 1.5, 1.0), Vec3::new(2.7, 2.1, 1.9)] {
+                let (pa, pb) = (a.view_proj.project_point3(p), b.view_proj.project_point3(p));
+                let shift = (pa.truncate() - pb.truncate()) * resolution * 0.5;
+                let off = (shift - shift.round()).abs();
+                assert!(off.max_element() < 1e-2, "texels offset by {off}");
+            }
+        }
     }
 }
