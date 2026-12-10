@@ -305,6 +305,18 @@ Vehicles (`control/ray_cast_vehicle_controller.rs`): a wheel's
 roll influence vehicles are tuned with (Godot's `wheel_roll_influence`) and
 scripts can read how much a wheel slips.
 
+**The deferred tree optimisation's join runs queued work first**
+(`pipeline/physics_pipeline/mod.rs`). A step hands the broad-phase tree
+optimisation to the pool (`rayon::spawn`, which queues it on the stepping
+worker's own deque) and joined it with a blocking channel `recv`. On an Apple
+M1 the other workers went to sleep with the task still queued and
+`projects/truck_town` hung for good. The join now runs whatever the pool has
+queued (`rayon::yield_now`), the task included, and blocks only once nothing
+is queued, when the task is running elsewhere or done.
+`crates/ember-physics/tests/parallel.rs`
+(`steps_finish_while_every_other_worker_is_busy`) keeps the other worker busy
+so the task cannot leave the queue; the old join hangs there.
+
 ## parry3d 0.31.1 (Apache-2.0, `parry3d/LICENSE`)
 
 rapier's collision detection. Its tests run the same way as rapier's

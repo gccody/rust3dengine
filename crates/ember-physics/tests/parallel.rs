@@ -173,3 +173,63 @@ fn separate_piles_match_a_single_thread_bit_for_bit() {
         );
     }
 }
+
+/// Balls falling side by side, never touching: every step moves every leaf of the
+/// broad-phase tree, so every step optimises it, and the step itself stays serial (no
+/// contacts to solve, too few pairs to hand out).
+fn falling_balls() -> World {
+    let mut w = World::new();
+    for i in 0..12 {
+        ball(&mut w, Vec3::new(i as f32 * 3.0, 10.0, 0.0));
+    }
+    w
+}
+
+/// A step hands its broad-phase tree optimisation to the pool and joins it before the tree
+/// is used again. With every other worker busy the task never leaves the stepping worker's
+/// own queue, so the join must run it rather than wait: waiting hung `projects/truck_town`
+/// on an Apple M1, whose idle workers had gone to sleep with the task still queued.
+#[test]
+fn steps_finish_while_every_other_worker_is_busy() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let fall = |pool: &rayon::ThreadPool| {
+        pool.install(|| {
+            let mut w = falling_balls();
+            let mut p = Physics::default();
+            step(&mut p, &mut w, 60);
+            snapshot(&w)
+        })
+    };
+    let pool = |threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+    };
+    let alone = fall(&pool(1));
+
+    let two = pool(2);
+    // Occupy one worker until the steps are done.
+    let (busy_tx, busy_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    two.spawn(move || {
+        busy_tx.send(()).unwrap();
+        let _ = release_rx.recv();
+    });
+    busy_rx.recv().unwrap();
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let _ = done_tx.send(fall(&two));
+        });
+        // A deadline, not a synchronisation: a regression hangs the steps for good.
+        let bits = done_rx.recv_timeout(Duration::from_secs(120));
+        release_tx.send(()).unwrap();
+        assert!(
+            bits.expect("the steps finish with the other worker busy") == alone,
+            "same results as on one thread"
+        );
+    });
+}
