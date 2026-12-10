@@ -21,8 +21,8 @@
 //! every device that measures the groups), and the draw groups of the
 //! forward pass (opaque, outlines, sky and fog, transparent), which share
 //! one render pass and so are measured only where the device writes
-//! timestamps inside passes (`TIMESTAMP_QUERY_INSIDE_PASSES`, not with
-//! marker passes). Detail timestamps go into the same query set after the
+//! timestamps inside passes (`TIMESTAMP_QUERY_INSIDE_PASSES`, not at
+//! pass boundaries). Detail timestamps go into the same query set after the
 //! group marks; a frame only resolves the ones it wrote.
 //!
 //! Per-draw timings ([`FrameStats::gpu_draws`]) are a separate opt-in
@@ -40,9 +40,20 @@
 //!
 //! Timestamps go straight into the command encoder where the device has
 //! `TIMESTAMP_QUERY_INSIDE_ENCODERS`. Devices with only `TIMESTAMP_QUERY`
-//! (Apple's Metal among them) sample at pass boundaries, so there each
-//! mark is an empty compute pass whose `timestamp_writes` records the time
-//! it begins: the same readings at the same points of the frame. Without
+//! (Apple's Metal among them) sample at pass boundaries, so there every
+//! pass of the frame records when it begins and ends (its
+//! `timestamp_writes`, see `GpuTimer::render_pass_writes`), and a group
+//! ends when the last of its passes, and every pass before them, ended. A
+//! group's time is the time from the previous group's end to its own; the
+//! first group starts when the frame's first pass begins, and a pass of
+//! another group still running counts until it ends, as with the encoder's
+//! marks. Separate marker passes (an empty compute pass sampling where it
+//! begins) measured nothing on an Apple M1: Metal does not sample an
+//! encoder without work (every group read 0 ms), and with a dispatch the
+//! marker, depending on no earlier pass, ran alongside them (a frame of
+//! 4 million triangles read 0.4 ms). Shadow cascades and the local-light
+//! atlas are passes of their own, so they keep their timings there; draw
+//! groups and draws inside the forward pass are not timed. Without
 //! `TIMESTAMP_QUERY` (or while every readback buffer is still in flight)
 //! the frame is not timed and timings are reported as unavailable.
 
@@ -92,12 +103,18 @@ pub(crate) const DETAIL_OPAQUE: usize = 5;
 /// Timestamps for details: a start and an end for each.
 const DETAIL_QUERIES: u32 = 2 * GPU_DETAILS.len() as u32;
 
+/// The most passes a frame times where timestamps are taken at pass
+/// boundaries (a frame has a few dozen); later passes count towards the
+/// group of the next timed one.
+pub(crate) const MAX_TIMED_PASSES: u32 = 256;
+
 /// The most forward draws a frame times ([`FrameStats::gpu_draws`]); later
 /// draws are not timed.
 pub const MAX_TIMED_DRAWS: u32 = 1024;
 
 // One query set holds the group marks, the details and every timed draw.
 const _: () = assert!(MARKS + DETAIL_QUERIES + 2 * MAX_TIMED_DRAWS <= wgpu::QUERY_SET_MAX_QUERIES);
+const _: () = assert!(2 * MAX_TIMED_PASSES <= wgpu::QUERY_SET_MAX_QUERIES);
 
 /// Readback buffers in flight (a frame's timings are read up to this many
 /// frames later).
@@ -258,8 +275,23 @@ struct Slot {
     details: Vec<(usize, u32)>,
     /// The draws it timed: (what was drawn, its start query index).
     draws: Vec<(DrawInfo, u32)>,
+    /// Timestamps at pass boundaries: what the frame recorded.
+    passes: PassLog,
     /// How many queries the frame resolved.
     queries: u32,
+}
+
+/// The passes of a frame timed at their boundaries (devices without
+/// timestamps inside encoders). Pass `i` wrote its beginning to query `2i`
+/// and its end to query `2i + 1`.
+#[derive(Clone, Debug, Default)]
+struct PassLog {
+    /// Passes timed.
+    count: u32,
+    /// Passes timed when each group of [`GPU_PASS_GROUPS`] ended.
+    group_ends: [u32; GPU_PASS_GROUPS.len()],
+    /// The details: (detail, first pass, end of its passes), in frame order.
+    details: Vec<(usize, u32, u32)>,
 }
 
 /// The details a frame being encoded measured (written while the passes
@@ -275,6 +307,8 @@ struct DetailLog {
     timed: u32,
     /// The next free query index.
     next: u32,
+    /// The passes timed at their boundaries.
+    passes: PassLog,
 }
 
 /// Whether the renderer measures GPU time per pass group.
@@ -284,13 +318,13 @@ pub enum GpuTiming {
     #[default]
     Off,
     /// Timestamps the best way the device supports: inside the command
-    /// encoder, or through marker passes where the device only samples at
-    /// pass boundaries.
+    /// encoder, or at the boundaries of every pass where the device only
+    /// samples there.
     On,
-    /// Always through marker passes (what devices without
+    /// Always at pass boundaries (what devices without
     /// `TIMESTAMP_QUERY_INSIDE_ENCODERS` use; selectable so that path is
     /// tested on every machine).
-    PassMarkers,
+    PassBoundaries,
 }
 
 /// GPU timestamp queries between pass groups (see the module docs).
@@ -301,8 +335,13 @@ pub(crate) struct GpuTimer {
     slots: Vec<Slot>,
     /// Nanoseconds per timestamp tick.
     period_ns: f32,
-    /// Whether timestamps are written through marker passes.
-    markers: bool,
+    /// Whether timestamps are written at pass boundaries (the passes'
+    /// `timestamp_writes`) rather than into the encoder.
+    at_passes: bool,
+    /// The latest timestamp of the newest measurement taken at pass
+    /// boundaries: samples older than it are left over from an earlier
+    /// frame (a pass the device did not sample keeps its query's old value).
+    floor: u64,
     /// Whether timestamps can be written inside render passes.
     inside_passes: bool,
     /// The slot the frame being encoded writes into.
@@ -359,12 +398,16 @@ impl GpuTimer {
         if mode == GpuTiming::Off || !features.contains(wgpu::Features::TIMESTAMP_QUERY) {
             return None;
         }
-        let markers = mode == GpuTiming::PassMarkers
+        let at_passes = mode == GpuTiming::PassBoundaries
             || !features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
         let inside_passes =
-            !markers && features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES);
+            !at_passes && features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES);
         let timed_draws = draws && inside_passes;
-        let count = MARKS + DETAIL_QUERIES + if timed_draws { 2 * MAX_TIMED_DRAWS } else { 0 };
+        let count = if at_passes {
+            2 * MAX_TIMED_PASSES
+        } else {
+            MARKS + DETAIL_QUERIES + if timed_draws { 2 * MAX_TIMED_DRAWS } else { 0 }
+        };
         let size = u64::from(count) * u64::from(wgpu::QUERY_SIZE);
         let queries = ctx.device.create_query_set(&wgpu::QuerySetDescriptor {
             label: Some("ember gpu timing"),
@@ -388,6 +431,7 @@ impl GpuTimer {
                 state: Arc::new(AtomicU8::new(FREE)),
                 details: Vec::new(),
                 draws: Vec::new(),
+                passes: PassLog::default(),
                 queries: 0,
             })
             .collect();
@@ -396,7 +440,8 @@ impl GpuTimer {
             resolve,
             slots,
             period_ns: ctx.queue.get_timestamp_period(),
-            markers,
+            at_passes,
+            floor: 0,
             inside_passes,
             draws: timed_draws,
             draws_wanted: draws,
@@ -436,6 +481,17 @@ impl GpuTimer {
         encoder: &mut wgpu::CommandEncoder,
         detail: usize,
     ) -> Option<DetailMark> {
+        if self.at_passes {
+            // The detail spans the passes timed until its end.
+            if self.current.is_none() || detail >= GPU_DETAILS.len() {
+                return None;
+            }
+            let log = self.details.lock().ok()?;
+            return Some(DetailMark {
+                detail,
+                start: log.passes.count,
+            });
+        }
         let mark = self.reserve(detail)?;
         self.write(encoder, mark.start);
         Some(mark)
@@ -443,10 +499,56 @@ impl GpuTimer {
 
     /// Ends a detail started with [`Self::detail_start`].
     pub(crate) fn detail_end(&self, encoder: &mut wgpu::CommandEncoder, mark: Option<DetailMark>) {
-        if let Some(mark) = mark {
-            self.write(encoder, mark.start + 1);
-            self.finish(mark);
+        let Some(mark) = mark else {
+            return;
+        };
+        if self.at_passes {
+            if let Ok(mut log) = self.details.lock() {
+                let end = log.passes.count;
+                log.passes.details.push((mark.detail, mark.start, end));
+            }
+            return;
         }
+        self.write(encoder, mark.start + 1);
+        self.finish(mark);
+    }
+
+    /// Reserves the beginning and end queries of the next pass, when
+    /// timestamps are taken at pass boundaries and this frame is timed.
+    fn reserve_pass(&self) -> Option<u32> {
+        if !self.at_passes || self.current.is_none() {
+            return None;
+        }
+        let mut log = self.details.lock().ok()?;
+        if log.passes.count >= MAX_TIMED_PASSES {
+            return None;
+        }
+        let start = 2 * log.passes.count;
+        log.passes.count += 1;
+        log.next = start + 2;
+        Some(start)
+    }
+
+    /// The `timestamp_writes` of a render pass of the frame: where the
+    /// device samples only at pass boundaries, every pass records when it
+    /// begins and ends (see the module docs); `None` elsewhere.
+    pub(crate) fn render_pass_writes(&self) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        let start = self.reserve_pass()?;
+        Some(wgpu::RenderPassTimestampWrites {
+            query_set: &self.queries,
+            beginning_of_pass_write_index: Some(start),
+            end_of_pass_write_index: Some(start + 1),
+        })
+    }
+
+    /// [`Self::render_pass_writes`] for a compute pass.
+    pub(crate) fn compute_pass_writes(&self) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        let start = self.reserve_pass()?;
+        Some(wgpu::ComputePassTimestampWrites {
+            query_set: &self.queries,
+            beginning_of_pass_write_index: Some(start),
+            end_of_pass_write_index: Some(start + 1),
+        })
     }
 
     /// Starts timing detail `detail` inside a render pass (only where the
@@ -520,24 +622,15 @@ impl GpuTimer {
         self.draws_wanted
     }
 
-    /// Whether this timer writes through marker passes.
-    pub(crate) fn uses_markers(&self) -> bool {
-        self.markers
+    /// Whether this timer takes timestamps at pass boundaries.
+    pub(crate) fn times_at_passes(&self) -> bool {
+        self.at_passes
     }
 
-    /// Writes timestamp `index` at this point of the encoder.
+    /// Writes timestamp `index` at this point of the encoder (never at pass
+    /// boundaries: there the passes write them).
     fn write(&self, encoder: &mut wgpu::CommandEncoder, index: u32) {
-        if self.markers {
-            // An empty compute pass that samples the time it begins.
-            let _pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("ember gpu timing mark"),
-                timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
-                    query_set: &self.queries,
-                    beginning_of_pass_write_index: Some(index),
-                    end_of_pass_write_index: None,
-                }),
-            });
-        } else {
+        if !self.at_passes {
             encoder.write_timestamp(&self.queries, index);
         }
     }
@@ -553,7 +646,8 @@ impl GpuTimer {
             log.spans.clear();
             log.draws.clear();
             log.timed = 0;
-            log.next = MARKS;
+            log.next = if self.at_passes { 0 } else { MARKS };
+            log.passes = PassLog::default();
         }
         if self.current.is_some() {
             self.write(encoder, 0);
@@ -564,7 +658,14 @@ impl GpuTimer {
     /// Marks the end of pass group `group` (0-based, see
     /// [`GPU_PASS_GROUPS`]).
     pub(crate) fn mark(&self, encoder: &mut wgpu::CommandEncoder, group: usize) {
-        if self.current.is_some() && (group as u32) < MARKS - 1 {
+        if self.current.is_none() || group >= GPU_PASS_GROUPS.len() {
+            return;
+        }
+        if self.at_passes {
+            if let Ok(mut log) = self.details.lock() {
+                log.passes.group_ends[group] = log.passes.count;
+            }
+        } else {
             self.write(encoder, group as u32 + 1);
         }
     }
@@ -575,6 +676,24 @@ impl GpuTimer {
         let Some(i) = self.current.take() else {
             return;
         };
+        if self.at_passes {
+            let passes = match self.details.get_mut() {
+                Ok(log) => std::mem::take(&mut log.passes),
+                Err(_) => PassLog::default(),
+            };
+            // Every reserved pair was handed to a pass that wrote it.
+            let written = 2 * passes.count;
+            let slot = &mut self.slots[i];
+            if written > 0 {
+                encoder.resolve_query_set(&self.queries, 0..written, &self.resolve, 0);
+                let bytes = u64::from(written) * u64::from(wgpu::QUERY_SIZE);
+                encoder.copy_buffer_to_buffer(&self.resolve, 0, &slot.buffer, 0, bytes);
+            }
+            slot.passes = passes;
+            slot.queries = written;
+            slot.state.store(ENCODED, Ordering::Release);
+            return;
+        }
         let (spans, draws, used) = match self.details.get_mut() {
             Ok(log) => (
                 std::mem::take(&mut log.spans),
@@ -645,12 +764,19 @@ impl GpuTimer {
                         });
                     slot.buffer.unmap();
                     if let Some(ticks) = ticks {
-                        self.latest = Some(Measurement {
-                            groups: timings(&ticks, self.period_ns),
-                            details: detail_timings(&ticks, &slot.details, self.period_ns),
-                            draws: self
-                                .draws
-                                .then(|| draw_timings(&ticks, &slot.draws, self.period_ns)),
+                        self.latest = Some(if self.at_passes {
+                            let (measurement, last) =
+                                pass_timings(&ticks, &slot.passes, self.floor, self.period_ns);
+                            self.floor = self.floor.max(last);
+                            measurement
+                        } else {
+                            Measurement {
+                                groups: timings(&ticks, self.period_ns),
+                                details: detail_timings(&ticks, &slot.details, self.period_ns),
+                                draws: self
+                                    .draws
+                                    .then(|| draw_timings(&ticks, &slot.draws, self.period_ns)),
+                            }
                         });
                     }
                     slot.state.store(FREE, Ordering::Release);
@@ -724,6 +850,78 @@ pub(crate) fn draw_timings(
     // Stable: equal times keep frame order.
     out.sort_by(|a, b| b.ms.total_cmp(&a.ms));
     out
+}
+
+/// A frame timed at pass boundaries (see the module docs): the groups and
+/// details from each pass's beginning and end (`ticks[2i]`, `ticks[2i + 1]`),
+/// and the frame's latest timestamp. Samples not newer than `floor` (the
+/// latest timestamp of an earlier frame) are left over from that frame and
+/// ignored, as are 0 and `u64::MAX` (never sampled); if every sample is that
+/// old, the timestamps restarted and `floor` is not applied.
+fn pass_timings(ticks: &[u64], log: &PassLog, floor: u64, period_ns: f32) -> (Measurement, u64) {
+    let passes = (log.count as usize).min(ticks.len() / 2);
+    let sample = |i: usize, floor: u64| {
+        ticks
+            .get(i)
+            .copied()
+            .filter(|&t| t > floor && t != u64::MAX)
+    };
+    let floor = if (0..2 * passes).any(|i| sample(i, floor).is_some()) {
+        floor
+    } else {
+        0
+    };
+    let begin = |p: usize| sample(2 * p, floor);
+    let end = |p: usize| sample(2 * p + 1, floor);
+    // The frame starts when its first sampled pass begins.
+    let start = (0..passes).find_map(begin);
+    let mut groups = Vec::with_capacity(GPU_PASS_GROUPS.len());
+    // The latest end so far: a group ends once every pass before its end
+    // has ended.
+    let mut reached = start;
+    let mut pass = 0;
+    for (g, name) in GPU_PASS_GROUPS.iter().enumerate() {
+        let group_end = (log.group_ends[g] as usize).clamp(pass, passes);
+        let before = reached;
+        for p in pass..group_end {
+            if let Some(e) = end(p) {
+                reached = Some(reached.map_or(e, |r| r.max(e)));
+            }
+        }
+        pass = group_end;
+        let d = match (before, reached) {
+            (Some(a), Some(b)) => b.saturating_sub(a),
+            _ => 0,
+        };
+        groups.push(PassTiming {
+            name,
+            ms: ms(d, period_ns),
+        });
+    }
+    let mut details: Vec<(usize, PassTiming)> = Vec::new();
+    for &(detail, from, to) in &log.details {
+        let (from, to) = (from as usize, (to as usize).min(passes));
+        let Some((name, _)) = GPU_DETAILS.get(detail) else {
+            continue;
+        };
+        let first = (from..to).filter_map(begin).min();
+        let last = (from..to).filter_map(end).max();
+        let (Some(a), Some(b)) = (first, last) else {
+            continue;
+        };
+        let t = ms(b.saturating_sub(a), period_ns);
+        match details.iter_mut().find(|(d, _)| *d == detail) {
+            Some((_, p)) => p.ms += t,
+            None => details.push((detail, PassTiming { name, ms: t })),
+        }
+    }
+    let last = (0..passes).filter_map(end).max().unwrap_or(0);
+    let measurement = Measurement {
+        groups,
+        details: details.into_iter().map(|(_, p)| p).collect(),
+        draws: None,
+    };
+    (measurement, last)
 }
 
 /// Per-group milliseconds from consecutive timestamps (ticks of
@@ -852,5 +1050,64 @@ mod tests {
         assert!((d[0].ms - 0.7).abs() < 1e-6);
         assert_eq!(d[1].name, "Transparent draws");
         assert!((d[1].ms - 0.05).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pass_boundaries_give_groups_and_details() {
+        // Five passes (begin, end) in ticks of 1 µs: two shadow cascades,
+        // the prepass, then (no AO pass) the forward pass and a post pass
+        // that overlaps it a little. The tone map group has no pass.
+        let ticks = vec![
+            1000, 1200, // cascade 1
+            1250, 1500, // cascade 2
+            1500, 2500, // prepass
+            2600, 6600, // forward
+            6500, 7000, // post
+        ];
+        let log = PassLog {
+            count: 5,
+            group_ends: [2, 3, 3, 4, 4, 5, 5],
+            details: vec![(DETAIL_CASCADE, 0, 1), (DETAIL_CASCADE + 1, 1, 2)],
+        };
+        let (m, last) = pass_timings(&ticks, &log, 0, 1000.0);
+        assert_eq!(last, 7000);
+        let ms: Vec<f32> = m.groups.iter().map(|g| g.ms).collect();
+        let want = [0.5, 1.0, 0.0, 4.1, 0.0, 0.4, 0.0];
+        for (got, want) in ms.iter().zip(want) {
+            assert!((got - want).abs() < 1e-6, "{ms:?}");
+        }
+        assert_eq!(m.groups[0].name, "Shadows");
+        assert_eq!(m.details.len(), 2);
+        assert_eq!(m.details[0].name, "Shadow cascade 1");
+        assert!((m.details[0].ms - 0.2).abs() < 1e-6);
+        assert!((m.details[1].ms - 0.25).abs() < 1e-6);
+        assert!(m.draws.is_none());
+
+        // Samples a pass did not take keep an earlier frame's value (not
+        // newer than the floor) or were never written (0, u64::MAX): they
+        // are skipped, and the frame starts at its first real sample.
+        let mut stale = ticks.clone();
+        stale[0] = 900; // cascade 1 began in an older frame
+        stale[3] = 0; // cascade 2 never ended
+        stale[9] = u64::MAX; // nor did the post pass
+        let (m, last) = pass_timings(&stale, &log, 950, 1000.0);
+        assert_eq!(last, 6600);
+        let ms: Vec<f32> = m.groups.iter().map(|g| g.ms).collect();
+        // From cascade 2's beginning (1250) to cascade 1's end (1200 is
+        // before it: the group ends at 1250, then the prepass at 2500).
+        let want = [0.0, 1.25, 0.0, 4.1, 0.0, 0.0, 0.0];
+        for (got, want) in ms.iter().zip(want) {
+            assert!((got - want).abs() < 1e-6, "{ms:?}");
+        }
+        assert_eq!(m.details.len(), 0, "neither cascade has both ends");
+
+        // Timestamps that restarted (all below the floor) are still read.
+        let (m, _) = pass_timings(&ticks, &log, 1_000_000, 1000.0);
+        assert!((m.groups[3].ms - 4.1).abs() < 1e-6);
+        // More passes logged than resolved: only the resolved ones count.
+        let short = PassLog { count: 9, ..log };
+        let (m, _) = pass_timings(&ticks[..4], &short, 0, 1000.0);
+        assert!((m.groups[0].ms - 0.5).abs() < 1e-6);
+        assert!(m.groups[1..].iter().all(|g| g.ms == 0.0));
     }
 }
