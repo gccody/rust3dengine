@@ -208,32 +208,38 @@ project README). The fixed problems are listed there; still open:
 * **The first steps of a pile-up are still slower than Jolt's for the
   sixteen piles** (298–1364 ms against 126–330 ms on 2026-12-07; the GPU
   comparison has not been rerun since). Measured on 500 cylinders spawned
-  into a 0.2 m cube (`first_steps_of_a_pile_up`, 2026-12-09, load ~5) the
-  first two steps take ~162 and ~100 ms. What is left of the first step:
-  the solve (~78 ms: assembly 14, velocity resolution 64; `pile_up_profile`
-  in `third_party/rapier3d/tests`), the contact update (~45 ms) and applying
-  the begin-touch transitions (~18 ms). Of the second: removing the ~109,000
-  separated pairs (~95–105 ms: unlinking each edge and swap-moving the last
-  one ~20 ms, persistent-island unlinks ~17 ms, colour, wake-up and stop
-  events ~15 ms, moving and freeing the pairs ~20 ms, the edge map ~5 ms).
-  Freeing every pair's buffers and the island bookkeeping could go in bulk
-  (compacting the edges once instead of swap-removing each) at the cost of
-  the mirrored tables' incremental upkeep.
+  into a 0.2 m cube (`first_steps_of_a_pile_up`, 2026-12-10, load ~5) the
+  first two steps take ~166 and ~68 ms. What is left of the first step:
+  the solve (~55 ms on 20 threads: assembly 12, velocity resolution 43;
+  `pile_up_profile` in `third_party/rapier3d/tests`), the contact update
+  (~45 ms) and applying the begin-touch transitions (~18 ms; both
+  2026-12-09). Of the second: the narrow phase (~31 ms), mostly removing the
+  ~109,000 separated pairs in bulk (~24 ms: moving the ~16,000 remaining
+  edges and freeing the others on the thread pool ~15, finding the edges
+  ~4, the in-order loop of island unlinks, wake-ups, colour masks and stop
+  events ~5, ~12 with collision events, which are a lock, a push and a
+  cache miss each). The loop is serial because islands and events must
+  follow the event order.
   - *The solve.* Its 31,403 SIMD contact chunks (553 colours, 1,179 serial
-    overflow chunks) hold 1,632 bytes of constraint and 608 of builder each
-    (2,448 and 720 before the compaction in `third_party/README.md`, which
-    took the solver from 99 to 78 ms); a step sweeps the constraints about
-    16 times and the builders 8 (11 before). The velocity resolution took
-    147, 98, 68, 59 and 64–73 ms on 1, 2, 4, 10 and 20 threads (load
-    ~5–9): beyond four threads it is bound by memory
-    bandwidth and by its ~7,700 stages a step (14 passes of 553 colours of
-    ~57 chunks, ~15 µs of work each). What is left in a chunk is what every
-    pass reads (Jacobians, impulses, effective masses); gathering the bodies'
-    mass properties instead of storing them cost small steps more than it
+    overflow chunks) hold 2,240 bytes each in five arrays split by access
+    pattern (see `third_party/README.md`): the biased solves read 1,056 of
+    them and write 224, the relax passes read 1,440; a step reads ~24 KB a
+    chunk (~31 KB as one struct). The velocity resolution takes 109, 50 and
+    43 ms on 1, 4 and 20 threads (2026-12-10, load ~5–8; 143, 59 and 47
+    before the split). From four threads on it is bound by memory
+    bandwidth, and from about ten by its ~7,700 stages a step (14 passes
+    of 553 colours of ~57 chunks, ~15 µs of work each): fewer, larger
+    stages are what is left for many threads. Gathering the bodies' mass
+    properties instead of storing them cost small steps more than it
     saved here. Capping the solver's workers at 10 (83 → 72 ms) or at the
     claims of a typical colour (7 workers, 83 → 78 ms) was not kept: it
     depends on this machine's two hardware threads per core and shrinks
-    under load.
+    under load. Not tried, each estimated at 2% of the traffic or less, or
+    changing the results: half-precision twist distances, variable-length
+    point slots (the pile's chunks are all full), merging the warm start
+    into the first solve (changes the Gauss–Seidel order), moving the
+    restitution seeds and manifold ids further out, and deriving the
+    second body's angular Jacobian from the first's.
   - *Begin-touch transitions.* Of the ~18 ms (2026-12-09, 15 interleaved
     runs) the sort takes ~1 ms, the serial loop ~11 ms and the deferred
     colouring ~6 ms. Gathering each transition's read-only inputs on the

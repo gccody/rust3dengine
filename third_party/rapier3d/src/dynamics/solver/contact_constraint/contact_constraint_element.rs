@@ -431,44 +431,48 @@ impl<N: ScalarType> ContactConstraintNormalPart<N> {
  * "Slim" variants for the twist-friction (Simplified) model.
  *
  * Ember: in a pile-up these constraints are far larger than the caches and the solver sweeps
- * them from memory about sixteen times a step, so its time follows their size. They hold only
- * what the passes cannot recompute cheaply: the inertia-weighted angular Jacobians
- * (`ii * torque_dir`) are recomputed from the bodies' inverse inertias, stored once per
- * constraint (same operands, same operations, so the same bits), and a point's softness
- * follows from the sign of its rhs (see `ContactConstraintNormalPartSlim::cfm_factor`).
+ * them from memory about sixteen times a step, so its time follows the bytes each pass reads
+ * and writes. They hold only what the passes cannot recompute cheaply: the inertia-weighted
+ * angular Jacobians (`ii * torque_dir`) are recomputed from the bodies' inverse inertias,
+ * stored once per constraint (same operands, same operations, so the same bits), and a point's
+ * softness follows from the sign of its rhs (see `NormalPointState::cfm_factor`). What a pass
+ * writes (rhs, impulses) is kept apart from what only `generate` writes (Jacobians, effective
+ * masses), so the solve passes leave the larger part clean and do not write it back to memory
+ * (see `ContactWithTwistFriction`).
  */
 #[cfg(feature = "dim3")]
 type SimdVector = <SimdReal as ScalarType>::Vector;
 #[cfg(feature = "dim3")]
 type SimdAngInertia = <SimdReal as ScalarType>::AngInertia;
 
-/// One contact point's non-penetration constraint (twist-friction model).
+/// One contact point's non-penetration constraint (twist-friction model): what `generate`
+/// writes and every pass reads.
 #[cfg(feature = "dim3")]
 #[derive(Copy, Clone, Debug)]
-pub(crate) struct ContactConstraintNormalPartSlim<N: ScalarType> {
+pub(crate) struct ContactConstraintNormalPartSlim {
     /// Angular jacobian wrt the first body.
-    pub torque_dir1: N::AngVector,
+    pub torque_dir1: SimdVector,
     /// Angular jacobian wrt the second body.
-    pub torque_dir2: N::AngVector,
-    pub rhs: N,
-    pub impulse: N,
-    pub impulse_accumulator: N,
-    pub r: N,
+    pub torque_dir2: SimdVector,
+    /// Effective mass (zero on a lane's inactive slots).
+    pub r: SimdReal,
     /// See [`ContactConstraintNormalPart::r_mat_elts`]: the 2×2 block-solve
     /// elements coupling this point with its pair partner.
     #[cfg(feature = "block-solver")]
-    pub r_mat_elts: [N; 2],
+    pub r_mat_elts: [SimdReal; 2],
+}
+
+/// What the passes write of one contact point (twist-friction model): its rhs, once per
+/// substep, and its impulse, at every solve.
+#[cfg(feature = "dim3")]
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct NormalPointState {
+    pub rhs: SimdReal,
+    pub impulse: SimdReal,
 }
 
 #[cfg(feature = "dim3")]
-impl ContactConstraintNormalPartSlim<SimdReal> {
-    /// Total impulse applied during the step: the sum, over every solver substep, of the
-    /// impulse that substep ended on (the warm-start impulse it re-applied included).
-    #[inline]
-    pub fn total_impulse(&self) -> SimdReal {
-        self.impulse_accumulator + self.impulse
-    }
-
+impl NormalPointState {
     /// The point's softness, given its constraint's `cfm_factor`. Separated (speculative)
     /// points are solved RIGIDLY (`massScale = 1`, `impulseScale = 0`): perfectly inelastic
     /// touchdowns damp stack rocking; a constraint-wide cfm under-stops each touchdown and
@@ -479,11 +483,16 @@ impl ContactConstraintNormalPartSlim<SimdReal> {
     pub fn cfm_factor(&self, cfm_factor: SimdReal) -> SimdReal {
         cfm_factor.select(self.rhs.simd_le(SimdReal::zero()), SimdReal::splat(1.0))
     }
+}
 
+#[cfg(feature = "dim3")]
+impl ContactConstraintNormalPartSlim {
+    /// Applies the point's warm-start `impulse`.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn warmstart(
-        &mut self,
+        &self,
+        impulse: SimdReal,
         dir1: &SimdVector,
         im1: &SimdVector,
         im2: &SimdVector,
@@ -492,17 +501,18 @@ impl ContactConstraintNormalPartSlim<SimdReal> {
         solver_vel1: &mut SolverVel<SimdReal>,
         solver_vel2: &mut SolverVel<SimdReal>,
     ) {
-        solver_vel1.linear += dir1.component_mul(im1) * self.impulse;
-        solver_vel1.angular += ii1.transform_vector(self.torque_dir1) * self.impulse;
+        solver_vel1.linear += dir1.component_mul(im1) * impulse;
+        solver_vel1.angular += ii1.transform_vector(self.torque_dir1) * impulse;
 
-        solver_vel2.linear += dir1.component_mul(im2) * -self.impulse;
-        solver_vel2.angular += ii2.transform_vector(self.torque_dir2) * self.impulse;
+        solver_vel2.linear += dir1.component_mul(im2) * -impulse;
+        solver_vel2.angular += ii2.transform_vector(self.torque_dir2) * impulse;
     }
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn solve(
-        &mut self,
+        &self,
+        state: &mut NormalPointState,
         dir1: &SimdVector,
         im1: &SimdVector,
         im2: &SimdVector,
@@ -515,11 +525,11 @@ impl ContactConstraintNormalPartSlim<SimdReal> {
         let dvel = dir1.gdot(solver_vel1.linear) + self.torque_dir1.gdot(solver_vel1.angular)
             - dir1.gdot(solver_vel2.linear)
             + self.torque_dir2.gdot(solver_vel2.angular)
-            + self.rhs;
-        let new_impulse =
-            self.cfm_factor(cfm_factor) * (self.impulse - self.r * dvel).simd_max(SimdReal::zero());
-        let dlambda = new_impulse - self.impulse;
-        self.impulse = new_impulse;
+            + state.rhs;
+        let new_impulse = state.cfm_factor(cfm_factor)
+            * (state.impulse - self.r * dvel).simd_max(SimdReal::zero());
+        let dlambda = new_impulse - state.impulse;
+        state.impulse = new_impulse;
 
         solver_vel1.linear += dir1.component_mul(im1) * dlambda;
         solver_vel1.angular += ii1.transform_vector(self.torque_dir1) * dlambda;
@@ -528,11 +538,15 @@ impl ContactConstraintNormalPartSlim<SimdReal> {
         solver_vel2.angular += ii2.transform_vector(self.torque_dir2) * dlambda;
     }
 
-    /// See [`ContactConstraintNormalPart::solve_restitution`].
+    /// See [`ContactConstraintNormalPart::solve_restitution`]. `accumulator` is the impulse
+    /// the point banked over the previous substeps (the total impulse is it plus
+    /// `state.impulse`).
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn solve_restitution(
-        &mut self,
+        &self,
+        state: &mut NormalPointState,
+        accumulator: SimdReal,
         seed: SimdReal,
         dir1: &SimdVector,
         im1: &SimdVector,
@@ -546,11 +560,12 @@ impl ContactConstraintNormalPartSlim<SimdReal> {
             - dir1.gdot(solver_vel2.linear)
             + self.torque_dir2.gdot(solver_vel2.angular)
             + seed;
-        let gate = seed.simd_lt(SimdReal::zero()) & self.total_impulse().simd_gt(SimdReal::zero());
-        let new_impulse = (self.impulse - self.r * dvel).simd_max(SimdReal::zero());
-        let new_impulse = new_impulse.select(gate, self.impulse);
-        let dlambda = new_impulse - self.impulse;
-        self.impulse = new_impulse;
+        let total_impulse = accumulator + state.impulse;
+        let gate = seed.simd_lt(SimdReal::zero()) & total_impulse.simd_gt(SimdReal::zero());
+        let new_impulse = (state.impulse - self.r * dvel).simd_max(SimdReal::zero());
+        let new_impulse = new_impulse.select(gate, state.impulse);
+        let dlambda = new_impulse - state.impulse;
+        state.impulse = new_impulse;
 
         solver_vel1.linear += dir1.component_mul(im1) * dlambda;
         solver_vel1.angular += ii1.transform_vector(self.torque_dir1) * dlambda;
@@ -566,8 +581,10 @@ impl ContactConstraintNormalPartSlim<SimdReal> {
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn solve_pair(
-        constraint_a: &mut Self,
-        constraint_b: &mut Self,
+        constraint_a: &Self,
+        constraint_b: &Self,
+        state_a: &mut NormalPointState,
+        state_b: &mut NormalPointState,
         dir1: &SimdVector,
         im1: &SimdVector,
         im2: &SimdVector,
@@ -591,16 +608,16 @@ impl ContactConstraintNormalPartSlim<SimdReal> {
         let dvel_lin = dvel_lin1 - dvel_lin2;
         let ang_a1 = torque_dir1_a.gdot(solver_vel1.angular);
         let ang_a2 = torque_dir2_a.gdot(solver_vel2.angular);
-        let dvel_a = dvel_lin + ang_a1 + ang_a2 + constraint_a.rhs;
+        let dvel_a = dvel_lin + ang_a1 + ang_a2 + state_a.rhs;
         let dvel_b = dvel_lin
             + torque_dir1_b.gdot(solver_vel1.angular)
             + torque_dir2_b.gdot(solver_vel2.angular)
-            + constraint_b.rhs;
+            + state_b.rhs;
         // Same quantity as `dvel_a`, re-associated to match `Self::solve` bit for bit — only
         // the degraded lanes use it.
-        let degraded_dvel_a = dvel_lin1 + ang_a1 - dvel_lin2 + ang_a2 + constraint_a.rhs;
+        let degraded_dvel_a = dvel_lin1 + ang_a1 - dvel_lin2 + ang_a2 + state_a.rhs;
 
-        let prev_impulse = Vector2::new(constraint_a.impulse, constraint_b.impulse);
+        let prev_impulse = Vector2::new(state_a.impulse, state_b.impulse);
         let new_impulse = ContactConstraintNormalPart::<SimdReal>::solve_mlcp_two_constraints(
             Vector2::new(dvel_a, dvel_b),
             degraded_dvel_a,
@@ -609,15 +626,15 @@ impl ContactConstraintNormalPartSlim<SimdReal> {
             constraint_b.r,
             constraint_a.r_mat_elts,
             Vector2::new(
-                constraint_a.cfm_factor(cfm_factor),
-                constraint_b.cfm_factor(cfm_factor),
+                state_a.cfm_factor(cfm_factor),
+                state_b.cfm_factor(cfm_factor),
             ),
         );
 
         let dlambda = new_impulse - prev_impulse;
 
-        constraint_a.impulse = new_impulse.x;
-        constraint_b.impulse = new_impulse.y;
+        state_a.impulse = new_impulse.x;
+        state_b.impulse = new_impulse.y;
 
         solver_vel1.linear += dir1.component_mul(im1) * (dlambda.x + dlambda.y);
         solver_vel1.angular += ii_torque_dir1_a * dlambda.x + ii_torque_dir1_b * dlambda.y;
@@ -626,27 +643,35 @@ impl ContactConstraintNormalPartSlim<SimdReal> {
     }
 }
 
-/// A manifold's friction at its friction center (twist-friction model).
+/// A manifold's friction at its friction center (twist-friction model): what `generate`
+/// writes and the friction passes read.
 #[cfg(feature = "dim3")]
 #[derive(Copy, Clone, Debug)]
-pub(crate) struct ContactConstraintTangentPartSlim<N: ScalarType> {
+pub(crate) struct ContactConstraintTangentPartSlim {
     /// Angular jacobians wrt the first body (one per tangent), cached at build time.
-    pub torque_dir1: [N::AngVector; 2],
+    pub torque_dir1: [SimdVector; 2],
     /// Angular jacobians wrt the second body (one per tangent), cached at build time.
-    pub torque_dir2: [N::AngVector; 2],
-    pub rhs: [N; 2],
-    pub rhs_wo_bias: [N; 2],
-    pub impulse: na::Vector2<N>,
-    pub impulse_accumulator: na::Vector2<N>,
-    pub r: [N; 3],
+    pub torque_dir2: [SimdVector; 2],
+    pub r: [SimdReal; 3],
+}
+
+/// What the passes write of a manifold's friction at its friction center: its rhs, once per
+/// substep, and its impulse, at every friction solve.
+#[cfg(feature = "dim3")]
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct TangentState {
+    pub rhs: [SimdReal; 2],
+    pub impulse: na::Vector2<SimdReal>,
 }
 
 #[cfg(feature = "dim3")]
-impl ContactConstraintTangentPartSlim<SimdReal> {
+impl ContactConstraintTangentPartSlim {
+    /// Applies the warm-start `impulse`.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn warmstart(
-        &mut self,
+        &self,
+        impulse: &na::Vector2<SimdReal>,
         tangents1: [&SimdVector; 2],
         im1: &SimdVector,
         im2: &SimdVector,
@@ -666,20 +691,19 @@ impl ContactConstraintTangentPartSlim<SimdReal> {
         );
 
         solver_vel1.linear +=
-            (*tangents1[0] * self.impulse[0] + *tangents1[1] * self.impulse[1]).component_mul(im1);
-        solver_vel1.angular +=
-            ii_torque_dir1_0 * self.impulse[0] + ii_torque_dir1_1 * self.impulse[1];
+            (*tangents1[0] * impulse[0] + *tangents1[1] * impulse[1]).component_mul(im1);
+        solver_vel1.angular += ii_torque_dir1_0 * impulse[0] + ii_torque_dir1_1 * impulse[1];
 
-        solver_vel2.linear += (*tangents1[0] * -self.impulse[0] + *tangents1[1] * -self.impulse[1])
-            .component_mul(im2);
-        solver_vel2.angular +=
-            ii_torque_dir2_0 * self.impulse[0] + ii_torque_dir2_1 * self.impulse[1];
+        solver_vel2.linear +=
+            (*tangents1[0] * -impulse[0] + *tangents1[1] * -impulse[1]).component_mul(im2);
+        solver_vel2.angular += ii_torque_dir2_0 * impulse[0] + ii_torque_dir2_1 * impulse[1];
     }
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn solve(
-        &mut self,
+        &self,
+        state: &mut TangentState,
         tangents1: [&SimdVector; 2],
         im1: &SimdVector,
         im2: &SimdVector,
@@ -696,12 +720,12 @@ impl ContactConstraintTangentPartSlim<SimdReal> {
             + torque_dir1_0.gdot(solver_vel1.angular)
             - tangents1[0].gdot(solver_vel2.linear)
             + torque_dir2_0.gdot(solver_vel2.angular)
-            + self.rhs[0];
+            + state.rhs[0];
         let dvel_1 = tangents1[1].gdot(solver_vel1.linear)
             + torque_dir1_1.gdot(solver_vel1.angular)
             - tangents1[1].gdot(solver_vel2.linear)
             + torque_dir2_1.gdot(solver_vel2.angular)
-            + self.rhs[1];
+            + state.rhs[1];
 
         // Exact coupled 2×2 solve — see `ContactConstraintTangentPart::solve`
         // for why the directional approximation must not be used here.
@@ -713,7 +737,7 @@ impl ContactConstraintTangentPartSlim<SimdReal> {
             (k22 * dvel_0 - k12 * dvel_1) * inv_det,
             (k11 * dvel_1 - k12 * dvel_0) * inv_det
         ];
-        let new_impulse = self.impulse - delta_impulse;
+        let new_impulse = state.impulse - delta_impulse;
         let new_impulse = {
             let _disable_fe_except =
                     crate::utils::DisableFloatingPointExceptionsFlags::
@@ -721,8 +745,8 @@ impl ContactConstraintTangentPartSlim<SimdReal> {
             new_impulse.simd_cap_magnitude(limit)
         };
 
-        let dlambda = new_impulse - self.impulse;
-        self.impulse = new_impulse;
+        let dlambda = new_impulse - state.impulse;
+        state.impulse = new_impulse;
 
         let (ii_torque_dir1_0, ii_torque_dir1_1) = (
             ii1.transform_vector(torque_dir1_0),
@@ -744,52 +768,49 @@ impl ContactConstraintTangentPartSlim<SimdReal> {
 }
 
 /// A manifold's twist friction: angular only, about the normal (twist-friction model). Its
-/// rhs is always zero, so it is not stored.
+/// rhs is always zero, so it is not stored; its effective mass is `r` and its impulse is kept
+/// with the other impulses the passes write.
 #[cfg(feature = "dim3")]
-#[derive(Copy, Clone, Debug)]
-pub(crate) struct ContactConstraintTwistPartSlim<N: ScalarType> {
-    pub impulse: N,
-    pub impulse_accumulator: N,
-    pub r: N,
-}
+pub(crate) mod twist_part {
+    use super::*;
 
-#[cfg(feature = "dim3")]
-impl<N: ScalarType> ContactConstraintTwistPartSlim<N> {
+    /// Applies the warm-start `impulse`.
     #[inline]
     pub fn warmstart(
-        &mut self,
-        twist_dir1: &N::AngVector,
-        ii1: &N::AngInertia,
-        ii2: &N::AngInertia,
-        solver_vel1: &mut SolverVel<N>,
-        solver_vel2: &mut SolverVel<N>,
+        impulse: SimdReal,
+        twist_dir1: &SimdVector,
+        ii1: &SimdAngInertia,
+        ii2: &SimdAngInertia,
+        solver_vel1: &mut SolverVel<SimdReal>,
+        solver_vel2: &mut SolverVel<SimdReal>,
     ) {
         let ii_twist_dir1 = ii1.transform_vector(*twist_dir1);
         let ii_twist_dir2 = ii2.transform_vector(*twist_dir1);
-        solver_vel1.angular += ii_twist_dir1 * self.impulse;
-        solver_vel2.angular -= ii_twist_dir2 * self.impulse;
+        solver_vel1.angular += ii_twist_dir1 * impulse;
+        solver_vel2.angular -= ii_twist_dir2 * impulse;
     }
 
+    /// One solve of the twist friction of effective mass `r`, within `limit`.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub fn solve(
-        &mut self,
-        twist_dir1: &N::AngVector,
-        ii1: &N::AngInertia,
-        ii2: &N::AngInertia,
-        limit: N,
-        solver_vel1: &mut SolverVel<N>,
-        solver_vel2: &mut SolverVel<N>,
-    ) where
-        N::AngVector: DotProduct<N::AngVector, Result = N>,
-    {
+        r: SimdReal,
+        impulse: &mut SimdReal,
+        twist_dir1: &SimdVector,
+        ii1: &SimdAngInertia,
+        ii2: &SimdAngInertia,
+        limit: SimdReal,
+        solver_vel1: &mut SolverVel<SimdReal>,
+        solver_vel2: &mut SolverVel<SimdReal>,
+    ) {
         let ii_twist_dir1 = ii1.transform_vector(*twist_dir1);
         let ii_twist_dir2 = ii2.transform_vector(*twist_dir1);
 
         // The rhs (zero) is still added: `-0.0 + 0.0` is `+0.0`, and the bits must not change.
-        let dvel = twist_dir1.gdot(solver_vel1.angular - solver_vel2.angular) + N::zero();
-        let new_impulse = (self.impulse - self.r * dvel).simd_clamp(-limit, limit);
-        let dlambda = new_impulse - self.impulse;
-        self.impulse = new_impulse;
+        let dvel = twist_dir1.gdot(solver_vel1.angular - solver_vel2.angular) + SimdReal::zero();
+        let new_impulse = (*impulse - r * dvel).simd_clamp(-limit, limit);
+        let dlambda = new_impulse - *impulse;
+        *impulse = new_impulse;
         solver_vel1.angular += ii_twist_dir1 * dlambda;
         solver_vel2.angular -= ii_twist_dir2 * dlambda;
     }

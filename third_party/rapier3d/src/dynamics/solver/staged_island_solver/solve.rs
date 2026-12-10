@@ -18,7 +18,7 @@ use super::{SharedCtx, contact_stages, stage_batch};
 /// constraints from the poses first; `soft_warmstart` is `Some(coefficient)` to warm-start them.
 /// `then_update` (relax passes of twist-friction contacts only) runs the next substep's contact
 /// updates right after each chunk's solve (see
-/// `ContactWithTwistFrictionBuilder::relax_then_update`).
+/// `TwistChunk::relax_then_update`).
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn solve_pass(
     ctx: &SharedCtx,
@@ -150,25 +150,24 @@ pub(super) unsafe fn solve_pass(
         let solver_bodies = unsafe { &mut (*ctx.velocity_solver).solver_bodies };
         #[cfg(feature = "dim3")]
         if ctx.use_twist {
-            let c = unsafe { &mut *ctx.twist_constraints.add(chunk_id) };
+            let mut c = unsafe { ctx.twist.chunk(chunk_id) };
             if wo_bias {
                 // Positions were integrated after the biased pass: update the unbiased rhs
                 // from the current poses (reusing pre-integration separations
                 // destabilizes stack rocking).
-                let builder = unsafe { &*ctx.twist_builders.add(chunk_id) };
                 if then_update {
                     let depth = position_correction::bias_depth(
                         unsafe { &*ctx.any_deep }.load(Ordering::Relaxed),
                         ctx.base_params,
                         ctx.anchored,
-                        [c.solver_vel1, c.solver_vel2],
-                        &c.im1,
-                        &c.im2,
+                        [c.hot.solver_vel1, c.hot.solver_vel2],
+                        &c.hot.im1,
+                        &c.hot.im2,
                     );
-                    builder.relax_then_update(params, solver_bodies, c, solve_friction, depth);
+                    c.relax_then_update(params, solver_bodies, solve_friction, depth);
                     return;
                 }
-                builder.update_rhs_wo_bias(params, solved_dt, solver_bodies, c);
+                c.update_rhs_wo_bias(params, solved_dt, solver_bodies);
             }
             c.solve(solver_bodies, true, solve_friction);
         }

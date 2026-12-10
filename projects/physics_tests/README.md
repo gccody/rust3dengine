@@ -176,6 +176,7 @@ benchmark):
 | Step with 20,000 sleeping boxes (headless¹) | 0.016 ms | 0.010 ms | a step with no awake body runs on the calling thread instead of waking the 4-thread pool |
 | First + second step of 500 cylinders / boxes / spheres spawned into a 0.2 m cube (`first_steps_of_a_pile_up`, quiet machine²) | 215 + 167 / 225 + 170 / 184 + 161 ms | 183 + 101 / 192 + 100 / 160 + 93 ms | rapier patches: a large batch of removed pairs finds its edges in a map instead of adjacency walks, rebuilds the solver graph when most pairs go and frees the pairs on the thread pool; the broad phase rebuilds the adjacency lists a large batch of stale pairs touched (27–64 → 9 ms); begin-touch sorts and the zero fill of the grown constraint buffers (30 → 3.5 ms) run on the thread pool |
 | First step of 500 cylinders / boxes / spheres spawned into a 0.2 m cube (`first_steps_of_a_pile_up`, load ~5³) | 177 / 182 / 159 ms | 162 / 164 / 149 ms | rapier patch: SIMD contact constraints of 1,632 + 608 bytes instead of 2,448 + 720, and the relax pass runs the next substep's contact update (the cylinders' solver 99 → 78 ms), bit-identical results |
+| Second step of 500 cylinders / boxes spawned into a 0.2 m cube (`first_steps_of_a_pile_up`, load ~5⁴) | 104 / 98 ms | 68 / 63 ms | rapier patches: the ~109,000 pairs that separate are removed in bulk (one pass over the contact graph instead of a swap-remove each; 75 → 24 ms), and the contact constraints are split by how the solver's passes use them (velocity resolution of the cylinders' first step 143 → 109 ms on one thread, 59 → 50 on four, 47 → 43 on twenty; the first step itself is unchanged within its noise); bit-identical results |
 
 ¹ 2026-12-09, `cargo test --release -p ember-runtime --test physics_tests
 -- --ignored benchmark_stages` and `-p ember-physics --test pileups --
@@ -198,3 +199,9 @@ runs at a load of about 5. The second and third steps are unchanged.
 `benchmark_stages` (eleven interleaved runs at a load of 4–9) showed the
 pile-ups' worst steps 3–15% lower and no change in the other figures
 beyond their noise.
+
+⁴ 2026-12-10, `first_steps_of_a_pile_up` (`PILEUP_SHAPE=box` for the
+boxes), before and after interleaved, medians of 18 (cylinders) and 12
+runs at a load of about 5; the first and third steps are unchanged. The
+solver figures are `pile_up_profile` in `third_party/rapier3d/tests`,
+medians of 12 interleaved runs per thread count at a load of 5–8.

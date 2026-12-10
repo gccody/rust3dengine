@@ -613,6 +613,169 @@ fn edges_walker_mut<E>(
     EdgesWalkerMut { edges, next, dir }
 }
 
+/// Ember: how [`Graph::remove_edges_in_bulk`] moved the edges, for the tables that mirror
+/// the edges vec.
+#[derive(Clone, Debug, Default)]
+pub struct BulkEdgeRemoval {
+    /// `old_index[new]`: the index each remaining edge had before the removal.
+    pub old_index: Vec<u32>,
+    /// `lens_before[i]`: the length of the edges vec right before the `i`-th removal.
+    pub lens_before: Vec<u32>,
+    /// `slot_before[i]`: the index the `i`-th removed edge had right before its removal.
+    pub slots_before: Vec<u32>,
+}
+
+impl<N, E: Send + Sync> Graph<N, E> {
+    /// Ember: removes the edges `removed` (distinct indices into the edges vec, in removal
+    /// order) and leaves the graph exactly as removing them one after the other with
+    /// [`Self::remove_edge`] would: the same edges at the same indices, every adjacency list
+    /// in the same order. Each such removal unlinks the edge (a few cache misses on large
+    /// edges) and moves the last edge into its slot; this does the list surgery on compact
+    /// copies of the links, simulates the moves on indices, and moves only the remaining
+    /// edges, so removing most edges of a large graph (a pile-up coming apart) costs about a
+    /// pass over the edges instead of three cache-missing moves per removed edge.
+    ///
+    /// Returns the weights of the first `keep` removed edges (in removal order) and how the
+    /// edges moved. The other removed weights are dropped, on the thread pool with the
+    /// `parallel` feature.
+    pub fn remove_edges_in_bulk(
+        &mut self,
+        removed: &[u32],
+        keep: usize,
+    ) -> (Vec<E>, BulkEdgeRemoval) {
+        const NONE: u32 = crate::INVALID_U32;
+        let num_edges = self.edges.len();
+        let keep = keep.min(removed.len());
+
+        // Each old edge's rank in `removed`, or `NONE` if it stays.
+        let mut rank = vec![NONE; num_edges];
+        for (r, &e) in removed.iter().enumerate() {
+            debug_assert_eq!(rank[e as usize], NONE, "edge {e} removed twice");
+            rank[e as usize] = r as u32;
+        }
+
+        // The swap-removes, on indices only.
+        let mut old_index: Vec<u32> = (0..num_edges as u32).collect();
+        let mut slot_of: Vec<u32> = (0..num_edges as u32).collect();
+        let mut lens_before = Vec::with_capacity(removed.len());
+        let mut slots_before = Vec::with_capacity(removed.len());
+        let mut len = num_edges;
+        for &e in removed {
+            let slot = slot_of[e as usize];
+            lens_before.push(len as u32);
+            slots_before.push(slot);
+            len -= 1;
+            let last = old_index[len];
+            old_index[slot as usize] = last;
+            slot_of[last as usize] = slot;
+        }
+        old_index.truncate(len);
+
+        // Unlink the removed edges on compact copies of the links. A doubly-linked list
+        // loses the same edges in any order, so the result is the lists of the one-by-one
+        // removals, in old indices.
+        let links_of = |e: &Edge<E>| {
+            [
+                e.next[0].0,
+                e.next[1].0,
+                e.prev[0].0,
+                e.prev[1].0,
+                e.node[0].0,
+                e.node[1].0,
+            ]
+        };
+        #[cfg(feature = "parallel")]
+        let mut links: Vec<[u32; 6]> = {
+            use rayon::prelude::*;
+            self.edges
+                .par_iter()
+                .with_min_len(4096)
+                .map(links_of)
+                .collect()
+        };
+        #[cfg(not(feature = "parallel"))]
+        let mut links: Vec<[u32; 6]> = self.edges.iter().map(links_of).collect();
+        for &e in removed {
+            let l = links[e as usize];
+            for k in 0..2 {
+                let (next, prev, node) = (l[k], l[2 + k], l[4 + k]);
+                if prev == NONE {
+                    if let Some(node) = self.nodes.get_mut(node as usize) {
+                        node.next[k] = EdgeIndex(next);
+                    }
+                } else {
+                    links[prev as usize][k] = next;
+                }
+                if next != NONE {
+                    links[next as usize][2 + k] = prev;
+                }
+            }
+        }
+        let remap = |e: u32| if e == NONE { NONE } else { slot_of[e as usize] };
+        for node in &mut self.nodes {
+            for k in 0..2 {
+                node.next[k] = EdgeIndex(remap(node.next[k].0));
+            }
+        }
+
+        // Move the remaining edges (and the kept weights) out, dropping the others, then
+        // into their new slots.
+        let old_edges = core::mem::take(&mut self.edges);
+        let moves_out = |i: usize| rank[i] == NONE || (rank[i] as usize) < keep;
+        #[cfg(feature = "parallel")]
+        let mut moved: Vec<Option<Edge<E>>> = {
+            use rayon::prelude::*;
+            old_edges
+                .into_par_iter()
+                .with_min_len(512)
+                .enumerate()
+                .filter_map(|(i, edge)| moves_out(i).then_some(Some(edge)))
+                .collect()
+        };
+        #[cfg(not(feature = "parallel"))]
+        let mut moved: Vec<Option<Edge<E>>> = old_edges
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, edge)| moves_out(i).then_some(Some(edge)))
+            .collect();
+        // Each moved edge's position in `moved` (which keeps the old order).
+        let mut position = vec![NONE; num_edges];
+        let mut next_position = 0;
+        for (i, position) in position.iter_mut().enumerate() {
+            if moves_out(i) {
+                *position = next_position;
+                next_position += 1;
+            }
+        }
+        self.edges = Vec::with_capacity(len);
+        for &old in &old_index {
+            if let Some(mut edge) = moved[position[old as usize] as usize].take() {
+                let l = links[old as usize];
+                for k in 0..2 {
+                    edge.next[k] = EdgeIndex(remap(l[k]));
+                    edge.prev[k] = EdgeIndex(remap(l[2 + k]));
+                }
+                self.edges.push(edge);
+            }
+        }
+        debug_assert_eq!(self.edges.len(), len);
+        let kept: Vec<E> = removed[..keep]
+            .iter()
+            .filter_map(|&old| moved[position[old as usize] as usize].take())
+            .map(|edge| edge.weight)
+            .collect();
+        debug_assert_eq!(kept.len(), keep);
+        (
+            kept,
+            BulkEdgeRemoval {
+                old_index,
+                lens_before,
+                slots_before,
+            },
+        )
+    }
+}
+
 impl<E> EdgesWalkerMut<'_, E> {
     fn next_edge(&mut self) -> Option<&mut Edge<E>> {
         self.next().map(|t| t.1)
@@ -799,5 +962,110 @@ where
 {
     fn eq(&self, rhs: &Self) -> bool {
         self.index == rhs.index && self.weight == rhs.weight
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A graph of `nodes` nodes and `edges` edges between pseudo-random endpoints (with
+    /// self-loops and parallel edges) whose weights are their original indices.
+    fn random_graph(nodes: u32, edges: u32, seed: &mut u64) -> Graph<(), u32> {
+        let mut graph = Graph::with_capacity(nodes as usize, edges as usize);
+        for _ in 0..nodes {
+            graph.add_node(());
+        }
+        for i in 0..edges {
+            let a = next(seed) % nodes;
+            let b = next(seed) % nodes;
+            graph.add_edge(NodeIndex::new(a), NodeIndex::new(b), i);
+        }
+        graph
+    }
+
+    fn next(seed: &mut u64) -> u32 {
+        *seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (*seed >> 33) as u32
+    }
+
+    /// Everything observable about the graph: each edge's slot, endpoints, weight and links,
+    /// and every node's adjacency lists in order.
+    fn layout(graph: &Graph<(), u32>) -> Vec<String> {
+        let mut out: Vec<String> = graph
+            .edges
+            .iter()
+            .map(|e| std::format!("{} {:?} {:?} {:?}", e.weight, e.node, e.next, e.prev))
+            .collect();
+        for (i, node) in graph.nodes.iter().enumerate() {
+            let walk = |dir| {
+                graph
+                    .edges_directed(NodeIndex::new(i as u32), dir)
+                    .map(|e| e.id().index())
+                    .collect::<Vec<_>>()
+            };
+            out.push(std::format!(
+                "node {i} {:?} {:?} {:?}",
+                node.next,
+                walk(Direction::Outgoing),
+                walk(Direction::Incoming)
+            ));
+        }
+        out
+    }
+
+    /// `remove_edges_in_bulk` leaves the graph exactly as sequential `remove_edge` calls,
+    /// returns the first `keep` removed weights, and reports the moves those calls made.
+    #[test]
+    fn bulk_edge_removal_matches_sequential_removal() {
+        let mut seed = 0x5eed;
+        for (nodes, edges, removed_share, keep) in [
+            (1, 1, 1.0, 0),
+            (5, 40, 0.5, 3),
+            (40, 600, 0.9, 1000),
+            (300, 5000, 0.7, 128),
+            (300, 5000, 1.0, 0),
+            (20, 5000, 0.2, 5000),
+            (20, 300, 0.0, 10),
+        ] {
+            let original = random_graph(nodes, edges, &mut seed);
+            // Distinct original indices, in random removal order.
+            let mut order: Vec<u32> = (0..edges).collect();
+            for i in (1..order.len()).rev() {
+                order.swap(i, next(&mut seed) as usize % (i + 1));
+            }
+            order.truncate((edges as f64 * removed_share) as usize);
+
+            // Sequential: map each original edge to its current slot as it moves.
+            let mut sequential = original.clone();
+            let mut slot_of: Vec<u32> = (0..edges).collect();
+            let (mut lens, mut slots, mut weights) = (Vec::new(), Vec::new(), Vec::new());
+            for &edge in &order {
+                let slot = slot_of[edge as usize];
+                lens.push(sequential.edges.len() as u32);
+                slots.push(slot);
+                weights.push(sequential.remove_edge(EdgeIndex::new(slot)).unwrap());
+                if let Some(moved) = sequential.edges.get(slot as usize) {
+                    slot_of[moved.weight as usize] = slot;
+                }
+            }
+
+            // Bulk: takes the indices the edges had before any removal.
+            let mut bulk = original.clone();
+            let (kept, moves) = bulk.remove_edges_in_bulk(&order, keep);
+
+            assert_eq!(
+                layout(&bulk),
+                layout(&sequential),
+                "{nodes} nodes {edges} edges"
+            );
+            assert_eq!(kept, weights[..keep.min(weights.len())]);
+            assert_eq!(moves.lens_before, lens);
+            assert_eq!(moves.slots_before, slots);
+            let old: Vec<u32> = sequential.edges.iter().map(|e| e.weight).collect();
+            assert_eq!(moves.old_index, old);
+        }
     }
 }

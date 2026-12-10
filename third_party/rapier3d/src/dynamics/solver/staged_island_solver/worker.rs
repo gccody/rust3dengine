@@ -10,7 +10,6 @@ use crate::dynamics::rigid_body::gyroscopic_corrected_angvel;
 use crate::dynamics::solver::JointConstraintsSet;
 use crate::dynamics::solver::contact_constraint::ContactWithCoulombFrictionBuilder;
 #[cfg(feature = "dim3")]
-use crate::dynamics::solver::contact_constraint::ContactWithTwistFrictionBuilder;
 use crate::dynamics::solver::joint_constraint::GenericJointConstraintBuilder;
 use crate::dynamics::solver::solver_body::SOLVER_BODY_ALLOW_FAST_ROTATION;
 use crate::dynamics::solver::solver_contact_graph::ContactRef;
@@ -162,27 +161,19 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
 
                 #[cfg(feature = "dim3")]
                 if ctx.use_twist {
-                    let builder = unsafe { &mut *ctx.twist_builders.add(chunk_id) };
-                    let constraint = unsafe { &mut *ctx.twist_constraints.add(chunk_id) };
-                    let min_dist = ContactWithTwistFrictionBuilder::generate(
-                        cref_ids,
-                        manifold_refs,
-                        bodies,
-                        solver_bodies,
-                        builder,
-                        constraint,
-                    );
+                    let mut chunk = unsafe { ctx.twist.chunk(chunk_id) };
+                    let min_dist = chunk.generate(cref_ids, manifold_refs, bodies, solver_bodies);
                     local_min_dist = local_min_dist.min(min_dist);
                     if position_pass {
                         position_correction::mark_anchors(
                             ctx.anchored,
-                            constraint.solver_vel1,
-                            constraint.solver_vel2,
-                            &constraint.im1,
-                            &constraint.im2,
+                            chunk.hot.solver_vel1,
+                            chunk.hot.solver_vel2,
+                            &chunk.hot.im1,
+                            &chunk.hot.im2,
                         );
                     }
-                    local_bouncy |= builder.has_bouncy_seed(constraint.num_contacts);
+                    local_bouncy |= chunk.has_bouncy_seed();
                 }
                 if !ctx.use_twist {
                     let builder = unsafe { &mut *ctx.coulomb_builders.add(chunk_id) };
@@ -325,7 +316,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
         let all_updates = 0..group_chunks_len + num_joint_chunks + joint_builders.len();
 
         // Ember: the last relax pass of a substep also runs the next substep's twist-friction
-        // contact updates (see `ContactWithTwistFrictionBuilder::relax_then_update`), so the
+        // contact updates (see `TwistChunk::relax_then_update`), so the
         // warm-start stages after the first substep only warm-start. Only where the updates
         // are fused into the warm-start stages (warm-starting on).
         #[cfg(feature = "dim3")]
@@ -500,10 +491,13 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                         let chunk_id = group.chunks.start + idx;
                         #[cfg(feature = "dim3")]
                         if ctx.use_twist {
-                            let builder = unsafe { &*ctx.twist_builders.add(chunk_id) };
-                            let c = unsafe { &mut *ctx.twist_constraints.add(chunk_id) };
-                            let depth = bias_depth([c.solver_vel1, c.solver_vel2], &c.im1, &c.im2);
-                            builder.update(params, solved_dt, solver_bodies, multibodies, c, depth);
+                            let mut c = unsafe { ctx.twist.chunk(chunk_id) };
+                            let depth = bias_depth(
+                                [c.hot.solver_vel1, c.hot.solver_vel2],
+                                &c.hot.im1,
+                                &c.hot.im2,
+                            );
+                            c.update(params, solved_dt, solver_bodies, multibodies, depth);
                         }
                         if !ctx.use_twist {
                             let builder = unsafe { &*ctx.coulomb_builders.add(chunk_id) };
@@ -586,24 +580,16 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                     // over the constraint memory instead of two.
                     #[cfg(feature = "dim3")]
                     if ctx.use_twist {
-                        let builder = unsafe { &*ctx.twist_builders.add(chunk_id) };
-                        let constraint = unsafe { &mut *ctx.twist_constraints.add(chunk_id) };
+                        let mut chunk = unsafe { ctx.twist.chunk(chunk_id) };
                         if !contacts_updated {
                             let depth = bias_depth(
-                                [constraint.solver_vel1, constraint.solver_vel2],
-                                &constraint.im1,
-                                &constraint.im2,
+                                [chunk.hot.solver_vel1, chunk.hot.solver_vel2],
+                                &chunk.hot.im1,
+                                &chunk.hot.im2,
                             );
-                            builder.update(
-                                params,
-                                solved_dt,
-                                solver_bodies,
-                                multibodies,
-                                constraint,
-                                depth,
-                            );
+                            chunk.update(params, solved_dt, solver_bodies, multibodies, depth);
                         }
-                        constraint.warmstart(solver_bodies);
+                        chunk.warmstart(solver_bodies);
                     }
                     if !ctx.use_twist {
                         let builder = unsafe { &*ctx.coulomb_builders.add(chunk_id) };
@@ -633,24 +619,16 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                         let solver_bodies = unsafe { &mut (*ctx.velocity_solver).solver_bodies };
                         #[cfg(feature = "dim3")]
                         if ctx.use_twist {
-                            let builder = unsafe { &*ctx.twist_builders.add(chunk_id) };
-                            let constraint = unsafe { &mut *ctx.twist_constraints.add(chunk_id) };
+                            let mut chunk = unsafe { ctx.twist.chunk(chunk_id) };
                             if !contacts_updated {
                                 let depth = bias_depth(
-                                    [constraint.solver_vel1, constraint.solver_vel2],
-                                    &constraint.im1,
-                                    &constraint.im2,
+                                    [chunk.hot.solver_vel1, chunk.hot.solver_vel2],
+                                    &chunk.hot.im1,
+                                    &chunk.hot.im2,
                                 );
-                                builder.update(
-                                    params,
-                                    solved_dt,
-                                    solver_bodies,
-                                    multibodies,
-                                    constraint,
-                                    depth,
-                                );
+                                chunk.update(params, solved_dt, solver_bodies, multibodies, depth);
                             }
-                            constraint.warmstart(solver_bodies);
+                            chunk.warmstart(solver_bodies);
                         }
                         if !ctx.use_twist {
                             let builder = unsafe { &*ctx.coulomb_builders.add(chunk_id) };
@@ -826,9 +804,8 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                 let chunk_op = |chunk_id: usize| {
                     let solver_bodies = unsafe { &mut (*ctx.velocity_solver).solver_bodies };
                     if ctx.use_twist {
-                        let builder = unsafe { &*ctx.twist_builders.add(chunk_id) };
-                        let constraint = unsafe { &*ctx.twist_constraints.add(chunk_id) };
-                        builder.correct_positions(&correction, constraint, solver_bodies);
+                        let chunk = unsafe { ctx.twist.chunk(chunk_id) };
+                        chunk.correct_positions(&correction, solver_bodies);
                     } else {
                         let builder = unsafe { &*ctx.coulomb_builders.add(chunk_id) };
                         let constraint = unsafe { &*ctx.coulomb_constraints.add(chunk_id) };
@@ -857,11 +834,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                 let solver_bodies = unsafe { &mut (*ctx.velocity_solver).solver_bodies };
                 #[cfg(feature = "dim3")]
                 if ctx.use_twist {
-                    let builder = unsafe { &*ctx.twist_builders.add(chunk_id) };
-                    builder.apply_restitution(
-                        unsafe { &mut *ctx.twist_constraints.add(chunk_id) },
-                        solver_bodies,
-                    );
+                    unsafe { ctx.twist.chunk(chunk_id) }.apply_restitution(solver_bodies);
                 }
                 if !ctx.use_twist {
                     let builder = unsafe { &*ctx.coulomb_builders.add(chunk_id) };
@@ -879,11 +852,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                     let solver_bodies = unsafe { &mut (*ctx.velocity_solver).solver_bodies };
                     #[cfg(feature = "dim3")]
                     if ctx.use_twist {
-                        let builder = unsafe { &*ctx.twist_builders.add(chunk_id) };
-                        builder.apply_restitution(
-                            unsafe { &mut *ctx.twist_constraints.add(chunk_id) },
-                            solver_bodies,
-                        );
+                        unsafe { ctx.twist.chunk(chunk_id) }.apply_restitution(solver_bodies);
                     }
                     if !ctx.use_twist {
                         let builder = unsafe { &*ctx.coulomb_builders.add(chunk_id) };
@@ -938,7 +907,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
             let manifold_ids_of = |chunk_id: usize| -> [ContactRef; SIMD_WIDTH] {
                 #[cfg(feature = "dim3")]
                 if ctx.use_twist {
-                    return unsafe { (*ctx.twist_constraints.add(chunk_id)).manifold_id };
+                    return unsafe { ctx.twist.manifold_ids(chunk_id) };
                 }
                 unsafe { (*ctx.coulomb_constraints.add(chunk_id)).manifold_id }
             };
@@ -955,7 +924,7 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
                 }
                 #[cfg(feature = "dim3")]
                 if ctx.use_twist {
-                    unsafe { (*ctx.twist_constraints.add(chunk_id)).writeback_impulses(ctx.store) };
+                    unsafe { ctx.twist.chunk(chunk_id) }.writeback_impulses(ctx.store);
                 }
                 if !ctx.use_twist {
                     unsafe {
