@@ -93,6 +93,7 @@ impl Renderer {
                 decal_layers: batch.decal_layers,
                 deform: None,
                 fade: 0.0,
+                lod: crate::frame::DrawLod::ALL,
             });
             let base = Vec4::from_array(template.base_color);
             let draw = scratch.draws.len() as u32;

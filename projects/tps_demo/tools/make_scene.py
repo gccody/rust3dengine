@@ -18,9 +18,11 @@ Outputs:
 * prefabs/*.prefab.ron         player, red robot, bullet, effects
 """
 
+import functools
 import json
 import math
 import os
+import re
 import struct
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -53,6 +55,12 @@ GI_INTENSITY = 1.0
 
 LEVEL_PIECES = ["core", "structure", "props", "lights"]
 COLLISION = "assets/models/collision.glb"
+# Meshes of the level pieces from this many triangles draw through their
+# generated levels of detail (tools/make_assets.py LOD_MODELS): coarser ones
+# as they get smaller on screen, and reflection probe and irradiance captures
+# pick their own level by distance. Smaller meshes would gain little for the
+# selection a `lod` costs every frame. Godot gives every mesh levels.
+LOD_MIN_TRIANGLES = 1000
 
 # ------------------------------------------------------------------ math
 
@@ -124,6 +132,7 @@ def decompose(m):
 # ------------------------------------------------------------------ glTF
 
 
+@functools.lru_cache(maxsize=None)
 def gltf_doc(rel):
     data = open(os.path.join(ROOT, rel), "rb").read()
     n = struct.unpack("<I", data[12:16])[0]
@@ -163,6 +172,55 @@ def mesh_nodes(rel, with_path=False):
     for r in doc["scenes"][doc.get("scene", 0)]["nodes"]:
         visit(r, trs_matrix(), [])
     return out
+
+
+def has_lod_suffix(name):
+    """`name` ends in `_LOD<digits>` (case-insensitive)."""
+    base, _, suffix = name.rpartition("_")
+    return bool(base) and len(suffix) > 3 and suffix[:3].lower() == "lod" and suffix[3:].isdigit()
+
+
+def generated_lods(rel):
+    """{node index: [node index of LOD 1, 2, ...]} of the levels of detail the
+    model's import settings generate (empty without `lod_count`).
+
+    Mirrors `ember_renderer::mesh_process`: every node with a mesh that is
+    not a hand-made `_LOD<n>` level (nor the base of one) is a source, and
+    the generated nodes are appended after the file's nodes level by level,
+    so level k of source s is node `len(nodes) + (k - 1) * len(sources) + s`.
+    `crates/ember-runtime/tests/tps_demo.rs` checks the result against the
+    engine's own layout."""
+    settings = os.path.join(ROOT, rel + ".import.ron")
+    if not os.path.exists(settings):
+        return {}
+    m = re.search(r"\blod_count:\s*(\d+)", open(settings).read())
+    count = min(int(m.group(1)), 4) if m else 0
+    if count == 0:
+        return {}
+    doc = gltf_doc(rel)
+    nodes = doc["nodes"]
+    parent = {}
+    for i, node in enumerate(nodes):
+        for c in node.get("children", []):
+            parent[c] = i
+    name = lambda i: nodes[i].get("name", "")
+    taken = {(parent.get(i), name(i).rpartition("_")[0].lower()) for i in range(len(nodes)) if has_lod_suffix(name(i))}
+    sources = [
+        i for i, node in enumerate(nodes)
+        if "mesh" in node and doc["meshes"][node["mesh"]]["primitives"]
+        and not has_lod_suffix(name(i)) and (parent.get(i), name(i).lower()) not in taken
+    ]
+    return {src: [len(nodes) + (k - 1) * len(sources) + s for k in range(1, count + 1)]
+            for s, src in enumerate(sources)}
+
+
+def triangles(rel, node):
+    doc = gltf_doc(rel)
+    total = 0
+    for prim in doc["meshes"][doc["nodes"][node]["mesh"]]["primitives"]:
+        accessor = prim.get("indices", prim["attributes"]["POSITION"])
+        total += doc["accessors"][accessor]["count"] // 3
+    return total
 
 
 # ------------------------------------------------------------------ RON
@@ -290,6 +348,7 @@ def level(doc, root):
     for piece in LEVEL_PIECES:
         path = f"assets/models/{piece}.glb"
         group = doc.add(piece.capitalize(), geometry)
+        lods = generated_lods(path)
         for i, name, m, node_path, mats in mesh_nodes(path, with_path=True):
             e = doc.add(name, group).place(m)
             if "light_shafts" in mats:
@@ -305,6 +364,14 @@ def level(doc, root):
                 e.parts["script"] = '(path: "scripts/billboard.spk")'
             else:
                 e.parts["mesh_renderer"] = gltf_mesh(path, i)
+                if i in lods and triangles(path, i) >= LOD_MIN_TRIANGLES:
+                    # Each level takes over at half the screen size of the one
+                    # before (instantiated models' default). Godot's mesh levels
+                    # switch without a cross-fade, and so do these.
+                    levels = ", ".join(
+                        f'(mesh: Gltf(path: "{path}", node: {n}), screen_size: {f(0.5 ** (k + 1))})'
+                        for k, n in enumerate(lods[i]))
+                    e.parts["lod"] = f"(levels: [{levels}], fade_time: 0.0)"
 
     colliders = doc.add("Colliders", root)
     for c in lvl["colliders"]:

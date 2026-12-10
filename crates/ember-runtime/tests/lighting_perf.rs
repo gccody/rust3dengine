@@ -519,6 +519,106 @@ fn tps_demo_dynamic_gi_cost() {
     );
 }
 
+/// Realtime reflection probes on the TPS demo's level (`projects/tps_demo`): its three
+/// probes (inactive in the shipped level) switched on and to `Realtime` (six faces per frame each), frame times at 1280 x 720 with
+/// a face budget of 0 (no refresh) and 6, 12 and 18 faces per frame. The difference per
+/// face is what a face of a realtime probe costs. The numbers in `docs/renderer.md`
+/// ("Reflection probes") come from here.
+#[test]
+#[ignore = "performance measurement"]
+fn tps_demo_probe_face_cost() {
+    use ember_runtime::core::render_features::{ProbeUpdate, ReflectionProbe};
+    let Ok(ctx) = GpuContext::new_headless() else {
+        println!("no GPU adapter");
+        return;
+    };
+    let (w, h) = (1280, 720);
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/tps_demo");
+    let text = std::fs::read_to_string(dir.join("scenes/level.scene.ron")).unwrap();
+    let scene = SceneFile::from_ron(&text).unwrap();
+    let mut world = scene.to_world().unwrap();
+    world.update_global_transforms();
+    let assets = FsAssetSource::new(&dir);
+    let probes: Vec<EntityId> = world
+        .entities()
+        .into_iter()
+        .filter(|&e| world.get::<ReflectionProbe>(e).is_some())
+        .collect();
+    assert!(!probes.is_empty(), "the level has reflection probes");
+    // The level ships them switched off (their group is inactive).
+    for &p in &probes {
+        if let Some(parent) = world.parent(p) {
+            world.set_active(parent, true).unwrap();
+        }
+    }
+    for &p in &probes {
+        let mut probe = world.get_mut::<ReflectionProbe>(p).unwrap();
+        probe.update = ProbeUpdate::Realtime;
+        probe.faces_per_frame = 6;
+    }
+    let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("perf target"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    let camera = game_camera(&world);
+    let mut frame = |s: &SceneSettings| {
+        let t = Instant::now();
+        renderer.render(&ctx, &world, s, &assets, camera, &[], &[], &[], &view, w, h);
+        let cpu = t.elapsed();
+        ctx.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        (cpu, t.elapsed())
+    };
+    let median = |mut v: Vec<Duration>| {
+        v.sort();
+        v[v.len() / 2].as_secs_f64() * 1e3
+    };
+    println!(
+        "tps_demo at {w}x{h}, {} probes Realtime (median of 60 frames, waited for):",
+        probes.len()
+    );
+    // Loads the level and captures every probe once.
+    let mut s = scene.settings.clone();
+    s.environment.reflection_probes.face_budget = 24;
+    for _ in 0..30 {
+        frame(&s);
+    }
+    let mut base = None;
+    for budget in [0, 6, 12, 18] {
+        let mut s = scene.settings.clone();
+        s.environment.reflection_probes.face_budget = budget;
+        for _ in 0..20 {
+            frame(&s);
+        }
+        let (cpu, wall): (Vec<_>, Vec<_>) = (0..60).map(|_| frame(&s)).unzip();
+        let (cpu, wall) = (median(cpu), median(wall));
+        let per_face = base.map_or(String::new(), |(c, f): (f64, f64)| {
+            format!(
+                " (per face: CPU {:.2} ms, frame {:.2} ms)",
+                (cpu - c) / f64::from(budget),
+                (wall - f) / f64::from(budget)
+            )
+        });
+        println!("  {budget:>2} faces per frame: CPU {cpu:.2} ms, frame {wall:.2} ms{per_face}");
+        if budget == 0 {
+            base = Some((cpu, wall));
+        }
+    }
+}
+
 /// An asset source with one more file than `inner` (in memory).
 #[derive(Debug)]
 struct WithFile<'a> {

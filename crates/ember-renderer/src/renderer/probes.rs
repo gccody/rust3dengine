@@ -293,8 +293,9 @@ impl Renderer {
     /// Captures a reflection probe at `position`: renders `frame`'s draws and lights in all
     /// six directions into `resolution`² cube faces (clamped to
     /// [`PROBE_RESOLUTION_RANGE`], rounded to a power of two) and prefilters them like the
-    /// sky. The frame's camera, debug view, particles, lines and probes are ignored; its
-    /// draws are used as given (the caller's culling and level-of-detail choices apply).
+    /// sky. The frame's camera, debug view, particles, lines and probes are ignored. Each
+    /// face culls the draws for itself and draws the levels of detail whose capture range
+    /// holds `position` ([`crate::DrawLod`]); shadows use the `main` draws.
     ///
     /// The work is submitted to the GPU and not waited for, but it is still about six
     /// frames of rendering: capture on load and on change, not every frame.

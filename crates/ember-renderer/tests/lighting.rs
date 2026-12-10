@@ -8,7 +8,7 @@ mod common;
 use common::*;
 use ember_renderer::glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use ember_renderer::{
-    AreaLightDesc, AreaLightShape, BakeStatus, CameraDesc, DirectionalLightDesc, DrawItem,
+    AreaLightDesc, AreaLightShape, BakeStatus, CameraDesc, DirectionalLightDesc, DrawItem, DrawLod,
     FrameDesc, GpuContext, IrradianceBakeSettings, IrradianceRelightRequest, IrradianceRelightStep,
     IrradianceSurfaceData, IrradianceVolumeData, IrradianceVolumeDesc, MaterialParams, MeshData,
     MeshHandle, PointLightDesc, RenderSettings, Renderer, SpotLightDesc, Tonemapper,
@@ -830,6 +830,100 @@ fn relights_match_bakes_of_local_lights_sky_fog_and_emissive_surfaces() {
     // Measured on an RTX 3080 with three-word texels: 2.1% on the worst probe, 0.15% on
     // average.
     assert!(max < 0.03 && mean < 0.005, "max {max}, mean {mean}");
+}
+
+/// Captures draw the levels of detail chosen for their own position: the frame's view
+/// draws only `main` draws, irradiance bakes and dynamic volumes' surface captures the
+/// draws whose capture range holds each probe.
+#[test]
+fn captures_pick_levels_of_detail_from_their_own_position() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(1.0));
+    let mut items = room(cube, false);
+    let center = Vec3::new(0.0, 2.0, 0.0);
+    // One glowing block drawn three ways: red for the frame's view only, green for
+    // captures closer than 3 m, blue for those farther away.
+    let glow = |color: Vec3, lod: DrawLod| DrawItem {
+        lod,
+        ..slab(
+            cube,
+            center,
+            Vec3::splat(0.6),
+            MaterialParams {
+                emissive: color,
+                emissive_strength: 4.0,
+                ..gray(0.0, 0.8)
+            },
+        )
+    };
+    let split = 3.0;
+    let never = DrawLod {
+        main: true,
+        center,
+        near: f32::INFINITY,
+        far: f32::INFINITY,
+    };
+    let near = DrawLod {
+        main: false,
+        center,
+        near: 0.0,
+        far: split,
+    };
+    let far = DrawLod {
+        main: false,
+        center,
+        near: split,
+        far: f32::INFINITY,
+    };
+    items.push(glow(Vec3::X, never));
+    items.push(glow(Vec3::Y, near));
+    items.push(glow(Vec3::Z, far));
+    let settings = dark_settings();
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 2.0, 4.0), center, 1.0, 0.05, 100.0);
+    let frame = FrameDesc {
+        draws: &items,
+        ..FrameDesc::new(camera, &settings)
+    };
+    let seen = render(&mut renderer, &ctx, &frame, 64, 64).mean_rgb(32, 32, 2);
+    assert!(
+        seen.x > 100.0 && seen.y < 5.0 && seen.z < 5.0,
+        "the view draws its own level: {seen}"
+    );
+    let counts = [4, 3, 4];
+    // Each probe saw the level of its distance from the block (and some of the other
+    // through the walls the other probes lit in the second bounce), never the view's.
+    let check = |data: &IrradianceVolumeData, what: &str| {
+        let (mut close, mut distant) = (0, 0);
+        for z in 0..counts[2] {
+            for y in 0..counts[1] {
+                for x in 0..counts[0] {
+                    let unit = IrradianceVolumeData::probe_position(counts, x, y, z);
+                    let position = interior().transform_point3(unit);
+                    let light = data.probes[data.probe_index(x, y, z)].coefficients[0];
+                    let total = light.x + light.y + light.z;
+                    assert!(total > 0.0, "{what}: probe {x} {y} {z} sees the block");
+                    assert!(light.x < 0.02 * total, "{what}: {light} at {position}");
+                    if position.distance(center) < split {
+                        close += 1;
+                        assert!(light.y > 3.0 * light.z, "{what}: {light} at {position}");
+                    } else {
+                        distant += 1;
+                        assert!(light.z > 3.0 * light.y, "{what}: {light} at {position}");
+                    }
+                }
+            }
+        }
+        assert!(close > 0 && distant > 0, "{close} {distant}");
+    };
+    let baked = bake(&ctx, &mut renderer, &frame, counts, interior());
+    check(&baked, "bake");
+    // A dynamic volume's surface captures (all its probes in one batch) choose per probe.
+    let volume = renderer.create_irradiance_volume(&ctx, &baked).unwrap();
+    relight(&ctx, &mut renderer, &frame, volume);
+    let relit = renderer.read_irradiance_volume(&ctx, volume).unwrap();
+    check(&relit, "relight");
 }
 
 #[test]

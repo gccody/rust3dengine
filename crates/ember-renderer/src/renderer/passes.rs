@@ -844,6 +844,14 @@ impl Renderer {
         // probes at once: it culls by the box around all of them (each face by its own
         // frustum later, see `gi_surface.rs`).
         let frustum = self.gi.surface_cull.unwrap_or(view.frustum);
+        // A capture face draws the levels of detail chosen for its capture point; a surface
+        // capture those of any of its probes (each probe picks its own, see
+        // `gi_surface.rs`).
+        let capture = self.capturing;
+        let eyes = self
+            .gi
+            .surface_eyes
+            .unwrap_or((view.position, view.position));
         // The next due draw, as a position in `redo` (ascending draw indices).
         let mut due = 0;
         // One pass: each draw is prepared (when it is due) and culled for the view. A
@@ -859,7 +867,7 @@ impl Renderer {
         for step in 0..culled_draws {
             let slot = if patching { redo[step] as usize } else { step };
             let redone = redo.get(due).is_some_and(|&index| index as usize == slot);
-            let prepared = match redo.get(due) {
+            match redo.get(due) {
                 Some(&index) if index as usize == slot => {
                     let culled = deform_cull[due];
                     due += 1;
@@ -881,16 +889,18 @@ impl Renderer {
                         &mut bad_deform,
                     );
                     scratch.prepared[index as usize] = prepared;
-                    prepared
                 }
-                _ => scratch.prepared[slot],
-            };
-            let Some(prepared) = prepared else {
+                _ => {}
+            }
+            // Read in place: most draws of a capture face are culled, and the prepared
+            // draws are large.
+            let Some(prepared) = &scratch.prepared[slot] else {
                 continue;
             };
             let sort = prepared.sort;
             scratch.any_deformed |= sort.deformed;
-            if frustum.intersects_aabb(&prepared.world) {
+            let captured = !capture || prepared.lod.captured_within(eyes.0, eyes.1);
+            if captured && frustum.intersects_aabb(&prepared.world) {
                 if wireframe {
                     scratch.drawn_meshes.push(sort.mesh);
                 }
@@ -1085,15 +1095,23 @@ impl Renderer {
             samples,
         } = request;
         let item = &frame.draws[index as usize];
+        // The frame's own view draws only its chosen levels of detail (captures pick
+        // theirs by distance, see `DrawLod`).
         let mesh = self
             .meshes
             .get(item.mesh.index, item.mesh.generation)
-            .filter(|m| m.index_count > 0 && item.transform.is_finite());
+            .filter(|m| {
+                m.index_count > 0 && item.transform.is_finite() && (item.lod.main || self.capturing)
+            });
         let Some((mesh, aabb)) = mesh.and_then(|m| Some((m, m.aabb?))) else {
             scratch.draws[index as usize] = bytemuck::Zeroable::zeroed();
             return None;
         };
         let mut gpu_draw = GpuDraw::new(item);
+        if self.capturing {
+            // Captures draw the level of their own choice whole.
+            gpu_draw.toon[3] = 0.0;
+        }
         // Determinant signs of the joints the mesh uses: (any positive, any negative).
         let mut joint_signs = (true, false);
         let (local, deformed) = match (&mesh.deform, item.deform) {
@@ -1175,8 +1193,10 @@ impl Renderer {
         let outline = item.material.stylized.has_outline()
             && mesh.closed
             && item.material.alpha_mode == AlphaMode::Opaque;
-        // Blended surfaces cast no shadow; masked ones cast cut-out shadows.
-        let caster = (item.cast_shadows && !blend).then(|| {
+        // Blended surfaces cast no shadow; masked ones cast cut-out shadows. Of the levels
+        // of detail, the frame's own view's choice casts (in captures too: their shadow
+        // maps serve every face).
+        let caster = (item.cast_shadows && !blend && item.lod.main).then(|| {
             // Shadow batches ignore the material's culling mode: closed meshes cull the faces
             // towards the light (same silhouette, half the work), open ones render both
             // (`double_sided`) unless the draw asks for single-sided shadows, which cull the
@@ -1222,6 +1242,7 @@ impl Renderer {
             blend,
             outline,
             caster,
+            lod: item.lod,
         })
     }
 

@@ -93,27 +93,27 @@ Remaining after the r4-gameplay fixes:
 
 ## Engine (from merged branches' own notes)
 
-* Rendering: captures (reflection probe faces, irradiance bakes and dynamic
-  relights) draw the main view's extracted draws, so `Lod` components keep
-  the level, and the `cull_distance` / `cull_screen_size` culling, chosen
-  for the main camera: a probe far from the camera captures coarse levels
-  and misses objects culled for the camera, one next to it captures fine
-  ones. The renderer culls each face by its frustum but knows nothing of
-  LOD. Choosing per capture point needs a draw list per capture: either the
-  runtime extracts one per capture position (its own `LodView`, losing the
-  capture storage's draw reuse, which follows the main list's revisions), or
-  the runtime emits every level of a `Lod` entity with a capture-only flag
-  and distance range (its screen-size thresholds turned into distances at
-  90°), which the renderer's per-face culling applies while the main view
-  keeps its hysteresis and fades. Few scenes have `Lod` (none in tps_demo,
-  one rock in the sandbox), so nothing is measured to gain yet (still the
-  case on 2026-12-09).
+* Rendering: captures choose levels of detail from their own position
+  (2026-12-09; `DrawItem::lod`, see `docs/renderer.md`, *Levels of detail in
+  captures*). Left: (1) the levels of deforming (skinned, morphed) and
+  custom-shaded `Lod` objects are not sent to captures, which draw the
+  camera's level of them; (2) every level is a draw each capture face walks
+  (tps_demo: 6,682 draws instead of 2,996), so a capture face costs about
+  0.05 ms more CPU and the 6 x 3 x 6 bake 15-18% more time (290 → 333-343
+  ms); a per-capture list of the draws in range would avoid it; (3) the fast extraction path
+  spends ~0.25 µs per `Lod` entity a frame choosing the camera's level (two
+  hash lookups: the draw cache and the hysteresis memory), +0.13 ms for
+  tps_demo's 516 under load; a dense per-entity
+  LOD table next to the retained entities would cut it; (4) the
+  simplifier stalls near 40% of the triangles on tps_demo's hard-edged
+  meshes (2.8 vertices per triangle: seams only collapse along themselves),
+  so its models generate two levels.
   Per-face cost: a capture face costs ~0.65 ms of CPU on tps_demo
   (culling every draw for its own view, recording ~0.26 ms, wgpu's
   validation in `finish` ~0.49 ms, submitting ~0.11 ms). Dynamic
   irradiance volumes' surface captures no longer pay it per face (64
-  probes per pass, ~0.2 ms of CPU per probe), but their GPU vertex work,
-  ~0.7 ms per probe, would gain from capture LOD as well. The
+  probes per pass, ~0.2 ms of CPU per probe); their GPU vertex work
+  dropped from ~0.75 to ~0.43 ms per probe with capture LOD on tps_demo. The
   draws already skip redundant pipeline, material and buffer changes, so
   fewer commands means fewer draws or render bundles. Bundles are not
   validated once in wgpu 30: executing one still costs `finish` about 40%
@@ -139,10 +139,10 @@ Remaining after the r4-gameplay fixes:
 * Dynamic irradiance volumes: surface captures are batched (64 probes per
   render pass), packed in three words per texel and saved with the bake
   (`.surfaces`), and sun shadows use the bake's cascades. Left: (1) a
-  surface capture is now GPU vertex work, ~0.7 ms per probe on tps_demo
-  (overdraw outside a tile measured as nothing), so `Realtime` refreshes
-  still cost ~2 ms of frame per probe; only drawing less helps (capture
-  LOD and culling, the item above, or a shorter capture distance than the
+  surface capture is GPU vertex work, ~0.43 ms per probe on tps_demo with
+  capture LOD (~0.75 ms before; overdraw outside a tile measured as
+  nothing), so `Realtime` refreshes still cost ~1.2 ms of frame per
+  probe; only drawing less helps (a shorter capture distance than the
   camera's far plane); (2) where a probe's own sun cascade does not reach
   a texel from the box's centre a coarser one stands in (2.8% on one probe
   of the test room); a volume much larger than the shadow distance would

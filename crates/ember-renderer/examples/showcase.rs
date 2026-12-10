@@ -82,6 +82,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             decal_layers: ember_renderer::DEFAULT_DECAL_LAYERS,
             deform: None,
             fade: 0.0,
+            lod: ember_renderer::DrawLod::ALL,
         });
     };
     add(
