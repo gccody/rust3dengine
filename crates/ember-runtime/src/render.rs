@@ -18,6 +18,10 @@
 //! level standing still costs almost nothing to extract and prepare. Entities that start
 //! or stop being drawn are spliced into the list (removed draws leave holes that later
 //! ones fill), so spawning one entity into such a level costs what that entity costs.
+//! When the change log cannot tell (a crowd's bones turn it stale every frame), the
+//! world's content log still can: only the entities that changed anything but their
+//! transforms are redone, the other kept draws just take their new matrices, and the
+//! skinned ones keep their palette reservations ([`DeformFrame::keep`]).
 //!
 //! Skinned glTF meshes ([`Skin`] component) get their joint palette built
 //! here from the joint entities' world transforms and the asset's inverse
@@ -471,7 +475,25 @@ struct SkinJob {
     /// The ECS handles of the skin's joints, kept between frames (see
     /// [`DeformFrame::pose`]).
     handles: Vec<hecs::Entity>,
+    /// No draw uses the slice any more (see [`DeformFrame::release`]): not posed.
+    released: bool,
 }
+
+/// One morphed draw's weights, reserved during extraction: kept so a frame that keeps last
+/// frame's reservations (see [`DeformFrame::keep`]) reads them again in place.
+#[derive(Debug)]
+struct MorphJob {
+    /// First entry in `DeformFrame::morph_weights`.
+    offset: usize,
+    /// The entity whose `MorphWeights` override the asset's.
+    entity: EntityId,
+    model: Arc<ImportedModel>,
+    /// The mesh node (its default weights, one per morph target).
+    node: usize,
+}
+
+/// [`SkinJob`] index of a [`RetainedEntity`] without one.
+const NO_SKIN_JOB: u32 = u32::MAX;
 
 /// [`ember_animation::joint_palette_into`] in the renderer's layout: fills `out` with
 /// `inverse(mesh_world) · joint_world(i) · inverse_bind[i]` as [`JointMatrix`]es (the top
@@ -504,11 +526,26 @@ fn joint_palette_into(
 }
 
 /// One entity to draw, as the extraction gathers it: id, mesh renderer, world matrix
-/// (render pose), level of detail, and whether it has a `Skin`.
-type Renderable<'w> = (EntityId, &'w MeshRenderer, Mat4, Option<&'w Lod>, bool);
+/// (render pose), level of detail, whether it has a `Skin`, and its ECS handle.
+type Renderable<'w> = (
+    EntityId,
+    &'w MeshRenderer,
+    Mat4,
+    Option<&'w Lod>,
+    bool,
+    hecs::Entity,
+);
 
 /// The joint palettes and morph weights of a frame's deformed draws: reserved per draw
 /// during the extraction, the palettes filled after it, many skins at once.
+///
+/// An extraction that keeps its draws also keeps last frame's reservations
+/// ([`Self::keep`]) instead of making them again one entity after the other: each draw's
+/// `Deform` stays valid, the skins only get their mesh's new world matrix and the morph
+/// weights are read again in place. Entities extracted again (edited, spawned) reserve
+/// behind the kept ones, and the slices of those that were extracted again or stopped
+/// being drawn are released: no longer posed, left in place until released slices make up
+/// a quarter of the reservations, when they are all made again in order.
 #[derive(Debug, Default)]
 struct DeformFrame {
     /// The frame's joint palettes. The vector keeps its length between frames (only the
@@ -525,6 +562,15 @@ struct DeformFrame {
     /// frame's [`SkinJob`]s and back (see [`Self::pose`]).
     skin_handles: Vec<(EntityId, Vec<hecs::Entity>)>,
     morph_weights: Vec<f32>,
+    /// The morphed draws whose weights `morph_weights` holds.
+    morph_jobs: Vec<MorphJob>,
+    /// The reservations can be kept by the next extraction: none was made by a volatile
+    /// entity, which reserves again every frame (kept frames would pile up its slices).
+    reusable: bool,
+    /// This extraction keeps last frame's reservations (see [`Self::keep`]).
+    keeping: bool,
+    /// Kept entities whose reservations were released since they were last all made.
+    released: usize,
 }
 
 impl DeformFrame {
@@ -533,6 +579,80 @@ impl DeformFrame {
         self.joint_len = 0;
         self.skin_jobs.clear();
         self.morph_weights.clear();
+        self.morph_jobs.clear();
+        self.keeping = false;
+        self.reusable = true;
+        self.released = 0;
+    }
+
+    /// Starts an extraction that keeps last frame's reservations if they can be kept
+    /// (returns whether it does), else forgets them. Kept morph weights are read again
+    /// from `world`; the skins' mesh matrices are set by [`Self::move_skin`].
+    fn keep(&mut self, world: &World) -> bool {
+        let reservations = self.skin_jobs.len() + self.morph_jobs.len();
+        if !self.reusable || self.released > reservations / 4 + 4 {
+            self.reset();
+            return false;
+        }
+        self.keeping = true;
+        for job in &self.morph_jobs {
+            let Some(n) = job.model.nodes.get(job.node) else {
+                continue;
+            };
+            let custom = world.get::<MorphWeights>(job.entity);
+            let custom = custom.as_ref().map_or(&[][..], |w| w.0.as_slice());
+            if let Some(out) = self
+                .morph_weights
+                .get_mut(job.offset..job.offset + n.weights.len())
+            {
+                for (i, w) in out.iter_mut().enumerate() {
+                    *w = custom.get(i).copied().unwrap_or(n.weights[i]);
+                }
+            }
+        }
+        true
+    }
+
+    /// Gives a kept skin job its mesh's world matrix this frame.
+    fn move_skin(&mut self, job: u32, mesh_world: Mat4) {
+        if let Some(job) = self.skin_jobs.get_mut(job as usize) {
+            job.mesh_world = mesh_world;
+        }
+    }
+
+    /// Notes that an entity reserved deformation (`cached`: its draws are cached, so it
+    /// can keep the reservation next frame). A volatile entity reserves again every
+    /// frame, so the next extraction makes them all again instead of keeping them.
+    fn note_reserved(&mut self, cached: bool) {
+        if !cached {
+            self.reusable = false;
+        }
+    }
+
+    /// Releases a kept entity's reservations (its skin's job, [`NO_SKIN_JOB`] if none):
+    /// it was extracted again or stopped being drawn, so no draw uses them any more.
+    fn release(&mut self, skin_job: u32) {
+        if !self.keeping {
+            return;
+        }
+        if let Some(job) = self.skin_jobs.get_mut(skin_job as usize) {
+            job.released = true;
+        }
+        self.released += 1;
+    }
+
+    /// The number of reservations made so far, to tell afterwards whether an entity made
+    /// one (see [`Self::reserved_since`]).
+    fn mark(&self) -> (usize, usize) {
+        (self.skin_jobs.len(), self.morph_jobs.len())
+    }
+
+    /// Whether reservations were made since `mark`, and the index of the first skin job
+    /// made since ([`NO_SKIN_JOB`] if none).
+    fn reserved_since(&self, mark: (usize, usize)) -> (bool, u32) {
+        let skinned = self.skin_jobs.len() > mark.0;
+        let job = if skinned { mark.0 as u32 } else { NO_SKIN_JOB };
+        (skinned || self.morph_jobs.len() > mark.1, job)
     }
 
     /// The skinning palette and morph weights of a glTF mesh entity, appended to the frame
@@ -570,6 +690,7 @@ impl DeformFrame {
                 skin: skin_index,
                 // Handed over by `pose`.
                 handles: Vec::new(),
+                released: false,
             });
             self.joint_len += count;
             if self.joint_matrices.len() < self.joint_len {
@@ -589,6 +710,12 @@ impl DeformFrame {
             self.morph_weights
                 .extend((0..targets).map(|i| custom.get(i).copied().unwrap_or(n.weights[i])));
             deform.weight_count = (self.morph_weights.len() - start) as u32;
+            self.morph_jobs.push(MorphJob {
+                offset: start,
+                entity: id,
+                model: Arc::clone(model),
+                node,
+            });
         }
         (deform.joint_count > 0 || deform.weight_count > 0).then_some(deform)
     }
@@ -613,6 +740,10 @@ impl DeformFrame {
         let globals = world.ecs().view::<(&Uid, &GlobalTransform)>();
         let skins = world.ecs().view::<&Skin>();
         let pose = |job: &mut SkinJob, out: &mut [JointMatrix]| {
+            if job.released {
+                // No draw reads it.
+                return;
+            }
             // The slice holds last frame's values: every entry is written.
             let joints = world.handle(job.entity).and_then(|e| skins.get(e));
             let (Some(skin), Some(joints)) = (job.model.skins.get(job.skin), joints) else {
@@ -730,18 +861,28 @@ impl DeformFrame {
 /// Entities spawned and despawned every frame (projectiles, effects) then reuse the same
 /// slots, and the renderer prepares only their draws. Once holes make up more than a
 /// quarter of the list, the next extraction is a full one, which packs the list again.
+///
+/// When the change log cannot tell what changed (a crowd's bones, more than half the
+/// world, turn it stale every frame; a moved level root), the world's content log
+/// ([`World::content_changes_since`]) usually can: only its entities (and the subtrees
+/// of those whose edit reaches them) and the volatile ones are extracted again, and every
+/// other kept entity only takes its new world matrix ([`Edits::Content`]). The list
+/// stays kept, and with it everything the renderer derived from it.
 #[derive(Debug)]
 struct RetainedDraws {
     /// Where the next extraction reads the change log from (see
     /// [`World::changes_since_for_globals`]).
     cursor: ember_core::ChangeCursor,
+    /// Where the next extraction reads the content log from (see
+    /// [`World::content_changes_since`]).
+    contents: ember_core::ContentCursor,
     /// The view the draws were extracted for.
     view: LodView,
     /// [`SceneRenderer::draw_epoch`] when they were extracted.
     epoch: u64,
     /// Every drawn entity in ascending id order, with its slice of the draws.
     entities: Vec<RetainedEntity>,
-    /// The volatile entities, ascending.
+    /// The volatile entities ([`DrawKind::volatile`]), ascending.
     volatile: Vec<EntityId>,
     /// Number of mesh draws, holes included (the mesh particles' draws follow).
     mesh_draws: usize,
@@ -804,6 +945,47 @@ fn hole() -> DrawItem {
 /// [`RetainedEntity::count`] of an entity removed from the list during an extraction.
 const REMOVED: u32 = u32::MAX;
 
+/// What an incremental extraction learned changed since the last one (see
+/// [`SceneRenderer::redo_entities`]).
+#[derive(Clone, Copy, Debug)]
+enum Edits<'a> {
+    /// The change log's entities (ascending): only these, the subtrees that follow them
+    /// and the volatile entities may have changed.
+    Logged(&'a [EntityId]),
+    /// The change log cannot tell (a crowd's bones moved): any world transform may have
+    /// changed, anything else only for the content log's entities.
+    Content(&'a ember_core::ContentChanges),
+}
+
+/// How an incremental extraction went (see [`SceneRenderer::extract_changes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Redo {
+    /// The retained draws are this frame's.
+    Done,
+    /// Declined before changing anything: most of the world changed.
+    TooMany,
+    /// Done, but holes make up too much of the list: a full extraction packs it.
+    Fragmented,
+}
+
+/// The index of the entity `id` in `entities` (ascending ids), searched from `from` on
+/// with growing steps: walking a sorted list of ids through the entities costs
+/// O(log distance) per id, so a few ids among many entities and many ids among as many
+/// both cost little.
+fn gallop(entities: &[RetainedEntity], from: usize, id: EntityId) -> Option<usize> {
+    let rest = entities.get(from..)?;
+    let mut end = 1;
+    while end < rest.len() && rest[end - 1].id < id {
+        end = (end * 2).min(rest.len());
+    }
+    let start = end / 2;
+    let end = end.min(rest.len());
+    rest[start..end]
+        .binary_search_by_key(&id, |e| e.id)
+        .ok()
+        .map(|i| from + start + i)
+}
+
 /// Merges `added` (ascending ids, none of them in `entities`) into `entities` (ascending
 /// ids) through `spare`, which keeps its capacity between frames.
 fn merge_by_id(
@@ -832,8 +1014,33 @@ struct RetainedEntity {
     id: EntityId,
     first: u32,
     count: u32,
-    /// Extracted again every frame (see [`SceneRenderer::extract_renderable`]).
-    volatile: bool,
+    /// Its ECS handle when it was extracted (checked against its id before use).
+    handle: hecs::Entity,
+    /// How its draws are made again (see [`SceneRenderer::extract_renderable`]).
+    kind: DrawKind,
+    /// Its skin's [`SkinJob`] in the frame's deformation ([`NO_SKIN_JOB`]: none).
+    skin_job: u32,
+}
+
+/// How an entity's draws are made again by the next extraction (see [`RetainedDraws`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrawKind {
+    /// Cached rigid draws: only their world matrix follows the entity while its content
+    /// (mesh renderer, activation) stays.
+    Rigid,
+    /// Cached deformed draws: their world matrix and deformation (reserved every frame)
+    /// follow the entity.
+    Deformed,
+    /// Resolved again every frame: levels of detail (they follow the camera) and custom
+    /// shaders (never cached).
+    Volatile,
+}
+
+impl DrawKind {
+    /// Extracted again every frame even when the entity is not edited.
+    fn volatile(self) -> bool {
+        self != Self::Rigid
+    }
 }
 
 /// How the extracted draws differ from the previous extraction's, for the renderer (see
@@ -1914,21 +2121,41 @@ impl SceneRenderer {
             .filter(|r| r.view == view && r.epoch == self.draw_epoch);
         // Edits of more than half the world: everything again. Measured against the whole
         // world, not the drawn entities: animated skeletons edit hundreds of bones a frame
-        // that are not drawn and cost the incremental path a lookup each (a crowd whose
-        // bones are most of the world still takes the full path).
+        // that are not drawn and cost the incremental path a lookup each.
         let limit = retained.map_or(0, |_| world.len() / 2 + 64);
         let (changes, cursor) = world.changes_since_for_globals(retained.map(|r| r.cursor), limit);
-        let incremental = match changes {
-            ember_core::Changes::Entities(ids) if retained.is_some() => {
-                self.extract_changes(ctx, world, assets, camera, &inactive, &ids)
+        // What changed besides transforms. A crowd's bones turn the change log stale every
+        // frame; the content log still tells which entities changed anything but their
+        // matrices, and the other kept draws only take their new matrices.
+        let (contents, content_cursor) =
+            world.content_changes_since(retained.map(|r| r.contents), limit);
+        let mut redo = Redo::TooMany;
+        if retained.is_some() {
+            if let ember_core::Changes::Entities(ids) = &changes {
+                redo =
+                    self.extract_changes(ctx, world, assets, camera, &inactive, Edits::Logged(ids));
             }
-            _ => false,
-        };
-        if !incremental {
+            if redo == Redo::TooMany
+                && let Some(contents) = &contents
+            {
+                redo = self.extract_changes(
+                    ctx,
+                    world,
+                    assets,
+                    camera,
+                    &inactive,
+                    Edits::Content(contents),
+                );
+            }
+        }
+        if redo != Redo::Done {
             self.extract_all(ctx, world, assets, camera, &inactive, view);
         }
         match (cursor, &mut self.retained) {
-            (Some(cursor), Some(retained)) => retained.cursor = cursor,
+            (Some(cursor), Some(retained)) => {
+                retained.cursor = cursor;
+                retained.contents = content_cursor;
+            }
             _ => self.retained = None,
         }
         self.deform_frame
@@ -2053,6 +2280,7 @@ impl SceneRenderer {
         let gather = ember_core::profiler::scope("extract: renderables");
         // Borrowed straight from the world: nothing is cloned per frame.
         let mut query = world.ecs().query::<(
+            hecs::Entity,
             &Uid,
             &MeshRenderer,
             Option<&GlobalTransform>,
@@ -2061,10 +2289,10 @@ impl SceneRenderer {
         )>();
         let mut renderables: Vec<Renderable<'_>> = query
             .iter()
-            .filter(|(u, mr, ..)| mr.visible && !inactive.contains(&u.0))
-            .map(|(u, mr, g, lod, skinned)| {
+            .filter(|(_, u, mr, ..)| mr.visible && !inactive.contains(&u.0))
+            .map(|(e, u, mr, g, lod, skinned)| {
                 let transform = g.map_or(Mat4::IDENTITY, GlobalTransform::matrix);
-                (u.0, mr, transform, lod, skinned)
+                (u.0, mr, transform, lod, skinned, e)
             })
             .collect();
         renderables.sort_by_key(|r| r.0);
@@ -2078,7 +2306,7 @@ impl SceneRenderer {
             // Whether an entity or one of its ancestors has a render pose, memoized
             // along the parent chains.
             let mut memo: IdMap<bool> = IdMap::default();
-            for (id, _, transform, _, _) in &mut renderables {
+            for (id, _, transform, ..) in &mut renderables {
                 if posed_in_chain(world, *id, &posed, &mut memo) {
                     *transform = render_transform(world, *id).matrix();
                 }
@@ -2086,9 +2314,9 @@ impl SceneRenderer {
         }
         // Which cached draws are still valid: a comparison per entity, on the thread pool
         // for large scenes (it reads only the world and the cache). Valid entries are
-        // marked as used.
+        // marked as used. (Frames that keep their draws skip this: see `redo_entities`.)
         let (cache, epoch, now) = (&self.draw_cache, self.draw_epoch, self.extract_count);
-        let valid = |&(id, mr, _, lod, _): &Renderable<'_>| {
+        let valid = |&(id, mr, _, lod, ..): &Renderable<'_>| {
             let cached = cache
                 .get(&id)
                 .filter(|c| lod.is_none() && c.epoch == epoch && c.mesh_renderer == *mr)?;
@@ -2122,21 +2350,28 @@ impl SceneRenderer {
             // The fill each draw comes from.
             let mut owners: Vec<u32> = Vec::with_capacity(renderables.len());
             let mut total = 0usize;
-            for (&(id, _, transform, _, skinned), cached) in renderables.iter().zip(&hits) {
+            for (&(id, _, transform, _, skinned, handle), cached) in renderables.iter().zip(&hits) {
                 let Some(cached) = *cached else { continue };
+                let mark = self.deform_frame.mark();
                 let deform = cached.deform.as_ref().and_then(|(model, node)| {
                     self.deform_frame
                         .reserve(world, id, skinned, model, *node, transform)
                 });
+                let (_, skin_job) = self.deform_frame.reserved_since(mark);
                 let count = cached.items.len();
-                if cached.deform.is_some() {
+                let kind = if cached.deform.is_some() {
                     volatile.push(id);
-                }
+                    DrawKind::Deformed
+                } else {
+                    DrawKind::Rigid
+                };
                 entities.push(RetainedEntity {
                     id,
                     first: total as u32,
                     count: count as u32,
-                    volatile: cached.deform.is_some(),
+                    handle,
+                    kind,
+                    skin_job,
                 });
                 owners.extend(std::iter::repeat_n(fills.len() as u32, count));
                 fills.push(CachedFill {
@@ -2154,17 +2389,23 @@ impl SceneRenderer {
             cached.extend(hits.iter().map(Option::is_some));
             drop(hits);
             for (renderable, &hit) in renderables.into_iter().zip(&cached) {
-                let (id, first) = (renderable.0, self.draws.len());
-                let is_volatile =
-                    self.extract_renderable(ctx, world, assets, camera, renderable, hit);
-                if is_volatile {
+                let (id, first, handle) = (renderable.0, self.draws.len(), renderable.5);
+                let mark = self.deform_frame.mark();
+                let kind = self.extract_renderable(ctx, world, assets, camera, renderable, hit);
+                let (reserved, skin_job) = self.deform_frame.reserved_since(mark);
+                if reserved {
+                    self.deform_frame.note_reserved(kind == DrawKind::Deformed);
+                }
+                if kind.volatile() {
                     volatile.push(id);
                 }
                 entities.push(RetainedEntity {
                     id,
                     first: first as u32,
                     count: (self.draws.len() - first) as u32,
-                    volatile: is_volatile,
+                    handle,
+                    kind,
+                    skin_job,
                 });
             }
             self.cache_hits = cached;
@@ -2184,6 +2425,7 @@ impl SceneRenderer {
         self.retained = Some(RetainedDraws {
             // Replaced by the caller (or the whole entry dropped without a cursor).
             cursor: world.change_cursor(),
+            contents: world.content_cursor(),
             view,
             epoch: self.draw_epoch,
             entities,
@@ -2195,12 +2437,10 @@ impl SceneRenderer {
         });
     }
 
-    /// Extracts again only the entities edited since the last extraction (`ids`, from the
-    /// change log, with their subtrees) and the volatile ones, rewriting their draws in
-    /// place in the retained list and splicing in or out the entities that start or stop
-    /// being drawn (see [`RetainedDraws`]). Returns `false`, having changed nothing that
-    /// [`Self::extract_all`] does not redo, when a full extraction is cheaper (most of the
-    /// world changed) or due (the list is fragmented).
+    /// Extracts again only what changed since the last extraction (see [`Edits`]),
+    /// rewriting the draws in place in the retained list and splicing in or out the
+    /// entities that start or stop being drawn (see [`RetainedDraws`]). Unless it returns
+    /// [`Redo::Done`], [`Self::extract_all`] must follow.
     fn extract_changes(
         &mut self,
         ctx: &GpuContext,
@@ -2208,24 +2448,34 @@ impl SceneRenderer {
         assets: &dyn AssetSource,
         camera: &CameraDesc,
         inactive: &IdSet,
-        ids: &[EntityId],
-    ) -> bool {
+        edits: Edits<'_>,
+    ) -> Redo {
         let Some(mut retained) = self.retained.take() else {
-            return false;
+            return Redo::TooMany;
         };
         let kept = retained.mesh_draws as u32;
-        let done = self.redo_entities(ctx, world, assets, camera, inactive, ids, &mut retained);
-        if done {
+        let redo = self.redo_entities(ctx, world, assets, camera, inactive, edits, &mut retained);
+        if redo == Redo::Done {
             self.delta.revision += 1;
             self.delta.base = Some(self.delta.revision - 1);
             self.delta.kept = kept;
             self.delta.added = retained.mesh_draws - kept as usize;
         }
         self.retained = Some(retained);
-        done
+        redo
     }
 
     /// The work of [`Self::extract_changes`] (`retained` taken out of `self`).
+    ///
+    /// Entities go one of two ways. The *slow* way extracts an entity again from its
+    /// components, as a full extraction would: everything an edit may have changed (with
+    /// the subtrees that follow it) and the entities resolved every frame
+    /// ([`DrawKind::Volatile`]). The *fast* way only gives the entity's kept draws their
+    /// new world matrix and deformation: the deformed entities that were not edited, and
+    /// with [`Edits::Content`] every other kept entity. It reads the world transform
+    /// through the handle kept with the entity and nothing else (no draw cache lookup, no
+    /// mesh renderer comparison); while the deformed entities stay the same their
+    /// deformation is kept too ([`DeformFrame::keep`]).
     #[allow(clippy::too_many_arguments)]
     fn redo_entities(
         &mut self,
@@ -2234,47 +2484,165 @@ impl SceneRenderer {
         assets: &dyn AssetSource,
         camera: &CameraDesc,
         inactive: &IdSet,
-        ids: &[EntityId],
+        edits: Edits<'_>,
         retained: &mut RetainedDraws,
-    ) -> bool {
-        // Everything whose world transform or activation follows an edit, and the
-        // entities extracted every frame, in ascending id order (the order the deformation
-        // buffers are reserved in by a full extraction too).
-        let affected = world.with_subtrees(ids);
+    ) -> Redo {
+        let _scope = ember_core::profiler::scope("extract: kept draws");
+        // Everything whose draws, world transform or activation follow an edit, ascending.
+        let (affected, every_matrix) = match edits {
+            Edits::Logged(ids) => (world.with_subtrees(ids), false),
+            Edits::Content(contents) => {
+                let mut affected = world.with_subtrees(&contents.reaching);
+                if !contents.edited.is_empty() {
+                    affected.extend_from_slice(&contents.edited);
+                    affected.sort_unstable();
+                    affected.dedup();
+                }
+                (affected, true)
+            }
+        };
         if affected.len() > world.len() / 2 + 64 {
             // Most of the world (a moved level root): the full extraction checks its
             // cache on the thread pool.
-            return false;
+            return Redo::TooMany;
         }
-        let mut work: Vec<EntityId> = Vec::with_capacity(affected.len() + retained.volatile.len());
-        work.extend(affected);
-        let edited = work.len();
-        work.extend_from_slice(&retained.volatile);
-        if edited > 0 && edited < work.len() {
-            work.sort_unstable();
-            work.dedup();
+        // The kept entities that only take their new matrices (indices into
+        // `retained.entities`, ascending), and the volatile ones extracted again in full.
+        let mut fast: Vec<u32> = Vec::with_capacity(if every_matrix {
+            retained.entities.len()
+        } else {
+            0
+        });
+        let mut slow_volatile: Vec<EntityId> = Vec::new();
+        {
+            let mut edited = affected.iter().peekable();
+            let mut not_edited = |id: EntityId| {
+                while edited.next_if(|&&a| a < id).is_some() {}
+                edited.peek() != Some(&&id)
+            };
+            let mut sort = |i: usize, e: &RetainedEntity| match e.kind {
+                DrawKind::Volatile => slow_volatile.push(e.id),
+                _ if not_edited(e.id) => fast.push(i as u32),
+                // Edited: extracted again with the other edited entities.
+                _ => {}
+            };
+            if every_matrix {
+                for (i, e) in retained.entities.iter().enumerate() {
+                    sort(i, e);
+                }
+            } else {
+                let mut from = 0;
+                for &id in &retained.volatile {
+                    if let Some(i) = gallop(&retained.entities, from, id) {
+                        sort(i, &retained.entities[i]);
+                        from = i + 1;
+                    }
+                }
+            }
         }
         self.draws.truncate(retained.mesh_draws);
-        self.deform_frame.reset();
         self.delta.changed.clear();
+        let keeping = self.deform_frame.keep(world);
         let interpolated = has_interpolation(world);
+
+        // The fast way. Entities whose handle or cached draws turn out not to be what was
+        // kept (which the logs should rule out) go the slow way.
+        let mut demoted: Vec<EntityId> = Vec::new();
+        {
+            let globals = world
+                .ecs()
+                .view::<(&Uid, Option<&GlobalTransform>, hecs::Satisfies<&Skin>)>();
+            for &i in &fast {
+                let e = retained.entities[i as usize];
+                let Some((uid, global, skinned)) = globals.get(e.handle) else {
+                    demoted.push(e.id);
+                    continue;
+                };
+                if uid.0 != e.id {
+                    demoted.push(e.id);
+                    continue;
+                }
+                let transform = if interpolated {
+                    render_transform(world, e.id).matrix()
+                } else {
+                    global.map_or(Mat4::IDENTITY, GlobalTransform::matrix)
+                };
+                // `None`: the draws keep their deformation.
+                let mut deform = None;
+                if e.kind == DrawKind::Deformed {
+                    if keeping {
+                        if e.skin_job != NO_SKIN_JOB {
+                            self.deform_frame.move_skin(e.skin_job, transform);
+                        }
+                    } else {
+                        let cached = self
+                            .draw_cache
+                            .get(&e.id)
+                            .filter(|c| c.epoch == self.draw_epoch)
+                            .and_then(|c| c.deform.as_ref());
+                        let Some((model, node)) = cached else {
+                            demoted.push(e.id);
+                            continue;
+                        };
+                        let mark = self.deform_frame.mark();
+                        deform = Some(
+                            self.deform_frame
+                                .reserve(world, e.id, skinned, model, *node, transform),
+                        );
+                        let (_, skin_job) = self.deform_frame.reserved_since(mark);
+                        retained.entities[i as usize].skin_job = skin_job;
+                    }
+                }
+                let first = e.first as usize;
+                for (k, draw) in self.draws[first..first + e.count as usize]
+                    .iter_mut()
+                    .enumerate()
+                {
+                    let moved = draw.transform != transform;
+                    let deformed = deform.is_some_and(|d| d != draw.deform);
+                    if moved || deformed {
+                        draw.transform = transform;
+                        if let Some(d) = deform {
+                            draw.deform = d;
+                        }
+                        self.delta.changed.push((first + k) as u32);
+                    }
+                }
+            }
+        }
+
+        // The slow way, in ascending id order (entities that start being drawn are merged
+        // into the list in that order).
+        let mut slow = affected;
+        if !slow_volatile.is_empty() || !demoted.is_empty() {
+            slow.extend_from_slice(&slow_volatile);
+            slow.extend_from_slice(&demoted);
+            slow.sort_unstable();
+            slow.dedup();
+        }
         let renderers = world.ecs().view::<(
             &MeshRenderer,
             Option<&GlobalTransform>,
             Option<&Lod>,
             hecs::Satisfies<&Skin>,
         )>();
-        // Entities that start being drawn (ascending, like `work`), and whether any entity
+        // Entities that start being drawn (ascending, like `slow`), and whether any entity
         // stopped being drawn or changed whether it is volatile.
         let mut added: Vec<RetainedEntity> = Vec::new();
         let (mut removed, mut volatile_changed) = (false, false);
-        for id in work {
+        for id in slow {
             let index = retained.entities.binary_search_by_key(&id, |e| e.id).ok();
+            if let Some(i) = index
+                && retained.entities[i].kind == DrawKind::Deformed
+            {
+                // Its kept deformation is no longer its draws'.
+                self.deform_frame.release(retained.entities[i].skin_job);
+            }
             let handle = world.handle(id);
             let drawn = handle
-                .and_then(|h| renderers.get(h))
-                .filter(|(mr, ..)| mr.visible && !inactive.contains(&id));
-            let Some((mr, global, lod, skinned)) = drawn else {
+                .and_then(|h| renderers.get(h).map(|r| (h, r)))
+                .filter(|(_, (mr, ..))| mr.visible && !inactive.contains(&id));
+            let Some((handle, (mr, global, lod, skinned))) = drawn else {
                 if handle.is_none() {
                     // Despawned: its cached draws can go (hidden and inactive entities
                     // keep theirs for when they come back).
@@ -2291,7 +2659,7 @@ impl SceneRenderer {
                     );
                     retained.entities[i].count = REMOVED;
                     removed = true;
-                    volatile_changed |= entry.volatile;
+                    volatile_changed |= entry.kind.volatile();
                 }
                 continue;
             };
@@ -2306,14 +2674,19 @@ impl SceneRenderer {
                     .get(&id)
                     .is_some_and(|c| c.epoch == self.draw_epoch && c.mesh_renderer == *mr);
             let first = self.draws.len();
-            let volatile = self.extract_renderable(
+            let mark = self.deform_frame.mark();
+            let kind = self.extract_renderable(
                 ctx,
                 world,
                 assets,
                 camera,
-                (id, mr, transform, lod, skinned),
+                (id, mr, transform, lod, skinned, handle),
                 hit,
             );
+            let (reserved, skin_job) = self.deform_frame.reserved_since(mark);
+            if reserved {
+                self.deform_frame.note_reserved(kind == DrawKind::Deformed);
+            }
             let count = (self.draws.len() - first) as u32;
             match index.map(|i| (i, retained.entities[i])) {
                 Some((i, entry)) if entry.count == count => {
@@ -2327,8 +2700,13 @@ impl SceneRenderer {
                         }
                     }
                     self.draws.truncate(first);
-                    volatile_changed |= volatile != entry.volatile;
-                    retained.entities[i].volatile = volatile;
+                    volatile_changed |= kind.volatile() != entry.kind.volatile();
+                    retained.entities[i] = RetainedEntity {
+                        handle,
+                        kind,
+                        skin_job,
+                        ..entry
+                    };
                 }
                 slot => {
                     // Starts being drawn or draws a different number of primitives: into a
@@ -2355,15 +2733,17 @@ impl SceneRenderer {
                         id,
                         first: placed,
                         count,
-                        volatile,
+                        handle,
+                        kind,
+                        skin_job,
                     };
                     match slot {
                         Some((i, old)) => {
-                            volatile_changed |= volatile != old.volatile;
+                            volatile_changed |= kind.volatile() != old.kind.volatile();
                             retained.entities[i] = entry;
                         }
                         None => {
-                            volatile_changed |= volatile;
+                            volatile_changed |= kind.volatile();
                             added.push(entry);
                         }
                     }
@@ -2383,7 +2763,7 @@ impl SceneRenderer {
                 retained
                     .entities
                     .iter()
-                    .filter(|e| e.volatile)
+                    .filter(|e| e.kind.volatile())
                     .map(|e| e.id),
             );
         }
@@ -2391,14 +2771,19 @@ impl SceneRenderer {
         // Holes and the ranges they were filled from are reported out of order.
         self.delta.changed.sort_unstable();
         self.delta.changed.dedup();
-        !retained.fragmented()
+        if retained.fragmented() {
+            Redo::Fragmented
+        } else {
+            Redo::Done
+        }
     }
 
     /// Appends the draws of one renderable: its cached draws when `hit` (they are valid),
-    /// else resolved from its mesh renderer (and cached when they can be). Returns whether
-    /// it must be extracted again every frame even when nothing about it is edited: a
-    /// level of detail (it follows the camera), a deformed mesh (its palette and weights
-    /// are reserved per frame) or a custom shader (never cached).
+    /// else resolved from its mesh renderer (and cached when they can be). Returns how
+    /// its draws are made again next frame: cached (rigid or deformed: its palette and
+    /// weights are reserved per frame) or volatile, extracted again every frame even when
+    /// nothing about it is edited (a level of detail follows the camera; a custom shader
+    /// is never cached).
     #[inline]
     fn extract_renderable(
         &mut self,
@@ -2408,8 +2793,8 @@ impl SceneRenderer {
         camera: &CameraDesc,
         renderable: Renderable<'_>,
         hit: bool,
-    ) -> bool {
-        let (id, _, transform, _, skinned) = renderable;
+    ) -> DrawKind {
+        let (id, _, transform, _, skinned, _) = renderable;
         // Resolving an earlier entity may have replaced an asset (a new epoch). One
         // lookup per hit: the cache, the draw list and the deformation buffers are
         // borrowed side by side.
@@ -2427,7 +2812,11 @@ impl SceneRenderer {
                 deform,
                 ..*item
             }));
-            return cached.deform.is_some();
+            return if cached.deform.is_some() {
+                DrawKind::Deformed
+            } else {
+                DrawKind::Rigid
+            };
         }
         self.resolve_renderable(ctx, world, assets, camera, renderable)
     }
@@ -2440,8 +2829,8 @@ impl SceneRenderer {
         world: &World,
         assets: &dyn AssetSource,
         camera: &CameraDesc,
-        (id, mr, transform, lod, _): Renderable<'_>,
-    ) -> bool {
+        (id, mr, transform, lod, ..): Renderable<'_>,
+    ) -> DrawKind {
         let cacheable = lod.is_none();
         let first = self.draws.len();
         let (mesh, fading) = match &lod {
@@ -2480,7 +2869,11 @@ impl SceneRenderer {
         };
         let items = &self.draws[first..];
         if cacheable && items.iter().all(|d| d.material.custom.is_none()) {
-            let volatile = deform.is_some();
+            let kind = if deform.is_some() {
+                DrawKind::Deformed
+            } else {
+                DrawKind::Rigid
+            };
             self.draw_cache.insert(
                 id,
                 CachedDraws {
@@ -2491,10 +2884,10 @@ impl SceneRenderer {
                     items: items.to_vec(),
                 },
             );
-            volatile
+            kind
         } else {
             self.draw_cache.remove(&id);
-            true
+            DrawKind::Volatile
         }
     }
 

@@ -1,10 +1,14 @@
 //! The scene renderer keeps its draws between frames and extracts again only the entities
-//! the world's change log lists (see `RetainedDraws` in `render.rs`). Every kind of edit
-//! must still show: moved entities and parents, material edits, spawned, despawned,
-//! deactivated, reactivated and hidden entities (spliced into the kept list: holes and
-//! appended draws), levels of detail that change their number of draws, and transforms
-//! whose world transforms are only updated after a frame was drawn. Each frame is compared
-//! with a fresh renderer's. GPU tests; they skip without an adapter.
+//! the world's change log lists (see `RetainedDraws` in `render.rs`); when the change log
+//! cannot tell (a crowd's bones moved), every kept draw takes its entity's new matrix and
+//! only the entities the content log lists are extracted again, and skinned and morphed
+//! draws keep their deformation reservations while the deformed entities stay. Every kind
+//! of edit must still show: moved entities and parents, material edits, spawned,
+//! despawned, deactivated, reactivated and hidden entities (spliced into the kept list:
+//! holes and appended draws), levels of detail that change their number of draws, bones,
+//! morph weights and skins, and transforms whose world transforms are only updated after a
+//! frame was drawn. Each frame is compared with a fresh renderer's. GPU tests; they skip
+//! without an adapter.
 
 use std::sync::OnceLock;
 
@@ -247,10 +251,10 @@ fn kept_draws_follow_every_edit() {
     assert_eq!(re, None);
 }
 
-/// A crowd whose every entity moved (a moved root) is extracted in full, and when all of
-/// its draws come from the draw cache they are copied on the thread pool (from 1024
-/// draws): the frames still match a fresh renderer's, before and after a material edit
-/// sends one entity through the resolving path.
+/// A crowd whose every entity moved (a moved root) keeps its draws: each takes its new
+/// matrix, and a material edit sends one entity through the resolving path. A full
+/// extraction (after raw ECS access) whose draws all come from the draw cache copies them
+/// on the thread pool (from 1024 draws). The frames match a fresh renderer's.
 #[test]
 fn moved_crowds_copy_their_cached_draws() {
     let Some(ctx) = gpu() else {
@@ -292,10 +296,17 @@ fn moved_crowds_copy_their_cached_draws() {
         }
         world.update_global_transforms();
         let (image, re) = frames.frame(&world, &format!("turned crowd {step}"));
-        assert_eq!(re, None, "every draw moved: a full extraction");
+        assert_eq!(re, Some(cubes.len()), "every draw moved, in place");
         assert!(differs(&last, &image), "step {step} shows");
         last = image;
     }
+    // Raw ECS access: nothing can be followed, a full extraction from the draw cache.
+    world.ecs_mut();
+    world.get_mut::<Transform>(group).unwrap().rotation = Quat::from_rotation_y(1.2);
+    world.update_global_transforms();
+    let (image, re) = frames.frame(&world, "after raw access");
+    assert_eq!(re, None, "a full extraction");
+    assert!(differs(&last, &image));
 }
 
 /// Edits of entities that are not drawn (an animated skeleton's bones) count against the
@@ -483,7 +494,8 @@ fn levels_of_detail_change_their_number_of_draws_in_place() {
 }
 
 /// CPU cost (extraction and preparation) of frames that start or stop drawing one entity
-/// in a level of 20,000 boxes (the physics_tests broadphase grid), against an idle frame.
+/// in a level of 20,000 boxes (the physics_tests broadphase grid), against an idle frame
+/// and one that moves every box.
 /// Run with `cargo test --release -p ember-runtime --test render_reuse -- --ignored
 /// --nocapture layout_change_cost`.
 #[test]
@@ -582,7 +594,7 @@ fn layout_change_cost() {
     for _ in 0..10 {
         frame(&world);
     }
-    const NAMES: [&str; 7] = [
+    const NAMES: [&str; 8] = [
         "idle",
         "spawn one",
         "despawn one",
@@ -590,9 +602,10 @@ fn layout_change_cost() {
         "show one",
         "deactivate one",
         "reactivate one",
+        "move all",
     ];
     let rounds = 40;
-    let mut times: [Vec<[f64; 4]>; 7] = Default::default();
+    let mut times: [Vec<[f64; 4]>; 8] = Default::default();
     for round in 0..rounds {
         times[0].push(frame(&world));
         let extra = cube(&mut world, "Extra", Vec3::new(0.0, 25.0, 0.0), Vec4::ONE);
@@ -612,6 +625,13 @@ fn layout_change_cost() {
         world.set_active(target, true).unwrap();
         world.update_global_transforms();
         times[6].push(frame(&world));
+        // Every box moved (a physics write-back of the whole grid).
+        let lift = if round % 2 == 0 { 0.01 } else { -0.01 };
+        for &b in &boxes {
+            world.get_mut::<Transform>(b).unwrap().translation.y += lift;
+        }
+        world.update_global_transforms();
+        times[7].push(frame(&world));
     }
     println!("20,000 boxes, median CPU ms per frame over {rounds} rounds:");
     for (name, times) in NAMES.iter().zip(times) {
@@ -622,5 +642,236 @@ fn layout_change_cost() {
             median(&times, 2),
             median(&times, 3)
         );
+    }
+}
+
+/// The entities of `root`'s subtree named `name`.
+fn named_below(world: &World, root: EntityId, name: &str) -> Vec<EntityId> {
+    world
+        .descendants(root)
+        .into_iter()
+        .filter(|&id| world.name(id) == name)
+        .collect()
+}
+
+/// A crowd of skinned arms whose bones are written in parallel every frame (more than half
+/// the world, which turns the change log stale as a crowd of animated characters does)
+/// keeps its draws: only the entities the content log lists are extracted again, the
+/// others take their new matrices, and the deformation reservations are kept while the
+/// deformed entities stay the same. Every frame matches a fresh renderer's through the
+/// edits that change that: a moved arm, a material edit, morph weights, spawned,
+/// despawned, deactivated and hidden arms, a removed skin, and bones edited one by one
+/// (the change log's path).
+#[test]
+fn skinned_crowds_keep_their_draws_while_bones_move() {
+    use ember_runtime::core::{MorphWeights, Skin, WriteTargets};
+    use ember_runtime::render::{instantiate_model, load_model_nodes};
+    use ember_runtime::renderer::samples;
+    let Some(ctx) = gpu() else {
+        return;
+    };
+    let mut frames = Frames::new(ctx);
+    let dir = frames._dir.path();
+    std::fs::write(dir.join("arm.glb"), samples::rigged_arm_glb().unwrap()).unwrap();
+    std::fs::write(dir.join("cube.glb"), samples::morph_cube_glb().unwrap()).unwrap();
+    std::fs::write(dir.join("rock.glb"), samples::lod_rock_glb().unwrap()).unwrap();
+    let mut world = World::new();
+    let sun = world.spawn_named("Sun");
+    world.insert(sun, DirectionalLight::default()).unwrap();
+    world
+        .insert(
+            sun,
+            Transform {
+                rotation: Quat::from_rotation_x(-1.0),
+                ..Transform::default()
+            },
+        )
+        .unwrap();
+    let arm = load_model_nodes(&frames.assets, "arm.glb").unwrap();
+    let place = |world: &mut World, root: EntityId, at: Vec3| {
+        world
+            .insert(
+                root,
+                Transform {
+                    translation: at,
+                    scale: Vec3::splat(0.5),
+                    ..Transform::default()
+                },
+            )
+            .unwrap();
+    };
+    let mut arms = Vec::new();
+    for i in 0..24 {
+        let root = instantiate_model(&mut world, &arm, "arm.glb", "Arm");
+        let at = Vec3::new((i % 6) as f32 * 1.2 - 3.0, 0.0, (i / 6) as f32 * 1.2 - 3.0);
+        place(&mut world, root, at);
+        arms.push(root);
+    }
+    let cube_layout = load_model_nodes(&frames.assets, "cube.glb").unwrap();
+    let cube_root = instantiate_model(&mut world, &cube_layout, "cube.glb", "Cube");
+    place(&mut world, cube_root, Vec3::new(2.5, 0.5, 2.0));
+    let cube = world
+        .descendants(cube_root)
+        .into_iter()
+        .chain([cube_root])
+        .find(|&id| world.get::<MeshRenderer>(id).is_some())
+        .unwrap();
+    let rock_layout = load_model_nodes(&frames.assets, "rock.glb").unwrap();
+    let rock = instantiate_model(&mut world, &rock_layout, "rock.glb", "Rock");
+    place(&mut world, rock, Vec3::new(-2.5, 0.0, 2.0));
+    let bones_of = |world: &World, arm: EntityId| -> Vec<EntityId> {
+        ["Bone0", "Bone1", "Bone2"]
+            .iter()
+            .flat_map(|name| named_below(world, arm, name))
+            .collect()
+    };
+    let mesh_of = |world: &World, arm: EntityId| named_below(world, arm, "ArmMesh")[0];
+    // Every bone and each arm's model node (written unchanged): most of the world.
+    let mut written: Vec<EntityId> = arms
+        .iter()
+        .flat_map(|&a| {
+            let mut ids = bones_of(&world, a);
+            ids.extend(named_below(&world, a, "Arm"));
+            ids
+        })
+        .collect();
+    written.sort_unstable();
+    let is_bone: Vec<bool> = written
+        .iter()
+        .map(|&id| world.name(id).starts_with("Bone"))
+        .collect();
+    assert_eq!(is_bone.iter().filter(|b| **b).count(), 72);
+    assert!(
+        written.len() > world.len() / 2,
+        "the writes cover most of the world ({} of {})",
+        written.len(),
+        world.len()
+    );
+    world.update_global_transforms();
+    let (mut last, re) = frames.frame(&world, "first frame");
+    assert_eq!(re, None);
+
+    let mut targets = WriteTargets::default();
+    let mut angle = 0.0f32;
+    // Bends every arm (a parallel write of every bone), then applies `edit`, updates the
+    // transforms and draws a frame; returns the image and the draws extracted again.
+    let mut step = |world: &mut World,
+                    frames: &mut Frames,
+                    what: &str,
+                    edit: &mut dyn FnMut(&mut World)|
+     -> (Vec<u8>, Option<usize>) {
+        angle += 0.35;
+        let bend = Quat::from_rotation_z(angle.sin() * 0.8);
+        world.par_write(&mut targets, &written, |slot, t: &mut Transform| {
+            if is_bone[slot] {
+                t.rotation = bend;
+            }
+        });
+        edit(world);
+        world.update_global_transforms();
+        frames.frame(world, what)
+    };
+    let mut nothing = |_: &mut World| {};
+    for k in 0..3 {
+        let (image, re) = step(&mut world, &mut frames, &format!("bones {k}"), &mut nothing);
+        assert_eq!(
+            re,
+            Some(0),
+            "bones {k}: every draw kept (the palettes are new)"
+        );
+        assert!(differs(&last, &image), "bones {k} show");
+        last = image;
+    }
+    let moved = arms[3];
+    let (_, re) = step(&mut world, &mut frames, "moved arm", &mut |w| {
+        w.get_mut::<Transform>(moved).unwrap().translation.y = 0.8;
+    });
+    assert_eq!(re, Some(1), "the moved arm's draw takes its matrix");
+    let painted = mesh_of(&world, arms[5]);
+    let (_, re) = step(&mut world, &mut frames, "material edit", &mut |w| {
+        w.get_mut::<MeshRenderer>(painted)
+            .unwrap()
+            .material_overrides
+            .emissive = Some(Vec3::new(1.0, 0.1, 0.1));
+    });
+    assert_eq!(re, Some(1), "the edited arm is extracted again");
+    let (_, re) = step(&mut world, &mut frames, "after the edit", &mut nothing);
+    assert_eq!(re, Some(0), "its new reservation is kept too");
+    let (_, re) = step(&mut world, &mut frames, "morph weights", &mut |w| {
+        w.insert(cube, MorphWeights(vec![1.0, 1.0])).unwrap();
+    });
+    assert_eq!(re, Some(0), "the weights are read again in place");
+    let mut spawned = None;
+    let (_, re) = step(&mut world, &mut frames, "spawned arm", &mut |w| {
+        let root = instantiate_model(w, &arm, "arm.glb", "Arm");
+        place(w, root, Vec3::new(0.0, 0.0, 3.0));
+        spawned = Some(root);
+    });
+    assert_eq!(re, Some(1));
+    let (_, re) = step(&mut world, &mut frames, "after the spawn", &mut nothing);
+    assert_eq!(re, Some(0));
+    let (_, re) = step(&mut world, &mut frames, "despawned arm", &mut |w| {
+        w.despawn(arms[0]).unwrap();
+    });
+    assert_eq!(re, Some(1), "its draw becomes a hole");
+    // (The despawned arm's entities stay in the list: writes skip them.)
+    let (_, re) = step(&mut world, &mut frames, "deactivated arm", &mut |w| {
+        w.set_active(arms[7], false).unwrap();
+    });
+    assert_eq!(re, Some(1));
+    let hidden = mesh_of(&world, arms[9]);
+    let (_, re) = step(&mut world, &mut frames, "hidden arm", &mut |w| {
+        w.get_mut::<MeshRenderer>(hidden).unwrap().visible = false;
+    });
+    assert_eq!(re, Some(1));
+    let unskinned = mesh_of(&world, arms[11]);
+    let (_, re) = step(&mut world, &mut frames, "removed skin", &mut |w| {
+        w.remove::<Skin>(unskinned).unwrap();
+    });
+    assert_eq!(re, Some(1), "drawn in its bind pose");
+    let (_, re) = step(&mut world, &mut frames, "reactivated arm", &mut |w| {
+        w.set_active(arms[7], true).unwrap();
+    });
+    assert_eq!(re, Some(1), "back into its hole");
+    let (_, re) = step(
+        &mut world,
+        &mut frames,
+        "kept after the edits",
+        &mut nothing,
+    );
+    assert_eq!(re, Some(0));
+    // Once released slices make up a quarter of the reservations, they are all made
+    // again (every deformed draw takes its new slice), then kept.
+    let mut repacked = false;
+    for k in 0..12 {
+        let (_, re) = step(&mut world, &mut frames, &format!("toggled {k}"), &mut |w| {
+            let mesh = mesh_of(w, arms[14 + k % 3]);
+            let mut mr = w.get_mut::<MeshRenderer>(mesh).unwrap();
+            mr.cast_shadows = !mr.cast_shadows;
+        });
+        repacked |= re.is_some_and(|n| n > 1);
+    }
+    assert!(repacked, "the reservations were made again");
+    let (_, re) = step(
+        &mut world,
+        &mut frames,
+        "kept after repacking",
+        &mut nothing,
+    );
+    assert_eq!(re, Some(0));
+
+    // Bones edited one by one (one arm's): the change log tells, the other deformed draws
+    // keep their reservations.
+    let one = bones_of(&world, arms[13]);
+    for k in 0..2 {
+        for &b in &one {
+            world.get_mut::<Transform>(b).unwrap().rotation =
+                Quat::from_rotation_z(0.6 + 0.4 * k as f32);
+        }
+        world.update_global_transforms();
+        let (image, re) = frames.frame(&world, &format!("one arm's bones {k}"));
+        assert_eq!(re, Some(0), "{k}");
+        assert!(differs(&last, &image));
+        last = image;
     }
 }

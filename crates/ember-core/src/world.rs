@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::activation::Inactive;
 use crate::animation::{Animator, MorphWeights, Skin};
 use crate::blockout::Blockout;
-use crate::changes::{ChangeCursor, ChangeLog, Changes};
+use crate::changes::{ChangeCursor, ChangeLog, Changes, ContentChanges, ContentCursor};
 use crate::compact::{CaptureError, Node};
 use crate::components::*;
 use crate::decal::Decal;
@@ -25,7 +25,7 @@ use crate::navigation::{NavAgent, NavArea, NavLink, NavMeshSurface, NavObstacle}
 use crate::par_write::WriteTargets;
 use crate::particles::ParticleEmitter;
 use crate::persistent::Persistent;
-use crate::physics::{CharacterController, Joint, MeshCollider};
+use crate::physics::{CharacterController, InterpolatedPose, Joint, MeshCollider};
 use crate::prefab::PrefabInstance;
 use crate::render_features::{PostProcessVolume, ReflectionProbe};
 use crate::ui::{
@@ -100,6 +100,13 @@ macro_rules! define_components {
                 match name {
                     $(stringify!($field) | stringify!($variant) => Some(ComponentKind::$variant),)*
                     _ => None,
+                }
+            }
+
+            /// The Rust type of the component.
+            fn type_id(self) -> TypeId {
+                match self {
+                    $(ComponentKind::$variant => TypeId::of::<$ty>(),)*
                 }
             }
         }
@@ -207,6 +214,8 @@ macro_rules! define_components {
             pub fn apply_record(&mut self, id: EntityId, record: &EntityRecord) -> Result<(), WorldError> {
                 let e = self.handle(id).ok_or(WorldError::NoSuchEntity(id))?;
                 self.note_change_mut(id);
+                // Whatever the record holds: an edit that may reach the subtree.
+                self.note_content_mut(id, true);
                 if record.animator.is_some() {
                     self.note_kind_edit(ComponentKind::Animator);
                 }
@@ -277,6 +286,7 @@ macro_rules! define_components {
                 }
                 self.note_kind_edit(kind);
                 self.note_change_mut(id);
+                self.note_kind_content_mut(id, kind);
                 match kind {
                     $(ComponentKind::$variant => {
                         let c: $ty = serde_json::from_value(value).map_err(|err| WorldError::InvalidData {
@@ -318,6 +328,7 @@ macro_rules! define_components {
                 }
                 self.note_kind_edit(kind);
                 self.note_change_mut(id);
+                self.note_kind_content_mut(id, kind);
                 match kind {
                     $(ComponentKind::$variant => {
                         self.ecs.insert_one(e, <$ty>::default()).map_err(|_| WorldError::NoSuchEntity(id))
@@ -330,6 +341,7 @@ macro_rules! define_components {
                 let e = self.handle(id).ok_or(WorldError::NoSuchEntity(id))?;
                 self.note_change_mut(id);
                 self.note_kind_edit(kind);
+                self.note_kind_content_mut(id, kind);
                 if kind == ComponentKind::Parent {
                     let old = self.raw_parent(id);
                     self.note_parent(id, old, None);
@@ -553,6 +565,10 @@ pub struct World {
     /// the world (see [`crate::changes`]). A `Mutex` because
     /// [`World::get_mut`] takes `&self`.
     changes: Mutex<ChangeLog>,
+    /// The content edits alone (see [`crate::changes`] and
+    /// [`World::content_changes_since`]); an entry is local when the edit
+    /// cannot change the entity's descendants.
+    contents: Mutex<ChangeLog>,
     /// Where [`World::update_global_transforms`] last read `changes`.
     globals_seen: Option<ChangeCursor>,
     /// Layout and buffers of the full transform pass, kept between frames.
@@ -582,6 +598,10 @@ pub struct ComponentWriter<'w, T: hecs::Component> {
     view: hecs::View<'w, (&'w Uid, &'w mut T)>,
     index: &'w IdMap<Entity>,
     changes: &'w mut ChangeLog,
+    /// The content log, when `T` is a content component (see
+    /// [`World::content_changes_since`]), and whether its edits reach the
+    /// subtree.
+    contents: Option<(&'w mut ChangeLog, bool)>,
     limit: usize,
     /// `T` is a [local component](World::is_local_component).
     local: bool,
@@ -617,6 +637,9 @@ impl<T: hecs::Component> ComponentWriter<'_, T> {
     fn write(&mut self, id: EntityId, e: Entity) -> Option<&mut T> {
         let (_, component) = self.view.get_mut(e)?;
         self.changes.push(id, self.local, self.limit);
+        if let Some((contents, reaching)) = &mut self.contents {
+            contents.push(id, !*reaching, self.limit);
+        }
         Some(component)
     }
 }
@@ -663,6 +686,7 @@ impl World {
             generation: next_generation(),
             children: Mutex::new(Some(ChildMap::default())),
             changes: Mutex::new(ChangeLog::default()),
+            contents: Mutex::new(ChangeLog::default()),
             globals_seen: None,
             global_pass: GlobalPass::default(),
             hierarchy_epoch: AtomicU64::new(next_generation()),
@@ -765,7 +789,11 @@ impl World {
     /// controls, velocities, lights, sounds, particle emitters and
     /// animation state.
     pub fn is_local_component<T: 'static>() -> bool {
-        let t = TypeId::of::<T>();
+        Self::is_local_type(TypeId::of::<T>())
+    }
+
+    /// [`World::is_local_component`] by type id.
+    fn is_local_type(t: TypeId) -> bool {
         [
             TypeId::of::<Vehicle>(),
             TypeId::of::<Velocity>(),
@@ -780,12 +808,143 @@ impl World {
         .contains(&t)
     }
 
+    /// Whether `T` is a *content* component: one whose edits go to the
+    /// content log ([`World::content_changes_since`]). Every component is,
+    /// except the transforms ([`Transform`], [`GlobalTransform`],
+    /// [`InterpolatedPose`]) and the
+    /// [local components](World::is_local_component).
+    pub fn is_content_component<T: 'static>() -> bool {
+        Self::content_type(TypeId::of::<T>()).is_some()
+    }
+
+    /// For a content component (see [`World::is_content_component`]),
+    /// whether its edits reach the entity's descendants (parent links and
+    /// activation); `None` for the others.
+    fn content_type(t: TypeId) -> Option<bool> {
+        let pose = [
+            TypeId::of::<Transform>(),
+            TypeId::of::<GlobalTransform>(),
+            TypeId::of::<InterpolatedPose>(),
+        ];
+        if pose.contains(&t) || Self::is_local_type(t) {
+            return None;
+        }
+        Some(t == TypeId::of::<Parent>() || t == TypeId::of::<Inactive>())
+    }
+
+    /// Logs a content edit of `id` (`reaching`: it may change the entity's
+    /// descendants), see [`World::content_changes_since`].
+    fn note_content(&self, id: EntityId, reaching: bool) {
+        let limit = self.change_limit();
+        self.contents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(id, !reaching, limit);
+    }
+
+    /// [`World::note_content`] without locking.
+    fn note_content_mut(&mut self, id: EntityId, reaching: bool) {
+        let limit = self.change_limit();
+        self.contents
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(id, !reaching, limit);
+    }
+
+    /// Logs an edit of the `T` of `id` in the content log if `T` is a
+    /// content component.
+    #[inline]
+    fn note_type_content<T: 'static>(&self, id: EntityId) {
+        if let Some(reaching) = Self::content_type(TypeId::of::<T>()) {
+            self.note_content(id, reaching);
+        }
+    }
+
+    /// [`World::note_type_content`] without locking.
+    #[inline]
+    fn note_type_content_mut<T: 'static>(&mut self, id: EntityId) {
+        if let Some(reaching) = Self::content_type(TypeId::of::<T>()) {
+            self.note_content_mut(id, reaching);
+        }
+    }
+
+    /// [`World::note_type_content_mut`] by component kind.
+    fn note_kind_content_mut(&mut self, id: EntityId, kind: ComponentKind) {
+        if let Some(reaching) = Self::content_type(kind.type_id()) {
+            self.note_content_mut(id, reaching);
+        }
+    }
+
+    /// Makes every cursor of both logs stale (raw ECS access, clearing).
+    fn forget_every_change(&mut self) {
+        for log in [&mut self.changes, &mut self.contents] {
+            log.get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .forget_all();
+        }
+    }
+
+    /// A cursor at the current end of the content log (see
+    /// [`World::content_changes_since`]).
+    pub fn content_cursor(&self) -> ContentCursor {
+        let mut log = self
+            .contents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ContentCursor(ChangeCursor {
+            generation: self.generation,
+            seq: log.seal(),
+        })
+    }
+
+    /// The *content* edits since `cursor`: the entities spawned, despawned,
+    /// re-parented, or with a [content component](World::is_content_component)
+    /// added, edited or removed; and a cursor at the current end of the
+    /// content log, to pass next time. `None` when anything may have
+    /// changed: the first read (`cursor` is `None`), another or a cleared
+    /// world, raw ECS access, a reader that fell too far behind, a parallel
+    /// write of a content component to more than half the world, or more
+    /// than `max` edits (repeats may count more than once).
+    ///
+    /// Transforms are not content: a crowd's bones moving every frame turn
+    /// every cursor of the main log stale ([`World::changes_since`]) but log
+    /// nothing here, so a system that re-reads every transform anyway (the
+    /// renderer's draw list) learns from this log which entities changed
+    /// anything else. Like the main log it over-reports (an edit that
+    /// changes nothing is logged) and cannot see writes made through a
+    /// query of [`World::ecs`] unless they are reported with
+    /// [`World::mark_changed`] (logged here as reaching the subtree).
+    pub fn content_changes_since(
+        &self,
+        cursor: Option<ContentCursor>,
+        max: usize,
+    ) -> (Option<ContentChanges>, ContentCursor) {
+        let mut log = self
+            .contents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = ContentCursor(ChangeCursor {
+            generation: self.generation,
+            seq: log.seal(),
+        });
+        let changes = cursor
+            .filter(|c| c.0.generation == self.generation)
+            .and_then(|c| {
+                let edited = log.since(c.0.seq, max)?;
+                let reaching = log.since_skipping(c.0.seq, &[], usize::MAX, true)?;
+                Some(ContentChanges { edited, reaching })
+            });
+        (changes, now)
+    }
+
     /// Marks an entity as edited for the systems that follow changes (see
     /// [`World::changes_since`]). Every `World` method that hands out a
     /// component for writing does this already; only code that writes
     /// through a query of [`World::ecs`] needs to call it.
     pub fn mark_changed(&self, id: EntityId) {
         self.note_change(id);
+        // Whatever was written: content that may reach the subtree.
+        self.note_content(id, true);
     }
 
     /// A cursor at the current end of the change log: reading
@@ -1006,6 +1165,7 @@ impl World {
             return;
         }
         self.note_hierarchy_edit();
+        self.note_content_mut(child, true);
         let Some(map) = self
             .children
             .get_mut()
@@ -1089,6 +1249,7 @@ impl World {
         let e = self.ecs.spawn((Uid(id), Transform::default()));
         self.index.insert(id, e);
         self.note_change_mut(id);
+        self.note_content_mut(id, false);
         id
     }
 
@@ -1111,6 +1272,7 @@ impl World {
         self.index.insert(id, e);
         self.next_id = self.next_id.max(id.0 + 1);
         self.note_change_mut(id);
+        self.note_content_mut(id, false);
         Ok(id)
     }
 
@@ -1141,6 +1303,7 @@ impl World {
         removed.extend(self.descendants(id));
         for &r in &removed {
             self.note_change_mut(r);
+            self.note_content_mut(r, false);
             let old = self.raw_parent(r);
             self.note_parent(r, old, None);
             if let Some(e) = self.index.remove(&r) {
@@ -1157,11 +1320,14 @@ impl World {
         if !self.contains(id) {
             return Err(WorldError::NoSuchEntity(id));
         }
-        // The children become roots: their world transforms change.
+        // The children become roots: their world transforms (and activation)
+        // change.
         for child in self.children(id) {
             self.note_change_mut(child);
+            self.note_content_mut(child, true);
         }
         self.note_change_mut(id);
+        self.note_content_mut(id, false);
         let e = self.index.remove(&id).ok_or(WorldError::NoSuchEntity(id))?;
         self.note_parent(id, old, None);
         let _ = self.ecs.despawn(e);
@@ -1192,10 +1358,7 @@ impl World {
             .children
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ChildMap::default());
-        self.changes
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .forget_all();
+        self.forget_every_change();
         // Also releases the pass's buffers, sized for the old scene.
         self.global_pass = GlobalPass::default();
         self.generation = next_generation();
@@ -1252,10 +1415,7 @@ impl World {
         self.invalidate_children();
         self.note_every_edit();
         self.global_pass.invalidate();
-        self.changes
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .forget_all();
+        self.forget_every_change();
         &mut self.ecs
     }
 
@@ -1268,6 +1428,7 @@ impl World {
         let e = self.handle(id).ok_or(WorldError::NoSuchEntity(id))?;
         self.note_edit_mut(id, Self::is_local_component::<T>());
         self.note_type_edit::<T>();
+        self.note_type_content_mut::<T>(id);
         if TypeId::of::<T>() == TypeId::of::<Parent>() {
             let new = (&component as &dyn Any)
                 .downcast_ref::<Parent>()
@@ -1285,6 +1446,7 @@ impl World {
         let e = self.handle(id)?;
         self.note_edit_mut(id, Self::is_local_component::<T>());
         self.note_type_edit::<T>();
+        self.note_type_content_mut::<T>(id);
         if TypeId::of::<T>() == TypeId::of::<Parent>() {
             let old = self.raw_parent(id);
             self.note_parent(id, old, None);
@@ -1308,6 +1470,7 @@ impl World {
         let component = self.ecs.get::<&mut T>(e).ok()?;
         self.note_edit(id, Self::is_local_component::<T>());
         self.note_type_edit::<T>();
+        self.note_type_content::<T>(id);
         Some(component)
     }
 
@@ -1315,7 +1478,8 @@ impl World {
     /// (nothing below the entity depends on it, see
     /// [`World::is_local_component`]) although the world cannot name its
     /// type: a system's own per-entity state, such as a particle
-    /// emitter's live particles. The edit is logged as local.
+    /// emitter's live particles. The edit is logged as local (and not as
+    /// content, see [`World::content_changes_since`]).
     pub fn get_mut_local<T: hecs::Component>(&self, id: EntityId) -> Option<hecs::RefMut<'_, T>> {
         if TypeId::of::<T>() == TypeId::of::<Parent>() {
             return self.get_mut(id);
@@ -1358,6 +1522,7 @@ impl World {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
         self.note_type_edit::<T>();
+        self.note_type_content_mut::<T>(id);
         let limit = self.change_limit();
         let component = self.ecs.query_one_mut::<&mut T>(e).ok()?;
         self.changes
@@ -1380,6 +1545,14 @@ impl World {
         }
         self.note_type_edit::<T>();
         let limit = self.change_limit();
+        let contents = Self::content_type(TypeId::of::<T>()).map(|reaching| {
+            (
+                self.contents
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                reaching,
+            )
+        });
         ComponentWriter {
             view: self.ecs.view_mut::<(&Uid, &mut T)>(),
             index: &self.index,
@@ -1387,6 +1560,7 @@ impl World {
                 .changes
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
+            contents,
             limit,
             local: Self::is_local_component::<T>(),
         }
@@ -1450,13 +1624,25 @@ impl World {
             .changes
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if ids.len() > self.index.len() / 2 {
+        let most = ids.len() > self.index.len() / 2;
+        if most {
             // Most of the world moved (a crowd's bones): every reader re-reads
             // everything past far fewer edits anyway, so the log just turns
             // every cursor stale instead of taking 100,000 ids a frame.
             log.forget_all();
         } else {
-            log.push_all(ids, limit);
+            log.push_all(ids, false, limit);
+        }
+        if let Some(reaching) = Self::content_type(TypeId::of::<T>()) {
+            let contents = self
+                .contents
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if most {
+                contents.forget_all();
+            } else {
+                contents.push_all(ids, !reaching, limit);
+            }
         }
         // Ids without an entity are skipped, as by the sequential writers.
         let complete = written + targets.dead.len() == ids.len();
@@ -3280,6 +3466,118 @@ mod tests {
         changed(&w, "clear", true);
         // Values are unique across worlds.
         assert_ne!(epoch(&World::new()), epoch(&w));
+    }
+
+    #[test]
+    fn the_content_log_follows_every_edit_but_transforms() {
+        let mut w = World::new();
+        let a = w.spawn();
+        let b = w.spawn();
+        w.set_parent(b, Some(a)).unwrap();
+        let cursor = std::cell::Cell::new(Some(w.content_cursor()));
+        // The content edits since the last check: (edited, reaching).
+        let read = |w: &World| -> Option<(Vec<EntityId>, Vec<EntityId>)> {
+            let (changes, now) = w.content_changes_since(cursor.get(), usize::MAX);
+            cursor.set(Some(now));
+            changes.map(|c| (c.edited, c.reaching))
+        };
+        let none = Some((vec![], vec![]));
+        let only = |id: EntityId| Some((vec![id], vec![]));
+        let reaching = |id: EntityId| Some((vec![id], vec![id]));
+        assert_eq!(read(&w), none, "nothing yet");
+        // Transforms and local components are not content.
+        w.get_mut::<Transform>(a).unwrap().translation = Vec3::X;
+        w.component_mut::<Transform>(b).unwrap().translation = Vec3::Y;
+        w.writer::<Transform>().get_mut(a).unwrap().scale = Vec3::splat(2.0);
+        w.insert(a, Velocity::default()).unwrap();
+        w.get_mut::<Velocity>(a).unwrap().linear = Vec3::X;
+        w.insert(a, MorphWeights::default()).unwrap();
+        w.update_global_transforms();
+        assert_eq!(read(&w), none, "moves and local edits");
+        // A crowd's bones turn the change log stale, not the content log.
+        let mut targets = WriteTargets::default();
+        let cursor_before = w.change_cursor();
+        w.par_write(&mut targets, &[a, b], |_, t: &mut Transform| {
+            t.scale = Vec3::ONE
+        });
+        assert_eq!(w.changes_since(Some(cursor_before)).0, Changes::All);
+        assert_eq!(read(&w), none, "a parallel write of transforms");
+        // Every way to add, write or remove a content component.
+        let mr = MeshRenderer::default();
+        w.insert(a, mr.clone()).unwrap();
+        assert_eq!(read(&w), only(a), "insert");
+        w.get_mut::<MeshRenderer>(a).unwrap().visible = false;
+        assert_eq!(read(&w), only(a), "get_mut");
+        w.component_mut::<MeshRenderer>(a).unwrap().visible = true;
+        assert_eq!(read(&w), only(a), "component_mut");
+        w.writer::<MeshRenderer>().get_mut(a).unwrap().cast_shadows = false;
+        assert_eq!(read(&w), only(a), "writer");
+        w.par_write(&mut targets, &[a], |_, m: &mut MeshRenderer| {
+            m.cast_shadows = true
+        });
+        assert_eq!(read(&w), only(a), "par_write");
+        let json = w
+            .get_component_json(a, ComponentKind::MeshRenderer)
+            .unwrap();
+        w.set_component_json(a, ComponentKind::MeshRenderer, json)
+            .unwrap();
+        assert_eq!(read(&w), only(a), "JSON");
+        w.remove_component(a, ComponentKind::MeshRenderer).unwrap();
+        assert_eq!(read(&w), only(a), "remove_component");
+        w.add_default_component(a, ComponentKind::Skin).unwrap();
+        assert_eq!(read(&w), only(a), "add_default_component");
+        w.remove::<Skin>(a).unwrap();
+        assert_eq!(read(&w), only(a), "remove");
+        w.set_component_json(a, ComponentKind::Transform, serde_json::json!({}))
+            .unwrap();
+        assert_eq!(read(&w), none, "JSON of a transform");
+        // Edits that may change the descendants (activation, parent links) reach them.
+        w.set_active(a, false).unwrap();
+        assert_eq!(read(&w), reaching(a), "deactivated");
+        w.set_parent(b, None).unwrap();
+        assert_eq!(read(&w), reaching(b), "re-parented");
+        w.mark_changed(b);
+        assert_eq!(read(&w), reaching(b), "an edit the world cannot name");
+        let record = w.record(a).unwrap();
+        w.apply_record(b, &record).unwrap();
+        assert_eq!(read(&w), reaching(b), "a record");
+        // Spawns and despawns.
+        let c = w.spawn();
+        assert_eq!(read(&w), only(c), "spawn");
+        w.despawn(c).unwrap();
+        assert_eq!(read(&w), only(c), "despawn");
+        w.set_parent(b, Some(a)).unwrap();
+        read(&w);
+        w.despawn_one(a).unwrap();
+        assert_eq!(
+            read(&w),
+            Some((vec![a, b], vec![b])),
+            "despawn_one: the children become roots"
+        );
+        // Raw access, clearing, another world and a full log cannot be followed.
+        let _ = w.ecs_mut();
+        assert_eq!(read(&w), None, "raw access");
+        let d = w.spawn();
+        w.insert(d, MeshRenderer::default()).unwrap();
+        let (changes, _) = w.content_changes_since(cursor.get(), 0);
+        assert_eq!(changes, None, "more edits than the reader takes");
+        let ids: Vec<EntityId> = (0..3).map(|_| w.spawn()).collect();
+        read(&w);
+        w.par_write(&mut targets, &ids, |_, m: &mut Name| m.0.clear());
+        assert_eq!(read(&w), None, "a parallel write of most of the world");
+        assert_eq!(
+            World::new()
+                .content_changes_since(cursor.get(), usize::MAX)
+                .0,
+            None
+        );
+        w.clear();
+        assert_eq!(read(&w), None, "clear");
+        assert!(World::is_content_component::<MeshRenderer>());
+        assert!(!World::is_content_component::<Transform>());
+        assert!(!World::is_content_component::<GlobalTransform>());
+        assert!(!World::is_content_component::<InterpolatedPose>());
+        assert!(!World::is_content_component::<MorphWeights>());
     }
 
     #[test]
