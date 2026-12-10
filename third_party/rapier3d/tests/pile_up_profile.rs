@@ -16,6 +16,11 @@
 //!
 //! `PILEUP_RUNS` repeats the pile (default 5), `PILEUP_STEPS` the steps printed per pile
 //! (default 3) and `PILEUP_SHAPE` picks `cylinder` (default), `box`, `capsule` or `sphere`.
+//! `PILEUP_PILES` spawns that many piles 18 m apart (default 1) of `PILEUP_BODIES` bodies
+//! each (default 500), and `PILEUP_SKIP` steps them that many times before measuring: the
+//! steady state of `projects/physics_tests`' contact islands (16 piles of 200 bodies) is
+//! `PILEUP_PILES=16 PILEUP_BODIES=200 PILEUP_SKIP=60 PILEUP_STEPS=240`. With more than five
+//! steps, each run prints the median of every counter instead of each step.
 //! Each run ends with a hash of the bodies' poses, to compare the results of two builds.
 
 use rapier3d::prelude::*;
@@ -41,8 +46,15 @@ fn pile() -> PhysicsWorld {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         (seed >> 8) as Real / 16_777_216.0
     };
-    for _ in 0..500 {
-        let at = Vector::new(rnd() * 0.2, 7.0 + rnd() * 0.2, rnd() * 0.2);
+    let piles = env_or("PILEUP_PILES", 1);
+    let side = (piles as f64).sqrt().ceil() as usize;
+    for i in 0..piles * env_or("PILEUP_BODIES", 500) {
+        let pile = i % piles;
+        let at = Vector::new(
+            (pile % side) as Real * 18.0 + rnd() * 0.2,
+            7.0 + rnd() * 0.2,
+            (pile / side) as Real * 18.0 + rnd() * 0.2,
+        );
         let collider = match shape.as_str() {
             "box" => ColliderBuilder::cuboid(0.5, 0.5, 0.5),
             "capsule" => ColliderBuilder::capsule_y(0.5, 0.5),
@@ -62,16 +74,20 @@ fn pile() -> PhysicsWorld {
 fn first_steps_profile() {
     let runs = env_or("PILEUP_RUNS", 5);
     let steps = env_or("PILEUP_STEPS", 3);
+    let skip = env_or("PILEUP_SKIP", 0);
     for run in 0..runs {
         let mut world = pile();
+        for _ in 0..skip {
+            world.step();
+        }
+        let mut rows = Vec::new();
         for step in 0..steps {
             let t = std::time::Instant::now();
             world.step();
             let ms = t.elapsed().as_secs_f64() * 1000.0;
             let c = &world.physics_pipeline.counters;
-            eprintln!(
-                "run {run} step {step}: {ms:.1} ms | cd {:.1} (bp {:.1}, np {:.1}) | islands {:.1} | \
-                 solver {:.1} (assembly {:.1}, resolution {:.1}) | update {:.1} | {} pairs, {} constraints",
+            let row = [
+                ms,
                 c.stages.collision_detection_time.time_ms(),
                 c.cd.broad_phase_time.time_ms(),
                 c.cd.narrow_phase_time.time_ms(),
@@ -80,12 +96,33 @@ fn first_steps_profile() {
                 c.solver.velocity_assembly_time.time_ms(),
                 c.solver.velocity_resolution_time.time_ms(),
                 c.stages.update_time.time_ms(),
-                c.cd.ncontact_pairs,
-                c.solver.nconstraints,
-            );
+                c.cd.ncontact_pairs as f64,
+                c.solver.nconstraints as f64,
+            ];
+            if steps <= 5 {
+                print_row(&format!("run {run} step {step}"), &row);
+            }
+            rows.push(row);
+        }
+        if steps > 5 {
+            let median = core::array::from_fn(|i| {
+                let mut v: Vec<f64> = rows.iter().map(|r| r[i]).collect();
+                v.sort_by(f64::total_cmp);
+                v[v.len() / 2]
+            });
+            print_row(&format!("run {run} medians of {steps} steps"), &median);
         }
         eprintln!("run {run}: poses {:016x}", pose_hash(&world));
     }
+}
+
+/// One line of counters: wall time, then the pipeline's stages (ms), pairs and constraints.
+fn print_row(label: &str, r: &[f64; 11]) {
+    eprintln!(
+        "{label}: {:.2} ms | cd {:.2} (bp {:.2}, np {:.2}) | islands {:.2} | \
+         solver {:.2} (assembly {:.2}, resolution {:.2}) | update {:.2} | {} pairs, {} constraints",
+        r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10],
+    );
 }
 
 /// FNV-1a over the bits of every body's translation and rotation, in handle order.

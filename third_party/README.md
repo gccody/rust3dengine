@@ -150,7 +150,14 @@ velocity threw the bodies out once they were apart. Like Jolt, the solver now
 ends a step with position iterations: each contact point deeper than the slop
 (2 cm) moves its bodies apart along the normal through the constraint's
 Jacobian and inverse masses, in the solver's colour or island-unit order, so
-the result is deterministic and the same on any number of threads. Where it
+the result is deterministic and the same on any number of threads. Only the
+SIMD lanes that push move: renormalizing every lane's rotation whenever one
+lane of its chunk pushed made a body's pose depend on its chunk mates, which
+differ between the colour and island-unit layouts (chosen by thread count),
+so piles of boxes (chunks mixing one- to four-point contacts) came out
+differently on 1, 4 and 20 threads from their second step on
+(`box_piles_match_on_every_thread_count` in
+`pipeline/physics_pipeline/test_staged.rs`; spheres were unaffected). Where it
 corrects a contact, that contact's velocity bias stops at the slop. A body
 touching something the pass cannot move (fixed, kinematic or sleeping) is
 anchored for the step and only the other bodies move off it, so a pile
