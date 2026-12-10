@@ -657,6 +657,55 @@ mod tests {
         const { assert!(FORWARD_SAMPLED_TEXTURES <= MAX_SAMPLED_TEXTURES) };
     }
 
+    /// Apple's Metal compiler miscompiles the float-packing builtins when their result is
+    /// one component of a `vec4<u32>` (see `gi_pack_unorm4x8` in `gi.wgsl`), so the built-in
+    /// shaders pack by hand. Linux and Windows runs cannot see the bug, hence this check.
+    #[test]
+    fn builtin_shaders_avoid_the_packing_builtins_metal_miscompiles() {
+        const BUILTINS: [&str; 5] = [
+            "pack4x8unorm",
+            "pack4x8snorm",
+            "pack2x16unorm",
+            "pack2x16snorm",
+            "pack2x16float",
+        ];
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shaders");
+        let mut files = vec![];
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            } else {
+                files.push(path);
+            }
+        }
+        let shaders: Vec<_> = files
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "wgsl"))
+            .collect();
+        assert!(shaders.len() > 40, "found {} shaders", shaders.len());
+        for path in shaders {
+            let source = std::fs::read_to_string(&path).unwrap();
+            for (n, line) in source.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or_default();
+                for name in BUILTINS {
+                    let called = code.match_indices(name).any(|(at, _)| {
+                        !code[..at]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+                    });
+                    assert!(
+                        !called,
+                        "{}:{}: `{name}` is miscompiled by Metal; pack by hand",
+                        path.display(),
+                        n + 1
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn mip_counts() {
         assert_eq!(mip_count(1, 1), 1);

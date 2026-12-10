@@ -305,6 +305,18 @@ Vehicles (`control/ray_cast_vehicle_controller.rs`): a wheel's
 roll influence vehicles are tuned with (Godot's `wheel_roll_influence`) and
 scripts can read how much a wheel slips.
 
+**The deferred tree optimisation's join runs queued work first**
+(`pipeline/physics_pipeline/mod.rs`). A step hands the broad-phase tree
+optimisation to the pool (`rayon::spawn`, which queues it on the stepping
+worker's own deque) and joined it with a blocking channel `recv`. On an Apple
+M1 the other workers went to sleep with the task still queued and
+`projects/truck_town` hung for good. The join now runs whatever the pool has
+queued (`rayon::yield_now`), the task included, and blocks only once nothing
+is queued, when the task is running elsewhere or done.
+`crates/ember-physics/tests/parallel.rs`
+(`steps_finish_while_every_other_worker_is_busy`) keeps the other worker busy
+so the task cannot leave the queue; the old join hangs there.
+
 ## parry3d 0.31.1 (Apache-2.0, `parry3d/LICENSE`)
 
 rapier's collision detection. Its tests run the same way as rapier's
@@ -442,3 +454,24 @@ marked with an `Ember:` comment. Check after an update whether upstream has
 fixed these (then drop the patch) by running the renderer's tests on
 llvmpipe: `__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
 WGPU_BACKEND=gl cargo test -p ember-renderer`.
+
+## minidump-writer 0.13.0 (MIT, `minidump-writer/LICENSE`)
+
+The crash monitor (`ember_runtime::crash::monitor`, through `minidumper`)
+writes minidumps with this crate. One macOS fix, in
+`src/mac/task_dumper.rs`; Linux and Windows are untouched. The
+crate's examples, changelog and repository files are dropped.
+
+* **String reads stop at unreadable pages** (`TaskDumper::read_string`).
+  A string was read with one `mach_vm_read` sized to the end of its VM
+  region (at most 8 KiB). That call fails as a whole if any page in the
+  range cannot be read. dyld keeps the main executable's path near the top
+  of the main thread's stack, a few hundred bytes below a 16 KiB page that
+  another task cannot read (seen on macOS 27.2 on an Apple M1). So the
+  read failed, and the main module of every Ember minidump had no file
+  name and the debug file `<Unknown>`, which left its frames impossible to
+  symbolicate. The string is now read to the end of its page first, then
+  one page at a time until its terminator. An unreadable later page ends
+  an unterminated string, and an unreadable first page is still an error.
+  `crates/ember-runtime/tests/crash_minidump.rs` checks on macOS (and
+  Linux) that the player's dumps name `ember-player` among their modules.

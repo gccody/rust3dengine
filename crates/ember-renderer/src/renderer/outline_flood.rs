@@ -257,10 +257,12 @@ impl FloodOutlines {
         });
     }
 
-    /// The seed pass's attachments (colour cleared to no seed, depth to the far plane).
+    /// The seed pass's attachments (colour cleared to no seed, depth to the far plane);
+    /// `timing` is its `timestamp_writes` (see `Renderer::pass_timestamps`).
     pub(super) fn seed_pass<'e>(
         &self,
         encoder: &'e mut wgpu::CommandEncoder,
+        timing: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) -> Option<wgpu::RenderPass<'e>> {
         let images = self.images.as_ref()?;
         Some(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -282,15 +284,21 @@ impl FloodOutlines {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes: timing,
             occlusion_query_set: None,
             multiview_mask: None,
         }))
     }
 
     /// Floods the seeds from step `first` (see [`first_step`]); returns the flood image
-    /// the composite reads.
-    pub(super) fn encode_flood(&self, encoder: &mut wgpu::CommandEncoder, first: usize) -> usize {
+    /// the composite reads. `timing` gives each pass its `timestamp_writes` (see
+    /// `Renderer::pass_timestamps`).
+    pub(super) fn encode_flood<'t>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        first: usize,
+        timing: &dyn Fn() -> Option<wgpu::RenderPassTimestampWrites<'t>>,
+    ) -> usize {
         let Some(images) = &self.images else {
             return 0;
         };
@@ -307,7 +315,7 @@ impl FloodOutlines {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: timing(),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });

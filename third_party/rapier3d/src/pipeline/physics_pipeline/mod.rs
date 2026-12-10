@@ -1,3 +1,4 @@
+// Modified for Ember (`join_deferred_bvh_optimize`, see third_party/README.md)
 //! Physics pipeline structures.
 
 use crate::alloc_prelude::*;
@@ -136,7 +137,24 @@ impl PhysicsPipeline {
     fn join_deferred_bvh_optimize(&mut self, broad_phase: &mut BroadPhaseBvh) {
         #[cfg(feature = "parallel")]
         if let Some(rx) = self.deferred_bvh.get_mut().unwrap().take() {
-            let task = rx.recv().expect("the deferred BVH optimization task died");
+            // Never block this worker while the task may still sit in a pool queue: on an
+            // Apple M1 the other workers slept with it queued (in this worker's own deque,
+            // where `rayon::spawn` pushes it) and the step waited forever. Run whatever
+            // the pool has queued, the task included, until none is left; then the task
+            // is running on another worker (or done) and waiting for it is safe.
+            let task = loop {
+                match rx.try_recv() {
+                    Ok(task) => break task,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        if rayon::yield_now() != Some(rayon::Yield::Executed) {
+                            break rx.recv().expect("the deferred BVH optimization task died");
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        panic!("the deferred BVH optimization task died")
+                    }
+                }
+            };
             broad_phase.finish_deferred_optimize(task);
             return;
         }

@@ -476,11 +476,23 @@ the passes inside the groups that usually dominate (`GPU_DETAILS`): every shadow
 the local-light shadow atlas (separate passes, measured wherever the groups are), and the
 forward pass's draw groups (opaque, outlines, sky & fog, transparent), which share one render
 pass and are measured only where the device writes timestamps inside passes
-(`TIMESTAMP_QUERY_INSIDE_PASSES`; not with marker passes; when the forward pass is split
+(`TIMESTAMP_QUERY_INSIDE_PASSES`; not at pass boundaries; when the forward pass is split
 around the reflection history, "Sky & fog" sums both halves). A frame lists the details it drew
 (no cascades without a shadowing sun, none that kept their depth); detail timestamps follow the group marks in the same
 query set and a frame resolves only the queries it wrote. Like the groups, nothing of this
 runs while timing is off.
+
+Where the device writes timestamps inside the command encoder
+(`TIMESTAMP_QUERY_INSIDE_ENCODERS`), one timestamp marks the start of the frame and the end of
+each group. Devices that sample only at pass boundaries (Metal on Apple GPUs) time every pass
+of the frame instead (its `timestamp_writes`, up to 256 passes): a group ends when its last
+pass, and every pass before it, ended, and a detail spans its passes' first beginning and
+last end. Apple GPUs overlap independent passes, so on them the cascades of one frame can
+add up to more than the Shadows group, and a group that only waits for an earlier one reads
+near zero. `GpuTiming::PassBoundaries` forces this path on any device (the tests use it on
+Vulkan). Separate marker passes between the groups measured nothing there: Metal does not
+sample an encoder without work, and a marker with work ran alongside the passes it was
+meant to follow (4 million triangles read 0.4 ms; at pass boundaries 6.5 ms on an M1).
 
 **Per-draw timings** (`gpu_draws`) are a second opt-in on top of pass timing
 (`set_draw_timing(true)`, or `request_draw_timing()` for the next 120 frames): every opaque and
@@ -489,7 +501,7 @@ pair inside the forward pass, up to `MAX_TIMED_DRAWS` (1024) per frame (wgpu cap
 at 4096 queries; later draws go untimed), and the frame reports them costliest first as
 `DrawTiming { mesh, label, instances, triangles, transparent, ms }` (`SceneRenderer` names
 the mesh: the primitive, or the model path and node). Only devices that write timestamps
-inside passes can do it (`None` elsewhere, Metal's marker-pass path included); shadow,
+inside passes can do it (`None` elsewhere, Metal's pass-boundary path included); shadow,
 prepass and outline draws are not timed one by one. What a draw's time means: the GPU had
 finished everything before the draw at its first timestamp and the draw at its second, so
 the spans never overlap and sum to at most the draw group, but the GPU overlaps consecutive
@@ -531,9 +543,10 @@ stalls the GPU.
 
 Timestamps need `TIMESTAMP_QUERY`, which the device requests when the adapter has it. With
 `TIMESTAMP_QUERY_INSIDE_ENCODERS` too they are written straight into the command encoder;
-without it (Apple's Metal samples only at pass boundaries) each mark is an empty compute pass
-whose `timestamp_writes` records when it begins. `GpuTiming::PassMarkers` forces that path so
-it is tested everywhere (`tests/frame_stats.rs` checks both paths measure non-zero time).
+without it (Apple's Metal samples only at pass boundaries) every pass records its beginning
+and end through its `timestamp_writes`. `GpuTiming::PassBoundaries` forces that path so it is
+tested everywhere (`tests/frame_stats.rs` checks that both paths measure non-zero time and
+put a heavy scene's time in its prepass and forward pass).
 Without `TIMESTAMP_QUERY`, `gpu_passes` stays `None`. The editor's statistics overlay and the
 `render.stats` RPC show these numbers; the overlay's *Time each draw* (View menu, or the
 *Toggle Per-Draw GPU Timings* command) and `render.stats {draws: true}` add the costliest

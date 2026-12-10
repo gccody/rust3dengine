@@ -1,6 +1,6 @@
 //! GPU test of the frame statistics: draw calls and triangles of the last frame, and GPU
 //! pass timings (off by default; measured where the device supports timestamp queries, both
-//! inside encoders and through marker passes). Skips without a GPU adapter.
+//! inside encoders and at pass boundaries). Skips without a GPU adapter.
 
 mod common;
 
@@ -89,17 +89,21 @@ fn check_details(stats: &FrameStats, cascades: &[&str], inside_passes: bool, how
     for c in cascades {
         assert!(names.contains(c), "{how}: {c} in {names:?}");
     }
-    let cascade_ms: f32 = details
+    let cascades: Vec<f32> = details
         .iter()
         .filter(|t| t.name.starts_with("Shadow cascade"))
         .map(|t| t.ms)
-        .sum();
-    assert!(cascade_ms > 0.0, "{how}: cascades take time: {details:?}");
-    // Inside the Shadows group.
+        .collect();
+    assert!(
+        cascades.iter().sum::<f32>() > 0.0,
+        "{how}: cascades take time: {details:?}"
+    );
+    // Inside the Shadows group. Each one: GPUs that overlap passes (Apple's) run the
+    // cascades side by side, so their sum can exceed the group's time.
     let shadows = stats.gpu_passes.as_ref().unwrap()[0].ms;
     assert!(
-        cascade_ms <= shadows * 1.01 + 0.01,
-        "{how}: {cascade_ms} > {shadows}"
+        cascades.iter().all(|&c| c <= shadows * 1.01 + 0.01),
+        "{how}: {cascades:?} > {shadows}"
     );
     assert_eq!(
         names.contains(&"Opaque draws"),
@@ -158,14 +162,14 @@ fn frame_stats_count_draws_triangles_and_time_passes() {
     );
 
     // The path devices without TIMESTAMP_QUERY_INSIDE_ENCODERS (Metal) use.
-    renderer.set_gpu_timing(GpuTiming::PassMarkers);
-    check_timings(&run(&ctx, &mut renderer, 4), "marker passes");
+    renderer.set_gpu_timing(GpuTiming::PassBoundaries);
+    check_timings(&run(&ctx, &mut renderer, 4), "pass boundaries");
     let stats = run_with(&ctx, &mut renderer, 4, true);
     check_details(
         &stats,
         &["Shadow cascade 1", "Shadow cascade 2"],
         false,
-        "marker passes",
+        "pass boundaries",
     );
 
     // Off again: no measurements.
@@ -276,6 +280,21 @@ fn forward_draws_are_timed_and_ranked_when_asked() {
         stats.gpu_passes.is_some() && stats.gpu_draws.is_none(),
         "{stats:?}"
     );
+    // Millions of triangles drawn twice: the depth prepass and the forward pass take most
+    // of the frame, on either timing path. (Marker passes of their own, which measured
+    // nothing on Metal, gave this frame 0.4 ms there, mostly outside these groups.)
+    for mode in [GpuTiming::On, GpuTiming::PassBoundaries] {
+        renderer.set_gpu_timing(mode);
+        let stats = frames(&mut renderer, 4);
+        let passes = stats.gpu_passes.clone().expect("timings");
+        let geometry = passes[1].ms + passes[3].ms;
+        let total = stats.gpu_total_ms().unwrap_or_default();
+        assert!(
+            geometry > 0.5 * total && total > 0.0,
+            "{mode:?}: prepass and forward pass {geometry} ms of {total} ms: {passes:?}"
+        );
+    }
+    renderer.set_gpu_timing(GpuTiming::On);
 
     renderer.set_draw_timing(true);
     let stats = frames(&mut renderer, 4);

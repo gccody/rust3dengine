@@ -472,7 +472,7 @@ impl Renderer {
                 attachment(&buffer.layers[3]),
             ],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: self.pass_timestamps(),
             occlusion_query_set: None,
             multiview_mask: None,
         });

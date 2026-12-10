@@ -153,11 +153,22 @@ fn gi_half_value(h: u32) -> f32 {
     return bitcast<f32>(((e + 112u) << 23u) | (m << 13u));
 }
 
+// `pack4x8unorm` by hand, rounded as WGSL specifies (`floor(0.5 + 255 * clamp(v, 0, 1))`).
+// The builtins `pack4x8unorm`, `pack4x8snorm` and `pack2x16unorm` are miscompiled by
+// Apple's Metal compiler (M1, macOS 27.2) when their result lands in a `vec4<u32>` next to
+// other components, as in the surface capture's `vec4<u32>(w0, w1, w2, 0)`: the texel came
+// out with zero words and the constants shuffled, so relit surfaces were black. Naga's
+// MSL (`metal::pack_float_to_unorm4x8`) is correct; integer arithmetic is not affected.
+fn gi_pack_unorm4x8(v: vec4<f32>) -> u32 {
+    let q = vec4<u32>(floor(clamp(v, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0 + 0.5));
+    return q.x | (q.y << 8u) | (q.z << 16u) | (q.w << 24u);
+}
+
 fn gi_pack_surface(distance: f32, back: bool, n: vec3<f32>, base_color: vec3<f32>, roughness: f32, metallic: f32, occlusion: f32, emissive: vec3<f32>, dither: f32) -> vec3<u32> {
     let half = gi_half_bits(distance);
-    let oct = pack4x8unorm(vec4<f32>(gi_oct_encode(n) * 0.5 + 0.5, 0.0, 0.0)) & 0xffffu;
+    let oct = gi_pack_unorm4x8(vec4<f32>(gi_oct_encode(n) * 0.5 + 0.5, 0.0, 0.0));
     let w0 = half | select(0u, GI_SURFACE_BACK, back) | (oct << 16u);
-    let w1 = pack4x8unorm(vec4<f32>(srgb_encode(clamp(base_color, vec3<f32>(0.0), vec3<f32>(1.0))), roughness));
+    let w1 = gi_pack_unorm4x8(vec4<f32>(srgb_encode(clamp(base_color, vec3<f32>(0.0), vec3<f32>(1.0))), roughness));
     let m = u32(clamp(floor(clamp(metallic, 0.0, 1.0) * 15.0 + dither), 0.0, 15.0));
     let o = u32(clamp(floor(clamp(occlusion, 0.0, 1.0) * 31.0 + dither), 0.0, 31.0));
     let w2 = gi_pack_rgb6e5(emissive, dither) | (m << 23u) | (o << 27u);

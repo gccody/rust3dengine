@@ -885,7 +885,7 @@ impl Renderer {
         if plan.linear_depth {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("linear depth"),
-                timestamp_writes: None,
+                timestamp_writes: self.compute_timestamps(),
             });
             pass.set_pipeline(&pipelines.linear_depth);
             pass.set_bind_group(0, &fx_targets.linear_group, &[]);
@@ -896,7 +896,7 @@ impl Renderer {
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("volumetric fog"),
-                timestamp_writes: None,
+                timestamp_writes: self.compute_timestamps(),
             });
             pass.set_pipeline(&vp.inject);
             pass.set_bind_group(0, &vp.empty_group, &[]);
@@ -951,7 +951,13 @@ impl Renderer {
             } else {
                 &history.mip_groups[i - 1]
             };
-            let mut pass = color_pass(encoder, "reflection history", view, None);
+            let mut pass = color_pass(
+                encoder,
+                "reflection history",
+                view,
+                None,
+                self.pass_timestamps(),
+            );
             pass.set_pipeline(&pipelines.blit);
             pass.set_bind_group(0, source, &[]);
             pass.draw(0..3, 0..1);
@@ -965,6 +971,7 @@ fn color_pass<'e>(
     label: &str,
     view: &wgpu::TextureView,
     clear: Option<wgpu::Color>,
+    timing: Option<wgpu::RenderPassTimestampWrites<'_>>,
 ) -> wgpu::RenderPass<'e> {
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
@@ -978,7 +985,7 @@ fn color_pass<'e>(
             },
         })],
         depth_stencil_attachment: None,
-        timestamp_writes: None,
+        timestamp_writes: timing,
         occlusion_query_set: None,
         multiview_mask: None,
     })

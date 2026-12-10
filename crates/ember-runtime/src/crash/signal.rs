@@ -71,8 +71,12 @@ fn on_crash(client: &Client, cx: &CrashContext) -> CrashEventResult {
     let dumped = client.request_dump(cx).is_ok();
     // On Linux, hand the signal on to the handlers installed before ours
     // (Rust's stack-overflow reporter prints its message, then the default
-    // action ends the process). Elsewhere, a written dump ends the process
-    // without the system's error reporting dialog.
+    // action ends the process). On Windows, a written dump ends the process
+    // without the system's error reporting dialog. On macOS the answer only
+    // decides how the kernel continues: `crash-handler` restores the
+    // previous exception ports either way, so the faulting thread faults
+    // again (or `abort` goes on) and the system's crash reporter also
+    // writes its `.ips` report before the process ends.
     if cfg!(any(target_os = "linux", target_os = "android")) {
         CrashEventResult::Handled(false)
     } else {
@@ -124,16 +128,14 @@ fn crash_fields(cx: &CrashContext) -> (u32, i32, u32, u64) {
     (cx.exception_code as u32, 0, cx.thread_id, 0)
 }
 
+/// macOS: the exception type, its code and subcode. No thread: the
+/// context names the crashing thread by a port name of this process, which
+/// means nothing elsewhere; the monitor takes the thread from the minidump.
 #[cfg(target_os = "macos")]
 fn crash_fields(cx: &CrashContext) -> (u32, i32, u32, u64) {
     match &cx.exception {
-        Some(e) => (
-            e.kind,
-            e.code as i32,
-            cx.thread,
-            e.subcode.unwrap_or_default(),
-        ),
-        None => (0, 0, cx.thread, 0),
+        Some(e) => (e.kind, e.code as i32, 0, e.subcode.unwrap_or_default()),
+        None => (0, 0, 0, 0),
     }
 }
 

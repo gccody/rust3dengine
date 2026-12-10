@@ -2383,7 +2383,7 @@ impl Renderer {
             self.gpu_timer = None;
             return;
         }
-        let markers = wanted == GpuTiming::PassMarkers
+        let at_passes = wanted == GpuTiming::PassBoundaries
             || !ctx
                 .device
                 .features()
@@ -2391,10 +2391,29 @@ impl Renderer {
         let matches = self
             .gpu_timer
             .as_ref()
-            .is_some_and(|t| t.uses_markers() == markers && t.draws_wanted() == draws);
+            .is_some_and(|t| t.times_at_passes() == at_passes && t.draws_wanted() == draws);
         if !matches {
             self.gpu_timer = stats::GpuTimer::new(ctx, wanted, draws);
         }
+    }
+
+    /// The `timestamp_writes` of a render pass of the frame being encoded:
+    /// where the device takes timestamps only at pass boundaries, each pass
+    /// records when it begins and ends (`stats::GpuTimer::render_pass_writes`);
+    /// `None` otherwise, and while capturing probes.
+    pub(crate) fn pass_timestamps(&self) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        self.gpu_timer
+            .as_ref()
+            .filter(|_| !self.capturing)
+            .and_then(stats::GpuTimer::render_pass_writes)
+    }
+
+    /// [`Self::pass_timestamps`] for a compute pass.
+    pub(crate) fn compute_timestamps(&self) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        self.gpu_timer
+            .as_ref()
+            .filter(|_| !self.capturing)
+            .and_then(stats::GpuTimer::compute_pass_writes)
     }
 
     /// Hands a submitted frame's timing buffers to the GPU for readback.

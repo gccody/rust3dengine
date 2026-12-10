@@ -30,9 +30,7 @@ file.
   `ember-player --version` in `cmd.exe` and PowerShell (Wine hands GUI
   programs its terminal's output either way, so it cannot prove the
   `AttachConsole` path) and the cross-built Windows editor package
-  (`build_dist.py --os windows`). macOS exports are tested with fake
-  Mach-O players only; packages carry no macOS player unless built on a
-  Mac.
+  (`build_dist.py --os windows`).
 
 ## Look-dev UI (r6)
 
@@ -40,31 +38,20 @@ file.
   shadow atlas, the forward pass's draw groups and (opt-in) each opaque and
   transparent forward draw; shadow, prepass and outline draws are not timed
   one by one, and a draw's time ranks it rather than measuring it alone
-  (the GPU overlaps draws). Devices without timestamps inside passes
-  (Metal's marker-pass path) report no draw-group or per-draw timings. The
-  marker-pass fallback for devices without timestamps inside encoders
-  (Metal) is exercised on Vulkan by forcing it; it has not been run on a
-  Mac.
+  (the GPU overlaps draws).
 
 ## Gameplay services (independent review)
 
 Remaining after the r4-gameplay fixes:
 
 * Minidumps of native crashes (`ember_runtime::crash::monitor`) are tested
-  on Linux only. Windows and macOS compile and pass clippy with the same
-  crates (exception filter / exception ports): Windows with
-  `cargo check --target x86_64-pc-windows-gnu`, macOS with
-  `cargo clippy -p ember-runtime --lib --bins --tests --target
-  x86_64-apple-darwin` and `aarch64-apple-darwin` (2026-12-09, `-D
-  warnings`, clean). Linking for macOS cannot be done on the Linux build
-  machine: rustc's Apple targets need the macOS SDK (`xcrun --sdk macosx`
-  for `libSystem.tbd` and the system frameworks), which only comes with
-  Xcode; `ld64.lld` is installed but has nothing to link against. No dump
-  has been written on either system yet: run `ember-player
-  --ember-crash-test segv` (and `abort`) on each and open the dump with
-  `minidump-stackwalk`. On Windows `std::process::abort` uses
-  `__fastfail`, which bypasses every handler, so aborts leave no minidump
-  there by design.
+  on Linux and macOS (`tests/crash_minidump.rs`) but not on Windows, which
+  compiles and passes clippy with the same crates (exception filter):
+  `cargo check --target x86_64-pc-windows-gnu`. No dump has been written
+  there yet: run `ember-player --ember-crash-test segv` on Windows and open
+  the dump with `minidump-stackwalk`. `std::process::abort` uses
+  `__fastfail` there, which bypasses every handler, so aborts leave no
+  minidump on Windows by design.
 * Plain `cargo build --release` binaries still embed the build machine's
   cargo registry path (`~/.cargo/registry/src/...`, in panic locations of
   dependencies; workspace paths are already relative). Blocked on cargo's

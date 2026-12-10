@@ -1926,7 +1926,7 @@ impl Renderer {
             && let Some((_, resolve)) = &self.msaa_resolve
             && (!plan.outline_batches.is_empty() || flood.is_some())
         {
-            Self::encode_depth_resolve(resolve, encoder, targets, ms);
+            Self::encode_depth_resolve(resolve, encoder, targets, ms, self.pass_timestamps());
         }
         mark(encoder, 3);
         if particles {
@@ -1939,7 +1939,7 @@ impl Renderer {
         if plan.auto_exposure {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("eye adaptation"),
-                timestamp_writes: None,
+                timestamp_writes: self.compute_timestamps(),
             });
             pass.set_pipeline(&self.pipelines.exposure);
             pass.set_bind_group(0, &targets.exposure_group, &[]);
@@ -1954,6 +1954,7 @@ impl Renderer {
                 &dof.tile_view,
                 Some((&self.pipelines.dof_tile, &dof.tile_group)),
                 clear,
+                self.pass_timestamps(),
             );
             fullscreen_pass(
                 encoder,
@@ -1961,6 +1962,7 @@ impl Renderer {
                 &dof.dilated_view,
                 Some((&self.pipelines.dof_dilate, &dof.dilate_group)),
                 clear,
+                self.pass_timestamps(),
             );
             fullscreen_pass(
                 encoder,
@@ -1968,6 +1970,7 @@ impl Renderer {
                 &dof.view,
                 Some((&self.pipelines.dof, &dof.gather_group)),
                 clear,
+                self.pass_timestamps(),
             );
         }
         mark(encoder, 5);
@@ -1996,6 +1999,7 @@ impl Renderer {
             &depth_copy.view,
             Some((copy, &targets.particle_depth_group)),
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            self.pass_timestamps(),
         );
         // With MSAA: into the multisampled color, depth tested per sample against the
         // multisampled depth (so silhouettes in front of particles stay anti-aliased),
@@ -2035,7 +2039,7 @@ impl Renderer {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes: self.pass_timestamps(),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -2096,6 +2100,7 @@ impl Renderer {
                     "shadow cascade pass",
                     &self.shadow_map.layer_views[i],
                     1.0,
+                    self.pass_timestamps(),
                 );
                 let offset = (self.view_stride * (i as u64 + 1)) as u32;
                 pass.set_bind_group(0, &self.view_group, &[offset]);
@@ -2122,7 +2127,7 @@ impl Renderer {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes: self.pass_timestamps(),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -2189,7 +2194,7 @@ impl Renderer {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: self.pass_timestamps(),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -2221,7 +2226,7 @@ impl Renderer {
         if let Some(ms) = &targets.msaa
             && let Some((_, resolve)) = &self.msaa_resolve
         {
-            Self::encode_depth_resolve(resolve, encoder, targets, ms);
+            Self::encode_depth_resolve(resolve, encoder, targets, ms, self.pass_timestamps());
         }
     }
 
@@ -2232,6 +2237,7 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         targets: &Targets,
         ms: &crate::targets::MsaaTargets,
+        timing: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2253,7 +2259,7 @@ impl Renderer {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: timing,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -2272,6 +2278,7 @@ impl Renderer {
                 &targets.ao_input_view,
                 Some((&self.pipelines.ssao_prepare, &targets.ssao_prepare_group)),
                 wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                self.pass_timestamps(),
             );
             fullscreen_pass(
                 encoder,
@@ -2279,6 +2286,7 @@ impl Renderer {
                 &targets.ao_raw_view,
                 Some((&self.pipelines.ssao, &targets.ssao_group)),
                 clear_white,
+                self.pass_timestamps(),
             );
             fullscreen_pass(
                 encoder,
@@ -2286,6 +2294,7 @@ impl Renderer {
                 &targets.ao_tmp_view,
                 Some((&self.pipelines.ssao_blur_h, &targets.blur_h_group)),
                 clear_white,
+                self.pass_timestamps(),
             );
             fullscreen_pass(
                 encoder,
@@ -2293,9 +2302,17 @@ impl Renderer {
                 &targets.ao_view,
                 Some((&self.pipelines.ssao_blur_v, &targets.blur_v_group)),
                 clear_white,
+                self.pass_timestamps(),
             );
         } else {
-            fullscreen_pass(encoder, "ssao clear", &targets.ao_view, None, clear_white);
+            fullscreen_pass(
+                encoder,
+                "ssao clear",
+                &targets.ao_view,
+                None,
+                clear_white,
+                self.pass_timestamps(),
+            );
         }
     }
 
@@ -2357,7 +2374,7 @@ impl Renderer {
         let flood = self.outline_flood.as_ref()?;
         let lighting_group = self.lighting_group.as_ref()?;
         {
-            let mut pass = flood.seed_pass(encoder)?;
+            let mut pass = flood.seed_pass(encoder, self.pass_timestamps())?;
             pass.set_bind_group(0, &self.view_group, &[0]);
             pass.set_bind_group(2, lighting_group, &[]);
             let mut current_material: Option<usize> = None;
@@ -2378,7 +2395,7 @@ impl Renderer {
                 self.draw_batch(&mut pass, batch, &mut bound);
             }
         }
-        Some(flood.encode_flood(encoder, plan.flood_step))
+        Some(flood.encode_flood(encoder, plan.flood_step, &|| self.pass_timestamps()))
     }
 
     fn encode_forward(
@@ -2445,6 +2462,7 @@ impl Renderer {
                 (color_view, clear_color, wgpu::StoreOp::Store),
                 targets.msaa.as_ref().map(|_| &targets.hdr_view),
                 (depth_view, wgpu::StoreOp::Store),
+                self.pass_timestamps(),
             )
         } else {
             forward_pass(
@@ -2453,6 +2471,7 @@ impl Renderer {
                 (color_view, clear_color, color_store),
                 resolve_target,
                 (depth_view, depth_store),
+                self.pass_timestamps(),
             )
         };
         pass.set_bind_group(0, &self.view_group, &[0]);
@@ -2564,6 +2583,7 @@ impl Renderer {
                 (color_view, wgpu::LoadOp::Load, color_store),
                 resolve_target,
                 (depth_view, depth_store),
+                self.pass_timestamps(),
             );
             pass.set_bind_group(2, lighting_group, &[]);
             timed = timer.and_then(|t| t.pass_detail_start(&mut pass, stats::DETAIL_OPAQUE + 2));
@@ -2623,6 +2643,7 @@ impl Renderer {
                 &chain.mip_views[0],
                 Some((&self.pipelines.bloom_prefilter, &chain.prefilter_group)),
                 clear,
+                self.pass_timestamps(),
             );
             for mip in 1..chain.mip_views.len() {
                 fullscreen_pass(
@@ -2631,6 +2652,7 @@ impl Renderer {
                     &chain.mip_views[mip],
                     Some((&self.pipelines.bloom_downsample, &chain.mip_groups[mip - 1])),
                     clear,
+                    self.pass_timestamps(),
                 );
             }
             for mip in (0..chain.mip_views.len().saturating_sub(1)).rev() {
@@ -2640,6 +2662,7 @@ impl Renderer {
                     &chain.mip_views[mip],
                     Some((&self.pipelines.bloom_upsample, &chain.mip_groups[mip + 1])),
                     wgpu::LoadOp::Load,
+                    self.pass_timestamps(),
                 );
             }
         }
@@ -2670,6 +2693,7 @@ impl Renderer {
                 &targets.ldr_view,
                 Some((&ldr.tonemap, tonemap_group)),
                 clear,
+                self.pass_timestamps(),
             );
             fullscreen_pass(
                 encoder,
@@ -2677,6 +2701,7 @@ impl Renderer {
                 target,
                 Some((&output.fxaa, &targets.fxaa_group)),
                 clear,
+                self.pass_timestamps(),
             );
         } else {
             fullscreen_pass(
@@ -2685,6 +2710,7 @@ impl Renderer {
                 target,
                 Some((&output.tonemap, tonemap_group)),
                 clear,
+                self.pass_timestamps(),
             );
         }
 
@@ -2711,7 +2737,7 @@ impl Renderer {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes: self.pass_timestamps(),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -2773,6 +2799,7 @@ impl Renderer {
             target,
             Some((pipeline, &scaled.group)),
             wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            self.pass_timestamps(),
         );
     }
 
@@ -3037,6 +3064,7 @@ fn depth_pass<'e>(
     label: &str,
     view: &wgpu::TextureView,
     clear: f32,
+    timing: Option<wgpu::RenderPassTimestampWrites<'_>>,
 ) -> wgpu::RenderPass<'e> {
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
@@ -3049,7 +3077,7 @@ fn depth_pass<'e>(
             }),
             stencil_ops: None,
         }),
-        timestamp_writes: None,
+        timestamp_writes: timing,
         occlusion_query_set: None,
         multiview_mask: None,
     })
@@ -3079,6 +3107,7 @@ fn forward_pass<'e>(
     (view, load, store): (&wgpu::TextureView, wgpu::LoadOp<wgpu::Color>, wgpu::StoreOp),
     resolve_target: Option<&wgpu::TextureView>,
     (depth_view, depth_store): (&wgpu::TextureView, wgpu::StoreOp),
+    timing: Option<wgpu::RenderPassTimestampWrites<'_>>,
 ) -> wgpu::RenderPass<'e> {
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
@@ -3096,7 +3125,7 @@ fn forward_pass<'e>(
             }),
             stencil_ops: None,
         }),
-        timestamp_writes: None,
+        timestamp_writes: timing,
         occlusion_query_set: None,
         multiview_mask: None,
     })
@@ -3109,6 +3138,7 @@ fn fullscreen_pass(
     view: &wgpu::TextureView,
     draw: Option<(&wgpu::RenderPipeline, &wgpu::BindGroup)>,
     load: wgpu::LoadOp<wgpu::Color>,
+    timing: Option<wgpu::RenderPassTimestampWrites<'_>>,
 ) {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
@@ -3122,7 +3152,7 @@ fn fullscreen_pass(
             },
         })],
         depth_stencil_attachment: None,
-        timestamp_writes: None,
+        timestamp_writes: timing,
         occlusion_query_set: None,
         multiview_mask: None,
     });
