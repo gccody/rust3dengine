@@ -599,8 +599,7 @@ impl StagedIslandSolver {
         #[cfg(feature = "dim3")]
         if use_twist {
             unsafe {
-                reset_buffer_reusing(&mut set.simd_velocity_twist_constraints_builder, num_chunks);
-                reset_buffer_reusing(&mut set.simd_velocity_twist_constraints, num_chunks);
+                set.simd_velocity_twist.reset(num_chunks);
             }
         }
         if !use_twist {
@@ -687,9 +686,7 @@ impl StagedIslandSolver {
             coulomb_builders: set.simd_velocity_coulomb_constraints_builder.as_mut_ptr(),
             coulomb_constraints: set.simd_velocity_coulomb_constraints.as_mut_ptr(),
             #[cfg(feature = "dim3")]
-            twist_builders: set.simd_velocity_twist_constraints_builder.as_mut_ptr(),
-            #[cfg(feature = "dim3")]
-            twist_constraints: set.simd_velocity_twist_constraints.as_mut_ptr(),
+            twist: set.simd_velocity_twist.ptrs(),
             use_twist,
             bodies: bodies as *mut _,
             multibodies: multibodies as *mut _,

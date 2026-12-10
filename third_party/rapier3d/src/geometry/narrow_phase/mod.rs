@@ -416,6 +416,11 @@ pub struct NarrowPhase {
     /// step) skip the buffer reallocation of freshly constructed pairs.
     #[cfg_attr(feature = "serde-serialize", serde(skip))]
     retired_pairs: Vec<ContactPair>,
+    /// Ember, tests only: removes every pair one by one, never in bulk (see
+    /// `register_pairs`), to compare the two.
+    #[cfg(test)]
+    #[cfg_attr(feature = "serde-serialize", serde(skip))]
+    one_by_one_removals: bool,
 }
 
 pub(crate) type ContactManifoldIndex = usize;
@@ -461,6 +466,8 @@ impl NarrowPhase {
             force_list_valid: false,
             solver_color_todo: Vec::new(),
             soft_self: Default::default(),
+            #[cfg(test)]
+            one_by_one_removals: false,
         }
     }
 

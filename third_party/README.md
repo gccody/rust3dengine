@@ -57,6 +57,27 @@ step two to three times Jolt's:
   together on the thread pool. `tests/pile_up_batches.rs` checks that only the
   overlapping pairs are left, findable from both colliders, on 1, 3 and 8
   threads alike. Removing the 109,000 pairs: 160–230 → 95–105 ms.
+  Such a batch, when its removals come last (the broad phase sends its new pairs first),
+  is now removed in bulk (`remove_pairs_in_bulk`; `data/graph.rs` `remove_edges_in_bulk`,
+  `dynamics/island_manager/persistent.rs` `contact_edges_removed_in_bulk`). One by one,
+  each removal was a few cache misses on large edges: unlinking the edge, moving the
+  last edge into its slot, moving the pair out, fixing the persistent-island and
+  force-event tables. The bulk path finds the edges by joining the events with the sorted
+  edge keys and reads what each pair's colour, wake-up and stop event need on the thread
+  pool. It then runs the island unlinks, wake-ups, colour masks, sensor removals and
+  stop events in event order. It does the adjacency-list surgery on compact copies of
+  the links, simulates the swap-removes on indices, moves only the remaining edges, frees
+  the others on the thread pool, and permutes the mirrored tables (solver hints,
+  force-event list, island link locations) once. The graph, every adjacency list, the
+  tables, the events and the poses end exactly as with one removal at a time:
+  `bulk_edge_removal_matches_sequential_removal` compares the graphs, and
+  `bulk_pair_removals_match_one_by_one_removals` compares two worlds, one with the bulk
+  path switched off, over 30 steps. Second step of the 500 cylinders (`pile_up_profile`,
+  medians of 12 interleaved runs, load ~5–8, 2026-12-10), narrow phase 64.8 → 31.3 ms
+  on 20 threads (step 81 → 47 ms; 73 → 41 ms with collision events), 99.9 → 66.4 ms on 4
+  threads, 173 → 162 ms on 1. The removal itself is ~24 ms instead of ~75 ms: lookup ~4,
+  the in-order loop ~5 (~12 with collision events), the graph ~15, the tables <1.
+  `first_steps_of_a_pile_up`: second step 104 → 68 ms (boxes 98 → 63).
 * **Contact-force events read on the thread pool** (`geometry/narrow_phase/{solver_graph,mod}.rs`).
   Every collider `ember-physics` creates asks for contact-force events (threshold 0: it
   reports impacts when a pair's force first appears), so after each solve every touching
@@ -127,6 +148,34 @@ step two to three times Jolt's:
   solve on 20 threads, nothing on 1 or 4, and cost Truck Town's rapier step 4%
   (0.156 → 0.162 ms); storing the friction lever arms instead of their Jacobians
   (96 bytes) measured as noise.
+* **Contact constraints split by access pattern**
+  (`dynamics/solver/contact_constraint/{contact_constraint_element,contact_with_twist_friction,contact_constraints_set}.rs`,
+  `staged_island_solver/{mod,init,solve,worker}.rs`). A twist-friction chunk was one
+  1,632-byte constraint plus a 608-byte builder, and every pass that touched it read all of
+  it and wrote back most of its cache lines (the impulses and rhs sat between the
+  Jacobians). The same 2,240 bytes are now five arrays indexed by chunk: the hot part
+  every pass reads (bodies, normal, inverse masses, the normal rows' Jacobians and
+  effective masses; 832 bytes), the friction part (384), the solve state, the only bytes a
+  solve writes (rhs and impulses; 224), the builder's anchors (544) and a cold part only
+  the substep updates, restitution and the impulse writeback touch (banked impulses,
+  unbiased tangent rhs, restitution seeds, manifold ids; 256). The four biased solves of
+  a step (friction is off there) read 1,056 bytes a chunk instead of 1,632 and dirty 224
+  bytes (four cache lines) instead of about eight lines spread over the struct; the relax
+  passes read 1,440 (plus the builder and cold part when fused with the next substep's
+  update). A step reads ~24 KB a chunk instead of ~31 and writes back far less. `TwistChunk` borrows a chunk's five parts; the arithmetic is
+  unchanged and the poses are bit-identical (`pile_up_profile`'s hash,
+  `relax_then_update_matches_the_separate_passes`; `twist_constraints_stay_compact` pins
+  the sizes). First step of the 500 cylinders (`pile_up_profile`, medians of 12
+  interleaved runs, load ~5–8, 2026-12-10): velocity resolution 143 → 109 ms on 1
+  thread, 58.6 → 50.1 on 4, 46.7 → 43.0 on 20 (solver 166 → 132, 73 → 65, 58 → 55): from
+  about ten threads the solve is bound by its ~7,700 stages, not by bandwidth, and
+  `first_steps_of_a_pile_up` (166 → 167 ms) does not see the 20-thread gain through its
+  noise. Truck Town's rapier step: 0.161 → 0.163 ms (medians of eight interleaved runs,
+  within the noise). Not done: half-precision twist distances (~1% of the traffic), variable-length
+  point slots (the pile's chunks are all full), merging the warm start into the first
+  solve (changes the Gauss–Seidel order), moving the restitution seeds and manifold ids
+  further out (~2%), deriving the second body's angular Jacobian from the first's
+  (changes the results).
 
 * **Island units** (`staged_island_solver/units.rs`, new; `contact_stages` in
   `mod.rs`, used by `worker.rs` and `solve.rs`; chosen in `init.rs`). The colour

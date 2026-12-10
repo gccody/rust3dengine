@@ -1,3 +1,4 @@
+// Modified for Ember: see third_party/README.md.
 //! Persistent islands: eager union-by-size merges, deferred splits over flat per-island link arrays that cache body handles (split never dereferences contact/joint records); fixed bodies are never members, enabled non-fixed bodies are in exactly one island.
 //! Splitting is two-tiered: [`super::local_split`] settles ~all removals (99.98% on a 43k pyramid) at O(smaller piece) and *proves* harmless ones, so contact churn doesn't dirty the island or block sleep; leftovers reach the global O(island) union-find ([`PersistentIslands::split_island_now`]), cooldown-throttled ([`PersistentIsland::split_denied_until`]) and capped at one island/step — running that full scan inline every other step spiked alternating multi-ms.
 //! Location back-references live here only: bodies store `RigidBodyIds::island_id/island_index`; contact links via [`PersistentIslands::contact_link_locs`] (dense per contact-graph edge id, mirrors the edges vec's swap-removes like `pair_solver_hints`); joint links via a [`JointLinkKey`] map.
@@ -387,6 +388,41 @@ impl PersistentIslands {
         }
         // Else: the moved edge was untracked (implicitly unlinked) and the
         // removed slot is already `INVALID_LOC` — nothing to do.
+    }
+
+    /// The location table (tests only).
+    #[cfg(test)]
+    pub(crate) fn contact_link_locs(&self) -> &[(u32, u32)] {
+        &self.contact_link_locs
+    }
+
+    /// Ember: mirrors [`crate::data::graph::Graph::remove_edges_in_bulk`] on the location
+    /// table, after every removed edge was unlinked by [`Self::unlink_contact`] under its old
+    /// index: the table and the links' edge ids end exactly as with one
+    /// [`Self::contact_edge_removed`] per removal.
+    pub fn contact_edges_removed_in_bulk(&mut self, moves: &crate::data::graph::BulkEdgeRemoval) {
+        // The table's length evolves like `contact_edge_removed` would make it: it follows
+        // the edges vec's swap-removes only while it covers the whole vec.
+        let old_len = self.contact_link_locs.len();
+        let mut len = old_len as u32;
+        for (&slot, &edges_len) in moves.slots_before.iter().zip(&moves.lens_before) {
+            if slot < len && len == edges_len {
+                len -= 1;
+            }
+        }
+        // A slot inside the table holds its edge's location; an edge outside the old table
+        // was never linked. (Its slot can only move inside the table into a removed, hence
+        // unlinked, slot.)
+        let old_locs = core::mem::take(&mut self.contact_link_locs);
+        self.contact_link_locs = moves.old_index[..len as usize]
+            .iter()
+            .map(|&old| old_locs.get(old as usize).copied().unwrap_or(INVALID_LOC))
+            .collect();
+        for (edge_id, loc) in self.contact_link_locs.iter().enumerate() {
+            if *loc != INVALID_LOC {
+                self.islands[loc.0 as usize].contact_links[loc.1 as usize].edge_id = edge_id as u32;
+            }
+        }
     }
 
     /// Links a joint edge, merging islands if needed. No-op if already linked.

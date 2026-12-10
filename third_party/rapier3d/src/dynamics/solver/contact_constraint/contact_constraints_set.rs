@@ -1,3 +1,4 @@
+// Modified for Ember: see third_party/README.md.
 use crate::alloc_prelude::*;
 use crate::dynamics::solver::contact_constraint::{
     ContactWithCoulombFriction, ContactWithCoulombFrictionBuilder, GenericContactConstraint,
@@ -9,9 +10,7 @@ use crate::math::DVector;
 use parry::math::SimdReal;
 
 #[cfg(feature = "dim3")]
-use crate::dynamics::solver::contact_constraint::{
-    ContactWithTwistFriction, ContactWithTwistFrictionBuilder,
-};
+use crate::dynamics::solver::contact_constraint::TwistConstraints;
 
 // NOTE: the constraints count from contacts is always 1 since the max number of solver contacts
 //       matches the max number of contacts per constraint.
@@ -44,13 +43,12 @@ pub(crate) struct ContactConstraintsSet {
 
     pub generic_velocity_constraints: Vec<GenericContactConstraint>,
     pub simd_velocity_coulomb_constraints: Vec<ContactWithCoulombFriction<SimdReal>>,
+    /// The twist-friction contact chunks, split by access pattern (see `TwistConstraints`).
     #[cfg(feature = "dim3")]
-    pub simd_velocity_twist_constraints: Vec<ContactWithTwistFriction<SimdReal>>,
+    pub simd_velocity_twist: TwistConstraints,
 
     pub generic_velocity_constraints_builder: Vec<GenericContactConstraintBuilder>,
     pub simd_velocity_coulomb_constraints_builder: Vec<ContactWithCoulombFrictionBuilder>,
-    #[cfg(feature = "dim3")]
-    pub simd_velocity_twist_constraints_builder: Vec<ContactWithTwistFrictionBuilder<SimdReal>>,
 }
 
 impl ContactConstraintsSet {
@@ -63,9 +61,7 @@ impl ContactConstraintsSet {
             generic_velocity_constraints_builder: vec![],
             simd_velocity_coulomb_constraints_builder: vec![],
             #[cfg(feature = "dim3")]
-            simd_velocity_twist_constraints: vec![],
-            #[cfg(feature = "dim3")]
-            simd_velocity_twist_constraints_builder: vec![],
+            simd_velocity_twist: TwistConstraints::default(),
         }
     }
 }

@@ -29,12 +29,10 @@ use crate::dynamics::{
 use crate::math::Real;
 use parry::math::SIMD_WIDTH;
 
+#[cfg(feature = "dim3")]
+use crate::dynamics::solver::contact_constraint::TwistPtrs;
 use crate::dynamics::solver::contact_constraint::{
     ContactWithCoulombFriction, ContactWithCoulombFrictionBuilder,
-};
-#[cfg(feature = "dim3")]
-use crate::dynamics::solver::contact_constraint::{
-    ContactWithTwistFriction, ContactWithTwistFrictionBuilder,
 };
 use parry::math::SimdReal;
 
@@ -212,10 +210,9 @@ struct SharedCtx<'a> {
 
     coulomb_builders: *mut ContactWithCoulombFrictionBuilder,
     coulomb_constraints: *mut ContactWithCoulombFriction<SimdReal>,
+    /// The twist-friction contact chunks (see `TwistConstraints`).
     #[cfg(feature = "dim3")]
-    twist_builders: *mut ContactWithTwistFrictionBuilder<SimdReal>,
-    #[cfg(feature = "dim3")]
-    twist_constraints: *mut ContactWithTwistFriction<SimdReal>,
+    twist: TwistPtrs,
     use_twist: bool,
 
     bodies: *mut RigidBodySet,

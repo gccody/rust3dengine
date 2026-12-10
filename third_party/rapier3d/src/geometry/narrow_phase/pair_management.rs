@@ -11,6 +11,7 @@ use crate::alloc_prelude::*;
 use crate::data::graph::{EdgeIndex, NodeIndex};
 use crate::dynamics::solver::solver_contact_graph::GraphPos;
 use crate::dynamics::{IslandManager, RigidBodySet};
+use crate::geometry::contact_pair::{SOLVER_COLOR_OVERFLOW, SOLVER_COLOR_UNCOLORED};
 use crate::geometry::{
     BroadPhasePairEvent, ColliderChanges, ColliderGraphIndex, ColliderHandle, ColliderPair,
     ColliderSet, CollisionEvent, ContactManifoldData, ContactPair, InteractionGraph,
@@ -737,12 +738,28 @@ impl NarrowPhase {
             .filter(|e| matches!(e, BroadPhasePairEvent::AddPair(_)))
             .count();
         let num_removes = broad_phase_events.len() - num_adds;
+        // A large run of removals at the end of the events (the broad phase sends its new pairs
+        // first, then its stale ones) that takes at least half of the pairs is removed in bulk
+        // (see `remove_pairs_in_bulk`); the events before it go through the loop below.
+        let bulk_removals = num_removes >= LARGE_PAIR_BATCH
+            && num_removes * 2 >= self.contact_graph.graph.edges.len()
+            && broad_phase_events[num_adds..]
+                .iter()
+                .all(|e| matches!(e, BroadPhasePairEvent::DeletePair(_)));
+        #[cfg(test)]
+        let bulk_removals = bulk_removals && !self.one_by_one_removals;
+        let (looped_events, bulk_events) = if bulk_removals {
+            broad_phase_events.split_at(num_adds)
+        } else {
+            (broad_phase_events, &[][..])
+        };
         let mut batch = core::mem::take(&mut self.pair_batch);
-        let batched = num_adds >= LARGE_PAIR_BATCH || num_removes >= LARGE_PAIR_BATCH;
+        let batched =
+            num_adds >= LARGE_PAIR_BATCH || (num_removes >= LARGE_PAIR_BATCH && !bulk_removals);
         if batched {
             batch.edges.clear();
             batch.nodes.clear();
-            for event in broad_phase_events {
+            for event in looped_events {
                 let (BroadPhasePairEvent::AddPair(pair) | BroadPhasePairEvent::DeletePair(pair)) =
                     event;
                 for h in [pair.collider1, pair.collider2] {
@@ -788,13 +805,13 @@ impl NarrowPhase {
             self.solver_graph_valid = false;
             self.force_list_valid = false;
         }
-        if num_removes >= LARGE_PAIR_BATCH {
+        if num_removes >= LARGE_PAIR_BATCH && !bulk_removals {
             // Room for the removed pairs the retired-pair pool cannot take.
             batch.dropped.reserve(num_removes.saturating_sub(
                 RETIRED_PAIRS_MAX - self.retired_pairs.len().min(RETIRED_PAIRS_MAX),
             ));
         }
-        for event in broad_phase_events {
+        for event in looped_events {
             match event {
                 BroadPhasePairEvent::AddPair(pair) => {
                     self.add_pair(colliders, pair, batched.then_some(&mut batch));
@@ -815,7 +832,263 @@ impl NarrowPhase {
         batch.edges.clear();
         batch.free_dropped();
         self.pair_batch = batch;
+        if bulk_removals {
+            self.remove_pairs_in_bulk(islands, colliders, bodies, bulk_events, events);
+        }
     }
+
+    /// Ember: removes the pairs of `removals` (`DeletePair` events) like one
+    /// [`Self::remove_pair`] per event would, when they are at least half of the contact
+    /// pairs. The pairs' events, wake-ups, colours and island unlinks follow in event order;
+    /// then the contact graph drops them in one pass
+    /// ([`crate::data::graph::Graph::remove_edges_in_bulk`]), freeing their buffers on the
+    /// thread pool, and the tables mirroring the edges vec follow its moves. A pile coming
+    /// apart (~109,000 of ~125,000 pairs) spent most of the one-by-one removals on cache
+    /// misses: unlinking each large edge, moving the last one into its slot, moving the
+    /// pair out, and the mirrored tables. The solver graph is left invalid (the caller's
+    /// condition for removing half of the pairs already forces its rebuild).
+    fn remove_pairs_in_bulk(
+        &mut self,
+        mut islands: Option<&mut IslandManager>,
+        colliders: &ColliderSet,
+        bodies: &mut RigidBodySet,
+        removals: &[BroadPhasePairEvent],
+        events: &dyn EventHandler,
+    ) {
+        const NONE: u32 = u32::MAX;
+        debug_assert!(!self.solver_graph_valid && !self.force_list_valid);
+        let num_edges = self.contact_graph.graph.edges.len();
+
+        // Each pair's contact edge, by joining the events with the sorted edge keys.
+        let edges = &self.contact_graph.graph.edges;
+        let key_of = |(i, e): (usize, &crate::data::graph::Edge<ContactPair>)| {
+            let key = edge_key(e.source().index() as u32, e.target().index() as u32);
+            (key, i as u32)
+        };
+        #[cfg(feature = "parallel")]
+        let keys: Vec<(u64, u32)> = {
+            use rayon::prelude::*;
+            let mut keys: Vec<_> = edges
+                .par_iter()
+                .with_min_len(4096)
+                .enumerate()
+                .map(key_of)
+                .collect();
+            keys.par_sort_unstable();
+            keys
+        };
+        #[cfg(not(feature = "parallel"))]
+        let keys: Vec<(u64, u32)> = {
+            let mut keys: Vec<_> = edges.iter().enumerate().map(key_of).collect();
+            keys.sort_unstable();
+            keys
+        };
+        let target = |event: &BroadPhasePairEvent| -> PairTarget {
+            let (BroadPhasePairEvent::AddPair(pair) | BroadPhasePairEvent::DeletePair(pair)) =
+                event;
+            let (Some(co1), Some(co2)) =
+                (colliders.get(pair.collider1), colliders.get(pair.collider2))
+            else {
+                return PairTarget::Skip;
+            };
+            let (Some(gid1), Some(gid2)) = (
+                self.graph_indices.get(pair.collider1.0),
+                self.graph_indices.get(pair.collider2.0),
+            ) else {
+                return PairTarget::Skip;
+            };
+            if co1.is_sensor() || co2.is_sensor() {
+                return PairTarget::Sensor;
+            }
+            let key = edge_key(
+                gid1.contact_graph_index.index() as u32,
+                gid2.contact_graph_index.index() as u32,
+            );
+            let Ok(at) = keys.binary_search_by_key(&key, |&(k, _)| k) else {
+                return PairTarget::Skip;
+            };
+            // What the serial loop needs of the pair, read here on the thread pool: each pair
+            // is a cache miss or two (its edge, its manifolds).
+            let edge = keys[at].1;
+            let pair = &self.contact_graph.graph.edges[edge as usize].weight;
+            let (color, color_bodies) = pair
+                .rigid()
+                .map_or((SOLVER_COLOR_UNCOLORED, [NONE; 2]), |rigid| {
+                    (rigid.solver_color, rigid.solver_color_bodies)
+                });
+            PairTarget::Edge(RemovedPair {
+                edge,
+                active: pair.has_any_active_contact(),
+                color,
+                color_bodies,
+            })
+        };
+        #[cfg(feature = "parallel")]
+        let targets: Vec<PairTarget> = {
+            use rayon::prelude::*;
+            removals.par_iter().with_min_len(1024).map(target).collect()
+        };
+        #[cfg(not(feature = "parallel"))]
+        let targets: Vec<PairTarget> = removals.iter().map(target).collect();
+        drop(keys);
+
+        // In event order: what each removal does besides moving edges. A pair named twice
+        // is removed by its first event, like the edge map of `register_pairs` does. The
+        // island unlinks run first, in one loop that keeps their tables in cache: they touch
+        // nothing the second loop (wake-ups, events, sensor pairs) reads.
+        let mut taken = vec![false; num_edges];
+        let mut removed = Vec::with_capacity(removals.len());
+        // The events that remove something, in order.
+        let mut acting = Vec::with_capacity(removals.len());
+        for (i, target) in targets.iter().enumerate() {
+            match *target {
+                PairTarget::Skip => {}
+                PairTarget::Sensor => acting.push(i as u32),
+                PairTarget::Edge(RemovedPair { edge, .. }) => {
+                    if !core::mem::replace(&mut taken[edge as usize], true) {
+                        removed.push(edge);
+                        acting.push(i as u32);
+                        // Persistent islands: unlink the removed pair under its old index (the
+                        // table is renumbered below).
+                        if let Some(islands) = islands.as_deref_mut() {
+                            islands.persistent.unlink_contact(edge);
+                        }
+                    }
+                }
+            }
+        }
+        let mut num_removed = 0;
+        for &i in &acting {
+            let (BroadPhasePairEvent::AddPair(pair) | BroadPhasePairEvent::DeletePair(pair)) =
+                &removals[i as usize];
+            let PairTarget::Edge(removed_pair) = targets[i as usize] else {
+                // Sensor pairs leave the intersection graph as usual, between the contact
+                // pairs' events.
+                self.remove_pair(
+                    islands.as_deref_mut(),
+                    colliders,
+                    bodies,
+                    pair,
+                    events,
+                    PairRemovalMode::FromIntersectionGraph,
+                    None,
+                );
+                continue;
+            };
+            // The stop events read the pairs: fetch them ahead (a cache miss each).
+            if let Some(&ahead) = removed.get(num_removed + 8) {
+                let edges = &self.contact_graph.graph.edges;
+                crate::utils::prefetch_read::<0, _>(&edges[ahead as usize].weight.event_status);
+            }
+            num_removed += 1;
+            let (Some(co1), Some(co2)) =
+                (colliders.get(pair.collider1), colliders.get(pair.collider2))
+            else {
+                continue;
+            };
+            // The pair's colour bits leave its bodies' masks (see `clear_pair_solver_color`;
+            // the pair itself is dropped or reset for reuse).
+            if removed_pair.color < SOLVER_COLOR_OVERFLOW {
+                for id in removed_pair.color_bodies {
+                    if let Some(mask) = self.body_solver_color_masks.get_mut(id as usize) {
+                        *mask &= !(1u128 << removed_pair.color);
+                    }
+                }
+            }
+            // Emit a contact stopped event if we had a contact before removing the edge.
+            // Also wake up the dynamic bodies that were in contact.
+            if removed_pair.active {
+                if let Some(islands) = islands.as_deref_mut() {
+                    if let Some(co_parent1) = &co1.parent {
+                        islands.wake_up(bodies, co_parent1.handle, true);
+                    }
+                    if let Some(co_parent2) = co2.parent {
+                        islands.wake_up(bodies, co_parent2.handle, true);
+                    }
+                }
+                if (co1.flags.active_events | co2.flags.active_events)
+                    .contains(ActiveEvents::COLLISION_EVENTS)
+                {
+                    let ctct = &mut self.contact_graph.graph.edges[removed_pair.edge as usize];
+                    clear_pair_solver_color(&mut [], &mut ctct.weight);
+                    ctct.weight.emit_stop_event(bodies, colliders, events);
+                }
+            }
+        }
+        drop(taken);
+        if removed.is_empty() {
+            return;
+        }
+
+        // The removed pairs go: the first ones the retired-pair pool has room for are kept
+        // for reuse, in event order, the others are freed.
+        let room = RETIRED_PAIRS_MAX.saturating_sub(self.retired_pairs.len());
+        let (retired, moves) = self
+            .contact_graph
+            .graph
+            .remove_edges_in_bulk(&removed, room);
+        self.retired_pairs.extend(retired);
+
+        // The tables mirroring the edges vec follow its moves.
+        if self.pair_solver_hints.len() == num_edges {
+            let hints = &self.pair_solver_hints;
+            self.pair_solver_hints = moves.old_index.iter().map(|&o| hints[o as usize]).collect();
+        } else {
+            self.pair_solver_hints.clear();
+        }
+        if self.force_event_pos.len() == num_edges {
+            // Drop the removed pairs from the force-event list (as one swap-remove each, in
+            // removal order, under the old indices), then renumber.
+            let (list, pos) = (&mut self.force_event_pairs, &mut self.force_event_pos);
+            for &edge in &removed {
+                let cur = pos[edge as usize];
+                if cur != NONE {
+                    list.swap_remove(cur as usize);
+                    if (cur as usize) < list.len() {
+                        pos[list[cur as usize] as usize] = cur;
+                    }
+                    pos[edge as usize] = NONE;
+                }
+            }
+            let mut new_index = vec![NONE; num_edges];
+            for (new, &old) in moves.old_index.iter().enumerate() {
+                new_index[old as usize] = new as u32;
+            }
+            for edge in list.iter_mut() {
+                *edge = new_index[*edge as usize];
+            }
+            *pos = moves.old_index.iter().map(|&o| pos[o as usize]).collect();
+        } else {
+            self.force_event_pos.clear();
+            self.force_event_pairs.clear();
+        }
+        if let Some(islands) = islands {
+            islands.persistent.contact_edges_removed_in_bulk(&moves);
+        }
+    }
+}
+
+/// Where a removal of [`NarrowPhase::remove_pairs_in_bulk`] applies.
+#[derive(Copy, Clone)]
+enum PairTarget {
+    /// Nowhere: a collider or its graph index is gone, or the pair has no contact edge.
+    Skip,
+    /// The intersection graph.
+    Sensor,
+    /// This contact edge.
+    Edge(RemovedPair),
+}
+
+/// A contact edge [`NarrowPhase::remove_pairs_in_bulk`] removes, with what it needs of its
+/// pair.
+#[derive(Copy, Clone)]
+struct RemovedPair {
+    edge: u32,
+    /// Whether the pair has an active contact (see `ContactPair::has_any_active_contact`).
+    active: bool,
+    /// The pair's solver colour and the bodies whose masks hold it.
+    color: u8,
+    color_bodies: [u32; 2],
 }
 
 /// The workspaces of a large batch of pair additions and removals (see
