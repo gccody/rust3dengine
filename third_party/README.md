@@ -109,7 +109,11 @@ step two to three times Jolt's:
   town's meshes, ~190 pairs) ran on two or three of the pool's threads. A
   block is now at most 64 and at least 8 pairs, small enough for four
   blocks per worker; the results are unchanged (the workers' lists are
-  sorted as before). Truck Town's rapier step: 0.20 → 0.18 ms.
+  sorted as before). Truck Town's rapier step: 0.20 → 0.18 ms. A step with
+  at most 64 pairs still runs on the calling thread, as upstream: waking the
+  pool costs more than that many pairs (a single vehicle on the town: the
+  trailer truck's step was 0.097 ms median while the smaller threshold sent
+  it to the pool, 0.083 ms on the calling thread).
 
 * **Begin-touch transitions sort on the thread pool** (`geometry/narrow_phase/contacts.rs`).
   The transitions (sorted by edge id) and the colouring list (sorted by body
