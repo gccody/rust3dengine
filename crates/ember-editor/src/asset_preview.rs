@@ -95,7 +95,9 @@ pub struct PreviewJob {
     pub size: u32,
     /// What to draw.
     pub kind: PreviewKind,
-    /// Rotation of a model's root from its import settings (Z-up models stand up).
+    /// Rotation of a model's root from older import settings that apply the up-axis fix to
+    /// placed instances ([`crate::core::ModelImportSettings::placement_transform`]); newer
+    /// settings bake it into the model itself, and this is the identity.
     pub root_rotation: Quat,
     /// A model's extracted material assets by glTF material index (its import settings):
     /// the preview shows what placing the model shows.
@@ -130,7 +132,9 @@ impl PreviewJob {
             path,
             size: size.clamp(SIZE_RANGE.0, SIZE_RANGE.1),
             kind,
-            root_rotation: settings.rotation(),
+            root_rotation: settings
+                .placement_transform()
+                .map_or(Quat::IDENTITY, |(rotation, _)| rotation),
             materials: settings.materials,
             material_names: settings.material_names,
             stage,
@@ -766,7 +770,11 @@ mod tests {
         .unwrap();
         let job = PreviewJob::for_asset(&core, "models/crate.glb", 5000).unwrap();
         assert_eq!(job.size, SIZE_RANGE.1);
-        assert_ne!(job.root_rotation, Quat::IDENTITY, "Z-up stands up");
+        assert_eq!(
+            job.root_rotation,
+            Quat::IDENTITY,
+            "Z-up stands up in the model itself"
+        );
         assert!(PreviewJob::for_asset(&core, "../x.glb", 64).is_err());
         assert!(PreviewJob::for_asset(&core, "a.png", 64).is_err());
     }

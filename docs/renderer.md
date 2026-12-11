@@ -1389,10 +1389,37 @@ material's filter and wrap for every textured slot, off by default (the slot fol
 material); on, the slot gets its own filter and wrap rows.
 
 **Models** (`.glb`/`.gltf`; the *Import settings…* dialog of the asset's context menu, over RPC
-`model.import_settings` / `model.set_import_settings`). Placement settings are applied when the
-model is placed in a scene (`scale`, `up_axis`, extracted `materials`, and `collision`: a box
-fitted to each mesh's bounds, its convex hull or its exact triangles, on every mesh entity
-except skinned ones). Geometry settings are applied by the glTF importer on every load
+`model.import_settings` / `model.set_import_settings`).
+
+* **Scale and up axis are part of the asset**, like Unreal's import uniform scale: every load
+  bakes them into the model's root nodes and their animation channels
+  (`GltfScene::bake_root_transform`, after geometry processing so the cache does not depend on
+  them), so every instance (placed before or after, by the editor, `world.spawn_model` or a
+  prefab) shows the model at its import size with a root scale of 1. Placed instances keep a
+  copy of each node's transform, so saving a new scale or axis in the editor re-bases the root
+  nodes of the model's instances in the open scene (one undo step) and in the project's other
+  scenes and prefabs on disk (`new × old⁻¹ × current`, so parts moved by hand keep their
+  offset). Settings files written before this (`baked: false`, the field is absent) applied the
+  transform to each placed instance's root and keep doing so until saved again, which moves
+  the transform from the instance roots onto the root nodes.
+* **Size check.** glTF is metres by specification, but centimetre and millimetre files are
+  common. The import dialog lists each model's size, and the import settings show the size at
+  the chosen scale; a model larger than 50 m or smaller than 1 cm gets a one-click suggestion
+  (*This model is 154 m long. Import at 0.01 (1.5 m)?*), one over 10 m a gentler one
+  (`model.dimensions`).
+* **Materials** (`materials`, by glTF material, matched by name) are the model's material
+  remap: the extracted (or picked) material asset that replaces each of the model's own
+  materials for every instance in every scene. An instance can still override a primitive
+  with a slot of its own (`MeshRenderer::material_slots`) or the whole mesh with a material
+  asset; precedence: slot, material asset, inline override, remap, the model's own.
+* **Separate parts.** A file holding several separate models at the origin (a vehicle kit)
+  can be split into one prefab per top-level part (*Split into separate models* in the import
+  settings and the asset's context menu, `model.split`); the prefabs keep using the model's
+  meshes and settings.
+* `collision` (a box fitted to each mesh's bounds, its convex hull or its exact triangles, on
+  every mesh entity except skinned ones) is added when the model is placed.
+
+Geometry settings are applied by the glTF importer on every load
 (`ParseOptions::processing`, `mesh_process`):
 
 | Setting | Effect |

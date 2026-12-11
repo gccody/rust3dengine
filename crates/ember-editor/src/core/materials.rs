@@ -155,6 +155,9 @@ pub enum MaterialSource {
     Asset,
     /// The inline material (primitives, or glTF meshes with Override on).
     Inline,
+    /// The material asset the model's import settings put in place of its own material
+    /// (the model's material remap, shared by every instance).
+    Remap,
     /// The glTF model's own material.
     Model,
 }
@@ -414,6 +417,19 @@ fn gltf_texture_slots(bytes: &[u8]) -> Vec<TextureSlots> {
 
 /// A glTF material as a scene material whose texture slots name the model's textures
 /// (`"<model texture 2>"`, labels for display).
+/// The display name and values of a model's own material `gltf_index` (the glTF default
+/// material for `None`).
+fn own_material(info: &ModelMaterials, gltf_index: Option<usize>) -> (String, Material) {
+    gltf_index
+        .and_then(|g| Some((info.names.get(g)?.clone(), info.materials.get(g)?.clone())))
+        .unwrap_or_else(|| {
+            (
+                "default material".to_string(),
+                labelled_material(&GltfMaterial::default(), [None; 5]),
+            )
+        })
+}
+
 fn labelled_material(m: &GltfMaterial, slots: TextureSlots) -> Material {
     let label = |i: Option<usize>| i.map(|i| format!("<model texture {i}>"));
     let mut out = gltf_to_material(m, &[]);
@@ -663,11 +679,14 @@ impl EditorCore {
         Ok(targets.into_iter().map(|(id, _)| id).collect())
     }
 
-    /// Extracts a model's materials (see [`EditorCore::extract_gltf_materials`]), remembers
-    /// them in the model's import settings (so instances placed later get them) and assigns
-    /// them to instances in the active scene: every instance, or only `only`. When the
-    /// extracted files already exist and `overwrite` is false they are reused instead of
-    /// failing (extracting twice is how a user re-applies them).
+    /// Extracts a model's materials (see [`EditorCore::extract_gltf_materials`]) and binds
+    /// them at the asset level: the model's import settings remember them as its material
+    /// remap, which every instance (in every scene, placed before or after) renders with
+    /// unless it overrides a primitive with a slot of its own. With `only`, the materials
+    /// are also assigned as explicit per-instance slots on those mesh entities (returned);
+    /// without, no instance is changed and the list is empty. When the extracted files
+    /// already exist and `overwrite` is false they are reused instead of failing
+    /// (extracting twice is how a user re-applies them).
     pub fn extract_and_assign_materials(
         &mut self,
         model: &str,
@@ -700,8 +719,13 @@ impl EditorCore {
             settings.material_names = keys.clone();
             self.set_model_import_settings(&model, settings.clone())?;
         }
-        let materials = settings.extracted_materials(&keys);
-        let assigned = self.assign_model_materials(&model, &materials, only)?;
+        let assigned = match only {
+            Some(ids) => {
+                let materials = settings.extracted_materials(&keys);
+                self.assign_model_materials(&model, &materials, Some(ids))?
+            }
+            None => Vec::new(),
+        };
         Ok((extracted, assigned))
     }
 
@@ -758,6 +782,7 @@ impl EditorCore {
             }
         };
         let info = self.model_materials(&path)?;
+        let remap = self.model_material_remap(&path, &info);
         let prims = info.nodes.get(node).cloned().unwrap_or_default();
         let mut out = Vec::with_capacity(prims.len());
         for (i, gltf_index) in prims.iter().enumerate() {
@@ -791,27 +816,46 @@ impl EditorCore {
                     warning: warn,
                 },
                 None => {
-                    let (label, base) = match gltf_index.and_then(|g| {
-                        Some((info.names.get(g)?.clone(), info.materials.get(g)?.clone()))
-                    }) {
-                        Some(x) => x,
-                        None => (
-                            "default material".to_string(),
-                            labelled_material(&GltfMaterial::default(), [None; 5]),
-                        ),
-                    };
-                    EffectiveMaterial {
-                        source: MaterialSource::Model,
-                        label,
-                        material: layered(&base),
-                        base,
-                        warning: warn,
+                    let remapped = asset(&gltf_index.and_then(|g| remap.get(g).cloned().flatten()));
+                    match remapped {
+                        Some((p, Ok(m))) => EffectiveMaterial {
+                            source: MaterialSource::Remap,
+                            label: p,
+                            material: layered(&m),
+                            base: m,
+                            warning: warn,
+                        },
+                        other => {
+                            if let Some((p, Err(e))) = other {
+                                warn = Some(format!(
+                                    "the model's material asset {p} does not load: {e}"
+                                ));
+                            }
+                            let (label, base) = own_material(&info, *gltf_index);
+                            EffectiveMaterial {
+                                source: MaterialSource::Model,
+                                label,
+                                material: layered(&base),
+                                base,
+                                warning: warn,
+                            }
+                        }
                     }
                 }
             };
             out.push(entry);
         }
         Ok(out)
+    }
+
+    /// The material asset the import settings of `model` put in place of each of its
+    /// materials (by glTF material index, matched by name; see
+    /// [`ModelImportSettings::extracted_materials`](crate::core::ModelImportSettings)). Empty
+    /// when there are none or the settings cannot be read.
+    pub fn model_material_remap(&self, model: &str, info: &ModelMaterials) -> Vec<Option<String>> {
+        self.model_import_settings(model)
+            .map(|s| s.extracted_materials(&info.keys))
+            .unwrap_or_default()
     }
 
     /// Creates a `.material.ron` asset from optional material JSON (missing fields use
@@ -1362,7 +1406,12 @@ mod tests {
         assert_eq!(info.slot_of(&mr, 0, 0), Some(custom));
         mr.set_material_slot(0, info.slot_key(Some(0)), None, |k| info.has_slot_key(k));
         assert_eq!(info.slot_of(&mr, 0, 0), None);
-        assert_eq!(info.slot_of(&mr, 0, 2), Some(blue.as_str()));
+        // The others never had instance slots: the model's materials apply to them.
+        assert_eq!(info.slot_of(&mr, 0, 2), None);
+        assert_eq!(
+            core.model_material_remap(model, &info),
+            [Some(green.clone()), Some(red.clone()), Some(blue.clone())]
+        );
     }
 
     /// A model of one node whose glTF materials are `materials` (document order, may be
@@ -1481,21 +1530,22 @@ mod tests {
         let info = core.model_materials(model).unwrap();
         let low_material = info.keys.iter().position(|k| k == "RockLow").unwrap();
         let low = extracted.materials[low_material].clone();
-        let check = |core: &EditorCore, id| {
-            let mr = (*core.active_world().get::<MeshRenderer>(id).unwrap()).clone();
-            // What the renderer resolves for the level's primitive (no own primitive has
-            // its material).
-            assert_eq!(
-                mr.material_slot(None, "RockLow", |k| info.has_slot_key(k)),
-                Some(low.as_str()),
-                "{mr:?}"
-            );
-            assert_eq!(mr.material_slots.len(), 2);
-        };
-        check(&core, mesh);
-        // Placed later: the same.
-        let again = core.import_model(model, None, None).unwrap();
-        check(&core, mesh_entities(&core, again)[0]);
+        // The model's remap covers the level's own material (the renderer looks it up by
+        // the drawn primitive's glTF material, whichever level is drawn).
+        assert_eq!(
+            core.model_material_remap(model, &info)[low_material].as_deref(),
+            Some(low.as_str())
+        );
+        // Assigned explicitly to an instance, the level's material gets a keyed slot.
+        core.extract_and_assign_materials(model, None, false, Some(&[mesh]))
+            .unwrap();
+        let mr = (*core.active_world().get::<MeshRenderer>(mesh).unwrap()).clone();
+        assert_eq!(
+            mr.material_slot(None, "RockLow", |k| info.has_slot_key(k)),
+            Some(low.as_str()),
+            "{mr:?}"
+        );
+        assert_eq!(mr.material_slots.len(), 2);
     }
 
     #[test]
@@ -1688,39 +1738,48 @@ mod tests {
         assert_eq!(before.len(), 1);
         assert_eq!(before[0].source, MaterialSource::Model);
         assert_eq!(before[0].label, "CrateWood");
-        let undo_len = core.history.undo_len();
         let (extracted, assigned) = core
             .extract_and_assign_materials(&model, None, false, None)
             .unwrap();
-        assert_eq!(assigned, meshes);
-        assert_eq!(core.history.undo_len(), undo_len + 1, "one undo step");
+        assert!(
+            assigned.is_empty(),
+            "bound to the model, no instance edited"
+        );
         let after = core.effective_materials(mesh).unwrap();
-        assert_eq!(after[0].source, MaterialSource::Slot);
+        assert_eq!(after[0].source, MaterialSource::Remap);
         assert_eq!(after[0].label, extracted.materials[0]);
         let tex = after[0].material.base_color_texture.clone().unwrap();
         assert!(
             core.assets.exists(&tex),
             "extracted texture {tex} referenced"
         );
-        // The model remembers them: a new instance gets the slots right away.
+        // A new instance uses them too, without slots of its own.
         let b = core.import_model(&model, None, None).unwrap();
         for e in mesh_entities(&core, b) {
-            assert_eq!(
+            assert!(
                 core.active_world()
                     .get::<MeshRenderer>(e)
                     .unwrap()
-                    .material_slots,
-                vec![Some(extracted.materials[0].clone())]
+                    .material_slots
+                    .is_empty()
+            );
+            assert_eq!(
+                core.effective_materials(e).unwrap()[0].label,
+                extracted.materials[0]
             );
         }
-        // Extracting again reuses the files instead of failing.
+        // Extracting again reuses the files instead of failing; assigning to chosen
+        // instances writes their slots.
         let (again, changed) = core
-            .extract_and_assign_materials(&model, None, false, None)
+            .extract_and_assign_materials(&model, None, false, Some(&meshes))
             .unwrap();
         assert_eq!(again.materials, extracted.materials);
-        assert!(changed.is_empty(), "already assigned");
-        // Undo restores the model's own material on the first instance.
-        core.undo().unwrap();
+        assert_eq!(changed, meshes);
+        assert_eq!(
+            core.effective_materials(mesh).unwrap()[0].source,
+            MaterialSource::Slot
+        );
+        // Undo takes the instance slots off again.
         core.undo().unwrap();
         assert!(
             core.active_world()
@@ -1806,13 +1865,10 @@ mod tests {
             settings.materials[0].as_deref(),
             Some(second.materials[0].as_str())
         );
-        let slots = &core
-            .active_world()
-            .get::<MeshRenderer>(meshes[0])
-            .unwrap()
-            .material_slots
-            .clone();
-        assert_eq!(slots[0].as_deref(), Some(second.materials[0].as_str()));
+        assert_eq!(
+            core.effective_materials(meshes[0]).unwrap()[0].label,
+            second.materials[0]
+        );
     }
 
     #[test]

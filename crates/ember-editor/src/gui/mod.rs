@@ -104,7 +104,7 @@ use std::time::{Duration, Instant};
 use ember_runtime::core::EntityId;
 use ember_runtime::core::glam::{Vec2, Vec3};
 use ember_runtime::display::{display_configured, no_display_message};
-use ember_runtime::render::{SceneRenderer, game_camera, instantiate_model, ray_obb};
+use ember_runtime::render::{SceneRenderer, game_camera, ray_obb};
 use ember_runtime::renderer::{GpuContext, WindowSurface, wgpu};
 use ember_runtime::window::create_window_gpu;
 use winit::application::ApplicationHandler;
@@ -861,14 +861,12 @@ impl App {
                 }
                 Action::ImportModel(path, at) => {
                     // The node layout only (no geometry processing): the viewport loads the
-                    // model itself in the background.
-                    let layout = match ember_runtime::render::load_model_nodes(
-                        self.core.assets.as_ref(),
-                        &path,
-                    ) {
-                        Ok(layout) => layout,
+                    // model itself in the background. The plan applies the import settings
+                    // that act on placement (colliders, older settings' root scale).
+                    let plan = match self.core.model_import_plan(&path) {
+                        Ok(plan) => plan,
                         Err(e) => {
-                            self.ui.error(e);
+                            self.ui.error(e.to_string());
                             continue;
                         }
                     };
@@ -880,9 +878,13 @@ impl App {
                         commands::spawn_point_snapped(&self.core, self.ui.prefs.snap_translate)
                     });
                     let r = self.core.edit(&format!("Import {name}"), |w, _| {
-                        let root = instantiate_model(w, &layout, &path, &name);
-                        let _ =
-                            w.insert(root, ember_runtime::core::Transform::from_translation(pos));
+                        let (root, _) = plan.instantiate_nodes(
+                            w,
+                            Some(ember_runtime::core::Transform::from_translation(pos)),
+                        );
+                        if let Some(mut n) = w.get_mut::<ember_runtime::core::Name>(root) {
+                            n.0.clone_from(&name);
+                        }
                         Ok(root)
                     });
                     if let Some(root) = self.ui.report(r, |_| format!("Placed {path}")) {

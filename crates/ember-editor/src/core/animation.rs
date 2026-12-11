@@ -22,7 +22,7 @@ use ember_runtime::core::assets::{AssetSource, normalize_path};
 use ember_runtime::core::glam::Vec3;
 use ember_runtime::core::import_settings::{CollisionImport, settings_path};
 use ember_runtime::core::{Animator, EntityId, Transform};
-use ember_runtime::render::{ModelLayout, instantiate_model, load_model_nodes};
+use ember_runtime::render::{ModelLayout, instantiate_model_nodes, load_model_nodes};
 use serde_json::{Value, json};
 
 use super::{EditorCore, EditorError, EditorResult, invalid};
@@ -89,8 +89,10 @@ impl EditorCore {
     }
 
     /// Everything needed to place `path` (normalized here): its node layout and the
-    /// import settings that apply to every placement (root scale and up axis, extracted
-    /// materials per primitive; a broken settings file is reported and ignored).
+    /// import settings that apply to every placement (generated colliders, and the root
+    /// scale and up axis of older settings; a broken settings file is reported and
+    /// ignored). Extracted materials need nothing here: the model's material remap applies
+    /// to every instance when it renders.
     pub(crate) fn model_import_plan(&mut self, path: &str) -> EditorResult<ModelImportPlan> {
         let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
         let layout = load_model_nodes(self.assets.as_ref(), &path).map_err(invalid)?;
@@ -102,21 +104,11 @@ impl EditorCore {
                 Default::default()
             }
         };
-        // The extracted materials matched to the model as it is now (by name).
-        let slots = if settings.materials.is_empty() {
-            None
-        } else {
-            self.model_materials(&path).ok().map(|info| {
-                let extracted = settings.extracted_materials(&info.keys);
-                (info, extracted)
-            })
-        };
         Ok(ModelImportPlan {
             path,
             name,
             layout,
             settings,
-            slots,
         })
     }
 
@@ -246,59 +238,39 @@ pub(crate) struct ModelImportPlan {
     /// The model's nodes and clips.
     pub(crate) layout: ModelLayout,
     settings: super::import::ModelImportSettings,
-    /// The model's materials and the extracted material of each (from the settings), to
-    /// fill the instances' slots; `None` when none were extracted.
-    slots: Option<(Arc<super::ModelMaterials>, Vec<Option<String>>)>,
 }
 
 impl ModelImportPlan {
     /// Instantiates the model into `w` with its import settings: the root at `transform`
-    /// (its own placement when `None`) turned and scaled by the settings, extracted
-    /// materials on its primitives and the generated colliders. Returns the root.
+    /// (its own placement when `None`; turned and scaled by older settings that are not
+    /// baked into the model) and the generated colliders. Returns the root.
     pub(crate) fn instantiate(
         &self,
         w: &mut ember_runtime::core::World,
         transform: Option<Transform>,
     ) -> EntityId {
-        let root = instantiate_model(w, &self.layout, &self.path, &self.name);
-        if self.settings.changes_transform() || transform.is_some() {
+        self.instantiate_nodes(w, transform).0
+    }
+
+    /// [`Self::instantiate`], also returning the entity of every node (by node index).
+    pub(crate) fn instantiate_nodes(
+        &self,
+        w: &mut ember_runtime::core::World,
+        transform: Option<Transform>,
+    ) -> (EntityId, Vec<EntityId>) {
+        let (root, ids) = instantiate_model_nodes(w, &self.layout, &self.path, &self.name);
+        if self.settings.placement_transform().is_some() || transform.is_some() {
             let base = transform
                 .or_else(|| w.get::<Transform>(root).map(|t| *t))
                 .unwrap_or_default();
             let t = EditorCore::imported_root_transform(&self.settings, base);
             let _ = w.insert(root, t);
         }
-        if let Some((info, extracted)) = &self.slots {
-            // Only the new instance (descendants of its root).
-            let mut ids = Vec::new();
-            let mut stack = vec![root];
-            while let Some(e) = stack.pop() {
-                ids.push(e);
-                stack.extend(w.children(e));
-            }
-            ids.sort();
-            for id in ids {
-                let node = match w.get::<ember_runtime::core::MeshRenderer>(id).as_deref() {
-                    Some(ember_runtime::core::MeshRenderer {
-                        mesh: ember_runtime::core::MeshSource::Gltf { path: p, node },
-                        material_slots,
-                        ..
-                    }) if *p == self.path && material_slots.is_empty() => *node,
-                    _ => continue,
-                };
-                let levels = super::lod_level_nodes(w, id, &self.path);
-                let (slots, keys) = info.slots_for(node, &levels, extracted);
-                if let Some(mut mr) = w.get_mut::<ember_runtime::core::MeshRenderer>(id) {
-                    mr.material_slots = slots;
-                    mr.material_slot_names = keys;
-                }
-            }
-        }
         if self.settings.collision != CollisionImport::None {
             // The entities were just created: inserting into them cannot fail.
             let _ = add_model_colliders(w, root, &self.path, &self.layout, self.settings.collision);
         }
-        root
+        (root, ids)
     }
 }
 

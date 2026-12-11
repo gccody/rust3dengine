@@ -177,6 +177,31 @@ fn files_changed(assets: &dyn AssetSource, files: &FileTimes) -> bool {
 struct CachedModel {
     model: Option<Arc<ImportedModel>>,
     files: FileTimes,
+    /// The model's material remap ([`material_remap`]).
+    remap: Arc<[Option<String>]>,
+}
+
+/// The material asset that replaces each of a model's own materials (by glTF material
+/// index) for every instance: the materials extracted or assigned in its import settings
+/// ([`ember_core::import_settings::ModelImportSettings::extracted_materials`], matched by
+/// material name). Instances still override them per primitive
+/// ([`MeshRenderer::material_slots`]) or as a whole ([`MeshRenderer::material_asset`]).
+/// Empty when the settings name none (or cannot be read; that problem is reported where
+/// the model loads).
+fn material_remap(
+    assets: &dyn AssetSource,
+    path: &str,
+    model: Option<&ImportedModel>,
+) -> Arc<[Option<String>]> {
+    let Some(model) = model else {
+        return Arc::from(Vec::new());
+    };
+    let (settings, _) = crate::asset_import::model_settings(assets, path);
+    if settings.materials.is_empty() {
+        return Arc::from(Vec::new());
+    }
+    let keys = ember_core::material_slot_keys(&model.material_names);
+    Arc::from(settings.extracted_materials(&keys))
 }
 
 /// A cached texture (`None` when loading failed).
@@ -2024,7 +2049,15 @@ impl SceneRenderer {
                         }
                     };
                     let files = file_times(assets, files);
-                    self.models.insert(path, CachedModel { model, files });
+                    let remap = material_remap(assets, &path, model.as_deref());
+                    self.models.insert(
+                        path,
+                        CachedModel {
+                            model,
+                            files,
+                            remap,
+                        },
+                    );
                 }
             }
         }
@@ -2105,11 +2138,13 @@ impl SceneRenderer {
             }
         };
         let files = file_times(assets, files);
+        let remap = material_remap(assets, path, entry.as_deref());
         self.models.insert(
             path.to_string(),
             CachedModel {
                 model: entry.clone(),
                 files,
+                remap,
             },
         );
         entry
@@ -3506,8 +3541,13 @@ impl SceneRenderer {
                 let Some(n) = model.nodes.get(*node) else {
                     return;
                 };
+                let remap = self
+                    .models
+                    .get(path.as_str())
+                    .map_or_else(|| Arc::from(Vec::new()), |c| Arc::clone(&c.remap));
                 // Precedence: the primitive's slot asset, the material asset, the inline
-                // override, then the glTF's own (see `MeshRenderer::material_slots`).
+                // override, the model's material remap, then the glTF's own (see
+                // `MeshRenderer::material_slots`).
                 let override_material = match self.asset_material(assets, mr) {
                     Some(m) => Some(self.material(ctx, assets, &m)),
                     None => mr.material.override_asset.then(|| {
@@ -3528,7 +3568,19 @@ impl SceneRenderer {
                 for (index, (mesh, asset_material)) in n.primitives.iter().enumerate() {
                     let slot = slot_asset(&model, mr, path, *node, index)
                         .and_then(|p| self.slot_material(assets, mr, p));
-                    let material = match (slot, &override_material) {
+                    // Below the instance's own choices: the model's material remap
+                    // (its import settings), then the glTF's own material.
+                    let remapped = if slot.is_none() && override_material.is_none() {
+                        n.primitive_materials
+                            .get(index)
+                            .copied()
+                            .flatten()
+                            .and_then(|g| remap.get(g).cloned().flatten())
+                            .and_then(|p| self.slot_material(assets, mr, &p))
+                    } else {
+                        None
+                    };
+                    let material = match (slot.or(remapped), &override_material) {
                         (Some(m), _) => self.material(ctx, assets, &m),
                         (None, Some(m)) => *m,
                         (None, None) => {
@@ -4657,6 +4709,17 @@ pub fn instantiate_model(
     path: &str,
     name: &str,
 ) -> EntityId {
+    instantiate_model_nodes(world, layout, path, name).0
+}
+
+/// [`instantiate_model`], also returning the entity of every node (by node index;
+/// [`EntityId::INVALID`] for the coarser LOD levels that get no entity).
+pub fn instantiate_model_nodes(
+    world: &mut World,
+    layout: &ModelLayout,
+    path: &str,
+    name: &str,
+) -> (EntityId, Vec<EntityId>) {
     let nodes = &layout.nodes;
     let groups = crate::lod::lod_groups(nodes);
     let lod_nodes = crate::lod::lod_level_nodes(&groups);
@@ -4733,10 +4796,10 @@ pub fn instantiate_model(
         }
     }
     if !layout.animations.is_empty() {
-        let _ = world.insert(root, Animator::new(path, ids));
+        let _ = world.insert(root, Animator::new(path, ids.clone()));
     }
     world.update_global_transforms();
-    root
+    (root, ids)
 }
 
 /// Converts a world-space debug line color helper.

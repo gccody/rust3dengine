@@ -38,13 +38,13 @@ use crate::core::{EditorCore, EffectiveMaterial, MaterialSource, ModelMaterials}
 /// An operation the material section asks the inspector to run after the frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MaterialRequest {
-    /// Extract a model's materials and assign them to these mesh entities.
+    /// Extract a model's materials and bind them to the model (every instance uses them).
     Extract {
         /// The glTF model.
         model: String,
-        /// The entities to assign the extracted materials to (the model instance).
-        ids: Vec<EntityId>,
     },
+    /// Open the import settings of a model (its material remap is edited there).
+    ModelSettings(String),
     /// Show a material asset in the inspector.
     EditAsset(String),
     /// Copy a built-in shader preset into the project and give the entity's material the
@@ -57,8 +57,9 @@ pub enum MaterialRequest {
     },
 }
 
-/// Extracts a model's materials and assigns them to `only` (or every instance in the
-/// scene), reporting the result and selecting the first material in the Assets panel.
+/// Extracts a model's materials and binds them to the model (every instance renders with
+/// them), also assigning them as per-instance slots of `only` when given; reports the
+/// result and selects the first material in the Assets panel.
 pub fn extract_materials(
     core: &mut EditorCore,
     ui: &mut UiState,
@@ -66,13 +67,22 @@ pub fn extract_materials(
     only: Option<&[EntityId]>,
 ) {
     let r = core.extract_and_assign_materials(model, None, false, only);
+    let name = model.rsplit('/').next().unwrap_or(model).to_string();
     if let Some((out, _)) = ui.report(r, |(out, assigned)| {
-        format!(
-            "Extracted {} material(s) and {} texture(s); {} mesh(es) use them",
-            out.materials.len(),
-            out.textures.len(),
-            assigned.len()
-        )
+        if only.is_some() {
+            format!(
+                "Extracted {} material(s) and {} texture(s); {} mesh(es) use them",
+                out.materials.len(),
+                out.textures.len(),
+                assigned.len()
+            )
+        } else {
+            format!(
+                "Extracted {} material(s) and {} texture(s); every instance of {name} uses them",
+                out.materials.len(),
+                out.textures.len(),
+            )
+        }
     }) && let Some(first) = out.materials.first()
     {
         super::assets::refresh(core, ui, true);
@@ -104,6 +114,7 @@ pub fn source_label(source: MaterialSource) -> &'static str {
         MaterialSource::Slot => "Slot material",
         MaterialSource::Asset => "Material asset",
         MaterialSource::Inline => "Inline values",
+        MaterialSource::Remap => "The model's material asset (import settings)",
         MaterialSource::Model => "The model's material",
     }
 }
@@ -208,7 +219,12 @@ fn shader_row_visible(has_asset: bool, inline_shader: Option<&str>) -> bool {
 fn inline_shader_hint(effective: &[EffectiveMaterial]) -> Option<&'static str> {
     let assets: Vec<&EffectiveMaterial> = effective
         .iter()
-        .filter(|e| matches!(e.source, MaterialSource::Asset | MaterialSource::Slot))
+        .filter(|e| {
+            matches!(
+                e.source,
+                MaterialSource::Asset | MaterialSource::Slot | MaterialSource::Remap
+            )
+        })
         .collect();
     if assets.is_empty() {
         return None;
@@ -247,6 +263,8 @@ fn slot_rows(
     if !prims.is_empty() {
         let mut slots = primitive_slots(&info, mr, node);
         let assigned = slots.iter().filter(|s| s.is_some()).count();
+        let remap = core.model_material_remap(model, &info);
+        let inherited = |gltf: Option<usize>| gltf.and_then(|g| remap.get(g).cloned().flatten());
         egui::CollapsingHeader::new(
             RichText::new(format!(
                 "{}  Material slots ({assigned}/{})",
@@ -262,8 +280,12 @@ fn slot_rows(
                 let name = gltf
                     .and_then(|g| info.names.get(g).cloned())
                     .unwrap_or_else(|| "default material".into());
+                let from_model = inherited(*gltf);
                 let tip = format!(
-                    "Primitive {i} (glTF material \"{name}\"). A material asset here replaces the model's material for this primitive only; empty uses the model's (or the asset above)."
+                    "Primitive {i} (glTF material \"{name}\"). A material asset here overrides the model's material for this instance only; empty uses the model's{}.",
+                    from_model
+                        .as_deref()
+                        .map_or(String::new(), |p| format!(" ({p}, from its import settings)"))
                 );
                 if row_with_tip(u, &name, Some(&tip), |u| {
                     reflect::asset_field(
@@ -276,6 +298,25 @@ fn slot_rows(
                 }) {
                     c = true;
                 }
+                if slots[i].is_none()
+                    && let Some(p) = &from_model
+                {
+                    u.horizontal(|u| {
+                        u.add_space(16.0);
+                        u.label(
+                            RichText::new(format!(
+                                "{}  from the model: {}",
+                                icons::LINK,
+                                p.rsplit('/').next().unwrap_or(p)
+                            ))
+                            .small()
+                            .color(PALETTE.text_faint),
+                        )
+                        .on_hover_text(format!(
+                            "{p}: set in the model's import settings; every instance uses it unless it picks its own here."
+                        ));
+                    });
+                }
             }
         });
         if c {
@@ -283,23 +324,33 @@ fn slot_rows(
         }
     }
     u.horizontal(|u| {
-        if u.button(format!("{}  Extract materials", icons::EXPORT))
+        if remap_is_empty(core, model)
+            && u.button(format!("{}  Extract materials", icons::EXPORT))
+                .on_hover_text(
+                    "Write this model's materials as .material.ron assets (textures as PNG files next to the model) and make them the model's materials: every instance of it, in every scene, uses them. Edit the assets to change the look; a slot above overrides one for this instance only.",
+                )
+                .clicked()
+        {
+            requests.push(MaterialRequest::Extract {
+                model: model.to_string(),
+            });
+        }
+        if u.button(format!("{}  Model materials…", icons::CUBE_TRANSPARENT))
             .on_hover_text(
-                "Write this model's materials as .material.ron assets (textures as PNG files next to the model) and use them on this instance. Edit the assets to change the look; models placed later get them too.",
+                "Open the model's import settings: choose the material every instance of it uses, per material slot.",
             )
             .clicked()
         {
-            let mut ids = core.model_instance_meshes(id);
-            if ids.is_empty() {
-                ids.push(id);
-            }
-            requests.push(MaterialRequest::Extract {
-                model: model.to_string(),
-                ids,
-            });
+            requests.push(MaterialRequest::ModelSettings(model.to_string()));
         }
     });
     c
+}
+
+/// Whether the model's import settings bind none of its materials to assets.
+fn remap_is_empty(core: &EditorCore, model: &str) -> bool {
+    core.model_import_settings(model)
+        .map_or(true, |s| s.materials.iter().all(Option::is_none))
 }
 
 /// The slot asset of each primitive of `node`, as the inspector lists them (found by the
@@ -356,10 +407,13 @@ fn effective_view(
             .show(u, |u| {
                 row(u, "Source", |u| {
                     u.label(RichText::new(source_label(e.source)).color(PALETTE.text_faint));
-                    if matches!(e.source, MaterialSource::Slot | MaterialSource::Asset)
-                        && u.small_button(format!("{}  Edit", icons::PENCIL_SIMPLE))
-                            .on_hover_text(format!("Edit {}", e.label))
-                            .clicked()
+                    if matches!(
+                        e.source,
+                        MaterialSource::Slot | MaterialSource::Asset | MaterialSource::Remap
+                    ) && u
+                        .small_button(format!("{}  Edit", icons::PENCIL_SIMPLE))
+                        .on_hover_text(format!("Edit {}", e.label))
+                        .clicked()
                     {
                         requests.push(MaterialRequest::EditAsset(e.label.clone()));
                     }
@@ -375,7 +429,7 @@ fn effective_view(
 
 fn source_icon(source: MaterialSource) -> &'static str {
     match source {
-        MaterialSource::Slot | MaterialSource::Asset => icons::PALETTE,
+        MaterialSource::Slot | MaterialSource::Asset | MaterialSource::Remap => icons::PALETTE,
         MaterialSource::Inline => icons::SLIDERS_HORIZONTAL,
         MaterialSource::Model => icons::CUBE_TRANSPARENT,
     }

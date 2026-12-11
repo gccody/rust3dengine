@@ -799,8 +799,15 @@ pub fn run_material_request(
 ) {
     use super::material_ui::MaterialRequest;
     match request {
-        MaterialRequest::Extract { model, ids } => {
-            super::material_ui::extract_materials(core, ui, &model, Some(&ids));
+        MaterialRequest::Extract { model } => {
+            super::material_ui::extract_materials(core, ui, &model, None);
+        }
+        MaterialRequest::ModelSettings(model) => {
+            if ui.dialog.is_none() {
+                super::import_dialog::open_settings(core, ui, &model);
+            } else {
+                ui.error("Close the open dialog first");
+            }
         }
         MaterialRequest::EditAsset(path) => super::material_ui::open_asset(core, ui, &path),
         MaterialRequest::CopyShader { id, preset } => {

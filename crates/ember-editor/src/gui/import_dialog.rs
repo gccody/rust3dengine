@@ -16,15 +16,17 @@ use std::path::{Path, PathBuf};
 use egui::{RichText, Ui};
 
 use super::dialogs::{buttons, modal};
+use super::field_hints::MATERIAL_EXT;
 use super::icons;
 use super::native_dialog::{NativeDialogs, PickKind};
+use super::reflect::{self, FieldCtx};
 use super::state::{Dialog, UiState};
 use super::theme::PALETTE;
 use super::widgets;
 use crate::core::{
-    CollisionImport, EditorCore, ImportOptions, ImportReport, MAX_IMPORT_FILES,
-    ModelImportSettings, NormalsImport, TEXTURE_SIZES, TangentsImport, TextureCompression, UpAxis,
-    collect_folder, is_model_path,
+    CollisionImport, EditorCore, ImportOptions, ImportReport, MAX_IMPORT_FILES, ModelDimensions,
+    ModelImportSettings, ModelMaterials, NormalsImport, TEXTURE_SIZES, TangentsImport,
+    TextureCompression, UpAxis, collect_folder, file_dimensions, format_metres, is_model_path,
 };
 
 /// Whether a file is a model the model options apply to (`.obj` files become `.glb`).
@@ -70,6 +72,8 @@ pub struct ImportDialog {
     pub extract_materials: bool,
     /// Problem with the last added path.
     pub error: Option<String>,
+    /// The authored size of each model file added (read when it is added).
+    pub dimensions: Vec<(PathBuf, Result<ModelDimensions, String>)>,
 }
 
 /// The user's home folder (where the browser starts without files).
@@ -128,6 +132,7 @@ impl ImportDialog {
             up_axis: UpAxis::Y,
             extract_materials: false,
             error: None,
+            dimensions: Vec::new(),
         };
         for f in files {
             d.add(f);
@@ -197,7 +202,41 @@ impl ImportDialog {
             self.error = Some(format!("at most {MAX_IMPORT_FILES} files at once"));
             return;
         }
+        if path.to_str().is_some_and(is_model_path)
+            && !self.dimensions.iter().any(|(p, _)| *p == path)
+        {
+            self.dimensions.push((path.clone(), file_dimensions(&path)));
+        }
         self.files.push(path);
+    }
+
+    /// The models among the files with their authored size (when it could be read).
+    pub fn model_sizes(&self) -> Vec<(&Path, &ModelDimensions)> {
+        self.dimensions
+            .iter()
+            .filter(|(p, _)| self.files.contains(p))
+            .filter_map(|(p, d)| d.as_ref().ok().map(|d| (p.as_path(), d)))
+            .collect()
+    }
+
+    /// The scale every model with a suggestion at the dialog's scale agrees on (`None` when
+    /// none needs one or they disagree).
+    pub fn suggested_scale(&self) -> Option<f32> {
+        let settings = ModelImportSettings {
+            scale: self.scale,
+            up_axis: self.up_axis,
+            ..ModelImportSettings::default()
+        };
+        let mut found: Option<f32> = None;
+        for (_, d) in self.model_sizes() {
+            if let Some(s) = d.suggestion(&settings) {
+                match found {
+                    Some(f) if (f - s.scale).abs() > 1e-6 => return None,
+                    _ => found = Some(s.scale),
+                }
+            }
+        }
+        found
     }
 
     /// Adds the typed path.
@@ -511,10 +550,11 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
                     u,
                     "Scale",
                     Some(
-                        "Applied to every placed instance: 0.01 for files in centimetres, 0.0254 for inches.",
+                        "Import scale of the models (part of the asset: every instance has this size): 0.01 for files in centimetres, 0.0254 for inches.",
                     ),
                     |u| widgets::drag_f32(u, &mut d.scale, 0.01, 0.0001..=10000.0),
                 );
+                model_size_rows(u, &mut d);
                 let mut axis = usize::from(d.up_axis == UpAxis::Z);
                 if widgets::combo_row(
                     u,
@@ -557,6 +597,75 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
     }
 }
 
+/// The size of each model being imported at the dialog's scale, with the suggestion for
+/// those whose size looks wrong (one click applies it when the models agree).
+fn model_size_rows(u: &mut Ui, d: &mut ImportDialog) {
+    let settings = ModelImportSettings {
+        scale: d.scale,
+        up_axis: d.up_axis,
+        ..ModelImportSettings::default()
+    };
+    let common = d.suggested_scale();
+    let mut apply = None;
+    for (path, dims) in d.model_sizes() {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let size = dims.size(&settings);
+        let suggestion = dims.suggestion(&settings);
+        u.horizontal_wrapped(|u| {
+            u.label(RichText::new(name).color(PALETTE.text_dim));
+            u.label(
+                RichText::new(format!(
+                    "{} × {} × {}",
+                    format_metres(size.x),
+                    format_metres(size.y),
+                    format_metres(size.z)
+                ))
+                .color(PALETTE.text_faint),
+            );
+            if dims.stacked() {
+                u.label(
+                    RichText::new(format!("{} {} separate parts at the origin", icons::STACK, dims.parts.len()))
+                        .color(PALETTE.text_faint),
+                )
+                .on_hover_text("After importing, split it into one prefab per part with Import settings… → Split into separate models.");
+            }
+        });
+        if let Some(s) = suggestion {
+            u.horizontal_wrapped(|u| {
+                u.label(
+                    RichText::new(format!(
+                        "{}  {}",
+                        if s.severe {
+                            icons::WARNING
+                        } else {
+                            icons::INFO
+                        },
+                        s.message
+                    ))
+                    .color(if s.severe {
+                        PALETTE.warning
+                    } else {
+                        PALETTE.text_dim
+                    }),
+                );
+                if common == Some(s.scale)
+                    && u.button(format!("Use {}", trim_scale(s.scale)))
+                        .on_hover_text("Set the import scale to the suggestion")
+                        .clicked()
+                {
+                    apply = Some(s.scale);
+                }
+            });
+        }
+    }
+    if let Some(scale) = apply {
+        d.scale = scale;
+    }
+}
+
 /// What generated levels of detail keep, e.g. "LOD1 50% · LOD2 25% of the triangles".
 pub fn lod_summary(count: u32, reduction: f32) -> String {
     let (lo, hi) = ModelImportSettings::LOD_REDUCTION_RANGE;
@@ -582,19 +691,124 @@ pub struct ImportSettingsDialog {
     pub model: String,
     /// The settings being edited.
     pub settings: ModelImportSettings,
+    /// The model's size and parts as authored (`Err`: why they are unknown).
+    pub dimensions: Result<ModelDimensions, String>,
+    /// The model's materials (slot names and keys), when they can be read.
+    pub materials: Option<std::sync::Arc<ModelMaterials>>,
+    /// The material asset of each glTF material (the remap being edited), by index.
+    pub remap: Vec<Option<String>>,
+}
+
+impl ImportSettingsDialog {
+    /// The dialog for `model` with `settings`.
+    pub fn new(core: &EditorCore, model: &str, settings: ModelImportSettings) -> Self {
+        let materials = core.model_materials(model).ok();
+        let remap = materials
+            .as_ref()
+            .map(|info| {
+                let mut r = settings.extracted_materials(&info.keys);
+                r.resize(info.keys.len(), None);
+                r.truncate(info.keys.len());
+                r
+            })
+            .unwrap_or_default();
+        Self {
+            model: model.to_string(),
+            dimensions: core.model_dimensions(model).map_err(|e| e.to_string()),
+            settings,
+            materials,
+            remap,
+        }
+    }
+
+    /// The settings to save: the edited ones with the material remap stored by key.
+    pub fn settings_to_save(&self) -> ModelImportSettings {
+        let mut s = self.settings.clone();
+        if let Some(info) = &self.materials {
+            if self.remap.iter().all(Option::is_none) {
+                s.materials.clear();
+                s.material_names.clear();
+            } else {
+                s.materials = self.remap.clone();
+                s.material_names = info.keys.clone();
+            }
+        }
+        s
+    }
 }
 
 /// Opens the import settings of a model (reporting a broken settings file).
 pub fn open_settings(core: &EditorCore, ui: &mut UiState, model: &str) {
     match core.model_import_settings(model) {
         Ok(settings) => {
-            ui.dialog = Some(Dialog::ImportSettings(Box::new(ImportSettingsDialog {
-                model: model.to_string(),
-                settings,
-            })));
+            ui.dialog = Some(Dialog::ImportSettings(Box::new(ImportSettingsDialog::new(
+                core, model, settings,
+            ))));
         }
         Err(e) => ui.error(e.to_string()),
     }
+}
+
+/// The size line of a model at `settings` and, when the size looks wrong, a button that
+/// applies the suggested scale. Returns the scale to apply.
+pub fn size_rows(
+    u: &mut Ui,
+    dims: &ModelDimensions,
+    settings: &ModelImportSettings,
+) -> Option<f32> {
+    let size = dims.size(settings);
+    widgets::row_with_tip(
+        u,
+        "Size",
+        Some(
+            "Width × height × depth in metres at this scale and up axis (glTF files are in metres; centimetre files come in 100 times too big).",
+        ),
+        |u| {
+            u.label(
+                RichText::new(format!(
+                    "{} × {} × {}",
+                    format_metres(size.x),
+                    format_metres(size.y),
+                    format_metres(size.z)
+                ))
+                .color(PALETTE.text),
+            )
+        },
+    );
+    let suggestion = dims.suggestion(settings)?;
+    let mut apply = None;
+    let color = if suggestion.severe {
+        PALETTE.warning
+    } else {
+        PALETTE.text_dim
+    };
+    u.horizontal_wrapped(|u| {
+        u.label(
+            RichText::new(format!(
+                "{}  {}",
+                if suggestion.severe {
+                    icons::WARNING
+                } else {
+                    icons::INFO
+                },
+                suggestion.message
+            ))
+            .color(color),
+        );
+        if u.button(format!("Use {}", trim_scale(suggestion.scale)))
+            .on_hover_text("Set the import scale to the suggestion")
+            .clicked()
+        {
+            apply = Some(suggestion.scale);
+        }
+    });
+    apply
+}
+
+/// A scale without trailing zeros.
+fn trim_scale(v: f32) -> String {
+    let s = format!("{v:.6}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// Draws a model's import settings dialog and saves them when confirmed.
@@ -604,193 +818,32 @@ pub fn show_settings(
     ui: &mut UiState,
     mut d: ImportSettingsDialog,
 ) {
+    let files = ui.assets.files.clone();
+    let dragging = &mut ui.dragging_asset;
+    let mut split = false;
     let ((ok, cancel), esc) = modal(
         ctx,
         "import_settings",
         "Import Settings",
         icons::CUBE_TRANSPARENT,
-        440.0,
+        480.0,
         |u| {
             u.label(RichText::new(&d.model).monospace().color(PALETTE.text));
             u.add_space(4.0);
-            widgets::row_with_tip(
-                u,
-                "Scale",
-                Some("Uniform scale of every placed instance."),
-                |u| widgets::drag_f32(u, &mut d.settings.scale, 0.01, 0.0001..=10000.0),
-            );
-            let mut axis = usize::from(d.settings.up_axis == UpAxis::Z);
-            if widgets::combo_row(
-                u,
-                "Up axis",
-                ("settings_up", 0u64),
-                &mut axis,
-                &["Y up (glTF)", "Z up (CAD, some exporters)"],
-            ) {
-                d.settings.up_axis = if axis == 1 { UpAxis::Z } else { UpAxis::Y };
-            }
-            let n = d.settings.materials.iter().flatten().count();
-            widgets::row(u, "Materials", |u| {
-                u.label(
-                    RichText::new(if n == 0 {
-                        "the model's own".to_string()
-                    } else {
-                        format!("{n} extracted")
-                    })
-                    .color(PALETTE.text_faint),
-                );
-                if n > 0
-                    && u.small_button("Use the model's")
-                        .on_hover_text(
-                            "Forget the extracted materials for later placements (the files stay)",
-                        )
-                        .clicked()
-                {
-                    d.settings.materials.clear();
-                    d.settings.material_names.clear();
-                }
-            });
-            let mut collision = CollisionImport::ALL
-                .iter()
-                .position(|c| *c == d.settings.collision)
-                .unwrap_or(0);
-            let names: Vec<&str> = CollisionImport::ALL.iter().map(|c| c.label()).collect();
-            if widgets::combo_row(
-                u,
-                "Collision",
-                ("settings_collision", 0u64),
-                &mut collision,
-                &names,
-            ) {
-                d.settings.collision = CollisionImport::ALL[collision];
-            }
-            widgets::hint(
-                u,
-                "Placement: applies to instances placed from now on; existing instances keep their transform and colliders.",
-            );
-            u.add_space(6.0);
-            u.label(RichText::new("Geometry").strong());
-            let mut normals = NormalsImport::ALL
-                .iter()
-                .position(|n| *n == d.settings.normals)
-                .unwrap_or(0);
-            let names: Vec<&str> = NormalsImport::ALL.iter().map(|n| n.label()).collect();
-            if widgets::combo_row(
-                u,
-                "Normals",
-                ("settings_normals", 0u64),
-                &mut normals,
-                &names,
-            ) {
-                d.settings.normals = NormalsImport::ALL[normals];
-            }
-            if d.settings.normals == NormalsImport::Smooth {
-                widgets::row_with_tip(
-                    u,
-                    "Smoothing angle",
-                    Some("Faces meeting at a sharper angle keep a hard edge (degrees)."),
-                    |u| {
-                        u.add(
-                            widgets::slider(&mut d.settings.smoothing_angle, 0.0..=180.0)
-                                .suffix("°"),
-                        )
-                    },
-                );
-            }
-            let mut generate = d.settings.tangents == TangentsImport::Generate;
-            if widgets::bool_row(u, "Generate tangents", &mut generate) {
-                d.settings.tangents = if generate {
-                    TangentsImport::Generate
-                } else {
-                    TangentsImport::Import
-                };
-            }
-            widgets::row_with_tip(
-                u,
-                "Optimize meshes",
-                Some(
-                    "Merge duplicate vertices, drop degenerate triangles and reorder for the GPU's vertex cache.",
-                ),
-                |u| u.checkbox(&mut d.settings.optimize, ""),
-            );
-            let mut lods = d.settings.lod_count as usize;
-            let lod_names = ["None", "1 level", "2 levels", "3 levels", "4 levels"];
-            if widgets::combo_row(
-                u,
-                "Generate LODs",
-                ("settings_lods", 0u64),
-                &mut lods,
-                &lod_names,
-            ) {
-                d.settings.lod_count = lods as u32;
-            }
-            if d.settings.lod_count > 0 {
-                let (lo, hi) = ModelImportSettings::LOD_REDUCTION_RANGE;
-                widgets::row_with_tip(
-                    u,
-                    "Triangles per level",
-                    Some("Each level keeps this share of the previous level's triangles."),
-                    |u| {
-                        let mut pct = d.settings.lod_reduction * 100.0;
-                        let r =
-                            u.add(widgets::slider(&mut pct, lo * 100.0..=hi * 100.0).suffix("%"));
-                        d.settings.lod_reduction = pct / 100.0;
-                        r
-                    },
-                );
-                widgets::hint(
-                    u,
-                    &lod_summary(d.settings.lod_count, d.settings.lod_reduction),
-                );
-            }
-            widgets::hint(
-                u,
-                "Geometry: applies every time the model loads, so placed instances update too. Saving rewrites the levels of detail of its instances in the open scene and in the project's other scenes and prefabs. A big model is processed in the background (progress in the status bar).",
-            );
-            u.add_space(6.0);
-            u.label(RichText::new("Textures").strong());
-            let sizes: Vec<Option<u32>> = std::iter::once(None)
-                .chain(TEXTURE_SIZES.iter().rev().copied().map(Some))
-                .collect();
-            let size_names: Vec<String> = sizes
-                .iter()
-                .map(|s| s.map_or("Original".to_string(), |s| format!("{s} px")))
-                .collect();
-            let size_refs: Vec<&str> = size_names.iter().map(String::as_str).collect();
-            let mut size = sizes
-                .iter()
-                .position(|s| *s == d.settings.texture_max_size)
-                .unwrap_or(0);
-            if widgets::combo_row(
-                u,
-                "Max size",
-                ("settings_texture_size", 0u64),
-                &mut size,
-                &size_refs,
-            ) {
-                d.settings.texture_max_size = sizes[size];
-            }
-            let mut comp = TextureCompression::ALL
-                .iter()
-                .position(|c| *c == d.settings.texture_compression)
-                .unwrap_or(0);
-            let comp_names: Vec<&str> = TextureCompression::ALL.iter().map(|c| c.label()).collect();
-            if widgets::combo_row(
-                u,
-                "Compression",
-                ("settings_texture_compression", 0u64),
-                &mut comp,
-                &comp_names,
-            ) {
-                d.settings.texture_compression = TextureCompression::ALL[comp];
-            }
-            widgets::hint(
-                u,
-                "Textures: the images embedded in the model (and images of a .gltf without import settings of their own). Their colour space follows the material slot; BC7 for colour and data, BC5 for normal maps.",
-            );
+            egui::ScrollArea::vertical()
+                .id_salt("import_settings_scroll")
+                .max_height((u.ctx().content_rect().height() - 220.0).max(200.0))
+                .show(u, |u| {
+                    settings_body(u, &mut d, &files, dragging, &mut split)
+                });
             buttons(u, "Save", true)
         },
     );
+    if split {
+        split_model(core, ui, &d.model);
+        ui.dialog = Some(Dialog::ImportSettings(Box::new(d)));
+        return;
+    }
     if cancel || esc {
         ui.dialog = None;
         return;
@@ -800,8 +853,268 @@ pub fn show_settings(
         return;
     }
     ui.dialog = None;
-    let r = core.set_model_import_settings(&d.model, d.settings.clone());
+    let r = core.set_model_import_settings(&d.model, d.settings_to_save());
     ui.report(r, |_| format!("Saved the import settings of {}", d.model));
+}
+
+/// Splits a model into one prefab per top-level part and reveals them.
+pub fn split_model(core: &mut EditorCore, ui: &mut UiState, model: &str) {
+    let r = core.split_model(model, None);
+    if let Some(prefabs) = ui.report(r, |p| {
+        format!(
+            "Split {} into {} prefab(s): drag them into the scene",
+            model.rsplit('/').next().unwrap_or(model),
+            p.len()
+        )
+    }) {
+        super::assets::refresh(core, ui, true);
+        if let Some(first) = prefabs.first() {
+            super::assets::reveal(ui, first);
+        }
+    }
+}
+
+/// The scrolling body of the import settings dialog.
+fn settings_body(
+    u: &mut Ui,
+    d: &mut ImportSettingsDialog,
+    files: &[String],
+    dragging: &mut Option<String>,
+    split: &mut bool,
+) {
+    u.label(RichText::new("Placement").strong());
+    widgets::row_with_tip(
+        u,
+        "Scale",
+        Some(
+            "Import scale of the model: part of the asset, so every instance (placed before or after) is this size with a scale of 1. 0.01 for files in centimetres, 0.0254 for inches.",
+        ),
+        |u| widgets::drag_f32(u, &mut d.settings.scale, 0.01, 0.0001..=10000.0),
+    );
+    let mut axis = usize::from(d.settings.up_axis == UpAxis::Z);
+    if widgets::combo_row(
+        u,
+        "Up axis",
+        ("settings_up", 0u64),
+        &mut axis,
+        &["Y up (glTF)", "Z up (CAD, some exporters)"],
+    ) {
+        d.settings.up_axis = if axis == 1 { UpAxis::Z } else { UpAxis::Y };
+    }
+    match &d.dimensions {
+        Ok(dims) => {
+            if let Some(scale) = size_rows(u, dims, &d.settings) {
+                d.settings.scale = scale;
+            }
+            if dims.parts.len() > 1 {
+                let names: Vec<&str> = dims.parts.iter().map(|p| p.name.as_str()).collect();
+                let stacked = dims.stacked();
+                widgets::row_with_tip(
+                    u,
+                    "Parts",
+                    Some(
+                        "Top-level objects of the file. A file holding separate models (a kit) can be split into one prefab per part.",
+                    ),
+                    |u| {
+                        u.label(
+                            RichText::new(format!("{}: {}", names.len(), names.join(", ")))
+                                .color(PALETTE.text_faint),
+                        )
+                    },
+                );
+                if stacked {
+                    u.label(
+                                RichText::new(format!(
+                                    "{}  These parts overlap at the origin: the file looks like a kit of separate models, which placed as one shows them stacked.",
+                                    icons::INFO
+                                ))
+                                .color(PALETTE.warning),
+                            );
+                }
+                if u.button(format!("{}  Split into separate models", icons::STACK))
+                            .on_hover_text("Write one prefab per part into a <model>_parts folder next to the model; each can be placed on its own and keeps these import settings.")
+                            .clicked()
+                        {
+                            *split = true;
+                        }
+            }
+        }
+        Err(e) => {
+            widgets::hint(u, &format!("Size unknown: {e}"));
+        }
+    }
+    widgets::hint(
+        u,
+        "Scale and up axis apply to every instance: saving resizes the ones already placed, in every scene.",
+    );
+    if let Some(info) = d.materials.clone()
+        && !info.keys.is_empty()
+    {
+        u.add_space(6.0);
+        u.label(RichText::new("Materials").strong());
+        let mut ctx = FieldCtx {
+            files,
+            dragging_asset: dragging,
+            dragging_entities: &mut None,
+            entities: &[],
+        };
+        for (i, name) in info.names.iter().enumerate() {
+            let Some(slot) = d.remap.get_mut(i) else {
+                continue;
+            };
+            widgets::row_with_tip(
+                u,
+                name,
+                Some(
+                    "The material every instance of the model uses for this slot. Empty: the model's own material. An instance can still pick its own in its Material slots.",
+                ),
+                |u| {
+                    reflect::asset_field(u, ("import_material", i), slot, &[MATERIAL_EXT], &mut ctx)
+                },
+            );
+        }
+        if d.remap.iter().any(Option::is_some)
+            && u.small_button("Use the model's own materials")
+                .on_hover_text("Clear every slot (the material files stay)")
+                .clicked()
+        {
+            d.remap.iter_mut().for_each(|m| *m = None);
+        }
+        widgets::hint(
+            u,
+            "Applies to every instance in every scene, unless an instance overrides a slot.",
+        );
+    }
+    u.add_space(6.0);
+    let mut collision = CollisionImport::ALL
+        .iter()
+        .position(|c| *c == d.settings.collision)
+        .unwrap_or(0);
+    let names: Vec<&str> = CollisionImport::ALL.iter().map(|c| c.label()).collect();
+    if widgets::combo_row(
+        u,
+        "Collision",
+        ("settings_collision", 0u64),
+        &mut collision,
+        &names,
+    ) {
+        d.settings.collision = CollisionImport::ALL[collision];
+    }
+    widgets::hint(u, "Collision: added to instances placed from now on.");
+    u.add_space(6.0);
+    u.label(RichText::new("Geometry").strong());
+    let mut normals = NormalsImport::ALL
+        .iter()
+        .position(|n| *n == d.settings.normals)
+        .unwrap_or(0);
+    let names: Vec<&str> = NormalsImport::ALL.iter().map(|n| n.label()).collect();
+    if widgets::combo_row(
+        u,
+        "Normals",
+        ("settings_normals", 0u64),
+        &mut normals,
+        &names,
+    ) {
+        d.settings.normals = NormalsImport::ALL[normals];
+    }
+    if d.settings.normals == NormalsImport::Smooth {
+        widgets::row_with_tip(
+            u,
+            "Smoothing angle",
+            Some("Faces meeting at a sharper angle keep a hard edge (degrees)."),
+            |u| u.add(widgets::slider(&mut d.settings.smoothing_angle, 0.0..=180.0).suffix("°")),
+        );
+    }
+    let mut generate = d.settings.tangents == TangentsImport::Generate;
+    if widgets::bool_row(u, "Generate tangents", &mut generate) {
+        d.settings.tangents = if generate {
+            TangentsImport::Generate
+        } else {
+            TangentsImport::Import
+        };
+    }
+    widgets::row_with_tip(
+        u,
+        "Optimize meshes",
+        Some(
+            "Merge duplicate vertices, drop degenerate triangles and reorder for the GPU's vertex cache.",
+        ),
+        |u| u.checkbox(&mut d.settings.optimize, ""),
+    );
+    let mut lods = d.settings.lod_count as usize;
+    let lod_names = ["None", "1 level", "2 levels", "3 levels", "4 levels"];
+    if widgets::combo_row(
+        u,
+        "Generate LODs",
+        ("settings_lods", 0u64),
+        &mut lods,
+        &lod_names,
+    ) {
+        d.settings.lod_count = lods as u32;
+    }
+    if d.settings.lod_count > 0 {
+        let (lo, hi) = ModelImportSettings::LOD_REDUCTION_RANGE;
+        widgets::row_with_tip(
+            u,
+            "Triangles per level",
+            Some("Each level keeps this share of the previous level's triangles."),
+            |u| {
+                let mut pct = d.settings.lod_reduction * 100.0;
+                let r = u.add(widgets::slider(&mut pct, lo * 100.0..=hi * 100.0).suffix("%"));
+                d.settings.lod_reduction = pct / 100.0;
+                r
+            },
+        );
+        widgets::hint(
+            u,
+            &lod_summary(d.settings.lod_count, d.settings.lod_reduction),
+        );
+    }
+    widgets::hint(
+        u,
+        "Geometry: applies every time the model loads, so placed instances update too. Saving rewrites the levels of detail of its instances in the open scene and in the project's other scenes and prefabs. A big model is processed in the background (progress in the status bar).",
+    );
+    u.add_space(6.0);
+    u.label(RichText::new("Textures").strong());
+    let sizes: Vec<Option<u32>> = std::iter::once(None)
+        .chain(TEXTURE_SIZES.iter().rev().copied().map(Some))
+        .collect();
+    let size_names: Vec<String> = sizes
+        .iter()
+        .map(|s| s.map_or("Original".to_string(), |s| format!("{s} px")))
+        .collect();
+    let size_refs: Vec<&str> = size_names.iter().map(String::as_str).collect();
+    let mut size = sizes
+        .iter()
+        .position(|s| *s == d.settings.texture_max_size)
+        .unwrap_or(0);
+    if widgets::combo_row(
+        u,
+        "Max size",
+        ("settings_texture_size", 0u64),
+        &mut size,
+        &size_refs,
+    ) {
+        d.settings.texture_max_size = sizes[size];
+    }
+    let mut comp = TextureCompression::ALL
+        .iter()
+        .position(|c| *c == d.settings.texture_compression)
+        .unwrap_or(0);
+    let comp_names: Vec<&str> = TextureCompression::ALL.iter().map(|c| c.label()).collect();
+    if widgets::combo_row(
+        u,
+        "Compression",
+        ("settings_texture_compression", 0u64),
+        &mut comp,
+        &comp_names,
+    ) {
+        d.settings.texture_compression = TextureCompression::ALL[comp];
+    }
+    widgets::hint(
+        u,
+        "Textures: the images embedded in the model (and images of a .gltf without import settings of their own). Their colour space follows the material slot; BC7 for colour and data, BC5 for normal maps.",
+    );
 }
 
 #[cfg(test)]

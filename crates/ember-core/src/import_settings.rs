@@ -462,10 +462,24 @@ impl CollisionImport {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelImportSettings {
-    /// Uniform scale applied to every placed instance (0.01 for centimetre files).
+    /// Uniform import scale of the model (0.01 for centimetre files). Part of the asset
+    /// (see [`Self::baked`]): every instance shows the model at this size.
     pub scale: f32,
-    /// The model's up axis.
+    /// The model's up axis (a Z-up file is turned upright as part of the asset).
     pub up_axis: UpAxis,
+    /// Whether [`Self::scale`] and [`Self::up_axis`] are baked into the model when it loads
+    /// ([`Self::baked_transform`]): its root nodes and their animation are scaled and turned,
+    /// so every instance (placed before or after a change, by the editor, a script or a
+    /// prefab) shows the model at its import size and orientation with an untouched root
+    /// transform, and changing the settings updates them all, like Unreal's import uniform
+    /// scale followed by a reimport. Every settings file written by the editor has it on.
+    ///
+    /// Off in settings files written before the import transform was part of the asset:
+    /// there the scale and axis fix were applied to the root transform of each instance when
+    /// it was placed, and they keep working that way (nothing loads differently) until the
+    /// settings are saved again, which moves the model's instances over.
+    #[serde(default)]
+    pub baked: bool,
     /// Material asset per glTF material index (written by material extraction); placed
     /// instances get them as per-primitive material slots.
     pub materials: Vec<Option<String>>,
@@ -505,6 +519,7 @@ impl Default for ModelImportSettings {
         Self {
             scale: 1.0,
             up_axis: UpAxis::Y,
+            baked: true,
             materials: Vec::new(),
             material_names: Vec::new(),
             collision: CollisionImport::None,
@@ -608,10 +623,27 @@ impl ModelImportSettings {
         }
     }
 
-    /// Whether placing the model changes its root transform.
+    /// Whether the scale or up axis differ from the file's (the import transform is not the
+    /// identity).
     #[must_use]
     pub fn changes_transform(&self) -> bool {
         self.scale != 1.0 || self.up_axis != UpAxis::Y
+    }
+
+    /// The rotation and uniform scale baked into the model when it loads (see
+    /// [`Self::baked`]); `None` when nothing is baked (identity, or older settings that
+    /// apply to placed instances instead, [`Self::placement_transform`]).
+    #[must_use]
+    pub fn baked_transform(&self) -> Option<(Quat, f32)> {
+        (self.baked && self.changes_transform()).then(|| (self.rotation(), self.scale))
+    }
+
+    /// The rotation and uniform scale a newly placed instance's root gets: only for older
+    /// settings written before the import transform was baked into the model (see
+    /// [`Self::baked`]); `None` otherwise.
+    #[must_use]
+    pub fn placement_transform(&self) -> Option<(Quat, f32)> {
+        (!self.baked && self.changes_transform()).then(|| (self.rotation(), self.scale))
     }
 
     /// Whether loading the model changes its geometry (normals, tangents, optimisation or

@@ -803,7 +803,7 @@ fn preview_lighting_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
 fn model_context_items(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     if m.button(format!("{}  Extract materials", icons::PALETTE))
         .on_hover_text(
-            "Write the model's materials as .material.ron assets (textures as PNG files next to the model) and use them on every instance in this scene and on later placements",
+            "Write the model's materials as .material.ron assets (textures as PNG files next to the model) and make them the model's materials: every instance, in every scene, uses them",
         )
         .clicked()
     {
@@ -811,10 +811,17 @@ fn model_context_items(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path
         m.close();
     }
     if m.button(format!("{}  Import settings…", icons::SLIDERS_HORIZONTAL))
-        .on_hover_text("Placement (scale, up axis, colliders) and geometry (normals, tangents, optimisation, levels of detail)")
+        .on_hover_text("Scale, up axis and size check, the materials every instance uses, colliders, and geometry (normals, tangents, optimisation, levels of detail)")
         .clicked()
     {
         super::import_dialog::open_settings(core, ui, path);
+        m.close();
+    }
+    if m.button(format!("{}  Split into separate models", icons::STACK))
+        .on_hover_text("One prefab per top-level object of the file (a kit of vehicles or props authored at the origin), in a <model>_parts folder")
+        .clicked()
+    {
+        super::import_dialog::split_model(core, ui, path);
         m.close();
     }
 }

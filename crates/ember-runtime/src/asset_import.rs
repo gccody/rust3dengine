@@ -22,6 +22,10 @@
 //! a load reads that entry when it matches. Background work runs on its own thread pool
 //! ([`import_pool`]) so it never holds up a frame's parallel work.
 //!
+//! The model's import scale and up-axis fix ([`ModelImportSettings::baked_transform`]) are
+//! baked into its root nodes here too ([`GltfScene::bake_root_transform`]), so they are part
+//! of the asset: every instance and every consumer sees the model at its import size.
+//!
 //! Images referenced by an external `.gltf` file are separate assets: when one has its own
 //! `.import.ron`, its colour space, size, mipmap and compression settings apply to the
 //! model's textures too. Images embedded in the model (and external ones without settings)
@@ -215,6 +219,10 @@ pub fn parse_model_with_progress(
     let (mut scene, files) = parse_raw(assets, path, options)?;
     if cached {
         process_geometry(assets, path, &mut scene, &processing, progress);
+    }
+    // After processing, so the geometry cache key does not depend on the import transform.
+    if let Some((rotation, scale)) = settings.baked_transform() {
+        scene.bake_root_transform(rotation, scale);
     }
     let mut warnings: Vec<String> = problem.into_iter().collect();
     warnings.extend(scene.warnings.iter().map(|w| format!("{path}: {w}")));
