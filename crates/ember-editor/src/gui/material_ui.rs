@@ -291,11 +291,15 @@ fn glossy_note(effective: &[EffectiveMaterial]) -> Option<String> {
 
 /// The glossy-plastic note with its one-click fix.
 fn glossy_hint(u: &mut Ui, note: &str, id: EntityId, requests: &mut Vec<MaterialRequest>) {
+    // Wrap at the visible edge: a long row above (a model path) can make
+    // the inspector's content wider than the panel.
+    let visible = (u.clip_rect().right() - u.cursor().left()).min(u.available_width());
     egui::Frame::new()
         .fill(PALETTE.accent_bg)
         .corner_radius(4)
         .inner_margin(6)
         .show(u, |u| {
+            u.set_max_width((visible - 16.0).max(80.0));
             u.label(RichText::new(format!("{}  {note}", icons::INFO)).small());
             if u.small_button(format!(
                 "Make matte (roughness {})",
