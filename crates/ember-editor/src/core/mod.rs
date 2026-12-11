@@ -2126,11 +2126,11 @@ mod import;
 mod model_info;
 mod model_transform;
 pub use import::{
-    CollisionImport, ColorSpace, IMPORT_SUFFIX, ImportOptions, ImportReport, MAX_IMPORT_FILES,
-    ModelImportSettings, NormalsImport, TEXTURE_SIZES, TangentsImport, TextureCompression,
-    TextureImportSettings, TextureInfo, UpAxis, collect_folder, default_import_dir,
-    gltf_dependencies, has_import_settings, is_import_settings, is_model_path, is_texture_path,
-    settings_path as import_settings_path,
+    CollisionImport, ColorSpace, IMPORT_SUFFIX, ImportFileOverride, ImportOptions, ImportReport,
+    MAX_IMPORT_FILES, ModelImportOptions, ModelImportSettings, NormalsImport, TEXTURE_SIZES,
+    TangentsImport, TextureCompression, TextureImportSettings, TextureInfo, UpAxis, collect_folder,
+    default_import_dir, gltf_dependencies, has_import_settings, is_import_settings, is_model_path,
+    is_texture_path, settings_path as import_settings_path,
 };
 pub use model_info::{
     ModelDimensions, ModelPart, ScaleSuggestion, file_dimensions, metres as format_metres,

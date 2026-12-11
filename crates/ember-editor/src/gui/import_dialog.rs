@@ -11,6 +11,7 @@
 //! ([`super::native_dialog`]) opens with the dialog when the desktop has one; the built-in
 //! browser stays next to it, the only one on a bare X session without a portal.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use egui::{RichText, Ui};
@@ -24,9 +25,10 @@ use super::state::{Dialog, UiState};
 use super::theme::PALETTE;
 use super::widgets;
 use crate::core::{
-    CollisionImport, EditorCore, ImportOptions, ImportReport, MAX_IMPORT_FILES, ModelDimensions,
-    ModelImportSettings, ModelMaterials, NormalsImport, TEXTURE_SIZES, TangentsImport,
-    TextureCompression, UpAxis, collect_folder, file_dimensions, format_metres, is_model_path,
+    CollisionImport, EditorCore, ImportFileOverride, ImportOptions, ImportReport, MAX_IMPORT_FILES,
+    ModelDimensions, ModelImportSettings, ModelMaterials, NormalsImport, TEXTURE_SIZES,
+    TangentsImport, TextureCompression, UpAxis, collect_folder, file_dimensions, format_metres,
+    is_model_path,
 };
 
 /// Whether a file is a model the model options apply to (`.obj` files become `.glb`).
@@ -74,6 +76,9 @@ pub struct ImportDialog {
     pub error: Option<String>,
     /// The authored size of each model file added (read when it is added).
     pub dimensions: Vec<(PathBuf, Result<ModelDimensions, String>)>,
+    /// Models with settings of their own (scale, up axis, materials) instead of the
+    /// batch's: a file listed here shows its own settings row, even before one is set.
+    pub per_file: BTreeMap<PathBuf, ImportFileOverride>,
 }
 
 /// The user's home folder (where the browser starts without files).
@@ -133,6 +138,7 @@ impl ImportDialog {
             extract_materials: false,
             error: None,
             dimensions: Vec::new(),
+            per_file: BTreeMap::new(),
         };
         for f in files {
             d.add(f);
@@ -187,7 +193,12 @@ impl ImportDialog {
                 let rel = file.strip_prefix(root.parent()?).ok()?;
                 Some(rel.to_string_lossy().replace('\\', "/"))
             })
-            .unwrap_or_else(|| file.display().to_string())
+            .unwrap_or_else(|| {
+                file.file_name().map_or_else(
+                    || file.display().to_string(),
+                    |n| n.to_string_lossy().into(),
+                )
+            })
     }
 
     fn add_file(&mut self, path: PathBuf) {
@@ -219,17 +230,27 @@ impl ImportDialog {
             .collect()
     }
 
-    /// The scale every model with a suggestion at the dialog's scale agrees on (`None` when
-    /// none needs one or they disagree).
-    pub fn suggested_scale(&self) -> Option<f32> {
-        let settings = ModelImportSettings {
-            scale: self.scale,
-            up_axis: self.up_axis,
+    /// The settings `file` is imported with (the batch's, with its own exceptions), as the
+    /// size check sees them.
+    pub fn settings_for(&self, file: &Path) -> ModelImportSettings {
+        let o = self.options().for_file(file);
+        ModelImportSettings {
+            scale: o.scale,
+            up_axis: o.up_axis,
             ..ModelImportSettings::default()
-        };
+        }
+    }
+
+    /// The scale every model with a suggestion at its settings agrees on (`None` when none
+    /// needs one or they disagree). Models with their own scale are left out: the batch's
+    /// scale does not apply to them.
+    pub fn suggested_scale(&self) -> Option<f32> {
         let mut found: Option<f32> = None;
-        for (_, d) in self.model_sizes() {
-            if let Some(s) = d.suggestion(&settings) {
+        for (path, d) in self.model_sizes() {
+            if self.own_scale(path).is_some() {
+                continue;
+            }
+            if let Some(s) = d.suggestion(&self.settings_for(path)) {
                 match found {
                     Some(f) if (f - s.scale).abs() > 1e-6 => return None,
                     _ => found = Some(s.scale),
@@ -237,6 +258,34 @@ impl ImportDialog {
             }
         }
         found
+    }
+
+    /// The scale `file` has of its own, if any.
+    fn own_scale(&self, file: &Path) -> Option<f32> {
+        self.per_file.get(file).and_then(|o| o.scale)
+    }
+
+    /// Gives every model whose size looks wrong its suggested scale as its own setting
+    /// (models disagreeing on a scale each get theirs). Returns how many changed.
+    pub fn apply_suggestions(&mut self) -> usize {
+        let mut changes = Vec::new();
+        for (path, d) in self.model_sizes() {
+            if let Some(s) = d.suggestion(&self.settings_for(path)) {
+                changes.push((path.to_path_buf(), s.scale));
+            }
+        }
+        for (path, scale) in &changes {
+            self.per_file.entry(path.clone()).or_default().scale = Some(*scale);
+        }
+        changes.len()
+    }
+
+    /// Removes the file at `index` (and its own settings).
+    pub fn remove(&mut self, index: usize) {
+        if index < self.files.len() {
+            let f = self.files.remove(index);
+            self.per_file.remove(&f);
+        }
     }
 
     /// Adds the typed path.
@@ -284,6 +333,12 @@ impl ImportDialog {
                 .iter()
                 .filter(|r| self.files.iter().any(|f| f.starts_with(r)))
                 .cloned()
+                .collect(),
+            per_file: self
+                .per_file
+                .iter()
+                .filter(|(f, o)| !o.is_empty() && self.files.contains(f))
+                .map(|(f, o)| (f.clone(), *o))
                 .collect(),
         }
     }
@@ -392,9 +447,10 @@ fn browser(u: &mut Ui, d: &mut ImportDialog) {
         .corner_radius(4)
         .inner_margin(egui::Margin::same(4))
         .show(u, |u| {
+            // Shorter once files are listed: the list and its settings need the room.
             egui::ScrollArea::vertical()
                 .id_salt("import_browser")
-                .max_height(200.0)
+                .max_height(if d.files.is_empty() { 200.0 } else { 120.0 })
                 .auto_shrink([false, false])
                 .show(u, |u| {
                     if d.entries.is_empty() {
@@ -431,7 +487,7 @@ fn browser(u: &mut Ui, d: &mut ImportDialog) {
     }
     if let Some(p) = pick {
         if let Some(i) = d.files.iter().position(|f| *f == p) {
-            d.files.remove(i);
+            d.remove(i);
         } else {
             d.add(p);
         }
@@ -484,114 +540,26 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
     let dialogs = &mut ui.native_dialogs;
+    let body_height = super::dialogs::body_max_height(ctx, 150.0);
     let ((ok, cancel), esc) = modal(
         ctx,
         "import",
         "Import Files",
         icons::DOWNLOAD_SIMPLE,
-        560.0,
+        640.0,
         |u| {
-            widgets::hint(
-                u,
-                if dialogs.available() {
-                    "Copies files into the project. Choose files in the system dialog, click files below to add them (or add a whole folder), type a path, or drag files and folders onto the editor window. OBJ models are converted to glTF."
-                } else {
-                    "Copies files into the project. Click files below to add them (or add a whole folder), type a path, or drag files and folders onto the editor window. OBJ models are converted to glTF."
-                },
-            );
-            u.add_space(4.0);
-            system_dialog_row(u, &d, dialogs);
-            browser(u, &mut d);
-            u.horizontal(|u| {
-                let resp = u.add(
-                    egui::TextEdit::singleline(&mut d.path_entry)
-                        .hint_text("/path/to/model.glb")
-                        .desired_width(u.available_width() - 70.0),
-                );
-                // Enter adds the typed path; it must not also confirm the dialog.
-                let enter = resp.lost_focus()
-                    && u.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-                if u.button("Add").clicked() || enter {
-                    d.add_typed();
-                }
-            });
-            if let Some(e) = &d.error {
-                u.label(RichText::new(format!("{}  {e}", icons::WARNING)).color(PALETTE.error));
-            }
-            u.add_space(4.0);
-            u.label(
-                RichText::new(format!("{} file(s) to import", d.files.len()))
-                    .color(PALETTE.text_dim),
-            );
-            let mut remove = None;
+            // Everything but the buttons scrolls, so Import stays on screen however many
+            // files are listed (and on small screens).
             egui::ScrollArea::vertical()
-                .id_salt("import_files")
-                .max_height(160.0)
-                .show(u, |u| {
-                    for (i, f) in d.files.iter().enumerate() {
-                        u.horizontal(|u| {
-                            if widgets::icon_button(u, icons::X, "Remove").clicked() {
-                                remove = Some(i);
-                            }
-                            let label = d.label(f);
-                            u.add(
-                                egui::Label::new(RichText::new(&label).color(PALETTE.text))
-                                    .truncate(),
-                            )
-                            .on_hover_text(f.display().to_string());
-                        });
-                    }
-                });
-            if let Some(i) = remove {
-                d.files.remove(i);
-            }
-            u.separator();
-            super::dialogs::folder_row(
-                u,
-                "Into folder",
-                "Project folder to copy into. Empty: a folder per type (assets/models, assets/materials, assets/textures, …).",
-                &mut d.dest_dir,
-                "a folder per type",
-                || core.asset_dirs(),
-            );
-            if d.has_models() {
-                u.label(
-                    RichText::new(format!("{}  Models", icons::CUBE_TRANSPARENT))
-                        .color(PALETTE.text_dim),
-                );
-                widgets::row_with_tip(
-                    u,
-                    "Scale",
-                    Some(
-                        "Import scale of the models (part of the asset: every instance has this size): 0.01 for files in centimetres, 0.0254 for inches.",
-                    ),
-                    |u| widgets::drag_f32(u, &mut d.scale, 0.01, 0.0001..=10000.0),
-                );
-                model_size_rows(u, &mut d);
-                let mut axis = usize::from(d.up_axis == UpAxis::Z);
-                if widgets::combo_row(
-                    u,
-                    "Up axis",
-                    ("import_up", 0u64),
-                    &mut axis,
-                    &["Y up (glTF)", "Z up (CAD, some exporters)"],
-                ) {
-                    d.up_axis = if axis == 1 { UpAxis::Z } else { UpAxis::Y };
-                }
-                widgets::row_with_tip(
-                    u,
-                    "Extract materials",
-                    Some(
-                        "Write the models' materials as .material.ron assets (textures as PNG files) so they can be edited; placed instances use them.",
-                    ),
-                    |u| u.checkbox(&mut d.extract_materials, ""),
-                );
-                widgets::hint(
-                    u,
-                    "Change these later with Import settings… in the model's context menu.",
-                );
-            }
-            buttons(u, "Import", !d.files.is_empty())
+                .id_salt("import_body")
+                .max_height(body_height)
+                .auto_shrink([false, true])
+                .show(u, |u| import_body(u, &mut d, dialogs, core));
+            let label = match d.files.len() {
+                0 | 1 => "Import".to_string(),
+                n => format!("Import {n} files"),
+            };
+            buttons(u, &label, !d.files.is_empty())
         },
     );
     if cancel || esc {
@@ -615,44 +583,205 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
     }
 }
 
-/// The size of each model being imported at the dialog's scale, with the suggestion for
-/// those whose size looks wrong (one click applies it when the models agree).
-fn model_size_rows(u: &mut Ui, d: &mut ImportDialog) {
-    let settings = ModelImportSettings {
-        scale: d.scale,
-        up_axis: d.up_axis,
-        ..ModelImportSettings::default()
-    };
-    let common = d.suggested_scale();
-    let mut apply = None;
-    for (path, dims) in d.model_sizes() {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        let size = dims.size(&settings);
-        let suggestion = dims.suggestion(&settings);
+/// The scrolling body of the Import dialog: where files come from, the settings for the
+/// whole batch, and the list of files with each model's size and its own settings.
+fn import_body(u: &mut Ui, d: &mut ImportDialog, dialogs: &mut NativeDialogs, core: &EditorCore) {
+    widgets::hint(
+        u,
+        if dialogs.available() {
+            "Copies files into the project. Choose files in the system dialog, click files below to add them (or add a whole folder), type a path, or drag files and folders onto the editor window. OBJ models are converted to glTF."
+        } else {
+            "Copies files into the project. Click files below to add them (or add a whole folder), type a path, or drag files and folders onto the editor window. OBJ models are converted to glTF."
+        },
+    );
+    u.add_space(4.0);
+    system_dialog_row(u, d, dialogs);
+    browser(u, d);
+    u.horizontal(|u| {
+        let resp = u.add(
+            egui::TextEdit::singleline(&mut d.path_entry)
+                .hint_text("/path/to/model.glb")
+                .desired_width(u.available_width() - 70.0),
+        );
+        // Enter adds the typed path; it must not also confirm the dialog.
+        let enter = resp.lost_focus()
+            && u.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        if u.button("Add").clicked() || enter {
+            d.add_typed();
+        }
+    });
+    if let Some(e) = &d.error {
+        u.label(RichText::new(format!("{}  {e}", icons::WARNING)).color(PALETTE.error));
+    }
+    u.separator();
+    super::dialogs::folder_row(
+        u,
+        "Into folder",
+        "Project folder to copy into. Empty: a folder per type (assets/models, assets/materials, assets/textures, …).",
+        &mut d.dest_dir,
+        "a folder per type",
+        || core.asset_dirs(),
+    );
+    if d.has_models() {
+        batch_model_rows(u, d);
+    }
+    u.add_space(4.0);
+    file_rows(u, d);
+}
+
+/// The model settings for the whole batch, and the suggested-scale shortcuts.
+fn batch_model_rows(u: &mut Ui, d: &mut ImportDialog) {
+    let models = d.files.iter().filter(|f| is_model_file(f)).count();
+    u.label(
+        RichText::new(format!(
+            "{}  Settings for all models ({models})",
+            icons::CUBE_TRANSPARENT
+        ))
+        .color(PALETTE.text_dim),
+    )
+    .on_hover_text("Every model uses these unless it has settings of its own (the gear next to it in the list below).");
+    widgets::row_with_tip(
+        u,
+        "Scale",
+        Some(
+            "Import scale of the models (part of the asset: every instance has this size): 0.01 for files in centimetres, 0.0254 for inches.",
+        ),
+        |u| widgets::drag_f32(u, &mut d.scale, 0.01, 0.0001..=10000.0),
+    );
+    let mut axis = usize::from(d.up_axis == UpAxis::Z);
+    if widgets::combo_row(
+        u,
+        "Up axis",
+        ("import_up", 0u64),
+        &mut axis,
+        &["Y up (glTF)", "Z up (CAD, some exporters)"],
+    ) {
+        d.up_axis = if axis == 1 { UpAxis::Z } else { UpAxis::Y };
+    }
+    widgets::row_with_tip(
+        u,
+        "Extract materials",
+        Some(
+            "Write the models' materials as .material.ron assets (textures as PNG files) so they can be edited; placed instances use them.",
+        ),
+        |u| u.checkbox(&mut d.extract_materials, ""),
+    );
+    let flagged = d
+        .model_sizes()
+        .iter()
+        .filter(|(p, dims)| dims.suggestion(&d.settings_for(p)).is_some())
+        .count();
+    if flagged > 0 {
         u.horizontal_wrapped(|u| {
-            u.label(RichText::new(name).color(PALETTE.text_dim));
             u.label(
                 RichText::new(format!(
-                    "{} × {} × {}",
-                    format_metres(size.x),
-                    format_metres(size.y),
-                    format_metres(size.z)
+                    "{}  {flagged} model(s) look the wrong size",
+                    icons::WARNING
                 ))
-                .color(PALETTE.text_faint),
+                .color(PALETTE.warning),
             );
-            if dims.stacked() {
-                u.label(
-                    RichText::new(format!("{} {} separate parts at the origin", icons::STACK, dims.parts.len()))
-                        .color(PALETTE.text_faint),
-                )
-                .on_hover_text("After importing, split it into one prefab per part with Import settings… → Split into separate models.");
+            if let Some(scale) = d.suggested_scale()
+                && u.button(format!("Use {} for all", trim_scale(scale)))
+                    .on_hover_text("Set the batch's scale to the suggestion every flagged model agrees on")
+                    .clicked()
+            {
+                d.scale = scale;
+            }
+            if u.button("Fix each model's scale")
+                .on_hover_text("Give each flagged model its suggested scale as its own setting (they may differ)")
+                .clicked()
+            {
+                d.apply_suggestions();
             }
         });
-        if let Some(s) = suggestion {
+    }
+    widgets::hint(
+        u,
+        "Change these later with Import settings… in the model's context menu.",
+    );
+}
+
+/// The files being imported: removable, each model with its size at the settings it
+/// imports with, its size check, and (behind the gear) settings of its own.
+fn file_rows(u: &mut Ui, d: &mut ImportDialog) {
+    let mut remove = None;
+    let mut clear = false;
+    u.horizontal(|u| {
+        u.label(
+            RichText::new(format!("{} file(s) to import", d.files.len())).color(PALETTE.text_dim),
+        );
+        if d.files.len() > 1
+            && u.small_button("Clear")
+                .on_hover_text("Remove every file from the list")
+                .clicked()
+        {
+            clear = true;
+        }
+    });
+    let files = d.files.clone();
+    for (i, f) in files.iter().enumerate() {
+        let model = is_model_file(f);
+        let dims = d
+            .dimensions
+            .iter()
+            .find(|(p, _)| p == f)
+            .and_then(|(_, r)| r.as_ref().ok())
+            .cloned();
+        let settings = d.settings_for(f);
+        u.horizontal(|u| {
+            if widgets::icon_button(u, icons::X, "Remove").clicked() {
+                remove = Some(i);
+            }
+            let name = d.label(f);
+            let kind = super::assets::kind_of(&name);
+            let (icon, color, _) = super::assets::kind_style(kind);
+            u.label(RichText::new(icon).color(color));
+            u.add(egui::Label::new(RichText::new(&name).color(PALETTE.text)).truncate())
+                .on_hover_text(f.display().to_string());
+            if let Some(dims) = &dims {
+                let size = dims.size(&settings);
+                u.label(
+                    RichText::new(format!(
+                        "{} × {} × {}",
+                        format_metres(size.x),
+                        format_metres(size.y),
+                        format_metres(size.z)
+                    ))
+                    .color(PALETTE.text_faint),
+                );
+                if dims.stacked() {
+                    u.label(RichText::new(icons::STACK).color(PALETTE.text_faint))
+                        .on_hover_text(format!("{} separate parts at the origin: after importing, split it into one prefab per part with Import settings… → Split into separate models.", dims.parts.len()));
+                }
+            }
+            if model {
+                let own = d.per_file.contains_key(f);
+                // A fixed height: a right-to-left layout would claim the rest of the body.
+                let size = egui::vec2(u.available_width(), 20.0);
+                u.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), |u| {
+                    let tip = if own {
+                        "Use the settings for all models again"
+                    } else {
+                        "Give this model its own scale, up axis or material extraction"
+                    };
+                    if u.selectable_label(own, RichText::new(icons::GEAR).color(if own { PALETTE.accent } else { PALETTE.text_dim }))
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        if own {
+                            d.per_file.remove(f);
+                        } else {
+                            d.per_file.insert(f.clone(), ImportFileOverride::default());
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(dims) = &dims
+            && let Some(s) = dims.suggestion(&settings)
+        {
             u.horizontal_wrapped(|u| {
+                u.add_space(24.0);
                 u.label(
                     RichText::new(format!(
                         "{}  {}",
@@ -669,19 +798,95 @@ fn model_size_rows(u: &mut Ui, d: &mut ImportDialog) {
                         PALETTE.text_dim
                     }),
                 );
-                if common == Some(s.scale)
-                    && u.button(format!("Use {}", trim_scale(s.scale)))
-                        .on_hover_text("Set the import scale to the suggestion")
-                        .clicked()
+                if u.button(format!("Use {}", trim_scale(s.scale)))
+                    .on_hover_text("Give this model the suggested scale (the others keep theirs)")
+                    .clicked()
                 {
-                    apply = Some(s.scale);
+                    d.per_file.entry(f.clone()).or_default().scale = Some(s.scale);
                 }
             });
         }
+        if let Some(o) = d.per_file.get_mut(f) {
+            own_settings_rows(u, i, o, d.scale, d.up_axis, d.extract_materials);
+        }
     }
-    if let Some(scale) = apply {
-        d.scale = scale;
+    if clear {
+        d.files.clear();
+        d.per_file.clear();
     }
+    if let Some(i) = remove {
+        d.remove(i);
+    }
+}
+
+/// One model's own settings: each either the batch's (unticked, shown faintly) or its own.
+fn own_settings_rows(
+    u: &mut Ui,
+    index: usize,
+    o: &mut ImportFileOverride,
+    scale: f32,
+    up_axis: UpAxis,
+    extract: bool,
+) {
+    egui::Frame::new()
+        .fill(PALETTE.bg_deep)
+        .corner_radius(4)
+        .inner_margin(egui::Margin::symmetric(24, 4))
+        .show(u, |u| {
+            u.horizontal(|u| {
+                let mut on = o.scale.is_some();
+                if u.checkbox(&mut on, "Scale")
+                    .on_hover_text("Untick: the batch's scale")
+                    .changed()
+                {
+                    o.scale = on.then_some(scale);
+                }
+                match &mut o.scale {
+                    Some(v) => {
+                        widgets::drag_f32(u, v, 0.01, 0.0001..=10000.0);
+                    }
+                    None => {
+                        u.label(RichText::new(trim_scale(scale)).color(PALETTE.text_faint));
+                    }
+                }
+                u.add_space(8.0);
+                let mut on = o.up_axis.is_some();
+                if u.checkbox(&mut on, "Up")
+                    .on_hover_text("Untick: the batch's up axis")
+                    .changed()
+                {
+                    o.up_axis = on.then_some(up_axis);
+                }
+                let current = o.up_axis.unwrap_or(up_axis);
+                u.add_enabled_ui(o.up_axis.is_some(), |u| {
+                    egui::ComboBox::from_id_salt(("import_own_up", index))
+                        .width(56.0)
+                        .selected_text(if current == UpAxis::Z { "Z up" } else { "Y up" })
+                        .show_ui(u, |u| {
+                            if let Some(a) = &mut o.up_axis {
+                                u.selectable_value(a, UpAxis::Y, "Y up");
+                                u.selectable_value(a, UpAxis::Z, "Z up");
+                            }
+                        });
+                });
+                u.add_space(8.0);
+                let mut on = o.extract_materials.is_some();
+                if u.checkbox(&mut on, "Materials")
+                    .on_hover_text("Untick: the batch's Extract materials")
+                    .changed()
+                {
+                    o.extract_materials = on.then_some(extract);
+                }
+                if let Some(e) = &mut o.extract_materials {
+                    u.checkbox(e, "extract");
+                } else {
+                    u.label(
+                        RichText::new(if extract { "extract" } else { "keep" })
+                            .color(PALETTE.text_faint),
+                    );
+                }
+            });
+        });
 }
 
 /// What generated levels of detail keep, e.g. "LOD1 50% · LOD2 25% of the triangles".
@@ -1417,5 +1622,97 @@ mod tests {
             0.01
         );
         assert_eq!(ui.assets.selected.as_deref(), Some("art/crate.glb"));
+    }
+
+    fn crate_model() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../projects/sandbox/assets/models/textured_crate.glb")
+    }
+
+    /// A model can import with its own scale and axis next to the batch's, and the size
+    /// check's suggestions apply per model.
+    #[test]
+    fn models_take_settings_of_their_own() {
+        let outside = tempfile::tempdir().unwrap();
+        let a = outside.path().join("a.glb");
+        let b = outside.path().join("b.glb");
+        std::fs::copy(crate_model(), &a).unwrap();
+        std::fs::copy(crate_model(), &b).unwrap();
+        let mut d = ImportDialog::new(vec![a.clone(), b.clone()], "");
+        assert_eq!(d.label(&a), "a.glb", "loose files are listed by name");
+        // Own settings that set nothing are not passed on.
+        d.per_file.insert(a.clone(), ImportFileOverride::default());
+        assert!(d.options().per_file.is_empty());
+        d.per_file.get_mut(&a).unwrap().scale = Some(0.5);
+        d.per_file.get_mut(&a).unwrap().up_axis = Some(UpAxis::Z);
+        let o = d.options();
+        assert_eq!(o.for_file(&a).scale, 0.5);
+        assert_eq!(o.for_file(&a).up_axis, UpAxis::Z);
+        assert_eq!(o.for_file(&b).scale, 1.0);
+        assert_eq!(d.settings_for(&a).scale, 0.5);
+        // 200x too big at the batch scale: each model gets its suggestion.
+        d.scale = 200.0;
+        d.per_file.clear();
+        assert!(d.suggested_scale().is_some(), "both agree");
+        assert_eq!(d.apply_suggestions(), 2);
+        assert!(d.per_file.values().all(|o| o.scale.is_some()));
+        assert_eq!(d.apply_suggestions(), 0, "nothing looks wrong any more");
+        // Removing a file drops its settings.
+        d.remove(0);
+        assert_eq!(d.files, vec![b.clone()]);
+        assert!(!d.per_file.contains_key(&a));
+        assert_eq!(d.options().per_file.len(), 1);
+    }
+
+    /// Regression (round-2 test): with nine models the dialog was taller than a 1600×900
+    /// screen and Import could not be reached. The body scrolls; the buttons stay visible,
+    /// also on a laptop screen with a long list.
+    #[test]
+    fn a_long_batch_keeps_the_import_button_on_screen() {
+        use crate::gui::harness::Harness;
+        let outside = tempfile::tempdir().unwrap();
+        let files: Vec<PathBuf> = (0..24)
+            .map(|i| {
+                let f = outside.path().join(format!("model_{i}.glb"));
+                std::fs::copy(crate_model(), &f).unwrap();
+                f
+            })
+            .collect();
+        for screen in [egui::vec2(1600.0, 900.0), egui::vec2(1366.0, 768.0)] {
+            let mut h = Harness::with_screen(screen);
+            let mut d = ImportDialog::new(files.clone(), "art");
+            d.scale = 200.0;
+            h.ui.dialog = Some(Dialog::Import(Box::new(d)));
+            for _ in 0..4 {
+                h.idle();
+            }
+            let button = h
+                .find("Import 24 files")
+                .expect("the Import button is drawn");
+            assert!(
+                button.bottom() <= screen.y && button.top() >= 0.0,
+                "Import at {button:?} on a {screen:?} screen"
+            );
+            assert!(h.find_containing("Settings for all models (24)").is_some());
+            // Let the dialog grow to its final size.
+            let mut last = None;
+            for _ in 0..80 {
+                h.idle();
+                let now = h.find("Import 24 files");
+                if now == last {
+                    break;
+                }
+                last = now;
+            }
+            let button = last.expect("the Import button is drawn");
+            assert!(
+                button.bottom() <= screen.y && button.top() >= 0.0,
+                "settled at {button:?} on a {screen:?} screen"
+            );
+            h.click(button.center());
+            h.idle();
+            assert!(h.ui.dialog.is_none(), "imported: {:?}", h.ui.status);
+            assert!(h.core.project_dir.join("art/model_23.glb").exists());
+        }
     }
 }

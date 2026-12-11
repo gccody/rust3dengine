@@ -50,6 +50,13 @@ pub(super) fn modal<R>(
     (resp.inner, escaped)
 }
 
+/// The tallest a dialog's scrolling body may be so the whole dialog (title, body and
+/// `reserve` points of buttons and margins) fits the window: long dialogs scroll their body
+/// and keep their buttons on screen, also on a 1366×768 laptop.
+pub(super) fn body_max_height(ctx: &egui::Context, reserve: f32) -> f32 {
+    (ctx.content_rect().height() - reserve).max(160.0)
+}
+
 /// Gives a dialog's first input the keyboard when the dialog opens, and
 /// again whenever nothing inside the dialog has it (focus left behind on
 /// a panel under the dialog), so typing, Ctrl+A and Enter work at once

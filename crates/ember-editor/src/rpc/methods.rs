@@ -734,8 +734,8 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "asset.import",
-        params: "files: string[], dir?: string, scale?: number, up_axis?: \"Y\"|\"Z\", extract_materials?: bool",
-        doc: "Copy files from outside the project into it (a folder per type unless `dir`; free names on collision; a .gltf brings its buffers and images). A folder imports every file below it (hidden files and symbolic links skipped) into a new folder of its name under `dir` (or assets/), keeping its layout. A Wavefront .obj is converted to a .glb with its .mtl materials and textures embedded. Models store `scale`, `up_axis` and (with `extract_materials`) their extracted materials as import settings. Returns {imported, dependencies, materials, textures, warnings, converted}.",
+        params: "files: string[], dir?: string, scale?: number, up_axis?: \"Y\"|\"Z\", extract_materials?: bool, per_file?: {<file>: {scale?, up_axis?, extract_materials?}}",
+        doc: "Copy files from outside the project into it (a folder per type unless `dir`; free names on collision; a .gltf brings its buffers and images). A folder imports every file below it (hidden files and symbolic links skipped) into a new folder of its name under `dir` (or assets/), keeping its layout. A Wavefront .obj is converted to a .glb with its .mtl materials and textures embedded. Models store `scale`, `up_axis` and (with `extract_materials`) their extracted materials as import settings; `per_file` gives single files (by the path given in `files`, or below a folder) their own values. Returns {imported, dependencies, materials, textures, warnings, converted}.",
     },
     MethodDoc {
         name: "model.import_settings",
@@ -877,6 +877,73 @@ fn profile_path(core: &EditorCore, p: &Value) -> Result<PathBuf, RpcError> {
             .map_err(|e| RpcError::invalid_params(e.to_string()))?,
         None => core.project_dir.join(".ember").join("profile.json"),
     })
+}
+
+/// An up axis given as "Y" or "Z" (either case); `None` when absent.
+fn parse_up_axis(v: Option<&str>) -> Result<Option<crate::core::UpAxis>, RpcError> {
+    match v {
+        None => Ok(None),
+        Some("Y" | "y") => Ok(Some(crate::core::UpAxis::Y)),
+        Some("Z" | "z") => Ok(Some(crate::core::UpAxis::Z)),
+        Some(other) => Err(RpcError::invalid_params(format!(
+            "`up_axis` must be \"Y\" or \"Z\", not `{other}`"
+        ))),
+    }
+}
+
+/// `asset.import`'s `per_file`: `{<file>: {scale?, up_axis?, extract_materials?}}`.
+fn parse_import_overrides(
+    v: Option<&Value>,
+) -> Result<std::collections::BTreeMap<PathBuf, crate::core::ImportFileOverride>, RpcError> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(v) = v.filter(|v| !v.is_null()) else {
+        return Ok(out);
+    };
+    let map = v
+        .as_object()
+        .ok_or_else(|| RpcError::invalid_params("`per_file` must be an object of files"))?;
+    if map.len() > crate::core::MAX_IMPORT_FILES {
+        return Err(RpcError::invalid_params("`per_file` lists too many files"));
+    }
+    for (file, o) in map {
+        let scale = match o.get("scale") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_f64()
+                    .map(|x| x as f32)
+                    .filter(|x| x.is_finite() && *x > 0.0)
+                    .ok_or_else(|| {
+                        RpcError::invalid_params(format!(
+                            "`per_file.{file}.scale` must be a positive number"
+                        ))
+                    })?,
+            ),
+        };
+        let up_axis = match o.get("up_axis") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                parse_up_axis(Some(v.as_str().ok_or_else(|| {
+                    RpcError::invalid_params("`up_axis` must be a string")
+                })?))?
+            }
+        };
+        let extract_materials =
+            match o.get("extract_materials") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_bool().ok_or_else(|| {
+                    RpcError::invalid_params("`extract_materials` must be a bool")
+                })?),
+            };
+        out.insert(
+            PathBuf::from(file),
+            crate::core::ImportFileOverride {
+                scale,
+                up_axis,
+                extract_materials,
+            },
+        );
+    }
+    Ok(out)
 }
 
 fn opt_str<'a>(params: &'a Value, name: &str) -> Result<Option<&'a str>, RpcError> {
@@ -2535,15 +2602,8 @@ pub fn dispatch(
                     .filter(|x| x.is_finite() && *x > 0.0)
                     .ok_or_else(|| RpcError::invalid_params("`scale` must be a positive number"))?,
             };
-            let up_axis = match opt_str(p, "up_axis")? {
-                None | Some("Y") | Some("y") => crate::core::UpAxis::Y,
-                Some("Z") | Some("z") => crate::core::UpAxis::Z,
-                Some(other) => {
-                    return Err(RpcError::invalid_params(format!(
-                        "`up_axis` must be \"Y\" or \"Z\", not `{other}`"
-                    )));
-                }
-            };
+            let up_axis = parse_up_axis(opt_str(p, "up_axis")?)?.unwrap_or_default();
+            let per_file = parse_import_overrides(param(p, "per_file"))?;
             let options = crate::core::ImportOptions {
                 dest_dir: opt_str(p, "dir")?.map(str::to_string),
                 scale,
@@ -2552,6 +2612,7 @@ pub fn dispatch(
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
                 folders: Vec::new(),
+                per_file,
             };
             let report = core.import_files(&files, &options).map_err(from_editor)?;
             serde_json::to_value(&report).map_err(|e| RpcError::app(e.to_string()))
@@ -3448,6 +3509,36 @@ mod tests {
             .is_err()
         );
         assert!(rpc(&mut core, "asset.import", json!({"files": "x"})).is_err());
+        // A batch with one file's own settings.
+        let s = src.to_str().unwrap();
+        let report = rpc(
+            &mut core,
+            "asset.import",
+            json!({"files": [s], "dir": "batch", "per_file": {s: {"scale": 0.01, "up_axis": "z"}}}),
+        )
+        .unwrap();
+        let settings = rpc(
+            &mut core,
+            "model.import_settings",
+            json!({"path": report["imported"][0]}),
+        )
+        .unwrap();
+        assert_eq!(settings["scale"], json!(0.01f32));
+        assert_eq!(settings["up_axis"], json!("Z"));
+        for bad in [
+            json!([1]),
+            json!({s: {"scale": 0}}),
+            json!({s: {"up_axis": "W"}}),
+        ] {
+            assert!(
+                rpc(
+                    &mut core,
+                    "asset.import",
+                    json!({"files": [s], "per_file": bad})
+                )
+                .is_err()
+            );
+        }
         assert!(
             rpc(
                 &mut core,
