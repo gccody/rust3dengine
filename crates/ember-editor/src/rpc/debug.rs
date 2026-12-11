@@ -3,6 +3,7 @@
 //! watch expressions. Kept in its own table like [`super::gameplay`];
 //! `rpc.methods` and `docs/rpc.md` list it with the others.
 
+use ember_runtime::scripts::{BreakpointRule, HitCount};
 use serde_json::{Value, json};
 
 use super::methods::MethodDoc;
@@ -14,7 +15,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "debug.state",
         params: "",
-        doc: "Debugger state: {playing, paused, pause: {entity, entity_name, script, reason (breakpoint|step|pause|error), error, frames: [{function, path, line, col}]}|null, breakpoints: {path: [line]}, pause_on_error, watches}.",
+        doc: "Debugger state: {playing, paused, pause: {entity, entity_name, script, reason (breakpoint|step|pause|error|warning), error, frames: [{function, path, line, col}]}|null, breakpoints: {path: [line]}, rules: {path: {line: rule}}, pause_on_error, watches}.",
     },
     MethodDoc {
         name: "debug.set_breakpoints",
@@ -25,6 +26,11 @@ pub const METHODS: &[MethodDoc] = &[
         name: "debug.toggle_breakpoint",
         params: "path: string, line: int",
         doc: "Add or remove one breakpoint (a line without code means the next line with code). Returns {path, line, set} with the line actually used.",
+    },
+    MethodDoc {
+        name: "debug.set_breakpoint_rule",
+        params: "path: string, line: int, condition?: string, hit_count?: {equals|at_least|every: int}, log?: string",
+        doc: "Make the breakpoint at path:line conditional (stop only when `condition`, a watch expression, is true), stop only on some hits (`hit_count`, counted while the condition holds), or a logpoint (`log`: log the message, with each {expression} replaced by its value, instead of stopping). Adds the breakpoint if needed; no rule fields make it a plain breakpoint again. Saved with the breakpoints and moved with them. Returns {path, line, rule}.",
     },
     MethodDoc {
         name: "debug.clear_breakpoints",
@@ -84,7 +90,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "debug.watches",
         params: "frame?: int (0)",
-        doc: "The watch list evaluated in a frame: {watches: [{expr, value, error}]}.",
+        doc: "The watch list evaluated in a frame: {watches: [{expr, value, error, out_of_scope}]} (out_of_scope: it failed only because a name it uses is not in scope at the paused line).",
     },
 ];
 
@@ -168,6 +174,43 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
             let path = ember_runtime::core::assets::normalize_path(path)
                 .map_err(|e| RpcError::invalid_params(e.to_string()))?;
             Ok(json!({"path": path, "line": line, "set": set}))
+        })(),
+        "debug.set_breakpoint_rule" => (|| {
+            let path = req_str(p, "path")?;
+            let line = param(p, "line")
+                .and_then(line_value)
+                .ok_or_else(|| RpcError::invalid_params("`line` must be a line number >= 1"))?;
+            let text = |name: &str| -> Result<Option<String>, RpcError> {
+                match param(p, name) {
+                    None => Ok(None),
+                    Some(v) => v.as_str().map(|s| Some(s.to_string())).ok_or_else(|| {
+                        RpcError::invalid_params(format!("`{name}` must be a string"))
+                    }),
+                }
+            };
+            let hit_count = match param(p, "hit_count") {
+                None => None,
+                Some(v) => Some(serde_json::from_value::<HitCount>(v.clone()).map_err(|_| {
+                    RpcError::invalid_params(
+                        "`hit_count` must be {\"equals\": n}, {\"at_least\": n} or {\"every\": n}",
+                    )
+                })?),
+            };
+            let rule = BreakpointRule {
+                condition: text("condition")?,
+                hit_count,
+                log: text("log")?,
+            };
+            let line = core
+                .set_breakpoint_rule(path, line, &rule)
+                .map_err(from_editor)?;
+            let path = ember_runtime::core::assets::normalize_path(path)
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            let rule = core
+                .breakpoint_rule(&path, line)
+                .cloned()
+                .unwrap_or_default();
+            Ok(json!({"path": path, "line": line, "rule": to_json(&rule)?}))
         })(),
         "debug.clear_breakpoints" => (|| {
             let path = match param(p, "path") {

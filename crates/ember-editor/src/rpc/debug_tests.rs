@@ -328,3 +328,110 @@ fn breakpoints_snap_to_code_follow_writes_and_survive_save_failures() {
         "{log}"
     );
 }
+
+#[test]
+fn conditional_breakpoints_and_logpoints_move_with_their_lines() {
+    let (dir, mut core, _) = game();
+    let r = call(
+        &mut core,
+        "debug.set_breakpoint_rule",
+        json!({"path": "scripts/c.spk", "line": 9, "condition": "n == 3"}),
+    );
+    assert_eq!(
+        r,
+        json!({"path": "scripts/c.spk", "line": 9, "rule": {"condition": "n == 3"}})
+    );
+    // A line inserted above moves the breakpoint and its rule together.
+    call(
+        &mut core,
+        "script.write",
+        json!({"path": "scripts/c.spk", "source": format!("// counter\n{SCRIPT}")}),
+    );
+    let state = call(&mut core, "debug.state", json!({}));
+    assert_eq!(state["breakpoints"], json!({"scripts/c.spk": [10]}));
+    assert_eq!(
+        state["rules"],
+        json!({"scripts/c.spk": {"10": {"condition": "n == 3"}}})
+    );
+    // A logpoint on `total += doubled` (line 11) never stops.
+    call(
+        &mut core,
+        "debug.set_breakpoint_rule",
+        json!({"path": "scripts/c.spk", "line": 11, "log": "total {total} + {doubled}"}),
+    );
+    call(&mut core, "play.start", json!({}));
+    call(&mut core, "play.step", json!({"frames": 5}));
+    let state = call(&mut core, "debug.state", json!({}));
+    assert_eq!(state["pause"]["frames"][0]["line"], 10);
+    assert_eq!(
+        call(&mut core, "debug.evaluate", json!({"expr": "n"}))["value"],
+        "3"
+    );
+    let state = call(&mut core, "debug.continue", json!({}));
+    assert_eq!(state["paused"], false);
+    let log = call(&mut core, "log.read", json!({}));
+    let logged: Vec<&str> = log["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["source"] == "scripts/c.spk:11")
+        .filter_map(|e| e["message"].as_str())
+        .collect();
+    assert_eq!(logged, vec!["total 0 + 2", "total 2 + 4", "total 6 + 6"]);
+    call(&mut core, "play.stop", json!({}));
+
+    // A watch over a name the paused line cannot see is "not in scope".
+    call(&mut core, "debug.set_watches", json!({"watches": ["sum"]}));
+    call(
+        &mut core,
+        "debug.set_breakpoint_rule",
+        json!({"path": "scripts/c.spk", "line": 10}),
+    );
+    call(&mut core, "play.start", json!({}));
+    call(&mut core, "play.step", json!({}));
+    let w = call(&mut core, "debug.watches", json!({}));
+    assert_eq!(w["watches"][0]["out_of_scope"], true, "{w}");
+    call(&mut core, "play.stop", json!({}));
+
+    // No rule fields: a plain breakpoint again; removing it drops the rule.
+    let state = call(&mut core, "debug.state", json!({}));
+    assert_eq!(
+        state["rules"],
+        json!({"scripts/c.spk": {"11": {"log": "total {total} + {doubled}"}}})
+    );
+    assert!(
+        try_call(
+            &mut core,
+            "debug.set_breakpoint_rule",
+            json!({"path": "scripts/c.spk", "line": 11, "hit_count": {"every": 0}}),
+        )
+        .is_err()
+    );
+    assert!(
+        try_call(
+            &mut core,
+            "debug.set_breakpoint_rule",
+            json!({"path": "scripts/c.spk", "line": 11, "hit_count": 3}),
+        )
+        .is_err()
+    );
+    call(
+        &mut core,
+        "debug.set_breakpoint_rule",
+        json!({"path": "scripts/c.spk", "line": 11, "hit_count": {"at_least": 2}}),
+    );
+    drop(core);
+    let mut core = EditorCore::open(dir.path(), false).unwrap();
+    let state = call(&mut core, "debug.state", json!({}));
+    assert_eq!(
+        state["rules"],
+        json!({"scripts/c.spk": {"11": {"hit_count": {"at_least": 2}}}})
+    );
+    call(
+        &mut core,
+        "debug.toggle_breakpoint",
+        json!({"path": "scripts/c.spk", "line": 11}),
+    );
+    let state = call(&mut core, "debug.state", json!({}));
+    assert_eq!(state["rules"], json!({}));
+}

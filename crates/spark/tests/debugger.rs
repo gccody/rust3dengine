@@ -722,3 +722,56 @@ fn step_out_of_the_top_level_call_continues_instead_of_stopping_elsewhere() {
     );
     assert_eq!(line(&inst, &vm), 2);
 }
+
+#[test]
+fn skipping_a_breakpoint_keeps_the_step_that_was_pending() {
+    let s = build(SCRIPT);
+    let mut ctx = Ctx::default();
+    let mut vm = Vm::new();
+    let mut inst = instance(&s, &mut vm, &mut ctx);
+    let args = [Value::Float(0.5)];
+    // A breakpoint inside `add` hit while stepping over the call to it:
+    // skipping it finishes the step over on the next line of `on_update`.
+    vm.set_debugger(Some(debugger("main.spk", &[8, 3])));
+    assert_eq!(
+        inst.call_hook_debuggable(&mut vm, s.update, &args, &mut ctx)
+            .unwrap(),
+        CallOutcome::Paused
+    );
+    assert_eq!(line(&inst, &vm), 8);
+    inst.resume(&mut vm, &mut ctx, Resume::StepOver).unwrap();
+    assert_eq!(vm.pause_reason(), Some(&PauseReason::Breakpoint));
+    assert_eq!(line(&inst, &vm), 3);
+    inst.resume(&mut vm, &mut ctx, Resume::Skip).unwrap();
+    assert_eq!(vm.pause_reason(), Some(&PauseReason::Step));
+    assert_eq!(line(&inst, &vm), 9);
+    assert_eq!(local(&inst, &vm, 0, "y"), Some(Value::Int(3)));
+    // A step landing on a line with a breakpoint stops there either way.
+    vm.debugger_mut()
+        .unwrap()
+        .set_breakpoints("main.spk", [10])
+        .unwrap();
+    inst.resume(&mut vm, &mut ctx, Resume::StepOver).unwrap();
+    assert_eq!(vm.pause_reason(), Some(&PauseReason::Breakpoint));
+    inst.resume(&mut vm, &mut ctx, Resume::Skip).unwrap();
+    assert_eq!(vm.pause_reason(), Some(&PauseReason::Step));
+    assert_eq!(line(&inst, &vm), 10);
+    assert!(ctx.log.is_empty());
+    // Without a pending step, skipping is Continue.
+    vm.debugger_mut()
+        .unwrap()
+        .set_breakpoints("main.spk", [8])
+        .unwrap();
+    inst.resume(&mut vm, &mut ctx, Resume::Continue).unwrap();
+    assert_eq!(
+        inst.call_hook_debuggable(&mut vm, s.update, &args, &mut ctx)
+            .unwrap(),
+        CallOutcome::Paused
+    );
+    assert_eq!(
+        inst.resume(&mut vm, &mut ctx, Resume::Skip).unwrap(),
+        CallOutcome::Done(Value::Unit)
+    );
+    assert_eq!(ctx.log, vec!["total 3", "total 6"]);
+    assert!(!vm.debugger().unwrap().is_stepping());
+}

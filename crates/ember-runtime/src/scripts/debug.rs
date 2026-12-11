@@ -10,6 +10,13 @@
 //! the user continues or steps, [`ScriptRuntime::resume`] runs the parked
 //! call on, and the frame continues once it completes.
 //!
+//! Breakpoints can carry a [`BreakpointRule`]: a condition, a hit count or
+//! a log message (a logpoint). The VM always stops at the breakpoint; the
+//! rule is checked right here, against the paused frame, and when it says
+//! "do not stop" the call goes on with [`Resume::Skip`], which keeps a step
+//! that was in progress (stepping over a call whose breakpoint's condition
+//! is false still ends on the next line).
+//!
 //! Only hooks dispatched by the simulation's frame can pause. Global
 //! initializers, hot-reload migrations and calls made while a call is
 //! already paused (an editor action that destroys an entity, say) always
@@ -23,13 +30,14 @@
 //! check a parked instance could land in an entity of a new scene that
 //! reuses the id.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use ember_core::EntityId;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use spark::{
-    CallOutcome, Debugger, Delivery, Instance, Message, PauseReason, Resume, VarNode, Variable,
+    CallOutcome, Debugger, Delivery, Instance, Message, PauseReason, Resume, Value, VarNode,
+    Variable,
 };
 
 use super::{Hook, ScriptRuntime};
@@ -53,6 +61,188 @@ pub enum Flow {
     Done,
     /// The hook paused; the frame must stop until it is resumed.
     Paused,
+}
+
+/// Longest logpoint message (bytes).
+pub const MAX_LOG_MESSAGE: usize = 1000;
+
+/// When a breakpoint with a hit count stops, counting the times it was
+/// reached with its condition true (since the game started or its rule
+/// last changed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HitCount {
+    /// Only on hit `n`.
+    Equals(u64),
+    /// On hit `n` and every hit after it.
+    AtLeast(u64),
+    /// On every `n`-th hit.
+    Every(u64),
+}
+
+impl HitCount {
+    /// Does hit number `hits` (1-based) stop?
+    #[must_use]
+    pub fn stops(self, hits: u64) -> bool {
+        match self {
+            HitCount::Equals(n) => hits == n,
+            HitCount::AtLeast(n) => hits >= n,
+            HitCount::Every(n) => n > 0 && hits.is_multiple_of(n),
+        }
+    }
+
+    /// The count `n`.
+    #[must_use]
+    pub fn n(self) -> u64 {
+        match self {
+            HitCount::Equals(n) | HitCount::AtLeast(n) | HitCount::Every(n) => n,
+        }
+    }
+}
+
+/// What a breakpoint does besides stopping: stop only when a condition
+/// holds, only on some hits, or log a message instead of stopping.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BreakpointRule {
+    /// A Spark expression (watch syntax) evaluated in the paused frame:
+    /// the breakpoint stops only when it is `true`. An expression that
+    /// fails, or is not a `bool`, stops with a warning saying why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
+    /// Stop only on some hits (counted while the condition holds).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hit_count: Option<HitCount>,
+    /// A logpoint: log this message (each `{expression}` replaced by its
+    /// value, `{{`/`}}` for braces) and go on instead of stopping.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log: Option<String>,
+}
+
+impl BreakpointRule {
+    /// A rule that changes nothing (blank texts count as unset).
+    #[must_use]
+    pub fn is_plain(&self) -> bool {
+        self.normalized() == BreakpointRule::default()
+    }
+
+    /// The rule with blank texts removed and the others trimmed.
+    #[must_use]
+    pub fn normalized(&self) -> BreakpointRule {
+        let text = |t: &Option<String>| {
+            t.as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+        };
+        BreakpointRule {
+            condition: text(&self.condition),
+            hit_count: self.hit_count,
+            log: text(&self.log),
+        }
+    }
+
+    /// Checks sizes and counts.
+    ///
+    /// # Errors
+    /// An over-long condition or message, or a hit count of 0.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(c) = &self.condition
+            && spark::debug::watch_too_long(c)
+        {
+            return Err(format!(
+                "breakpoint condition too long (the limit is {} characters)",
+                spark::debug::MAX_WATCH_LEN
+            ));
+        }
+        if self.log.as_ref().is_some_and(|m| m.len() > MAX_LOG_MESSAGE) {
+            return Err(format!(
+                "log message too long (the limit is {MAX_LOG_MESSAGE} bytes)"
+            ));
+        }
+        if self.hit_count.is_some_and(|h| h.n() == 0) {
+            return Err("a hit count must be at least 1".into());
+        }
+        Ok(())
+    }
+
+    /// One line describing the rule (`when hp < 0 · on hit 3 · logs
+    /// "hp {hp}"`), empty for a plain breakpoint.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(c) = &self.condition {
+            parts.push(format!("when {c}"));
+        }
+        match self.hit_count {
+            Some(HitCount::Equals(n)) => parts.push(format!("on hit {n}")),
+            Some(HitCount::AtLeast(n)) => parts.push(format!("from hit {n} on")),
+            Some(HitCount::Every(n)) => parts.push(format!("every {n} hits")),
+            None => {}
+        }
+        if let Some(m) = &self.log {
+            parts.push(format!("logs \"{m}\""));
+        }
+        parts.join(" · ")
+    }
+}
+
+/// Breakpoint rules of a running game and their hit counters.
+#[derive(Debug, Default)]
+pub(crate) struct Rules {
+    by_path: HashMap<String, BTreeMap<u32, BreakpointRule>>,
+    hits: HashMap<(String, u32), u64>,
+}
+
+/// Splits a logpoint message into text and `{expression}` parts
+/// (`{{` and `}}` are literal braces; an unclosed `{` is text).
+fn log_parts(msg: &str) -> Vec<(bool, String)> {
+    let mut out: Vec<(bool, String)> = Vec::new();
+    let mut text = String::new();
+    let mut chars = msg.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' if chars.peek() == Some(&'{') => {
+                chars.next();
+                text.push('{');
+            }
+            '}' if chars.peek() == Some(&'}') => {
+                chars.next();
+                text.push('}');
+            }
+            '{' => {
+                let mut expr = String::new();
+                let mut closed = false;
+                for c in chars.by_ref() {
+                    if c == '}' {
+                        closed = true;
+                        break;
+                    }
+                    expr.push(c);
+                }
+                if closed {
+                    out.push((false, std::mem::take(&mut text)));
+                    out.push((true, expr));
+                } else {
+                    text.push('{');
+                    text.push_str(&expr);
+                }
+            }
+            c => text.push(c),
+        }
+    }
+    out.push((false, text));
+    out.retain(|(e, t)| *e || !t.is_empty());
+    out
+}
+
+/// A value as a logpoint shows it: strings as they are, everything else
+/// like the debugger's value column.
+fn log_text(v: &Value) -> String {
+    match v {
+        Value::Str(s) => s.to_string(),
+        other => spark::debug::summary(other),
+    }
 }
 
 /// One frame of the paused call's stack.
@@ -199,6 +389,34 @@ impl ScriptRuntime {
             .unwrap_or_default()
     }
 
+    /// Replaces the [`BreakpointRule`]s of one script, by line (plain rules
+    /// are dropped). Its hit counters start again from zero. A rule only
+    /// acts on a line that also has a breakpoint.
+    ///
+    /// # Errors
+    /// An invalid rule (see [`BreakpointRule::validate`]); nothing changes.
+    pub fn set_breakpoint_rules(
+        &mut self,
+        path: &str,
+        rules: &BTreeMap<u32, BreakpointRule>,
+    ) -> Result<(), String> {
+        let mut clean = BTreeMap::new();
+        for (&line, rule) in rules {
+            let rule = rule.normalized();
+            rule.validate().map_err(|e| format!("{path}:{line}: {e}"))?;
+            if rule != BreakpointRule::default() {
+                clean.insert(line, rule);
+            }
+        }
+        self.rules.hits.retain(|(p, _), _| p != path);
+        if clean.is_empty() {
+            self.rules.by_path.remove(path);
+        } else {
+            self.rules.by_path.insert(path.to_string(), clean);
+        }
+        Ok(())
+    }
+
     /// Pause (instead of only logging) when a hook raises a runtime error.
     pub fn set_pause_on_error(&mut self, on: bool) {
         self.set_debugging(true);
@@ -270,7 +488,7 @@ impl ScriptRuntime {
         state: &mut GameState,
         id: EntityId,
         hook: Hook,
-        args: &[spark::Value],
+        args: &[Value],
     ) -> Flow {
         if !self.can_pause() {
             self.call(state, id, hook, args);
@@ -295,7 +513,7 @@ impl ScriptRuntime {
         let previous = state.current_entity.replace(id);
         let result = instance.call_hook_debuggable(&mut self.vm, hook_id, args, state);
         state.current_entity = previous;
-        self.settle(
+        let flow = self.settle(
             state,
             id,
             path,
@@ -305,7 +523,8 @@ impl ScriptRuntime {
                 CallOutcome::Done(_) => CallOutcome::Done(()),
                 CallOutcome::Paused => CallOutcome::Paused,
             }),
-        )
+        );
+        self.apply_rules(state, flow)
     }
 
     /// Delivers a message like [`ScriptRuntime::deliver_to`], but the
@@ -353,13 +572,99 @@ impl ScriptRuntime {
                 CallOutcome::Paused => CallOutcome::Paused,
             }),
         );
-        (Some(Delivery::Delivered), flow)
+        (Some(Delivery::Delivered), self.apply_rules(state, flow))
     }
 
     /// Continues the paused hook (see [`Resume`]). Returns
     /// [`Flow::Paused`] if it paused again. Without a paused hook this does
     /// nothing.
     pub(crate) fn resume(&mut self, state: &mut GameState, how: Resume) -> Flow {
+        let flow = self.resume_once(state, how);
+        self.apply_rules(state, flow)
+    }
+
+    /// Breakpoint rules: while the call is paused at a breakpoint whose
+    /// rule says not to stop, it goes on ([`Resume::Skip`]). Returns how
+    /// the call ended up.
+    fn apply_rules(&mut self, state: &mut GameState, mut flow: Flow) -> Flow {
+        while flow == Flow::Paused && self.rule_skips(state) {
+            flow = self.resume_once(state, Resume::Skip);
+        }
+        flow
+    }
+
+    /// Checks the rule of the breakpoint the call is paused at (counting
+    /// the hit, writing a logpoint's message). `true` when it must not
+    /// stop there.
+    fn rule_skips(&mut self, state: &mut GameState) -> bool {
+        if self.rules.by_path.is_empty() || self.vm.pause_reason() != Some(&PauseReason::Breakpoint)
+        {
+            return false;
+        }
+        let Some((_, instance)) = state.parked.as_ref() else {
+            return false;
+        };
+        let Some(top) = instance.paused_stack(&self.vm).into_iter().next() else {
+            return false;
+        };
+        let Some(rule) = self
+            .rules
+            .by_path
+            .get(&top.path)
+            .and_then(|r| r.get(&top.line))
+            .cloned()
+        else {
+            return false;
+        };
+        let at = format!("{}:{}", top.path, top.line);
+        if let Some(cond) = &rule.condition {
+            match self.eval_paused(state, 0, cond) {
+                Ok(Value::Bool(true)) => {}
+                Ok(Value::Bool(false)) => return true,
+                Ok(other) => {
+                    state.log.warn(
+                        at,
+                        format!(
+                            "breakpoint condition `{cond}` gave {}, not a bool: stopped here",
+                            spark::debug::summary(&other)
+                        ),
+                    );
+                    return false;
+                }
+                Err(e) => {
+                    state.log.warn(
+                        at,
+                        format!("breakpoint condition `{cond}` failed ({e}): stopped here"),
+                    );
+                    return false;
+                }
+            }
+        }
+        let hits = self.rules.hits.entry((top.path, top.line)).or_insert(0);
+        *hits = hits.saturating_add(1);
+        if rule.hit_count.is_some_and(|h| !h.stops(*hits)) {
+            return true;
+        }
+        let Some(msg) = &rule.log else {
+            return false;
+        };
+        let mut out = String::new();
+        for (is_expr, part) in log_parts(msg) {
+            if is_expr {
+                match self.eval_paused(state, 0, &part) {
+                    Ok(v) => out.push_str(&log_text(&v)),
+                    Err(e) => out.push_str(&format!("<{}: {e}>", part.trim())),
+                }
+            } else {
+                out.push_str(&part);
+            }
+        }
+        state.log.info(at, out);
+        true
+    }
+
+    /// Runs the paused call on once (see [`ScriptRuntime::resume`]).
+    fn resume_once(&mut self, state: &mut GameState, how: Resume) -> Flow {
         let Some(p) = self.paused.as_ref() else {
             return Flow::Done;
         };
@@ -495,6 +800,18 @@ impl ScriptRuntime {
         frame: usize,
         expr: &str,
     ) -> Result<DebugVar, String> {
+        let value = self.eval_paused(state, frame, expr)?;
+        Ok(VarNode::build(expr.trim(), None, &value).into())
+    }
+
+    /// Evaluates `expr` in frame `frame` of the paused call (see
+    /// [`ScriptRuntime::debug_watch`]).
+    fn eval_paused(
+        &self,
+        state: &mut GameState,
+        frame: usize,
+        expr: &str,
+    ) -> Result<Value, String> {
         self.paused_instance(state)?;
         // The getters take the whole state; the paused instance is set
         // aside meanwhile and always put back.
@@ -506,7 +823,7 @@ impl ScriptRuntime {
             registry.read_property(state, v, name)
         });
         state.parked = Some((id, instance));
-        Ok(VarNode::build(expr.trim(), None, &result?).into())
+        result
     }
 
     fn paused_instance<'a>(&self, state: &'a GameState) -> Result<&'a Instance<GameState>, String> {
@@ -526,5 +843,70 @@ fn restore(state: &mut GameState, id: EntityId, path: &str, instance: Instance<G
             slot.instance = Some(instance);
         }
         _ => log::debug!("dropped the instance of {path} for entity {id}: its slot changed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logpoint_messages_split_into_text_and_expressions() {
+        let parts = log_parts("hp {hp} of {{max}} {a.b}{ open");
+        assert_eq!(
+            parts,
+            vec![
+                (false, "hp ".to_string()),
+                (true, "hp".to_string()),
+                (false, " of {max} ".to_string()),
+                (true, "a.b".to_string()),
+                (false, "{ open".to_string()),
+            ]
+        );
+        assert!(log_parts("").is_empty());
+    }
+
+    #[test]
+    fn hit_counts_and_rule_checks() {
+        assert!(HitCount::Equals(3).stops(3) && !HitCount::Equals(3).stops(4));
+        assert!(!HitCount::AtLeast(2).stops(1) && HitCount::AtLeast(2).stops(9));
+        assert!(HitCount::Every(2).stops(4) && !HitCount::Every(2).stops(3));
+        let rule = BreakpointRule {
+            condition: Some("  ".into()),
+            log: Some(" x ".into()),
+            ..BreakpointRule::default()
+        };
+        assert_eq!(rule.normalized().condition, None);
+        assert_eq!(rule.normalized().log.as_deref(), Some("x"));
+        assert!(BreakpointRule::default().is_plain());
+        assert!(
+            BreakpointRule {
+                hit_count: Some(HitCount::Every(0)),
+                ..BreakpointRule::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            BreakpointRule {
+                log: Some("x".repeat(MAX_LOG_MESSAGE + 1)),
+                ..BreakpointRule::default()
+            }
+            .validate()
+            .is_err()
+        );
+        let json = serde_json::to_string(&BreakpointRule {
+            condition: Some("hp < 0".into()),
+            hit_count: Some(HitCount::AtLeast(3)),
+            log: None,
+        })
+        .unwrap();
+        assert_eq!(json, r#"{"condition":"hp < 0","hit_count":{"at_least":3}}"#);
+        assert_eq!(
+            serde_json::from_str::<BreakpointRule>(&json)
+                .unwrap()
+                .describe(),
+            "when hp < 0 · from hit 3 on"
+        );
     }
 }

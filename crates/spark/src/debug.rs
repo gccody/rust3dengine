@@ -85,6 +85,13 @@ pub enum Resume {
     StepOver,
     /// Stop at the next source line after the current function returns.
     StepOut,
+    /// Go on as if this breakpoint were not there: a step (or pause
+    /// request) that was pending when it hit stays pending, and if that
+    /// step would have stopped on this very line the call stays paused,
+    /// now as [`PauseReason::Step`]. Hosts use it for breakpoints that
+    /// decide not to stop (a false condition, a hit count not reached, a
+    /// logpoint). For any other pause it is [`Resume::Continue`].
+    Skip,
 }
 
 /// A pending step: where the interpreter stops next.
@@ -303,20 +310,26 @@ pub(crate) fn line_pause(
     breakpoint: bool,
     depth: usize,
 ) -> Option<PauseReason> {
-    let step_done = match step {
+    if breakpoint {
+        Some(PauseReason::Breakpoint)
+    } else {
+        step_pause(step, depth)
+    }
+}
+
+/// The pause the pending `step` makes on a new line at call depth `depth`,
+/// if it stops there.
+pub(crate) fn step_pause(step: Option<Step>, depth: usize) -> Option<PauseReason> {
+    let done = match step {
         Some(Step::Any | Step::Requested) => true,
         Some(Step::Over(d)) => depth <= d,
         Some(Step::Out(d)) => depth < d,
         None => false,
     };
-    if breakpoint {
-        Some(PauseReason::Breakpoint)
-    } else if !step_done {
-        None
-    } else if step == Some(Step::Requested) {
-        Some(PauseReason::Requested)
-    } else {
-        Some(PauseReason::Step)
+    match step {
+        _ if !done => None,
+        Some(Step::Requested) => Some(PauseReason::Requested),
+        _ => Some(PauseReason::Step),
     }
 }
 

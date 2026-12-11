@@ -205,10 +205,11 @@ pub fn go_to_definition(
         return;
     };
     super::script_editor::open_at(core, ui, &def.path, Some((def.line, def.col)));
-    if let Some(doc) = ui.scripts.get_mut(&def.path) {
-        if def.end > def.start && def.end <= doc.text.len() {
-            doc.select = Some((def.start, def.end));
-        }
+    if let Some(doc) = ui.scripts.get_mut(&def.path)
+        && def.end > def.start
+        && def.end <= doc.text.len()
+    {
+        doc.select = Some((def.start, def.end));
     }
     ui.focus.scope = Some(Tab::Script(def.path.clone()));
     ctx.memory_mut(|m| m.request_focus(super::script_editor::editor_id(&def.path)));

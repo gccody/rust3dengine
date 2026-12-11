@@ -247,6 +247,12 @@ impl Harness {
         self.frame(vec![Event::Text(text.to_owned())]);
     }
 
+    /// Every text drawn in the last frame, with its rectangle (in drawing
+    /// order).
+    pub fn texts(&self) -> &[(String, Rect)] {
+        &self.texts
+    }
+
     /// Screen rect of the first painted text equal to `text`.
     pub fn find(&self, text: &str) -> Option<Rect> {
         self.texts.iter().find(|(t, _)| t == text).map(|(_, r)| *r)

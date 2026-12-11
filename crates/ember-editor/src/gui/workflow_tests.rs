@@ -335,7 +335,7 @@ fn new_script_from_a_folders_context_menu_lands_in_that_folder() {
             false,
         )
         .unwrap();
-    super::assets::refresh(&mut h.core, &mut h.ui, true);
+    super::assets::refresh(&h.core, &mut h.ui, true);
     h.ui.focus_tab(Tab::Assets);
     h.idle();
     h.idle();

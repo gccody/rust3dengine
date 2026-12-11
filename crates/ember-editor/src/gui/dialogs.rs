@@ -596,6 +596,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 });
             }
         }
+        Dialog::Breakpoint(edit) => super::debugger::edit_dialog(ctx, core, ui, *edit),
         Dialog::Export(d) => super::export_dialog::show(ctx, core, ui, *d),
         Dialog::Import(d) => super::import_dialog::show(ctx, core, ui, *d),
         Dialog::ImportSettings(d) => super::import_dialog::show_settings(ctx, core, ui, *d),

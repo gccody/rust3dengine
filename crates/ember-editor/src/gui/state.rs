@@ -81,6 +81,8 @@ pub enum Dialog {
         /// Attach to this entity after creating.
         attach_to: Option<EntityId>,
     },
+    /// Edit a breakpoint's condition, hit count or logpoint message.
+    Breakpoint(Box<super::debugger::BreakpointEdit>),
     /// Export a standalone build.
     Export(Box<super::export_dialog::ExportDialog>),
     /// Import files from outside the project (File → Import, dropped files).

@@ -12,7 +12,7 @@ mod fast;
 use crate::builtins::{self, Builtin, MAX_STRING_LEN, TYPE_FAULT};
 use crate::bytecode::{Function, HostImport, Instr, Module, Reg};
 use crate::debug::{
-    CallOutcome, Debugger, PauseReason, Resume, StackFrame, Step, Variable, line_pause,
+    CallOutcome, Debugger, PauseReason, Resume, StackFrame, Step, Variable, line_pause, step_pause,
 };
 use crate::diagnostic::render_snippet;
 use crate::map::KeyRef;
@@ -422,6 +422,9 @@ struct Suspended {
     at: usize,
     meter: Meter,
     reason: PauseReason,
+    /// The step that was pending when the call paused (for
+    /// [`Resume::Skip`]).
+    step: Option<Step>,
 }
 
 /// The Spark virtual machine: register stack, call frames, RNG, output sink
@@ -721,7 +724,9 @@ impl Vm {
             deferred,
             meter,
             reason,
-            ..
+            step: pending,
+            instance: _,
+            at,
         } = *susp;
         // Steps count call depth from the paused frame.
         let depth = frames.len();
@@ -730,6 +735,25 @@ impl Vm {
             Resume::StepInto => Some(Step::Any),
             Resume::StepOver => Some(Step::Over(depth)),
             Resume::StepOut => Some(Step::Out(depth)),
+            Resume::Skip if reason == PauseReason::Breakpoint => {
+                if let Some(again) = step_pause(pending, depth) {
+                    // The step would have stopped on this line anyway.
+                    self.suspended = Some(Box::new(Suspended {
+                        instance,
+                        regs,
+                        frames,
+                        pos,
+                        deferred,
+                        at,
+                        meter,
+                        reason: again,
+                        step: None,
+                    }));
+                    return Ok(CallOutcome::Paused);
+                }
+                pending
+            }
+            Resume::Skip => None,
         };
         if let PauseReason::Error(e) = reason {
             // A fault cannot be continued: the call fails now, and no step
@@ -811,10 +835,9 @@ impl Vm {
                     at,
                     reason,
                 } = *point;
-                // Whatever stopped the call, a pending step is used up.
-                if let Some(d) = self.debugger.as_deref_mut() {
-                    d.step = None;
-                }
+                // Whatever stopped the call, a pending step is used up
+                // (kept with the call for `Resume::Skip`).
+                let step = self.debugger.as_deref_mut().and_then(|d| d.step.take());
                 self.suspended = Some(Box::new(Suspended {
                     instance,
                     regs: std::mem::take(&mut self.regs),
@@ -824,6 +847,7 @@ impl Vm {
                     at,
                     meter,
                     reason,
+                    step,
                 }));
                 Ok(CallOutcome::Paused)
             }

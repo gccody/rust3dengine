@@ -199,13 +199,23 @@ To see what a script does while it runs, click a line number in the script
 editor (or press **F9** on a line): a red dot marks a breakpoint. Press
 **Play**; when the game reaches that line it stops, the line is highlighted
 and the **Debug** panel shows the call stack, the local variables and the
-script's variables. Step with **F10** (over), **F11** (into) and
-**Shift+F11** (out), continue with **F5**. Add expressions such as `score`,
+script's variables. Hover a name in the paused script to see its value;
+click a long value in the Debug panel to read all of it. Step with **F10**
+(over), **F11** (into) and **Shift+F11** (out), continue with **F5**. A step
+past the end of a hook stops at the next line the game runs, and the Debug
+panel says where that is ("Now in camera.spk · on_update of Camera");
+stepping *out* of a hook simply continues. Right-click a line number for
+**Add Conditional Breakpoint…** (stop only when an expression such as
+`hp <= 0` is true, or only on some hits) and **Add Logpoint…** (write a
+message such as `hit by {other.name}, hp {hp}` to the console instead of
+stopping); the Breakpoints list edits them too. Add expressions such as `score`,
 `items[i].hp`, `hp < MAX_HP` or `other.name` to the watch list (expressions
 as you write them in the script: variables, constants, enum variants,
 operators and builtins that only read; calls that could change the game and
 array or struct literals are not evaluated), click a frame of the call stack to look at
 its caller, and use **Copy stack** to paste the stack into a bug report.
+A watch over a name the paused line cannot see (a local of another
+function) shows a grey "not in scope" rather than an error.
 Tick **Pause on errors** to stop at a script's runtime error instead of
 only logging it (it also stops right after a `target.send(...)` whose
 target is not set, which would otherwise only warn); errors in the console

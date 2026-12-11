@@ -18,7 +18,7 @@
 //! disk (the code the game runs) and take the buffer's positions on save,
 //! so discarding edits never leaves them moved.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -33,7 +33,7 @@ use super::script_diagnostics as diag;
 use super::state::{ScriptDoc, Tab, UiState};
 use super::theme::PALETTE;
 use super::widgets;
-use crate::core::debugger::shift_breakpoints;
+use crate::core::debugger::{LineShift, shift_breakpoints};
 use crate::core::{EditorCore, EditorError};
 
 /// Code colours.
@@ -811,6 +811,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         ui.debug.last_script = Some(path.to_string());
     }
     let mut toggle_line: Option<usize> = None;
+    // Gutter menu: edit the breakpoint at a line (`true`: as a logpoint).
+    let mut edit_line: Option<(usize, bool)> = None;
     let mut nav: Option<super::code_nav::NavRequest> = None;
     // This document, and the others' text (unsaved buffers stand in for
     // their files when completion resolves an `import`).
@@ -827,6 +829,26 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     // Debugger marks: breakpoints and, while paused, the execution line
     // (the running code is the saved text; unsaved edits move it).
     let breakpoints = doc.breakpoints.clone();
+    // Breakpoints with a rule, by shown line (`true`: a logpoint).
+    let rule_marks: BTreeMap<u32, bool> = {
+        let shift = doc.dirty().then(|| LineShift::new(&doc.saved, &doc.text));
+        core.breakpoint_rules_in(path)
+            .into_iter()
+            .filter_map(|(l, r)| {
+                let l = match &shift {
+                    Some(s) => s.map(l)?,
+                    None => l,
+                };
+                Some((l, r.log.is_some()))
+            })
+            .collect()
+    };
+    // While paused in this script, hovering a name shows its value.
+    let paused_here = core
+        .debug_pause()
+        .and_then(|p| p.frames.get(ui.debug.frame).map(|f| f.path == path))
+        .unwrap_or(false);
+    let debug_frame = ui.debug.frame;
     let code_lines = doc.code_lines.clone();
     let mut exec = super::debugger::exec_marks(core.debug_pause().as_ref(), ui.debug.frame, path);
     if doc.dirty() && (exec.current.is_some() || exec.selected.is_some()) {
@@ -1059,6 +1081,54 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                 {
                     toggle_line = line_at(p.y);
                 }
+                // Right-click: the line is remembered while its menu is open.
+                let menu_id = editor_id.with("gutter_menu_line");
+                if gutter_resp.secondary_clicked()
+                    && let Some(p) = gutter_resp.interact_pointer_pos()
+                {
+                    let line = line_at(p.y);
+                    u.ctx().data_mut(|d| d.insert_temp(menu_id, line));
+                }
+                let menu_line: Option<usize> = u.ctx().data(|d| d.get_temp(menu_id)).flatten();
+                gutter_resp.context_menu(|m| {
+                    let Some(line) = menu_line else {
+                        m.close();
+                        return;
+                    };
+                    let line_no = u32::try_from(line).unwrap_or(u32::MAX);
+                    let has_bp = breakpoints.contains(&line_no);
+                    let label = if has_bp {
+                        "Remove Breakpoint"
+                    } else {
+                        "Add Breakpoint"
+                    };
+                    if m.button(format!("{}  {label}", icons::RECORD)).clicked() {
+                        toggle_line = Some(line);
+                        m.close();
+                    }
+                    let edit = if has_bp {
+                        "Edit Breakpoint…"
+                    } else {
+                        "Add Conditional Breakpoint…"
+                    };
+                    if m.button(format!("{}  {edit}", icons::PENCIL_SIMPLE))
+                        .on_hover_text("Stop only when a condition holds, or only on some hits")
+                        .clicked()
+                    {
+                        edit_line = Some((line, false));
+                        m.close();
+                    }
+                    if !rule_marks.get(&line_no).copied().unwrap_or(false)
+                        && m.button(format!("{}  Add Logpoint…", icons::DIAMOND))
+                            .on_hover_text(
+                                "Log a message with values from this line instead of stopping",
+                            )
+                            .clicked()
+                    {
+                        edit_line = Some((line, true));
+                        m.close();
+                    }
+                });
                 let mut bgs = Vec::new();
                 for (line, color) in [
                     (exec.selected, super::debugger::FRAME_LINE),
@@ -1108,8 +1178,33 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                             4.5,
                             egui::Stroke::new(1.5, super::debugger::BREAKPOINT),
                         );
+                    } else if has_bp && rule_marks.get(&line_no) == Some(&true) {
+                        // A logpoint: a diamond.
+                        let r = 5.5;
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![
+                                egui::pos2(mid.x, mid.y - r),
+                                egui::pos2(mid.x + r, mid.y),
+                                egui::pos2(mid.x, mid.y + r),
+                                egui::pos2(mid.x - r, mid.y),
+                            ],
+                            super::debugger::BREAKPOINT,
+                            egui::Stroke::NONE,
+                        ));
                     } else if has_bp {
                         painter.circle_filled(mid, 5.0, super::debugger::BREAKPOINT);
+                        if rule_marks.contains_key(&line_no) {
+                            // Conditional or counted: an "=" in the dot.
+                            for dy in [-1.5, 1.5] {
+                                painter.line_segment(
+                                    [
+                                        egui::pos2(mid.x - 2.5, mid.y + dy),
+                                        egui::pos2(mid.x + 2.5, mid.y + dy),
+                                    ],
+                                    egui::Stroke::new(1.2, PALETTE.bg_deep),
+                                );
+                            }
+                        }
                     } else if hovered_line == Some(line) {
                         painter.circle_filled(
                             mid,
@@ -1341,8 +1436,18 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                     if resting {
                         let c = out.galley.cursor_from_pos(p - out.galley_pos);
                         let at = byte_index(&doc.text, c.index.0);
+                        // While paused here: the value, as debuggers show
+                        // it (the saved text is what runs; unsaved edits
+                        // may name things the game does not have yet).
+                        let value = paused_here
+                            .then(|| super::debugger::hover_expression(&doc.text, at))
+                            .flatten()
+                            .and_then(|e| core.debug_evaluate(debug_frame, e).ok());
                         let overrides = overrides_of(&others);
-                        if let Some(info) = super::code_nav::hover(core, doc, path, &overrides, at)
+                        if let Some(v) = &value {
+                            super::debugger::value_tooltip(u, v);
+                        } else if let Some(info) =
+                            super::code_nav::hover(core, doc, path, &overrides, at)
                         {
                             super::code_nav::hover_tooltip(u, &info);
                         }
@@ -1493,6 +1598,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     }
     if let Some(line) = toggle_line {
         super::debugger::toggle(core, ui, path, line);
+    }
+    if let Some((line, logpoint)) = edit_line {
+        let line = u32::try_from(line).unwrap_or(u32::MAX);
+        let edit = super::debugger::BreakpointEdit::for_shown_line(core, ui, path, line, logpoint);
+        ui.dialog = Some(super::state::Dialog::Breakpoint(Box::new(edit)));
     }
     if do_save {
         save(core, ui, path);

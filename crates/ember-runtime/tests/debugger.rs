@@ -826,3 +826,99 @@ fn on_update(dt: float) {
     s.frame(DT);
     assert!(errors(&s).is_empty(), "{:?}", errors(&s));
 }
+
+#[test]
+fn breakpoint_conditions_hit_counts_and_logpoints() {
+    use ember_runtime::scripts::{BreakpointRule, HitCount};
+    use std::collections::BTreeMap;
+    let (sc, ids) = scene(1, "c.spk");
+    let mut s = sim(&sc, &[("c.spk", COUNTER)]);
+    let rule = |r: BreakpointRule| BTreeMap::from([(6, r)]);
+    s.set_breakpoints("c.spk", &[6]).unwrap();
+
+    // A condition: only the frame where it holds stops.
+    s.set_breakpoint_rules(
+        "c.spk",
+        &rule(BreakpointRule {
+            condition: Some("n == 3".into()),
+            ..BreakpointRule::default()
+        }),
+    )
+    .unwrap();
+    s.step_frames(2, DT);
+    assert!(!s.is_debug_paused());
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    assert_eq!(int(&s, ids[0], "n"), 3);
+    assert!(!s.debug_resume(Resume::Continue));
+
+    // A hit count (counted from the rule's change): the second hit stops.
+    s.set_breakpoint_rules(
+        "c.spk",
+        &rule(BreakpointRule {
+            hit_count: Some(HitCount::Equals(2)),
+            ..BreakpointRule::default()
+        }),
+    )
+    .unwrap();
+    s.frame(DT);
+    assert!(!s.is_debug_paused());
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    assert_eq!(int(&s, ids[0], "n"), 5);
+    assert!(!s.debug_resume(Resume::Continue));
+    s.frame(DT);
+    assert!(!s.is_debug_paused(), "only the second hit stops");
+
+    // A logpoint logs with the frame's values and never stops.
+    s.set_breakpoint_rules(
+        "c.spk",
+        &rule(BreakpointRule {
+            log: Some("n={n} d={doubled} {{x}} {nope}".into()),
+            ..BreakpointRule::default()
+        }),
+    )
+    .unwrap();
+    s.step_frames(2, DT);
+    assert!(!s.is_debug_paused());
+    let logged: Vec<(String, String)> = s
+        .state
+        .log
+        .entries()
+        .filter(|e| e.source == "c.spk:6")
+        .map(|e| (format!("{:?}", e.level), e.message.clone()))
+        .collect();
+    assert_eq!(logged.len(), 2, "{logged:?}");
+    assert_eq!(logged[1].1, "n=8 d=16 {x} <nope: no variable named `nope`>");
+    assert_eq!(int(&s, ids[0], "after"), 16);
+
+    // A condition that cannot be checked stops and says why.
+    s.set_breakpoint_rules(
+        "c.spk",
+        &rule(BreakpointRule {
+            condition: Some("n + 1".into()),
+            ..BreakpointRule::default()
+        }),
+    )
+    .unwrap();
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    let warned = s
+        .state
+        .log
+        .entries()
+        .any(|e| e.level == LogLevel::Warn && e.message.contains("not a bool"));
+    assert!(warned);
+    assert!(!s.debug_resume(Resume::Continue));
+    assert!(
+        s.set_breakpoint_rules(
+            "c.spk",
+            &rule(BreakpointRule {
+                hit_count: Some(HitCount::Every(0)),
+                ..BreakpointRule::default()
+            }),
+        )
+        .is_err()
+    );
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}

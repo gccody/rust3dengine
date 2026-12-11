@@ -9,16 +9,24 @@
 //! its gutter with [`exec_marks`]; [`frame_update`] reveals a new pause
 //! location once and gives the keyboard back to the editor, so F5/F10/F11
 //! reach the debugger even if the game had the input when it stopped.
+//!
+//! Breakpoints can be conditional, stop on some hits only, or log instead
+//! of stopping (logpoints); [`edit_dialog`] edits that, opened from the
+//! gutter's context menu or the Breakpoints list. While paused, hovering a
+//! name in the paused script shows its value ([`hover_expression`]), and a
+//! step that lands in another hook or entity says so above the call stack,
+//! so a jump from `player.spk` into `camera.spk` is never a surprise.
 
 use egui::{Color32, RichText, Ui};
-use ember_runtime::scripts::{DebugPause, DebugVar};
+use ember_runtime::scripts::{BreakpointRule, DebugPause, DebugVar, HitCount};
 
 use super::commands::{self, Command};
 use super::icons;
 use super::script_editor;
-use super::state::{Tab, UiState};
+use super::state::{Dialog, Tab, UiState};
 use super::theme::PALETTE;
 use super::widgets;
+use crate::core::debugger::LineShift;
 use crate::core::{DebugAction, EditorCore, WatchResult};
 
 /// Breakpoint marker colour.
@@ -45,6 +53,64 @@ pub struct DebugUi {
     /// The game had the keyboard when the debugger took it: it gets it back
     /// once the script runs on.
     pub return_game_input: bool,
+    /// Where the previous pause was (to notice a step into another hook).
+    pub last_stop: Option<StopPlace>,
+    /// "Now in …" after a step that landed in another hook or entity.
+    pub landed: Option<String>,
+    /// The script was last resumed with a step (not Continue).
+    pub stepped: bool,
+}
+
+/// Where a pause happened: the entity and the hook it was running (the
+/// outermost frame).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StopPlace {
+    /// Entity id.
+    pub entity: u64,
+    /// The entity's script.
+    pub script: String,
+    /// The hook (`on_update`, `on_message`, ...).
+    pub hook: String,
+}
+
+impl StopPlace {
+    /// The place of a pause.
+    pub fn of(p: &DebugPause) -> Self {
+        StopPlace {
+            entity: p.entity,
+            script: p.script.clone(),
+            hook: p
+                .frames
+                .last()
+                .map(|f| f.function.clone())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// After a step (`stepped`: the call was resumed with one; it may also
+/// end on a breakpoint), when execution is now in another hook or entity
+/// than at the previous pause (the step ran off the end of a hook): a line
+/// saying where, e.g. `Now in camera.spk · on_update of Camera (12)`.
+pub fn landing_note(prev: Option<&StopPlace>, p: &DebugPause, stepped: bool) -> Option<String> {
+    if p.reason != "step" && !stepped {
+        return None;
+    }
+    let now = StopPlace::of(p);
+    if prev? == &now {
+        return None;
+    }
+    let file = p
+        .frames
+        .first()
+        .map_or(p.script.as_str(), |f| f.path.as_str());
+    Some(format!(
+        "Now in {} · {} of {} ({})",
+        file.rsplit('/').next().unwrap_or(file),
+        now.hook,
+        p.entity_name,
+        p.entity
+    ))
 }
 
 /// Lines of one script to mark in its gutter while paused.
@@ -117,6 +183,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         _ => None,
     };
     if let Some(action) = action {
+        ui.debug.stepped = action != DebugAction::Continue;
         let r = core.debug_resume(action);
         ui.report(r, |s| {
             if s.paused {
@@ -208,6 +275,10 @@ pub fn frame_update(core: &mut EditorCore, ui: &mut UiState) {
             ui.focus_tab(Tab::Scene);
         }
     }
+    if !core.is_playing() {
+        ui.debug.last_stop = None;
+        ui.debug.landed = None;
+    }
     let count = core.debug_pause_count();
     if count == ui.debug.seen_pauses {
         if !paused {
@@ -220,6 +291,11 @@ pub fn frame_update(core: &mut EditorCore, ui: &mut UiState) {
     let Some(pause) = core.debug_pause() else {
         return;
     };
+    ui.debug.landed = landing_note(ui.debug.last_stop.as_ref(), &pause, ui.debug.stepped);
+    ui.debug.last_stop = Some(StopPlace::of(&pause));
+    if let Some(note) = &ui.debug.landed {
+        ui.status(note.clone());
+    }
     ui.focus_tab(Tab::Debug);
     // The script takes the keyboard: whatever is held (a game key, a
     // letter mid-typing elsewhere) must not type into it.
@@ -284,6 +360,18 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     u.add(
                         egui::Label::new(RichText::new(pause_summary(p)).color(color)).wrap(),
                     );
+                    if let Some(note) = &ui.debug.landed {
+                        u.add(
+                            egui::Label::new(
+                                RichText::new(format!("{}  {note}", icons::ARROW_RIGHT))
+                                    .color(PALETTE.accent),
+                            )
+                            .wrap(),
+                        )
+                        .on_hover_text(
+                            "The step ran past the end of the previous hook, so the debugger stopped at the next script line the game ran",
+                        );
+                    }
                     call_stack(u, core, ui, p);
                     variables(u, core, ui);
                 }
@@ -403,31 +491,59 @@ fn call_stack(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, p: &DebugPaus
 }
 
 fn var_tree(u: &mut Ui, v: &DebugVar, id: egui::Id) {
-    let row = |u: &mut Ui| {
+    // Name and type first, the value last: a long value is what gets cut
+    // (with the full text on hover, and a click on a leaf's value shows it
+    // wrapped below the row).
+    let full_id = id.with("full");
+    let mut full = u
+        .ctx()
+        .data(|d| d.get_temp::<bool>(full_id))
+        .unwrap_or(false);
+    let leaf = v.children.is_empty();
+    let row = |u: &mut Ui, full: &mut bool| {
         u.label(RichText::new(&v.name).monospace().color(PALETTE.text));
+        u.label(RichText::new(&v.ty).small().color(PALETTE.text_faint));
         u.label(RichText::new("=").color(PALETTE.text_faint));
         let r = u.add(
             egui::Label::new(RichText::new(&v.value).monospace().color(PALETTE.accent))
                 .truncate()
+                .show_tooltip_when_elided(false)
                 .sense(egui::Sense::click()),
         );
-        u.label(RichText::new(&v.ty).small().color(PALETTE.text_faint));
-        r.on_hover_text(format!("{}: {} = {}", v.name, v.ty, v.value))
-            .context_menu(|m| {
-                if m.button(format!("{}  Copy value", icons::COPY)).clicked() {
-                    m.ctx().copy_text(v.value.clone());
-                    m.close();
-                }
-            });
+        let r = r.on_hover_ui(|t| {
+            t.set_max_width(480.0);
+            t.label(RichText::new(format!("{}: {}", v.name, v.ty)).small());
+            t.add(egui::Label::new(RichText::new(&v.value).monospace()).wrap());
+        });
+        if leaf && r.clicked() {
+            *full = !*full;
+        }
+        r.context_menu(|m| {
+            if m.button(format!("{}  Copy value", icons::COPY)).clicked() {
+                m.ctx().copy_text(v.value.clone());
+                m.close();
+            }
+        });
     };
-    if v.children.is_empty() {
+    if leaf {
         u.horizontal(|u| {
             u.add_space(18.0);
-            row(u);
+            row(u, &mut full);
         });
+        if full {
+            u.horizontal(|u| {
+                u.add_space(26.0);
+                u.add(
+                    egui::Label::new(RichText::new(&v.value).monospace().color(PALETTE.accent))
+                        .wrap()
+                        .selectable(true),
+                );
+            });
+        }
+        u.ctx().data_mut(|d| d.insert_temp(full_id, full));
     } else {
         egui::collapsing_header::CollapsingState::load_with_default_open(u.ctx(), id, false)
-            .show_header(u, row)
+            .show_header(u, |u| row(u, &mut full))
             .body(|u| {
                 for (i, c) in v.children.iter().enumerate() {
                     var_tree(u, c, id.with(i));
@@ -487,13 +603,28 @@ fn watches(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     (Some(v), _) => {
                         u.vertical(|u| var_tree(u, v, base.with(i)));
                     }
+                    (None, _) if w.out_of_scope => {
+                        // A local of another function, a variable declared
+                        // further down: normal while stepping, not an error.
+                        u.label(RichText::new(&w.expr).monospace().color(PALETTE.text_dim));
+                        u.label(
+                            RichText::new("not in scope")
+                                .small()
+                                .italics()
+                                .color(PALETTE.text_faint),
+                        )
+                        .on_hover_text(w.error.as_deref().unwrap_or_default());
+                    }
                     (None, err) => {
                         u.label(RichText::new(&w.expr).monospace());
                         if paused {
-                            u.label(
-                                RichText::new(err.as_deref().unwrap_or("cannot evaluate"))
-                                    .small()
-                                    .color(PALETTE.error),
+                            u.add(
+                                egui::Label::new(
+                                    RichText::new(err.as_deref().unwrap_or("cannot evaluate"))
+                                        .small()
+                                        .color(PALETTE.error),
+                                )
+                                .wrap(),
                             );
                         }
                     }
@@ -544,6 +675,7 @@ fn breakpoints(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         .collect();
     let mut open = None;
     let mut remove = None;
+    let mut edit = None;
     let mut clear = false;
     section(
         u,
@@ -559,11 +691,26 @@ fn breakpoints(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 return;
             }
             for (path, line) in &all {
+                let rule = core.breakpoint_rule(path, *line);
                 u.horizontal(|u| {
                     if widgets::icon_button(u, icons::X, "Remove this breakpoint").clicked() {
                         remove = Some((path.clone(), *line));
                     }
-                    u.label(RichText::new(icons::RECORD).color(BREAKPOINT));
+                    if widgets::icon_button(
+                        u,
+                        icons::PENCIL_SIMPLE,
+                        "Edit: condition, hit count, log message",
+                    )
+                    .clicked()
+                    {
+                        edit = Some((path.clone(), *line));
+                    }
+                    let marker = if rule.is_some_and(|r| r.log.is_some()) {
+                        icons::DIAMOND
+                    } else {
+                        icons::RECORD
+                    };
+                    u.label(RichText::new(marker).color(BREAKPOINT));
                     if u.add(
                         egui::Label::new(RichText::new(location(path, *line)).monospace())
                             .sense(egui::Sense::click()),
@@ -573,6 +720,14 @@ fn breakpoints(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     .clicked()
                     {
                         open = Some((path.clone(), *line));
+                    }
+                    if let Some(r) = rule {
+                        u.add(
+                            egui::Label::new(
+                                RichText::new(r.describe()).small().color(PALETTE.text_dim),
+                            )
+                            .truncate(),
+                        );
                     }
                 });
             }
@@ -591,6 +746,344 @@ fn breakpoints(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     if let Some((path, line)) = open {
         script_editor::open_at(core, ui, &path, Some((line as usize, 1)));
     }
+    if let Some((path, line)) = edit {
+        let edit = BreakpointEdit::for_saved_line(core, ui, &path, line, false);
+        ui.dialog = Some(Dialog::Breakpoint(Box::new(edit)));
+    }
+}
+
+/// When a breakpoint being edited stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HitKind {
+    /// Every time (its condition holds).
+    Always,
+    /// Only on hit N.
+    Equals,
+    /// From hit N on.
+    AtLeast,
+    /// Every N-th hit.
+    Every,
+}
+
+impl HitKind {
+    const ALL: [HitKind; 4] = [
+        HitKind::Always,
+        HitKind::Equals,
+        HitKind::AtLeast,
+        HitKind::Every,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            HitKind::Always => "every time",
+            HitKind::Equals => "only on hit",
+            HitKind::AtLeast => "from hit",
+            HitKind::Every => "every Nth hit, N =",
+        }
+    }
+}
+
+/// The breakpoint being edited in the Breakpoint dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BreakpointEdit {
+    /// Script.
+    pub path: String,
+    /// Line in the saved script (what the game runs).
+    pub line: u32,
+    /// The line as the script editor shows it (unsaved edits included).
+    pub shown: u32,
+    /// Condition text.
+    pub condition: String,
+    /// When it stops.
+    pub hit: HitKind,
+    /// The hit count's N.
+    pub hit_n: u64,
+    /// Log instead of stopping.
+    pub logpoint: bool,
+    /// The logpoint's message.
+    pub message: String,
+}
+
+impl BreakpointEdit {
+    /// Edits the breakpoint at saved line `line` (its current rule, or a
+    /// new one; `logpoint` starts a new rule as a logpoint).
+    pub fn for_saved_line(
+        core: &EditorCore,
+        ui: &UiState,
+        path: &str,
+        line: u32,
+        logpoint: bool,
+    ) -> Self {
+        let shown = ui
+            .scripts
+            .get(path)
+            .filter(|d| d.dirty())
+            .and_then(|d| LineShift::new(&d.saved, &d.text).map(line))
+            .unwrap_or(line);
+        let rule = core.breakpoint_rule(path, line).cloned();
+        let (hit, hit_n) = match rule.as_ref().and_then(|r| r.hit_count) {
+            None => (HitKind::Always, 2),
+            Some(HitCount::Equals(n)) => (HitKind::Equals, n),
+            Some(HitCount::AtLeast(n)) => (HitKind::AtLeast, n),
+            Some(HitCount::Every(n)) => (HitKind::Every, n),
+        };
+        let rule = rule.unwrap_or_default();
+        BreakpointEdit {
+            path: path.to_string(),
+            line,
+            shown,
+            condition: rule.condition.unwrap_or_default(),
+            hit,
+            hit_n,
+            logpoint: rule.log.is_some() || logpoint,
+            message: rule.log.unwrap_or_default(),
+        }
+    }
+
+    /// Edits the breakpoint at line `shown` of the script as the editor
+    /// shows it.
+    pub fn for_shown_line(
+        core: &EditorCore,
+        ui: &UiState,
+        path: &str,
+        shown: u32,
+        logpoint: bool,
+    ) -> Self {
+        let line = ui
+            .scripts
+            .get(path)
+            .filter(|d| d.dirty())
+            .and_then(|d| LineShift::new(&d.text, &d.saved).map(shown))
+            .unwrap_or(shown);
+        let line =
+            crate::core::debugger::snap_line(line, core.breakable_lines(path, None).as_ref());
+        let mut edit = Self::for_saved_line(core, ui, path, line, logpoint);
+        if line == shown || !ui.scripts.get(path).is_some_and(|d| d.dirty()) {
+            edit.shown = line;
+        }
+        edit
+    }
+
+    /// The rule as edited.
+    pub fn rule(&self) -> BreakpointRule {
+        let n = self.hit_n.max(1);
+        BreakpointRule {
+            condition: Some(self.condition.clone()),
+            hit_count: match self.hit {
+                HitKind::Always => None,
+                HitKind::Equals => Some(HitCount::Equals(n)),
+                HitKind::AtLeast => Some(HitCount::AtLeast(n)),
+                HitKind::Every => Some(HitCount::Every(n)),
+            },
+            log: self.logpoint.then(|| self.message.clone()),
+        }
+        .normalized()
+    }
+}
+
+/// The Breakpoint dialog: condition, hit count and logpoint message of one
+/// breakpoint (saved and applied to the running game on OK).
+pub fn edit_dialog(
+    ctx: &egui::Context,
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    mut e: BreakpointEdit,
+) {
+    let title = format!("Breakpoint at {}", location(&e.path, e.shown));
+    let mut remove = false;
+    let ((ok, cancel), esc) = super::dialogs::modal(
+        ctx,
+        "breakpoint_rule",
+        &title,
+        icons::RECORD,
+        440.0,
+        |u| {
+            widgets::row_with_tip(
+                u,
+                "Condition",
+                Some(
+                    "A Spark expression over the paused line's variables, like a watch: stop only when it is true. Empty: always.",
+                ),
+                |u| {
+                    let r = u.add(
+                        egui::TextEdit::singleline(&mut e.condition)
+                            .hint_text("hp <= 0 and other.name == \"Boss\"")
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY)
+                            .char_limit(spark::debug::MAX_WATCH_LEN),
+                    );
+                    super::dialogs::autofocus(u, &r, None);
+                },
+            );
+            widgets::row_with_tip(
+                u,
+                "Stop",
+                Some(
+                    "Counted while the condition holds, from the start of play or the last change of this breakpoint.",
+                ),
+                |u| {
+                    egui::ComboBox::from_id_salt("bp_hit_kind")
+                        .selected_text(e.hit.label())
+                        .show_ui(u, |u| {
+                            for k in HitKind::ALL {
+                                u.selectable_value(&mut e.hit, k, k.label());
+                            }
+                        });
+                    if e.hit != HitKind::Always {
+                        u.add(egui::DragValue::new(&mut e.hit_n).range(1..=1_000_000_000));
+                    }
+                },
+            );
+            widgets::row_with_tip(
+                u,
+                "Logpoint",
+                Some(
+                    "Write a message to the console instead of stopping (the game keeps running).",
+                ),
+                |u| u.checkbox(&mut e.logpoint, "log a message instead of stopping"),
+            );
+            if e.logpoint {
+                widgets::row_with_tip(
+                    u,
+                    "Message",
+                    Some(
+                        "Text with {expressions} replaced by their values ({{ and }} for braces).",
+                    ),
+                    |u| {
+                        u.add(
+                            egui::TextEdit::singleline(&mut e.message)
+                                .hint_text("hit by {other.name}, hp {hp}")
+                                .font(egui::TextStyle::Monospace)
+                                .desired_width(f32::INFINITY)
+                                .char_limit(ember_runtime::scripts::MAX_LOG_MESSAGE),
+                        );
+                    },
+                );
+            }
+            let rule = e.rule();
+            let summary = if rule.is_plain() {
+                "A plain breakpoint: stops every time.".to_string()
+            } else if rule.log.is_some() {
+                format!("Logs, never stops: {}", rule.describe())
+            } else {
+                format!("Stops {}", rule.describe())
+            };
+            u.add_space(4.0);
+            u.add(
+                egui::Label::new(RichText::new(summary).small().color(PALETTE.text_faint)).wrap(),
+            );
+            let (ok, cancel) = super::dialogs::buttons(u, "OK", true);
+            if u.button(format!("{}  Remove breakpoint", icons::TRASH))
+                .clicked()
+            {
+                remove = true;
+            }
+            (ok, cancel)
+        },
+    );
+    if remove {
+        ui.dialog = None;
+        let lines: Vec<u32> = core
+            .breakpoints_in(&e.path)
+            .into_iter()
+            .filter(|l| *l != e.line)
+            .collect();
+        let r = core.set_breakpoints(&e.path, &lines);
+        let name = location(&e.path, e.shown);
+        ui.report(r, |_| format!("Breakpoint removed from {name}"));
+    } else if cancel || esc {
+        ui.dialog = None;
+    } else if ok {
+        ui.dialog = None;
+        let rule = e.rule();
+        let r = core.set_breakpoint_rule(&e.path, e.line, &rule);
+        let name = location(&e.path, e.shown);
+        ui.report(r, |_| {
+            if rule.is_plain() {
+                format!("Breakpoint at {name}")
+            } else if rule.log.is_some() {
+                format!("Logpoint at {name}: {}", rule.describe())
+            } else {
+                format!("Breakpoint at {name} stops {}", rule.describe())
+            }
+        });
+    } else {
+        ui.dialog = Some(Dialog::Breakpoint(Box::new(e)));
+    }
+}
+
+/// The expression to show the value of when hovering byte `at` of a
+/// script while paused: the name under the pointer with the `a.b.` path in
+/// front of it (`player.hp` when hovering `hp`), or `None` off a name (or
+/// on a keyword or number).
+pub fn hover_expression(text: &str, at: usize) -> Option<&str> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    if at > text.len() || !text.is_char_boundary(at) {
+        return None;
+    }
+    let end = at
+        + text[at..]
+            .find(|c: char| !ident(c))
+            .unwrap_or(text.len() - at);
+    let word_start = text[..at].rfind(|c: char| !ident(c)).map_or(0, |i| i + 1);
+    if word_start == end {
+        return None;
+    }
+    // Walk back over `name.` segments.
+    let mut start = word_start;
+    while start > 0 && text[..start].ends_with('.') {
+        let before = &text[..start - 1];
+        let s = before.rfind(|c: char| !ident(c)).map_or(0, |i| i + 1);
+        if s == start - 1 {
+            break;
+        }
+        start = s;
+    }
+    let expr = &text[start..end];
+    let first = expr.split('.').next().unwrap_or("");
+    let keyword = first != "self" && spark::lexer::TokenKind::keyword(first).is_some();
+    if keyword || first.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(expr)
+}
+
+/// The value tooltip shown while paused (see [`hover_expression`]).
+pub fn value_tooltip(u: &Ui, v: &DebugVar) {
+    egui::Tooltip::always_open(
+        u.ctx().clone(),
+        u.layer_id(),
+        egui::Id::unique("debug_value_tip"),
+        egui::PopupAnchor::Pointer,
+    )
+    .show(|t| {
+        t.set_max_width(480.0);
+        t.horizontal_wrapped(|t| {
+            t.label(RichText::new(&v.name).monospace().color(PALETTE.text));
+            t.label(RichText::new(&v.ty).small().color(PALETTE.text_faint));
+            t.label(RichText::new("=").color(PALETTE.text_faint));
+            t.label(RichText::new(&v.value).monospace().color(PALETTE.accent));
+        });
+        const SHOWN: usize = 12;
+        for c in v.children.iter().take(SHOWN) {
+            t.horizontal_wrapped(|t| {
+                t.add_space(12.0);
+                t.label(RichText::new(&c.name).monospace().color(PALETTE.text_dim));
+                t.label(RichText::new("=").color(PALETTE.text_faint));
+                t.label(RichText::new(&c.value).monospace().color(PALETTE.accent));
+            });
+        }
+        if v.children.len() > SHOWN {
+            t.label(
+                RichText::new(format!(
+                    "… {} more (add it as a watch to see all)",
+                    v.children.len() - SHOWN
+                ))
+                .small()
+                .color(PALETTE.text_faint),
+            );
+        }
+    });
 }
 
 #[cfg(test)]
@@ -641,6 +1134,82 @@ mod tests {
             exec_marks(Some(&p), 9, "scripts/p.spk"),
             ExecMarks::default()
         );
+    }
+
+    #[test]
+    fn a_step_into_another_hook_says_where_it_landed() {
+        let mut p = pause();
+        let prev = StopPlace::of(&p);
+        assert_eq!(prev.hook, "on_update2");
+        p.reason = "step".into();
+        assert_eq!(landing_note(Some(&prev), &p, true), None, "same hook");
+        assert_eq!(landing_note(None, &p, true), None, "first pause");
+        let mut other = p.clone();
+        other.entity = 9;
+        other.entity_name = "Camera".into();
+        other.script = "scripts/camera.spk".into();
+        other.frames = vec![DebugFrame {
+            function: "on_late_update".into(),
+            path: "scripts/camera.spk".into(),
+            line: 4,
+            col: 5,
+        }];
+        assert_eq!(
+            landing_note(Some(&prev), &other, false).as_deref(),
+            Some("Now in camera.spk · on_late_update of Camera (9)")
+        );
+        other.reason = "breakpoint".into();
+        assert!(
+            landing_note(Some(&prev), &other, true).is_some(),
+            "a step that ends on a breakpoint elsewhere"
+        );
+        assert_eq!(
+            landing_note(Some(&prev), &other, false),
+            None,
+            "after Continue the breakpoint says where"
+        );
+    }
+
+    #[test]
+    fn hover_expressions_take_the_path_up_to_the_hovered_name() {
+        let text = "let d = other.pos.x + hp * 2 if self.alive";
+        let at = |needle: &str, k: usize| text.find(needle).unwrap() + k;
+        assert_eq!(hover_expression(text, at("other", 2)), Some("other"));
+        assert_eq!(hover_expression(text, at("pos", 1)), Some("other.pos"));
+        assert_eq!(hover_expression(text, at(".x", 1)), Some("other.pos.x"));
+        assert_eq!(hover_expression(text, at("hp", 0)), Some("hp"));
+        assert_eq!(hover_expression(text, at("alive", 0)), Some("self.alive"));
+        assert_eq!(hover_expression(text, at("let", 1)), None, "keyword");
+        assert_eq!(hover_expression(text, at("2", 0)), None, "number");
+        assert_eq!(hover_expression(text, at("+", 0)), None, "operator");
+        assert_eq!(hover_expression(text, text.len() + 1), None);
+    }
+
+    #[test]
+    fn the_breakpoint_dialog_builds_rules() {
+        let mut e = BreakpointEdit {
+            path: "scripts/p.spk".into(),
+            line: 4,
+            shown: 4,
+            condition: "  ".into(),
+            hit: HitKind::Always,
+            hit_n: 0,
+            logpoint: false,
+            message: "ignored".into(),
+        };
+        assert!(e.rule().is_plain());
+        e.hit = HitKind::Every;
+        e.condition = " hp < 3 ".into();
+        assert_eq!(
+            e.rule(),
+            BreakpointRule {
+                condition: Some("hp < 3".into()),
+                hit_count: Some(HitCount::Every(1)),
+                log: None,
+            }
+        );
+        e.logpoint = true;
+        assert_eq!(e.rule().log.as_deref(), Some("ignored"));
     }
 
     #[test]

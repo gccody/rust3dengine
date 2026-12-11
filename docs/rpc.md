@@ -253,8 +253,12 @@ running (rendering, answering requests) while `debug.stack`,
 `debug.locals` and `debug.evaluate` inspect the paused call. `debug.continue`
 and `debug.step_over` / `step_into` / `step_out` run it on; the rest of the
 frame follows unless another breakpoint is hit, and each returns the new
-`debug.state`. Stepping past the end of a hook stops at the next script line
-the game runs (usually in the next hook or frame). Only hooks the frame
+`debug.state`. Stepping over the end of a hook stops at the next script line
+the game runs (usually in the next hook or frame); stepping *out* of a hook
+continues instead, since no script called it. A breakpoint can be
+conditional, stop only on some hits, or log instead of stopping (a
+logpoint), with `debug.set_breakpoint_rule`; a rule that says "do not stop"
+lets a step in progress finish where it would have. Only hooks the frame
 dispatches can pause: global initializers and code run on behalf of an edit
 (destroying an entity while paused runs its `on_destroy` to completion)
 ignore breakpoints, and hot-reloaded scripts take effect once the paused
@@ -273,6 +277,8 @@ session:
 
 ```sh
 ember-ctl -p my_game debug.set_breakpoints '{"path": "scripts/player.spk", "lines": [42]}'
+ember-ctl -p my_game debug.set_breakpoint_rule '{"path": "scripts/player.spk", "line": 42, "condition": "health <= 0"}'
+ember-ctl -p my_game debug.set_breakpoint_rule '{"path": "scripts/player.spk", "line": 50, "log": "hit by {other.name}, health {health}"}'
 ember-ctl -p my_game play.start
 ember-ctl -p my_game play.step '{"frames": 10}'
 ember-ctl -p my_game debug.state          # pause.frames[0] = {path, line, ...}
@@ -544,9 +550,10 @@ ember-ctl -p my_game prefs.external_editors   # installed editors found on PATH
 | `nav.clear` | `agent_type?: int` | Delete the baked assets of every agent type (or of `agent_type`); returns the first one's `{path, deleted}` and `cleared: [{agent_type, path, deleted}]`. |
 | `nav.path` | `from: [x,y,z], to: [x,y,z], agent?: int, agent_type?: int` | Debug path query without play mode (in play mode on the running game's navmesh); `agent` uses that entity's `nav_agent.area_mask` and `agent_type`, `agent_type` picks the navmesh (a type without one uses the default mesh, like agents). Returns `{found, agent_type, partial, length, points, kinds, polygons}`; `length` counts jump links at their arc length. |
 | `nav.debug` | `max_lines?: int (50000), max_triangles?: int (50000), agent_type?: int` | Debug geometry of the default (or `agent_type`'s) navmesh for overlays: `{lines: [[ax,ay,az, bx,by,bz, r,g,b,a]], triangles: [[ax,ay,az, bx,by,bz, cx,cy,cz, r,g,b,a]], total_lines, total_triangles}` (polygon edges, links — jump links as their arc, teleporters dashed —, obstacles; detail triangles colored by area). |
-| `debug.state` | — | Debugger state: {playing, paused, pause: {entity, entity_name, script, reason (breakpoint\|step\|pause\|error\|warning), error, frames: [{function, path, line, col}]}\|null, breakpoints: {path: [line]}, pause_on_error, watches}. |
+| `debug.state` | — | Debugger state: {playing, paused, pause: {entity, entity_name, script, reason (breakpoint\|step\|pause\|error\|warning), error, frames: [{function, path, line, col}]}\|null, breakpoints: {path: [line]}, rules: {path: {line: {condition?, hit_count?, log?}}}, pause_on_error, watches}. |
 | `debug.set_breakpoints` | `path: string, lines: [int]` | Replace the breakpoints of a script (empty list clears). Lines without code move to the next line with code. Saved per project (.ember/debug.json) and applied to the running game. Returns {path, lines}. |
 | `debug.toggle_breakpoint` | `path: string, line: int` | Add or remove one breakpoint (a line without code means the next line with code). Returns {path, line, set} with the line actually used. |
+| `debug.set_breakpoint_rule` | `path: string, line: int, condition?: string, hit_count?: {equals\|at_least\|every: int}, log?: string` | Make the breakpoint at path:line conditional (stop only when `condition`, a watch expression, is true; one that fails or is not a bool stops with a warning), stop only on some hits (`hit_count`, counted while the condition holds, from the start of play or the rule's last change), or a logpoint (`log`: log the message to the console, each `{expression}` replaced by its value and `{{`/`}}` for braces, instead of stopping). Adds the breakpoint if needed; no rule fields make it a plain breakpoint again. Saved with the breakpoints (.ember/debug.json) and moved with them when the script is edited. Returns {path, line, rule}. |
 | `debug.clear_breakpoints` | `path?: string` | Remove the breakpoints of one script, or all. |
 | `debug.pause_on_error` | `enabled: bool` | Pause the game at a script's runtime error (inspect the stack and locals; continuing reports the error), and right after a `send` to an entity that is not set (reason `warning`; continuing goes on). Saved per project. |
 | `debug.continue` | — | Resume the paused script; the frame finishes unless it hits another breakpoint. Returns debug.state. |
@@ -558,7 +565,7 @@ ember-ctl -p my_game prefs.external_editors   # installed editors found on PATH
 | `debug.locals` | `frame?: int (0)` | Variables of a frame of the paused script: {frame, locals: [var], globals: [var]} where var = {name, ty, value, children?}; globals start with `self`. |
 | `debug.evaluate` | `expr: string, frame?: int (0)` | Evaluate a watch expression (variables, constants, enum variants, fields, entity properties, indexing, operators, `f"..."`, pure builtins; no script/engine calls, no array/map/struct literals) in a paused frame. Returns a var tree. |
 | `debug.set_watches` | `watches: [string]` | Replace the watch list (saved per project, at most 64). Returns debug.watches. |
-| `debug.watches` | `frame?: int (0)` | The watch list evaluated in a frame: {watches: [{expr, value, error}]}. |
+| `debug.watches` | `frame?: int (0)` | The watch list evaluated in a frame: {watches: [{expr, value, error, out_of_scope}]} (out_of_scope: it failed only because a name it uses is not in scope at the paused line). |
 | `level.raycast` | `origin: [x,y,z], direction: [x,y,z], exclude?: [int], ground?: bool (true)` | Cast a ray against the triangles of the visible meshes (skipping `exclude` and their descendants) and, unless `ground: false`, the ground plane y = 0. Returns {hit: null \| {entity (null for the ground), point, normal, distance}}. |
 | `level.nearest_vertex` | `point: [x,y,z], exclude?: [int], max_distance?: float (1)` | The mesh vertex nearest to `point` within `max_distance` (vertices of `exclude` and their descendants ignored). Returns {vertex: [x,y,z] \| null}. |
 | `level.snap_vertex` | `ids: [int], target: [x,y,z], source?: [x,y,z], max_distance?: float (1)` | Vertex snapping: move the objects so their vertex nearest to `source` (default: nearest to `target`) lands exactly on the scene vertex nearest to `target` (within `max_distance`). One undo step. Returns {source, target, offset}. |

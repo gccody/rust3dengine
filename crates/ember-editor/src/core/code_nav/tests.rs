@@ -136,7 +136,7 @@ fn rename_across_files_is_one_undo_step() {
     assert!(read("scripts/main.spk").contains("util.double(x)"));
     assert!(core.check_all_scripts().is_empty());
     assert_eq!(
-        core.history.undo_label().as_deref(),
+        core.history.undo_label(),
         Some("Rename `twice` to `double` in 3 files")
     );
     core.undo().unwrap();

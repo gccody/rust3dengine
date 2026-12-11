@@ -201,7 +201,7 @@ pub fn index_symbols<C>(
     let mut index = check::index_symbols(&graph, registry);
     index
         .occurrences
-        .sort_by(|a, b| (a.span.start, a.span.end).cmp(&(b.span.start, b.span.end)));
+        .sort_by_key(|o| (o.span.start, o.span.end));
     // The checker visits some names twice (an assignment target is
     // resolved as a place and as a value): keep one occurrence each.
     index

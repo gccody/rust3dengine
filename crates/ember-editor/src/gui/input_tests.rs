@@ -1030,3 +1030,137 @@ fn an_open_script_is_checked_again_when_a_module_it_imports_changes() {
     h.idle();
     assert_eq!(errors(&h), 0);
 }
+
+/// The bounding box of the script editor's text (the galley of `text`).
+fn code_rect(h: &Harness, text: &str) -> egui::Rect {
+    h.texts()
+        .iter()
+        .filter(|(t, _)| t == text)
+        .map(|(_, r)| *r)
+        .next()
+        .unwrap_or_else(|| panic!("the script text is not drawn: {:?}", h.texts()))
+}
+
+#[test]
+fn hovering_a_name_while_paused_shows_its_value() {
+    let mut h = game_with_breakpoint();
+    h.core.tick(1.0 / 60.0);
+    assert!(h.core.is_debug_paused());
+    for _ in 0..3 {
+        h.idle();
+    }
+    // `count` on line 1 ("var count: int = 0"); the code is monospace.
+    let code = code_rect(&h, COUNTER);
+    let widest = COUNTER.lines().map(str::len).max().unwrap() as f32;
+    let char_w = code.width() / widest;
+    let at = Pos2::new(code.min.x + 6.5 * char_w, code.min.y + 5.0);
+    h.hover(at);
+    for _ in 0..40 {
+        h.idle();
+    }
+    let tip: Vec<&str> = h
+        .texts()
+        .iter()
+        .filter(|(_, r)| r.min.y > at.y)
+        .map(|(t, _)| t.as_str())
+        .collect();
+    assert!(
+        tip.windows(4).any(|w| w == ["count", "int", "=", "0"]),
+        "value tooltip missing: {tip:?}"
+    );
+    assert!(
+        h.find_containing("go to definition").is_none(),
+        "the value replaces the symbol tooltip while paused"
+    );
+    // A watch over a name this line cannot see is quietly "not in scope";
+    // a real mistake stays an error.
+    h.core
+        .set_watches(vec!["count".into(), "dt2".into(), "count.x".into()])
+        .unwrap();
+    h.ui.focus_tab(Tab::Debug);
+    h.hover(Pos2::new(1.0, 1.0));
+    h.idle();
+    h.idle();
+    assert_eq!(
+        h.texts_containing("not in scope").len(),
+        1,
+        "{:?}",
+        h.texts()
+    );
+    assert!(h.find_containing("count.x").is_some());
+}
+
+#[test]
+fn the_gutter_menu_makes_conditional_breakpoints_and_logpoints() {
+    let mut h = Harness::new();
+    h.core
+        .write_script("scripts/c.spk", COUNTER, false)
+        .unwrap();
+    super::script_editor::open_at(&mut h.core, &mut h.ui, "scripts/c.spk", None);
+    for _ in 0..3 {
+        h.idle();
+    }
+    let panel = h.panel(&Tab::Script("scripts/c.spk".into()));
+    let line3 = h
+        .find_in("3", panel)
+        .expect("line number 3 in the gutter")
+        .center();
+    let menu_below = |h: &Harness, label: &str| {
+        h.find_containing(label)
+            .unwrap_or_else(|| panic!("no `{label}` in {:?}", h.texts()))
+            .center()
+    };
+    // Right-click the line number: add a conditional breakpoint.
+    h.click_with(line3, PointerButton::Secondary);
+    h.idle();
+    let item = menu_below(&h, "Add Conditional Breakpoint");
+    h.click(item);
+    h.idle();
+    assert!(
+        matches!(h.ui.dialog, Some(super::state::Dialog::Breakpoint(_))),
+        "{:?}",
+        h.ui.dialog
+    );
+    h.type_text("count == 2");
+    h.idle();
+    let ok = h.find("OK").expect("OK button").center();
+    h.click(ok);
+    h.idle();
+    assert!(h.ui.dialog.is_none());
+    let rule = h.core.breakpoint_rule("scripts/c.spk", 3).cloned();
+    assert_eq!(
+        rule.and_then(|r| r.condition).as_deref(),
+        Some("count == 2")
+    );
+    assert!(h.core.breakpoints_in("scripts/c.spk").contains(&3));
+    // The same menu now edits it, and can make it a logpoint.
+    h.click_with(line3, PointerButton::Secondary);
+    h.idle();
+    assert!(h.find_containing("Edit Breakpoint").is_some());
+    let item = menu_below(&h, "Add Logpoint");
+    h.click(item);
+    h.idle();
+    let message = h
+        .find_containing("hit by {other.name}")
+        .expect("the message field of a logpoint")
+        .center();
+    h.click(message);
+    h.type_text("count is {count}");
+    h.idle();
+    let ok = h.find("OK").expect("OK button").center();
+    h.click(ok);
+    h.idle();
+    let rule = h.core.breakpoint_rule("scripts/c.spk", 3).cloned().unwrap();
+    assert_eq!(rule.condition.as_deref(), Some("count == 2"));
+    assert_eq!(rule.log.as_deref(), Some("count is {count}"));
+    // The Breakpoints list describes it.
+    h.ui.focus_tab(Tab::Debug);
+    h.idle();
+    h.idle();
+    assert!(
+        h.find_containing("when count == 2 · logs \"count is {count}\"")
+            .is_some(),
+        "{:?}",
+        h.texts()
+    );
+}

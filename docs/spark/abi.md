@@ -746,7 +746,7 @@ impl<C> Module<C> {
 }
 
 pub enum CallOutcome<T> { Done(T), Paused }
-pub enum Resume { Continue, StepInto, StepOver, StepOut }
+pub enum Resume { Continue, StepInto, StepOver, StepOut, Skip }
 
 impl<C> Instance<C> {
     pub fn call_hook_debuggable(&mut self, vm: &mut Vm, hook: HookId, args: &[Value], ctx: &mut C)
@@ -796,6 +796,13 @@ impl<C> HostRegistry<C> {
   `Continue`. A breakpoint hit while stepping reports `PauseReason::Breakpoint`.
   Any pause ends the pending step, and stepping from an error pause (which
   fails the call) leaves no step behind.
+* **Skipping a breakpoint.** `Resume::Skip` goes on as if the breakpoint
+  had not been there: the step (or pause request) pending when it hit stays
+  pending, and when that step would have stopped on the same line the call
+  stays paused, now with `PauseReason::Step`. Hosts implement conditional
+  breakpoints, hit counts and logpoints with it (evaluate on
+  `PauseReason::Breakpoint`, then `Skip`). For any other pause it is
+  `Continue`.
 * **Pause on error.** With `set_pause_on_error(true)` a runtime fault
   (including budget and memory faults) pauses *before* the frames are
   unwound, with `PauseReason::Error(err)`, so the faulting frame's locals

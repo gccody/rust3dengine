@@ -62,6 +62,18 @@ const SUPPORTED: &str = "watches read variables, fields, entity properties (`oth
 /// (a destroyed entity, say).
 pub type PropertyReader<'a> = dyn FnMut(&Value, &str) -> Option<Result<Value, String>> + 'a;
 
+/// Start of the error for a name that is not in scope at the paused line
+/// (see [`is_unknown_name`]).
+pub const UNKNOWN_NAME: &str = "no variable named";
+
+/// Did a watch fail only because a name it uses is not in scope here (a
+/// local of another function, a variable declared further down)?
+/// Debuggers show such watches as "not in scope" rather than as errors.
+#[must_use]
+pub fn is_unknown_name(error: &str) -> bool {
+    error.starts_with(UNKNOWN_NAME)
+}
+
 /// Evaluates a watch expression. `lookup` resolves a variable name (locals,
 /// globals, `self`); `property` reads host properties. See the module
 /// documentation for what is supported.
@@ -665,7 +677,7 @@ impl Evaluator<'_, '_> {
                 } else if self.enum_named(name).is_some() {
                     format!("`{name}` is an enum: use `{name}.<variant>`")
                 } else {
-                    format!("no variable named `{name}`")
+                    format!("{UNKNOWN_NAME} `{name}`")
                 }
             }),
             Node::Member(recv, field) => {

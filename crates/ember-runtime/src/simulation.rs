@@ -483,6 +483,19 @@ impl Simulation {
         self.scripts.set_breakpoints(path, lines)
     }
 
+    /// Replaces the conditions, hit counts and logpoints of one script's
+    /// breakpoints, by line.
+    ///
+    /// # Errors
+    /// An invalid rule; nothing changes.
+    pub fn set_breakpoint_rules(
+        &mut self,
+        path: &str,
+        rules: &std::collections::BTreeMap<u32, crate::scripts::BreakpointRule>,
+    ) -> Result<(), String> {
+        self.scripts.set_breakpoint_rules(path, rules)
+    }
+
     /// Every breakpoint, by script path.
     pub fn breakpoints(&self) -> std::collections::BTreeMap<String, Vec<u32>> {
         self.scripts.breakpoints()
