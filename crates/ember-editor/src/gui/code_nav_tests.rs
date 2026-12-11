@@ -176,6 +176,23 @@ fn ctrl_g_goes_to_a_line_in_the_script_not_the_scene() {
         super::script_editor::cursor_line(&h.ctx, &h.ui, MAIN),
         Some(4)
     );
+    assert_eq!(
+        h.ui.scripts[MAIN].text, MAIN_SRC,
+        "Enter only jumps: the editor does not get it as a new line"
+    );
+    // Escape closes the bar without jumping or typing.
+    h.key(Key::G, Modifiers::COMMAND);
+    h.idle();
+    h.type_text("2");
+    h.key(Key::Escape, Modifiers::NONE);
+    h.idle();
+    h.idle();
+    assert!(h.ui.scripts[MAIN].goto_line.is_none());
+    assert_eq!(h.ui.scripts[MAIN].text, MAIN_SRC);
+    assert_eq!(
+        super::script_editor::cursor_line(&h.ctx, &h.ui, MAIN),
+        Some(4)
+    );
 }
 
 #[test]

@@ -37,7 +37,8 @@ shortly before it.
 
 ## The Profiler window
 
-**View → Profiler** (or "profiler" in the command palette, Ctrl+K) opens the editor's
+**View → Profiler** (or "profiler" in the command palette: Ctrl+K, or the palette key of your
+keymap preset) opens the editor's
 Profiler, docked below the scene view. It works like Unity's Profiler or Godot's Debugger →
 Profiler:
 

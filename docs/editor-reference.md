@@ -205,8 +205,13 @@ Tick **Time every function** to also time each Spark function a hook calls
 
 ## Commands and shortcuts
 
-Every command is in the menus and in the command palette (**Ctrl+K**), which
-also finds files, entities and components to add to the selection. It knows
+Every command is in the menus and in the command palette, which also finds
+files, entities and components to add to the selection. Keys depend on the
+keymap preset (**Help → Keyboard Shortcuts**); this guide names the
+**Ember** preset's. The palette opens with **Ctrl+K** or **F1** (Ember and
+Unity), **Ctrl+Shift+P** or **F1** (Godot) and **Ctrl+P** or **Ctrl+K**
+(Unreal); every menu shows the keys in use, and when they differ from the
+guide's the documentation window lists yours above each page. It knows
 the names other engines use: "profiler" finds the Profiler, "fps" the
 statistics overlay, "outliner" the hierarchy, "build" the export, "toolbox" the Starter
 Content.
@@ -247,8 +252,13 @@ gives them back to the editor.
 
 ## Saving and recovery
 
-* **Ctrl+S** saves the scene (and, in a script tab, the script). The editor
-  asks before closing if you have unsaved changes. The dot after the scene
+* **Ctrl+S** saves the active document: the script in a script tab,
+  otherwise the scene (or the prefab you are editing). **File → Save All**
+  (**Ctrl+Alt+S**; Godot preset **Ctrl+Shift+Alt+S**, Unreal preset
+  **Ctrl+Shift+S**, where Save As moves to Ctrl+Alt+S) saves every
+  modified script and the scene. While a script tab is active and the
+  scene has unsaved changes, the status bar says so. The editor asks
+  before closing if you have unsaved changes. The dot after the scene
   name means unsaved changes; undoing back to the saved state clears it.
 * If the scene changes on disk while you have unsaved changes (another
   program, a teammate, a version-control update), a banner offers

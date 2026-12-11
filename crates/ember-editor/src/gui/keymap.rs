@@ -429,6 +429,8 @@ pub fn preset_bindings(preset: KeymapPreset, cmd: Command) -> Vec<KeyboardShortc
             Command::DebugContinue => vec![k(none, Key::F12), k(none, Key::F5)],
             Command::DebugPause => Vec::new(),
             Command::Palette => vec![k(ctrl | Modifiers::SHIFT, Key::P), k(none, Key::F1)],
+            // Godot's "Save All Scenes".
+            Command::SaveAll => vec![k(ctrl | Modifiers::SHIFT | Modifiers::ALT, Key::S)],
             Command::ToggleSpace => vec![k(none, Key::T)],
             Command::ToolResize => Vec::new(),
             Command::ToggleSnap => vec![k(none, Key::Y)],
@@ -444,6 +446,9 @@ pub fn preset_bindings(preset: KeymapPreset, cmd: Command) -> Vec<KeyboardShortc
             Command::ToggleSpace => vec![k(ctrl, Key::Backtick)],
             // Unreal's Ctrl+P finds assets; the palette finds those too.
             Command::Palette => vec![k(ctrl, Key::P), k(ctrl, Key::K)],
+            // Unreal's Save All and Save Current As.
+            Command::SaveAll => vec![k(ctrl | Modifiers::SHIFT, Key::S)],
+            Command::SaveAs => vec![k(ctrl | Modifiers::ALT, Key::S)],
             _ => ember_bindings(cmd),
         },
     }
@@ -857,6 +862,41 @@ fn keymap_id() -> egui::Id {
 fn default_keymap() -> Arc<Keymap> {
     static DEFAULT: OnceLock<Arc<Keymap>> = OnceLock::new();
     DEFAULT.get_or_init(|| Arc::new(Keymap::default())).clone()
+}
+
+/// The commands the guides name by key (the palette, saving, playing,
+/// undo): what [`guide_key_differences`] compares.
+pub const GUIDE_COMMANDS: &[Command] = &[
+    Command::Palette,
+    Command::Save,
+    Command::SaveAll,
+    Command::PlayToggle,
+    Command::Stop,
+    Command::Undo,
+    Command::Redo,
+    Command::Duplicate,
+    Command::Frame,
+];
+
+/// The [`GUIDE_COMMANDS`] whose first key in `keymap` differs from the
+/// Ember preset's, the keys the documentation names: (command, the key in
+/// use or "no key", the key the guides name). The documentation window
+/// lists them so a Godot, Unity or Unreal user (or one who remapped) reads
+/// their own keys next to the guide's.
+pub fn guide_key_differences(
+    ctx: &egui::Context,
+    keymap: &Keymap,
+) -> Vec<(Command, String, String)> {
+    let ember = default_keymap();
+    GUIDE_COMMANDS
+        .iter()
+        .filter_map(|&cmd| {
+            let guide = ember.primary_text(ctx, cmd)?;
+            let mine = keymap.primary_text(ctx, cmd);
+            (mine.as_deref() != Some(guide.as_str()))
+                .then(|| (cmd, mine.unwrap_or_else(|| "no key".into()), guide))
+        })
+        .collect()
 }
 
 /// Makes `keymap` the one every menu, tooltip and shortcut uses.

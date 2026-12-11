@@ -2005,6 +2005,13 @@ fn goto_line_bar(u: &mut Ui, doc: &mut ScriptDoc, editor: egui::Id) -> Option<(u
         });
     if close || target.is_some() {
         doc.goto_line = None;
+        // The code editor takes the keyboard back in this frame and is
+        // drawn after the bar: it must not see the Enter (a new line at
+        // the caret) or the Escape that closed the bar.
+        u.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+        });
         u.memory_mut(|m| m.request_focus(editor));
     }
     target

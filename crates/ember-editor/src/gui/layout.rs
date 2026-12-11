@@ -329,6 +329,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             });
             m.separator();
             commands::menu_item(m, Command::Save, core, ui);
+            commands::menu_item(m, Command::SaveAll, core, ui);
             commands::menu_item(m, Command::SaveAs, core, ui);
             commands::menu_item(m, Command::ReloadFromDisk, core, ui);
             commands::menu_item(m, Command::RecoverWork, core, ui);
@@ -758,7 +759,7 @@ pub fn status_hint(ctx: &egui::Context, core: &EditorCore, ui: &UiState) -> Stri
     }
 }
 
-fn status_bar(u: &mut Ui, core: &EditorCore, ui: &UiState) {
+fn status_bar(u: &mut Ui, core: &EditorCore, ui: &UiState, unsaved_note: Option<String>) {
     u.horizontal(|u| {
         match &ui.status {
             Some((msg, err, at)) if at.elapsed().as_secs() < 6 => {
@@ -801,6 +802,15 @@ fn status_bar(u: &mut Ui, core: &EditorCore, ui: &UiState) {
                 );
                 u.separator();
             }
+            // Save in a script tab saves only the script: say when the
+            // scene still has unsaved changes.
+            if let Some(note) = unsaved_note {
+                u.label(RichText::new(note).small().color(PALETTE.warning))
+                    .on_hover_text(
+                        "Save in the Scene view saves the scene; Save All saves the scene and every script",
+                    );
+                u.separator();
+            }
             let n = core.selection.len();
             if n > 0 {
                 u.label(
@@ -817,6 +827,29 @@ fn status_bar(u: &mut Ui, core: &EditorCore, ui: &UiState) {
             );
         });
     });
+}
+
+/// The status bar's "scene has unsaved changes" note, shown while a script
+/// tab is active (Save there saves only the script) and the scene (or the
+/// prefab being edited) has unsaved changes.
+pub fn unsaved_scene_note(
+    ctx: &egui::Context,
+    core: &EditorCore,
+    ui: &mut UiState,
+) -> Option<String> {
+    if commands::active_script(ui).is_none() || !core.has_unsaved_changes() {
+        return None;
+    }
+    let what = if core.prefab_mode().is_some() {
+        "prefab"
+    } else {
+        "scene"
+    };
+    let key = super::keymap::current(ctx).primary_text(ctx, Command::SaveAll);
+    Some(match key {
+        Some(k) => format!("\u{25CF} {what} has unsaved changes ({k}: Save All)"),
+        None => format!("\u{25CF} {what} has unsaved changes"),
+    })
 }
 
 /// The status bar's note about models loading (and textures compressing) in the
@@ -928,13 +961,14 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
                 .inner_margin(egui::Margin::symmetric(8, 4)),
         )
         .show(root, |u| menu_bar(u, core, ui));
+    let unsaved_note = unsaved_scene_note(root.ctx(), core, ui);
     egui::Panel::bottom("status")
         .frame(
             egui::Frame::new()
                 .fill(PALETTE.bg_deep)
                 .inner_margin(egui::Margin::symmetric(10, 3)),
         )
-        .show(root, |u| status_bar(u, core, ui));
+        .show(root, |u| status_bar(u, core, ui, unsaved_note));
     if core.prefab_mode().is_some() {
         egui::Panel::top("prefab_mode")
             .frame(

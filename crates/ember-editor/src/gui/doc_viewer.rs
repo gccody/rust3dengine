@@ -831,6 +831,32 @@ pub fn new_script(core: &mut EditorCore, ui: &mut UiState, code: &str) {
     }
 }
 
+/// The note above a page when the keymap in use (another preset, or
+/// remapped keys) differs from the Ember keys the guides name, listing
+/// the user's own keys: "Your keys differ from the guides': Command
+/// Palette Ctrl+Shift+P (guide: Ctrl+K) · …".
+pub fn keys_note(ctx: &egui::Context) -> Option<String> {
+    let map = super::keymap::current(ctx);
+    let diffs = super::keymap::guide_key_differences(ctx, &map);
+    if diffs.is_empty() {
+        return None;
+    }
+    let list = diffs
+        .iter()
+        .map(|(cmd, mine, guide)| {
+            format!(
+                "{} {mine} (guide: {guide})",
+                cmd.label().trim_end_matches('…')
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    Some(format!(
+        "{}  The guides name the Ember preset's keys; yours differ: {list}",
+        icons::KEYBOARD
+    ))
+}
+
 /// Draws the documentation window (when open). Returns the code of a block
 /// whose "New script" button was clicked (the caller creates the script,
 /// see [`new_script`]).
@@ -882,6 +908,9 @@ pub fn show(ctx: &egui::Context, core: &EditorCore, ui: &mut UiState) -> Option<
                         .color(PALETTE.text_faint),
                 );
             });
+            if let Some(note) = keys_note(ctx) {
+                u.label(RichText::new(note).small().color(PALETTE.warning));
+            }
             u.horizontal_wrapped(|u| {
                 let headings: Vec<(usize, u8, String)> = viewer
                     .blocks
@@ -1619,6 +1648,29 @@ mod tests {
             "selected text copied: {:?}",
             h.clipboard
         );
+    }
+
+    #[test]
+    fn the_page_names_the_users_own_keys_when_the_preset_differs() {
+        let mut h = harness_with_sample();
+        assert!(
+            h.find_containing("yours differ").is_none(),
+            "no note with the Ember keys"
+        );
+        h.ui.prefs.keymap.preset = crate::gui::keymap::KeymapPreset::Godot;
+        h.idle();
+        h.idle();
+        let note = h
+            .texts_containing("yours differ")
+            .into_iter()
+            .next()
+            .expect("the note is drawn");
+        assert!(
+            note.contains("Command Palette Ctrl+Shift+P (guide: Ctrl+K)"),
+            "{note}"
+        );
+        assert!(note.contains("Save All Ctrl+Alt+Shift+S"), "{note}");
+        assert!(!note.contains("Undo"), "same keys are not listed: {note}");
     }
 
     #[test]

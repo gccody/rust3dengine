@@ -402,6 +402,63 @@ fn clicking_into_a_script_takes_the_keyboard_back_from_the_game() {
     );
 }
 
+#[test]
+fn save_saves_the_active_document_and_save_all_saves_everything() {
+    let mut h = Harness::new();
+    h.core
+        .write_script("scripts/s.spk", "var n: int = 0\n", false)
+        .unwrap();
+    h.core.create_entity("Edited", None, None).unwrap();
+    assert!(h.core.has_unsaved_changes());
+    super::script_editor::open(&mut h.core, &mut h.ui, "scripts/s.spk");
+    h.idle();
+    h.idle();
+    let line = h.find_containing("var n").expect("script text");
+    h.click(line.center());
+    h.key(Key::End, Modifiers::NONE);
+    h.type_text(" // edited");
+    // Ctrl+S in the script saves the script only.
+    h.key(Key::S, Modifiers::COMMAND);
+    let saved = std::fs::read_to_string(h.core.project_dir.join("scripts/s.spk")).unwrap();
+    assert!(saved.contains("// edited"), "{saved:?}");
+    assert!(
+        h.core.has_unsaved_changes(),
+        "Save in a script tab left the scene alone"
+    );
+    h.idle();
+    assert!(
+        h.find_containing("scene has unsaved changes").is_some(),
+        "the status bar says the scene is unsaved"
+    );
+    assert!(
+        h.find_containing("Ctrl+Alt+S: Save All").is_some(),
+        "the note names the Save All key"
+    );
+    // Save All (Ctrl+Alt+S) saves the scene and any modified script.
+    h.type_text(" again");
+    h.key(Key::S, Modifiers::COMMAND | Modifiers::ALT);
+    assert!(!h.core.has_unsaved_changes(), "Save All saved the scene");
+    let saved = std::fs::read_to_string(h.core.project_dir.join("scripts/s.spk")).unwrap();
+    assert!(
+        saved.contains("again"),
+        "Save All saved the script: {saved:?}"
+    );
+    assert!(super::script_editor::dirty_scripts(&h.ui).is_empty());
+    h.idle();
+    assert!(h.find_containing("scene has unsaved changes").is_none());
+    // Ctrl+S with the Scene view focused saves the scene.
+    h.core.create_entity("Edited again", None, None).unwrap();
+    h.ui.focus_tab(Tab::Scene);
+    h.idle();
+    h.idle();
+    assert!(
+        h.find_containing("scene has unsaved changes").is_none(),
+        "no note outside script tabs"
+    );
+    h.key(Key::S, Modifiers::COMMAND);
+    assert!(!h.core.has_unsaved_changes(), "Ctrl+S saved the scene");
+}
+
 /// Opens `scripts/e.spk` with `text`, focuses the editor and starts a new
 /// line after the first one.
 fn script_at_end(text: &str) -> Harness {

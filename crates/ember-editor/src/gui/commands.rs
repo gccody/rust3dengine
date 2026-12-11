@@ -30,6 +30,9 @@ use crate::gizmo::{GizmoMode, GizmoSpace};
 pub enum Command {
     /// Save the scene (or the focused script).
     Save,
+    /// Save every modified script and the scene (or the prefab being
+    /// edited).
+    SaveAll,
     /// Save the scene under a new path.
     SaveAs,
     /// Replace the open document with its file on disk (undoable).
@@ -270,6 +273,7 @@ impl Command {
     /// Every command, in palette order.
     pub const ALL: &'static [Command] = &[
         Command::Save,
+        Command::SaveAll,
         Command::SaveAs,
         Command::ReloadFromDisk,
         Command::RecoverWork,
@@ -422,6 +426,7 @@ impl Command {
     pub fn label(self) -> &'static str {
         match self {
             Command::Save => "Save",
+            Command::SaveAll => "Save All",
             Command::SaveAs => "Save Scene As…",
             Command::ReloadFromDisk => "Reload from Disk",
             Command::RecoverWork => "Recover Unsaved Work…",
@@ -661,7 +666,7 @@ impl Command {
     /// Icon shown in menus and the palette.
     pub fn icon(self) -> &'static str {
         match self {
-            Command::Save | Command::SaveAs => icons::FLOPPY_DISK,
+            Command::Save | Command::SaveAll | Command::SaveAs => icons::FLOPPY_DISK,
             Command::ReloadFromDisk => icons::ARROW_CLOCKWISE,
             Command::RecoverWork => icons::ARROW_COUNTER_CLOCKWISE,
             Command::NewScene => icons::FILE_PLUS,
@@ -775,6 +780,7 @@ impl Command {
         let k = |m: Modifiers, key: Key| Some(KeyboardShortcut::new(m, key));
         match self {
             Command::Save => k(c, Key::S),
+            Command::SaveAll => k(c | Modifiers::ALT, Key::S),
             Command::SaveAs => k(cs, Key::S),
             Command::NewScene => k(c, Key::N),
             Command::Export => k(cs, Key::B),
@@ -1163,6 +1169,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
     }
     match cmd {
         Command::Save => save(core, ui),
+        Command::SaveAll => save_all(core, ui),
         Command::SaveAs => ui.dialog = Some(Dialog::SaveAs(core.scene_path.clone())),
         Command::ReloadFromDisk => {
             let r = core.reload_from_disk();
@@ -1828,18 +1835,14 @@ pub fn default_export_dir(core: &EditorCore) -> String {
     }
 }
 
-/// Saves the scene, or the focused script document.
+/// Saves the active document: the focused script, else the scene (or the
+/// prefab being edited). Like every code editor, Save in a script tab
+/// leaves the scene alone (the status bar says when it has unsaved
+/// changes); [`save_all`] saves everything.
 pub fn save(core: &mut EditorCore, ui: &mut UiState) {
     if let Some((_, Tab::Script(path))) = ui.dock.find_active_focused().map(|(r, t)| (r, t.clone()))
     {
         super::script_editor::save(core, ui, &path);
-        // Saving from a script tab also saves a modified scene: users
-        // expect Ctrl+S to leave nothing behind (and `scene.load` in a game
-        // reads the file on disk).
-        if core.has_unsaved_changes() && !core.is_playing() {
-            let r = core.save_scene(None);
-            super::data_safety::report_save(core, ui, r, None, |p| format!("Saved {path} and {p}"));
-        }
         return;
     }
     if core.is_playing() {
@@ -1848,6 +1851,39 @@ pub fn save(core: &mut EditorCore, ui: &mut UiState) {
     }
     let r = core.save_scene(None);
     super::data_safety::report_save(core, ui, r, None, |p| format!("Saved {p}"));
+}
+
+/// Saves every modified script and the scene (or the prefab being edited)
+/// when it has unsaved changes (not while playing).
+pub fn save_all(core: &mut EditorCore, ui: &mut UiState) {
+    let scripts = super::script_editor::dirty_scripts(ui);
+    for p in &scripts {
+        super::script_editor::save(core, ui, p);
+    }
+    let saved = scripts.len() - super::script_editor::dirty_scripts(ui).len();
+    let scripts_text = match saved {
+        0 => String::new(),
+        1 => "1 script".to_string(),
+        n => format!("{n} scripts"),
+    };
+    if core.has_unsaved_changes() {
+        if core.is_playing() {
+            ui.error("Stop play mode before saving the scene");
+            return;
+        }
+        let r = core.save_scene(None);
+        super::data_safety::report_save(core, ui, r, None, |p| {
+            if scripts_text.is_empty() {
+                format!("Saved {p}")
+            } else {
+                format!("Saved {scripts_text} and {p}")
+            }
+        });
+    } else if saved > 0 {
+        ui.status(format!("Saved {scripts_text}"));
+    } else if scripts.is_empty() {
+        ui.status("Everything is saved");
+    }
 }
 
 /// Runs `action` now, or asks first when the scene has unsaved changes.

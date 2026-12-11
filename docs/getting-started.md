@@ -63,7 +63,10 @@ Four things worth knowing from the start:
 
 * **Ctrl+Z** undoes anything, **Ctrl+S** saves.
 * **Ctrl+K** opens the command palette: type what you want ("sphere",
-  "export", "gravity") instead of hunting through menus.
+  "export", "gravity") instead of hunting through menus. (This guide names
+  the default keys; with the Godot, Unity or Unreal keymap preset chosen in
+  **Help → Keyboard Shortcuts** the menus show yours, and the palette is
+  Ctrl+Shift+P in Godot and Ctrl+P in Unreal.)
 * **Play** (the triangle at the top, or **Ctrl+P** / **F5**) runs the game
   inside the editor; press it again (or **Shift+F5**) to stop, and everything
   goes back to how it was.
@@ -516,8 +519,10 @@ next.
 
 ## 11. Save and share
 
-* **Ctrl+S** saves the scene (and, in a script tab, the script). The dot
-  after the scene name means unsaved changes; the editor asks before closing
+* **Ctrl+S** saves what you are working on: the script in a script tab,
+  otherwise the scene. **File → Save All** (**Ctrl+Alt+S**) saves both; the
+  status bar reminds you when the scene is unsaved while you edit a
+  script. The dot after the scene name means unsaved changes; the editor asks before closing
   if there are any. Unsaved work is also copied aside every 30 seconds: if
   the editor crashes, the next start offers to **Restore** it.
 * **File → Export Game…** builds a standalone game that runs without the
