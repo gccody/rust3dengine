@@ -226,6 +226,8 @@ pub enum Command {
     ShowDebug,
     /// Show the Profiler window (frame timeline, call tree, hot spots).
     ShowProfiler,
+    /// Show the Undo History panel (every step; click one to go back to it).
+    ShowHistory,
     /// Start or stop recording profiler frames.
     ProfilerRecord,
     /// Save the recorded profiler frames as a Chrome/Perfetto trace.
@@ -389,6 +391,7 @@ impl Command {
         Command::ShowConsole,
         Command::ShowDebug,
         Command::ShowProfiler,
+        Command::ShowHistory,
         Command::ProfilerRecord,
         Command::ProfilerExport,
         Command::Find,
@@ -518,6 +521,7 @@ impl Command {
             Command::DebugToggleBreakpoint => "Toggle Breakpoint",
             Command::ShowDebug => "Show Debugger",
             Command::ShowProfiler => "Profiler",
+            Command::ShowHistory => "Undo History",
             Command::ProfilerRecord => "Start/Stop Profiler Recording",
             Command::ProfilerExport => "Export Profiler Trace",
             Command::Find => "Find in Script…",
@@ -621,6 +625,14 @@ impl Command {
             ],
             Command::ShowConsole => &["log", "output", "errors", "messages"],
             Command::ShowDebug => &["breakpoints", "watch", "call stack", "variables"],
+            Command::ShowHistory => &[
+                "history",
+                "undo list",
+                "undo steps",
+                "go back",
+                "revert to",
+                "edit history",
+            ],
             Command::ShowProfiler => &[
                 "profiler",
                 "profiling",
@@ -746,6 +758,7 @@ impl Command {
             Command::DebugToggleBreakpoint => icons::RECORD,
             Command::ShowDebug => icons::BUG,
             Command::ShowProfiler => icons::CHART_BAR,
+            Command::ShowHistory => icons::CLOCK,
             Command::ProfilerRecord => icons::RECORD,
             Command::ProfilerExport => icons::EXPORT,
             Command::Find | Command::FindInFiles => icons::MAGNIFYING_GLASS,
@@ -1247,6 +1260,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
                 l.as_ref().map(|l| format!("Redid {l}")).unwrap_or_default()
             });
         }
+        Command::ShowHistory => ui.focus_tab(Tab::History),
         Command::Copy => copy_selection(core, ui, ctx),
         Command::Cut => cut_selection(core, ui, ctx),
         Command::Paste => paste(core, ui, ctx, None),

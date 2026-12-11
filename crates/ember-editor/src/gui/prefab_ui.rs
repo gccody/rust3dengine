@@ -463,9 +463,58 @@ fn overrides_list(
     });
 }
 
-/// The override strip at the top of a component card, if `kind` of `id` is
-/// overridden. Returns the requested actions.
-pub fn override_strip(
+/// What the override badge of a component card says: the short label and
+/// the whole story for its tooltip. `None` when `kind` of `id` is as in the
+/// prefab.
+pub fn override_badge_text(
+    id: EntityId,
+    kind: ComponentKind,
+    list: &[OverrideInfo],
+) -> Option<(String, String)> {
+    let o = list
+        .iter()
+        .find(|o| o.entity == Some(id) && o.component.as_deref() == Some(kind.name()))?;
+    Some(match &o.kind {
+        OverrideKind::Modified { fields } => {
+            // As the rows are labelled ("Swing degrees").
+            let mut names: Vec<String> = fields
+                .iter()
+                .map(|f| {
+                    let l = row_label(kind.name(), f);
+                    let mut c = l.chars();
+                    c.next()
+                        .map(|first| first.to_uppercase().chain(c).collect())
+                        .unwrap_or(l)
+                })
+                .collect();
+            names.dedup();
+            let short = match names.len() {
+                1 => "Overridden".to_string(),
+                n => format!("{n} overridden"),
+            };
+            (
+                short,
+                format!(
+                    "Overridden in this instance: {}.\nThe fields are marked; right-click one to apply or revert it alone.",
+                    names.join(", ")
+                ),
+            )
+        }
+        OverrideKind::Added => (
+            "Added here".to_string(),
+            "This component was added in this instance (the prefab has none).".to_string(),
+        ),
+        _ => ("Overridden".to_string(), describe(o)),
+    })
+}
+
+/// The override badge in the header of a component card of a prefab
+/// instance, with apply and revert buttons, if `kind` of `id` is
+/// overridden. In the header row (laid out right to left), so it never
+/// moves the card's fields and never needs truncating: the full list is in
+/// its tooltip and on the fields themselves. Returns the requested
+/// actions.
+pub fn override_badge(
     u: &mut Ui,
     id: EntityId,
     key: &str,
@@ -473,60 +522,45 @@ pub fn override_strip(
     list: &[OverrideInfo],
 ) -> Vec<PrefabAction> {
     let mut actions = Vec::new();
-    let Some(o) = list
-        .iter()
-        .find(|o| o.entity == Some(id) && o.component.as_deref() == Some(kind.name()))
-    else {
+    let Some((short, tip)) = override_badge_text(id, kind, list) else {
         return actions;
     };
-    let text = match &o.kind {
-        OverrideKind::Modified { fields } => {
-            let f: Vec<String> = fields.iter().map(|f| field_name(kind.name(), f)).collect();
-            format!(
-                "Overridden: {} (right-click a field to apply or revert it alone)",
-                f.join(", ")
-            )
-        }
-        OverrideKind::Added => "Added in this instance".to_string(),
-        _ => describe(o),
-    };
-    egui::Frame::new()
-        .fill(PALETTE.prefab.gamma_multiply(0.12))
-        .corner_radius(3)
-        .inner_margin(egui::Margin::symmetric(6, 2))
-        .show(u, |u| {
-            u.horizontal(|u| {
-                u.label(RichText::new(icons::PACKAGE).small().color(PALETTE.prefab));
-                u.add(
-                    egui::Label::new(RichText::new(text).small().color(PALETTE.prefab)).truncate(),
-                );
-                u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
-                    let revert = u
-                        .small_button(icons::ARROW_COUNTER_CLOCKWISE)
-                        .on_hover_text("Revert this component to the prefab's values");
-                    let apply = u.small_button(icons::ARROW_FAT_UP).on_hover_text(
-                        "Apply this component's values to the prefab (updates all instances)",
-                    );
-                    let target = (Some(key.to_string()), Some(kind));
-                    if revert.clicked() {
-                        actions.push(PrefabAction::Revert {
-                            id,
-                            key: target.0.clone(),
-                            component: target.1,
-                            field: None,
-                        });
-                    }
-                    if apply.clicked() {
-                        actions.push(PrefabAction::Apply {
-                            id,
-                            key: target.0,
-                            component: target.1,
-                            field: None,
-                        });
-                    }
-                });
-            });
+    let target = (Some(key.to_string()), Some(kind));
+    if u.small_button(RichText::new(icons::ARROW_COUNTER_CLOCKWISE).color(PALETTE.prefab))
+        .on_hover_text("Revert this component to the prefab's values")
+        .clicked()
+    {
+        actions.push(PrefabAction::Revert {
+            id,
+            key: target.0.clone(),
+            component: target.1,
+            field: None,
         });
+    }
+    if u.small_button(RichText::new(icons::ARROW_FAT_UP).color(PALETTE.prefab))
+        .on_hover_text("Apply this component's values to the prefab (updates all instances)")
+        .clicked()
+    {
+        actions.push(PrefabAction::Apply {
+            id,
+            key: target.0,
+            component: target.1,
+            field: None,
+        });
+    }
+    egui::Frame::new()
+        .fill(PALETTE.prefab.gamma_multiply(0.15))
+        .corner_radius(3)
+        .inner_margin(egui::Margin::symmetric(5, 1))
+        .show(u, |u| {
+            u.label(
+                RichText::new(format!("{}  {short}", icons::PACKAGE))
+                    .small()
+                    .color(PALETTE.prefab),
+            )
+        })
+        .response
+        .on_hover_text(tip);
     actions
 }
 

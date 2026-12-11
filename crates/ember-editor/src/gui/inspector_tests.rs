@@ -290,3 +290,70 @@ fn a_new_selection_starts_the_inspector_at_the_top() {
     let back = h.find_in("Position", inspector);
     assert!(back.is_none_or(|r| r.min.y < top.min.y - 50.0), "{back:?}");
 }
+
+#[test]
+fn an_override_appearing_does_not_move_the_fields_and_its_badge_is_whole() {
+    let mut h = Harness::with_screen(LAPTOP);
+    h.core
+        .write_script(
+            "scripts/door.spk",
+            "export var swing_degrees: float = 90.0\nexport var slide_height: float = 0.0\nexport var open_time: float = 1.0\nexport var close_after: float = 3.0\nfn on_update(dt: float) {\n}\n",
+            false,
+        )
+        .unwrap();
+    let door = h.core.create_entity("Door", None, None).unwrap();
+    h.core
+        .world
+        .insert(
+            door,
+            Script {
+                path: "scripts/door.spk".into(),
+                ..Script::default()
+            },
+        )
+        .unwrap();
+    let path = h
+        .core
+        .create_prefab(door, "prefabs/door.prefab.ron")
+        .unwrap();
+    let id = h.core.instantiate_prefab(&path, None, None).unwrap();
+    h.core.selection.set(Some(id));
+    h.idle();
+    h.idle();
+    let inspector = h.panel(&Tab::Inspector);
+    let before = h.find_in("Open time", inspector).expect("the row");
+    assert!(h.find_containing("overridden").is_none());
+    // Change three fields (as a drag would, one undo step).
+    h.core.begin_edit("Fields");
+    {
+        let mut s = h.core.world.get_mut::<Script>(id).unwrap();
+        s.fields
+            .insert("swing_degrees".into(), FieldValue::Float(110.0));
+        s.fields
+            .insert("slide_height".into(), FieldValue::Float(1.0));
+        s.fields
+            .insert("close_after".into(), FieldValue::Float(5.0));
+    }
+    h.core.end_edit();
+    h.ui.prefab.invalidate();
+    h.idle();
+    h.idle();
+    let after = h.find_in("Open time", inspector).expect("the row");
+    assert_eq!(before.min.y, after.min.y, "the fields stay where they were");
+    let badge = h
+        .find_containing("3 overridden")
+        .expect("the badge says how many");
+    assert!(
+        inspector.contains(badge.max),
+        "never cut off: {badge:?} in {inspector:?}"
+    );
+    let (_, tip) = super::prefab_ui::override_badge_text(
+        id,
+        ember_runtime::core::ComponentKind::Script,
+        &h.core.prefab_visible_overrides(id).unwrap(),
+    )
+    .unwrap();
+    for name in ["Swing degrees", "Slide height", "Close after"] {
+        assert!(tip.contains(name), "{tip}");
+    }
+}

@@ -41,6 +41,7 @@ impl Tabs<'_> {
             Tab::World => format!("{}  Scene Settings", icons::GLOBE_HEMISPHERE_WEST).into(),
             Tab::Assets => format!("{}  Assets", icons::FOLDER_OPEN).into(),
             Tab::Search => format!("{}  Search", icons::MAGNIFYING_GLASS).into(),
+            Tab::History => format!("{}  Undo History", icons::CLOCK).into(),
             Tab::Library => format!("{}  Starter Content", icons::PACKAGE).into(),
             Tab::Profiler => {
                 let t = format!("{}  Profiler", icons::CHART_BAR);
@@ -153,6 +154,7 @@ impl TabViewer for Tabs<'_> {
             Tab::Console => console::show(u, self.core, self.ui),
             Tab::Debug => debugger::show(u, self.core, self.ui),
             Tab::Search => search_panel::show(u, self.core, self.ui),
+            Tab::History => super::history_panel::show(u, self.core, self.ui),
             Tab::Library => super::library::show(u, self.core, self.ui),
             Tab::Profiler => super::profiler_panel::show(u, self.core, self.ui),
             Tab::Script(p) => {
@@ -410,6 +412,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     m.close();
                 }
             }
+            commands::menu_item(m, Command::ShowHistory, core, ui);
             m.separator();
             for c in [
                 Command::Cut,
@@ -508,6 +511,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 Command::ShowConsole,
                 Command::ShowDebug,
                 Command::ShowProfiler,
+                Command::ShowHistory,
             ] {
                 commands::menu_item(m, c, core, ui);
             }

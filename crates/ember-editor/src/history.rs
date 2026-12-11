@@ -160,15 +160,24 @@ pub fn describe_edit(before: &Snapshot, after: &Snapshot) -> Option<String> {
         };
         let mut out = Vec::new();
         changed_paths(&jb, &ja, &mut Vec::new(), &mut out);
+        let mut named = false;
         for p in out {
             let Some((component, rest)) = p.split_first() else {
                 continue;
             };
-            // Sibling order follows other edits; it names nothing.
-            if component == "sibling_order" {
+            // Sibling order follows other edits, and a prefab instance's
+            // override list follows edits of its members: bookkeeping that
+            // names nothing (an edit of one field of a door in a prefab
+            // instance is "Set Door › Script › Swing", not "Edit 2
+            // objects").
+            if component == "sibling_order" || component == "prefab_instance" {
                 continue;
             }
             changes.insert((component.clone(), rest.to_vec()));
+            named = true;
+        }
+        if !named {
+            continue;
         }
         names.push(
             a.name
@@ -685,6 +694,18 @@ impl History {
     /// Label of the next redo step.
     pub fn redo_label(&self) -> Option<&str> {
         self.redo.last().map(|c| c.label.as_str())
+    }
+
+    /// Labels of the undo steps, oldest first (the last is what Undo
+    /// undoes).
+    pub fn undo_labels(&self) -> Vec<&str> {
+        self.undo.iter().map(|c| c.label.as_str()).collect()
+    }
+
+    /// Labels of the redo steps in the order Redo applies them (the first
+    /// is what Redo redoes).
+    pub fn redo_labels(&self) -> Vec<&str> {
+        self.redo.iter().rev().map(|c| c.label.as_str()).collect()
     }
 
     /// Number of undo steps available.

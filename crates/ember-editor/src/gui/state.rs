@@ -43,6 +43,8 @@ pub enum Tab {
     Profiler,
     /// An animation graph (`.animgraph.ron`) open in the graph editor.
     AnimGraph(String),
+    /// The Undo History: every step, click one to go back to it.
+    History,
 }
 
 impl Tab {
@@ -1135,7 +1137,7 @@ impl UiState {
         }
         let near = match &tab {
             Tab::Script(_) | Tab::AnimGraph(_) | Tab::Scene => Some(Tab::Scene),
-            Tab::Inspector | Tab::World | Tab::Debug => Some(Tab::Inspector),
+            Tab::Inspector | Tab::World | Tab::Debug | Tab::History => Some(Tab::Inspector),
             Tab::Assets | Tab::Console | Tab::Search | Tab::Library | Tab::Profiler => {
                 Some(Tab::Console)
             }

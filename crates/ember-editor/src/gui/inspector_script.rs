@@ -272,12 +272,16 @@ fn fields_ui(
                     c = true;
                 }
             });
+            // No taller than the row, so setting a value never moves the
+            // fields below it.
+            let row_h = u.spacing().interact_size.y;
             if overridden
-                && widgets::icon_button(
-                    u,
-                    icons::ARROW_COUNTER_CLOCKWISE,
-                    "Reset to the script's default",
+                && u.add_sized(
+                    [22.0, row_h],
+                    egui::Button::new(RichText::new(icons::ARROW_COUNTER_CLOCKWISE).size(13.0))
+                        .frame(false),
                 )
+                .on_hover_text("Reset to the script's default")
                 .clicked()
             {
                 entry.fields.remove(&e.name);

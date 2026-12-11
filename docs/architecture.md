@@ -795,7 +795,10 @@ adding one never hides later prefab changes to the others; arrays of objects
 of equal length are compared per element, vectors and colors whole), and the
 prefab entities the instance deleted. While editing, the entities are the
 truth: `PrefabCache::sync_instance` recomputes the overrides after an edit
-(the editor syncs only the instances the edit touched), `rebuild_instance`
+(the editor syncs only the instances the edit touched; before that,
+`EditorCore::align_instance_scripts` gives script fields set back to the
+prefab's value, the script's default included, the prefab's form, so they
+stop being overrides), `rebuild_instance`
 rebuilds the entities from the prefab plus the overrides when a prefab
 changes (added and removed prefab entities propagate, children the instance
 added are kept). Overrides are always computed against the expansion the

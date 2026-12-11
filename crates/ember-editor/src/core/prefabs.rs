@@ -136,6 +136,21 @@ pub(crate) fn sync_touched(
     before: &Snapshot,
     after: &mut Snapshot,
 ) {
+    let changed = changed_entities(before, after);
+    if changed.is_empty() {
+        return;
+    }
+    let roots = instances_touching(world, &changed);
+    for r in prefabs.sync_roots(world, &roots) {
+        if let Ok(rec) = world.record(r) {
+            after.records.insert(r, rec);
+        }
+    }
+}
+
+/// The entities whose records differ between two snapshots (added ones
+/// included).
+fn changed_entities(before: &Snapshot, after: &Snapshot) -> BTreeSet<EntityId> {
     let mut changed: BTreeSet<EntityId> = before
         .records
         .iter()
@@ -148,15 +163,69 @@ pub(crate) fn sync_touched(
             .keys()
             .filter(|id| !before.records.contains_key(id)),
     );
-    if changed.is_empty() {
-        return;
+    changed
+}
+
+/// Script fields of one script entry (`{ path, fields }`): the export
+/// defaults of `path` filled in where the entry has no value.
+fn effective_script_fields(
+    entry: &serde_json::Value,
+    defaults: &[(String, serde_json::Value)],
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut out = entry
+        .get("fields")
+        .and_then(|f| f.as_object())
+        .cloned()
+        .unwrap_or_default();
+    for (name, v) in defaults {
+        out.entry(name.clone()).or_insert_with(|| v.clone());
     }
-    let roots = instances_touching(world, &changed);
-    for r in prefabs.sync_roots(world, &roots) {
-        if let Ok(rec) = world.record(r) {
-            after.records.insert(r, rec);
+    out
+}
+
+/// Makes the script fields of `inst` (an instance's script entry) that
+/// have the same value as in `base` (the prefab's entry for the same
+/// script) also have the same representation: a value the prefab leaves
+/// to the script's default is removed, a default the prefab spells out is
+/// spelled out. Diffing then reports no override for a field the user set
+/// back to the prefab's value. Returns whether `inst` changed.
+pub(crate) fn align_script_entry(
+    inst: &mut serde_json::Value,
+    base: &serde_json::Value,
+    defaults: &[(String, serde_json::Value)],
+) -> bool {
+    let same_script = inst.get("path").is_some() && inst.get("path") == base.get("path");
+    if !same_script {
+        return false;
+    }
+    let inst_eff = effective_script_fields(inst, defaults);
+    let base_eff = effective_script_fields(base, defaults);
+    let base_fields = base.get("fields").and_then(|f| f.as_object()).cloned();
+    let Some(obj) = inst.as_object_mut() else {
+        return false;
+    };
+    let fields = obj
+        .entry("fields")
+        .or_insert_with(|| serde_json::Value::Object(Default::default()));
+    let Some(fields) = fields.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for (name, v) in &base_eff {
+        if inst_eff.get(name) != Some(v) {
+            continue;
+        }
+        match base_fields.as_ref().and_then(|b| b.get(name)) {
+            Some(bv) => {
+                if fields.get(name) != Some(bv) {
+                    fields.insert(name.clone(), bv.clone());
+                    changed = true;
+                }
+            }
+            None => changed |= fields.remove(name).is_some(),
         }
     }
+    changed
 }
 
 /// Renames `root` to `Name (2)`, `Name (3)`, ... if an entity outside the
@@ -633,6 +702,64 @@ impl EditorCore {
             }
             Ok(root)
         })
+    }
+
+    /// After an edit (`before` → `after`): script fields of prefab-instance
+    /// members set back to the prefab's value take the prefab's form (see
+    /// [`align_script_entry`]), so they stop counting as overrides. Records
+    /// of `after` are updated.
+    pub(crate) fn align_instance_scripts(&mut self, before: &Snapshot, after: &mut Snapshot) {
+        let kind = ComponentKind::Script;
+        for id in changed_entities(before, after) {
+            if !self.world.contains(id) || !self.world.has_component(id, kind) {
+                continue;
+            }
+            let Some(m) = membership_of(&self.world, id) else {
+                continue;
+            };
+            let Some(base) = self
+                .prefabs
+                .expand(&m.path)
+                .ok()
+                .and_then(|exp| exp.get(&m.key).and_then(|e| e.record.get_json(kind)))
+                .and_then(Result::ok)
+            else {
+                continue;
+            };
+            let Ok(mut inst) = self.world.get_component_json(id, kind) else {
+                continue;
+            };
+            let defaults = |entry: &serde_json::Value| -> Vec<(String, serde_json::Value)> {
+                let Some(path) = entry.get("path").and_then(|p| p.as_str()) else {
+                    return Vec::new();
+                };
+                self.script_exports(path)
+                    .into_iter()
+                    .filter_map(|e| {
+                        let f = ember_runtime::bindings::value_to_field(&e.default)?;
+                        Some((e.name, serde_json::to_value(f).ok()?))
+                    })
+                    .collect()
+            };
+            let main_defaults = defaults(&inst);
+            let mut changed = align_script_entry(&mut inst, &base, &main_defaults);
+            let more_base = base.get("more").and_then(|m| m.as_array()).cloned();
+            if let (Some(more), Some(more_base)) = (
+                inst.get_mut("more").and_then(|m| m.as_array_mut()),
+                more_base,
+            ) {
+                for (e, b) in more.iter_mut().zip(&more_base) {
+                    let d = defaults(e);
+                    changed |= align_script_entry(e, b, &d);
+                }
+            }
+            if changed
+                && self.world.set_component_json(id, kind, inst).is_ok()
+                && let Ok(rec) = self.world.record(id)
+            {
+                after.records.insert(id, rec);
+            }
+        }
     }
 
     /// The overrides of the instance `id` belongs to.

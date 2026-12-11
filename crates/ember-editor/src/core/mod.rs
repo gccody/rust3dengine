@@ -182,6 +182,15 @@ impl AssetSource for RecordingSource<'_> {
     }
 }
 
+/// The undo history's steps by label (see [`EditorCore::history_steps`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct HistorySteps {
+    /// Steps that are done, oldest first: the last is what Undo undoes.
+    pub done: Vec<String>,
+    /// Steps that can be redone, next first.
+    pub undone: Vec<String>,
+}
+
 /// The editor model.
 pub struct EditorCore {
     /// Project root directory.
@@ -709,6 +718,7 @@ impl EditorCore {
             if rebuilt > 0 || !failed.is_empty() {
                 after = Snapshot::capture(&self.world, &self.settings);
             }
+            self.align_instance_scripts(&before, &mut after);
             prefabs::sync_touched(&mut self.prefabs, &mut self.world, &before, &mut after);
             let label = if label == crate::history::DESCRIBED_EDIT {
                 crate::history::describe_edit(&before, &after).unwrap_or(label)
@@ -938,6 +948,54 @@ impl EditorCore {
         let label = self.finish_step(step);
         self.note_reload_step(label.as_deref(), false);
         Ok(label)
+    }
+
+    /// The undo history as the Undo History panel lists it: the steps that
+    /// are done (oldest first) and those that can be redone (next first).
+    pub fn history_steps(&self) -> HistorySteps {
+        HistorySteps {
+            done: self
+                .history
+                .undo_labels()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            undone: self
+                .history
+                .redo_labels()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        }
+    }
+
+    /// Undoes or redoes until exactly `done` steps of the history are done
+    /// (0: the state before the oldest remembered step), like clicking a
+    /// step in Photoshop's or Unity's history list. Stops at the first step
+    /// that cannot be undone or redone (its error is returned; the steps
+    /// before it stay applied). Returns the labels of the steps undone or
+    /// redone, in order.
+    pub fn jump_history(&mut self, done: usize) -> EditorResult<Vec<String>> {
+        let total = self.history.undo_len() + self.history.redo_len();
+        if done > total {
+            return Err(invalid(format!(
+                "the history has {total} steps; cannot have {done} done"
+            )));
+        }
+        let mut moved = Vec::new();
+        while self.history.undo_len() > done {
+            match self.undo()? {
+                Some(label) => moved.push(label),
+                None => break,
+            }
+        }
+        while self.history.undo_len() < done {
+            match self.redo()? {
+                Some(label) => moved.push(label),
+                None => break,
+            }
+        }
+        Ok(moved)
     }
 
     /// Creates an entity with a name, optional parent and transform.

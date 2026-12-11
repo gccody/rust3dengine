@@ -603,18 +603,24 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     can_paste,
                     &mut open,
                     |u| {
-                        if !info.description.is_empty() {
-                            // Shown on hover of the card body's first line.
-                            u.set_min_width(0.0);
-                        }
+                        // In the header, so an override appearing while a
+                        // field is dragged never moves the fields.
                         if let Some(m) = &membership {
-                            prefab_actions.extend(super::prefab_ui::override_strip(
+                            prefab_actions.extend(super::prefab_ui::override_badge(
                                 u,
                                 id,
                                 &m.key,
                                 kind,
                                 &prefab_overrides,
                             ));
+                        }
+                    },
+                    |u| {
+                        if !info.description.is_empty() {
+                            // Shown on hover of the card body's first line.
+                            u.set_min_width(0.0);
+                        }
+                        if membership.is_some() {
                             let fields =
                                 super::prefab_ui::overridden_rows(id, kind, &prefab_overrides);
                             widgets::set_override_rows(

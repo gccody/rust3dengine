@@ -38,6 +38,7 @@ pub mod grading_ui;
 #[cfg(test)]
 mod harness;
 pub mod hierarchy;
+pub mod history_panel;
 pub mod icons;
 pub mod import_dialog;
 pub mod input_actions_ui;

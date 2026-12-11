@@ -838,7 +838,10 @@ pub struct CardResponse {
 }
 
 /// Draws a component card, open while `open` (a click on the title
-/// toggles it). `body` returns whether it changed anything.
+/// toggles it). `header` adds to the right end of the header row (laid out
+/// right to left, left of the options menu): status that must not move the
+/// body, such as a prefab instance's override badge. `body` returns
+/// whether it changed anything.
 #[allow(clippy::too_many_arguments)]
 pub fn component_card(
     ui: &mut Ui,
@@ -848,6 +851,7 @@ pub fn component_card(
     removable: bool,
     can_paste: bool,
     open: &mut bool,
+    header: impl FnOnce(&mut Ui),
     body: impl FnOnce(&mut Ui) -> bool,
 ) -> CardResponse {
     let mut out = CardResponse {
@@ -930,6 +934,7 @@ pub fn component_card(
                 )
                 .response
                 .on_hover_text("Component options");
+                header(ui);
             });
         });
     });

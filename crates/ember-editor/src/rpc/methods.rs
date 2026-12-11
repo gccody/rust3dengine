@@ -568,6 +568,16 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Redo.",
     },
     MethodDoc {
+        name: "history.list",
+        params: "",
+        doc: "The undo history: {done: [label], undone: [label]}; `done` oldest first (the last is what undo undoes), `undone` next redo first.",
+    },
+    MethodDoc {
+        name: "history.jump",
+        params: "done: int",
+        doc: "Undo or redo until exactly `done` steps are done (0 = before the oldest remembered step). Returns {steps: [label undone or redone], done, undone}.",
+    },
+    MethodDoc {
         name: "selection.get",
         params: "",
         doc: "The selection: {id: primary id or null, ids: [all selected ids]}.",
@@ -2032,6 +2042,18 @@ pub fn dispatch(
         }
         "history.undo" => Ok(json!({"undone": core.undo().map_err(from_editor)?})),
         "history.redo" => Ok(json!({"redone": core.redo().map_err(from_editor)?})),
+        "history.list" => Ok(json!(core.history_steps())),
+        "history.jump" => {
+            let done = params
+                .get("done")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| RpcError::invalid_params("`done` must be a non-negative integer"))?;
+            let steps = core
+                .jump_history(usize::try_from(done).unwrap_or(usize::MAX))
+                .map_err(from_editor)?;
+            let h = core.history_steps();
+            Ok(json!({"steps": steps, "done": h.done.len(), "undone": h.undone.len()}))
+        }
         "selection.get" => Ok(selection_json(core)),
         "selection.set" => {
             if param(p, "ids").is_some() {
