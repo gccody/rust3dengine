@@ -64,6 +64,7 @@ pub mod light_units;
 pub mod lighting_ui;
 #[cfg(test)]
 mod lookdev_tests;
+pub mod lut_files;
 pub mod material_params;
 pub mod material_ui;
 pub mod mini_inspector;

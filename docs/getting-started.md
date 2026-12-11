@@ -623,6 +623,21 @@ The **Place** strip under the Scene view (**B**) puts platforms, ramps and
 stairs where you click, which is quicker than typing positions once you get
 going.
 
+## Set the mood
+
+Open **Scene Settings** (the tab next to the Inspector) and pick a preset in
+**Sky & Ambient Light**: **Day**, **Sunset**, **Night**, **Overcast**,
+**Space** or **Studio**. Each one sets the sky, the sun and the exposure in
+one step (Ctrl+Z undoes it). With the *Physical* sky, the sun's
+**Elevation** in the **Sun** section is the time of day: lower it and the sky
+turns red and the light orange; below the horizon the stars and the moon come
+out and the sun becomes moonlight. **Sky → Sky colour** is the quick
+alternative: one colour, and the horizon and ground follow it.
+
+Lights from **Create → Lights** cast shadows, and spot and area lights hang in
+front of the camera, aimed at what you are looking at. A model that looks
+like shiny plastic gets a **Make matte** button in its material section.
+
 ## Starter Content
 
 The **Starter Content** tab (next to **Assets**; **View → Show Starter

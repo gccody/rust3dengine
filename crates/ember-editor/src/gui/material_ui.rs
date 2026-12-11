@@ -65,6 +65,9 @@ pub enum MaterialRequest {
         /// The material JSON to patch it with.
         patch: String,
     },
+    /// Give the glossy-plastic materials of an entity's model a matte roughness
+    /// ([`EditorCore::make_materials_matte`]).
+    MakeMatte(EntityId),
     /// Copy a built-in shader preset into the project and give the entity's material the
     /// copy.
     CopyShader {
@@ -196,6 +199,9 @@ pub fn mesh_section(
     for w in effective.iter().filter_map(|e| e.warning.as_deref()) {
         u.label(RichText::new(format!("{}  {w}", icons::WARNING)).color(PALETTE.warning));
     }
+    if let Some(note) = glossy_note(&effective) {
+        glossy_hint(u, &note, id, requests);
+    }
     let any_inline =
         effective.is_empty() || effective.iter().any(|e| e.source == MaterialSource::Inline);
     let layered: Vec<&EffectiveMaterial> = effective
@@ -256,6 +262,53 @@ pub fn mesh_section(
         }
     }
     c
+}
+
+/// The hint over a model whose own materials render like glossy plastic
+/// ([`crate::core::looks_like_glossy_plastic`]; roughness 0 is a common
+/// exporter default), or `None`.
+fn glossy_note(effective: &[EffectiveMaterial]) -> Option<String> {
+    let glossy = effective
+        .iter()
+        .filter(|e| {
+            matches!(e.source, MaterialSource::Model | MaterialSource::Remap)
+                && crate::core::looks_like_glossy_plastic(&e.base)
+        })
+        .count();
+    (glossy > 0).then(|| {
+        let what = if glossy == effective.len() && glossy > 1 {
+            format!("All {glossy} of this model's materials have")
+        } else if glossy == 1 {
+            "A material of this model has".to_string()
+        } else {
+            format!("{glossy} of this model's materials have")
+        };
+        format!(
+            "{what} roughness 0: they render like glossy plastic. Exporters often write 0 when the source had no roughness."
+        )
+    })
+}
+
+/// The glossy-plastic note with its one-click fix.
+fn glossy_hint(u: &mut Ui, note: &str, id: EntityId, requests: &mut Vec<MaterialRequest>) {
+    egui::Frame::new()
+        .fill(PALETTE.accent_bg)
+        .corner_radius(4)
+        .inner_margin(6)
+        .show(u, |u| {
+            u.label(RichText::new(format!("{}  {note}", icons::INFO)).small());
+            if u.small_button(format!(
+                "Make matte (roughness {})",
+                crate::core::MATTE_ROUGHNESS
+            ))
+            .on_hover_text(
+                "Give the model's glossy materials roughness 0.6 (a painted or plastic surface). Embedded materials are extracted to files first, so every instance of the model changes.",
+            )
+            .clicked()
+            {
+                requests.push(MaterialRequest::MakeMatte(id));
+            }
+        });
 }
 
 /// Whether the inline material's Shader row is shown: always without a material asset

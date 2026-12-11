@@ -388,6 +388,36 @@ impl SkyGradient {
         }
     }
 
+    /// The gradient of one sky colour (the "Sky colour" mode): `sky` straight
+    /// up, a paler band of it at the horizon, and a ground that follows it
+    /// (a darker, warmer shade of the horizon), at brightness `energy`.
+    #[must_use]
+    pub fn from_sky_color(sky: Vec3, energy: f32) -> Self {
+        let sky = if sky.is_finite() {
+            sky.clamp(Vec3::ZERO, Vec3::splat(1.0e4))
+        } else {
+            Self::default().top
+        };
+        let horizon = sky.lerp(Vec3::splat(sky.max_element()), 0.65);
+        let d = Self::default();
+        Self {
+            top: sky,
+            horizon,
+            curve: d.curve,
+            ground_horizon: horizon * 0.6,
+            ground_bottom: horizon * Vec3::new(0.3, 0.27, 0.23),
+            ground_curve: d.ground_curve,
+            energy,
+        }
+    }
+
+    /// Whether this gradient is the one [`Self::from_sky_color`] makes of its
+    /// top colour (shown as the simple "Sky colour" mode).
+    #[must_use]
+    pub fn is_sky_color(&self) -> bool {
+        *self == Self::from_sky_color(self.top, self.energy)
+    }
+
     /// Linear radiance of the (sanitized) sky in the unit direction `dir` (Y up).
     #[must_use]
     pub fn radiance(&self, dir: Vec3) -> Vec3 {
@@ -753,6 +783,30 @@ mod tests {
         assert!(down.y > 0.9, "{down}");
         let doubled = SkyGradient { energy: 2.0, ..sky };
         assert!((doubled.radiance(Vec3::Y) - 2.0 * sky.top).length() < 1e-5);
+    }
+
+    #[test]
+    fn one_sky_colour_makes_a_whole_sky() {
+        let blue = Vec3::new(0.1, 0.25, 0.7);
+        let g = SkyGradient::from_sky_color(blue, 1.0);
+        assert!(g.is_sky_color());
+        assert_eq!(g.radiance(Vec3::Y), blue);
+        // The horizon is paler (less saturated), the ground darker and warmer.
+        let spread = |c: Vec3| c.max_element() - c.min_element();
+        assert!(spread(g.horizon) < spread(blue));
+        let ground = g.radiance(Vec3::NEG_Y);
+        assert!(ground.length() < g.horizon.length() * 0.5);
+        assert!(
+            ground.x / ground.z > g.horizon.x / g.horizon.z,
+            "warmer: {ground}"
+        );
+        // Editing one colour of the gradient makes it a custom gradient.
+        let custom = SkyGradient {
+            horizon: Vec3::ONE,
+            ..g
+        };
+        assert!(!custom.is_sky_color());
+        assert!(SkyGradient::from_sky_color(Vec3::NAN, 1.0).top.is_finite());
     }
 
     #[test]

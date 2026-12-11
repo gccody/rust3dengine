@@ -228,6 +228,11 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Merge a partial SceneSettings object (gravity, environment...); unsupported values (MSAA 3, 5 cascades, non-finite numbers) are refused.",
     },
     MethodDoc {
+        name: "scene.sky_preset",
+        params: "preset: \"day\"|\"sunset\"|\"night\"|\"overcast\"|\"space\"|\"studio\"",
+        doc: "Apply a lighting mood in one undo step: the physical sky (Studio: a neutral grey gradient), the exposure, and the sun's elevation, intensity and colour (a sun is created when the scene has none; it keeps its compass direction). Returns {sun}.",
+    },
+    MethodDoc {
         name: "project.settings",
         params: "",
         doc: "The settings of File > Project Settings: {name, version, escape_menu} (escape_menu: \"Auto\" (the built-in pause menu unless the game uses Escape), \"Always\" or \"Off\").",
@@ -306,6 +311,11 @@ pub const METHODS: &[MethodDoc] = &[
         name: "component.remove",
         params: "id: int, component: string",
         doc: "Remove a component.",
+    },
+    MethodDoc {
+        name: "collider.fit",
+        params: "id: int, shape?: \"box\"|\"sphere\"|\"capsule\"|\"cylinder\"",
+        doc: "Size and centre the entity's collider on the visible meshes of it and its descendants (adds a collider when it has none; keeps its other settings). Without `shape` it keeps the collider's kind (a new one gets the primitive's shape, else a box). One undo step. Returns {collider}.",
     },
     MethodDoc {
         name: "prefab.create",
@@ -701,6 +711,11 @@ pub const METHODS: &[MethodDoc] = &[
         name: "material.instance_for",
         params: "id: int, primitive?: int",
         doc: "Give one object its own variation of its material: creates a material instance of the asset `primitive` (default: the first drawn with an asset) renders with, named after the entity, and assigns it there (a model's embedded material is extracted first). Returns {path}.",
+    },
+    MethodDoc {
+        name: "material.make_matte",
+        params: "id: int",
+        doc: "Fix materials that render like glossy plastic by accident (a non-metal, opaque material with roughness about 0, as many exporters write): gives those of the entity's mesh and of its model roughness 0.6, extracting the model's embedded materials first. Returns {changed: [material paths]}.",
     },
     MethodDoc {
         name: "material.write",
@@ -1316,6 +1331,16 @@ pub fn dispatch(
                 ))),
             }
         }
+        "scene.sky_preset" => {
+            let name = req_str(p, "preset")?;
+            let preset = crate::core::SkyPreset::from_name(name).ok_or_else(|| {
+                RpcError::invalid_params(
+                    "`preset` must be day, sunset, night, overcast, space or studio",
+                )
+            })?;
+            let sun = core.apply_sky_preset(preset).map_err(from_editor)?;
+            Ok(json!({"sun": sun.0}))
+        }
         "scene.set_settings" => {
             let patch = param(p, "patch")
                 .cloned()
@@ -1566,6 +1591,20 @@ pub fn dispatch(
             })
             .map_err(from_editor)?;
             Ok(json!({"removed": kind.name()}))
+        }
+        "collider.fit" => {
+            let id = req_id(p, "id")?;
+            require_entity(core.active_world(), id)?;
+            let shape = match opt_str(p, "shape")? {
+                None => None,
+                Some(name) => Some(crate::core::FitShape::from_name(name).ok_or_else(|| {
+                    RpcError::invalid_params(
+                        "`shape` must be \"box\", \"sphere\", \"capsule\" or \"cylinder\"",
+                    )
+                })?),
+            };
+            let collider = core.fit_collider(id, shape).map_err(from_editor)?;
+            Ok(json!({"collider": collider}))
         }
         "prefab.create" => {
             let id = req_id(p, "id")?;
@@ -2552,6 +2591,11 @@ pub fn dispatch(
                 .make_material_instance_for(id, primitive)
                 .map_err(from_editor)?;
             Ok(json!({"path": path}))
+        }
+        "material.make_matte" => {
+            let id = req_id(p, "id")?;
+            let changed = core.make_materials_matte(id).map_err(from_editor)?;
+            Ok(json!({"changed": changed}))
         }
         "material.reset_override" => {
             let path = req_str(p, "path")?;
@@ -4222,6 +4266,11 @@ mod tests {
         })
         .unwrap();
         core.assign_material(id, paint).unwrap();
+        assert_eq!(
+            rpc(&mut core, "material.make_matte", json!({"id": id.0})).unwrap()["changed"],
+            json!([])
+        );
+        assert!(rpc(&mut core, "material.make_matte", json!({"id": 999_999})).is_err());
         let own = rpc(&mut core, "material.instance_for", json!({"id": id.0})).unwrap();
         assert_eq!(own["path"], "m/paint_car.material.ron");
         assert!(
@@ -4232,6 +4281,80 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn sky_presets_over_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.set_audio_enabled(false);
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        let r = rpc(&mut core, "scene.sky_preset", json!({"preset": "sunset"})).unwrap();
+        assert!(r["sun"].as_u64().is_some());
+        assert!(core.settings.environment.physical_sky.is_some());
+        assert!(rpc(&mut core, "scene.sky_preset", json!({"preset": "dusk"})).is_err());
+        // The physical sky is an ordinary setting too.
+        rpc(
+            &mut core,
+            "scene.set_settings",
+            json!({"patch": {"environment": {"physical_sky": {"haze": 5.0}}}}),
+        )
+        .unwrap();
+        assert_eq!(
+            core.settings.environment.physical_sky.map(|s| s.haze),
+            Some(5.0)
+        );
+    }
+
+    #[test]
+    fn colliders_fit_the_meshes_over_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.set_audio_enabled(false);
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        let id = core
+            .edit("Spawn", |w, _| {
+                let id = w.spawn_named("tall");
+                w.insert(
+                    id,
+                    ember_runtime::core::MeshRenderer::primitive(
+                        ember_runtime::core::Primitive::Cube,
+                        ember_runtime::core::Material::default(),
+                    ),
+                )
+                .unwrap();
+                Ok(id)
+            })
+            .unwrap();
+        let r = rpc(&mut core, "collider.fit", json!({"id": id.0})).unwrap();
+        assert_eq!(
+            r["collider"]["shape"]["Box"]["half_extents"],
+            json!([0.5, 0.5, 0.5])
+        );
+        let r = rpc(
+            &mut core,
+            "collider.fit",
+            json!({"id": id.0, "shape": "sphere"}),
+        )
+        .unwrap();
+        assert_eq!(r["collider"]["shape"]["Sphere"]["radius"], json!(0.5));
+        assert!(
+            rpc(
+                &mut core,
+                "collider.fit",
+                json!({"id": id.0, "shape": "cone"})
+            )
+            .is_err()
+        );
+        let empty = core.edit("Spawn", |w, _| Ok(w.spawn_named("e"))).unwrap();
+        assert!(rpc(&mut core, "collider.fit", json!({"id": empty.0})).is_err());
+        assert!(rpc(&mut core, "collider.fit", json!({"id": 999_999})).is_err());
     }
 
     #[test]

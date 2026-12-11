@@ -27,6 +27,7 @@ pub mod brush;
 mod character_model;
 mod clipboard;
 mod code_nav;
+mod collider_fit;
 pub mod debugger;
 mod disk_sync;
 mod effects;
@@ -36,7 +37,10 @@ mod input_actions;
 pub mod scatter;
 mod script_attach;
 pub mod script_list;
+pub mod sky_presets;
+pub use collider_fit::{FitShape, fit_shape};
 pub use script_attach::{AttachOutcome, body_label, body_name};
+pub use sky_presets::SkyPreset;
 pub mod gameplay_presets;
 pub mod project_settings;
 pub mod static_movers;
@@ -2138,7 +2142,8 @@ pub use model_info::{
 mod materials;
 pub(crate) use materials::lod_level_nodes;
 pub use materials::{
-    EffectiveMaterial, ExtractedMaterials, MaterialSource, ModelMaterials, reset_asset_tint,
+    EffectiveMaterial, ExtractedMaterials, MATTE_ROUGHNESS, MaterialSource, ModelMaterials,
+    looks_like_glossy_plastic, reset_asset_tint,
 };
 mod rendering;
 pub use rendering::{GradingTarget, probe_count, profile_path};

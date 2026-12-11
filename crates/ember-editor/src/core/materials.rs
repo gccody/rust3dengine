@@ -451,6 +451,58 @@ fn labelled_material(m: &GltfMaterial, slots: TextureSlots) -> Material {
     out
 }
 
+/// The mesh entities a material given to `id` goes on: every part of a
+/// blockout piece when `id` is the piece or one of its parts; else `id`
+/// itself when it has a mesh; else the meshes among its descendants (an
+/// imported model's root, a prefab), in ascending id order. Empty when there
+/// is no mesh.
+pub fn material_targets(world: &ember_runtime::core::World, id: EntityId) -> Vec<EntityId> {
+    let piece = if world.has::<ember_runtime::core::Blockout>(id) {
+        Some(id)
+    } else {
+        world.parent(id).filter(|p| {
+            world.has::<ember_runtime::core::Blockout>(*p)
+                && super::blockout::parts(world, *p).contains(&id)
+        })
+    };
+    if let Some(piece) = piece {
+        let parts: Vec<EntityId> = super::blockout::parts(world, piece)
+            .into_iter()
+            .filter(|p| world.has::<MeshRenderer>(*p))
+            .collect();
+        if !parts.is_empty() {
+            return parts;
+        }
+    }
+    if world.has::<MeshRenderer>(id) {
+        return vec![id];
+    }
+    let mut meshes: Vec<EntityId> = world
+        .descendants(id)
+        .into_iter()
+        .filter(|d| world.has::<MeshRenderer>(*d))
+        .collect();
+    meshes.sort();
+    meshes
+}
+
+/// The roughness "Make matte" gives materials exported as perfectly smooth
+/// (a typical painted or plastic surface).
+pub const MATTE_ROUGHNESS: f32 = 0.6;
+
+/// Whether a material renders like glossy plastic by accident: a non-metal
+/// with roughness (about) 0, opaque, without a custom shader. Exporters
+/// often write roughness 0 when the source had no roughness value (Blender's
+/// glTF exporter for a material without a Principled BSDF, many asset packs),
+/// and the model then looks like wet plastic under any light.
+pub fn looks_like_glossy_plastic(m: &Material) -> bool {
+    m.roughness.is_finite()
+        && m.roughness <= 0.02
+        && m.metallic < 0.5
+        && m.alpha_mode != AlphaMode::Blend
+        && m.shader.as_deref().is_none_or(str::is_empty)
+}
+
 /// Resets the parts of an inline material that layer over a material asset
 /// (see [`MeshRenderer::material_asset`]): the base colour tint, the added
 /// emission and a non-opaque alpha mode. The rest of the inline material is
@@ -1094,6 +1146,60 @@ impl EditorCore {
         Ok(out)
     }
 
+    /// Gives the glossy-plastic materials ([`looks_like_glossy_plastic`]) of
+    /// `id`'s mesh and of its model [`MATTE_ROUGHNESS`]: the model's own
+    /// (embedded) materials are extracted first (every instance then uses the
+    /// files), then each glossy material file it renders with is written.
+    /// Returns the material files changed (empty when nothing was glossy).
+    pub fn make_materials_matte(&mut self, id: EntityId) -> EditorResult<Vec<String>> {
+        let effective = self.effective_materials(id)?;
+        let model = match self
+            .active_world()
+            .get::<MeshRenderer>(id)
+            .map(|m| m.mesh.clone())
+        {
+            Some(MeshSource::Gltf { path, .. }) => Some(path),
+            _ => None,
+        };
+        let embedded = effective
+            .iter()
+            .any(|e| e.source == MaterialSource::Model && looks_like_glossy_plastic(&e.base));
+        if embedded && let Some(model) = &model {
+            self.extract_and_assign_materials(model, None, false, None)?;
+        }
+        let mut paths = BTreeSet::new();
+        for e in self.effective_materials(id)? {
+            if matches!(
+                e.source,
+                MaterialSource::Remap | MaterialSource::Slot | MaterialSource::Asset
+            ) && looks_like_glossy_plastic(&e.base)
+            {
+                paths.insert(e.label);
+            }
+        }
+        // The model's other materials (on its other meshes) too.
+        if let Some(model) = &model
+            && let Ok(info) = self.model_materials(model)
+        {
+            for p in self
+                .model_material_remap(model, &info)
+                .into_iter()
+                .flatten()
+            {
+                if self
+                    .cached_material(&p)
+                    .is_ok_and(|m| looks_like_glossy_plastic(&m))
+                {
+                    paths.insert(p);
+                }
+            }
+        }
+        for p in &paths {
+            self.write_material(p, serde_json::json!({ "roughness": MATTE_ROUGHNESS }))?;
+        }
+        Ok(paths.into_iter().collect())
+    }
+
     /// The material asset the import settings of `model` put in place of each of its
     /// materials (by glTF material index, matched by name; see
     /// [`ModelImportSettings::extracted_materials`](crate::core::ModelImportSettings)). Empty
@@ -1134,6 +1240,12 @@ impl EditorCore {
     /// per-primitive slots (which would win over it) are cleared. A missing
     /// or unreadable material is refused before anything changes (a typo
     /// must not wipe the tint). Returns how many slots were replaced.
+    ///
+    /// Objects made of several meshes take it on all of them
+    /// ([`material_targets`]): a blockout piece (dropped on the piece or on
+    /// any of its parts: its parts are regenerated from the first one's
+    /// look, so they must all change), and an object without a mesh of its
+    /// own whose children have them (an imported model's root, a prefab).
     pub fn assign_material(&mut self, id: EntityId, path: &str) -> EditorResult<usize> {
         let path = lookdev::material_path(path).map_err(|e| invalid(e.to_string()))?;
         self.read_material(&path)?;
@@ -1141,22 +1253,27 @@ impl EditorCore {
         if !world.contains(id) {
             return Err(invalid(format!("entity {} does not exist", id.0)));
         }
-        let Some(slots) = world
-            .get::<MeshRenderer>(id)
-            .map(|mr| mr.material_slots.iter().flatten().count())
-        else {
+        let targets = material_targets(world, id);
+        if targets.is_empty() {
             return Err(invalid(format!(
                 "{} has no mesh to put a material on",
                 world.name(id)
             )));
-        };
+        }
+        let slots = targets
+            .iter()
+            .filter_map(|t| world.get::<MeshRenderer>(*t))
+            .map(|mr| mr.material_slots.iter().flatten().count())
+            .sum();
         self.edit("Assign material", move |w, _| {
-            if let Some(mut mr) = w.get_mut::<MeshRenderer>(id) {
-                mr.material_asset = Some(path);
-                mr.material_slots.clear();
-                mr.material_slot_names.clear();
-                reset_asset_tint(&mut mr.material);
-                mr.material_overrides = lookdev::MaterialOverrides::default();
+            for t in &targets {
+                if let Some(mut mr) = w.get_mut::<MeshRenderer>(*t) {
+                    mr.material_asset = Some(path.clone());
+                    mr.material_slots.clear();
+                    mr.material_slot_names.clear();
+                    reset_asset_tint(&mut mr.material);
+                    mr.material_overrides = lookdev::MaterialOverrides::default();
+                }
             }
             Ok(())
         })?;
@@ -2016,6 +2133,177 @@ mod tests {
             .unwrap();
         let model = r.imported[0].clone();
         (dir, core, model)
+    }
+
+    #[test]
+    fn materials_go_on_every_part_of_a_blockout_piece_and_a_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mat = core
+            .create_material("m/brick.material.ron", None, false)
+            .unwrap();
+        let wall = core
+            .create_blockout(
+                ember_runtime::core::BlockoutShape::DEFAULT_DOOR_WALL,
+                None,
+                ember_runtime::core::Transform::default(),
+            )
+            .unwrap();
+        let parts = super::super::blockout::parts(&core.world, wall);
+        assert!(parts.len() > 1);
+        // On the piece (it has no mesh of its own) or on any part: all parts.
+        for target in [wall, parts[parts.len() - 1]] {
+            core.edit("reset", |w, _| {
+                for p in &parts {
+                    w.get_mut::<MeshRenderer>(*p).unwrap().material_asset = None;
+                }
+                Ok(())
+            })
+            .unwrap();
+            core.assign_material(target, &mat).unwrap();
+            for p in &parts {
+                assert_eq!(
+                    core.world
+                        .get::<MeshRenderer>(*p)
+                        .unwrap()
+                        .material_asset
+                        .as_deref(),
+                    Some(mat.as_str())
+                );
+            }
+        }
+        // The look survives a rebuild (the first part is the template).
+        core.edit("longer", |w, _| {
+            if let Some(mut b) = w.get_mut::<ember_runtime::core::Blockout>(wall)
+                && let ember_runtime::core::BlockoutShape::Wall { length, .. } = &mut b.shape
+            {
+                *length = 6.0;
+            }
+            Ok(())
+        })
+        .unwrap();
+        for p in super::super::blockout::parts(&core.world, wall) {
+            assert_eq!(
+                core.world
+                    .get::<MeshRenderer>(p)
+                    .unwrap()
+                    .material_asset
+                    .as_deref(),
+                Some(mat.as_str())
+            );
+        }
+        // A model's root takes it on all of its meshes; an empty entity refuses.
+        let model = glossy_model(&mut core);
+        let root = core.import_model(&model, None, None).unwrap();
+        core.assign_material(root, &mat).unwrap();
+        for m in mesh_entities(&core, root) {
+            assert_eq!(
+                core.world
+                    .get::<MeshRenderer>(m)
+                    .unwrap()
+                    .material_asset
+                    .as_deref(),
+                Some(mat.as_str())
+            );
+        }
+        let empty = core.create_entity("Empty", None, None).unwrap();
+        let err = core.assign_material(empty, &mat).unwrap_err().to_string();
+        assert!(err.contains("no mesh"), "{err}");
+    }
+
+    /// A one-triangle glTF (external buffer) whose two meshes use a material
+    /// with roughness 0 (an exporter's default) and a rough one.
+    fn glossy_model(core: &mut EditorCore) -> String {
+        let mut bin = Vec::new();
+        for v in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        core.write_asset_bytes("m/tri.bin", &bin).unwrap();
+        let gltf = json!({
+            "asset": {"version": "2.0"},
+            "buffers": [{"uri": "tri.bin", "byteLength": 36}],
+            "bufferViews": [{"buffer": 0, "byteLength": 36}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                "min": [0, 0, 0], "max": [1, 1, 0]}],
+            "materials": [
+                {"name": "Shiny", "pbrMetallicRoughness": {"roughnessFactor": 0.0, "metallicFactor": 0.0}},
+                {"name": "Rough", "pbrMetallicRoughness": {"roughnessFactor": 0.8, "metallicFactor": 0.0}}
+            ],
+            "meshes": [
+                {"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]},
+                {"primitives": [{"attributes": {"POSITION": 0}, "material": 1}]}
+            ],
+            "nodes": [{"mesh": 0, "name": "a"}, {"mesh": 1, "name": "b"}],
+            "scenes": [{"nodes": [0, 1]}],
+            "scene": 0
+        });
+        core.write_asset_bytes("m/tri.gltf", gltf.to_string().as_bytes())
+            .unwrap();
+        "m/tri.gltf".to_string()
+    }
+
+    #[test]
+    fn glossy_plastic_is_detected_and_made_matte() {
+        let glossy = Material {
+            roughness: 0.0,
+            ..Material::default()
+        };
+        assert!(looks_like_glossy_plastic(&glossy));
+        assert!(!looks_like_glossy_plastic(&Material::default()));
+        // Polished metal, glass and custom shaders may be smooth on purpose.
+        for m in [
+            Material {
+                metallic: 1.0,
+                ..glossy.clone()
+            },
+            Material {
+                alpha_mode: AlphaMode::Blend,
+                ..glossy.clone()
+            },
+            Material {
+                shader: Some("shaders/water.wgsl".into()),
+                ..glossy.clone()
+            },
+            Material {
+                roughness: f32::NAN,
+                ..glossy.clone()
+            },
+        ] {
+            assert!(!looks_like_glossy_plastic(&m), "{m:?}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let model = glossy_model(&mut core);
+        let root = core.import_model(&model, None, None).unwrap();
+        let meshes = mesh_entities(&core, root);
+        let shiny = meshes
+            .iter()
+            .copied()
+            .find(|m| {
+                core.effective_materials(*m)
+                    .unwrap()
+                    .iter()
+                    .any(|e| looks_like_glossy_plastic(&e.base))
+            })
+            .expect("a glossy mesh");
+        assert_eq!(
+            core.effective_materials(shiny).unwrap()[0].source,
+            MaterialSource::Model
+        );
+        // The embedded materials are extracted; only the glossy one changes.
+        let changed = core.make_materials_matte(shiny).unwrap();
+        assert_eq!(changed.len(), 1, "{changed:?}");
+        let eff = core.effective_materials(shiny).unwrap();
+        assert_eq!(eff[0].source, MaterialSource::Remap);
+        assert_eq!(eff[0].base.roughness, MATTE_ROUGHNESS);
+        let others: Vec<f32> = meshes
+            .iter()
+            .filter(|m| **m != shiny)
+            .map(|m| core.effective_materials(*m).unwrap()[0].base.roughness)
+            .collect();
+        assert_eq!(others, vec![0.8]);
+        // Nothing left to fix.
+        assert!(core.make_materials_matte(shiny).unwrap().is_empty());
     }
 
     #[test]

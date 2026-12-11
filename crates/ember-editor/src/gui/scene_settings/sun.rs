@@ -11,7 +11,6 @@
 
 use egui::Ui;
 use ember_runtime::core::glam::Quat;
-use ember_runtime::core::world::Uid;
 use ember_runtime::core::{DirectionalLight, EntityId, Transform, World};
 
 use super::super::icons;
@@ -40,19 +39,7 @@ pub struct SunEdit {
 /// picks its shadowed light). The panel calls this every frame, so it
 /// visits only the entities that have a directional light.
 pub fn find_sun(world: &World) -> Option<EntityId> {
-    let mut best: Option<(bool, EntityId)> = None;
-    for (uid, light) in world.ecs().query::<(&Uid, &DirectionalLight)>().iter() {
-        let id = uid.0;
-        if !world.is_active(id) {
-            continue;
-        }
-        // Shadowed lights first, then the lowest id.
-        let candidate = (!light.cast_shadows, id);
-        if best.is_none_or(|b| candidate < b) {
-            best = Some(candidate);
-        }
-    }
-    best.map(|(_, id)| id)
+    crate::core::sky_presets::find_sun(world)
 }
 
 /// The editable copy of the sun of `world`.

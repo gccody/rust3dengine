@@ -2629,7 +2629,15 @@ pub fn create_preset_nested(
         Some(_) => 0.5,
         None => 0.0,
     };
-    let pos = if matches!(preset, "Directional Light") {
+    // Spot and area lights made from the menu (no surface picked) hang
+    // between the camera and what it looks at, aimed at it: lit where the
+    // user is looking, never behind the wall the view looks over.
+    let aimed = (!placed && (preset == "Spot Light" || area_light_preset(preset).is_some()))
+        .then(|| aimed_light_pose(core, ui.prefs.snap_translate))
+        .flatten();
+    let pos = if let Some((p, _)) = aimed {
+        p
+    } else if matches!(preset, "Directional Light") {
         ground + Vec3::new(0.0, 6.0, 0.0)
     } else if matches!(preset, "Point Light") {
         ground + up * 2.0
@@ -2668,7 +2676,10 @@ pub fn create_preset_nested(
             t = Transform::from_translation(pos)
                 .looking_at(ground + Vec3::new(-0.4, 0.0, -0.6), Vec3::Y);
         }
-        if preset == "Spot Light" || preset == "Decal" || area_light_preset(preset).is_some() {
+        if let Some((_, rotation)) = aimed {
+            t.rotation = rotation;
+        } else if preset == "Spot Light" || preset == "Decal" || area_light_preset(preset).is_some()
+        {
             // Shining back onto the spot it was placed at (straight down on
             // a floor); spot and area lights and decals project along their -Z.
             t.rotation = Quat::from_rotation_arc(Vec3::NEG_Z, -up);
@@ -2763,7 +2774,7 @@ pub fn create_preset_nested(
                 );
             }
             "Point Light" => {
-                let _ = w.insert(id, PointLight::default());
+                let _ = w.insert(id, new_point_light());
             }
             "Spot Light" => {
                 let _ = w.insert(id, SpotLight::default());
@@ -2837,6 +2848,57 @@ pub const PLAYER_RADIUS: f32 = 0.35;
 
 /// Height of the box of a Create › Volumes preset (its default size), which
 /// is placed standing on the ground; `None` for other presets.
+/// Where a spot or area light made from the Create menu goes: aimed at
+/// what the middle of the view shows (the nearest mesh, else the grid),
+/// hung [`aimed_light_offset`] from it towards the camera and above it, so
+/// it lights the side the user sees. With snapping on (`step` > 0) it
+/// stands on the snap grid like every new object and is re-aimed from
+/// there. `None` when the view ray is degenerate.
+fn aimed_light_pose(core: &mut EditorCore, step: f32) -> Option<(Vec3, Quat)> {
+    let cam = &core.editor_camera;
+    let (eye, fwd) = (cam.eye(), cam.forward());
+    let target = core.placement_point(eye, fwd, None, &[]).ok()?.point;
+    let (mut pos, rotation) = aimed_light_offset(eye, target)?;
+    if !(step > 0.0 && step.is_finite()) {
+        return Some((pos, rotation));
+    }
+    pos.x = (pos.x / step).round() * step;
+    pos.z = (pos.z / step).round() * step;
+    Some((pos, aim_rotation(pos, target)?))
+}
+
+/// The light pose of [`aimed_light_pose`] for a camera at `eye` looking at
+/// `target`: back towards the camera by up to 2.5 m (at most two thirds of
+/// the way, so it stays in front of the camera) and up to 1.5 m higher,
+/// its -Z pointing at `target`.
+pub fn aimed_light_offset(eye: Vec3, target: Vec3) -> Option<(Vec3, Quat)> {
+    let to_eye = eye - target;
+    let dist = to_eye.length();
+    if !dist.is_finite() || dist < 1e-3 {
+        return None;
+    }
+    let back = to_eye / dist * (dist * 0.66).min(2.5);
+    let lift = (dist * 0.5).min(1.5);
+    let pos = target + back + Vec3::Y * lift;
+    Some((pos, aim_rotation(pos, target)?))
+}
+
+/// The rotation turning a light's -Z from `pos` onto `target`, level (no
+/// roll) unless it looks straight down or up. `None` when they coincide.
+fn aim_rotation(pos: Vec3, target: Vec3) -> Option<Quat> {
+    let dir = (target - pos).normalize_or_zero();
+    if dir == Vec3::ZERO {
+        return None;
+    }
+    Some(if dir.cross(Vec3::Y).length() > 1e-3 {
+        Transform::from_translation(pos)
+            .looking_at(target, Vec3::Y)
+            .rotation
+    } else {
+        Quat::from_rotation_arc(Vec3::NEG_Z, dir)
+    })
+}
+
 fn volume_preset_height(preset: &str) -> Option<f32> {
     match preset {
         "Post-process Volume" => Some(PostProcessVolume::default().size.y),
@@ -2846,8 +2908,27 @@ fn volume_preset_height(preset: &str) -> Option<f32> {
     }
 }
 
+/// The intensity of a new area light: four times a new point light's. A
+/// panel lights only the half-space in front of it, with a cosine falloff,
+/// so this gives it the same total output as the point light (π·I against
+/// 4π·I): bright enough to read in a room, not blown out.
+pub const NEW_AREA_LIGHT_INTENSITY: f32 = 40.0;
+
+/// The point light Create and Add Component make: the data default (what
+/// saved scenes rely on) with shadows on, like Unity, Godot and Unreal; the
+/// scene's local-shadow budget (Scene Settings › Shadows) picks which
+/// lights get a shadow map when there are many.
+pub fn new_point_light() -> PointLight {
+    PointLight {
+        cast_shadows: true,
+        ..PointLight::default()
+    }
+}
+
 /// The area light a Create-menu preset makes: a 2 × 1 m panel, a 1 m disc or a
-/// 2 m strip (a thin panel, like a fluorescent tube or an LED strip).
+/// 2 m strip (a thin panel, like a fluorescent tube or an LED strip), at
+/// [`NEW_AREA_LIGHT_INTENSITY`] with soft shadows on (budgeted like
+/// [`new_point_light`]'s).
 pub fn area_light_preset(preset: &str) -> Option<AreaLight> {
     let (shape, width, height) = match preset {
         "Area Light" => (AreaLightShape::Rectangle, 2.0, 1.0),
@@ -2859,6 +2940,8 @@ pub fn area_light_preset(preset: &str) -> Option<AreaLight> {
         shape,
         width,
         height,
+        intensity: NEW_AREA_LIGHT_INTENSITY,
+        cast_shadows: true,
         ..AreaLight::default()
     })
 }
@@ -4143,7 +4226,26 @@ mod tests {
                 .skip(1)
                 .all(|(g, icon, items)| { !g.is_empty() && !icon.is_empty() && items.len() <= 8 })
         );
-        // Area lights hang above the spot and shine down onto it.
+        // Area and spot lights from the menu hang in front of the camera,
+        // above what the view looks at, and shine onto it; area lights are
+        // bright enough to see and lights cast shadows.
+        let (eye, fwd) = (core.editor_camera.eye(), core.editor_camera.forward());
+        let target = core.placement_point(eye, fwd, None, &[]).unwrap().point;
+        let aimed_at_target = |core: &EditorCore, id: EntityId, name: &str| {
+            let t = *core.world.get::<Transform>(id).unwrap();
+            let to_target = (target - t.translation).normalize();
+            assert!(
+                (t.rotation * Vec3::NEG_Z).abs_diff_eq(to_target, 1e-4),
+                "{name} shines at what the view shows"
+            );
+            assert!(t.translation.y > target.y + 0.5, "{name} is above it");
+            assert!(
+                t.translation.distance(eye) < target.distance(eye),
+                "{name} is between the camera and what it looks at"
+            );
+            // Level, no roll.
+            assert!((t.rotation * Vec3::X).y.abs() < 1e-4, "{name}");
+        };
         for (name, shape, width, height) in [
             ("Area Light", AreaLightShape::Rectangle, 2.0, 1.0),
             ("Disc Light", AreaLightShape::Disc, 1.0, 1.0),
@@ -4157,10 +4259,29 @@ mod tests {
                 (shape, width, height),
                 "{name}"
             );
-            let t = *core.world.get::<Transform>(id).unwrap();
-            assert!((t.rotation * Vec3::NEG_Z).abs_diff_eq(Vec3::NEG_Y, 1e-5));
-            assert!(t.translation.y > 2.0, "{name} is above the ground");
+            assert_eq!(l.intensity, NEW_AREA_LIGHT_INTENSITY);
+            assert!(l.cast_shadows, "{name}");
+            aimed_at_target(&core, id, name);
         }
+        create_preset(&mut core, &mut ui, "Spot Light", None);
+        let spot = core.selection.primary().unwrap();
+        assert!(core.world.get::<SpotLight>(spot).unwrap().cast_shadows);
+        aimed_at_target(&core, spot, "Spot Light");
+        create_preset(&mut core, &mut ui, "Point Light", None);
+        let point = core.selection.primary().unwrap();
+        assert!(core.world.get::<PointLight>(point).unwrap().cast_shadows);
+        // Placed on a surface (the palette, Create here) they still shine
+        // straight back onto it.
+        let at = Placement::upright(Vec3::new(4.0, 0.0, 4.0), 0.0);
+        let id = create_preset_at(&mut core, &mut ui, "Area Light", None, Some(at)).unwrap();
+        let t = *core.world.get::<Transform>(id).unwrap();
+        assert!((t.rotation * Vec3::NEG_Z).abs_diff_eq(Vec3::NEG_Y, 1e-5));
+        assert!(t.translation.abs_diff_eq(Vec3::new(4.0, 2.5, 4.0), 1e-5));
+        // Looking straight down, the light hangs above the spot.
+        let (p, r) = aimed_light_offset(Vec3::new(0.0, 10.0, 0.0), Vec3::ZERO).unwrap();
+        assert!(p.abs_diff_eq(Vec3::new(0.0, 4.0, 0.0), 1e-5), "{p}");
+        assert!((r * Vec3::NEG_Z).abs_diff_eq(Vec3::NEG_Y, 1e-5));
+        assert!(aimed_light_offset(Vec3::ONE, Vec3::ONE).is_none());
         assert!(area_light_preset("Spot Light").is_none());
         // Create › Volumes: boxes standing on the ground around the spot.
         let ground = spawn_point_snapped(&core, ui.prefs.snap_translate);

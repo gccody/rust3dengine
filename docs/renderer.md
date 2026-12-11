@@ -331,6 +331,13 @@ files (sizes 2–65, `DOMAIN_MIN/MAX` honoured, values clamped to 0–1) or PNG/
 `size² × size` pixels (red along x, green along y, blue selecting the slice) and are stored as a
 `Rgb10a2Unorm` 3D texture. `CameraDesc::grading` replaces the settings' grading for that view.
 
+In the editor the LUT picker (Scene Settings › Colour Grading) offers only `.cube` files and
+images whose size makes them a LUT strip (`size² × size`, read from the image header,
+`gui::lut_files`). The lift/gamma/gain wheels respond gently near their centre (the puck's
+offset is the square of its distance, so small moves make small shifts), Shift drags five
+times finer, and each wheel has a luminance bar below it (drag sideways, Shift for fine,
+double-click resets; double-clicking a wheel resets its colour).
+
 A LUT has one of two inputs (`ColorLut::with_input`, scene setting
 `environment.color_lut_input`):
 
@@ -1591,6 +1598,38 @@ pipelines of its own on any thread of the same device (`filter_and_wait` also wa
 so a worker can prepare skies the drawing thread then switches to in well under a millisecond
 (the editor's asset previews do, with panoramas scaled down by `RgbaF32Image::downscaled`).
 
+#### Physical sky
+
+`environment.physical_sky` (`ember_core::atmosphere::PhysicalSky`) computes the sky from
+the primary sun like Unreal's Sky Atmosphere or Unity HDRP's Physically Based Sky, so moving
+the sun changes the time of day. The model is Bruneton's: Rayleigh scattering (sea-level
+coefficients 5.8/13.6/33.1 ×10⁻⁶ m⁻¹, 8 km scale height), Mie haze (4 ×10⁻⁶ m⁻¹, 1.2 km
+scale height, Cornette-Shanks phase with `haze_anisotropy`), an ozone layer and a cheap
+multiple-scattering term, single-scattered along 24 view and 8 sun samples per direction.
+`SkyTable` integrates the sky once per sun direction into a 64×32 table whose rows crowd the
+horizon; the runtime (`render::physical_sky_image`) expands it to a 512×256 panorama with the
+sun disk (limb-darkened, `sun_size` degrees), multiplies it by the sun's colour × intensity
+and uploads it like an HDRI, so the IBL, reflections and fog follow the sky. The panorama is
+rebuilt only when a setting or the sun's quantized direction changes.
+
+Settings: `air` (Rayleigh density, 0 = space), `haze` (Mie density; 30 is an overcast
+whiteout), `haze_anisotropy`, `ground_color` (the ground below the horizon, lit by the sun and
+the sky), `intensity`, `sun_disk`, `sun_size`, `drive_sun`, and the night: `stars`,
+`moon`, `moon_intensity`. With `drive_sun` the primary directional light is filtered
+through the same air (`PhysicalSky::sun_light`: transmittance normalised so a clear midday sun
+keeps its colour, so it turns orange at sunset); below the horizon (`sun.y` under −0.035,
+fully night at −0.17) it crossfades into moonlight, a cool light of `moon_intensity` times the
+sun's intensity shining from the moon, while the sky shows airglow, stars and the moon.
+
+The editor's Scene Settings › Sky & Ambient Light has a **Sky** row (Physical, Sky colour,
+Gradient, HDRI map, Default) and presets (`scene.sky_preset`, `EditorCore::apply_sky_preset`):
+Day, Sunset, Night, Overcast and Space set the physical sky, the Sun's elevation and intensity
+(creating a Sun when the scene has none, keeping its compass direction) and the exposure in
+one undo step; Studio sets a neutral grey gradient with a soft key light. *Sky colour* is a
+gradient made from one colour (`SkyGradient::from_sky_color`): the horizon is a paler mix of
+it and the ground a neutral grey of the sky's brightness, so a single pick never gives a
+coloured floor.
+
 Two settings change the ambient light without touching the visible sky:
 `RenderSettings::ibl_tint` multiplies the diffuse and specular IBL (on top of `sky_tint`,
 which tints both), and `RenderSettings::ambient_light` adds a constant radiance to the
@@ -1619,7 +1658,12 @@ of the lights uniform, so they cost nothing per draw.
   console error with the line when it does not compile. Material assets' shaders and
   parameters merge like their other fields (inline parameter values win).
 - Components: `directional_light`, `point_light` and `spot_light` (angles in degrees) all have
-  `use_temperature` + `temperature` (Kelvin) and `cast_shadows`; the `camera` component has
+  `use_temperature` + `temperature` (Kelvin) and `cast_shadows`. The component defaults stay
+  as scenes stored them, but lights made in the editor (Create menu, Add Component) cast
+  shadows, area lights start at intensity 40 (`commands::NEW_AREA_LIGHT_INTENSITY`, the flux
+  of a 10 cd point light), and spot and area lights made from the Create menu hang between
+  the camera and what the middle of the view shows, aimed at it (`commands::aimed_light_offset`),
+  so they light the visible side of a wall instead of its back; the `camera` component has
   `orthographic`, `ortho_size` (half height), `exposure_compensation` and `override_grading` +
   `grading`. Scene `environment` settings mirror the renderer's (`fog`, `grading`,
   `color_lut` and `color_lut_input` (`Display` or `AcesCct`), `auto_exposure`, `msaa_samples`, `fxaa`, `sky_intensity`, `sky_tint`,
@@ -1628,7 +1672,8 @@ of the lights uniform, so they cost nothing per draw.
   a shadow-casting sun, otherwise not at all; set: that limit, sun or not),
   `hdri_rotation` in degrees, `sky_gradient` (the colours and curves of the procedural sky
   used without an HDRI, Godot's `ProceduralSkyMaterial` formula; the runtime renders it
-  with `vertical_gradient_equirect` and uploads it like an HDRI), `ssao.direct_lighting`, `shadows.local_*`).
+  with `vertical_gradient_equirect` and uploads it like an HDRI), `physical_sky` (see
+  *Physical sky*; wins over `sky_gradient`, loses to `hdri`), `ssao.direct_lighting`, `shadows.local_*`).
 - Material assets: a mesh renderer's `material_asset` (`.material.ron`, every `material`
   field optional) replaces its inline material and, for glTF meshes, the model's own
   materials. glTF meshes also have per-primitive `material_slots` (optional material

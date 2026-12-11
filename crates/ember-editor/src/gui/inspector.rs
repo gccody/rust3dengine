@@ -755,6 +755,18 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         } else {
             None
         };
+        // Fitted collider shapes are measured with the editor's mesh cache too.
+        let fitted = if actions.iter().any(|a| {
+            matches!(
+                a,
+                InspectorAction::FitCollider | InspectorAction::AddFittedCollider
+            )
+        }) {
+            let kind = fit_kind(core.active_world(), id, rec.collider.as_ref());
+            core.fitted_collider_shape(id, kind)
+        } else {
+            None
+        };
         let world = core.active_world_mut();
         if let Err(e) = world.set_record(&rec) {
             log::warn!("inspector: {e}");
@@ -837,22 +849,28 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         for a in &actions {
             match a {
                 InspectorAction::FitCollider => {
-                    if let Some(shape) = fitted_shape(world, id)
+                    if let Some((shape, offset)) = fitted
                         && let Some(mut c) = world.get_mut::<Collider>(id)
                     {
                         // A trigger made to reach up keeps its reach.
                         let up = crate::core::trigger_check::up_in_frame_of(world, id);
-                        *c = crate::core::trigger_check::fitted_keeping_reach(&c, shape, up);
+                        let mut fit =
+                            crate::core::trigger_check::fitted_keeping_reach(&c, shape, up);
+                        if fit.offset == Vec3::ZERO {
+                            // Not stretched: centred on the meshes.
+                            fit.offset = offset;
+                            fit.rotation = Quat::IDENTITY;
+                        }
+                        *c = fit;
                     }
                 }
                 InspectorAction::AddFittedCollider => {
-                    let shape = fitted_shape(world, id).unwrap_or(ColliderShape::Box {
-                        half_extents: Vec3::splat(0.5),
-                    });
+                    let (shape, offset) = fitted.unwrap_or_default();
                     let _ = world.insert(
                         id,
                         Collider {
                             shape,
+                            offset,
                             ..Collider::default()
                         },
                     );
@@ -1012,6 +1030,19 @@ pub fn run_material_request(
                 ui.assets.selected = Some(path);
             }
         }
+        MaterialRequest::MakeMatte(id) => {
+            let r = core.make_materials_matte(id);
+            if let Some(changed) = ui.report(r, |c| match c.len() {
+                0 => "No glossy materials left to fix".to_string(),
+                1 => format!("Made {} matte", c[0]),
+                n => format!("Made {n} materials matte"),
+            }) {
+                for p in &changed {
+                    ui.previews.invalidate(p);
+                }
+                super::assets::refresh(core, ui, true);
+            }
+        }
         MaterialRequest::WriteAsset { path, patch } => {
             let r = serde_json::from_str(&patch)
                 .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))
@@ -1155,13 +1186,30 @@ pub(super) enum InspectorAction {
     NewAnimGraph(String),
 }
 
-/// The collider shape that matches an entity's primitive mesh.
-fn fitted_shape(world: &World, id: EntityId) -> Option<ColliderShape> {
-    let mr = world.get::<ember_runtime::core::MeshRenderer>(id)?;
-    match &mr.mesh {
-        MeshSource::Primitive(p) => Some(commands::fitted_collider(*p)),
-        _ => None,
+/// The kind of shape "Fit to mesh" gives `id`'s collider: a primitive's own
+/// shape (a ball gets a sphere), else the collider's current kind (a capsule
+/// on a character model stays a capsule), else the best kind for the
+/// meshes ([`EditorCore::fitted_collider_shape`]).
+fn fit_kind(
+    world: &World,
+    id: EntityId,
+    collider: Option<&Collider>,
+) -> Option<crate::core::FitShape> {
+    let primitive = world
+        .get::<ember_runtime::core::MeshRenderer>(id)
+        .is_some_and(|m| matches!(m.mesh, MeshSource::Primitive(_)));
+    if primitive {
+        return None;
     }
+    collider.map(|c| crate::core::FitShape::of(&c.shape))
+}
+
+/// Whether `id` or one of its descendants draws a mesh (a collider can be
+/// fitted to it).
+fn has_mesh(world: &World, id: EntityId) -> bool {
+    std::iter::once(id)
+        .chain(world.descendants(id))
+        .any(|e| world.has::<ember_runtime::core::MeshRenderer>(e))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1529,13 +1577,10 @@ fn component_body(
                     actions.push(InspectorAction::MakeKinematic);
                     c = true;
                 }
-                if rec
-                    .mesh_renderer
-                    .as_ref()
-                    .is_some_and(|m| matches!(m.mesh, MeshSource::Primitive(_)))
+                if has_mesh(core.active_world(), id)
                     && u.small_button(format!("{}  Fit to mesh", icons::BOUNDING_BOX))
                         .on_hover_text(
-                            "Match the collider to the mesh shape (a trigger made to reach up keeps its reach)",
+                            "Size and centre the collider on the object's meshes, its children's included (a trigger made to reach up keeps its reach)",
                         )
                         .clicked()
                 {
@@ -2616,6 +2661,15 @@ pub fn add_component_to(
     kind: ComponentKind,
 ) {
     let title = component_info(kind).title;
+    // A new collider fits the object's meshes (a model's live on its children).
+    let fits: BTreeMap<EntityId, (ColliderShape, Vec3)> = if kind.name() == "collider" {
+        targets
+            .iter()
+            .filter_map(|&t| Some((t, core.fitted_collider_shape(t, None)?)))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
     let r = core.edit(&format!("Add {title}"), |w, _| {
         for &t in targets {
             if w.has_component(t, kind) {
@@ -2624,11 +2678,11 @@ pub fn add_component_to(
             w.add_default_component(t, kind)
                 .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))?;
             // Smart defaults.
-            if kind.name() == "collider"
-                && let Some(shape) = fitted_shape(w, t)
+            if let Some((shape, offset)) = fits.get(&t)
                 && let Some(mut c) = w.get_mut::<Collider>(t)
             {
-                c.shape = shape;
+                c.shape = *shape;
+                c.offset = *offset;
             }
             if kind.name() == "camera"
                 && !w.ecs().query::<&Camera>().iter().any(|c| c.primary)
@@ -2640,6 +2694,16 @@ pub fn add_component_to(
             // starting point saved scenes rely on; see `ParticleEmitter::starter`).
             if kind.name() == "particle_emitter" {
                 let _ = w.insert(t, ember_runtime::core::ParticleEmitter::starter());
+            }
+            // New lights as the Create menu makes them: shadows on, an area
+            // light bright enough to see.
+            if kind.name() == "point_light" {
+                let _ = w.insert(t, commands::new_point_light());
+            }
+            if kind.name() == "area_light"
+                && let Some(light) = commands::area_light_preset("Area Light")
+            {
+                let _ = w.insert(t, light);
             }
         }
         Ok(())
@@ -2702,6 +2766,36 @@ mod tests {
             .get::<ember_runtime::core::ParticleEmitter>(id)
             .map(|e| (*e).clone());
         assert_eq!(e, Some(ember_runtime::core::ParticleEmitter::starter()));
+    }
+
+    #[test]
+    fn added_lights_cast_shadows_and_area_lights_are_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        let id = core
+            .edit("Spawn", |w, _| Ok(w.spawn_named("Lamp")))
+            .unwrap();
+        for name in ["point_light", "area_light"] {
+            add_component_to(
+                &mut core,
+                &mut ui,
+                &[id],
+                ComponentKind::from_name(name).unwrap(),
+            );
+        }
+        assert!(
+            core.world
+                .get::<ember_runtime::core::PointLight>(id)
+                .unwrap()
+                .cast_shadows
+        );
+        let area = *core
+            .world
+            .get::<ember_runtime::core::lighting::AreaLight>(id)
+            .unwrap();
+        assert!(area.cast_shadows);
+        assert_eq!(area.intensity, commands::NEW_AREA_LIGHT_INTENSITY);
     }
 
     #[test]
@@ -2816,23 +2910,43 @@ mod tests {
     }
 
     #[test]
-    fn fitted_shape_matches_primitive() {
+    fn fit_to_mesh_keeps_a_model_collider_kind_and_gives_primitives_their_own() {
         let mut w = World::new();
-        let id = w.spawn_named("s");
+        let ball = w.spawn_named("s");
         w.insert(
-            id,
+            ball,
             ember_runtime::core::MeshRenderer::primitive(
                 Primitive::Sphere,
                 ember_runtime::core::Material::default(),
             ),
         )
         .unwrap();
-        assert!(matches!(
-            fitted_shape(&w, id),
-            Some(ColliderShape::Sphere { .. })
-        ));
-        let e = w.spawn_named("e");
-        assert!(fitted_shape(&w, e).is_none());
+        let capsule = Collider {
+            shape: ColliderShape::Capsule {
+                half_height: 0.5,
+                radius: 0.3,
+            },
+            ..Collider::default()
+        };
+        assert_eq!(fit_kind(&w, ball, Some(&capsule)), None);
+        let model = w.spawn_named("model");
+        let part = w.spawn_named("part");
+        w.insert(part, ember_runtime::core::Parent(model)).unwrap();
+        assert!(!has_mesh(&w, model));
+        w.insert(
+            part,
+            ember_runtime::core::MeshRenderer::primitive(
+                Primitive::Cube,
+                ember_runtime::core::Material::default(),
+            ),
+        )
+        .unwrap();
+        assert!(has_mesh(&w, model));
+        assert_eq!(
+            fit_kind(&w, model, Some(&capsule)),
+            Some(crate::core::FitShape::Capsule)
+        );
+        assert_eq!(fit_kind(&w, model, None), None);
     }
 
     #[test]
@@ -2858,5 +2972,41 @@ mod tests {
         // One undo step removes both.
         core.undo().unwrap();
         assert!(!core.world.has::<Collider>(a) && !core.world.has::<Collider>(b));
+        // A model (meshes on its children) gets a box around them, not the 1 m default.
+        let model = core
+            .edit("Spawn", |w, _| {
+                let root = w.spawn_named("gem");
+                w.insert(root, Transform::default()).unwrap();
+                let part = w.spawn_named("mesh");
+                w.insert(part, ember_runtime::core::Parent(root)).unwrap();
+                w.insert(
+                    part,
+                    Transform {
+                        translation: Vec3::new(0.0, 0.25, 0.0),
+                        scale: Vec3::new(0.3, 0.5, 0.3),
+                        ..Transform::default()
+                    },
+                )
+                .unwrap();
+                w.insert(
+                    part,
+                    ember_runtime::core::MeshRenderer::primitive(
+                        Primitive::Cube,
+                        ember_runtime::core::Material::default(),
+                    ),
+                )
+                .unwrap();
+                Ok(root)
+            })
+            .unwrap();
+        add_component_to(&mut core, &mut ui, &[model], kind);
+        let c = *core.world.get::<Collider>(model).unwrap();
+        match c.shape {
+            ColliderShape::Box { half_extents } => {
+                assert!(half_extents.abs_diff_eq(Vec3::new(0.15, 0.25, 0.15), 1e-4))
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(c.offset.abs_diff_eq(Vec3::new(0.0, 0.25, 0.0), 1e-4));
     }
 }

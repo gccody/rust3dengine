@@ -314,6 +314,7 @@ pub struct LightKey {
 pub struct SkyKey {
     hdri: Option<String>,
     gradient: Option<SkyGradient>,
+    physical: Option<ember_core::atmosphere::PhysicalSky>,
     scalars: [f32; 6],
     colors: [Vec3; 4],
     show_skybox: bool,
@@ -326,6 +327,7 @@ impl SkyKey {
         Self {
             hdri: env.hdri.clone(),
             gradient: env.sky_gradient,
+            physical: env.physical_sky,
             scalars: [
                 env.ibl_intensity,
                 env.sky_intensity,

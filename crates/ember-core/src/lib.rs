@@ -59,6 +59,7 @@ pub mod activation;
 pub mod anim_graph;
 pub mod animation;
 pub mod assets;
+pub mod atmosphere;
 pub mod audio;
 pub mod blockout;
 pub mod changes;
