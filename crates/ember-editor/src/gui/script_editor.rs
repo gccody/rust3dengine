@@ -1446,7 +1446,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                         let text = RichText::new(format!("{icon}  {}", diag::strip_line(d)))
                             .color(diag::color(d))
                             .monospace();
-                        u.horizontal(|u| {
+                        // Long messages wrap to the strip's width
+                        // instead of running off its edge.
+                        u.horizontal_top(|u| {
                             if let Some(s) = &d.suggestion
                                 && diag::apply_fix(&doc.text, d).is_some()
                                 && u.small_button(format!("Change to {s}"))
@@ -1457,7 +1459,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                             {
                                 fix = Some(d.clone());
                             }
-                            if u.add(egui::Label::new(text).sense(egui::Sense::click()))
+                            if u.add(egui::Label::new(text).wrap().sense(egui::Sense::click()))
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_text("Go to this line")
                                 .clicked()

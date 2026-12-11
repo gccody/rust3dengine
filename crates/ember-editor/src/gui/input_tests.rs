@@ -964,3 +964,34 @@ fn per_draw_timing_toggles_from_the_palette_and_shows_the_statistics() {
     assert!(h.ui.view.stats, "the statistics stay");
     h.idle();
 }
+
+#[test]
+fn long_problem_messages_wrap_inside_the_problems_strip() {
+    // A 1366×768 laptop: the strip is narrow.
+    let mut h = Harness::with_screen(egui::vec2(1366.0, 768.0));
+    // `nothing_like_this` is unknown: a long "did you mean" error.
+    let name = format!("nothing_like_this_name{}", "_anywhere".repeat(16));
+    let long = format!("fn on_update(dt: float) {{\n    let _v: int = {name}\n}}\n");
+    h.core
+        .write_script("scripts/long.spk", &long, true)
+        .unwrap();
+    super::script_editor::open(&mut h.core, &mut h.ui, "scripts/long.spk");
+    h.idle();
+    h.idle();
+    let panel = h.panel(&Tab::Script("scripts/long.spk".into()));
+    let row = h
+        .find_containing("nothing_like_this_name_anywhere")
+        .into_iter()
+        .chain(
+            h.texts_containing("unknown")
+                .iter()
+                .filter_map(|t| h.find(t)),
+        )
+        .find(|r| r.min.y > panel.center().y)
+        .expect("the problem row");
+    assert!(
+        row.max.x <= panel.max.x + 1.0,
+        "the message stays inside the panel: {row:?} in {panel:?}"
+    );
+    assert!(row.height() > 20.0, "it wrapped onto more lines: {row:?}");
+}
