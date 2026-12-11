@@ -9,8 +9,14 @@
 //! position no longer fits the buffer (the text changed since it was
 //! produced) simply has no range: nothing is underlined and the quick fix is
 //! not offered, rather than editing the wrong text.
+//!
+//! Code that does nothing (an unused variable) is drawn faded instead of
+//! underlined, as other editors do, and offers a second fix: deleting the
+//! statement ([`apply_removal`]), only while its lines still read as they
+//! did when the script was checked.
 
 use egui::Color32;
+use egui::text::{ByteIndex, LayoutJob};
 use ember_runtime::ScriptDiagnostic;
 
 use super::theme::PALETTE;
@@ -185,6 +191,93 @@ pub fn apply_fix(text: &str, d: &ScriptDiagnostic) -> Option<(String, (usize, us
     Some((out, (d.line as usize, d.col as usize + fix.chars().count())))
 }
 
+/// Byte ranges of `text` to draw faded: the code of the diagnostics that
+/// mark it as doing nothing ([`ScriptDiagnostic::unnecessary`]), sorted.
+#[must_use]
+pub fn faded_ranges(text: &str, diags: &[ScriptDiagnostic]) -> Vec<(usize, usize)> {
+    let byte = |chars: usize| {
+        text.char_indices()
+            .nth(chars)
+            .map_or(text.len(), |(i, _)| i)
+    };
+    let mut out: Vec<(usize, usize)> = diags
+        .iter()
+        .filter(|d| d.unnecessary)
+        .filter_map(|d| char_range(text, d))
+        .map(|(a, b)| (byte(a), byte(b)))
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// Draws the `ranges` (sorted byte ranges) of a laid-out job faded.
+pub fn fade(job: &mut LayoutJob, ranges: &[(usize, usize)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let mut sections = Vec::with_capacity(job.sections.len() + ranges.len() * 2);
+    for sec in std::mem::take(&mut job.sections) {
+        let (start, end) = (sec.byte_range.start.0, sec.byte_range.end.0);
+        let mut cur = start;
+        for &(a, b) in ranges {
+            let (a, b) = (a.max(cur), b.min(end));
+            if a >= b {
+                continue;
+            }
+            if cur < a {
+                let mut s = sec.clone();
+                s.byte_range = ByteIndex(cur)..ByteIndex(a);
+                sections.push(s);
+            }
+            let mut s = sec.clone();
+            s.byte_range = ByteIndex(a)..ByteIndex(b);
+            s.format.color = s.format.color.gamma_multiply(0.45);
+            sections.push(s);
+            cur = b;
+        }
+        if cur < end {
+            let mut s = sec;
+            s.byte_range = ByteIndex(cur)..ByteIndex(end);
+            sections.push(s);
+        }
+    }
+    job.sections = sections;
+}
+
+/// Applies a diagnostic's "remove" fix: deletes its lines (and their line
+/// break). Returns the new text and the 1-based line and column where the
+/// cursor goes (the start of the line after them); `None` without a
+/// removal, or when those lines no longer hold the text it was made for.
+#[must_use]
+pub fn apply_removal(text: &str, d: &ScriptDiagnostic) -> Option<(String, (usize, usize))> {
+    let r = d.removal.as_ref()?;
+    if r.line == 0 || r.end_line < r.line {
+        return None;
+    }
+    // Byte offset of the start of each line.
+    let mut starts = vec![0];
+    starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
+    let a = *starts.get(r.line as usize - 1)?;
+    let last_end = starts
+        .get(r.end_line as usize)
+        .map_or(text.len(), |next| next - 1);
+    if text.get(a..last_end)? != r.text {
+        return None;
+    }
+    // The lines and the line break after them (or before them, at the end
+    // of the text).
+    let (cut_a, cut_b) = if last_end < text.len() {
+        (a, last_end + 1)
+    } else {
+        (a.saturating_sub(1), last_end)
+    };
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..cut_a]);
+    out.push_str(&text[cut_b..]);
+    let line = (r.line as usize).min(out.split('\n').count());
+    Some((out, (line, 1)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,7 +295,69 @@ mod tests {
             suggestion: Some("speed".into()),
             replaces: Some("sped".into()),
             rendered: String::new(),
+            unnecessary: false,
+            removal: None,
         }
+    }
+
+    #[test]
+    fn unused_variables_fade_and_can_be_removed() {
+        let core =
+            crate::core::EditorCore::open(tempfile::tempdir().unwrap().path(), true).unwrap();
+        let src = "fn on_start() {\n    let a = 1 + 2\n    let b = world.find(\"x\")\n    var c = vec3(1, 2, 3).length()\n    print(\"hi\")\n}\n";
+        let diags = core.lint_script_source("scripts/t.spk", src);
+        let unused: Vec<&ScriptDiagnostic> = diags
+            .iter()
+            .filter(|d| d.message.starts_with("unused variable"))
+            .collect();
+        assert_eq!(unused.len(), 3, "{diags:#?}");
+        assert!(unused.iter().all(|d| d.unnecessary));
+        // `a` and `c` only compute values; `b`'s call could do something.
+        assert!(unused[0].removal.is_some());
+        assert!(unused[1].removal.is_none(), "a call is kept");
+        assert!(unused[2].removal.is_some());
+        let faded = faded_ranges(src, &diags);
+        assert_eq!(&src[faded[0].0..faded[0].1], "a");
+        let (fixed, cursor) = apply_removal(src, unused[0]).unwrap();
+        assert_eq!(
+            fixed,
+            "fn on_start() {\n    let b = world.find(\"x\")\n    var c = vec3(1, 2, 3).length()\n    print(\"hi\")\n}\n"
+        );
+        assert_eq!(cursor, (2, 1));
+        // Stale: the line changed since the check.
+        let edited = src.replace("1 + 2", "1 + 3");
+        assert!(apply_removal(&edited, unused[0]).is_none());
+        assert!(apply_removal(src, unused[1]).is_none());
+        // Fading splits the sections around the range and dims it.
+        let mut job = LayoutJob::single_section(
+            "let a = 1".into(),
+            egui::TextFormat::simple(egui::FontId::monospace(12.0), Color32::WHITE),
+        );
+        fade(&mut job, &[(4, 5)]);
+        assert_eq!(job.sections.len(), 3);
+        assert_eq!(job.sections[1].byte_range, ByteIndex(4)..ByteIndex(5));
+        assert!(job.sections[1].format.color.a() < 255);
+        assert_eq!(job.sections[2].byte_range, ByteIndex(5)..ByteIndex(9));
+    }
+
+    #[test]
+    fn a_removal_at_the_end_of_the_text_takes_the_line_break_before_it() {
+        let mut d = diag(2, 5, 6, ScriptSeverity::Warning);
+        d.removal = Some(ember_runtime::ScriptRemoval {
+            line: 2,
+            end_line: 2,
+            text: "    let a = 1".into(),
+        });
+        let (fixed, _) = apply_removal("x\n    let a = 1", &d).unwrap();
+        assert_eq!(fixed, "x");
+        d.removal = Some(ember_runtime::ScriptRemoval {
+            line: 1,
+            end_line: 2,
+            text: "a\nb".into(),
+        });
+        assert_eq!(apply_removal("a\nb\nc", &d).unwrap().0, "c");
+        d.removal = None;
+        assert!(apply_removal("a", &d).is_none());
     }
 
     const SRC: &str = "fn f() {\n    print(sped)\n}\n";

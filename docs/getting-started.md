@@ -193,7 +193,10 @@ Hover the underlined code to read the message. Misspell a name — say
 `self.positon` — and Spark suggests the one you meant ("did you mean
 `position`?"): click **Change to position** under the code to fix it. Yellow
 underlines are warnings: the script still runs, but something looks wrong,
-such as a hook named `on_fixed_updat` that the engine would never call.
+such as a hook named `on_fixed_updat` that the engine would never call. A
+variable that is never used is drawn faded; its problem line offers
+**Change to _name** (keep it, on purpose) or **Remove** (delete the
+statement, offered when that changes nothing else).
 
 To see what a script does while it runs, click a line number in the script
 editor (or press **F9** on a line): a red dot marks a breakpoint. Press

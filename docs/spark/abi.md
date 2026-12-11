@@ -425,13 +425,18 @@ pub struct ResolvedImport { pub path: String, pub source: String }
   sorted by position and capped at `MAX_DIAGNOSTICS` (200). Syntax errors are
   all reported; if the file has none, all type errors are reported.
 * On success, warnings are available from `Module::warnings()`.
-* `Diagnostic { severity: Severity, message: String, span: Span { start, end, line, col }, notes: Vec<String>, suggestion: Option<String> }`
+* `Diagnostic { severity: Severity, message: String, span: Span { start, end, line, col }, notes: Vec<String>, suggestion: Option<String>, unnecessary: bool, removal: Option<Span> }`
   — `start`/`end` are byte offsets, `line`/`col` are 1-based (columns count
   Unicode scalar values). `suggestion` is a quick fix: text that replaces the
   source under `span` (the misspelt name of an unknown type, function,
   variable, module, member, field, variant or hook, chosen by edit distance;
   or the module-qualified form of an imported name). The same advice is
-  among the `notes` as `help: did you mean `x`?`. `Diagnostic::render(&self, source, path) -> String`
+  among the `notes` as `help: did you mean `x`?`. `unnecessary` marks code
+  that does nothing (an unused variable; editors fade it), and `removal` is a
+  second quick fix: the region (a whole `let`/`var` statement whose variable
+  is never used and whose initializer only computes a value, without calls
+  of script or host functions) whose deletion changes nothing else.
+  `Diagnostic::render(&self, source, path) -> String`
   produces rustc-style output with the source line and a `^^^` underline;
   `render_all(&[Diagnostic], source, path)` renders a list. Very long source
   lines are shown as a window of about 200 characters around the span.

@@ -709,6 +709,36 @@ fn unused_variables_are_warned_with_a_quick_fix() {
 }
 
 #[test]
+fn unused_variables_are_faded_and_removable_when_that_changes_nothing() {
+    let src = "fn g() -> int {\n    return 1\n}\nfn f(xs: [int]) {\n    let a = xs[0] * 2 + xs.len()\n    let b = g()\n    var c: int\n    for i in 0..3 {\n    }\n}";
+    let m = compile_ok(src);
+    let w = m.warnings();
+    let names: Vec<&str> = w.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "unused variable `a`",
+            "unused variable `b`",
+            "unused variable `c`",
+            "unused variable `i`"
+        ],
+        "{w:#?}"
+    );
+    assert!(w.iter().all(|d| d.unnecessary));
+    let removal = |n: &str| {
+        w.iter()
+            .find(|d| d.message.contains(&format!("`{n}`")))
+            .unwrap()
+            .removal
+            .map(|s| &src[s.start as usize..s.end as usize])
+    };
+    assert_eq!(removal("a"), Some("let a = xs[0] * 2 + xs.len()"));
+    assert_eq!(removal("b"), None, "calling `g` could matter");
+    assert_eq!(removal("c"), Some("var c: int"));
+    assert_eq!(removal("i"), None, "a loop variable is not a statement");
+}
+
+#[test]
 fn dropped_results_of_pure_calls_are_warned() {
     let m = compile_ok(
         "fn f(v: vec3, s: str) {\n    v.normalized()\n    s.to_upper()\n    let a = [1]\n    a.push(2)\n}",

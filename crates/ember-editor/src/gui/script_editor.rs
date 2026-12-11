@@ -1013,7 +1013,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     }
     let before = doc.text.clone();
     let mut layouter = |ui: &Ui, buf: &dyn TextBuffer, _wrap: f32| -> Arc<egui::Galley> {
-        let job = highlight(buf.as_str(), font.clone(), &marks, current);
+        let mut job = highlight(buf.as_str(), font.clone(), &marks, current);
+        // Code that does nothing (an unused variable) is faded.
+        diag::fade(&mut job, &diag::faded_ranges(buf.as_str(), &diagnostics));
         ui.fonts_mut(|f| f.layout_job(job))
     };
     let mut new_cursor: Option<usize> = None;
@@ -1258,13 +1260,17 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                             ra.max.y + origin.y,
                         ),
                     );
-                    squiggle(
-                        u.painter(),
-                        mark.min.x,
-                        mark.max.x,
-                        mark.max.y - 1.0,
-                        diag::color(d),
-                    );
+                    // Faded code needs no underline (hovering it still
+                    // tells why).
+                    if !d.unnecessary {
+                        squiggle(
+                            u.painter(),
+                            mark.min.x,
+                            mark.max.x,
+                            mark.max.y - 1.0,
+                            diag::color(d),
+                        );
+                    }
                     marks.push((mark, d));
                 }
                 // (Not over an open completion list.)
@@ -1529,6 +1535,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     // Diagnostics strip.
     let mut jump = None;
     let mut fix = None;
+    let mut remove = None;
     egui::Frame::new()
         .fill(PALETTE.bg_deep)
         .corner_radius(4)
@@ -1568,6 +1575,15 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                             {
                                 fix = Some(d.clone());
                             }
+                            if diag::apply_removal(&doc.text, d).is_some()
+                                && u.small_button("Remove")
+                                    .on_hover_text(
+                                        "Delete the statement: the variable is never used and its value only computes something",
+                                    )
+                                    .clicked()
+                            {
+                                remove = Some(d.clone());
+                            }
                             if u.add(egui::Label::new(text).wrap().sense(egui::Sense::click()))
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_text("Go to this line")
@@ -1581,6 +1597,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         });
     if let Some(j) = jump {
         doc.goto = Some(j);
+    }
+    if let Some(d) = remove
+        && let Some((text, cursor)) = diag::apply_removal(&doc.text, &d)
+    {
+        doc.text = text;
+        doc.goto = Some(cursor);
+        status_after = Some("Removed the unused statement".to_string());
     }
     if let Some(d) = fix
         && let Some((text, cursor)) = diag::apply_fix(&doc.text, &d)

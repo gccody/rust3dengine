@@ -241,9 +241,43 @@ struct Checker<'r, C> {
     local_decls: Vec<(Span, BindingKind)>,
     /// Was the local read or written after its declaration?
     local_used: Vec<bool>,
+    /// The `let`/`var` statement of each local when deleting it would
+    /// change nothing but the variable (its initializer only computes a
+    /// value): the "remove" fix of an unused variable.
+    local_removal: Vec<Option<Span>>,
     /// "unused variable" warnings of the function being checked, reported
     /// when the file has no errors so far (an error can hide a use).
     unused: Vec<Diagnostic>,
+}
+
+/// Does evaluating `t` only compute a value (no calls of script or host
+/// functions, no messages, no output, no mutation)? Deleting a `let` whose
+/// initializer is pure changes nothing but the variable. Conservative: an
+/// expression kind not listed counts as having effects.
+fn is_pure_expr(t: &TExpr) -> bool {
+    let all = |xs: &[TExpr]| xs.iter().all(is_pure_expr);
+    match &t.kind {
+        TExprKind::Const(_)
+        | TExprKind::Local(_)
+        | TExprKind::Global(_)
+        | TExprKind::SelfEntity => true,
+        TExprKind::IntToFloat(x)
+        | TExprKind::Unary(_, x)
+        | TExprKind::Comp(x, _)
+        | TExprKind::Field(x, _) => is_pure_expr(x),
+        TExprKind::Binary(_, a, b)
+        | TExprKind::And(a, b)
+        | TExprKind::Or(a, b)
+        | TExprKind::Index(a, b)
+        | TExprKind::MapGet(a, b) => is_pure_expr(a) && is_pure_expr(b),
+        TExprKind::Array(xs)
+        | TExprKind::NewStruct(_, xs)
+        | TExprKind::NewVariant(_, _, xs)
+        | TExprKind::Format(xs) => all(xs),
+        TExprKind::NewMap(kv) => kv.iter().all(|(k, v)| is_pure_expr(k) && is_pure_expr(v)),
+        TExprKind::CallBuiltin(b, xs) => b.is_pure() && all(xs),
+        _ => false,
+    }
 }
 
 fn plural(n: usize, word: &str) -> String {
@@ -338,6 +372,7 @@ impl<'r, C> Checker<'r, C> {
             symbols: None,
             local_decls: Vec::new(),
             local_used: Vec::new(),
+            local_removal: Vec::new(),
             unused: Vec::new(),
         }
     }
@@ -874,6 +909,7 @@ impl<'r, C> Checker<'r, C> {
         self.local_info.clear();
         self.local_decls.clear();
         self.local_used.clear();
+        self.local_removal.clear();
         self.unused.clear();
         self.loops.clear();
         self.ret = ret;
@@ -993,13 +1029,16 @@ impl<'r, C> Checker<'r, C> {
         let Some(&(span, _)) = self.local_decls.get(id) else {
             return;
         };
-        self.unused.push(
-            Diagnostic::warning(format!("unused variable `{name}`"), span)
-                .with_note(format!(
-                    "help: if this is intentional, prefix it with an underscore: `_{name}`"
-                ))
-                .with_replacement(format!("_{name}")),
-        );
+        let mut d = Diagnostic::warning(format!("unused variable `{name}`"), span)
+            .with_note(format!(
+                "help: if this is intentional, prefix it with an underscore: `_{name}`"
+            ))
+            .with_replacement(format!("_{name}"))
+            .unnecessary();
+        if let Some(r) = self.local_removal.get(id).copied().flatten() {
+            d = d.with_removal(r);
+        }
+        self.unused.push(d);
     }
 
     /// Marks a local as used.
@@ -1026,6 +1065,7 @@ impl<'r, C> Checker<'r, C> {
         self.local_info.push((name.name.clone(), ty.clone()));
         self.local_decls.push((name.span, kind));
         self.local_used.push(false);
+        self.local_removal.push(None);
         self.sym_local_decl(name, ty.as_ref(), kind);
         let stack = self.bindings.entry(name.name.clone()).or_default();
         stack.push(Binding {
@@ -1183,6 +1223,12 @@ impl<'r, C> Checker<'r, C> {
                     BindingKind::Let
                 };
                 let local = self.declare(name, var_ty, kind);
+                if !init_expr.is_error()
+                    && is_pure_expr(&init_expr)
+                    && let Some(r) = self.local_removal.get_mut(local as usize)
+                {
+                    *r = Some(s.span);
+                }
                 (
                     TStmt::Let {
                         local,

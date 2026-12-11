@@ -74,6 +74,53 @@ pub struct ScriptDiagnostic {
     pub replaces: Option<String>,
     /// Rustc-style rendering with source excerpt.
     pub rendered: String,
+    /// The reported code does nothing (an unused variable): editors draw it
+    /// faded rather than underlined.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unnecessary: bool,
+    /// Whole lines whose deletion fixes the problem without changing what
+    /// the script does (the `let` of an unused variable), offered by the
+    /// editor as a "remove" quick fix.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removal: Option<ScriptRemoval>,
+}
+
+/// Lines to delete to fix a diagnostic (see [`ScriptDiagnostic::removal`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ScriptRemoval {
+    /// First line (1-based).
+    pub line: u32,
+    /// Last line (inclusive).
+    pub end_line: u32,
+    /// The text of those lines when the script was checked (without the
+    /// last newline), so an editor deletes them only while the code still
+    /// says it.
+    pub text: String,
+}
+
+/// The whole lines holding `span` when nothing else shares them (only
+/// whitespace before the span on its first line and after it on its last),
+/// as a [`ScriptRemoval`].
+fn whole_lines(source: &str, span: spark::Span) -> Option<ScriptRemoval> {
+    let (start, end) = (span.start as usize, span.end as usize);
+    if start >= end || end > source.len() {
+        return None;
+    }
+    let line_start = source[..start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = source[end..].find('\n').map_or(source.len(), |i| end + i);
+    let before = source.get(line_start..start)?;
+    let after = source.get(end..line_end)?;
+    if !before.trim().is_empty() || !after.trim().is_empty() {
+        return None;
+    }
+    let text = &source[line_start..line_end];
+    let line = u32::try_from(source[..line_start].matches('\n').count() + 1).ok()?;
+    let end_line = line.checked_add(u32::try_from(text.matches('\n').count()).ok()?)?;
+    Some(ScriptRemoval {
+        line,
+        end_line,
+        text: text.to_string(),
+    })
 }
 
 impl ScriptDiagnostic {
@@ -326,6 +373,8 @@ pub fn script_diagnostics(
                     .map(str::to_string)
             }),
             rendered: d.render(source, path),
+            unnecessary: d.unnecessary,
+            removal: d.removal.and_then(|r| whole_lines(source, r)),
         })
         .collect()
 }
@@ -605,6 +654,8 @@ impl ScriptRuntime {
                     suggestion: None,
                     replaces: None,
                     rendered: e.to_string(),
+                    unnecessary: false,
+                    removal: None,
                 }),
             }
         }

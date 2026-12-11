@@ -38,6 +38,15 @@ pub struct Diagnostic {
     /// span then covers exactly that name. Editors offer it as a quick fix;
     /// the human-readable form is also among the notes.
     pub suggestion: Option<String>,
+    /// The code under the span does nothing (an unused variable, a result
+    /// nobody reads): editors draw it faded, like other editors' "unused"
+    /// hints, instead of underlining it.
+    pub unnecessary: bool,
+    /// A region whose deletion fixes the problem without changing what the
+    /// script does (a whole `let` statement whose variable is never used
+    /// and whose initializer only computes a value). Editors offer it as a
+    /// "remove" quick fix.
+    pub removal: Option<Span>,
 }
 
 impl Diagnostic {
@@ -50,6 +59,8 @@ impl Diagnostic {
             span,
             notes: Vec::new(),
             suggestion: None,
+            unnecessary: false,
+            removal: None,
         }
     }
 
@@ -62,6 +73,8 @@ impl Diagnostic {
             span,
             notes: Vec::new(),
             suggestion: None,
+            unnecessary: false,
+            removal: None,
         }
     }
 
@@ -77,6 +90,22 @@ impl Diagnostic {
     #[must_use]
     pub fn with_replacement(mut self, replacement: impl Into<String>) -> Self {
         self.suggestion = Some(replacement.into());
+        self
+    }
+
+    /// Marks the code as doing nothing (builder style); see
+    /// [`Diagnostic::unnecessary`].
+    #[must_use]
+    pub fn unnecessary(mut self) -> Self {
+        self.unnecessary = true;
+        self
+    }
+
+    /// Records a region whose deletion fixes the problem (builder style);
+    /// see [`Diagnostic::removal`].
+    #[must_use]
+    pub fn with_removal(mut self, span: Span) -> Self {
+        self.removal = Some(span);
         self
     }
 
