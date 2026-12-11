@@ -995,6 +995,39 @@ fn agent_works_with_linked_prefabs() {
             ),
             codes::INVALID_PARAMS
         );
+        // One field alone: the range goes back, the intensity stays.
+        call(
+            &mut c,
+            "component.patch",
+            json!({"id": flag, "component": "point_light", "value": {"range": 5.0, "intensity": 3.0}}),
+        );
+        let reverted = call(
+            &mut c,
+            "prefab.revert",
+            json!({"id": flag, "component": "point_light", "field": "range"}),
+        );
+        assert_eq!(reverted["reverted"], 1);
+        let light = call(
+            &mut c,
+            "component.get",
+            json!({"id": flag, "component": "point_light"}),
+        );
+        assert_eq!(light["range"], json!(9.0));
+        assert_eq!(light["intensity"], json!(3.0));
+        assert_eq!(
+            err(
+                &mut c,
+                "prefab.revert",
+                json!({"id": flag, "field": "range"})
+            ),
+            codes::INVALID_PARAMS,
+            "a field needs its component"
+        );
+        call(
+            &mut c,
+            "prefab.revert",
+            json!({"id": flag, "component": "point_light"}),
+        );
 
         // Edit the prefab itself; saving updates both instances.
         let root = call(&mut c, "prefab.edit", json!({"path": path}))["root"]

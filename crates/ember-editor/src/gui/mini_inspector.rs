@@ -66,7 +66,7 @@ pub fn write(
         if core.is_editing() {
             return;
         }
-        core.begin_edit(&format!("Edit {}", core.world.name(id)));
+        core.begin_edit(crate::history::DESCRIBED_EDIT);
         ui.view_tools.mini_editing = true;
     }
     let t = after.transform;
@@ -156,7 +156,14 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rect: 
                             if widgets::vec3_row(a, "Rotation", &mut euler, 0.5) && euler != e0 {
                                 t.set_euler_degrees(euler);
                             }
-                            widgets::vec3_row(a, "Scale", &mut t.scale, 0.01);
+                            let mut linked = ui.prefs.scale_linked;
+                            widgets::row(a, "Scale", |a| {
+                                widgets::scale_fields(a, &mut t.scale, &mut linked)
+                            });
+                            if linked != ui.prefs.scale_linked {
+                                ui.prefs.scale_linked = linked;
+                                ui.prefs_dirty = true;
+                            }
                         });
                 });
                 a.label(

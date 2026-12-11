@@ -474,3 +474,43 @@ fn model_and_prefab_insides_start_collapsed() {
     h.idle();
     assert!(h.find_in("Wheel FL", panel).is_none());
 }
+
+#[test]
+fn an_overridden_inspector_row_applies_or_reverts_alone() {
+    use ember_runtime::core::Transform;
+    use ember_runtime::core::glam::{EulerRot, Quat, Vec3};
+    let mut h = Harness::new();
+    let id = h.core.create_entity("Crate", None, None).unwrap();
+    h.core
+        .create_prefab(id, "prefabs/crate.prefab.ron")
+        .unwrap();
+    h.core
+        .edit("Scale and turn", |w, _| {
+            if let Some(mut t) = w.get_mut::<Transform>(id) {
+                t.scale = Vec3::splat(2.0);
+                t.rotation = Quat::from_rotation_y(1.0);
+            }
+            Ok(())
+        })
+        .unwrap();
+    h.core.selection.set(Some(id));
+    h.ui.prefab.invalidate();
+    for _ in 0..3 {
+        h.idle();
+    }
+    let inspector = h.panel(&Tab::Inspector);
+    let label = h.find_in("Scale", inspector).expect("scale row");
+    h.click_with(label.center(), egui::PointerButton::Secondary);
+    h.idle();
+    let revert = h
+        .find_containing("Revert to prefab")
+        .expect("the row's prefab menu");
+    h.click(revert.center());
+    h.idle();
+    let t = *h.core.world.get::<Transform>(id).unwrap();
+    assert_eq!(t.scale, Vec3::ONE, "the scale went back");
+    assert!(
+        (t.rotation.to_euler(EulerRot::YXZ).0 - 1.0).abs() < 1e-4,
+        "the instance root's rotation is its placement and stays"
+    );
+}

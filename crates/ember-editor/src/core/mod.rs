@@ -662,6 +662,11 @@ impl EditorCore {
                 after = Snapshot::capture(&self.world, &self.settings);
             }
             prefabs::sync_touched(&mut self.prefabs, &mut self.world, &before, &mut after);
+            let label = if label == crate::history::DESCRIBED_EDIT {
+                crate::history::describe_edit(&before, &after).unwrap_or(label)
+            } else {
+                label
+            };
             if let Some(change) = Change::diff(label, &before, &after) {
                 self.history.push(change);
             }

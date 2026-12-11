@@ -388,13 +388,18 @@ pub struct OverrideInfo {
     pub kind: OverrideKind,
 }
 
-/// Selects overrides by entity key and/or component (`None` = all).
+/// Selects overrides by entity key, component and field (`None` = all).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OverrideFilter {
     /// Prefab entity key.
     pub key: Option<String>,
     /// Component.
     pub component: Option<ComponentKind>,
+    /// One field of the component: an override path as
+    /// [`OverrideKind::Modified`] lists it (`translation`, `fields/speed`),
+    /// covering the leaves below it too. Only modified fields are selected
+    /// this way (an added or removed component is applied as a whole).
+    pub field: Option<String>,
 }
 
 impl OverrideFilter {
@@ -404,7 +409,20 @@ impl OverrideFilter {
     }
 
     fn is_all(&self) -> bool {
-        self.key.is_none() && self.component.is_none()
+        self.key.is_none() && self.component.is_none() && self.field.is_none()
+    }
+
+    /// Does the override leaf at `path` fall under the field filter?
+    fn path_matches(&self, path: &str) -> bool {
+        match self.field.as_deref() {
+            None => true,
+            Some(f) => {
+                path == f
+                    || path
+                        .strip_prefix(f)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            }
+        }
     }
 
     fn key_matches(&self, key: &str) -> bool {
@@ -1216,6 +1234,21 @@ impl PrefabCache {
             if !filter.key_matches(key) {
                 continue;
             }
+            if filter.field.is_some() {
+                // One field: only its leaves of modified components.
+                for (name, leaves) in ov.set.iter_mut() {
+                    let matches =
+                        ComponentKind::from_name(name).is_some_and(|k| filter.component_matches(k));
+                    if !matches || leaves.contains_key("") {
+                        continue;
+                    }
+                    let before = leaves.len();
+                    leaves.retain(|path, _| !filter.path_matches(path));
+                    count += before - leaves.len();
+                }
+                ov.set.retain(|_, leaves| !leaves.is_empty());
+                continue;
+            }
             let before = ov.set.len() + ov.removed.len();
             ov.set.retain(|name, _| {
                 ComponentKind::from_name(name).is_some_and(|k| !filter.component_matches(k))
@@ -1226,7 +1259,7 @@ impl PrefabCache {
             count += before - ov.set.len() - ov.removed.len();
         }
         inst.overrides.retain(|_, ov| !ov.is_empty());
-        if filter.component.is_none() {
+        if filter.component.is_none() && filter.field.is_none() {
             let before = inst.removed.len();
             inst.removed.retain(|k| !filter.key_matches(k));
             count += before - inst.removed.len();
@@ -1483,6 +1516,39 @@ impl PrefabCache {
                     || structural(kind, is_root)
                     || (is_root && kind == ComponentKind::Name)
                 {
+                    continue;
+                }
+                if let Some(field) = &filter.field {
+                    // One field: copy only its leaves into the prefab's
+                    // component (a modified component on both sides).
+                    let leaves = ov.set.get(name.as_str());
+                    if leaves.is_none_or(|l| l.contains_key("")) {
+                        continue;
+                    }
+                    if is_root && kind == ComponentKind::Transform && field != "scale" {
+                        // The root's placement stays the instance's.
+                        continue;
+                    }
+                    let (Some(from), Some(to)) = (mapped.get_json(kind), target.get_json(kind))
+                    else {
+                        continue;
+                    };
+                    let (from, mut to) = (from?, to?);
+                    let mut copied = 0;
+                    for path in leaves.into_iter().flat_map(|l| l.keys()) {
+                        if !filter.path_matches(path) {
+                            continue;
+                        }
+                        if let Some(v) = value_at_path(&from, path)
+                            && set_at_path(&mut to, path, v.clone(), true)
+                        {
+                            copied += 1;
+                        }
+                    }
+                    if copied > 0 {
+                        target.set_json(kind, Some(to))?;
+                        applied += copied;
+                    }
                     continue;
                 }
                 if is_root && kind == ComponentKind::Transform {
@@ -2519,6 +2585,19 @@ fn diff_json(
             out.insert(path, target.clone());
         }
     }
+}
+
+/// The value at a field path (object keys and array indices), if any.
+fn value_at_path<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut cursor = v;
+    for seg in split_path(path) {
+        cursor = match cursor {
+            Value::Object(map) => map.get(&seg)?,
+            Value::Array(items) => items.get(seg.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(cursor)
 }
 
 /// Sets the value at an existing field path (object keys and array

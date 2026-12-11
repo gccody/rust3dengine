@@ -579,6 +579,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 let info = component_info(kind);
                 let can_paste = can_paste_kind.as_deref() == Some(kind.name());
                 let mut open = !ui.prefs.collapsed_components.contains(kind.name());
+                let mut scale_linked = ui.prefs.scale_linked;
                 let was_open = open;
                 let card = component_card(
                     u,
@@ -601,6 +602,15 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                                 kind,
                                 &prefab_overrides,
                             ));
+                            let fields =
+                                super::prefab_ui::overridden_rows(id, kind, &prefab_overrides);
+                            widgets::set_override_rows(
+                                u.ctx(),
+                                (!fields.is_empty()).then_some(widgets::OverrideRows {
+                                    fields,
+                                    picked: None,
+                                }),
+                            );
                         }
                         component_body(
                             u,
@@ -613,9 +623,36 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                             &mut ctx,
                             &mut live_fields,
                             &mut actions,
+                            &mut scale_linked,
                         )
                     },
                 );
+                // A field's own Apply / Revert (its label's context menu).
+                if let Some(m) = &membership {
+                    if let Some((field, apply)) = widgets::take_override_pick(u.ctx()) {
+                        let (key, component) = (Some(m.key.clone()), Some(kind));
+                        prefab_actions.push(if apply {
+                            super::prefab_ui::PrefabAction::Apply {
+                                id,
+                                key,
+                                component,
+                                field: Some(field),
+                            }
+                        } else {
+                            super::prefab_ui::PrefabAction::Revert {
+                                id,
+                                key,
+                                component,
+                                field: Some(field),
+                            }
+                        });
+                    }
+                    widgets::set_override_rows(u.ctx(), None);
+                }
+                if scale_linked != ui.prefs.scale_linked {
+                    ui.prefs.scale_linked = scale_linked;
+                    ui.prefs_dirty = true;
+                }
                 if open != was_open {
                     // Remembered per kind (every object's card of this
                     // kind), like Unity.
@@ -695,7 +732,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
     if changed {
         if !ui.inspector.editing && core.play.is_none() {
-            core.begin_edit("Inspector edit");
+            core.begin_edit(crate::history::DESCRIBED_EDIT);
             ui.inspector.editing = true;
         }
         // Planned before the world is borrowed for writing: a floor made of a mesh
@@ -1081,6 +1118,7 @@ fn component_body(
     ctx: &mut FieldCtx<'_>,
     live_fields: &mut Vec<(String, Value)>,
     actions: &mut Vec<InspectorAction>,
+    scale_linked: &mut bool,
 ) -> bool {
     let mut c = false;
     match kind.name() {
@@ -1126,7 +1164,7 @@ fn component_body(
                     u,
                     &label("Scale", mixed[2]),
                     mixed[2].then_some(MIXED_TIP),
-                    |u| widgets::vec3_fields(u, &mut s, 0.01),
+                    |u| widgets::scale_fields(u, &mut s, scale_linked),
                 ) && s.is_finite()
                 {
                     t.scale = s;

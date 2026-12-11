@@ -63,6 +63,157 @@ impl Snapshot {
     }
 }
 
+/// The label of a long edit that is named after what it changed when it
+/// ends ([`describe_edit`]): inspector and mini-inspector edits, so the
+/// Edit menu reads "Undo Set Door › Script › Open Height".
+pub const DESCRIBED_EDIT: &str = "Inspector edit";
+
+/// `snake_case` as words: `open_height` → "Open Height".
+fn words(key: &str) -> String {
+    let named = match key {
+        "translation" => "position",
+        "rigid_body" => "rigid body",
+        other => other,
+    };
+    named
+        .split(['_', ' '])
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut c = w.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().chain(c).collect::<String>(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The changed leaves of two JSON values: for each, the path of object
+/// keys leading to it (array indices and enum tags left out).
+fn changed_paths(
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+    path: &mut Vec<String>,
+    out: &mut Vec<Vec<String>>,
+) {
+    use serde_json::Value;
+    if out.len() > 64 {
+        return;
+    }
+    match (before, after) {
+        (Value::Object(a), Value::Object(b)) => {
+            let keys: std::collections::BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+            for k in keys {
+                let (x, y) = (
+                    a.get(k).unwrap_or(&Value::Null),
+                    b.get(k).unwrap_or(&Value::Null),
+                );
+                if x != y {
+                    // Enum variant tags ("Float", "Box") are not names of
+                    // what changed.
+                    let tag = k.chars().next().is_some_and(char::is_uppercase);
+                    if !tag {
+                        path.push(k.clone());
+                    }
+                    changed_paths(x, y, path, out);
+                    if !tag {
+                        path.pop();
+                    }
+                }
+            }
+        }
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+            for (x, y) in a.iter().zip(b) {
+                if x != y {
+                    changed_paths(x, y, path, out);
+                }
+            }
+        }
+        _ => {
+            if before != after {
+                out.push(path.clone());
+            }
+        }
+    }
+}
+
+/// Names an edit after what it changed: "Set Door › Script › Open Height"
+/// (one field of one component), "Set Door › Transform" (several fields),
+/// "Edit Door" (several components), "Set 3 objects › Transform ›
+/// Position" (the same field of several objects). `None` when entities
+/// were added or removed or nothing changed (the caller keeps its label).
+pub fn describe_edit(before: &Snapshot, after: &Snapshot) -> Option<String> {
+    if before.records.len() != after.records.len() {
+        return None;
+    }
+    let mut names = Vec::new();
+    // (component, field path) changed per entity, merged across entities.
+    let mut changes: std::collections::BTreeSet<(String, Vec<String>)> = Default::default();
+    for (id, b) in &before.records {
+        let a = after.records.get(id)?;
+        if a == b {
+            continue;
+        }
+        let (Ok(jb), Ok(ja)) = (serde_json::to_value(b), serde_json::to_value(a)) else {
+            return None;
+        };
+        let mut out = Vec::new();
+        changed_paths(&jb, &ja, &mut Vec::new(), &mut out);
+        for p in out {
+            let Some((component, rest)) = p.split_first() else {
+                continue;
+            };
+            // Sibling order follows other edits; it names nothing.
+            if component == "sibling_order" {
+                continue;
+            }
+            changes.insert((component.clone(), rest.to_vec()));
+        }
+        names.push(
+            a.name
+                .as_ref()
+                .map(|n| n.0.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| format!("Entity #{}", id.0)),
+        );
+    }
+    let who = match names.as_slice() {
+        [] => return None,
+        [one] => one.clone(),
+        many => format!("{} objects", many.len()),
+    };
+    let components: std::collections::BTreeSet<&String> = changes.iter().map(|(c, _)| c).collect();
+    match components.into_iter().collect::<Vec<_>>().as_slice() {
+        [] => None,
+        [component] => {
+            let component = component.as_str();
+            if component == "name" {
+                return Some(format!("Rename {who}"));
+            }
+            // The field: the last named key of the changed leaves, when
+            // they all agree (a script's exported field, a vector).
+            let fields: std::collections::BTreeSet<String> = changes
+                .iter()
+                .filter_map(|(_, rest)| {
+                    rest.iter()
+                        .rev()
+                        .find(|k| k.parse::<usize>().is_err())
+                        .cloned()
+                })
+                .collect();
+            let fields: Vec<String> = fields.into_iter().collect();
+            Some(match fields.as_slice() {
+                [field] if field != component => {
+                    format!("Set {who} › {} › {}", words(component), words(field))
+                }
+                _ => format!("Set {who} › {}", words(component)),
+            })
+        }
+        _ => Some(format!("Edit {who}")),
+    }
+}
+
 /// One entity's change.
 #[derive(Clone, Debug, PartialEq)]
 struct EntityChange {
@@ -913,5 +1064,74 @@ mod tests {
         h.redo(&mut w, &mut s);
         h.undo(&mut w, &mut s);
         assert!(!h.is_dirty());
+    }
+
+    #[test]
+    fn edits_are_named_after_what_changed() {
+        use ember_core::{FieldValue, Script};
+        let fresh = || {
+            let mut w = World::new();
+            let door = w.spawn_named("Door");
+            w.insert(door, Transform::default()).unwrap();
+            w.insert(door, Script::new("scripts/door.spk")).unwrap();
+            let other = w.spawn_named("Other");
+            w.insert(other, Transform::default()).unwrap();
+            (w, door, other)
+        };
+        let (w, door, other) = fresh();
+        let settings = SceneSettings::default();
+        let before = Snapshot::capture(&w, &settings);
+        let edit = |f: &dyn Fn(&mut World)| {
+            let (mut w2, _, _) = fresh();
+            f(&mut w2);
+            describe_edit(&before, &Snapshot::capture(&w2, &settings))
+        };
+        assert_eq!(
+            edit(&|w| {
+                w.get_mut::<Script>(door)
+                    .unwrap()
+                    .fields
+                    .insert("open_height".into(), FieldValue::Float(2.0));
+            })
+            .as_deref(),
+            Some("Set Door › Script › Open Height")
+        );
+        assert_eq!(
+            edit(&|w| w.get_mut::<Transform>(door).unwrap().translation.x = 1.0).as_deref(),
+            Some("Set Door › Transform › Position")
+        );
+        assert_eq!(
+            edit(&|w| {
+                let mut t = w.get_mut::<Transform>(door).unwrap();
+                t.translation.x = 1.0;
+                t.scale.y = 2.0;
+            })
+            .as_deref(),
+            Some("Set Door › Transform")
+        );
+        assert_eq!(
+            edit(&|w| {
+                w.get_mut::<Transform>(door).unwrap().scale.y = 2.0;
+                w.get_mut::<Transform>(other).unwrap().scale.y = 2.0;
+            })
+            .as_deref(),
+            Some("Set 2 objects › Transform › Scale")
+        );
+        assert_eq!(
+            edit(&|w| {
+                w.get_mut::<Transform>(door).unwrap().scale.y = 2.0;
+                w.get_mut::<Script>(door).unwrap().disabled = true;
+            })
+            .as_deref(),
+            Some("Edit Door")
+        );
+        assert_eq!(edit(&|_| {}), None, "nothing changed");
+        assert_eq!(
+            edit(&|w| {
+                w.spawn_named("New");
+            }),
+            None,
+            "entities added: the caller names it"
+        );
     }
 }

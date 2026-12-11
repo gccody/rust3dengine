@@ -1248,6 +1248,7 @@ pub fn context_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, id: Ent
                         id,
                         key: None,
                         component: None,
+                        field: None,
                     });
                 }
                 if pm.button("Revert all overrides").clicked() {
@@ -1255,6 +1256,7 @@ pub fn context_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, id: Ent
                         id,
                         key: None,
                         component: None,
+                        field: None,
                     });
                 }
                 pm.separator();

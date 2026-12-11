@@ -991,3 +991,66 @@ fn f2_in_the_inspector_focuses_its_name_field() {
     h.idle();
     assert_eq!(h.core.active_world().name(alpha), "Lamp");
 }
+
+/// The scale link: clicked on, typing one scale axis scales all three in
+/// proportion; off, only that axis changes unless Ctrl is held.
+#[test]
+fn the_scale_link_scales_every_axis_in_proportion() {
+    use ember_runtime::core::Transform;
+    use ember_runtime::core::glam::Vec3;
+    let mut h = harness_with_entities();
+    let alpha = h.core.selection.primary().unwrap();
+    h.core
+        .edit("scale", |w, _| {
+            let mut t = w.get::<Transform>(alpha).map(|t| *t).unwrap_or_default();
+            t.scale = Vec3::new(1.0, 2.0, 4.0);
+            w.insert(alpha, t)
+                .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))
+        })
+        .unwrap();
+    h.idle();
+    let inspector = h.panel(&Tab::Inspector);
+    let scale = |h: &Harness| h.core.active_world().get::<Transform>(alpha).unwrap().scale;
+    // The link icon (unlinked) sits in front of the scale fields.
+    let link = h
+        .find_in(super::icons::LINK_BREAK, inspector)
+        .expect("the scale link toggle");
+    h.click(link.center());
+    h.idle();
+    assert!(h.ui.prefs.scale_linked, "linked");
+    assert!(h.find_in(super::icons::LINK, inspector).is_some());
+    let row = h.find_in("Scale", inspector).expect("scale row");
+    let x_field = Pos2::new(inspector.max.x - 150.0, row.center().y);
+    h.click(x_field);
+    h.idle();
+    h.key(Key::A, Modifiers::COMMAND);
+    h.type_text("3");
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    assert!(
+        scale(&h).abs_diff_eq(Vec3::new(3.0, 6.0, 12.0), 1e-4),
+        "{}",
+        scale(&h)
+    );
+    // The undo step says what changed.
+    let name = h.core.active_world().name(alpha);
+    assert_eq!(
+        h.core.history.undo_label(),
+        Some(format!("Set {name} › Transform › Scale").as_str())
+    );
+    // Unlinked: one axis only.
+    h.click(h.find_in(super::icons::LINK, inspector).unwrap().center());
+    h.idle();
+    assert!(!h.ui.prefs.scale_linked);
+    h.click(x_field);
+    h.idle();
+    h.key(Key::A, Modifiers::COMMAND);
+    h.type_text("1");
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    assert!(
+        scale(&h).abs_diff_eq(Vec3::new(1.0, 6.0, 12.0), 1e-4),
+        "{}",
+        scale(&h)
+    );
+}

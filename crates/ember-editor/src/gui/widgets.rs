@@ -21,6 +21,51 @@ pub fn row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     row_with_tip(ui, label, None, add)
 }
 
+/// The prefab overrides of the component card being drawn: rows whose
+/// label names an overridden field are marked in the prefab colour and
+/// their label's context menu applies or reverts that field alone (Unity's
+/// per-property prefab menu). Set by the inspector around each card.
+#[derive(Clone, Debug, Default)]
+pub struct OverrideRows {
+    /// (row label in lower case, override path).
+    pub fields: Vec<(String, String)>,
+    /// What a row's menu chose: (override path, apply rather than revert).
+    pub picked: Option<(String, bool)>,
+}
+
+fn override_rows_id() -> egui::Id {
+    egui::Id::unique("ember_override_rows")
+}
+
+/// Installs (or with `None` clears) the override rows of the card drawn next.
+pub fn set_override_rows(ctx: &egui::Context, rows: Option<OverrideRows>) {
+    ctx.data_mut(|d| match rows {
+        Some(r) => {
+            d.insert_temp(override_rows_id(), r);
+        }
+        None => d.remove::<OverrideRows>(override_rows_id()),
+    });
+}
+
+/// Takes the apply/revert a row's menu chose, if any.
+pub fn take_override_pick(ctx: &egui::Context) -> Option<(String, bool)> {
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<OverrideRows>(override_rows_id())
+            .picked
+            .take()
+    })
+}
+
+/// The override path of the row labelled `label`, if it is overridden.
+fn overridden_path(ctx: &egui::Context, label: &str) -> Option<String> {
+    let rows = ctx.data(|d| d.get_temp::<OverrideRows>(override_rows_id()))?;
+    let key = label.trim_end_matches("  ≠").trim().to_lowercase();
+    rows.fields
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, path)| path.clone())
+}
+
 /// [`row`] with a hover explanation on the label.
 pub fn row_with_tip<R>(
     ui: &mut Ui,
@@ -29,17 +74,64 @@ pub fn row_with_tip<R>(
     add: impl FnOnce(&mut Ui) -> R,
 ) -> R {
     let lw = label_width(ui.available_width());
+    let overridden = overridden_path(ui.ctx(), label);
     // Widgets in the row get ids from the row's label, not from their
     // position, so rows appearing above never hand focus or typed text to
     // another field (see `stable_ids`).
     let scope = super::stable_ids::row_scope(ui, label);
     let r = ui.horizontal(|ui| {
         ui.set_min_height(ROW_HEIGHT);
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(lw, ROW_HEIGHT), Sense::hover());
+        let sense = if overridden.is_some() {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(lw, ROW_HEIGHT), sense);
+        let label_color = if overridden.is_some() {
+            // An overridden prefab field: a bar at the edge, like Unity.
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(
+                    egui::pos2(rect.min.x - 5.0, rect.min.y + 3.0),
+                    egui::vec2(2.0, rect.height() - 6.0),
+                ),
+                CornerRadius::ZERO,
+                PALETTE.prefab,
+            );
+            PALETTE.prefab
+        } else {
+            PALETTE.text_dim
+        };
+        if let Some(path) = &overridden {
+            resp.context_menu(|m| {
+                let mut pick = None;
+                if m.button(format!("{}  Apply to prefab", super::icons::ARROW_FAT_UP))
+                    .on_hover_text("Write this value into the prefab (updates all instances)")
+                    .clicked()
+                {
+                    pick = Some((path.clone(), true));
+                }
+                if m.button(format!(
+                    "{}  Revert to prefab",
+                    super::icons::ARROW_COUNTER_CLOCKWISE
+                ))
+                .on_hover_text("Back to the prefab's value")
+                .clicked()
+                {
+                    pick = Some((path.clone(), false));
+                }
+                if let Some(p) = pick {
+                    m.ctx().data_mut(|d| {
+                        d.get_temp_mut_or_default::<OverrideRows>(override_rows_id())
+                            .picked = Some(p);
+                    });
+                    m.close();
+                }
+            });
+        }
         let galley = ui.painter().layout(
             label.to_string(),
             egui::FontId::proportional(theme::BODY_SIZE - 0.5),
-            PALETTE.text_dim,
+            label_color,
             lw - 6.0,
         );
         let truncated = galley.rows.len() > 1;
@@ -48,12 +140,17 @@ pub fn row_with_tip<R>(
             let one = ui.painter().layout_no_wrap(
                 ellipsize(label, lw - 6.0, ui),
                 egui::FontId::proportional(theme::BODY_SIZE - 0.5),
-                PALETTE.text_dim,
+                label_color,
             );
-            ui.painter().galley(text_pos, one, PALETTE.text_dim);
+            ui.painter().galley(text_pos, one, label_color);
         } else {
-            ui.painter().galley(text_pos, galley, PALETTE.text_dim);
+            ui.painter().galley(text_pos, galley, label_color);
         }
+        let resp = if overridden.is_some() {
+            resp.on_hover_text("Overridden in this prefab instance: right-click to apply or revert")
+        } else {
+            resp
+        };
         match (tip, truncated) {
             (Some(t), _) => {
                 resp.on_hover_text(format!("{label}\n\n{t}"));
@@ -321,6 +418,71 @@ pub fn vec3_fields(ui: &mut Ui, v: &mut Vec3, speed: f64) -> bool {
     c |= axis_field(ui, "Y", PALETTE.axis_y, &mut v.y, speed, w);
     c |= axis_field(ui, "Z", PALETTE.axis_z, &mut v.z, speed, w);
     c
+}
+
+/// Scale fields with a link toggle in front: while linked (or while Ctrl
+/// is held during a drag or as a typed value is committed) changing one
+/// axis scales all three in proportion ([`uniform_scale`]), like the
+/// scale lock of Unity and Unreal. Returns whether the scale changed.
+pub fn scale_fields(ui: &mut Ui, s: &mut Vec3, linked: &mut bool) -> bool {
+    let before = *s;
+    let icon = if *linked {
+        super::icons::LINK
+    } else {
+        super::icons::LINK_BREAK
+    };
+    let tip = if *linked {
+        "Scale linked: changing one axis scales all three in proportion. Click to unlink."
+    } else {
+        "Link the axes: changing one scales all three in proportion (or hold Ctrl while dragging or typing)."
+    };
+    let r = ui
+        .add(
+            egui::Button::new(RichText::new(icon).size(13.0).color(if *linked {
+                PALETTE.accent
+            } else {
+                PALETTE.text_faint
+            }))
+            .frame(false)
+            .min_size(egui::vec2(16.0, 16.0)),
+        )
+        .on_hover_text(tip);
+    if r.clicked() {
+        *linked = !*linked;
+    }
+    let changed = vec3_fields(ui, s, 0.01);
+    let ctrl = ui.input(|i| i.modifiers.command);
+    if changed && (*linked || ctrl) {
+        *s = uniform_scale(before, *s);
+    }
+    if !s.is_finite() {
+        *s = before;
+        return false;
+    }
+    changed && *s != before
+}
+
+/// The uniform version of a scale edit from `before` to `after`: the axis
+/// that changed most sets the ratio all three follow. An axis that was 0
+/// cannot give a ratio: then every axis takes its new value.
+pub fn uniform_scale(before: Vec3, after: Vec3) -> Vec3 {
+    let delta = (after - before).abs();
+    let axis = if delta.x >= delta.y && delta.x >= delta.z {
+        0
+    } else if delta.y >= delta.z {
+        1
+    } else {
+        2
+    };
+    if delta[axis] == 0.0 {
+        return after;
+    }
+    if before[axis].abs() < 1e-6 {
+        return Vec3::splat(after[axis]);
+    }
+    let ratio = after[axis] / before[axis];
+    let out = before * ratio;
+    if out.is_finite() { out } else { after }
 }
 
 /// A labelled XYZ vector row.
@@ -652,6 +814,29 @@ pub fn empty_state(ui: &mut Ui, icon: &str, title: &str, body: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uniform_scale_follows_the_changed_axis() {
+        let b = Vec3::new(1.0, 2.0, 4.0);
+        assert_eq!(
+            uniform_scale(b, Vec3::new(2.0, 2.0, 4.0)),
+            Vec3::new(2.0, 4.0, 8.0)
+        );
+        assert_eq!(
+            uniform_scale(b, Vec3::new(1.0, 1.0, 4.0)),
+            Vec3::new(0.5, 1.0, 2.0)
+        );
+        assert_eq!(uniform_scale(b, b), b, "no change");
+        // From a zero axis every axis takes the new value.
+        let z = Vec3::new(0.0, 2.0, 2.0);
+        assert_eq!(uniform_scale(z, Vec3::new(0.5, 2.0, 2.0)), Vec3::splat(0.5));
+        // Negative (mirrored) scales keep their signs.
+        let m = Vec3::new(-1.0, 1.0, 1.0);
+        assert_eq!(
+            uniform_scale(m, Vec3::new(-2.0, 1.0, 1.0)),
+            Vec3::new(-2.0, 2.0, 2.0)
+        );
+    }
 
     #[test]
     fn typed_numbers_must_be_finite() {
