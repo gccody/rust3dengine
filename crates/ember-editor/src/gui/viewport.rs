@@ -80,6 +80,7 @@ pub fn capture_game_input(core: &mut EditorCore, ui: &mut UiState) {
 /// is forgotten, like [`capture_game_input`].
 pub fn release_game_input(core: &mut EditorCore, ui: &mut UiState) {
     ui.game_input = false;
+    ui.capture_click = false;
     if let Some(play) = &mut core.play {
         play.sim.state.input.reset();
     }
@@ -92,6 +93,7 @@ fn forward_game_input(
     viewport: Rect,
 ) {
     let Some(play) = &mut core.play else { return };
+    let mut capture_click = ui.capture_click;
     let game_scale = ui.game_scale.max(0.25);
     let locked = play.sim.state.cursor_locked;
     let input = &mut play.sim.state.input;
@@ -120,6 +122,13 @@ fn forward_game_input(
                 egui::Event::PointerButton {
                     button, pressed, ..
                 } => {
+                    // The release of the click that captured the input.
+                    if capture_click && *button == egui::PointerButton::Primary {
+                        capture_click = false;
+                        if !*pressed {
+                            continue;
+                        }
+                    }
                     let b = match button {
                         egui::PointerButton::Primary => MouseButton::Left,
                         egui::PointerButton::Secondary => MouseButton::Right,
@@ -168,6 +177,7 @@ fn forward_game_input(
             input.forget_mouse_position();
         }
     });
+    ui.capture_click = capture_click;
     if release {
         release_game_input(core, ui);
     }
@@ -316,11 +326,12 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         return;
     }
     if play_follow::game_owns_view(core, ui) && press_ok && captures_on_press(&ctx, &response) {
-        // The press that hands input over is also the game's first click:
-        // forwarding this frame's events lets it press a menu button at
-        // once instead of needing a second click.
+        // The press that hands input over only does that, like clicking
+        // into a game window in Unity or Godot: neither the press nor its
+        // release reaches the game (no shot fired, no button pressed) and
+        // nothing is picked in the scene.
         capture_game_input(core, ui);
-        forward_game_input(&ctx, core, ui, rect);
+        ui.capture_click = true;
         overlays(u, core, ui, rect, bar);
         return;
     }

@@ -165,9 +165,10 @@ jump clips from the controller's speed. See
    The Character Controller does the rest: gravity, steps, slopes and
    jumps.
 4. Press **Play**, then **click the Scene view** so the game receives the
-   keyboard (that click also reaches the game, so it can press a menu
-   button right away). Walk with **W A S D** (or the arrow keys), jump with **Space**.
-   Press **Shift+Esc** to give the mouse and keyboard back to the editor.
+   keyboard (that click only hands the input over: it does not reach the
+   game or select anything). Walk with **W A S D** (or the arrow keys),
+   jump with **Space**. Press **Shift+Esc**, or click any other panel or a
+   script tab, to give the mouse and keyboard back to the editor.
 
 Change `speed` in the inspector while playing — the change applies
 immediately. Edit the script and press **Ctrl+S** while playing: it reloads

@@ -196,7 +196,13 @@ pub fn frame_update(core: &mut EditorCore, ui: &mut UiState) {
             ui.debug.return_game_input = true;
         }
     } else if std::mem::take(&mut ui.debug.return_game_input) && core.is_playing() {
+        // The game gets the keyboard back, and is shown again if the
+        // revealed script covers it (the game keeps the keyboard only
+        // while it is visible; see `focus::game_keeps_input`).
         ui.game_input = true;
+        if !super::focus::tab_visible(ui, &Tab::Scene) {
+            ui.focus_tab(Tab::Scene);
+        }
     }
     let count = core.debug_pause_count();
     if count == ui.debug.seen_pauses {

@@ -19,12 +19,16 @@
 //! view's WASD fly camera does not start flying with the game's W. Keys
 //! pressed afterwards type normally once the held ones are up.
 //!
-//! The guard only ever filters the *editor's* input: while the game has
-//! the keyboard nothing is filtered and the swallowed set is empty, so a
-//! release always reaches the game. Whoever takes the keyboard from the
-//! game also releases the game's keys
+//! Whoever takes the keyboard from the game also releases the game's keys
 //! ([`super::viewport::release_game_input`]), so a key let go while the
-//! editor had the keyboard is never stuck down in the game.
+//! editor had the keyboard is never stuck down in the game. A key still
+//! held when the game gets the keyboard back (Continue after a breakpoint)
+//! stays swallowed for the game as well until it is let go: the game saw
+//! it released, and egui reports the next auto-repeat of a key it does not
+//! consider down as a fresh press, which would otherwise press it again.
+//! Its release is still delivered to the game (releasing a key that is up
+//! changes nothing), and swallowing never starts while the game has the
+//! keyboard, so no key can stay stuck down in the game.
 
 use std::collections::BTreeSet;
 
@@ -62,12 +66,12 @@ impl InputGuard {
 /// now.
 pub fn begin_frame(ctx: &egui::Context, guard: &mut InputGuard, game_input: bool) {
     let requested = std::mem::take(&mut guard.requested);
-    if game_input {
-        // The game reads these events: its releases must reach it.
-        guard.swallowed.clear();
-        return;
-    }
-    let lost = guard.game_had_input;
+    // Swallowing starts only when the editor has the keyboard. Keys
+    // swallowed earlier stay swallowed for the game too until released
+    // (it saw them released when it lost the keyboard), but the release
+    // itself reaches the game.
+    let lost = guard.game_had_input && !game_input;
+    let requested = requested && !game_input;
     ctx.input_mut(|i| {
         if lost || requested {
             // Every key down, including ones pressed this very frame.
@@ -76,7 +80,7 @@ pub fn begin_frame(ctx: &egui::Context, guard: &mut InputGuard, game_input: bool
         if guard.swallowed.is_empty() {
             return;
         }
-        filter_events(&mut i.events, &mut guard.swallowed);
+        filter_events(&mut i.events, &mut guard.swallowed, game_input);
         // Still held: not down for the editor either (egui re-adds them
         // from each auto-repeat, so this runs every frame until released).
         for k in &guard.swallowed {
@@ -93,13 +97,15 @@ pub fn end_frame(guard: &mut InputGuard, game_input: bool) {
 
 /// Removes the swallowed keys' events and, while one of them is down, all
 /// text and IME commits; a key's release (or the window losing focus) ends
-/// its swallowing.
-pub fn filter_events(events: &mut Vec<Event>, swallowed: &mut BTreeSet<Key>) {
+/// its swallowing. With `keep_releases` (the game has the keyboard) the
+/// releases themselves stay in the events.
+pub fn filter_events(events: &mut Vec<Event>, swallowed: &mut BTreeSet<Key>, keep_releases: bool) {
     let mut held = !swallowed.is_empty();
     events.retain(|e| match e {
         Event::Key { key, pressed, .. } if swallowed.contains(key) => {
             if !pressed {
                 swallowed.remove(key);
+                return keep_releases;
             }
             false
         }
@@ -136,7 +142,7 @@ mod tests {
     fn held_keys_and_their_text_are_dropped_until_released() {
         let mut set = BTreeSet::from([Key::W]);
         let mut ev = vec![key(Key::W, true, true), Event::Text("w".into())];
-        filter_events(&mut ev, &mut set);
+        filter_events(&mut ev, &mut set, false);
         assert!(ev.is_empty());
         // Release then a new letter in the same frame: the release goes,
         // the new letter types.
@@ -145,7 +151,7 @@ mod tests {
             key(Key::X, true, false),
             Event::Text("x".into()),
         ];
-        filter_events(&mut ev, &mut set);
+        filter_events(&mut ev, &mut set, false);
         assert!(set.is_empty());
         assert_eq!(ev, vec![key(Key::X, true, false), Event::Text("x".into())]);
     }
@@ -161,7 +167,7 @@ mod tests {
             key(Key::D, false, false),
             Event::Text("z".into()),
         ];
-        filter_events(&mut ev, &mut set);
+        filter_events(&mut ev, &mut set, false);
         assert_eq!(
             ev,
             vec![key(Key::Escape, true, false), Event::Text("z".into())]
@@ -173,7 +179,7 @@ mod tests {
         let mut set = BTreeSet::from([Key::W]);
         let commit = Event::Ime(egui::ImeEvent::Commit("w".into()));
         let mut ev = vec![commit.clone(), key(Key::W, false, false), commit.clone()];
-        filter_events(&mut ev, &mut set);
+        filter_events(&mut ev, &mut set, false);
         assert_eq!(ev, vec![commit]);
     }
 
@@ -181,7 +187,7 @@ mod tests {
     fn losing_window_focus_ends_swallowing() {
         let mut set = BTreeSet::from([Key::W]);
         let mut ev = vec![Event::WindowFocused(false), Event::Text("a".into())];
-        filter_events(&mut ev, &mut set);
+        filter_events(&mut ev, &mut set, false);
         assert!(set.is_empty());
         assert_eq!(ev.len(), 2);
     }
@@ -234,8 +240,15 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(!down, "a swallowed key is not down for the editor");
-        // The game gets the keyboard back while D is still held: nothing is
-        // filtered any more, so its release reaches the game.
+        // The game gets the keyboard back while D is still held: its
+        // auto-repeats (which egui reports as fresh presses) do not press it
+        // in the game again, but its release reaches the game.
+        let seen = run(
+            &mut guard,
+            vec![key(Key::D, true, true), Event::Text("d".into())],
+            true,
+        );
+        assert!(seen.is_empty(), "{seen:?}");
         let seen = run(&mut guard, vec![key(Key::D, false, false)], true);
         assert_eq!(seen, vec![key(Key::D, false, false)]);
         assert!(!guard.is_swallowing());

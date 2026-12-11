@@ -288,23 +288,82 @@ fn a_click_in_the_view_menu_does_not_reach_the_scene() {
 }
 
 #[test]
-fn the_first_click_on_the_game_view_reaches_the_game() {
+fn the_click_that_captures_the_game_input_is_swallowed() {
     let mut h = Harness::new();
+    // Something the click could have picked.
+    h.core.create_entity("Cube", None, None).unwrap();
     h.core.start_play().unwrap();
     h.idle();
     assert!(!h.ui.game_input);
+    let selection = h.core.selection.ids().to_vec();
     let centre = h.panel(&Tab::Scene).center();
     h.hover(centre);
     h.press_at(centre, PointerButton::Primary);
     assert!(h.ui.game_input, "the press captured input");
     let input = &h.core.play.as_ref().unwrap().sim.state.input;
     assert!(
-        input.mouse_pressed(MouseButton::Left),
-        "the game saw the press"
+        !input.mouse_pressed(MouseButton::Left) && !input.mouse_down(MouseButton::Left),
+        "the game did not see the focus click"
     );
     h.release_at(centre, PointerButton::Primary);
     let input = &h.core.play.as_ref().unwrap().sim.state.input;
-    assert!(!input.mouse_down(MouseButton::Left), "and the release");
+    assert!(!input.mouse_released(MouseButton::Left), "nor its release");
+    assert_eq!(
+        h.core.selection.ids().to_vec(),
+        selection,
+        "nothing was picked"
+    );
+    // The next click is the game's.
+    h.press_at(centre, PointerButton::Primary);
+    let input = &h.core.play.as_ref().unwrap().sim.state.input;
+    assert!(
+        input.mouse_pressed(MouseButton::Left),
+        "the game saw the second click"
+    );
+    h.release_at(centre, PointerButton::Primary);
+}
+
+#[test]
+fn clicking_into_a_script_takes_the_keyboard_back_from_the_game() {
+    let mut h = Harness::new();
+    h.core
+        .write_script("scripts/s.spk", "var n: int = 0\n", false)
+        .unwrap();
+    h.core.start_play().unwrap();
+    super::script_editor::open(&mut h.core, &mut h.ui, "scripts/s.spk");
+    h.idle();
+    h.idle();
+    // The script shares the Scene view's leaf: bring the Scene back and
+    // give the game the input.
+    h.ui.focus_tab(Tab::Scene);
+    h.idle();
+    h.idle();
+    let centre = h.panel(&Tab::Scene).center();
+    h.click(centre);
+    assert!(h.ui.game_input);
+    // Click the script's tab title, then its text, and save.
+    let title = h.find_containing("s.spk").expect("script tab title");
+    h.click(title.center());
+    assert!(
+        !h.ui.game_input,
+        "the click on the tab took the keyboard back"
+    );
+    h.idle();
+    let line = h.find_containing("var n").expect("script text");
+    h.click(line.center());
+    h.key(Key::End, Modifiers::NONE);
+    h.type_text(" // edited");
+    h.key(Key::S, Modifiers::COMMAND);
+    let saved = std::fs::read_to_string(h.core.project_dir.join("scripts/s.spk")).unwrap();
+    assert!(
+        saved.contains("// edited"),
+        "Ctrl+S saved the script: {saved:?}"
+    );
+    let input = &h.core.play.as_ref().unwrap().sim.state.input;
+    assert!(
+        !input.key_down(ember_runtime::core::input::Key::S),
+        "the game never saw the S"
+    );
 }
 
 /// Opens `scripts/e.spk` with `text`, focuses the editor and starts a new
@@ -804,6 +863,28 @@ fn a_held_game_key_never_types_into_the_script_a_breakpoint_opens() {
         COUNTER,
         "typing works again after the release: {text}"
     );
+}
+
+#[test]
+fn f5_continues_from_a_breakpoint_in_every_preset() {
+    use super::keymap::KeymapPreset;
+    for preset in [
+        KeymapPreset::Ember,
+        KeymapPreset::Unity,
+        KeymapPreset::Godot,
+    ] {
+        let mut h = game_with_breakpoint();
+        h.ui.prefs.keymap.switch_preset(preset);
+        h.idle();
+        h.core.tick(1.0 / 60.0);
+        assert!(h.core.is_debug_paused(), "{preset:?}");
+        h.idle();
+        // (Off, so the next frame does not stop at it again.)
+        h.core.toggle_breakpoint("scripts/c.spk", 3).unwrap();
+        h.key(Key::F5, Modifiers::NONE);
+        assert!(!h.core.is_debug_paused(), "{preset:?}: F5 continued");
+        assert!(h.core.is_playing(), "{preset:?}: F5 did not stop the game");
+    }
 }
 
 fn game_key_down(h: &Harness) -> bool {

@@ -157,6 +157,36 @@ pub fn begin_frame(ctx: &egui::Context, ui: &mut UiState) {
     validate_scope(ui);
 }
 
+/// Is `tab` shown (the active tab of its leaf)?
+pub fn tab_visible(ui: &UiState, tab: &Tab) -> bool {
+    let Some(path) = ui.dock.find_tab(tab) else {
+        return false;
+    };
+    ui.dock
+        .iter_leaves()
+        .find(|(p, _)| p.surface == path.surface && p.node == path.node)
+        .is_some_and(|(_, leaf)| leaf.tabs.get(leaf.active.0) == Some(tab))
+}
+
+/// May the running game keep the keyboard and mouse this frame? Only while
+/// the Scene view is shown and nothing outside the game's picture was
+/// pressed: a click into a script tab (or its title), the inspector or any
+/// other panel takes the keyboard back for the editor before the panels
+/// see the frame's keys, so Ctrl+S there saves the script instead of
+/// reaching the game.
+pub fn game_keeps_input(ctx: &egui::Context, ui: &UiState) -> bool {
+    if !tab_visible(ui, &Tab::Scene) {
+        return false;
+    }
+    let press = ctx.input(|i| {
+        i.pointer
+            .any_pressed()
+            .then(|| i.pointer.press_origin().or(i.pointer.interact_pos()))
+            .flatten()
+    });
+    press.is_none_or(|p| ui.viewport_rect.contains(p))
+}
+
 /// Keeps the keyboard on a visible panel: when the owning panel was closed
 /// (Ctrl+W, its close button, a layout reset) or hidden behind another tab
 /// of its leaf, the keyboard moves to the panel shown in its place, else

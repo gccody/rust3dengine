@@ -780,6 +780,9 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
     super::keymap::install(&ctx, keymap);
     // Hand the keyboard to the panel pressed in (before panels draw).
     super::focus::begin_frame(&ctx, ui);
+    if ui.game_input && core.is_playing() && !super::focus::game_keeps_input(&ctx, ui) {
+        viewport::release_game_input(core, ui);
+    }
     debugger::frame_update(core, ui);
     // Keys still held for the game never reach the editor's widgets.
     super::input_guard::begin_frame(&ctx, &mut ui.input_guard, ui.game_input);
