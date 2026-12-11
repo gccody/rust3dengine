@@ -333,117 +333,6 @@ fn the_direct_pick_preference_selects_the_part_itself() {
 }
 
 #[test]
-fn new_script_from_a_folders_context_menu_lands_in_that_folder() {
-    let mut h = Harness::new();
-    h.core
-        .write_script(
-            "scripts/lib/util.spk",
-            "fn helper() -> int {\n    return 1\n}\n",
-            false,
-        )
-        .unwrap();
-    super::assets::refresh(&h.core, &mut h.ui, true);
-    h.ui.focus_tab(Tab::Assets);
-    h.idle();
-    h.idle();
-    // Expand the tree down to `lib` by browsing into scripts.
-    h.ui.assets.dir = "scripts".into();
-    h.idle();
-    h.idle();
-    let assets = h.panel(&Tab::Assets);
-    let lib = h
-        .find_in(&format!("{}  lib", super::icons::FOLDER), assets)
-        .expect("the lib folder in the tree");
-    let label = format!("{}  New", super::icons::PLUS);
-    let toolbar_new = h.find(&label).expect("the toolbar's New");
-    h.click_with(lib.center(), PointerButton::Secondary);
-    h.idle();
-    let below_toolbar = egui::Rect::everything_below(toolbar_new.max.y + 1.0);
-    let new = h
-        .find_in(&label, below_toolbar)
-        .expect("the folder's New submenu");
-    h.hover(new.center());
-    h.idle();
-    h.idle();
-    let script = h
-        .find(&format!("{}  Script…", super::icons::FILE_CODE))
-        .expect("Script… item");
-    h.click(script.center());
-    h.idle();
-    match h.ui.dialog.as_ref() {
-        Some(Dialog::NewScript { dir, .. }) => assert_eq!(dir, "scripts/lib"),
-        other => panic!("New Script dialog expected: {other:?}"),
-    }
-    // A sub-path in the name creates the folder too.
-    h.key(Key::A, Modifiers::COMMAND);
-    h.type_text("combat/melee");
-    h.idle();
-    assert!(
-        h.find("scripts/lib/combat/melee.spk").is_some(),
-        "the dialog shows the file it creates"
-    );
-    h.key(Key::Enter, Modifiers::NONE);
-    h.idle();
-    assert!(h.ui.dialog.is_none());
-    assert!(
-        h.core
-            .project_dir
-            .join("scripts/lib/combat/melee.spk")
-            .is_file()
-    );
-    assert_eq!(
-        h.ui.assets.dir, "scripts/lib/combat",
-        "the browser shows it"
-    );
-}
-
-#[test]
-fn an_unset_entity_field_the_script_uses_says_so_in_the_inspector() {
-    let mut h = Harness::new();
-    let src = "export var target: entity\nexport var spare: entity\nfn on_update(dt: float) {\n    target.send(1)\n}\n";
-    h.core
-        .write_script("scripts/sender.spk", src, false)
-        .unwrap();
-    let id = h.core.create_entity("Sender", None, None).unwrap();
-    h.core
-        .edit("script", |w, _| {
-            w.insert(id, ember_runtime::core::Script::new("scripts/sender.spk"))
-                .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))
-        })
-        .unwrap();
-    assert_eq!(
-        h.core.script_used_entity_exports("scripts/sender.spk"),
-        ["target".to_string()].into_iter().collect()
-    );
-    h.core.selection.set(Some(id));
-    h.ui.focus_tab(Tab::Inspector);
-    h.idle();
-    h.idle();
-    assert!(
-        h.find_containing("`target` is not set").is_some(),
-        "the used field warns"
-    );
-    assert!(
-        h.find_containing("`spare` is not set").is_none(),
-        "an unused one does not"
-    );
-    // Assigned: the note goes away.
-    let other = h.core.create_entity("Target", None, None).unwrap();
-    h.core
-        .edit("assign", |w, _| {
-            let mut s: ember_runtime::core::Script =
-                (*w.get::<ember_runtime::core::Script>(id).unwrap()).clone();
-            s.fields.insert(
-                "target".into(),
-                ember_runtime::core::FieldValue::Entity(other),
-            );
-            w.insert(id, s)
-                .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))
-        })
-        .unwrap();
-    h.idle();
-    h.idle();
-    assert!(h.find_containing("`target` is not set").is_none());
 fn dragging_a_row_to_the_bottom_edge_scrolls_to_far_rows() {
     use egui::{Event, PointerButton};
     let mut h = Harness::new();
@@ -625,4 +514,118 @@ fn an_overridden_inspector_row_applies_or_reverts_alone() {
         (t.rotation.to_euler(EulerRot::YXZ).0 - 1.0).abs() < 1e-4,
         "the instance root's rotation is its placement and stays"
     );
+}
+
+#[test]
+fn new_script_from_a_folders_context_menu_lands_in_that_folder() {
+    let mut h = Harness::new();
+    h.core
+        .write_script(
+            "scripts/lib/util.spk",
+            "fn helper() -> int {\n    return 1\n}\n",
+            false,
+        )
+        .unwrap();
+    super::assets::refresh(&h.core, &mut h.ui, true);
+    h.ui.focus_tab(Tab::Assets);
+    h.idle();
+    h.idle();
+    // Expand the tree down to `lib` by browsing into scripts.
+    h.ui.assets.dir = "scripts".into();
+    h.idle();
+    h.idle();
+    let assets = h.panel(&Tab::Assets);
+    let lib = h
+        .find_in(&format!("{}  lib", super::icons::FOLDER), assets)
+        .expect("the lib folder in the tree");
+    let label = format!("{}  New", super::icons::PLUS);
+    let toolbar_new = h.find(&label).expect("the toolbar's New");
+    h.click_with(lib.center(), PointerButton::Secondary);
+    h.idle();
+    let below_toolbar = egui::Rect::everything_below(toolbar_new.max.y + 1.0);
+    let new = h
+        .find_in(&label, below_toolbar)
+        .expect("the folder's New submenu");
+    h.hover(new.center());
+    h.idle();
+    h.idle();
+    let script = h
+        .find(&format!("{}  Script…", super::icons::FILE_CODE))
+        .expect("Script… item");
+    h.click(script.center());
+    h.idle();
+    match h.ui.dialog.as_ref() {
+        Some(Dialog::NewScript { dir, .. }) => assert_eq!(dir, "scripts/lib"),
+        other => panic!("New Script dialog expected: {other:?}"),
+    }
+    // A sub-path in the name creates the folder too.
+    h.key(Key::A, Modifiers::COMMAND);
+    h.type_text("combat/melee");
+    h.idle();
+    assert!(
+        h.find("scripts/lib/combat/melee.spk").is_some(),
+        "the dialog shows the file it creates"
+    );
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    assert!(h.ui.dialog.is_none());
+    assert!(
+        h.core
+            .project_dir
+            .join("scripts/lib/combat/melee.spk")
+            .is_file()
+    );
+    assert_eq!(
+        h.ui.assets.dir, "scripts/lib/combat",
+        "the browser shows it"
+    );
+}
+
+#[test]
+fn an_unset_entity_field_the_script_uses_says_so_in_the_inspector() {
+    let mut h = Harness::new();
+    let src = "export var target: entity\nexport var spare: entity\nfn on_update(dt: float) {\n    target.send(1)\n}\n";
+    h.core
+        .write_script("scripts/sender.spk", src, false)
+        .unwrap();
+    let id = h.core.create_entity("Sender", None, None).unwrap();
+    h.core
+        .edit("script", |w, _| {
+            w.insert(id, ember_runtime::core::Script::new("scripts/sender.spk"))
+                .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))
+        })
+        .unwrap();
+    assert_eq!(
+        h.core.script_used_entity_exports("scripts/sender.spk"),
+        ["target".to_string()].into_iter().collect()
+    );
+    h.core.selection.set(Some(id));
+    h.ui.focus_tab(Tab::Inspector);
+    h.idle();
+    h.idle();
+    assert!(
+        h.find_containing("`target` is not set").is_some(),
+        "the used field warns"
+    );
+    assert!(
+        h.find_containing("`spare` is not set").is_none(),
+        "an unused one does not"
+    );
+    // Assigned: the note goes away.
+    let other = h.core.create_entity("Target", None, None).unwrap();
+    h.core
+        .edit("assign", |w, _| {
+            let mut s: ember_runtime::core::Script =
+                (*w.get::<ember_runtime::core::Script>(id).unwrap()).clone();
+            s.fields.insert(
+                "target".into(),
+                ember_runtime::core::FieldValue::Entity(other),
+            );
+            w.insert(id, s)
+                .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))
+        })
+        .unwrap();
+    h.idle();
+    h.idle();
+    assert!(h.find_containing("`target` is not set").is_none());
 }
