@@ -62,12 +62,17 @@ pub struct SignalRecord {
     pub frame: u64,
     /// Emitting entity.
     pub source: EntityId,
+    /// Its name when it emitted: the debugger still names the entity
+    /// after it is destroyed.
+    pub source_name: String,
     /// Emitting script.
     pub script: String,
     /// The signal.
     pub signal: String,
     /// Entity whose function ran.
     pub target: EntityId,
+    /// Its name when the function ran.
+    pub target_name: String,
     /// The function's script.
     pub target_script: String,
     /// The function.
@@ -216,9 +221,11 @@ fn handle_op(
                     "too many signals waiting for delivery (at most {MAX_PENDING_SIGNALS})"
                 ));
             }
+            let source_name = state.world.name(id);
             state.signals.push_back(PendingSignal {
                 source: id,
                 script: call.script.to_string(),
+                source_name,
                 signal: signal.to_string(),
                 args: args[1..].iter().map(Value::deep_clone).collect(),
             });
@@ -471,12 +478,15 @@ fn receivers(state: &mut GameState, signal: &PendingSignal) -> Vec<SignalCall> {
         if state.signal_log.len() >= SIGNAL_LOG_LEN {
             state.signal_log.pop_front();
         }
+        let target_name = state.world.name(target);
         state.signal_log.push_back(SignalRecord {
             frame,
             source: signal.source,
+            source_name: signal.source_name.clone(),
             script: signal.script.clone(),
             signal: signal.signal.clone(),
             target,
+            target_name,
             target_script: target_script.to_string(),
             function: function.to_string(),
             editor,

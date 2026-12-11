@@ -59,6 +59,9 @@ pub(crate) struct PendingSignal {
     pub(crate) source: EntityId,
     /// The emitting script.
     pub(crate) script: String,
+    /// The emitting entity's name when it emitted (it may be destroyed
+    /// before the signal is delivered).
+    pub(crate) source_name: String,
     /// The signal.
     pub(crate) signal: String,
     /// The values passed to `emit`.

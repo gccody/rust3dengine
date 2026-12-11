@@ -126,7 +126,8 @@ Emacs, **Setup guide** opens [editor-setup.md](editor-setup.md).
 
 **Problems in a script.** If you make a mistake, the code is underlined with
 a red wavy line and the problem is listed below the code; click it to jump
-there. Hover the underlined code to read the message. Misspell a name — say
+there (drag the handle above the list to show more problems or more code;
+double-click it for the default size). Hover the underlined code to read the message. Misspell a name — say
 `self.positon` — and Spark suggests the one you meant ("did you mean
 `position`?"): click **Change to position** under the code to fix it. Yellow
 underlines are warnings: the script still runs, but something looks wrong,
@@ -166,7 +167,10 @@ link to their line. An entity field (`export var target: entity`) that the
 script uses but that has no entity assigned shows a yellow "not set" note in
 the inspector. While the game runs, the Debug panel's **Signals** list shows
 the latest signals delivered (`Switch.turned_on → Door.open_door()`), newest
-first.
+first; an entity destroyed since keeps the name it had, marked
+"(destroyed)". Long watch expressions are cut to half the row so their
+value stays visible (hover for the whole text), and errors wrap below
+them.
 
 ## Several scripts and Events
 

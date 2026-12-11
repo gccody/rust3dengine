@@ -333,3 +333,26 @@ fn undo_after_typing_restores_the_text() {
     }
     assert_eq!(text(&h), FIRST, "undo walks back to the file");
 }
+
+#[test]
+fn the_problems_strip_is_resized_by_dragging_its_handle() {
+    let mut h = editor();
+    let before = super::script_editor::problems_height(&h.ctx, 900.0);
+    let strip = h
+        .find_containing("No problems in this script.")
+        .expect("problems strip drawn");
+    // The handle sits right above the strip's frame.
+    let handle = egui::pos2(strip.center().x, strip.min.y - 4.0 - 3.0);
+    h.drag(handle, handle - egui::vec2(0.0, 120.0), 6);
+    h.idle();
+    let after = super::script_editor::problems_height(&h.ctx, 900.0);
+    assert!(
+        after > before + 100.0,
+        "dragging up grew the strip: {before} -> {after}"
+    );
+    let moved = h
+        .find_containing("No problems in this script.")
+        .expect("problems strip drawn");
+    assert!(moved.min.y < strip.min.y - 100.0, "the strip starts higher");
+    assert_eq!(text(&h), FIRST, "the drag typed nothing");
+}

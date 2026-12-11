@@ -343,6 +343,11 @@ fn scene_connections_call_the_target_right_after_the_emit() {
     assert_eq!(rec.len(), 2);
     assert_eq!(rec[0].signal, "opened");
     assert_eq!(rec[0].target, lamp);
+    // Names as they were, for the debugger once entities are destroyed.
+    assert_eq!(
+        (rec[0].source_name.as_str(), rec[0].target_name.as_str()),
+        ("Door", "Lamp")
+    );
     assert!(rec[0].editor);
     assert!(warnings(&sim).is_empty(), "{:?}", warnings(&sim));
 

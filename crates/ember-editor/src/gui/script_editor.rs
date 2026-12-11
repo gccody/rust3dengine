@@ -907,10 +907,12 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     }
     let (marks, current) = (bar.marks, bar.current);
 
-    // Diagnostics strip (fixed height so the code never jumps).
-    let strip_h = 64.0;
+    // Diagnostics strip: a fixed height so the code never jumps while
+    // typing, which the user sets by dragging the handle above it (kept
+    // with the editor's memory for every script).
     let avail = u.available_height();
-    let code_h = (avail - strip_h - 8.0).max(80.0);
+    let strip_h = problems_height(u.ctx(), avail);
+    let code_h = (avail - strip_h - 8.0 - SPLIT_H).max(80.0);
 
     let font = FontId::monospace(13.0);
     let row_h = u.fonts_mut(|f| f.row_height(&font));
@@ -1532,6 +1534,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
             }
         });
 
+    problems_splitter(u, avail);
     // Diagnostics strip.
     let mut jump = None;
     let mut fix = None;
@@ -1942,6 +1945,59 @@ fn find_bar(u: &mut Ui, doc: &mut ScriptDoc, editor: egui::Id, cursor: usize) ->
         marks: doc.find_matches.get(st, &doc.text),
         current: st.current,
         message,
+    }
+}
+
+/// Height of the handle between the code and the problems strip.
+const SPLIT_H: f32 = 6.0;
+/// Problems strip height when the user never set one (about four lines).
+const DEFAULT_PROBLEMS_H: f32 = 84.0;
+/// Smallest problems strip (one line and its margins).
+const MIN_PROBLEMS_H: f32 = 32.0;
+
+fn problems_height_id() -> egui::Id {
+    egui::Id::unique("script_problems_height")
+}
+
+/// The problems strip's height: the user's (dragged) height, kept within
+/// the editor's `avail`able height so the code keeps at least 120 points.
+pub fn problems_height(ctx: &egui::Context, avail: f32) -> f32 {
+    let h = ctx
+        .data_mut(|d| d.get_persisted::<f32>(problems_height_id()))
+        .unwrap_or(DEFAULT_PROBLEMS_H);
+    let max = (avail - 120.0 - SPLIT_H).max(MIN_PROBLEMS_H);
+    h.clamp(MIN_PROBLEMS_H, max)
+}
+
+/// The drag handle above the problems strip: drag up for more problem
+/// lines, down for more code; a double click goes back to the default.
+fn problems_splitter(u: &mut Ui, avail: f32) {
+    let (rect, resp) = u.allocate_exact_size(
+        egui::vec2(u.available_width(), SPLIT_H),
+        egui::Sense::click_and_drag(),
+    );
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::ResizeVertical)
+        .on_hover_text("Drag to resize the problems list (double-click: default size)");
+    let color = if resp.hovered() || resp.dragged() {
+        PALETTE.accent
+    } else {
+        PALETTE.border
+    };
+    u.painter().line_segment(
+        [
+            egui::pos2(rect.center().x - 16.0, rect.center().y),
+            egui::pos2(rect.center().x + 16.0, rect.center().y),
+        ],
+        egui::Stroke::new(2.0, color),
+    );
+    let ctx = u.ctx().clone();
+    if resp.double_clicked() {
+        ctx.data_mut(|d| d.insert_persisted(problems_height_id(), DEFAULT_PROBLEMS_H));
+    } else if resp.dragged() {
+        let h = problems_height(&ctx, avail) - resp.drag_delta().y;
+        let max = (avail - 120.0 - SPLIT_H).max(MIN_PROBLEMS_H);
+        ctx.data_mut(|d| d.insert_persisted(problems_height_id(), h.clamp(MIN_PROBLEMS_H, max)));
     }
 }
 

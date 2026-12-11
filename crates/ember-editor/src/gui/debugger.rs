@@ -392,17 +392,25 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
 }
 
 /// One delivered signal as the Signals list shows it:
-/// `Door.opened → Lamp.turn_on()`.
+/// `Door.opened → Lamp.turn_on()`. `name` gives the current name of a live
+/// entity (`None` once destroyed); destroyed entities keep the name they
+/// had when the signal ran, marked "(destroyed)".
 pub fn signal_line(
     r: &ember_runtime::signals::SignalRecord,
-    name: impl Fn(EntityId) -> String,
+    name: impl Fn(EntityId) -> Option<String>,
 ) -> String {
+    let shown = |id: EntityId, then: &str| match name(id) {
+        Some(n) if !n.is_empty() => n,
+        Some(_) => format!("#{}", id.0),
+        None if then.is_empty() => format!("#{} (destroyed)", id.0),
+        None => format!("{then} (destroyed)"),
+    };
     format!(
         "{}.{} {} {}.{}()",
-        name(r.source),
+        shown(r.source, &r.source_name),
         r.signal,
         icons::ARROW_RIGHT,
-        name(r.target),
+        shown(r.target, &r.target_name),
         r.function
     )
 }
@@ -423,7 +431,11 @@ fn signals(u: &mut Ui, core: &EditorCore) {
                 "No signal delivered yet. Connected signals (`emit opened()` with a connection in the inspector's Events or `connect` in code) show here as they run.",
             );
         }
-        let name = |id: EntityId| state.world.name(id);
+        let name = |id: EntityId| state.world.contains(id).then(|| state.world.name(id));
+        let plain = |id: EntityId, then: &str| match name(id) {
+            Some(n) => n,
+            None => format!("{then} (destroyed)"),
+        };
         for r in recent.iter().rev() {
             let file = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
             u.horizontal(|u| {
@@ -437,7 +449,7 @@ fn signals(u: &mut Ui, core: &EditorCore) {
                         "{} emitted `{}`; {} ran `{}` ({}). Connected {}.",
                         file(&r.script),
                         r.signal,
-                        name(r.target),
+                        plain(r.target, &r.target_name),
                         r.function,
                         file(&r.target_script),
                         if r.editor {
@@ -570,7 +582,15 @@ fn var_tree(u: &mut Ui, v: &DebugVar, id: egui::Id) {
         .unwrap_or(false);
     let leaf = v.children.is_empty();
     let row = |u: &mut Ui, full: &mut bool| {
-        u.label(RichText::new(&v.name).monospace().color(PALETTE.text));
+        // A long name (a watch expression) takes at most half the row, so
+        // the value always shows; the whole name is on hover.
+        let name_w = (u.available_width() * 0.5).max(48.0);
+        u.scope(|u| {
+            u.set_max_width(name_w);
+            u.add(
+                egui::Label::new(RichText::new(&v.name).monospace().color(PALETTE.text)).truncate(),
+            );
+        });
         u.label(RichText::new(&v.ty).small().color(PALETTE.text_faint));
         u.label(RichText::new("=").color(PALETTE.text_faint));
         let r = u.add(
@@ -675,27 +695,39 @@ fn watches(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     (None, _) if w.out_of_scope => {
                         // A local of another function, a variable declared
                         // further down: normal while stepping, not an error.
-                        u.label(RichText::new(&w.expr).monospace().color(PALETTE.text_dim));
-                        u.label(
-                            RichText::new("not in scope")
-                                .small()
-                                .italics()
-                                .color(PALETTE.text_faint),
-                        )
-                        .on_hover_text(w.error.as_deref().unwrap_or_default());
-                    }
-                    (None, err) => {
-                        u.label(RichText::new(&w.expr).monospace());
-                        if paused {
+                        u.horizontal_wrapped(|u| {
                             u.add(
                                 egui::Label::new(
-                                    RichText::new(err.as_deref().unwrap_or("cannot evaluate"))
-                                        .small()
-                                        .color(PALETTE.error),
+                                    RichText::new(&w.expr).monospace().color(PALETTE.text_dim),
                                 )
                                 .wrap(),
                             );
-                        }
+                            u.label(
+                                RichText::new("not in scope")
+                                    .small()
+                                    .italics()
+                                    .color(PALETTE.text_faint),
+                            )
+                            .on_hover_text(w.error.as_deref().unwrap_or_default());
+                        });
+                    }
+                    // A long expression wraps, and its error goes on the
+                    // lines below it (never squeezed beside it).
+                    (None, err) => {
+                        u.vertical(|u| {
+                            u.add(egui::Label::new(RichText::new(&w.expr).monospace()).wrap());
+                            if paused {
+                                u.add(
+                                    egui::Label::new(
+                                        RichText::new(err.as_deref().unwrap_or("cannot evaluate"))
+                                            .small()
+                                            .color(PALETTE.error),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        })
+                        .inner
                     }
                 }
             });
@@ -1296,6 +1328,81 @@ mod tests {
         );
         assert_eq!(with_watch(&list, "n"), None);
         assert_eq!(with_watch(&list, "   "), None);
+    }
+
+    #[test]
+    fn long_watches_keep_their_value_and_errors_inside_the_panel() {
+        let mut h = crate::gui::harness::Harness::new();
+        h.core.write_script("scripts/c.spk", SCRIPT, false).unwrap();
+        let id = h.core.create_entity("Counter", None, None).unwrap();
+        h.core
+            .edit("script", |w, _| {
+                w.insert(id, ember_runtime::core::Script::new("scripts/c.spk"))
+                    .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))
+            })
+            .unwrap();
+        toggle(&mut h.core, &mut h.ui, "scripts/c.spk", 3);
+        let long = format!("n{}", " + n".repeat(40));
+        let bad = format!("n{} + n.nope", " + n".repeat(40));
+        h.core.set_watches(vec![long, bad]).unwrap();
+        h.core.start_play().unwrap();
+        h.core.tick(1.0 / 60.0);
+        assert!(h.core.is_debug_paused());
+        h.ui.focus_tab(Tab::Debug);
+        h.idle();
+        h.idle();
+        let panel = h.panel(&Tab::Debug);
+        let value = h
+            .texts()
+            .iter()
+            .find(|(t, _)| t == "0")
+            .map(|(_, r)| *r)
+            .expect("the long watch's value is drawn");
+        assert!(
+            panel.contains(value.center()),
+            "value {value:?} inside the panel {panel:?}"
+        );
+        let err = h
+            .find_containing("has no member `nope`")
+            .expect("the error is drawn");
+        assert!(
+            err.max.x <= panel.max.x + 1.0,
+            "the error wraps inside the panel: {err:?} / {panel:?}"
+        );
+    }
+
+    #[test]
+    fn signal_rows_keep_the_names_of_destroyed_entities() {
+        let r = ember_runtime::signals::SignalRecord {
+            frame: 3,
+            source: EntityId(1),
+            source_name: "Plate".into(),
+            script: "scripts/plate.spk".into(),
+            signal: "pressed".into(),
+            target: EntityId(2),
+            target_name: "Gate".into(),
+            target_script: "scripts/gate.spk".into(),
+            function: "open".into(),
+            editor: true,
+        };
+        let arrow = icons::ARROW_RIGHT;
+        assert_eq!(
+            signal_line(&r, |id| Some(format!("E{}", id.0))),
+            format!("E1.pressed {arrow} E2.open()"),
+            "live entities show their current names"
+        );
+        assert_eq!(
+            signal_line(&r, |id| (id.0 == 1).then(|| "Plate".to_string())),
+            format!("Plate.pressed {arrow} Gate (destroyed).open()")
+        );
+        let unnamed = ember_runtime::signals::SignalRecord {
+            target_name: String::new(),
+            ..r
+        };
+        assert_eq!(
+            signal_line(&unnamed, |id| (id.0 == 1).then(String::new)),
+            format!("#1.pressed {arrow} #2 (destroyed).open()")
+        );
     }
 
     const SCRIPT: &str = "export var n: int = 0
