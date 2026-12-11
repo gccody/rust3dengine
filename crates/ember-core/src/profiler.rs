@@ -136,6 +136,14 @@ pub struct Span {
     pub depth: u16,
     /// Small per-capture thread number (0: the first thread that recorded).
     pub thread: u32,
+    /// The entity the scope ran for (a script hook's entity, see
+    /// [`entity_scope`]); 0 when it is not about one entity.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub entity: u64,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
 }
 
 /// One recorded frame.
@@ -201,7 +209,7 @@ impl Recorder {
         })
     }
 
-    fn push(&mut self, name: &'static str, start: Instant, dur: Duration, depth: u16) {
+    fn push(&mut self, name: &'static str, start: Instant, dur: Duration, depth: u16, entity: u64) {
         if self.spans >= MAX_SPANS {
             self.dropped += 1;
             return;
@@ -213,6 +221,7 @@ impl Recorder {
             dur_us: dur.as_secs_f64() * 1e6,
             depth,
             thread,
+            entity,
         };
         self.current.spans.push(span);
         self.spans += 1;
@@ -392,7 +401,7 @@ pub fn record_span(name: &'static str, start: Instant, duration: Duration) {
         return;
     }
     let depth = DEPTH.with(std::cell::Cell::get);
-    with_recorder(|r| r.push(name, start, duration, depth));
+    with_recorder(|r| r.push(name, start, duration, depth, 0));
 }
 
 /// Records a span measured elsewhere `below` levels deeper than the
@@ -404,7 +413,7 @@ pub fn record_nested_span(name: &'static str, start: Instant, duration: Duration
         return;
     }
     let depth = DEPTH.with(std::cell::Cell::get).saturating_add(below);
-    with_recorder(|r| r.push(name, start, duration, depth));
+    with_recorder(|r| r.push(name, start, duration, depth, 0));
 }
 
 /// Times the enclosing block: the returned guard records a span named
@@ -412,6 +421,14 @@ pub fn record_nested_span(name: &'static str, start: Instant, duration: Duration
 #[inline]
 #[must_use = "the scope ends when this guard is dropped"]
 pub fn scope(name: &'static str) -> Scope {
+    entity_scope(name, 0)
+}
+
+/// [`scope`] for work done for one entity (a script hook), so a profiler
+/// can break a scope's time down by entity (`entity` 0: none).
+#[inline]
+#[must_use = "the scope ends when this guard is dropped"]
+pub fn entity_scope(name: &'static str, entity: u64) -> Scope {
     if !is_enabled() {
         return Scope { open: None };
     }
@@ -421,23 +438,23 @@ pub fn scope(name: &'static str) -> Scope {
         v
     });
     Scope {
-        open: Some((name, Instant::now(), depth)),
+        open: Some((name, Instant::now(), depth, entity)),
     }
 }
 
 /// Guard returned by [`scope`].
 #[derive(Debug)]
 pub struct Scope {
-    open: Option<(&'static str, Instant, u16)>,
+    open: Option<(&'static str, Instant, u16, u64)>,
 }
 
 impl Drop for Scope {
     fn drop(&mut self) {
-        if let Some((name, start, depth)) = self.open.take() {
+        if let Some((name, start, depth, entity)) = self.open.take() {
             let dur = start.elapsed();
             DEPTH.with(|d| d.set(depth));
             if is_enabled() {
-                with_recorder(|r| r.push(name, start, dur, depth));
+                with_recorder(|r| r.push(name, start, dur, depth, entity));
             }
         }
     }

@@ -162,6 +162,10 @@ pub struct TreeNode {
     pub self_ms: f64,
     /// Scopes it opened, costliest first.
     pub children: Vec<TreeNode>,
+    /// The entity the rows stand for, in a tree broken down by entity
+    /// ([`frame_tree_by_entity`]): a script hook of one entity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entity: Option<u64>,
 }
 
 /// A span placed in the tree before merging.
@@ -176,7 +180,18 @@ struct Raw<'a> {
 /// are merged (their times and counts add up); children are sorted by total
 /// time.
 pub fn frame_tree(frame: &Frame) -> Vec<TreeNode> {
-    let mut roots = thread_trees(frame);
+    frame_tree_with(frame, false)
+}
+
+/// [`frame_tree`] with each script hook split into one row per entity
+/// that ran it (what the profiler's "Per entity" switch shows): the
+/// entity whose `on_update` costs the most stands out.
+pub fn frame_tree_by_entity(frame: &Frame) -> Vec<TreeNode> {
+    frame_tree_with(frame, true)
+}
+
+fn frame_tree_with(frame: &Frame, by_entity: bool) -> Vec<TreeNode> {
+    let mut roots = thread_trees(frame, by_entity);
     if roots.len() == 1 {
         return roots.pop().map(|(_, r)| r).unwrap_or_default();
     }
@@ -194,24 +209,25 @@ pub fn frame_tree(frame: &Frame) -> Vec<TreeNode> {
                 total_ms,
                 self_ms: 0.0,
                 children,
+                entity: None,
             }
         })
         .collect()
 }
 
 /// The call tree of each thread that recorded in `frame`, by thread.
-fn thread_trees(frame: &Frame) -> Vec<(u32, Vec<TreeNode>)> {
+fn thread_trees(frame: &Frame, by_entity: bool) -> Vec<(u32, Vec<TreeNode>)> {
     let mut threads: BTreeMap<u32, Vec<&Span>> = BTreeMap::new();
     for s in &frame.spans {
         threads.entry(s.thread).or_default().push(s);
     }
     threads
         .into_iter()
-        .map(|(t, spans)| (t, thread_tree(spans)))
+        .map(|(t, spans)| (t, thread_tree(spans, by_entity)))
         .collect()
 }
 
-fn thread_tree(mut spans: Vec<&Span>) -> Vec<TreeNode> {
+fn thread_tree(mut spans: Vec<&Span>, by_entity: bool) -> Vec<TreeNode> {
     // Parents start no later than their children and are shallower.
     spans.sort_by(|a, b| {
         a.start_us
@@ -243,27 +259,28 @@ fn thread_tree(mut spans: Vec<&Span>) -> Vec<TreeNode> {
         }
         stack.push(i);
     }
-    merge(&raw, &top)
+    merge(&raw, &top, by_entity)
 }
 
-fn merge(raw: &[Raw<'_>], ids: &[usize]) -> Vec<TreeNode> {
-    let mut by_name: Vec<(&str, Vec<usize>)> = Vec::new();
+fn merge(raw: &[Raw<'_>], ids: &[usize], by_entity: bool) -> Vec<TreeNode> {
+    let mut by_name: Vec<((&str, u64), Vec<usize>)> = Vec::new();
     for &i in ids {
-        let name = raw[i].span.name;
-        match by_name.iter_mut().find(|(n, _)| *n == name) {
+        let span = raw[i].span;
+        let key = (span.name, if by_entity { span.entity } else { 0 });
+        match by_name.iter_mut().find(|(n, _)| *n == key) {
             Some((_, v)) => v.push(i),
-            None => by_name.push((name, vec![i])),
+            None => by_name.push((key, vec![i])),
         }
     }
     let mut out: Vec<TreeNode> = by_name
         .into_iter()
-        .map(|(name, group)| {
+        .map(|((name, entity), group)| {
             let total_ms: f64 = group.iter().map(|&i| raw[i].span.dur_us / 1000.0).sum();
             let kids: Vec<usize> = group
                 .iter()
                 .flat_map(|&i| raw[i].children.iter().copied())
                 .collect();
-            let children = merge(raw, &kids);
+            let children = merge(raw, &kids, by_entity);
             let child_ms: f64 = children.iter().map(|c| c.total_ms).sum();
             TreeNode {
                 name: name.to_string(),
@@ -271,6 +288,7 @@ fn merge(raw: &[Raw<'_>], ids: &[usize]) -> Vec<TreeNode> {
                 total_ms,
                 self_ms: (total_ms - child_ms).max(0.0),
                 children,
+                entity: (entity != 0).then_some(entity),
             }
         })
         .collect();
@@ -371,7 +389,7 @@ pub fn breakdown(frame: &Frame) -> Breakdown {
     }
     // Only the main thread's time adds up to the frame.
     let main: Vec<&Span> = frame.spans.iter().filter(|s| s.thread == 0).collect();
-    walk(&thread_tree(main), None, &mut sums);
+    walk(&thread_tree(main, false), None, &mut sums);
     let frame_ms = frame.dur_us / 1000.0;
     let categories: Vec<(Category, f64)> = Category::ALL
         .iter()
@@ -400,12 +418,32 @@ pub struct HotSpot {
     pub calls: f64,
     /// Frames in which it ran.
     pub frames: usize,
+    /// The entity, for hot spots broken down by entity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entity: Option<u64>,
 }
 
 /// Scopes ranked by their self time over `frames` (averaged per frame
 /// over all of them), costliest first, at most `limit`. A recursive scope
 /// counts its nested runs' totals again in `total_ms`.
 pub fn hot_spots<'a>(frames: impl IntoIterator<Item = &'a Frame>, limit: usize) -> Vec<HotSpot> {
+    hot_spots_with(frames, limit, false)
+}
+
+/// [`hot_spots`] with script hooks ranked per entity (one row per entity
+/// and hook).
+pub fn hot_spots_by_entity<'a>(
+    frames: impl IntoIterator<Item = &'a Frame>,
+    limit: usize,
+) -> Vec<HotSpot> {
+    hot_spots_with(frames, limit, true)
+}
+
+fn hot_spots_with<'a>(
+    frames: impl IntoIterator<Item = &'a Frame>,
+    limit: usize,
+    by_entity: bool,
+) -> Vec<HotSpot> {
     #[derive(Default)]
     struct Acc {
         self_ms: f64,
@@ -414,9 +452,9 @@ pub fn hot_spots<'a>(frames: impl IntoIterator<Item = &'a Frame>, limit: usize) 
         frames: usize,
         last: Option<u64>,
     }
-    fn walk(nodes: &[TreeNode], index: u64, acc: &mut BTreeMap<String, Acc>) {
+    fn walk(nodes: &[TreeNode], index: u64, acc: &mut BTreeMap<(String, Option<u64>), Acc>) {
         for n in nodes {
-            let a = acc.entry(n.name.clone()).or_default();
+            let a = acc.entry((n.name.clone(), n.entity)).or_default();
             a.self_ms += n.self_ms;
             a.total_ms += n.total_ms;
             a.calls += u64::from(n.calls);
@@ -427,11 +465,11 @@ pub fn hot_spots<'a>(frames: impl IntoIterator<Item = &'a Frame>, limit: usize) 
             walk(&n.children, index, acc);
         }
     }
-    let mut acc: BTreeMap<String, Acc> = BTreeMap::new();
+    let mut acc: BTreeMap<(String, Option<u64>), Acc> = BTreeMap::new();
     let mut count = 0usize;
     for f in frames {
         count += 1;
-        for (_, tree) in thread_trees(f) {
+        for (_, tree) in thread_trees(f, by_entity) {
             walk(&tree, f.index, &mut acc);
         }
     }
@@ -441,8 +479,9 @@ pub fn hot_spots<'a>(frames: impl IntoIterator<Item = &'a Frame>, limit: usize) 
     let n = count as f64;
     let mut out: Vec<HotSpot> = acc
         .into_iter()
-        .map(|(name, a)| HotSpot {
+        .map(|((name, entity), a)| HotSpot {
             name,
+            entity,
             self_ms: a.self_ms / n,
             total_ms: a.total_ms / n,
             calls: a.calls as f64 / n,
@@ -465,6 +504,7 @@ mod tests {
             dur_us: dur,
             depth,
             thread: 0,
+            entity: 0,
         }
     }
 
@@ -550,6 +590,35 @@ mod tests {
     }
 
     #[test]
+    fn hooks_break_down_by_entity_on_request() {
+        let mut f = Frame::default();
+        let hook = "scripts/e.spk::on_update";
+        for (start, dur, entity) in [(0.0, 100.0, 7), (200.0, 300.0, 9), (600.0, 100.0, 7)] {
+            f.spans.push(Span {
+                entity,
+                ..span(hook, start, dur, 0)
+            });
+        }
+        f.spans.push(span("helper", 210.0, 50.0, 1));
+        let merged = frame_tree(&f);
+        assert_eq!(merged.len(), 1);
+        assert_eq!((merged[0].calls, merged[0].entity), (3, None));
+        let split = frame_tree_by_entity(&f);
+        let rows: Vec<(Option<u64>, u32, f64)> = split
+            .iter()
+            .map(|n| (n.entity, n.calls, n.total_ms))
+            .collect();
+        assert_eq!(rows, [(Some(9), 1, 0.3), (Some(7), 2, 0.2)]);
+        assert_eq!(
+            split[0].children[0].name, "helper",
+            "children stay under their entity"
+        );
+        let spots = hot_spots_by_entity([&f], 10);
+        assert_eq!(spots[0].entity, Some(9));
+        assert!(hot_spots([&f], 10).iter().all(|s| s.entity.is_none()));
+    }
+
+    #[test]
     fn threads_get_their_own_roots() {
         let mut f = sample(0);
         f.spans.push(Span {
@@ -558,6 +627,7 @@ mod tests {
             dur_us: 300.0,
             depth: 0,
             thread: 1,
+            entity: 0,
         });
         let tree = frame_tree(&f);
         let names: Vec<&str> = tree.iter().map(|n| n.name.as_str()).collect();

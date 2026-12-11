@@ -16,6 +16,10 @@
 //!   above, and below either its **call tree** (total and self time,
 //!   calls) or the **hot spots** of all kept frames, ranked by self time.
 //! * **Export** writes a Chrome trace for <https://ui.perfetto.dev>.
+//! * **Per entity** splits each script hook into one row per entity (the
+//!   one enemy whose `on_update` is slow stands out), the hot spots have a
+//!   filter, and double-clicking a script row opens the function in the
+//!   script editor, as in Unity's and Godot's profilers.
 //!
 //! Every action is a [`Command`] ([`run`]), so the palette and the View
 //! menu reach the same code as the buttons.
@@ -55,6 +59,10 @@ pub struct ProfilerUi {
     pub view: ProfilerView,
     /// Tree rows whose expansion the user flipped (by name path).
     pub toggled: HashSet<String>,
+    /// Split script hooks into one row per entity.
+    pub by_entity: bool,
+    /// Hot spots filter (scope or entity name).
+    pub hot_filter: String,
 }
 
 impl Default for ProfilerUi {
@@ -65,6 +73,8 @@ impl Default for ProfilerUi {
             deep: false,
             view: ProfilerView::Tree,
             toggled: HashSet::new(),
+            by_entity: false,
+            hot_filter: String::new(),
         }
     }
 }
@@ -169,6 +179,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         return;
     };
     let avail = u.available_size();
+    let mut open = None;
     // A wide, short panel (docked below the scene view) shows the
     // overview and the tree side by side.
     if side_by_side(avail) {
@@ -183,11 +194,79 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 },
             );
             u.separator();
-            u.vertical(|u| details(u, core, ui, &frame));
+            u.vertical(|u| open = details(u, core, ui, &frame));
         });
     } else {
         overview(u, core, ui, &frame);
-        details(u, core, ui, &frame);
+        open = details(u, core, ui, &frame);
+    }
+    if let Some(scope) = open {
+        open_scope(core, ui, &scope);
+    }
+}
+
+/// The script and function of a script scope
+/// (`scripts/enemy.spk::on_update` → `("scripts/enemy.spk", "on_update")`);
+/// `None` for engine scopes.
+pub fn script_scope(name: &str) -> Option<(&str, &str)> {
+    let (path, function) = name.split_once("::")?;
+    (path.ends_with(".spk") && !function.is_empty()).then_some((path, function))
+}
+
+/// The 1-based line declaring `function` (`helper`, or a method as
+/// `Point.length`) in `text`.
+pub fn function_line(text: &str, function: &str) -> Option<usize> {
+    let name = function.rsplit('.').next().unwrap_or(function);
+    text.lines()
+        .position(|l| {
+            let t = l.trim_start();
+            let t = t.strip_prefix("pub ").unwrap_or(t);
+            t.strip_prefix("fn ")
+                .and_then(|rest| rest.trim_start().strip_prefix(name))
+                .is_some_and(|after| after.starts_with('(') || after.starts_with('<'))
+        })
+        .map(|i| i + 1)
+}
+
+/// Opens the function of a script scope in the script editor (a
+/// double-clicked row of the call tree or the hot spots).
+fn open_scope(core: &mut EditorCore, ui: &mut UiState, scope: &str) {
+    use ember_runtime::core::assets::AssetSource;
+    let Some((path, function)) = script_scope(scope) else {
+        ui.status(format!("`{scope}` is engine work, not a script function"));
+        return;
+    };
+    let line = core
+        .assets
+        .read_string(path)
+        .ok()
+        .and_then(|t| function_line(&t, function));
+    super::script_editor::open_at(core, ui, path, line.map(|l| (l, 1)));
+    if line.is_none() {
+        ui.status(format!("`{function}` is not declared in {path} any more"));
+    }
+}
+
+/// The label of a row: its scope, and the entity when the rows are
+/// broken down by entity (`scripts/enemy.spk::on_update · Grunt #12`).
+fn row_label(core: &EditorCore, name: &str, entity: Option<u64>) -> String {
+    match entity {
+        Some(e) => {
+            let id = ember_runtime::core::EntityId(e);
+            let world = core.active_world();
+            let who = if world.contains(id) {
+                let n = world.name(id);
+                if n.is_empty() {
+                    format!("#{e}")
+                } else {
+                    format!("{n} #{e}")
+                }
+            } else {
+                format!("#{e} (gone)")
+            };
+            format!("{name} · {who}")
+        }
+        None => name.to_string(),
     }
 }
 
@@ -211,22 +290,31 @@ fn overview(
     flame_strip(u, frame);
 }
 
-/// The call tree or the hot spots.
+/// The call tree or the hot spots. Returns the scope of a double-clicked
+/// row (to open in the script editor).
 fn details(
     u: &mut Ui,
     core: &EditorCore,
     ui: &mut UiState,
     frame: &ember_runtime::core::profiler::Frame,
-) {
+) -> Option<String> {
     u.horizontal(|u| {
         u.selectable_value(&mut ui.profiler.view, ProfilerView::Tree, "Call tree");
         u.selectable_value(&mut ui.profiler.view, ProfilerView::HotSpots, "Hot spots");
+        u.separator();
+        u.checkbox(&mut ui.profiler.by_entity, "Per entity")
+            .on_hover_text("One row per entity for each script hook: find the entity whose script costs the most");
     });
     match ui.profiler.view {
         ProfilerView::Tree => {
-            tree_table(u, &profiling::frame_tree(frame), frame.dur_us / 1000.0, ui)
+            let tree = if ui.profiler.by_entity {
+                profiling::frame_tree_by_entity(frame)
+            } else {
+                profiling::frame_tree(frame)
+            };
+            tree_table(u, core, &tree, frame.dur_us / 1000.0, ui)
         }
-        ProfilerView::HotSpots => hot_spot_table(u, core),
+        ProfilerView::HotSpots => hot_spot_table(u, core, ui),
     }
 }
 
@@ -537,7 +625,13 @@ pub fn visible_rows<'a>(
 }
 
 /// The call tree; shares are of `frame_ms`.
-fn tree_table(u: &mut Ui, tree: &[TreeNode], frame_ms: f64, ui: &mut UiState) {
+fn tree_table(
+    u: &mut Ui,
+    core: &EditorCore,
+    tree: &[TreeNode],
+    frame_ms: f64,
+    ui: &mut UiState,
+) -> Option<String> {
     let rows = {
         let state = &*ui;
         visible_rows(tree, &|p, d| is_open(state, p, d))
@@ -547,6 +641,7 @@ fn tree_table(u: &mut Ui, tree: &[TreeNode], frame_ms: f64, ui: &mut UiState) {
     };
     let total = frame_ms.max(1e-9);
     let mut flip: Option<String> = None;
+    let mut open: Option<String> = None;
     egui::ScrollArea::vertical()
         .id_salt("profiler_tree")
         .auto_shrink([false, false])
@@ -579,7 +674,9 @@ fn tree_table(u: &mut Ui, tree: &[TreeNode], frame_ms: f64, ui: &mut UiState) {
                             let color = category_color(Category::of(&n.name));
                             let (r, _) = u.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                             u.painter().rect_filled(r, CornerRadius::same(2), color);
-                            u.label(&n.name);
+                            if scope_label(u, &row_label(core, &n.name, n.entity), &n.name) {
+                                open = Some(n.name.clone());
+                            }
                         });
                         let share = (n.total_ms / total).min(1.0);
                         u.label(format!("{:.3}  ({:.0}%)", n.total_ms, share * 100.0));
@@ -599,18 +696,50 @@ fn tree_table(u: &mut Ui, tree: &[TreeNode], frame_ms: f64, ui: &mut UiState) {
     {
         ui.profiler.toggled.insert(p);
     }
+    open
 }
 
-fn hot_spot_table(u: &mut Ui, core: &EditorCore) {
-    let spots = profiling::hot_spots(core.profiler.frames(), HOT_SPOTS);
-    u.label(
-        RichText::new(format!(
-            "Over the {} kept frames, per frame on average",
-            core.profiler.frames().len()
-        ))
-        .small()
-        .color(PALETTE.text_dim),
-    );
+/// A row's scope name; script scopes open their function on a double
+/// click. Returns whether this one was double-clicked.
+fn scope_label(u: &mut Ui, text: &str, scope: &str) -> bool {
+    if script_scope(scope).is_none() {
+        u.label(text);
+        return false;
+    }
+    u.add(egui::Label::new(text).sense(Sense::click()))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Double-click to open the function in the script editor")
+        .double_clicked()
+}
+
+fn hot_spot_table(u: &mut Ui, core: &EditorCore, ui: &mut UiState) -> Option<String> {
+    let all = if ui.profiler.by_entity {
+        profiling::hot_spots_by_entity(core.profiler.frames(), usize::MAX)
+    } else {
+        profiling::hot_spots(core.profiler.frames(), usize::MAX)
+    };
+    u.horizontal(|u| {
+        u.label(
+            RichText::new(format!(
+                "Over the {} kept frames, per frame on average",
+                core.profiler.frames().len()
+            ))
+            .small()
+            .color(PALETTE.text_dim),
+        );
+        u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+            u.set_max_width(220.0);
+            widgets::search_field(u, &mut ui.profiler.hot_filter, "Filter scopes");
+        });
+    });
+    let q = ui.profiler.hot_filter.trim().to_lowercase();
+    let spots: Vec<(String, &profiling::HotSpot)> = all
+        .iter()
+        .map(|s| (row_label(core, &s.name, s.entity), s))
+        .filter(|(label, _)| q.is_empty() || label.to_lowercase().contains(&q))
+        .take(HOT_SPOTS)
+        .collect();
+    let mut open = None;
     egui::ScrollArea::vertical()
         .id_salt("profiler_hot_spots")
         .auto_shrink([false, false])
@@ -624,7 +753,7 @@ fn hot_spot_table(u: &mut Ui, core: &EditorCore) {
                         u.label(RichText::new(h).small().color(PALETTE.text_dim));
                     }
                     u.end_row();
-                    for s in &spots {
+                    for (label, s) in &spots {
                         u.horizontal(|u| {
                             let (r, _) = u.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                             u.painter().rect_filled(
@@ -632,7 +761,9 @@ fn hot_spot_table(u: &mut Ui, core: &EditorCore) {
                                 CornerRadius::same(2),
                                 category_color(Category::of(&s.name)),
                             );
-                            u.label(&s.name);
+                            if scope_label(u, label, &s.name) {
+                                open = Some(s.name.clone());
+                            }
                         });
                         u.label(format!("{:.3}", s.self_ms));
                         u.label(format!("{:.3}", s.total_ms));
@@ -641,7 +772,11 @@ fn hot_spot_table(u: &mut Ui, core: &EditorCore) {
                         u.end_row();
                     }
                 });
+            if spots.is_empty() {
+                widgets::hint(u, "No scope matches the filter.");
+            }
         });
+    open
 }
 
 #[cfg(test)]
@@ -655,7 +790,24 @@ mod tests {
             total_ms: 1.0,
             self_ms: 0.5,
             children,
+            entity: None,
         }
+    }
+
+    #[test]
+    fn script_scopes_name_their_function_and_line() {
+        assert_eq!(
+            script_scope("scripts/p.spk::on_update"),
+            Some(("scripts/p.spk", "on_update"))
+        );
+        assert_eq!(script_scope("physics: step"), None);
+        assert_eq!(script_scope("scripts/p.spk::"), None);
+        let text =
+            "var x = 0\nfn helper(n: int) {\n}\n  pub fn shout<T>(v: T) {\n}\nfn helpers() {\n}\n";
+        assert_eq!(function_line(text, "helper"), Some(2));
+        assert_eq!(function_line(text, "shout"), Some(4));
+        assert_eq!(function_line(text, "Point.helpers"), Some(6));
+        assert_eq!(function_line(text, "missing"), None);
     }
 
     #[test]
@@ -795,6 +947,60 @@ fn on_update(dt: float) {
             h.find(&spots[0].name).is_some(),
             "the costliest scope is listed"
         );
+
+        // The filter narrows the hot spots.
+        h.ui.profiler.hot_filter = "helper".into();
+        h.idle();
+        assert!(h.find("scripts/p.spk::helper").is_some());
+        assert!(h.find(hook).is_none(), "filtered out");
+        h.ui.profiler.hot_filter.clear();
+
+        // Per entity: the hook gets one row per entity, named.
+        h.ui.profiler.by_entity = true;
+        h.idle();
+        let per_entity = format!("{hook} · Profiled #{}", id.0);
+        assert!(
+            h.find(&per_entity).is_some(),
+            "{:?}",
+            h.texts_containing("on_update")
+        );
+        h.ui.profiler.by_entity = false;
+        h.idle();
+
+        // Double-clicking a script row opens the function at its line.
+        h.ui.profiler.hot_filter = "helper".into();
+        h.idle();
+        let row = h.find("scripts/p.spk::helper").unwrap().center();
+        // Let the earlier clicks age out of egui's multi-click window
+        // (each harness frame is 1/60 s).
+        for _ in 0..30 {
+            h.idle();
+        }
+        h.hover(row);
+        let ev = |pressed| egui::Event::PointerButton {
+            pos: row,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for _ in 0..2 {
+            h.frame(vec![ev(true)]);
+            h.frame(vec![ev(false)]);
+        }
+        h.idle();
+        assert!(
+            h.ui.has_tab(&Tab::Script("scripts/p.spk".into())),
+            "{:?} {:?}",
+            h.ui.status,
+            h.ui.tab_requests
+        );
+        assert_eq!(
+            crate::gui::script_editor::cursor_line(&h.ctx, &h.ui, "scripts/p.spk"),
+            Some(2),
+            "at `fn helper`"
+        );
+        crate::gui::commands::run(Command::ShowProfiler, &ctx, &mut h.core, &mut h.ui);
+        h.idle();
 
         // Stop keeps the frames; export writes a trace in the project.
         let stop = h.find(&format!("{}  Stop", icons::STOP)).unwrap();

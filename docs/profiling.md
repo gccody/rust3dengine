@@ -55,10 +55,15 @@ Profiler:
 4. **Call tree**: the frame's scopes nested as they ran, with total time (and share of the
    frame), self time (not spent in a child scope; 1 ms or more is highlighted) and calls.
    Calls of the same scope under the same parent are merged. Script hooks appear under
-   `scripts` as `scripts/player.spk::on_update`, one row per script and hook.
+   `scripts` as `scripts/player.spk::on_update`, one row per script and hook. Tick **Per
+   entity** to split each hook into one row per entity that ran it
+   (`scripts/enemy.spk::on_update · Grunt #12`): the one slow enemy stands out.
 5. **Hot spots**: every scope of all kept frames ranked by self time per frame: where the
-   time goes when no single frame stands out.
-6. **Export** saves the kept frames as a Chrome trace (`.ember/profiles/profile-<time>.json`,
+   time goes when no single frame stands out. The filter box keeps the rows whose scope or
+   entity contains the text; **Per entity** works here too.
+6. Double-click a script row (a hook or, with deep profiling, a function) in either list to
+   open the function in the script editor.
+7. **Export** saves the kept frames as a Chrome trace (`.ember/profiles/profile-<time>.json`,
    with the summary table next to it) for <https://ui.perfetto.dev>. **Stop** ends recording
    and keeps the frames for inspection; **Clear** forgets them.
 

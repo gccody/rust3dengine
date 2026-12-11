@@ -819,7 +819,7 @@ impl ScriptRuntime {
         let slot = state.slot_mut(id, serial)?;
         let mut instance = slot.instance.take()?;
         let path = slot.path.clone();
-        let scope = self.profile_scope(&path, MESSAGE_FUNCTION);
+        let scope = self.profile_scope(&path, MESSAGE_FUNCTION, id);
         let started = Instant::now();
         let previous = state.current_entity.replace(id);
         let result = instance.deliver_message(&mut self.vm, msg, state);
@@ -1025,7 +1025,7 @@ impl ScriptRuntime {
             return;
         };
         let path = slot.path.clone();
-        let scope = self.profile_scope(&path, hook.function_name());
+        let scope = self.profile_scope(&path, hook.function_name(), id);
         let started = Instant::now();
         let previous = state.current_entity.replace(id);
         let result = instance.call_hook_id(&mut self.vm, hook_id, args, state);
@@ -1337,10 +1337,16 @@ impl ScriptRuntime {
         name
     }
 
-    /// Opens the profiler scope of a script call (`path::function`) while
-    /// a capture runs, switching the VM's per-function timing to match
+    /// Opens the profiler scope of a script call (`path::function`) for
+    /// entity `id` while a capture runs (the profiler can break hooks
+    /// down by entity), switching the VM's per-function timing to match
     /// [`profiler::is_deep`]. Free (one atomic load) otherwise.
-    pub(crate) fn profile_scope(&mut self, path: &str, function: &str) -> Option<profiler::Scope> {
+    pub(crate) fn profile_scope(
+        &mut self,
+        path: &str,
+        function: &str,
+        id: EntityId,
+    ) -> Option<profiler::Scope> {
         if !profiler::is_enabled() {
             if self.vm.is_call_profiling() {
                 self.vm.set_call_profiling(false);
@@ -1356,7 +1362,7 @@ impl ScriptRuntime {
             // no scope.
             self.vm.take_call_records();
         }
-        Some(profiler::scope(self.span_name(path, function)))
+        Some(profiler::entity_scope(self.span_name(path, function), id.0))
     }
 
     /// Closes a [`Self::profile_scope`], first recording the functions

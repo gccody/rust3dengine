@@ -3849,6 +3849,25 @@ fn agent_profiles_play_mode_frames() {
         spots.iter().any(|s| s["name"] == "scripts/spin.spk::step"),
         "{spots:?}"
     );
+    // Broken down by entity, the hook rows name the entity that ran them.
+    let per = dispatch(&mut core, "profiler.frame", json!({"by_entity": true})).unwrap();
+    let hook = find(&per["tree"], "scripts/spin.spk::on_update")
+        .unwrap_or_else(|| panic!("no hook in {per}"));
+    assert!(hook["entity"].as_u64().is_some_and(|e| e > 0), "{hook}");
+    let spots = dispatch(
+        &mut core,
+        "profiler.hotspots",
+        json!({"by_entity": true, "limit": 50}),
+    )
+    .unwrap();
+    assert!(
+        spots
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "scripts/spin.spk::on_update" && s["entity"].is_u64()),
+        "{spots}"
+    );
     let out = dispatch(
         &mut core,
         "profiler.export",

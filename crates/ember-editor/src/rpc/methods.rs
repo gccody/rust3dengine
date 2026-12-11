@@ -644,13 +644,13 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "profiler.frame",
-        params: "index?: int (the latest)",
-        doc: "One kept frame as a call tree: {index, frame_ms, gpu: [{name, ms}], counters, tree: [{name, calls, total_ms, self_ms, children}]} (same-named calls under one parent merged, costliest first; one root per thread when several recorded).",
+        params: "index?: int (the latest), by_entity?: bool (false)",
+        doc: "One kept frame as a call tree: {index, frame_ms, gpu: [{name, ms}], counters, tree: [{name, calls, total_ms, self_ms, children, entity?}]} (same-named calls under one parent merged, costliest first; one root per thread when several recorded; by_entity splits script hooks into one node per entity, with its id).",
     },
     MethodDoc {
         name: "profiler.hotspots",
-        params: "frames?: int (all kept), limit?: int (30)",
-        doc: "Scopes ranked by self time over the latest `frames` kept frames: [{name, self_ms, total_ms, calls (per frame averages), frames}].",
+        params: "frames?: int (all kept), limit?: int (30), by_entity?: bool (false)",
+        doc: "Scopes ranked by self time over the latest `frames` kept frames: [{name, self_ms, total_ms, calls (per frame averages), frames, entity?}] (by_entity: one row per script hook and entity).",
     },
     MethodDoc {
         name: "profiler.export",
@@ -2338,7 +2338,11 @@ pub fn dispatch(
                 "frame_ms": frame.dur_us / 1000.0,
                 "gpu": frame.gpu.iter().map(|(n, ms)| json!({"name": n, "ms": ms})).collect::<Vec<_>>(),
                 "counters": frame.counters.iter().map(|(n, v)| ((*n).to_string(), json!(v))).collect::<Map<_, _>>(),
-                "tree": crate::core::profiling::frame_tree(frame),
+                "tree": if param(p, "by_entity").and_then(Value::as_bool).unwrap_or(false) {
+                    crate::core::profiling::frame_tree_by_entity(frame)
+                } else {
+                    crate::core::profiling::frame_tree(frame)
+                },
             }))
         }
         "profiler.hotspots" => {
@@ -2350,10 +2354,15 @@ pub fn dispatch(
                 .and_then(Value::as_u64)
                 .map_or(30, |n| usize::try_from(n).unwrap_or(usize::MAX));
             let skip = frames.len().saturating_sub(n);
-            Ok(json!(crate::core::profiling::hot_spots(
-                frames.iter().skip(skip),
-                limit
-            )))
+            let kept = frames.iter().skip(skip);
+            Ok(json!(if param(p, "by_entity")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                crate::core::profiling::hot_spots_by_entity(kept, limit)
+            } else {
+                crate::core::profiling::hot_spots(kept, limit)
+            }))
         }
         "profiler.export" => {
             core.profiler.update();

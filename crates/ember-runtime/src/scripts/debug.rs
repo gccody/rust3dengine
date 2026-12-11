@@ -518,7 +518,7 @@ impl ScriptRuntime {
             return Flow::Done;
         };
         let path = slot.path.clone();
-        let scope = self.profile_scope(&path, hook.function_name());
+        let scope = self.profile_scope(&path, hook.function_name(), id);
         let started = Instant::now();
         let previous = state.current_entity.replace(id);
         let result = instance.call_hook_debuggable(&mut self.vm, hook_id, args, state);
@@ -600,7 +600,7 @@ impl ScriptRuntime {
             return (None, Flow::Done);
         };
         let path = slot.path.clone();
-        let scope = self.profile_scope(&path, super::MESSAGE_FUNCTION);
+        let scope = self.profile_scope(&path, super::MESSAGE_FUNCTION, id);
         let started = Instant::now();
         let previous = state.current_entity.replace(id);
         let result = instance.deliver_message_debuggable(&mut self.vm, msg, state);
