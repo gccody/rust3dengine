@@ -146,7 +146,7 @@ pub fn rotate_placement(ui: &mut UiState) {
 
 /// The presets on the strip: (name, icon, footprint X × Z in metres).
 pub const PIECES: &[(&str, &str, [f32; 2])] = &[
-    ("Wall", icons::SQUARE, [4.0, 0.25]),
+    ("Wall", icons::SQUARE, [4.0, 0.2]),
     ("Wall with Door", icons::HOUSE, [4.0, 0.2]),
     ("Wall with Window", icons::FRAME_CORNERS, [4.0, 0.2]),
     ("Platform", icons::SQUARES_FOUR, [4.0, 4.0]),
@@ -178,6 +178,18 @@ impl PaletteItem {
                 .map(|(_, _, f)| Vec2::from_array(*f))
                 .unwrap_or(Vec2::ONE),
             PaletteItem::Prefab(_) => Vec2::ONE,
+        }
+    }
+
+    /// How far along its local +Z the footprint's centre is from the
+    /// placed point: stairs and ramps start climbing at the point (their
+    /// pivot is the low front edge), everything else is centred on it.
+    pub fn footprint_offset(&self) -> f32 {
+        match self {
+            PaletteItem::Preset(name) if matches!(*name, "Ramp" | "Stairs") => {
+                self.footprint().y * 0.5
+            }
+            _ => 0.0,
         }
     }
 }
@@ -376,7 +388,9 @@ pub fn draw_ghost(
                 }
                 .up()
             };
-            (hit.point, item.footprint(), placement_yaw(core, ui), n)
+            let yaw = placement_yaw(core, ui);
+            let ahead = Quat::from_rotation_y(yaw) * Vec3::Z * item.footprint_offset();
+            (hit.point + ahead, item.footprint(), yaw, n)
         }
         PaletteItem::Prefab(path) => {
             // Prefabs keep their own orientation (turned by the placement
@@ -639,7 +653,9 @@ mod tests {
         use std::f32::consts::{FRAC_PI_2, PI};
         let (_d, core) = project();
         let mut ui = UiState::default();
-        assert_eq!(placement_yaw(&core, &ui), 0.0, "world-aligned by default");
+        assert!(ui.prefs.place_facing_camera, "facing away by default");
+        ui.prefs.place_facing_camera = false;
+        assert_eq!(placement_yaw(&core, &ui), 0.0, "world-aligned when off");
         rotate_placement(&mut ui);
         assert_eq!(placement_yaw(&core, &ui), FRAC_PI_2);
         rotate_placement(&mut ui);
@@ -669,10 +685,11 @@ mod tests {
             assert!(all.contains(name), "{name} is not a Create preset");
             assert!(size[0] > 0.0 && size[1] > 0.0);
         }
-        assert_eq!(
-            PaletteItem::Preset("Wall").footprint(),
-            Vec2::new(4.0, 0.25)
-        );
+        assert_eq!(PaletteItem::Preset("Wall").footprint(), Vec2::new(4.0, 0.2));
+        // Stairs and ramps start at the point; the rest is centred on it.
+        assert_eq!(PaletteItem::Preset("Ramp").footprint_offset(), 2.0);
+        assert_eq!(PaletteItem::Preset("Stairs").footprint_offset(), 1.2);
+        assert_eq!(PaletteItem::Preset("Wall").footprint_offset(), 0.0);
         assert_eq!(
             PaletteItem::Prefab("a.prefab.ron".into()).footprint(),
             Vec2::ONE
@@ -692,6 +709,20 @@ mod tests {
     fn placing_presets_stands_them_on_the_point_in_one_step() {
         let (_d, mut core) = project();
         let mut ui = UiState::default();
+        // By default a ramp rises away from the viewer: its low end, where
+        // it was placed, faces the camera.
+        let default_ramp = place(
+            &mut core,
+            &mut ui,
+            &PaletteItem::Preset("Ramp"),
+            &ground_hit(Vec3::new(-5.0, 0.0, 5.0)),
+        )
+        .unwrap();
+        let t = core.world.global_transform(default_ramp).to_transform();
+        assert_eq!(t.translation, Vec3::new(-5.0, 0.0, 5.0), "the low edge");
+        let fwd = core.editor_camera.forward();
+        assert!((t.rotation * Vec3::Z).dot(Vec3::new(fwd.x, 0.0, fwd.z)) > 0.0);
+        ui.prefs.place_facing_camera = false;
         let before = core.history.undo_len();
         let id = place(
             &mut core,

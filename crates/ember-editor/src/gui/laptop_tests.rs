@@ -257,7 +257,7 @@ fn the_maximized_view_floats_a_mini_inspector() {
     h.core.selection.set(Some(id));
     h.idle();
     h.idle();
-    assert!(h.find("Rise").is_some(), "the inspector shows the stairs");
+    assert!(h.find("Steps").is_some(), "the inspector shows the stairs");
     let centre = h.ui.viewport_rect.center();
     h.hover(centre);
     h.key(egui::Key::Space, Modifiers::SHIFT);
@@ -265,7 +265,7 @@ fn the_maximized_view_floats_a_mini_inspector() {
     assert!(h.ui.maximized.is_some());
     assert!(!h.ui.has_tab(&Tab::Inspector));
     let rise = h
-        .find("Rise")
+        .find("Steps")
         .expect("the mini-inspector shows the parameters");
     assert!(h.ui.viewport_rect.contains(rise.center()));
     assert!(h.find("Position").is_some());

@@ -79,7 +79,7 @@ pub fn entity_icon(world: &World, id: EntityId) -> &'static str {
             MeshSource::Primitive(Primitive::Sphere) => icons::SPHERE,
             MeshSource::Primitive(Primitive::Cylinder | Primitive::Capsule) => icons::CYLINDER,
             MeshSource::Primitive(Primitive::Plane) => icons::SQUARE,
-            MeshSource::Primitive(Primitive::Cone) => icons::TRIANGLE,
+            MeshSource::Primitive(Primitive::Cone | Primitive::Wedge) => icons::TRIANGLE,
             MeshSource::Primitive(_) => icons::CUBE,
             _ => icons::CUBE_TRANSPARENT,
         }

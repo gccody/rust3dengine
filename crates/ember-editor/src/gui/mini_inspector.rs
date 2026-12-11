@@ -75,8 +75,14 @@ pub fn write(
     }
     if let Some((piece, b)) = after.blockout
         && after.blockout != before.blockout
-        && core.world.insert(piece, b).is_ok()
     {
+        // A new pivot keeps the piece's geometry where it is.
+        if let Some((_, old)) = before.blockout {
+            crate::core::blockout::move_keeping_geometry(&mut core.world, piece, &old, &b);
+        }
+        if core.world.insert(piece, b).is_err() {
+            return;
+        }
         for e in core.regenerate_blockouts(&[piece]) {
             ui.error(e);
         }
@@ -209,6 +215,7 @@ mod tests {
             _,
             Blockout {
                 shape: BlockoutShape::Stairs { steps, .. },
+                ..
             },
         )) = &mut later.blockout
         {

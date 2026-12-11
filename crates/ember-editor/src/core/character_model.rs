@@ -198,6 +198,21 @@ fn collider_extent(c: &Collider) -> Option<(f32, f32)> {
     Some((c.offset.y - half, 2.0 * half))
 }
 
+/// Is `id` a placeholder look: a childless capsule mesh with nothing else
+/// on it (what Create › Physics › Player Character puts under the body)?
+fn is_placeholder_look(world: &World, id: EntityId) -> bool {
+    use ember_runtime::core::{MeshSource, Primitive};
+    world
+        .get::<MeshRenderer>(id)
+        .is_some_and(|m| m.mesh == MeshSource::Primitive(Primitive::Capsule))
+        && world.children(id).is_empty()
+        && world.component_kinds(id).is_ok_and(|kinds| {
+            kinds
+                .iter()
+                .all(|k| matches!(k.name(), "name" | "transform" | "parent" | "mesh_renderer"))
+        })
+}
+
 impl EditorCore {
     /// The bottom and height of character `id` in its own units: from its collider, else
     /// from its own mesh, else from the model it wears (`None` when nothing tells).
@@ -339,8 +354,14 @@ impl EditorCore {
                 }
                 w.insert(root, s).map_err(|e| invalid(e.to_string()))?;
             }
-            // The placeholder look goes; the collider (the body) stays.
+            // The placeholder look goes (on the body itself, or the capsule
+            // child the Player Character preset makes); the collider stays.
             let _ = w.remove::<MeshRenderer>(id);
+            for child in w.children(id) {
+                if is_placeholder_look(w, child) {
+                    w.despawn(child).map_err(|e| invalid(e.to_string()))?;
+                }
+            }
             Ok(root)
         })?;
         self.log.info(

@@ -175,7 +175,8 @@ fn edit_mesh(state: &mut GameState, id: EntityId, f: impl FnOnce(&mut MeshRender
     unit()
 }
 
-/// Parses a primitive name (`cube`, `sphere`, `plane`, `cylinder`, `capsule`, `cone`).
+/// Parses a primitive name (`cube`, `sphere`, `plane`, `cylinder`, `capsule`, `cone`,
+/// `wedge`).
 pub fn parse_primitive(name: &str) -> Result<Primitive, String> {
     Ok(match name.to_ascii_lowercase().as_str() {
         "cube" | "box" => Primitive::Cube,
@@ -184,9 +185,10 @@ pub fn parse_primitive(name: &str) -> Result<Primitive, String> {
         "cylinder" => Primitive::Cylinder,
         "capsule" => Primitive::Capsule,
         "cone" => Primitive::Cone,
+        "wedge" | "ramp" => Primitive::Wedge,
         other => {
             return Err(format!(
-                "unknown primitive `{other}` (expected cube, sphere, plane, cylinder, capsule or cone)"
+                "unknown primitive `{other}` (expected cube, sphere, plane, cylinder, capsule, cone or wedge)"
             ));
         }
     })

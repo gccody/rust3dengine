@@ -328,8 +328,10 @@ pub struct Prefs {
     pub save_blocked: bool,
     /// Light intensities are typed in lux / candela instead of Ember units.
     pub physical_light_units: bool,
-    /// Placed pieces rise away from the camera instead of arriving
-    /// world-aligned (see `place_palette::placement_yaw`).
+    /// Placed pieces rise away from the camera (their low end towards the
+    /// viewer, turned in quarter turns) instead of arriving world-aligned
+    /// (see `place_palette::placement_yaw`). On by default: that is how
+    /// one walks up a ramp just placed in front of the camera.
     pub place_facing_camera: bool,
     /// Size of the gizmo and blockout handles on screen and of their hit
     /// areas (1 = default; bigger for touchpads and high-DPI laptops).
@@ -371,7 +373,7 @@ impl Default for Prefs {
             external_editor: Default::default(),
             save_blocked: false,
             physical_light_units: false,
-            place_facing_camera: false,
+            place_facing_camera: true,
             handle_scale: 1.0,
             layouts: BTreeMap::new(),
             collapsed_components: Default::default(),

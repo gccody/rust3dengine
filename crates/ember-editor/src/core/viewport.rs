@@ -227,12 +227,13 @@ fn is_legacy_model_root(world: &World, id: EntityId) -> bool {
 
 /// Is `id` a *selection root*: an object a click on one of its parts
 /// selects first (click again for the part, like a prefab in Unity)? Prefab
-/// instance roots, imported models, animated characters, blockout pieces
-/// and objects marked "Select as Group" (groups made with Ctrl+G are) are;
+/// instance roots, imported models, animated characters, character
+/// controllers (a player whose look is a child), blockout pieces and
+/// objects marked "Select as Group" (groups made with Ctrl+G are) are;
 /// plain parents and hierarchy folders are not, so their parts are picked
 /// directly.
 pub fn is_selection_root(world: &World, id: EntityId) -> bool {
-    use ember_runtime::core::{Animator, Blockout, prefab::membership_of};
+    use ember_runtime::core::{Animator, Blockout, CharacterController, prefab::membership_of};
     let flags = world.editor_flags(id);
     if flags.folder {
         return false;
@@ -241,6 +242,7 @@ pub fn is_selection_root(world: &World, id: EntityId) -> bool {
         || membership_of(world, id).is_some_and(|m| m.is_root)
         || world.has::<Blockout>(id)
         || world.has::<Animator>(id)
+        || world.has::<CharacterController>(id)
         || is_legacy_model_root(world, id)
 }
 

@@ -692,6 +692,85 @@ impl MeshData {
         mesh
     }
 
+    /// Wedge (a solid ramp) of `size`, centred at the origin: the bottom face at
+    /// `-size.y / 2`, a vertical back face at `+size.z / 2`, and a slope climbing from
+    /// the bottom's front edge (`-size.z / 2`) to the top of the back face. Flat-shaded,
+    /// each face with its own vertices and planar UVs in the face's plane.
+    #[must_use]
+    pub fn wedge(size: Vec3) -> Self {
+        let h = size * 0.5;
+        let p = |x: f32, y: f32, z: f32| Vec3::new(x, y, z) * h;
+        // Quads and triangles as corner lists (any winding: fixed below).
+        let quads: [[Vec3; 4]; 3] = [
+            // Bottom.
+            [
+                p(-1.0, -1.0, -1.0),
+                p(1.0, -1.0, -1.0),
+                p(1.0, -1.0, 1.0),
+                p(-1.0, -1.0, 1.0),
+            ],
+            // Back (vertical, high end).
+            [
+                p(-1.0, -1.0, 1.0),
+                p(1.0, -1.0, 1.0),
+                p(1.0, 1.0, 1.0),
+                p(-1.0, 1.0, 1.0),
+            ],
+            // Slope.
+            [
+                p(-1.0, -1.0, -1.0),
+                p(1.0, -1.0, -1.0),
+                p(1.0, 1.0, 1.0),
+                p(-1.0, 1.0, 1.0),
+            ],
+        ];
+        let sides: [[Vec3; 3]; 2] = [
+            [p(-1.0, -1.0, -1.0), p(-1.0, -1.0, 1.0), p(-1.0, 1.0, 1.0)],
+            [p(1.0, -1.0, -1.0), p(1.0, -1.0, 1.0), p(1.0, 1.0, 1.0)],
+        ];
+        // The outward direction of each face: away from the wedge's centroid.
+        let centroid = Vec3::new(0.0, -h.y / 3.0, h.z / 3.0);
+        let mut vertices = Vec::with_capacity(18);
+        let mut indices = Vec::with_capacity(24);
+        let mut face = |corners: &[Vec3]| {
+            let n = (corners[1] - corners[0])
+                .cross(corners[2] - corners[0])
+                .normalize_or_zero();
+            let mid = corners.iter().copied().sum::<Vec3>() / corners.len() as f32;
+            let outward = n.dot(mid - centroid) >= 0.0;
+            let normal = if outward { n } else { -n };
+            // A right-handed (tangent, bitangent, normal) frame per face, so the
+            // mapping is never mirrored: U along the tangent, V against the bitangent.
+            let tangent = if normal.y.abs() > 0.9 {
+                (Vec3::X - normal * normal.x).normalize_or_zero()
+            } else {
+                Vec3::Y.cross(normal).normalize_or_zero()
+            };
+            let bitangent = normal.cross(tangent);
+            let base = vertices.len() as u32;
+            for c in corners {
+                let uv = Vec2::new(c.dot(tangent), -c.dot(bitangent));
+                vertices.push(Vertex::new(*c, normal, uv));
+            }
+            for i in 1..corners.len() as u32 - 1 {
+                if outward {
+                    indices.extend_from_slice(&[base, base + i, base + i + 1]);
+                } else {
+                    indices.extend_from_slice(&[base, base + i + 1, base + i]);
+                }
+            }
+        };
+        for q in &quads {
+            face(q);
+        }
+        for t in &sides {
+            face(t);
+        }
+        let mut mesh = Self::new(vertices, indices);
+        mesh.generate_tangents();
+        mesh
+    }
+
     /// Cone along +Y with its base at `-height/2` and apex at `+height/2`.
     #[must_use]
     pub fn cone(radius: f32, height: f32, segments: u32) -> Self {
@@ -835,6 +914,7 @@ mod tests {
         assert!(MeshData::cylinder(0.5, 2.0, 24).is_closed());
         assert!(MeshData::cone(0.5, 2.0, 24).is_closed());
         assert!(MeshData::capsule(0.5, 2.0, 16, 8).is_closed());
+        assert!(MeshData::wedge(Vec3::new(2.0, 1.0, 4.0)).is_closed());
         // Open surfaces: a plane, and a cube missing one face.
         assert!(!MeshData::plane(Vec2::splat(2.0), 4).is_closed());
         let mut open_box = MeshData::cube(1.0);
@@ -847,6 +927,22 @@ mod tests {
         assert!(!bad.is_closed());
     }
 
+    #[test]
+    fn a_wedge_rises_from_its_front_bottom_edge_to_its_back_top_edge() {
+        let w = MeshData::wedge(Vec3::new(2.0, 1.0, 4.0));
+        let b = w.aabb().unwrap();
+        assert!(b.min.abs_diff_eq(Vec3::new(-1.0, -0.5, -2.0), 1e-6));
+        assert!(b.max.abs_diff_eq(Vec3::new(1.0, 0.5, 2.0), 1e-6));
+        // No vertex above the bottom at the front edge; the full height at the back.
+        for v in &w.vertices {
+            let p = Vec3::from(v.position);
+            if (p.z + 2.0).abs() < 1e-6 {
+                assert!((p.y + 0.5).abs() < 1e-6, "{p}");
+            }
+        }
+        assert_eq!(w.triangle_count(), 8);
+    }
+
     fn all_meshes() -> Vec<(&'static str, MeshData)> {
         vec![
             ("cube", MeshData::cube(2.0)),
@@ -856,6 +952,7 @@ mod tests {
             ("cylinder", MeshData::cylinder(0.5, 2.0, 16)),
             ("cone", MeshData::cone(0.5, 1.0, 16)),
             ("capsule", MeshData::capsule(0.5, 2.0, 16, 6)),
+            ("wedge", MeshData::wedge(Vec3::new(2.0, 1.0, 4.0))),
         ]
     }
 

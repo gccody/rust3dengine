@@ -437,7 +437,7 @@ pub fn world_to_screen(camera: &CameraDesc, point: Vec3, size: Vec2) -> Option<V
 
 /// Builds the mesh of a primitive in the engine's canonical sizes (unit
 /// cube, radius-0.5 sphere, 1×1 plane, radius-0.5/height-1 cylinder and
-/// cone, radius-0.5/height-2 capsule).
+/// cone, radius-0.5/height-2 capsule, unit wedge).
 pub fn primitive_mesh(p: Primitive) -> MeshData {
     match p {
         Primitive::Cube => MeshData::cube(1.0),
@@ -446,6 +446,7 @@ pub fn primitive_mesh(p: Primitive) -> MeshData {
         Primitive::Cylinder => MeshData::cylinder(0.5, 1.0, 40),
         Primitive::Capsule => MeshData::capsule(0.5, 2.0, 32, 12),
         Primitive::Cone => MeshData::cone(0.5, 1.0, 40),
+        Primitive::Wedge => MeshData::wedge(Vec3::ONE),
     }
 }
 

@@ -728,6 +728,7 @@ pub fn collect_geometry(
                                 | Primitive::Cylinder
                                 | Primitive::Capsule
                                 | Primitive::Cone
+                                | Primitive::Wedge
                         )
                     );
                     transform_into(

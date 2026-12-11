@@ -176,7 +176,12 @@ impl EditorCore {
         nest: Nest,
     ) -> EditorResult<EntityId> {
         self.check_nest(nest)?;
-        let id = self.create_blockout_with(shape, None, transform, Some(nest))?;
+        let id = self.create_blockout_with(
+            ember_runtime::core::Blockout::new(shape),
+            None,
+            transform,
+            Some(nest),
+        )?;
         Ok(id)
     }
 

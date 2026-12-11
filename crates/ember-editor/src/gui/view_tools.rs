@@ -1525,7 +1525,8 @@ mod tests {
             let id = core.selection.primary().unwrap();
             assert!(!core.off_grid(id, 0.5), "{preset} is off the grid");
         }
-        // Pieces are world-aligned, from whatever angle the view looks.
+        // Stairs rise away from the camera (turned in quarter turns), from
+        // whatever angle the view looks.
         let stairs = core
             .active_world()
             .entities()
@@ -1533,7 +1534,13 @@ mod tests {
             .find(|e| core.active_world().name(*e) == "Stairs")
             .unwrap();
         let rot = core.world.global_transform(stairs).to_transform().rotation;
-        assert!(rot.abs_diff_eq(glam::Quat::IDENTITY, 1e-5), "{rot}");
+        let yaw = super::super::commands::facing_yaw(&core.editor_camera);
+        assert!(
+            rot.abs_diff_eq(glam::Quat::from_rotation_y(yaw), 1e-5),
+            "{rot}"
+        );
+        let fwd = core.editor_camera.forward();
+        assert!((rot * Vec3::Z).dot(Vec3::new(fwd.x, 0.0, fwd.z)) > 0.0);
         // A spot light points down onto the spot.
         let spot = core.selection.primary().unwrap();
         let down = core.world.global_transform(spot).to_transform().rotation * Vec3::NEG_Z;

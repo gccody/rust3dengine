@@ -19,23 +19,44 @@
 use ember_runtime::core::glam::{Quat, Vec3};
 use ember_runtime::core::prefab::membership_of;
 use ember_runtime::core::{
-    BLOCKOUT_PART_TAG, Blockout, BlockoutShape, BodyType, Collider, ColliderShape, EntityId,
-    Material, MeshRenderer, Name, Primitive, RigidBody, Tags, Transform, World,
+    BLOCKOUT_PART_TAG, Blockout, BlockoutPivot, BlockoutShape, BodyType, Collider, ColliderShape,
+    EntityId, Material, MeshCollider, MeshColliderShape, MeshRenderer, MeshSource, Name, Primitive,
+    RigidBody, Tags, Transform, World,
 };
 
 use super::{EditorCore, EditorResult, invalid};
 use crate::history::Snapshot;
 
-/// Most steps a stair piece may have.
-pub const MAX_STEPS: u32 = 200;
+pub use ember_runtime::core::blockout::MAX_STEPS;
 
-/// One generated part: a unit cube scaled and placed in the piece's space.
+/// Steepest ramp (degrees).
+pub const MAX_RAMP_DEGREES: f32 = 80.0;
+
+/// The built-in shader of the blockout grid material
+/// ([`grid_material`]).
+pub const GRID_SHADER: &str = "builtin:grid";
+
+/// The default greybox material: a light grey with the world-aligned
+/// metre grid of the `grid` shader preset, so walls, floors, ramps and
+/// steps all show the same 1 m squares however they are sized (what
+/// ProBuilder's and Unreal's prototype grids do). `grey` is the base
+/// brightness.
+pub fn grid_material(grey: f32) -> Material {
+    let mut m = Material::color(Vec3::splat(grey));
+    m.roughness = 0.9;
+    m.shader = Some(GRID_SHADER.to_string());
+    m
+}
+
+/// One generated part: a primitive scaled and placed in the piece's space.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PartSpec {
     /// Entity name.
     pub name: String,
     /// Local transform (scale = the part's size).
     pub transform: Transform,
+    /// The part's mesh: a unit cube, or a unit wedge for ramps.
+    pub mesh: Primitive,
 }
 
 fn check(name: &str, v: f32, lo: f32, hi: f32) -> Result<(), String> {
@@ -50,30 +71,43 @@ fn check(name: &str, v: f32, lo: f32, hi: f32) -> Result<(), String> {
 pub fn validate(shape: &BlockoutShape) -> Result<(), String> {
     match *shape {
         BlockoutShape::Stairs {
-            steps,
-            rise,
-            run,
-            width,
-        } => {
-            if !(1..=MAX_STEPS).contains(&steps) {
-                return Err(format!(
-                    "steps must be within 1..={MAX_STEPS} (got {steps})"
-                ));
-            }
-            check("rise", rise, 0.01, 10.0)?;
-            check("run", run, 0.01, 10.0)?;
-            check("width", width, 0.01, 1000.0)
-        }
-        BlockoutShape::Ramp {
-            angle_degrees,
+            height,
             length,
             width,
-            thickness,
+            steps,
         } => {
-            check("angle_degrees", angle_degrees, 1.0, 80.0)?;
+            if steps > MAX_STEPS {
+                return Err(format!(
+                    "steps must be within 0..={MAX_STEPS} (0: from the height; got {steps})"
+                ));
+            }
+            check("height", height, 0.01, 100.0)?;
+            check("length", length, 0.01, 1000.0)?;
+            check("width", width, 0.01, 1000.0)?;
+            let run = length / shape.step_count() as f32;
+            if run < 0.005 {
+                return Err(format!(
+                    "{} steps over {length} m leave no room for a tread; use fewer steps or a longer flight",
+                    shape.step_count()
+                ));
+            }
+            Ok(())
+        }
+        BlockoutShape::Ramp {
+            height,
+            length,
+            width,
+        } => {
+            check("height", height, 0.01, 100.0)?;
             check("length", length, 0.05, 1000.0)?;
             check("width", width, 0.01, 1000.0)?;
-            check("thickness", thickness, 0.01, 10.0)
+            let angle = (height / length).atan().to_degrees();
+            if angle > MAX_RAMP_DEGREES + 1e-3 {
+                return Err(format!(
+                    "a ramp {height} m high over {length} m is {angle:.1}° steep; keep it at most {MAX_RAMP_DEGREES}° (make it longer or use stairs)"
+                ));
+            }
+            Ok(())
         }
         BlockoutShape::Wall {
             length,
@@ -135,27 +169,46 @@ fn bounded(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
 pub fn sanitize(shape: BlockoutShape) -> BlockoutShape {
     match shape {
         BlockoutShape::Stairs {
-            steps,
-            rise,
-            run,
-            width,
-        } => BlockoutShape::Stairs {
-            steps: steps.clamp(1, MAX_STEPS),
-            rise: bounded(rise, 0.01, 10.0, 0.15),
-            run: bounded(run, 0.01, 10.0, 0.3),
-            width: bounded(width, 0.01, 1000.0, 2.0),
-        },
-        BlockoutShape::Ramp {
-            angle_degrees,
+            height,
             length,
             width,
-            thickness,
-        } => BlockoutShape::Ramp {
-            angle_degrees: bounded(angle_degrees, 1.0, 80.0, 14.036_243),
-            length: bounded(length, 0.05, 1000.0, 4.0),
-            width: bounded(width, 0.01, 1000.0, 2.0),
-            thickness: bounded(thickness, 0.01, 10.0, 0.2),
-        },
+            steps,
+        } => {
+            let height = bounded(height, 0.01, 100.0, 1.2);
+            let length = bounded(length, 0.01, 1000.0, 2.4);
+            // Never more steps than leave a 5 mm tread.
+            let most = ((length / 0.005).floor() as u32).clamp(1, MAX_STEPS);
+            let steps = steps.min(MAX_STEPS);
+            let shape = BlockoutShape::Stairs {
+                height,
+                length,
+                width: bounded(width, 0.01, 1000.0, 2.0),
+                steps,
+            };
+            if shape.step_count() > most {
+                BlockoutShape::Stairs {
+                    height,
+                    length,
+                    width: bounded(width, 0.01, 1000.0, 2.0),
+                    steps: most,
+                }
+            } else {
+                shape
+            }
+        }
+        BlockoutShape::Ramp {
+            height,
+            length,
+            width,
+        } => {
+            let length = bounded(length, 0.05, 1000.0, 4.0);
+            let steepest = length * MAX_RAMP_DEGREES.to_radians().tan();
+            BlockoutShape::Ramp {
+                height: bounded(height, 0.01, 100.0_f32.min(steepest), 1.0),
+                length,
+                width: bounded(width, 0.01, 1000.0, 2.0),
+            }
+        }
         wall @ BlockoutShape::Wall { .. } => fit_opening(wall),
     }
 }
@@ -168,12 +221,15 @@ pub fn sanitize(shape: BlockoutShape) -> BlockoutShape {
 pub fn repair_pieces(world: &mut World) -> Vec<String> {
     let mut warnings = Vec::new();
     for id in world.entities() {
-        let Some(shape) = world.get::<Blockout>(id).map(|b| b.shape) else {
+        let Some(piece) = world.get::<Blockout>(id).map(|b| *b) else {
             continue;
         };
-        if let Err(e) = validate(&shape) {
-            let fixed = sanitize(shape);
-            if world.insert(id, Blockout { shape: fixed }).is_ok() {
+        if let Err(e) = validate(&piece.shape) {
+            let fixed = Blockout {
+                shape: sanitize(piece.shape),
+                ..piece
+            };
+            if world.insert(id, fixed).is_ok() {
                 warnings.push(format!(
                     "blockout piece `{}` ({id}) had invalid parameters ({e}); they were reset to buildable values",
                     world.name(id)
@@ -234,7 +290,7 @@ pub fn fit_opening(shape: BlockoutShape) -> BlockoutShape {
 /// The default doorway's width and height (see
 /// [`BlockoutShape::DEFAULT_DOOR_WALL`]).
 const DOOR_WIDTH: f32 = 1.2;
-const DOOR_HEIGHT: f32 = 2.1;
+const DOOR_HEIGHT: f32 = 2.3;
 
 /// Slack for "the opening fits in the wall" (rounding of typed values).
 const FIT_EPSILON: f32 = 1e-4;
@@ -254,60 +310,76 @@ fn wall_box(name: &str, x0: f32, x1: f32, y0: f32, y1: f32, thickness: f32) -> O
     Some(PartSpec {
         name: name.into(),
         transform: t,
+        mesh: Primitive::Cube,
     })
 }
 
-/// The parts a shape consists of, in the piece's local space (centred on X
-/// and Z, standing on `y = 0`, rising towards +Z).
+/// The parts a piece consists of, in its local space. Stairs and ramps
+/// rise towards +Z from the ground (`y = 0`), starting at the origin with
+/// [`BlockoutPivot::LowEdge`] or centred on it with
+/// [`BlockoutPivot::Center`]; walls are centred along X and Z and stand on
+/// `y = 0`.
+pub fn piece_specs(piece: &Blockout) -> Result<Vec<PartSpec>, String> {
+    let z0 = pivot_offset(piece);
+    let mut specs = part_specs(&piece.shape)?;
+    for s in &mut specs {
+        s.transform.translation.z += z0;
+    }
+    Ok(specs)
+}
+
+/// Where (local Z) a stair or ramp piece's low edge is relative to its
+/// origin: 0 with the low-edge pivot, minus half the length when centred;
+/// 0 for walls.
+pub fn pivot_offset(piece: &Blockout) -> f32 {
+    match (piece.pivot, piece.shape) {
+        (BlockoutPivot::Center, BlockoutShape::Stairs { length, .. })
+        | (BlockoutPivot::Center, BlockoutShape::Ramp { length, .. }) => -length * 0.5,
+        _ => 0.0,
+    }
+}
+
+/// The parts a shape consists of with the low-edge pivot (see
+/// [`piece_specs`]).
 pub fn part_specs(shape: &BlockoutShape) -> Result<Vec<PartSpec>, String> {
     validate(shape)?;
     Ok(match *shape {
-        BlockoutShape::Stairs {
-            steps,
-            rise,
-            run,
-            width,
-        } => {
+        BlockoutShape::Stairs { width, .. } => {
             // Solid steps from the ground up, so the flight has no gaps a
             // character could fall into and every tread is a box top.
-            let depth = steps as f32 * run;
-            (0..steps)
+            let n = shape.step_count();
+            let (rise, run) = (shape.step_rise(), shape.step_run());
+            (0..n)
                 .map(|i| {
                     let h = rise * (i + 1) as f32;
                     let mut t = Transform::from_translation(Vec3::new(
                         0.0,
                         h * 0.5,
-                        -depth * 0.5 + run * (i as f32 + 0.5),
+                        run * (i as f32 + 0.5),
                     ));
                     t.scale = Vec3::new(width, h, run);
                     PartSpec {
                         name: format!("Step {}", i + 1),
                         transform: t,
+                        mesh: Primitive::Cube,
                     }
                 })
                 .collect()
         }
         BlockoutShape::Ramp {
-            angle_degrees,
+            height,
             length,
             width,
-            thickness,
         } => {
-            let a = angle_degrees.to_radians();
-            let rise = length * a.tan();
-            let slope = length / a.cos();
-            // Tilting by -a about X lifts +Z; the top face's centre sits at
-            // half the rise so its low edge touches y = 0 at -Z.
-            let rotation = Quat::from_rotation_x(-a);
-            let normal = rotation * Vec3::Y;
-            let mut t = Transform::from_translation(
-                Vec3::new(0.0, rise * 0.5, 0.0) - normal * (thickness * 0.5),
-            );
-            t.rotation = rotation;
-            t.scale = Vec3::new(width, thickness, slope);
+            // One solid wedge: its slope starts on the ground at z = 0 and
+            // ends in a vertical face at the far end, so the high edge
+            // lines up exactly with the edge of what it leads onto.
+            let mut t = Transform::from_translation(Vec3::new(0.0, height * 0.5, length * 0.5));
+            t.scale = Vec3::new(width, height, length);
             vec![PartSpec {
                 name: "Slope".into(),
                 transform: t,
+                mesh: Primitive::Wedge,
             }]
         }
         BlockoutShape::Wall {
@@ -371,11 +443,11 @@ pub fn parts(world: &World, id: EntityId) -> Vec<EntityId> {
 /// component. Returns the parts. Refuses members of linked prefab
 /// instances (their structure belongs to the prefab).
 pub fn regenerate(world: &mut World, id: EntityId) -> Result<Vec<EntityId>, String> {
-    let shape = world
+    let piece = world
         .get::<Blockout>(id)
-        .map(|b| b.shape)
+        .map(|b| *b)
         .ok_or_else(|| format!("entity {id} is not a blockout piece"))?;
-    let specs = part_specs(&shape)?;
+    let specs = piece_specs(&piece)?;
     let old = parts(world, id);
     if membership_of(world, id).is_some() || old.iter().any(|p| membership_of(world, *p).is_some())
     {
@@ -423,11 +495,28 @@ pub fn regenerate(world: &mut World, id: EntityId) -> Result<Vec<EntityId>, Stri
                 p
             }
         };
+        let mut look = renderer.clone();
+        look.mesh = MeshSource::Primitive(spec.mesh);
         let ins = |w: &mut World| -> Result<(), ember_runtime::core::WorldError> {
             w.insert(part, Name(spec.name.clone()))?;
             w.insert(part, spec.transform)?;
-            w.insert(part, renderer.clone())?;
-            w.insert(part, collider)
+            w.insert(part, look)?;
+            w.insert(part, collider)?;
+            // A wedge collides as its exact convex hull; boxes use the
+            // collider's own (default box) shape.
+            if spec.mesh == Primitive::Wedge {
+                w.insert(
+                    part,
+                    MeshCollider {
+                        shape: MeshColliderShape::ConvexHull {
+                            mesh: MeshSource::Primitive(Primitive::Wedge),
+                        },
+                    },
+                )?;
+            } else if w.has::<MeshCollider>(part) {
+                w.remove::<MeshCollider>(part);
+            }
+            Ok(())
         };
         ins(world).map_err(|e| e.to_string())?;
         out.push(part);
@@ -439,8 +528,8 @@ pub fn regenerate(world: &mut World, id: EntityId) -> Result<Vec<EntityId>, Stri
 /// Do the parts of piece `id` match what `shape` generates (count and
 /// placement)? Pieces copied, pasted or instantiated together with their
 /// parts need no rebuild.
-pub fn parts_match(world: &World, id: EntityId, shape: &BlockoutShape) -> bool {
-    let Ok(specs) = part_specs(shape) else {
+pub fn parts_match(world: &World, id: EntityId, piece: &Blockout) -> bool {
+    let Ok(specs) = piece_specs(piece) else {
         return false;
     };
     let parts = parts(world, id);
@@ -450,7 +539,9 @@ pub fn parts_match(world: &World, id: EntityId, shape: &BlockoutShape) -> bool {
                 t.translation.abs_diff_eq(spec.transform.translation, 1e-4)
                     && t.scale.abs_diff_eq(spec.transform.scale, 1e-4)
                     && t.rotation.abs_diff_eq(spec.transform.rotation, 1e-4)
-            })
+            }) && world
+                .get::<MeshRenderer>(*p)
+                .is_some_and(|m| m.mesh == MeshSource::Primitive(spec.mesh))
         })
 }
 
@@ -470,8 +561,7 @@ pub(crate) fn sync_pieces(
         let Some(b) = rec.blockout else {
             continue;
         };
-        if before.records.get(id).and_then(|r| r.blockout) == Some(b)
-            || parts_match(world, *id, &b.shape)
+        if before.records.get(id).and_then(|r| r.blockout) == Some(b) || parts_match(world, *id, &b)
         {
             continue;
         }
@@ -501,9 +591,7 @@ fn put_back(world: &mut World, id: EntityId, previous: Option<Blockout>) {
 }
 
 fn default_renderer() -> MeshRenderer {
-    let mut m = Material::color(Vec3::splat(0.6));
-    m.roughness = 0.9;
-    MeshRenderer::primitive(Primitive::Cube, m)
+    MeshRenderer::primitive(Primitive::Cube, grid_material(0.6))
 }
 
 impl EditorCore {
@@ -531,27 +619,38 @@ impl EditorCore {
 
     /// Creates a parametric blockout piece (one undo step): a static root at
     /// `transform` (under `parent`, keeping the world placement) with its
-    /// generated parts. Returns the root.
+    /// generated parts. Stairs and ramps get the low-edge pivot: they start
+    /// climbing at `transform`'s position. Returns the root.
     pub fn create_blockout(
         &mut self,
         shape: BlockoutShape,
         parent: Option<EntityId>,
         transform: Transform,
     ) -> EditorResult<EntityId> {
-        self.create_blockout_with(shape, parent, transform, None)
+        self.create_blockout_with(Blockout::new(shape), parent, transform, None)
     }
 
-    /// [`EditorCore::create_blockout`]; with `nest` the piece is placed
-    /// there instead of under `parent` and gets a unique name
+    /// [`EditorCore::create_blockout`] with an explicit pivot.
+    pub fn create_blockout_piece(
+        &mut self,
+        piece: Blockout,
+        parent: Option<EntityId>,
+        transform: Transform,
+    ) -> EditorResult<EntityId> {
+        self.create_blockout_with(piece, parent, transform, None)
+    }
+
+    /// [`EditorCore::create_blockout_piece`]; with `nest` the piece is
+    /// placed there instead of under `parent` and gets a unique name
     /// (`Stairs (2)`).
     pub(crate) fn create_blockout_with(
         &mut self,
-        shape: BlockoutShape,
+        piece: Blockout,
         parent: Option<EntityId>,
         transform: Transform,
         nest: Option<super::placement::Nest>,
     ) -> EditorResult<EntityId> {
-        validate(&shape).map_err(invalid)?;
+        validate(&piece.shape).map_err(invalid)?;
         if !(transform.translation.is_finite()
             && transform.rotation.is_finite()
             && transform.scale.is_finite())
@@ -563,7 +662,7 @@ impl EditorCore {
         {
             return Err(invalid(format!("entity {p} does not exist")));
         }
-        let name = piece_name(&shape);
+        let name = piece_name(&piece.shape);
         self.edit(&format!("Create {name}"), |w, _| {
             let root = match nest {
                 Some(_) => w.spawn_named(super::unique_instance_name(w, name)),
@@ -571,7 +670,7 @@ impl EditorCore {
             };
             let fail = |e: ember_runtime::core::WorldError| invalid(e.to_string());
             w.insert(root, transform).map_err(fail)?;
-            w.insert(root, Blockout { shape }).map_err(fail)?;
+            w.insert(root, piece).map_err(fail)?;
             w.insert(
                 root,
                 RigidBody {
@@ -591,21 +690,71 @@ impl EditorCore {
         })
     }
 
-    /// Changes the shape of a blockout piece and regenerates its parts, as
-    /// one undo step.
+    /// Changes the shape of a blockout piece (keeping its pivot) and
+    /// regenerates its parts, as one undo step.
     pub fn set_blockout(&mut self, id: EntityId, shape: BlockoutShape) -> EditorResult<()> {
         validate(&shape).map_err(invalid)?;
         let world = self.active_world();
-        if !world.has::<Blockout>(id) {
+        let Some(piece) = world.get::<Blockout>(id).map(|b| *b) else {
             return Err(invalid(format!("entity {id} is not a blockout piece")));
-        }
+        };
         let label = format!("Edit {}", world.name(id));
         self.edit(&label, |w, _| {
-            w.insert(id, Blockout { shape })
+            w.insert(id, Blockout { shape, ..piece })
                 .map_err(|e| invalid(e.to_string()))?;
             regenerate(w, id).map_err(invalid)?;
             Ok(())
         })
+    }
+
+    /// Changes where a stair or ramp piece's origin is (one undo step)
+    /// without moving its geometry: the entity moves by the difference.
+    pub fn set_blockout_pivot(&mut self, id: EntityId, pivot: BlockoutPivot) -> EditorResult<()> {
+        let world = self.active_world();
+        let Some(piece) = world.get::<Blockout>(id).map(|b| *b) else {
+            return Err(invalid(format!("entity {id} is not a blockout piece")));
+        };
+        if piece.pivot == pivot {
+            return Ok(());
+        }
+        let label = format!("Change pivot of {}", world.name(id));
+        self.edit(&label, |w, _| {
+            let moved = Blockout { pivot, ..piece };
+            move_keeping_geometry(w, id, &piece, &moved);
+            w.insert(id, moved).map_err(|e| invalid(e.to_string()))?;
+            regenerate(w, id).map_err(invalid)?;
+            Ok(())
+        })
+    }
+}
+
+/// How far (in the piece's own unrotated, unscaled space) its origin
+/// moves when it changes from `before` to `after` with its geometry kept
+/// in place: the difference of their [`pivot_offset`]s.
+pub fn pivot_shift(before: &Blockout, after: &Blockout) -> Vec3 {
+    Vec3::new(0.0, 0.0, pivot_offset(before) - pivot_offset(after))
+}
+
+/// `t` moved by a [`pivot_shift`] (applied in its rotated, scaled frame).
+pub fn shifted(mut t: Transform, shift: Vec3) -> Transform {
+    t.translation += t.rotation * (t.scale * shift);
+    t
+}
+
+/// Moves piece `id` so its geometry stays in place when it changes from
+/// `before` to `after` (a new pivot).
+pub(crate) fn move_keeping_geometry(
+    world: &mut World,
+    id: EntityId,
+    before: &Blockout,
+    after: &Blockout,
+) {
+    let shift = pivot_shift(before, after);
+    if shift == Vec3::ZERO {
+        return;
+    }
+    if let Some(t) = world.get::<Transform>(id).map(|t| *t) {
+        let _ = world.insert(id, shifted(t, shift));
     }
 }
 
@@ -613,12 +762,13 @@ impl EditorCore {
 mod tests {
     use super::*;
 
+    /// Stairs of `steps` fixed steps of `rise` × `run`.
     fn stairs(steps: u32, rise: f32, run: f32) -> BlockoutShape {
         BlockoutShape::Stairs {
-            steps,
-            rise,
-            run,
+            height: rise * steps as f32,
+            length: run * steps as f32,
             width: 2.0,
+            steps,
         }
     }
 
@@ -635,32 +785,45 @@ mod tests {
             assert!((t.scale.z - 0.3).abs() < 1e-6);
             assert_eq!(t.scale.x, 2.0);
         }
-        // Footprint centred on the origin, steps touching.
+        // The flight starts at the origin (its low front edge) and the
+        // steps touch.
         let first = specs[0].transform;
         let last = specs[3].transform;
-        assert!((first.translation.z - first.scale.z * 0.5 + 0.6).abs() < 1e-5);
-        assert!((last.translation.z + last.scale.z * 0.5 - 0.6).abs() < 1e-5);
+        assert!((first.translation.z - first.scale.z * 0.5).abs() < 1e-5);
+        assert!((last.translation.z + last.scale.z * 0.5 - 1.2).abs() < 1e-5);
         assert_eq!(specs[2].name, "Step 3");
+        assert!(specs.iter().all(|s| s.mesh == Primitive::Cube));
+        // Centred: the same flight, half its length back.
+        let centred = piece_specs(&Blockout {
+            shape: stairs(4, 0.2, 0.3),
+            pivot: BlockoutPivot::Center,
+        })
+        .unwrap();
+        let c0 = centred[0].transform;
+        assert!((c0.translation.z - c0.scale.z * 0.5 + 0.6).abs() < 1e-5);
     }
 
     #[test]
-    fn ramp_top_starts_on_the_ground_and_climbs() {
+    fn a_ramp_is_a_wedge_from_its_low_edge_to_its_height() {
         let shape = BlockoutShape::Ramp {
-            angle_degrees: 30.0,
+            height: 2.0,
             length: 4.0,
             width: 2.0,
-            thickness: 0.2,
         };
         let specs = part_specs(&shape).unwrap();
         assert_eq!(specs.len(), 1);
-        let t = specs[0].transform;
-        let m = t.to_affine();
-        // Corners of the top face (unit cube, y = +0.5).
-        let low = m.transform_point3(Vec3::new(0.0, 0.5, -0.5));
+        assert_eq!(specs[0].mesh, Primitive::Wedge);
+        let m = specs[0].transform.to_affine();
+        // The unit wedge's slope runs from (z -0.5, y -0.5) to (z 0.5, y 0.5).
+        let low = m.transform_point3(Vec3::new(0.0, -0.5, -0.5));
         let high = m.transform_point3(Vec3::new(0.0, 0.5, 0.5));
-        assert!(low.abs_diff_eq(Vec3::new(0.0, 0.0, -2.0), 1e-4), "{low}");
-        let rise = 4.0 * 30f32.to_radians().tan();
-        assert!(high.abs_diff_eq(Vec3::new(0.0, rise, 2.0), 1e-4), "{high}");
+        assert!(low.abs_diff_eq(Vec3::ZERO, 1e-5), "{low}");
+        assert!(high.abs_diff_eq(Vec3::new(0.0, 2.0, 4.0), 1e-5), "{high}");
+        // Nothing below the ground or past either end.
+        let lo = m.transform_point3(Vec3::splat(-0.5));
+        let hi = m.transform_point3(Vec3::splat(0.5));
+        assert!(lo.abs_diff_eq(Vec3::new(-1.0, 0.0, 0.0), 1e-5), "{lo}");
+        assert!(hi.abs_diff_eq(Vec3::new(1.0, 2.0, 4.0), 1e-5), "{hi}");
     }
 
     #[test]
@@ -669,17 +832,26 @@ mod tests {
         assert!(part_specs(&stairs(MAX_STEPS + 1, 0.2, 0.3)).is_err());
         assert!(part_specs(&stairs(3, f32::NAN, 0.3)).is_err());
         assert!(part_specs(&stairs(3, 0.2, -1.0)).is_err());
-        let ramp = |a: f32| BlockoutShape::Ramp {
-            angle_degrees: a,
+        let ramp = |h: f32| BlockoutShape::Ramp {
+            height: h,
             length: 4.0,
             width: 2.0,
-            thickness: 0.2,
         };
-        assert!(part_specs(&ramp(90.0)).is_err());
+        let msg = part_specs(&ramp(40.0)).unwrap_err();
+        assert!(msg.contains("steep"), "{msg}");
         assert!(part_specs(&ramp(0.0)).is_err());
         let msg = part_specs(&ramp(f32::INFINITY)).unwrap_err();
-        assert!(msg.contains("angle_degrees"), "{msg}");
+        assert!(msg.contains("height"), "{msg}");
         assert!(part_specs(&BlockoutShape::DEFAULT_RAMP).is_ok());
+        // More steps than the flight has room for.
+        let crowded = BlockoutShape::Stairs {
+            height: 1.0,
+            length: 0.1,
+            width: 1.0,
+            steps: 100,
+        };
+        assert!(part_specs(&crowded).is_err());
+        assert!(validate(&sanitize(crowded)).is_ok());
     }
 
     fn wall(ow: f32, oh: f32, sill: f32, offset: f32) -> BlockoutShape {
@@ -711,7 +883,7 @@ mod tests {
         let (rmin, _) = bounds(&specs[1]);
         assert!((rmin.x - 0.6).abs() < 1e-5);
         let (tmin, tmax) = bounds(&specs[2]);
-        assert!(tmin.abs_diff_eq(Vec3::new(-0.6, 2.1, -0.1), 1e-5), "{tmin}");
+        assert!(tmin.abs_diff_eq(Vec3::new(-0.6, 2.3, -0.1), 1e-5), "{tmin}");
         assert!(tmax.abs_diff_eq(Vec3::new(0.6, 3.0, 0.1), 1e-5), "{tmax}");
         // The doorway itself is empty.
         let door = Vec3::new(0.0, 1.0, 0.0);
@@ -814,16 +986,15 @@ mod tests {
                 offset: nan,
             },
             BlockoutShape::Stairs {
-                steps: 0,
-                rise: nan,
-                run: -1.0,
+                steps: 9999,
+                height: nan,
+                length: -1.0,
                 width: f32::INFINITY,
             },
             BlockoutShape::Ramp {
-                angle_degrees: nan,
+                height: 500.0,
                 length: 0.0,
                 width: nan,
-                thickness: 99.0,
             },
         ];
         for shape in broken {
@@ -870,13 +1041,8 @@ mod tests {
         let good = w.spawn_named("Stairs");
         w.insert(good, Blockout::default()).unwrap();
         let bad = w.spawn_named("Wall");
-        w.insert(
-            bad,
-            Blockout {
-                shape: wall(1.0, f32::NAN, 0.0, 0.0),
-            },
-        )
-        .unwrap();
+        w.insert(bad, Blockout::new(wall(1.0, f32::NAN, 0.0, 0.0)))
+            .unwrap();
         let warnings = repair_pieces(&mut w);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("`Wall`"), "{warnings:?}");
@@ -903,13 +1069,7 @@ mod tests {
     fn regeneration_reuses_parts_and_keeps_extra_children_and_looks() {
         let mut w = World::new();
         let root = w.spawn_named("Stairs");
-        w.insert(
-            root,
-            Blockout {
-                shape: stairs(3, 0.2, 0.3),
-            },
-        )
-        .unwrap();
+        w.insert(root, Blockout::new(stairs(3, 0.2, 0.3))).unwrap();
         let first = regenerate(&mut w, root).unwrap();
         assert_eq!(first.len(), 3);
         // A designer recolours a step and parents a lamp to the stairs.
@@ -920,13 +1080,7 @@ mod tests {
             .x = 0.9;
         let lamp = w.spawn_named("Lamp");
         w.set_parent(lamp, Some(root)).unwrap();
-        w.insert(
-            root,
-            Blockout {
-                shape: stairs(5, 0.1, 0.3),
-            },
-        )
-        .unwrap();
+        w.insert(root, Blockout::new(stairs(5, 0.1, 0.3))).unwrap();
         let more = regenerate(&mut w, root).unwrap();
         assert_eq!(more.len(), 5);
         assert_eq!(&more[..3], &first[..], "existing parts are reused");
@@ -939,26 +1093,14 @@ mod tests {
             );
             assert!(w.has::<Collider>(*p));
         }
-        w.insert(
-            root,
-            Blockout {
-                shape: stairs(2, 0.1, 0.3),
-            },
-        )
-        .unwrap();
+        w.insert(root, Blockout::new(stairs(2, 0.1, 0.3))).unwrap();
         let fewer = regenerate(&mut w, root).unwrap();
         assert_eq!(fewer, first[..2].to_vec());
         assert!(!w.contains(more[4]), "surplus parts are removed");
         assert_eq!(w.children(root).len(), 3, "two steps and the lamp");
         // Not a piece, or an invalid shape: an error, nothing changes.
         assert!(regenerate(&mut w, lamp).is_err());
-        w.insert(
-            root,
-            Blockout {
-                shape: stairs(0, 0.1, 0.3),
-            },
-        )
-        .unwrap();
+        w.insert(root, Blockout::new(stairs(0, 0.1, 0.3))).unwrap();
         assert!(regenerate(&mut w, root).is_err());
         assert_eq!(parts(&w, root).len(), 2);
     }
@@ -969,13 +1111,7 @@ mod tests {
         let root = w.spawn_named("Stairs");
         w.insert(root, Transform::from_translation(Vec3::new(5.0, 0.0, 0.0)))
             .unwrap();
-        w.insert(
-            root,
-            Blockout {
-                shape: stairs(8, 0.2, 0.3),
-            },
-        )
-        .unwrap();
+        w.insert(root, Blockout::new(stairs(8, 0.2, 0.3))).unwrap();
         let steps = regenerate(&mut w, root).unwrap();
         // A lamp on the top step.
         let lamp = w.spawn_named("Lamp");
@@ -984,13 +1120,7 @@ mod tests {
             .unwrap();
         w.update_global_transforms();
         let before = w.compute_global_transform(lamp).translation();
-        w.insert(
-            root,
-            Blockout {
-                shape: stairs(4, 0.2, 0.3),
-            },
-        )
-        .unwrap();
+        w.insert(root, Blockout::new(stairs(4, 0.2, 0.3))).unwrap();
         regenerate(&mut w, root).unwrap();
         assert!(w.contains(lamp), "the lamp survives");
         assert_eq!(w.parent(lamp), Some(root));
@@ -998,6 +1128,87 @@ mod tests {
             w.compute_global_transform(lamp)
                 .translation()
                 .abs_diff_eq(before, 1e-4)
+        );
+    }
+
+    #[test]
+    fn changing_the_pivot_keeps_the_geometry_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut t = Transform::from_translation(Vec3::new(3.0, 1.0, -2.0));
+        t.rotation = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let id = core
+            .create_blockout(BlockoutShape::DEFAULT_RAMP, None, t)
+            .unwrap();
+        let slope = parts(&core.world, id)[0];
+        let before = core.world.global_transform(slope).translation();
+        let undo = core.history.undo_len();
+        core.set_blockout_pivot(id, BlockoutPivot::Center).unwrap();
+        assert_eq!(core.history.undo_len(), undo + 1, "one step");
+        assert_eq!(
+            core.world.get::<Blockout>(id).unwrap().pivot,
+            BlockoutPivot::Center
+        );
+        let after = core.world.global_transform(slope).translation();
+        assert!(after.abs_diff_eq(before, 1e-4), "{before} -> {after}");
+        // The origin moved to the middle: half the 4 m length along the
+        // piece's +Z (world +X after the quarter turn).
+        let origin = core.world.global_transform(id).translation();
+        assert!(
+            origin.abs_diff_eq(Vec3::new(5.0, 1.0, -2.0), 1e-4),
+            "{origin}"
+        );
+        core.undo().unwrap();
+        assert!(
+            core.world
+                .global_transform(id)
+                .translation()
+                .abs_diff_eq(Vec3::new(3.0, 1.0, -2.0), 1e-4)
+        );
+        // Walls have no pivot to speak of: nothing moves.
+        let wall = core
+            .create_blockout(BlockoutShape::DEFAULT_WALL, None, Transform::IDENTITY)
+            .unwrap();
+        core.set_blockout_pivot(wall, BlockoutPivot::Center)
+            .unwrap();
+        assert_eq!(core.world.global_transform(wall).translation(), Vec3::ZERO);
+        assert!(
+            core.set_blockout_pivot(EntityId(9999), BlockoutPivot::Center)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn ramps_collide_as_their_wedge_and_stairs_as_boxes() {
+        let mut w = World::new();
+        let root = w.spawn_named("Ramp");
+        w.insert(root, Blockout::new(BlockoutShape::DEFAULT_RAMP))
+            .unwrap();
+        let slope = regenerate(&mut w, root).unwrap()[0];
+        assert!(matches!(
+            w.get::<MeshCollider>(slope).map(|m| m.shape.clone()),
+            Some(MeshColliderShape::ConvexHull {
+                mesh: MeshSource::Primitive(Primitive::Wedge)
+            })
+        ));
+        assert!(
+            w.get::<MeshRenderer>(slope)
+                .unwrap()
+                .material
+                .shader
+                .as_deref()
+                == Some(GRID_SHADER),
+            "the blockout grid material"
+        );
+        // Becoming stairs: the reused part is a box again.
+        w.insert(root, Blockout::new(BlockoutShape::DEFAULT_STAIRS))
+            .unwrap();
+        let step = regenerate(&mut w, root).unwrap()[0];
+        assert_eq!(step, slope);
+        assert!(!w.has::<MeshCollider>(step));
+        assert_eq!(
+            w.get::<MeshRenderer>(step).unwrap().mesh,
+            MeshSource::Primitive(Primitive::Cube)
         );
     }
 }

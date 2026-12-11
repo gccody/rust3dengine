@@ -245,17 +245,22 @@ pub enum Primitive {
     Capsule,
     /// Cone of radius 0.5 and height 1.
     Cone,
+    /// Unit wedge (a ramp) centred at the origin: the bottom face at
+    /// `y = -0.5`, a vertical back face at `z = +0.5`, and a slope rising
+    /// from the bottom's front edge (`z = -0.5`) to the back face's top.
+    Wedge,
 }
 
 impl Primitive {
     /// All primitives, in a stable order.
-    pub const ALL: [Primitive; 6] = [
+    pub const ALL: [Primitive; 7] = [
         Primitive::Cube,
         Primitive::Sphere,
         Primitive::Plane,
         Primitive::Cylinder,
         Primitive::Capsule,
         Primitive::Cone,
+        Primitive::Wedge,
     ];
 }
 

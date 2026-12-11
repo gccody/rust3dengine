@@ -22,6 +22,7 @@ to it.
 | Vertex blend | `builtin:vertex_blend` | Paints a second layer (moss, dirt, snow) where the vertex colour's red channel is high, with a noisy edge and optional top coverage. |
 | Wind | `builtin:wind` | Sways vertices with travelling gusts, weighted by height or vertex colour. |
 | Dissolve | `builtin:dissolve` | Burns the surface away along noise with a glowing edge (animate `amount`). |
+| Blockout grid | `builtin:grid` | A world-aligned grid of metre cells (a heavier line every 4) over the material colour, projected along the world axes: every greybox piece shows the same 1 m squares however it is scaled. New blockout pieces use it. |
 
 In scene and material files the material gets two fields, plus a third for shaders
 that declare textures of their own:

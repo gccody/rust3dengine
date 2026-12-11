@@ -645,7 +645,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "shader.presets",
         params: "",
-        doc: "The built-in custom material shaders (toon ramp, triplanar, vertex colour blend, wind, dissolve). Returns {presets: [{id, name, reference, shader: {description, params, hooks, alpha_clip}}]}; a material uses one with `shader: reference`.",
+        doc: "The built-in custom material shaders (toon ramp, triplanar, vertex colour blend, wind, dissolve, blockout grid). Returns {presets: [{id, name, reference, shader: {description, params, hooks, alpha_clip}}]}; a material uses one with `shader: reference`.",
     },
     MethodDoc {
         name: "shader.check",
@@ -3677,7 +3677,14 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            ["ramp", "triplanar", "vertex_blend", "wind", "dissolve"]
+            [
+                "ramp",
+                "triplanar",
+                "vertex_blend",
+                "wind",
+                "dissolve",
+                "grid"
+            ]
         );
         let created = rpc(&mut core, "shader.create", json!({"preset": "dissolve"})).unwrap();
         assert_eq!(created["path"], "shaders/dissolve.wgsl");

@@ -217,10 +217,10 @@ fn a_damaged_wall_in_a_scene_file_is_repaired_on_load() {
     core.save_scene(None).unwrap();
     let path = dir.path().join(&core.scene_path);
     let text = std::fs::read_to_string(&path).unwrap();
-    assert!(text.contains("opening_height: 2.1"), "{text}");
+    assert!(text.contains("opening_height: 2.3"), "{text}");
     std::fs::write(
         &path,
-        text.replacen("opening_height: 2.1", "opening_height: NaN", 1),
+        text.replacen("opening_height: 2.3", "opening_height: NaN", 1),
     )
     .unwrap();
     let scene = core.scene_path.clone();

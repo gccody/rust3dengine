@@ -40,13 +40,13 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "level.blockout_create",
-        params: "blockout?: object ({shape: {Stairs: {steps, rise, run, width}}}, {shape: {Ramp: {angle_degrees, length, width, thickness}}} or {shape: {Wall: {length, height, thickness, opening_width, opening_height, sill, offset}}}; default stairs), position?: [x,y,z], yaw_degrees?: float, parent?: int",
-        doc: "Create a parametric blockout piece: a static root with the `blockout` component and generated, collidable parts (tagged `blockout_part`) standing on its origin. One undo step. Returns {id, parts}.",
+        params: "blockout?: object ({shape: {Stairs: {height, length, width, steps (0: from the height)}}}, {shape: {Ramp: {height, length, width}}} or {shape: {Wall: {length, height, thickness, opening_width, opening_height, sill, offset}}}, pivot?: \"LowEdge\"|\"Center\"; default stairs), position?: [x,y,z], yaw_degrees?: float, parent?: int",
+        doc: "Create a parametric blockout piece: a static root with the `blockout` component and generated, collidable parts (tagged `blockout_part`) standing on its origin. Stairs and ramps climb along +Z, by default starting at the origin (pivot `LowEdge`; `Center` centres them on it). One undo step. Returns {id, parts}.",
     },
     MethodDoc {
         name: "level.blockout_set",
         params: "id: int, blockout: object",
-        doc: "Change a blockout piece's parameters and regenerate its parts (existing parts are reused; their material and collider settings carry over; untagged children are kept). One undo step. component.set/patch on `blockout` regenerate too. Returns {id, parts}.",
+        doc: "Change a blockout piece's parameters and regenerate its parts (existing parts are reused; their material and collider settings carry over; untagged children are kept). A `pivot` given in `blockout` moves the piece's origin without moving its geometry. One undo step each. component.set/patch on `blockout` regenerate too. Returns {id, parts}.",
     },
     MethodDoc {
         name: "level.arrange",
@@ -179,7 +179,7 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
             let mut t = Transform::from_translation(position);
             t.rotation = Quat::from_rotation_y(yaw.to_radians());
             let id = core
-                .create_blockout(b.shape, parent, t)
+                .create_blockout_piece(b, parent, t)
                 .map_err(from_editor)?;
             Ok(piece_json(core, id))
         })(),
@@ -188,6 +188,9 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
             let b =
                 blockout_param(p)?.ok_or_else(|| RpcError::invalid_params("missing `blockout`"))?;
             core.set_blockout(id, b.shape).map_err(from_editor)?;
+            if param(p, "blockout").and_then(|v| v.get("pivot")).is_some() {
+                core.set_blockout_pivot(id, b.pivot).map_err(from_editor)?;
+            }
             Ok(piece_json(core, id))
         })(),
         "level.arrange" => (|| {

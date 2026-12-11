@@ -371,6 +371,7 @@ pub(super) fn primitive_name(p: Primitive) -> &'static str {
         Primitive::Cylinder => "Cylinder",
         Primitive::Capsule => "Capsule",
         Primitive::Cone => "Cone",
+        Primitive::Wedge => "Wedge",
     }
 }
 
@@ -1611,6 +1612,12 @@ fn component_body(
             if let Some(b) = &mut rec.blockout {
                 let e = super::blockout_ui::edit(u, id, b);
                 c |= e.changed;
+                // A new pivot keeps the geometry where it is: the entity moves.
+                if e.shift != Vec3::ZERO
+                    && let Some(t) = &mut rec.transform
+                {
+                    *t = crate::core::blockout::shifted(*t, e.shift);
+                }
                 if e.changed || e.rebuild {
                     actions.push(InspectorAction::RegenerateBlockout);
                 }

@@ -2353,7 +2353,9 @@ pub fn fitted_collider(p: Primitive) -> ColliderShape {
         Primitive::Plane => ColliderShape::Box {
             half_extents: Vec3::new(0.5, 0.01, 0.5),
         },
-        Primitive::Cube => ColliderShape::Box {
+        // A wedge's exact shape is a convex hull (a `MeshCollider`, which
+        // blockout ramps get); its box is the closest simple shape.
+        Primitive::Cube | Primitive::Wedge => ColliderShape::Box {
             half_extents: Vec3::splat(0.5),
         },
     }
@@ -2425,8 +2427,8 @@ pub fn create_preset_nested(
     // Rest primitives on the ground instead of half inside it.
     let lift = match prim {
         Some(Primitive::Plane) => 0.0,
-        // The capsule (0.5 radius + 0.5 half height) stands on its feet.
-        Some(_) if preset == "Player Character" => 1.0,
+        // The 1.8 m player stands on its feet.
+        Some(_) if preset == "Player Character" => PLAYER_HEIGHT * 0.5,
         Some(_) => 0.5,
         None => 0.0,
     };
@@ -2476,10 +2478,11 @@ pub fn create_preset_nested(
         }
         w.insert(id, t)
             .map_err(|e| EditorError::Invalid(e.to_string()))?;
-        if let Some(p) = prim {
+        if let Some(p) = prim
+            && preset != "Player Character"
+        {
             let color = match preset {
                 "Static Floor" => Vec3::new(0.55, 0.57, 0.6),
-                "Player Character" => Vec3::new(0.22, 0.5, 0.95),
                 _ => Vec3::splat(0.8),
             };
             w.insert(id, MeshRenderer::primitive(p, Material::color(color)))
@@ -2509,8 +2512,12 @@ pub fn create_preset_nested(
                 let _ = w.insert(id, Collider::default());
             }
             "Player Character" => {
-                // A kinematic capsule moved by the character controller
-                // (the Player controller script template drives it).
+                // A kinematic capsule of a standard 1.8 m character moved by
+                // the character controller (the Player controller script
+                // template drives it), with its look on a child the way
+                // Godot and Unreal build characters: the body stays
+                // unscaled, so anything parented to it (a camera, a model)
+                // is too.
                 let _ = w.insert(
                     id,
                     RigidBody {
@@ -2521,12 +2528,33 @@ pub fn create_preset_nested(
                 let _ = w.insert(
                     id,
                     Collider {
-                        shape: fitted_collider(Primitive::Capsule),
+                        shape: ColliderShape::Capsule {
+                            half_height: PLAYER_HEIGHT * 0.5 - PLAYER_RADIUS,
+                            radius: PLAYER_RADIUS,
+                        },
                         ..Collider::default()
                     },
                 );
                 let _ = w.insert(id, CharacterController::default());
                 let _ = w.insert(id, Tags(vec!["player".into()]));
+                let body = w.spawn_named("Body");
+                let mut look = Transform::IDENTITY;
+                // The unit capsule (2 m × 1 m) scaled to the collider.
+                look.scale = Vec3::new(
+                    PLAYER_RADIUS * 2.0,
+                    PLAYER_HEIGHT * 0.5,
+                    PLAYER_RADIUS * 2.0,
+                );
+                let _ = w.insert(body, look);
+                let _ = w.insert(
+                    body,
+                    MeshRenderer::primitive(
+                        Primitive::Capsule,
+                        Material::color(Vec3::new(0.22, 0.5, 0.95)),
+                    ),
+                );
+                w.set_parent(body, Some(id))
+                    .map_err(|e| EditorError::Invalid(e.to_string()))?;
             }
             "Trigger Zone" => {
                 let _ = w.insert(
@@ -2603,6 +2631,13 @@ pub fn create_preset_nested(
     Some(id)
 }
 
+/// Height of the Player Character preset (m): a standard human, like
+/// Unreal's 1.76 m mannequin; doors and stairs made with the blockout
+/// pieces fit it with room to spare.
+pub const PLAYER_HEIGHT: f32 = 1.8;
+/// Radius of the Player Character preset's capsule (m).
+pub const PLAYER_RADIUS: f32 = 0.35;
+
 /// Height of the box of a Create › Volumes preset (its default size), which
 /// is placed standing on the ground; `None` for other presets.
 fn volume_preset_height(preset: &str) -> Option<f32> {
@@ -2667,11 +2702,7 @@ pub fn create_blockout(
     let ground = at.ground;
     // Ramps and stairs rise along local +Z: away from the camera.
     let facing = Quat::from_rotation_y(at.yaw);
-    let grey = |v: f32| {
-        let mut m = Material::color(Vec3::splat(v));
-        m.roughness = 0.9;
-        m
-    };
+    let grey = crate::core::blockout::grid_material;
     let solid = |w: &mut ember_runtime::core::World, id: EntityId| {
         let _ = w.insert(
             id,
@@ -2682,11 +2713,12 @@ pub fn create_blockout(
         );
         let _ = w.insert(id, Collider::default());
     };
-    // Stairs, ramps and walls with an opening are parametric pieces
-    // (regenerated from the inspector when a parameter changes).
+    // Stairs, ramps and walls (plain or with an opening) are parametric
+    // pieces (regenerated from the inspector when a parameter changes).
     let parametric = match preset {
         "Stairs" => Some(BlockoutShape::DEFAULT_STAIRS),
         "Ramp" => Some(BlockoutShape::DEFAULT_RAMP),
+        "Wall" => Some(BlockoutShape::DEFAULT_WALL),
         "Wall with Door" => Some(BlockoutShape::DEFAULT_DOOR_WALL),
         "Wall with Window" => Some(BlockoutShape::DEFAULT_WINDOW_WALL),
         _ => None,
@@ -2699,10 +2731,15 @@ pub fn create_blockout(
             None => core.create_blockout(shape, parent, t),
         };
         let id = ui.report(r, |_| match shape {
+            BlockoutShape::Wall { .. } if preset == "Wall" => {
+                format!("Created {preset} — set its length, height and opening in the inspector")
+            }
             BlockoutShape::Wall { .. } => {
                 format!("Created {preset} — size the opening in the inspector")
             }
-            _ => format!("Created {preset} — the arrow points uphill"),
+            _ => format!(
+                "Created {preset} — it climbs from where you placed it; the arrow points uphill"
+            ),
         })?;
         core.selection.set(Some(id));
         super::hierarchy::reveal(core.active_world(), ui, id);
@@ -2716,12 +2753,6 @@ pub fn create_blockout(
         let mut t = Transform::from_translation(ground);
         t.rotation = facing;
         match preset {
-            "Wall" => {
-                t.scale = Vec3::new(4.0, 3.0, 0.25);
-                t.translation.y += 1.5;
-                let _ = w.insert(root, MeshRenderer::primitive(Primitive::Cube, grey(0.7)));
-                solid(w, root);
-            }
             "Platform" => {
                 t.scale = Vec3::new(4.0, 0.5, 4.0);
                 t.translation.y += 0.25;
@@ -3722,6 +3753,10 @@ mod tests {
         );
         assert!(ui.actions.is_empty(), "not imported as a separate object");
         assert_eq!(core.selection.primary(), Some(player));
+        assert!(
+            core.world.find_by_name("Body").is_none(),
+            "the placeholder capsule look is gone"
+        );
         let model = core
             .world
             .children(player)
@@ -3857,7 +3892,8 @@ mod tests {
                 create_preset(&mut core, &mut ui, name, None);
                 let expected = match *name {
                     "Stairs" => 9,
-                    "Ramp" => 2,
+                    // Root and its one generated part; the player and its look.
+                    "Ramp" | "Wall" | "Player Character" => 2,
                     // Root, wall either side, lintel (and a sill).
                     "Wall with Door" => 4,
                     "Wall with Window" => 5,
@@ -3964,15 +4000,36 @@ mod tests {
         );
         let ball = core.world.find_by_name("Ball").unwrap();
         let ground = core.world.get::<Transform>(ball).unwrap().translation.y - 0.5;
-        let feet = core.world.get::<Transform>(id).unwrap().translation.y - 1.0;
+        let feet = core.world.get::<Transform>(id).unwrap().translation.y - PLAYER_HEIGHT * 0.5;
         assert!(
             (feet - ground).abs() < 1e-4,
             "feet {feet} on the ground {ground}"
         );
+        // A standard 1.8 m character: the capsule and its look agree.
+        let ColliderShape::Capsule {
+            half_height,
+            radius,
+        } = core.world.get::<Collider>(id).unwrap().shape
+        else {
+            unreachable!()
+        };
+        assert!(((half_height + radius) * 2.0 - 1.8).abs() < 1e-5);
+        let body = core.world.children(id)[0];
+        let corners = core.subtree_vertices(&[body]);
+        let (lo, hi) = corners.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| {
+            (lo.min(p.y), hi.max(p.y))
+        });
+        assert!((hi - lo - 1.8).abs() < 0.01, "{lo}..{hi}");
+        assert!((lo - ground).abs() < 0.01);
+        // A click on the look selects the player.
+        assert_eq!(
+            crate::core::viewport::pick_target(&core.world, body, &[]),
+            id
+        );
         // One undo step per creation.
         let n = core.world.len();
         core.undo().unwrap();
-        assert_eq!(core.world.len(), n - 1);
+        assert_eq!(core.world.len(), n - 2);
     }
 
     #[test]
@@ -4010,9 +4067,10 @@ mod tests {
         let ramp = core.selection.primary().unwrap();
         let slope = crate::core::blockout::parts(&core.world, ramp)[0];
         assert!(core.world.has::<Collider>(slope));
+        assert!(core.world.has::<ember_runtime::core::MeshCollider>(slope));
         let m = core.world.global_transform(slope).matrix();
-        // Top surface corners of the unit cube scaled into the slab.
-        let ys: Vec<f32> = [Vec3::new(0.0, 0.5, -0.5), Vec3::new(0.0, 0.5, 0.5)]
+        // The ends of the unit wedge's slope.
+        let ys: Vec<f32> = [Vec3::new(0.0, -0.5, -0.5), Vec3::new(0.0, 0.5, 0.5)]
             .iter()
             .map(|c| m.transform_point3(*c).y)
             .collect();
@@ -4024,6 +4082,129 @@ mod tests {
         create_preset(&mut core, &mut ui, "Stairs", None);
         let stairs = core.selection.primary().unwrap();
         assert_eq!(core.world.children(stairs).len(), 8);
+        // A plain wall is a parametric piece like the door and window walls.
+        create_preset(&mut core, &mut ui, "Wall", None);
+        let wall = core.selection.primary().unwrap();
+        assert_eq!(
+            core.world
+                .get::<ember_runtime::core::Blockout>(wall)
+                .unwrap()
+                .shape,
+            BlockoutShape::DEFAULT_WALL
+        );
+        // Greybox pieces wear the world-aligned grid material.
+        let platform = {
+            create_preset(&mut core, &mut ui, "Platform", None);
+            core.selection.primary().unwrap()
+        };
+        for id in [platform, crate::core::blockout::parts(&core.world, wall)[0]] {
+            assert_eq!(
+                core.world
+                    .get::<MeshRenderer>(id)
+                    .unwrap()
+                    .material
+                    .shader
+                    .as_deref(),
+                Some(crate::core::blockout::GRID_SHADER)
+            );
+        }
+    }
+
+    /// A Player Character walks through the default doorway, over a seam
+    /// between two floor slabs, up the default ramp and onto the platform
+    /// it leads to, without getting stuck anywhere.
+    #[test]
+    fn the_player_walks_through_the_default_door_and_up_the_default_ramp() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.new_scene("scenes/course.scene.ron", "Course").unwrap();
+        let mut ui = UiState::default();
+        ui.prefs.place_facing_camera = false;
+        let slab = |core: &mut EditorCore, name: &str, centre: Vec3, size: Vec3| {
+            core.edit(name, |w, _| {
+                let id = w.spawn_named(name);
+                let mut t = Transform::from_translation(centre);
+                t.scale = size;
+                w.insert(id, t).unwrap();
+                w.insert(
+                    id,
+                    MeshRenderer::primitive(Primitive::Cube, Material::default()),
+                )
+                .unwrap();
+                w.insert(
+                    id,
+                    RigidBody {
+                        body_type: BodyType::Fixed,
+                        ..RigidBody::default()
+                    },
+                )
+                .unwrap();
+                w.insert(id, Collider::default()).unwrap();
+                Ok(id)
+            })
+            .unwrap()
+        };
+        // Two floor slabs meeting at z = -2 (a seam to cross), top at y = 0.
+        slab(
+            &mut core,
+            "Floor A",
+            Vec3::new(0.0, -0.5, 3.0),
+            Vec3::new(8.0, 1.0, 10.0),
+        );
+        slab(
+            &mut core,
+            "Floor B",
+            Vec3::new(0.0, -0.5, -12.0),
+            Vec3::new(8.0, 1.0, 20.0),
+        );
+        // The default door wall across the way at z = -4.
+        core.create_blockout(
+            BlockoutShape::DEFAULT_DOOR_WALL,
+            None,
+            Transform::from_translation(Vec3::new(0.0, 0.0, -4.0)),
+        )
+        .unwrap();
+        // The default ramp from z = -7 up to z = -11 (rising towards -Z),
+        // onto a platform as high as the ramp.
+        let mut t = Transform::from_translation(Vec3::new(0.0, 0.0, -7.0));
+        t.rotation = Quat::from_rotation_y(std::f32::consts::PI);
+        core.create_blockout(BlockoutShape::DEFAULT_RAMP, None, t)
+            .unwrap();
+        slab(
+            &mut core,
+            "Platform",
+            Vec3::new(0.0, 0.5, -15.0),
+            Vec3::new(4.0, 1.0, 8.0),
+        );
+        core.write_script(
+            "scripts/player.spk",
+            crate::script_templates::source("Player controller"),
+            true,
+        )
+        .unwrap();
+        let at = Placement::upright(Vec3::new(0.0, 0.0, 0.0), 0.0);
+        let player =
+            create_preset_at(&mut core, &mut ui, "Player Character", None, Some(at)).unwrap();
+        core.attach_script(player, "scripts/player.spk").unwrap();
+        core.start_play().unwrap();
+        let held = ember_runtime::core::input::Key::W;
+        core.play.as_mut().unwrap().sim.state.input.press_key(held);
+        // 6 m/s for 2.25 s: about 13.5 m, well onto the platform.
+        core.step(135, 1.0 / 60.0).unwrap();
+        let p = core
+            .play
+            .as_ref()
+            .unwrap()
+            .sim
+            .state
+            .world
+            .global_transform(player)
+            .translation();
+        assert!(p.z < -12.0, "the player got stuck at z = {}: {p}", p.z);
+        assert!(
+            (p.y - (1.0 + PLAYER_HEIGHT * 0.5)).abs() < 0.15,
+            "standing on the platform: {p}"
+        );
     }
 
     #[test]

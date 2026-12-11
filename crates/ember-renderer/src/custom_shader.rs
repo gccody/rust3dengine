@@ -1589,8 +1589,8 @@ pub struct ShaderPreset {
 }
 
 /// The built-in shaders: ramp (toon) lighting, triplanar mapping, vertex-colour blending,
-/// wind and dissolve.
-pub const PRESETS: [ShaderPreset; 5] = [
+/// wind, dissolve and the blockout grid.
+pub const PRESETS: [ShaderPreset; 6] = [
     ShaderPreset {
         id: "ramp",
         name: "Toon ramp",
@@ -1615,6 +1615,11 @@ pub const PRESETS: [ShaderPreset; 5] = [
         id: "dissolve",
         name: "Dissolve",
         source: include_str!("shaders/presets/dissolve.wgsl"),
+    },
+    ShaderPreset {
+        id: "grid",
+        name: "Blockout grid",
+        source: include_str!("shaders/presets/grid.wgsl"),
     },
 ];
 
