@@ -11,7 +11,8 @@ use ember_runtime::core::{
 };
 
 use ember_runtime::core::assets::AssetSource;
-use ember_runtime::core::lighting::{AreaLight, AreaLightShape};
+use ember_runtime::core::lighting::{AreaLight, AreaLightShape, IrradianceVolume};
+use ember_runtime::core::render_features::{PostProcessVolume, ReflectionProbe};
 
 use super::icons;
 use super::modal_transform::{self, ModalKind};
@@ -1795,6 +1796,14 @@ pub const PRESETS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "Volumes",
+        &[
+            ("Post-process Volume", icons::CIRCLE_HALF),
+            ("Reflection Probe", icons::GLOBE),
+            ("Irradiance Volume", icons::CUBE_TRANSPARENT),
+        ],
+    ),
+    (
         // Ready-made particle effects; the labels are `EffectPreset::label`s.
         EFFECTS_GROUP,
         &[
@@ -1995,6 +2004,9 @@ pub fn create_preset_nested(
         ground + up * 3.0
     } else if area_light_preset(preset).is_some() {
         ground + up * 2.5
+    } else if let Some(height) = volume_preset_height(preset) {
+        // The box stands on the ground around the spot.
+        ground + up * (height * 0.5)
     } else {
         ground + up * lift
     };
@@ -2123,6 +2135,15 @@ pub fn create_preset_nested(
                 // sides of it.
                 let _ = w.insert(id, ember_runtime::core::Decal::default());
             }
+            "Post-process Volume" => {
+                let _ = w.insert(id, PostProcessVolume::default());
+            }
+            "Reflection Probe" => {
+                let _ = w.insert(id, ReflectionProbe::default());
+            }
+            "Irradiance Volume" => {
+                let _ = w.insert(id, IrradianceVolume::default());
+            }
             _ => {}
         }
         if let Some(p) = parent {
@@ -2143,6 +2164,17 @@ pub fn create_preset_nested(
     core.selection.set(Some(id));
     super::hierarchy::reveal(core.active_world(), ui, id);
     Some(id)
+}
+
+/// Height of the box of a Create › Volumes preset (its default size), which
+/// is placed standing on the ground; `None` for other presets.
+fn volume_preset_height(preset: &str) -> Option<f32> {
+    match preset {
+        "Post-process Volume" => Some(PostProcessVolume::default().size.y),
+        "Reflection Probe" => Some(ReflectionProbe::default().size.y),
+        "Irradiance Volume" => Some(IrradianceVolume::default().size.y),
+        _ => None,
+    }
 }
 
 /// The area light a Create-menu preset makes: a 2 × 1 m panel, a 1 m disc or a
@@ -2950,12 +2982,7 @@ mod tests {
             "nothing to bake without probes"
         );
         let id = core.world.spawn_named("Probe");
-        core.world
-            .insert(
-                id,
-                ember_runtime::core::render_features::ReflectionProbe::default(),
-            )
-            .unwrap();
+        core.world.insert(id, ReflectionProbe::default()).unwrap();
         assert!(Command::BakeReflectionProbes.enabled(&core));
         let before = core.probe_bake_generation();
         run(Command::BakeReflectionProbes, &ctx, &mut core, &mut ui);
@@ -2973,12 +3000,7 @@ mod tests {
             assert!(!c.enabled(&core), "{c:?}: nothing to bake yet");
         }
         let id = core.world.spawn_named("GI");
-        core.world
-            .insert(
-                id,
-                ember_runtime::core::lighting::IrradianceVolume::default(),
-            )
-            .unwrap();
+        core.world.insert(id, IrradianceVolume::default()).unwrap();
         assert!(Command::BakeLighting.enabled(&core));
         run(Command::BakeLighting, &ctx, &mut core, &mut ui);
         assert_eq!(
@@ -3371,6 +3393,27 @@ mod tests {
             assert!(t.translation.y > 2.0, "{name} is above the ground");
         }
         assert!(area_light_preset("Spot Light").is_none());
+        // Create › Volumes: boxes standing on the ground around the spot.
+        let ground = spawn_point_snapped(&core, ui.prefs.snap_translate);
+        for (name, height) in [
+            ("Post-process Volume", 10.0),
+            ("Reflection Probe", 10.0),
+            ("Irradiance Volume", 4.0),
+        ] {
+            create_preset(&mut core, &mut ui, name, None);
+            let id = core.selection.primary().unwrap();
+            let has = match name {
+                "Post-process Volume" => core.world.has::<PostProcessVolume>(id),
+                "Reflection Probe" => core.world.has::<ReflectionProbe>(id),
+                _ => core.world.has::<IrradianceVolume>(id),
+            };
+            assert!(has, "{name}");
+            let t = core.world.get::<Transform>(id).unwrap().translation;
+            assert!(
+                (t.y - (ground.y + height * 0.5)).abs() < 1e-4,
+                "{name}: {t}"
+            );
+        }
         // A decal projects down onto the ground it was placed on.
         create_preset(&mut core, &mut ui, "Decal", None);
         let id = core.selection.primary().unwrap();

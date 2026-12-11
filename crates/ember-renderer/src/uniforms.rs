@@ -395,7 +395,7 @@ pub(crate) struct TonemapUniform {
     pub misc: [f32; 4],
     /// rgb: LUT domain minimum.
     pub lut_min: [f32; 4],
-    /// rgb: `1 / (domain max − domain min)`.
+    /// rgb: `1 / (domain max − domain min)`, w: lens dirt intensity (0 without dirt).
     pub lut_scale: [f32; 4],
 }
 
@@ -405,7 +405,7 @@ pub(crate) struct TonemapUniform {
 pub(crate) struct BloomUniform {
     /// x: threshold, y: knee, z: upsample radius (texels), w: exposure.
     pub params: [f32; 4],
-    /// x: auto exposure enabled.
+    /// x: auto exposure enabled, y: spread (weight of each coarser level in the upsample).
     pub auto: [f32; 4],
 }
 
@@ -549,6 +549,13 @@ pub(crate) fn merge_batches(items: &[SortItem], instances: &mut Vec<u32>) -> Vec
 }
 
 /// Number of bloom mips for a half-resolution chain of the given size (0 = no bloom).
+/// The weight of the whole bloom chain when each coarser of its `levels` adds `spread`
+/// times the finer one: the glow is divided by it so its total does not depend on the
+/// spread (`levels` for a spread of 1).
+pub(crate) fn bloom_chain_weight(levels: usize, spread: f32) -> f32 {
+    (0..levels.max(1)).map(|k| spread.powi(k as i32)).sum()
+}
+
 pub(crate) fn bloom_mip_count(width: u32, height: u32, max_mips: u32) -> u32 {
     let (w, h) = (width / 2, height / 2);
     if w < 4 || h < 4 {
@@ -833,6 +840,14 @@ mod tests {
 
     fn merged_range(b: &Batch, instances: &[u32]) -> Vec<u32> {
         instances[b.first as usize..(b.first + b.count) as usize].to_vec()
+    }
+
+    #[test]
+    fn bloom_chain_weights_keep_the_total() {
+        assert_eq!(bloom_chain_weight(6, 1.0), 6.0);
+        assert_eq!(bloom_chain_weight(0, 1.0), 1.0);
+        assert!((bloom_chain_weight(3, 2.0) - 7.0).abs() < 1e-6);
+        assert!((bloom_chain_weight(3, 0.5) - 1.75).abs() < 1e-6);
     }
 
     #[test]

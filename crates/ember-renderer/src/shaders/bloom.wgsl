@@ -4,7 +4,7 @@
 struct BloomParams {
     // x: threshold, y: knee, z: upsample radius (texels), w: exposure.
     params: vec4<f32>,
-    // x: eye adaptation enabled.
+    // x: eye adaptation enabled, y: spread (weight of each coarser level).
     auto_exposure: vec4<f32>,
 };
 
@@ -93,5 +93,6 @@ fn fs_upsample(in: FullscreenOut) -> @location(0) vec4<f32> {
     c += textureSampleLevel(t_src, s_src, in.uv + vec2<f32>(t.x, -t.y), 0.0).rgb;
     c += textureSampleLevel(t_src, s_src, in.uv + vec2<f32>(-t.x, t.y), 0.0).rgb;
     c += textureSampleLevel(t_src, s_src, in.uv + vec2<f32>(t.x, t.y), 0.0).rgb;
-    return vec4<f32>(c / 16.0, 1.0);
+    // Added onto the finer level: the spread weighs each wider level against it.
+    return vec4<f32>(c / 16.0 * bloom.auto_exposure.y, 1.0);
 }

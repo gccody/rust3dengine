@@ -342,7 +342,17 @@ pub struct BloomSettings {
     pub threshold: f32,
     /// Blend strength.
     pub intensity: f32,
+    /// How far the glow spreads: how much each wider blur level adds relative to the one
+    /// before (0.25 a tight halo, 1 Ember's classic look, up to 2 a wide haze). The total
+    /// amount of glow stays the same.
+    pub size: f32,
+    /// Strength of the lens dirt texture ([`EnvironmentSettings::bloom_lens_dirt`]) where
+    /// the glow falls: 1 doubles the glow on its white parts.
+    pub lens_dirt_intensity: f32,
 }
+
+/// Range of [`BloomSettings::size`].
+pub const BLOOM_SIZE_RANGE: (f32, f32) = (0.25, 2.0);
 
 impl Default for BloomSettings {
     fn default() -> Self {
@@ -350,6 +360,8 @@ impl Default for BloomSettings {
             enabled: true,
             threshold: 1.0,
             intensity: 0.15,
+            size: 1.0,
+            lens_dirt_intensity: 1.0,
         }
     }
 }
@@ -480,6 +492,9 @@ pub struct EnvironmentSettings {
     pub clear_color: Vec3,
     /// Bloom.
     pub bloom: BloomSettings,
+    /// Optional lens dirt texture (PNG/JPEG, stretched over the view) that lights up where
+    /// the bloom glow falls, like smudges on a camera lens.
+    pub bloom_lens_dirt: Option<String>,
     /// SSAO.
     pub ssao: SsaoSettings,
     /// Shadows.
@@ -529,6 +544,7 @@ impl Default for EnvironmentSettings {
             show_skybox: true,
             clear_color: Vec3::new(0.1, 0.1, 0.12),
             bloom: BloomSettings::default(),
+            bloom_lens_dirt: None,
             ssao: SsaoSettings::default(),
             shadows: ShadowSettings::default(),
             fog: FogSettings::default(),

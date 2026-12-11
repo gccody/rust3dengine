@@ -232,6 +232,8 @@ pub fn render_settings(env: &EnvironmentSettings) -> RenderSettings {
     s.bloom.enabled = env.bloom.enabled;
     s.bloom.threshold = env.bloom.threshold;
     s.bloom.intensity = env.bloom.intensity;
+    s.bloom.spread = env.bloom.size;
+    s.bloom.dirt_intensity = env.bloom.lens_dirt_intensity;
     s.ssao.enabled = env.ssao.enabled;
     s.ssao.radius = env.ssao.radius;
     s.ssao.intensity = env.ssao.intensity;
@@ -1865,6 +1867,13 @@ impl SceneRenderer {
     }
 
     /// Uploads the color LUT named by the environment when it changed.
+    /// Hands the bloom's lens dirt texture (loaded and hot-reloaded like any colour
+    /// texture) to the renderer.
+    fn sync_lens_dirt(&mut self, ctx: &GpuContext, assets: &dyn AssetSource, path: Option<&str>) {
+        let dirt = path.and_then(|p| self.texture(ctx, assets, p, TextureUse::Color));
+        self.renderer.set_lens_dirt(dirt);
+    }
+
     fn sync_lut(
         &mut self,
         ctx: &GpuContext,
@@ -3898,6 +3907,7 @@ impl SceneRenderer {
             settings.environment.color_lut.as_ref(),
             settings.environment.color_lut_input,
         );
+        self.sync_lens_dirt(ctx, assets, settings.environment.bloom_lens_dirt.as_deref());
         drop(extract);
         let render_settings = render_settings(&settings.environment);
         let mode = crate::render_effects::CaptureMode::Live;
@@ -4056,6 +4066,7 @@ impl SceneRenderer {
             settings.environment.color_lut.as_ref(),
             settings.environment.color_lut_input,
         );
+        self.sync_lens_dirt(ctx, assets, settings.environment.bloom_lens_dirt.as_deref());
         let render_settings = render_settings(&settings.environment);
         // Screenshots capture every due probe now: never a stale or missing reflection.
         let mode = crate::render_effects::CaptureMode::Immediate;
@@ -5252,6 +5263,8 @@ mod tests {
         };
         env.shadows.cascades = 9;
         env.bloom.enabled = false;
+        env.bloom.size = 1.5;
+        env.bloom.lens_dirt_intensity = 2.0;
         env.fog.enabled = true;
         env.fog.mode = FogMode::ExponentialSquared;
         env.fog.density = 0.3;
@@ -5273,6 +5286,7 @@ mod tests {
         assert_eq!(s.exposure, 2.0);
         assert_eq!(s.shadows.cascades, 4);
         assert!(!s.bloom.enabled);
+        assert_eq!((s.bloom.spread, s.bloom.dirt_intensity), (1.5, 2.0));
         assert!(s.fog.enabled && s.fog.density == 0.3);
         assert_eq!(s.fog.mode, ember_renderer::FogMode::ExponentialSquared);
         assert_eq!(s.grading.saturation, 0.5);
