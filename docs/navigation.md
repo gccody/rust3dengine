@@ -24,7 +24,9 @@ undoable and reflected over RPC like every other component.
   `max_edge_length`, `max_edge_error`, `detail_sample_distance`,
   `detail_max_error`, `tile_size`), which geometry to bake (`geometry`,
   `layers`), an optional bake box (`bounds`, half size around the entity; zero
-  bakes everything), the baked asset (`baked_path`), the fallback
+  bakes everything; the inspector's **Fit to Scene**, Edit › Navigation and
+  `nav.fit_bounds` size it to the scene's static geometry, moving a surface
+  that sits on an entity of its own to the middle of the level), the baked asset (`baked_path`), the fallback
   (`bake_at_runtime`) and the cost of each area type (`area_costs`). Per
   agent type, the lowest-id entity with this component defines its navmesh;
   further surfaces of the same type are ignored with a console warning.
@@ -121,13 +123,16 @@ Triangle meshes and heightfields are surfaces.
 * `.navmesh` files ship with exported games like any other asset.
 
 In the GUI editor, the NavMesh Surface inspector shows the bake summary
-("Baked: N polygons in M tiles") with Bake and Clear buttons, also found
-under Edit › Navigation and in the command palette. The scene view overlays
+("Baked: N polygons in M tiles") with Bake, Clear and Fit to Scene buttons,
+also found under Edit › Navigation and in the command palette. The scene view overlays
 the baked navmesh (polygon outlines and an area-coloured fill, both
 depth-tested so walls in front hide them, links drawn along their jump
 arcs, obstacles) while a navigation component is selected,
 or always with View › Navigation mesh; selecting a surface or agent shows its
-agent type's navmesh. The Bake and Clear buttons act on every agent type, and
+agent type's navmesh. In play mode the overlay shows the running game's
+navmesh (baked at start, rebaked or carved at run time), and View ›
+Navigation mesh shows it through the game camera too, also while the game
+has the keyboard and mouse. The Bake and Clear buttons act on every agent type, and
 a second surface of an already used type says it is ignored. The overlay is rebuilt only when `nav_revision` changes or
 obstacles and links move. Every navigation component has its own inspector
 title and icon. `nav_obstacle.shape` switches between box and cylinder, and
@@ -246,8 +251,7 @@ ember-runtime --test navigation -- --ignored --nocapture`):
 
 | Workload | Time |
 |----------|------|
-| Sandbox navigation lab (bounds as authored) | 2.5 ms |
-| Whole sandbox scene | 3.8 ms |
+| Whole sandbox scene (its bounds, fitted to the level, or none) | 3.8 ms |
 | 200 m × 200 m level (rolling terrain + 307 buildings, 23.7k triangles, 256 tiles of 64 cells at 0.2 m) | 62 ms on all cores, 489 ms on one |
 | 1,000 path queries between random points on it (mean path 102 m) | 78 ms total, 0.08 ms each |
 | Crowd of 1,000 agents on it | 4.8 ms per update |

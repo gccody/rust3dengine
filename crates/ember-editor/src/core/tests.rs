@@ -744,6 +744,91 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 #[test]
+fn fit_to_scene_sizes_the_bake_box_to_the_level_as_one_undo_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    assert!(core.nav_fit_bounds(None).is_err(), "no surface yet");
+    let (floor, volume, child_host) = {
+        let w = &mut core.world;
+        let floor = w.spawn_named("Floor");
+        w.insert(
+            floor,
+            Transform {
+                translation: Vec3::new(30.0, 0.0, -10.0),
+                scale: Vec3::new(40.0, 1.0, 20.0),
+                ..Transform::default()
+            },
+        )
+        .unwrap();
+        w.insert(floor, ember_runtime::core::Collider::default())
+            .unwrap();
+        let volume = w.spawn_named("NavMesh");
+        w.insert(volume, Transform::default()).unwrap();
+        w.insert(volume, ember_runtime::core::NavMeshSurface::default())
+            .unwrap();
+        let host = w.spawn_named("Level Root");
+        w.insert(host, Transform::default()).unwrap();
+        w.insert(
+            host,
+            ember_runtime::core::NavMeshSurface {
+                agent_type: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let kid = w.spawn_named("Kid");
+        w.set_parent(kid, Some(host)).unwrap();
+        (floor, volume, host)
+    };
+    let _ = floor;
+    let fitted = core.nav_fit_bounds(None).unwrap();
+    assert_eq!(fitted.len(), 2);
+    // The pure volume moved into the level; its box covers the floor (and the
+    // template scene's own geometry) with room to stand on it.
+    let t = core.world.get::<Transform>(volume).unwrap().translation;
+    assert_ne!(t, Vec3::ZERO, "the volume moved to the geometry's middle");
+    let b = core
+        .world
+        .get::<ember_runtime::core::NavMeshSurface>(volume)
+        .unwrap()
+        .bounds;
+    for corner in [Vec3::new(10.0, 0.5, -20.0), Vec3::new(50.0, 0.5, 0.0)] {
+        let d = (corner - t).abs();
+        assert!(d.x <= b.x && d.z <= b.z, "{corner} in {t} ± {b}");
+    }
+    assert!(t.y + b.y >= 0.5 + 1.8, "room to stand: {t} ± {b}");
+    assert!(b.x < 40.0, "no larger than the level needs: {b}");
+    // A surface on an entity with children stays put and grows around it.
+    assert_eq!(
+        core.world.get::<Transform>(child_host).unwrap().translation,
+        Vec3::ZERO
+    );
+    let b = core
+        .world
+        .get::<ember_runtime::core::NavMeshSurface>(child_host)
+        .unwrap()
+        .bounds;
+    assert!(b.x >= 50.0 && b.z >= 20.0, "{b}");
+    assert_eq!(core.undo().unwrap().as_deref(), Some("Fit NavMesh Bounds"));
+    assert_eq!(
+        core.world.get::<Transform>(volume).unwrap().translation,
+        Vec3::ZERO
+    );
+    assert_eq!(
+        core.world
+            .get::<ember_runtime::core::NavMeshSurface>(volume)
+            .unwrap()
+            .bounds,
+        Vec3::ZERO
+    );
+    // Not in play mode.
+    core.start_play().unwrap();
+    assert!(core.nav_fit_bounds(None).is_err());
+    core.stop_play();
+}
+
+#[test]
 fn sandbox_navmesh_bakes_interactively_and_draws_debug_geometry() {
     let dir = tempfile::tempdir().unwrap();
     let sandbox = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../projects/sandbox");

@@ -184,6 +184,8 @@ pub enum Command {
     NavBake,
     /// Delete the scene's baked navmesh.
     NavClear,
+    /// Fit every navmesh surface's bake box to the scene's geometry.
+    NavFitBounds,
     /// Size the selected UI image to its texture.
     UiNativeSize,
     /// Apply an anchor preset to the selected UI element: `(preset, also set the pivot,
@@ -380,6 +382,7 @@ impl Command {
         Command::ToggleLightProbes,
         Command::NavBake,
         Command::NavClear,
+        Command::NavFitBounds,
         Command::UiNativeSize,
         Command::ToggleParticlePreview,
         Command::BakeReflectionProbes,
@@ -502,6 +505,7 @@ impl Command {
             Command::ToggleLightProbes => "Toggle Light Probes in Scene View",
             Command::NavBake => "Bake Navigation Mesh",
             Command::NavClear => "Clear Baked Navigation Mesh",
+            Command::NavFitBounds => "Fit Navigation Bounds to Scene",
             Command::UiNativeSize => "Set UI Image to Native Size",
             Command::UiAnchorPreset(..) => "Apply Anchor Preset",
             Command::ToggleParticlePreview => "Toggle Particle Preview",
@@ -595,6 +599,7 @@ impl Command {
             Command::ToggleNavMesh => &["navmesh", "pathfinding"],
             Command::NavBake => &["navmesh", "pathfinding", "ai"],
             Command::NavClear => &["navmesh"],
+            Command::NavFitBounds => &["navmesh", "bounds", "fit", "volume", "extent"],
             Command::BakeLighting => &["lightmap", "gi", "global illumination", "irradiance"],
             Command::BakeReflectionProbes => &["cubemap", "reflections"],
             Command::ShowScene => &["viewport", "3d view"],
@@ -733,6 +738,7 @@ impl Command {
             Command::ToggleLightProbes => icons::LIGHTBULB,
             Command::NavBake => icons::FIRE,
             Command::NavClear => icons::TRASH,
+            Command::NavFitBounds => icons::BOUNDING_BOX,
             Command::UiNativeSize => icons::FRAME_CORNERS,
             Command::UiAnchorPreset(..) => icons::ANCHOR,
             Command::ToggleParticlePreview => icons::FIRE,
@@ -1064,6 +1070,7 @@ impl Command {
             Command::DebugPause => playing && !core.is_debug_paused(),
             Command::ProfilerExport => !core.profiler.frames().is_empty(),
             Command::NavBake | Command::NavClear => super::nav_tools::can_bake(core),
+            Command::NavFitBounds => super::nav_tools::can_bake(core) && !core.is_playing(),
             Command::BakeReflectionProbes => crate::core::probe_count(core.active_world()) > 0,
             Command::BakeLighting => {
                 super::lighting_ui::bake_blocked_reason(playing, &core.world).is_none()
@@ -1369,6 +1376,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::ToggleLightProbes => ui.view.probes = !ui.view.probes,
         Command::NavBake => super::nav_tools::bake(core, ui),
         Command::NavClear => super::nav_tools::clear(core, ui),
+        Command::NavFitBounds => super::nav_tools::fit_bounds(core, ui),
         Command::UiNativeSize => super::ui_tools::set_native_size(core, ui),
         Command::UiAnchorPreset(preset, set_pivot, snap) => {
             super::ui_tools::apply_anchor_preset(core, ui, preset, set_pivot, snap)

@@ -123,15 +123,17 @@ pub fn has_nav_component(world: &World, id: EntityId) -> bool {
     entity_icon(world, id).is_some()
 }
 
-/// Is the navmesh overlay shown? Always with View › Navigation mesh, and otherwise while a
+/// Is the navmesh overlay shown? Always with View › Navigation mesh (also through the
+/// game camera while playing, like Godot's "Visible Navigation" debug option: the mesh a
+/// game bakes or carves at run time is what one wants to see there), and otherwise while a
 /// navigation component is selected (the way other editors show the navmesh while you work
-/// on navigation), never through the game camera.
+/// on navigation), then not through the game camera.
 pub fn overlay_visible(core: &EditorCore, ui: &UiState) -> bool {
-    if super::play_follow::through_game_camera(core, ui) {
-        return false;
-    }
     if ui.view.navmesh {
         return true;
+    }
+    if super::play_follow::through_game_camera(core, ui) {
+        return false;
     }
     let world = core.active_world();
     core.selection
@@ -336,6 +338,23 @@ pub fn clear(core: &mut EditorCore, ui: &mut UiState) {
     invalidate(&mut ui.nav_tools);
 }
 
+/// Fits every surface's bake box to the scene's static geometry (inspector button, menu
+/// and palette). Bake afterwards to use the new box.
+pub fn fit_bounds(core: &mut EditorCore, ui: &mut UiState) {
+    let r = core.nav_fit_bounds(None);
+    ui.report(r, |fitted| {
+        let boxes: Vec<String> = fitted
+            .iter()
+            .map(|(_, b)| format!("{:.1} × {:.1} × {:.1} m", b.x * 2.0, b.y * 2.0, b.z * 2.0))
+            .collect();
+        format!(
+            "Navigation bounds fit the scene ({}); bake to use them",
+            boxes.join(", ")
+        )
+    });
+    invalidate(&mut ui.nav_tools);
+}
+
 /// Can the scene be baked (it has a surface, and is not a prefab being edited)?
 pub fn can_bake(core: &EditorCore) -> bool {
     core.prefab_mode().is_none() && ember_runtime::navigation::surface_entity(&core.world).is_some()
@@ -404,6 +423,17 @@ pub fn surface_rows(
         .clicked()
         {
             commands.push(Command::NavClear);
+        }
+        if u.add_enabled(
+            Command::NavFitBounds.enabled(core),
+            egui::Button::new(format!("{}  Fit to Scene", Command::NavFitBounds.icon())),
+        )
+        .on_hover_text(
+            "Set Bounds to cover all of the scene's static geometry (centred on this entity), then bake",
+        )
+        .clicked()
+        {
+            commands.push(Command::NavFitBounds);
         }
     });
 }
@@ -534,6 +564,58 @@ mod tests {
             .unwrap();
         assert!(surface_summary(&core, dup).contains("Ignored"));
         assert_eq!(surface_summary(&core, plain), "");
+    }
+
+    #[test]
+    fn a_navmesh_baked_at_run_time_shows_through_the_game_camera_with_the_input_captured() {
+        let mut h = crate::gui::harness::Harness::new();
+        h.core.set_audio_enabled(false);
+        {
+            let w = &mut h.core.world;
+            let floor = w.spawn_named("Floor");
+            w.insert(
+                floor,
+                ember_runtime::core::Transform {
+                    translation: Vec3::new(0.0, -0.5, 0.0),
+                    scale: Vec3::new(12.0, 1.0, 12.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            w.insert(floor, ember_runtime::core::Collider::default())
+                .unwrap();
+            let surface = w.spawn_named("NavMesh");
+            w.insert(
+                surface,
+                NavMeshSurface {
+                    bake_at_runtime: true,
+                    ..NavMeshSurface::default()
+                },
+            )
+            .unwrap();
+        }
+        // Nothing is baked in edit mode.
+        h.ui.view.navmesh = true;
+        h.idle();
+        assert!(overlay_lines(&h.core, &h.ui).is_empty());
+        // Play bakes at start; the scene view shows the game camera and the game has the
+        // keyboard and mouse, and the overlay still follows the running game's mesh.
+        h.core.start_play().unwrap();
+        h.ui.game_input = true;
+        assert!(super::super::play_follow::through_game_camera(
+            &h.core, &h.ui
+        ));
+        h.idle();
+        h.idle();
+        assert!(
+            !overlay_lines(&h.core, &h.ui).is_empty(),
+            "the run-time navmesh is drawn"
+        );
+        assert!(!overlay_triangles(&h.core, &h.ui).is_empty());
+        // Selection-driven display stays out of the game camera's way.
+        h.ui.view.navmesh = false;
+        assert!(overlay_lines(&h.core, &h.ui).is_empty());
+        h.core.stop_play();
     }
 
     #[test]

@@ -298,6 +298,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     // A press that began on a popup or closed one is not the scene's.
     let press_ok = !press_swallowed(&ctx, &response);
 
+    // ---- Navmesh overlay: the renderer draws its lines and fill (depth-tested) from the
+    // cache refreshed here once per frame, also while the game has the input (a mesh
+    // baked or carved at run time shows as it changes).
+    if super::nav_tools::overlay_visible(core, ui) {
+        super::nav_tools::refresh(core, &mut ui.nav_tools, std::time::Instant::now());
+    }
+
     // Play-mode frame and input capture.
     if playing {
         let color = if ui.game_input {
@@ -484,12 +491,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         );
     }
 
-    // ---- Navmesh overlay: the renderer draws its lines and fill (depth-tested) from the
-    // cache refreshed here once per frame.
     let cam = core.editor_camera.desc();
-    if super::nav_tools::overlay_visible(core, ui) {
-        super::nav_tools::refresh(core, &mut ui.nav_tools, std::time::Instant::now());
-    }
 
     // ---- Game UI laid out for this view (edit mode): handles and click picking. The
     // preview's layout is reused while it fits (see `ui_tools::ViewLayout`).

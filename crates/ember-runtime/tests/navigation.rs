@@ -1011,8 +1011,8 @@ fn version_1_assets_load_and_other_agent_types_are_rebaked() {
     assert_eq!(s.state.navigation.status(), "baked at start");
 }
 
-/// Bake timings of the sandbox scene (its navigation lab, as configured, and the whole
-/// scene without bounds). Run with
+/// Bake timings of the sandbox scene (its bounds as configured, fitted to the level, and
+/// the whole scene without bounds). Run with
 /// `cargo test --release -p ember-runtime --test navigation -- --ignored --nocapture`.
 #[test]
 #[ignore = "timing run"]
@@ -1026,7 +1026,7 @@ fn sandbox_bake_timings() {
     let provider = ember_runtime::physics_meshes::AssetMeshProvider::new(assets.clone());
     let (id, surface) = ember_runtime::navigation::surface_entity(&world).unwrap();
     for (label, s) in [
-        ("navigation lab (scene bounds)", surface.clone()),
+        ("sandbox level (scene bounds)", surface.clone()),
         (
             "whole sandbox (no bounds)",
             NavMeshSurface {

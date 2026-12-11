@@ -421,7 +421,12 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 }
             });
             m.menu_button(format!("{}  Navigation", icons::MOUNTAINS), |m| {
-                for c in [Command::NavBake, Command::NavClear, Command::ToggleNavMesh] {
+                for c in [
+                    Command::NavBake,
+                    Command::NavClear,
+                    Command::NavFitBounds,
+                    Command::ToggleNavMesh,
+                ] {
                     commands::menu_item(m, c, core, ui);
                 }
             });

@@ -377,7 +377,7 @@
       id: 303,
       name: "NavMesh",
       transform: (translation: (-50.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
-      nav_mesh_surface: (bounds: (10.5, 4.0, 10.5), bake_at_runtime: true, area_costs: [1.0, 1.0, 3.0]),
+      nav_mesh_surface: (bounds: (65.5, 4.5, 15.5), bake_at_runtime: true, area_costs: [1.0, 1.0, 3.0]),
     ),
     (
       id: 304,
@@ -674,7 +674,7 @@
       id: 408,
       name: "NavMesh Large",
       transform: (translation: (-50.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
-      nav_mesh_surface: (agent_type: 1, agent_radius: 0.7, bounds: (10.5, 4.0, 10.5), bake_at_runtime: true, area_costs: [1.0, 1.0, 3.0]),
+      nav_mesh_surface: (agent_type: 1, agent_radius: 0.7, bounds: (65.5, 4.5, 15.5), bake_at_runtime: true, area_costs: [1.0, 1.0, 3.0]),
     ),
     (
       id: 409,

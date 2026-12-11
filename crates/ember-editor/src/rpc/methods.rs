@@ -793,6 +793,11 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Navmesh status of the default (or `agent_type`'s) mesh: agent_type, surface, settings, baked_path, asset_exists, loaded, polys, tiles, links, bounds, stale (asset out of date with the scene), play-mode status and agent count, plus `agent_types`: a summary per agent type.",
     },
     MethodDoc {
+        name: "nav.fit_bounds",
+        params: "agent_type?: int",
+        doc: "Fit the bake box of every nav_mesh_surface (or `agent_type`'s) to the scene's static geometry (the inspector's Fit to Scene; one undo step). Returns [{surface, agent_type, bounds}] (half extents around the surface's entity).",
+    },
+    MethodDoc {
         name: "nav.clear",
         params: "agent_type?: int",
         doc: "Delete the baked navmesh assets (of every agent type, or of `agent_type`; the surfaces and their settings stay). Returns {path, deleted} of the first and `cleared`: [{agent_type, path, deleted}].",
@@ -2764,6 +2769,23 @@ pub fn dispatch(
         }
         "nav.info" => core.nav_info(opt_agent_type(p)?).map_err(from_editor),
         "nav.clear" => core.nav_clear(opt_agent_type(p)?).map_err(from_editor),
+        "nav.fit_bounds" => {
+            let fitted = core
+                .nav_fit_bounds(opt_agent_type(p)?)
+                .map_err(from_editor)?;
+            Ok(Value::Array(
+                fitted
+                    .iter()
+                    .map(|(id, b)| {
+                        let t = core
+                            .world
+                            .get::<ember_runtime::core::NavMeshSurface>(*id)
+                            .map(|s| s.agent_type);
+                        json!({"surface": id.0, "agent_type": t, "bounds": [b.x, b.y, b.z]})
+                    })
+                    .collect(),
+            ))
+        }
         "nav.path" => {
             let from = vec3_param(p, "from")?
                 .ok_or_else(|| RpcError::invalid_params("missing `from` ([x, y, z])"))?;
