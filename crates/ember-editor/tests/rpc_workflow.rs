@@ -1730,7 +1730,7 @@ fn agent_blocks_out_a_level_with_snapping_and_arrays() {
         let invalid = c
             .call(
                 "level.blockout_set",
-                json!({"id": id, "blockout": {"shape": {"Stairs": {"steps": 0, "rise": 0.2, "run": 0.3, "width": 1.0}}}}),
+                json!({"id": id, "blockout": {"shape": {"Stairs": {"height": 1.0, "length": 2.0, "width": 1.0, "steps": 999}}}}),
             )
             .unwrap()
             .unwrap_err();

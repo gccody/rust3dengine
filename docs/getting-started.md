@@ -34,7 +34,7 @@ game, as in the launcher.)
 | Panel | What it is for |
 |-------|----------------|
 | **Hierarchy** (left) | Every object ("entity") in the scene. Click to select, F2 to rename, drag to put one inside another (hold the drag near the top or bottom edge to scroll). **Create → Folder** and **Entity → Move to New Folder** organise objects in folders that never move them; the lock icon on a row (shown on hover) stops the scene view picking that object and everything under it, handy for floors and walls you build around. Imported models and prefab instances start collapsed. |
-| **Scene** (centre) | The 3D view. Hold the **right mouse button** and use **W A S D** (Q/E for down/up) to fly. Middle-drag pans, Shift+middle-drag (or Alt+left-drag, or Alt+middle-drag where the desktop takes Alt+left-drag) orbits, the wheel zooms, **F** frames the selection. A click on part of an imported model, a prefab instance, a blockout piece or a **Ctrl+G** group selects the whole first; click again to select the part (the status bar says so; **File → Preferences → Click selects: Object** selects the part at once, as in Godot). Parts of plain parents and of hierarchy folders are picked directly, and locked objects (the lock icon on a hierarchy row) are never picked. The hierarchy scrolls to what you pick. |
+| **Scene** (centre) | The 3D view. Hold the **right mouse button** and use **W A S D** (Q/E for down/up) to fly. Middle-drag pans, Shift+middle-drag (or Alt+left-drag, or Alt+middle-drag where the desktop takes Alt+left-drag; **File → Preferences → Orbit modifier** can make it Ctrl+Alt or Shift+Alt instead) orbits, the wheel zooms, **F** frames the selection. A click on part of an imported model, a prefab instance, a blockout piece or a **Ctrl+G** group selects the whole first; click again to select the part (the status bar says so; **File → Preferences → Click selects: Object** selects the part at once, as in Godot). Parts of plain parents and of hierarchy folders are picked directly, and locked objects (the lock icon on a hierarchy row) are never picked. The hierarchy scrolls to what you pick. |
 | **Inspector** (right) | The components of the selected entity: position, mesh, physics, script… Hover any label for an explanation. Click a number to type a new value. The link icon in front of **Scale** keeps the proportions (changing one axis scales all three; holding **Ctrl** does the same once). A card you fold stays folded on every object of that kind; rarely used options sit under **Advanced**. |
 | **Scene Settings** (right, second tab) | Sky, lighting, post-processing and gravity. |
 | **Assets** (bottom) | Your project's files. Double-click to open; drag them into the scene or onto inspector fields. Right-click a file to **Find usages**; sounds have a play button. **Delete** moves a file into the project's trash (`.ember/trash`, emptied after a week): **Undo** puts it back. |
@@ -56,12 +56,45 @@ slows down close to what you look at.
 
 **Building a level.** The **Place** strip under the Scene view (toolbar
 button, **B** places again) puts walls, walls with a door or window,
-platforms, ramps, stairs and lights where you click. Pieces arrive
-world-aligned; **.** (period) turns the next ones a quarter turn, and **Face
-camera** on the strip makes them rise away from you instead. A new piece goes
-to the end of the scene (or into the selected hierarchy folder) with a
-numbered name (`Wall (2)`), selected, and the Hierarchy scrolls to it; the
-Hierarchy's right-click **Create child** menu creates under an object. For exact moves press
+platforms, ramps, stairs and lights where you click. Pieces face away from
+you, so stairs and ramps climb away from the camera; **.** (period) turns the
+next ones a quarter turn, and turning off **Face camera** on the strip makes
+them arrive world-aligned. A new piece goes to the end of the scene (or into
+the selected hierarchy folder, where the next pieces you stamp follow it)
+with a numbered name (`Wall (2)`), selected, and the Hierarchy scrolls to it;
+**F2** names it at once (in the maximized Scene view, right in the floating
+inspector). The Hierarchy's right-click **Create child** menu creates under
+an object.
+
+Ramps and stairs are set by their **Height** (the rise) and **Length** (the
+run), with the pivot on the low edge, so a 1 m ramp placed on a 1 m platform's
+edge meets its top. Doors are 2.3 m high and the default player is 1.8 m tall,
+so it walks through them and up the default ramps and stairs. Blockout pieces
+and plain walls are parametric (sizes in the inspector, not scale) and use a
+world-space grid material whose 1 m squares stay square however a piece is
+stretched; drag a piece's arrow handles to lengthen it from either end.
+
+While you move pieces, **snap to objects** (the box toolbar button, **Tools →
+Toggle Snap to Objects**) pulls the moving piece's faces, edges and centre
+onto its neighbours' within a few pixels: a cyan outline shows the contact
+("X touching"), and a yellow line measures the gap to the nearest piece
+("0.50 m to Platform"). Hold **V** and drag to move a piece by the corner
+under the cursor onto another piece's corner (blockout pieces included).
+With the **Resize** tool (**T**), drag a face to move just that side, or
+**Shift+drag** a face to extrude a new block from it; after either, type an
+exact size in the field at the bottom left and press **Enter**.
+
+**Tools → Scatter Props** (or the brush on the Place strip) paints prefabs
+onto surfaces: tick the prefabs, set the radius, density, size range, random
+rotation and alignment to the surface, and drag; **Shift+drag** erases.
+Each stroke is one **Undo**, and the props go into a "Scatter: …" folder.
+A **prefab variant** (right-click a prefab in Assets → **Create variant**,
+or **Variant…** on a prefab instance in the inspector) is a new prefab that
+inherits everything from its base: change the variant freely, and later
+edits of the base still reach it and its instances.
+
+**Alt+drag** a move, rotate or scale gizmo handle to duplicate the selection
+and drag the copies (Shift+drag does the same with the move tool). For exact moves press
 **G** (grab), **Shift+E** (rotate) or **Shift+R** (scale) over the Scene
 view, then **X**, **Y** or **Z** to lock an axis (twice for the object's own
 axis), type a number such as `2` or `-90`, and **Enter** (or a click) to
@@ -106,7 +139,8 @@ overlay, "outliner" the hierarchy, "build" the export.
 **Help → Keyboard Shortcuts** lists all shortcuts and lets you change them:
 click a key to record a new one, **+** adds a second key, and a key that
 another command already uses asks before it moves. Presets make the editor
-feel like **Unity** (Ctrl+P plays) or **Godot** (F5 plays, F8 stops); each
+feel like **Unity** (Ctrl+P plays), **Godot** (F5 plays, F8 stops) or
+**Unreal** (Alt+P plays, Ctrl+W duplicates, End drops to the floor); each
 preset keeps its own changes, so trying another one loses nothing. Your
 changes are saved with your preferences and every menu shows the keys you
 chose. Ctrl+C, Ctrl+X and Ctrl+V are the system clipboard keys and cannot be

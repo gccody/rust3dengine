@@ -399,7 +399,7 @@ pub fn nearest_gap(moving: Aabb, neighbours: &[Aabb], a: usize) -> Option<(f32, 
 /// thresholds into distances). `None` behind the camera or for a
 /// degenerate viewport.
 pub fn world_per_pixel(cam: &CameraDesc, point: Vec3, viewport: Vec2) -> Option<f32> {
-    if !(viewport.y > 0.0) {
+    if viewport.y.is_nan() || viewport.y <= 0.0 {
         return None;
     }
     if let Some(h) = cam.ortho_half_height {

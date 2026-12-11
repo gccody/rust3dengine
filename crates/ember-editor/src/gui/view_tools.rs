@@ -51,6 +51,83 @@ impl MiddleDrag {
     }
 }
 
+/// The modifier that turns a left drag into an orbit and a right drag
+/// into a zoom (Unity, Unreal and Maya use Alt). Many Linux window
+/// managers take Alt+drag for moving windows; Ctrl+Alt or Shift+Alt keeps
+/// the one-handed orbit there. Alt+middle drag orbits whatever this is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OrbitModifier {
+    /// Alt (Unity, Unreal, Maya).
+    #[default]
+    Alt,
+    /// Ctrl+Alt.
+    CtrlAlt,
+    /// Shift+Alt.
+    ShiftAlt,
+}
+
+impl OrbitModifier {
+    /// Every choice, in menu order.
+    pub const ALL: [OrbitModifier; 3] = [
+        OrbitModifier::Alt,
+        OrbitModifier::CtrlAlt,
+        OrbitModifier::ShiftAlt,
+    ];
+
+    /// Display name (`"Ctrl+Alt"`).
+    pub fn label(self) -> &'static str {
+        match self {
+            OrbitModifier::Alt => "Alt",
+            OrbitModifier::CtrlAlt => "Ctrl+Alt",
+            OrbitModifier::ShiftAlt => "Shift+Alt",
+        }
+    }
+
+    /// Whether exactly this modifier combination is held.
+    pub fn held(self, m: Modifiers) -> bool {
+        m.alt
+            && match self {
+                OrbitModifier::Alt => !m.command && !m.shift,
+                OrbitModifier::CtrlAlt => m.command && !m.shift,
+                OrbitModifier::ShiftAlt => m.shift && !m.command,
+            }
+    }
+
+    /// The hint shown while it is held over the scene view without a drag
+    /// (the window manager may be about to take the drag).
+    pub fn hint(self) -> String {
+        format!(
+            "{}+drag orbits · if the window moves instead, use Alt+middle or Shift+middle drag, or choose another orbit modifier in Preferences › Scene View",
+            self.label()
+        )
+    }
+}
+
+/// Whether an Alt drag on a gizmo handle duplicates the selection in this
+/// gizmo mode: move, rotate and scale (Unreal); the resize tool's faces
+/// extrude with Shift instead.
+pub fn alt_duplicates(mode: crate::gizmo::GizmoMode) -> bool {
+    use crate::gizmo::GizmoMode;
+    matches!(
+        mode,
+        GizmoMode::Translate | GizmoMode::Rotate | GizmoMode::Scale
+    )
+}
+
+/// The handle a primary press grabs for an Alt+drag duplicate: the handle
+/// under the cursor when the press comes with Alt (no Ctrl) in a mode
+/// that duplicates; `None` leaves the press to the camera (orbit).
+pub fn alt_duplicate_press(
+    pressed: bool,
+    modifiers: Modifiers,
+    mode: crate::gizmo::GizmoMode,
+    handle: Option<crate::gizmo::Axis>,
+) -> Option<crate::gizmo::Axis> {
+    (pressed && modifiers.alt && !modifiers.command && alt_duplicates(mode))
+        .then_some(handle)
+        .flatten()
+}
+
 /// What a mouse drag in the scene view does to the camera.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavMode {
@@ -81,21 +158,24 @@ pub struct NavInput {
     pub shift: bool,
     /// Ctrl (Cmd) held.
     pub ctrl: bool,
+    /// The orbit modifier ([`OrbitModifier`], Alt by default) held.
+    pub orbit: bool,
 }
 
 /// The camera action for the buttons held: right drag flies (pans in an
-/// orthographic view, where looking around would leave it), Alt+left
-/// orbits, Alt+right zooms, and the middle button follows `scheme`.
+/// orthographic view, where looking around would leave it), the orbit
+/// modifier (Alt) with left orbits and with right zooms, and the middle
+/// button follows `scheme`.
 /// Alt+middle orbits in every scheme: many Linux window managers take
 /// Alt+left drag to move windows but leave Alt+middle alone.
 pub fn nav_mode(scheme: MiddleDrag, b: NavInput, ortho: bool) -> NavMode {
-    if b.secondary && !b.alt {
+    if b.secondary && !b.alt && !b.orbit {
         return if ortho { NavMode::Pan } else { NavMode::Fly };
     }
-    if b.alt && (b.primary || b.middle) {
+    if (b.orbit && b.primary) || (b.alt && b.middle) {
         return NavMode::Orbit;
     }
-    if b.alt && b.secondary {
+    if b.orbit && b.secondary {
         return NavMode::Zoom;
     }
     if b.middle {
@@ -110,13 +190,6 @@ pub fn nav_mode(scheme: MiddleDrag, b: NavInput, ortho: bool) -> NavMode {
     }
     NavMode::None
 }
-
-/// The hint shown while Alt is held over the scene view without a drag:
-/// on Linux desktops the window manager often takes Alt+left drag (the
-/// window moves instead of the camera), so it names the bindings that
-/// always reach the editor.
-pub const ALT_ORBIT_HINT: &str =
-    "Alt+drag orbits · if the window moves instead, use Alt+middle or Shift+middle drag";
 
 /// The point an orbit turns around: the centre of the selection's bounds
 /// when orbiting around the selection is on and that centre is in view,
@@ -633,6 +706,9 @@ pub struct ViewToolsState {
     pub placing: Option<super::place_palette::PaletteItem>,
     /// The piece last placed (B places it again).
     pub last_placed: Option<super::place_palette::PaletteItem>,
+    /// The object the last placement created: while it is still the
+    /// selection, the next placement goes into the same folder.
+    pub last_stamp: Option<EntityId>,
     /// Palette placement rounds to the grid (on by default).
     pub palette_free: bool,
     /// The primary selection seen last frame (selection changes reveal it).
@@ -652,6 +728,12 @@ pub struct ViewToolsState {
     pub last_resize: Option<super::brush_tools::LastResize>,
     /// The prop scatter brush.
     pub scatter: super::scatter_tool::ScatterToolState,
+    /// The gizmo handle under the cursor while Alt is held (last frame):
+    /// an Alt press there duplicates instead of orbiting.
+    pub alt_handle: Option<crate::gizmo::Axis>,
+    /// The handle an Alt press grabbed: the drag duplicates the selection
+    /// and moves the copies (Unreal's Alt+drag). Cleared on release.
+    pub alt_duplicate: Option<crate::gizmo::Axis>,
     /// The box a Shift+drag is extruding and the box it grows from.
     pub extruding: Option<(EntityId, EntityId)>,
     /// Where the scene view's context menu creates objects (the surface
@@ -1294,14 +1376,26 @@ mod tests {
         );
         let alt_left = held(|b| {
             b.alt = true;
+            b.orbit = true;
             b.primary = true;
         });
         assert_eq!(nav_mode(MiddleDrag::Pan, alt_left, false), NavMode::Orbit);
         let alt_right = held(|b| {
             b.alt = true;
+            b.orbit = true;
             b.secondary = true;
         });
         assert_eq!(nav_mode(MiddleDrag::Pan, alt_right, false), NavMode::Zoom);
+        // Alt alone while another orbit modifier is chosen: a left drag
+        // is no orbit (it is the gizmo's or the selection's).
+        let alt_only_left = held(|b| {
+            b.alt = true;
+            b.primary = true;
+        });
+        assert_eq!(
+            nav_mode(MiddleDrag::Pan, alt_only_left, false),
+            NavMode::None
+        );
         // Alt+middle orbits in both schemes (window managers rarely take it).
         let alt_mid = held(|b| {
             b.alt = true;
@@ -1332,6 +1426,56 @@ mod tests {
             nav_mode(MiddleDrag::Pan, NavInput::default(), false),
             NavMode::None
         );
+    }
+
+    #[test]
+    fn an_alt_press_on_a_handle_duplicates_instead_of_orbiting() {
+        use crate::gizmo::{Axis, GizmoMode};
+        let alt = Modifiers::ALT;
+        let on = Some(Axis::X);
+        assert_eq!(alt_duplicate_press(true, alt, GizmoMode::Translate, on), on);
+        assert_eq!(alt_duplicate_press(true, alt, GizmoMode::Rotate, on), on);
+        assert_eq!(alt_duplicate_press(true, alt, GizmoMode::Scale, on), on);
+        // Off a handle, without Alt, with Ctrl+Alt, in the resize tool or
+        // without a press: the camera's (or nothing).
+        assert_eq!(
+            alt_duplicate_press(true, alt, GizmoMode::Translate, None),
+            None
+        );
+        assert_eq!(
+            alt_duplicate_press(true, Modifiers::NONE, GizmoMode::Translate, on),
+            None
+        );
+        assert_eq!(
+            alt_duplicate_press(true, alt | Modifiers::COMMAND, GizmoMode::Translate, on),
+            None
+        );
+        assert_eq!(alt_duplicate_press(true, alt, GizmoMode::Resize, on), None);
+        assert_eq!(
+            alt_duplicate_press(false, alt, GizmoMode::Translate, on),
+            None
+        );
+    }
+
+    #[test]
+    fn the_orbit_modifier_is_matched_exactly() {
+        let m = |alt, command, shift| Modifiers {
+            alt,
+            command,
+            ctrl: command,
+            shift,
+            ..Default::default()
+        };
+        assert!(OrbitModifier::Alt.held(m(true, false, false)));
+        assert!(!OrbitModifier::Alt.held(m(true, true, false)));
+        assert!(!OrbitModifier::Alt.held(m(false, false, false)));
+        assert!(OrbitModifier::CtrlAlt.held(m(true, true, false)));
+        assert!(!OrbitModifier::CtrlAlt.held(m(true, false, false)));
+        assert!(OrbitModifier::ShiftAlt.held(m(true, false, true)));
+        assert!(!OrbitModifier::ShiftAlt.held(m(false, false, true)));
+        for o in OrbitModifier::ALL {
+            assert!(o.hint().starts_with(o.label()), "{o:?}");
+        }
     }
 
     #[test]

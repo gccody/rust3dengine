@@ -317,6 +317,9 @@ pub struct Prefs {
     pub direct_pick: bool,
     /// What a middle-button drag does in the scene view.
     pub middle_drag: super::view_tools::MiddleDrag,
+    /// The modifier for orbiting with a left drag (zooming with a right
+    /// drag) in the scene view.
+    pub orbit_modifier: super::view_tools::OrbitModifier,
     /// Recently opened projects (most recent first).
     pub recent_projects: Vec<PathBuf>,
     /// The export target chosen last (`linux`, `windows` or `macos`).
@@ -375,6 +378,7 @@ impl Default for Prefs {
             orbit_selection: true,
             direct_pick: false,
             middle_drag: super::view_tools::MiddleDrag::Pan,
+            orbit_modifier: super::view_tools::OrbitModifier::Alt,
             recent_projects: Vec::new(),
             export_target: None,
             export_players: BTreeMap::new(),

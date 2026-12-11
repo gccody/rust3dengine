@@ -50,6 +50,15 @@ pub fn visible(core: &EditorCore, ui: &UiState) -> bool {
             .is_some_and(|id| core.world.contains(id))
 }
 
+/// Does the panel show the name field of the rename in progress for `id`
+/// (F2 while the view is maximized and `id` is the selection)? The rename
+/// window over the view is not drawn then.
+pub fn hosts_rename(core: &EditorCore, ui: &UiState, id: EntityId) -> bool {
+    visible(core, ui)
+        && core.selection.primary() == Some(id)
+        && ui.renaming.as_ref().is_some_and(|r| r.0 == id)
+}
+
 /// Writes edited fields back as part of the long edit the panel keeps
 /// open while the user drags or types (one undo step per gesture).
 pub fn write(
@@ -122,6 +131,8 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rect: 
         .blockout
         .filter(|(p, _)| *p != id)
         .map(|(p, _)| core.world.name(p));
+    let renaming = hosts_rename(core, ui, id);
+    let mut rename = None;
     let max_h = (rect.height() - 16.0).max(80.0);
     let area_id = egui::Id::unique("mini_inspector");
     // The first frame only measures the panel (drawn invisibly): draw
@@ -136,42 +147,64 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rect: 
         .show(ctx, |a| {
             super::viewport::overlay_frame().show(a, |a| {
                 a.set_width(WIDTH);
-                egui::CollapsingHeader::new(
-                    RichText::new(format!("{}  {name}", icons::SLIDERS_HORIZONTAL)).strong(),
-                )
-                .id_salt("mini_inspector_header")
-                .default_open(true)
-                .show(a, |a| {
-                    egui::ScrollArea::vertical()
-                        .max_height(max_h - 40.0)
-                        .show(a, |a| {
-                            if let Some((_, b)) = &mut after.blockout {
-                                let what = blockout_ui::summary(&b.shape);
-                                let line = match &piece_name {
-                                    Some(p) => format!("{what} · part of {p}"),
-                                    None => what,
-                                };
-                                a.label(RichText::new(line).small().color(PALETTE.text_dim));
-                                blockout_ui::edit(a, id, b);
-                                a.separator();
-                            }
-                            let t = &mut after.transform;
-                            widgets::vec3_row(a, "Position", &mut t.translation, 0.02);
-                            let mut euler = t.euler_degrees();
-                            let e0 = euler;
-                            if widgets::vec3_row(a, "Rotation", &mut euler, 0.5) && euler != e0 {
-                                t.set_euler_degrees(euler);
-                            }
-                            let mut linked = ui.prefs.scale_linked;
-                            widgets::row(a, "Scale", |a| {
-                                widgets::scale_fields(a, &mut t.scale, &mut linked)
+                // F2: the name becomes a field in place (Enter renames,
+                // Esc cancels), the panel otherwise unchanged.
+                if renaming {
+                    a.horizontal(|a| {
+                        a.label(RichText::new(icons::PENCIL_SIMPLE).color(PALETTE.accent));
+                        rename = super::hierarchy::rename_field(a, ui, id);
+                    });
+                }
+                let rename_key = super::keymap::current(ctx)
+                    .primary(super::commands::Command::Rename)
+                    .map(|k| ctx.format_shortcut(&k));
+                let header = if renaming {
+                    RichText::new("Enter renames · Esc cancels")
+                        .small()
+                        .color(PALETTE.text_faint)
+                } else {
+                    RichText::new(format!("{}  {name}", icons::SLIDERS_HORIZONTAL)).strong()
+                };
+                let shown = egui::CollapsingHeader::new(header)
+                    .id_salt("mini_inspector_header")
+                    .default_open(true)
+                    .show(a, |a| {
+                        egui::ScrollArea::vertical()
+                            .max_height(max_h - 40.0)
+                            .show(a, |a| {
+                                if let Some((_, b)) = &mut after.blockout {
+                                    let what = blockout_ui::summary(&b.shape);
+                                    let line = match &piece_name {
+                                        Some(p) => format!("{what} · part of {p}"),
+                                        None => what,
+                                    };
+                                    a.label(RichText::new(line).small().color(PALETTE.text_dim));
+                                    blockout_ui::edit(a, id, b);
+                                    a.separator();
+                                }
+                                let t = &mut after.transform;
+                                widgets::vec3_row(a, "Position", &mut t.translation, 0.02);
+                                let mut euler = t.euler_degrees();
+                                let e0 = euler;
+                                if widgets::vec3_row(a, "Rotation", &mut euler, 0.5) && euler != e0
+                                {
+                                    t.set_euler_degrees(euler);
+                                }
+                                let mut linked = ui.prefs.scale_linked;
+                                widgets::row(a, "Scale", |a| {
+                                    widgets::scale_fields(a, &mut t.scale, &mut linked)
+                                });
+                                if linked != ui.prefs.scale_linked {
+                                    ui.prefs.scale_linked = linked;
+                                    ui.prefs_dirty = true;
+                                }
                             });
-                            if linked != ui.prefs.scale_linked {
-                                ui.prefs.scale_linked = linked;
-                                ui.prefs_dirty = true;
-                            }
-                        });
-                });
+                    });
+                if let Some(k) = rename_key
+                    && !renaming
+                {
+                    shown.header_response.on_hover_text(format!("{k} renames"));
+                }
                 a.label(
                     RichText::new("Shift+Space restores the panels")
                         .small()
@@ -180,6 +213,9 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rect: 
             });
         });
     super::focus::record_scene_overlay(ui, area.response.layer_id);
+    if renaming {
+        super::hierarchy::finish_rename(core, ui, id, rename);
+    }
     write(core, ui, id, before, after);
 }
 

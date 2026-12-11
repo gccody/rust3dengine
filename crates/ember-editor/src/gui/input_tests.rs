@@ -904,11 +904,7 @@ fn a_held_game_key_never_types_into_the_script_a_breakpoint_opens() {
 #[test]
 fn f5_continues_from_a_breakpoint_in_every_preset() {
     use super::keymap::KeymapPreset;
-    for preset in [
-        KeymapPreset::Ember,
-        KeymapPreset::Unity,
-        KeymapPreset::Godot,
-    ] {
+    for preset in KeymapPreset::ALL {
         let mut h = game_with_breakpoint();
         h.ui.prefs.keymap.switch_preset(preset);
         h.idle();
@@ -1351,4 +1347,22 @@ fn the_gutter_menu_makes_conditional_breakpoints_and_logpoints() {
         "{:?}",
         h.texts()
     );
+}
+
+#[test]
+fn play_from_here_by_its_shortcut_hands_the_keys_to_the_game_at_once() {
+    let mut h = Harness::new();
+    h.core.set_audio_enabled(false);
+    let centre = h.ui.viewport_rect.center();
+    h.hover(centre);
+    h.key(Key::F5, Modifiers::COMMAND | Modifiers::SHIFT);
+    h.idle();
+    assert!(h.core.is_playing());
+    assert!(h.ui.game_input, "no click into the view needed");
+    // The next key is the game's, not the editor's Move tool.
+    let mode = h.ui.gizmo_mode;
+    h.burst(held(Key::W, "w", false));
+    assert!(game_key_down(&h), "W reached the game");
+    assert_eq!(h.ui.gizmo_mode, mode);
+    h.burst(vec![key_up(Key::W)]);
 }

@@ -358,6 +358,17 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let navigating_here = (response.dragged() || response.hovered())
         && ui.view_tools.modal.is_none()
         && !ui.view_tools.modal_release;
+    // Alt+drag on a gizmo handle duplicates the selection and drags the
+    // copies (Unreal) instead of orbiting: decided at the press, from the
+    // handle under the cursor.
+    if ctx.input(|i| i.pointer.primary_pressed()) && response.hovered() {
+        ui.view_tools.alt_duplicate = view_tools::alt_duplicate_press(
+            true,
+            modifiers,
+            ui.gizmo_mode,
+            ui.view_tools.alt_handle,
+        );
+    }
     let nav = if navigating_here {
         view_tools::nav_mode(
             ui.prefs.middle_drag,
@@ -368,6 +379,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 alt: modifiers.alt,
                 shift: modifiers.shift,
                 ctrl: modifiers.command,
+                orbit: ui.prefs.orbit_modifier.held(modifiers)
+                    && ui.view_tools.alt_duplicate.is_none(),
             },
             core.editor_camera.ortho,
         )
@@ -385,13 +398,23 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         && response.hovered()
         && !(primary || secondary || middle)
     {
-        badge(
-            u.painter(),
-            rect,
-            ui.view.stats,
-            view_tools::ALT_ORBIT_HINT,
-            PALETTE.accent,
-        );
+        if ui.view_tools.alt_handle.is_some() {
+            badge(
+                u.painter(),
+                rect,
+                ui.view.stats,
+                "Alt+drag duplicates the selection and moves the copies",
+                PALETTE.accent,
+            );
+        } else if ui.prefs.orbit_modifier.held(modifiers) {
+            badge(
+                u.painter(),
+                rect,
+                ui.view.stats,
+                &ui.prefs.orbit_modifier.hint(),
+                PALETTE.accent,
+            );
+        }
     }
     match nav {
         NavMode::Fly => {
@@ -575,14 +598,17 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         )
     };
     ui.hovered_axis = None;
+    // With Alt the handles still highlight where an Alt+drag duplicates.
+    let alt_dup_mode = !playing && view_tools::alt_duplicates(ui.gizmo_mode);
     if let (Some((_, g)), Some(p)) = (&gizmo, pointer)
         && ui.drag.is_none()
         && ui.marquee.is_none()
-        && !modifiers.alt
+        && (!modifiers.alt || (alt_dup_mode && !modifiers.command && nav == NavMode::None))
         && !tool_busy
     {
         ui.hovered_axis = g.hit(&cam, size, to_local(p));
     }
+    ui.view_tools.alt_handle = ui.hovered_axis.filter(|_| modifiers.alt);
     // Remember the handle under the cursor at the moment the button went
     // down: by the time egui reports a drag the cursor has moved a few
     // pixels and may already be off a thin axis line.
@@ -632,8 +658,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     ui.level.surface_hold =
         !modifiers.command && scene_keys && ctx.input(|i| i.key_down(egui::Key::S));
     let vertex_grab = level_tools::starts_vertex_drag(vertex_key, ui.gizmo_mode, gizmo.is_some());
+    let alt_duplicate = ui.view_tools.alt_duplicate;
     let grab_axis = if vertex_grab {
         Some(Axis::Center)
+    } else if alt_duplicate.is_some() {
+        alt_duplicate
     } else {
         ui.press_axis.or(ui.hovered_axis)
     };
@@ -642,7 +671,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let flick = ui.press_axis.is_some() && ui.drag.is_none() && flicked(&ctx, ui, pointer);
     if press_ok
         && (response.drag_started_by(egui::PointerButton::Primary) || flick)
-        && !modifiers.alt
+        && (!modifiers.alt || alt_duplicate.is_some())
         && !tool_busy
         && let (Some((pid, g)), Some(axis), Some(p)) = (
             gizmo,
@@ -669,9 +698,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             ids = vec![copy];
             g = g.with_bounds(Some(bounds));
         }
-        // Shift+drag duplicates the selection and drags the copies (like
-        // Alt-drag in Unreal or Ctrl-drag in Blender).
-        if modifiers.shift && ui.gizmo_mode == GizmoMode::Translate {
+        // Shift+drag (move tool) and Alt+drag (move, rotate, scale) on a
+        // handle duplicate the selection and drag the copies, like Alt-drag
+        // in Unreal or Ctrl-drag in Blender.
+        if (modifiers.shift && ui.gizmo_mode == GizmoMode::Translate) || alt_duplicate.is_some() {
             match core.duplicate_entities(&ids) {
                 Ok(copies) => {
                     core.selection.set_many(copies.iter().rev().copied());
@@ -845,6 +875,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
     if !primary && ui.drag.is_none() {
         ui.press_axis = None;
+        ui.view_tools.alt_duplicate = None;
     }
     // The S / V tip shows on the move tool's centre handle until the user
     // has dropped something with S or V (never after, never as a toast

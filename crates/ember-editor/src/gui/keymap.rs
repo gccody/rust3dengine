@@ -3,8 +3,8 @@
 //! Every shortcut — the global shortcut handler, menu entries, the command
 //! palette, tooltips and the shortcut editor — reads its keys from one
 //! [`Keymap`], so remapping a command in Preferences changes it everywhere at
-//! once. A keymap is a *preset* (Ember's own defaults, or the bindings Unity
-//! and Godot users have in their fingers) plus the user's per-command
+//! once. A keymap is a *preset* (Ember's own defaults, or the bindings Unity,
+//! Godot and Unreal users have in their fingers) plus the user's per-command
 //! overrides, stored in the editor preferences as readable text
 //! (`"Ctrl+Shift+S"`) under a stable command id (`"save_as"`).
 //!
@@ -40,14 +40,18 @@ pub enum KeymapPreset {
     /// Godot: F5 plays, F7 pauses, F8 stops, T toggles local space, Y snap,
     /// Ctrl+Shift+P opens the command palette.
     Godot,
+    /// Unreal: Alt+P plays, Ctrl+W (and Ctrl+D) duplicates, End drops to
+    /// the floor, Ctrl+` toggles local space, Ctrl+P searches commands.
+    Unreal,
 }
 
 impl KeymapPreset {
     /// Every preset, in menu order.
-    pub const ALL: [KeymapPreset; 3] = [
+    pub const ALL: [KeymapPreset; 4] = [
         KeymapPreset::Ember,
         KeymapPreset::Unity,
         KeymapPreset::Godot,
+        KeymapPreset::Unreal,
     ];
 
     /// The preset with this stored name (any case); `None` for a name this
@@ -69,6 +73,7 @@ impl KeymapPreset {
             KeymapPreset::Ember => "Ember (default)",
             KeymapPreset::Unity => "Unity",
             KeymapPreset::Godot => "Godot",
+            KeymapPreset::Unreal => "Unreal",
         }
     }
 
@@ -83,6 +88,9 @@ impl KeymapPreset {
             }
             KeymapPreset::Godot => {
                 "F5 plays, F7 pauses, F8 stops, T toggles local space, Y snaps, Ctrl+Shift+P palette"
+            }
+            KeymapPreset::Unreal => {
+                "Alt+P plays, W/E/R tools, F focuses, End drops to the floor, Ctrl+W duplicates, Alt+drag a gizmo copies"
             }
         }
     }
@@ -424,6 +432,18 @@ pub fn preset_bindings(preset: KeymapPreset, cmd: Command) -> Vec<KeyboardShortc
             Command::ToggleSpace => vec![k(none, Key::T)],
             Command::ToolResize => Vec::new(),
             Command::ToggleSnap => vec![k(none, Key::Y)],
+            _ => ember_bindings(cmd),
+        },
+        KeymapPreset::Unreal => match cmd {
+            // Play In Editor. Esc (Unreal's stop) stays the game's: games
+            // open their pause menus with it.
+            Command::PlayToggle => vec![k(Modifiers::ALT, Key::P)],
+            Command::Duplicate => vec![k(ctrl, Key::W), k(ctrl, Key::D)],
+            // Ctrl+W duplicates; tabs close with Ctrl+F4 as in Unreal.
+            Command::CloseTab => vec![k(ctrl, Key::F4)],
+            Command::ToggleSpace => vec![k(ctrl, Key::Backtick)],
+            // Unreal's Ctrl+P finds assets; the palette finds those too.
+            Command::Palette => vec![k(ctrl, Key::P), k(ctrl, Key::K)],
             _ => ember_bindings(cmd),
         },
     }
@@ -956,6 +976,52 @@ mod tests {
             !unity
                 .bindings(Command::PlayToggle)
                 .contains(&KeyboardShortcut::new(Modifiers::NONE, Key::F5))
+        );
+        let unreal = Keymap::new(&KeymapPrefs {
+            preset: KeymapPreset::Unreal,
+            ..Default::default()
+        });
+        let ks = KeyboardShortcut::new;
+        assert_eq!(
+            unreal.primary(Command::PlayToggle),
+            Some(ks(Modifiers::ALT, Key::P))
+        );
+        assert!(
+            unreal
+                .bindings(Command::Duplicate)
+                .contains(&ks(Modifiers::COMMAND, Key::W))
+        );
+        assert!(
+            unreal
+                .bindings(Command::Duplicate)
+                .contains(&ks(Modifiers::COMMAND, Key::D))
+        );
+        assert_eq!(
+            unreal.primary(Command::DropToFloor),
+            Some(ks(Modifiers::NONE, Key::End))
+        );
+        assert_eq!(
+            unreal.primary(Command::Frame),
+            Some(ks(Modifiers::NONE, Key::F))
+        );
+        for (cmd, key) in [
+            (Command::ToolMove, Key::W),
+            (Command::ToolRotate, Key::E),
+            (Command::ToolScale, Key::R),
+        ] {
+            assert_eq!(
+                unreal.primary(cmd),
+                Some(ks(Modifiers::NONE, key)),
+                "{cmd:?}"
+            );
+        }
+        assert_eq!(
+            unreal.primary(Command::ToggleSpace),
+            Some(ks(Modifiers::COMMAND, Key::Backtick))
+        );
+        assert_eq!(
+            KeymapPreset::from_name("unreal"),
+            Some(KeymapPreset::Unreal)
         );
         let ember = Keymap::default();
         assert_eq!(

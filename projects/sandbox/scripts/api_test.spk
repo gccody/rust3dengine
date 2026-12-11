@@ -267,6 +267,10 @@ fn on_start() {
     let blank = world.spawn("Blank")
     blank.set_mesh("cube")
     check(blank.has_component("mesh_renderer"), "set_mesh")
+    let wedge = world.spawn("Wedge")
+    wedge.set_mesh("wedge")
+    check(wedge.has_component("mesh_renderer"), "set_mesh wedge")
+    world.destroy(wedge)
     blank.visible = false
     blank.alpha = 0.4
     check(not blank.transparent and blank.alpha_mode == "opaque", "alpha < 1 keeps opaque")

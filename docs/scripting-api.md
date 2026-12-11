@@ -258,7 +258,7 @@ nothing matches; check with `e.valid()`.
 | `apply_force(f: vec3)` | | Continuous force for the next physics step. Forces, torques and impulses all act at the next step (reading `velocity` right after an impulse still shows the old value). |
 | `apply_impulse(i: vec3)` | | Instant velocity change × mass. |
 | `apply_torque(t: vec3)` / `apply_torque_impulse(t: vec3)` | | Rotational equivalents. |
-| `set_mesh(shape: str)` | | Primitive mesh: `cube`, `sphere`, `plane`, `cylinder`, `capsule`, `cone`. |
+| `set_mesh(shape: str)` | | Primitive mesh: `cube`, `sphere`, `plane`, `cylinder`, `capsule`, `cone`, `wedge` (a solid ramp rising along +Z; `ramp` works too). |
 | `add_rigid_body(kind: str)` | | `dynamic`, `fixed`, `kinematic`, `kinematic_velocity`. |
 | `add_box_collider(half_extents: vec3)` | | |
 | `add_sphere_collider(radius: float)` | | |

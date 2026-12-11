@@ -309,14 +309,18 @@ pub fn rename_frame(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState
         }
         return;
     }
+    // The maximized view's mini inspector shows the name: it takes the
+    // field (see `mini_inspector::show`).
+    if super::mini_inspector::hosts_rename(core, ui, id) {
+        return;
+    }
     let view = ui.viewport_rect;
     let anchor = if view.is_positive() {
         Pos2::new(view.center().x, view.min.y + 36.0)
     } else {
         ctx.content_rect().center()
     };
-    let mut commit = None;
-    let mut cancel = false;
+    let mut outcome = None;
     egui::Area::new(egui::Id::unique("rename_popup"))
         .order(egui::Order::Foreground)
         .pivot(Align2::CENTER_TOP)
@@ -330,24 +334,7 @@ pub fn rename_frame(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState
                         RichText::new(format!("{}  Rename", icons::PENCIL_SIMPLE))
                             .color(PALETTE.text_dim),
                     );
-                    if let Some((_, text)) = &mut ui.renaming {
-                        let te = a.add(
-                            egui::TextEdit::singleline(text)
-                                .id(egui::Id::unique(("rename_popup_field", id.0)))
-                                .desired_width(f32::INFINITY),
-                        );
-                        if !te.has_focus() && !te.lost_focus() {
-                            let len = text.chars().count();
-                            super::dialogs::autofocus(a, &te, Some(0..len));
-                        }
-                        if te.lost_focus() {
-                            if a.input(|i| i.key_pressed(egui::Key::Escape)) {
-                                cancel = true;
-                            } else {
-                                commit = Some(text.clone());
-                            }
-                        }
-                    }
+                    outcome = rename_field(a, ui, id);
                     a.label(
                         RichText::new("Enter renames · Esc cancels")
                             .small()
@@ -355,13 +342,51 @@ pub fn rename_frame(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState
                     );
                 });
         });
-    if cancel {
-        ui.renaming = None;
-    } else if let Some(name) = commit {
-        ui.renaming = None;
-        if !name.trim().is_empty() && name.trim() != core.active_world().name(id) {
-            let r = core.rename_entity(id, &name);
-            ui.report(r, |_| String::new());
+    finish_rename(core, ui, id, outcome);
+}
+
+/// The outcome of a rename field this frame: `Some(Some(name))` commits,
+/// `Some(None)` cancels.
+pub type RenameOutcome = Option<Option<String>>;
+
+/// The focused name field of the rename in progress (`ui.renaming`) for
+/// `id`, all text selected when it appears.
+pub fn rename_field(a: &mut Ui, ui: &mut UiState, id: EntityId) -> RenameOutcome {
+    let (_, text) = ui.renaming.as_mut()?;
+    let te = a.add(
+        egui::TextEdit::singleline(text)
+            .id(egui::Id::unique(("rename_popup_field", id.0)))
+            .desired_width(f32::INFINITY),
+    );
+    if !te.has_focus() && !te.lost_focus() {
+        let len = text.chars().count();
+        super::dialogs::autofocus(a, &te, Some(0..len));
+    }
+    if te.lost_focus() {
+        if a.input(|i| i.key_pressed(egui::Key::Escape)) {
+            return Some(None);
+        }
+        return Some(Some(text.clone()));
+    }
+    None
+}
+
+/// Applies a rename field's outcome (one undo step when the name changed).
+pub fn finish_rename(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    id: EntityId,
+    outcome: RenameOutcome,
+) {
+    match outcome {
+        None => {}
+        Some(None) => ui.renaming = None,
+        Some(Some(name)) => {
+            ui.renaming = None;
+            if !name.trim().is_empty() && name.trim() != core.active_world().name(id) {
+                let r = core.rename_entity(id, &name);
+                ui.report(r, |_| String::new());
+            }
         }
     }
     if ui.renaming.is_none() {

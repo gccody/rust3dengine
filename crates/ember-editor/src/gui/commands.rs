@@ -2910,7 +2910,7 @@ pub fn play_from_spot(core: &mut EditorCore, ui: &mut UiState, spot: Vec3) {
     let r = core.start_play_from(spot);
     match ui.report(r, |_| String::new()) {
         Some(Some(_)) => ui.status(format!(
-            "Playing from ({:.1}, {:.1}, {:.1})",
+            "Playing from ({:.1}, {:.1}, {:.1}) · the game has the keyboard and mouse (Shift+Esc releases them)",
             spot.x, spot.y, spot.z
         )),
         Some(None) => ui.status(
@@ -2920,6 +2920,9 @@ pub fn play_from_spot(core: &mut EditorCore, ui: &mut UiState, spot: Vec3) {
         None => return,
     }
     ui.focus_tab(Tab::Scene);
+    // Playing from a spot is for trying it out at once: the game takes
+    // the keyboard and mouse without a click into the view first.
+    super::viewport::capture_game_input(core, ui);
 }
 
 /// Handles an asset dropped onto the scene (viewport, hierarchy) or an

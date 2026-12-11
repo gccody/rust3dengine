@@ -363,3 +363,135 @@ fn the_scene_context_menu_keeps_its_labels_on_one_line() {
         "Paste as Child wraps: {paste:?} vs {line:?}"
     );
 }
+
+/// An Alt-held primary drag from `from` to `to` (Alt down first, like a hand).
+fn alt_drag(h: &mut Harness, from: Pos2, to: Pos2) {
+    let alt = Modifiers::ALT;
+    h.frame(vec![
+        Event::ModifiersChanged(alt),
+        Event::PointerMoved(from),
+    ]);
+    h.frame(vec![Event::PointerButton {
+        pos: from,
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: alt,
+    }]);
+    for i in 1..=6 {
+        let p = from + (to - from) * (i as f32 / 6.0);
+        h.frame(vec![Event::PointerMoved(p)]);
+    }
+    h.frame(vec![Event::PointerButton {
+        pos: to,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: alt,
+    }]);
+    h.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+}
+
+#[test]
+fn alt_drag_on_a_gizmo_handle_duplicates_and_elsewhere_orbits() {
+    let mut h = Harness::with_screen(LAPTOP);
+    let id = h.core.create_entity("Wall", None, None).unwrap();
+    h.core.selection.set(Some(id));
+    h.idle();
+    h.idle();
+    let count = h.core.world.len();
+    let (p, dir) = x_arrow(&h, Vec3::ZERO, 70.0);
+    let undo = h.core.history.undo_len();
+    alt_drag(&mut h, p, p + dir * 80.0);
+    // A copy, selected and moved along X; the original stays put.
+    assert_eq!(
+        h.core.world.len(),
+        count + 1,
+        "Alt+drag on the arrow duplicated"
+    );
+    let copy = h.core.selection.primary().unwrap();
+    assert_ne!(copy, id);
+    assert!(h.core.world.name(copy).starts_with("Wall"));
+    assert!(h.core.world.global_transform(copy).translation().x > 0.1);
+    assert_eq!(h.core.world.global_transform(id).translation().x, 0.0);
+    assert!(h.core.history.undo_len() > undo);
+    assert!(!h.core.is_editing());
+    // Alt+drag on empty space orbits the camera and copies nothing.
+    let count = h.core.world.len();
+    let eye = h.core.editor_camera.eye();
+    let rect = h.ui.viewport_rect;
+    let empty = Pos2::new(rect.min.x + 30.0, rect.max.y - 60.0);
+    alt_drag(&mut h, empty, empty + egui::vec2(120.0, 0.0));
+    assert_eq!(h.core.world.len(), count);
+    assert_ne!(h.core.editor_camera.eye(), eye, "the camera orbited");
+}
+
+/// Places a wall from the Place strip at the view's centre (armed, one
+/// click) and returns it.
+fn place_wall(h: &mut Harness) -> ember_runtime::core::EntityId {
+    super::place_palette::arm(
+        &mut h.ui,
+        Some(super::place_palette::PaletteItem::Preset("Wall")),
+    );
+    let centre = h.ui.viewport_rect.center();
+    h.click(centre);
+    h.idle();
+    let id = h
+        .core
+        .selection
+        .primary()
+        .expect("the placed wall is selected");
+    assert!(h.core.world.name(id).starts_with("Wall"));
+    id
+}
+
+#[test]
+fn f2_renames_a_piece_right_after_placing_it() {
+    let mut h = laptop();
+    let id = place_wall(&mut h);
+    assert!(h.ui.view_tools.placing.is_some(), "still placing walls");
+    let status =
+        h.ui.status
+            .as_ref()
+            .map(|s| s.0.clone())
+            .unwrap_or_default();
+    assert!(status.ends_with("· F2 renames"), "{status}");
+    h.key(egui::Key::F2, Modifiers::NONE);
+    h.idle();
+    assert_eq!(
+        h.ui.renaming.as_ref().map(|r| r.0),
+        Some(id),
+        "F2 renames at once"
+    );
+    h.type_text("North Wall");
+    h.key(egui::Key::Enter, Modifiers::NONE);
+    h.idle();
+    assert_eq!(h.core.world.name(id), "North Wall");
+}
+
+#[test]
+fn in_the_maximized_view_f2_renames_in_the_mini_inspector() {
+    let mut h = laptop();
+    let centre = h.ui.viewport_rect.center();
+    h.hover(centre);
+    h.key(egui::Key::Space, Modifiers::SHIFT);
+    h.idle();
+    assert!(h.ui.maximized.is_some());
+    let id = place_wall(&mut h);
+    h.key(egui::Key::F2, Modifiers::NONE);
+    h.idle();
+    h.idle();
+    // The name field is the mini inspector's (top left), not a window.
+    let field = h.find("Wall").expect("the name in the mini inspector");
+    let view = h.ui.viewport_rect;
+    assert!(
+        field.min.x < view.min.x + super::mini_inspector::WIDTH + 20.0,
+        "{field:?}"
+    );
+    assert!(field.min.y < view.min.y + 60.0, "{field:?}");
+    let window_title = format!("{}  Rename", super::icons::PENCIL_SIMPLE);
+    assert!(h.find(&window_title).is_none(), "no rename window");
+    h.type_text("Gate");
+    h.key(egui::Key::Enter, Modifiers::NONE);
+    h.idle();
+    assert_eq!(h.core.world.name(id), "Gate");
+    assert!(h.ui.renaming.is_none());
+}

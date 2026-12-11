@@ -1025,6 +1025,22 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                             changed
                         },
                     );
+                    c |= widgets::row_with_tip(
+                        u,
+                        "Orbit modifier",
+                        Some(
+                            "Held with a left drag to orbit, with a right drag to zoom (Alt in Unity and Unreal). If your window manager moves the window on Alt+drag, choose Ctrl+Alt or Shift+Alt. Alt+middle drag orbits with any choice.",
+                        ),
+                        |u| {
+                            let mut changed = false;
+                            for o in super::view_tools::OrbitModifier::ALL {
+                                changed |= u
+                                    .radio_value(&mut ui.prefs.orbit_modifier, o, o.label())
+                                    .changed();
+                            }
+                            changed
+                        },
+                    );
                     c |= widgets::bool_row(u, "Orbit around selection", &mut ui.prefs.orbit_selection);
                     c |= widgets::row_with_tip(
                         u,

@@ -11,12 +11,13 @@
 //! the same presets as the Create menus ([`super::commands`]) and the same
 //! prefab placement as RPC ([`EditorCore::place_prefab_in`]).
 //!
-//! Pieces arrive world-aligned (their local axes along the world's), so
-//! typed sizes stretch the axis one expects; the Rotate Placement key (`.`)
-//! turns the next pieces a quarter turn, and a preference makes them face
-//! away from the camera instead. New pieces go to the end of the scene
-//! root (or into a selected hierarchy folder) with numbered names (see
-//! [`crate::core::placement`]).
+//! Pieces face away from the camera (snapped to a quarter turn), so stairs
+//! and ramps climb away from the viewer as one expects; the Rotate
+//! Placement key (`.`) turns the next pieces a quarter turn, and turning
+//! **Face camera** off on the strip makes them arrive world-aligned. New
+//! pieces go to the end of the scene root (or into a selected hierarchy
+//! folder, where a run of stamps stays: [`stamp_nest`]) with numbered
+//! names (see [`crate::core::placement`]).
 //!
 //! The strip has a band of its own along the bottom of the scene tab
 //! ([`strip_height`]): it never covers the bottom of the image.
@@ -34,6 +35,7 @@ use super::widgets;
 use crate::camera::{screen_ray, world_to_screen};
 use crate::core::EditorCore;
 use crate::core::SurfaceHit;
+use crate::core::placement::Nest;
 
 /// Where a preset is created: the point it stands on and its yaw.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -101,8 +103,7 @@ pub fn bottom_clearance(_palette_open: bool) -> f32 {
 
 /// The yaw new pieces get: the Rotate Placement turns
 /// ([`super::view_tools::ViewToolsState::place_yaw`]), added to the
-/// camera-facing yaw when the "face the camera" preference is on (else
-/// world-aligned). Radians, canonical in (-π, π].
+/// camera-facing yaw unless the "world-aligned" preference is on. Radians, canonical in (-π, π].
 pub fn placement_yaw(core: &EditorCore, ui: &UiState) -> f32 {
     let base = if !ui.prefs.place_world_aligned {
         facing_yaw(&core.editor_camera)
@@ -242,11 +243,10 @@ pub fn placement_under(
     })
 }
 
-/// Places `item` on `hit`: presets stand on the point world-aligned (see
-/// [`placement_yaw`]), prefabs rest on the surface turned by the placement
+/// Places `item` on `hit`: presets stand on the point turned by
+/// [`placement_yaw`], prefabs rest on the surface turned by the placement
 /// turns. The new object goes to the end of the scene root (or into a
-/// selected hierarchy folder; [`EditorCore::placement_nest`]) under a
-/// numbered name.
+/// selected hierarchy folder; [`stamp_nest`]) under a numbered name.
 /// Selects, reveals and returns it (one undo step); errors go to the
 /// status bar.
 pub fn place(
@@ -259,7 +259,7 @@ pub fn place(
         ui.status("Stop the game to place objects");
         return None;
     }
-    let nest = core.placement_nest();
+    let nest = stamp_nest(core, ui);
     let yaw = placement_yaw(core, ui);
     let id = match item {
         PaletteItem::Preset(name) => {
@@ -280,7 +280,50 @@ pub fn place(
         }
     };
     ui.view_tools.last_placed = Some(item.clone());
+    ui.view_tools.last_stamp = Some(id);
+    rename_hint(ui);
     Some(id)
+}
+
+/// Where the next placement goes: the Create rule (into the selected
+/// hierarchy folder, else the scene root), carried through a run of
+/// stamps: each placement selects the new piece, so while the selection
+/// is still the piece placed last, the next one joins it in its folder
+/// (Unreal's current folder) instead of falling back to the root.
+pub fn stamp_nest(core: &EditorCore, ui: &UiState) -> Nest {
+    let nest = core.placement_nest();
+    if nest != Nest::ROOT {
+        return nest;
+    }
+    let world = core.active_world();
+    let folder = ui
+        .view_tools
+        .last_stamp
+        .filter(|&id| core.selection.primary() == Some(id) && core.selection.len() == 1)
+        .filter(|&id| world.contains(id))
+        .and_then(|id| world.parent(id))
+        .filter(|&p| world.is_folder(p) && world.is_active(p));
+    match folder {
+        Some(f) => Nest {
+            parent: Some(f),
+            index: None,
+        },
+        None => nest,
+    }
+}
+
+/// Adds the rename key to the status line of a placement ("Placed Crate ·
+/// F2 renames"): naming pieces as they go in is one key away, without a
+/// field that would take the keys meant for the scene.
+fn rename_hint(ui: &mut UiState) {
+    let key = super::keymap::Keymap::new(&ui.prefs.keymap)
+        .primary(commands::Command::Rename)
+        .map(|k| super::keymap::format_binding(&k));
+    if let (Some(key), Some((msg, false, _))) = (key, &mut ui.status)
+        && !msg.contains("renames")
+    {
+        msg.push_str(&format!(" · {key} renames"));
+    }
 }
 
 /// Places the armed (or last placed) piece under the mouse cursor (the B
@@ -877,6 +920,83 @@ mod tests {
         .unwrap();
         let p = core.world.global_transform(floor).translation();
         assert!(p.abs_diff_eq(Vec3::new(0.0, 0.5, 4.0), 1e-4), "{p}");
+    }
+
+    #[test]
+    fn stamps_go_into_the_selected_folder_and_stay_there() {
+        let (_d, mut core) = project();
+        let mut ui = UiState::default();
+        let crate_id = core.create_entity("Crate", None, None).unwrap();
+        let path = core
+            .create_prefab(crate_id, "prefabs/crate.prefab.ron")
+            .unwrap();
+        let folder = core.create_scene_folder("Props", None, &[]).unwrap();
+        // Nothing selected: the scene root.
+        core.selection.set(None);
+        let free = place(
+            &mut core,
+            &mut ui,
+            &PaletteItem::Preset("Wall"),
+            &ground_hit(Vec3::new(9.0, 0.0, 0.0)),
+        )
+        .unwrap();
+        assert_eq!(core.world.parent(free), None);
+        // A selected folder receives the placement (the Create rule), and
+        // a run of stamps stays in it though each selects its new piece.
+        core.selection.set(Some(folder));
+        let mut placed = Vec::new();
+        for (i, item) in [
+            PaletteItem::Preset("Wall"),
+            PaletteItem::Prefab(path.clone()),
+            PaletteItem::Prefab(path.clone()),
+            PaletteItem::Preset("Ramp"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let id = place(
+                &mut core,
+                &mut ui,
+                item,
+                &ground_hit(Vec3::new(i as f32 * 3.0, 0.0, 5.0)),
+            )
+            .unwrap();
+            assert_eq!(core.selection.primary(), Some(id));
+            assert_eq!(core.world.parent(id), Some(folder), "{item:?}");
+            placed.push(id);
+        }
+        // The prefab stamps are linked instances inside the folder, where
+        // they were placed (the folder sits at the origin).
+        let inst = placed[1];
+        assert!(core.prefab_info(inst).is_some_and(|m| m.is_root));
+        let p = core.world.global_transform(placed[2]).translation();
+        assert!((p.x - 6.0).abs() < 1e-3 && (p.z - 5.0).abs() < 1e-3, "{p}");
+        // Selecting something else ends the run: back to the root.
+        core.selection.set(Some(free));
+        let next = place(
+            &mut core,
+            &mut ui,
+            &PaletteItem::Preset("Wall"),
+            &ground_hit(Vec3::new(0.0, 0.0, -6.0)),
+        )
+        .unwrap();
+        assert_eq!(core.world.parent(next), None);
+        // A hidden folder takes nothing (its pieces would be invisible).
+        core.edit("hide", |w, _| {
+            w.insert(folder, ember_runtime::core::Inactive {})
+                .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))
+        })
+        .unwrap();
+        core.selection.set(Some(placed[3]));
+        ui.view_tools.last_stamp = Some(placed[3]);
+        let hidden = place(
+            &mut core,
+            &mut ui,
+            &PaletteItem::Preset("Wall"),
+            &ground_hit(Vec3::new(0.0, 0.0, -9.0)),
+        )
+        .unwrap();
+        assert_eq!(core.world.parent(hidden), None);
     }
 
     #[test]
