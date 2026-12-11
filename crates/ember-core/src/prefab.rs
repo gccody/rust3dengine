@@ -2399,7 +2399,9 @@ fn diff_records(
                     for (path, v) in leaves.iter_mut() {
                         normalize_floats(v, kind, last_segment(path));
                     }
-                    ov.set.insert(kind.name().to_string(), leaves);
+                    if !leaves.is_empty() {
+                        ov.set.insert(kind.name().to_string(), leaves);
+                    }
                 }
             }
             (Some(_), None) => {
@@ -2454,8 +2456,31 @@ fn is_keyed_map_entry(kind: ComponentKind, path: &str) -> bool {
     segments.len() == 2 && is_keyed_map(kind, &escape_segment(&segments[0]))
 }
 
+/// Do two JSON values differ only by float rounding? Numbers within a
+/// millionth (relative) of each other are equal: placing an instance under
+/// a rotated parent and back turns a prefab's `0.6` scale into
+/// `0.6000001`, and a freshly placed instance must not show an override.
+fn nearly_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => match (x.as_f64(), y.as_f64()) {
+            (Some(x), Some(y)) => (x - y).abs() <= 1e-6 * x.abs().max(y.abs()).max(1.0),
+            _ => x == y,
+        },
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(a, b)| nearly_equal(a, b))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, v)| y.get(k).is_some_and(|w| nearly_equal(v, w)))
+        }
+        _ => a == b,
+    }
+}
+
 /// Collects the leaves at which `target` differs from `base` (see the
-/// module docs for when objects and arrays are descended into).
+/// module docs for when objects and arrays are descended into). Values
+/// that differ only by float rounding are not differences.
 fn diff_json(
     kind: ComponentKind,
     base: &Value,
@@ -2463,7 +2488,7 @@ fn diff_json(
     path: String,
     out: &mut BTreeMap<String, Value>,
 ) {
-    if base == target {
+    if base == target || nearly_equal(base, target) {
         return;
     }
     match (base, target) {

@@ -87,6 +87,8 @@ impl TabViewer for Tabs<'_> {
         if visible < u.max_rect().width() {
             u.set_max_width(visible);
         }
+        let body = u.max_rect().intersect(u.clip_rect());
+        let painter = u.painter().clone();
         match tab {
             Tab::Scene => viewport::show(u, self.core, self.ui),
             Tab::Hierarchy => hierarchy::show(u, self.core, self.ui),
@@ -100,6 +102,17 @@ impl TabViewer for Tabs<'_> {
                 let p = p.clone();
                 script_editor::show(u, self.core, self.ui, &p);
             }
+        }
+        // A subtle outline marks the panel that owns the keyboard (the
+        // last one clicked): its keys go there.
+        if super::focus::has_keyboard(self.ui, tab) && body.is_positive() {
+            let stroke = Stroke::new(1.0, PALETTE.accent.gamma_multiply(0.45));
+            painter.rect_stroke(
+                body.shrink(0.5),
+                CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
         }
     }
 
@@ -896,6 +909,7 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
     ui.dock_active = super::layouts::reveal_active_tabs(&mut dock, &rects, &ui.dock_active);
     ui.dock = dock;
     super::focus::end_dock(ui);
+    hierarchy::rename_frame(&ctx, core, ui);
     ui.apply_tab_requests();
     // A double-clicked tab title maximizes its panel (or restores).
     if let Some(tab) = ui.maximize_request.take() {

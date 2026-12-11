@@ -14,8 +14,8 @@
 //! Pieces arrive world-aligned (their local axes along the world's), so
 //! typed sizes stretch the axis one expects; the Rotate Placement key (`.`)
 //! turns the next pieces a quarter turn, and a preference makes them face
-//! away from the camera instead. New pieces go into the selected group or
-//! next to the selection with numbered names (see
+//! away from the camera instead. New pieces go to the end of the scene
+//! root (or into a selected hierarchy folder) with numbered names (see
 //! [`crate::core::placement`]).
 //!
 //! The strip has a band of its own along the bottom of the scene tab
@@ -232,8 +232,9 @@ pub fn placement_under(
 
 /// Places `item` on `hit`: presets stand on the point world-aligned (see
 /// [`placement_yaw`]), prefabs rest on the surface turned by the placement
-/// turns. The new object goes into the selected group or next to the
-/// selection ([`EditorCore::placement_nest`]) under a numbered name.
+/// turns. The new object goes to the end of the scene root (or into a
+/// selected hierarchy folder; [`EditorCore::placement_nest`]) under a
+/// numbered name.
 /// Selects, reveals and returns it (one undo step); errors go to the
 /// status bar.
 pub fn place(

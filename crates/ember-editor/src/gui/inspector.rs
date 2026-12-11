@@ -36,6 +36,9 @@ pub struct InspectorState {
     editing: bool,
     new_tag: String,
     add_filter: String,
+    /// Rename (F2 while the inspector has the keyboard): focus the name
+    /// field of this entity with its text selected.
+    pub focus_name: Option<EntityId>,
 }
 
 impl InspectorState {
@@ -395,6 +398,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                         .hint_text("Unnamed entity")
                         .desired_width(u.available_width() - 64.0),
                 );
+                if ui.inspector.focus_name.take_if(|e| *e == id).is_some() {
+                    let len = name.chars().count();
+                    super::dialogs::autofocus(u, &r, Some(0..len));
+                }
                 if r.changed() {
                     rec.name = Some(Name(name));
                 }

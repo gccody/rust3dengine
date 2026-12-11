@@ -739,6 +739,14 @@ pub struct HierarchyState {
     pub collapsed: std::collections::HashSet<EntityId>,
     /// Entities being dragged.
     pub dragging: Option<Vec<EntityId>>,
+    /// The rename (`UiState::renaming`) is typed in a small window over
+    /// the scene view instead of the hierarchy row (the hierarchy is
+    /// closed, or the scene view maximized).
+    pub rename_popup: bool,
+    /// The renamed entity's row was drawn this frame.
+    pub rename_drawn: bool,
+    /// Frames in a row the renamed entity's row was not drawn.
+    pub rename_missed: u8,
 }
 
 /// Command palette state.

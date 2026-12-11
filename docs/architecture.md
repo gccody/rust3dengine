@@ -934,8 +934,8 @@ selection sync with the hierarchy and inspector), `gui::place_palette`
 handles and uphill arrows of ramps and stairs, which edit the `blockout`
 parameters rather than the scale); their math is in plain tested
 functions and every operation is a `gui::commands` command. Where a new
-piece goes (into the selected group or next to the selection, numbered)
-is `core::placement`; Edit → Arrange is `core::arrange` (`level.arrange`).
+piece goes (the end of the scene root or the selected hierarchy folder,
+numbered) is `core::placement`; Edit → Arrange is `core::arrange` (`level.arrange`).
 The modal grab/rotate/scale (`gui::modal_transform`) is a keymap command
 that opens one long edit and then owns the viewport's keys and pointer
 until it is confirmed or cancelled, so it records one undo step and

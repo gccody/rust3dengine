@@ -17,7 +17,7 @@ use ember_runtime::core::{
 use super::commands::{self, Command, create_menu};
 use super::icons;
 use super::inspector::entity_label;
-use super::state::{Dialog, UiState};
+use super::state::{Dialog, Tab, UiState};
 use super::theme::PALETTE;
 use super::widgets;
 use crate::core::EditorCore;
@@ -196,6 +196,124 @@ pub fn reveal(world: &World, ui: &mut UiState, id: EntityId) {
     ui.hierarchy.reveal = true;
 }
 
+/// Starts renaming `id` (F2, the context menu, a new group) where the
+/// user can see the name: in the hierarchy row, clearing a search that
+/// hides it; in the inspector's name field when the inspector has the
+/// keyboard; or in a small rename window over the scene view when the
+/// hierarchy is not shown (a maximized scene view). Until the field
+/// appears the keys typed are the new name, never scene shortcuts (see
+/// `commands::handle_shortcuts`).
+pub fn start_rename(core: &EditorCore, ui: &mut UiState, id: EntityId) {
+    let world = core.active_world();
+    if !world.contains(id) {
+        return;
+    }
+    if super::focus::has_keyboard(ui, &Tab::Inspector) && ui.has_tab(&Tab::Inspector) {
+        ui.inspector.focus_name = Some(id);
+        return;
+    }
+    ui.renaming = Some((id, world.name(id)));
+    ui.hierarchy.rename_missed = 0;
+    ui.hierarchy.rename_drawn = false;
+    ui.hierarchy.rename_popup = !ui.has_tab(&Tab::Hierarchy);
+    if !ui.hierarchy.rename_popup {
+        let filter = ui.hierarchy.filter.trim();
+        if !filter.is_empty() && !matches(world, id, filter) {
+            ui.hierarchy.filter.clear();
+            ui.status(format!(
+                "Cleared the hierarchy search to show {}",
+                entity_label(world, id)
+            ));
+        }
+        ui.focus_tab(Tab::Hierarchy);
+        reveal(world, ui, id);
+    }
+}
+
+/// After the panels are drawn: a rename whose hierarchy row did not
+/// appear (the row is hidden, the hierarchy behind another tab that
+/// could not be shown) moves to the rename window, and the rename window
+/// is drawn.
+pub fn rename_frame(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
+    let Some((id, _)) = ui.renaming.as_ref().map(|(i, t)| (*i, t.clone())) else {
+        ui.hierarchy.rename_popup = false;
+        return;
+    };
+    if !core.active_world().contains(id) {
+        ui.renaming = None;
+        return;
+    }
+    if !ui.hierarchy.rename_popup {
+        if std::mem::take(&mut ui.hierarchy.rename_drawn) {
+            ui.hierarchy.rename_missed = 0;
+        } else {
+            ui.hierarchy.rename_missed += 1;
+            if ui.hierarchy.rename_missed > 2 {
+                ui.hierarchy.rename_popup = true;
+            }
+        }
+        return;
+    }
+    let view = ui.viewport_rect;
+    let anchor = if view.is_positive() {
+        Pos2::new(view.center().x, view.min.y + 36.0)
+    } else {
+        ctx.content_rect().center()
+    };
+    let mut commit = None;
+    let mut cancel = false;
+    egui::Area::new(egui::Id::unique("rename_popup"))
+        .order(egui::Order::Foreground)
+        .pivot(Align2::CENTER_TOP)
+        .fixed_pos(anchor)
+        .show(ctx, |a| {
+            egui::Frame::popup(&ctx.global_style())
+                .inner_margin(egui::Margin::same(10))
+                .show(a, |a| {
+                    a.set_width(280.0);
+                    a.label(
+                        RichText::new(format!("{}  Rename", icons::PENCIL_SIMPLE))
+                            .color(PALETTE.text_dim),
+                    );
+                    if let Some((_, text)) = &mut ui.renaming {
+                        let te = a.add(
+                            egui::TextEdit::singleline(text)
+                                .id(egui::Id::unique(("rename_popup_field", id.0)))
+                                .desired_width(f32::INFINITY),
+                        );
+                        if !te.has_focus() && !te.lost_focus() {
+                            let len = text.chars().count();
+                            super::dialogs::autofocus(a, &te, Some(0..len));
+                        }
+                        if te.lost_focus() {
+                            if a.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                cancel = true;
+                            } else {
+                                commit = Some(text.clone());
+                            }
+                        }
+                    }
+                    a.label(
+                        RichText::new("Enter renames · Esc cancels")
+                            .small()
+                            .color(PALETTE.text_faint),
+                    );
+                });
+        });
+    if cancel {
+        ui.renaming = None;
+    } else if let Some(name) = commit {
+        ui.renaming = None;
+        if !name.trim().is_empty() && name.trim() != core.active_world().name(id) {
+            let r = core.rename_entity(id, &name);
+            ui.report(r, |_| String::new());
+        }
+    }
+    if ui.renaming.is_none() {
+        ui.hierarchy.rename_popup = false;
+    }
+}
+
 /// Draws the hierarchy panel.
 pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     // Header: search + create.
@@ -352,7 +470,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
 
     // Arrow keys work while the hierarchy owns the keyboard (it was the
     // last panel clicked; see `focus`).
-    if super::focus::has_keyboard(ui, &super::state::Tab::Hierarchy)
+    if super::focus::has_keyboard(ui, &Tab::Hierarchy)
         && u.ctx().memory(|m| m.focused().is_none())
         && ui.renaming.is_none()
     {
@@ -490,8 +608,10 @@ fn draw_row(
     if hidden || inactive {
         text_color = PALETTE.text_faint;
     }
-    let renaming_this = matches!(&ui.renaming, Some((rid, _)) if *rid == id);
+    let renaming_this =
+        !ui.hierarchy.rename_popup && matches!(&ui.renaming, Some((rid, _)) if *rid == id);
     if renaming_this {
+        ui.hierarchy.rename_drawn = true;
         let edit_rect = Rect::from_min_max(
             Pos2::new(name_x - 3.0, rect.min.y + 1.0),
             Pos2::new(rect.max.x - 28.0, rect.max.y - 1.0),
@@ -813,7 +933,7 @@ pub fn context_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, id: Ent
         && m.add(Command::Rename.button(&ctx, format!("{}  Rename", icons::PENCIL_SIMPLE)))
             .clicked()
     {
-        ui.renaming = Some((id, core.active_world().name(id)));
+        start_rename(core, ui, id);
         m.close();
     }
     if m.add(Command::Frame.button(&ctx, format!("{}  Frame", icons::FRAME_CORNERS)))

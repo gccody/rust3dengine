@@ -691,6 +691,24 @@ impl Command {
         }
     }
 
+    /// Scene commands whose keys also work while the Inspector owns the
+    /// keyboard (see [`super::focus::selection_keys_active`]): they act on
+    /// the selection the inspector shows. Select All, the tools and the
+    /// view keys stay with the scene view and the hierarchy.
+    pub fn works_from_inspector(self) -> bool {
+        matches!(
+            self,
+            Command::Copy
+                | Command::Cut
+                | Command::Paste
+                | Command::PasteAsChild
+                | Command::Duplicate
+                | Command::Delete
+                | Command::Frame
+                | Command::Rename
+        )
+    }
+
     /// Commands that change the scene (and record an undo step): they wait
     /// while another edit is open (a drag in progress).
     pub fn edits_scene(self) -> bool {
@@ -876,9 +894,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::Deselect => core.selection.clear(),
         Command::Rename => {
             if let Some(id) = core.selection.primary() {
-                ui.renaming = Some((id, core.active_world().name(id)));
-                ui.focus_tab(Tab::Hierarchy);
-                super::hierarchy::reveal(core.active_world(), ui, id);
+                super::hierarchy::start_rename(core, ui, id);
             }
         }
         Command::ToggleVisibility => toggle_visibility(core, ui),
@@ -1072,8 +1088,17 @@ pub fn handle_shortcuts(
     // While the game has the keyboard only the debugger's keys (Break, ...)
     // reach the editor.
     let game = ui.game_input;
-    let text_focus = ctx.memory(|m| m.focused().is_some());
+    // A rename that has not reached its text field yet (the hierarchy
+    // row or the rename window appears next frame) already owns the
+    // keys: what the user types is the new name, never a scene shortcut.
+    let text_focus = ctx.memory(|m| m.focused().is_some()) || ui.renaming.is_some();
     let scene_ok = super::focus::scene_keys_active(ctx, ui);
+    let selection_ok = super::focus::selection_keys_active(ctx, ui);
+    let allowed = |cmd: Command| {
+        cmd.scope() == CommandScope::Global
+            || scene_ok
+            || (selection_ok && cmd.works_from_inspector())
+    };
     let keymap = super::keymap::current(ctx);
     let mut fire = Vec::new();
     let mut refused: Option<(Command, KeyboardShortcut)> = None;
@@ -1092,7 +1117,7 @@ pub fn handle_shortcuts(
             if core.is_editing() && cmd.edits_scene() {
                 continue;
             }
-            if cmd.scope() == CommandScope::Scene && !scene_ok {
+            if !allowed(cmd) {
                 // Swallow the key so nothing else acts on it, and explain
                 // chords (a stray letter needs no message).
                 if super::keymap::consume_exact(i, &shortcut)
@@ -1114,7 +1139,7 @@ pub fn handle_shortcuts(
                 if (cmd.is_debug() && !cmd.enabled(core)) || (game && !cmd.is_debug()) {
                     continue;
                 }
-                if cmd.scope() == CommandScope::Scene && !scene_ok {
+                if !allowed(cmd) {
                     refused = Some((cmd, op.chords()[0]));
                     continue;
                 }
@@ -1608,7 +1633,7 @@ pub fn group_selection(core: &mut EditorCore, ui: &mut UiState) {
     let r = core.group_entities(&roots, "Group");
     if let Some(g) = ui.report(r, |_| "Grouped".into()) {
         core.selection.set(Some(g));
-        ui.renaming = Some((g, "Group".into()));
+        super::hierarchy::start_rename(core, ui, g);
     }
 }
 
@@ -1942,8 +1967,8 @@ pub fn is_blockout_preset(preset: &str) -> bool {
 
 /// Creates a preset entity standing at `at` (the placement palette), or
 /// at the spawn point; selects it and returns it. Without a `parent` the
-/// new object goes where placed pieces go (into the selected group or
-/// next to the selection, under a numbered name: see
+/// new object goes where placed pieces go (the end of the scene root, or
+/// a selected hierarchy folder, under a numbered name: see
 /// [`crate::core::placement`]); with one it becomes its child.
 pub fn create_preset_at(
     core: &mut EditorCore,

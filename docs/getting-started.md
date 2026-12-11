@@ -59,8 +59,9 @@ button, **B** places again) puts walls, walls with a door or window,
 platforms, ramps, stairs and lights where you click. Pieces arrive
 world-aligned; **.** (period) turns the next ones a quarter turn, and **Face
 camera** on the strip makes them rise away from you instead. A new piece goes
-into the selected group (or next to the selected object) with a numbered
-name (`Wall (2)`) and the Hierarchy scrolls to it. For exact moves press
+to the end of the scene (or into the selected hierarchy folder) with a
+numbered name (`Wall (2)`), selected, and the Hierarchy scrolls to it; the
+Hierarchy's right-click **Create child** menu creates under an object. For exact moves press
 **G** (grab), **Shift+E** (rotate) or **Shift+R** (scale) over the Scene
 view, then **X**, **Y** or **Z** to lock an axis (twice for the object's own
 axis), type a number such as `2` or `-90`, and **Enter** (or a click) to

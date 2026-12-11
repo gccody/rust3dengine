@@ -1,14 +1,16 @@
 //! Where new pieces go in the hierarchy, and placing prefabs and blockout
 //! pieces there.
 //!
-//! A level designer working on a big level has the piece they are building
-//! next to selected. Appending every new wall at the bottom of an
-//! 85-entity root list, all called "Cube", made them hunt for it after
-//! every click. So placement *nests* a new piece: into the selected group,
-//! or right after the selection among its siblings (inside the group the
-//! selection belongs to), under a numbered name. The rules are plain
-//! functions over the world ([`nest_for`]) so the GUI (Place bar, Create
-//! menus, B) and automation (`level.place_prefab`) share them.
+//! New objects from the Create menus and the Place bar go to the end of
+//! the scene root, as in Unity and Unreal, under a numbered name; the
+//! editor selects them and scrolls the hierarchy to them, so they are
+//! never hunted for. Putting them next to the selection instead surprised
+//! users (a new light landed inside the crate they had selected, and
+//! stamping prefabs shuffled the siblings around the selection). The
+//! hierarchy's **Create child** menu still creates under an object, and a
+//! selected hierarchy folder receives new objects (Unreal's current
+//! folder). [`nest_for`] (beside an object, inside a group) remains for
+//! automation (`level.place_prefab` with `beside`).
 
 use ember_runtime::core::glam::{Quat, Vec3};
 use ember_runtime::core::prefab::membership_of;
@@ -120,10 +122,18 @@ pub fn apply_nest(world: &mut World, id: EntityId, nest: Nest) -> Result<(), Wor
 }
 
 impl EditorCore {
-    /// Where a piece placed now goes ([`nest_for`] of the primary
-    /// selection).
+    /// Where an object created or placed now goes: into the selected
+    /// hierarchy folder, else at the end of the scene root (see the module
+    /// docs).
     pub fn placement_nest(&self) -> Nest {
-        nest_for(self.active_world(), self.selection.primary())
+        let world = self.active_world();
+        match self.selection.primary() {
+            Some(f) if world.contains(f) && world.is_folder(f) && world.is_active(f) => Nest {
+                parent: Some(f),
+                index: None,
+            },
+            _ => Nest::ROOT,
+        }
     }
 
     /// Places a linked instance of the prefab at `path` resting on the

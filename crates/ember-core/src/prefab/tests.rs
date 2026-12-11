@@ -937,4 +937,28 @@ fn unchanged_files_are_not_reported_as_changed() {
     assert_eq!(cache.changed_paths(), vec![lamp]);
 }
 
+/// A freshly placed instance whose values differ from the prefab only by
+/// float rounding (a scale of `0.6000001` after a reparent) has no
+/// overrides; a real change still is one.
+#[test]
+fn rounding_noise_is_not_an_override() {
+    let (assets, mut cache) = setup();
+    let lamp = write_lamp(&assets, &mut cache);
+    let mut w = World::new();
+    let a = cache.instantiate(&mut w, &lamp, None, None, true).unwrap();
+    let mut t = *w.get::<Transform>(a).unwrap();
+    t.scale *= 1.0 + 1e-7;
+    w.insert(a, t).unwrap();
+    cache.sync_instance(&mut w, a).unwrap();
+    assert!(
+        w.get::<PrefabInstance>(a).unwrap().overrides.is_empty(),
+        "{:?}",
+        w.get::<PrefabInstance>(a).unwrap().overrides
+    );
+    t.scale *= 1.5;
+    w.insert(a, t).unwrap();
+    cache.sync_instance(&mut w, a).unwrap();
+    assert!(!w.get::<PrefabInstance>(a).unwrap().overrides.is_empty());
+}
+
 mod regressions;
